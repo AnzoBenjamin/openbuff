@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Static review evidence contracts
+
+- `common/src/agents/review-impact.ts` bounds and scopes retained text hunks independently of language. The host accepts specialist recommendations only when they cite assessed hunk IDs; missing or clipped evidence remains partial, and routing cannot attest review or authorize execution.
+- `get_change_review_bundle` can skip the optional scanner via `skip_security_scan`; `diffBasis` distinguishes worktree evidence from last-commit fallback, and `untrackedFiles` identifies paths requiring separate reads. The bundle's bare snapshot ID is not a `v3:` review token.
+
 ## Worktree coordination contracts
 
 - `managed-workspace-workers.ts` bounds managed task requests, and `agent_inbox` exposes them as a separate `managed-task` operation. The in-process Lead port is not the relay or ACP wire contract. The existing `task` operation still describes consent-bound linked assignments; `workspace` addresses only the host-authorized Jobs or service lease surface.

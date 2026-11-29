@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Static review and operator-run checks
+
+- `/review` sends a static advisory request with the selected scope to the code reviewer and relevant specialists. It is separate from the enforced post-edit gate and does not itself start runtime checks.
+- `openbuff review-runtime --command '<local check>'` is a headless path with no model or renderer. Use it only for trusted code. It prints one JSON receipt, preserves a finite deadline, and grants no gate credit. The CLI entry-path test in `cli/src/__tests__/protocol-stdout.test.ts` exercises this without provider configuration. See [review workflows](../docs/agents-and-tools.md#static-and-dynamic-review).
+
 ## Worktree navigation and managed Lead sessions
 
 - Idle local launches restore a usable conversation, then open Workspace without sending a prompt or replaying work. **Esc** returns to the chat; set `"landingView": "chat"` in the profile's `settings.json` to land there directly. Explicit prompts, `--continue`, and `--attach` bypass the default landing. **F7** or `/workspace` still opens Workspace; **F8** opens Activity and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.

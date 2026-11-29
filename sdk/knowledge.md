@@ -1,5 +1,10 @@
 # SDK Package Knowledge
 
+## Static and dynamic review evidence
+
+- `get-change-review-bundle.ts` presents the tracked worktree diff against `HEAD`, including staged-only edits. It labels the last-commit fallback and retains truncation and untracked-file metadata. Git-only callers can skip the optional static scanner.
+- `runDynamicReview` executes one operator-selected command through the configured host, with a finite deadline and before/after worktree snapshot checks. Refusal, drift or unconfirmed cleanup cannot count as a pass. The receipt describes the observed command, not coverage of ignored inputs or review/commit authority. See [review workflows](../docs/agents-and-tools.md#static-and-dynamic-review).
+
 ## Workspace worker and service custody
 
 - `workspace-worker-authority.ts` holds owner-private grants and one-use reservations. `workspace-worker-host.ts` pins a managed run to that scope, reserves a strict provider budget, and requires exact edit approval. Unconfirmed cleanup holds the write slot across restart. Linked assignments and general ACP prompts cannot consume these grants.
