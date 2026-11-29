@@ -47,12 +47,6 @@ import contextPruner from '../context-pruner'
 // bleed fix matching the sdk/e2e teardown wiring).
 afterAll(() => teardownE2eMocks())
 
-type SpawnAgentInlineToolInput = {
-  agent_type: string
-  params?: Record<string, unknown>
-  prompt?: string
-}
-
 // Typed wrapper preserves schema-drift detection via `satisfies` — avoids `as unknown` erasure (RF-3 companion).
 const prunerAgent = contextPruner satisfies AgentDefinition
 
@@ -95,12 +89,9 @@ const createToolResultMessage = (
 })
 
 /**
- * Test agent that auto-spawns context-pruner inline before each step,
- * exactly mirroring how base2 works in production.
- *
- * The handleSteps function uses ({ params }) to receive maxContextLength
- * from client.run({ params: { maxContextLength: ... } }), which flows through
- * as spawnParams → toolCallParams → generator params, matching base2 exactly.
+ * Test agent that requests context-pruner before each step, mirroring Base2.
+ * The parent runtime reads maxContextLength from client.run({ params }) and
+ * decides whether to authorize the pass. The inline call does not set limits.
  */
 const testAgent: AgentDefinition = {
   id: 'context-pruning-threshold-test-agent',
@@ -109,15 +100,13 @@ const testAgent: AgentDefinition = {
   includeMessageHistory: true,
   toolNames: ['spawn_agent_inline'],
   spawnableAgents: ['context-pruner'],
+  programmaticConfig: { base2TurnContext: true },
   instructionsPrompt: `You are a test agent for verifying context pruning behavior. When the user asks you to do something, do it briefly and concisely. Just say "OK" or "DONE" as requested.`,
-  handleSteps: function* ({ params }: any) {
+  handleSteps: function* () {
     while (true) {
       yield {
         toolName: 'spawn_agent_inline',
-        input: {
-          agent_type: 'context-pruner',
-          params: (params as Record<string, unknown> | undefined) ?? {},
-        } satisfies SpawnAgentInlineToolInput,
+        input: { agent_type: 'context-pruner' },
         includeToolCall: false,
       } as any
 
@@ -152,7 +141,10 @@ const TOKENS_PER_ROUND = Math.ceil(
   (2 * LARGE_CONTENT_SIZE) / CHARS_PER_TOKEN + TOOL_PAIR_TOKENS,
 )
 
-function buildMessageHistory(targetApproxTokens: number): Message[] {
+function buildMessageHistory(
+  targetApproxTokens: number,
+  toolResultChars = LARGE_CONTENT_SIZE / 2,
+): Message[] {
   const messages: Message[] = []
   const roundsNeeded = Math.max(
     1,
@@ -193,7 +185,7 @@ function buildMessageHistory(targetApproxTokens: number): Message[] {
       )
       messages.push(
         createToolResultMessage(callId, 'read_files', {
-          content: makeLargeContent('', LARGE_CONTENT_SIZE / 2),
+          content: makeLargeContent('', toolResultChars),
         }),
       )
     }
@@ -328,9 +320,9 @@ describe('Context Pruning Threshold E2E', () => {
   it(
     'should prune when token count exceeds the limit',
     async () => {
-      // Build message history targeting ~80k tokens of message content
-      // With maxContextLength=50k, this should exceed the pruning threshold
-      const messages = buildMessageHistory(80_000)
+      // History text alone exceeds 50k. Keep tool results too small for the
+      // preceding eviction pass to act, so the pruner sees the discovery body.
+      const messages = buildMessageHistory(80_000, 160)
       const requiredPath = 'packages/agent-runtime/src/run-agent-step.ts'
       const requiredConstraint =
         'CONSTRAINT_CONTEXT_RECALL: preserve semantic compaction before mechanical trimming.'
@@ -406,9 +398,13 @@ describe('Context Pruning Threshold E2E', () => {
 
       // (quiet: removed console.log noise for CI diagnostics)
 
-      // Key assertion: pruning SHOULD have happened
-      // We accept any form of pruning: conversation_summary, trimMessages fallback, or significant reduction
+      // Require a committed semantic rewrite, not just mechanical trimming.
       expect(pruningResult.wasPruned).toBe(true)
+      expect(run.sessionState?.mainAgentState.compactionArchive).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ action: 'semantic_compaction' }),
+        ]),
+      )
 
       // After pruning, the message count should be significantly reduced
       expect(finalMessages.length).toBeLessThan(messages.length)
