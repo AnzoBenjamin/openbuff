@@ -9,7 +9,7 @@
 
 - Idle local launches restore a usable conversation, then open Workspace without sending a prompt or replaying work. **Esc** returns to the chat; set `"landingView": "chat"` in the profile's `settings.json` to land there directly. Explicit prompts, `--continue`, and `--attach` bypass the default landing. **F7** or `/workspace` still opens Workspace; **F8** opens Activity and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.
 - In an attached Workspace, **R** reloads only the exact privately saved owner. `--attach --continue <client-chat-id>` never falls back to local history or provisions a substitute if the saved owner is unavailable.
-- **F8 → C → L** makes the current local chat a Lead explicitly. **F7 → M** opens managed worker controls; `managed-workspace-workers.ts` binds them to the current Lead and worktree and presents one-shot edit reviews. Seeing a grant, navigating, or receiving mail alone cannot start work. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
+- **F8 → C → L** makes the current local chat a Lead explicitly. **F7 → M** opens managed worker controls; `managed-workspace-workers.ts` binds them to the current Lead and worktree and presents one-shot edit reviews. Seeing a grant, navigating, or receiving mail alone cannot start work. The managed-worker tmux test waits for Workspace's `Current · Ready`, returns to the chat composer, and opens Activity from there so closing it returns to the Lead conversation. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
 
 ## Provider authentication warnings and compaction outcomes
 
@@ -57,12 +57,12 @@ The ASCII layout path counts uniform hard wraps arithmetically at integral width
 - Captured result lists use `cli/src/components/tools/inline-results.tsx` for inline Show more/Show less and 50-row paging. Views are scoped to retained message/tool/block identity in `message-block-store.ts`, survive transcript virtualization and are pruned when messages are removed. Paging transfers focus before boundary controls disappear. Producer omissions stay separate from rows hidden by the view.
 - Bare `/permissions` opens `permissions-screen.tsx`; explicit arguments still use the shared command handler. The screen previews a choice before Apply, preserves next-run policy capture, exposes configuration inheritance/reset, and keeps attached-server control read-only. Keyboard navigation and native focus agree after mouse selection; closing returns to the composer.
 - Doctor, index, memory, context and plan reports use grouped native text and the shared inline list controls. Command inspection starts with readable multiline sections; original captured fields remain available through a lazy raw-detail document. Malformed saved captures fall back to raw inspection rather than crashing the semantic adapter.
-- Saved-session loading and unavailable states have one authoritative status row. Restored eager Markdown uses an initial preview, then leaves streaming mode when complete. `getSystemMessage` marks local notices/reports complete; `runLocalCommandOperation` explicitly keeps only its pending placeholder incomplete until that same row settles.
+- Saved-session loading and unavailable states have one authoritative status row. Restored Markdown paints readable prose on the first frame without entering streaming mode. `getSystemMessage` marks local notices/reports complete; `runLocalCommandOperation` explicitly keeps only its pending placeholder incomplete until that same row settles.
 - `cli/src/utils/readable-output.ts` creates a display projection of captured field paths. Logical lines, exact scalar copy, original export text and lazy row details remain attached to the capture. `V` restores raw paths; `Enter` opens complete values; `?` opens the reader's keyboard guide. Opening a detail resets its horizontal offset and wrapping, and Back restores the original parent document and position.
-- Agent task instructions and Markdown summaries use native OpenTUI rendering. `ContentWithMarkdown`'s `eagerProse` option supplies readable prose while asynchronous highlighting initializes. Repeated inspect actions use quiet inset styling with hover/focus emphasis.
+- Agent task instructions and Markdown summaries use native OpenTUI rendering. OpenTUI's native Markdown engine lays out prose without waiting for asynchronous code highlighting. Repeated inspect actions use quiet inset styling with hover/focus emphasis.
 - Decision panels span the available composer width while their height fits the content. Question and option text use that width, and roomy terminals separate the secondary actions and footer from the question. Choices are windowed with space reserved for focused descriptions and custom answers. Commands retain line breaks, clipped content is marked, and full inspection remains available. Submit takes one row, and batched arrows use the latest choice index. Mode menus paint above composer borders with a clear separating row.
 - Built-in primary greens restore the pre-upgrade identity: `#9EFC62` in dark mode and `#33721e` in light mode. The compact Openbuff wordmark and focused default composer border show green even before the first task; primary headings, task boundaries, active modes and reader key hints use the same semantic role. Unfocused borders and ordinary prose stay neutral, and nondefault composer modes retain their warning/info/error distinctions. Upstream slate inset surfaces and warmer Markdown/code accents are restored, with accessible status colors and slightly adjusted light neutrals/borders. The older light `#65A83E` and some historical borders/status colors did not meet the existing contrast targets. [Design contract](../DESIGN.md) describes the current colors; [earlier polish validation and previews](../docs/design/cli-overhaul/UI-POLISH.md) records the preceding presentation.
-- Built-in main canvases and ordinary agent content use transparent backgrounds in both themes, matching upstream and the pre-upgrade CLI. OpenTUI 0.8.3 emits ANSI default-background (SGR 49) for alpha-zero cells; `App` applies that through `renderer.setBackgroundColor` on theme changes rather than painting an opaque black/near-black canvas. Focused native tests verify default-background output, alpha-zero main text, slate insets and preservation of non-black terminal backdrops. Contrast tests cover owned surfaces and representative matching terminal backgrounds, not an assumed full-screen RGB fill. Help and the command palette use available width; list labels resist shrinking before descriptions. Waiting/streaming status uses semantic static text with elapsed time and Stop. Memory receipts report reused evidence and reasons for full discovery, rather than estimating saved file reads.
+- Built-in main canvases and ordinary agent content use transparent backgrounds in both themes, matching upstream and the pre-upgrade CLI. OpenTUI emits ANSI default-background (SGR 49) for alpha-zero cells; `App` applies that through `renderer.setBackgroundColor` on theme changes rather than painting an opaque black/near-black canvas. Focused native tests verify default-background output, alpha-zero main text, slate insets and preservation of non-black terminal backdrops. Contrast tests cover owned surfaces and representative matching terminal backgrounds, not an assumed full-screen RGB fill. Help and the command palette use available width; list labels resist shrinking before descriptions. Waiting/streaming status uses semantic static text with elapsed time and Stop. Memory receipts report reused evidence and reasons for full discovery, rather than estimating saved file reads.
 
 ## Filesystem sandbox configuration
 
@@ -93,7 +93,7 @@ The ASCII layout path counts uniform hard wraps arithmetically at integral width
 - Question answers preserve selected options and custom text separately. Regex validation runs in an OS child process with timeout/cancellation, waits for child exit before settling, and retains the current answer/request submission owner. `cli/src/binary-entry.ts` handles validation children before SDK/OpenTUI initialization; normal commands keep the existing main/pre-init path.
 - Ctrl+O in saved history opens bounded inspection-only recovery through `cli/src/utils/saved-transcript-inspection.ts`. It retains malformed source and healthy neighboring rows without writing recovered rows into SDK history or weakening authoritative resume validation.
 - Folded tool/agent rows preserve failure, partial, unknown, launch/job identity and capture-limit information. Root/nested block handling shares retained inspection; failed agent views keep siblings readable and offer Retry. Status notices retain one row with Stop/timing, and paging advances at least one row in a one-row viewport.
-- Use Bun 1.4.4 with OpenTUI 0.8.3 for validation. Historical Bun 1.3.x FFI workarounds below apply to the earlier runtime; retain the native asset preload and test isolation. `bun run --cwd cli test` follows CI discovery; `bun run --cwd cli test:native-ui` runs production-skipped native suites in isolated development runtimes and writes logs to an owned temporary directory. `cli/scripts/ui-study.tsx` supplies fixed reader fixtures and linear export for the pending human study. Full and native counts overlap.
+- Use Bun 1.4.4 with OpenTUI 0.9.9 for validation. Historical Bun 1.3.x FFI workarounds below apply to the earlier runtime; retain the native asset preload and test isolation. `bun run --cwd cli test` follows CI discovery; `bun run --cwd cli test:native-ui` runs production-skipped native suites in isolated development runtimes and writes logs to an owned temporary directory. `cli/scripts/ui-study.tsx` supplies fixed reader fixtures and linear export for the pending human study. Full and native counts overlap.
 - [Design and acceptance status](../docs/design/cli-overhaul/README.md) distinguishes executed acceptance from source support. Exact scenarios, automatic resumable per-row saved-history recovery, final independent review, emulator checks and human/screen-reader acceptance remain open.
 
 - Generated tool types now include `list_directory` pagination (`offset`, `limit`, and continuation via `nextOffset`). The starter-type mirror in `cli/src/data/initial-agent-type-sources.generated.ts` is regenerated from the canonical schemas so newly initialized agent directories receive the same contract.
@@ -612,7 +612,7 @@ function renderStyledInline(content: string) {
 
 ### Native OpenTUI 0.5 renderables (D47 migration)
 
-**SUCCESS**: Rich markdown rendering now uses OpenTUI 0.5.12's native `<markdown>` renderable — there is no remark/unified pipeline anymore.
+D47 replaced the remark/unified pipeline with OpenTUI's native `<markdown>` renderable. OpenTUI 0.9.9 parses Markdown incrementally and lays out top-level blocks without the old `internalBlockMode` prop.
 
 **Key Insight**: A renderable CANNOT nest inside a `<text>` element. `<markdown>` must be placed inside a `<box>` as a **sibling** of `<text>`, not a child of it.
 
@@ -628,7 +628,6 @@ function renderStyledInline(content: string) {
     streaming={isStreaming}
     conceal
     concealCode={false}
-    internalBlockMode="top-level"
   />
 </box>
 ```
@@ -642,7 +641,7 @@ function renderStyledInline(content: string) {
 
 **Degrade-to-plain-text contract**: if native setup throws (`createMarkdownSyntaxStyle` / `getSharedTreeSitterClient`), the component catches and falls back to plain text (`wrapTextPreservingNewlines` or `<text wrapMode="word">`). Implementations:
 
-- `cli/src/components/blocks/content-with-markdown.tsx` — `renderNativeMarkdown`, used by `ContentWithMarkdown` and `PlanBox`
+- `cli/src/components/blocks/content-with-markdown.tsx` — `NativeMarkdown`, used by `ContentWithMarkdown` and `PlanBox`
 - `cli/src/components/message-with-agents.tsx` — `renderAgentNativeMarkdown` for `AgentMessage`
 
 **Legacy renderer removed (D47 Stage 2)**: `renderMarkdown`, `renderStreamingMarkdown`, `markdownToInline`, and `renderInlineContent` no longer exist. `cli/src/utils/markdown-renderer.tsx` now only exports `hasMarkdown`, `hasIncompleteCodeFence`, and the `MarkdownPalette` interface; the `unified` / `remark-parse` / `remark-gfm` / `remark-breaks` dependencies were dropped from `cli/package.json`.
@@ -1002,7 +1001,7 @@ Typing `@` scans the local `.agents` directory and surfaces agent `displayName`s
 
 ## Streaming Markdown Optimization
 
-Streaming markdown renders as plain text until the message or agent finishes. This prevents scroll jitter that occurred when partial formatting changed line heights mid-stream.
+Markdown-like streamed content, including ordered lists, uses incremental native rendering. Plain text avoids native Markdown setup. The real-renderer tests in `cli/src/components/__tests__/history-reveal.test.tsx` check first-frame prose and incremental list updates without replacing or duplicating the renderable.
 
 ## Recent Runtime State Notes
 

@@ -46,6 +46,7 @@
 
 - `serializeSchemaMemberForTransport` first attempts exact live-Zod projection, then a reifiable advisory projection, and finally `true` for a live schema that cannot be represented. These transported members advertise provider input/output shape; execution continues against authoritative live validators.
 - Degraded Zod internals and invalid JSON Schema still fail transport. Tests cover exact, advisory and permissive advertisements separately from execution validation.
+- Keep the shared and published SDK Zod version at `4.2.1` until a candidate passes `common/src/__tests__/json-schema.test.ts` and supervised agent round trips. Zod `4.6.7` changed exact projection and acceptance behavior and broke headless agent spawn schemas. The Prettier refresh reformatted `common/src/templates/initial-agents-dir/types/tools.ts` without changing its schema.
 
 ## Filesystem sandbox policies
 

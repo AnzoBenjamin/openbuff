@@ -2,7 +2,7 @@
 
 ## Static and dynamic review evidence
 
-- `get-change-review-bundle.ts` presents the tracked worktree diff against `HEAD`, including staged-only edits. It labels the last-commit fallback and retains truncation and untracked-file metadata. Git-only callers can skip the optional static scanner.
+- `get-change-review-bundle.ts` presents the tracked worktree diff against `HEAD`, including staged-only edits. It labels the last-commit fallback and retains truncation and untracked-file metadata. Git-only callers can skip the optional static scanner. The presentation uses the bundle's own bounded full diff, not a second unstaged diff from `git_status`; the SDK terminal fixtures exercise authorizer dispatch and refusal on that actual branch.
 - `runDynamicReview` executes one operator-selected command through the configured host, with a finite deadline and before/after worktree snapshot checks. Refusal, drift or unconfirmed cleanup cannot count as a pass. The receipt describes the observed command, not coverage of ignored inputs or review/commit authority. See [review workflows](../docs/agents-and-tools.md#static-and-dynamic-review).
 
 ## Workspace worker and service custody
@@ -33,6 +33,8 @@
 ## Usage model attribution
 
 - Streaming `usage.model` names the captured effective provider/model route (`attemptModel`), not only the adapter's bare model ID. This keeps identically named models at different configured providers distinguishable in CLI `/usage` observations without changing routing or retry ownership.
+- For OpenAI-compatible streams, the adapter accepts nonnegative integer counters inside a single `choices[0].usage` only if no top-level usage object was reported. Malformed or ambiguous choice usage stays unknown; no additional usage negotiation is sent. `sdk/src/__tests__/b09-usage-negotiation-wire.test.ts` covers this path.
+- The published SDK remains on AI SDK 5 and supports both CommonJS and ESM on Node 20. Zod is pinned to the workspace-compatible `4.2.1` for agent schema round trips.
 
 ## Current captured run and memory boundaries
 
