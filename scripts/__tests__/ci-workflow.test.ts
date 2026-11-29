@@ -223,6 +223,14 @@ describe('CI project-root guard gate', () => {
     expect(step).not.toContain('github.base_ref')
     expect(step).not.toContain('exit 0')
   })
+
+  test('the PR check warns against squashing a provenance change', () => {
+    expect(CI_WORKFLOW).toContain(
+      'git --no-replace-objects diff --name-only "$PROVENANCE_BASE_SHA...$PROVENANCE_HEAD_SHA" -- scripts/dependency-provenance.json',
+    )
+    expect(CI_WORKFLOW).toContain('Use "Create a merge commit" for this PR')
+    expect(CI_WORKFLOW).toContain('>> "$GITHUB_STEP_SUMMARY"')
+  })
 })
 
 describe('CI flake ledger wiring (M4-T3)', () => {
