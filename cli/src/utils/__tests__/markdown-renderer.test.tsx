@@ -18,6 +18,19 @@ describe('markdown-renderer helpers', () => {
       expect(hasMarkdown('- item')).toBe(true)
     })
 
+    test('recognizes ordered list markers only at the start of a Markdown line', () => {
+      for (const content of ['4. First item', 'Intro\n   12)\tAnother item']) {
+        expect(hasMarkdown(content)).toBe(true)
+      }
+      for (const content of [
+        'Version 4. Test',
+        '4.25 volts',
+        '1234567890. Receipt',
+      ]) {
+        expect(hasMarkdown(content)).toBe(false)
+      }
+    })
+
     test('returns true for links and code fences', () => {
       expect(hasMarkdown('[label](https://example.com)')).toBe(true)
       expect(hasMarkdown('```js\ncode\n```')).toBe(true)

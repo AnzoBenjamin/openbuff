@@ -150,13 +150,7 @@ export interface AddMessageParams {
  */
 export interface AgentInboxParams {
   op:
-    | 'list'
-    | 'send'
-    | 'wait'
-    | 'cancel'
-    | 'task'
-    | 'workspace'
-    | 'managed-task'
+    'list' | 'send' | 'wait' | 'cancel' | 'task' | 'workspace' | 'managed-task'
   /** Owned managed worker request for op=managed-task (explicit grant required). */
   managedTask?:
     | {

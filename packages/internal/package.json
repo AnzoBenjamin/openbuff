@@ -40,12 +40,12 @@
     "bun": "1.4.4"
   },
   "dependencies": {
-    "@ai-sdk/provider": "^2.0.1",
-    "@ai-sdk/provider-utils": "^3.0.17",
+    "@ai-sdk/provider": "^2.0.5",
+    "@ai-sdk/provider-utils": "^3.0.48",
     "@codebuff/common": "workspace:*",
-    "ai": "^5.0.52"
+    "ai": "^5.0.294"
   },
   "devDependencies": {
-    "msw": "^2.12.1"
+    "msw": "^2.15.0"
   }
 }

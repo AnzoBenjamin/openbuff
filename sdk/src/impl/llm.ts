@@ -1813,6 +1813,8 @@ export async function* promptAiSdkStream(
             prompt: undefined,
             model: aiSDKModel,
             messages: dispatchMessages,
+            // Host-assembled history carries system/cache-control blocks as messages.
+            allowSystemInMessages: true,
             maxRetries: 0,
             ...(hasProviderOptions(requestProviderOptions)
               ? { providerOptions: requestProviderOptions }
@@ -2606,7 +2608,7 @@ export async function promptAiSdk(
     generate: async ({ supportsTools, boundOptions, requestCacheControl, ...request }) => {
       const tools = supportsTools ? committedTools(params.tools, boundOptions) : undefined
       const response = await generateText({
-        ...params, ...request, prompt: undefined, maxRetries: 0,
+        ...params, ...request, prompt: undefined, allowSystemInMessages: true, maxRetries: 0,
         tools: requestCacheControl ? withToolsCacheBreakpoint(tools) : tools,
         toolChoice: supportsTools ? params.toolChoice : undefined,
       })
@@ -2631,7 +2633,7 @@ export async function promptAiSdkStructured<T>(
     abortSignal: requestOptions.abortSignal,
     generate: async ({ supportsTools: _tools, boundOptions: _bound, requestCacheControl: _cacheControl, ...request }) => {
       const response = await generateObject<z.ZodType<T>, 'object'>({
-        ...params, ...request, output: 'object', prompt: undefined, maxRetries: 0,
+        ...params, ...request, output: 'object', prompt: undefined, allowSystemInMessages: true, maxRetries: 0,
       })
       return { response, content: response.object }
     },

@@ -1,19 +1,20 @@
-import { createTestServer } from '@ai-sdk/provider-utils/test'
 import { describe, expect, it } from 'bun:test'
 
 import { OpenRouterChatLanguageModel } from '../chat'
 
+import type { FetchFunction } from '@ai-sdk/provider-utils'
 import type { OpenRouterChatSettings } from '../types/openrouter-chat-settings'
 
-describe('OpenRouter Usage Accounting', () => {
-  const server = createTestServer({
-    'https://api.openrouter.ai/chat/completions': {
-      response: { type: 'json-value', body: {} },
-    },
-  })
-
-  function prepareJsonResponse(includeUsage = true) {
-    const response = {
+function createFixtureFetch(
+  onRequest?: (body: unknown) => void,
+): FetchFunction {
+  const handler = async (...[_url, init]: Parameters<FetchFunction>) => {
+    if (onRequest) {
+      if (typeof init?.body !== 'string')
+        throw new Error('Expected a JSON body')
+      onRequest(JSON.parse(init.body))
+    }
+    return Response.json({
       id: 'test-id',
       model: 'test-model',
       choices: [
@@ -26,33 +27,27 @@ describe('OpenRouter Usage Accounting', () => {
           finish_reason: 'stop',
         },
       ],
-      usage: includeUsage
-        ? {
-            prompt_tokens: 10,
-            prompt_tokens_details: {
-              cached_tokens: 5,
-            },
-            completion_tokens: 20,
-            completion_tokens_details: {
-              reasoning_tokens: 8,
-            },
-            total_tokens: 30,
-            cost: 0.0015,
-            cost_details: {
-              upstream_inference_cost: 19,
-            },
-          }
-        : undefined,
-    }
-
-    server.urls['https://api.openrouter.ai/chat/completions']!.response = {
-      type: 'json-value',
-      body: response,
-    }
+      usage: {
+        prompt_tokens: 10,
+        prompt_tokens_details: { cached_tokens: 5 },
+        completion_tokens: 20,
+        completion_tokens_details: { reasoning_tokens: 8 },
+        total_tokens: 30,
+        cost: 0.0015,
+        cost_details: { upstream_inference_cost: 19 },
+      },
+    })
   }
+  return Object.assign(handler, {
+    preconnect() {
+      throw new Error('Unexpected network preconnect')
+    },
+  })
+}
 
+describe('OpenRouter Usage Accounting', () => {
   it('should include usage parameter in the request when enabled', async () => {
-    prepareJsonResponse()
+    const requests: unknown[] = []
 
     // Create model with usage accounting enabled
     const settings: OpenRouterChatSettings = {
@@ -64,7 +59,7 @@ describe('OpenRouter Usage Accounting', () => {
       url: () => 'https://api.openrouter.ai/chat/completions',
       headers: () => ({}),
       compatibility: 'strict',
-      fetch: global.fetch,
+      fetch: createFixtureFetch((body) => requests.push(body)),
     })
 
     // Call the model
@@ -79,16 +74,12 @@ describe('OpenRouter Usage Accounting', () => {
     })
 
     // Check request contains usage parameter
-    const requestBody = await server.calls[0]!.requestBodyJson
-    expect(requestBody).toBeDefined()
-    expect(requestBody).toHaveProperty('usage')
-    expect(requestBody.usage).toEqual({ include: true })
+    expect(requests).toEqual([
+      expect.objectContaining({ usage: { include: true } }),
+    ])
   })
 
   it('should include provider-specific metadata in response when usage accounting is enabled', async () => {
-    prepareJsonResponse()
-
-    // Create model with usage accounting enabled
     const settings: OpenRouterChatSettings = {
       usage: { include: true },
     }
@@ -98,7 +89,7 @@ describe('OpenRouter Usage Accounting', () => {
       url: () => 'https://api.openrouter.ai/chat/completions',
       headers: () => ({}),
       compatibility: 'strict',
-      fetch: global.fetch,
+      fetch: createFixtureFetch(),
     })
 
     // Call the model
@@ -136,21 +127,19 @@ describe('OpenRouter Usage Accounting', () => {
     })
   })
 
-  it('should not include provider-specific metadata when usage accounting is disabled', async () => {
-    prepareJsonResponse()
-
-    // Create model with usage accounting disabled
-    const settings: OpenRouterChatSettings = {
-      // No usage property
-    }
-
-    const model = new OpenRouterChatLanguageModel('test-model', settings, {
-      provider: 'openrouter.chat',
-      url: () => 'https://api.openrouter.ai/chat/completions',
-      headers: () => ({}),
-      compatibility: 'strict',
-      fetch: global.fetch,
-    })
+  it('preserves reported usage even when it was not requested', async () => {
+    const requests: unknown[] = []
+    const model = new OpenRouterChatLanguageModel(
+      'test-model',
+      {},
+      {
+        provider: 'openrouter.chat',
+        url: () => 'https://api.openrouter.ai/chat/completions',
+        headers: () => ({}),
+        compatibility: 'strict',
+        fetch: createFixtureFetch((body) => requests.push(body)),
+      },
+    )
 
     // Call the model
     const result = await model.doGenerate({
@@ -163,7 +152,8 @@ describe('OpenRouter Usage Accounting', () => {
       maxOutputTokens: 100,
     })
 
-    // Verify that OpenRouter metadata is not included
+    expect(requests).toHaveLength(1)
+    expect(requests[0]).not.toHaveProperty('usage')
     expect(result.providerMetadata?.openrouter?.usage).toStrictEqual({
       promptTokens: 10,
       completionTokens: 20,

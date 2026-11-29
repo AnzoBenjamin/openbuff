@@ -30,13 +30,13 @@
     "gpt-tokenizer": "~2.9.0",
     "tiktoken": "1.0.22",
     "zod-from-json-schema": "0.4.2",
-    "lodash": "4.17.23",
+    "lodash": "4.18.1",
     "@codebuff/code-map": "workspace:*",
-    "ai": "^5.0.52",
-    "diff": "8.0.3"
+    "ai": "^5.0.294",
+    "diff": "8.0.4"
   },
   "//devDependencies": "This member imports `lodash` at runtime from src/, so the lodash typings must resolve from THIS manifest rather than from the workspace-hoisted root devDependency; a pruned or isolated install then still typechecks.",
   "devDependencies": {
-    "@types/lodash": "^4.17.21"
+    "@types/lodash": "^4.17.28"
   }
 }

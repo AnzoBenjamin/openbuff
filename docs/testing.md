@@ -42,8 +42,8 @@ CLI hook testing note: React 19 + Bun + RTL `renderHook()` is unreliable; prefer
   ```
 
 - **Pinned Bun and OpenTUI runtime.** Development and CI use Bun 1.4.4
-  with OpenTUI 0.8.3. The runtime pin lives in `.bun-version`, workspace
-  manifests and CI setup steps. OpenTUI 0.8.3 requires Bun >= 1.3.14;
+  with OpenTUI 0.9.9. The runtime pin lives in `.bun-version`, workspace
+  manifests and CI setup steps. OpenTUI 0.9.9 requires Bun >= 1.3.14;
   the old Bun 1.3.5 renderer-test workaround is no longer compatible.
   Keep the native asset preload and test isolation when running individual
   renderer suites:

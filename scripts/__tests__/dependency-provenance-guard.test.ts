@@ -1088,7 +1088,7 @@ describe('the checked-in provenance record', () => {
       expect(pins.map((entry) => entry.spec), spec).toContain(spec)
     }
     // Every resolution of the one package bun.lock pins more than once: the
-    // workspace declares `ignore` at an exact 5.3.2 and 7.0.5 plus the root's
+    // workspace declares `ignore` at an exact 5.3.2 and 7.0.17 plus the root's
     // `^6.0.2` range, and all three releases must be reconciled.
     const ignoreSpecs = pins
       .filter((entry) => entry.name === 'ignore')
@@ -1096,7 +1096,7 @@ describe('the checked-in provenance record', () => {
     expect(ignoreSpecs).toEqual([
       'ignore@5.3.2',
       'ignore@6.0.2',
-      'ignore@7.0.5',
+      'ignore@7.0.17',
     ])
   })
 

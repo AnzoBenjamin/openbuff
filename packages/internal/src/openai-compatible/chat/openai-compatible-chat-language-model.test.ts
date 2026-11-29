@@ -208,6 +208,102 @@ describe('OpenAICompatibleChatLanguageModel prompt serialization', () => {
   )
 })
 
+describe('OpenAICompatibleChatLanguageModel stream usage', () => {
+  const nested = {
+    choices: [
+      {
+        delta: { content: 'Visible text' },
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+      },
+    ],
+  }
+  const canonical = {
+    choices: [],
+    usage: { prompt_tokens: 20, completion_tokens: 4, total_tokens: 24 },
+  }
+
+  async function readUsageStream(...events: unknown[]) {
+    const model = createModel(
+      Object.assign(
+        async () =>
+          new Response(
+            events
+              .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+              .join('') + 'data: [DONE]\n\n',
+            { headers: { 'content-type': 'text/event-stream' } },
+          ),
+        {
+          preconnect() {
+            throw new Error('Unexpected network preconnect')
+          },
+        },
+      ),
+    )
+    const { stream } = await model.doStream({ prompt: [] })
+    const chunks: LanguageModelV2StreamPart[] = []
+    await stream.pipeTo(
+      new WritableStream({
+        write(chunk) {
+          chunks.push(chunk)
+        },
+      }),
+    )
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(false)
+    expect(chunks.some((chunk) => chunk.type === 'text-delta')).toBe(true)
+    return chunks.find((chunk) => chunk.type === 'finish')?.usage
+  }
+
+  it('reports unsolicited usage from a single streamed choice', async () => {
+    expect(await readUsageStream(nested)).toMatchObject({
+      inputTokens: 10,
+      outputTokens: 2,
+      totalTokens: 12,
+    })
+  })
+
+  it('always prefers top-level usage, independent of chunk order', async () => {
+    for (const events of [
+      [nested, canonical],
+      [canonical, nested],
+      [{ ...nested, usage: canonical.usage }],
+    ]) {
+      expect(await readUsageStream(...events)).toMatchObject({
+        inputTokens: 20,
+        outputTokens: 4,
+        totalTokens: 24,
+      })
+    }
+  })
+
+  it('does not fill missing canonical counters from a choice', async () => {
+    expect(
+      await readUsageStream(nested, {
+        choices: [],
+        usage: { prompt_tokens: 20 },
+      }),
+    ).toMatchObject({
+      inputTokens: 20,
+      outputTokens: undefined,
+      totalTokens: undefined,
+    })
+  })
+
+  it('ignores malformed or ambiguous choice usage without dropping text', async () => {
+    for (const choices of [
+      [{ ...nested.choices[0], usage: { prompt_tokens: '10' } }],
+      [{ ...nested.choices[0], usage: { prompt_tokens: -1 } }],
+      [{ ...nested.choices[0], usage: { prompt_tokens: 2.5 } }],
+      [nested.choices[0], nested.choices[0]],
+    ]) {
+      expect(await readUsageStream({ choices })).toMatchObject({
+        inputTokens: undefined,
+        outputTokens: undefined,
+        totalTokens: undefined,
+      })
+    }
+  })
+})
+
 describe('OpenAICompatibleChatLanguageModel tool-call metadata', () => {
   it('includes usage sent after a tool-call finish chunk', async () => {
     const events = [

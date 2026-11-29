@@ -424,7 +424,6 @@ const renderAgentNativeMarkdown = (
         streaming={isStreaming}
         conceal
         concealCode={false}
-        internalBlockMode="top-level"
       />
     )
   } catch (error) {

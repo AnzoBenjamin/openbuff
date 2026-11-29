@@ -114,7 +114,7 @@ const stringList = (description: string) => ({
   description,
 })
 
-const QUERY_INDEX_INPUT_SCHEMA = {
+const QUERY_INDEX_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   description:
     'Unrecognized properties are ignored and never grant execution authority.',
@@ -202,7 +202,7 @@ const CODE_SEARCH_ALLOWED_FLAGS = [
   '--context',
 ] as const
 
-const CODE_SEARCH_INPUT_SCHEMA = {
+const CODE_SEARCH_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   properties: {
     pattern: {
@@ -237,7 +237,7 @@ const CODE_SEARCH_INPUT_SCHEMA = {
   additionalProperties: false,
 }
 
-const READ_FILES_INPUT_SCHEMA = {
+const READ_FILES_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   properties: {
     paths: stringList(
@@ -263,7 +263,7 @@ const READ_FILES_INPUT_SCHEMA = {
   additionalProperties: false,
 }
 
-const FILE_OUTLINE_INPUT_SCHEMA = {
+const FILE_OUTLINE_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   properties: {
     path: {
@@ -283,7 +283,7 @@ const FILE_OUTLINE_INPUT_SCHEMA = {
   additionalProperties: false,
 }
 
-const CODEBASE_STRUCTURE_INPUT_SCHEMA = {
+const CODEBASE_STRUCTURE_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   properties: {
     scope: {
@@ -296,7 +296,7 @@ const CODEBASE_STRUCTURE_INPUT_SCHEMA = {
   additionalProperties: false,
 }
 
-const MEMORY_SEARCH_INPUT_SCHEMA = {
+const MEMORY_SEARCH_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   properties: {
     query: {
@@ -322,7 +322,7 @@ const MEMORY_SEARCH_INPUT_SCHEMA = {
   additionalProperties: false,
 }
 
-const APPLY_EDITS_INPUT_SCHEMA = {
+const APPLY_EDITS_INPUT_SCHEMA: Tool['inputSchema'] = {
   type: 'object',
   properties: {
     edits: {

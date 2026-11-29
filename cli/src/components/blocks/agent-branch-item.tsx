@@ -345,7 +345,6 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
                       <ContentWithMarkdown
                         content={prompt}
                         isStreaming={false}
-                        eagerProse
                         codeBlockWidth={Math.max(10, innerColWidth - 2)}
                         palette={createMarkdownPalette(theme)}
                       />

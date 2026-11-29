@@ -35,6 +35,6 @@
     "@codebuff/common": "workspace:*"
   },
   "devDependencies": {
-    "@ai-sdk/openai-compatible": "^1.0.19"
+    "@ai-sdk/openai-compatible": "^1.0.65"
   }
 }

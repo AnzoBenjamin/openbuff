@@ -9,7 +9,7 @@
     "clean": "rm -rf dist && (rm tsconfig.tsbuildinfo || true)"
   },
   "devDependencies": {
-    "@nx/devkit": "^20.8.1",
+    "@nx/devkit": "^20.8.4",
     "typescript": "5.5.4"
   }
 }

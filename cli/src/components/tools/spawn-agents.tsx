@@ -219,7 +219,6 @@ export const SpawnAgentsComponent = defineToolComponent({
                 <ContentWithMarkdown
                   content={summary.detail.slice(0, 2000)}
                   isStreaming={false}
-                  eagerProse
                   codeBlockWidth={width - 2}
                   palette={createMarkdownPalette(theme)}
                 />

@@ -35,7 +35,7 @@ afterAll(async () => {
 })
 
 renderTest(
-  'completed eager markdown stays visible while its native parser finalizes',
+  'restored Markdown prose is visible on the first frame without streaming mode',
   async () => {
     const { testRender } = await import('@opentui/react/test-utils')
     let setup!: Awaited<ReturnType<typeof testRender>>
@@ -44,7 +44,6 @@ renderTest(
         <ContentWithMarkdown
           content={'# Restored heading\n\n**BODY_ONLY_ONCE**'}
           isStreaming={false}
-          eagerProse
           codeBlockWidth={80}
           palette={palette}
         />,
@@ -53,25 +52,10 @@ renderTest(
     })
     try {
       await React.act(async () => setup.renderOnce())
-      const initialMarkdown = visit(setup.renderer.root).find(
-        (node) => node.constructor.name === 'MarkdownRenderable',
-      ) as MarkdownRenderable
-      expect(setup.captureCharFrame().match(/BODY_ONLY_ONCE/g)).toHaveLength(1)
-      for (let pass = 0; pass < 40; pass++) {
-        await React.act(async () => {
-          await Bun.sleep(10)
-          await setup.renderOnce()
-        })
-        expect(setup.captureCharFrame().match(/BODY_ONLY_ONCE/g)).toHaveLength(
-          1,
-        )
-        if (!initialMarkdown.streaming) break
-      }
       const markdown = visit(setup.renderer.root).find(
         (node) => node.constructor.name === 'MarkdownRenderable',
-      ) as MarkdownRenderable
-      expect(markdown).toBe(initialMarkdown)
-      expect(markdown.streaming).toBe(false)
+      ) as MarkdownRenderable | undefined
+      expect(markdown?.streaming).toBe(false)
       expect(setup.captureCharFrame().match(/BODY_ONLY_ONCE/g)).toHaveLength(1)
     } finally {
       await React.act(async () => setup.renderer.destroy())
@@ -80,21 +64,18 @@ renderTest(
 )
 
 renderTest(
-  'live markdown finalizes on completion without replacing or duplicating its body',
+  'live ordered lists render each increment and finalize on the same native renderable',
   async () => {
     const { testRender } = await import('@opentui/react/test-utils')
-    let finish!: () => void
+    let update!: (content: string, isStreaming: boolean) => void
     function Host() {
-      const [live, setLive] = useState(true)
-      finish = () => setLive(false)
+      const [view, setView] = useState({
+        content: '4. First streamed item',
+        isStreaming: true,
+      })
+      update = (content, isStreaming) => setView({ content, isStreaming })
       return (
-        <ContentWithMarkdown
-          content={'# Receiving\n\n**STREAM_BODY_ONCE**'}
-          isStreaming={live}
-          eagerProse
-          codeBlockWidth={80}
-          palette={palette}
-        />
+        <ContentWithMarkdown {...view} codeBlockWidth={80} palette={palette} />
       )
     }
     let setup!: Awaited<ReturnType<typeof testRender>>
@@ -105,19 +86,26 @@ renderTest(
       await React.act(async () => setup.renderOnce())
       const markdown = visit(setup.renderer.root).find(
         (node) => node.constructor.name === 'MarkdownRenderable',
-      ) as MarkdownRenderable
+      ) as MarkdownRenderable | undefined
+      if (!markdown) throw new Error('Expected a native ordered-list renderable')
       expect(markdown.streaming).toBe(true)
-      await React.act(async () => finish())
-      for (let pass = 0; pass < 20; pass++) {
-        await React.act(async () => {
-          await Bun.sleep(10)
-          await setup.renderOnce()
-        })
+      expect(setup.captureCharFrame()).toContain('4. First streamed item')
+
+      const list = '4. First streamed item\n5. Second streamed item'
+      const completed = `${list}\n\nFinished paragraph.`
+      for (const [content, live] of [
+        [list, true],
+        [completed, false],
+      ] as const) {
+        await React.act(async () => update(content, live))
+        await React.act(async () => setup.renderOnce())
         const frame = setup.captureCharFrame()
-        expect(frame.match(/STREAM_BODY_ONCE/g)).toHaveLength(1)
+        expect(frame.match(/4\. First streamed item/g)).toHaveLength(1)
+        expect(frame.match(/5\. Second streamed item/g)).toHaveLength(1)
+        if (!live) expect(frame).toContain('Finished paragraph.')
+        expect(visit(setup.renderer.root)).toContain(markdown)
+        expect(markdown.streaming).toBe(live)
       }
-      expect(visit(setup.renderer.root)).toContain(markdown)
-      expect(markdown.streaming).toBe(false)
     } finally {
       await React.act(async () => setup.renderer.destroy())
     }

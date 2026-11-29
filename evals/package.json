@@ -31,14 +31,14 @@
     "@codebuff/internal": "workspace:*",
     "@codebuff/agent-runtime": "workspace:*",
     "@openbuff/sdk": "workspace:*",
-    "@oclif/core": "^4.4.0",
+    "@oclif/core": "^4.14.0",
     "@oclif/parser": "^3.8.17",
     "async": "^3.2.6",
-    "diff": "^8.0.2",
+    "diff": "^8.0.4",
     "p-limit": "^6.2.0",
     "zod": "^4.2.1"
   },
   "devDependencies": {
-    "@types/async": "^3.2.24"
+    "@types/async": "^3.2.26"
   }
 }

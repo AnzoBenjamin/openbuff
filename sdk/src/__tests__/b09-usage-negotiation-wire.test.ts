@@ -5,8 +5,13 @@ import { providerContextFor, silentLogger } from './fixtures/fake-llm-server'
 import { userMessage } from '@codebuff/common/util/messages'
 import type { PrintModeUsage } from '@codebuff/common/types/print-mode'
 
-for (const includeUsage of [true, false, undefined])
-  test(`configured stream usage negotiation=${includeUsage} preserves real tool completion and late usage policy`, async () => {
+for (const [includeUsage, choiceUsage] of [
+  [true, false],
+  [false, false],
+  [undefined, false],
+  [undefined, true],
+] as const)
+  test(`stream usage includeUsage=${includeUsage} choiceUsage=${choiceUsage} preserves tool completion and reports valid usage`, async () => {
     const requests: Record<string, unknown>[] = [],
       costs: number[] = [],
       events: PrintModeUsage[] = [],
@@ -21,6 +26,11 @@ for (const includeUsage of [true, false, undefined])
         const negotiated =
           (body.stream_options as { include_usage?: unknown } | undefined)
             ?.include_usage === true
+        const usage = {
+          prompt_tokens: 20000,
+          completion_tokens: 10000,
+          total_tokens: 30000,
+        }
         return new Response(
           data({
             id: 'call-wire',
@@ -44,19 +54,16 @@ for (const includeUsage of [true, false, undefined])
           }) +
             data({
               id: 'call-wire',
-              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+              choices: [
+                {
+                  index: 0,
+                  delta: {},
+                  finish_reason: 'tool_calls',
+                  ...(choiceUsage ? { usage } : {}),
+                },
+              ],
             }) +
-            (negotiated
-              ? data({
-                  id: 'call-wire',
-                  choices: [],
-                  usage: {
-                    prompt_tokens: 20000,
-                    completion_tokens: 10000,
-                    total_tokens: 30000,
-                  },
-                })
-              : '') +
+            (negotiated ? data({ id: 'call-wire', choices: [], usage }) : '') +
             'data: [DONE]\n\n',
           { headers: { 'content-type': 'text/event-stream' } },
         )
@@ -125,6 +132,10 @@ for (const includeUsage of [true, false, undefined])
       ).toHaveLength(1)
       if (includeUsage === true) {
         expect(requests[0].stream_options).toEqual({ include_usage: true })
+      } else {
+        expect(requests[0]).not.toHaveProperty('stream_options')
+      }
+      if (includeUsage === true || choiceUsage) {
         expect(costs).toEqual([21])
         expect(events[0]).toMatchObject({
           inputTokens: 20000,
@@ -134,7 +145,6 @@ for (const includeUsage of [true, false, undefined])
           costCents: 21,
         })
       } else {
-        expect(requests[0]).not.toHaveProperty('stream_options')
         expect(costs).toEqual([])
         expect(events[0]).toMatchObject({
           complete: false,

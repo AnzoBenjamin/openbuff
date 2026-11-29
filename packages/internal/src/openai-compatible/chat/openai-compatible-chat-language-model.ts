@@ -501,6 +501,10 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV2 {
       },
       totalTokens: undefined,
     }
+    // Keep the fallback separate so a later canonical usage snapshot never
+    // inherits counters from choices[0].usage (used by e.g. Moonshot).
+    let choiceUsage: z.infer<typeof openaiCompatibleChoiceUsageSchema>
+    let sawTopLevelUsage = false
     let isFirstChunk = true
     const providerOptionsName = this.providerOptionsName
     const includeUsage = this.config.includeUsage === true
@@ -568,13 +572,19 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV2 {
           usage.completionTokensDetails.rejectedPredictionTokens
       }
 
+      const usageFallback = sawTopLevelUsage ? undefined : choiceUsage
       controller.enqueue({
         type: 'finish',
         finishReason,
         usage: {
-          inputTokens: usage.promptTokens ?? undefined,
-          outputTokens: usage.completionTokens ?? undefined,
-          totalTokens: usage.totalTokens ?? undefined,
+          inputTokens:
+            usage.promptTokens ?? usageFallback?.prompt_tokens ?? undefined,
+          outputTokens:
+            usage.completionTokens ??
+            usageFallback?.completion_tokens ??
+            undefined,
+          totalTokens:
+            usage.totalTokens ?? usageFallback?.total_tokens ?? undefined,
           reasoningTokens:
             usage.completionTokensDetails.reasoningTokens ?? undefined,
           cachedInputTokens:
@@ -715,7 +725,9 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV2 {
               })
             }
 
+            const choice = value.choices[0]
             if (value.usage != null) {
+              sawTopLevelUsage = true
               const {
                 prompt_tokens,
                 completion_tokens,
@@ -747,9 +759,13 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV2 {
                 usage.promptTokensDetails.cachedTokens =
                   prompt_tokens_details?.cached_tokens
               }
+            } else if (
+              !sawTopLevelUsage &&
+              value.choices.length === 1 &&
+              choice?.usage != null
+            ) {
+              choiceUsage = choice.usage
             }
-
-            const choice = value.choices[0]
 
             if (choice?.finish_reason != null) {
               finishReason = mapOpenAICompatibleFinishReason(
@@ -1027,6 +1043,24 @@ const OpenAICompatibleChatResponseSchema = z.object({
   usage: openaiCompatibleTokenUsageSchema,
 })
 
+// This nonstandard field must not invalidate an otherwise usable text chunk.
+// Only accept nonnegative integer counters; missing counters stay unknown.
+const choiceTokenCount = z.int().nonnegative().nullish()
+const openaiCompatibleChoiceUsageSchema = z
+  .object({
+    prompt_tokens: choiceTokenCount,
+    completion_tokens: choiceTokenCount,
+    total_tokens: choiceTokenCount,
+  })
+  .refine(
+    ({ prompt_tokens, completion_tokens, total_tokens }) =>
+      prompt_tokens != null ||
+      completion_tokens != null ||
+      total_tokens != null,
+  )
+  .nullish()
+  .catch(undefined)
+
 // limited version of the schema, focussed on what is needed for the implementation
 // this approach limits breakages when the API changes and increases efficiency
 const createOpenAICompatibleChatChunkSchema = <
@@ -1071,6 +1105,7 @@ const createOpenAICompatibleChatChunkSchema = <
             })
             .nullish(),
           finish_reason: z.string().nullish(),
+          usage: openaiCompatibleChoiceUsageSchema,
         }),
       ),
       usage: openaiCompatibleTokenUsageSchema,
