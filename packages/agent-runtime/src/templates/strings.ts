@@ -251,6 +251,8 @@ export async function formatPrompt(
     [PLACEHOLDER.REMAINING_STEPS]: () =>
       agentState.stepsRemaining < 0 ? 'unlimited' : `${agentState.stepsRemaining}`,
     [PLACEHOLDER.PROJECT_ROOT]: () => fileContext.projectRoot,
+    [PLACEHOLDER.STABLE_SYSTEM_INFO_PROMPT]: () =>
+      getSystemInfoPrompt(fileContext, ledger, { includeRecentReads: false }),
     [PLACEHOLDER.SYSTEM_INFO_PROMPT]: () =>
       getSystemInfoPrompt(fileContext, ledger),
     [PLACEHOLDER.USER_CWD]: () => fileContext.cwd,

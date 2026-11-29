@@ -568,15 +568,16 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
     expect(initialChildSystemPrompt).toBe('')
   })
 
-  it('still applies context-pruner history updates to the parent', async () => {
+  it('applies only the confirmed, parent-authorized context-pruner replacement', async () => {
     spyOn(runAgentStep, 'loopAgentSteps').mockImplementation(
       async (options) => {
+        options.compactionEditor!.propose([
+          { role: 'user', content: [{ type: 'text', text: 'compacted parent memory' }] },
+        ], options.agentState.taskMemory)
         options.agentState.messageHistory = [
-          {
-            role: 'user',
-            content: [{ type: 'text', text: 'compacted parent memory' }],
-          },
+          { role: 'user', content: [{ type: 'text', text: 'private child scaffolding' }] },
         ]
+        options.agentState.runOutcome = { termination: 'completed' }
         return {
           agentState: options.agentState,
           output: { type: 'lastMessage', value: [] },
@@ -591,9 +592,13 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
     }
     const childAgent = createMockAgent('context-pruner')
     const sessionState = getInitialSessionState(mockFileContext)
+    sessionState.mainAgentState.messageHistory = [{
+      role: 'user', content: [{ type: 'text', text: 'original parent fact '.repeat(100) }],
+    }]
 
     await handleSpawnAgentInline({
       ...handleSpawnAgentInlineBaseParams,
+      takeParentCompactionPermit: () => ({ budget: { triggerBudgetTokens: 100, targetBudgetTokens: 50 } }),
       tools: {},
       agentState: sessionState.mainAgentState,
       agentTemplate: parentAgent,

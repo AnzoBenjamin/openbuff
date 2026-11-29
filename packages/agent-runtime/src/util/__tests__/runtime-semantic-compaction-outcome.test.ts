@@ -3,6 +3,7 @@ import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-run
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 
 import { mockFileContext } from '../../__tests__/test-utils'
+import { getSemanticCompactionBudget } from '../context-pruning'
 import { runRuntimeSemanticCompaction } from '../runtime-semantic-compaction'
 
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
@@ -47,6 +48,7 @@ function params(parent: AgentTemplate, startAgentRun?: () => Promise<never>) {
       fingerprintId: 'fingerprint',
       userId: undefined,
       userInputId: 'input',
+      compactionPermit: { budget: getSemanticCompactionBudget(undefined) },
       repoId: undefined,
       repoUrl: undefined,
       signal: new AbortController().signal,

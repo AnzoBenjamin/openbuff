@@ -1,5 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import React from 'react'
 
 import { useChatStore } from '../../state/chat-store'
@@ -132,6 +135,64 @@ renderTest(
     }
   },
 )
+
+renderTest('a queued resume links only its admitted turn, not the in-flight or neighboring turns', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'plan-admission-'))
+  const activeRun = Promise.withResolvers<RunState>()
+  const ready = Promise.withResolvers<void>()
+  const linkedRun: RunState = { output: { type: 'lastMessage', value: [] } }
+  const followup = 'Mention .agents/sessions/followup without linking it'
+  const run = mock(async ({ prompt, compactionPlanSession }: Parameters<Client['run']>[0]) => {
+    if (prompt === 'Active unrelated turn') {
+      ready.resolve()
+      return activeRun.promise
+    }
+    return compactionPlanSession === 'linked' ? linkedRun : completedRun
+  })
+  let state: Awaited<ReturnType<typeof mountRealSend>> | undefined
+  try {
+    for (const slug of ['linked', 'pointer-only']) {
+      const session = join(root, '.agents', 'sessions', slug)
+      mkdirSync(session, { recursive: true })
+      writeFileSync(join(session, 'PLAN.md'), '# Plan\n- [ ] A.1 Continue\n')
+    }
+    state = await mountRealSend(run, undefined, root)
+    const mounted = state
+    await React.act(async () => {
+      await mounted.route('/plan-use pointer-only')
+      expect(run).not.toHaveBeenCalled()
+      await mounted.route('Active unrelated turn')
+      await ready.promise
+      expect(await mounted.route('Older queued turn')).toEqual({ status: 'accepted', disposition: 'queued' })
+      expect(await mounted.route('/resume-plan linked')).toEqual({ status: 'accepted', disposition: 'queued' })
+      expect(await mounted.route(followup)).toEqual({ status: 'accepted', disposition: 'queued' })
+    })
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run.mock.calls[0]![0]).not.toHaveProperty('compactionPlanSession')
+    expect(mounted.streaming.queuedMessages.map((entry) => entry.compactionPlanSession)).toEqual([
+      undefined, 'linked', undefined,
+    ])
+
+    await React.act(async () => { activeRun.resolve(completedRun) })
+    for (let attempt = 0; attempt < 50 && run.mock.calls.length < 4; attempt++) {
+      await React.act(async () => { await Bun.sleep(5) })
+    }
+    const requests = run.mock.calls.map(([request]) => request)
+    expect(requests.map(({ prompt }) => prompt)).toEqual([
+      'Active unrelated turn', 'Older queued turn', expect.stringContaining('.agents/sessions/linked'), followup,
+    ])
+    expect(requests[0]).not.toHaveProperty('compactionPlanSession')
+    expect(requests[1]).not.toHaveProperty('compactionPlanSession')
+    expect(requests[2]).toHaveProperty('compactionPlanSession', 'linked')
+    expect(requests[3]).not.toHaveProperty('compactionPlanSession')
+    expect(requests[3]!.previousRun).toBe(linkedRun)
+    expect(mounted.streaming.queuedMessages).toEqual([])
+  } finally {
+    activeRun.resolve(completedRun)
+    await state?.destroy()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 renderTest('accepting an in-flight payload does not dequeue a newer edit of the same item', async () => {
   const { testRender } = await import('@opentui/react/test-utils')

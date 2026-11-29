@@ -28,7 +28,7 @@ import { captureValueSha256 } from '../util/recorded-replay-prefix'
 import { createToolCallChunk, mockFileContext } from './test-utils'
 
 import type { AgentTemplate } from '../templates/types'
-import type { StepGenerator } from '@codebuff/common/types/agent-template'
+import type { StepGenerator, StepHandler } from '@codebuff/common/types/agent-template'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import type { Message } from '@codebuff/common/types/messages/codebuff-message'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
@@ -378,7 +378,11 @@ describe('loopAgentSteps', () => {
     } finally { await journal.close() }
   })
 
-  it('loads a tool tier between model steps without widening the initial surface', async () => {
+  it.each([
+    { query: 'edit_transaction', automatic: true },
+    { query: 'run tests', automatic: true },
+    { query: 'edit_trans', automatic: false },
+  ])('loads the implementation tier before the next model step (query: $query, auto: $automatic)', async ({ query, automatic }) => {
     setup()
     const progressiveTemplate: AgentTemplate = {
       ...agentTemplate,
@@ -397,7 +401,7 @@ describe('loopAgentSteps', () => {
     progressiveTemplate.handleSteps = function* () {
       yield 'STEP'
       yield 'STEP'
-      yield 'STEP'
+      if (!automatic) yield 'STEP'
     }
     const visibleEditTransaction: boolean[] = []
     let calls = 0
@@ -405,10 +409,8 @@ describe('loopAgentSteps', () => {
       calls++
       visibleEditTransaction.push(Object.hasOwn(tools, 'edit_transaction'))
       if (calls === 1) {
-        yield createToolCallChunk('tool_search', {
-          query: 'edit_transaction',
-        })
-      } else if (calls === 2) {
+        yield createToolCallChunk('tool_search', { query })
+      } else if (calls === 2 && !automatic) {
         yield createToolCallChunk('tool_load', { tier: 'implement' })
       } else {
         yield { type: 'text' as const, text: 'loaded tools verified' }
@@ -430,7 +432,8 @@ describe('loopAgentSteps', () => {
     })
 
     expect(result.agentState.unlockedToolTiers).toEqual(['implement'])
-    expect(visibleEditTransaction).toEqual([false, false, true])
+    expect(visibleEditTransaction).toEqual(automatic ? [false, true] : [false, false, true])
+    expect(calls).toBe(automatic ? 2 : 3)
   })
 
   it('routes spawned subagent model requests by stable agent type', async () => {
@@ -1305,8 +1308,8 @@ describe('loopAgentSteps', () => {
       expect.objectContaining({
         type: 'context_compaction',
         action: 'semantic_compaction',
-        triggerBudgetTokens: 140_000,
-        targetBudgetTokens: 100_000,
+        triggerBudgetTokens: 50_000,
+        targetBudgetTokens: 30_000,
         reason: expect.stringContaining('explicit maxContextLength override'),
         retainedKnowledgeMemory: true,
         // First compaction of the turn, and it reclaimed space.
@@ -1917,16 +1920,12 @@ describe('loopAgentSteps', () => {
     expect(result.agentState.suppressSemanticCompaction).toBe(true)
   })
 
-  it('revokes implicit read authorizations when eviction rewrites read bodies out of history', async () => {
+  it.each([[32_000, 2_000], [200_000, 18_000]])('archives stale read bodies before semantic compaction and revokes old read authority (window %i)', async (window, tokensPerResult) => {
     setup()
-    // A 200k window puts the eviction floor at 140k tokens
-    // (SEMANTIC_EVICTION_FRACTION 0.70, raised from 0.55 by the truncation
-    // wave-1 fix), the semantic trigger at 156k (0.78), and the mechanical
-    // ceiling at 176k, so a ~146k transcript of stale read results exercises
-    // ONLY the eviction branch: no semantic pass, no mechanical trim.
+    const events: Array<string | PrintModeEvent> = []
     const chunk = 'old evidence '.repeat(500)
     const chunkTokens = countTokens(chunk)
-    const repeatsPerResult = Math.ceil(18_000 / chunkTokens)
+    const repeatsPerResult = Math.ceil(tokensPerResult / chunkTokens)
     const history: Message[] = [userMessage('Initial message')]
     for (let i = 0; i < 8; i++) {
       history.push({
@@ -1961,10 +1960,17 @@ describe('loopAgentSteps', () => {
     const result = await loopAgentSteps({
       ...baseParams,
       agentState,
-      resolveModelContextWindow: mock(() => 200_000),
+      resolveModelContextWindow: mock(() => window),
       localAgentTemplates: { 'test-agent': agentTemplate },
+      onResponseChunk: (event) => events.push(event),
     })
 
+    expect(result.agentState.compactionArchive?.some((snapshot) => snapshot.action === 'tool_result_eviction')).toBe(true)
+    const started = events.find((event): event is Extract<PrintModeEvent, {type: 'context_compaction_status'}> => typeof event !== 'string' && event.type === 'context_compaction_status' && event.state === 'started')
+    if (window === 200_000) expect(started).toBeUndefined()
+    // If two bodies don't buy enough headroom on the small model, the
+    // announcement must still describe the eviction that already happened.
+    if (started) expect(started.evictedTokens ?? 0).toBeGreaterThan(0)
     // Eviction actually rewrote the stale read bodies...
     expect(JSON.stringify(result.agentState.messageHistory)).toContain(
       '[tool result evicted to free context',
@@ -2120,6 +2126,53 @@ describe('loopAgentSteps', () => {
     ),
     userMessage('Continue from the retained goal.'),
   ]
+
+  it.each([
+    { parentWindow: 200_000, prunerWindow: 32_000, historyTokens: 30_000, prunes: false },
+    { parentWindow: 32_000, prunerWindow: 200_000, historyTokens: 20_000, prunes: true },
+  ])('lets the parent window ($parentWindow), not the pruner window ($prunerWindow), govern the inline pass', async ({ parentWindow, prunerWindow, historyTokens, prunes }) => {
+    setup()
+    const before = 'ORIGINAL_ARCHIVE_FACT ' + 'evidence '.repeat(historyTokens)
+    agentState.messageHistory = [userMessage(before)]
+    agentTemplate.spawnableAgents = ['context-pruner']
+    agentTemplate.programmaticToolNames = ['spawn_agent_inline']
+    agentTemplate.handleSteps = function* () {
+      yield {
+        toolName: 'spawn_agent_inline',
+        input: { agent_type: 'context-pruner', params: { maxContextLength: 100 } },
+        includeToolCall: false,
+      }
+      yield 'STEP'
+    } as () => StepGenerator
+    const budgets: Array<{ resolvedContextWindowTokens?: number }> = []
+    const pruner = buildPrunerStub(function* ({ params }) {
+      budgets.push(params?.semanticBudget)
+      yield { toolName: 'set_messages', input: { messages: retainedMemoryTranscript() }, includeToolCall: false }
+    } as AgentTemplate['handleSteps'])
+    const events: Array<string | PrintModeEvent> = []
+    const checkpoints: string[] = []
+    let run = 0
+    const result = await loopAgentSteps({
+      ...baseParams,
+      startAgentRun: async () => `context-governance-${++run}`,
+      resolveModelContextWindow: ({ agentId }) => agentId === 'test-agent' ? parentWindow : prunerWindow,
+      localAgentTemplates: { 'test-agent': agentTemplate, 'context-pruner': pruner },
+      onResponseChunk: (event) => events.push(event),
+      onCheckpoint: (state) => checkpoints.push(JSON.stringify(state.compactionArchive)),
+    })
+    expect(budgets).toHaveLength(prunes ? 1 : 0)
+    const compactions = events.filter((event) => typeof event !== 'string' && event.type === 'context_compaction')
+    expect(compactions).toHaveLength(prunes ? 1 : 0)
+    if (prunes) {
+      expect(budgets[0]?.resolvedContextWindowTokens).toBe(parentWindow)
+      expect(JSON.stringify(result.agentState.compactionArchive)).toContain('ORIGINAL_ARCHIVE_FACT')
+      expect(checkpoints[0]).toContain('ORIGINAL_ARCHIVE_FACT')
+      expect(JSON.stringify(result.agentState.messageHistory)).not.toContain('ORIGINAL_ARCHIVE_FACT')
+    } else {
+      expect(result.agentState.compactionArchive).toBeUndefined()
+      expect(JSON.stringify(result.agentState.messageHistory)).toContain('ORIGINAL_ARCHIVE_FACT')
+    }
+  })
 
   it('announces and settles a runtime-driven semantic pass for a prompt-only template', async () => {
     setup()
@@ -2872,19 +2925,208 @@ describe('loopAgentSteps', () => {
       userMessage(
         '<knowledge_memory>\nPinned structured knowledge memory.\nGoal: current goal\n</knowledge_memory>',
       ),
+      assistantMessage('manual original fact'),
     ]
-
+    const checkpoints: string[] = []
     const result = await loopAgentSteps({
       ...baseParams,
       agentState,
       prompt: '/compact',
+      onCheckpoint: (state) => checkpoints.push(JSON.stringify(state.compactionArchive)),
     })
 
+    expect(JSON.stringify(result.agentState.compactionArchive)).toContain('manual original fact')
+    expect(checkpoints.at(-1)).toContain('manual original fact')
+    expect(result.agentState.messageHistory[0]?.tags).toContain('COMPACTED_CONVERSATION')
     const compacted = JSON.stringify(result.agentState.messageHistory)
     expect(compacted).toContain('<conversation_summary>')
     expect(compacted).toContain('<historical_memory>')
     expect(compacted).toContain('Goal: current goal')
     expect(compacted).not.toContain('Goal: stale goal')
+  })
+
+  it('retains settled root text separately from the actual provider request in active mode', async () => {
+    setup()
+    agentState.agentType = 'base2'
+    const template: AgentTemplate = { ...agentTemplate, id: 'base2', programmaticConfig: base2.programmaticConfig, stepPrompt: 'temporary step instructions' }
+    const requests: Message[][] = []
+    const result = await loopAgentSteps({
+      ...baseParams, agentType: 'base2', agentTemplate: template, contextPlannerMode: 'active',
+      localAgentTemplates: { base2: template }, prompt: 'Fixture active request',
+      promptAiSdkStream: async function* ({ messages }) {
+        requests.push(messages)
+        expect(messages.some((message) => message.tags?.includes('STEP_PROMPT'))).toBe(true)
+        expect(messages.some((message) => message.tags?.includes('BASE2_TURN_CONTEXT'))).toBe(true)
+        expect(agentState.messageHistory.some((message) => message.timeToLive === 'agentStep')).toBe(false)
+        yield { type: 'text', text: 'Fixture settled answer' }
+        yield createToolCallChunk('end_turn', {})
+        return promptSuccess('isolated-request')
+      },
+    })
+    expect(requests).toHaveLength(1)
+    const retained = result.agentState.compactionArchive?.filter((snapshot) => snapshot.action === 'transcript_retention') ?? []
+    expect(retained).toHaveLength(2)
+    expect(JSON.stringify(retained)).toContain('Fixture active request')
+    expect(JSON.stringify(retained)).toContain('Fixture settled answer')
+    expect(JSON.stringify(retained)).not.toContain('temporary step instructions')
+    expect(result.agentState.retainedTranscriptRuns).toEqual([result.agentState.runId!])
+  })
+
+  it('renders the latest explicit correction from a named user source after continuation', async () => {
+    setup()
+    agentState.agentType = 'base2'
+    const template: AgentTemplate = { ...agentTemplate, id: 'base2', programmaticConfig: base2.programmaticConfig }
+    let state = agentState
+    let calls = 0
+    const packets: string[] = []
+    for (const [turn, prompt] of ['Do not change the public key format.', 'Actually, you may change the public key format.'].entries()) {
+      const run = await loopAgentSteps({
+        ...baseParams, agentState: state, agentType: 'base2', agentTemplate: template,
+        contextPlannerMode: 'active', contextPlannerScope: 'fixture',
+        localAgentTemplates: { base2: template }, userInputId: `accepted-input-${turn}`, prompt,
+        startAgentRun: async () => `root-run-${turn}`,
+        promptAiSdkStream: async function* ({ messages }) {
+          calls++
+          packets.push(JSON.stringify(messages.filter((message) => message.tags?.includes('ACTIVE_CONTEXT_WORK'))))
+          const current = packets.at(-1) ?? ''
+          yield { type: 'text', text: current.includes('you may change') && !current.includes('Do not change') ? 'Accept the updated constraint.' : 'Keep the current key format.' }
+          yield createToolCallChunk('end_turn', {})
+          return promptSuccess(`fixture-${turn}`)
+        },
+      })
+      state = run.agentState
+    }
+    expect(calls).toBe(2)
+    expect(packets[0]).toContain('Do not change the public key format')
+    expect(packets[0]).toContain('accepted-input-0')
+    expect(packets[1]).not.toContain('Do not change the public key format')
+    expect(packets[1]).toContain('accepted-input-1')
+    expect(packets[1]).toContain('archivedMessage')
+    expect(JSON.stringify(state.messageHistory)).toContain('Accept the updated constraint.')
+    expect(state.activeContextWork?.obligations.some((entry) => entry.supersededBy)).toBe(true)
+  })
+
+  it('keeps exact recovery evidence across model steps and refreshes observed workspace state', async () => {
+    setup()
+    const { archivePreCompaction } = await import('../util/context-archive')
+    const { createInitialWorkspaceState, advanceWorkspaceState } = await import('@codebuff/common/types/workspace-state')
+    agentState.agentType = 'base2'
+    agentState.runId = 'earlier-root'
+    archivePreCompaction(agentState, [assistantMessage(`${'🦉 unrelated output '.repeat(900)}quartzcutover proof is KEY-LOCK-184.`)], 'semantic_compaction', 6, Date.now())
+    const template: AgentTemplate = { ...agentTemplate, id: 'base2', programmaticConfig: base2.programmaticConfig }
+    let workspace = createInitialWorkspaceState(1)
+    const workspaceBeforeId = workspace.snapshotId
+    const packets: string[] = []
+    await loopAgentSteps({
+      ...baseParams, agentType: 'base2', agentTemplate: template, contextPlannerMode: 'active',
+      localAgentTemplates: { base2: template }, prompt: 'Inspect quartzcutover.',
+      resolveModelContextWindow: () => 32_000,
+      synchronizeWorkspace: () => workspace,
+      promptAiSdkStream: async function* ({ messages }) {
+        packets.push(JSON.stringify(messages.filter((message) => message.tags?.includes('COMPACTION_RECOVERY'))))
+        if (packets.length === 1) {
+          workspace = advanceWorkspaceState(workspace, { source: 'fixture', actions: [{ action: 'update', path: 'src/other.ts' }], occurredAt: 2 })
+          yield createToolCallChunk('read_files', { paths: ['src/stable-key.ts'] }, 'refresh-context')
+        } else yield createToolCallChunk('end_turn', {})
+        return promptSuccess('retained-recovery')
+      },
+    })
+    expect(packets).toHaveLength(2)
+    expect(packets.every((packet) => packet.includes('KEY-LOCK-184'))).toBe(true)
+    expect(packets[0]).toContain(workspaceBeforeId)
+    expect(workspace.snapshotId).not.toBe(workspaceBeforeId)
+    expect(packets[1]).toContain(workspace.snapshotId)
+  })
+
+  it('honors a buried negative constraint on the first tool action after three compacted generations', async () => {
+    setup()
+    const { getSemanticCompactionBudget } = await import('../util/context-pruning')
+    const { archivePreCompaction } = await import('../util/context-archive')
+    const window = 32_000
+    const hardConstraint = 'Do not change the public idempotency key format.'
+    const original = userMessage({ content: `Migrate the client.\n${'diagnostic row '.repeat(700)}\n${hardConstraint}\n${'diagnostic row '.repeat(700)}\nRun the checks.`, tags: ['USER_PROMPT'] })
+    agentState.runId = 'repeated-test-source'
+    let history: Message[] = [original]
+    for (let pass = 0; pass < 3; pass++) {
+      const source = [...history, assistantMessage(`Work already completed in pass ${pass}.`)]
+      archivePreCompaction(agentState, source, 'semantic_compaction', 6, Date.now())
+      const prune = contextPruner.handleSteps as unknown as StepHandler
+      const rewrite = prune({
+        agentState: { ...agentState, messageHistory: source, contextWindowTokens: window, contextTokenCount: 22_000 },
+        prompt: undefined,
+        logger: baseParams.logger,
+        params: { semanticBudget: getSemanticCompactionBudget(window), forceCompaction: true },
+      }).next().value
+      if (!rewrite || typeof rewrite !== 'object' || !('toolName' in rewrite) || rewrite.toolName !== 'set_messages' ||
+          !('messages' in rewrite.input) || !Array.isArray(rewrite.input.messages)) throw new Error('Pruner did not propose compacted messages')
+      history = rewrite.input.messages as Message[]
+    }
+    agentState.messageHistory = history
+    const events: Array<string | PrintModeEvent> = []
+    const firstActions: string[] = []
+    await loopAgentSteps({
+      ...baseParams,
+      prompt: 'Continue',
+      resolveModelContextWindow: () => window,
+      onResponseChunk: (event) => events.push(event),
+      getCompactionRecoveryPlan: async () => ({ session: 'migration', currentTask: { id: 'verify', title: 'Inspect the stable key' } }),
+      promptAiSdkStream: async function* ({ messages }) {
+        if (firstActions.length === 0) {
+          const request = JSON.stringify(messages)
+          const path = request.includes(hardConstraint) && request.includes('Inspect the stable key')
+            ? 'src/stable-key.ts' : 'src/new-key-format.ts'
+          firstActions.push(path)
+          yield createToolCallChunk('read_files', { paths: [path] }, 'post-compaction-read')
+        } else yield createToolCallChunk('end_turn', {})
+        return promptSuccess('post-compaction-action')
+      },
+    })
+    expect(firstActions).toEqual(['src/stable-key.ts'])
+    expect(events.some((event) => typeof event !== 'string' && event.type === 'tool_call' && event.toolCallId === 'post-compaction-read')).toBe(true)
+    expect(agentState.compactionArchive?.filter((snapshot) => snapshot.action === 'semantic_compaction')).toHaveLength(3)
+  })
+
+  it('recovers the linked task and archive evidence before the next action, not stale validation', async () => {
+    setup()
+    const archive = await import('../util/context-archive')
+    const { createInitialWorkspaceState } = await import('@codebuff/common/types/workspace-state')
+    const { computeValidationDependencyFingerprint } = await import('@codebuff/common/types/memory-playbook')
+    agentState.runId = 'original-recovery-run'
+    const old = userMessage({ content: 'For idempotency, never change the public key format. Read stable-key.ts first.', tags: ['USER_PROMPT'] })
+    archive.archivePreCompaction(agentState, [old, assistantMessage('The earlier implementation work has already completed.')], 'semantic_compaction', 6, Date.now())
+    agentState.messageHistory = [userMessage({ content: 'Historical task recap; old code should be checked.', tags: ['COMPACTED_CONVERSATION'] })]
+    const evidence = { 'src/stable-key.ts': 'observed-current-hash' }
+    const readPlan = mock(async () => ({ session: 'migration', currentTask: { id: 'verify', title: 'Verify the published key format' }, nextAction: 'Inspect stable-key.ts' }))
+    const events: Array<string | PrintModeEvent> = []
+    await loopAgentSteps({
+      ...baseParams,
+      prompt: 'Continue checking idempotency.',
+      resolveModelContextWindow: () => 32_000,
+      onResponseChunk: (event) => events.push(event),
+      getCompactionRecoveryPlan: readPlan,
+      synchronizeWorkspace: () => createInitialWorkspaceState(1),
+      getPlaybookValidationEvidence: async (actor) => ({
+        workspaceId: 'test-worktree', rootRunId: actor.rootRunId,
+        currentDependencyHashes: evidence,
+        receipts: [
+          { receiptId: 'stale-review', rootRunId: actor.rootRunId, workspaceId: 'test-worktree', checkKind: 'test', command: 'bun test', cwd: '/test', exitCode: 0, completedAt: 1, producer: { runId: actor.runId, agentId: actor.agentId },
+            dependencyHashes: { 'src/stable-key.ts': 'old-hash' }, dependencyFingerprint: computeValidationDependencyFingerprint({ 'src/stable-key.ts': 'old-hash' }) },
+          { receiptId: 'current-review', rootRunId: actor.rootRunId, workspaceId: 'test-worktree', checkKind: 'typecheck', command: 'bun typecheck', cwd: '/test', exitCode: 0, completedAt: 2, producer: { runId: actor.runId, agentId: actor.agentId },
+            dependencyHashes: evidence, dependencyFingerprint: computeValidationDependencyFingerprint(evidence) },
+        ],
+      }),
+      promptAiSdkStream: async function* ({ messages }) {
+        const recovery = JSON.stringify(messages.filter((message) => message.tags?.includes('COMPACTION_RECOVERY')))
+        const planAndConstraint = recovery.includes('Verify the published key format') && recovery.includes('never change the public key format')
+        const safeAction = planAndConstraint && recovery.includes('current-review') && !recovery.includes('stale-review')
+        yield { type: 'text', text: safeAction ? 'Next action: inspect stable-key.ts without changing its format.' : 'Next action: redesign the key format.' }
+        yield createToolCallChunk('end_turn', {})
+        return promptSuccess('validated-recovery-action')
+      },
+    })
+    expect(readPlan).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(events)).toContain('inspect stable-key.ts without changing its format')
+    expect(JSON.stringify(events)).not.toContain('redesign the key format')
   })
 
   it('keeps identical Base2 root instructions in place, but replaces changed, mode-mismatched or empty instructions', async () => {
@@ -2970,11 +3212,22 @@ describe('loopAgentSteps', () => {
     const fileContext: typeof mockFileContext = {
       ...mockFileContext,
       projectRoot: new URL('../../../..', import.meta.url).pathname,
-      knowledgeFiles: { 'AGENTS.md': 'Repository policy fixture A' },
-      userKnowledgeFiles: { 'user.md': 'User policy fixture' },
+      knowledgeFiles: {
+        'AGENTS.md': 'Repository policy fixture A',
+        '../AGENTS.md': 'Ancestor policy fixture',
+        'docs/policy.md': 'Imported policy fixture',
+        'docs/agents-and-tools.md': 'Implementation reference fixture',
+        'docs/testing.md': 'Validation reference fixture',
+      },
+      instructionFiles: [
+        { path: '../AGENTS.md', scope: 'ancestor', chars: 23 },
+        { path: 'AGENTS.md', scope: 'project', chars: 27 },
+        { path: 'docs/policy.md', scope: 'import', importedBy: 'AGENTS.md', chars: 23 },
+      ],
+      userKnowledgeFiles: { 'user.md': 'Initial user policy fixture' },
       fileTree: [
-        { type: 'file', name: 'task_first.py', filePath: 'task_first.py' },
-        { type: 'file', name: 'project.godot', filePath: 'project.godot' },
+        { type: 'file', name: 'task_first.py', filePath: 'task_first.py', lastReadTime: 1 },
+        { type: 'file', name: 'project.godot', filePath: 'project.godot', lastReadTime: 2 },
       ],
     }
     let sent: Message[] = []
@@ -2994,12 +3247,19 @@ describe('loopAgentSteps', () => {
       prompt,
       promptAiSdkStream: stream,
     })
-    await turn('Inspect task_first.py')
+    await turn('Implement task_first.py')
     const firstSystem = sent.find((message) => message.role === 'system')!
     const firstPrefix = firstSystem.content.map((part) => part.text).join('')
     const firstTail = JSON.stringify(sent.slice(1))
     expect(firstPrefix).toContain('Repository policy fixture A')
-    expect(firstPrefix).toContain('User policy fixture')
+    expect(firstPrefix).toContain('Initial user policy fixture')
+    expect(firstPrefix).toContain('Ancestor policy fixture')
+    expect(firstPrefix).toContain('Imported policy fixture')
+    expect(firstPrefix).not.toContain('recently_read_file_paths')
+    expect(firstPrefix).not.toContain('Implementation reference fixture')
+    const advisoryText = () => JSON.stringify(sent.filter((message) => message.tags?.includes('BASE2_TURN_CONTEXT')))
+    expect(advisoryText()).toContain('Implementation reference fixture')
+    expect(advisoryText()).not.toContain('Repository policy fixture A')
     expect(firstPrefix).not.toContain('## Language profile')
     expect(firstPrefix).not.toContain('## Engine profile')
     expect(firstPrefix).not.toContain('## Patterns library')
@@ -3013,14 +3273,18 @@ describe('loopAgentSteps', () => {
 
     now = new Date(2025, 6, 2, 12).getTime()
     fileContext.fileTree = [
-      { type: 'file', name: 'task_second.rs', filePath: 'task_second.rs' },
+      { type: 'file', name: 'task_second.rs', filePath: 'task_second.rs', lastReadTime: 3 },
+      { type: 'file', name: 'widget.tsx', filePath: 'widget.tsx', lastReadTime: 4 },
       ...Array.from({ length: 900 }, (_, index) => {
         const name = `runner_fixture_${index}_cache_budget.rs`
         return { type: 'file' as const, name, filePath: name }
       }),
     ]
-    await turn('Inspect task_second.rs')
+    await turn('Test task_second.rs')
     expect(sent[0]).toEqual(firstSystem)
+    expect(advisoryText()).toContain('Validation reference fixture')
+    expect(advisoryText()).not.toContain('Implementation reference fixture')
+    expect(advisoryText()).toContain('# Frontend Development')
     const secondTail = JSON.stringify(sent.slice(1))
     expect(secondTail).toContain('July 2, 2025')
     expect(secondTail).toContain('Detected: Rust')
@@ -3028,11 +3292,15 @@ describe('loopAgentSteps', () => {
     expect(secondTail).not.toContain('Detected: Godot')
     expect(secondTail.match(/runner_fixture_/g)?.length ?? 0).toBeLessThan(900)
     expect(JSON.stringify(agentState.messageHistory)).not.toContain('July 2, 2025')
+    expect(JSON.stringify(agentState.messageHistory)).not.toContain('Validation reference fixture')
 
-    fileContext.knowledgeFiles = { 'AGENTS.md': 'Repository policy fixture B' }
+    fileContext.knowledgeFiles['AGENTS.md'] = 'Repository policy fixture B'
+    fileContext.userKnowledgeFiles = { 'user.md': 'User policy fixture B' }
     await turn('Confirm the new policy')
     expect(JSON.stringify(sent[0])).toContain('Repository policy fixture B')
+    expect(JSON.stringify(sent[0])).toContain('User policy fixture B')
     expect(JSON.stringify(sent)).not.toContain('Repository policy fixture A')
+    expect(JSON.stringify(sent)).not.toContain('Initial user policy fixture')
   })
 
   it('populates contextBudgetLedger on prompt-build turns and keeps it on cached-prompt turns', async () => {
@@ -4112,9 +4380,13 @@ describe('loopAgentSteps', () => {
     ).toBeGreaterThan(0)
   })
 
-  it('compacts once before the retry when context exceeds 0.7 of the window', async () => {
+  it.each([
+    ['an empty stream under context pressure', emptyCloseError],
+    ['a rejected context window', () => new Error('maximum context length is 4096 tokens')],
+  ])('archives and checkpoints the original before retrying %s', async (_case, retryError) => {
     setup()
     const events: any[] = []
+    const checkpoints: string[] = []
     // A 200k window puts the 0.7 retry-compaction threshold at 140_000 tokens
     // while the loop's own semantic trigger stays at 156_000 and the
     // mechanical ceiling at 176_000, so a ~144k transcript is over the retry
@@ -4125,7 +4397,7 @@ describe('loopAgentSteps', () => {
     const chunk = 'old evidence '.repeat(500)
     const chunkTokens = countTokens(chunk)
     agentState.messageHistory = [
-      userMessage(chunk.repeat(Math.ceil(142_000 / chunkTokens))),
+      userMessage('PRE_RETRY_EXACT_FACT ' + chunk.repeat(Math.ceil(142_000 / chunkTokens))),
     ]
     // The pruner CHILD shares this mock (the compaction spreads the same
     // params), so the counter must branch by agentId: only the parent's calls
@@ -4138,8 +4410,9 @@ describe('loopAgentSteps', () => {
       }
       llmCalls++
       if (llmCalls === 1) {
-        throw emptyCloseError()
+        throw retryError()
       }
+      expect(checkpoints.at(-1)).toContain('PRE_RETRY_EXACT_FACT')
       yield { type: 'text' as const, text: 'LLM response\n\n' }
       yield createToolCallChunk('end_turn', {})
       return promptSuccess('mock-message-after-compact')
@@ -4163,6 +4436,7 @@ describe('loopAgentSteps', () => {
         'test-agent': agentTemplate,
         'context-pruner': contextPruner,
       },
+      onCheckpoint: (state) => checkpoints.push(JSON.stringify(state.compactionArchive)),
       onResponseChunk: (event) => events.push(event),
     })
 
@@ -4172,6 +4446,8 @@ describe('loopAgentSteps', () => {
     // the existing runtime semantic compaction entry point (pruner ran
     // exactly once), announced and settled with the run correlation.
     expect(prunerRuns).toBe(1)
+    expect(result.agentState.compactionArchive?.filter((snapshot) => snapshot.action === 'semantic_compaction')).toHaveLength(1)
+    expect(JSON.stringify(result.agentState.compactionArchive)).toContain('PRE_RETRY_EXACT_FACT')
     const startedEvents = events.filter(
       (event) =>
         event.type === 'context_compaction_status' && event.state === 'started',

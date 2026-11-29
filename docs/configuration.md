@@ -646,8 +646,20 @@ this fallback.
 
 Openbuff ships several context-window reductions (context budget ledger,
 model-aware semantic compaction, proactive retrieval caching, git_status
-gating, and tool-result lifecycle trimming). There is **no new JSON config
-field** for these systems yet — the behavior is code-default and always on.
+gating, and tool-result lifecycle trimming). The Base2 context planner can be
+selected in trusted configuration with `"contextPlanner": "shadow" | "active" | "legacy"`
+(or SDK `run({ contextPlannerMode: ... })`):
+
+- **`active` (default for eligible Base2 roots):** separates provider-only context from settled history, tracks explicit user requirements with source links and conservative supersession, and reuses scoped verified archive spans across steps while task/workspace observations remain current. Retained transcript batches use the existing archive's redaction and retention limits. An estimated budget mismatch selects the legacy builder before dispatch; it never triggers a second generation.
+- **`shadow`:** builds and compares a local alternative at the request boundary. The legacy request still goes out once; shadow does not write transcript batches or change fallback/replay authority.
+- **`legacy`:** uses the prior request assembly. Exact matched-span archive recovery still applies. Non-Base2 roots, supervised descendants, strict project-only readers and read-only replay keep their legacy request path.
+
+`context_plan` events carry estimates, stable-prefix agreement, selection and
+fallback reason, and omitted-directive count. They expose no prompt text or
+hashes and do not predict provider cache hits. Workspace/task changes invalidate
+retained recovery; a five-second TTL rechecks external plan/evidence changes.
+
+The other reductions retain their code defaults:
 
 - **`progressivePromptDisclosure`** is an SDK/agent option on `createBase2`,
   not a JSON config key. It defaults to `true` when the option is omitted, and
@@ -657,11 +669,16 @@ field** for these systems yet — the behavior is code-default and always on.
   prompt sections are replaced by `read_files` pointers to
   `agents/guides/*.md`.
 - **`progressiveToolDisclosure`** is an SDK/agent option on `createBase2`, not
-  a JSON config key. It defaults to `true`: base2 starts with its core tool
-  surface, then uses `tool_search`/`tool_load` to expose one mode-allowed tier
-  on the next step. Set it to `false` for the historical full static surface.
-  The mode-resolved `fullToolSurface` ceiling remains private to the runtime;
-  plan mode cannot load edit or execution tools. There is no env var.
+  a JSON config key. It defaults to `true`: Base2 starts with its core tool
+  surface. `tool_search` lists the purpose and aliases of matching tools without
+  their schemas. An exact, unique name or alias (such as `run tests`) stages
+  the matching tier for the next model step and reports `autoLoaded`, saving a
+  separate `tool_load` call. For broad or ambiguous searches, choose a tier with
+  `tool_load`; pass `loadIfExact: false` for search-only results. Set
+  `progressiveToolDisclosure: false` to expose the full mode-allowed surface up
+  front. Search and loading both honor the mode-resolved `fullToolSurface`;
+  plan mode cannot unlock code edits or terminal execution. Loading a schema
+  does not execute the tool or grant approval. There is no env var.
 - **`unlockedTiers`** seeds tiers in the initial static surface for SDK/agent
   embedders; it is not a JSON config key. With progressive disclosure enabled,
   the default is `[]` (core only); with the explicit full-surface opt-out,

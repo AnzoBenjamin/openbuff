@@ -1,6 +1,7 @@
 import z from 'zod/v4'
 
 import { browserEvidenceSchema } from './browser-evidence'
+import { ContextPlanReceiptSchema } from './context-planner'
 import { toolResultOutputSchema } from './messages/content-part'
 import { MemoryReuseReceiptV1Schema } from './memory-v2'
 import {
@@ -286,6 +287,11 @@ export const printModeContextWindowSchema = z.object({
   // emitted before the field existed and whenever the evictor ran as a no-op.
   evictedTokens: z.number().optional(),
 })
+export const printModeContextPlanSchema = z.object({
+  type: z.literal('context_plan'),
+  receipt: ContextPlanReceiptSchema,
+})
+
 export type PrintModeContextWindow = z.infer<
   typeof printModeContextWindowSchema
 >
@@ -718,6 +724,7 @@ export const printModeEventSchema = z.discriminatedUnion('type', [
   printModeContextCompactionStatusSchema,
   printModeContextRequestTrimSchema,
   printModeContextWindowSchema,
+  printModeContextPlanSchema,
   printModeMemoryReuseSchema,
   printModeJobUpdateSchema,
   printModeReasoningDeltaSchema,

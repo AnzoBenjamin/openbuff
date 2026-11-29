@@ -5,6 +5,9 @@ import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
 
 import { originOf } from '@codebuff/common/mcp/client'
+import { getInitialSessionState } from '@codebuff/common/types/session-state'
+import { getStubProjectFileContext } from '@codebuff/common/util/file'
+import { userMessage } from '@codebuff/common/util/messages'
 
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
 import type { MCPConfig } from '@codebuff/common/types/mcp'
@@ -12,6 +15,8 @@ import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { McpServer } from '@agentclientprotocol/sdk'
 
 import { createServeBridge } from '../serve/bridge'
+import { hydrateServedConversation } from '../serve/conversation-checkpoint'
+import { createMemoryConversationStore } from '../serve/conversation-store'
 import { ServedActorActivity } from '../serve/actor-activity'
 import { createRunSteering } from '../run-steering'
 import type { ServeBridgeClient } from '../serve/bridge'
@@ -62,6 +67,62 @@ function collectUpdates() {
 }
 
 describe('createServeBridge', () => {
+  test('commits a summary-only turn over stale history and resumes it as historical evidence', async () => {
+    const store = createMemoryConversationStore()
+    const binding = { sessionId: 'compaction', cwd: '/fixture', agentId: 'base' }
+    store.register(binding)
+    const prior = {
+      version: 1 as const,
+      messages: [{ role: 'user' as const, text: 'stale prior checkpoint' }],
+      omitted: false,
+    }
+    store.begin(binding).commit(prior)
+    const summaryTag = 'COMPACTED_CONVERSATION'
+    let calls = 0
+    const { promptHandler } = createServeBridge({
+      sessionData: new AcpSessionData(),
+      credentialValues: ['fixture-secret-value'],
+      client: {
+        async run({ servedConversation }) {
+          expect(servedConversation?.interrupted).toBe(false)
+          const sessionState = getInitialSessionState(getStubProjectFileContext())
+          if (++calls === 1) {
+            expect(servedConversation?.previous).toEqual(prior)
+            sessionState.mainAgentState.messageHistory = [userMessage({
+              content: 'Newly compacted facts, credential fixture-secret-value',
+              tags: [summaryTag],
+            })]
+          } else {
+            expect(servedConversation?.previous).toEqual({
+              version: 1,
+              messages: [{ role: 'compacted-summary', text: 'Newly compacted facts, credential [REDACTED_SECRET]' }],
+              omitted: false,
+            })
+            const restored = hydrateServedConversation(servedConversation!)
+            expect(restored).toHaveLength(1)
+            expect(restored[0]).toMatchObject({ role: 'user', tags: [summaryTag] })
+            const text = restored[0].content[0]
+            expect(text.type === 'text' && text.text).toContain('not current instructions')
+            sessionState.mainAgentState.messageHistory = restored
+          }
+          return { ...DONE_STATE, sessionState }
+        },
+      },
+    })
+    const turn = (promptText: string) => promptHandler({
+      sessionId: binding.sessionId,
+      promptText,
+      signal: new AbortController().signal,
+      update: async () => {},
+      beginConversation: () => store.begin(binding),
+    })
+    expect((await turn('/compact')).stopReason).toBe('end_turn')
+    expect((await turn('new prompt')).stopReason).toBe('end_turn')
+    expect(calls).toBe(2)
+    expect(store.begin(binding).previous?.messages).toEqual([
+      { role: 'compacted-summary', text: 'Newly compacted facts, credential [REDACTED_SECRET]' },
+    ])
+  })
   test('captures private exact root and child tool evidence without broadening ACP notifications', async () => {
     const state = new ServedActorActivity(['credential-canary'])
     const steering = createRunSteering()

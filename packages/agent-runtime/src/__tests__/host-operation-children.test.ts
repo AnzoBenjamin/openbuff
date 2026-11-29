@@ -6,6 +6,7 @@ import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { SupervisedSpawnRequest } from '@codebuff/common/types/contracts/agent-runtime'
 import type { ExecutionHostOperationOrigin, ToolExecutionIdentity } from '@codebuff/common/types/contracts/client'
 import type { StartAgentRunFn } from '@codebuff/common/types/contracts/database'
+import { getSemanticCompactionBudget } from '../util/context-pruning'
 import { runRuntimeSemanticCompaction } from '../util/runtime-semantic-compaction'
 import { maybeRunBackgroundConsolidation } from '../util/context-consolidation-runner'
 import { mockFileContext } from './test-utils'
@@ -35,7 +36,9 @@ describe('runtime infrastructure child origins', () => {
   test('semantic compaction clears inherited B02 identity before in-process registration', async () => {
     const f = fixture()
     let captured: (Parameters<StartAgentRunFn>[0] & { executionIdentity?: ToolExecutionIdentity; executionHostOperation?: ExecutionHostOperationOrigin }) | undefined
-    await runRuntimeSemanticCompaction({ ...f.params, startAgentRun: async input => {
+    await runRuntimeSemanticCompaction({ ...f.params,
+      compactionPermit: { budget: getSemanticCompactionBudget(undefined) },
+      startAgentRun: async input => {
       captured = input
       throw new Error('fixture stops before provider work')
     } } as Parameters<typeof runRuntimeSemanticCompaction>[0])

@@ -8,6 +8,7 @@ import path from 'path'
 import {
   ACTIVE_SESSION_POINTER_FILENAME,
   PLAN_ARTIFACT_NAMES,
+  PLAN_SESSION_STATUSES,
   TRI_STATE_CHECKBOX_LINE_RE,
   isValidPlanSlug,
   normalizePlanState,
@@ -239,7 +240,7 @@ function readStateForSession(
       !raw ||
       Array.isArray(raw) ||
       typeof raw.status !== 'string' ||
-      !['active', 'paused', 'completed', 'archived'].includes(raw.status) ||
+      !PLAN_SESSION_STATUSES.some((status) => status === raw.status) ||
       typeof raw.updatedAt !== 'string' ||
       !Number.isFinite(Date.parse(raw.updatedAt))
     )

@@ -18,7 +18,7 @@ import {
 import { appendOrchestrationEvent } from '../../../util/orchestration-ledger'
 import { selectAgentAttempt } from '../../../orchestration/select-agent-attempt'
 import { isContextPrunerAgentId } from '../../../util/context-pruner-identity'
-import { buildCompactionArchivePointers } from '../../../util/context-archive'
+import { beginParentCompaction, commitArchivedHistoryReplacement, isDestructiveHistoryReplacement, synchronizeCompactedReads } from '../../../util/context-compaction-transaction'
 import { realClock } from '@codebuff/common/deps/real-runtime-deps'
 import {
   acquireWorkspacePathLease,
@@ -26,6 +26,8 @@ import {
   releaseWorkspacePathLease,
 } from '../../../util/workspace-path-leases'
 
+import type { ParentCompactionPermit } from '../../../util/context-compaction-transaction'
+import type { ExecuteToolCallParams } from '../../tool-executor'
 import type { CodebuffToolHandlerFunction } from '../handler-function-type'
 import type {
   CodebuffToolCall,
@@ -59,6 +61,8 @@ export const handleSpawnAgentInline = (async (
     userInputId: string
     writeToClient: (chunk: string | PrintModeEvent) => void
     clock?: Clock
+    takeParentCompactionPermit?: () => ParentCompactionPermit | undefined
+    fileProcessingState?: ExecuteToolCallParams['fileProcessingState']
   } & ParamsExcluding<
     typeof executeSubagent,
     | 'userInputId'
@@ -117,23 +121,19 @@ export const handleSpawnAgentInline = (async (
   validateAgentInput(agentTemplate, agentType, prompt, spawnParams)
   validateVersionedAgentHandoff({ agentType, handoff })
 
-  // Anti-thrash advisory published by `loopAgentSteps` for the current turn:
-  // consecutive semantic passes measurably reclaimed no context space, so skip
-  // this pruner spawn instead of paying for another thrashing pass.
-  // Transient/loop-owned — never authoritative across turns. The trip itself is
-  // warned once by the loop, so this per-skip path only logs at debug.
-  //
-  // Deliberately placed AFTER both validators — which are pure input checks
-  // with no side effect this skip path depends on — so a malformed pruner spawn
-  // keeps reporting its validation error while suppression is active instead of
-  // silently reporting success.
-  if (isContextPruner && parentAgentState.suppressSemanticCompaction === true) {
+  // Validate first, then consume the parent loop's admission exactly once.
+  // Even a forced/aliased pruner spawn cannot substitute its route or tool
+  // inputs for the parent's decision.
+  const permit = isContextPruner && parentAgentState.suppressSemanticCompaction !== true
+    ? params.takeParentCompactionPermit?.()
+    : undefined
+  if (isContextPruner && !permit) {
     logger.debug(
       {
         agentType,
         runId: parentAgentState.runId ?? parentAgentState.agentId,
       },
-      'Skipped context-pruner spawn: semantic compaction is suppressed for this turn',
+      'Skipped context-pruner spawn: no parent compaction permit for this step',
     )
     // Uniform envelope: every other return path of this handler returns
     // `{ result, agentReceipt }`. The receipt is built through the single
@@ -141,7 +141,7 @@ export const handleSpawnAgentInline = (async (
     // runtime declined to execute is a cancellation, not a completion, and the
     // skip message travels in the receipt output so the reason survives.
     const skipMessage =
-      'Semantic compaction skipped: consecutive compaction passes reclaimed no context space this turn. Continue without compacting, or reduce pinned state / start a fresh turn.'
+      'Semantic compaction skipped: the parent did not authorize a pass at this step.'
     // `receipt.agentId` names the spawn, never the parent: a parent agentId here
     // makes the receipt read as if it described the parent run. Unlike the
     // executed path below, this id correlates with nothing persisted — the skip
@@ -213,15 +213,10 @@ export const handleSpawnAgentInline = (async (
     handoff,
     spawnParams,
   })
-  // Base2 drives the pruner through this inline path, rather than through the
-  // prompt-only runtime helper. Thread the same bounded archive index into both
-  // paths so a semantic rewrite leaves the model a usable recall map.
-  const prunerArchivePointers = isContextPruner
-    ? buildCompactionArchivePointers(parentAgentState.compactionArchive)
-    : undefined
-  const effectiveSpawnParams = prunerArchivePointers
-    ? { ...runtimeSpawnParams, archivePointers: prunerArchivePointers }
-    : runtimeSpawnParams
+  const compaction = permit && beginParentCompaction(parentAgentState, permit, (params.clock ?? realClock).now())
+  // Pruner control values (including recall pointers) are injected out of band
+  // into the generator, not sent as a synthetic user prompt.
+  const effectiveSpawnParams = isContextPruner ? undefined : runtimeSpawnParams
 
   // Inline context editors need the full parent transcript, but ordinary inline
   // specialists receive only bounded pinned operational memory by default.
@@ -312,8 +307,9 @@ export const handleSpawnAgentInline = (async (
       // Spawn-specific params
       ancestorRunIds: parentAgentState.ancestorRunIds,
       userInputId: `${userInputId}-inline-${agentType}${childAgentState.agentId}`,
-      prompt: prompt || '',
+      prompt: isContextPruner ? '' : prompt || '',
       spawnParams: effectiveSpawnParams,
+      compactionEditor: compaction?.editor,
       agentTemplate: inlineTemplate,
       parentAgentState,
       agentState: childAgentState,
@@ -401,14 +397,25 @@ export const handleSpawnAgentInline = (async (
       },
       clearUserPromptMessagesAfterResponse: false,
     })
-    // Ordinary inline agents never write their private transcript back into the
-    // parent. Only explicit history-editor templates may propagate replacements.
-    if (editsParentMessageHistory) {
-      parentAgentState.messageHistory = result.agentState.messageHistory
-      // Context-pruner uses transactional `set_messages`: preserve the paired
-      // bounded task-memory revision along with its replacement transcript.
-      if (isContextPruner) {
-        parentAgentState.taskMemory = result.agentState.taskMemory
+    const compactionResult = compaction?.commit(result.agentState, params.signal, () => {
+      synchronizeCompactedReads(parentAgentState, params.fileProcessingState)
+    })
+    // Ordinary inline agents keep their private transcript. Explicit custom
+    // editors keep their existing write-back contract; the pruner publishes
+    // only the confirmed set_messages transaction above.
+    if (!isContextPruner && editsParentMessageHistory && result.agentState.runOutcome?.termination !== 'failed' && !params.signal.aborted) {
+      const messages = result.agentState.messageHistory
+      if (isDestructiveHistoryReplacement(parentAgentState.messageHistory, messages)) {
+        commitArchivedHistoryReplacement({
+          state: parentAgentState,
+          messages,
+          memory: parentAgentState.taskMemory,
+          action: 'semantic_compaction',
+          now: (params.clock ?? realClock).now(),
+        })
+        synchronizeCompactedReads(parentAgentState, params.fileProcessingState)
+      } else {
+        parentAgentState.messageHistory = messages
       }
     }
     // P2-T8: prefer a supervised spawn's own validated receipt verbatim;
@@ -422,6 +429,14 @@ export const handleSpawnAgentInline = (async (
         spawnParams: effectiveSpawnParams,
         output: result.output,
         agentState: result.agentState,
+        ...(isContextPruner && result.agentState.runOutcome?.termination === 'completed' && compactionResult !== 'committed'
+          ? {
+              status: 'cancelled' as const,
+              output: { message: compactionResult === 'stale'
+                ? 'Semantic compaction skipped: the parent transcript or memory changed during the pass.'
+                : 'Semantic compaction skipped: no smaller replacement transcript was confirmed.' },
+            }
+          : {}),
       }))
     // Fold the child's in-process playbook-gate evidence into the parent's
     // ledger before reconciling, so delegated work (e.g. CI run inside

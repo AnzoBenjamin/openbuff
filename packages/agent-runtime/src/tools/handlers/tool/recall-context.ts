@@ -1,6 +1,7 @@
 import { realClock } from '@codebuff/common/deps/real-runtime-deps'
 import { DEFAULT_CONTEXT_ARCHIVE_TTL_MS } from '@codebuff/common/util/context-archive-body'
 import { jsonToolResult } from '@codebuff/common/util/messages'
+import { conversationArchiveKey, conversationArchiveName, isReservedConversationArchiveKey, parseConversationArchiveKey } from '@codebuff/common/util/context-archive-message'
 import {
   recallEmptyResultMessage,
   recallFromArchiveIndexed,
@@ -37,6 +38,10 @@ export const handleRecallContext = (async (params: {
   const { previousToolCallFinished, toolCall, agentState } = params
   await previousToolCallFinished
   const input = toolCall.input
+  if (!input.message && input.toolCallId && isReservedConversationArchiveKey(input.toolCallId) || input.message && (!input.sourceRunId || input.toolCallId || input.query)) return {
+    output: jsonToolResult({ errorMessage: 'Use the typed message selector and sourceRunId for conversation recall.' }),
+  }
+  const exactKey = input.message ? conversationArchiveKey(input.message) : input.toolCallId
   const now = (params.clock ?? realClock).now()
   const retainedArchive = agentState.compactionArchive?.filter(
     (snapshot) =>
@@ -51,9 +56,9 @@ export const handleRecallContext = (async (params: {
           DEFAULT_CONTEXT_ARCHIVE_TTL_MS >
           now),
   )
-  let result: ArchiveRecallIndexedResult = input.toolCallId
+  let result: ArchiveRecallIndexedResult = exactKey
     ? {
-        ...recallFromArchiveByToolCallId(retainedArchive, input.toolCallId, {
+        ...recallFromArchiveByToolCallId(retainedArchive, exactKey, {
           bodies: agentState.contextArchiveBodies,
           sourceRunId: input.sourceRunId,
           expectedSha256: input.expectedSha256,
@@ -65,7 +70,7 @@ export const handleRecallContext = (async (params: {
       }
     : await recallFromArchiveIndexed(retainedArchive, input.query ?? '')
   if (
-    input.toolCallId &&
+    exactKey &&
     params.readContextArchiveBodyPage &&
     agentState.contextArchiveHydration !== 'in-memory-only'
   ) {
@@ -73,7 +78,7 @@ export const handleRecallContext = (async (params: {
     if (identity && params.userInputId) {
       try {
         const page = await params.readContextArchiveBodyPage({
-          toolCallId: input.toolCallId,
+          toolCallId: exactKey,
           sourceRunId: input.sourceRunId,
           expectedSha256: input.expectedSha256,
           offsetBytes: input.offsetBytes,
@@ -85,7 +90,9 @@ export const handleRecallContext = (async (params: {
           },
           userInputId: params.userInputId,
         })
-        if (page.status === 'ok') {
+        if (page.status === 'ok' && input.message && page.toolName !== conversationArchiveName(input.message.role)) {
+          result = { ...result, matches: [], status: 'corrupt', reason: 'Archived body identity is not a conversation message.' }
+        } else if (page.status === 'ok') {
           const body = {
             bodyId: page.bodyId,
             sha256: page.sha256,
@@ -161,7 +168,7 @@ export const handleRecallContext = (async (params: {
       }
   }
   if (
-    !input.toolCallId &&
+    !exactKey &&
     input.query &&
     params.searchContextArchive &&
     agentState.contextArchiveHydration !== 'in-memory-only'
@@ -254,6 +261,14 @@ export const handleRecallContext = (async (params: {
   return {
     output: jsonToolResult({
       ...result,
+      matches: result.matches.map((match) => {
+        const { toolCallId, toolName, provenance, ...rest } = match
+        const message = provenance?.message ?? parseConversationArchiveKey(toolCallId, toolName)
+        if (!message) return match
+        if (!provenance) return { ...rest, toolName: 'conversation', message }
+        const { toolCallId: _storageKey, ...publicProvenance } = provenance
+        return { ...rest, toolName: 'conversation', message, provenance: { ...publicProvenance, message } }
+      }),
       ...(consolidations.length ? { consolidations } : {}),
       ...(result.matches.length === 0 && consolidations.length === 0
         ? {

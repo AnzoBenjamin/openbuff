@@ -1,3 +1,6 @@
+import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
+import { contextArchiveLocator, isReservedConversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import type { AgentState } from '@codebuff/common/types/session-state'
 import type {
   Message,
   ToolMessage,
@@ -14,6 +17,7 @@ import {
   CONTEXT_ARCHIVE_MAX_PAGE_BYTES,
 } from '@codebuff/common/util/context-archive-body'
 import {
+  archiveToolText,
   captureArchiveOriginals,
   publishArchiveState,
   selectArchiveOriginal,
@@ -37,6 +41,9 @@ export type { ContextArchiveSnapshot }
  * all archive, because those rewrites have no other recovery path.
  */
 export const MAX_ARCHIVE_SNAPSHOTS = 8
+export const MAX_RETAINED_TRANSCRIPT_BATCHES = 24
+const MAX_TRANSCRIPT_BATCH_MESSAGES = 40
+export const isHistoryRewriteArchive = (action: ContextArchiveSnapshot['action']) => action === 'semantic_compaction' || action === 'mechanical_trim'
 /**
  * D26 recall honesty: eviction snapshots carry the ORIGINAL (pre-tombstone)
  * tool-result bodies, so they get their OWN dedicated snapshot cap instead of
@@ -100,7 +107,7 @@ const archiveMessageWithCap = (message: Message, maxChars: number): Message => {
     ...message,
     content: message.content.map((part) =>
       part.type === 'text' || part.type === 'reasoning'
-        ? { ...part, text: truncateWithCap(part.text, maxChars) }
+        ? { ...part, text: truncateWithCap(redactSecretValues(part.text), maxChars) }
         : part,
     ),
   } as Message
@@ -187,12 +194,21 @@ export function archivePreCompaction(
 ): void {
   const source = messages
   if (archivedSources.get(source)?.has(agentState)) return
-  const stored = source.slice(-MAX_ARCHIVE_MESSAGES)
+  const start = Math.max(0, source.length - MAX_ARCHIVE_MESSAGES)
+  const liveIndex = source.findLastIndex((message) => {
+    if (message.role !== 'user' || !message.tags?.includes('USER_PROMPT') || message.tags?.includes('ACTIVE_REQUEST_REFERENCE')) return false
+    const text = message.content.flatMap((part) => part.type === 'text' ? [part.text] : []).join('\n').trim()
+      .replace(/^<user_message>\s*/, '').replace(/\s*<\/user_message>$/, '').trim()
+    return !/^\/compact(?:\s|$)|^compact$/i.test(text)
+  })
+  const earlierLive = liveIndex >= 0 && liveIndex < start
+  const stored = earlierLive ? [source[liveIndex]!, ...source.slice(start + 1)] : source.slice(start)
   const snapshot: ContextArchiveSnapshot = {
     archivedAt: mintArchivedAt(now ?? Date.now()),
     action,
     keepRecentSteps,
-    stepBase: source.length - stored.length,
+    stepBase: earlierLive ? liveIndex : start,
+    ...(earlierLive ? { steps: [liveIndex, ...stored.slice(1).map((_, index) => start + index + 1)] } : {}),
     messages: stored.map(archiveMessage),
   }
   // Semantic/mechanical snapshots keep their historical MAX_ARCHIVE_SNAPSHOTS
@@ -203,7 +219,7 @@ export function archivePreCompaction(
   const next = appendSnapshotWithDedicatedCap(
     agentState.compactionArchive,
     captured.snapshot,
-    (snapshotAction) => snapshotAction !== 'tool_result_eviction',
+    isHistoryRewriteArchive,
     MAX_ARCHIVE_SNAPSHOTS,
   )
   if (publishArchiveState(agentState, next, captured.bodies)) {
@@ -211,6 +227,45 @@ export function archivePreCompaction(
     owners.add(agentState)
     archivedSources.set(source, owners)
   }
+}
+
+/** Append settled visible evidence only, without giving archive membership tool authority. */
+export function archiveSettledTranscript(state: AgentState, delta: readonly Message[], now: number): ContextArchiveMessageProvenance[] {
+  const runId = state.runId
+  if (!runId || state.parentId || state.ancestorRunIds.length > 0) return []
+  const retained: ContextArchiveMessageProvenance[] = []
+  const visible: Message[] = []
+  for (const message of delta) {
+    if (message.role === 'system' || message.tags?.some((tag) => ['COMPACTED_CONVERSATION', 'ACTIVE_REQUEST_REFERENCE', 'INSTRUCTIONS_PROMPT', 'SUBAGENT_SPAWN'].includes(tag))) continue
+    if (message.role === 'tool') {
+      // Keep the exact existing body encoding so later compaction references the same tool original.
+      if (!message.content.length || message.content.some((part) => part.type !== 'json')) continue
+      visible.push({ role: 'tool', toolCallId: message.toolCallId, toolName: message.toolName, content: message.content })
+    } else {
+      const content = message.content.flatMap((part) => part.type === 'text' ? [{ type: 'text' as const, text: part.text }] : [])
+      if (content.length && content.some((part) => part.text.trim())) visible.push({ role: message.role, content, sentAt: message.sentAt,
+        ...(message.role === 'user' ? { tags: ['USER_PROMPT'] } : {}) })
+    }
+  }
+  const cursor = state.retainedTranscriptCursor
+  let ordinal = cursor?.runId === runId && Number.isSafeInteger(cursor.nextOrdinal) && cursor.nextOrdinal >= 0 && cursor.nextOrdinal < Number.MAX_SAFE_INTEGER - 1_000 ? cursor.nextOrdinal : 0
+  for (let start = 0; start < visible.length; start += MAX_TRANSCRIPT_BATCH_MESSAGES) {
+    const messages = visible.slice(start, start + MAX_TRANSCRIPT_BATCH_MESSAGES)
+    const snapshot: ContextArchiveSnapshot = { action: 'transcript_retention', archivedAt: mintArchivedAt(now), keepRecentSteps: 0, stepBase: ordinal, messages: messages.map(archiveMessage) }
+    ordinal += messages.length
+    const captured = captureArchiveOriginals(state, snapshot, messages)
+    const next = appendSnapshotWithDedicatedCap(state.compactionArchive, captured.snapshot,
+      (action) => action === 'transcript_retention', MAX_RETAINED_TRANSCRIPT_BATCHES)
+    if (publishArchiveState(state, next, captured.bodies)) {
+      for (const provenance of captured.snapshot.provenance ?? []) {
+        if (provenance.body && state.contextArchiveBodies?.[provenance.body.bodyId]) retained.push(provenance)
+      }
+      const oldRuns = Array.isArray(state.retainedTranscriptRuns) ? state.retainedTranscriptRuns : []
+      state.retainedTranscriptRuns = [...oldRuns.filter((old) => typeof old === 'string' && old !== runId && old.length <= 2_048), runId].slice(-16)
+    }
+  }
+  if (visible.length) state.retainedTranscriptCursor = { runId, nextOrdinal: ordinal }
+  return retained
 }
 
 /**
@@ -223,6 +278,7 @@ export function buildCompactionArchivePointers(
 ): string[] | undefined {
   if (!archive || archive.length === 0) return undefined
   const pointers = archive
+    .filter((snapshot) => snapshot.action !== 'transcript_retention')
     .slice(-ARCHIVE_POINTER_MAX_SNAPSHOTS)
     .map((snapshot) => {
       const stepRange =
@@ -236,13 +292,18 @@ export function buildCompactionArchivePointers(
                 {
                   sourceRunId: entry.sourceRunId,
                   toolCallId: entry.toolCallId,
+                  message: entry.message,
                   ...entry.body,
                 },
               ]
             : [],
         ) ?? []
+      const first = refs.find((ref) => !ref.message) ?? refs[0]
+      const locator = first?.message
+        ? `message=${first.message.role}:${first.message.messageId}`
+        : `toolCallId=${first?.toolCallId}`
       const digest =
-        `${snapshot.reason ?? `${snapshot.messages.length} archived messages`}${refs.length ? `; original refs=${refs.length}; recall_context toolCallId=${refs[0].toolCallId} sourceRunId=${refs[0].sourceRunId ?? 'unknown'}` : ''}`
+        `${snapshot.reason ?? `${snapshot.messages.length} archived messages`}${first ? `; original refs=${refs.length}; recall_context ${locator} sourceRunId=${first.sourceRunId ?? 'unknown'}` : ''}`
           .replace(/\s+/g, ' ')
           .trim()
           .slice(0, 170)
@@ -347,6 +408,26 @@ export function archiveEvictedToolResults(
     ),
     captured.bodies,
   )
+}
+
+/** Reject tombstones when retention cannot keep the immutable source bodies. */
+export function stageRecallableToolEviction(
+  owner: ArchiveState,
+  evicted: Parameters<typeof archiveEvictedToolResults>[1] | undefined,
+  now: number,
+): ArchiveState | undefined {
+  if (!evicted?.length) return undefined
+  const staged: ArchiveState = {
+    runId: owner.runId,
+    compactionArchive: owner.compactionArchive,
+    contextArchiveBodies: owner.contextArchiveBodies,
+    contextArchiveRetention: owner.contextArchiveRetention,
+  }
+  archiveEvictedToolResults(staged, evicted, now)
+  return evicted.every(({ toolCallId, toolName, content }) => {
+    const selected = selectArchiveOriginal(staged.compactionArchive ?? [], toolCallId, { bodies: staged.contextArchiveBodies, now })
+    return !!selected && 'body' in selected && selected.body.text === archiveToolText({ role: 'tool', toolCallId, toolName, content })
+  }) ? staged : undefined
 }
 
 export type RecallContextResult = {
@@ -587,7 +668,7 @@ export function recallFromArchiveByToolCallId(
       matches: [
         {
           step: selected.provenance.step,
-          toolName: message.role === 'tool' ? message.toolName : 'conversation',
+          toolName: contextArchiveLocator(message, provenance)?.name ?? 'conversation',
           toolCallId,
           runId: provenance.sourceRunId ?? selected.snapshot.runId,
           snippet: page.text,
@@ -601,6 +682,10 @@ export function recallFromArchiveByToolCallId(
         },
       ],
     }
+  }
+  if (isReservedConversationArchiveKey(toolCallId)) return {
+    status: 'missing', reason: 'No exact retained conversation original exists for this reference.', matches: [],
+    snapshotsSearched: archive.length, archivedAt: [...archive].reverse().map((snapshot) => snapshot.archivedAt),
   }
   // Newest-first provenance, the same ordering `recallFromArchive` reports.
   const archivedAt = [...archive].reverse().map((s) => s.archivedAt)

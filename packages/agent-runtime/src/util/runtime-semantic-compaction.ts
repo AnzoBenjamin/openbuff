@@ -1,11 +1,13 @@
 import { mapValues } from 'lodash'
+import { realClock } from '@codebuff/common/deps/real-runtime-deps'
 
 import { getAgentTemplate } from '../templates/agent-registry'
 import {
   CONTEXT_PRUNER_AGENT_ID,
   isContextPrunerAgentId,
 } from './context-pruner-identity'
-import { buildCompactionArchivePointers } from './context-archive'
+import { beginParentCompaction } from './context-compaction-transaction'
+import type { ParentCompactionPermit } from './context-compaction-transaction'
 
 import type { executeSubagent } from '../tools/handlers/tool/spawn-agent-utils'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
@@ -56,6 +58,7 @@ export async function runRuntimeSemanticCompaction(
     /** Parent tool surface, inherited by the pruner child. */
     tools: ToolSet
     userInputId: string
+    compactionPermit: ParentCompactionPermit
     /**
      * Best-effort progress reporter owned by the caller's announced pass. Called
      * once per observed pruner chunk; the caller clamps and enforces
@@ -193,6 +196,7 @@ export async function runRuntimeSemanticCompaction(
       })),
     }
 
+    const compaction = beginParentCompaction(parentAgentState, params.compactionPermit, (params.clock ?? realClock).now())
     const result = await executeSubagent({
       ...extractSubagentContextParams(params),
       executionIdentity: undefined,
@@ -205,14 +209,8 @@ export async function runRuntimeSemanticCompaction(
       ancestorRunIds: parentAgentState.ancestorRunIds,
       userInputId: `${userInputId}-inline-${prunerAgentId}${childAgentState.agentId}`,
       prompt: '',
-      spawnParams: (() => {
-        // D25/CQ-T1: thread the archive eviction-pointer index into the pruner
-        // (the archive was written before this pass), omitted when empty.
-        const archivePointers = buildCompactionArchivePointers(
-          parentAgentState.compactionArchive,
-        )
-        return archivePointers ? { archivePointers } : undefined
-      })(),
+      spawnParams: undefined,
+      compactionEditor: compaction.editor,
       agentTemplate: prunerChildTemplate,
       parentAgentState,
       agentState: childAgentState,
@@ -233,16 +231,16 @@ export async function runRuntimeSemanticCompaction(
       clearUserPromptMessagesAfterResponse: false,
     })
 
-    // `set_messages` commits the pruner's bounded task memory atomically with
-    // its transcript. Propagate both halves back to the parent; otherwise the
-    // parent keeps compiling stale memory that the child just compacted.
-    parentAgentState.messageHistory = result.agentState.messageHistory
-    parentAgentState.taskMemory = result.agentState.taskMemory
     // executeSubagent degrades a pruner crash to an error output instead of
     // throwing, so the failure must be read from the result (memory-context-06).
+    // A legacy pruner may have no displayable last_message despite completing
+    // set_messages. Its terminal outcome and the confirmed proposal, not the
+    // UI output format, decide whether the parent can commit.
+    const committed = compaction.commit(result.agentState, params.signal)
+    if (committed === 'committed') return { outcome: 'completed' }
     const output = result.output as { type?: unknown; message?: unknown } | undefined
     const termination = result.agentState.runOutcome?.termination
-    if (output?.type === 'error' || termination === 'failed') {
+    if (termination !== 'completed') {
       const message =
         typeof output?.message === 'string'
           ? output.message
@@ -256,7 +254,12 @@ export async function runRuntimeSemanticCompaction(
         reason: `Compaction failed: ${message}`.slice(0, 400),
       }
     }
-    return { outcome: 'completed' }
+    return {
+      outcome: 'skipped',
+      reason: committed === 'stale'
+        ? 'The parent transcript or memory changed during the pass.'
+        : 'No smaller replacement transcript was confirmed.',
+    }
   } catch (error) {
     // Non-fatal by design: a pruner failure must never abort the agent turn.
     // The deterministic mechanical brake still runs downstream.

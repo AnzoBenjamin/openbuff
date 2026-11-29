@@ -11,6 +11,9 @@ import {
 import type { RepositoryIntelligenceSource } from '@codebuff/common/types/contracts/repository-intelligence'
 import { classifyTerminalProcedureActions } from './services/harness-enforcement'
 import path from 'path'
+import { createHash } from 'node:crypto'
+import { isValidPlanSlug } from '@codebuff/common/util/plan-artifacts'
+import { contextPlannerModes, type ContextPlannerMode } from '@codebuff/common/types/context-planner'
 import { existsSync, rmSync } from 'node:fs'
 
 import { callMainPrompt } from '@codebuff/agent-runtime/main-prompt'
@@ -488,7 +491,7 @@ export type OpenbuffClientOptions = {
   /** Optional directory path to load skills from. Skills found here will be available to the `skill` tool. */
   skillsDir?: string
   projectFiles?: Record<string, string>
-  /** Use paths to defer repository-wide symbol parsing to retrieval tools. Defaults to symbols. */
+  /** Defer source parsing to retrieval tools. Declared Base2 roots default to paths; other agents default to symbols. */
   projectContextMode?: 'paths' | 'symbols'
   knowledgeFiles?: Record<string, string>
   /** Explicit user knowledge, merged after files selected by the captured home policy. */
@@ -706,6 +709,14 @@ export type RunOptions = {
   /** Host-provided context only; fresh runtime and tool authority are rebuilt. */
   servedConversation?: { previous?: ServedConversation; interrupted: boolean }
   previousRun?: RunState
+  /** Explicit, host-selected PlanLink association. Never inferred from model or prompt text. */
+  compactionPlanSession?: string
+  /** Marks a host-generated PlanLink packet, not a new user-authored input. */
+  contextPlannerInputOrigin?: 'user' | 'plan-link'
+  /** Host override for the Base2 root planner. Defaults to configured mode, then active. */
+  contextPlannerMode?: ContextPlannerMode
+  /** Guarded current plan reader; only called for the registered root with a scoped explicit link. */
+  readCompactionRecoveryPlan?: (session: string) => unknown | Promise<unknown>
   extraToolResults?: ToolMessage[]
   signal?: AbortSignal
   /** Local interactive hosts only. Acknowledge only after committing the button. */
@@ -1575,7 +1586,7 @@ async function runOnce(
     cwd,
     skillsDir,
     projectFiles,
-    projectContextMode,
+    projectContextMode: requestedProjectContextMode,
     knowledgeFiles,
     userKnowledgeFiles,
     agentDefinitions,
@@ -1619,6 +1630,10 @@ async function runOnce(
     content,
     params,
     previousRun,
+    compactionPlanSession,
+    contextPlannerInputOrigin,
+    contextPlannerMode: requestedContextPlannerMode,
+    readCompactionRecoveryPlan,
     extraToolResults,
     signal,
     costMode,
@@ -1653,6 +1668,11 @@ async function runOnce(
   const includeProjectSkills =
     snapshot.loaded.projectTrust?.status === 'trusted'
   const loadedProviderConfig = getCapturedProviderConfig(snapshot)
+  if (requestedContextPlannerMode !== undefined && !contextPlannerModes.includes(requestedContextPlannerMode)) {
+    throw new Error('Invalid context planner mode: choose legacy, shadow, or active.')
+  }
+  const contextPlannerMode: ContextPlannerMode = host.readPlan || host.rootStrictProjectReads ? 'legacy'
+    : requestedContextPlannerMode ?? loadedProviderConfig.config.contextPlanner ?? 'active'
   const capturedHookConfiguration: CapturedHookConfiguration = Object.freeze({
     autoFileChangeHooks:
       !managedWorker && loadedProviderConfig.config.autoFileChangeHooks === true,
@@ -1883,6 +1903,14 @@ async function runOnce(
   } else {
     agentId = agent
   }
+  // Match the supplied template registry's last declaration rather than an ID
+  // prefix or saved prompt. Arbitrary/discovered agents retain symbol context.
+  const declaredRoot = agentDefinitions?.findLast((definition) => definition.id === agentId)
+  const projectContextMode = requestedProjectContextMode ?? (
+    !host.readPlan && !host.rootStrictProjectReads && declaredRoot?.programmaticConfig?.base2TurnContext === true
+      ? 'paths'
+      : undefined
+  )
   let workspaceJournal =
     cwd && resolvedHarnessStateDir
       ? await WorkspaceJournalService.create({
@@ -1949,12 +1977,23 @@ async function runOnce(
       workspaceMoves: persistedWorkspaceMoves,
     })
   }
+  const recoveryWorkspace = cwd ? path.resolve(cwd) : undefined
+  if (compactionPlanSession !== undefined) {
+    if (!recoveryWorkspace || !isValidPlanSlug(compactionPlanSession)) throw new Error('Compaction recovery requires an explicit valid plan slug and workspace.')
+    sessionState.compactionPlan = { workspace: recoveryWorkspace, session: compactionPlanSession }
+  } else if (sessionState.compactionPlan && (
+    sessionState.compactionPlan.workspace !== recoveryWorkspace ||
+    typeof sessionState.compactionPlan.session !== 'string' ||
+    !isValidPlanSlug(sessionState.compactionPlan.session)
+  )) delete sessionState.compactionPlan
+  const recoveryPlan = sessionState.compactionPlan?.session
   const cachedSessionId = sessionState.promptCacheSessionId
   const promptCacheSessionId =
     typeof cachedSessionId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(cachedSessionId)
       ? cachedSessionId
       : crypto.randomUUID()
   sessionState.promptCacheSessionId = promptCacheSessionId
+  const contextPlannerScope = createHash('sha256').update(JSON.stringify([recoveryWorkspace ?? contextCwd, promptCacheSessionId, recoveryPlan ?? null])).digest('hex')
   const mainAgentState = sessionState.mainAgentState
   if (servedConversation) {
     if (previousRun || resumeInterruptedTurn || host.readPlan)
@@ -3370,6 +3409,13 @@ async function runOnce(
       promptCacheSessionId,
       spendingPolicy: selectedSpendingPolicy,
       requestAdmissionAuthorityId: sessionState.requestAdmission?.authorityId,
+      getCompactionRecoveryPlan: recoveryPlan && readCompactionRecoveryPlan ? async ({ actor, userInputId }) => {
+        const registered = registeredActors.get(actorKey(actor))
+        if (!registered || actor.runId !== actor.rootRunId ||
+            registered.userInputId !== userInputId || isProjectOnlyReadPolicy(registered.readPolicy)) return undefined
+        const plan = await readCompactionRecoveryPlan(recoveryPlan)
+        return plan && typeof plan === 'object' && 'session' in plan && plan.session === recoveryPlan ? plan : undefined
+      } : undefined,
       readContextArchiveBodyPage: memoryV2
         ? buildContextArchiveBodyReader(archiveReaderParams)
         : undefined,
@@ -4471,6 +4517,9 @@ async function runOnce(
       ...(outputSchema !== undefined ? { runOutputSchema: outputSchema } : {}),
       ...agentRuntimeImpl,
       awaitRenderUIDelivery: presentRenderUI && !resumeInterruptedTurn && !host.readPlan ? true : undefined,
+      contextPlannerScope,
+      contextPlannerInputOrigin,
+      contextPlannerMode,
       promptId,
       action: {
         type: 'prompt',

@@ -47,8 +47,11 @@ export async function mountRealSend(
   spyOn(providers, 'getOpenbuffProviderReadiness').mockReturnValue({ ok: true })
   spyOn(project, 'getProjectRoot').mockReturnValue(projectRoot)
   spyOn(runConfigs, 'createRunConfig').mockImplementation(
-    ({ signal, prompt, previousRunState, costMode, content }) =>
-      ({ signal, prompt, previousRun: previousRunState, costMode, content }) as ReturnType<typeof runConfigs.createRunConfig>,
+    ({ signal, prompt, previousRunState, costMode, content, compactionPlanSession }) =>
+      ({
+        signal, prompt, previousRun: previousRunState ?? undefined, costMode, content,
+        ...(compactionPlanSession && { compactionPlanSession }),
+      }) as ReturnType<typeof runConfigs.createRunConfig>,
   )
   spyOn(journals, 'resolveRunJournalPath').mockReturnValue(':memory:')
   spyOn(journals, 'openRunJournalForRun').mockReturnValue(undefined)

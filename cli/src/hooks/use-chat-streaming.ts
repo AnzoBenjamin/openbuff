@@ -21,7 +21,6 @@ import { useTimeout } from './use-timeout'
 import { useChatStore } from '../state/chat-store'
 
 import type { ElapsedTimeTracker } from './use-elapsed-time'
-import type { PendingAttachment } from '../types/store'
 import type { SendMessageFn } from '../types/contracts/send-message'
 import type { AgentMode } from '../utils/constants'
 import type { MutableRefObject } from 'react'
@@ -92,11 +91,7 @@ export interface UseChatStreamingReturn {
   queuePaused: boolean
   streamMessageIdRef: MutableRefObject<string | null>
   getPromptTurnState: ReturnType<typeof useMessageQueue>['getPromptTurnState']
-  addToQueue: (
-    message: string,
-    attachments: PendingAttachment[],
-    agentMode: AgentMode,
-  ) => void
+  addToQueue: ReturnType<typeof useMessageQueue>['addToQueue']
   parkRejectedPrompt: ReturnType<typeof useMessageQueue>['parkRejectedPrompt']
   stopStreaming: () => void
   setCanProcessQueue: (value: boolean | ((prev: boolean) => boolean)) => void
@@ -232,6 +227,9 @@ export function useChatStreaming({
           content: message.content,
           agentMode: message.agentMode,
           attachments: message.attachments,
+          ...(message.compactionPlanSession !== undefined && {
+            compactionPlanSession: message.compactionPlanSession,
+          }),
         },
         admission,
       )

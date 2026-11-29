@@ -273,6 +273,30 @@ describe('mergeContextArchives', () => {
     )
   })
 
+  test('transcript retention fills 24 slots independently of both existing caps', () => {
+    const transcripts = Array.from({ length: 26 }, (_, i) =>
+      snapshot({ archivedAt: 100 - i, action: 'transcript_retention' }),
+    )
+    const evictions = Array.from({ length: 17 }, (_, i) =>
+      snapshot({ archivedAt: 50 - i, action: 'tool_result_eviction' }),
+    )
+    const compactions = Array.from({ length: 9 }, (_, i) =>
+      snapshot({
+        archivedAt: 20 - i,
+        action: i % 2 ? 'semantic_compaction' : 'mechanical_trim',
+      }),
+    )
+    const durable = [...transcripts, ...evictions, ...compactions]
+    const expected = [
+      ...transcripts.slice(0, 24),
+      ...evictions.slice(0, 16),
+      ...compactions.slice(0, 8),
+    ].reverse()
+
+    expect(mergeContextArchives(undefined, durable)).toEqual(expected)
+    expect(mergeContextArchives([transcripts[0]!], durable)).toEqual(expected)
+  })
+
   test('in-memory entries are never dropped even when already over cap', () => {
     const inMemory = Array.from({ length: 10 }, (_, i) =>
       snapshot({ archivedAt: 1_000 + i, action: 'semantic_compaction' }),

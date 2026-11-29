@@ -801,6 +801,11 @@ export interface RecallContextParams {
   query?: string
   /** Exact call ID named by an eviction pointer. Retrieves bounded UTF-8 pages of the retained immutable original; legacy fullness remains unknown. */
   toolCallId?: string
+  /** Exact user or assistant message reference from an archive result; requires sourceRunId. */
+  message?: {
+    role: 'user' | 'assistant'
+    messageId: string
+  }
   /** Original source run; required when a call ID is ambiguous across runs. */
   sourceRunId?: string
   /** Expected SHA-256 of the complete original UTF-8 text, copied from the preceding result. */

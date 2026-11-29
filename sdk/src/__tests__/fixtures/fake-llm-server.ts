@@ -8,8 +8,9 @@
  * The Anthropic side simulates prompt caching: each request's content is
  * flattened into blocks in Anthropic's cache order (tools, system, messages);
  * the prefix ending at each `cache_control` breakpoint is written to the
- * cache, and a later request whose prefix matches a written one reports those
- * tokens as `cache_read_input_tokens`.
+ * cache, and each breakpoint checks at most 20 positions including itself.
+ * Consecutive native tool uses or results each form one lookback position.
+ * The counts are synthetic, not provider benchmarks.
  */
 import fs from 'node:fs'
 import os from 'node:os'
@@ -61,11 +62,14 @@ function withoutCacheControl(value: unknown): unknown {
 }
 
 /** Anthropic cache order: tools, then system, then message blocks. */
-function anthropicBlocks(body: Record<string, unknown>): Array<{ key: string; breakpoint: boolean }> {
-  const blocks: Array<{ key: string; breakpoint: boolean }> = []
+type AnthropicBlock = { key: string; breakpoint: boolean; toolGroup?: 'tool_use' | 'tool_result' }
+function anthropicBlocks(body: Record<string, unknown>): AnthropicBlock[] {
+  const blocks: AnthropicBlock[] = []
   const push = (scope: string, block: unknown) => {
     const breakpoint = !!(block && typeof block === 'object' && 'cache_control' in block)
-    blocks.push({ key: `${scope}:${JSON.stringify(withoutCacheControl(block))}`, breakpoint })
+    const type = (block as { type?: unknown } | null)?.type
+    const toolGroup = type === 'tool_use' || type === 'tool_result' ? type : undefined
+    blocks.push({ key: `${scope}:${JSON.stringify(withoutCacheControl(block))}`, breakpoint, toolGroup })
   }
   for (const toolDef of (body.tools as unknown[] | undefined) ?? []) push('tool', toolDef)
   const system = body.system
@@ -94,16 +98,25 @@ export function startFakeLlmServer(): FakeLlmServer {
     const blocks = anthropicBlocks(body)
     let prefix = ''
     let cacheRead = 0
-    const prefixes: Array<{ key: string; size: number }> = []
+    let position = 0
+    let previousGroup: AnthropicBlock['toolGroup']
+    const prefixes: Array<{ key: string; size: number; breakpoint: boolean; position: number }> = []
     for (const block of blocks) {
       prefix += block.key
-      if (block.breakpoint) prefixes.push({ key: prefix, size: tokens(prefix) })
+      if (!block.toolGroup || block.toolGroup !== previousGroup) position++
+      previousGroup = block.toolGroup
+      prefixes.push({ key: prefix, size: tokens(prefix), breakpoint: block.breakpoint, position })
+    }
+    for (const [index, candidate] of prefixes.entries()) {
+      if (!candidate.breakpoint) continue
+      for (let previous = index; previous >= 0 && candidate.position - prefixes[previous].position < 20; previous--) {
+        const size = written.get(prefixes[previous].key)
+        if (size !== undefined) cacheRead = Math.max(cacheRead, size)
+      }
     }
     for (const candidate of prefixes) {
-      const size = written.get(candidate.key)
-      if (size !== undefined) cacheRead = Math.max(cacheRead, size)
+      if (candidate.breakpoint) written.set(candidate.key, candidate.size)
     }
-    for (const candidate of prefixes) written.set(candidate.key, candidate.size)
     cacheReads.push(cacheRead)
     const total = tokens(prefix)
     return (

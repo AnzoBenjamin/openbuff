@@ -701,7 +701,7 @@ export const useSendMessage = ({
 
   const sendMessage = useCallback<SendMessageFn>(
     async (
-      { content, agentMode, postUserMessage, attachments, onAccepted, coordinationTaskId },
+      { content, agentMode, postUserMessage, attachments, onAccepted, coordinationTaskId, compactionPlanSession },
       queuedAdmission,
     ) => {
       const removedFromQueue = {
@@ -1139,6 +1139,7 @@ export const useSendMessage = ({
             prompt: effectivePrompt,
             content: messageContent,
             previousRunState,
+            compactionPlanSession,
             agentDefinitions,
             eventHandlerState,
             isRenderUIActive: !getAttachTarget() && !resumeInterruptedTurn

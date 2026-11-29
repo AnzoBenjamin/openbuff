@@ -136,11 +136,13 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await see(draft, isWorkspace)
     close()
 
+    const settings = join(profile, 'settings.json')
+    writeFileSync(settings, JSON.stringify({ landingView: 'chat' }))
     start(112, 26)
     expect(await see(first, isWorkspace)).not.toContain(foreign)
     close()
 
-    writeFileSync(join(profile, 'settings.json'), JSON.stringify({ landingView: 'workspace' }))
+    rmSync(settings)
     start(66, 20)
     await see(isWorkspace)
     await see(second)

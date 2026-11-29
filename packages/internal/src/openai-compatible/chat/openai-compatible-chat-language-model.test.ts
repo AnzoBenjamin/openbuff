@@ -2,7 +2,10 @@ import { describe, expect, it } from 'bun:test'
 
 import { OpenAICompatibleChatLanguageModel } from './openai-compatible-chat-language-model'
 
-import type { LanguageModelV2StreamPart } from '@ai-sdk/provider'
+import type {
+  LanguageModelV2Prompt,
+  LanguageModelV2StreamPart,
+} from '@ai-sdk/provider'
 import type { FetchFunction } from '@ai-sdk/provider-utils'
 
 function createModel(fetch: FetchFunction) {
@@ -23,6 +26,187 @@ const toolCallMetadata = {
     },
   },
 }
+
+describe('OpenAICompatibleChatLanguageModel prompt serialization', () => {
+  it.each(['generate', 'stream'] as const)(
+    'preserves Anthropic text blocks only when opted in (%s)',
+    async (mode) => {
+      const cacheControl = { type: 'ephemeral' }
+      const providerOptions = {
+        openaiCompatible: { cache_control: cacheControl },
+      }
+      const rawArguments = '{ "b": 2, "a": 1 } '
+      const prompt: LanguageModelV2Prompt = [
+        { role: 'system', content: 'System' },
+        { role: 'system', content: 'Instructions', providerOptions },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Please' },
+            { type: 'text', text: 'look this up' },
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'I can look that up.' }],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: 'More' },
+            { type: 'text', text: 'context', providerOptions },
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: 'Find the answer. ' },
+            { type: 'reasoning', text: 'Then report it.' },
+            { type: 'text', text: 'Checking ' },
+            { type: 'text', text: 'now.', providerOptions },
+            {
+              type: 'tool-call',
+              toolCallId: 'call-1',
+              toolName: 'read',
+              input: { path: 'one' },
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          content: [
+            {
+              type: 'tool-result',
+              toolCallId: 'call-1',
+              toolName: 'read',
+              output: { type: 'json', value: { value: 'one' } },
+              providerOptions,
+            },
+          ],
+        },
+        { role: 'user', content: [{ type: 'text', text: 'Check again' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '' },
+            {
+              type: 'tool-call',
+              toolCallId: 'call-2',
+              toolName: 'read',
+              input: rawArguments,
+            },
+          ],
+        },
+        {
+          role: 'tool',
+          content: [
+            {
+              type: 'tool-result',
+              toolCallId: 'call-2',
+              toolName: 'read',
+              output: { type: 'json', value: { value: 'two' } },
+            },
+          ],
+        },
+      ]
+
+      async function captureMessages(anthropicContentBlocks?: boolean) {
+        const requests: unknown[] = []
+        const model = new OpenAICompatibleChatLanguageModel('test-model', {
+          provider: 'agent-platform.chat',
+          headers: () => ({}),
+          url: () => 'https://example.test/chat/completions',
+          stringifyTextContent: true,
+          anthropicContentBlocks,
+          fetch: (async (_url, init) => {
+            if (typeof init?.body !== 'string') {
+              throw new Error('Expected a JSON request body')
+            }
+            requests.push(JSON.parse(init.body).messages)
+            return mode === 'stream'
+              ? new Response('data: [DONE]\n\n', {
+                  headers: { 'content-type': 'text/event-stream' },
+                })
+              : Response.json({
+                  choices: [
+                    { message: { content: 'Done' }, finish_reason: 'stop' },
+                  ],
+                })
+          }) as FetchFunction,
+        })
+        if (mode === 'stream') {
+          const { stream } = await model.doStream({ prompt })
+          await stream.pipeTo(new WritableStream())
+        } else {
+          await model.doGenerate({ prompt })
+        }
+        expect(requests).toHaveLength(1)
+        return requests[0]
+      }
+
+      const text = (value: string) => ({ type: 'text', text: value })
+      const marked = (value: string) => ({
+        ...text(value),
+        cache_control: cacheControl,
+      })
+      const call = (id: string, args: string) => ({
+        type: 'function',
+        id,
+        function: { name: 'read', arguments: args },
+      })
+      const assistant = {
+        role: 'assistant',
+        reasoning_content: 'Find the answer. Then report it.',
+        tool_calls: [call('call-1', '{"path":"one"}')],
+      }
+      const firstResult = {
+        role: 'tool',
+        tool_call_id: 'call-1',
+        content: '{"value":"one"}',
+      }
+      const secondResult = {
+        role: 'tool',
+        tool_call_id: 'call-2',
+        content: '{"value":"two"}',
+      }
+
+      expect(await captureMessages()).toEqual([
+        { role: 'system', content: 'System' },
+        { role: 'system', content: [marked('Instructions')] },
+        { role: 'user', content: 'Please\nlook this up' },
+        { role: 'assistant', content: 'I can look that up.' },
+        { role: 'user', content: [text('More'), marked('context')] },
+        { ...assistant, content: 'Checking now.' },
+        { ...firstResult, cache_control: cacheControl },
+        { role: 'user', content: 'Check again' },
+        {
+          role: 'assistant',
+          content: '',
+          reasoning_content: '',
+          tool_calls: [call('call-2', JSON.stringify(rawArguments))],
+        },
+        secondResult,
+      ])
+      expect(await captureMessages(true)).toEqual([
+        { role: 'system', content: [text('System')] },
+        { role: 'system', content: [marked('Instructions')] },
+        { role: 'user', content: [text('Please'), text('look this up')] },
+        { role: 'assistant', content: [text('I can look that up.')] },
+        { role: 'user', content: [text('More'), marked('context')] },
+        { ...assistant, content: [text('Checking '), marked('now.')] },
+        firstResult,
+        { role: 'user', content: [text('Check again')] },
+        {
+          role: 'assistant',
+          content: null,
+          reasoning_content: '',
+          tool_calls: [call('call-2', JSON.stringify(rawArguments))],
+        },
+        secondResult,
+      ])
+    },
+  )
+})
 
 describe('OpenAICompatibleChatLanguageModel tool-call metadata', () => {
   it('includes usage sent after a tool-call finish chunk', async () => {

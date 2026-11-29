@@ -277,7 +277,7 @@ Several shipped agents share prompt text through centralized sections rather tha
 - `agents/base2/quality-prompt-section.ts` exports the shared Code Craftsmanship guidance used by `base2`, `base-deep`, and the `editor` agent. This section is byte-frozen by snapshot tests so the three consumers do not drift accidentally.
 - The same file also exports `buildBroadAuditSection(finalizeClause)`, which injects the orchestrator's scope-then-shard contract for broad, open-ended, and audit-style requests. The generated section tells `base2` / `base-deep` to measure repository breadth before synthesis, cover frontend/page/route/UI wiring when a frontend exists, spawn file-picker discovery shards by subsystem, add general-agent reasoning/audit shards that can write durable findings files for whole-codebase or production-readiness audits, use thinker for post-discovery synthesis when useful, and interpolate `finalizeClause` for the current prompt path.
 - The same file also exports orchestrator-only guidance for gate awareness, security-sensitive file review, and git discipline. `base2` and `base-deep` interpolate those sections; the `editor` intentionally does not, because validation/review, security triage, and git workflow orchestration remain parent-agent responsibilities.
-- `common/src/constants/prompt-sections.ts` owns the shared Frontend Development section. `packages/agent-runtime/src/templates/types.ts` exposes it as the `{CODEBUFF_FRONTEND_SECTION}` placeholder, and `packages/agent-runtime/src/templates/strings.ts` replaces that placeholder only when `fileTreeHasFrontendFiles` detects `.tsx` or `.jsx` files in the project tree.
+- `common/src/constants/prompt-sections.ts` owns the shared Frontend Development section. Base2 adds it to advisory turn context, together with bounded `ROUTER.md` references, rather than varying the system prefix with the file tree or current task. Other templates can use `{CODEBUFF_FRONTEND_SECTION}`, which the runtime expands only in projects containing `.tsx` or `.jsx` files.
 - `common/src/util/language-capabilities.ts` is the canonical registry for TypeScript/JavaScript, Python, Rust, Go, Java, C#/.NET, C/C++, Ruby, PHP, Swift, Kotlin, and GDScript. It owns extensions, manifests, bundled idioms, language-server/compiler/formatter/linter/test metadata, and focused/project validation stages. `common/src/util/language-profiles.ts` derives `{CODEBUFF_LANGUAGE_PROFILE}` detection from that registry.
   - Guidance is self-contained and bundled with Openbuff; agents no longer attempt to read `agents/idioms/*` from the user's repository.
   - Explicit target paths and task-language signals take precedence over repository-wide detection, limiting prompt noise in polyglot repositories. The whole file tree remains the fallback when no focused signal exists.
@@ -1957,24 +1957,16 @@ the bare segment, so a publisher-qualified or version-pinned declaration —
 `acme/context-pruner`, `acme/context-pruner@1.2.3`, or an underscore alias — is
 treated identically to the bare `context-pruner`. Every agent that matches gets
 the whole pruner contract: the full parent transcript
-(`messageHistoryMode: 'full'`), forced `inheritParentSystemPrompt: true`, fully
-silenced child output, and write-back of the child's transcript over the
-parent's `messageHistory`. The operative pruner params the runtime injects into
-a serialized `handleSteps` are matched the same way (`isContextPrunerAgentId`
-over the template id and the resolved `agentType` in
-`packages/agent-runtime/src/run-programmatic-step.ts`): the model-aware
-`semanticBudget`, the parent's `taskMemory` and `workspaceState`, and the
-caller's `maxContextLength` clamped to the resolved model message limit. That
-injection is what lets the pruner's transactional `set_messages` publish a
-matching `expectedTaskMemoryRevision`; keying it off the bare literal instead
-would leave a pinned pruner on its embedded budget arithmetic and a `-1`
-revision, so `commitTaskMemory` would reject the transcript replacement for
-exactly the spellings documented as equivalent. The same match also governs the transient
-`suppressSemanticCompaction` anti-thrash skip, which declines a pruner spawn —
-after its input is validated — for the rest of a turn whose consecutive
-semantic passes reclaimed no context space. The skip also applies on an
-over-trigger iteration the loop's compaction governor denies, so the
-generator-driven spawn path honors the same pacing. Custom history editors must opt in
+(`messageHistoryMode: 'full'`), forced `inheritParentSystemPrompt: true`, and
+silenced child output. The parent governor admits at most one inline pass per
+iteration and supplies its own effective trigger and target, plus the parent
+memory, workspace and bounded archive pointers. This trusted input is separate
+from the spawn arguments; the pruner's own model route and caller-supplied
+budget fields cannot trigger or size a parent rewrite. Only a successful
+`set_messages` proposal from a completed child can replace the parent
+transcript and task-memory revision. A stale proposal, cancellation or a pass
+that failed to shrink history leaves the parent unchanged. Custom history
+editors must opt in
 with both `messageHistoryMode: 'full'` and
 `propagateMessageHistoryChanges: true`.
 Ordinary inline children have independent system prompts, tools, and
@@ -1987,13 +1979,28 @@ memory, while `pinned`/`full` receive an isolated clone. Children never inherit
 the parent's resolved context window because their configured model route is
 resolved independently.
 
-Automatic semantic or mechanical compaction forces a main-agent checkpoint
-before the next provider request. Manual `/compact` uses the same
+Committed compaction archives the pre-rewrite transcript subject to the
+configured retention bounds and forces a main-agent checkpoint before the next
+provider request. This applies to automatic passes, provider overflow and
+empty-stream repairs, and manual `/compact`. Manual compaction uses the same
 `<conversation_summary>/<historical_memory>` envelope and preserves the newest
-authoritative pinned blocks rather than the first block found in history.
-`set_messages` replaces the transcript and commits the next task-memory
-revision atomically, so a stale or partially completed compactor cannot erase
-newer operational memory.
+authoritative pinned blocks. Mid-turn compaction keeps the current user request
+verbatim when it fits, including after a bare “continue”. Otherwise it keeps
+bounded directive excerpts and a scoped `recall_context` reference to the
+immutable original. If the archive cannot keep a full original, the runtime
+does not discard its only durable copy. Stale tool bodies are evicted before
+semantic compaction (also on small/capped windows), and only when their originals
+remain recoverable.
+
+The first eligible model request after a rewrite or compacted continuation gets
+one bounded recovery packet. It combines active task state, an explicitly
+attached PlanLink, relevant historical archive pages, and current workspace and
+validation evidence where the registered host can recheck it. Neither archived
+text nor this packet satisfies live file reads, reviewer gates, or permissions.
+`/resume-plan` attaches the selected plan to that conversation when the turn is
+admitted; changing the project-wide plan pointer does not retarget that link.
+Served/attached checkpoints carry a separate redacted historical summary entry
+rather than treating it as a fresh user instruction.
 
 ### Tool-result message builders
 
@@ -2087,11 +2094,12 @@ Behavior:
 - Aggregates consecutive same-role messages (system/user/assistant) only
   when their `timeToLive`, `providerOptions`, and `tags` are equal, so
   tag-bearing prompt boundaries are never merged together.
-- When `includeCacheControl` is `true` (default), applies up to 3
-  Anthropic prompt-cache breakpoints on stable prefix boundaries:
-  system message, last message before the earliest live-prompt tag
-  (`USER_PROMPT` / `STEP_PROMPT`), and the tail message. Set-dedup
-  keeps the count within Anthropic's 4-breakpoint limit.
+- When `includeCacheControl` is `true` (default), marks the system prefix and
+  the last durable, provider-supported block before any temporary request
+  context. Ordinary `USER_PROMPT` messages are durable. The configured
+  Anthropic/OpenRouter transport may re-mark a matching previous checkpoint
+  after a large tool batch, within the provider's four-breakpoint limit.
+  Anthropic-backed Chat keeps text blocks stable with or without the marker.
 - Runs every aggregated message through `modelMessageSchema.safeParse`
   and throws `convertCbToModelMessages: Message at index N failed
 schema validation.` on failure, with the full message, aggregated

@@ -17,7 +17,7 @@ type JsonRecord<T = never> = Record<
 
 export interface OpenAICompatibleSystemMessage extends JsonRecord<OpenAICompatibleContentPartText> {
   role: 'system'
-  /** A text-part array is used only to carry a `cache_control` breakpoint. */
+  /** A text-part array preserves block shape and can carry `cache_control`. */
   content: string | Array<OpenAICompatibleContentPartText>
 }
 
@@ -40,9 +40,11 @@ export interface OpenAICompatibleContentPartText extends JsonRecord {
   text: string
 }
 
-export interface OpenAICompatibleAssistantMessage extends JsonRecord<OpenAICompatibleMessageToolCall> {
+export interface OpenAICompatibleAssistantMessage extends JsonRecord<
+  OpenAICompatibleContentPartText | OpenAICompatibleMessageToolCall
+> {
   role: 'assistant'
-  content?: string | null
+  content?: string | Array<OpenAICompatibleContentPartText> | null
   tool_calls?: Array<OpenAICompatibleMessageToolCall>
 }
 

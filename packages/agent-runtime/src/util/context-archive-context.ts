@@ -2,6 +2,7 @@ import type { AgentRuntimeDeps } from '@codebuff/common/types/contracts/agent-ru
 import type { ExecutionActor } from '@codebuff/common/types/contracts/client'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import { isContextArchiveBodyPageOutcome } from '@codebuff/common/util/context-archive-body'
+import { parseConversationArchiveKey } from '@codebuff/common/util/context-archive-message'
 
 /** Reference-only context is separate from knowledge and never grants read/edit/execution authority. */
 export async function prepareArchiveReferenceContext(params: {
@@ -91,10 +92,11 @@ export async function prepareArchiveReferenceContext(params: {
               page.endByte > 4
             )
               return undefined
+            const message = parseConversationArchiveKey(page.toolCallId, page.toolName)
             const line =
               'ARCHIVE_BODY ' +
               JSON.stringify({
-                toolCallId: page.toolCallId,
+                ...(message ? { message } : { toolCallId: page.toolCallId }),
                 sourceRunId: page.runId,
                 expectedSha256: page.sha256,
                 utf8Bytes: page.utf8Bytes,

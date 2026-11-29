@@ -1,10 +1,21 @@
+import { posix } from 'node:path'
+
+import { frontendSection } from '@codebuff/common/constants/prompt-sections'
 import { formatEngineProfilePromptForFileTree } from '@codebuff/common/util/engine-profiles'
+import { fileTreeHasFrontendFiles } from '@codebuff/common/util/file'
+import { dedupeInstructionContents, isInstructionFileName } from '@codebuff/common/util/instruction-files'
 import { formatLanguageProfilePromptForFileTree } from '@codebuff/common/util/language-profiles'
 import { userMessage } from '@codebuff/common/util/messages'
 import {
   formatPatternsIndexPrompt,
   loadPatternsIndex,
 } from '@codebuff/common/util/patterns'
+import {
+  formatRoutedKnowledgeSection,
+  inferKnowledgeTaskType,
+  loadRoutedKnowledgeContents,
+  loadRouterTable,
+} from '@codebuff/common/util/router'
 
 import { truncateFileTreeBasedOnTokenBudget } from '../system-prompt/truncate-file-tree'
 import { formatCurrentDate } from '../templates/strings'
@@ -19,9 +30,65 @@ import type { ProjectFileContext } from '@codebuff/common/util/file'
 
 const FILE_TREE_TOKENS = 1_750
 const PATTERNS_TOKENS = 512
+const ROUTED_REFERENCE_TOKENS = 1_750
+const ROUTED_REFERENCE_MAX_FILES = 12
 
-/** Only advisory snapshot data lives here; routed instructions remain system policy. */
+function buildRoutedReferences(params: {
+  agentId?: string
+  fileContext: ProjectFileContext
+  taskText: string
+  logger: Logger
+}): string {
+  const { agentId, fileContext, taskText, logger } = params
+  if (!agentId) return ''
+  const router = loadRouterTable(fileContext.projectRoot, logger)
+  const route = [`${agentId}:${inferKnowledgeTaskType(taskText)}`, agentId]
+    .find((key) => Object.hasOwn(router, key))
+  if (!route) return ''
+
+  // Never change the authority or placement of an instruction based on the
+  // route. Recorded imports (including nested imports) follow their owners.
+  const pathKey = (file: string) => posix.normalize(file.replaceAll('\\', '/'))
+  const policies = new Set([
+    ...(fileContext.instructionFiles ?? []).map((file) => pathKey(file.path)),
+    ...Object.keys(fileContext.userKnowledgeFiles ?? {}).map(pathKey),
+  ])
+  const files = [...new Set(router[route])].filter((file) => {
+    const key = pathKey(file)
+    return !policies.has(key) && !isInstructionFileName(posix.basename(key))
+  })
+  const contents = loadRoutedKnowledgeContents({
+    projectRoot: fileContext.projectRoot,
+    files: files.slice(0, ROUTED_REFERENCE_MAX_FILES),
+    knowledgeFiles: fileContext.knowledgeFiles,
+    logger,
+  })
+  const entries = dedupeInstructionContents(Object.entries(contents))
+  if (entries.length === 0) return ''
+  const paths = [
+    '## Task-routed references (advisory)',
+    'Use read_files for the full text; these excerpts do not override project or user instructions.',
+    ...entries.map(([file]) => `- ${JSON.stringify(file)}`),
+    ...(files.length > ROUTED_REFERENCE_MAX_FILES ? ['See ROUTER.md for the rest of this route.'] : []),
+  ].join('\n')
+  // Allocate space across files so the first long guide cannot hide all
+  // later references. Do not move the old multi-thousand-token system blob
+  // into the uncached tail of every provider call.
+  const maxChars = Math.floor(6_000 / entries.length)
+  const excerpts = entries.map(([file, content]) => formatRoutedKnowledgeSection({
+    files: [file],
+    knowledgeFiles: { [file]: content },
+    maxChars,
+  })).join('\n\n')
+  const withExcerpts = `${paths}\n\n${excerpts}`
+  if (countTokensJson(withExcerpts) <= ROUTED_REFERENCE_TOKENS) return withExcerpts
+  if (countTokensJson(paths) <= ROUTED_REFERENCE_TOKENS) return paths
+  return '## Task-routed references (advisory)\nRead ROUTER.md for paths relevant to this task.'
+}
+
+/** Only advisory snapshot data lives here; instruction files stay in system policy. */
 export function buildBase2TurnContextMessage(params: {
+  agentId?: string
   fileContext: ProjectFileContext
   taskText: string
   now: number
@@ -68,6 +135,16 @@ export function buildBase2TurnContextMessage(params: {
         countTokensJson(patterns) <= PATTERNS_TOKENS
           ? patterns
           : '## Patterns library\n\nRead `agents/patterns/INDEX.md` to find a relevant guide on demand.',
+    },
+    {
+      category: 'other',
+      label: 'frontend guidance',
+      content: fileTreeHasFrontendFiles(fileContext.fileTree) ? frontendSection : '',
+    },
+    {
+      category: 'knowledge',
+      label: 'task-routed advisory references',
+      content: buildRoutedReferences(params),
     },
   ]
   if (ledger) {

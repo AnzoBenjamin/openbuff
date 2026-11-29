@@ -133,6 +133,7 @@ export type RouterParams = {
     message: string,
     attachments: PendingAttachment[],
     agentMode: AgentMode,
+    compactionPlanSession?: string,
   ) => void
   /** Submit an action without consuming the composer's draft or attachments. */
   preserveInputValue?: boolean
@@ -333,7 +334,10 @@ export const sendPromptCommand = async (
   params: RouterParams,
   prompt: string,
   mode: AgentMode = params.agentMode,
-  postUserMessage?: PostUserMessageFn,
+  { postUserMessage, compactionPlanSession }: {
+    postUserMessage?: PostUserMessageFn
+    compactionPlanSession?: string
+  } = {},
 ): Promise<PromptAdmissionResult> => {
   // This defensive gate mirrors the router's pre-handler preflight. It also
   // covers picker/action and future direct callers that do not traverse the
@@ -358,6 +362,9 @@ export const sendPromptCommand = async (
     ? []
     : capturePendingAttachments()
   const composerAfterCapture = useChatStore.getState().pendingAttachments
+  const planSessionArgs: [string?] = compactionPlanSession === undefined
+    ? []
+    : [compactionPlanSession]
   const restoreRejectedInput = (
     refusal: Exclude<PromptAdmissionResult, { status: 'accepted' }>,
     allowPark: boolean,
@@ -388,7 +395,7 @@ export const sendPromptCommand = async (
     ) {
       // Queue the complete payload, but do not accept/auto-retry it or replay
       // a command that also requires local transcript effects.
-      params.parkRejectedPrompt?.(prompt, capturedAttachments, mode)
+      params.parkRejectedPrompt?.(prompt, capturedAttachments, mode, ...planSessionArgs)
     }
   }
 
@@ -396,7 +403,7 @@ export const sendPromptCommand = async (
   // permission to retry refused work. Queue insertion is distinct from start.
   if (getPromptTurnState(params) !== 'idle') {
     try {
-      params.addToQueue(prompt, capturedAttachments, mode)
+      params.addToQueue(prompt, capturedAttachments, mode, ...planSessionArgs)
     } catch (error) {
       const refusal = {
         status: 'rejected',
@@ -427,6 +434,7 @@ export const sendPromptCommand = async (
       content: prompt,
       agentMode: mode,
       ...(postUserMessage ? { postUserMessage } : {}),
+      ...(compactionPlanSession !== undefined && { compactionPlanSession }),
       attachments: capturedAttachments,
       ...(params.onPromptAccepted
         ? { onAccepted: params.onPromptAccepted }
@@ -1154,12 +1162,7 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       params.saveToHistory(trimmed)
       clearInput(params)
 
-      return sendPromptCommand(
-        params,
-        trimmed,
-        params.agentMode,
-        postUserMessage,
-      )
+      return sendPromptCommand(params, trimmed, params.agentMode, { postUserMessage })
     },
   }),
   defineCommandWithArgs({
@@ -1506,8 +1509,17 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
         clearInput(params)
         return
       }
+      const session = resolved.sessionDir.slice(PLAN_SESSIONS_DIR_PREFIX.length)
+      if (
+        !resolved.sessionDir.startsWith(PLAN_SESSIONS_DIR_PREFIX) ||
+        !isValidPlanSlug(session)
+      ) {
+        appendLocalMessage(params, '/resume-plan: expected a valid plan session slug under .agents/sessions/.')
+        clearInput(params)
+        return
+      }
       const artifacts = readPlanArtifacts(parsed.target)
-      if (!hasAnyArtifact(artifacts)) {
+      if (!artifacts || !hasAnyArtifact(artifacts)) {
         showMissingArtifactsMessage(params, 'resume-plan', resolved.sessionDir)
         clearInput(params)
         return
@@ -1519,10 +1531,11 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       return sendPromptCommand(
         params,
         buildResumePlanPrompt({
-          target: artifacts!.sessionDir,
-          artifactsText: formatArtifactsForPrompt(artifacts!),
+          target: artifacts.sessionDir,
+          artifactsText: formatArtifactsForPrompt(artifacts),
         }),
         'EXECUTE_PLAN',
+        { compactionPlanSession: session },
       )
     },
   }),

@@ -7,6 +7,7 @@ import { IndexManager } from '@codebuff/indexer'
 import { loadProviderConfigSync } from '@openbuff/sdk'
 
 import { getProjectRoot } from '../project-files'
+import { createCompactionRecoveryPlanReader } from '../commands/plan-compaction-recovery'
 import { getCliEnv } from './env'
 import { notifyTerminal } from './terminal-notify'
 import { writeToTty } from './terminal-title'
@@ -34,6 +35,7 @@ export type CreateRunConfigParams = {
   prompt: string
   content: MessageContent[] | undefined
   previousRunState: RunState | null
+  compactionPlanSession?: string
   agentDefinitions: AgentDefinition[]
   eventHandlerState: EventHandlerState
   isRenderUIActive?: () => boolean
@@ -239,13 +241,16 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
   const loadedConfig = loadProviderConfigSync().config
   const approvalMode = resolveCommandApprovalMode(loadedConfig.approvalMode)
   const sandboxMode = loadedConfig.sandbox?.mode ?? 'unrestricted'
+  const projectRoot = getProjectRoot()
 
   return {
     logger,
     agent,
     prompt,
     content,
-    repositoryIntelligence: createRepositoryIntelligenceSource(getProjectRoot(), loadedConfig.indexing),
+    repositoryIntelligence: createRepositoryIntelligenceSource(projectRoot, loadedConfig.indexing),
+    ...(params.compactionPlanSession !== undefined ? { compactionPlanSession: params.compactionPlanSession, contextPlannerInputOrigin: 'plan-link' as const } : {}),
+    readCompactionRecoveryPlan: createCompactionRecoveryPlanReader(projectRoot),
     previousRun: previousRunState ?? undefined,
     // The CLI has on-demand query_index/read_subtree retrieval. Parsing every
     // source file before every prompt adds seconds before provider dispatch.

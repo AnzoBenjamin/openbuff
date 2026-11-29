@@ -2754,6 +2754,9 @@ export type ExecuteToolCallParams<T extends string = ToolName> = {
   fileProcessingState: FileProcessingState
   fingerprintId: string
   fromHandleSteps?: boolean
+  /** Runtime-owned context editing authority; never taken from tool input. */
+  takeParentCompactionPermit?: () => import('../util/context-compaction-transaction').ParentCompactionPermit | undefined
+  compactionEditor?: import('../util/context-compaction-transaction').CompactionEditor
   fullResponse: string
   localAgentTemplates: Record<string, AgentTemplate>
   logger: Logger

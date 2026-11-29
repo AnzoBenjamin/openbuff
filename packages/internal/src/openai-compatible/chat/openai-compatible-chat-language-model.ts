@@ -56,9 +56,13 @@ export type OpenAICompatibleChatConfig = {
    */
   supportedUrls?: () => LanguageModelV2['supportedUrls']
 
+  /** Keep text part boundaries stable for Anthropic-backed chat endpoints. */
+  anthropicContentBlocks?: boolean
+
   /**
-   * Whether text-only user messages should be sent as plain strings.
-   * Some strict OpenAI-compatible APIs reject the content part array form.
+   * Whether text-only user messages should be sent as plain strings unless
+   * anthropicContentBlocks is enabled. Some strict OpenAI-compatible APIs
+   * reject the content part array form.
    */
   stringifyTextContent?: boolean
   reasoningReplay?: boolean
@@ -303,6 +307,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV2 {
 
         // messages:
         messages: convertToOpenAICompatibleChatMessages(prompt, {
+          anthropicContentBlocks: this.config.anthropicContentBlocks,
           stringifyTextContent: this.config.stringifyTextContent,
           reasoningReplay: this.config.reasoningReplay,
         }),

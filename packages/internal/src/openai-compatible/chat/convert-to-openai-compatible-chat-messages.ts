@@ -1,7 +1,10 @@
 import { UnsupportedFunctionalityError } from '@ai-sdk/provider'
 import { convertToBase64 } from '@ai-sdk/provider-utils'
 
-import type { OpenAICompatibleChatPrompt } from './openai-compatible-api-types'
+import type {
+  OpenAICompatibleChatPrompt,
+  OpenAICompatibleContentPartText,
+} from './openai-compatible-api-types'
 import type {
   LanguageModelV2Prompt,
   SharedV2ProviderMetadata,
@@ -13,10 +16,27 @@ function getOpenAIMetadata(message: {
   return message?.providerOptions?.openaiCompatible ?? {}
 }
 
+function moveMessageCacheMarkerToText<T extends { type: string; cache_control?: unknown }>(
+  parts: T[],
+  metadata: ReturnType<typeof getOpenAIMetadata>,
+) {
+  const { cache_control: marker, ...rest } = metadata
+  const lastText = parts.findLast((part) => part.type === 'text')
+  if (marker !== undefined && lastText && lastText.cache_control === undefined) {
+    lastText.cache_control = marker
+  }
+  return rest
+}
+
 export function convertToOpenAICompatibleChatMessages(
   prompt: LanguageModelV2Prompt,
-  options: { stringifyTextContent?: boolean; reasoningReplay?: boolean } = {},
+  options: {
+    stringifyTextContent?: boolean
+    reasoningReplay?: boolean
+    anthropicContentBlocks?: boolean
+  } = {},
 ): OpenAICompatibleChatPrompt {
+  const anthropicContentBlocks = options.anthropicContentBlocks === true
   const messages: OpenAICompatibleChatPrompt = []
   for (const { role, content, ...message } of prompt) {
     const metadata = getOpenAIMetadata({ ...message })
@@ -31,14 +51,24 @@ export function convertToOpenAICompatibleChatMessages(
         ) {
           break
         }
-        // Prompt-cache breakpoints (OpenRouter → Anthropic) are honoured on
-        // content parts, not on the message, so a system message carrying
-        // `cache_control` is sent as a single text part that holds it.
+        // OpenRouter → Anthropic cache breakpoints belong on content parts.
+        // Keep the block shape stable even when an opted-in route has no marker.
         const { cache_control: cacheControl, ...messageMetadata } = metadata
-        if (cacheControl !== undefined && typeof content === 'string') {
+        if (
+          typeof content === 'string' &&
+          (anthropicContentBlocks || cacheControl !== undefined)
+        ) {
           messages.push({
             role: 'system',
-            content: [{ type: 'text', text: content, cache_control: cacheControl }],
+            content: [
+              {
+                type: 'text',
+                text: content,
+                ...(cacheControl === undefined
+                  ? {}
+                  : { cache_control: cacheControl }),
+              },
+            ],
             ...messageMetadata,
           })
           break
@@ -78,6 +108,7 @@ export function convertToOpenAICompatibleChatMessages(
           }
         })
         const textOnlyContent =
+          !anthropicContentBlocks &&
           options.stringifyTextContent === true &&
           convertedContent.every(
             (part) =>
@@ -94,7 +125,7 @@ export function convertToOpenAICompatibleChatMessages(
                 .map((part) => (part.type === 'text' ? part.text : ''))
                 .join('\n')
             : convertedContent,
-          ...metadata,
+          ...(anthropicContentBlocks ? moveMessageCacheMarkerToText(convertedContent, metadata) : metadata),
         })
 
         break
@@ -102,6 +133,8 @@ export function convertToOpenAICompatibleChatMessages(
 
       case 'assistant': {
         let text = ''
+        const textBlocks: OpenAICompatibleContentPartText[] | undefined =
+          anthropicContentBlocks ? [] : undefined
         let reasoningContent = ''
         const toolCalls: Array<{
           id: string
@@ -113,7 +146,15 @@ export function convertToOpenAICompatibleChatMessages(
           const partMetadata = getOpenAIMetadata(part)
           switch (part.type) {
             case 'text': {
-              text += part.text
+              if (textBlocks === undefined) {
+                text += part.text
+              } else if (part.text.length > 0) {
+                textBlocks.push({
+                  ...partMetadata,
+                  type: 'text',
+                  text: part.text,
+                })
+              }
               break
             }
             case 'reasoning': {
@@ -121,6 +162,7 @@ export function convertToOpenAICompatibleChatMessages(
               break
             }
             case 'tool-call': {
+              const { cache_control: _cache, ...compatibleCallMetadata } = partMetadata
               toolCalls.push({
                 id: part.toolCallId,
                 type: 'function',
@@ -128,16 +170,22 @@ export function convertToOpenAICompatibleChatMessages(
                   name: part.toolName,
                   arguments: JSON.stringify(part.input),
                 },
-                ...partMetadata,
+                ...(anthropicContentBlocks ? compatibleCallMetadata : partMetadata),
               })
               break
             }
           }
         }
 
+        // A tool-only turn has no text blocks; don't send an empty array/block.
+        const assistantContent = textBlocks?.length
+          ? textBlocks
+          : anthropicContentBlocks && toolCalls.length > 0
+            ? null
+            : text
         messages.push({
           role: 'assistant',
-          content: text,
+          content: assistantContent,
           reasoning_content:
             reasoningContent.length > 0
               ? reasoningContent
@@ -145,7 +193,7 @@ export function convertToOpenAICompatibleChatMessages(
                 ? ''
                 : undefined,
           tool_calls: toolCalls.length > 0 ? toolCalls : undefined,
-          ...metadata,
+          ...(textBlocks ? moveMessageCacheMarkerToText(textBlocks, metadata) : metadata),
         })
 
         break
@@ -168,7 +216,13 @@ export function convertToOpenAICompatibleChatMessages(
               break
           }
 
-          const toolResponseMetadata = getOpenAIMetadata(toolResponse)
+          let toolResponseMetadata = getOpenAIMetadata(toolResponse)
+          if (anthropicContentBlocks && 'cache_control' in toolResponseMetadata) {
+            // Do not emit a cache breakpoint on the tool-role envelope.
+            const { cache_control: _cacheControl, ...otherMetadata } =
+              toolResponseMetadata
+            toolResponseMetadata = otherMetadata
+          }
           messages.push({
             role: 'tool',
             tool_call_id: toolResponse.toolCallId,

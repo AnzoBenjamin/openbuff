@@ -76,6 +76,8 @@ export async function processStream(
     onResponseChunk: (chunk: string | PrintModeEvent) => void
     /** Monotonic attempt barrier; called before publication or dispatch. */
     commitStreamAttempt?: (reason: 'visible-output' | 'tool-dispatch') => void
+    /** Settled provider text and paired tool results, independent of replay/request history. */
+    onSettledTranscript?: (delta: Message[]) => void
   } & Omit<
     ExecuteToolCallParams<any>,
     | 'fileProcessingState'
@@ -890,6 +892,7 @@ export async function processStream(
 
   // Wrap in try/finally so that the finalization (message history update) always
   // runs even when the stream throws an AbortError mid-iteration.
+  let completedStream = false
   try {
     while (true) {
       if (signal.aborted) {
@@ -903,6 +906,7 @@ export async function processStream(
         } else {
           messageId = chunk
         }
+        completedStream = !signal.aborted && messageId !== null
         break
       }
 
@@ -1027,6 +1031,16 @@ export async function processStream(
       ...toolResultsToAddToMessageHistory,
       ...errorMessages,
     ])
+    if (params.onSettledTranscript) {
+      try {
+        params.onSettledTranscript([
+          ...(completedStream ? assistantMessages : []),
+          ...toolResultsToAddToMessageHistory.filter((result) => filteredToolCalls.some((call) => call.toolCallId === result.toolCallId)),
+        ])
+      } catch {
+        logger.warn('Could not retain a settled transcript batch')
+      }
+    }
   }
 
   if (signal.aborted) {

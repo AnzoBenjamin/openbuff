@@ -23,7 +23,7 @@ export type ContextArchiveSnapshot = {
   /** Durable identity independent of timestamp collisions. */
   snapshotId?: string
   archivedAt: number
-  action: 'semantic_compaction' | 'mechanical_trim' | 'tool_result_eviction'
+  action: 'semantic_compaction' | 'mechanical_trim' | 'tool_result_eviction' | 'transcript_retention'
   /** Steps the caller pinned from eviction at archive time. */
   keepRecentSteps: number
   /**
@@ -67,10 +67,18 @@ export interface ContextArchiveBody extends ContextArchiveBodyReference {
   text: string
 }
 
+export type ContextArchiveConversationSelector = {
+  role: 'user' | 'assistant'
+  /** Stable digest of the source message identity and original visible text. */
+  messageId: string
+}
+
 export type ContextArchiveMessageProvenance = {
   kind: 'original' | 'excerpt' | 'pointer' | 'unknown'
   sourceRunId?: string
   toolCallId?: string
+  /** Conversation records use a reserved storage key, never tool authority. */
+  message?: ContextArchiveConversationSelector
   step: number
   capturedAt?: number
   body?: ContextArchiveBodyReference

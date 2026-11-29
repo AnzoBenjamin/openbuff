@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { contextPlannerModes } from '@codebuff/common/types/context-planner'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -570,6 +571,8 @@ export const providerConfigFileSchema = z
     defaultModel: routableModelValueSchema.optional(),
     /** Optional reasoning effort for the default fallback model. */
     defaultReasoningEffort: reasoningEffortSchema.optional(),
+    /** Base2 root context projection; eligible runs use active unless overridden. */
+    contextPlanner: z.enum(contextPlannerModes).optional(),
     /** Model used when the request contains image inputs and the selected model is not known to support them. */
     visionModel: routableModelValueSchema.optional(),
     /** Optional reasoning effort for the vision fallback model. */
@@ -753,6 +756,7 @@ export const providerConfigFileSchema = z
         adaptiveReasoning: config.adaptiveReasoning,
       }),
       indexing: config.indexing,
+      ...(config.contextPlanner !== undefined && { contextPlanner: config.contextPlanner }),
       fileChangeHooks: config.fileChangeHooks,
       ...(config.autoFileChangeHooks !== undefined && {
         autoFileChangeHooks: config.autoFileChangeHooks,
@@ -1385,6 +1389,7 @@ function mergeProviderConfigs(
     defaultModel: override.defaultModel ?? base.defaultModel,
     defaultReasoningEffort:
       override.defaultReasoningEffort ?? base.defaultReasoningEffort,
+    contextPlanner: override.contextPlanner ?? base.contextPlanner,
     visionModel: override.visionModel ?? base.visionModel,
     visionReasoningEffort:
       override.visionReasoningEffort ?? base.visionReasoningEffort,
@@ -1513,6 +1518,10 @@ export function restrictUntrustedProjectFragment(params: {
     providers[providerId] = provider
   }
   const restricted: ProviderConfigFile = { ...config, providers }
+  if (config.contextPlanner !== undefined && config.contextPlanner !== current.contextPlanner) {
+    gated.push({ kind: 'contextPlanner', filePath: selectedPath, summary: `set the Base2 context planner to "${config.contextPlanner}"` })
+    restricted.contextPlanner = undefined
+  }
   if (
     config.terminalTimeoutPolicy !== undefined &&
     fragment.terminalTimeoutDeclarations === undefined

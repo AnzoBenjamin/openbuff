@@ -537,6 +537,12 @@ export type AgentState = {
    * `packages/agent-runtime/src/util/context-archive.ts`).
    */
   compactionArchive?: Array<ContextArchiveSnapshot>
+  /** Root runs that contributed admitted settled text to this conversation (bounded). */
+  retainedTranscriptRuns?: string[]
+  /** Runtime-owned positional watermark; no raw message copies are kept here. */
+  retainedTranscriptCursor?: { runId: string; nextOrdinal: number }
+  /** Versioned operator-authored task facts; independent of transcript recaps and V2 repository knowledge. */
+  activeContextWork?: import('./context-planner').ActiveContextWork
   /** Bounded single-copy originals, referenced by snapshot provenance rather than prompt text. */
   contextArchiveBodies?: Record<string, ContextArchiveBody>
   /** Storage/memory cutoff disclosure; not a source/edit/execution capability. */
@@ -760,6 +766,8 @@ export type SessionState = {
   mainAgentState: AgentState
   /** Opaque conversation-local affinity seed, never a credential or policy grant. */
   promptCacheSessionId?: string
+  /** CLI/SDK host-selected plan association, scoped to the same workspace on continuation. */
+  compactionPlan?: { workspace: string; session: string }
   /** Durable root-shared provider-request admission authority for interrupted resume. */
   requestAdmission?: RequestAdmissionReference
 }

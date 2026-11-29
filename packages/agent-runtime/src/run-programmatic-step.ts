@@ -235,6 +235,7 @@ export async function runProgrammaticStep(
     onResponseChunk: (chunk: string | PrintModeEvent) => void
     /** Internal telemetry for generator-driven inline pruner attempts. */
     onCompactionOutcome?: (outcome: RuntimeSemanticCompactionOutcome) => void
+    onSettledProgrammaticTranscript?: (messages: ToolMessage[]) => void
     prompt: string | undefined
     repoId: string | undefined
     repoUrl: string | undefined
@@ -417,11 +418,10 @@ export async function runProgrammaticStep(
     // helpers. Inject the authoritative model-aware policy so production does
     // not depend on a second copy of the budget arithmetic embedded in the
     // agent template. Keep the caller's explicit fields additive.
+    const { maxContextLength: requestedLimit, ...remainingToolParams } = toolCallParams ?? {}
     const requestedContextLimit =
-      typeof toolCallParams?.maxContextLength === 'number' &&
-      Number.isFinite(toolCallParams.maxContextLength) &&
-      toolCallParams.maxContextLength > 0
-        ? toolCallParams.maxContextLength
+      typeof requestedLimit === 'number' && Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? requestedLimit
         : undefined
     const modelMessageLimit =
       agentState.contextWindowTokens === undefined
@@ -465,15 +465,23 @@ export async function runProgrammaticStep(
         `No fileContext.projectRoot for a base2 run: gate telemetry sink disabled, so no gate telemetry will be recorded. Warning once per base2 template id per process, for at most ${MISSING_BASE2_PROJECT_ROOT_WARN_KEY_CAP} ids.`,
       )
     }
+    const editor = isContextPruner ? params.compactionEditor : undefined
     const generatorParams = isContextPruner
       ? {
-          ...(toolCallParams ?? {}),
-          ...(clampedContextLimit === undefined
-            ? {}
-            : { maxContextLength: clampedContextLimit }),
-          semanticBudget: getSemanticCompactionBudget(
-            agentState.contextWindowTokens,
-          ),
+          ...remainingToolParams,
+          ...(!editor && clampedContextLimit !== undefined
+            ? { maxContextLength: clampedContextLimit }
+            : {}),
+          ...(editor ? {
+            archivePointers: editor.archivePointers,
+            // The governed target must not be inflated by spawn arguments.
+            assistantToolBudget: undefined,
+            userBudget: undefined,
+            toolFactsBudget: undefined,
+          } : {}),
+          forceCompaction: editor !== undefined,
+          activeRequest: editor?.activeRequest,
+          semanticBudget: editor?.budget ?? getSemanticCompactionBudget(agentState.contextWindowTokens),
           taskMemory: agentState.taskMemory,
           workspaceState: agentState.workspaceState,
         }
@@ -1003,6 +1011,7 @@ type ExecuteToolCallsArrayParams = Omit<
   agentState: AgentState
   addProgrammaticToolResultContext?: (message: Message) => void
   onCompactionOutcome?: (outcome: RuntimeSemanticCompactionOutcome) => void
+  onSettledProgrammaticTranscript?: (messages: ToolMessage[]) => void
   onResponseChunk: (chunk: string | PrintModeEvent) => void
   // P2-T2: real step index from runProgrammaticStep's params (both internal
   // call sites spread {...params}, so the parent value flows through).
@@ -1205,6 +1214,10 @@ async function executeSingleToolCallInner(
 
   agentState.messageHistory = [...agentState.messageHistory]
   agentState.messageHistory.push(...toolResultsToAddToMessageHistory)
+  if (toolResultsToAddToMessageHistory.length && params.onSettledProgrammaticTranscript) {
+    try { params.onSettledProgrammaticTranscript(toolResultsToAddToMessageHistory) }
+    catch { params.logger.warn('Could not retain settled programmatic tool results') }
+  }
 
   // Only this invocation can supply its generator result.
   const latestToolResult = toolResults.slice(firstInvocationResult)

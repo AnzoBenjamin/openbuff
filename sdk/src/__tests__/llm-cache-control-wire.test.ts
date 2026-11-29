@@ -18,6 +18,7 @@ import { getEffectiveAgentToolNames } from '@codebuff/agent-runtime/util/agent-t
 
 import {
   assistantMessage,
+  jsonToolResult,
   systemMessage,
   userMessage,
 } from '@codebuff/common/util/messages'
@@ -28,11 +29,8 @@ import { createBase2 } from '../../../agents/base2/base2'
 import { OpenbuffClient } from '../client'
 import * as llm from '../impl/llm'
 import { withToolsCacheBreakpoint } from '../impl/llm'
-import { getModelForRequest } from '../impl/model-provider'
 import {
   OPENBUFF_PROVIDER_PRESETS,
-  providerConfigFileSchema,
-  resolveConfiguredProviderModelMetadata,
 } from '../provider-config'
 import {
   providerContextFor,
@@ -71,6 +69,8 @@ async function runStream(params: {
   deps: LlmHostDeps
   messages: Message[]
   model?: string
+  runId?: string
+  requestScope?: 'root' | 'subagent'
   tools?: ToolSet
   cacheControlToolBreakpoint?: string
   onUsage?: (usage: {
@@ -82,7 +82,8 @@ async function runStream(params: {
   const chunks: unknown[] = []
   for await (const chunk of llm.promptAiSdkStream(
     {
-      apiKey: 'fixture-key', runId: 'n01', clientSessionId: 'n01', fingerprintId: 'n01', userInputId: 'n01',
+      apiKey: 'fixture-key', runId: params.runId ?? 'n01', requestScope: params.requestScope,
+      clientSessionId: 'n01', fingerprintId: 'n01', userInputId: 'n01',
       userId: undefined, agentId: 'fixture', model: params.model,
       messages: params.messages,
       tools: params.tools ?? tools,
@@ -125,44 +126,33 @@ async function base2ProviderTools(template: ReturnType<typeof createBase2>) {
   })
 }
 
-/** The shipped OpenRouter preset, parsed exactly as a user config would be. */
-const openRouterPreset = {
-  sourceFilePaths: [],
-  config: providerConfigFileSchema.parse(OPENBUFF_PROVIDER_PRESETS.openrouter.config),
-}
-
-/**
- * The OpenRouter preset points at https://openrouter.ai. The fake server
- * stands in for it: the model is built by the real `getModelForRequest` for a
- * local `openrouter` provider, and the compatibility is the one the real
- * preset route resolves to.
- */
+/** Exercise the canonical route and its real serializer, but intercept every fetch. */
 function openRouterDeps(
   baseURL: string,
   defaultModel = 'openrouter/anthropic/claude-sonnet-4.5',
 ): LlmHostDeps {
-  const providerContext = contextFor({
+  const localFetch = globalThis.fetch
+  const fetchMock = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = new URL(input instanceof Request ? input.url : input)
+      if (target.origin !== 'https://openrouter.ai' || target.pathname !== '/api/v1/chat/completions') {
+        throw new Error('Unexpected provider in OpenRouter fixture')
+      }
+      return localFetch(`${baseURL}${target.pathname}${target.search}`, init)
+    },
+    { preconnect: localFetch.preconnect },
+  ))
+  cleanups.push(() => fetchMock.mockRestore())
+  return { providerContext: contextFor({
     defaultModel,
     providers: {
       openrouter: {
         type: 'openai-compatible',
-        baseURL: `${baseURL}/api/v1`,
+        baseURL: 'https://openrouter.ai/api/v1',
         models: OPENBUFF_PROVIDER_PRESETS.openrouter.config.providers.openrouter.models,
       },
     },
-  })
-  return {
-    providerContext,
-    getModel: async (params) => {
-      const built = await getModelForRequest(params)
-      const presetRoute = resolveConfiguredProviderModelMetadata({
-        model: built.effectiveModel,
-        loadedConfig: openRouterPreset,
-      })
-      if (!presetRoute) throw new Error(`preset has no route for ${built.effectiveModel}`)
-      return { ...built, compatibility: presetRoute.compatibility }
-    },
-  }
+  }) }
 }
 
 describe('N01: streaming request carries prompt-cache markers', () => {
@@ -222,6 +212,30 @@ describe('N01: streaming request carries prompt-cache markers', () => {
     const lastUser = messages.at(-1) as { role: string; content: Array<Record<string, unknown>> }
     expect(lastUser.role).toBe('user')
     expect(lastUser.content.at(-1)?.cache_control).toEqual({ type: 'ephemeral' })
+  })
+
+  test('OpenRouter Claude keeps prior user and assistant blocks identical after the marker moves', async () => {
+    server = startFakeLlmServer()
+    const deps = openRouterDeps(server.baseURL)
+    const history: Message[] = [
+      systemMessage(`You are a coding agent. ${big}`),
+      userMessage({ content: [{ type: 'text', text: 'First' }, { type: 'text', text: 'Second' }], tags: ['USER_PROMPT'] }),
+    ]
+    await runStream({ deps, messages: history })
+    await runStream({ deps, messages: [...history, assistantMessage([
+      { type: 'text', text: 'Reply part one' }, { type: 'text', text: 'Reply part two' },
+    ])] })
+    await runStream({ deps, messages: [...history, assistantMessage([
+      { type: 'text', text: 'Reply part one' }, { type: 'text', text: 'Reply part two' },
+    ]), userMessage('Next request')] })
+    const requests = server.requests.map(({ body }) => body.messages as Array<{ role: string; content: Array<{ text: string; cache_control?: unknown }> }>)
+    expect(requests).toHaveLength(3)
+    expect(requests[0]![1]!.content.at(-1)?.cache_control).toEqual({ type: 'ephemeral' })
+    expect(requests[1]![1]!.content.map(({ text }) => text)).toEqual(['First', 'Second'])
+    expect(requests[1]![2]!.content.map(({ text }) => text)).toEqual(['Reply part one', 'Reply part two'])
+    expect(requests[1]![2]!.content.at(-1)?.cache_control).toEqual({ type: 'ephemeral' })
+    expect(requests[2]![2]!.content.map(({ text }) => text)).toEqual(['Reply part one', 'Reply part two'])
+    expect(requests[2]![2]!.content.some((part) => part.cache_control)).toBe(false)
   })
 
   test('OpenRouter marks the shared base2 plan/execute tool prefix', async () => {
@@ -355,6 +369,71 @@ describe('N01: streaming request carries prompt-cache markers', () => {
       expect(usage.cachedInputTokens).toBeGreaterThan(0)
       expect(usage.cacheUsageComplete).toBe(true)
     }
+  })
+
+  test.each([
+    { growth: 18, parallel: false, bridge: false },
+    { growth: 20, parallel: false, bridge: true },
+    { growth: 22, parallel: true, bridge: false },
+  ])('reuses durable history over a native tool exchange ($growth blocks, parallel=$parallel)', async ({ growth, parallel, bridge }) => {
+    server = startFakeLlmServer()
+    const providerContext = contextFor({
+      defaultModel: 'fakeanth/claude-fake',
+      providers: { fakeanth: { type: 'anthropic-compatible', baseURL: server.baseURL, models: ['claude-fake'] } },
+    })
+    const deps: LlmHostDeps = { providerContext, promptCacheSessionId: crypto.randomUUID() }
+    const history: Message[] = [
+      systemMessage('Unchanging policy.'),
+      userMessage({ content: `Earlier retained user request ${big}`, tags: ['USER_PROMPT'] }),
+    ]
+    const ephemeral = (text: string) => userMessage({ content: text, tags: ['STEP_PROMPT'], timeToLive: 'agentStep' })
+    await runStream({ deps, runId: 'old-root-turn', requestScope: 'root', messages: [...history, ephemeral('Expired call instructions')] })
+
+    const ids = Array.from({ length: growth / 2 }, (_, index) => `read-${index}`)
+    const calls = ids.map((toolCallId) => ({
+      type: 'tool-call' as const, toolCallId, toolName: 'read_files', input: { paths: [`${toolCallId}.ts`] },
+    }))
+    const results = ids.map((toolCallId): Message => ({
+      role: 'tool', toolCallId, toolName: 'read_files', content: jsonToolResult({ text: 'Settled result' }),
+    }))
+    if (parallel) history.push(assistantMessage(calls), ...results)
+    else for (const [index, call] of calls.entries()) history.push(assistantMessage(call), results[index]!)
+    await runStream({ deps, runId: 'new-root-turn', requestScope: 'root', messages: [...history, ephemeral('New call instructions')] })
+    const historyParts = (request: CapturedRequest) => (request.body.messages as Array<{ content: Array<Record<string, unknown>> }>).flatMap((message) => message.content)
+    const first = historyParts(server.requests[0]!)
+    const second = historyParts(server.requests[1]!)
+    expect(first[0]?.cache_control).toEqual({ type: 'ephemeral' })
+    expect(first.at(-1)?.cache_control).toBeUndefined()
+    expect(second[growth]).toMatchObject({ type: 'tool_result', cache_control: { type: 'ephemeral' } })
+    expect(second.at(-1)?.cache_control).toBeUndefined()
+    expect(second[0]?.cache_control).toEqual(bridge ? { type: 'ephemeral' } : undefined)
+    expect(count(server.requests[1]!.text)).toBeLessThanOrEqual(4)
+    expect(server.cacheReads[1]).toBeGreaterThan(big.length / 4)
+  })
+
+  test('re-marks the earlier OpenRouter Claude text block across a large paired tool exchange', async () => {
+    server = startFakeLlmServer()
+    const deps = { ...openRouterDeps(server.baseURL), promptCacheSessionId: crypto.randomUUID() }
+    const history: Message[] = [
+      systemMessage('Stable policy.'),
+      userMessage({ content: [{ type: 'text', text: big }, { type: 'text', text: 'End of original task.' }], tags: ['USER_PROMPT'] }),
+    ]
+    await runStream({ deps, messages: history })
+    const ids = Array.from({ length: 11 }, (_, index) => `router-read-${index}`)
+    history.push(assistantMessage(ids.map((toolCallId) => ({ type: 'tool-call', toolCallId, toolName: 'read_files', input: { paths: [`${toolCallId}.ts`] } }))))
+    for (const toolCallId of ids) history.push({ role: 'tool', toolCallId, toolName: 'read_files', content: jsonToolResult({ text: 'Settled result' }) })
+    history.push(userMessage({ content: 'Continue with the review.', tags: ['USER_PROMPT'] }))
+    await runStream({ deps, messages: [...history, userMessage({ content: 'Ephemeral instructions', timeToLive: 'agentStep' })] })
+
+    const messages = server.requests[1]!.body.messages as Array<{ role: string; content: unknown; tool_call_id?: string; cache_control?: unknown }>
+    expect(messages[1]!.content).toEqual([
+      { type: 'text', text: big },
+      { type: 'text', text: 'End of original task.', cache_control: { type: 'ephemeral' } },
+    ])
+    expect(messages.filter(({ role }) => role === 'tool').map(({ tool_call_id, content, cache_control }) => [tool_call_id, typeof content, cache_control])).toEqual(ids.map((id) => [id, 'string', undefined]))
+    expect(messages.at(-2)!.content).toEqual([{ type: 'text', text: 'Continue with the review.', cache_control: { type: 'ephemeral' } }])
+    expect(messages.at(-1)!.content).toEqual([{ type: 'text', text: 'Ephemeral instructions' }])
+    expect(count(server.requests[1]!.text)).toBeLessThanOrEqual(4)
   })
 
   test('changing the system prompt (plan -> execute) keeps the cached tool prefix', async () => {

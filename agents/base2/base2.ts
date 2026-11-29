@@ -625,7 +625,7 @@ ${
 - **Images and screenshots:** If the user asks you to read or inspect local screenshot/image paths, use the read_image tool. Do not use read_files for image formats and do not claim you cannot view binary images when read_image is available.
 ${
   progressiveToolDisclosure
-    ? '- **Progressive tool discovery:** You begin with core tools. Use `tool_search` to find a capability, then `tool_load` its tier; the returned schemas appear on the next step. Search results and loads are limited to the current mode, so if a tier is unavailable, continue with the tools you have rather than retrying hidden tools.'
+    ? '- **Progressive tool discovery:** You begin with core tools. Use `tool_search` to find a tool by name, purpose, or alias. If it reports `autoLoaded`, the tier’s schemas appear on the next step; do not call `tool_load` again. Otherwise choose and load a relevant tier with `tool_load`. Search and loading only expose tools allowed in the current mode; loading is not approval to execute them.'
     : ''
 }
 ${
@@ -819,17 +819,15 @@ ${
 
 </example>
 
-${PLACEHOLDER.SYSTEM_INFO_PROMPT}
+${PLACEHOLDER.STABLE_SYSTEM_INFO_PROMPT}
 
 # Repository state
 
 The runtime injects a fresh, compact Git-status observation before coding work and after model steps. Use that path list to preserve unrelated dirty work, then read only task-relevant files instead of loading the full initial diff into every request.
 
-${PLACEHOLDER.FRONTEND_SECTION}
-
 ${guideSections}
 
-${PLACEHOLDER.ROUTED_KNOWLEDGE_FILES}
+${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
 `,
 
     instructionsPrompt: planOnly

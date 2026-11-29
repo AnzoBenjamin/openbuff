@@ -4,6 +4,8 @@ import {
   isContextArchiveBodyPointer,
 } from '@codebuff/common/util/context-archive-body'
 import { getInitialAgentState } from '@codebuff/common/types/session-state'
+import { conversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import { sanitizeForChatPersistence } from '../payload-sanitizer'
 import {
   normalizePersistedArchive,
   projectCommittedArchive,
@@ -86,6 +88,42 @@ describe('B13 persistence projection', () => {
     )
     expect(main.compactionArchive![0].provenance![0].kind).toBe('pointer')
   })
+  it('keeps typed conversation lineage after sanitizing and only publishes visible, bounded excerpts on receipt', () => {
+    const state = fixture()
+    const main = state.sessionState!.mainAgentState
+    const snapshot = main.compactionArchive![0]
+    const selector = { role: 'assistant', messageId: 'd'.repeat(64) } as const
+    const visible = `visiblepreview ${'x'.repeat(5000)}\nprivatefulltail`
+    const body = createContextArchiveBody(visible)
+    snapshot.messages.push({
+      role: 'assistant',
+      content: [
+        { type: 'text', text: visible },
+        { type: 'reasoning', text: 'reasoningnotvisible' },
+        { type: 'tool-call', toolCallId: 'nested', toolName: 'tool', input: { accessToken: 'secretvalue' } },
+      ],
+    })
+    snapshot.provenance!.push({ kind: 'original', step: 8, sourceRunId: 'source', capturedAt: 100, toolCallId: conversationArchiveKey(selector), message: selector, body })
+    main.contextArchiveBodies![body.bodyId] = body
+    const sanitized = sanitizeForChatPersistence(state)
+    normalizePersistedArchive(sanitized)
+    const clean = sanitized.sessionState!.mainAgentState
+    expect(clean.compactionArchive![0].provenance![1]).toMatchObject({ kind: 'original', message: selector, body: { sha256: body.sha256 } })
+    expect(JSON.stringify(clean.compactionArchive)).not.toContain('secretvalue')
+    projectCommittedArchive(sanitized, {
+      persisted: 1, skipped: 0, status: 'ok',
+      retention: { schemaVersion: 1, status: 'ok', mode: 'rolling', logicalBytes: 1000, retainedSnapshots: 1, retainedBodies: 2, droppedSnapshots: 0, expiredSnapshots: 0 },
+    })
+    expect(clean.contextArchiveBodies).toBeUndefined()
+    expect(clean.compactionArchive![0].provenance![1]).toMatchObject({ kind: 'excerpt', toolCallId: conversationArchiveKey(selector), message: selector, body: { sha256: body.sha256 } })
+    const projected = clean.compactionArchive![0].messages[1]
+    expect(projected.role).toBe('assistant')
+    expect(projected.content).toEqual([{ type: 'text', text: visible.slice(0, 4000) }])
+    expect(JSON.stringify(clean.compactionArchive)).not.toContain('privatefulltail')
+    expect(JSON.stringify(clean.compactionArchive)).not.toContain('reasoningnotvisible')
+    expect(snapshot.messages[1].content).toHaveLength(3)
+  })
+
   it('failed, incomplete or unconfirmed storage keeps bounded inline originals, not dangling refs', () => {
     for (const outcome of [
       undefined,

@@ -144,6 +144,20 @@ export type EffectiveContextLimits = {
   statusWindowTokens: number
 }
 
+/** Explicit caps and bounded repairs may tighten, but never widen, the parent policy. */
+export function capSemanticCompactionBudget(
+  budget: SemanticCompactionBudget,
+  limit: number | undefined,
+): SemanticCompactionBudget {
+  if (limit === undefined || !Number.isFinite(limit) || limit <= 0 || limit >= budget.triggerBudgetTokens) return budget
+  const triggerBudgetTokens = Math.max(1, Math.floor(limit))
+  return {
+    ...budget,
+    triggerBudgetTokens,
+    targetBudgetTokens: Math.max(1, Math.min(budget.targetBudgetTokens, Math.floor(triggerBudgetTokens * 0.6))),
+  }
+}
+
 /**
  * Resolve the live per-model limits used by runtime trimming and telemetry.
  * Call this whenever the active routed model changes; do not cache the result
@@ -548,16 +562,14 @@ export function getSemanticRearmBudgetTokens(
   return Math.max(1, Math.min(Math.max(base, targetFloor), triggerCap))
 }
 
-/**
- * Token floor at which the free deterministic tool-result evictor runs.
- * Returns 0 for an unknown window: eviction is skipped rather than guessed,
- * because its whole value is being strictly cheaper than the alternatives.
- */
+/** Run the recallable eviction pass before the effective (hysteresis-adjusted) semantic trigger. */
 export function getSemanticEvictionFloorTokens(
   contextWindowTokens: number | undefined,
+  maxContextLength?: number,
 ): number {
-  if (!isUsableContextWindow(contextWindowTokens)) {
-    return 0
-  }
-  return Math.floor(contextWindowTokens * SEMANTIC_EVICTION_FRACTION)
+  const knownWindow = isUsableContextWindow(contextWindowTokens)
+  if (!knownWindow && !(typeof maxContextLength === 'number' && Number.isFinite(maxContextLength) && maxContextLength > 0)) return 0
+  const trigger = capSemanticCompactionBudget(getSemanticCompactionBudget(contextWindowTokens), maxContextLength).triggerBudgetTokens
+  const conventional = knownWindow ? Math.floor(contextWindowTokens * SEMANTIC_EVICTION_FRACTION) : trigger
+  return Math.max(1, Math.min(conventional, Math.floor(trigger * 0.9), trigger - 1_001))
 }

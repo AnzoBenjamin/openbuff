@@ -25,7 +25,8 @@ export const servedConversationSchema = z.strictObject({
   messages: z
     .array(
       z.strictObject({
-        role: z.enum(['user', 'assistant', 'evidence']),
+        // Compacted summaries are historical evidence, not live prompts.
+        role: z.enum(['user', 'assistant', 'evidence', 'compacted-summary']),
         text: z.string().min(1).max(SERVED_CONVERSATION_MAX_TEXT),
       }),
     )

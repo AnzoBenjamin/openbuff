@@ -938,13 +938,13 @@ describe('convertCbToModelMessages', () => {
         includeCacheControl: true,
       })
 
-      // Cache control is on content parts of the assistant message (result[2])
+      // A USER_PROMPT is durable, so the marker is on its text, not the previous reply.
       if (
-        typeof result[2].content !== 'string' &&
-        result[2].content.length > 0
+        typeof result[3].content !== 'string' &&
+        result[3].content.length > 0
       ) {
-        const lastContentPart = result[2].content[
-          result[2].content.length - 1
+        const lastContentPart = result[3].content[
+          result[3].content.length - 1
         ] as { providerOptions?: Record<string, ProviderWithCacheControl> }
         expect(
           lastContentPart.providerOptions?.anthropic?.cache_control,
@@ -971,15 +971,15 @@ describe('convertCbToModelMessages', () => {
       expect(result[0].providerOptions).toBeUndefined()
     })
 
-    test('should add cache control before USER_PROMPT tag', () => {
+    test('marks the last stable part before a turn-scoped message', () => {
       const messages: Message[] = [
         systemMessage('System'),
         userMessage('Context'),
         assistantMessage('Response'),
         userMessage('More context'),
         userMessage({
-          content: 'User prompt',
-          tags: ['USER_PROMPT'],
+          content: 'Transient turn instructions',
+          timeToLive: 'userPrompt',
         }),
       ]
 
@@ -988,7 +988,7 @@ describe('convertCbToModelMessages', () => {
         includeCacheControl: true,
       })
 
-      // Cache control should be on content part before USER_PROMPT
+      // The turn-scoped instructions are not a reusable prefix across turns.
       expect(result).toEqual([
         expect.objectContaining({ role: 'system' }),
         expect.objectContaining({ role: 'user' }),
@@ -1070,65 +1070,20 @@ describe('convertCbToModelMessages', () => {
       }
     })
 
-    // M2: stable-history boundary anchor. With a USER_PROMPT tag, the message
-    // before it (stable history) gets cache control, plus system + tail.
-    test('M2: stable-history anchor before earliest live-prompt tag + system + tail', () => {
+    test('marks the current durable user prompt, not the first USER_PROMPT or the temporary tail', () => {
       const messages: Message[] = [
         systemMessage('System'),
-        userMessage('Context'),
+        userMessage({ content: 'Earlier request', tags: ['USER_PROMPT'] }),
         assistantMessage('Response'),
-        userMessage('More context'),
-        userMessage({ content: 'User prompt', tags: ['USER_PROMPT'] }),
+        userMessage({ content: 'Current request', tags: ['USER_PROMPT'] }),
+        userMessage({ content: 'Temporary memory', timeToLive: 'agentStep' }),
+        userMessage({ content: 'Temporary step', tags: ['STEP_PROMPT'] }),
       ]
-
-      const result = convertCbToModelMessages({
-        messages,
-        includeCacheControl: true,
-      })
-
-      // System (index 0): cache control
-      expect(result[0].providerOptions).toEqual(
-        expect.objectContaining({
-          openaiCompatible: { cache_control: { type: 'ephemeral' } },
-        }),
-      )
-
-      // Stable-history boundary (index 3, 'More context'): cache control
-      expect(result[3]).toEqual(
-        expect.objectContaining({
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: 'More context',
-              providerOptions: expect.objectContaining({
-                openaiCompatible: { cache_control: { type: 'ephemeral' } },
-              }),
-            },
-          ],
-        }),
-      )
-
-      // Tail (index 4, 'User prompt'): cache control
-      expect(result[4]).toEqual(
-        expect.objectContaining({
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: 'User prompt',
-              providerOptions: expect.objectContaining({
-                openaiCompatible: { cache_control: { type: 'ephemeral' } },
-              }),
-            },
-          ],
-        }),
-      )
+      expect(pipelineAnchoredIndices(messages)).toEqual([0, 3])
     })
 
-    // M2: earliest live-prompt wins. If both STEP_PROMPT and USER_PROMPT
-    // exist, the stable-history anchor goes before the earliest one.
-    test('M2: earliest live-prompt tag wins for stable-history boundary', () => {
+    // A transient block bounds everything after it, including durable prompts.
+    test('stops the stable prefix before the first temporary step', () => {
       const messages: Message[] = [
         systemMessage('System'),
         userMessage('Context'),
@@ -1289,30 +1244,19 @@ describe('convertCbToModelMessages', () => {
     // M2 telemetry: getCacheAnchorSummary returns per-anchor metadata without
     // modifying messages. Used by cache-debug snapshots to detect anchor churn.
     describe('getCacheAnchorSummary (M2 telemetry)', () => {
-      it('returns system + stable-history + tail anchors with content hashes', () => {
+      it('returns system and durable history anchors with content hashes', () => {
         const messages: Message[] = [
           systemMessage('System'),
           userMessage('Context'),
           assistantMessage('Response'),
           userMessage('More context'),
-          userMessage({ content: 'User prompt', tags: ['USER_PROMPT'] }),
+          userMessage({ content: 'Step prompt', tags: ['STEP_PROMPT'] }),
         ]
-
         const anchors = getCacheAnchorSummary(messages)
-
-        expect(anchors).toHaveLength(3)
-        expect(anchors.map((a) => a.type)).toEqual([
-          'system',
-          'stable-history',
-          'tail',
+        expect(anchors.map(({ type, index }) => [type, index])).toEqual([
+          ['system', 0], ['stable-history', 3],
         ])
-        // system anchor at index 0
-        expect(anchors[0].index).toBe(0)
         expect(anchors[0].contentHash).toMatch(/^[0-9a-f]{8}$/)
-        // stable-history anchor before USER_PROMPT (index 3)
-        expect(anchors[1].index).toBe(3)
-        // tail anchor at last index (4)
-        expect(anchors[2].index).toBe(4)
         // each anchor has a reason string
         for (const anchor of anchors) {
           expect(anchor.reason).toBeTruthy()
@@ -1367,14 +1311,10 @@ describe('convertCbToModelMessages', () => {
 
         const anchors = getCacheAnchorSummary(messages)
 
-        // The unanswered assistant message is dropped, so the stable-history
-        // boundary and tail shift down one index versus the pre-strip array.
-        expect(anchors.map((a) => a.type)).toEqual([
-          'system',
-          'stable-history',
-          'tail',
-        ])
-        expect(anchors.map((a) => a.index)).toEqual([0, 2, 3])
+        // The unanswered assistant message is dropped, so the real tail
+        // moves one index earlier than in the pre-repair array.
+        expect(anchors.map((a) => a.type)).toEqual(['system', 'tail'])
+        expect(anchors.map((a) => a.index)).toEqual([0, 3])
         expect(anchors.map((a) => a.index)).toEqual(
           pipelineAnchoredIndices(messages),
         )
@@ -1399,13 +1339,13 @@ describe('convertCbToModelMessages', () => {
               },
             ],
           }),
-          userMessage({ content: 'User prompt', tags: ['USER_PROMPT'] }),
+          userMessage({ content: 'Step prompt', tags: ['STEP_PROMPT'] }),
         ]
         const before = cloneDeep(messages)
 
         const anchors = getCacheAnchorSummary(messages)
 
-        expect(anchors.map((a) => a.index)).toEqual([0, 1, 2])
+        expect(anchors.map((a) => a.index)).toEqual([0, 1])
         expect(anchors.map((a) => a.index)).toEqual(
           pipelineAnchoredIndices(messages),
         )
@@ -1413,7 +1353,7 @@ describe('convertCbToModelMessages', () => {
         const postStrip = getCacheAnchorSummary([
           systemMessage('System'),
           assistantMessage('Here is my plan'),
-          userMessage({ content: 'User prompt', tags: ['USER_PROMPT'] }),
+          userMessage({ content: 'Step prompt', tags: ['STEP_PROMPT'] }),
         ])
         expect(anchors[1].index).toBe(postStrip[1].index)
         expect(anchors[1].contentHash).toBe(postStrip[1].contentHash)
@@ -1428,7 +1368,7 @@ describe('convertCbToModelMessages', () => {
           { type: 'text', text: 'Context' },
           { type: 'file', data: 'base64', mediaType: 'image/png' },
         ]),
-        userMessage({ content: 'Next', tags: ['USER_PROMPT'] }),
+        userMessage({ content: 'Next', tags: ['STEP_PROMPT'] }),
       ]
 
       const result = convertCbToModelMessages({
@@ -1472,7 +1412,7 @@ describe('convertCbToModelMessages', () => {
           { type: 'text', text: 'Longer text' },
           { type: 'text', text: 'X' }, // Short
         ]),
-        userMessage({ content: 'Next', tags: ['USER_PROMPT'] }),
+        userMessage({ content: 'Next', tags: ['STEP_PROMPT'] }),
       ]
 
       const result = convertCbToModelMessages({

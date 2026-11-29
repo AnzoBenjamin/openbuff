@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Database } from 'bun:sqlite'
 import { getInitialAgentState } from '@codebuff/common/types/session-state'
+import { createContextArchiveBody } from '@codebuff/common/util/context-archive-body'
+import { conversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import type { ContextArchiveSnapshot } from '@codebuff/common/types/context-archive'
 import {
   archiveEvictedToolResults,
   archivePreCompaction,
@@ -133,6 +136,156 @@ describe('B13 normalized original archive policy', () => {
     ).toBe(0)
     database.close()
   })
+  it('reopens typed user and assistant originals, checks membership, and searches legacy excerpts honestly', async () => {
+    const now = Date.now()
+    const { root, repository } = await open()
+    const selector = { role: 'user', messageId: 'a'.repeat(64) } as const
+    const reply = { role: 'assistant', messageId: 'b'.repeat(64) } as const
+    const promptHead = `promptpreview ${'🙂'.repeat(2500)}`
+    const promptTail = 'user-tail-anchor référence-ocean'
+    const promptBody = createContextArchiveBody(`${promptHead}\n${promptTail}`)
+    const replyBody = createContextArchiveBody(`replypreview ${'y'.repeat(5000)}\nassistant-tail-anchor`)
+    const snapshot: ContextArchiveSnapshot = {
+      runId: 'transcript',
+      archivedAt: now,
+      action: 'semantic_compaction',
+      keepRecentSteps: 0,
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: promptHead }, { type: 'text', text: promptTail }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'replypreview' }] },
+        { role: 'assistant', content: [{ type: 'text', text: 'legacy assistant excerpt' }, { type: 'reasoning', text: 'privateanalysismarker' }] },
+      ],
+      provenance: [
+        { kind: 'original', step: 1, sourceRunId: 'transcript', capturedAt: now, toolCallId: conversationArchiveKey(selector), message: selector, body: promptBody },
+        { kind: 'excerpt', step: 2, sourceRunId: 'transcript', capturedAt: now, toolCallId: conversationArchiveKey(reply), message: reply, body: replyBody },
+        { kind: 'unknown', step: 3 },
+      ],
+    }
+    const request = {
+      runId: 'transcript',
+      snapshots: [snapshot],
+      bodies: { [promptBody.bodyId]: promptBody, [replyBody.bodyId]: replyBody },
+    }
+    expect(await repository.persistContextArchiveSnapshots(request)).toMatchObject({
+      persisted: 1, skipped: 0, retention: { retainedBodies: 2 },
+    })
+    await repository.close()
+    const reopened = (await open({}, root)).repository
+    const { snapshots } = await reopened.loadContextArchiveSnapshots({ runId: 'transcript' })
+    expect(snapshots[0].messages.map(({ role }) => role)).toEqual(['user', 'assistant', 'assistant'])
+    expect(snapshots[0].provenance![0]).toMatchObject({ kind: 'excerpt', message: selector })
+    expect(snapshots[0].provenance![1]).toMatchObject({ kind: 'excerpt', message: reply })
+    expect(JSON.stringify(snapshots)).not.toContain('user-tail-anchor')
+    for (const [message, body, step] of [[selector, promptBody, 1], [reply, replyBody, 2]] as const) {
+      const toolCallId = conversationArchiveKey(message)
+      let offsetBytes = 0
+      let recovered = ''
+      while (true) {
+        const page = await reopened.readContextArchiveBodyPage({ toolCallId, sourceRunId: 'transcript', expectedSha256: body.sha256, maxBytes: 4096, offsetBytes })
+        expect(page).toMatchObject({ status: 'ok', runId: 'transcript', step, toolName: `@openbuff/transcript:${message.role}`, toolCallId, message, sha256: body.sha256, utf8Bytes: body.utf8Bytes })
+        if (page.status !== 'ok') throw new Error(JSON.stringify(page))
+        recovered += page.text
+        if (page.nextOffset === null) break
+        expect(page.nextOffset).toBeGreaterThan(offsetBytes)
+        offsetBytes = page.nextOffset
+      }
+      expect(recovered).toBe(body.text)
+    }
+    const unscoped = await reopened.searchContextArchive({ query: 'assistant-tail-anchor' })
+    expect(unscoped.matches).toMatchObject([
+      { role: 'assistant', message: reply, body: { sha256: replyBody.sha256 } },
+    ])
+    expect(unscoped.matches[0]?.matchOffsetBytes).toBeUndefined()
+    const scoped = await reopened.searchContextArchive({
+      query: 'Find RÉFÉRENCE-ocean please',
+      sourceRunIds: ['transcript'],
+    })
+    expect(scoped.matches).toHaveLength(1)
+    const [match] = scoped.matches
+    expect(match).toMatchObject({
+      runId: 'transcript',
+      toolCallId: conversationArchiveKey(selector),
+      role: 'user',
+      message: selector,
+      body: { sha256: promptBody.sha256 },
+    })
+    expect(match.matchOffsetBytes).toBeGreaterThan(4096)
+    expect(await reopened.readContextArchiveBodyPage({
+      sourceRunId: match.runId,
+      toolCallId: match.toolCallId,
+      expectedSha256: match.body?.sha256,
+      offsetBytes: match.matchOffsetBytes,
+      maxBytes: 640,
+    })).toMatchObject({
+      status: 'ok',
+      startByte: match.matchOffsetBytes,
+      text: expect.stringContaining('référence-ocean'),
+    })
+    const legacy = (await reopened.searchContextArchive({ query: 'legacy assistant excerpt' })).matches
+    expect(legacy).toMatchObject([{ role: 'assistant', snippet: 'legacy assistant excerpt' }])
+    expect(legacy[0].body).toBeUndefined()
+    const scopedLegacy = (await reopened.searchContextArchive({
+      query: 'legacy excerpt', sourceRunIds: ['transcript'],
+    })).matches
+    expect(scopedLegacy).toMatchObject([{ role: 'assistant', snippet: 'legacy assistant excerpt' }])
+    expect(scopedLegacy[0]?.matchOffsetBytes).toBeUndefined()
+    expect((await reopened.searchContextArchive({ query: 'privateanalysismarker', sourceRunIds: ['transcript'] })).matches).toEqual([])
+
+    // A checked snapshot containing the original is not enough: the original's
+    // membership must point at its specific typed row in that snapshot.
+    const database = new Database(reopened.databasePath)
+    try {
+      database.query('UPDATE context_archive_original_refs SET msg_index=2 WHERE tool_call_id=?').run(conversationArchiveKey(selector))
+      database.exec('DROP TABLE context_archive_fts')
+    } finally {
+      database.close()
+    }
+    expect(await reopened.readContextArchiveBodyPage({ toolCallId: conversationArchiveKey(selector), sourceRunId: 'transcript' })).toMatchObject({ status: 'corrupt' })
+    expect((await reopened.searchContextArchive({ query: 'user-tail-anchor', sourceRunIds: ['transcript'] })).matches).toEqual([])
+    expect(await reopened.searchContextArchive({
+      query: 'legacy excerpt', sourceRunIds: ['transcript'],
+    })).toMatchObject({ status: 'degraded', matches: [{ runId: 'transcript', snippet: 'legacy assistant excerpt' }] })
+    expect((await reopened.searchContextArchive({
+      query: 'legacy excerpt', sourceRunIds: ['other'],
+    })).matches).toEqual([])
+  })
+
+  it('applies exact source scope before the result cap, including copied snapshots', async () => {
+    const now = Date.now(), { repository } = await open()
+    const original = archive('Source_Run%1', now)
+    const republished = { ...original, runId: 'other-snapshot-owner' }
+    // The manifest owner is not the originating run of its tool row.
+    expect(republished.snapshots?.[0].provenance?.[0].sourceRunId).toBe('Source_Run%1')
+    expect(await repository.persistContextArchiveSnapshots(republished)).toMatchObject({ persisted: 1 })
+    for (const id of ['source_run%1', 'Source_Run%10']) {
+      expect(await repository.persistContextArchiveSnapshots(archive(id, now + 1))).toMatchObject({ persisted: 1 })
+    }
+    const query = 'TAIL-000'
+    expect((await repository.searchContextArchive({ query })).matches).toHaveLength(3)
+    expect((await repository.searchContextArchive({ query, limit: 1, sourceRunIds: ['Source_Run%1'] })).matches).toEqual([
+      expect.objectContaining({ runId: 'Source_Run%1', toolCallId: 'result-0', matchOffsetBytes: expect.any(Number) }),
+    ])
+    for (const sourceRunIds of [['other-snapshot-owner'], ['Source_Run%'], ['Source_Run%1 ']]) {
+      expect((await repository.searchContextArchive({ query, sourceRunIds })).matches).toEqual([])
+    }
+    for (const sourceRunIds of [[], [''], [' '], ['Source_Run%1', null], ['\u0000'], Array(17).fill('Source_Run%1')]) {
+      expect(await repository.searchContextArchive({ query, sourceRunIds: sourceRunIds as string[] })).toMatchObject({
+        status: 'unavailable', matches: [], snapshotsSearched: 0,
+      })
+    }
+  })
+
+  it('refuses a tool that claims a reserved transcript identity', async () => {
+    const now = Date.now(), { repository } = await open()
+    const request = archive('collision', now)
+    const snapshot = request.snapshots![0]
+    const message = snapshot.messages[0]
+    if (message.role !== 'tool') throw new Error('Invalid test fixture')
+    message.toolCallId = conversationArchiveKey({ role: 'user', messageId: 'a'.repeat(64) })
+    snapshot.provenance![0].toolCallId = message.toolCallId
+    expect(await repository.persistContextArchiveSnapshots(request)).toMatchObject({ persisted: 0, skipped: 1, status: 'degraded' })
+  })
+
   it('discloses quota cutoff and an old envelope cannot resurrect a removed original', async () => {
     const now = Date.now(),
       { repository } = await open({
@@ -155,6 +308,9 @@ describe('B13 normalized original archive policy', () => {
       ).status,
     ).toBe('expired')
     await repository.persistContextArchiveSnapshots(first)
+    expect(await repository.searchContextArchive({ query: 'TAIL-000', sourceRunIds: ['old'] })).toMatchObject({
+      matches: [], retention: { status: 'cutoff' },
+    })
     expect(
       (
         await repository.readContextArchiveBodyPage({

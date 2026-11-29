@@ -111,15 +111,15 @@ turn just because ordinary mail arrived.
 
 ### Workspace navigation
 
-A plain interactive launch opens the most recent usable saved conversation for
-this worktree, or an empty chat if none is available. It does not send a prompt
-or replay an interrupted turn. Explicit prompts, `--continue`, and `--attach`
-keep their own launch behavior.
+A plain interactive local launch restores the most recent usable conversation
+for this worktree, then opens the **Workspace** panel. Press **Esc** to return
+to the restored conversation (or an empty chat if none was available). Neither
+step sends a prompt or replays an interrupted turn. Explicit prompts,
+`--continue`, and `--attach` keep their own launch behavior.
 
-The default landing view is chat. To open Workspace instead on an idle local
-launch, set `"landingView": "workspace"` in your profile's `settings.json`
-(the Openbuff config directory). Use **F7** or `/workspace` at any time to
-browse saved chats and linked presence without sending a prompt.
+To land directly in chat instead, set `"landingView": "chat"` in your profile's
+`settings.json` (the Openbuff config directory). Use **F7** or `/workspace` at
+any time to browse saved chats and linked presence without sending a prompt.
 
 For an authenticated attachment with durable session support, Workspace shows
 whether the current seat has an active turn or a saved checkpoint. It labels
@@ -561,7 +561,7 @@ provider can declare compatibility behavior:
 ```
 
 - `stripCacheControl`: removes Anthropic/OpenRouter prompt-cache metadata. Defaults to `true` for OpenAI-compatible providers and `false` for `anthropic-compatible` ones. `anthropic/*` models on `openrouter.ai` always send the markers, because OpenRouter forwards them to Anthropic.
-- `stringifyTextContent`: sends text-only user messages as a plain string.
+- `stringifyTextContent`: sends text-only user messages as a plain string. The Claude routes on `openrouter.ai` keep text as ordered content blocks regardless of this setting, so moving a cache marker doesn't change the serialized history. Other compatible routes keep their configured shape.
 - `supportsTools`: set `false` for chat-only providers that reject tool schemas.
 - `supportsRequiredToolChoice`: set `false` for providers that accept tools but reject `tool_choice: "required"`.
 - `supportsStopSequences`: set `true` only for OpenAI-compatible providers that accept the `stop` request field; otherwise Openbuff enforces stop sequences locally.

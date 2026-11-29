@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'bun:test'
+import { archivedVisibleMessageText, conversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import { handleRecallContext } from '../../tools/handlers/tool/recall-context'
+import { protectActiveRequest } from '../active-compaction-context'
 import { getInitialAgentState } from '@codebuff/common/types/session-state'
 import type {
   Message,
@@ -28,6 +31,49 @@ const optionsFor = (state: ReturnType<typeof stateFor>, extra = {}) => ({
 })
 
 describe('B13 original result provenance and bounded byte recall', () => {
+  it('captures full user and assistant text and retains the active user outside the snapshot tail', () => {
+    const state = stateFor()
+    const body = 'older question ' + '🦉'.repeat(2_000) + ' exact mid-turn requirement'
+    const reply = 'original reply ' + 'β'.repeat(4_500)
+    archivePreCompaction(state, [
+      { role: 'user', tags: ['USER_PROMPT'], content: [{ type: 'text', text: body }] },
+      ...Array.from({ length: 210 }, (): Message => ({ role: 'assistant', content: [{ type: 'text', text: 'filler' }] })),
+      { role: 'assistant', content: [{ type: 'reasoning', text: 'private scratch' }, { type: 'text', text: reply }] },
+    ], 'semantic_compaction', 0, 100)
+    const snapshot = state.compactionArchive?.at(-1)
+    expect(snapshot?.messages.length).toBeLessThanOrEqual(200)
+    for (const [role, original] of [['user', body], ['assistant', reply]] as const) {
+      const entry = role === 'user' ? snapshot?.provenance?.find((p) => p.message?.role === role) : snapshot?.provenance?.at(-1)
+      expect(entry?.message?.role).toBe(role)
+      const page = recallFromArchiveByToolCallId(state.compactionArchive, conversationArchiveKey(entry!.message!), optionsFor(state, { sourceRunId: state.runId }))
+      expect(page.status).toBe('ok')
+      expect(page.matches[0]?.snippet).toBe(original)
+    }
+  })
+  it('keeps buried requirements and a resolvable typed reference when verbatim active text will not fit', async () => {
+    const state = stateFor()
+    const now = Date.now()
+    const constraint = 'Never change the public idempotency key format.'
+    const text = ['Migrate the client.', 'diagnostic data '.repeat(1200), constraint, 'other data '.repeat(1000)].join('\n')
+    const request: import('@codebuff/common/types/messages/codebuff-message').UserMessage = { role: 'user', tags: ['USER_PROMPT'], content: [{ type: 'text', text }] }
+    archivePreCompaction(state, [request], 'semantic_compaction', 0, now)
+    const protectedRequest = protectActiveRequest(request, state, 2_000)!
+    expect(protectedRequest.tags).toContain('ACTIVE_REQUEST_REFERENCE')
+    const preview = archivedVisibleMessageText(protectedRequest)
+    expect(preview).toContain(constraint)
+    expect(preview.length).toBeLessThan(2200)
+    const locator = JSON.parse(preview.match(/^recall_context: (.+)$/m)![1]!)
+    const recalled = await handleRecallContext({
+      agentState: state,
+      previousToolCallFinished: Promise.resolve(),
+      toolCall: { toolCallId: 'fixture', toolName: 'recall_context', input: { ...locator, maxBytes: 65_536 } },
+    })
+    const match = (recalled.output[0].value as { matches: Array<{ message: unknown; snippet: string; toolCallId?: string }> }).matches[0]!
+    expect(match.message).toEqual(locator.message)
+    expect(match.toolCallId).toBeUndefined()
+    expect(match.snippet).toBe(text)
+  })
+
   it('a later real eviction pointer cannot shadow the original 32 KiB body', () => {
     const text = `RESULT-000\n${'x'.repeat(32_748)}\nTAIL-000`
     expect(Buffer.byteLength(text)).toBe(32_768)

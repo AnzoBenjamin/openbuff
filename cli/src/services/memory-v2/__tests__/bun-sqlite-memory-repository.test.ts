@@ -36,6 +36,8 @@ import {
 } from '../../../../../common/src/types/memory-v2'
 import type { MemoryUsageEntry } from '../../../../../sdk/src/services/memory-v2/types'
 import type { ContextArchiveSnapshot } from '../../../../../common/src/types/context-archive'
+import { createContextArchiveBody } from '@codebuff/common/util/context-archive-body'
+import { conversationArchiveKey } from '@codebuff/common/util/context-archive-message'
 import type {
   Message,
   ToolMessage,
@@ -5320,6 +5322,117 @@ describe('context archive persistence', () => {
         await repository.loadContextArchiveSnapshots({ runId: 'run-1' })
       ).snapshots.map((s) => s.archivedAt),
     ).toEqual([1000])
+  })
+
+  test('settled transcript batches append across flushes and reopen without reconciling either archive kind', async () => {
+    const root = temporaryRepository()
+    const repository = await open(root)
+    const now = Date.now()
+    const runId = 'settled-transcript'
+    const selector = { role: 'user', messageId: 'a'.repeat(64) } as const
+    const toolCallId = conversationArchiveKey(selector)
+    const body = createContextArchiveBody('settledtranscriptneedle')
+    const first = archiveSnapshotFixture({
+      archivedAt: now - 4,
+      action: 'transcript_retention',
+      messages: [{ role: 'user', content: [{ type: 'text', text: body.text }] }],
+      provenance: [{
+        kind: 'original', step: 1, sourceRunId: runId, capturedAt: now - 4,
+        toolCallId, message: selector, body,
+      }],
+    })
+    const second = archiveSnapshotFixture({
+      archivedAt: now - 3,
+      action: 'transcript_retention',
+      messages: [{ role: 'assistant', content: [{ type: 'text', text: 'reply' }] }],
+    })
+    const third = { ...second, archivedAt: now - 2 }
+    const compaction = archiveSnapshotFixture({ archivedAt: now - 6 })
+    const eviction = archiveSnapshotFixture({
+      archivedAt: now - 5,
+      action: 'tool_result_eviction',
+    })
+    const replacement = archiveSnapshotFixture({
+      archivedAt: now - 1,
+      action: 'mechanical_trim',
+    })
+    const flush = (snapshots: ContextArchiveSnapshot[]) =>
+      repository.persistContextArchiveSnapshots({ runId, snapshots })
+    expect(await repository.persistContextArchiveSnapshots({
+      runId,
+      snapshots: [compaction, eviction, first],
+      bodies: { [body.bodyId]: body },
+    })).toMatchObject({ persisted: 3, skipped: 0 })
+    expect(await flush([second])).toMatchObject({ persisted: 1, skipped: 0 })
+    // Replay dedupes and leaves both older batches and the regular snapshots alone.
+    expect(await flush([second])).toMatchObject({ persisted: 1, skipped: 0 })
+    const timestamps = async (repo: BunSQLiteMemoryRepository) =>
+      (await repo.loadContextArchiveSnapshots({ runId })).snapshots.map(
+        ({ archivedAt }) => archivedAt,
+      )
+    expect(await timestamps(repository)).toEqual([
+      second.archivedAt, first.archivedAt, eviction.archivedAt, compaction.archivedAt,
+    ])
+
+    expect(await flush([replacement, third])).toMatchObject({ persisted: 2, skipped: 0 })
+    expect(await flush([replacement])).toMatchObject({ persisted: 1, skipped: 0 })
+    await repository.close()
+    const reopened = await open(root)
+    expect(await timestamps(reopened)).toEqual([
+      replacement.archivedAt, third.archivedAt, second.archivedAt, first.archivedAt,
+    ])
+    const { snapshots } = await reopened.loadContextArchiveSnapshots({ runId })
+    expect(snapshots.map(({ action }) => action)).toEqual([
+      'mechanical_trim', 'transcript_retention', 'transcript_retention', 'transcript_retention',
+    ])
+    expect(snapshots.at(-1)?.provenance?.[0]).toMatchObject({
+      kind: 'excerpt', message: selector, body: { sha256: body.sha256 },
+    })
+    const search = (sourceRunIds: string[]) =>
+      reopened.searchContextArchive({ query: body.text, sourceRunIds })
+    expect((await search(['other-run'])).matches).toEqual([])
+    expect((await search([runId])).matches).toMatchObject([
+      { runId, toolCallId, message: selector, body: { sha256: body.sha256 } },
+    ])
+    expect(await reopened.readContextArchiveBodyPage({
+      sourceRunId: runId, toolCallId, expectedSha256: body.sha256,
+    })).toMatchObject({ status: 'ok', text: body.text })
+  })
+
+  test('hydration loads each archive kind without crowding out older kinds', async () => {
+    const repository = await open(temporaryRepository())
+    const now = Date.now()
+    const runId = 'hydration'
+    const transcriptBatches = Array.from({ length: 50 }, (_, i) =>
+      archiveSnapshotFixture({ archivedAt: now - i, action: 'transcript_retention' }),
+    )
+    const evictionSnapshots = Array.from({ length: 17 }, (_, i) =>
+      archiveSnapshotFixture({ archivedAt: now - 100 - i, action: 'tool_result_eviction' }),
+    )
+    const compactionSnapshots = Array.from({ length: 9 }, (_, i) =>
+      archiveSnapshotFixture({
+        archivedAt: now - 200 - i,
+        action: i % 2 ? 'semantic_compaction' : 'mechanical_trim',
+      }),
+    )
+    const snapshots = [...transcriptBatches, ...evictionSnapshots, ...compactionSnapshots]
+    expect(await repository.persistContextArchiveSnapshots({ runId, snapshots })).toMatchObject({
+      persisted: snapshots.length, skipped: 0,
+    })
+    const peer = archiveSnapshotFixture({ archivedAt: now + 1, action: 'transcript_retention' })
+    expect(await repository.persistContextArchiveSnapshots({
+      runId: 'peer', snapshots: [peer],
+    })).toMatchObject({ persisted: 1, skipped: 0 })
+    const load = async (request: Parameters<typeof repository.loadContextArchiveSnapshots>[0]) =>
+      (await repository.loadContextArchiveSnapshots(request)).snapshots.map(({ archivedAt }) => archivedAt)
+    const times = (values: ContextArchiveSnapshot[]) => values.map(({ archivedAt }) => archivedAt)
+    expect(await load({ runId, limit: 2 })).toEqual(times(transcriptBatches.slice(0, 2)))
+    expect(await load({ runId, perKind: true })).toEqual(times([
+      ...transcriptBatches.slice(0, 24), ...evictionSnapshots.slice(0, 16), ...compactionSnapshots.slice(0, 8),
+    ]))
+    expect(await load({ perKind: true })).toEqual(times([
+      peer, ...transcriptBatches.slice(0, 23), ...evictionSnapshots.slice(0, 16), ...compactionSnapshots.slice(0, 8),
+    ]))
   })
 
   test('search hit through the durable FTS index with provenance and AND semantics', async () => {

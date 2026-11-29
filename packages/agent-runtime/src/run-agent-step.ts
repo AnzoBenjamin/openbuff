@@ -106,6 +106,7 @@ import {
   COMPACTION_NO_PROGRESS_FRACTION,
   DEFAULT_MAX_CONTEXT_TOKENS,
   advanceGovernorIteration,
+  capSemanticCompactionBudget,
   createSemanticCompactionGovernor,
   getEffectiveContextLimits,
   getSemanticCompactionBudget,
@@ -118,12 +119,16 @@ import {
 import {
   deriveProtectedEvictionPaths,
   evictStaleToolResults,
-  EVICTION_KEEP_RECENT_STEPS,
 } from './util/tool-result-eviction'
-import {
-  archiveEvictedToolResults,
-  archivePreCompaction,
-} from './util/context-archive'
+import { archiveSettledTranscript, isHistoryRewriteArchive, stageRecallableToolEviction } from './util/context-archive'
+import type { ContextPlannerMode, ContextInputSource } from '@codebuff/common/types/context-planner'
+import { archivedVisibleMessageText } from '@codebuff/common/util/context-archive-message'
+import { applyTrustedContextInput, restoreActiveContextWork } from './util/context-work'
+import { compileActiveContextWork } from './util/active-context-packet'
+import { planAgentRequestContext } from './util/request-context-planner'
+import { commitArchivedHistoryReplacement } from './util/context-compaction-transaction'
+import type { CompactionEditor, CompactionRewriteObserver, ParentCompactionPermit } from './util/context-compaction-transaction'
+import type { SemanticCompactionBudget } from './util/context-pruning'
 import { maybeRunBackgroundConsolidation } from './util/context-consolidation-runner'
 import { verifyExtractionCoverage } from './util/compaction-verification'
 import {
@@ -145,6 +150,7 @@ import {
   mergeTaskMemoryDraft,
 } from './util/task-memory'
 import { prepareArchiveReferenceContext } from './util/context-archive-context'
+import { prepareCompactionRecovery } from './util/compaction-recovery'
 import {
   compileMemoryV2Context,
   countConceptAdvisoryEntries,
@@ -554,6 +560,12 @@ export const runAgentStep = async (
     prepareLiveSteering?: () => Promise<Message | undefined>
     /** Ephemeral context (workspace snapshot and memory) assembled for this request. */
     memoryContextMessages?: Message[]
+    /** The alternative request-only bands, not the settled transcript. */
+    plannedContextMessages?: Message[]
+    contextPlanBudget?: { maxInputTokens?: number; toolTokens: number; omittedDirectives: number }
+    contextPlannerMode?: ContextPlannerMode
+    onAdmittedContextSteering?: (message: Message) => void
+    onManualCompaction?: CompactionRewriteObserver
     localAgentTemplates: Record<string, AgentTemplate>
 
     prompt: string | undefined
@@ -784,32 +796,47 @@ export const runAgentStep = async (
 
   const liveSteering = await params.prepareLiveSteering?.()
   params.signal.throwIfAborted()
-  const agentMessagesUntruncated = buildArray<Message>(
-    ...expireMessages(
-      liveSteering ? [...agentState.messageHistory, liveSteering] : agentState.messageHistory,
-      'agentStep',
-    ),
-    ...(params.memoryContextMessages ?? []),
-
-    stepPrompt &&
-      userMessage({
-        content: stepPrompt,
-        tags: ['STEP_PROMPT'],
-
-        // James: Deprecate the below, only use tags, which are not prescriptive.
-        timeToLive: 'agentStep' as const,
-        keepDuringTruncation: true,
-      }),
+  const settledHistory = expireMessages(
+    liveSteering ? [...agentState.messageHistory, liveSteering] : agentState.messageHistory,
+    'agentStep',
   )
-
-  agentState.messageHistory = agentMessagesUntruncated
+  const reminder = stepPrompt ? userMessage({ content: stepPrompt, tags: ['STEP_PROMPT'], timeToLive: 'agentStep', keepDuringTruncation: true }) : undefined
+  const requestPlan = planAgentRequestContext({
+    mode: params.contextPlannerMode ?? 'legacy',
+    settled: settledHistory,
+    legacyBands: params.memoryContextMessages ?? [],
+    proposedBands: params.plannedContextMessages,
+    reminder,
+    system,
+    model: agentTemplate.model,
+    toolTokens: params.contextPlanBudget?.toolTokens ?? 0,
+    maxInputTokens: params.contextPlanBudget?.maxInputTokens,
+    omittedDirectives: params.contextPlanBudget?.omittedDirectives,
+  })
+  const requestHistory = requestPlan.messages
+  const separateRequestContext = requestPlan.selected === 'active'
+  agentState.messageHistory = separateRequestContext ? settledHistory : requestHistory
+  if (requestPlan.receipt) {
+    try { onResponseChunk({ type: 'context_plan', receipt: requestPlan.receipt }) }
+    catch { logger.debug('Context-plan observer failed (non-fatal)') }
+  }
+  let steeringRetained = false
+  const retainAdmittedSteering = () => {
+    if (liveSteering && (params.onAdmittedContextSteering || params.onSettledTranscript) && !steeringRetained) {
+      steeringRetained = true
+      try {
+        if (params.onAdmittedContextSteering) params.onAdmittedContextSteering(liveSteering)
+        else params.onSettledTranscript?.([liveSteering])
+      } catch { logger.warn('Could not retain admitted steering') }
+    }
+  }
   const emitted: string[] = []
   const memory = MemoryTurnContextV2Schema.safeParse(agentState.memoryV2Context)
   if (memory.success && memory.data.userInputId === userInputId.slice(0, 128)) {
     const compiled = compileMemoryV2Context(memory.data, {
       emittedObservationIds: emitted,
     })
-    const packed = agentMessagesUntruncated.some(
+    const packed = requestHistory.some(
       (message) =>
         message.tags?.includes('MEMORY_V2_CONTEXT') &&
         message.content.some(
@@ -855,7 +882,7 @@ export const runAgentStep = async (
     stepCreditsUsed += providerCostCents
   }
 
-  const iterationNum = agentState.messageHistory.length
+  const iterationNum = requestHistory.length
   const systemTokens = countTokensJson(system)
 
   let cacheDebugCorrelation:
@@ -879,7 +906,7 @@ export const runAgentStep = async (
           : {},
         messages: messagesWithSystem({
           system,
-          messages: agentState.messageHistory,
+          messages: requestHistory,
         }),
         logger,
         projectRoot: fileContext.projectRoot,
@@ -920,7 +947,7 @@ export const runAgentStep = async (
   // is an additional side-effect layered on top, gated by correlation.
   // P3-T10: set right before each stream call; the usage callback below
   // records it against the provider-reported actual.
-  let preRequestInputTokenEstimate = 0
+  let preRequestInputTokenEstimate = separateRequestContext ? countTokensJson({ system, messages: requestHistory }, model) : 0
   const onCacheDebugUsageReceived = (usage: CacheDebugUsageData) => {
     cacheUsageCallbackCount++
     const cacheDenominator =
@@ -1031,7 +1058,7 @@ export const runAgentStep = async (
         : undefined,
     )
     preRequestInputTokenEstimate = countTokensJson(
-      { system, messages: agentState.messageHistory },
+      { system, messages: requestHistory },
       model,
     )
     const usageCallbacksBeforeRequest = cacheUsageCallbackCount
@@ -1080,12 +1107,12 @@ export const runAgentStep = async (
         n: params.n,
         // This is the runtime request basis, not the final wire body after
         // provider routing/packing, which can have its own diagnostics.
-        input: { system, messages: agentState.messageHistory },
+        input: { system, messages: requestHistory },
       }))
     params.signal.throwIfAborted()
     const result = await promptAiSdk({
       ...params,
-      messages: agentState.messageHistory,
+      messages: requestHistory,
       model,
       n: params.n,
       onCostCalculated,
@@ -1131,6 +1158,7 @@ export const runAgentStep = async (
       }
     }
 
+    retainAdmittedSteering()
     const responsesString = result.value
     let nResponses: string[]
     try {
@@ -1234,7 +1262,7 @@ export const runAgentStep = async (
           model: agentTemplate?.model,
           system,
           n: params.n ?? null,
-          messages: agentState.messageHistory,
+          messages: requestHistory,
         },
       })
     } catch (journalError) {
@@ -1270,7 +1298,7 @@ export const runAgentStep = async (
         : undefined,
     messages: messagesWithSystem({
       system,
-      messages: agentState.messageHistory,
+      messages: requestHistory,
     }),
     onCacheDebugProviderRequestBuilt,
     onCacheDebugUsageReceived,
@@ -1301,7 +1329,11 @@ export const runAgentStep = async (
     agentStepId,
     agentTemplate,
     fullResponse,
-    messages: agentState.messageHistory,
+    messages: requestHistory,
+    commitStreamAttempt: (reason) => {
+      params.commitStreamAttempt?.(reason)
+      retainAdmittedSteering()
+    },
     repoId,
     stream,
     onCostCalculated,
@@ -1439,19 +1471,26 @@ export const runAgentStep = async (
         fallbackSummary: fullResponse,
       }),
     )
-    agentState.taskMemory = commitTaskMemory({
+    const nextMemory = commitTaskMemory({
       current: agentState.taskMemory,
       draft: compactedMemoryDraft,
       expectedRevision: agentState.taskMemory?.revision ?? -1,
       now: clock.now(),
     })
-    agentState.messageHistory = [
-      userMessage({
+    const previousMessages = agentState.messageHistory
+    commitArchivedHistoryReplacement({
+      state: agentState,
+      messages: [userMessage({
         content: withSystemTags(summaryText),
+        tags: ['COMPACTED_CONVERSATION'],
         keepDuringTruncation:
           pinnedBlocks.length > 0 || compactRequest.focus !== undefined,
-      }),
-    ]
+      })],
+      memory: nextMemory,
+      action: 'semantic_compaction',
+      preserveActiveRequestTokens: getSemanticCompactionBudget(agentState.contextWindowTokens).targetBudgetTokens,
+      now: clock.now(),
+    })
     // The retained ledger describes the still-cached system prompt, which is
     // unchanged by compaction (compaction only shrinks messageHistory, which
     // the ledger never records) — so annotate rather than discard it;
@@ -1461,6 +1500,7 @@ export const runAgentStep = async (
         agentState.contextBudgetLedger,
       )
     }
+    params.onManualCompaction?.(previousMessages, agentState)
     logger.debug({ summary: fullResponse }, 'Compacted messages')
   }
 
@@ -1665,10 +1705,17 @@ export async function loopAgentSteps(
     fileContext: ProjectFileContext
     finishAgentRun: FinishAgentRunFn
     resolveRunOutcome?: AgentRuntimeDeps['resolveRunOutcome']
+    getCompactionRecoveryPlan?: AgentRuntimeDeps['getCompactionRecoveryPlan']
+    contextPlannerMode?: ContextPlannerMode
+    /** Host-selected continuation scope, never taken from a model tool argument. */
+    contextPlannerScope?: string
+    contextPlannerInputOrigin?: 'user' | 'plan-link'
     localAgentTemplates: Record<string, AgentTemplate>
     logger: Logger
     parentSystemPrompt?: string
     parentTools?: ToolSet
+    /** Runtime-owned editor; present only in an authorized in-process pruner child. */
+    compactionEditor?: CompactionEditor
     prompt: string | undefined
     signal: AbortSignal
     spawnParams: Record<string, any> | undefined
@@ -1794,10 +1841,9 @@ export async function loopAgentSteps(
     onCheckpoint,
     onResponseChunk,
     resumeInterruptedTurn,
-    maxContextLength,
+    maxContextLength: requestedMaxContextLength,
     resolveModelContextWindow,
   } = params
-
   // A clean retained suffix is not a reconstruction of this generator or
   // proof that earlier effects are present. Until an admitted verifier
   // supplies that proof, neither exact return path may enter live work.
@@ -1820,6 +1866,14 @@ export async function loopAgentSteps(
   if (!agentTemplate) {
     throw new Error(`Agent template not found for type: ${agentType}`)
   }
+  const contextPlannerMode = !initialAgentState.parentId && initialAgentState.ancestorRunIds.length === 0 &&
+    agentTemplate.programmaticConfig?.base2TurnContext === true
+    ? (params.contextPlannerMode ?? 'legacy') : 'legacy'
+  const contextCaps = [
+    requestedMaxContextLength,
+    agentTemplate.programmaticConfig?.base2TurnContext === true ? spawnParams?.maxContextLength : undefined,
+  ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 1)
+  const maxContextLength = contextCaps.length ? Math.floor(Math.min(...contextCaps)) : undefined
   const runOutputContract =
     params.runOutputSchema !== undefined &&
     initialAgentState.ancestorRunIds.length === 0
@@ -1930,6 +1984,7 @@ export async function loopAgentSteps(
   initialAgentState.runOutcome = undefined
   initialAgentState.executionRecovery = { staleRefusals: 0 }
   initialAgentState.taskAcceptance = { status: 'unknown' }
+  const previousContextRunId = initialAgentState.runId
   const runId = await startAgentRun({
     ...params,
     agentId: agentTemplate.id,
@@ -2202,6 +2257,13 @@ export async function loopAgentSteps(
   }
 
   let currentAgentState: AgentState = initialAgentState
+  const contextWorkScope = params.contextPlannerScope ?? 'conversation'
+  let activeContextWork = contextPlannerMode === 'legacy' ? undefined : restoreActiveContextWork(initialAgentState.activeContextWork, contextWorkScope)
+  const acceptContextWorkInput = (text: string, source: ContextInputSource) => {
+    if (contextPlannerMode === 'legacy') return
+    activeContextWork = applyTrustedContextInput(activeContextWork, { scope: contextWorkScope, text, source })
+    if (contextPlannerMode === 'active') currentAgentState.activeContextWork = activeContextWork
+  }
   let totalSteps = params.readPlanStepOffset?.(runId) ?? 0
   let system = initialAgentState.systemPrompt ?? ''
 
@@ -2583,6 +2645,7 @@ export async function loopAgentSteps(
     const currentRequestPart = currentUserMessage?.content[0]
     const base2TurnContextMessage = base2TurnContextEnabled
       ? buildBase2TurnContextMessage({
+          agentId: agentTemplate.id,
           fileContext,
           taskText: (currentRequestPart?.type === 'text' ? parseUserMessage(currentRequestPart.text) : undefined) ?? prompt ?? '',
           now: clock.now(),
@@ -2616,6 +2679,14 @@ export async function loopAgentSteps(
     // caller's shared reference (e.g. SDK's sessionState.mainAgentState) even if
     // an error is thrown before we return.
     initialAgentState.messageHistory = initialMessages
+    if (currentUserMessage && contextPlannerMode !== 'legacy') {
+      const retained = contextPlannerMode === 'active' ? archiveSettledTranscript(initialAgentState, [currentUserMessage], clock.now()) : []
+      const original = retained.find((provenance) => provenance.message?.role === 'user')?.message
+      if (params.contextPlannerInputOrigin !== 'plan-link') acceptContextWorkInput(prompt ?? '', {
+        runId, userInputId, kind: 'user', ...(original ? { archivedMessage: original } : {}),
+      })
+    }
+    if (contextPlannerMode === 'active') initialAgentState.activeContextWork = activeContextWork
     initialAgentState.systemPrompt = system
     if (!(agentTemplate.inheritParentSystemPrompt && parentSystemPrompt)) {
       initialAgentState.systemPromptTemplateIdentity =
@@ -2654,6 +2725,7 @@ export async function loopAgentSteps(
     // checkpoints (lastCheckpointTime starts at 0) so an early crash still has a
     // resume point. Only active when onCheckpoint is provided (main agent only).
     let lastCheckpointTime = 0
+    let lastCheckpointHistory: Message[] | undefined
     const CHECKPOINT_INTERVAL_MS = 30_000
     const maybeCheckpoint = (state: AgentState, force = false) => {
       if (!onCheckpoint) {
@@ -2664,6 +2736,7 @@ export async function loopAgentSteps(
         lastCheckpointTime = now
         try {
           onCheckpoint(state)
+          lastCheckpointHistory = state.messageHistory
         } catch (err) {
           // Checkpoint failures must never kill the run — log and continue.
           logger.warn(
@@ -2776,6 +2849,60 @@ export async function loopAgentSteps(
       // History was rewritten (compaction/trim): the next estimate must
       // recount fully rather than trusting stale per-message memoized counts.
       incrementalTokenCounter.reset()
+    }
+
+    let recoveryEpoch = !params.compactionEditor && (
+      initialAgentState.messageHistory.some((message) => message.tags?.includes('COMPACTED_CONVERSATION') || message.tags?.includes('ACTIVE_REQUEST_REFERENCE')) ||
+      initialAgentState.compactionArchive?.some((snapshot) => isHistoryRewriteArchive(snapshot.action))
+    ) ? 1 : 0
+    let deliveredRecovery = 0
+    let retainedRecovery: { key: string; at: number; message?: Message } | undefined
+    let shadowRecovery: { key: string; message?: Message } | undefined
+    const markRecovery = () => { if (!params.compactionEditor) recoveryEpoch++ }
+
+    const reportSemanticRewrite = (details: {
+      budget: SemanticCompactionBudget
+      reason: string
+      evictedTokens?: number
+      evictedCount?: number
+    }): CompactionRewriteObserver => (before, state) => {
+      markRecovery()
+      const beforeTokens = incrementalTokenCounter.messagesTokens(before)
+      invalidateHistoryAggregate()
+      const after = state.messageHistory
+      const afterTokens = incrementalTokenCounter.messagesTokens(after)
+      state.contextTokenCount = Math.max(afterTokens, state.contextTokenCount - beforeTokens + afterTokens)
+      const beforeCategories = getContextCategoryTelemetry(before)
+      const afterCategories = getContextCategoryTelemetry(after)
+      const removedCategories = (Object.keys(beforeCategories) as Array<keyof typeof beforeCategories>).filter(
+        (category) => afterCategories[category].messages < beforeCategories[category].messages ||
+          afterCategories[category].tokens < beforeCategories[category].tokens,
+      )
+      const telemetry = registerCompaction({
+        action: 'semantic_compaction',
+        preCompactionHistoryTokens: beforeTokens,
+        postCompactionHistoryTokens: afterTokens,
+      })
+      const retainedKnowledgeMemory = extractPinnedContextBlocks(after).some((block) => block.startsWith('<knowledge_memory>'))
+      const extraction = verifyExtractionCoverage({ preMessages: before, postMessages: after, taskMemory: state.taskMemory })
+      maybeCheckpoint(state, true)
+      onResponseChunk({
+        type: 'context_compaction',
+        action: 'semantic_compaction',
+        ...compactionCorrelation,
+        resolvedContextWindowTokens: details.budget.resolvedContextWindowTokens,
+        triggerBudgetTokens: details.budget.triggerBudgetTokens,
+        targetBudgetTokens: details.budget.targetBudgetTokens,
+        ...(details.evictedTokens ? { evictedTokens: details.evictedTokens, evictedCount: details.evictedCount } : {}),
+        compactionCount: telemetry.compactionCount,
+        consecutiveNoProgressCompactions: telemetry.consecutiveNoProgressCompactions,
+        reason: telemetry.noProgress ? `${details.reason} ${buildCompactionNoProgressClause(telemetry.consecutiveNoProgressCompactions)}` : details.reason,
+        before: { tokens: beforeTokens, messages: before.length, categories: beforeCategories },
+        after: { tokens: afterTokens, messages: after.length, categories: afterCategories },
+        removedCategories,
+        retainedKnowledgeMemory,
+        recovery: `${retainedKnowledgeMemory ? 'Resume from the retained <knowledge_memory> and verify exact live files before editing.' : 'Re-check exact live constraints and files before editing.'}${extraction.missing.length ? ` Pre-compaction details may be available via recall_context: ${extraction.missing.join(', ')}` : ''}`,
+      })
     }
 
     // Limit admission before a generator can dispatch tools or a compactor
@@ -3025,22 +3152,20 @@ export async function loopAgentSteps(
       // authoritative budget for both this emission and the semantic branch
       // below.
       //
-      // Deliberately NOT gated on an explicit maxContextLength override:
-      // only the window-derived trigger may announce a start, otherwise
-      // every step of an overridden run would emit a spurious one.
-      const semanticBudget = getSemanticCompactionBudget(
+      const modelSemanticBudget = getSemanticCompactionBudget(
         currentAgentState.contextWindowTokens,
       )
+      const semanticBudget = capSemanticCompactionBudget(modelSemanticBudget, maxContextLength)
 
       // Continuous light consolidation, FIRST: deterministic, zero-cost
       // eviction of stale tool-result bodies above the eviction floor. This
       // frequently pulls context below the semantic trigger on its own, so
       // the pruner pass below (an extractive rewrite) becomes a last resort rather
-      // than the first response to context pressure. Skipped when the model
-      // window is unknown (floor 0): eviction is only valuable while it is
-      // strictly cheaper than the alternatives.
+      // than the first response to context pressure. Keep the floor below
+      // the effective trigger even when an explicit cap narrows the window.
       const evictionFloorTokens = getSemanticEvictionFloorTokens(
         currentAgentState.contextWindowTokens,
+        maxContextLength,
       )
       let evictedTokensThisIteration = 0
       let evictedCountThisIteration = 0
@@ -3061,7 +3186,10 @@ export async function loopAgentSteps(
             ),
           },
         )
-        if (evictionResult.messages !== currentAgentState.messageHistory) {
+        const recoverable = evictionResult.messages !== currentAgentState.messageHistory
+          ? stageRecallableToolEviction(currentAgentState, evictionResult.evicted, clock.now())
+          : undefined
+        if (recoverable) {
           // Eviction rewrites read-file bodies out of model-visible
           // history, so it owes the same post-compaction
           // read-authorization contract as the semantic and
@@ -3072,20 +3200,12 @@ export async function loopAgentSteps(
           // not carry stale entries for the replaced references, so the
           // estimate below starts from a fresh memo (M3-T2 full-recall point).
           invalidateHistoryAggregate()
-          // D26: archive the evicted segments' full content BEFORE the
-          // tombstoned history replaces the originals, so recall_context can
-          // still recover the detail. Cheap in-memory append on agentState;
-          // a no-op when the evictor reported nothing (its `evicted` field is
-          // omitted on the no-op paths).
-          const evictedCandidates = evictionResult.evicted
-          if (evictedCandidates && evictedCandidates.length > 0) {
-            archiveEvictedToolResults(
-              currentAgentState,
-              evictedCandidates,
-              clock.now(),
-            )
-          }
+          currentAgentState.compactionArchive = recoverable.compactionArchive
+          currentAgentState.contextArchiveBodies = recoverable.contextArchiveBodies
+          currentAgentState.contextArchiveRetention = recoverable.contextArchiveRetention
           currentAgentState.messageHistory = evictionResult.messages
+          markRecovery()
+          maybeCheckpoint(currentAgentState, true)
           evictedTokensThisIteration = evictionResult.tokensSaved
           evictedCountThisIteration = evictionResult.evictedCount
           // Same rebuild the post-prune branch performs below: the request
@@ -3129,8 +3249,6 @@ export async function loopAgentSteps(
         activeContextLimits.providerSafeMessageLimit
       const activeContextWindowForStatus =
         activeContextLimits.statusWindowTokens
-      const hasExplicitMaxContextLength = maxContextLength !== undefined
-
       const contextTokensForTrigger = currentAgentState.contextTokenCount
       const exceededSemanticTrigger =
         contextTokensForTrigger + 1_000 > semanticBudget.triggerBudgetTokens
@@ -3141,8 +3259,9 @@ export async function loopAgentSteps(
       const governorDecision = shouldRunSemanticPass(compactionGovernor, {
         contextTokens: contextTokensForTrigger,
         triggerBudgetTokens: semanticBudget.triggerBudgetTokens,
-        rearmBudgetTokens: getSemanticRearmBudgetTokens(
-          currentAgentState.contextWindowTokens,
+        rearmBudgetTokens: Math.min(
+          getSemanticRearmBudgetTokens(currentAgentState.contextWindowTokens),
+          semanticBudget === modelSemanticBudget ? Number.POSITIVE_INFINITY : Math.floor(semanticBudget.triggerBudgetTokens * 0.8),
         ),
         emergencyLimitTokens:
           activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS,
@@ -3200,30 +3319,20 @@ export async function loopAgentSteps(
 
       // 1. Run programmatic step first if it exists
       let n: number | undefined = undefined
-      const historyBeforeProgrammatic = currentAgentState.messageHistory
-      // Archive the pre-compaction transcript when this iteration will run
-      // a semantic pass: the pruner's rewrite below is the one history
-      // change with no deterministic recovery path, so the recall leg
-      // (`recall_context`) needs this snapshot. Identity-keyed inside
-      // archivePreCompaction, so an unchanged re-settle archives once.
-      if (announceSemanticPass) {
-        archivePreCompaction(
-          currentAgentState,
-          historyBeforeProgrammatic,
-          'semantic_compaction',
-          EVICTION_KEEP_RECENT_STEPS,
-          clock.now(),
-        )
-      }
-      // M3-T2: incremental accounting — heap allocation for every message in
-      // the transcript was priced fully; only its delta differs now.
-      const historyTokensBeforeProgrammatic =
-        incrementalTokenCounter.messagesTokens(historyBeforeProgrammatic)
-      const categoriesBeforeProgrammatic = getContextCategoryTelemetry(
-        historyBeforeProgrammatic,
-      )
+      let permit: ParentCompactionPermit | undefined = announceSemanticPass ? {
+        budget: semanticBudget,
+        onCommitted: reportSemanticRewrite({
+          budget: semanticBudget,
+          reason: semanticBudget === modelSemanticBudget
+            ? 'Total context exceeded the model-aware semantic trigger budget.'
+            : 'Total context exceeded the semantic trigger budget capped by the explicit maxContextLength override.',
+          evictedTokens: evictedTokensThisIteration,
+          evictedCount: evictedCountThisIteration,
+        }),
+      } : undefined
 
       if (agentTemplate.handleSteps) {
+        const archiveBeforeStep = currentAgentState.compactionArchive?.findLast((snapshot) => isHistoryRewriteArchive(snapshot.action))
         const programmaticResult = await runProgrammaticStep({
           ...params,
 
@@ -3244,6 +3353,12 @@ export async function loopAgentSteps(
           tools,
           template: agentTemplate,
           toolCallParams: currentParams,
+          takeParentCompactionPermit: () => {
+            const selected = permit
+            permit = undefined
+            return selected
+          },
+          onSettledProgrammaticTranscript: contextPlannerMode === 'active' ? (delta) => { archiveSettledTranscript(currentAgentState, delta, clock.now()) } : undefined,
           onCompactionOutcome: (outcome) => {
             if (unsettledCompactionStart) pendingCompactionOutcome = outcome
           },
@@ -3258,6 +3373,11 @@ export async function loopAgentSteps(
 
         Object.assign(initialAgentState, programmaticAgentState)
         currentAgentState = initialAgentState
+        const archiveAfterStep = currentAgentState.compactionArchive?.findLast((snapshot) => isHistoryRewriteArchive(snapshot.action))
+        if (archiveAfterStep && archiveAfterStep !== archiveBeforeStep && lastCheckpointHistory !== currentAgentState.messageHistory) {
+          markRecovery()
+          maybeCheckpoint(currentAgentState, true)
+        }
         totalSteps = stepNumber
 
         shouldEndTurn = endTurn
@@ -3321,23 +3441,8 @@ export async function loopAgentSteps(
             countTokensJson(system) + countTokensJson(toolsForTokenCount)
           initialAgentState.toolDefinitions = toolDefinitions
         }
-      } else if (announceSemanticPass) {
-        // A prompt-only template has no generator to spawn the pruner, so the
-        // runtime drives exactly one semantic pass itself. Strictly the `else`
-        // branch: a `handleSteps` template must keep using only the generator
-        // path, otherwise one iteration would pay for two pruner calls.
-        //
-        // The helper still applies the ordinary spawn-permission contract, so
-        // a template that does not declare `context-pruner` in
-        // `spawnableAgents` declines the pass; the announcement above is
-        // trigger-gated and is settled either way.
-        //
-        // Placed between the historyTokensBefore/After measurements so the
-        // existing reporting branch observes the reduction unchanged, and
-        // before the task-memory goal capture below so the pruner's
-        // `set_messages` revision guard sees the same persisted revision the
-        // programmatic path does. Failures are absorbed by the helper and
-        // reported on the settle.
+      } else if (permit) {
+        // Prompt-only templates use the same parent-owned admission as inline pruners.
         pendingCompactionOutcome = await runRuntimeSemanticCompaction({
           ...params,
 
@@ -3348,6 +3453,7 @@ export async function loopAgentSteps(
           system,
           tools,
           userInputId,
+          compactionPermit: permit,
           onCompactionProgress: emitCompactionProgress,
         })
       }
@@ -3426,93 +3532,6 @@ export async function loopAgentSteps(
       // semantic/lifecycle telemetry below still keys off the same number.
       const historyTokensAfterProgrammatic =
         incrementalTokenCounter.messagesTokens(currentAgentState.messageHistory)
-      let compactedThisIteration = false
-      const retainedSemanticMemory = currentAgentState.messageHistory.some(
-        (message) =>
-          Array.isArray(message.content) &&
-          message.content.some(
-            (part) =>
-              part.type === 'text' &&
-              /<knowledge_memory>[\s\S]*?<\/knowledge_memory>/.test(part.text),
-          ),
-      )
-      if (
-        retainedSemanticMemory &&
-        historyTokensAfterProgrammatic < historyTokensBeforeProgrammatic &&
-        (exceededSemanticTrigger || hasExplicitMaxContextLength)
-      ) {
-        revokeImplicitReadAuthorizationsAfterCompaction(currentAgentState)
-        const categoriesAfterProgrammatic = getContextCategoryTelemetry(
-          currentAgentState.messageHistory,
-        )
-        const removedCategories = (
-          Object.keys(categoriesBeforeProgrammatic) as Array<
-            keyof typeof categoriesBeforeProgrammatic
-          >
-        ).filter(
-          (category) =>
-            categoriesAfterProgrammatic[category].messages <
-              categoriesBeforeProgrammatic[category].messages ||
-            categoriesAfterProgrammatic[category].tokens <
-              categoriesBeforeProgrammatic[category].tokens,
-        )
-        const compactionTelemetry = registerCompaction({
-          action: 'semantic_compaction',
-          preCompactionHistoryTokens: historyTokensBeforeProgrammatic,
-          postCompactionHistoryTokens: historyTokensAfterProgrammatic,
-        })
-        // Post-compaction extraction verification: derive the expected-fact
-        // set (paths read/written, commands run) from the PRE-compaction
-        // transcript and check each survived into the post-compaction
-        // history or task memory. Gaps surface in the recovery guidance
-        // below; the archive holds the verbatim source (recall_context).
-        const extractionVerification = verifyExtractionCoverage({
-          preMessages: historyBeforeProgrammatic,
-          postMessages: currentAgentState.messageHistory,
-          taskMemory: currentAgentState.taskMemory,
-        })
-        const semanticReason = exceededSemanticTrigger
-          ? 'Total context exceeded the model-aware semantic trigger budget.'
-          : 'An explicit maxContextLength override allowed semantic compaction before the model-aware trigger budget.'
-        onResponseChunk({
-          type: 'context_compaction',
-          action: 'semantic_compaction',
-          ...compactionCorrelation,
-          resolvedContextWindowTokens:
-            semanticBudget.resolvedContextWindowTokens,
-          triggerBudgetTokens: semanticBudget.triggerBudgetTokens,
-          targetBudgetTokens: semanticBudget.targetBudgetTokens,
-          ...(evictedTokensThisIteration > 0 && {
-            evictedTokens: evictedTokensThisIteration,
-            evictedCount: evictedCountThisIteration,
-          }),
-          compactionCount: compactionTelemetry.compactionCount,
-          consecutiveNoProgressCompactions:
-            compactionTelemetry.consecutiveNoProgressCompactions,
-          reason: compactionTelemetry.noProgress
-            ? `${semanticReason} ${buildCompactionNoProgressClause(
-                compactionTelemetry.consecutiveNoProgressCompactions,
-              )}`
-            : semanticReason,
-          before: {
-            tokens: historyTokensBeforeProgrammatic,
-            messages: historyBeforeProgrammatic.length,
-            categories: categoriesBeforeProgrammatic,
-          },
-          after: {
-            tokens: historyTokensAfterProgrammatic,
-            messages: currentAgentState.messageHistory.length,
-            categories: categoriesAfterProgrammatic,
-          },
-          removedCategories,
-          retainedKnowledgeMemory: true,
-          recovery:
-            extractionVerification.missing.length > 0
-              ? `Resume from the retained <knowledge_memory> and verify exact live files before editing. Pre-compaction detail was not retained (recover verbatim via recall_context): ${extractionVerification.missing.join(', ')}`
-              : 'Resume from the retained <knowledge_memory> and verify exact live files before editing.',
-        })
-        compactedThisIteration = true
-      }
 
       // Deterministic trimming is now an emergency brake after semantic
       // compaction, never the first response to context pressure.
@@ -3535,23 +3554,21 @@ export async function loopAgentSteps(
         logger,
       })
       if (pruningResult.pruned) {
-        // The mechanical trim drops whole messages with no recovery path,
-        // so the recall leg archives the pre-trim transcript first.
-        archivePreCompaction(
-          currentAgentState,
-          currentAgentState.messageHistory,
-          'mechanical_trim',
-          EVICTION_KEEP_RECENT_STEPS,
-          clock.now(),
-        )
-        revokeImplicitReadAuthorizationsAfterCompaction(currentAgentState)
-        currentAgentState.messageHistory = pruningResult.messages
+        commitArchivedHistoryReplacement({
+          state: currentAgentState,
+          messages: pruningResult.messages,
+          memory: currentAgentState.taskMemory,
+          action: 'mechanical_trim',
+          preserveActiveRequestTokens: activeMaxContextLength ?? semanticBudget.targetBudgetTokens,
+          now: clock.now(),
+        })
+        markRecovery()
         // History was rewritten by the mechanical trim: the full recount
         // below starts from a fresh per-message memo (M3-T2 full-recall
         // point).
         invalidateHistoryAggregate()
         messagesWithStepPrompt = buildArray(
-          ...pruningResult.messages,
+          ...currentAgentState.messageHistory,
           ...buildRequestContextMessages(currentAgentState),
           stepPrompt &&
             userMessage({
@@ -3605,14 +3622,7 @@ export async function loopAgentSteps(
               ? 'Resume from <knowledge_memory>; re-read exact live files before editing.'
               : 'Re-gather exact constraints, files, and validation evidence before continuing.',
         })
-        compactedThisIteration = true
-      }
-
-      if (compactedThisIteration) {
-        // Persist the compacted operational state before the next provider
-        // request. Otherwise a crash between compaction and the normal
-        // post-LLM checkpoint can resurrect the pre-compaction transcript or
-        // lose the newly synthesized recovery memory.
+        // Persist before the next provider request or terminal return.
         maybeCheckpoint(currentAgentState, true)
       }
 
@@ -3638,8 +3648,8 @@ export async function loopAgentSteps(
         // relation is part of the published contract — see
         // `printModeContextWindowSchema` in common/src/types/print-mode.ts —
         // so neither value is reconciled against the other before emission.
-        compactionTriggerTokens: semanticBudget.triggerBudgetTokens,
-        compactionTargetTokens: semanticBudget.targetBudgetTokens,
+        compactionTriggerTokens: modelSemanticBudget.triggerBudgetTokens,
+        compactionTargetTokens: modelSemanticBudget.targetBudgetTokens,
         ...(evictedTokensThisIteration > 0 && {
           evictedTokens: evictedTokensThisIteration,
         }),
@@ -3810,19 +3820,84 @@ export async function loopAgentSteps(
       // All repairs of this logical step share the SDK's request ledger.
       // Runtime may repair context; it does not select providers.
       const requestRepairId = `${runId}:${totalSteps}`
-      const runLlmStep = (
+      const runLlmStep = async (
         commitStreamAttempt: NonNullable<Parameters<typeof processStream>[0]['commitStreamAttempt']>,
-      ) =>
-        runAgentStep({
+      ) => {
+        const epoch = recoveryEpoch
+        const freeTokens = (activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS) - currentAgentState.contextTokenCount
+        const recoveryBudget = Math.min(1_100, Math.floor(activeContextWindowForStatus * 0.06), freeTokens - 128)
+        const recoveryKey = JSON.stringify([epoch, currentAgentState.workspaceState?.snapshotId, activeContextWork?.revision, Math.floor(recoveryBudget / 64)])
+        const recoveryBase = {
+          state: currentAgentState, actor, userInputId, prompt, deps: params, signal,
+          now: clock.now(), maxTokens: recoveryBudget,
+          includeLegacyMemory: !hasCorrelatedV2Authority(currentAgentState),
+        }
+        const sourceRunIds = [...new Set([
+          ...(Array.isArray(currentAgentState.retainedTranscriptRuns) ? currentAgentState.retainedTranscriptRuns : []),
+          ...(previousContextRunId ? [previousContextRunId] : []), runId,
+        ])].slice(-16)
+        const work = contextPlannerMode !== 'legacy'
+          ? compileActiveContextWork(activeContextWork, Math.min(750, Math.floor(activeContextWindowForStatus * 0.055), freeTokens - 96)) : undefined
+        let recovery: Message | undefined
+        let proposedRecovery: Message | undefined
+        if (contextPlannerMode === 'active') {
+          if (epoch > 0 || params.getCompactionRecoveryPlan || sourceRunIds.length > 1) {
+            const now = clock.now()
+            // Updates to task intent, compaction generation, or the observed workspace
+            // invalidate immediately. TTL also rechecks externally updated PlanLink files.
+            if (retainedRecovery?.key !== recoveryKey || now < retainedRecovery.at || now - retainedRecovery.at >= 5_000) {
+              retainedRecovery = { key: recoveryKey, at: now, message: await prepareCompactionRecovery({
+                ...recoveryBase, sourceRunIds,
+                maxTokens: recoveryBudget - (work?.message ? countTokensJson(work.message) : 0),
+              }) }
+            }
+            proposedRecovery = retainedRecovery.message
+            if (epoch > deliveredRecovery) recovery = proposedRecovery
+          }
+        } else {
+          if (epoch > deliveredRecovery) recovery = await prepareCompactionRecovery(recoveryBase)
+          if (contextPlannerMode === 'shadow') {
+            if (recovery) shadowRecovery = { key: recoveryKey, message: recovery }
+            proposedRecovery = shadowRecovery?.key === recoveryKey ? shadowRecovery.message : undefined
+          }
+        }
+        const baselineBands = buildRequestContextMessages(currentAgentState)
+        signal.throwIfAborted()
+        const result = await runAgentStep({
           ...params,
           requestRepairId,
-          commitStreamAttempt,
+          commitStreamAttempt: (reason) => {
+            if (recovery) deliveredRecovery = epoch
+            commitStreamAttempt(reason)
+          },
           contextOverflowRecoveryOwner: 'agent-runtime',
+          contextPlannerMode,
+          onAdmittedContextSteering: contextPlannerMode !== 'legacy' ? (message) => {
+            const text = archivedVisibleMessageText(message)
+            const retained = contextPlannerMode === 'active' ? archiveSettledTranscript(currentAgentState, [message], clock.now()) : []
+            const original = retained.find((provenance) => provenance.message?.role === 'user')?.message
+            const sourceId = 'steering:' + createHash('sha256').update(JSON.stringify([userInputId, totalSteps, text])).digest('hex')
+            acceptContextWorkInput(text, { kind: 'steering', runId, userInputId: sourceId, ...(original ? { archivedMessage: original } : {}) })
+          } : undefined,
+          onSettledTranscript: contextPlannerMode === 'active' ? (delta) => {
+            const historical = parseCompactCommand(currentPrompt) ? delta.filter((message) => message.role !== 'assistant') : delta
+            archiveSettledTranscript(currentAgentState, historical, clock.now())
+          } : undefined,
 
           agentState: currentAgentState,
           backgroundAgentLifecycle: inboxEnabled ? params.backgroundAgentLifecycle : undefined,
           prepareLiveSteering,
-          memoryContextMessages: buildRequestContextMessages(currentAgentState),
+          memoryContextMessages: buildArray(...baselineBands, recovery),
+          plannedContextMessages: contextPlannerMode === 'legacy' ? undefined : buildArray(...baselineBands, work?.message, proposedRecovery),
+          contextPlanBudget: contextPlannerMode === 'legacy' ? undefined : {
+            maxInputTokens: activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS,
+            toolTokens: Math.max(0, systemAndToolsTokens - countTokensJson(system)),
+            omittedDirectives: work?.omitted ?? 0,
+          },
+          onManualCompaction: reportSemanticRewrite({
+            budget: semanticBudget,
+            reason: 'User requested conversation compaction.',
+          }),
           // Projected progressive surface so executeToolCall (which gates via
           // getEffectiveAgentToolNames without agentState) accepts unlocked
           // model tools and rejects still-locked ones for this step.
@@ -3836,6 +3911,9 @@ export async function loopAgentSteps(
           tools,
           additionalToolDefinitions: additionalToolDefinitionsWithCache,
         })
+        if (recovery && result.nResponses?.length) deliveredRecovery = epoch
+        return result
+      }
 
       const recoverFromContextOverflow = async (
         overflow: ContextOverflowClassification,
@@ -3848,18 +3926,20 @@ export async function loopAgentSteps(
           },
           'Provider rejected the request as over its context window; compacting harder and retrying once',
         )
-        const semanticBudget = getSemanticCompactionBudget(
-          currentAgentState.contextWindowTokens,
-        )
+        const previousRequestTokens = currentAgentState.contextTokenCount
+        const targetTokens = Math.max(1, Math.floor(Math.min(
+          previousRequestTokens * 0.5,
+          overflow.providerLimitTokens !== undefined ? overflow.providerLimitTokens * 0.75 : Number.POSITIVE_INFINITY,
+        )))
+        const repairBudget = capSemanticCompactionBudget(semanticBudget, targetTokens)
         onResponseChunk({
           type: 'context_compaction_status',
           state: 'started',
           ...compactionCorrelation,
-          contextTokens: currentAgentState.contextTokenCount,
-          resolvedContextWindowTokens:
-            semanticBudget.resolvedContextWindowTokens,
-          triggerBudgetTokens: semanticBudget.triggerBudgetTokens,
-          targetBudgetTokens: semanticBudget.targetBudgetTokens,
+          contextTokens: previousRequestTokens,
+          resolvedContextWindowTokens: repairBudget.resolvedContextWindowTokens,
+          triggerBudgetTokens: repairBudget.triggerBudgetTokens,
+          targetBudgetTokens: repairBudget.targetBudgetTokens,
         })
         const overflowCompactionOutcome = await runRuntimeSemanticCompaction({
           ...params,
@@ -3870,24 +3950,15 @@ export async function loopAgentSteps(
           system,
           tools,
           userInputId,
+          compactionPermit: {
+            budget: repairBudget,
+            onCommitted: reportSemanticRewrite({ budget: repairBudget, reason: 'Provider rejected the request as too large.' }),
+          },
           onCompactionProgress: emitCompactionProgress,
         })
-        invalidateHistoryAggregate()
-        const historyTokens = incrementalTokenCounter.messagesTokens(
-          currentAgentState.messageHistory,
-        )
+        signal.throwIfAborted()
+        const historyTokens = incrementalTokenCounter.messagesTokens(currentAgentState.messageHistory)
         const requestTokens = historyTokens + systemAndToolsTokens
-        const targetTokens = Math.max(
-          1,
-          Math.floor(
-            Math.min(
-              requestTokens * 0.5,
-              overflow.providerLimitTokens !== undefined
-                ? overflow.providerLimitTokens * 0.75
-                : Number.POSITIVE_INFINITY,
-            ),
-          ),
-        )
         const trim = maybePruneContext({
           messages: currentAgentState.messageHistory,
           systemTokens: systemAndToolsTokens,
@@ -3896,18 +3967,18 @@ export async function loopAgentSteps(
           logger,
         })
         if (trim.pruned && trim.report) {
-          archivePreCompaction(
-            currentAgentState,
-            currentAgentState.messageHistory,
-            'mechanical_trim',
-            EVICTION_KEEP_RECENT_STEPS,
-            clock.now(),
-          )
-          revokeImplicitReadAuthorizationsAfterCompaction(currentAgentState)
-          currentAgentState.messageHistory = trim.messages
+          commitArchivedHistoryReplacement({
+            state: currentAgentState,
+            messages: trim.messages,
+            memory: currentAgentState.taskMemory,
+            action: 'mechanical_trim',
+            preserveActiveRequestTokens: targetTokens,
+            now: clock.now(),
+          })
+          markRecovery()
           invalidateHistoryAggregate()
           currentAgentState.contextTokenCount =
-            incrementalTokenCounter.messagesTokens(trim.messages) +
+            incrementalTokenCounter.messagesTokens(currentAgentState.messageHistory) +
             systemAndToolsTokens
           const report = trim.report
           const telemetry = registerCompaction({
@@ -3952,7 +4023,7 @@ export async function loopAgentSteps(
           ...compactionCorrelation,
           ...compactionOutcomeFields(overflowCompactionOutcome),
         })
-        maybeCheckpoint(currentAgentState, true)
+        if (trim.pruned) maybeCheckpoint(currentAgentState, true)
         onResponseChunk({
           type: 'provider_status',
           status: 'retrying',
@@ -4055,9 +4126,6 @@ export async function loopAgentSteps(
           currentAgentState.contextTokenCount >
             0.7 * currentAgentState.contextWindowTokens
         ) {
-          const semanticBudget = getSemanticCompactionBudget(
-            currentAgentState.contextWindowTokens,
-          )
           onResponseChunk({
             type: 'context_compaction_status',
             state: 'started',
@@ -4079,8 +4147,13 @@ export async function loopAgentSteps(
             system,
             tools,
             userInputId,
+            compactionPermit: {
+              budget: semanticBudget,
+              onCommitted: reportSemanticRewrite({ budget: semanticBudget, reason: 'The provider returned an empty response under context pressure.' }),
+            },
             onCompactionProgress: emitCompactionProgress,
           })
+          signal.throwIfAborted()
           onResponseChunk({
             type: 'context_compaction_status',
             state: 'settled',

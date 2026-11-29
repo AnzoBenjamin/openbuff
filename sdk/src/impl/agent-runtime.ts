@@ -759,9 +759,11 @@ export function createSupervisedExecutionScope(p: {
               'Supervised archive search does not match its registered actor/task',
             )
           return p.searchContextArchive!({
-            ...input,
             actor,
             userInputId: registered.userInputId,
+            query: input.query,
+            limit: input.limit,
+            sourceRunIds: input.sourceRunIds,
           })
         }
       : undefined
@@ -845,6 +847,7 @@ export function getAgentRuntimeImpl(
     | 'authorizeToolRead'
     | 'playbookGateMode'
     | 'prepareRepositoryContext'
+    | 'getCompactionRecoveryPlan'
     | 'resolveMemoryAuthority'
     | 'readContextArchiveBodyPage'
     | 'searchContextArchive'
@@ -1341,6 +1344,7 @@ export function getAgentRuntimeImpl(
         params.hostServices?.provider.snapshot.inputs.environment ?? clientEnv,
       ),
     prepareRepositoryContext: params.prepareRepositoryContext,
+    getCompactionRecoveryPlan: params.getCompactionRecoveryPlan,
     receiveRunSteering: params.receiveRunSteering,
     agentMailbox: params.agentMailbox,
     backgroundAgentLifecycle: params.backgroundAgentLifecycle,

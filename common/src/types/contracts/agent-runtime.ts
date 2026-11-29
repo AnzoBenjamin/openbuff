@@ -416,6 +416,8 @@ export type AgentRuntimeDeps = {
     | undefined
     | Promise<MemoryAuthorityMode | undefined>
   prepareRepositoryContext?: import('./repository-intelligence').PrepareRepositoryContext
+  /** Read current, explicitly linked plan evidence for the registered root actor. */
+  getCompactionRecoveryPlan?: (request: { actor: ExecutionActor; userInputId: string }) => Promise<unknown> | unknown
   /** Host-bound archive read; the actor/task is authenticated separately from model selectors. */
   readContextArchiveBodyPage?: (
     request: import('../context-archive').ContextArchiveBodyPageRequest & {
@@ -428,6 +430,8 @@ export type AgentRuntimeDeps = {
     userInputId: string
     query: string
     limit?: number
+    /** When supplied, search only these exact retained source runs. */
+    sourceRunIds?: readonly string[]
   }) => Promise<import('../context-archive-search').ContextArchiveSearchOutcome>
   classifyPlaybookTerminalActions?: (
     command: string,

@@ -524,14 +524,15 @@ describe('command factory pattern', () => {
         sendMessage,
       })
 
-      resumeCmd!.handler(params, 'auth-refresh')
+      resumeCmd!.handler(params, './.agents/sessions/auth-refresh/PLAN.md')
 
       expect(sendMessage).toHaveBeenCalledTimes(1)
       const calls = sendMessage.mock.calls as unknown as Array<
-        [{ content: string; agentMode: string }]
+        [{ content: string; agentMode: string; compactionPlanSession?: string }]
       >
       const call = calls[0][0]
       expect(call.agentMode).toBe('EXECUTE_PLAN')
+      expect(call.compactionPlanSession).toBe('auth-refresh')
       expect(call.content).toContain('.agents/sessions/auth-refresh')
       expect(call.content).toContain('in progress: task one')
       expect(call.content).toContain('# Plan')
@@ -593,6 +594,25 @@ describe('command factory pattern', () => {
       expect(setMessages).toHaveBeenCalled()
     })
 
+    test('resume-plan does not submit a contained directory with an invalid slug', async () => {
+      writeArtifact('invalid+slug', 'PLAN.md', '# Plan\n- [ ] task one')
+      const resumeCmd = COMMAND_REGISTRY.find((c) => c.name === 'resume-plan')!
+      const sendMessage = mock(async () => ({
+        status: 'accepted',
+        disposition: 'started',
+        completion: Promise.resolve(),
+      }) as const)
+      const addToQueue = mock(() => {})
+      const params = createMockParams({
+        inputValue: '/resume-plan invalid+slug', sendMessage, addToQueue,
+      })
+
+      await resumeCmd.handler(params, 'invalid+slug')
+
+      expect(sendMessage).not.toHaveBeenCalled()
+      expect(addToQueue).not.toHaveBeenCalled()
+    })
+
     test('resume-plan queues the prompt when a stream is active (guarded submit)', () => {
       writeArtifact('auth-refresh', 'PLAN.md', '# Plan\n- [ ] task one')
       writeArtifact('auth-refresh', 'STATUS.md', 'in progress: task one')
@@ -628,6 +648,7 @@ describe('command factory pattern', () => {
         expect.stringContaining('.agents/sessions/auth-refresh'),
         [],
         'EXECUTE_PLAN',
+        'auth-refresh',
       )
       expect(sendMessage).not.toHaveBeenCalled()
       expect(setInputFocused).toHaveBeenCalledWith(true)
@@ -661,6 +682,7 @@ describe('command factory pattern', () => {
         expect.stringContaining('.agents/sessions/auth-refresh'),
         [],
         'EXECUTE_PLAN',
+        'auth-refresh',
       )
       expect(sendMessage).not.toHaveBeenCalled()
       expect(setInputFocused).toHaveBeenCalledWith(true)

@@ -281,6 +281,49 @@ describe('SDK optional workspace cwd and captured startup context', () => {
     })
   })
 
+  test.each(['inline', 'named'] as const)('declared %s Base2 roots discover paths without eager source reads on new and continued turns', async (form) => {
+    const f = fixture()
+    const base2Root: AgentDefinition = {
+      ...program,
+      id: 'base2-startup-fixture',
+      programmaticConfig: { base2TurnContext: true },
+    }
+    const fOptions: OpenbuffClientOptions = {
+      ...f.options,
+      cwd: f.root,
+      ...(form === 'named' ? { agentDefinitions: [base2Root] } : {}),
+    }
+    const agent = form === 'inline' ? base2Root : base2Root.id
+    await withAmbient(f, f.root, async () => {
+      const client = new OpenbuffClient(fOptions)
+      const first = await client.run({ agent, prompt: 'observe-startup', signal: f.stop.signal })
+      const firstSession = completed(first)
+      expect(getAllFilePaths(firstSession.fileContext.fileTree)).toContain('live-only.ts')
+      expect(firstSession.fileContext.knowledgeFiles['knowledge.md']).toBe('Live knowledge from startup-root\n')
+      expect(firstSession.fileContext.fileTokenScores).toEqual({})
+      expect(f.fsCalls.some((call) => call.operation === 'readFile' && call.path.endsWith('.ts'))).toBe(false)
+
+      const added = path.join(f.root, 'continued-only.ts')
+      fs.writeFileSync(added, 'export const continuedOnly = true\n')
+      f.fsCalls.length = 0
+      const continued = completed(await client.run({ agent, prompt: 'observe-startup', previousRun: first, signal: f.stop.signal }))
+      expect(getAllFilePaths(continued.fileContext.fileTree)).toContain('continued-only.ts')
+      expect(continued.fileContext.tokenCallers).toEqual({})
+      expect(f.fsCalls.some((call) => call.operation === 'readFile' && call.path.endsWith('.ts'))).toBe(false)
+    })
+  })
+
+  test.each(['declared Base2 with an explicit symbols override', 'an arbitrary agent'] as const)('%s still eagerly loads symbols', async (scenario) => {
+    const f = fixture()
+    const base2 = scenario.startsWith('declared')
+    const agent: AgentDefinition = base2 ? { ...program, programmaticConfig: { base2TurnContext: true } } : program
+    await withAmbient(f, f.root, async () => {
+      const client = new OpenbuffClient({ ...f.options, cwd: f.root, ...(base2 ? { projectContextMode: 'symbols' } : {}) })
+      completed(await client.run({ agent, prompt: 'observe-startup', signal: f.stop.signal }))
+      expect(f.fsCalls.some((call) => call.operation === 'readFile' && call.path === path.join(f.root, 'live-only.ts'))).toBe(true)
+    })
+  })
+
   for (const dependency of ['fs', 'spawn'] as const) {
     test.each([false, true])(`deferred ${dependency} initialization retains captured skills and metadata on continued=%s`, async continued => {
       const f = fixture()
