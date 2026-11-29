@@ -73,7 +73,10 @@ export function gateFileSetsEqual(left: string[], right: string[]): boolean {
 // never exposes) remain excluded so the final code-reviewer gate never attests
 // to bookkeeping/docs/plan or runtime-state artifacts.
 // Operates on an already-normalized path (caller normalizes).
-export function isReviewableGateFile(filePath: string): boolean {
+export function isReviewableGateFile(
+  filePath: string,
+  observedSources?: ReadonlySet<string>,
+): boolean {
   if (/\.generated\.tsx?$/.test(filePath)) return false
   if (/\.(md|mdx|json|jsonl|yml|yaml|toml)$/.test(filePath)) return false
   if (/(^|\/)\.env($|\.)/.test(filePath)) return false
@@ -85,16 +88,21 @@ export function isReviewableGateFile(filePath: string): boolean {
   ) {
     return false
   }
-  return /\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|java|kt|kts|cs|fs|vb)$/.test(filePath)
+  if (observedSources?.has(filePath)) return true
+  // Legacy fallback for older serialized agents without a host capability.
+  return /\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|java|kt|kts|cs|fs|vb|sql|css|scss|html|vue|svelte|astro)$/.test(filePath)
 }
 
-export function selectReviewableGateFiles(files: string[]): string[] {
+export function selectReviewableGateFiles(
+  files: string[],
+  observedSources?: ReadonlySet<string>,
+): string[] {
   const reviewableFiles: string[] = []
   const seen = new Set<string>()
   for (const file of files) {
     const normalized = normalizeGateFilePath(file)
     if (!normalized || seen.has(normalized)) continue
-    if (!isReviewableGateFile(normalized)) continue
+    if (!isReviewableGateFile(normalized, observedSources)) continue
     seen.add(normalized)
     reviewableFiles.push(normalized)
   }

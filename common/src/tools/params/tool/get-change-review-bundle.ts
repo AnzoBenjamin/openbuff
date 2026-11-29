@@ -15,6 +15,7 @@ export const getChangeReviewBundleParams = {
     'Builds a read-only, snapshot-scoped change-review bundle from the current Git worktree, including changed files, unified diff, ownership records when available, validation evidence, and reviewer findings. It never clears findings or mutates state. The returned snapshotId is bare hex evidence-only content-keyed worktree identity (files/diff/empty-tree/HEAD — stable while no file or HEAD changes; a changed id means real worktree content drift) — not the gate attestation token. Gate/specialist/security credit uses opaque v3:… tokens from the parent gate (snapshot_id / snapshot_fingerprint), never bare bundle hex as credit identity. Empty/failed bundles must not auto-credit specialists while reviewable pending files still exist. The success payload carries snapshotIdUsage restating that the bare-hex snapshotId is evidence-only and must never be passed as params.snapshot_id or params.snapshot_fingerprint.',
   inputSchema: z.object({
     max_chars: z.number().int().min(500).max(200_000).optional(),
+    skip_security_scan: z.boolean().optional().describe('Return Git evidence without running the optional static analyzer.'),
   }),
   outputSchema: jsonToolResultSchema(
     z.union([
@@ -28,6 +29,8 @@ export const getChangeReviewBundleParams = {
         status: z.string(),
         files: z.array(z.string()),
         diff: z.string(),
+        diffBasis: z.enum(['worktree-vs-head', 'last-commit', 'none']).optional(),
+        untrackedFiles: z.array(z.string()).optional(),
         truncated: z.boolean(),
         ownership: z.array(z.record(z.string(), z.any())),
         validation: z.array(z.record(z.string(), z.any())),

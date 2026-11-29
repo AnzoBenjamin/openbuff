@@ -68,6 +68,7 @@ describe('early protocol diagnostic routing', () => {
     ['a prompt'],
     ['--cwd', '/fixture', 'run'],
     ['run', 'fixture'],
+    ['review-runtime', '--command', 'true'],
     ['serve'],
     ['mcp'],
     ['replay', 'fixture'],
@@ -132,6 +133,28 @@ describe('early protocol diagnostic routing', () => {
 })
 
 describe('real CLI protocol stdout', () => {
+  test('review-runtime emits one JSON receipt without a model or run journal', () => {
+    const f = fixture()
+    try {
+      fs.rmSync(path.join(f.root, 'config', 'openbuff.json'))
+      delete f.env.OPENBUFF_PROVIDER_CONFIG
+      const git = (...args: string[]) => spawnSync('git', args, { cwd: f.project, env: f.env })
+      expect(git('init', '-q').status).toBe(0)
+      expect(git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-qm', 'base').status).toBe(0)
+      const result = spawnSync(process.execPath, [
+        '--no-env-file', path.join(cliRoot, 'src', 'binary-entry.ts'),
+        'review-runtime', '--command', 'printf runtime-fixture', '--timeout', '8',
+      ], { cwd: f.project, env: f.env, encoding: 'utf8', timeout: 15_000 })
+      expect(result.error).toBeUndefined()
+      expect(frames(result.stdout)).toEqual([expect.objectContaining({
+        kind: 'dynamic-review', status: 'passed', gateCredit: false, stdout: 'runtime-fixture',
+      })])
+      expect(result.status).toBe(0)
+      expect(fs.existsSync(path.join(f.root, 'config', 'state', 'harness', 'run-journal.db'))).toBe(false)
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true })
+    }
+  }, 20_000)
   for (const entry of ['index.tsx', 'binary-entry.ts']) {
     test(`${entry}: JSON errors have no startup diagnostic prefix`, () => {
       const f = fixture()

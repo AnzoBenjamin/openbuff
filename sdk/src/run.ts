@@ -6119,6 +6119,7 @@ export async function handleToolCall({
       result = await getChangeReviewBundle({
         cwd: requireCwd(cwd, 'get_change_review_bundle'),
         max_chars: (input as { max_chars?: number }).max_chars,
+        skipSecurityScan: (input as { skip_security_scan?: boolean }).skip_security_scan,
         stateDir: harnessStateDir,
         workspaceState: getWorkspaceState(),
         signal,

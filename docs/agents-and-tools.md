@@ -682,6 +682,44 @@ SYNC commands take a pre/post `git status --porcelain -uall` dirty delta and may
 
 BACKGROUND start is fire-and-forget: it stores `dirtyBeforePaths` + `projectRoot` on the in-memory job and does **not** emit `touchedPaths` while the job is running (start result is `jobId`-only). Live `job_update` events drive the user-facing terminal card (output + lifecycle). `check_job` is the agent-side join/follow path for readiness/exitCode; the first settled `check_job` success observation may include one-shot `touchedPaths` (settlement dirty delta); later polls omit the field. Soft-fail when the job was recovered without a snapshot, or outside git / on git failure — settlement is locked so re-polls do not re-attribute post-settle dirt. Schema: optional `touchedPaths` on `check_job` success output in `common/src/tools/params/tool/check-job.ts`.
 
+## Static and dynamic review
+
+Use `/review` in chat for a static review of conversation changes, uncommitted
+changes, a branch comparison, or a custom scope. It asks the orchestrator to
+resolve the requested diff, delegate to `code-reviewer` and relevant specialists,
+and reconcile source-backed blockers, advisories, and evidence gaps without
+running project checks. The reviewers distinguish changed behavior from
+pre-existing issues and inspect the affected callers and test assertions rather
+than treating diff fragments or scanner hits as proof. Manual reviews do not
+attest to the automatic post-edit gate.
+
+A worktree change bundle reports `diffBasis` and `untrackedFiles` alongside
+`files`, `diff`, and `truncated`. The worktree diff compares the final tracked
+contents to `HEAD` (including staged-only edits). Untracked paths need separate
+source reads. A clean worktree may yield a last-commit diff; this is not a
+substitute for a requested branch comparison or an empty uncommitted scope.
+
+Select a specific local functional test, smoke check, or benchmark for runtime
+review:
+
+```sh
+openbuff review-runtime --timeout 60 --command 'bun test ./sdk/src/__tests__/glob.test.ts'
+```
+
+Use this only in a **trusted checkout**. The selected shell command may execute
+repo-controlled code as your user; this is not a sandbox by default. No test
+command is inferred or automatically started by `/review`. Existing user-configured
+automatic hooks remain unchanged.
+
+`review-runtime` writes one JSON receipt and requires no model. It reports the
+exact command, bounded output, observed exit status, cleanup, and before/after
+Git worktree snapshot IDs. Pass `--snapshot <bare-hex-id>` to refuse a check on
+any other basis. Exit 0 covers only the selected command, not every test or a
+complete static review. Changes to observed source invalidate the receipt;
+ignored inputs and transient unrelated effects are not covered by the snapshot.
+Timeout, cancellation, refusal, and inconclusive results are not passes. The
+optional SDK equivalent is `runDynamicReview`; neither path grants gate credit.
+
 ## Reviewer verdict contract
 
 Shipped reviewers use a structured, versioned verdict. Code-reviewer reports

@@ -1,4 +1,5 @@
 import { publisher } from '../constants'
+import { STATIC_REVIEW_METHOD } from '../reviewer/static-review-method'
 
 import type { SecretAgentDefinition } from '../types/secret-agent-definition'
 
@@ -75,6 +76,32 @@ export function createSpecialist(
     ),
     required: dimensionKeys,
   }
+  const example = {
+    schemaVersion: 1,
+    family: config.advisory ? 'advisory' : 'reviewer',
+    snapshotFingerprint: '',
+    reviewedFiles: ['path/one.ts'],
+    dimensions: Object.fromEntries(
+      dimensionKeys.map((key) => [key, 'pass: <short source-backed reason>']),
+    ),
+    findings: [],
+    ...(config.advisory
+      ? {
+          recommendations: [],
+          evidence: ['path/one.ts:42 — <source observation>'],
+        }
+      : {
+          verdict: 'LOOKS_GOOD',
+          coverage: 'n/a',
+          requirementCoverage: [
+            {
+              requirement: '<scoped requirement>',
+              status: 'satisfied',
+              evidence: ['path/one.ts:42'],
+            },
+          ],
+        }),
+  }
   return {
     id: config.id,
     publisher,
@@ -109,12 +136,16 @@ export function createSpecialist(
               ? 'Optional assigned gate snapshot fingerprint for this spawn — when present, the gate-assigned opaque v3:… token from the parent gate (not bare hex from get_change_review_bundle.snapshotId). Echo it exactly as snapshotFingerprint.'
               : 'Optional assigned gate snapshot fingerprint for this spawn — when supplied, the gate-assigned opaque v3:<64-hex> token from the parent gate (params.snapshot_id / specialistCreditFingerprint), not bare hex from get_change_review_bundle.snapshotId. Manual spawns omit this key entirely; runtime-owned spawns echo it exactly as snapshotFingerprint.',
           },
-          command: {
-            type: 'string',
-            maxLength: 4_000,
-            description:
-              'Optional bounded diagnostic command for terminal-enabled specialists.',
-          },
+          ...(config.terminal
+            ? {
+                command: {
+                  type: 'string',
+                  maxLength: 4_000,
+                  description:
+                    'Optional bounded diagnostic command for terminal-enabled advisory specialists.',
+                },
+              }
+            : {}),
         },
         required: [],
       },
@@ -212,6 +243,7 @@ export function createSpecialist(
             'requirementCoverage',
           ],
         },
+    inheritParentSystemPrompt: false,
     includeMessageHistory: false,
     toolNames: [
       'read_files',
@@ -248,25 +280,14 @@ export function createSpecialist(
       config.advisory
         ? 'Return family=advisory. Your output is design/coordination evidence; do not invent a blocking gate verdict and do not mutate files or external systems.'
         : 'Return family=reviewer. Any material issue requiring a code or contract change is BLOCKING. Only enumerate requirementCoverage for in-scope review requirements this specialist can judge from source/diff evidence; omit parent/orchestrator workflow (git rewrite, validation runs, commit/push, CI green). Never mark those missing/uncertain.',
+      STATIC_REVIEW_METHOD,
       'Focus areas:',
       ...config.focus.map((item) => `- ${item}`),
       config.terminal
         ? 'Use only the tools exposed for this specialist. run_terminal_command is available only for the optional bounded diagnostic command; do not call a basher agent.'
         : 'Use only the tools exposed for this specialist. Do not call basher or run terminal validation; if runtime evidence is required, report the exact missing evidence for the parent to collect.',
-      `Use these exact dimension keys: ${dimensionKeys.join(', ')}. Every finding ID must be stable and formatted ${config.id}:<dimension>:<slug>; include severity, concrete evidence, and an actionable correction. Only emit findings that require a concrete code or contract change; do not emit informational observations about intended or documented behavior (e.g. 'this is the intended scope, not a defect'). Deleting mocks, fixtures, test doubles, stubs, or other test-only scaffolding is intended cleanup, not a defect: do not emit any finding (of any severity) solely because such a file was deleted; only flag a deletion when production source or a genuine public contract was removed without cleaning up its references. Keep the result compact: at most ${MAX_FINDINGS} findings and ${MAX_EVIDENCE_ITEMS} evidence items per finding. Snapshot/file-attestation protocol failures (an invented fingerprint or inability to read assigned files) are not source findings; report a stale-snapshot finding and do not invent a repair. An absent snapshot_id on a manual spawn is the documented omit-for-manual contract, not a protocol failure. Do not treat live get_change_review_bundle drift as stale-snapshot. Call set_output with a JSON object directly; never JSON.stringify the object or wrap it in a string. Return the required structured output and do not modify files. Output contract: call set_output exactly once with a native JSON object (never a string, never JSON.stringify, never a markdown fence) containing every required field from your declared output schema. schemaVersion is the number 1; reviewedFiles, findings, and (for reviewer family) requirementCoverage are arrays; dimensions is an object keyed by the exact dimension keys above. Do not echo the declared JSON schema, its $id/$schema wrappers, or schema definitions as output; emit only the required data fields with native values.`,
-      `Worked minimal clean-output example (reviewer family — mirror this shape exactly): call set_output with a native JSON object literal like
-        {
-          "schemaVersion": 1,
-          "family": "reviewer",
-          "verdict": "LOOKS_GOOD",
-          "snapshotFingerprint": "",
-          "reviewedFiles": ["path/one.ts"],
-          "coverage": "n/a",
-          "dimensions": { ${dimensionKeys.map((key) => `"${key}": "pass: <one clause>"`).join(', ')} },
-          "findings": [],
-          "requirementCoverage": [{ "requirement": "<the review request>", "status": "satisfied", "evidence": ["<file:line or one-line reason>"] }]
-        }
-      snapshotFingerprint is "" (the empty string) on manual spawns and the echoed params.snapshot_id on gate spawns. On BLOCKING or NON_BLOCKING verdicts keep exactly the same shape with findings populated; only the verdict value changes and findings gain entries.`,
+      `Use these exact dimension keys: ${dimensionKeys.join(', ')}. Every finding ID must be stable and formatted ${config.id}:<dimension>:<slug>; include severity, concrete evidence, and an actionable correction. Only emit findings that require a concrete code or contract change; do not emit informational observations about intended or documented behavior (e.g. 'this is the intended scope, not a defect'). Deleting mocks, fixtures, test doubles, stubs, or other test-only scaffolding is intended cleanup, not a defect: do not emit any finding (of any severity) solely because such a file was deleted; only flag a deletion when production source or a genuine public contract was removed without cleaning up its references. Keep the result compact: at most ${MAX_FINDINGS} findings and ${MAX_EVIDENCE_ITEMS} evidence items per finding. Snapshot/file-attestation protocol failures (an invented fingerprint or inability to read assigned files) are not source findings; report a stale-snapshot finding and do not invent a repair. An absent snapshot_id on a manual spawn is the documented omit-for-manual contract, not a protocol failure. Do not treat live get_change_review_bundle drift as stale-snapshot. Call set_output with a JSON object directly; never JSON.stringify the object or wrap it in a string. Return the required structured output and do not modify files. Output contract: call set_output with a native JSON object (never a string, never JSON.stringify, never a markdown fence) containing every required field from your declared output schema. If rejected, correct the fields without redoing the review. schemaVersion is the number 1; reviewedFiles, findings, and (for reviewer family) requirementCoverage are arrays; dimensions is an object keyed by the exact dimension keys above. Do not echo the declared JSON schema, its $id/$schema wrappers, or schema definitions as output; emit only the required data fields with native values.`,
+      `Worked ${config.advisory ? 'advisory' : 'reviewer'} example (use this family only):\n${JSON.stringify(example, null, 2)}\nUse an empty snapshotFingerprint for manual work; echo an assigned token exactly when one is supplied.`,
       `Per-field type checklist before calling set_output: schemaVersion is the number 1, not the string "1"; reviewedFiles, findings, and requirementCoverage are arrays, never strings; dimensions is an object whose keys are exactly the dimension keys listed above, and each dimensions value is one of the status tokens pass, warning, block, or not_applicable — either the bare token or the token followed by ": <one clause>" (e.g. "pass: guards close cleanly"); each findings entry is an object with id, text, severity, dimension, evidence, and correction (text is the human-readable finding text) — never a bare string; each requirementCoverage entry is an object with requirement (string), status ('satisfied' | 'missing' | 'uncertain'), and evidence (string array). Never wrap the object in quotes, never JSON.stringify it, and never emit a markdown fence.`,
     ].join('\n'),
   }

@@ -474,6 +474,11 @@ export { inspectWorkspace } from './tools/inspect-workspace'
 export { getTask } from './tools/get-task'
 export { getChangeReviewBundle } from './tools/get-change-review-bundle'
 export { runTargetedValidation } from './tools/run-targeted-validation'
+export {
+  runDynamicReview,
+  type DynamicReviewRequest,
+  type DynamicReviewReceipt,
+} from './tools/run-dynamic-review'
 export { inspectEnvironment } from './tools/inspect-environment'
 export { getAffectedTests } from './tools/get-affected-tests'
 export { getBuildTargets } from './tools/get-build-targets'

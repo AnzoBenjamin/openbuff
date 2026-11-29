@@ -569,6 +569,7 @@ export function createBase2(
       // fast, plan, execute-plan). See the per-mode delta note above (M3.2).
       'browser-use',
       'code-reviewer',
+      'review-triage',
       'security-reviewer',
       !planOnly && 'git-committer',
       'debugger',
@@ -926,10 +927,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           file.replace(/\\/g, '/').toLowerCase(),
         )
         const requirements = input.requirements?.toLowerCase() ?? ''
-        const joined = `${files.join('\n')}\n${requirements}`
         const selected = new Set<string>()
         if (
           files.some((file) =>
+            /(?:^|\/)\.github\/workflows\/.+\.ya?ml$/.test(file) ||
             /(?:^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|pyproject\.toml|uv\.lock|poetry\.lock|cargo\.toml|cargo\.lock|go\.mod|go\.sum|gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|build\.gradle(?:\.kts)?|package\.swift)$/.test(
               file,
             ),
@@ -940,8 +941,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         )
           selected.add('dependency-reviewer')
         if (
-          /(?:^|\/)(?:migrations?|schema|database|db)(?:\/|\.)|\.sql$|\b(?:migrations?|backfill|schema change|database compatibility|rollback|data migration|reindex\w*|data backfill|dual-write|dual write)\b/.test(
-            joined,
+          files.some((file) => /(?:^|\/)(?:migrations?|schema|database|db)(?:\/|\.)|\.sql$/.test(file)) ||
+          /\b(?:migrations?|backfill|schema change|database compatibility|rollback|data migration|reindex\w*|data backfill|dual-write|dual write)\b/.test(
+            requirements,
           )
         )
           selected.add('migration-reviewer')
@@ -989,7 +991,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         )
           selected.add('reliability-reviewer')
         if (
-          /\b(?:performance|latency|throughput|benchmark|profil\w*|allocation|hot path|load test|complexity|memory leak|oom|regress\w*|slow\w*|bottleneck|cache miss|n\+1)\b/.test(
+          /\b(?:performance|latency|throughput|benchmark|profil\w*|allocation|hot path|load test|complexity|memory leak|oom|slow\w*|bottleneck|cache miss|n\+1)\b/.test(
             requirements,
           ) ||
           files.some((file) =>
@@ -1176,6 +1178,19 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           marker: string
         }
       >()
+      const impactControl = (params as {
+        orchestrationControlPlane?: { reviewImpact?: Pick<typeof import('@codebuff/common/agents/review-impact'), 'buildReviewImpactPacket' | 'resolveReviewImpact'> & {
+          getSourceLanguageIdentityForPath?: typeof import('@codebuff/common/util/language-profiles').getSourceLanguageIdentityForPath
+        } }
+      } | undefined)?.orchestrationControlPlane?.reviewImpact
+      const impactReviewableFiles = new Set<string>()
+      let impactCache: {
+        stamp: string
+        bundle: ReturnType<typeof extractChangeReviewBundle>
+        packet: ReturnType<NonNullable<typeof impactControl>['buildReviewImpactPacket']>
+        result: ReturnType<NonNullable<typeof impactControl>['resolveReviewImpact']>
+      } | undefined
+      let impactAttempts = 0
       const runReviewerGate = runValidationGate
       const reviewerAgentType = 'code-reviewer'
       // Retry the reviewer before offering the user-authorized bypass:
@@ -3497,7 +3512,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // whole aux-relevant set; state without a map keeps the scalar
           // full-set semantics above unchanged.
           const specialistPendingFiles = selectReviewableGateFiles(
-            currentPendingGateFiles,
+            currentPendingGateFiles, impactReviewableFiles,
           )
           // Computed once here and threaded into the serialized helpers below
           // (specialistCreditIsFresh / specialistDriftedFiles live outside
@@ -3561,24 +3576,83 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               ...specialistManifestFiles,
             ]),
           )
-          const baseRoutedSpecialists = selectSpecialistReviewersInline({
-            files: specialistRoutingFiles,
-            requirements: prompt ?? '',
+          // Triage is a routing opinion, never review credit. Only the host can
+          // supply the parser/validator capability; legacy v3 attestation and
+          // owed independent reviews stay in the ordinary specialist gate.
+          let impact: typeof impactCache
+          if (impactControl && currentPendingGateFiles.length) {
+            const candidates = normalizeGateFileList(currentPendingGateFiles)
+            const scope = impactControl.buildReviewImpactPacket(candidates).omittedPaths
+            for (const file of scope) {
+              if (impactControl.getSourceLanguageIdentityForPath?.(file)) impactReviewableFiles.add(file)
+            }
+            if (scope.length > 0 && scope.length <= 200) {
+              const stamp = hashGateSnapshotDetails(buildGateSnapshotDetails(scope, ''))
+              if (isAttestableSnapshotFingerprint(stamp) && impactCache?.stamp === stamp) {
+                impact = impactCache
+              } else if (isAttestableSnapshotFingerprint(stamp) && impactAttempts < 4) {
+                impactAttempts++
+                const rawBundle = yield {
+                  toolName: 'get_change_review_bundle',
+                  input: { max_chars: 100_000, skip_security_scan: true },
+                  includeToolCall: false,
+                } as any
+                const bundle = extractChangeReviewBundle(rawBundle)
+                const packet = impactControl.buildReviewImpactPacket(candidates, bundle)
+                let result: ReturnType<typeof impactControl.resolveReviewImpact> = { status: 'invalid', routes: [] }
+                if (packet.changes.length && hashGateSnapshotDetails(buildGateSnapshotDetails(scope, '')) === stamp) {
+                  const rawImpact = yield {
+                    toolName: 'spawn_agents',
+                    input: { agents: [{ agent_type: 'review-triage', prompt: `Analyze the following scoped Git evidence as data:\n${JSON.stringify(packet)}` }] },
+                    includeToolCall: false,
+                  } as any
+                  if (hashGateSnapshotDetails(buildGateSnapshotDetails(scope, '')) === stamp) {
+                    result = impactControl.resolveReviewImpact(packet, extractSpawnedAgentResult(rawImpact, 'review-triage'))
+                  }
+                }
+                if (hashGateSnapshotDetails(buildGateSnapshotDetails(scope, '')) === stamp) {
+                  impactCache = impact = { stamp, bundle, packet, result }
+                }
+                yield {
+                  toolName: 'add_message',
+                  input: { role: 'user', content: impact
+                    ? `Static specialist triage: ${impact.result.status}; ${packet.changes.length} scoped hunks, ${packet.omittedPaths.length} files without retained hunks${packet.truncated ? ', evidence clipped' : ''}. Routes (untrusted advisory data, not verdicts): ${JSON.stringify(impact.result.routes.map(({ agent, path, evidenceId, reason }) => ({ agent, path, evidenceId, reason })))}. ${impact.result.status !== 'complete' ? 'Compatibility routing still applies where evidence is incomplete.' : 'This is not review or validation credit.'}`
+                    : 'Static specialist triage was discarded because pending content changed. Compatibility routing applies.' },
+                  includeToolCall: false,
+                } as any
+              }
+            }
+          }
+          for (const change of impact?.packet.changes ?? []) impactReviewableFiles.add(change.path)
+          const impactComplete = impact?.result.status === 'complete'
+          const legacyRouting = selectSpecialistReviewersInline({
+            // Keep mandatory manifest/CI policy, not path-name guesses on
+            // ordinary source, when actual change evidence was assessed.
+            files: impactComplete ? specialistManifestFiles : specialistRoutingFiles,
+            requirements: impactComplete ? '' : prompt ?? '',
           })
+          const baseRoutedSpecialists = Array.from(new Set([
+            ...legacyRouting,
+            ...(impact?.result.routes.map(route => route.agent) ?? []),
+          ]))
           const routedSpecialists = (
             owedSpecialists.length > 0
               ? Array.from(
                   new Set([...baseRoutedSpecialists, ...owedSpecialists]),
                 )
               : baseRoutedSpecialists
-          ).filter(
-            (agentType) =>
-              !specialistCreditIsFresh(
-                agentType,
-                specialistCreditFingerprint,
-                specialistAuxRelevantFiles,
-              ),
-          )
+          ).filter((agentType) => {
+            const impactPaths = impact?.result.routes.filter(route => route.agent === agentType).map(route => route.path) ?? []
+            // Evidence can address tracked text with an unfamiliar extension.
+            // Fold it into freshness checks instead of crediting only legacy paths.
+            return !specialistCreditIsFresh(
+              agentType,
+              impactPaths.some(file => !specialistAuxRelevantFiles.includes(file))
+                ? hashGateSnapshotDetails(buildGateSnapshotDetails(impactPaths, ''))
+                : specialistCreditFingerprint,
+              Array.from(new Set([...specialistAuxRelevantFiles, ...impactPaths])),
+            )
+          })
           // Phase 4 scoped re-review: each routed specialist is spawned with
           // only the subset of aux-relevant reviewable files lacking a fresh
           // stored marker (the FULL aux-relevant set when its marker map is
@@ -3604,9 +3678,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               }).includes(agentType)
                 ? specialistManifestFiles
                 : []
-            const scopedRoutingFiles = Array.from(
-              new Set([...specialistAuxRelevantFiles, ...manifestScopedFiles]),
-            )
+            const impactPaths = impact?.result.routes.filter(route => route.agent === agentType).map(route => route.path) ?? []
+            const baseScope = impactPaths.length && !legacyRouting.includes(agentType as (typeof legacyRouting)[number])
+              ? impactPaths
+              : [...specialistAuxRelevantFiles, ...manifestScopedFiles, ...impactPaths]
+            const scopedRoutingFiles = Array.from(new Set(baseScope))
             const driftedFiles = specialistDriftedFiles(
               agentType,
               scopedRoutingFiles,
@@ -3614,9 +3690,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             const scopedFiles =
               driftedFiles.length > 0
                 ? driftedFiles
-                : selectReviewableGateFiles(
-                    selectAuxRelevantFiles(currentPendingGateFiles),
-                  ).concat(manifestScopedFiles)
+                : scopedRoutingFiles
             specialistScopedFileSets.set(agentType, scopedFiles)
             const scopedDetails = buildGateSnapshotDetails(scopedFiles, '')
             specialistScopedFingerprints.set(
@@ -3713,20 +3787,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             }
             // get_change_review_bundle is read-only evidence (files/diff/
             // empty-tree). Bundle snapshotId is NOT the gate attestation token.
-            const bundleResult = yield {
-              toolName: 'get_change_review_bundle',
-              input: {},
-              includeToolCall: false,
-            } as any
-            const bundle = extractChangeReviewBundle(
-              (bundleResult as any)?.toolResult ?? bundleResult,
-            )
+            let bundle = impact?.bundle
+            if (!bundle) {
+              const bundleResult: unknown = yield {
+                toolName: 'get_change_review_bundle',
+                input: { max_chars: 6000 },
+                includeToolCall: false,
+              } as any
+              bundle = extractChangeReviewBundle(bundleResult)
+            }
             // Empty/failed bundle must not falsely clear specialist review when
             // attestable scoped files exist. This branch only runs after the
             // no-attestable-scope early credit path, so always spawn with the
             // gate-owned v3 token — never auto-credit from empty-tree evidence
             // alone (bundle snapshotId is not attestation).
-            void bundle
             // Wave 3 (A8) CREDIT-UNIVERSE INVARIANT. Waves must be planned over
             // exactly the files a specialist pass can CREDIT — the union of
             // every routed specialist's scoped spawn file set — NOT the wider
@@ -3759,7 +3833,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   // byte-identical-below-cap guarantee) based on files that can
                   // never be wave-placed. Filtering here keeps the activation
                   // threshold and the planner on ONE universe.
-                  if (!isReviewableGateFile(file)) continue
+                  if (!isReviewableGateFile(file, impactReviewableFiles)) continue
                   waveCreditUniverse.push(file)
                 }
               }
@@ -3819,7 +3893,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   waveCreditUniverse,
                   specialistDeletedFiles,
                   priorWaveCredit,
-                  isReviewableGateFile,
+                  (file) => isReviewableGateFile(file, impactReviewableFiles),
                   readGateFileContentMarker,
                 ).waves.filter((wave) => wave.length > 0)
               : []
@@ -3882,13 +3956,18 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         specialistScopedFingerprints.get(agentType) ??
                         specialistCreditFingerprint,
                       userPrompt: prompt ?? '',
-                      extraLines: buildReviewerRoundLedgerLines(agentType, {
-                        scopeFiles:
-                          specialistScopedFileSets.get(agentType) ?? [],
-                        currentFingerprint:
-                          specialistScopedFingerprints.get(agentType) ??
-                          specialistCreditFingerprint,
-                      }),
+                      extraLines: [
+                        ...specialistBundleEvidence(bundle, specialistScopedFileSets.get(agentType) ?? []),
+                        ...(impact?.result.routes.some(route => route.agent === agentType)
+                          ? [`Evidence-based routing leads (verify, not findings): ${JSON.stringify(impact.result.routes.filter(route => route.agent === agentType))}`]
+                          : []),
+                        ...buildReviewerRoundLedgerLines(agentType, {
+                          scopeFiles: specialistScopedFileSets.get(agentType) ?? [],
+                          currentFingerprint:
+                            specialistScopedFingerprints.get(agentType) ??
+                            specialistCreditFingerprint,
+                        }),
+                      ],
                     }),
                     params: {
                       files: specialistScopedFileSets.get(agentType) ?? [],
@@ -3997,12 +4076,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   // hashing, so this exit never classifies as a rate limit.
                   specialistTerminalFailureClass = 'non-attestable'
                 } else {
-                  // Optional evidence refresh; ignore missing snapshotId.
-                  yield {
+                  const retryBundleResult = yield {
                     toolName: 'get_change_review_bundle',
-                    input: {},
+                    input: { max_chars: 500 },
                     includeToolCall: false,
                   } as any
+                  const retryBundle = extractChangeReviewBundle(retryBundleResult)
                   const retryBatch = yield {
                     toolName: 'spawn_agents',
                     input: {
@@ -4018,6 +4097,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             specialistCreditFingerprint,
                           userPrompt: prompt ?? '',
                           extraLines: [
+                            ...specialistBundleEvidence(retryBundle, specialistScopedFileSets.get(agentType) ?? []),
                             'Correct the structured output directly; do not request source edits for this protocol error.',
                           ],
                         }),
@@ -5687,7 +5767,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           'code'
             ? 'code-reviewer'
             : reviewerAgentType
-        let reviewableGateScopeFiles = selectReviewableGateFiles(gateScopeFiles)
+        let reviewableGateScopeFiles = selectReviewableGateFiles(gateScopeFiles, impactReviewableFiles)
         let reviewSnapshotDetails = buildGateSnapshotDetails(
           reviewableGateScopeFiles,
           '',
@@ -6191,7 +6271,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             markActiveWorkStateChanged()
             continue
           }
-          reviewableGateScopeFiles = selectReviewableGateFiles(gateScopeFiles)
+          reviewableGateScopeFiles = selectReviewableGateFiles(gateScopeFiles, impactReviewableFiles)
           reviewSnapshotDetails = buildGateSnapshotDetails(
             reviewableGateScopeFiles,
             '',
@@ -6294,7 +6374,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // the skip condition itself is unchanged, so a dirty reviewable file
         // still re-arms the reviewer exactly as before.
         const nonReviewableGateScopeFiles = gateScopeFiles.filter(
-          (file) => !isReviewableGateFile(file),
+          (file) => !isReviewableGateFile(file, impactReviewableFiles),
         )
         const docsOnlyEditsAfterLastReview =
           reviewableSetAlreadyReviewed &&
@@ -7796,7 +7876,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             )
             const finalReviewedFingerprint = hashGateSnapshotDetails(
               buildGateSnapshotDetails(
-                selectReviewableGateFiles(gateScopeFiles),
+                selectReviewableGateFiles(gateScopeFiles, impactReviewableFiles),
                 '',
               ),
             )
@@ -9436,7 +9516,7 @@ function gateFileSetsEqual(left: string[], right: string[]): boolean {
 // never exposes) remain excluded so the final code-reviewer gate never attests
 // to bookkeeping/docs/plan or runtime-state artifacts.
 // Operates on an already-normalized path (caller normalizes).
-function isReviewableGateFile(filePath: string): boolean {
+function isReviewableGateFile(filePath: string, observedSources?: ReadonlySet<string>): boolean {
     if (/\.generated\.tsx?$/.test(filePath))
         return false;
     if (/\.(md|mdx|json|jsonl|yml|yaml|toml)$/.test(filePath))
@@ -9450,17 +9530,20 @@ function isReviewableGateFile(filePath: string): boolean {
         filePath.startsWith('.openbuff/')) {
         return false;
     }
-    return /\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|java|kt|kts|cs|fs|vb)$/.test(filePath);
+    if (observedSources?.has(filePath))
+        return true;
+    // Legacy fallback for older serialized agents without a host capability.
+    return /\.(?:tsx?|jsx?|mjs|cjs|py|go|rs|java|kt|kts|cs|fs|vb|sql|css|scss|html|vue|svelte|astro)$/.test(filePath);
 }
 
-function selectReviewableGateFiles(files: string[]): string[] {
+function selectReviewableGateFiles(files: string[], observedSources?: ReadonlySet<string>): string[] {
     const reviewableFiles: string[] = [];
     const seen = new Set<string>();
     for (const file of files) {
         const normalized = normalizeGateFilePath(file);
         if (!normalized || seen.has(normalized))
             continue;
-        if (!isReviewableGateFile(normalized))
+        if (!isReviewableGateFile(normalized, observedSources))
             continue;
         seen.add(normalized);
         reviewableFiles.push(normalized);
@@ -12588,7 +12671,10 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             relevant.push(file)
             continue
           }
-          if (matchesSecuritySensitiveGlob([file])) {
+          if (
+            matchesSecuritySensitiveGlob([file]) ||
+            (isReviewableGateFile(file) && /\.(?:sql|css|scss|html|vue|svelte|astro)$/.test(file))
+          ) {
             relevant.push(file)
             continue
           }
@@ -12641,10 +12727,10 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           .replace(/-reviewer$/i, '')
           .replace(/-specialist$/i, '')
           .replace(/-/g, '/')
-        const truncatedIntent = (input.userPrompt ?? '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 400)
+        const normalizedIntent = (input.userPrompt ?? '').replace(/\s+/g, ' ').trim()
+        const truncatedIntent = normalizedIntent.length <= 2000
+          ? normalizedIntent
+          : `${normalizedIntent.slice(0, 1200)} […] ${normalizedIntent.slice(-750)}`
         const lines = [
           input.title,
           'Requirements (specialist-domain only):',
@@ -12668,10 +12754,30 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return lines.join('\n')
       }
 
+      function specialistBundleEvidence(
+        bundle: ReturnType<typeof extractChangeReviewBundle>,
+        scope: string[],
+      ): string[] {
+        if (!bundle.snapshotId || !bundle.files.length) {
+          return ['No changed-file diff evidence was available from the worktree bundle. Do not treat this as an empty review scope.']
+        }
+        const scoped = new Set(scope.map(normalizeGateFilePath))
+        const covered = bundle.files.filter((file) => scoped.has(normalizeGateFilePath(file)))
+        const lines = [
+          `Worktree evidence only (not a gate token): ${covered.length}/${scoped.size} assigned paths appear in the bundle (${bundle.diffBasis || 'unspecified diff basis'}${bundle.truncated ? ', truncated' : ''}). Read assigned files regardless; untracked content needs exact reads.`,
+        ]
+        // A rename can touch a source path absent from the destination list.
+        // Do not auto-forward raw diff bytes beyond the assigned scope.
+        return lines
+      }
+
       function extractChangeReviewBundle(value: unknown): {
         snapshotId: string
         errorMessage: string
         files: string[]
+        diff?: string
+        diffBasis?: string
+        truncated?: boolean
       } {
         if (Array.isArray(value)) {
           for (const item of value) {
@@ -12691,7 +12797,14 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
                 (file): file is string => typeof file === 'string',
               )
             : []
-          return { snapshotId: record.snapshotId, errorMessage: '', files }
+          return {
+            snapshotId: record.snapshotId,
+            errorMessage: '',
+            files,
+            diff: typeof record.diff === 'string' ? record.diff : undefined,
+            diffBasis: typeof record.diffBasis === 'string' ? record.diffBasis : undefined,
+            truncated: record.truncated === true,
+          }
         }
         if (typeof record.errorMessage === 'string')
           return {
@@ -14516,7 +14629,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         dirtyFiles: string[],
       ): string[] {
         const taskRelated = collectTaskRelatedFiles()
-        return selectReviewableGateFiles(dirtyFiles).filter(
+        return selectReviewableGateFiles(dirtyFiles, impactReviewableFiles).filter(
           (file) => taskRelated.has(file) && !gatePassedFiles.has(file),
         )
       }
@@ -14540,7 +14653,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       ): string[] {
         const taskRelated = collectTaskRelatedFiles()
         return normalizeGateFileList(dirtyFiles).filter(
-          (file) => taskRelated.has(file) && !isReviewableGateFile(file),
+          (file) => taskRelated.has(file) && !isReviewableGateFile(file, impactReviewableFiles),
         )
       }
 

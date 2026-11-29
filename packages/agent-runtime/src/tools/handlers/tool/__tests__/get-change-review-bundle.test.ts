@@ -3,19 +3,19 @@ import { describe, expect, test } from 'bun:test'
 import { handleGetChangeReviewBundle } from '../get-change-review-bundle'
 
 describe('handleGetChangeReviewBundle', () => {
-  test('proxies the requested diff bound', async () => {
+  test('proxies the requested diff bound and Git-only option', async () => {
     const result = await handleGetChangeReviewBundle({
       previousToolCallFinished: Promise.resolve(),
       toolCall: {
         toolName: 'get_change_review_bundle',
         toolCallId: 'review-tool',
-        input: { max_chars: 12_000 },
+        input: { max_chars: 12_000, skip_security_scan: true },
       },
       requestClientToolCall: async (call: unknown) => {
         expect(call).toMatchObject({
           toolName: 'get_change_review_bundle',
           toolCallId: 'review-tool',
-          input: { max_chars: 12_000 },
+          input: { max_chars: 12_000, skip_security_scan: true },
         })
         return [
           {

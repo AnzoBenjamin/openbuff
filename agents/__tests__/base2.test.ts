@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'bun:test'
 
 import { transitionBase2GateSafe } from '@codebuff/agent-runtime/orchestration/workflow-engine'
+import { buildReviewImpactPacket, resolveReviewImpact } from '@codebuff/common/agents/review-impact'
 import { getEffectiveAgentToolNames } from '@codebuff/agent-runtime/util/agent-tool-names'
 
 import { createBaseDeep } from '../base2/base-deep'
@@ -10202,6 +10203,61 @@ describe('base2 specialist parent-owned LOOKS_GOOD credit', () => {
       )
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('base2 evidence-led specialist routing', () => {
+  test.each(['valid', 'foreign-citation', 'drift'] as const)('uses only valid current hunk evidence (%s)', (scenario) => {
+    const dir = makeProjectTempDir('impact-')
+    try {
+      const absolute = join(dir, 'controller.unknown')
+      writeFileSync(absolute, 'close = noop\n')
+      const file = normalizeGateFilePath(absolute)
+      const status = ` M ${file}`
+      const agentState = {
+        agentId: 'base2-custom',
+        base2ActiveWork: {
+          changedFiles: [file], touchedFiles: [file], pendingGateFiles: [file],
+          currentPhase: 'awaiting_validation', openReviewerBlockers: [], openReviewerFindings: [],
+          reviewReceipts: [], testWriterGateDone: true, docWriterGateDone: true,
+          securityReviewGateDone: true, preEditSecurityReviewDone: true, auxGatesLastPendingFiles: [],
+        },
+      }
+      const gen = createBase2('default').handleSteps!({
+        agentState, prompt: 'Make the requested change.',
+        params: { orchestrationControlPlane: { reviewImpact: { buildReviewImpactPacket, resolveReviewImpact } } },
+      } as any)
+      expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+      expect(gen.next(feedJson({ status })).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+      expect(gen.next().value).toMatchObject({ toolName: 'add_message' })
+      expect(gen.next().value).toBe('STEP')
+      expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({ toolName: 'git_status' })
+      expect(gen.next(feedJson({ status })).value).toMatchObject({ toolName: 'get_change_review_bundle', input: { skip_security_scan: true } })
+      const triage = gen.next(feedJson({
+        files: [file], snapshotId: 'a'.repeat(64), diffBasis: 'worktree-vs-head', truncated: false,
+        diff: `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-close = restoreFocus\n+close = noop\n`,
+      })).value as any
+      expect(triage?.input?.agents?.[0]?.agent_type).toBe('review-triage')
+      expect(triage.input.agents[0].prompt).toContain('-close = restoreFocus')
+      if (scenario === 'drift') writeFileSync(absolute, 'close = hide\n')
+      const decision = gen.next(feedJson({ agentType: 'review-triage', value: [{ type: 'json', value: {
+        schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
+        recommendations: [{ risk: 'accessibility', evidenceId: scenario === 'foreign-citation' ? 'C9' : 'C1', reason: 'Closing no longer restores focus.' }],
+      } }] })).value as any
+      expect(decision.toolName).toBe('add_message')
+      expect(decision.input.content).toContain(scenario === 'drift' ? 'discarded' : scenario === 'valid' ? 'complete' : 'invalid')
+      const next = gen.next().value as any
+      if (scenario === 'valid') {
+        expect(next).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: 'accessibility-reviewer', params: { files: [file] } }] } })
+        expect(next.input.agents[0].params.snapshot_id).toMatch(/^v3:[0-9a-f]{64}$/)
+      } else {
+        expect(next?.input?.agents?.some((agent: { agent_type: string }) => agent.agent_type === 'accessibility-reviewer') ?? false).toBe(false)
+      }
+      expect(agentState.base2ActiveWork.reviewReceipts).toEqual([])
+      gen.return()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

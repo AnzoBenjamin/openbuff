@@ -1,5 +1,7 @@
 import { HandleStepsYieldValueSchema } from '@codebuff/common/types/agent-template'
 import { selectSpecialistReviewers } from '@codebuff/common/agents/specialist-risk-router'
+import { buildReviewImpactPacket, resolveReviewImpact } from '@codebuff/common/agents/review-impact'
+import { getSourceLanguageIdentityForPath } from '@codebuff/common/util/language-profiles'
 import { planDiscoveryBatch } from './orchestration/discovery-coordinator'
 import { createGateTelemetryRecorder } from './orchestration/gate-telemetry-sink'
 import {
@@ -453,6 +455,10 @@ export async function runProgrammaticStep(
     // Hoisted so the blank-root warning and the control-plane injection below
     // can never diverge on what counts as a base2 run.
     const isBase2 = template.id.startsWith('base2')
+    const triageTemplate = _localAgentTemplates?.['review-triage']
+    const canTriageReview = isBase2 && !!projectRoot && template.spawnableAgents?.includes('review-triage') &&
+      triageTemplate?.toolNames?.length === 1 && triageTemplate.toolNames[0] === 'set_output' &&
+      !triageTemplate.spawnableAgents?.length && triageTemplate.outputMode === 'structured_output'
     // The latch check is last, so only an actual blank-root base2 run consumes
     // the warning for this template id.
     if (
@@ -490,6 +496,9 @@ export async function runProgrammaticStep(
             ...(toolCallParams ?? {}),
             orchestrationControlPlane: {
               selectSpecialistReviewers,
+              ...(canTriageReview
+                ? { reviewImpact: { buildReviewImpactPacket, resolveReviewImpact, getSourceLanguageIdentityForPath } }
+                : {}),
               planDiscoveryBatch,
               transitionBase2Gate,
               transitionBase2GateSafe,

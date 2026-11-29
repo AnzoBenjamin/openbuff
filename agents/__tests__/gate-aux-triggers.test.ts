@@ -52,6 +52,7 @@ type InlineFunctionName =
   | 'inferWorkspaceRootFromPath'
   | 'isAlnumChar'
   | 'basenameContainsSensitiveName'
+  | 'isReviewableGateFile'
 
 // Minimal structural stand-in for Base2ActiveWorkState fields the inline
 // functions touch. Constructed in tests via a local factory; never imported
@@ -90,6 +91,7 @@ const INLINE_FUNCTION_NAMES: InlineFunctionName[] = [
   'selectProjectAwareTestWriterTargets',
   'isPublicApiSourceFile',
   'selectDocWriterTargets',
+  'isReviewableGateFile',
   'selectAuxRelevantFiles',
   'detectPendingGateFileSetChange',
   'resetAuxGateFlags',

@@ -613,6 +613,8 @@ export interface GetTaskParams {
  */
 export interface GetChangeReviewBundleParams {
   max_chars?: number
+  /** Return Git evidence without running the optional static analyzer. */
+  skip_security_scan?: boolean
 }
 
 /**

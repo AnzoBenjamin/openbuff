@@ -514,11 +514,12 @@ async function buildSnapshotIdentity(params: {
   signal?: AbortSignal
   executionContext?: ExecutionAdapterContext
   phase?: string
+  includePresentationDiff?: boolean
 }): Promise<{
   snapshotId: string
   files: string[]
   identityStatus: string
-  committedDiff?: string
+  displayDiff?: { text: string; basis: 'worktree-vs-head' | 'last-commit' | 'none'; prefixOnly: boolean }
 }> {
   const hasWorktreeChanges = params.identityLines.length > 0
   let committedDiff: string | undefined
@@ -621,7 +622,13 @@ async function buildSnapshotIdentity(params: {
     snapshotId: hash.digest('hex'),
     files,
     identityStatus,
-    ...(committedDiff !== undefined ? { committedDiff } : {}),
+    ...(params.includePresentationDiff ? {
+      displayDiff: {
+        text: committedDiff ?? fullDiff.stdout,
+        basis: hasWorktreeChanges ? 'worktree-vs-head' : committedDiff !== undefined ? 'last-commit' : 'none',
+        prefixOnly: committedDiff === undefined && fullDiff.stdoutTruncated,
+      },
+    } : {}),
   }
 }
 
@@ -743,12 +750,7 @@ export async function getChangeReviewBundle(params: {
   const [git, head, workspace] = await Promise.all([
     gitStatus({
       cwd: params.cwd,
-      include_diff: true,
-      // Default to the schema's own max (200_000): an 80k default clipped a
-      // realistic multi-file review mid-diff, and the orchestrator saw a
-      // fragment with no way to tell what was cut. An explicit
-      // params.max_chars override is still honored exactly.
-      max_chars: params.max_chars ?? 200_000,
+      include_diff: false,
       signal: params.signal,
       timeoutMs: SNAPSHOT_ID_GIT_TIMEOUT_MS,
       executionContext: params.executionContext,
@@ -811,7 +813,6 @@ export async function getChangeReviewBundle(params: {
   }
   const headCommit = head.stdout.trim()
   const status = value.status
-  let diff = value.diff ?? ''
   // Derive `files` and the identity status from an uncollapsed porcelain
   // listing. `gitStatus` runs `git status --short --branch`, which collapses a
   // fully untracked directory into a single shallow entry (e.g. `?? .agents/`)
@@ -866,6 +867,10 @@ export async function getChangeReviewBundle(params: {
   // the returned `status` below stays the real, unfiltered observation.
   let snapshotId: string
   let files: string[]
+  let diff = ''
+  let diffBasis: 'worktree-vs-head' | 'last-commit' | 'none' = 'none'
+  let truncated = false
+  let untrackedFiles: string[]
   try {
     const identityLines = identityLinesFromPorcelain(porcelain.stdout)
     const identity = await buildSnapshotIdentity({
@@ -877,10 +882,26 @@ export async function getChangeReviewBundle(params: {
       signal: params.signal,
       executionContext: params.executionContext,
       phase: 'bundle',
+      includePresentationDiff: true,
     })
     snapshotId = identity.snapshotId
     files = identity.files
-    if (identity.committedDiff !== undefined) diff = identity.committedDiff
+    untrackedFiles = identityLines
+      .filter((line) => line.startsWith('?? '))
+      .map((line) => unquoteGitPath(extractPorcelainPath(line)))
+      .filter((file) => file && !isSessionArtifactPath(file))
+    if (identity.displayDiff) {
+      const { text, basis, prefixOnly } = identity.displayDiff
+      const maxChars = params.max_chars ?? 200_000
+      diffBasis = basis
+      truncated = prefixOnly || text.length > maxChars
+      diff = text.slice(0, maxChars)
+      if (truncated) {
+        diff += prefixOnly
+          ? '\n[...truncated: Git diff exceeds the retained prefix; read individual files with read_files]'
+          : `\n[...truncated ${text.length - maxChars} chars at offset ${maxChars} of ${text.length}; re-call with a larger max_chars or read individual files with read_files]`
+      }
+    }
   } catch (error) {
     return [
       {
@@ -984,7 +1005,9 @@ export async function getChangeReviewBundle(params: {
         status,
         files,
         diff,
-        truncated: value.truncated ?? false,
+        diffBasis,
+        untrackedFiles,
+        truncated,
         ownership,
         validation,
         findings,

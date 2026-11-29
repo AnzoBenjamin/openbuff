@@ -215,7 +215,7 @@ const SPAWN_CONTRACT_CLAUSES: readonly SpawnContractClause[] = [
     // snapshot token, while security-reviewer pins its own required pair.
     legacyText:
       'reviewer-family manual spawns omit params.snapshot_id (security-reviewer needs changed_files+snapshot_fingerprint)',
-    agentIds: ['code-reviewer', 'security-reviewer'],
+    agentIds: ['code-reviewer', 'security-reviewer', 'review-triage'],
   },
 ]
 

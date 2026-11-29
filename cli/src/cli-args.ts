@@ -84,6 +84,8 @@ export type ParsedArgs = {
     model?: string
     json: boolean
   }
+  /** Operator-selected check; there is no provider or renderer on this path. */
+  reviewRuntime?: { cwd?: string; command: string; timeoutSeconds: number; expectedSnapshotId?: string }
   /**
    * Populated ONLY when the `dash` subcommand ran (undefined otherwise).
    * P2-T7: localhost+token HTTP dashboard over the run journals, receipts,
@@ -127,6 +129,7 @@ export function isRendererCommand(args: ParsedArgs): boolean {
     !args.service &&
     !args.mcp &&
     !args.run &&
+    !args.reviewRuntime &&
     !args.replay &&
     !args.dash
   )
@@ -152,7 +155,7 @@ export function getCliUserArgs(argv: string[]): string[] {
 
 /** Early diagnostic routing must agree with the parser before SDK imports run. */
 export function isNonRendererCommandArgv(argv: string[]): boolean {
-  return ['init', 'provider', 'run', 'serve', 'mcp', 'replay', 'dash', 'jobs', 'service'].includes(
+  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'replay', 'dash', 'jobs', 'service'].includes(
     getCliUserArgs(argv)[0],
   )
 }
@@ -376,6 +379,31 @@ export function parseCliArgs(
       continueId: null,
       trustProjectAgents: false,
       mcp: { mutations: mcpProgram.opts().mutations === true },
+    }
+  }
+
+  if (userArgs[0] === 'review-runtime') {
+    const command = new Command()
+      .name('openbuff review-runtime')
+      .description('Run one operator-selected check in a trusted Git worktree and emit a JSON receipt. Runs project code as you, not in a sandbox by default; never clears the review gate.')
+      .requiredOption('--command <shell-command>', 'Exact local test, smoke check, or benchmark to run')
+      .option('--cwd <directory>', 'Working directory (default: current directory)')
+      .option('--timeout <seconds>', 'Overall deadline in seconds, 1–900', '120')
+      .option('--snapshot <id>', 'Require the bare worktree snapshot ID before running (not a v3 gate token)')
+      .allowExcessArguments(false)
+    if (options.exitOverride) command.exitOverride()
+    command.parse([argv[0], argv[1], ...userArgs.slice(1)])
+    const opts = command.opts<{ command: string; cwd?: string; timeout: string; snapshot?: string }>()
+    const timeoutSeconds = Number(opts.timeout)
+    if (!/^\d+$/.test(opts.timeout) || timeoutSeconds < 1 || timeoutSeconds > 900)
+      command.error('--timeout must be an integer from 1 to 900 seconds.')
+    if (!opts.command.trim() || opts.command.length > 4000 || opts.command.includes('\0'))
+      command.error('--command must contain 1–4000 characters of shell command text.')
+    if (opts.snapshot !== undefined && !/^[a-f0-9]{64}$/.test(opts.snapshot))
+      command.error('--snapshot must be a 64-character lowercase hex worktree ID, not a v3 gate token.')
+    return {
+      initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false,
+      reviewRuntime: { command: opts.command, cwd: opts.cwd, timeoutSeconds, expectedSnapshotId: opts.snapshot },
     }
   }
 
@@ -745,7 +773,7 @@ export function parseCliArgs(
     )
     .addHelpText(
       'after',
-      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
+      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  review-runtime       Run a trusted local check: openbuff review-runtime --help\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
     )
     .helpOption('-h, --help', 'Show this help message')
     .argument('[prompt...]', 'Initial prompt to send to the agent')

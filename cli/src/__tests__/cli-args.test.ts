@@ -34,6 +34,24 @@ describe('provider management commands', () => {
   })
 })
 
+describe('dynamic review CLI admission', () => {
+  test('dispatches a finite, explicitly selected check without a renderer or agent', () => {
+    const argv = ['review-runtime', '--command', 'bun test --isolate ./sdk/src/__tests__/glob.test.ts', '--timeout', '42']
+    const args = parse(argv)
+    expect(args.reviewRuntime).toMatchObject({ command: argv[2], timeoutSeconds: 42 })
+    expect(args.initialPrompt).toBeNull()
+    expect(isRendererCommand(args)).toBe(false)
+    expect(isNonRendererCommandArgv(['node', 'openbuff', ...argv])).toBe(true)
+  })
+
+  test('rejects implicit checks, zero and fractional timeouts, and v3 tokens', () => {
+    expect(() => parse(['review-runtime'])).toThrow()
+    expect(() => parse(['review-runtime', '--command', 'true', '--timeout', '0'])).toThrow()
+    expect(() => parse(['review-runtime', '--command', 'true', '--timeout', '1.5'])).toThrow()
+    expect(() => parse(['review-runtime', '--command', 'true', '--snapshot', `v3:${'0'.repeat(64)}`])).toThrow()
+  })
+})
+
 describe('production CLI argument parser', () => {
   test.each(['balanced', 'strict', 'allow-all'])(
     'accepts --approval-mode %s for TUI, headless, and server invocations',

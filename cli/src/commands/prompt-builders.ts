@@ -3,9 +3,14 @@
  * This ensures consistent behavior regardless of entry path.
  */
 
-// Base prompt for review command - always gathers context first
-export const REVIEW_BASE_PROMPT =
-  'Please gather all relevant context and then spawn @thinker to review:'
+// The requested scope stays separate from the review protocol.
+export const REVIEW_BASE_PROMPT = [
+  'Perform a read-only static review. Do not run tests, install packages, change files, or repair findings.',
+  'Resolve the requested scope to actual files and a diff baseline. Never substitute the last commit for uncommitted changes or a branch comparison. If a requested base or evidence is unavailable, report the gap.',
+  'Delegate an independent pass to code-reviewer with the scoped files, acceptance criteria, and bounded diff evidence. For distinct material risks, delegate the matching read-only specialists in parallel; keep manual specialist snapshot_id omitted. These are advisory reviews, not gate attestations.',
+  'Verify and deduplicate findings by root cause. Report blockers by severity with file:line, impact, evidence, and a concrete fix; separate optional advisories and list omitted scope. Never call a skipped, truncated, or unavailable check a pass.',
+  'Review scope:',
+].join('\n')
 
 const normalizePlanSessionTarget = (target: string): string => {
   const trimmed = target.trim()

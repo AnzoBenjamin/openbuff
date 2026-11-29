@@ -152,6 +152,7 @@ function loadInlineWriterTargetHelpers(): WriterTargetHelpers {
     'isAlnumChar',
     'basenameContainsSensitiveName',
     'matchesSecuritySensitiveGlob',
+    'isReviewableGateFile',
     'selectAuxRelevantFiles',
   ] as const
 
@@ -349,6 +350,10 @@ describe('base2 writer target selection predicates', () => {
         'packages/sdk/src/__tests__/cache.test.ts',
       ]),
     ).toEqual(['agents/base2/base2.ts'])
+  })
+
+  test('keeps SQL and UI artifacts eligible for specialist routing without re-arming on docs', () => {
+    expect(helpers.selectAuxRelevantFiles(['db/bootstrap.sql', 'ui/theme.css', 'docs/example.html'])).toEqual(['db/bootstrap.sql', 'ui/theme.css'])
   })
 
   test('selectAuxRelevantFiles reconstruction fails LOUDLY when a closed-over helper or constant is missing', () => {
@@ -798,7 +803,7 @@ describe('editor / repair-editor / test-writer cohesion', () => {
       'You cannot observe results from parallel agents unless the prompt explicitly includes those completed results',
     )
     expect(reviewer.spawnableAgents).toEqual([])
-    expect(reviewer.toolNames).toEqual(['read_files', 'set_output'])
+    expect(reviewer.toolNames).toEqual(['read_files', 'code_search', 'set_output'])
   })
 
   test('createSpecialist agents never spawn editor/repair-editor/test-writer children', () => {
