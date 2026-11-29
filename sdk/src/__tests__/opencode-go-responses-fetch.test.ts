@@ -133,8 +133,9 @@ describe('opencode-go-responses-fetch', () => {
       status: 'incomplete',
       output: [],
     })
-    expect((converted.choices as Array<{ finish_reason: string }>)[0]
-      .finish_reason).toBe('length')
+    expect(
+      (converted.choices as Array<{ finish_reason: string }>)[0].finish_reason,
+    ).toBe('length')
   })
 
   test('fetch translates non-streaming JSON responses', async () => {
@@ -217,7 +218,9 @@ describe('opencode-go-responses-fetch', () => {
 
   test('fetch passes error responses through untouched', async () => {
     globalThis.fetch = (async () =>
-      new Response('quota exceeded', { status: 429 })) as unknown as typeof fetch
+      new Response('quota exceeded', {
+        status: 429,
+      })) as unknown as typeof fetch
 
     const response = await createOpenCodeGoResponsesFetch()(
       'https://opencode.ai/zen/go/v1/responses',
@@ -263,9 +266,7 @@ describe('opencode-go-responses-fetch', () => {
     const calls = input.filter((item) => item.type === 'function_call')
     expect(calls).toHaveLength(1)
     expect(calls[0]).toMatchObject({ call_id: 'call-live', name: 'a' })
-    const outputs = input.filter(
-      (item) => item.type === 'function_call_output',
-    )
+    const outputs = input.filter((item) => item.type === 'function_call_output')
     expect(outputs).toHaveLength(1)
     expect(outputs[0]).toMatchObject({ call_id: 'call-live' })
   })
@@ -291,9 +292,7 @@ describe('opencode-go-responses-fetch', () => {
     })
 
     const input = body.input as Array<Record<string, unknown>>
-    expect(
-      input.some((item) => item.type === 'function_call'),
-    ).toBe(false)
+    expect(input.some((item) => item.type === 'function_call')).toBe(false)
     expect(input).toHaveLength(2)
   })
 
@@ -307,9 +306,9 @@ describe('opencode-go-responses-fetch', () => {
     })
 
     const input = body.input as Array<Record<string, unknown>>
-    expect(
-      input.some((item) => item.type === 'function_call_output'),
-    ).toBe(false)
+    expect(input.some((item) => item.type === 'function_call_output')).toBe(
+      false,
+    )
     expect(input).toHaveLength(1)
   })
 
@@ -341,11 +340,12 @@ describe('opencode-go-responses-fetch', () => {
     ])
   })
 
-  test('streaming assigns a deterministic id when the item has none', async () => {
+  test('legacy streaming assigns a deterministic id only after authoritative arguments are finalized', async () => {
     const encoder = new TextEncoder()
     const events = [
       'data: {"type":"response.created","response":{}}\n\n',
       'data: {"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","name":"read_files"}}\n\n',
+      'data: {"type":"response.function_call_arguments.done","output_index":2,"arguments":"{}"}\n\n',
       'data: {"type":"response.completed","response":{"status":"completed"}}\n\n',
     ].join('')
     globalThis.fetch = (async () =>

@@ -6,23 +6,17 @@ import type { $ToolParams } from '../../constants'
 
 const toolName = 'render_ui'
 const endsAgentStep = false
+const hasControlCharacters = (value: string) => /\p{Cc}/u.test(value)
 
 const buttonLinkSchema = z
   .string()
   .url()
   .refine(
-    (value) => {
-      try {
-        const url = new URL(value)
-        return url.protocol === 'https:' || url.protocol === 'http:'
-      } catch {
-        return false
-      }
-    },
+    (value) => /^https?:\/\//i.test(value) && !hasControlCharacters(value),
     { message: 'Button links must use http:// or https://' },
   )
 
-const buttonWidgetSchema = z.object({
+export const renderUIButtonWidgetSchema = z.object({
   type: z
     .literal('button')
     .describe('Widget type. Currently, the only supported widget is button.'),
@@ -30,6 +24,9 @@ const buttonWidgetSchema = z.object({
     .string()
     .min(1)
     .max(80)
+    .refine((text) => Boolean(text.trim()) && !hasControlCharacters(text), {
+      message: 'Button labels must be nonblank plain text without control characters',
+    })
     .describe('Short button label shown to the user.'),
   link: buttonLinkSchema.describe(
     'The http:// or https:// URL to open when the user clicks the button.',
@@ -43,9 +40,9 @@ const buttonWidgetSchema = z.object({
     ),
 })
 
-export type RenderUIButtonWidget = z.infer<typeof buttonWidgetSchema>
+export type RenderUIButtonWidget = z.infer<typeof renderUIButtonWidgetSchema>
 
-const widgetSchema = z.discriminatedUnion('type', [buttonWidgetSchema])
+const widgetSchema = z.discriminatedUnion('type', [renderUIButtonWidgetSchema])
 
 const inputSchema = z
   .object({
@@ -57,6 +54,7 @@ const inputSchema = z
 
 const outputSchema = z.object({
   message: z.string(),
+  status: z.enum(['rendered', 'not_rendered']).optional(),
 })
 
 const description = `
@@ -64,6 +62,8 @@ Render a small interactive UI widget in the Openbuff CLI.
 
 Currently supported widgets:
 - button: renders a clickable button with text and an http(s) link.
+
+A rendered result confirms the interactive host mounted the button, not that the link was opened.
 
 Use this when the user should click a clear action, such as opening a generated report, documentation page, checkout page, deployment URL, preview, or dashboard.
 

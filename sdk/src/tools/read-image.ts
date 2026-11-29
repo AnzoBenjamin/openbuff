@@ -9,6 +9,11 @@ import {
 import { FILE_READ_STATUS } from '@codebuff/common/old-constants'
 
 import {
+  mapWithConcurrency,
+  throwIfAborted,
+  withFilesystemSlot,
+} from './concurrency'
+import {
   getScopedReadPolicyAliases,
   resolveFilePathForFileSystemReadOperation,
 } from './path-utils'
@@ -18,6 +23,7 @@ import type { CodebuffToolOutput } from '@codebuff/common/tools/list'
 import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
 import type { FileFilter } from './read-files'
 
+const READ_IMAGE_CONCURRENCY = 4
 const READ_IMAGE_MAX_TOTAL_BYTES = 25 * 1024 * 1024
 
 function isInsideRoot(rootRealPath: string, target: string): boolean {
@@ -36,6 +42,22 @@ export async function readImages(params: {
   fileFilter?: FileFilter
 }): Promise<CodebuffToolOutput<'read_image'>> {
   const { paths, cwd, fs, signal, fileFilter } = params
+  const cancelled = (): CodebuffToolOutput<'read_image'> => [
+    {
+      type: 'json',
+      value: {
+        images: paths.map((path) => ({
+          path,
+          status: 'error',
+          message: 'Image read cancelled.',
+        })),
+      },
+    },
+  ]
+  if (signal?.aborted) return cancelled()
+
+  const probe = <T>(work: () => Promise<T>) =>
+    withFilesystemSlot(work, signal, 'read-image', READ_IMAGE_CONCURRENCY)
   const images: Array<{
     path: string
     status: 'attached' | 'error'
@@ -48,10 +70,11 @@ export async function readImages(params: {
 
   let rootRealPath: string
   try {
-    rootRealPath = await fs.realpath(cwd)
+    rootRealPath = await probe(() => fs.realpath(cwd))
   } catch {
     rootRealPath = path.resolve(cwd)
   }
+  if (signal?.aborted) return cancelled()
 
   type ProcessedImage =
     | {
@@ -78,16 +101,7 @@ export async function readImages(params: {
       }
 
   const processOne = async (imagePath: string): Promise<ProcessedImage> => {
-    if (signal?.aborted) {
-      return {
-        kind: 'error',
-        entry: {
-          path: imagePath,
-          status: 'error',
-          message: 'Image read cancelled.',
-        },
-      }
-    }
+    throwIfAborted(signal)
     // Read-only tool, so it resolves through the read-only containment
     // resolver.
     const resolvedPath = await resolveFilePathForFileSystemReadOperation(
@@ -95,6 +109,7 @@ export async function readImages(params: {
       imagePath,
       fs,
     )
+    throwIfAborted(signal)
     if (!resolvedPath) {
       return {
         kind: 'error',
@@ -129,7 +144,11 @@ export async function readImages(params: {
       relativePath,
       ...getScopedReadPolicyAliases(resolvedPath.scope, fullPath),
     ]
-    if (policyAliases.some((alias) => isReadPathBlocked(alias, fileFilter))) {
+    if (
+      policyAliases.some((alias) =>
+        isReadPathBlocked(alias, fileFilter, fs.hostReadPolicy),
+      )
+    ) {
       return {
         kind: 'error',
         entry: {
@@ -177,7 +196,8 @@ export async function readImages(params: {
     const safePath = fullPath
 
     try {
-      const stats = await fs.stat(safePath)
+      const stats = await probe(() => fs.stat(safePath))
+      throwIfAborted(signal)
       if (!stats.isFile()) {
         return {
           kind: 'error',
@@ -212,7 +232,8 @@ export async function readImages(params: {
         }
       }
 
-      const data = await fs.readFile(safePath)
+      const data = await probe(() => fs.readFile(safePath))
+      throwIfAborted(signal)
       const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data)
       return {
         kind: 'attach',
@@ -227,6 +248,7 @@ export async function readImages(params: {
         mediaType,
       }
     } catch (error) {
+      throwIfAborted(signal)
       const message =
         error &&
         typeof error === 'object' &&
@@ -241,35 +263,54 @@ export async function readImages(params: {
     }
   }
 
-  // Run all per-image I/O concurrently. Results are index-aligned with
-  // `paths`, so the total-bytes cap below is applied in input order —
-  // preserving the existing semantics where an earlier image can exhaust
-  // the budget for a later one. Error entries are emitted unchanged.
-  const processed = await Promise.all(paths.map(processOne))
+  // Keep only one window of raw buffers live at a time. The shared mapper
+  // waits for started I/O to settle on abort, without starting another window.
+  // Input-order aggregation preserves which files fit the total byte budget.
+  try {
+    for (
+      let offset = 0;
+      offset < paths.length;
+      offset += READ_IMAGE_CONCURRENCY
+    ) {
+      const processed = await mapWithConcurrency(
+        paths.slice(offset, offset + READ_IMAGE_CONCURRENCY),
+        READ_IMAGE_CONCURRENCY,
+        processOne,
+        signal,
+      )
+      throwIfAborted(signal)
+      for (const item of processed) {
+        if (item.kind === 'error') {
+          images.push(item.entry)
+          continue
+        }
+        if (
+          totalAttachedBytes + item.buffer.length >
+          READ_IMAGE_MAX_TOTAL_BYTES
+        ) {
+          images.push({
+            path: item.entry.path,
+            status: 'error',
+            mediaType: item.mediaType,
+            sizeBytes: item.buffer.length,
+            message: `Total attached image size would exceed ${(READ_IMAGE_MAX_TOTAL_BYTES / (1024 * 1024)).toFixed(1)}MB. Attach fewer or smaller images.`,
+          })
+          continue
+        }
 
-  for (const item of processed) {
-    if (item.kind === 'error') {
-      images.push(item.entry)
-      continue
+        totalAttachedBytes += item.buffer.length
+        images.push(item.entry)
+        mediaResults.push({
+          type: 'media',
+          data: item.buffer.toString('base64'),
+          mediaType: item.mediaType,
+        })
+      }
     }
-    if (totalAttachedBytes + item.buffer.length > READ_IMAGE_MAX_TOTAL_BYTES) {
-      images.push({
-        path: item.entry.path,
-        status: 'error',
-        mediaType: item.mediaType,
-        sizeBytes: item.buffer.length,
-        message: `Total attached image size would exceed ${(READ_IMAGE_MAX_TOTAL_BYTES / (1024 * 1024)).toFixed(1)}MB. Attach fewer or smaller images.`,
-      })
-      continue
-    }
-
-    totalAttachedBytes += item.buffer.length
-    images.push(item.entry)
-    mediaResults.push({
-      type: 'media',
-      data: item.buffer.toString('base64'),
-      mediaType: item.mediaType,
-    })
+  } catch (error) {
+    // Never publish partial media from earlier reads if the call was cancelled.
+    if (signal?.aborted) return cancelled()
+    throw error
   }
 
   return [

@@ -36,6 +36,7 @@ export type ChatKeyboardHandlers = {
 
   // Input handlers
   onClearInput: () => void
+  onCancelEdit?: () => void
   onBackspaceExitMode: () => void
 
   // Stream handlers
@@ -94,6 +95,9 @@ export type ChatKeyboardHandlers = {
 
   // Toggle command palette handler (Ctrl+P)
   onToggleCommandPalette: () => void
+  onOpenAgentActivity?: () => void
+  onOpenWorkspace?: () => void
+  onOpenWorkspaceJobs?: () => void
 
   // Toggle prompt history search handler (Ctrl+R)
   onTogglePromptHistory: () => void
@@ -109,6 +113,7 @@ export type UseChatKeyboardOptions = {
   handlers: ChatKeyboardHandlers
   /** Whether keyboard handling is disabled (e.g., during ask-user) */
   disabled?: boolean
+  isDisabled?: () => boolean
 }
 
 /**
@@ -123,6 +128,9 @@ function dispatchAction(
   handlers: ChatKeyboardHandlers,
 ): boolean {
   switch (action.type) {
+    case 'cancel-edit':
+      handlers.onCancelEdit?.()
+      return true
     case 'exit-input-mode':
       handlers.onExitInputMode()
       return true
@@ -301,13 +309,14 @@ export function useChatKeyboard({
   state,
   handlers,
   disabled = false,
+  isDisabled,
 }: UseChatKeyboardOptions): void {
   const lastKeyboardActivityRef = useRef<number>(0)
 
   useKeyboard(
     useCallback(
       (key: KeyEvent) => {
-        if (disabled) return
+        if (disabled || isDisabled?.() || key.defaultPrevented) return
 
         // Report keyboard activity for activity-aware features (throttled)
         const now = Date.now()
@@ -320,6 +329,21 @@ export function useChatKeyboard({
         }
 
         markReturnKeySeenForKey(key)
+        const openActivity = key.name === 'f8' ? handlers.onOpenAgentActivity
+          : key.name === 'f7' ? handlers.onOpenWorkspace
+          : key.name === 'f10' ? handlers.onOpenWorkspaceJobs : undefined
+        if (
+          openActivity &&
+          !key.ctrl &&
+          !key.meta &&
+          !key.shift &&
+          !state.feedbackMode &&
+          state.inputMode === 'default'
+        ) {
+          key.preventDefault()
+          openActivity()
+          return
+        }
 
         const action = resolveChatKeyboardAction(key, state)
         const handled = dispatchAction(action, handlers)
@@ -333,7 +357,7 @@ export function useChatKeyboard({
           key.preventDefault()
         }
       },
-      [state, handlers, disabled],
+      [state, handlers, disabled, isDisabled],
     ),
   )
 }

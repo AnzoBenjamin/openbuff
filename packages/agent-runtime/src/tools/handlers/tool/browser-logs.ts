@@ -1,3 +1,7 @@
+import { checkBrowserActionPolicy } from '@codebuff/common/tools/browser-policy'
+
+import { isPlanLineage } from '../../plan-mode-guard'
+
 import type { CodebuffToolHandlerFunction } from '../handler-function-type'
 import type {
   ClientToolCall,
@@ -10,7 +14,7 @@ export const handleBrowserLogs = (async (params: {
   previousToolCallFinished: Promise<void>
   toolCall: CodebuffToolCall<'browser_logs'>
   agentTemplate: AgentTemplate
-  spawnParams?: Record<string, any>
+  spawnParams?: Record<string, unknown>
   agentState?: {
     agentId: string
     runId?: string
@@ -34,56 +38,31 @@ export const handleBrowserLogs = (async (params: {
   } = params
 
   await previousToolCallFinished
-  const actionType = toolCall.input.type
-  const isPlanOnlyLineage = agentTemplate.programmaticConfig?.planOnly === true
-  const readOnlyBrowserActions = new Set([
-    'start',
-    'navigate',
-    'snapshot',
-    'screenshot',
-    'pixel_diff',
-    'pdf',
-    'diagnose',
-    'wait_for',
-    'stop',
-  ])
-  const isReadOnlyAction = (action: Record<string, any>): boolean => {
-    if (!readOnlyBrowserActions.has(action.type)) return false
-    if (action.type !== 'diagnose') return true
-    return (
-      Array.isArray(action.steps) &&
-      action.steps.every(
-        (step: Record<string, any>) =>
-          step &&
-          typeof step === 'object' &&
-          step.action &&
-          typeof step.action === 'object' &&
-          isReadOnlyAction(step.action),
-      )
-    )
-  }
-  if (
-    agentTemplate.id === 'browser-use' &&
-    (isPlanOnlyLineage ||
-      spawnParams?.interactionPolicy !== 'allow-interactions') &&
-    !isReadOnlyAction(toolCall.input as Record<string, any>)
-  ) {
+  const refusal = checkBrowserActionPolicy(toolCall.input, {
+    interactionPolicy:
+      spawnParams && Object.hasOwn(spawnParams, 'interactionPolicy')
+        ? spawnParams.interactionPolicy
+        : undefined,
+    planOnly: isPlanLineage(agentTemplate),
+  })
+  if (refusal !== undefined) {
     return {
       output: [
         {
           type: 'json',
           value: {
             success: false,
-            action: actionType,
-            error: isPlanOnlyLineage
-              ? 'Browser interaction denied because plan-only ancestry enforces read-only browser inspection.'
-              : 'Browser interaction denied by the read-only interactionPolicy. Spawn browser-use with params.interactionPolicy="allow-interactions" after user authorization.',
+            action: toolCall.input.type,
+            error: refusal,
             logs: [],
           },
         },
       ],
     }
   }
+
+  // Preserve the legacy owner stamp for hosts that consume it. Build it from
+  // runtime state only and overwrite any _browserOwner in the action input.
   const parentAgentId = agentState?.agentId ?? agentTemplate.id
   const parentRunId = agentState?.runId ?? parentAgentId
   const rootRunId = agentState?.ancestorRunIds?.[0] ?? parentRunId

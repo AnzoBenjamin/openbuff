@@ -6,6 +6,7 @@ import { AGENT_MODES } from './constants'
 import { logger } from './logger'
 
 import type { AgentMode } from './constants'
+import type { LandingView } from './launch-intent'
 
 const DEFAULT_SETTINGS: Settings = {
   mode: 'DEFAULT' as const,
@@ -20,6 +21,7 @@ const DEFAULT_SETTINGS: Settings = {
  */
 export interface Settings {
   mode?: AgentMode
+  landingView?: LandingView
   adsEnabled?: boolean
   /**
    * Whether selected text in the CLI is automatically copied to the system
@@ -100,6 +102,10 @@ const validateSettings = (parsed: unknown): Settings => {
     }
   }
 
+  if (obj.landingView === 'chat' || obj.landingView === 'workspace') {
+    settings.landingView = obj.landingView
+  }
+
   // Validate adsEnabled
   if (typeof obj.adsEnabled === 'boolean') {
     settings.adsEnabled = obj.adsEnabled
@@ -144,6 +150,15 @@ export const saveSettings = (newSettings: Partial<Settings>): void => {
       },
       'Error saving settings',
     )
+  }
+}
+
+/** A landing preference is profile-local and never creates or repairs a file on launch. */
+export const loadLandingViewPreference = (): LandingView => {
+  try {
+    return validateSettings(JSON.parse(fs.readFileSync(getSettingsPath(), 'utf8'))).landingView ?? 'chat'
+  } catch {
+    return 'chat'
   }
 }
 

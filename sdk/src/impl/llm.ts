@@ -1,5 +1,12 @@
+import { createHash } from 'node:crypto'
+
 import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+import {
+  isOpenAIProviderModel,
+  isChatGptOAuthModelAllowed,
+} from '@codebuff/common/constants/chatgpt-oauth'
 import { models } from '@codebuff/common/old-constants'
+import { withTransportTruncation } from '@codebuff/common/types/contracts/llm'
 import { buildArray } from '@codebuff/common/util/array'
 import { normalizeProviderRequestBodyForCacheDebug } from '@codebuff/common/util/cache-debug'
 import {
@@ -16,8 +23,8 @@ import {
   generateText,
   generateObject,
   NoSuchToolError,
-  APICallError,
   NoOutputGeneratedError,
+  APICallError,
   ToolCallRepairError,
   InvalidToolInputError,
   TypeValidationError,
@@ -25,30 +32,70 @@ import {
 
 import {
   getModelForRequest,
-  markChatGptOAuthRateLimited,
   resolveModelContextWindow,
 } from './model-provider'
-import { resolveModelsToTry, isFailoverEligibleError } from './failover'
-import { buildSpawnAgentsInputForDirectAgentCall } from './direct-agent-tool-repair'
+import { classifyNamedProviderFailure, getScopedSessionRouteHealth } from './failover'
+import type { RouteHealthRegistry } from './failover'
 import {
+  createRetryCoordinator,
+  readProviderStream,
+  rememberProviderRepair,
+  takeProviderRepair,
+  waitForSignal,
+} from './provider-retry'
+import type { AttemptDecision } from './provider-retry'
+import { buildSpawnAgentsInputForDirectAgentCall } from './direct-agent-tool-repair'
+import { createCachePrefixTracker } from './cache-prefix-tracker'
+import {
+  getMaxOutputBytesForModel,
   loadProviderConfigSync,
   resolveConfiguredAgentModelConfig,
+  resolveConfiguredProviderModelMetadata,
+  resolveModelCapabilities,
+  resolveProviderRoutePlan,
 } from '../provider-config'
+import type { ProviderRouteCandidate } from '../provider-config'
+import {
+  getCapturedProviderConfig,
+  getProviderCredentialHealthIdentity,
+} from '../host-config'
+import type { ProviderHostContext } from '../host-config'
+import type { Logger } from '@codebuff/common/types/contracts/logger'
+import type { PrintModeProviderStatus } from '@codebuff/common/types/print-mode'
+import type {
+  RequestAdmissionStore,
+  RequestAdmissionBasis,
+  RequestCostProvenance,
+  SpendingPolicy,
+} from '@codebuff/common/types/request-admission'
+import {
+  centsToUsdMicros,
+  computeStrictReservationUsdMicros,
+} from '../services/request-admission-store'
+import { observeRetryWait } from '../services/retry-wait-status'
 import { refreshChatGptOAuthToken } from '../credentials'
+import { getSystemProcessEnv } from '../env'
+
+export type LlmHostDeps = Readonly<{
+  providerContext: ProviderHostContext
+  getModel?: typeof getModelForRequest
+  /** Explicit session health; otherwise scoped to config and captured credential values. */
+  routeHealth?: RouteHealthRegistry
+  /** Host-owned durable authority shared by root and descendant attempts. */
+  requestAdmission?: RequestAdmissionStore
+  /** Stable across ordinary turns, isolated from new conversations and forks. */
+  promptCacheSessionId?: string
+}>
+
+const trackCachePrefix = createCachePrefixTracker()
 import {
   getProviderContentPolicyFinishError,
   getErrorStatusCode,
-  isRetryableStatusCode,
+  isProviderAbortError,
   normalizeProviderContentPolicyError,
 } from '../error-utils'
-import {
-  MAX_RETRIES_PER_MESSAGE,
-  RETRY_BACKOFF_BASE_DELAY_MS,
-  computeBackoffDelayMs,
-  isTransientNetworkError,
-  runWithRetryPolicy,
-  waitForBackoffDelay,
-} from '../retry-config'
+import { getRetryAfterHeader, parseRetryAfterMs, waitForBackoffDelay } from '../retry-config'
+import type { RetryExecutionOptions } from '../retry-config'
 
 import type { ModelRequestParams } from './model-provider'
 import type { OpenRouterProviderRoutingOptions } from '@codebuff/common/types/agent-template'
@@ -61,12 +108,20 @@ import type {
 } from '@codebuff/common/types/contracts/llm'
 import type { ParamsOf } from '@codebuff/common/types/function-params'
 import type { JSONObject } from '@codebuff/common/types/json'
+import type {
+  StreamChunk,
+  ToolCallStreamChunk,
+} from '@codebuff/common/types/contracts/llm'
 import type { OpenRouterProviderOptions } from '@codebuff/internal/openrouter-ai-sdk'
-import type { GenerateObjectResult, LanguageModel } from 'ai'
+import type { LanguageModel, ModelMessage, Tool, ToolSet } from 'ai'
 import type z from 'zod/v4'
 import { trimMessagesToFitTokenLimit } from '@codebuff/agent-runtime/util/messages'
 import { getModelContextMessageLimit } from '@codebuff/agent-runtime/util/context-pruning'
 import { countTokensJson } from '@codebuff/agent-runtime/util/token-counter'
+import {
+  AgentContextOverflowError,
+  classifyContextOverflowError,
+} from '@codebuff/agent-runtime/util/context-overflow'
 import type { Message } from '@codebuff/common/types/messages/codebuff-message'
 
 // Provider routing documentation: https://openrouter.ai/docs/features/provider-routing
@@ -211,10 +266,9 @@ export function repairTruncatedToolInputJson(
     // M2-T5 repair: a reconstruction that discards EVERY key the model
     // produced (parses to an empty `{}`/`[]`) loses all content and must
     // fail explicitly instead.
-    const isEmptyContainer =
-      Array.isArray(parsedClosed)
-        ? parsedClosed.length === 0
-        : Object.keys(parsedClosed).length === 0
+    const isEmptyContainer = Array.isArray(parsedClosed)
+      ? parsedClosed.length === 0
+      : Object.keys(parsedClosed).length === 0
     if (!isEmptyContainer) return closed
   }
 
@@ -249,80 +303,158 @@ function valueContainsImageInput(value: unknown): boolean {
   return valueContainsImageInput(record.content)
 }
 
-function calculateProviderCostCents(params: { costDollars: number }): number {
-  const { costDollars } = params
+export { computeCostCentsFromUsage } from './cost-accounting'
+export type { ModelPricing, UsageTokenCounts } from './cost-accounting'
+import type { ModelPricing } from './cost-accounting'
+import {
+  computeCostCentsFromUsage,
+  calculateProviderCostCents,
+  providerCostDollars,
+  normalizeProviderUsage,
+} from './cost-accounting'
 
-  return Math.round(costDollars * 100)
+class RequestSpendRefusalError extends Error {
+  readonly code = 'request_spend_refused'
+  readonly retryable = false
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'RequestSpendRefusalError'
+  }
 }
 
-/**
- * Configured per-million-token pricing for a model (from openbuff.json
- * `modelCapabilities.pricing`). Used to compute BYOK cost when the provider
- * does not return OpenRouter-style cost metadata.
- */
-export interface ModelPricing {
-  inputPerMillionTokens?: number
-  outputPerMillionTokens?: number
-  cachedInputPerMillionTokens?: number
+type RequestAdmissionHandle = {
+  authorityId: string
+  attemptId: string
 }
 
-/**
- * Token usage reported by the AI SDK for a completed request.
- * `cachedInputTokens` is the cache-hit portion of `inputTokens` and is billed
- * at the (usually discounted) `cachedInputPerMillionTokens` rate when present.
- */
-export interface UsageTokenCounts {
-  inputTokens?: number
-  outputTokens?: number
-  cachedInputTokens?: number
-}
-
-/**
- * Compute cost in cents for a BYOK request from token usage and the
- * configured `modelCapabilities.pricing` capability. Returns `undefined` when
- * pricing is unavailable or insufficient (no input/output rates) so callers
- * can fall back to provider-reported cost or skip cost tracking.
- *
- * `cachedInputTokens` is charged at `cachedInputPerMillionTokens` when that
- * rate is configured, otherwise at the regular `inputPerMillionTokens` rate.
- * Only non-negative token counts contribute; NaN/undefined contribute 0.
- */
-export function computeCostCentsFromUsage(params: {
-  usage: UsageTokenCounts
+function reserveProviderAttempt(params: {
+  policy: SpendingPolicy | undefined
+  authorityId: string | undefined
+  store: RequestAdmissionStore | undefined
+  runId: string
+  effectiveModel: string
+  providerId?: string
   pricing: ModelPricing | undefined
-}): number | undefined {
-  const { usage, pricing } = params
-  if (!pricing) return undefined
+  contextWindowTokens: number | undefined
+  maxOutputTokens: number | undefined
+  cacheWritesPossible: boolean
+}): RequestAdmissionHandle | undefined {
+  const policy = params.policy
+  if (!policy || policy.mode === 'uncapped') return undefined
+  if (!params.authorityId)
+    throw new RequestSpendRefusalError(
+      'Capped request admission requires a durable authority identity.',
+    )
+  if (!params.store)
+    throw new RequestSpendRefusalError(
+      'Capped request admission requires an available durable store.',
+    )
 
-  const inputRate = pricing.inputPerMillionTokens
-  const outputRate = pricing.outputPerMillionTokens
-  if (inputRate === undefined && outputRate === undefined) {
-    return undefined
+  let reservationUsdMicros: number
+  let basis: RequestAdmissionBasis
+  if (policy.mode === 'strict-capped') {
+    const bound = computeStrictReservationUsdMicros({
+      pricing: params.pricing,
+      contextWindowTokens: params.contextWindowTokens,
+      maxOutputTokens: params.maxOutputTokens,
+      cacheWritesPossible: params.cacheWritesPossible,
+    })
+    if (!bound.ok)
+      throw new RequestSpendRefusalError(
+        `Strict capped request refused: ${bound.reason}.`,
+      )
+    reservationUsdMicros = bound.reservationUsdMicros
+    basis = { kind: 'strict-bound', description: bound.description }
+  } else {
+    reservationUsdMicros = centsToUsdMicros(policy.estimator.reservationCents)
+    basis = {
+      kind: 'estimated-reservation',
+      estimatorId: policy.estimator.id,
+      description: `Explicit degraded reservation: ${policy.estimator.reservationCents} USD cents per provider attempt.`,
+    }
   }
 
-  const safeNonNeg = (value: number | undefined): number =>
-    typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+  const provider = params.providerId ?? (params.effectiveModel.split('/')[0] || 'unknown')
+  let reservation
+  try {
+    reservation = params.store.reserve({
+      authorityId: params.authorityId,
+      runId: params.runId,
+      provider,
+      model: params.effectiveModel,
+      reservationUsdMicros,
+      basis,
+    })
+  } catch (error) {
+    throw new RequestSpendRefusalError(
+      `Capped request admission store failed closed: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  if (!reservation.ok) throw new RequestSpendRefusalError(reservation.message)
+  return {
+    authorityId: params.authorityId,
+    attemptId: reservation.attemptId,
+  }
+}
 
-  const rawInputTokens = safeNonNeg(usage.inputTokens)
-  const cachedInputTokens = safeNonNeg(usage.cachedInputTokens)
-  const chargeableInputTokens = Math.max(0, rawInputTokens - cachedInputTokens)
-  const outputTokens = safeNonNeg(usage.outputTokens)
+function markProviderAttemptIncomplete(params: {
+  handle: RequestAdmissionHandle | undefined
+  store: RequestAdmissionStore | undefined
+  reason:
+    | 'missing-usage'
+    | 'provider-error'
+    | 'cancelled'
+    | 'timeout'
+    | 'invalid-usage'
+    | 'unknown'
+  logger: Logger
+}): void {
+  if (!params.handle || !params.store) return
+  try {
+    params.store.markIncomplete({
+      authorityId: params.handle.authorityId,
+      attemptId: params.handle.attemptId,
+      reason: params.reason,
+    })
+  } catch (error) {
+    params.logger.warn(
+      { error, attemptId: params.handle.attemptId },
+      'Request admission incomplete-attempt persistence failed closed',
+    )
+  }
+}
 
-  const effectiveInputRate = inputRate !== undefined ? inputRate : 0
-  const cachedInputRate =
-    pricing.cachedInputPerMillionTokens !== undefined
-      ? pricing.cachedInputPerMillionTokens
-      : effectiveInputRate
-  const effectiveOutputRate = outputRate !== undefined ? outputRate : 0
-
-  const inputCostDollars =
-    (chargeableInputTokens * effectiveInputRate +
-      cachedInputTokens * cachedInputRate) /
-    1_000_000
-  const outputCostDollars = (outputTokens * effectiveOutputRate) / 1_000_000
-
-  const totalCents = Math.round((inputCostDollars + outputCostDollars) * 100)
-  return totalCents > 0 ? totalCents : 0
+function reconcileProviderAttempt(params: {
+  handle: RequestAdmissionHandle | undefined
+  store: RequestAdmissionStore | undefined
+  costCents: number | undefined
+  provenance: RequestCostProvenance | undefined
+  logger: Logger
+}): void {
+  if (!params.handle || !params.store) return
+  if (params.costCents === undefined || !params.provenance) {
+    markProviderAttemptIncomplete({
+      handle: params.handle,
+      store: params.store,
+      reason: 'missing-usage',
+      logger: params.logger,
+    })
+    return
+  }
+  try {
+    params.store.reconcile({
+      authorityId: params.handle.authorityId,
+      attemptId: params.handle.attemptId,
+      costUsdMicros: centsToUsdMicros(params.costCents),
+      provenance: params.provenance,
+    })
+  } catch (error) {
+    params.logger.warn(
+      { error, attemptId: params.handle.attemptId },
+      'Request admission reconciliation failed closed',
+    )
+  }
 }
 
 export function getProviderOptions(params: {
@@ -385,15 +517,6 @@ export function getProviderOptions(params: {
       },
       provider: providerConfig,
     },
-  }
-}
-
-// Provider usage accounting type for OpenRouter-compatible responses.
-// Forked from https://github.com/OpenRouterTeam/ai-sdk-provider/
-type OpenRouterUsageAccounting = {
-  cost: number | null
-  costDetails: {
-    upstreamInferenceCost: number | null
   }
 }
 
@@ -497,48 +620,42 @@ function emitCacheDebugUsage(params: {
     outputTokens: number
     cachedInputTokens: number
     totalTokens: number
+    inputTokensIncludesCache?: boolean
+    cacheWriteInputTokens?: number
+    cacheUsageComplete?: boolean
   }) => void
   usage: {
     inputTokens?: number
     outputTokens?: number
     totalTokens?: number
+    cacheWriteInputTokens?: number
+    accountingComplete?: boolean
     cachedInputTokens?: number
   }
 }) {
   if (!params.callback) return
+
+  const isValidTokenCount = (value: number | undefined) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+  const cacheUsageComplete =
+    params.usage.accountingComplete !== false &&
+    isValidTokenCount(params.usage.inputTokens) &&
+    isValidTokenCount(params.usage.cachedInputTokens) &&
+    params.usage.cachedInputTokens! <= params.usage.inputTokens! &&
+    Number.isSafeInteger(params.usage.inputTokens!)
 
   params.callback({
     inputTokens: params.usage.inputTokens ?? 0,
     outputTokens: params.usage.outputTokens ?? 0,
     cachedInputTokens: params.usage.cachedInputTokens ?? 0,
     totalTokens: params.usage.totalTokens ?? 0,
+    cacheUsageComplete,
+    inputTokensIncludesCache: true,
+    cacheWriteInputTokens: params.usage.cacheWriteInputTokens,
   })
 }
 
 const POST_STREAM_METADATA_TIMEOUT_MS = 500
-
-/**
- * M3-T1 (finite timeouts): conservative default wall-clock bound on a single
- * LLM request (headers + full stream body), so a provider that accepts the
- * connection but never streams cannot hang the harness forever. Long
- * generations for large contexts still fit comfortably inside 10 minutes;
- * callers keep full control via their own abort signal, which is merged —
- * an explicit caller cancellation always wins over this default.
- */
-const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 600_000
-
-/**
- * M3-T1: merge the caller's signal with a finite default request timeout.
- * The returned signal aborts when either the caller cancels or the default
- * deadline elapses, so a hung provider request is always bounded while an
- * explicitly provided caller timeout (params.signal) remains authoritative.
- */
-function withDefaultRequestTimeout(
-  signal: AbortSignal | undefined,
-): AbortSignal | undefined {
-  const timeoutSignal = AbortSignal.timeout(DEFAULT_LLM_REQUEST_TIMEOUT_MS)
-  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
-}
 
 /**
  * Depth cap for the JSON-safety probe below. Real JSON Schemas nest far
@@ -612,6 +729,74 @@ function getPlainToolInputSchema(inputSchema: unknown): unknown {
   if (isJsonData(record.jsonSchema)) return record.jsonSchema
   if (isJsonData(record)) return record
   return undefined
+}
+
+/** Render the actual active tool surface for providers without native tools. */
+export function buildTextToolInstructions(tools: unknown): string {
+  if (!tools || typeof tools !== 'object' || Object.keys(tools).length === 0)
+    return ''
+  const entries = Object.entries(tools as Record<string, unknown>).map(
+    ([name, value]) => {
+      const definition = value as {
+        description?: string
+        inputSchema?: unknown
+      }
+      let schema = getPlainToolInputSchema(definition.inputSchema)
+      if (schema === undefined) {
+        try {
+          schema = asSchema(
+            definition.inputSchema as Parameters<typeof asSchema>[0],
+          ).jsonSchema
+        } catch {
+          throw new Error(
+            `Cannot render input schema for tool ${name} on a provider without native tools`,
+          )
+        }
+      }
+      if (schema === undefined)
+        throw new Error(
+          `Missing input schema for tool ${name} on a provider without native tools`,
+        )
+      return JSON.stringify({
+        name,
+        description: definition.description,
+        inputSchema: schema,
+      })
+    },
+  )
+  return [
+    'You can call only the tools listed below. Each inputSchema describes the JSON object parameters for that tool.',
+    'To call a tool, output <codebuff_tool_call> followed by one JSON object with "cb_tool_name" set to the tool name and the tool parameters as other fields, followed by </codebuff_tool_call>. Use JSON arrays and objects, not strings containing JSON.',
+    ...entries,
+  ].join('\n')
+}
+
+/** Convert prior native tool exchanges into text for providers without tool roles. */
+export function textOnlyToolHistory(messages: ModelMessage[]): ModelMessage[] {
+  return messages.map((message): ModelMessage => {
+    if (message.role === 'tool') {
+      return {
+        role: 'user',
+        content: message.content.map((part) => ({
+          type: 'text' as const,
+          text: `Tool result for ${part.toolName} (${part.toolCallId}): ${JSON.stringify(part.output)}`,
+        })),
+      }
+    }
+    if (message.role !== 'assistant' || typeof message.content === 'string')
+      return message
+    return {
+      ...message,
+      content: message.content.map((part) =>
+        part.type === 'tool-call'
+          ? {
+              type: 'text' as const,
+              text: `<codebuff_tool_call>\n${JSON.stringify({ cb_tool_name: part.toolName, ...(part.input as object) })}\n</codebuff_tool_call>`,
+            }
+          : part,
+      ),
+    }
+  })
 }
 
 /**
@@ -932,6 +1117,7 @@ async function awaitOptionalPostStreamMetadata<T>(params: {
   label: string
   logger: ParamsOf<PromptAiSdkStreamFn>['logger']
   timeoutMs?: number
+  signal: AbortSignal
 }): Promise<T | undefined> {
   const {
     promise,
@@ -952,8 +1138,12 @@ async function awaitOptionalPostStreamMetadata<T>(params: {
     timeout = globalThis.setTimeout(resolve, timeoutMs)
   })
 
-  const value = await Promise.race([guardedPromise, timeoutPromise])
-  if (timeout) globalThis.clearTimeout(timeout)
+  let value: T | undefined
+  try {
+    value = await waitForSignal(Promise.race([guardedPromise, timeoutPromise]), params.signal)
+  } finally {
+    if (timeout !== undefined) globalThis.clearTimeout(timeout)
+  }
   if (value === undefined) {
     logger.debug(
       { timeoutMs },
@@ -977,8 +1167,9 @@ function withConfiguredReasoningEffort(
 
   return {
     ...(providerOptions ?? {}),
-    openaiCompatible: {
-      ...((providerOptions?.openaiCompatible as JSONObject | undefined) ?? {}),
+    'openai-compatible': {
+      ...((providerOptions?.['openai-compatible'] as JSONObject | undefined) ??
+        {}),
       reasoningEffort,
     },
     openai: {
@@ -994,6 +1185,79 @@ function hasProviderOptions(
   return Object.keys(providerOptions ?? {}).length > 0
 }
 
+/**
+ * Token cost of the TOOL surface only (names, descriptions, input schemas) —
+ * {@link countRequestOverheadTokens} minus its system component, exposed so a
+ * caller that prices `system` itself can still charge the same tool bytes the
+ * provider does.
+ *
+ * sec-tc-calibration-denominator-bypass: the runtime's calibration loop records
+ * provider `inputTokens` against a pre-request estimate. That estimate used to
+ * be `countTokensJson({system, messages})` only, while an OpenAI-routed request
+ * also charges the serialized function definitions. A workspace-controlled
+ * tool config (large read-only schemas with verbose descriptions) could then
+ * inflate the ESTIMATE — the ratio's denominator — until every observation sat
+ * inside the calibration credibility band and drove the persisted family factor
+ * to its floor, shrinking the agent's context budget across runs. Counting the
+ * tool surface through the same projection the provider charges removes that
+ * free knob. `includeTools` is false when the provider-compatibility layer
+ * strips tools from the request; the result is then 0 and callers must not
+ * charge anything.
+ */
+export function countToolSurfaceTokensForCalibration(
+  tools: unknown,
+  includeTools: boolean,
+): number {
+  if (!includeTools) return 0
+  return countToolSurfaceTokens(tools)
+}
+
+/**
+ * N01: put prompt-cache metadata on the selected tool definition, defaulting
+ * to the last tool. A template can select an earlier stable prefix boundary
+ * when later tools vary by mode. The message anchors placed by
+ * `convertCbToModelMessages` use at most three breakpoints, so this remains
+ * the fourth and last one Anthropic allows. An absent configured tool leaves
+ * the input unchanged rather than placing a misleading breakpoint.
+ */
+export function withToolsCacheBreakpoint<T>(
+  tools: T,
+  requestedName?: string,
+): T {
+  if (!tools || typeof tools !== 'object') return tools
+  const record = tools as Record<
+    string,
+    { providerOptions?: Record<string, Record<string, unknown>> }
+  >
+  const names = Object.keys(record)
+  const breakpointName = requestedName ?? names[names.length - 1]
+  if (
+    breakpointName === undefined ||
+    !Object.prototype.hasOwnProperty.call(record, breakpointName)
+  ) {
+    return tools
+  }
+  const breakpointTool = record[breakpointName]
+  if (!breakpointTool || typeof breakpointTool !== 'object') return tools
+  return {
+    ...record,
+    [breakpointName]: {
+      ...breakpointTool,
+      providerOptions: {
+        ...(breakpointTool.providerOptions ?? {}),
+        anthropic: {
+          ...(breakpointTool.providerOptions?.anthropic ?? {}),
+          cacheControl: { type: 'ephemeral' },
+        },
+        openaiCompatible: {
+          ...(breakpointTool.providerOptions?.openaiCompatible ?? {}),
+          cache_control: { type: 'ephemeral' },
+        },
+      },
+    },
+  } as T
+}
+
 export function classifyChatGptOAuthStreamError(params: {
   isChatGptOAuth: boolean
   skipChatGptOAuth?: boolean
@@ -1005,6 +1269,8 @@ export function classifyChatGptOAuthStreamError(params: {
   if (!isChatGptOAuth || skipChatGptOAuth || hasYieldedContent) {
     return 'ignore'
   }
+  if (isProviderAbortError(error) || normalizeProviderContentPolicyError(error))
+    return 'fail-fast'
 
   if (isOAuthRateLimitError(error)) {
     return 'fallback-rate-limit'
@@ -1017,11 +1283,243 @@ export function classifyChatGptOAuthStreamError(params: {
   return 'fail-fast'
 }
 
+type RoutingInput = Pick<ParamsOf<PromptAiSdkStreamFn>,
+  'apiKey' | 'model' | 'agentId' | 'userId' | 'userInputId' | 'logger' | 'trackEvent' | 'sendAction'>
+
+type ProviderStatus = Omit<PrintModeProviderStatus, 'type'>
+
+type ResolvedAttempt = Awaited<ReturnType<typeof getModelForRequest>>
+
+function prepareProviderRoutes(params: RoutingInput, deps?: LlmHostDeps, allowAdapterSelection = false) {
+  const loadedConfig = deps
+    ? getCapturedProviderConfig(deps.providerContext.snapshot)
+    : loadProviderConfigSync()
+  let model: string
+  try {
+    model = resolveConfiguredAgentModelConfig({ agentId: params.agentId, model: params.model, loadedConfig }).model
+  } catch (error) {
+    if (!allowAdapterSelection || params.model) throw error
+    // Legacy nonstream hosts could delegate an omitted model to their adapter.
+    // The real adapter still fails closed if it has no configured model.
+    model = ''
+  }
+  const plan = model ? resolveProviderRoutePlan({ model, loadedConfig }) : {
+    model, kind: 'legacy' as const, candidates: [{ id: 'deferred-model', model, logicalModel: model }] as ProviderRouteCandidate[],
+  }
+  const metadata = (candidate: ProviderRouteCandidate) => {
+    const providerId = candidate.target?.provider
+    if (providerId) {
+      const provider = loadedConfig.config.providers[providerId]
+      const account = candidate.target?.account
+      if (!provider) return undefined
+      const apiKeyEnv = 'accounts' in provider && account ? provider.accounts?.[account]?.apiKeyEnv
+        : 'apiKeyEnv' in provider ? provider.apiKeyEnv : undefined
+      return { provider, providerId, apiKeyEnv }
+    }
+    const route = resolveConfiguredProviderModelMetadata({ model: candidate.model, loadedConfig })
+    return route && { ...route, apiKeyEnv: 'apiKeyEnv' in route.provider ? route.provider.apiKeyEnv : undefined }
+  }
+  const health = deps?.routeHealth ?? getScopedSessionRouteHealth({
+    loadedConfig,
+    configurationIdentity: deps ? JSON.stringify([
+      deps.providerContext.snapshot.inputs.projectRoot,
+      deps.providerContext.snapshot.configDir ?? null,
+      deps.providerContext.snapshot.inputs.selection,
+    ]) : undefined,
+    credentialSourceIdentity: deps ? (id) => {
+      const candidate = plan.candidates.find((route) => route.id === id)
+      const selected = candidate && metadata(candidate)
+      const oauth = selected?.provider.type === 'chatgpt-oauth' || (!selected &&
+        candidate !== undefined && isOpenAIProviderModel(candidate.model) && isChatGptOAuthModelAllowed(candidate.model))
+      return getProviderCredentialHealthIdentity(deps.providerContext, oauth)
+    } : undefined,
+    environment: deps?.providerContext.credentialEnvironment ?? getSystemProcessEnv(),
+    apiKey: params.apiKey,
+  })
+  const candidatesWithQuota = plan.candidates.map((candidate) => {
+    if (!candidate.target || candidate.quotaKey) return candidate
+    const selected = metadata(candidate)
+    // Different models or protocols on the same credential share quota.
+    const quotaKey = selected?.apiKeyEnv
+      ? `env:${selected.apiKeyEnv}`
+      : JSON.stringify(['account', candidate.target.provider, candidate.target.account ?? null])
+    return { ...candidate, quotaKey }
+  })
+  // A caller-supplied legacy registry has historically exposed model lookup.
+  const healthKey = (route: ProviderRouteCandidate) => deps?.routeHealth && !route.target ? route.model : route.id
+  const eligible = plan.kind === 'named'
+    ? candidatesWithQuota.filter(route => !health.getCooldown?.(route.quotaKey ?? route.id))
+    : candidatesWithQuota
+  if (!eligible.length && candidatesWithQuota.length) {
+    throw Object.assign(new Error('All configured route candidates are waiting for provider quota. Try again after the provider’s cooldown.'), {
+      code: 'provider_quota_cooldown',
+    })
+  }
+  const candidates = [...eligible.filter((route) => !health.get(healthKey(route))),
+    ...eligible.filter((route) => health.get(healthKey(route)))]
+  function emit(chunk: ProviderStatus) {
+    try {
+      params.sendAction({ action: {
+        type: 'response-chunk', userInputId: params.userInputId,
+        chunk: { type: 'provider_status', ...chunk },
+      } })
+    } catch {
+      params.logger.debug({}, 'Provider status observer failed (non-fatal)')
+    }
+  }
+  function switchRoute(details: Extract<AttemptDecision, { type: 'switch' }>,
+    candidate: ProviderRouteCandidate, error: unknown, resolved?: ResolvedAttempt, attemptId?: string) {
+    const next = candidates[details.index]
+    const fromModel = resolved?.effectiveModel ?? candidate.model
+    const statusCode = getErrorStatusCode(error)
+    const configured = metadata(candidate)
+    const providerId = resolved?.providerId ?? configured?.providerId
+    const apiKeyEnv = configured?.apiKeyEnv
+    const actualRoute = resolved?.isChatGptOAuth === true
+      ? configured?.provider.type === 'chatgpt-oauth'
+      : !resolved?.providerId || resolved.providerId === configured?.providerId
+    // Legacy vision and implicit OAuth may resolve somewhere else. Don't mark
+    // the nominal route when we cannot tie the failure to its account.
+    const degraded = details.degrade && statusCode !== undefined && (plan.kind === 'named' || actualRoute)
+    if (degraded) health.markDegraded({ model: healthKey(candidate), statusCode, replacementModel: next.model })
+    const failureKind = plan.kind === 'named' ? classifyNamedProviderFailure(error) : undefined
+    if (failureKind === 'quota' || failureKind === 'rate-limit') {
+      const delayMs = parseRetryAfterMs({ header: getRetryAfterHeader(error), maxDelayMs: Infinity }) ??
+        (failureKind === 'quota' ? 300_000 : 30_000)
+      health.markCooldown?.(candidate.quotaKey ?? candidate.id, Date.now() + delayMs)
+    }
+    try {
+      params.trackEvent({ event: AnalyticsEvent.PROVIDER_FAILOVER, userId: params.userId ?? '',
+        properties: { fromModel, toModel: next.model, statusCode, userInputId: params.userInputId }, logger: params.logger })
+      params.logger.warn({ fromModel, toModel: next.model, statusCode, providerId }, 'Provider failover: trying next configured route')
+    } catch { /* Observers do not control recovery. */ }
+    emit({ status: 'failover', model: fromModel, nextModel: next.model,
+      ...(statusCode !== undefined ? { statusCode } : {}),
+      ...(providerId ? { providerId } : {}), ...(apiKeyEnv && actualRoute ? { apiKeyEnv } : {}),
+      ...(degraded ? { degraded: true } : {}),
+      ...(plan.kind === 'named' ? {
+        logicalModel: candidate.logicalModel, accountId: candidate.target?.account,
+        nextProviderId: metadata(next)?.providerId, nextAccountId: next.target?.account,
+        failureKind: failureKind === 'terminal' ? undefined : failureKind,
+        attemptId, candidateId: publicCandidateId(candidate), apiProtocol: resolved?.apiProtocol,
+      } : {}),
+    })
+  }
+  return { model, loadedConfig, candidates, kind: plan.kind, primary: candidatesWithQuota[0], emit, switchRoute, metadata }
+}
+
+function requireNamedCapabilities(
+  candidate: ProviderRouteCandidate,
+  resolved: ResolvedAttempt,
+  loadedConfig: ReturnType<typeof loadProviderConfigSync>,
+  requirements: { tools?: ToolSet; structured?: boolean },
+): void {
+  if (!candidate.target) return
+  const capabilities = resolveModelCapabilities({ providerId: candidate.target.provider, model: resolved.effectiveModel,
+    target: candidate.target, loadedConfig })
+  const required = requirements.tools && Object.keys(requirements.tools).length > 0 && resolved.compatibility.supportsTools === false
+    ? 'tool calls' : requirements.structured && capabilities?.tools?.structuredOutputs === false ? 'structured output' : undefined
+  if (required) throw Object.assign(new Error(`The selected candidate does not support required ${required}.`), { code: 'provider_candidate_unavailable' })
+}
+
+function publicCandidateId(candidate: ProviderRouteCandidate) {
+  return createHash('sha256').update(candidate.id).digest('hex').slice(0, 24)
+}
+
+function keepsCallerOptions(candidate: ProviderRouteCandidate, primary: ProviderRouteCandidate | undefined, resolved: ResolvedAttempt, configuredProviderId?: string) {
+  if (candidate !== primary) return false
+  if (candidate.target) return true // exact model/account contract
+  if (!resolved.providerId) return true // backwards-compatible DI seam
+  return resolved.effectiveModel === candidate.model &&
+    (!configuredProviderId || configuredProviderId === resolved.providerId)
+}
+
+// The only header explicitly portable across independent provider accounts.
+function routeHeaders(headers: Record<string, string | undefined> | undefined, bound: boolean) {
+  if (bound || !headers) return headers
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() === 'accept-language'))
+}
+
+function withoutRouteMessageOptions(messages: Message[]): Message[] {
+  return messages.map(({ providerOptions: _options, ...message }) => ({
+    ...message,
+    content: message.content.map((part) => {
+      if (!('providerOptions' in part)) return part
+      const { providerOptions: _partOptions, ...portable } = part
+      return portable
+    }),
+  })) as Message[]
+}
+
+function committedTools(tools: ToolSet | undefined, bound: boolean): ToolSet | undefined {
+  if (!tools) return undefined
+  return Object.fromEntries(Object.entries(tools).map(([name, tool]) => {
+    const { execute: _execute, onInputStart, onInputDelta, onInputAvailable, providerOptions, ...definition } = tool
+    if (onInputStart || onInputDelta || onInputAvailable)
+      throw new Error('Provider retry does not support tool input lifecycle callbacks before commit')
+    return [name, { ...definition, ...(bound ? { providerOptions } : {}) }]
+  })) as ToolSet
+}
+
+async function executeCommittedTools(params: {
+  tools?: ToolSet
+  calls: readonly { toolName: string; toolCallId: string; input: unknown; invalid?: boolean; providerExecuted?: boolean }[]
+  messages: ModelMessage[]
+  signal: AbortSignal
+}) {
+  const executed = new Set<string>()
+  for (const call of params.calls) {
+    const execute = params.tools?.[call.toolName]?.execute as Tool['execute']
+    if (!execute || call.invalid || call.providerExecuted || executed.has(call.toolCallId)) continue
+    params.signal.throwIfAborted()
+    executed.add(call.toolCallId)
+    const result = execute(call.input, { toolCallId: call.toolCallId, messages: params.messages, abortSignal: params.signal })
+    if (result && typeof result === 'object' && Symbol.asyncIterator in result) {
+      for await (const _ of readProviderStream(result as AsyncIterable<unknown>, params.signal)) { /* drain */ }
+    } else await waitForSignal(Promise.resolve(result), params.signal)
+  }
+}
+
+function assertSingleStepCallbacks(params: { tools?: ToolSet; stopWhen?: unknown; prepareStep?: unknown }) {
+  if (params.prepareStep)
+    throw new Error('Provider retry does not support prepareStep overriding the admitted request')
+  if (params.stopWhen !== undefined)
+    throw new Error('Provider retry supports one provider step per attempt; stopWhen is not supported')
+  if (Object.values(params.tools ?? {}).some(({ onInputStart, onInputDelta, onInputAvailable }) => onInputStart || onInputDelta || onInputAvailable))
+    throw new Error('Provider retry does not support tool input lifecycle callbacks before commit')
+}
+
+function checkProviderFinish(finishReason: string | undefined, model: string, responseLabel?: string, hasBufferedTools = false) {
+  const policyError = getProviderContentPolicyFinishError({ finishReason, model, responseLabel })
+  if (policyError) throw policyError
+  if (finishReason === 'error' || (hasBufferedTools && finishReason === 'unknown'))
+    throw Object.assign(new Error('Provider did not confirm a successful finish'), { code: 'provider_finish_error' })
+}
+
+/** Inspect the provider finish even when generateObject's JSON parsing fails. */
+function validateNonStreamingModelFinish(model: LanguageModel, effectiveModel: string, responseLabel?: string): LanguageModel {
+  if (typeof model === 'string' || typeof model.doGenerate !== 'function') return model
+  return {
+    specificationVersion: model.specificationVersion,
+    provider: model.provider,
+    modelId: model.modelId,
+    supportedUrls: model.supportedUrls,
+    doStream: (options) => model.doStream(options),
+    async doGenerate(options) {
+      const result = await model.doGenerate(options)
+      checkProviderFinish(result.finishReason, effectiveModel, responseLabel)
+      return result
+    },
+  }
+}
+
 export async function* promptAiSdkStream(
-  params: ParamsOf<PromptAiSdkStreamFn> & {
-    skipChatGptOAuth?: boolean
-    chatGptOAuthRetried?: boolean
-  },
+  params: ParamsOf<PromptAiSdkStreamFn> &
+    RetryExecutionOptions & {
+      skipChatGptOAuth?: boolean
+      chatGptOAuthRetried?: boolean
+    },
+  deps?: LlmHostDeps,
 ): ReturnType<PromptAiSdkStreamFn> {
   const { providerOptions: originalProviderOptions, ...streamParams } = params
 
@@ -1035,6 +1533,20 @@ export async function* promptAiSdkStream(
   const agentChunkMetadata =
     params.agentId != null ? { agentId: params.agentId } : undefined
 
+  // Tool-call chunks are held here until the provider's finishReason is known.
+  // `finishReason === 'length'` (max-token cut) is the provider's AUTHORITATIVE
+  // truncation fact, and it only resolves after the stream ends — so the only
+  // way to ride that fact on the tool-call chunks the runtime parses is to
+  // publish them once the finish reason has resolved. Text and reasoning chunks
+  // are untouched and still stream through immediately.
+  const pendingToolCallChunks: ToolCallStreamChunk[] = []
+  const pendingToolErrors: StreamChunk[] = []
+  async function* flushPendingToolCallChunks(truncated: boolean): AsyncGenerator<StreamChunk> {
+    for (const pending of pendingToolCallChunks.splice(0))
+      yield truncated ? withTransportTruncation(pending) : pending
+    for (const error of pendingToolErrors.splice(0)) yield error
+  }
+
   if (params.signal.aborted) {
     logger.info(
       {
@@ -1046,105 +1558,118 @@ export async function* promptAiSdkStream(
     return promptAborted('User cancelled input')
   }
 
-  // Track if we've yielded ANY content to the caller across ALL retry attempts.
-  // If content was yielded, we cannot safely retry without duplicating output.
-  let anyContentYielded = false
-  let lastError: unknown
-  const emitProviderStatus = (chunk: {
-    status: 'retrying' | 'failover' | 'recovered'
-    model?: string
-    nextModel?: string
-    attempt?: number
-    maxAttempts?: number
-    delayMs?: number
-    statusCode?: number
-  }) => {
-    params.sendAction({
-      action: {
-        type: 'response-chunk',
-        userInputId,
-        chunk: { type: 'provider_status', ...chunk },
-      },
-    })
+  assertSingleStepCallbacks(params)
+  const routes = prepareProviderRoutes(params, deps)
+  const { loadedConfig, model: effectiveRequestedModel, emit: emitProviderStatus } = routes
+  const repairOwner = deps?.providerContext ?? params.signal
+  const repairKey = params.requestRepairId && JSON.stringify([params.clientSessionId, params.runId, params.requestRepairId])
+  const repair = repairKey ? takeProviderRepair(repairOwner, repairKey) : undefined
+  const candidates = routes.candidates
+  if (repair) {
+    const byId = new Map(candidates.map((route) => [route.id, route]))
+    if (repair.routeIds.length !== candidates.length || repair.routeIds.some((id) => !byId.has(id)))
+      throw new Error('Provider routes changed during request repair')
+    // Retain original order for a repair even if auth health has since changed.
+    candidates.splice(0, candidates.length, ...repair.routeIds.map((id) => byId.get(id)!))
+  }
+  const retry = createRetryCoordinator({
+    ...params, kind: routes.kind, routes: candidates, resume: repair?.ledger,
+    signals: [params.signal, ...(params.abortSignal ? [params.abortSignal] : [])],
+  })
+  let skipChatGptOAuth = repair?.skipChatGptOAuth ?? params.skipChatGptOAuth
+  let chatGptOAuthRetried = repair?.chatGptOAuthRetried ?? params.chatGptOAuthRetried
+  const pauseForRuntime = (index: number) => {
+    if (repairKey) rememberProviderRepair(repairOwner, repairKey, { ledger: retry.checkpoint(),
+      routeIds: candidates.map((route) => route.id), index, skipChatGptOAuth, chatGptOAuthRetried })
   }
 
-  const loadedConfig = loadProviderConfigSync()
-  // When the caller's `model` is undefined (e.g. bundled agents whose model
-  // is intentionally deferred to openbuff.json routing), resolve the effective
-  // primary model from the agentId now so the failover loop below has at least
-  // one model to try. Without this, resolveModelsToTry(undefined, ...) returns
-  // [] and the loop never executes, leaving lastError as undefined and
-  // surfacing as "Agent run error: undefined" at the post-loop `throw lastError`.
-  // getModelForRequest performs the same resolution inside the loop, but only
-  // after resolveModelsToTry gates entry — so we must resolve up front.
-  const effectiveRequestedModel =
-    params.model ||
-    (params.agentId
-      ? resolveConfiguredAgentModelConfig({
-          agentId: params.agentId,
-          loadedConfig,
-        }).model
-      : undefined)
-  const modelsToTry = resolveModelsToTry(effectiveRequestedModel, loadedConfig)
-  const routeContextWindowTokens = resolveModelContextWindow({
-    agentId: params.agentId,
-    model: effectiveRequestedModel,
-  })
-  params.onModelContextResolved?.(routeContextWindowTokens)
-
-  for (
-    let failoverIndex = 0;
-    failoverIndex < modelsToTry.length;
-    failoverIndex++
-  ) {
-    const failoverModel = modelsToTry[failoverIndex]
-    let promptTooLongRetried = false
-    let providerMessageLimitOverride: number | undefined
-    try {
-      for (let attempt = 0; attempt <= MAX_RETRIES_PER_MESSAGE; attempt++) {
-        // Track if we've yielded content in THIS attempt (for ChatGPT OAuth fallback)
-        let hasYieldedContent = false
-        let response: ReturnType<typeof streamText>
-        let aiSDKModel: LanguageModel
-        let isChatGptOAuth: boolean
-        let compatibility: {
-          supportsTools: boolean
-          stripProviderMetadata: boolean
-          stripCacheControl: boolean
+  try {
+    const routeContextWindowTokens = resolveModelContextWindow({ agentId: params.agentId, model: effectiveRequestedModel, loadedConfig })
+    params.onModelContextResolved?.(routeContextWindowTokens)
+    let failoverIndex = repair?.index ?? 0
+    candidateLoop: while (failoverIndex < candidates.length) {
+      const candidate = candidates[failoverIndex]
+      const failoverModel = candidate.model
+      let promptTooLongRetried = false
+      let providerMessageLimitOverride: number | undefined
+      for (let attempt = 0; ; attempt++) {
+        const scope = retry.begin(candidate)
+        let attemptModel = failoverModel
+        let modelResult: ResolvedAttempt | undefined
+        pendingToolCallChunks.length = 0
+        pendingToolErrors.length = 0
+        const validatedInlineCalls: Awaited<ReturnType<typeof generateText>>['toolCalls'] = []
+        let requestAdmissionAttempt: RequestAdmissionHandle | undefined
+        const deferredObservers: Array<() => void | PromiseLike<void>> = []
+        function settleIncomplete(reason: Parameters<typeof markProviderAttemptIncomplete>[0]['reason']) {
+          markProviderAttemptIncomplete({ handle: requestAdmissionAttempt, store: deps?.requestAdmission, reason, logger })
+          requestAdmissionAttempt = undefined
         }
-
+        // Caller may pause indefinitely after receiving a chunk. The deadline
+        // still cancels upstream and releases the concurrent spend slot.
+        const onAbort = () => settleIncomplete(retry.isDeadline() || scope.signal.reason?.name === 'TimeoutError' ? 'timeout' : 'cancelled')
+        scope.signal.addEventListener('abort', onAbort, { once: true })
+        function abandon(reason: Parameters<typeof markProviderAttemptIncomplete>[0]['reason']) {
+          scope.signal.removeEventListener('abort', onAbort)
+          scope.close()
+          settleIncomplete(reason)
+        }
         try {
+          if (candidate.target && skipChatGptOAuth && routes.metadata(candidate)?.provider.type === 'chatgpt-oauth')
+            throw newUnsupportedOAuthAttempt(routes.kind)
           const modelParams: ModelRequestParams = {
             apiKey: params.apiKey,
             model: failoverModel,
             agentId: params.agentId,
-            skipChatGptOAuth: params.skipChatGptOAuth,
+            skipChatGptOAuth,
             costMode: params.costMode,
             requiresVision: valueContainsImageInput(params.messages),
             sessionId: params.fingerprintId ?? params.clientSessionId,
-            // Failover attempts (failoverIndex > 0) must honor the explicit
-            // failoverModel over openbuff.json mode/agent/defaultModel routing;
-            // otherwise every backup model would silently re-resolve to the same
-            // primary and failover would be a no-op (M8.1).
-            preferModelParam: failoverIndex > 0,
+            ...(deps?.promptCacheSessionId ? { promptCacheSessionId: deps.promptCacheSessionId } : {}),
+            preferModelParam: candidate !== routes.primary,
+            ...(candidate.target ? { routeCandidate: candidate } : {}),
           }
-          const modelResult = await getModelForRequest(modelParams)
-          aiSDKModel = modelResult.model
-          isChatGptOAuth = modelResult.isChatGptOAuth
-          compatibility = modelResult.compatibility
+          modelResult = await waitForSignal((deps?.getModel ?? getModelForRequest)({
+            ...modelParams, providerContext: deps?.providerContext,
+          }).catch((error) => {
+            if (routes.kind === 'named' || retry.lastError === undefined) throw error
+            throw Object.assign(new Error(error instanceof Error ? error.message : String(error), { cause: retry.lastError }), {
+              name: 'ProviderConfigurationError', code: 'provider_configuration', routeError: error,
+            })
+          }), scope.signal)
+          attemptModel = modelResult.effectiveModel
+          const aiSDKModel = modelResult.model
+          const isChatGptOAuth = modelResult.isChatGptOAuth
+          const compatibility = modelResult.compatibility
+          requireNamedCapabilities(candidate, modelResult, loadedConfig, { tools: streamParams.tools })
           const {
             reasoningEffort,
             effectiveModel,
             contextWindowTokens,
             pricing,
+            usageFormat,
           } = modelResult
           const safeContextWindowTokens =
-            routeContextWindowTokens === undefined
+            candidate.target ? contextWindowTokens : routeContextWindowTokens === undefined
               ? contextWindowTokens
               : contextWindowTokens === undefined
                 ? routeContextWindowTokens
                 : Math.min(routeContextWindowTokens, contextWindowTokens)
+          const effectiveMaxOutputTokens = streamParams.maxOutputTokens ?? modelResult.maxOutputTokens
           params.onModelContextResolved?.(safeContextWindowTokens)
+          if (params.onModelRouteResolved) {
+            const selected = routes.metadata(candidate)
+            const providerId = modelResult.providerId ?? selected?.providerId
+            const capabilities = providerId && resolveModelCapabilities({ providerId, model: effectiveModel, loadedConfig, target: candidate.target })
+            params.onModelRouteResolved({ contextWindowTokens: safeContextWindowTokens,
+              maxOutputTokens: effectiveMaxOutputTokens, supportsTools: compatibility.supportsTools !== false,
+              supportsVision: capabilities ? capabilities.input?.image : undefined,
+              supportsStructuredOutput: capabilities ? capabilities.tools?.structuredOutputs : undefined,
+              reasoningReplay: compatibility.reasoningReplay,
+            })
+          }
+          const boundOptions = skipChatGptOAuth === params.skipChatGptOAuth &&
+            keepsCallerOptions(candidate, routes.primary, modelResult, routes.metadata(candidate)?.providerId)
 
           if (isChatGptOAuth && failoverIndex === 0 && attempt === 0) {
             trackEvent({
@@ -1159,7 +1684,7 @@ export async function* promptAiSdkStream(
           }
 
           const providerOptionsWithReasoning = withConfiguredReasoningEffort(
-            originalProviderOptions as Record<string, JSONObject> | undefined,
+            boundOptions ? originalProviderOptions as Record<string, JSONObject> | undefined : undefined,
             reasoningEffort,
           )
           const requestProviderOptions =
@@ -1172,55 +1697,116 @@ export async function* promptAiSdkStream(
                   // model being used, not the optional requested template field.
                   model: effectiveModel,
                   providerOptions: providerOptionsWithReasoning,
-                  agentProviderOptions: params.agentProviderOptions,
+                  agentProviderOptions: boundOptions ? params.agentProviderOptions : undefined,
+                  cacheDebugCorrelation: boundOptions ? params.cacheDebugCorrelation : undefined,
+                  extraCodebuffMetadata: boundOptions ? params.extraCodebuffMetadata : undefined,
                 })
 
           // Computed inside the attempt loop rather than hoisted: failover
           // and retries can resolve a different model whose compatibility
           // layer strips `tools` from the request, and the emergency brake
           // must subtract the overhead of the request actually sent.
-          const requestOverheadTokens = countRequestOverheadTokens({
-            system: streamParams.system,
+          const textToolInstructions =
+            compatibility.supportsTools === false
+              ? buildTextToolInstructions(streamParams.tools)
+              : ''
+          const requestSystem = [streamParams.system, textToolInstructions]
+            .filter(Boolean)
+            .join('\n\n')
+          let requestOverheadTokens = countRequestOverheadTokens({
+            system: requestSystem,
             tools: streamParams.tools,
             includeTools: compatibility.supportsTools !== false,
           })
+          if (compatibility.supportsTools === false) {
+            // Reserve the expansion from rendering historical calls/results as
+            // text before trimming. Counting the complete history is a safe
+            // upper bound even if trimming subsequently removes some calls.
+            const history = convertCbToModelMessages({
+              messages: params.messages,
+              includeCacheControl: false,
+              logger,
+            })
+            requestOverheadTokens += Math.max(
+              0,
+              countTokensJson(textOnlyToolHistory(history)) -
+                countTokensJson(history),
+            )
+          }
 
-          response = streamText({
+          const requestCacheControl = compatibility.stripCacheControl === false
+          const diagnosticSession = deps?.providerContext.credentialEnvironment.OPENBUFF_CACHE_DIAGNOSTICS === '1'
+            ? deps.promptCacheSessionId
+            : undefined
+          let requestTrimmed = false
+          const requestMessages = convertCbToModelMessages({
+            ...params,
+            messages: getMessagesForModelContext({
+              messages: boundOptions ? params.messages : withoutRouteMessageOptions(params.messages),
+              contextWindowTokens: safeContextWindowTokens,
+              maxTotalTokensOverride: providerMessageLimitOverride,
+              systemTokens: requestOverheadTokens,
+              logger,
+              trackEvent,
+              userId,
+              userInputId,
+              model: effectiveModel,
+              onTrimmed: diagnosticSession
+                ? (trim) => {
+                    requestTrimmed = true
+                    params.onRequestContextTrimmed?.(trim)
+                  }
+                : params.onRequestContextTrimmed,
+            }),
+            // N01: same gate as the non-streaming paths. The route's resolved
+            // compatibility decides; the provider type and the caller's hint do not.
+            includeCacheControl: requestCacheControl,
+          })
+          const tools = compatibility.supportsTools === false ? undefined : committedTools(streamParams.tools, boundOptions)
+          const dispatchMessages = compatibility.supportsTools === false ? textOnlyToolHistory(requestMessages) : requestMessages
+          scope.dispatch(() => {
+            requestAdmissionAttempt = reserveProviderAttempt({
+              policy: params.spendingPolicy, authorityId: params.requestAdmissionAuthorityId,
+              store: deps?.requestAdmission, runId: params.runId, effectiveModel,
+              providerId: modelResult?.providerId, pricing, contextWindowTokens: safeContextWindowTokens,
+              maxOutputTokens: effectiveMaxOutputTokens, cacheWritesPossible: usageFormat === 'anthropic',
+            })
+          })
+          const response = streamText({
             ...streamParams,
+            headers: routeHeaders(streamParams.headers, boundOptions),
+            tools: requestCacheControl ? withToolsCacheBreakpoint(tools, streamParams.cacheControlToolBreakpoint) : tools,
+            system: requestSystem || undefined,
             // Provider-config default output ceiling (defaultCapabilities/modelCapabilities
             // context.outputTokens). The caller's explicit maxOutputTokens (agent template)
             // always wins; this only fills the gap when the template leaves it unset.
-            ...(streamParams.maxOutputTokens === undefined &&
-            modelResult.maxOutputTokens !== undefined
-              ? { maxOutputTokens: modelResult.maxOutputTokens }
-              : {}),
-            // M3-T1: finite default request timeout so a hung provider
-            // stream cannot hang the harness; the caller's own signal
-            // (streamParams.signal) is merged and keeps taking precedence.
-            abortSignal: withDefaultRequestTimeout(streamParams.signal),
+            ...(effectiveMaxOutputTokens === undefined
+              ? {}
+              : { maxOutputTokens: effectiveMaxOutputTokens }),
+            abortSignal: scope.signal,
+            // SDK hooks are observers, not a second publication path for
+            // buffered tool calls. Visible deltas commit before notification.
+            onError: () => {},
+            onChunk: streamParams.onChunk ? (event) => {
+              if (event.chunk.type === 'text-delta' || event.chunk.type === 'reasoning-delta') {
+                retry.commit()
+                return streamParams.onChunk!(event)
+              }
+              deferredObservers.push(() => streamParams.onChunk!(event))
+            } : undefined,
+            onStepFinish: streamParams.onStepFinish ? (event) => {
+              deferredObservers.push(() => streamParams.onStepFinish!(event))
+            } : undefined,
+            onFinish: streamParams.onFinish ? (event) => {
+              deferredObservers.push(() => streamParams.onFinish!(event))
+            } : undefined,
             ...(compatibility.supportsTools === false
               ? { tools: undefined, toolChoice: undefined }
               : {}),
             prompt: undefined,
             model: aiSDKModel,
-            messages: convertCbToModelMessages({
-              ...params,
-              messages: getMessagesForModelContext({
-                messages: params.messages,
-                contextWindowTokens: contextWindowTokens ?? undefined,
-                maxTotalTokensOverride: providerMessageLimitOverride,
-                systemTokens: requestOverheadTokens,
-                logger,
-                trackEvent,
-                userId,
-                userInputId,
-                model: effectiveModel,
-                onTrimmed: params.onRequestContextTrimmed,
-              }),
-              includeCacheControl:
-                isChatGptOAuth && compatibility.stripCacheControl === false,
-            }),
-            ...(isChatGptOAuth && { maxRetries: 0 }),
+            messages: dispatchMessages,
+            maxRetries: 0,
             ...(hasProviderOptions(requestProviderOptions)
               ? { providerOptions: requestProviderOptions }
               : {}),
@@ -1346,12 +1932,20 @@ export async function* promptAiSdkStream(
             params.stopSequences,
           )
 
-          for await (const chunkValue of response.fullStream) {
+          // The provider's AUTHORITATIVE finish reason, preferring the in-stream
+          // `finish` chunk (captured in the loop below) over the late-resolved
+          // `response.finishReason` promise.
+          let streamFinishReason:
+            | Awaited<typeof response.finishReason>
+            | undefined
+
+          for await (const chunkValue of readProviderStream(response.fullStream, scope.signal)) {
+            scope.signal.throwIfAborted()
+            if (chunkValue.type === 'abort') throw new DOMException('Provider stream aborted', 'AbortError')
             if (chunkValue.type !== 'text-delta') {
               const flushed = stopSequenceHandler.flush()
               if (flushed) {
-                hasYieldedContent = true
-                anyContentYielded = true
+                retry.commit()
                 yield {
                   type: 'text',
                   text: flushed,
@@ -1386,111 +1980,19 @@ export async function* promptAiSdkStream(
                 TypeValidationError.isInstance(chunkValue.error)
               ) {
                 logger.warn(
-                  {
-                    chunk: { ...chunkValue, error: undefined },
-                    error: getErrorObject(chunkValue.error),
-                    model: params.model,
-                  },
-                  'Tool call error in AI SDK stream - passing through to agent to retry',
+                  { errorType: chunkValue.error instanceof Error ? chunkValue.error.name : 'tool-input-error', model: attemptModel },
+                  'Tool call error in AI SDK stream - retaining for finish validation',
                 )
-                hasYieldedContent = true
-                anyContentYielded = true
-                yield {
-                  type: 'error',
-                  message: errorMessage,
-                }
+                pendingToolErrors.push({ type: 'error', message: errorMessage })
                 continue
-              }
-
-              const chatGptErrorPolicy = classifyChatGptOAuthStreamError({
-                isChatGptOAuth,
-                skipChatGptOAuth: params.skipChatGptOAuth,
-                hasYieldedContent,
-                error: chunkValue.error,
-              })
-
-              if (chatGptErrorPolicy === 'fallback-rate-limit') {
-                logger.warn(
-                  { error: getErrorObject(chunkValue.error) },
-                  'ChatGPT OAuth rate limited during stream',
-                )
-
-                trackEvent({
-                  event: AnalyticsEvent.CHATGPT_OAUTH_RATE_LIMITED,
-                  userId: userId ?? '',
-                  properties: {
-                    model: requestedModel,
-                    userInputId,
-                  },
-                  logger,
-                })
-
-                markChatGptOAuthRateLimited()
-
-                // ChatGPT OAuth is rate-limited: re-resolve the model through the
-                // configured openbuff.json providers instead.
-                // Prevent parent retry while delegating to child stream
-                anyContentYielded = true
-                const fallbackResult = yield* promptAiSdkStream({
-                  ...params,
-                  skipChatGptOAuth: true,
-                })
-                return fallbackResult
-              }
-
-              if (chatGptErrorPolicy === 'fail-auth-reconnect') {
-                logger.info(
-                  { error: getErrorObject(chunkValue.error) },
-                  'ChatGPT OAuth auth error during stream, attempting token refresh',
-                )
-
-                trackEvent({
-                  event: AnalyticsEvent.CHATGPT_OAUTH_AUTH_ERROR,
-                  userId: userId ?? '',
-                  properties: {
-                    model: requestedModel,
-                    userInputId,
-                  },
-                  logger,
-                })
-
-                // Try refreshing the token and retrying once before failing/falling back
-                if (!params.chatGptOAuthRetried) {
-                  const refreshed = await refreshChatGptOAuthToken()
-                  if (refreshed) {
-                    logger.info(
-                      { model: requestedModel },
-                      'ChatGPT OAuth token refreshed, retrying request',
-                    )
-                    // Prevent parent retry while delegating to child stream
-                    anyContentYielded = true
-                    const retryResult = yield* promptAiSdkStream({
-                      ...params,
-                      chatGptOAuthRetried: true,
-                    })
-                    return retryResult
-                  }
-                  logger.warn(
-                    { model: requestedModel },
-                    'ChatGPT OAuth token refresh failed, unable to recover',
-                  )
-                }
-
-                // Refresh failed or already retried: re-resolve the model through
-                // the configured openbuff.json providers instead.
-                // Prevent parent retry while delegating to child stream
-                anyContentYielded = true
-                const fallbackResult = yield* promptAiSdkStream({
-                  ...params,
-                  skipChatGptOAuth: true,
-                })
-                return fallbackResult
               }
 
               logger.error(
                 {
                   chunk: { ...chunkValue, error: undefined },
-                  error: getErrorObject(chunkValue.error),
+                  error: getErrorObject(chunkValue.error, {
+                    includeRequestBody: false,
+                  }),
                   model: params.model,
                 },
                 'Error in AI SDK stream',
@@ -1510,20 +2012,25 @@ export async function* promptAiSdkStream(
                       | undefined
                   )?.reasoning?.exclude,
               )
-              if (!reasoningExcluded) {
-                hasYieldedContent = true
-                anyContentYielded = true
+              if (
+                !reasoningExcluded ||
+                compatibility.reasoningReplay === 'required'
+              ) {
+                retry.commit()
                 yield {
                   type: 'reasoning',
                   text: chunkValue.text,
+                  ...(compatibility.reasoningReplay === 'required' && {
+                    replayRequired: true,
+                  }),
+                  ...(reasoningExcluded && { suppressDisplay: true }),
                 }
               }
             }
             if (chunkValue.type === 'text-delta') {
               if (!params.stopSequences) {
                 if (chunkValue.text) {
-                  hasYieldedContent = true
-                  anyContentYielded = true
+                  retry.commit()
                   yield {
                     type: 'text',
                     text: chunkValue.text,
@@ -1537,8 +2044,7 @@ export async function* promptAiSdkStream(
                 chunkValue.text,
               )
               if (stopSequenceResult.text) {
-                hasYieldedContent = true
-                anyContentYielded = true
+                retry.commit()
                 yield {
                   type: 'text',
                   text: stopSequenceResult.text,
@@ -1546,24 +2052,34 @@ export async function* promptAiSdkStream(
                 }
               }
               if (stopSequenceResult.endOfStream) {
+                streamFinishReason = 'stop'
                 break
               }
             }
             if (chunkValue.type === 'tool-call') {
-              hasYieldedContent = true
-              anyContentYielded = true
+              validatedInlineCalls.push(chunkValue)
               const { providerMetadata, ...toolCall } = chunkValue
-              yield {
+              pendingToolCallChunks.push({
                 ...toolCall,
                 ...(providerMetadata
                   ? { providerOptions: providerMetadata }
                   : {}),
-              }
+              })
+            }
+            if (chunkValue.type === 'finish') {
+              // Capture the provider's finish reason as soon as the stream
+              // reports it. Some providers only report it on the in-stream
+              // `finish` chunk (the late-resolved `response.finishReason`
+              // promise can disagree or resolve to 'unknown'), and a missed
+              // 'length' would leave the buffered tool calls unflagged — the
+              // exact silent max-token cut this signal exists to remove.
+              streamFinishReason = chunkValue.finishReason
             }
           }
+          scope.signal.throwIfAborted()
           const flushed = stopSequenceHandler.flush()
           if (flushed) {
-            anyContentYielded = true
+            retry.commit()
             yield {
               type: 'text',
               text: flushed,
@@ -1571,17 +2087,63 @@ export async function* promptAiSdkStream(
             }
           }
 
-          const finishReason = await response.finishReason
-          const contentPolicyError = getProviderContentPolicyFinishError({
-            finishReason,
-            model: failoverModel,
-          })
-          if (contentPolicyError) throw contentPolicyError
-
+          const finishReason =
+            streamFinishReason ?? (await waitForSignal(response.finishReason, scope.signal))
+          checkProviderFinish(finishReason, attemptModel, undefined, pendingToolCallChunks.length > 0)
+          const runtimeMayRepairEmpty = !retry.committed && pendingToolCallChunks.length === 0 && pendingToolErrors.length === 0
+            && (finishReason === 'stop' || finishReason === 'unknown')
+          retry.commit()
+          // Band diagnostic (config-side envelope, not a producer comparison):
+          // the marker below is set solely from the provider's 'length' report.
+          // When pending payloads exceed the configured transport band WITHOUT
+          // that report, the configured band looks stale for this model —
+          // surface it for operators instead of leaving the number unobserved.
+          // Runs once per stream and only when tool calls are pending; the
+          // check must precede the flush, which drains the pending buffer.
+          if (finishReason !== 'length' && pendingToolCallChunks.length > 0) {
+            const configured = resolveConfiguredProviderModelMetadata({
+              model: attemptModel,
+              loadedConfig,
+              target: candidate.target,
+            })
+            if (configured) {
+              // Pass providerId so a per-model override keyed by the
+              // provider-mapped or unprefixed id is found through the same
+              // capability-key candidates resolveModelCapabilities uses.
+              const band = getMaxOutputBytesForModel(
+                configured.provider,
+                attemptModel,
+                configured.providerId,
+              )
+              // Serialized UTF-8 byte count, matching the byte-band semantics
+              // of MAX_TRANSPORT_SAFE_PAYLOAD_BYTES (string .length counts
+              // UTF-16 code units and undercounts non-ASCII payloads).
+              const serializedBytes = pendingToolCallChunks.reduce(
+                (total, pending) => {
+                  try {
+                    const serialized = JSON.stringify(pending.input)
+                    return serialized === undefined
+                      ? total
+                      : total + Buffer.byteLength(serialized, 'utf8')
+                  } catch {
+                    return total
+                  }
+                },
+                0,
+              )
+              if (serializedBytes > band) {
+                logger.warn(
+                  { model: attemptModel, band, serializedBytes },
+                  'Tool-call payloads exceeded the configured maxOutputBytes transport band without a provider length report; the configured band for this model looks stale.',
+                )
+              }
+            }
+          }
           // Stream completed successfully — collect post-stream metadata
           const responseValue = await awaitOptionalPostStreamMetadata({
             promise: response.response,
             label: 'provider response metadata',
+            signal: scope.signal,
             logger,
           })
           const messageId =
@@ -1589,575 +2151,468 @@ export async function* promptAiSdkStream(
               ? responseValue.id
               : null
 
-          if (params.onCacheDebugProviderRequestBuilt) {
+          const reportedProvider = (modelResult.providerId || getModelProvider(aiSDKModel)).slice(0, 128) || undefined
+          let cachePrefix: import('@codebuff/common/types/print-mode').CachePrefixObservation | undefined
+          if (params.onCacheDebugProviderRequestBuilt || diagnosticSession) {
             const requestMetadata = await awaitOptionalPostStreamMetadata({
               promise: response.request,
               label: 'provider request metadata',
+              signal: scope.signal,
               logger,
             })
             if (requestMetadata) {
-              emitCacheDebugProviderRequest({
-                callback: params.onCacheDebugProviderRequestBuilt,
-                provider: getModelProvider(aiSDKModel),
-                rawBody: requestMetadata.body,
-              })
-            }
-          }
-
-          if (params.onCacheDebugUsageReceived) {
-            const usageResult = await awaitOptionalPostStreamMetadata({
-              promise: response.usage,
-              label: 'provider usage metadata',
-              logger,
-            })
-            if (usageResult) {
-              emitCacheDebugUsage({
-                callback: params.onCacheDebugUsageReceived,
-                usage: usageResult,
-              })
-            }
-          }
-
-          // Skip provider-cost tracking for ChatGPT OAuth because the request runs
-          // under the user's provider-owned ChatGPT/Codex subscription.
-          if (!isChatGptOAuth && !compatibility.stripProviderMetadata) {
-            const providerMetadataResult =
-              await awaitOptionalPostStreamMetadata({
-                promise: response.providerMetadata,
-                label: 'provider usage metadata',
-                logger,
-              })
-            const providerMetadata = providerMetadataResult ?? {}
-
-            let costOverrideDollars: number | undefined
-            if (providerMetadata.codebuff) {
-              if (providerMetadata.codebuff.usage) {
-                const openrouterUsage = providerMetadata.codebuff
-                  .usage as OpenRouterUsageAccounting
-
-                costOverrideDollars =
-                  (openrouterUsage.cost ?? 0) +
-                  (openrouterUsage.costDetails?.upstreamInferenceCost ?? 0)
+              if (diagnosticSession) {
+                // Compare successful requests only. A child has its own
+                // history series even when it shares route/cache affinity.
+                const series = JSON.stringify([
+                  diagnosticSession,
+                  params.requestScope === 'root' ? 'main' : params.runId,
+                ])
+                const route = JSON.stringify([
+                  reportedProvider,
+                  modelResult.apiProtocol,
+                  attemptModel,
+                ])
+                cachePrefix = trackCachePrefix(series, route, requestMetadata.body, requestTrimmed)
               }
-            }
-
-            // Fallback (M8.2): when the provider does not return OpenRouter-style
-            // cost metadata, compute cost from token usage × the configured
-            // `modelCapabilities.pricing` capability so BYOK providers get cost
-            // tracking too.
-            if (costOverrideDollars === undefined && pricing) {
-              const usageResult = await awaitOptionalPostStreamMetadata({
-                promise: response.usage,
-                label: 'provider usage metadata for cost',
-                logger,
-              })
-              if (usageResult) {
-                const fallbackCents = computeCostCentsFromUsage({
-                  usage: usageResult,
-                  pricing,
+              if (params.onCacheDebugProviderRequestBuilt) {
+                emitCacheDebugProviderRequest({
+                  callback: params.onCacheDebugProviderRequestBuilt,
+                  provider: getModelProvider(aiSDKModel),
+                  rawBody: requestMetadata.body,
                 })
-                if (fallbackCents !== undefined && params.onCostCalculated) {
-                  await params.onCostCalculated(fallbackCents)
-                }
               }
-            } else if (params.onCostCalculated && costOverrideDollars) {
-              // Report provider cost in cents for local/BYOK telemetry only.
-              await params.onCostCalculated(
-                calculateProviderCostCents({
-                  costDollars: costOverrideDollars,
-                }),
-              )
             }
           }
 
-          if (attempt > 0 || failoverIndex > 0) {
-            emitProviderStatus({ status: 'recovered', model: failoverModel })
+          const usageResult = await awaitOptionalPostStreamMetadata({
+            promise: response.usage,
+            label: 'provider usage metadata',
+            signal: scope.signal,
+            logger,
+          })
+          const metadata = !isChatGptOAuth
+            ? await awaitOptionalPostStreamMetadata({
+                promise: response.providerMetadata,
+                label: 'provider cost metadata',
+                signal: scope.signal,
+                logger,
+              })
+            : undefined
+          const normalizedUsage = normalizeProviderUsage(
+            usageResult,
+            metadata,
+            usageFormat,
+          )
+          if (usageResult)
+            emitCacheDebugUsage({
+              callback: params.onCacheDebugUsageReceived,
+              usage: normalizedUsage,
+            })
+          const reportedCost = calculateProviderCostCents(
+            providerCostDollars(metadata),
+          )
+          const requestCostCents = isChatGptOAuth
+            ? undefined
+            : (reportedCost ??
+              (usageResult
+                ? computeCostCentsFromUsage({ usage: normalizedUsage, pricing })
+                : undefined))
+          const costStatus = isChatGptOAuth
+            ? ('subscription' as const)
+            : reportedCost !== undefined
+              ? ('observed' as const)
+              : requestCostCents !== undefined
+                ? ('estimated' as const)
+                : ('unknown' as const)
+          reconcileProviderAttempt({
+            handle: requestAdmissionAttempt,
+            store: deps?.requestAdmission,
+            costCents: requestCostCents,
+            provenance:
+              reportedCost !== undefined
+                ? 'provider-reported'
+                : requestCostCents !== undefined
+                  ? 'usage-plus-configured-pricing'
+                  : undefined,
+            logger,
+          })
+          requestAdmissionAttempt = undefined
+          // Per-request NDJSON telemetry uses observed counts only. Missing
+          // metadata remains unknown; an observer cannot trigger model retries.
+          const tokenCount = (value: unknown) =>
+            typeof value === 'number' &&
+            Number.isSafeInteger(value) &&
+            value >= 0
+              ? value
+              : undefined
+          const inputTokens = tokenCount(normalizedUsage.inputTokens)
+          const outputTokens = tokenCount(normalizedUsage.outputTokens)
+          try {
+            params.sendAction({
+              action: {
+                type: 'response-chunk',
+                userInputId,
+                chunk: {
+                  type: 'usage',
+                  runId: params.runId,
+                  agentId: params.agentId,
+                  model: attemptModel,
+                  ...(reportedProvider ? { providerId: reportedProvider } : {}),
+                  ...(modelResult.apiProtocol ? { apiProtocol: modelResult.apiProtocol } : {}),
+                  ...(params.requestScope ? { scope: params.requestScope } : {}),
+                  ...(cachePrefix ? { cachePrefix } : {}),
+                  inputTokens,
+                  outputTokens,
+                  cacheWriteInputTokens: tokenCount(
+                    normalizedUsage.cacheWriteInputTokens,
+                  ),
+                  cachedInputTokens: tokenCount(
+                    normalizedUsage.cachedInputTokens,
+                  ),
+                  totalTokens: tokenCount(normalizedUsage.totalTokens),
+                  complete:
+                    normalizedUsage.accountingComplete &&
+                    inputTokens !== undefined &&
+                    outputTokens !== undefined,
+                  costCents: requestCostCents,
+                  costStatus,
+                  ...(costStatus === 'unknown'
+                    ? {
+                        costReason:
+                          !usageResult ||
+                          inputTokens === undefined ||
+                          outputTokens === undefined
+                            ? 'Provider usage is incomplete; request cost is unknown.'
+                            : !pricing
+                              ? 'No provider cost or configured USD token pricing is available.'
+                              : 'Configured pricing/usage is incomplete, invalid, or not USD; request cost is unknown.',
+                      }
+                    : {}),
+                },
+              },
+            })
+          } catch (error) {
+            logger.debug(
+              { error },
+              'Provider usage observer failed (non-fatal)',
+            )
           }
+
+          // Report a zero only when it is explicitly attested, not because metadata was absent.
+          if (requestCostCents !== undefined && params.onCostCalculated)
+            await waitForSignal(params.onCostCalculated(requestCostCents), scope.signal)
+
+          // A single committed SDK step may invoke inline executes. Length cuts
+          // still reach runtime validation but are never eligible for inline effects.
+          if (finishReason === 'tool-calls' || finishReason === 'stop')
+            await executeCommittedTools({ tools: streamParams.tools, calls: validatedInlineCalls, messages: dispatchMessages, signal: scope.signal })
+          // Only fully accepted finishes notify SDK observers about tools.
+          if (finishReason !== 'length') {
+            for (const observe of deferredObservers) {
+              scope.signal.throwIfAborted()
+              await waitForSignal(Promise.resolve(observe()), scope.signal)
+            }
+          }
+          scope.signal.throwIfAborted()
+          yield* flushPendingToolCallChunks(finishReason === 'length')
+
+          if (attempt > 0 || failoverIndex > 0 || (routes.kind === 'named' && candidate !== routes.primary)) {
+            // Legacy resolution may redirect a nominal route. Named targets are
+            // exact, so report the confirmed route and account after success.
+            emitProviderStatus({ status: 'recovered', ...(routes.kind === 'named' ? {
+              model: modelResult.effectiveModel, logicalModel: candidate.logicalModel, accountId: candidate.target?.account,
+              candidateId: publicCandidateId(candidate), attemptId: scope.id, providerId: modelResult.providerId, apiProtocol: modelResult.apiProtocol,
+            } : {}) })
+          }
+          // Stream-only finish marker (the `finish` StreamChunk variant in
+          // common/src/types/contracts/llm.ts): publishes the provider's
+          // authoritative finish reason so the runtime's stream parser can
+          // tell a max-token cut from an oversized payload in its tool-call
+          // error reports. Yielded ONLY here, at successful completion —
+          // nothing after this point can re-enter the retry/failover paths,
+          // so the marker can never block a retry or failover
+          // (.agents/sessions/degeneration-followups-2026-10/findings/error-feedback-loop.md).
+          if (runtimeMayRepairEmpty) pauseForRuntime(failoverIndex)
+          yield { type: 'finish', finishReason }
           return promptSuccess(messageId)
         } catch (caughtError) {
-          const error =
-            normalizeProviderContentPolicyError(caughtError) ?? caughtError
-          lastError = error
+          const attemptError = scope.failure(caughtError)
+          const error = normalizeProviderContentPolicyError(attemptError) ?? attemptError
+          abandon(retry.isDeadline() || (error instanceof Error && error.name === 'TimeoutError')
+            ? 'timeout' : retry.signal.aborted || isProviderAbortError(error) ? 'cancelled' : 'provider-error')
+          retry.check()
+          if (retry.committed || isProviderAbortError(error) || normalizeProviderContentPolicyError(error)) throw error
 
-          // Don't retry user-cancelled requests
-          if (params.signal.aborted) {
-            throw error
+          // A legacy OAuth transition re-resolves the same logical candidate,
+          // on the same deadline and attempt allowance. The former stream and
+          // spend reservation have already been closed; no recursive attempt.
+          if (routes.kind === 'legacy') {
+            const oauth = classifyChatGptOAuthStreamError({ isChatGptOAuth: modelResult?.isChatGptOAuth === true,
+              skipChatGptOAuth, hasYieldedContent: false, error })
+            if ((oauth === 'fallback-rate-limit' || oauth === 'fail-auth-reconnect') && retry.canAdmit(candidate)) {
+              retry.remember(error)
+              const auth = oauth === 'fail-auth-reconnect'
+              trackEvent({ event: auth ? AnalyticsEvent.CHATGPT_OAUTH_AUTH_ERROR : AnalyticsEvent.CHATGPT_OAUTH_RATE_LIMITED,
+                userId: userId ?? '', properties: { model: requestedModel, userInputId }, logger })
+              if (auth && !chatGptOAuthRetried) {
+                chatGptOAuthRetried = true
+                const refreshed = await waitForSignal(deps
+                  ? deps.providerContext.credentials.refreshChatGptOAuthToken?.() ?? Promise.resolve(null)
+                  : refreshChatGptOAuthToken(), retry.signal)
+                if (refreshed) continue
+              }
+              skipChatGptOAuth = true
+              continue
+            }
           }
 
-          if (anyContentYielded) {
-            // Content was already yielded to the caller — cannot safely retry
-            logger.warn(
-              { error: getErrorObject(error), attempt: attempt + 1 },
-              'Stream error after content was yielded, cannot retry',
-            )
-            throw error
+          // Runtime owns compaction when it can update the underlying history.
+          if (params.contextOverflowRecoveryOwner === 'agent-runtime') {
+            const overflow = classifyContextOverflowError(error)
+            if (overflow) {
+              pauseForRuntime(failoverIndex)
+              throw new AgentContextOverflowError(overflow, error)
+            }
           }
-
           const providerContextLimit = getProviderContextLimitFromError(error)
-          if (
-            providerContextLimit !== undefined &&
-            !promptTooLongRetried &&
-            attempt < MAX_RETRIES_PER_MESSAGE
-          ) {
+          if (providerContextLimit !== undefined && !promptTooLongRetried && retry.canAdmit(candidate)) {
             promptTooLongRetried = true
-            // Leave room for system/tool overhead and provider-side tokenization
-            // differences. The normal model-window policy is also applied, so a
-            // configured smaller window remains authoritative.
-            providerMessageLimitOverride =
-              getModelContextMessageLimit(providerContextLimit)
-            logger.warn(
-              {
-                model: failoverModel,
-                providerContextLimit,
-                messageLimit: providerMessageLimitOverride,
-              },
-              'Provider rejected an oversized prompt; retrying once with an adaptive context trim',
-            )
-            emitProviderStatus({
-              status: 'retrying',
-              model: failoverModel,
-              attempt: attempt + 2,
-              maxAttempts: MAX_RETRIES_PER_MESSAGE + 1,
-            })
+            providerMessageLimitOverride = getModelContextMessageLimit(providerContextLimit)
+            logger.warn({ model: attemptModel, providerContextLimit, messageLimit: providerMessageLimitOverride },
+              'Provider rejected an oversized prompt; retrying once with an adaptive context trim')
+            emitProviderStatus({ status: 'retrying', model: attemptModel, attempt: attempt + 2, maxAttempts: retry.maxAttempts(candidate) })
             continue
           }
 
-          // Retry on transient network errors OR retryable HTTP status codes
-          // (408/429/500/502/503/504). The AI SDK surfaces provider 5xx responses
-          // as APICallError with a `statusCode`/`status` property; without this
-          // check, a provider 500 would be thrown immediately rather than retried.
+          const decision = retry.decide(error, failoverIndex, scope.id !== undefined)
+          if (decision.type === 'stop') {
+            if (NoOutputGeneratedError.isInstance(error)) pauseForRuntime(failoverIndex)
+            throw error
+          }
+          if (decision.type === 'switch') {
+            routes.switchRoute(decision, candidate, error, modelResult, scope.id)
+            failoverIndex = decision.index
+            continue candidateLoop
+          }
           const statusCode = getErrorStatusCode(error)
-          const isRetryableStatus = isRetryableStatusCode(statusCode)
-          // The AI SDK rejects `response.finishReason` with NoOutputGeneratedError
-          // ("No output generated. Check the stream for errors.") when the provider
-          // opened a stream, sent zero chunks (no text, no tool call, no error
-          // chunk), and closed cleanly. That error carries no HTTP status and is
-          // not a network error, so without this case it would be thrown
-          // immediately. Treat it as retryable — the `anyContentYielded` check
-          // above already throws once output was streamed, so a retry here can
-          // never duplicate content.
-          const isEmptyStreamNoOutput =
-            NoOutputGeneratedError.isInstance(error) && !anyContentYielded
-          if (
-            !isTransientNetworkError(error) &&
-            !isRetryableStatus &&
-            !isEmptyStreamNoOutput
-          ) {
-            throw error
-          }
-
-          if (attempt >= MAX_RETRIES_PER_MESSAGE) {
-            logger.error(
-              {
-                error: getErrorObject(error),
-                attempts: attempt + 1,
-                statusCode,
-              },
-              'Stream failed after all retry attempts',
-            )
-            throw error
-          }
-
-          const delayMs = computeBackoffDelayMs({
-            attempt,
-            baseDelayMs: RETRY_BACKOFF_BASE_DELAY_MS,
-          })
-          logger.warn(
-            {
-              error: getErrorObject(error),
-              attempt: attempt + 1,
-              maxRetries: MAX_RETRIES_PER_MESSAGE,
-              delayMs,
-              statusCode,
-            },
-            isRetryableStatus
-              ? `Retryable HTTP ${statusCode} during stream, retrying with delay`
-              : 'Transient network error during stream, retrying with delay',
-          )
-          emitProviderStatus({
-            status: 'retrying',
-            model: failoverModel,
-            attempt: attempt + 2,
-            maxAttempts: MAX_RETRIES_PER_MESSAGE + 1,
-            delayMs,
+          const { delayMs } = decision
+          logger.warn({ attempt: attempt + 1, delayMs, statusCode }, 'Retryable provider failure during stream')
+          const status = {
+            status: 'retrying' as const, model: attemptModel, attempt: attempt + 2,
+            maxAttempts: retry.maxAttempts(candidate), delayMs,
             ...(statusCode !== undefined ? { statusCode } : {}),
-          })
-          await waitForBackoffDelay({ delayMs, signal: params.signal })
+            ...(routes.kind === 'named' ? { candidateId: publicCandidateId(candidate), attemptId: scope.id, providerId: modelResult?.providerId, apiProtocol: modelResult?.apiProtocol } : {}),
+          }
+          emitProviderStatus({ ...status, remainingDelayMs: delayMs })
+          await retry.sleep(delayMs, (ms, signal) => observeRetryWait({
+            delayMs: ms, signal, sleep: (wait, activeSignal) => params.retrySleep?.(wait, activeSignal) ??
+              waitForBackoffDelay({ delayMs: wait, signal: activeSignal }),
+            onRemaining: (remainingDelayMs) => emitProviderStatus({ ...status, remainingDelayMs }),
+          }))
+        } finally {
+          abandon(retry.isDeadline() ? 'timeout' : 'cancelled')
         }
       }
-    } catch (error) {
-      lastError = error
-
-      const canFailover =
-        !anyContentYielded &&
-        failoverIndex < modelsToTry.length - 1 &&
-        isFailoverEligibleError(error)
-
-      if (!canFailover) {
-        throw error
-      }
-
-      const statusCode = getErrorStatusCode(error)
-      trackEvent({
-        event: AnalyticsEvent.PROVIDER_FAILOVER,
-        userId: userId ?? '',
-        properties: {
-          fromModel: failoverModel,
-          toModel: modelsToTry[failoverIndex + 1],
-          statusCode,
-          userInputId,
-        },
-        logger,
-      })
-      logger.warn(
-        {
-          fromModel: failoverModel,
-          toModel: modelsToTry[failoverIndex + 1],
-          statusCode,
-          failoverIndex,
-        },
-        'Provider failover: primary model failed, trying next configured model',
-      )
-      emitProviderStatus({
-        status: 'failover',
-        model: failoverModel,
-        nextModel: modelsToTry[failoverIndex + 1],
-        ...(statusCode !== undefined ? { statusCode } : {}),
-      })
     }
+    throw retry.lastError ?? new Error('No eligible provider route configured')
+  } catch (error) {
+    if (params.onError && !retry.signal.aborted) {
+      try { await waitForSignal(Promise.resolve(params.onError({ error })), retry.signal) }
+      catch { logger.debug({}, 'Provider error observer failed (non-fatal)') }
+    }
+    throw error
+  } finally {
+    retry.close()
   }
+}
 
-  // Should be unreachable, but if the loop exits without returning or throwing,
-  // rethrow the last error
-  throw lastError
+type NonStreamingInput = (ParamsOf<PromptAiSdkFn> | PromptAiSdkStructuredInput<unknown>) & RetryExecutionOptions
+
+type NonStreamingRequest<T> = {
+  maxOutputTokens?: number
+  responseLabel?: string
+  system?: string
+  tools?: ToolSet
+  abortSignal?: AbortSignal
+  headers?: Record<string, string | undefined>
+  providerOptions?: Record<string, JSONObject>
+  generate: (request: {
+    model: LanguageModel
+    messages: ModelMessage[]
+    maxOutputTokens?: number
+    providerOptions?: Record<string, JSONObject>
+    abortSignal: AbortSignal
+    headers?: Record<string, string | undefined>
+    supportsTools: boolean
+    boundOptions: boolean
+  }) => Promise<{
+    response: Pick<Awaited<ReturnType<typeof generateText>>, 'finishReason' | 'usage' | 'providerMetadata' | 'request'>
+    content: T
+    toolCalls?: Awaited<ReturnType<typeof generateText>>['toolCalls']
+  }>
+}
+
+function newUnsupportedOAuthAttempt(kind: 'named' | 'legacy') {
+  return Object.assign(new Error('This request excludes ChatGPT/Codex OAuth'), {
+    code: kind === 'named' ? 'provider_candidate_unavailable' : 'provider_route_excluded',
+  })
+}
+
+async function runNonStreaming<T>(params: NonStreamingInput, options: NonStreamingRequest<T>, deps?: LlmHostDeps) {
+  const { logger } = params
+  if (params.signal.aborted) return promptAborted('User cancelled input')
+  const routes = prepareProviderRoutes(params, deps, true)
+  const retry = createRetryCoordinator({ ...params, kind: routes.kind, routes: routes.candidates,
+    signals: [params.signal, ...(options.abortSignal ? [options.abortSignal] : [])] })
+  try {
+    let index = 0
+    candidateLoop: while (index < routes.candidates.length) {
+      const candidate = routes.candidates[index]
+      let resolved: ResolvedAttempt | undefined
+      let messages: ModelMessage[] | undefined
+      while (true) {
+        const scope = retry.begin(candidate)
+        let handle: RequestAdmissionHandle | undefined
+        try {
+          if (candidate.target && routes.metadata(candidate)?.provider.type === 'chatgpt-oauth')
+            throw newUnsupportedOAuthAttempt(routes.kind)
+          resolved ??= await waitForSignal((deps?.getModel ?? getModelForRequest)({
+            apiKey: params.apiKey, model: candidate.model || undefined, agentId: params.agentId,
+            skipChatGptOAuth: true, requiresVision: valueContainsImageInput(params.messages),
+            ...('costMode' in params ? { costMode: params.costMode } : {}),
+            sessionId: params.fingerprintId ?? params.clientSessionId,
+            ...(deps?.promptCacheSessionId ? { promptCacheSessionId: deps.promptCacheSessionId } : {}),
+            preferModelParam: candidate !== routes.primary,
+            ...(candidate.target ? { routeCandidate: candidate } : {}),
+            providerContext: deps?.providerContext,
+          }), scope.signal)
+          const { model, effectiveModel, compatibility, reasoningEffort, pricing, contextWindowTokens, usageFormat } = resolved
+          if (resolved.isChatGptOAuth) throw newUnsupportedOAuthAttempt(routes.kind)
+          requireNamedCapabilities(candidate, resolved, routes.loadedConfig, { tools: options.tools, structured: options.responseLabel !== undefined })
+          const boundOptions = keepsCallerOptions(candidate, routes.primary, resolved, routes.metadata(candidate)?.providerId)
+          const providerOptionsWithReasoning = withConfiguredReasoningEffort(boundOptions ? options.providerOptions : undefined, reasoningEffort)
+          const providerOptions = compatibility.stripProviderMetadata ? providerOptionsWithReasoning : getProviderOptions({
+            ...params, model: effectiveModel, providerOptions: providerOptionsWithReasoning,
+            agentProviderOptions: boundOptions ? params.agentProviderOptions : undefined,
+            cacheDebugCorrelation: boundOptions ? params.cacheDebugCorrelation : undefined,
+          })
+          const supportsTools = compatibility.supportsTools !== false
+          messages ??= convertCbToModelMessages({
+            ...params,
+            messages: getMessagesForModelContext({
+              messages: boundOptions ? params.messages : withoutRouteMessageOptions(params.messages),
+              contextWindowTokens,
+              systemTokens: countRequestOverheadTokens({ system: options.system, tools: options.tools, includeTools: supportsTools }),
+              logger, trackEvent: params.trackEvent, userId: params.userId, userInputId: params.userInputId,
+              model: effectiveModel, onTrimmed: params.onRequestContextTrimmed,
+            }),
+            includeCacheControl: compatibility.stripCacheControl === false,
+          })
+          const maxOutputTokens = options.maxOutputTokens ?? resolved.maxOutputTokens
+          const requestMessages = supportsTools ? messages : textOnlyToolHistory(messages)
+          scope.dispatch(() => { handle = reserveProviderAttempt({
+            policy: params.spendingPolicy, authorityId: params.requestAdmissionAuthorityId,
+            store: deps?.requestAdmission, runId: params.runId, providerId: resolved?.providerId, effectiveModel,
+            pricing, contextWindowTokens, maxOutputTokens, cacheWritesPossible: usageFormat === 'anthropic',
+          }) })
+          const { response, content, toolCalls } = await waitForSignal(options.generate({
+            model: validateNonStreamingModelFinish(model, effectiveModel, options.responseLabel),
+            messages: requestMessages, maxOutputTokens, providerOptions, abortSignal: scope.signal,
+            headers: routeHeaders(options.headers, boundOptions), supportsTools, boundOptions,
+          }), scope.signal)
+          checkProviderFinish(response.finishReason, effectiveModel, options.responseLabel)
+          retry.commit()
+          const usage = normalizeProviderUsage(response.usage, response.providerMetadata, usageFormat)
+          const reported = calculateProviderCostCents(providerCostDollars(response.providerMetadata))
+          const cents = reported ?? computeCostCentsFromUsage({ usage, pricing })
+          reconcileProviderAttempt({ handle, store: deps?.requestAdmission, costCents: cents,
+            provenance: reported !== undefined ? 'provider-reported' : cents !== undefined ? 'usage-plus-configured-pricing' : undefined,
+            logger })
+          handle = undefined
+          emitCacheDebugProviderRequest({ callback: params.onCacheDebugProviderRequestBuilt, provider: getModelProvider(model), rawBody: response.request?.body })
+          emitCacheDebugUsage({ callback: params.onCacheDebugUsageReceived, usage })
+          if (cents !== undefined && params.onCostCalculated)
+            await waitForSignal(params.onCostCalculated(cents), scope.signal)
+          if (toolCalls && (response.finishReason === 'tool-calls' || response.finishReason === 'stop'))
+            await executeCommittedTools({ tools: options.tools, calls: toolCalls, messages: requestMessages, signal: scope.signal })
+          scope.signal.throwIfAborted()
+          if (index > 0 || scope.number > 1 || (routes.kind === 'named' && candidate !== routes.primary)) routes.emit({ status: 'recovered', ...(routes.kind === 'named' ? {
+            model: resolved.effectiveModel, logicalModel: candidate.logicalModel, accountId: candidate.target?.account,
+            candidateId: publicCandidateId(candidate), attemptId: scope.id, providerId: resolved.providerId, apiProtocol: resolved.apiProtocol,
+          } : {}) })
+          return promptSuccess(content)
+        } catch (caught) {
+          const attemptError = scope.failure(caught)
+          const error = normalizeProviderContentPolicyError(attemptError) ?? attemptError
+          scope.close()
+          markProviderAttemptIncomplete({ handle, store: deps?.requestAdmission,
+            reason: retry.isDeadline() || (error instanceof Error && error.name === 'TimeoutError') ? 'timeout'
+              : retry.signal.aborted || isProviderAbortError(error) ? 'cancelled' : 'provider-error', logger })
+          const decision = retry.decide(error, index, scope.id !== undefined)
+          if (decision.type === 'stop') throw error
+          if (decision.type === 'switch') {
+            routes.switchRoute(decision, candidate, error, resolved, scope.id)
+            index = decision.index
+            continue candidateLoop
+          }
+          const statusCode = getErrorStatusCode(error)
+          logger.warn({ statusCode, attempt: scope.number, delayMs: decision.delayMs }, 'Retryable provider failure during non-streaming prompt')
+          routes.emit({ status: 'retrying', model: resolved?.effectiveModel ?? candidate.model,
+            attempt: scope.number + 1, maxAttempts: retry.maxAttempts(candidate), delayMs: decision.delayMs, statusCode,
+            ...(routes.kind === 'named' ? { candidateId: publicCandidateId(candidate), attemptId: scope.id,
+              providerId: resolved?.providerId, apiProtocol: resolved?.apiProtocol } : {}),
+          })
+          await retry.sleep(decision.delayMs)
+        } finally {
+          scope.close()
+        }
+      }
+    }
+    throw retry.lastError ?? new Error('No eligible provider route configured')
+  } finally {
+    retry.close()
+  }
 }
 
 export async function promptAiSdk(
-  params: ParamsOf<PromptAiSdkFn>,
+  params: ParamsOf<PromptAiSdkFn> & RetryExecutionOptions,
+  deps?: LlmHostDeps,
 ): ReturnType<PromptAiSdkFn> {
-  const { logger } = params
-
-  if (params.signal.aborted) {
-    logger.info(
-      {
-        userId: params.userId,
-        userInputId: params.userInputId,
-      },
-      'Skipping prompt due to canceled user input',
-    )
-    return promptAborted('User cancelled input')
-  }
-
-  const modelParams: ModelRequestParams = {
-    apiKey: params.apiKey,
-    model: params.model,
-    agentId: params.agentId,
-    skipChatGptOAuth: true, // Non-streaming skips ChatGPT OAuth; local/provider config may still route BYOK.
-    requiresVision: valueContainsImageInput(params.messages),
-    sessionId: params.fingerprintId ?? params.clientSessionId,
-  }
-  const {
-    model: aiSDKModel,
-    compatibility,
-    reasoningEffort,
-    effectiveModel: effectiveModelSdk,
-    contextWindowTokens,
-    pricing,
-  } = await getModelForRequest(modelParams)
-
-  const providerOptionsWithReasoning = withConfiguredReasoningEffort(
-    (params as { providerOptions?: Record<string, JSONObject> })
-      .providerOptions,
-    reasoningEffort,
-  )
-  const requestProviderOptions = compatibility.stripProviderMetadata
-    ? providerOptionsWithReasoning
-    : getProviderOptions({
-        ...params,
-        model: effectiveModelSdk,
-        providerOptions: providerOptionsWithReasoning,
-        agentProviderOptions: params.agentProviderOptions,
-        cacheDebugCorrelation: params.cacheDebugCorrelation,
+  if (!params.signal.aborted) assertSingleStepCallbacks(params)
+  return runNonStreaming(params, {
+    system: params.system, tools: params.tools, maxOutputTokens: params.maxOutputTokens,
+    headers: params.headers, providerOptions: params.providerOptions, abortSignal: params.abortSignal,
+    generate: async ({ supportsTools, boundOptions, ...request }) => {
+      const response = await generateText({
+        ...params, ...request, prompt: undefined, maxRetries: 0,
+        tools: supportsTools ? committedTools(params.tools, boundOptions) : undefined,
+        toolChoice: supportsTools ? params.toolChoice : undefined,
       })
-
-  // Same system/tool surface as the streaming path (generateText params carry
-  // `system` and `tools`), so the emergency brake subtracts it here too.
-  const requestOverheadTokens = countRequestOverheadTokens({
-    system: params.system,
-    tools: params.tools,
-    includeTools: compatibility.supportsTools !== false,
-  })
-
-  // Hoisted out of the retry closure below: the message context is identical
-  // on every attempt, so the emergency-brake trim — and its side-effecting
-  // onRequestContextTrimmed consumer — must run once per request, not once
-  // per retry attempt.
-  const requestMessages = convertCbToModelMessages({
-    ...params,
-    messages: getMessagesForModelContext({
-      messages: params.messages,
-      contextWindowTokens,
-      systemTokens: requestOverheadTokens,
-      logger,
-      trackEvent: params.trackEvent,
-      userId: params.userId,
-      userInputId: params.userInputId,
-      model: effectiveModelSdk,
-      onTrimmed: params.onRequestContextTrimmed,
-    }),
-    includeCacheControl: compatibility.stripCacheControl === false,
-  })
-
-  let response: Awaited<ReturnType<typeof generateText>>
-  try {
-    // M3-T4: non-streaming paths retry transient failures exactly like the
-    // streaming path — same shared policy object, same backoff helpers.
-    response = await runWithRetryPolicy({
-      signal: params.signal,
-      operation: async () => {
-        try {
-          return await generateText({
-            ...params,
-            // M3-T1: finite default request timeout (see DEFAULT_LLM_REQUEST_TIMEOUT_MS);
-            // the caller's params.signal is merged and keeps precedence.
-            abortSignal: withDefaultRequestTimeout(params.signal),
-            ...(compatibility.supportsTools === false
-              ? { tools: undefined, toolChoice: undefined }
-              : {}),
-            prompt: undefined,
-            model: aiSDKModel,
-            messages: requestMessages,
-            ...(hasProviderOptions(requestProviderOptions)
-              ? { providerOptions: requestProviderOptions }
-              : {}),
-          })
-        } catch (error) {
-          // Normalize before the retry classifier sees the error so a
-          // content-policy refusal is never retried.
-          throw normalizeProviderContentPolicyError(error) ?? error
-        }
-      },
-      onRetry: ({ error, attempt, delayMs }) => {
-        logger.warn(
-          { error: getErrorObject(error), attempt, delayMs },
-          'Transient error in non-streaming prompt, retrying with delay',
-        )
-      },
-    })
-  } catch (error) {
-    throw normalizeProviderContentPolicyError(error) ?? error
-  }
-  const contentPolicyError = getProviderContentPolicyFinishError({
-    finishReason: response.finishReason,
-    model: effectiveModelSdk,
-  })
-  if (contentPolicyError) throw contentPolicyError
-  emitCacheDebugProviderRequest({
-    callback: params.onCacheDebugProviderRequestBuilt,
-    provider: getModelProvider(aiSDKModel),
-    rawBody: response.request?.body,
-  })
-  emitCacheDebugUsage({
-    callback: params.onCacheDebugUsageReceived,
-    usage: response.usage,
-  })
-  const content = response.text
-
-  const providerMetadata = response.providerMetadata ?? {}
-  let costOverrideDollars: number | undefined
-  if (providerMetadata.codebuff) {
-    if (providerMetadata.codebuff.usage) {
-      const openrouterUsage = providerMetadata.codebuff
-        .usage as OpenRouterUsageAccounting
-
-      costOverrideDollars =
-        (openrouterUsage.cost ?? 0) +
-        (openrouterUsage.costDetails?.upstreamInferenceCost ?? 0)
-    }
-  }
-
-  // Report provider cost in cents for local/BYOK telemetry only.
-  // Fallback (M8.2): when the provider does not return OpenRouter-style
-  // cost metadata, compute cost from token usage × the configured
-  // `modelCapabilities.pricing` capability so BYOK providers get cost
-  // tracking too.
-  if (costOverrideDollars === undefined && pricing) {
-    const fallbackCents = computeCostCentsFromUsage({
-      usage: response.usage,
-      pricing,
-    })
-    if (fallbackCents !== undefined && params.onCostCalculated) {
-      await params.onCostCalculated(fallbackCents)
-    }
-  } else if (params.onCostCalculated && costOverrideDollars) {
-    // Report provider cost in cents for local/BYOK telemetry only.
-    await params.onCostCalculated(
-      calculateProviderCostCents({ costDollars: costOverrideDollars }),
-    )
-  }
-
-  return promptSuccess(content)
+      return { response, content: response.text, toolCalls: response.toolCalls }
+    },
+  }, deps)
 }
 
+
 export async function promptAiSdkStructured<T>(
-  params: PromptAiSdkStructuredInput<T>,
+  params: PromptAiSdkStructuredInput<T> & RetryExecutionOptions,
+  deps?: LlmHostDeps,
 ): PromptAiSdkStructuredOutput<T> {
-  const { logger } = params
-
-  if (params.signal.aborted) {
-    logger.info(
-      {
-        userId: params.userId,
-        userInputId: params.userInputId,
-      },
-      'Skipping structured prompt due to canceled user input',
-    )
-    return promptAborted('User cancelled input')
+  const requestOptions = params as PromptAiSdkStructuredInput<T> & {
+    headers?: Record<string, string | undefined>
+    providerOptions?: Record<string, JSONObject>
+    abortSignal?: AbortSignal
   }
-  const modelParams: ModelRequestParams = {
-    apiKey: params.apiKey,
-    model: params.model,
-    agentId: params.agentId,
-    skipChatGptOAuth: true, // Non-streaming skips ChatGPT OAuth; local/provider config may still route BYOK.
-    requiresVision: valueContainsImageInput(params.messages),
-    sessionId: params.fingerprintId ?? params.clientSessionId,
-  }
-  const {
-    model: aiSDKModel,
-    compatibility,
-    reasoningEffort,
-    effectiveModel: effectiveModelStructured,
-    contextWindowTokens,
-    pricing,
-  } = await getModelForRequest(modelParams)
-
-  const providerOptionsWithReasoning = withConfiguredReasoningEffort(
-    (params as { providerOptions?: Record<string, JSONObject> })
-      .providerOptions,
-    reasoningEffort,
-  )
-  const requestProviderOptions = compatibility.stripProviderMetadata
-    ? providerOptionsWithReasoning
-    : getProviderOptions({
-        ...params,
-        model: effectiveModelStructured,
-        providerOptions: providerOptionsWithReasoning,
-        agentProviderOptions: params.agentProviderOptions,
-        cacheDebugCorrelation: params.cacheDebugCorrelation,
+  return runNonStreaming(params, {
+    responseLabel: 'structured response', maxOutputTokens: params.maxTokens,
+    headers: requestOptions.headers, providerOptions: requestOptions.providerOptions,
+    abortSignal: requestOptions.abortSignal,
+    generate: async ({ supportsTools: _tools, boundOptions: _bound, ...request }) => {
+      const response = await generateObject<z.ZodType<T>, 'object'>({
+        ...params, ...request, output: 'object', prompt: undefined, maxRetries: 0,
       })
-
-  // Hoisted out of the retry closure below (same rationale as promptAiSdk):
-  // the emergency-brake trim and its side-effecting onRequestContextTrimmed
-  // consumer run once per request, not once per retry attempt.
-  const requestMessages = convertCbToModelMessages({
-    ...params,
-    // `PromptAiSdkStructuredInput` has no `system`/`tools` request surface
-    // (unlike the streamText/generateText param types), so there is
-    // nothing comparable to subtract and systemTokens stays at its 0
-    // default here.
-    messages: getMessagesForModelContext({
-      messages: params.messages,
-      contextWindowTokens,
-      logger,
-      trackEvent: params.trackEvent,
-      userId: params.userId,
-      userInputId: params.userInputId,
-      model: effectiveModelStructured,
-      onTrimmed: params.onRequestContextTrimmed,
-    }),
-    includeCacheControl: compatibility.stripCacheControl === false,
-  })
-
-  let response: GenerateObjectResult<T>
-  try {
-    // M3-T4: non-streaming paths retry transient failures exactly like the
-    // streaming path — same shared policy object, same backoff helpers.
-    response = await runWithRetryPolicy({
-      signal: params.signal,
-      operation: async () => {
-        try {
-          return await generateObject<z.ZodType<T>, 'object'>({
-            ...params,
-            // M3-T1: finite default request timeout (see DEFAULT_LLM_REQUEST_TIMEOUT_MS);
-            // the caller's params.signal is merged and keeps precedence.
-            abortSignal: withDefaultRequestTimeout(params.signal),
-            ...(compatibility.supportsTools === false
-              ? { tools: undefined, toolChoice: undefined }
-              : {}),
-            prompt: undefined,
-            model: aiSDKModel,
-            output: 'object',
-            messages: requestMessages,
-            ...(hasProviderOptions(requestProviderOptions)
-              ? { providerOptions: requestProviderOptions }
-              : {}),
-          })
-        } catch (error) {
-          // Normalize before the retry classifier sees the error so a
-          // content-policy refusal is never retried.
-          throw normalizeProviderContentPolicyError(error) ?? error
-        }
-      },
-      onRetry: ({ error, attempt, delayMs }) => {
-        logger.warn(
-          { error: getErrorObject(error), attempt, delayMs },
-          'Transient error in non-streaming structured prompt, retrying with delay',
-        )
-      },
-    })
-  } catch (error) {
-    throw normalizeProviderContentPolicyError(error) ?? error
-  }
-  const contentPolicyError = getProviderContentPolicyFinishError({
-    finishReason: response.finishReason,
-    model: effectiveModelStructured,
-    responseLabel: 'structured response',
-  })
-  if (contentPolicyError) throw contentPolicyError
-
-  emitCacheDebugProviderRequest({
-    callback: params.onCacheDebugProviderRequestBuilt,
-    provider: getModelProvider(aiSDKModel),
-    rawBody: response.request?.body,
-  })
-  emitCacheDebugUsage({
-    callback: params.onCacheDebugUsageReceived,
-    usage: response.usage,
-  })
-
-  const content = response.object
-
-  const providerMetadata = response.providerMetadata ?? {}
-  let costOverrideDollars: number | undefined
-  if (providerMetadata.codebuff) {
-    if (providerMetadata.codebuff.usage) {
-      const openrouterUsage = providerMetadata.codebuff
-        .usage as OpenRouterUsageAccounting
-
-      costOverrideDollars =
-        (openrouterUsage.cost ?? 0) +
-        (openrouterUsage.costDetails?.upstreamInferenceCost ?? 0)
-    }
-  }
-
-  // Fallback (M8.2): when the provider does not return OpenRouter-style
-  // cost metadata, compute cost from token usage × the configured
-  // `modelCapabilities.pricing` capability so BYOK providers get cost
-  // tracking too.
-  if (costOverrideDollars === undefined && pricing) {
-    const fallbackCents = computeCostCentsFromUsage({
-      usage: response.usage,
-      pricing,
-    })
-    if (fallbackCents !== undefined && params.onCostCalculated) {
-      await params.onCostCalculated(fallbackCents)
-    }
-  } else if (params.onCostCalculated && costOverrideDollars) {
-    // Report provider cost in cents for local/BYOK telemetry only.
-    await params.onCostCalculated(
-      calculateProviderCostCents({ costDollars: costOverrideDollars }),
-    )
-  }
-
-  return promptSuccess(content)
+      return { response, content: response.object }
+    },
+  }, deps)
 }

@@ -1,7 +1,17 @@
 import { describe, expect, test, mock } from 'bun:test'
 
+import {
+  prepareUserMessage,
+  PromptPreparationBlocked,
+} from '../../hooks/helpers/send-message'
+import { getProjectRoot, setProjectRoot } from '../../project-files'
 import { processImagesForMessage } from '../image-processor'
+import {
+  loadFileAttachmentContent,
+  retryPendingAttachment,
+} from '../pending-attachments'
 
+import type { ChatMessage } from '../../types/chat'
 import type { PendingImageAttachment } from '../../types/store'
 
 // Type for the processor function used in tests
@@ -83,6 +93,8 @@ describe('processImagesForMessage', () => {
         type: 'image' as const,
         image: 'inline-base64-data',
         mediaType: 'image/jpeg',
+        filename: 'other.jpg',
+        size: 12,
       },
     }))
 
@@ -96,6 +108,10 @@ describe('processImagesForMessage', () => {
     // Should call processor only for the inline path
     expect(processor).toHaveBeenCalledTimes(1)
     expect(processor).toHaveBeenCalledWith('/tmp/other.jpg', '/repo')
+    expect(result.attachments).toEqual([
+      { path: '/tmp/pic.png', filename: 'pic.png' },
+      { path: '/tmp/other.jpg', filename: 'other.jpg', size: 12 },
+    ])
     expect(result.messageContent).toHaveLength(2)
     expect(result.messageContent?.[0]).toMatchObject({
       type: 'image',
@@ -143,20 +159,17 @@ describe('processImagesForMessage', () => {
     })
   })
 
-  test('skips images with processing or error status', async () => {
+  test('omits retained retry bytes and does not reopen their inline aliases', async () => {
+    const staleCapture = { base64: 'stale-data', mediaType: 'image/png' }
     const pendingImages: PendingImageAttachment[] = [
       {
-        kind: 'image',
-        path: '/tmp/processing.png',
-        filename: 'processing.png',
+        ...createPendingImage('/repo/processing.png', staleCapture),
         status: 'processing',
       },
       {
-        kind: 'image',
-        path: '/tmp/error.png',
-        filename: 'error.png',
+        ...createPendingImage('/repo/error.png', staleCapture),
         status: 'error',
-        note: 'failed',
+        note: 'Retry failed · previous capture retained',
       },
       createPendingImage('/tmp/ready.png', {
         base64: 'ready-data',
@@ -173,15 +186,16 @@ describe('processImagesForMessage', () => {
     }))
 
     const result = await processImagesForMessage({
-      content: '',
+      content: 'Compare @/repo/processing.png with @./error.png',
       pendingImages,
       projectRoot: '/repo',
       processor: processor as MockProcessor,
     })
 
-    // Should not call processor at all (ready image has processedImage)
     expect(processor).not.toHaveBeenCalled()
-    // Only the ready image should be in messageContent
+    expect(result.attachments).toEqual([
+      { path: '/tmp/ready.png', filename: 'ready.png' },
+    ])
     expect(result.messageContent).toHaveLength(1)
     expect(result.messageContent?.[0]).toMatchObject({
       type: 'image',
@@ -189,9 +203,9 @@ describe('processImagesForMessage', () => {
     })
   })
 
-  test('logs warnings when inline path processing fails', async () => {
+  test('omits unavailable legacy ready rows and failed inline paths from both outputs', async () => {
     const warn = mock(() => {})
-    const pendingImages: PendingImageAttachment[] = []
+    const pendingImages = [createPendingImage('/tmp/legacy.png')]
     const processor = mock(async () => ({
       success: false,
       error: 'boom',
@@ -211,8 +225,30 @@ describe('processImagesForMessage', () => {
       } as TestLogger,
     })
 
+    expect(processor).toHaveBeenCalledTimes(2)
     expect(warn).toHaveBeenCalled()
+    expect(result.attachments).toEqual([])
     expect(result.messageContent).toBeUndefined()
+  })
+
+  test('matches retained paths even with a literal out-of-range Unicode escape', async () => {
+    const path = String.raw`/tmp/\u{110000}.png`
+    const image = createPendingImage(path, {
+      base64: 'ready-literal-path',
+      mediaType: 'image/png',
+    })
+    const processor = mock(async () => ({ success: false }))
+    const result = await processImagesForMessage({
+      content: `Inspect @${path}`,
+      pendingImages: [image],
+      projectRoot: '/repo',
+      processor,
+    })
+    expect(processor).not.toHaveBeenCalled()
+    expect(result.attachments.map((attachment) => attachment.path)).toEqual([
+      path,
+    ])
+    expect(result.messageContent).toHaveLength(1)
   })
 
   test('deduplicates: does not process inline path that matches pending image path', async () => {
@@ -247,4 +283,96 @@ describe('processImagesForMessage', () => {
       image: 'pre-processed-data',
     })
   })
+})
+
+describe('prepareUserMessage image retry barrier', () => {
+  test.each(['processing', 'failed', 'cancelled'] as const)(
+    'does not commit an older staged image when the same capture is retried (%s)',
+    async (outcome) => {
+      let previousRoot: string | undefined
+      try {
+        previousRoot = getProjectRoot()
+      } catch {}
+      setProjectRoot(process.cwd())
+      const image = createPendingImage('photo.png', {
+        base64: Buffer.from([0x89, 0x50, 0xff]).toString('base64'),
+        mediaType: 'image/png',
+      })
+      const entered = Promise.withResolvers<void>()
+      const finish = Promise.withResolvers<ProcessorResult>()
+      const controller = new AbortController()
+      let messages: ChatMessage[] = []
+      const setMessages = mock<
+        Parameters<typeof prepareUserMessage>[0]['deps']['setMessages']
+      >((update) => {
+        messages = typeof update === 'function' ? update(messages) : update
+      })
+      const prepare = () =>
+        prepareUserMessage({
+          content: 'Review this image',
+          agentMode: 'DEFAULT',
+          attachments: [image], // Scheduled/queued capture, not a live composer row.
+          consumeComposerAttachments: false,
+          deps: {
+            setMessages,
+            lastMessageMode: 'DEFAULT',
+            setLastMessageMode: () => {},
+            scrollToLatest: () => {},
+            setHasReceivedPlanResponse: () => {},
+          },
+        })
+
+      const staged = prepare().catch((error: unknown) => error)
+      const retry = retryPendingAttachment(
+        image,
+        process.cwd(),
+        controller.signal,
+        {
+          image: () => {
+            entered.resolve()
+            return finish.promise
+          },
+          file: loadFileAttachmentContent,
+        },
+      ).catch((error: unknown) => error)
+      try {
+        await entered.promise
+        if (outcome === 'failed') {
+          finish.resolve({ success: false, error: 'missing new capture' })
+          expect(await retry).toMatchObject({ status: 'error' })
+        } else if (outcome === 'cancelled') {
+          controller.abort()
+        }
+        expect(await staged).toBeInstanceOf(PromptPreparationBlocked)
+        expect(setMessages).not.toHaveBeenCalled()
+
+        if (outcome !== 'cancelled') {
+          // An admission holding the original row even before it began
+          // preparation cannot bypass the retry either.
+          await expect(prepare()).rejects.toBeInstanceOf(
+            PromptPreparationBlocked,
+          )
+          expect(setMessages).not.toHaveBeenCalled()
+        } else {
+          // Explicit cancellation restores the previous ready capture, but
+          // only a new admission may send it.
+          const result = await prepare()
+          expect(result.messageContent).toEqual([
+            {
+              type: 'image',
+              image: image.processedImage!.base64,
+              mediaType: 'image/png',
+            },
+          ])
+          expect(messages.at(-1)?.attachments).toEqual([
+            { path: 'photo.png', filename: 'photo.png' },
+          ])
+        }
+      } finally {
+        finish.resolve({ success: false, error: 'test cleanup' })
+        await Promise.all([staged, retry])
+        if (previousRoot) setProjectRoot(previousRoot)
+      }
+    },
+  )
 })

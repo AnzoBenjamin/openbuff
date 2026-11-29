@@ -3,6 +3,8 @@ import * as path from 'path'
 
 import { Parser } from 'web-tree-sitter'
 
+import { getBundledSdkAssetDir, getPackagedCliAssetDir } from './utils'
+
 const TREE_SITTER_WASM_ENV_VAR = 'CODEBUFF_TREE_SITTER_WASM_PATH'
 const WASM_BINARY_GLOBAL_KEY = '__CODEBUFF_TREE_SITTER_WASM_BINARY__'
 
@@ -93,6 +95,20 @@ export async function initTreeSitterForNode(): Promise<void> {
     // without ever calling `locateFile`. This avoids the path-resolution
     // failure mode entirely and is the path the CLI binary takes.
     await Parser.init({ wasmBinary: embedded })
+    return
+  }
+
+  const sdkDir = getBundledSdkAssetDir()
+  const packageWasmDir = sdkDir ? path.join(sdkDir, 'wasm') : getPackagedCliAssetDir()
+  if (packageWasmDir) {
+    // Packaged consumers must not quietly initialize from a checkout or a
+    // dependency copy. Read the selected bytes here so a missing runtime
+    // rejects like a missing language grammar instead of aborting in WASM.
+    const override = process.env[TREE_SITTER_WASM_ENV_VAR]
+    const runtime = override && fs.existsSync(override)
+      ? override
+      : path.join(packageWasmDir, 'tree-sitter.wasm')
+    await Parser.init({ wasmBinary: fs.readFileSync(runtime) })
     return
   }
 

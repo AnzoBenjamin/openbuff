@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useKeyboard } from '@opentui/react'
 
-import { loadProviderConfigSync } from '@openbuff/sdk'
+import { MultilineInput } from './multiline-input'
+import { createTextPasteHandler } from '../utils/strings'
+import { safeOpen } from '../utils/open-url'
 
 import { Button } from './button'
 import { useTheme } from '../hooks/use-theme'
@@ -13,7 +15,7 @@ import {
   getChatGptOAuthStatus,
   stopChatGptOAuthServer,
 } from '../utils/chatgpt-oauth'
-import { setupOpenbuffProviderFromArgs } from '../utils/openbuff-provider'
+import { notifyProviderRoutingChanged } from '../utils/provider-setup'
 import { BORDER_CHARS } from '../utils/ui-constants'
 
 import type { KeyEvent } from '@opentui/core'
@@ -25,11 +27,36 @@ type FlowState =
   | 'connected'
   | 'error'
 
-type AutoConfigState = 'idle' | 'prompt' | 'done'
-
-export const ChatGptConnectBanner = () => {
+export const ChatGptConnectBanner = ({
+  onClose,
+  onConfigure,
+  dependencies = {
+    connect: connectChatGptOAuth,
+    exchange: exchangeChatGptCodeForTokens,
+    status: getChatGptOAuthStatus,
+    stop: stopChatGptOAuthServer,
+    open: safeOpen,
+  },
+}: {
+  onClose?: () => void
+  onConfigure?: () => void
+  dependencies?: {
+    connect: typeof connectChatGptOAuth
+    exchange: typeof exchangeChatGptCodeForTokens
+    status: typeof getChatGptOAuthStatus
+    stop: typeof stopChatGptOAuthServer
+    open: typeof safeOpen
+  }
+} = {}) => {
   const theme = useTheme()
   const setInputMode = useChatStore((state) => state.setInputMode)
+  const flowRevision = useRef(0)
+  const mounted = useRef(true)
+  const [callback, setCallback] = useState('')
+  const [callbackCursor, setCallbackCursor] = useState(0)
+  const [exchanging, setExchanging] = useState(false)
+  const exchangeOwner = useRef<symbol | null>(null)
+  const [browserOpened, setBrowserOpened] = useState<boolean | null>(null)
   const [flowState, setFlowState] = useState<FlowState>('checking')
   const [error, setError] = useState<string | null>(null)
   const [authUrl, setAuthUrl] = useState<string | null>(null)
@@ -38,83 +65,84 @@ export const ChatGptConnectBanner = () => {
   const [isDisconnectHovered, setIsDisconnectHovered] = useState(false)
   const [isConnectHovered, setIsConnectHovered] = useState(false)
   const [isRetryHovered, setIsRetryHovered] = useState(false)
-  const [autoConfigState, setAutoConfigState] =
-    useState<AutoConfigState>('idle')
-  const [autoConfigError, setAutoConfigError] = useState<string | null>(null)
-
-  function maybePromptAutoConfig(): void {
-    try {
-      const loadedConfig = loadProviderConfigSync()
-      const hasCodexProvider = loadedConfig.config.providers?.codex != null
-      if (!hasCodexProvider) {
-        setAutoConfigState('prompt')
-      }
-    } catch {
-      // If config can't be read, quietly skip the prompt; the user can still run /setup codex
-    }
-  }
-
-  useEffect(() => {
-    const status = getChatGptOAuthStatus()
-    if (!status.connected) {
-      setFlowState('waiting-for-code')
-      const result = connectChatGptOAuth()
-      setAuthUrl(result.authUrl)
-      result.credentials
-        .then(() => {
-          setFlowState('connected')
-          maybePromptAutoConfig()
-        })
-        .catch((err) => {
-          setError(err instanceof Error ? err.message : 'Failed to connect')
-          setFlowState('error')
-        })
-    } else {
-      setFlowState('connected')
-      maybePromptAutoConfig()
-    }
-
-    return () => {
-      stopChatGptOAuthServer()
-    }
-  }, [])
 
   const handleConnect = () => {
+    const revision = ++flowRevision.current
+    exchangeOwner.current = null
+    setExchanging(false)
     setFlowState('waiting-for-code')
     setError(null)
-    setAutoConfigState('idle')
-    setAutoConfigError(null)
-    const result = connectChatGptOAuth()
+    setCallback('')
+    setCallbackCursor(0)
+    setBrowserOpened(null)
+    const result = dependencies.connect()
     setAuthUrl(result.authUrl)
-    result.credentials
+    void result.browserOpened.then((opened) => {
+      if (mounted.current && revision === flowRevision.current)
+        setBrowserOpened(opened)
+    })
+    void result.credentials
       .then(() => {
+        if (!mounted.current || revision !== flowRevision.current) return
+        notifyProviderRoutingChanged()
         setFlowState('connected')
-        maybePromptAutoConfig()
       })
-      .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Failed to connect')
+      .catch(() => {
+        if (!mounted.current || revision !== flowRevision.current) return
+        setError('Could not connect to ChatGPT. Retry or cancel.')
         setFlowState('error')
       })
   }
 
-  const handleDisconnect = () => {
-    disconnectChatGptOAuth()
-    setFlowState('not-connected')
-    setAutoConfigState('idle')
-    setAutoConfigError(null)
+  useEffect(() => {
+    mounted.current = true
+    if (!dependencies.status().connected) handleConnect()
+    else setFlowState('connected')
+    return () => {
+      mounted.current = false
+      flowRevision.current++
+      dependencies.stop()
+    }
+  }, [])
+
+  const handleCallback = async (submittedValue = callback) => {
+    if (!submittedValue.trim() || exchangeOwner.current) return
+    const owner = Symbol('callback-exchange')
+    exchangeOwner.current = owner
+    const revision = flowRevision.current
+    setExchanging(true)
+    setError(null)
+    const value = submittedValue
+    setCallback('')
+    setCallbackCursor(0)
+    try {
+      await dependencies.exchange(value, undefined, {
+        isAbandoned: () =>
+          !mounted.current || revision !== flowRevision.current,
+      })
+      if (!mounted.current || revision !== flowRevision.current) return
+      // Ignore the loopback promise rejection caused by disposing its server.
+      flowRevision.current++
+      dependencies.stop()
+      notifyProviderRoutingChanged()
+      setFlowState('connected')
+    } catch {
+      if (mounted.current && revision === flowRevision.current)
+        setError('Callback exchange failed. Verify the current callback or retry.')
+    } finally {
+      if (exchangeOwner.current === owner) {
+        exchangeOwner.current = null
+        if (mounted.current) setExchanging(false)
+      }
+    }
   }
 
-  const handleAutoConfigure = () => {
-    try {
-      setupOpenbuffProviderFromArgs('codex')
-      setAutoConfigError(null)
-      setAutoConfigState('done')
-    } catch (err) {
-      setAutoConfigError(
-        err instanceof Error ? err.message : 'Failed to auto-configure',
-      )
-      // Keep the button visible so the user can retry
-    }
+  const handleDisconnect = () => {
+    exchangeOwner.current = null
+    setExchanging(false)
+    disconnectChatGptOAuth()
+    notifyProviderRoutingChanged()
+    setFlowState('not-connected')
   }
 
   useKeyboard((key: KeyEvent) => {
@@ -132,8 +160,8 @@ export const ChatGptConnectBanner = () => {
     key.preventDefault()
     if (flowState === 'error' || flowState === 'not-connected') {
       handleConnect()
-    } else if (flowState === 'connected' && autoConfigState === 'prompt') {
-      handleAutoConfigure()
+    } else if (flowState === 'connected') {
+      onConfigure?.()
     }
   })
 
@@ -157,7 +185,10 @@ export const ChatGptConnectBanner = () => {
   }
 
   const handleClose = () => {
+    flowRevision.current++
+    dependencies.stop()
     setInputMode('default')
+    onClose?.()
   }
 
   const closeButton = (
@@ -171,30 +202,15 @@ export const ChatGptConnectBanner = () => {
   )
 
   if (flowState === 'connected') {
-    const showAutoConfig = autoConfigState === 'prompt'
-    const showAutoConfigError =
-      autoConfigState === 'prompt' && autoConfigError != null
-    const statusText =
-      autoConfigState === 'done'
-        ? '✓ ChatGPT connected · Codex provider added'
-        : showAutoConfigError
-          ? `✓ ChatGPT connected · ${autoConfigError}`
-          : showAutoConfig
-            ? '✓ ChatGPT connected · Route requests through Codex?'
-            : '✓ ChatGPT connected'
+    const statusText = 'ChatGPT connected · Routes unchanged'
 
     return (
       <box
-        style={{
-          ...panelStyle,
-          flexDirection: 'row',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-        }}
+        style={{ ...panelStyle, flexDirection: 'column' }}
       >
         <text style={{ fg: theme.foreground }}>{statusText}</text>
         <box style={{ flexDirection: 'row', gap: 1, alignItems: 'center' }}>
-          {showAutoConfig && (
+          {onConfigure && (
             <Button
               style={{
                 ...actionButtonStyle,
@@ -202,12 +218,12 @@ export const ChatGptConnectBanner = () => {
                   ? theme.foreground
                   : theme.border,
               }}
-              onClick={handleAutoConfigure}
+              onClick={onConfigure}
               onMouseOver={() => setIsAutoConfigHovered(true)}
               onMouseOut={() => setIsAutoConfigHovered(false)}
             >
               <text wrapMode="none">
-                <span fg={theme.success}>Use Codex preset</span>
+                <span fg={theme.success}>Review setup (Enter)</span>
               </text>
             </Button>
           )}
@@ -279,9 +295,60 @@ export const ChatGptConnectBanner = () => {
           {closeButton}
         </box>
         <text style={{ fg: theme.muted }}>
-          Sign in via your browser to connect.
+          {browserOpened === false
+            ? 'Browser could not open. Open the URL below on your browser.'
+            : 'Sign in via your browser. Remote terminal: paste the callback URL below.'}
         </text>
         {authUrl ? <text style={{ fg: theme.muted }}>{authUrl}</text> : null}
+        {error && <text fg={theme.error}>{error}</text>}
+        <MultilineInput
+          value={callback}
+          onChange={({ text, cursorPosition }) => {
+            setCallback(text)
+            setCallbackCursor(cursorPosition)
+          }}
+          onSubmit={(input) => void handleCallback(input?.text)}
+          onPaste={createTextPasteHandler(
+            callback,
+            callbackCursor,
+            ({ text, cursorPosition }) => {
+              setCallback(text)
+              setCallbackCursor(cursorPosition)
+            },
+          )}
+          placeholder={
+            exchanging
+              ? 'Exchanging callback…'
+              : 'Paste callback URL or authorization code'
+          }
+          focused={!exchanging}
+          cursorPosition={callbackCursor}
+          minHeight={1}
+          maxHeight={2}
+          onKeyIntercept={(key) => {
+            if (key.name === 'escape') {
+              handleClose()
+              return true
+            }
+            return false
+          }}
+        />
+        <box style={{ flexDirection: 'row' }}>
+          <Button onClick={() => void handleCallback()}>
+            <text fg={theme.primary}>Submit callback</text>
+          </Button>
+          <Button
+            onClick={() => {
+              if (authUrl)
+                void dependencies.open(authUrl).then(setBrowserOpened)
+            }}
+          >
+            <text fg={theme.primary}>Open browser again</text>
+          </Button>
+          <Button onClick={handleClose}>
+            <text fg={theme.muted}>Cancel (Esc)</text>
+          </Button>
+        </box>
       </box>
     )
   }
@@ -324,17 +391,15 @@ export async function handleChatGptAuthCode(code: string): Promise<{
   try {
     await exchangeChatGptCodeForTokens(code)
     stopChatGptOAuthServer()
+    notifyProviderRoutingChanged()
     return {
       success: true,
-      message: `Successfully connected your ChatGPT subscription! If needed, run /setup codex to route requests through Codex, or click Use Codex preset if the banner is still open.`,
+      message: 'ChatGPT connected. Routes are unchanged. Run /setup codex to review model routing.',
     }
-  } catch (err) {
+  } catch {
     return {
       success: false,
-      message:
-        err instanceof Error
-          ? err.message
-          : 'Failed to exchange ChatGPT authorization code',
+      message: 'Failed to exchange ChatGPT authorization code.',
     }
   }
 }

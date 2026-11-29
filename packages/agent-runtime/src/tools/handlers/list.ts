@@ -1,9 +1,12 @@
 import { handleAddMessage } from './tool/add-message'
 import { handleAddSubgoal } from './tool/add-subgoal'
+import { handleAgentInbox } from './tool/agent-inbox'
 import { handleAskUser } from './tool/ask-user'
 import { handleBrowserLogs } from './tool/browser-logs'
 import { handleCheckBackgroundAgent } from './tool/check-background-agent'
 import { handleCheckJob } from './tool/check-job'
+import { handleCodeAction } from './tool/code-action'
+import { handleExtractSymbol } from './tool/extract-symbol'
 import { handleCodeSearch } from './tool/code-search'
 import { handleCreatePlan } from './tool/create-plan'
 import { handleEditTransaction } from './tool/edit-transaction'
@@ -21,7 +24,12 @@ import { handleReadLogs } from './tool/read-logs'
 import { handleListJobs } from './tool/list-jobs'
 import { handleListDirectory } from './tool/list-directory'
 import { handleLookupAgentInfo } from './tool/lookup-agent-info'
+import { handleFindReferences } from './tool/find-references'
+import { handleGoToDefinition } from './tool/go-to-definition'
+import { handleHoverType } from './tool/hover-type'
+import { handleWorkspaceSymbol } from './tool/workspace-symbol'
 import { handleQueryIndex } from './tool/query-index'
+import { handleRenameSymbol } from './tool/rename-symbol'
 import { handleRecallContext } from './tool/recall-context'
 import { handleRecordDecision } from './tool/record-decision'
 import { handleReadDocs } from './tool/read-docs'
@@ -56,6 +64,8 @@ import { handleSpawnAgents } from './tool/spawn-agents'
 import { handleStrReplace } from './tool/str-replace'
 import { handleSuggestFollowups } from './tool/suggest-followups'
 import { handleTaskCompleted } from './tool/task-completed'
+import { handleToolLoad } from './tool/tool-load'
+import { handleToolSearch } from './tool/tool-search'
 import { handleThinkDeeply } from './tool/think-deeply'
 import { handleUpdatePlanStatus } from './tool/update-plan-status'
 import { handleUpdateSubgoal } from './tool/update-subgoal'
@@ -79,6 +89,7 @@ import type { ToolName } from '@codebuff/common/tools/constants'
 export const codebuffToolHandlers = {
   add_message: handleAddMessage,
   add_subgoal: handleAddSubgoal,
+  agent_inbox: handleAgentInbox,
   ask_user: handleAskUser,
   browser_logs: handleBrowserLogs,
   check_background_agent: handleCheckBackgroundAgent,
@@ -102,6 +113,13 @@ export const codebuffToolHandlers = {
   list_directory: handleListDirectory,
   lookup_agent_info: handleLookupAgentInfo,
   query_index: handleQueryIndex,
+  find_references: handleFindReferences,
+  go_to_definition: handleGoToDefinition,
+  hover_type: handleHoverType,
+  rename_symbol: handleRenameSymbol,
+  code_action: handleCodeAction,
+  extract_symbol: handleExtractSymbol,
+  workspace_symbol: handleWorkspaceSymbol,
   recall_context: handleRecallContext,
   record_decision: handleRecordDecision,
   read_docs: handleReadDocs,
@@ -131,6 +149,8 @@ export const codebuffToolHandlers = {
   str_replace: handleStrReplace,
   suggest_followups: handleSuggestFollowups,
   task_completed: handleTaskCompleted,
+  tool_load: handleToolLoad,
+  tool_search: handleToolSearch,
   think_deeply: handleThinkDeeply,
   update_plan_status: handleUpdatePlanStatus,
   update_subgoal: handleUpdateSubgoal,

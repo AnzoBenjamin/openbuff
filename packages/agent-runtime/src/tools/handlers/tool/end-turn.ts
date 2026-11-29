@@ -17,6 +17,7 @@ export const handleEndTurn = (async (params: {
   toolCall: CodebuffToolCall<'end_turn'>
   agentState?: AgentState
   clientSessionId?: string
+  agentTemplate?: { toolNames: readonly string[] }
 }): Promise<{ output: CodebuffToolOutput<'end_turn'> }> => {
   const { previousToolCallFinished, agentState, clientSessionId } = params
 
@@ -61,16 +62,22 @@ export const handleEndTurn = (async (params: {
   // lives on the adapter view (keyed by the same single job id).
   const listedAgents = runningAgentJobs
     .slice(0, MAX_JOBS_LISTED)
-    .map((job) => ({
-      jobId: job.jobId,
-      agentType: job.label,
-      agentName: getBackgroundAgentJob(job.jobId)?.agentName ?? job.label,
-      startedAt: job.startedAt ?? job.createdAt,
-    }))
+    .map((job) => {
+      const agent = getBackgroundAgentJob(job.jobId)
+      return {
+        jobId: job.jobId,
+        agentType: job.label,
+        agentName: agent?.agentName ?? job.label,
+        startedAt: job.startedAt ?? job.createdAt,
+        delivery: agent?.delivery ?? 'unmanaged',
+      }
+    })
   const remainingAgents = runningAgentJobs.length - listedAgents.length
   const summary =
     `Turn ended. ${runningJobs.length} shell job(s) and ${runningAgentJobs.length} agent job(s) are still running. ` +
-    `Use check_job/read_logs/kill_job or check_background_agent to manage them.`
+    (params.agentTemplate?.toolNames.includes('agent_inbox')
+      ? 'Only durably reserved worker outcomes can reach a later turn. Live-only outcomes must be joined in their owning inbox; unmanaged jobs have no inbox delivery. Use check_job/read_logs/kill_job for shell jobs.'
+      : 'Inbox delivery is not available here. Use check_job/read_logs/kill_job or check_background_agent to manage jobs while their owner remains active.')
 
   return {
     output: [

@@ -1,19 +1,33 @@
-import { TextAttributes } from '@opentui/core'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  providerConfigFileSchema,
+  resolveConfiguredAgentModelConfig,
+} from '@openbuff/sdk'
 
-import { Button } from './button'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
+
+import { loadAgentDefinitions } from '../utils/local-agent-registry'
+
+import { sliceTextCells } from '../utils/text-boundaries'
+import { OutputReaderScreen } from './output-reader-screen'
+import { createTextDocument } from '../utils/output-document'
 import { MultilineInput } from './multiline-input'
 import { SelectableList } from './selectable-list'
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
 import { useTheme } from '../hooks/use-theme'
 import { createTextPasteHandler } from '../utils/strings'
-import { BORDER_CHARS } from '../utils/ui-constants'
+import { ProviderEditScreen } from './provider-edit-screen'
+import {
+  buildAgentInheritanceEdit,
+  buildFailoverEdit,
+  buildRouteEdit,
+  describeProviderEditOutcome,
+  type ProviderEditDependencies,
+  type ProviderEditIntent,
+} from '../utils/provider-setup'
 import {
   getEditableConfig,
   getKnownModelOptions,
-  persistModelToProviderConfig,
-  setRouteModel,
-  writeMergedConfig,
+  OPENAI_COMPATIBLE_API_LABELS,
 } from '../utils/openbuff-provider'
 
 import type { SelectableListItem } from './selectable-list'
@@ -25,13 +39,6 @@ import type {
   OpenbuffReasoningEffort,
   ProviderConfigFileInput,
 } from '@openbuff/sdk'
-
-const LAYOUT = {
-  CONTENT_PADDING: 4,
-  COMPACT_MODE_THRESHOLD: 20,
-  MAIN_CONTENT_PADDING: 2,
-  MAX_RENDERED_ITEMS: 100,
-} as const
 
 type RoutableModelValue =
   | string
@@ -119,15 +126,23 @@ interface RouteItem {
   currentModel: string | undefined
   currentReasoningEffort: OpenbuffReasoningEffort | undefined
   isHeader?: boolean
+  inherited?: boolean
 }
 
 interface ModelRoutePickerProps {
   onClose: () => void
   onConfigUpdated?: () => void
+  onOpenProviderSetup?: () => void
+  editDependencies?: ProviderEditDependencies
+  dependencies?: {
+    readConfig: typeof getEditableConfig
+    models: typeof getKnownModelOptions
+    agents: typeof loadAgentDefinitions
+  }
 }
 
 type PickerPane = 'left' | 'right'
-type RightView = 'model-select' | 'reasoning-select'
+type RightView = 'model-select' | 'reasoning-select' | 'failover-edit'
 
 const isHeaderItem = (item: SelectableListItem | undefined): boolean =>
   item?.id.startsWith('section-') ?? false
@@ -149,6 +164,7 @@ function filterOrphanHeaders(
     ['section-default', ['route-default']],
     ['section-modes', ['route-mode-']],
     ['section-agents', ['route-agent-']],
+    ['section-failover', ['failover-']],
   ])
 
   return filtered.filter((item) => {
@@ -183,18 +199,25 @@ const nextSelectableIndex = (
 export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   onClose,
   onConfigUpdated,
+  onOpenProviderSetup,
+  editDependencies,
+  dependencies = {
+    readConfig: getEditableConfig,
+    models: getKnownModelOptions,
+    agents: loadAgentDefinitions,
+  },
 }) => {
   const theme = useTheme()
   const { terminalWidth, terminalHeight } = useTerminalLayout()
 
-  const isCompactMode = terminalHeight < LAYOUT.COMPACT_MODE_THRESHOLD
-
   // Master State: Dual-Pane split screen Dashboard
+  const [inspectedText, setInspectedText] = useState<string | null>(null)
   const [activePane, setActivePane] = useState<PickerPane>('left')
   const [leftSearchQuery, setLeftSearchQuery] = useState('')
   // Track the input cursor so paste inserts at the cursor (not always the end).
   const [leftSearchCursor, setLeftSearchCursor] = useState(0)
-  const [leftFocusedIndex, setLeftFocusedIndex] = useState(0)
+  const [leftFocusedIndex, setLeftFocusedIndex] = useState(1)
+  const [pendingEdit, setPendingEdit] = useState<ProviderEditIntent | null>(null)
 
   const [rightView, setRightView] = useState<RightView>('model-select')
   const [rightSearchQuery, setRightSearchQuery] = useState('')
@@ -202,17 +225,27 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   const [rightFocusedIndex, setRightFocusedIndex] = useState(0)
 
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
-  const [selectedModelDiscovered, setSelectedModelDiscovered] = useState(false)
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
-  const statusClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [configKey, setConfigKey] = useState(0) // Force refresh after writes
+  const [failoverEditIndex, setFailoverEditIndex] = useState<number | null>(
+    null,
+  )
+  const [failoverAppendMode, setFailoverAppendMode] = useState(false)
 
   // Load current config
-  const config = useMemo(() => {
+  const loaded = useMemo(() => {
     void configKey
-    return getEditableConfig()
-  }, [configKey])
+    try {
+      return { config: dependencies.readConfig(), error: null }
+    } catch (error) {
+      return {
+        config: {} as ProviderConfigFileInput,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }, [configKey, dependencies.readConfig])
+  const config = loaded.config
 
   // Build route items from config
   const routeItems: RouteItem[] = useMemo(() => {
@@ -280,11 +313,39 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
     })
 
     // Agent overrides
-    for (const [agentId, model] of Object.entries(config.agents ?? {})) {
+    const definitions = dependencies.agents()
+    const normalizedConfig = providerConfigFileSchema.parse(config)
+    const agentIds = new Set([
+      ...definitions.map((agent) => agent.id),
+      ...Object.keys(config.agents ?? {}),
+    ])
+    for (const agentId of agentIds) {
+      const model = config.agents?.[agentId]
+      const withoutOverride = {
+        ...normalizedConfig,
+        agents: { ...normalizedConfig.agents },
+        agentReasoningEfforts: { ...normalizedConfig.agentReasoningEfforts },
+      }
+      delete withoutOverride.agents[agentId]
+      delete withoutOverride.agentReasoningEfforts[agentId]
+      let inheritedModel: string | undefined
+      try {
+        inheritedModel = resolveConfiguredAgentModelConfig({
+          agentId,
+          model: definitions.find((agent) => agent.id === agentId)?.model,
+          loadedConfig: { config: withoutOverride, sourceFilePaths: [] },
+        }).model
+      } catch {
+        inheritedModel = undefined
+      }
+      const inherited = model === undefined
       items.push({
         id: `route-agent-${agentId}`,
         label: `agent:${agentId}`,
-        secondary: displayModel(model) ?? '(not set)',
+        secondary: inherited
+          ? `inherited: ${inheritedModel ?? '(not set)'}`
+          : (displayModel(model) ?? '(not set)'),
+        inherited,
         target: { type: 'agent', agentId },
         currentModel: displayModel(model) ?? undefined,
         currentReasoningEffort: getRouteReasoningEffort(config, {
@@ -293,6 +354,35 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
         }),
       })
     }
+
+    items.push({
+      id: 'section-failover',
+      label: 'Failover chain',
+      secondary: '',
+      currentModel: undefined,
+      currentReasoningEffort: undefined,
+      isHeader: true,
+    })
+
+    // Failover chain: models tried, in order, after the primary fails. This
+    // previously existed only as a hand-edited openbuff.json key.
+    const failoverModels = config.failoverModels ?? []
+    failoverModels.forEach((model, index) => {
+      items.push({
+        id: `failover-${index}`,
+        label: `failover:${index + 1}`,
+        secondary: model,
+        currentModel: model,
+        currentReasoningEffort: undefined,
+      })
+    })
+    items.push({
+      id: 'failover-add',
+      label: 'failover:+ add model',
+      secondary: 'tried in order after the primary fails',
+      currentModel: undefined,
+      currentReasoningEffort: undefined,
+    })
 
     return items
   }, [config])
@@ -341,18 +431,24 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   // Right Pane Model Options
   const availableModels = useMemo(() => {
     void configKey
-    return getKnownModelOptions()
-  }, [configKey])
+    if (loaded.error) return []
+    return dependencies.models()
+  }, [configKey, loaded.error])
 
   const selectableModelItems: SelectableListItem[] = useMemo(
     () =>
-      availableModels.map((option) => ({
-        id: option.model,
-        label: option.capabilitiesSummary
-          ? `${option.model} | ${option.capabilitiesSummary}`
-          : option.model,
-        secondary: option.capabilitiesSummary,
-      })),
+      availableModels.map((option) => {
+        const routeLabel = option.api
+          ? `${OPENAI_COMPATIBLE_API_LABELS[option.api]} · ${option.model}`
+          : option.model
+        return {
+          id: option.model,
+          label: option.capabilitiesSummary
+            ? `${routeLabel} | ${option.capabilitiesSummary}`
+            : routeLabel,
+          secondary: option.accountSummary ?? option.capabilitiesSummary,
+        }
+      }),
     [availableModels],
   )
 
@@ -390,11 +486,56 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   }, [selectableReasoningItems, rightSearchQuery])
 
   // Right Pane Items & Empty Messages
+  const failoverEditItems = useMemo<SelectableListItem[]>(() => {
+    const chain = config.failoverModels ?? []
+    const index = failoverEditIndex
+    const model = index !== null ? chain[index] : undefined
+    return [
+      {
+        id: 'failover-op-up',
+        label: `Move up${index !== null && index === 0 ? ' (already first)' : ''}`,
+        secondary: model ?? '',
+      },
+      {
+        id: 'failover-op-down',
+        label: `Move down${index !== null && index === chain.length - 1 ? ' (already last)' : ''}`,
+        secondary: model ?? '',
+      },
+      {
+        id: 'failover-op-remove',
+        label: 'Remove from chain',
+        secondary: model ?? '',
+      },
+    ]
+  }, [failoverEditIndex, config])
+
   const rightItems = useMemo(() => {
+    if (rightView === 'failover-edit') return failoverEditItems
+    if (rightView === 'model-select' && !availableModels.length && onOpenProviderSetup) {
+      return [{ id: 'open-provider-setup', label: 'Set up a provider', secondary: 'No configured or cached models' }]
+    }
     return rightView === 'model-select'
-      ? filteredModels
+      ? highlightedRoute?.target?.type === 'agent' && !failoverAppendMode
+        ? [
+            {
+              id: 'use-inherited',
+              label: 'Use inherited route',
+              secondary: 'Clear this agent’s model and reasoning override',
+            },
+            ...filteredModels,
+          ]
+        : filteredModels
       : filteredReasoningOptions
-  }, [rightView, filteredModels, filteredReasoningOptions])
+  }, [
+    rightView,
+    filteredModels,
+    filteredReasoningOptions,
+    failoverEditItems,
+    highlightedRoute,
+    failoverAppendMode,
+    availableModels.length,
+    onOpenProviderSetup,
+  ])
 
   const rightEmptyMessage = useMemo(() => {
     if (rightView === 'model-select') {
@@ -405,9 +546,10 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
 
   // Bound indexes dynamically
   useEffect(() => {
-    setLeftFocusedIndex((prev) =>
-      Math.min(Math.max(0, filteredRoutes.length - 1), prev),
-    )
+    setLeftFocusedIndex((prev) => {
+      const index = Math.min(Math.max(0, filteredRoutes.length - 1), prev)
+      return isHeaderItem(filteredRoutes[index]) ? firstSelectableIndex(filteredRoutes) : index
+    })
   }, [filteredRoutes])
 
   useEffect(() => {
@@ -416,24 +558,36 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
     )
   }, [rightItems])
 
-  useEffect(() => {
-    return () => {
-      if (statusClearTimerRef.current) {
-        clearTimeout(statusClearTimerRef.current)
-      }
-    }
-  }, [])
-
   // Core Keyboard Dashboard Navigation Interceptor
   const handleKeyIntercept = useCallback(
-    (key: { name?: string; shift?: boolean; ctrl?: boolean }) => {
+    (
+      key: { name?: string; shift?: boolean; ctrl?: boolean },
+      selection?: { pane: PickerPane; index: number },
+    ) => {
+      if (key.ctrl && key.name === 'r') {
+        setConfigKey((k) => k + 1)
+        return true
+      }
+      if (key.ctrl && key.name === 'o') {
+        setInspectedText(
+          activePane === 'left'
+            ? `${highlightedRoute?.label ?? 'Route'}\nModel: ${highlightedRoute?.secondary ?? 'unavailable'}\nReasoning: ${formatReasoning(highlightedRoute?.currentReasoningEffort)}`
+            : `${highlightedRoute?.label ?? 'Route'}\nCurrent model: ${highlightedRoute?.secondary ?? 'unavailable'}\nPending model: ${selectedModelId ?? rightItems[rightFocusedIndex]?.id ?? 'unavailable'}\nReasoning: ${rightView === 'reasoning-select' ? rightItems[rightFocusedIndex]?.id : formatReasoning(highlightedRoute?.currentReasoningEffort)}`,
+        )
+        return true
+      }
+      const pane = selection?.pane ?? activePane
+      const leftIndex =
+        selection?.pane === 'left' ? selection.index : leftFocusedIndex
+      const rightIndex =
+        selection?.pane === 'right' ? selection.index : rightFocusedIndex
       // Global exit key
       if (key.name === 'c' && key.ctrl) {
         onClose()
         return true
       }
 
-      if (activePane === 'left') {
+      if (pane === 'left') {
         if (key.name === 'escape') {
           if (leftSearchQuery.length > 0) {
             setLeftSearchQuery('')
@@ -460,16 +614,25 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
           key.name === 'right' ||
           key.name === 'tab'
         ) {
-          const focused = filteredRoutes[leftFocusedIndex]
+          const focused = filteredRoutes[leftIndex]
           if (focused && !isHeaderItem(focused)) {
             setActivePane('right')
-            setRightView('model-select')
             setRightSearchQuery('')
             setRightFocusedIndex(0)
+            if (focused.id === 'failover-add') {
+              setFailoverAppendMode(true)
+              setRightView('model-select')
+            } else if (focused.id.startsWith('failover-')) {
+              setFailoverEditIndex(Number(focused.id.slice('failover-'.length)))
+              setRightView('failover-edit')
+            } else {
+              setFailoverAppendMode(false)
+              setRightView('model-select')
+            }
           }
           return true
         }
-      } else if (activePane === 'right') {
+      } else if (pane === 'right') {
         if (key.name === 'escape' || key.name === 'left') {
           if (rightSearchQuery.length > 0) {
             setRightSearchQuery('')
@@ -493,67 +656,72 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
           return true
         }
         if (key.name === 'return' || key.name === 'enter') {
-          const focusedItem = rightItems[rightFocusedIndex]
+          const focusedItem = rightItems[rightIndex]
           if (!focusedItem) return true
 
+          if (focusedItem.id === 'open-provider-setup') {
+            onOpenProviderSetup?.()
+            return true
+          }
+          if (rightView === 'failover-edit') {
+            const chain = config.failoverModels ?? []
+            const index = failoverEditIndex
+            if (index === null || chain[index] === undefined) {
+              setActivePane('left')
+              return true
+            }
+            let next = [...chain]
+            let changed = false
+            if (focusedItem.id === 'failover-op-up' && index > 0) {
+              ;[next[index - 1], next[index]] = [next[index]!, next[index - 1]!]
+              changed = true
+            } else if (
+              focusedItem.id === 'failover-op-down' &&
+              index < chain.length - 1
+            ) {
+              ;[next[index + 1], next[index]] = [next[index]!, next[index + 1]!]
+              changed = true
+            } else if (focusedItem.id === 'failover-op-remove') {
+              next = next.filter((_, i) => i !== index)
+              changed = true
+            }
+            if (changed) setPendingEdit(buildFailoverEdit(next))
+            else setActivePane('left')
+            return true
+          }
+
           if (rightView === 'model-select') {
-            // Model Selected! Progress to reasoning select
-            const modelOption = availableModels.find(
-              (opt) => opt.model === focusedItem.id,
-            )
+            if (
+              focusedItem.id === 'use-inherited' &&
+              highlightedRoute?.target?.type === 'agent'
+            ) {
+              setPendingEdit(buildAgentInheritanceEdit(highlightedRoute.target.agentId))
+              return true
+            }
+            if (failoverAppendMode) {
+              const option = availableModels.find(({ model }) => model === focusedItem.id)
+              const chain = config.failoverModels ?? []
+              if (chain.includes(focusedItem.id)) setStatusMessage(`${focusedItem.id} is already in the failover chain`)
+              else setPendingEdit(buildFailoverEdit([...chain, focusedItem.id], option))
+              return true
+            }
             setSelectedModelId(focusedItem.id)
-            setSelectedModelDiscovered(modelOption?.discovered ?? false)
             setRightView('reasoning-select')
             setRightSearchQuery('')
-            setRightFocusedIndex(0)
+            setRightFocusedIndex(
+              Math.max(
+                0,
+                REASONING_OPTIONS.findIndex(
+                  (option) =>
+                    option.value ===
+                    (highlightedRoute?.currentReasoningEffort ?? 'default'),
+                ),
+              ),
+            )
           } else {
-            // Reasoning Selected! Commit config to disk
             if (!highlightedRoute?.target || !selectedModelId) return true
-            const reasoningChoice = focusedItem.id as ReasoningChoice
-
-            try {
-              if (selectedModelDiscovered) {
-                const slashIndex = selectedModelId.indexOf('/')
-                if (slashIndex > 0 && slashIndex < selectedModelId.length - 1) {
-                  const providerId = selectedModelId.slice(0, slashIndex)
-                  const modelId = selectedModelId.slice(slashIndex + 1)
-                  persistModelToProviderConfig(providerId, modelId)
-                }
-              }
-
-              const editableConfig = getEditableConfig()
-              setRouteModel(
-                editableConfig,
-                highlightedRoute.target,
-                selectedModelId,
-                reasoningChoice,
-              )
-              writeMergedConfig(editableConfig)
-
-              const reasoningDisplay =
-                reasoningChoice === 'default' ? 'default' : reasoningChoice
-              const msg = `✓ Saved: ${highlightedRoute.label} → ${selectedModelId} (reasoning: ${reasoningDisplay})`
-              setStatusMessage(msg)
-
-              if (statusClearTimerRef.current) {
-                clearTimeout(statusClearTimerRef.current)
-              }
-              statusClearTimerRef.current = setTimeout(() => {
-                setStatusMessage((current) =>
-                  current === msg ? null : current,
-                )
-              }, 4000)
-
-              setConfigKey((k) => k + 1)
-              setActivePane('left')
-              setSelectedModelId(null)
-              setSelectedModelDiscovered(false)
-              onConfigUpdated?.()
-            } catch (error) {
-              setStatusMessage(
-                `✗ ${error instanceof Error ? error.message : String(error)}`,
-              )
-            }
+            const option = availableModels.find(({ model }) => model === selectedModelId)
+            setPendingEdit(buildRouteEdit(highlightedRoute.target, selectedModelId, focusedItem.id as ReasoningChoice, option))
           }
           return true
         }
@@ -570,300 +738,171 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
       rightFocusedIndex,
       rightView,
       selectedModelId,
-      selectedModelDiscovered,
       highlightedRoute,
       availableModels,
+      config.failoverModels,
+      failoverEditIndex,
+      failoverAppendMode,
       onClose,
-      onConfigUpdated,
+      onOpenProviderSetup,
     ],
   )
 
-  const activeRouteLabel = highlightedRoute ? highlightedRoute.label : 'None'
-  const activeModelDisplay = highlightedRoute
-    ? highlightedRoute.currentModel || '(not set)'
-    : '—'
-  const activeReasoningDisplay = highlightedRoute
-    ? formatReasoning(highlightedRoute.currentReasoningEffort)
-    : 'default'
-
-  const helpText =
-    activePane === 'left'
-      ? '↑↓ Navigate routes · Tab/Enter Edit selected · Esc Close'
-      : activePane === 'right'
-        ? `Right Panel editing: ${rightView === 'model-select' ? 'Choose Model' : 'Choose Reasoning'} · Tab/Esc back`
-        : '↑↓ Navigate · Enter select'
-
-  return (
-    <box
-      style={{
-        width: '100%',
-        height: '100%',
-        backgroundColor: theme.surface,
-        padding: 0,
-        flexDirection: 'column',
+  if (pendingEdit) return (
+    <ProviderEditScreen
+      intent={pendingEdit}
+      dependencies={editDependencies}
+      onBack={() => setPendingEdit(null)}
+      onApplied={(outcome) => {
+        setStatusMessage(`${pendingEdit.title}: ${describeProviderEditOutcome(outcome)}`)
+        setPendingEdit(null)
+        setConfigKey((key) => key + 1)
+        setActivePane('left')
+        setRightView('model-select')
+        setSelectedModelId(null)
+        setFailoverEditIndex(null)
+        setFailoverAppendMode(false)
+        if (outcome.status === 'effective') onConfigUpdated?.()
       }}
-    >
-      {/* Header bar */}
-      {!isCompactMode && (
-        <box
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            paddingLeft: 2,
-            paddingRight: 2,
-            marginTop: 1,
-            marginBottom: 1,
-            flexShrink: 0,
-          }}
-        >
-          <text
-            style={{ fg: theme.foreground, attributes: TextAttributes.BOLD }}
-          >
-            Model Route & Agent Configuration Dashboard
-          </text>
-          {statusMessage && (
-            <text
-              style={{ fg: theme.success, attributes: TextAttributes.BOLD }}
-            >
-              {statusMessage}
-            </text>
-          )}
-        </box>
-      )}
-
-      {/* Main Dual-Pane Dashboard Area */}
-      <box
-        style={{
-          flexDirection: 'row',
-          flexGrow: 1,
-          flexShrink: 1,
-          width: '100%',
-          paddingLeft: 2,
-          paddingRight: 2,
-          gap: 1,
-        }}
-      >
-        {/* LEFT PANEL: Routes list */}
-        <box
-          style={{
-            flexDirection: 'column',
-            width: '45%',
-            flexGrow: 1,
-            flexShrink: 1,
-          }}
-        >
-          <text
-            style={{
-              fg: activePane === 'left' ? theme.primary : theme.muted,
-              attributes: TextAttributes.BOLD,
-              marginBottom: 0,
-            }}
-          >
-            {activePane === 'left' ? '▶ Route Targets' : '  Route Targets'}
-          </text>
-
-          <box style={{ flexShrink: 0, marginBottom: 0 }}>
-            <MultilineInput
-              value={leftSearchQuery}
-              onChange={({ text, cursorPosition }) => {
-                setLeftSearchQuery(text)
-                setLeftSearchCursor(cursorPosition)
-              }}
-              onSubmit={() => {}}
-              onPaste={createTextPasteHandler(
-                leftSearchQuery,
-                Math.min(leftSearchCursor, leftSearchQuery.length),
-                ({ text, cursorPosition }) => {
-                  setLeftSearchQuery(text)
-                  setLeftSearchCursor(cursorPosition)
-                },
-              )}
-              onKeyIntercept={handleKeyIntercept}
-              placeholder="Search routes..."
-              focused={activePane === 'left'}
-              maxHeight={1}
-              minHeight={1}
-              cursorPosition={Math.min(
-                leftSearchCursor,
-                leftSearchQuery.length,
-              )}
-            />
-          </box>
-
-          <box
-            style={{
-              flexDirection: 'column',
-              borderStyle: 'single',
-              borderColor: activePane === 'left' ? theme.primary : theme.border,
-              customBorderChars: BORDER_CHARS,
-              flexGrow: 1,
-              flexShrink: 1,
-              overflow: 'hidden',
-            }}
-            border={['top', 'bottom', 'left', 'right']}
-          >
-            <SelectableList
-              items={filteredRoutes.slice(0, LAYOUT.MAX_RENDERED_ITEMS)}
-              focusedIndex={leftFocusedIndex}
-              onSelect={() => {}}
-              onFocusChange={() => {}}
-              emptyMessage="No matching routes"
-            />
-          </box>
-        </box>
-
-        {/* RIGHT PANEL: Dynamic Config & Selection Panel */}
-        <box
-          style={{
-            flexDirection: 'column',
-            width: '55%',
-            flexGrow: 1,
-            flexShrink: 1,
-          }}
-        >
-          <text
-            style={{
-              fg: activePane === 'right' ? theme.primary : theme.muted,
-              attributes: TextAttributes.BOLD,
-              marginBottom: 0,
-            }}
-          >
-            {activePane === 'right'
-              ? '▶ Configuration Detail'
-              : '  Configuration Detail'}
-          </text>
-
-          {/* Active Route Status Card */}
-          <box
-            style={{
-              flexDirection: 'column',
-              backgroundColor: theme.surface,
-              paddingLeft: 1,
-              paddingRight: 1,
-              borderStyle: 'single',
-              borderColor: theme.border,
-              customBorderChars: BORDER_CHARS,
-              flexShrink: 0,
-              marginBottom: 1,
-            }}
-            border={['top', 'bottom', 'left', 'right']}
-          >
-            <text
-              style={{ fg: theme.success, attributes: TextAttributes.BOLD }}
-            >
-              Active Target: {activeRouteLabel}
-            </text>
-            <text style={{ fg: theme.foreground }}>
-              Model:{' '}
-              <span style={{ fg: theme.primary }}>{activeModelDisplay}</span>
-            </text>
-            <text style={{ fg: theme.foreground }}>
-              Reasoning:{' '}
-              <span style={{ fg: theme.primary }}>
-                {activeReasoningDisplay}
-              </span>
-            </text>
-          </box>
-
-          {/* Right Panel searchable list */}
-          {activePane === 'right' && (
-            <box style={{ flexShrink: 0, marginBottom: 0 }}>
-              <MultilineInput
-                value={rightSearchQuery}
-                onChange={({ text, cursorPosition }) => {
-                  setRightSearchQuery(text)
-                  setRightSearchCursor(cursorPosition)
-                }}
-                onSubmit={() => {}}
-                onPaste={createTextPasteHandler(
-                  rightSearchQuery,
-                  Math.min(rightSearchCursor, rightSearchQuery.length),
-                  ({ text, cursorPosition }) => {
-                    setRightSearchQuery(text)
-                    setRightSearchCursor(cursorPosition)
-                  },
-                )}
-                onKeyIntercept={handleKeyIntercept}
-                placeholder={
-                  rightView === 'model-select'
-                    ? 'Search models...'
-                    : 'Search reasoning...'
-                }
-                focused={activePane === 'right'}
-                maxHeight={1}
-                minHeight={1}
-                cursorPosition={Math.min(
-                  rightSearchCursor,
-                  rightSearchQuery.length,
-                )}
-              />
-            </box>
-          )}
-
-          <box
-            style={{
-              flexDirection: 'column',
-              borderStyle: 'single',
-              borderColor:
-                activePane === 'right' ? theme.primary : theme.border,
-              customBorderChars: BORDER_CHARS,
-              flexGrow: 1,
-              flexShrink: 1,
-              overflow: 'hidden',
-            }}
-            border={['top', 'bottom', 'left', 'right']}
-          >
-            <SelectableList
-              items={rightItems.slice(0, LAYOUT.MAX_RENDERED_ITEMS)}
-              focusedIndex={rightFocusedIndex}
-              onSelect={() => {}}
-              onFocusChange={() => {}}
-              emptyMessage={rightEmptyMessage}
-            />
-          </box>
-        </box>
-      </box>
-
-      {/* Footer bar */}
-      <box
-        style={{
-          flexDirection: 'row',
-          alignItems: 'center',
-          justifyContent: 'center',
-          width: '100%',
-          borderStyle: 'single',
-          borderColor: theme.border,
-          flexShrink: 0,
-          backgroundColor: theme.surface,
-          marginTop: 1,
-        }}
-        border={['top']}
-      >
-        <box
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            width: terminalWidth - LAYOUT.CONTENT_PADDING,
-          }}
-        >
-          <text style={{ fg: theme.muted }}>{helpText}</text>
-          <Button
-            onClick={onClose}
-            style={{
-              paddingLeft: 2,
-              paddingRight: 2,
-              borderStyle: 'single',
-              borderColor: theme.muted,
-              customBorderChars: BORDER_CHARS,
-            }}
-            border={['top', 'bottom', 'left', 'right']}
-          >
-            <text style={{ fg: theme.muted }}>Close</text>
-          </Button>
-        </box>
-      </box>
-    </box>
+    />
   )
+
+  if (inspectedText !== null)
+    return (
+      <OutputReaderScreen
+        messages={[]}
+        initialDocument={createTextDocument({
+          id: 'route-details',
+          title: 'Model route details',
+          text: inspectedText,
+        })}
+        onClose={() => setInspectedText(null)}
+      />
+    )
+
+  {
+    const items = activePane === 'left' ? filteredRoutes : rightItems
+    const focus = activePane === 'left' ? leftFocusedIndex : rightFocusedIndex
+    const size = Math.max(
+      1,
+      terminalHeight - (statusMessage || loaded.error ? 7 : 6),
+    )
+    const start = Math.max(
+      0,
+      Math.min(focus - Math.floor(size / 2), items.length - size),
+    )
+    const search = activePane === 'left' ? leftSearchQuery : rightSearchQuery
+    const cursor = activePane === 'left' ? leftSearchCursor : rightSearchCursor
+    const updateSearch = ({
+      text,
+      cursorPosition,
+    }: {
+      text: string
+      cursorPosition: number
+    }) => {
+      if (activePane === 'left') {
+        setLeftSearchQuery(text)
+        setLeftSearchCursor(cursorPosition)
+      } else {
+        setRightSearchQuery(text)
+        setRightSearchCursor(cursorPosition)
+      }
+    }
+    return (
+      <box
+        style={{
+          width: '100%',
+          height: '100%',
+          flexDirection: 'column',
+          paddingLeft: 1,
+          paddingRight: 1,
+          backgroundColor: theme.surface,
+        }}
+      >
+        <text fg={theme.foreground} wrapMode="none" style={{ flexShrink: 0 }}>
+          {sliceTextCells(
+            `${activePane === 'left' ? 'Routes' : (highlightedRoute?.label ?? 'Models')} · ${items.length ? focus + 1 : 0}/${items.length}`,
+            0,
+            terminalWidth - 2,
+          )}
+        </text>
+        <MultilineInput
+          value={search}
+          onChange={updateSearch}
+          onSubmit={() => {}}
+          onPaste={createTextPasteHandler(search, cursor, updateSearch)}
+          onKeyIntercept={handleKeyIntercept}
+          placeholder={
+            activePane === 'left'
+              ? 'Search routes…'
+              : rightView === 'model-select'
+                ? 'Search models…'
+                : 'Search choices…'
+          }
+          focused
+          cursorPosition={cursor}
+          minHeight={1}
+          maxHeight={1}
+        />
+        <box style={{ flexGrow: 1, flexShrink: 1, overflow: 'hidden' }}>
+          <SelectableList
+            items={items.slice(start, start + size)}
+            focusedIndex={focus - start}
+            onSelect={(item) => {
+              const index = items.findIndex((row) => row.id === item.id)
+              if (isHeaderItem(item)) return
+              if (activePane === 'left') setLeftFocusedIndex(index)
+              else setRightFocusedIndex(index)
+              handleKeyIntercept({ name: 'enter' }, { pane: activePane, index })
+            }}
+            onFocusChange={(index) => {
+              const global = index + start
+              if (isHeaderItem(items[global])) return
+              if (activePane === 'left') setLeftFocusedIndex(global)
+              else setRightFocusedIndex(global)
+            }}
+            emptyMessage={
+              loaded.error
+                ? 'Config unavailable'
+                : activePane === 'right'
+                  ? rightEmptyMessage
+                  : 'No matching routes'
+            }
+          />
+        </box>
+        <text fg={theme.muted} wrapMode="none" style={{ flexShrink: 0 }}>
+          {sliceTextCells(
+            rightView === 'reasoning-select' && selectedModelId
+              ? `Pending: ${selectedModelId}`
+              : `Model: ${highlightedRoute?.secondary ?? 'unavailable'}`,
+            0,
+            terminalWidth - 2,
+          )}
+        </text>
+        {rightView === 'reasoning-select' && (
+          <text fg={theme.muted} wrapMode="none" style={{ flexShrink: 0 }}>
+            Reasoning: {rightItems[rightFocusedIndex]?.id ?? 'default'}
+          </text>
+        )}
+        {(statusMessage || loaded.error) && (
+          <text
+            fg={
+              loaded.error || statusMessage?.startsWith('✗')
+                ? theme.error
+                : statusMessage?.startsWith('✓')
+                  ? theme.success
+                  : theme.warning
+            }
+            style={{ flexShrink: 0 }}
+          >
+            {statusMessage ??
+              `Config unavailable: ${loaded.error} · Ctrl+R retry`}
+          </text>
+        )}
+        <text fg={theme.muted} wrapMode="none" style={{ flexShrink: 0 }}>
+          Enter select · Ctrl+O details · Esc back
+        </text>
+      </box>
+    )
+  }
 }

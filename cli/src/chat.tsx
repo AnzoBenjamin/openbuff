@@ -7,23 +7,49 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 
 import { routeUserPrompt, addBashMessageToHistory } from './commands/router'
+import { AgentActivityScreen } from './components/agent-activity-screen'
+import { WorkspaceJobsScreen } from './components/workspace-jobs-screen'
+import { WorkspaceScreen } from './components/workspace-screen'
+import { ManagedWorkersScreen, type ManagedWorkersScreenProps } from './components/managed-workers-screen'
+import { useManagedWorkspaceWorkers } from './hooks/use-managed-workspace-workers'
+import { CoordinationPanel } from './components/coordination-panel'
+import { getAllChatsAsync, type ChatHistoryEntry } from './utils/chat-history'
+import {
+  projectWorkspaceSessions,
+  workspaceActivityScope,
+  workspaceNavigation,
+  workspaceSelectionScope,
+  type WorkspaceDraftTarget,
+} from './utils/workspace-navigation'
 import { ChatInputBar } from './components/chat-input-bar'
+import { ComposerContext } from './components/composer-context'
+import { ChatGptConnectBanner } from './components/chatgpt-connect-banner'
+import { ProviderEditScreen, ProviderSetupModelScreen } from './components/provider-edit-screen'
+import { Button } from './components/button'
 import { CommandPaletteScreen } from './components/command-palette-screen'
+import { OutputReaderScreen } from './components/output-reader-screen'
+import { QueueScreen } from './components/queue-screen'
+import { AttachmentRecoveryScreen } from './components/attachment-recovery-screen'
+import { useOutputReaderStore } from './state/output-reader-store'
 import { PromptHistorySearchScreen } from './components/prompt-history-search-screen'
 import { ModelRoutePicker } from './components/model-route-picker'
 import { PlanSessionPickerScreen } from './components/plan-session-picker-screen'
+import { PermissionsScreen } from './components/permissions-screen'
+import { SessionRestoreScreen } from './components/session-restore-screen'
 import {
   ProviderPickerScreen,
   type ProviderPickerSelection,
 } from './components/provider-picker-screen'
 import { LoadPreviousButton } from './components/load-previous-button'
+import { MessageListWindow } from './components/message-list-window'
 import { ReviewScreen } from './components/review-screen'
-import { MessageWithAgents } from './components/message-with-agents'
 import { PendingBashMessage } from './components/pending-bash-message'
+import { PinnedTodos } from './components/pinned-todos'
 import { StatusBar } from './components/status-bar'
 import { TopBanner } from './components/top-banner'
 import { getSlashCommandsWithSkills } from './data/slash-commands'
@@ -38,6 +64,9 @@ import { useChatMessages } from './hooks/use-chat-messages'
 import { useChatState } from './hooks/use-chat-state'
 import { useChatStreaming } from './hooks/use-chat-streaming'
 import { useChatUI } from './hooks/use-chat-ui'
+import { useCoordinationActivity } from './hooks/use-coordination-activity'
+import { useServedActivity } from './hooks/use-served-activity'
+import { useWorkspaceCheckpoint } from './hooks/use-workspace-checkpoint'
 import { useClipboard } from './hooks/use-clipboard'
 import { useEvent } from './hooks/use-event'
 
@@ -48,26 +77,38 @@ import {
   getMentionSuggestionStatus,
   useSuggestionEngine,
 } from './hooks/use-suggestion-engine'
-import { getProjectRoot } from './project-files'
+import { getCurrentChatId, getProjectRoot, setCurrentChatId } from './project-files'
 import { useChatHistoryStore } from './state/chat-history-store'
 import { useChatStore } from './state/chat-store'
 import { useReviewStore } from './state/review-store'
+import { usePermissionsStore } from './state/permissions-store'
 import { useFeedbackStore } from './state/feedback-store'
 import { useMessageBlockStore } from './state/message-block-store'
 import { usePublishStore } from './state/publish-store'
+import { getActiveTodoList } from './utils/active-todos'
+import { projectAgentActivity, projectLocalActivity, type ActivityDrafts } from './utils/agent-activity'
 import { trackEvent } from './utils/analytics'
 import { showClipboardMessage } from './utils/clipboard'
 import { readClipboardImage } from './utils/clipboard-image'
+import { consumeCapturedEarlyInput } from './utils/early-input-capture'
+import type { LaunchIntent } from './utils/launch-intent'
 import { getSystemMessage } from './utils/message-history'
 import { createErrorMessage } from './utils/send-message-helpers'
+import { forkConversationBeforeMessage } from './utils/conversation-fork'
+import { isTurnBisectionRunning } from './utils/turn-snapshots'
 import { getInputModeConfig } from './utils/input-modes'
+import { getAttachTarget } from './utils/codebuff-client'
 import {
-  addCustomOpenbuffProvider,
-  handleOpenbuffProviderCommand,
-  resolveModelNameForAgent,
-  setupOpenbuffProviderFromArgs,
+  buildCustomProviderSetupDraft,
+  buildPresetSetupDraft,
+  displayModelId,
+  getOpenbuffProviderReadiness,
+  loadProviderConfigSync,
+  type ProviderSetupDraft,
 } from './utils/openbuff-provider'
-import { getDiffStats, type DiffStats } from './utils/git'
+import { describeProviderEditOutcome } from './utils/provider-setup'
+import { getChatGptOAuthStatus } from './utils/chatgpt-oauth'
+import { getDiffStatsAsync, type DiffStats } from './utils/git'
 import {
   peekIndexStatus,
   shouldForceStatusLineForIndex,
@@ -86,6 +127,8 @@ import {
   addPendingFileMention,
   addPendingImageFromFile,
   validateAndAddImage,
+  hasProcessingFiles,
+  hasProcessingImages,
 } from './utils/pending-attachments'
 import { getLoadedSkills } from './utils/skill-registry'
 import {
@@ -94,29 +137,79 @@ import {
 } from './utils/status-indicator-state'
 import { createPasteHandler, LONG_TEXT_THRESHOLD } from './utils/strings'
 import { setTerminalTitle } from './utils/terminal-title'
-import { computeInputLayoutMetrics } from './utils/text-layout'
+import {
+  computeInputLayoutMetrics,
+  inputContentFit,
+  inputWrapColumns,
+  multilineInputMeasurementKey,
+} from './utils/text-layout'
 
 import type { CommandResult } from './commands/command-registry'
+import { openLocalWorkspaceJobs, worktreeScope } from '@openbuff/sdk'
+import { getCodebuffClient } from './utils/codebuff-client'
+import { hasStandaloneCoordination } from './utils/local-coordination-relay'
+import { sharedWorktreeJobsClient } from './utils/worktree-jobs'
+import type { ProviderConfigEditScope } from '@openbuff/sdk'
+import type { ProviderEditIntent } from './utils/provider-setup'
+import type { InputValue, PendingAttachment } from './types/store'
 import type { MultilineInputHandle } from './components/multiline-input'
 import type { MatchedSlashCommand } from './hooks/use-suggestion-engine'
 import { AGENT_MODE_TO_ID, type AgentMode } from './utils/constants'
+import {
+  useComposerGitContext,
+  useComposerModel,
+  useComposerUsage,
+} from './hooks/use-composer-context'
 import type { FileTreeNode } from '@codebuff/common/util/file'
 import type {
   CompactionNotice,
   StatusBarContextUsage,
 } from './utils/sdk-event-handlers'
-import type { ScrollBoxRenderable } from '@opentui/core'
+import type { BoxRenderable, ScrollBoxRenderable } from '@opentui/core'
 import {
   setExitStreamSignal,
   setQueuedPromptDrain,
 } from './hooks/use-exit-handler'
 import { createQueuedPromptDrainer } from './hooks/helpers/exit-queue-drain'
+import { whenRegistriesReady } from './services/deferred-registries'
+import { createJsonDocument } from './utils/output-document'
+import { conversationUpdateKeys } from './utils/conversation-updates'
+import { useConversationControls } from './hooks/use-conversation-controls'
+import { retryPendingAttachment } from './utils/pending-attachments'
+
+import {
+  type MentionReplacement,
+  resolveMentionReplacement,
+  buildMentionReplacement,
+} from './utils/mention-helpers'
+
+/**
+ * Policy for when the status-bar git diff-stats refresh may fork a git
+ * subprocess across an isStreaming transition (wasStreaming → isStreaming).
+ *
+ * Pins the streaming hot-path invariant documented on the diff-stats effects
+ * below: a stream never spawns git from this component. The steady-stream
+ * half is enforced by the 10s interval poller gating on
+ * `!isStreamingRef.current`; the falling edge applies this predicate
+ * directly and refreshes exactly once. A regression that re-introduces
+ * spawns during streaming must change this predicate's truth table or
+ * bypass it, both reviewable in isolation.
+ */
+export function shouldSpawnDiffStatsForStreamingTransition(
+  wasStreaming: boolean,
+  isStreaming: boolean,
+): boolean {
+  return wasStreaming && !isStreaming
+}
 
 export const Chat = ({
   headerContent,
   initialPrompt,
+  claimInitialPrompt,
+  startupIntent,
   agentId,
   fileTree,
+  fileInventoryState,
   inputRef,
 
   continueChat,
@@ -125,11 +218,16 @@ export const Chat = ({
   initialMode,
   gitRoot,
   onSwitchToGitRoot,
+  onWorkspaceResume,
+  workspaceRestore,
 }: {
   headerContent: React.ReactNode
   initialPrompt: string | null
+  claimInitialPrompt?: (prompt: string) => boolean
+  startupIntent?: Pick<LaunchIntent, 'claimRecentChat' | 'claimWorkspaceLanding'>
   agentId?: string
   fileTree: FileTreeNode[]
+  fileInventoryState?: 'loading' | 'loaded' | 'unavailable'
   inputRef: React.MutableRefObject<MultilineInputHandle | null>
 
   continueChat: boolean
@@ -138,12 +236,90 @@ export const Chat = ({
   initialMode?: AgentMode
   gitRoot?: string | null
   onSwitchToGitRoot?: () => void
+  onWorkspaceResume?: (target: WorkspaceDraftTarget) => boolean
+  workspaceRestore?: WorkspaceDraftTarget
 }) => {
   const [forceFileOnlyMentions, setForceFileOnlyMentions] = useState(false)
   const [modelRoutePickerOpen, setModelRoutePickerOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [activityOwner, setAgentActivity] = useState<string | null>(null)
+  const [activityDestination, setActivityDestination] = useState<'activity' | 'jobs' | 'workspace' | 'coordination' | 'managed'>('activity')
+  const workspaceReturn = useRef(false)
+  const workspaceSwitching = useRef(false)
+  const [workspacePeer, setWorkspacePeer] = useState<string>()
+  const activityChatId = getCurrentChatId()
+  const agentActivity = activityOwner === activityChatId ? activityOwner : null
+  const agentActivityOpenRef = useRef(false)
   const [promptHistoryOpen, setPromptHistoryOpen] = useState(false)
+  const [queueScreenOpen, setQueueScreenOpen] = useState(false)
+  const [attachmentManagerOpen, setAttachmentManagerOpen] = useState(false)
+  const attachmentManagerOpenRef = useRef(false)
+  const [modeMenuOpen, setModeMenuOpen] = useState(false)
+  const modeMenuOpenRef = useRef(false)
+  const readerRequest = useOutputReaderStore((state) => state.request)
+  const permissionsOpen = usePermissionsStore((state) => state.isOpen)
+  const transcriptHeaderRef = useRef<BoxRenderable | null>(null)
+  const [transcriptTarget, setTranscriptTarget] = useState<{
+    messageId: string
+    token: number
+  } | null>(null)
+  const [unreadUpdates, setUnreadUpdates] = useState(0)
+  const observedUpdates = useRef<Set<string> | null>(null)
+  const wasReading = useRef(false)
+  useLayoutEffect(() => {
+    if (
+      readerRequest ||
+      queueScreenOpen ||
+      attachmentManagerOpen ||
+      agentActivity ||
+      permissionsOpen
+    ) {
+      useChatStore.getState().setInputFocused(false)
+      wasReading.current = true
+    } else if (wasReading.current) {
+      wasReading.current = false
+      useChatStore.getState().setInputFocused(true)
+      inputRef.current?.focus()
+    }
+  }, [
+    readerRequest,
+    queueScreenOpen,
+    attachmentManagerOpen,
+    agentActivity,
+    permissionsOpen,
+    inputRef,
+  ])
+  useEffect(() => () => usePermissionsStore.getState().close(), [])
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null)
+  const editOriginDraft = useRef<{
+    input: InputValue
+    attachments: PendingAttachment[]
+  } | null>(null)
+  const restoreEditDraft = useEvent(() => {
+    const saved = editOriginDraft.current
+    editOriginDraft.current = null
+    setEditingMessageId(null)
+    if (!saved) return
+    const store = useChatStore.getState()
+    store.setInputValue(saved.input)
+    store.setInputFocused(true)
+    const identity = (attachment: PendingAttachment) =>
+      attachment.kind === 'image' ? attachment.path : attachment.id
+    const existing = new Set(store.pendingAttachments.map(identity))
+    for (const attachment of saved.attachments) {
+      if (!existing.has(identity(attachment)))
+        store.addPendingAttachment(attachment)
+    }
+    inputRef.current?.focus()
+  })
   const [providerPickerOpen, setProviderPickerOpen] = useState(false)
+  const [providerSetup, setProviderSetup] = useState<{ draft: ProviderSetupDraft; scope?: ProviderConfigEditScope } | null>(null)
+  const [providerEdit, setProviderEdit] = useState<{ intent: ProviderEditIntent; scope?: ProviderConfigEditScope } | null>(null)
+  const [codexSetupScope, setCodexSetupScope] = useState<ProviderConfigEditScope>()
+  const [setupNoticeDismissed, dismissSetupNotice] = useState(false)
+  const inputMode = useChatStore((state) => state.inputMode)
+  const setInputMode = useChatStore((state) => state.setInputMode)
+  const providerFlowOpen = providerPickerOpen || providerSetup !== null || providerEdit !== null || inputMode === 'connect:chatgpt'
   const [planSessionPickerCommand, setPlanSessionPickerCommand] = useState<
     string | null
   >(null)
@@ -184,6 +360,7 @@ export const Chat = ({
   } = useChatState()
 
   const { statusMessage } = useClipboard()
+  const activeTodoList = useMemo(() => getActiveTodoList(messages), [messages])
 
   // Set initial mode from CLI flag on mount
   useEffect(() => {
@@ -191,6 +368,33 @@ export const Chat = ({
       setAgentMode(initialMode)
     }
   }, [initialMode, setAgentMode])
+
+  // Boot-window keystroke replay: main() captures stdin bytes typed before the
+  // renderer existed (see utils/early-input-capture.ts) and stops the capture
+  // just before creating the renderer, so this is the first component that can
+  // receive them. consumeCapturedEarlyInput() is a one-shot TAKE — the module
+  // clears its text when it hands it over — so a Chat remount (chatKey change)
+  // can never replay the same text twice, and when there is nothing to replay
+  // it returns undefined and this effect is a no-op.
+  //
+  // APPEND only, and deliberately NOT submitted: the user typed this text
+  // before the input was live, so it belongs in the input box exactly where
+  // they left it. This stays independent of the initialPrompt auto-submit flow
+  // in use-chat-input.ts — that flow submits the CLI-flag prompt on its own
+  // timer and does not read the input value, so the two never interact.
+  //
+  // lastEditDueToNav stays false: the append is a plain text edit, so the
+  // history-navigation guards in use-chat-input treat it as user typing.
+  useEffect(() => {
+    const captured = consumeCapturedEarlyInput()
+    if (captured) {
+      setInputValue((prev) => ({
+        text: prev.text + captured,
+        cursorPosition: prev.text.length + captured.length,
+        lastEditDueToNav: false,
+      }))
+    }
+  }, [setInputValue])
 
   // Additional selector for active agent types to derive phase-aware status labels
   const activeAgentTypes = useChatStore((state) => state.activeAgentTypes)
@@ -204,6 +408,7 @@ export const Chat = ({
     isUserCollapsing,
     handleLoadPreviousMessages,
     handleToggleAll,
+    revealMessage,
   } = useChatMessages({ messages, setMessages })
 
   // Use extracted UI hook for scroll, terminal dimensions, and theme
@@ -212,6 +417,10 @@ export const Chat = ({
     scrollToLatest,
     scrollUp,
     scrollDown,
+    adjustScrollTop,
+    isAtBottomNow,
+    scrollIntentRef,
+    pauseFollowing,
     appliedScrollboxProps,
     isAtBottom,
     hasOverflow,
@@ -223,15 +432,68 @@ export const Chat = ({
     isNarrowWidth,
     theme,
     markdownPalette,
-  } = useChatUI({ messages, isUserCollapsing })
+  } = useChatUI({
+    messages,
+    isUserCollapsing,
+    readingPaused:
+      readerRequest !== null ||
+      agentActivity !== null ||
+      queueScreenOpen ||
+      attachmentManagerOpen ||
+      permissionsOpen,
+  })
+  const conversationControls = useConversationControls({
+    scrollRef,
+    enabled: () =>
+      !agentActivityOpenRef.current &&
+      !modeMenuOpenRef.current &&
+      !attachmentManagerOpenRef.current &&
+      !usePermissionsStore.getState().isOpen &&
+      useOutputReaderStore.getState().request === null &&
+      !queueScreenOpen &&
+      !commandPaletteOpen &&
+      !promptHistoryOpen &&
+      !modelRoutePickerOpen &&
+      !providerFlowOpen &&
+      !askUserState &&
+      !reviewMode,
+    onEnter: () => {
+      setInputFocused(false)
+      pauseFollowing()
+    },
+    onLeave: () => {
+      setInputFocused(true)
+      inputRef.current?.focus()
+    },
+    onCommands: () => setCommandPaletteOpen(true),
+    composerHasFocus: () => inputRef.current?.hasFocus?.() ?? true,
+  })
 
-  const localAgents = useMemo(() => loadLocalAgents(agentMode), [agentMode])
-  const inputMode = useChatStore((state) => state.inputMode)
-  const setInputMode = useChatStore((state) => state.setInputMode)
+  // P1-T9: the agent/skill registries load asynchronously after startup
+  // (services/deferred-registries). The reads below happen once at mount, so
+  // re-run them when the deferred loads settle — without this gate the
+  // slash-command skill suggestions and the local agent list would observe
+  // the (still-empty) registries and stay empty for the whole session.
+  const [registriesLoaded, setRegistriesLoaded] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    void whenRegistriesReady().then(() => {
+      if (!cancelled) setRegistriesLoaded(true)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const localAgents = useMemo(
+    () => loadLocalAgents(agentMode),
+    [agentMode, registriesLoaded],
+  )
   const askUserState = useChatStore((state) => state.askUserState)
 
-  // Get loaded skills for slash commands
-  const loadedSkills = useMemo(() => getLoadedSkills(), [])
+  // Get loaded skills for slash commands (re-read once the deferred
+  // registry loads settle — see the registriesLoaded gate above).
+  const loadedSkills = useMemo(() => getLoadedSkills(), [registriesLoaded])
 
   // Merge skill commands and game-dev preset commands into the slash command list
   const filteredSlashCommands = useMemo(() => {
@@ -367,10 +629,27 @@ export const Chat = ({
     queuedMessages,
     queuePaused,
     streamMessageIdRef,
+    queueError,
+    queueAttachmentNotice,
+    hasQueuedAttachmentReads,
+    attachmentRemovalCount,
+    getQueuedAttachmentRevision,
+    updateQueuedAttachment,
+    cancelQueuedAttachmentRetry,
+    removeQueuedAttachment,
+    undoQueuedAttachmentRemoval,
+    queueRemovalCount,
+    cancelQueuedMessages,
+    updateQueuedMessage,
+    removeQueuedMessage,
+    moveQueuedMessage,
+    undoQueueRemoval,
     addToQueue,
+    parkRejectedPrompt,
     stopStreaming,
     setCanProcessQueue,
     pauseQueue,
+    interruptStreaming,
     resumeQueue,
     clearQueue,
     isQueuePausedRef,
@@ -381,7 +660,7 @@ export const Chat = ({
     pausedQueueText,
     inputPlaceholder,
     handleCtrlC,
-    ensureQueueActiveBeforeSubmit,
+    getPromptTurnState,
     nextCtrlCWillExit,
   } = useChatStreaming({
     agentMode,
@@ -405,7 +684,8 @@ export const Chat = ({
     setExitStreamSignal(() => abortControllerRef.current?.signal)
     setQueuedPromptDrain(
       createQueuedPromptDrainer({
-        pushMessageSnapshot: () => useChatStore.getState().pushMessageSnapshot(),
+        pushMessageSnapshot: () =>
+          useChatStore.getState().pushMessageSnapshot(),
         clearQueue,
         saveToHistory,
       }),
@@ -414,7 +694,7 @@ export const Chat = ({
       setExitStreamSignal(undefined)
       setQueuedPromptDrain(undefined)
     }
-  }, [clearQueue, saveToHistory, addToQueue, abortControllerRef])
+  }, [clearQueue, saveToHistory, abortControllerRef])
 
   // M4.3: Context-window usage for the status bar (updated via context_window
   // PrintModeEvent from the agent runtime).
@@ -436,37 +716,104 @@ export const Chat = ({
   const [diffStats, setDiffStats] = useState<DiffStats | null>(null)
   const [indexStatus, setIndexStatus] = useState<IndexStatusPeek>(null)
 
-  // Resolve the model name for the active agent mode from the provider config.
-  const modelName = useMemo(() => {
-    const agentId = AGENT_MODE_TO_ID[agentMode]
-    return agentId ? resolveModelNameForAgent(agentId) : null
-  }, [agentMode])
+  // Present the configured route distinctly from observed usage: a failover
+  // request need not have used the selected route or its configured effort.
+  const composerModel = useComposerModel(
+    agentMode,
+    `${modelRoutePickerOpen}:${providerFlowOpen}:${registriesLoaded}`,
+    agentId,
+  )
+  const modelName = displayModelId(composerModel?.route) ?? null
+  const attachTarget = getAttachTarget()
+  const attachedBackend = attachTarget !== undefined
+  const setupNeeded = useMemo(() => {
+    if (attachedBackend || providerFlowOpen || setupNoticeDismissed) return false
+    return !getOpenbuffProviderReadiness({ agent: agentId ?? AGENT_MODE_TO_ID[agentMode], agentMode }).ok
+  }, [attachedBackend, providerFlowOpen, setupNoticeDismissed, agentId, agentMode, composerModel])
+  const composerGit = useComposerGitContext(
+    attachedBackend ? null : (getProjectRoot() ?? process.cwd()),
+    isStreaming,
+  )
+  const usageSessionId = useChatStore((state) => state.chatSessionId)
+  const composerUsage = useComposerUsage(usageSessionId)
 
-  // Poll git diff stats: on mount, after streaming ends, and periodically
-  // while idle (cheap `git status --short` call).
+  // Current isStreaming value, readable from the effects below so they do
+  // not have to re-subscribe when it changes.
+  const isStreamingRef = useRef(false)
+
+  // Poll git diff stats: on mount and periodically while idle. The git call
+  // runs off the render thread (getDiffStatsAsync). A per-effect AbortController
+  // + cancelled flag ensures a late-resolving result after unmount does not
+  // call setState, and only the latest in-flight refresh wins. The interval
+  // callback is a no-op while isStreaming is true, so no git subprocess is
+  // forked on the streaming hot path; the falling-edge effect below refreshes
+  // exactly once when the stream completes.
+  //
+  // Streaming-path spawn count, before → after (the streaming half is
+  // pinned by shouldSpawnDiffStatsForStreamingTransition below; counting
+  // getDiffStatsAsync invocations while a stream is active verifies the
+  // rest): a stream that holds isStreaming true for T seconds previously
+  // forked floor(T / 10) extra git subprocesses from this interval, on top
+  // of the one per falling edge — e.g. a 60s stream forked ≥6 spawns during
+  // streaming plus 1 after, vs exactly 1 spawn (after) now. The index-status
+  // poller below applies the same pause.
   useEffect(() => {
     const cwd = getProjectRoot() ?? process.cwd()
-    const refresh = () => setDiffStats(getDiffStats({ cwd }))
+    let cancelled = false
+    const controller = new AbortController()
+    const refresh = () => {
+      if (isStreamingRef.current) return
+      getDiffStatsAsync({ cwd, signal: controller.signal })
+        .then((stats) => {
+          if (!cancelled) setDiffStats(stats)
+        })
+        .catch(() => {})
+    }
     refresh()
     const interval = setInterval(refresh, 10_000)
-    return () => clearInterval(interval)
+    return () => {
+      cancelled = true
+      controller.abort()
+      clearInterval(interval)
+    }
   }, [])
-  // Refresh diff stats when streaming completes (files may have changed).
+  // Refresh diff stats only on the falling edge of isStreaming (stream just
+  // completed) via the pinned shouldSpawnDiffStatsForStreamingTransition
+  // predicate. The shared ref doubles as the previous-value tracker, so the
+  // rising edge still does not spawn — and then immediately abort — a
+  // subprocess.
   useEffect(() => {
-    if (!isStreaming) {
-      const cwd = getProjectRoot() ?? process.cwd()
-      setDiffStats(getDiffStats({ cwd }))
+    const wasStreaming = isStreamingRef.current
+    isStreamingRef.current = isStreaming
+    if (
+      !shouldSpawnDiffStatsForStreamingTransition(wasStreaming, isStreaming)
+    ) {
+      return
+    }
+    const cwd = getProjectRoot() ?? process.cwd()
+    let cancelled = false
+    const controller = new AbortController()
+    getDiffStatsAsync({ cwd, signal: controller.signal })
+      .then((stats) => {
+        if (!cancelled) setDiffStats(stats)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      controller.abort()
     }
   }, [isStreaming])
 
   // Peek index status from the existing singleton (~2s). getStatus() may
   // schedule an age-stale refresh; do not call ensureBuilt() from the UI.
+  // Pause polling while streaming to avoid unnecessary work on the hot path.
   useEffect(() => {
+    if (isStreaming) return
     const refresh = () => setIndexStatus(peekIndexStatus())
     refresh()
     const interval = setInterval(refresh, 2_000)
     return () => clearInterval(interval)
-  }, [])
+  }, [isStreaming])
 
   // When streaming completes, flush any pending bash commands into history (ghost mode only)
   // Non-ghost mode commands are already in history and will be cleared when user sends next message
@@ -507,7 +854,17 @@ export const Chat = ({
     }
   }, [isStreaming, pendingBashMessages, setMessages])
 
-  const { sendMessage, clearMessages } = useSendMessage({
+  const {
+    sendMessage,
+    clearMessages,
+    retryRestore,
+    cancelRestore,
+    getSteeringTurnId,
+    getDetachedTurns,
+    activityRevision,
+    canSteerRun,
+    steerRun,
+  } = useSendMessage({
     inputRef,
     activeSubagentsRef,
     isChainInProgressRef,
@@ -519,81 +876,378 @@ export const Chat = ({
     agentId,
     onBeforeMessageSend: validateAgents,
     mainAgentTimer,
-    scrollToLatest,
+    scrollToLatest: (options) => {
+      if (isProcessingQueueRef.current && !isAtBottomNow()) return
+      scrollToLatest(options)
+    },
     onTotalCost: (costCents) => setSessionCostCents((prev) => prev + costCents),
     onTimerEvent: () => {},
     isQueuePausedRef,
-    isProcessingQueueRef,
-    resumeQueue,
+    pauseQueue,
     continueChat,
     continueChatId,
+    claimRecentChat: startupIntent?.claimRecentChat,
   })
 
+  const sessionRestore = useChatStore((state) => state.sessionRestore)
+  const workspaceRoot = getProjectRoot()
+  const workspaceScope = useMemo(() => {
+    try { return worktreeScope(workspaceRoot) } catch { return undefined }
+  }, [workspaceRoot, activityOwner, workspaceRestore])
+  const workspaceViewScope = workspaceSelectionScope(workspaceScope ?? workspaceRoot, attachTarget?.socketPath)
+  const activityScope = workspaceActivityScope(workspaceViewScope, activityChatId)
+  const [activitySelection, setActivitySelection] = useState<{ scope: string; key: string | null }>()
+  const readActivityDrafts = useCallback(() => workspaceNavigation.activityDrafts(activityScope), [activityScope])
+  const activityDrafts = useSyncExternalStore(workspaceNavigation.subscribeActivityDrafts, readActivityDrafts)
+  const setActivityDrafts = useCallback((update: ActivityDrafts | ((drafts: ActivityDrafts) => ActivityDrafts)) => {
+    workspaceNavigation.updateActivityDrafts(activityScope, typeof update === 'function' ? update : () => update)
+  }, [activityScope])
+  const [workspaceSaved, setWorkspaceSaved] = useState<{ scope: string; rows: ChatHistoryEntry[]; notice?: string }>()
+  useEffect(() => {
+    if (activityDestination !== 'workspace' || !agentActivity || !workspaceScope || attachedBackend) return
+    const abort = new AbortController()
+    const { signal } = abort
+    const scope = workspaceScope
+    setWorkspaceSaved((old) => ({ scope, rows: old?.scope === scope ? old.rows : [], notice: 'Loading scoped saved sessions…' }))
+    let notice: string | undefined
+    void getAllChatsAsync(64, signal, undefined, undefined, ({ state, omitted }) => {
+      notice = state === 'unavailable' ? 'Saved session index is unavailable.' : state === 'partial' ? `Saved sessions: ${omitted ?? 0} omitted.` : undefined
+    }).then((rows) => {
+      if (!signal.aborted && getProjectRoot() === workspaceRoot) setWorkspaceSaved({ scope, rows, notice })
+    })
+    return () => abort.abort()
+  }, [activityDestination, agentActivity, workspaceScope, workspaceRoot, attachedBackend])
+  useLayoutEffect(() => {
+    if (!workspaceRestore || attachedBackend || sessionRestore || activityChatId !== workspaceRestore.chatId || workspaceScope !== workspaceRestore.scope) return
+    const state = useChatStore.getState()
+    if (state.inputValue || state.pendingAttachments.length) return
+    const draft = workspaceNavigation.takeDraft(workspaceRestore)
+    if (draft) state.setInputValue(draft.input, draft.attachments)
+  }, [workspaceRestore, attachedBackend, sessionRestore, activityChatId, workspaceScope])
+  const workspaceRunOutcome = useChatStore((state) => state.runState?.runOutcome?.termination)
+  const workspaceAcceptance = useChatStore((state) => state.runState?.taskAcceptance?.status)
+  const browsingWorkspace = activityDestination === 'workspace' || workspaceReturn.current
+  const servedActivity = useServedActivity(
+    attachedBackend && agentActivity !== null && activityDestination === 'activity' && sessionRestore === null,
+    browsingWorkspace,
+  )
+  const [checkpointRefresh, refreshCheckpoint] = useState(0)
+  const [workspaceRecoveryNotice, setWorkspaceRecoveryNotice] = useState<string>()
+  const recoveryRequest = useRef<AbortController | undefined>(undefined)
+  const checkpointOpen = attachedBackend && agentActivity !== null && activityDestination === 'workspace' && sessionRestore === null
+  const workspaceCheckpoint = useWorkspaceCheckpoint(checkpointOpen, checkpointRefresh)
+  useLayoutEffect(() => {
+    if (!checkpointOpen) return
+    return () => {
+      recoveryRequest.current?.abort()
+      recoveryRequest.current = undefined
+    }
+  }, [checkpointOpen, attachTarget, workspaceRoot, activityChatId])
+  const jobsRoot = agentActivity && activityDestination === 'jobs' ? getProjectRoot() : null
+  const workspaceJobs = useMemo(() => {
+    if (!jobsRoot) return {}
+    if (attachTarget) {
+      return { served: {
+        cwd: jobsRoot,
+        existingOnly: browsingWorkspace,
+        isCurrent: () => getCurrentChatId() === activityChatId && getProjectRoot() === jobsRoot && getAttachTarget() === attachTarget,
+        getBackend: async () => (await getCodebuffClient()).backend,
+      } }
+    }
+    try {
+      const jobs = openLocalWorkspaceJobs(jobsRoot)
+      if (!hasStandaloneCoordination()) return { jobs }
+      const client = sharedWorktreeJobsClient(jobsRoot)
+      return { jobs, shared: true, release: () => client.close(), served: {
+        cwd: jobsRoot,
+        isCurrent: () => getCurrentChatId() === activityChatId && getProjectRoot() === jobsRoot && !getAttachTarget(),
+        getBackend: async () => client,
+      } }
+    } catch { return { unavailable: 'The current workspace is unavailable.' } }
+  }, [jobsRoot, attachTarget, activityChatId, browsingWorkspace])
+  useEffect(() => () => { void workspaceJobs.release?.() }, [workspaceJobs])
+  const localActivity = useMemo(
+    () => agentActivity && !attachedBackend
+      ? projectLocalActivity(messages, getSteeringTurnId(), getDetachedTurns(), isStreaming)
+      : [],
+    [agentActivity, attachedBackend, messages, activityRevision, isStreaming, getSteeringTurnId, getDetachedTurns],
+  )
+  const activityRows = attachedBackend ? servedActivity.rows : localActivity
+  const coordination = useCoordinationActivity({
+    attached: attachedBackend,
+    interested: isStreaming || (agentActivity !== null && (!attachedBackend ||
+      activityDestination !== 'workspace' || workspaceCheckpoint?.freshness === 'live')),
+    restoring: sessionRestore !== null,
+    existingOnly: browsingWorkspace,
+  })
+  const managedLead = !attachedBackend && coordination.canLink && !coordination.error && coordination.snapshot?.role === 'lead'
+    ? coordination.snapshot.id : undefined
+  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, agentActivity !== null && activityDestination === 'managed')
+  const withManaged = useEvent((perform: (scope: NonNullable<typeof managed>['scope'], lead: string) => string) => {
+    const state = useChatStore.getState()
+    if (!managed || !managedLead || !agentActivityOpenRef.current || activityDestination !== 'managed' ||
+        getCurrentChatId() !== activityChatId || getProjectRoot() !== workspaceRoot || getAttachTarget() ||
+        state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen)
+      return 'The local Lead or worker host is no longer available.'
+    try { const notice = perform(managed.scope, managedLead); managed.refresh(); return notice }
+    catch { return 'The worker action could not be authorized.' }
+  })
+  const workerGrant = (input: Parameters<ManagedWorkersScreenProps['onGrant']>[0]) => withManaged(({ host, authority }, leadSessionId) => {
+    if (!host.agentIds.includes(input.agentId)) return 'That worker is not in the local roster.'
+    authority.approveGrant({ cwd: workspaceRoot, leadSessionId, roster: [input.agentId], mode: input.mode,
+      approvalMode: 'strict', capUsdMicros: input.capUsdMicros, maxConcurrent: input.maxConcurrent,
+      expiresAt: Date.now() + input.ttlMinutes * 60_000 })
+    return 'Grant created.'
+  })
+  const workerDelegate = (input: Parameters<ManagedWorkersScreenProps['onDelegate']>[0]) => withManaged(({ host }, leadSessionId) => {
+    const requestId = crypto.randomUUID()
+    const decision = host.delegate({ leadSessionId, requestId, taskId: `managed:${requestId}`,
+      grantId: input.grantId, agentId: input.agentId, budgetUsdMicros: input.budgetUsdMicros, prompt: input.prompt,
+      ...(input.retrySessionId && { replacesSessionId: input.retrySessionId }) })
+    return decision.status === 'started' ? 'Worker started.' : `Worker not started (${decision.status}).`
+  })
+  const workerGrantControl = (grantId: string, action: 'pause' | 'resume' | 'revoke') => withManaged(({ host, authority }, leadSessionId) => {
+    if (!host.list(leadSessionId).grants.some(({ id }) => id === grantId)) return 'The exact grant is not available.'
+    const updated = action === 'revoke' ? authority.revokeGrant(grantId) : authority.setGrantPaused(grantId, action === 'pause')
+    return updated ? 'Grant updated. Existing work remains owned.' : 'The grant is no longer available.'
+  })
+  const startCoordinationTask = useEvent(async (task: import('@codebuff/common/types/coordination-tasks').CoordinationTaskView) => {
+    const admission = await sendMessage({
+      content: `Assignment: ${task.title}`,
+      agentMode,
+      coordinationTaskId: task.id,
+      attachments: [],
+    })
+    const started = admission.status === 'accepted' && admission.disposition === 'started'
+    if (started) closeAgentActivity()
+    return started
+  })
+  const openNewWorker = useEvent(() => {
+    const state = useChatStore.getState()
+    if (isChainInProgressRef.current || state.sessionRestore || state.askUserState || usePermissionsStore.getState().isOpen)
+      return false
+    // A distinct chat owns a fresh mailbox identity and its own run state.
+    // Provisioning the local/served mailbox is lazy and never calls a model.
+    pauseQueue()
+    closeAgentActivity()
+    clearMessages()
+    setCurrentChatId(crypto.randomUUID())
+    state.setMessages([])
+    return true
+  })
+  const hasUnreadCoordination = coordination.snapshot?.inbox.some((item) => !item.read) === true
   sendMessageRef.current = sendMessage
+
+  const openActivityOverlay = useEvent((destination: 'activity' | 'jobs' | 'workspace') => {
+    const state = useChatStore.getState()
+    if (
+      state.askUserState ||
+      state.sessionRestore ||
+      useOutputReaderStore.getState().request ||
+      usePermissionsStore.getState().isOpen ||
+      modeMenuOpenRef.current ||
+      attachmentManagerOpenRef.current ||
+      queueScreenOpen ||
+      feedbackMode
+    ) return
+    agentActivityOpenRef.current = true
+    workspaceReturn.current = false
+    setWorkspacePeer(undefined)
+    setWorkspaceRecoveryNotice(undefined)
+    setActivityDestination(destination)
+    setAgentActivity(getCurrentChatId())
+  })
+  const openAgentActivity = useEvent(() => openActivityOverlay('activity'))
+  const openWorkspaceJobs = useEvent(() => openActivityOverlay('jobs'))
+  const openWorkspace = useEvent(() => openActivityOverlay('workspace'))
+  useEffect(() => {
+    // The restore effect starts first. Check the live store on the initial commit.
+    if (!sessionRestore && !useChatStore.getState().sessionRestore && startupIntent?.claimWorkspaceLanding())
+      openWorkspace()
+  }, [openWorkspace, sessionRestore, startupIntent])
+  const closeAgentActivity = useEvent(() => {
+    recoveryRequest.current?.abort()
+    workspaceReturn.current = false
+    agentActivityOpenRef.current = false
+    setAgentActivity(null)
+  })
+  const drillFromWorkspace = useEvent((destination: 'activity' | 'jobs' | 'coordination' | 'managed', peerId?: string) => {
+    if (!agentActivityOpenRef.current || getCurrentChatId() !== agentActivity || activityDestination !== 'workspace' || !workspaceScope || workspaceReturn.current || useChatStore.getState().askUserState || usePermissionsStore.getState().isOpen) return
+    try { if (worktreeScope(getProjectRoot()) !== workspaceScope) return } catch { return }
+    if (peerId && (coordination.error || !coordination.snapshot?.peers.some((peer) => peer.id === peerId))) return
+    recoveryRequest.current?.abort()
+    setWorkspaceRecoveryNotice(undefined)
+    workspaceReturn.current = true
+    setWorkspacePeer(peerId)
+    setActivityDestination(destination)
+  })
+  const openManagedWorkers = useEvent(() => {
+    if (!agentActivityOpenRef.current || getCurrentChatId() !== agentActivity || getAttachTarget() ||
+        useChatStore.getState().askUserState || usePermissionsStore.getState().isOpen) return
+    if (activityDestination === 'workspace') drillFromWorkspace('managed')
+    else setActivityDestination('managed')
+  })
+  const closeWorkspaceDestination = useEvent(() => {
+    if (workspaceReturn.current && agentActivity) {
+      workspaceReturn.current = false
+      setWorkspacePeer(undefined)
+      setActivityDestination('workspace')
+    } else closeAgentActivity()
+  })
+  const recoverFromWorkspace = useEvent(async (chatId: string) => {
+    if (!attachTarget || !checkpointOpen || !workspaceScope || chatId !== agentActivity || recoveryRequest.current) return
+    const ownerIsCurrent = () => agentActivityOpenRef.current && !workspaceReturn.current &&
+      getCurrentChatId() === chatId && getProjectRoot() === workspaceRoot && getAttachTarget() === attachTarget
+    const canRecover = () => {
+      const state = useChatStore.getState()
+      return ownerIsCurrent() && !state.isChainInProgress && !isChainInProgressRef.current &&
+        !state.askUserState && !state.sessionRestore && !usePermissionsStore.getState().isOpen
+    }
+    if (!canRecover()) {
+      if (ownerIsCurrent()) setWorkspaceRecoveryNotice('Finish the current turn or approval before reattaching.')
+      return
+    }
+    try { if (worktreeScope(workspaceRoot) !== workspaceScope) return } catch { return }
+    const request = new AbortController()
+    recoveryRequest.current = request
+    const current = () => recoveryRequest.current === request && !request.signal.aborted && canRecover()
+    setWorkspaceRecoveryNotice('Reattaching to the saved session…')
+    try {
+      const { backend } = await getCodebuffClient()
+      if (!current()) return
+      const recovered = await backend.recoverSavedConversation?.({ cwd: workspaceRoot, signal: request.signal })
+      if (!current()) return
+      setWorkspaceRecoveryNotice(recovered ? 'Reattached to the saved session.' : 'Saved session unavailable.')
+      if (recovered) refreshCheckpoint((revision) => revision + 1)
+    } catch {
+      if (current()) setWorkspaceRecoveryNotice('Saved session unavailable.')
+    } finally {
+      if (recoveryRequest.current === request) recoveryRequest.current = undefined
+    }
+  })
+  const workspaceSwitchBlocked = useEvent(() => {
+    const state = useChatStore.getState()
+    if (attachedBackend || !onWorkspaceResume) return 'This host does not open local saved sessions from Workspace.'
+    if (workspaceSwitching.current) return 'A session switch is already in progress.'
+    if (isStreaming || state.isChainInProgress || isChainInProgressRef.current || state.sessionRestore || state.askUserState || usePermissionsStore.getState().isOpen || isTurnBisectionRunning() ||
+        getDetachedTurns().some((turn) => turn.workers.some((worker) => worker.active)))
+      return 'Finish the current turn or worker before switching sessions.'
+    if (queuedMessages.length || editingMessageId !== null) return 'Finish editing or resolve the prompt queue before switching sessions.'
+    if (state.inputMode !== 'default' || state.pendingBashMessages.length) return 'Resolve pending terminal context or exit the current input mode before switching.'
+    if (hasProcessingFiles() || hasProcessingImages()) return 'Wait for attachment processing before switching sessions.'
+    if ((state.inputValue || state.pendingAttachments.length) && (workspaceSaved?.scope !== workspaceScope || !workspaceSaved?.rows.some((row) => row.chatId === getCurrentChatId() && !row.captureUnavailable)))
+      return 'This draft has no saved session to return to. Copy or clear it before switching.'
+    return undefined
+  })
+  const resumeFromWorkspace = useEvent((chatId: string) => {
+    if (!workspaceScope || !agentActivityOpenRef.current || activityDestination !== 'workspace' ||
+        getCurrentChatId() !== agentActivity || !onWorkspaceResume || workspaceSwitchBlocked()) return false
+    try { if (worktreeScope(getProjectRoot()) !== workspaceScope) return false } catch { return false }
+    if (workspaceSaved?.scope !== workspaceScope || !workspaceSaved.rows.some((row) => row.chatId === chatId && !row.captureUnavailable)) return false
+    // The old renderer may receive another Enter before the session remounts.
+    workspaceSwitching.current = true
+    let switched = false
+    try {
+      switched = onWorkspaceResume({ chatId, scope: workspaceScope })
+      return switched
+    } finally {
+      if (!switched) workspaceSwitching.current = false
+    }
+  })
+  useLayoutEffect(() => {
+    // A new question/approval takes precedence. Keep the separate guidance draft.
+    if (agentActivityOpenRef.current && (askUserState || permissionsOpen || activityOwner !== agentActivity)) {
+      closeAgentActivity()
+    }
+  }, [askUserState, permissionsOpen, activityOwner, agentActivity, closeAgentActivity])
 
   const onSubmitPrompt = useEvent(
     async (
       content: string,
       mode: AgentMode,
-      options?: { preserveInputValue?: boolean },
+      options?: {
+        preserveInputValue?: boolean
+        editMessageId?: string
+        preservePromptWhitespace?: boolean
+        onAccepted?: () => void
+        propagateError?: boolean
+      },
     ) => {
-      ensureQueueActiveBeforeSubmit()
-
-      // Edit & resend: if the user clicked Edit on a previous user message, the
-      // edited message id was captured at click time. Before sending the new
-      // (edited) content as a fresh user message, snapshot the current
-      // conversation for /undo and truncate the conversation at (and including)
-      // the edited message. The ref is cleared immediately after reading so a
-      // failed/aborted edit cannot poison the next normal send.
-      const editingMessageId = editingMessageIdRef.current
-      if (editingMessageId) {
-        editingMessageIdRef.current = null
-        useChatStore.getState().pushMessageSnapshot()
-        useChatStore.getState().setMessages((prev) => {
-          const idx = prev.findIndex((m) => m.id === editingMessageId)
-          if (idx === -1) return prev
-          return prev.slice(0, idx)
-        })
+      if (useChatStore.getState().sessionRestore) {
+        showClipboardMessage(
+          'Resolve saved-session restoration with Retry or Cancel before submitting. Your draft is preserved.',
+        )
+        return
       }
-
-      const preserveInput = options?.preserveInputValue === true
-      const previousInputValue = preserveInput
-        ? (() => {
-            const {
-              inputValue: text,
-              cursorPosition,
-              lastEditDueToNav,
-            } = useChatStore.getState()
-            return { text, cursorPosition, lastEditDueToNav }
-          })()
-        : null
-
-      // Preserve attachments if needed (inline logic to avoid abstraction overhead)
-      const preservedAttachments = preserveInput
-        ? (() => {
-            const items = useChatStore.getState().pendingAttachments
-            if (items.length > 0) {
-              useChatStore.getState().clearPendingAttachments()
-              return [...items]
-            }
-            return null
-          })()
-        : null
+      let preserveInput = options?.preserveInputValue === true
+      const editId = options?.editMessageId
+      if (
+        editId &&
+        (content.trim().startsWith('/') ||
+          content.trim().startsWith('!') ||
+          useChatStore.getState().inputMode !== 'default')
+      ) {
+        restoreEditDraft()
+        preserveInput = true
+      }
+      let committedEdit = false
+      if (editId && !preserveInput) {
+        if (
+          !content.trim() &&
+          useChatStore.getState().pendingAttachments.length === 0
+        )
+          return
+        if (
+          isStreaming ||
+          isChainInProgressRef.current ||
+          streamMessageIdRef.current ||
+          isTurnBisectionRunning() ||
+          hasProcessingImages() ||
+          hasProcessingFiles()
+        ) {
+          showClipboardMessage(
+            'Wait for the current run and attachments, or stop the run before resending this edit.',
+          )
+          return
+        }
+        if (editId !== editingMessageId) return
+        const current = useChatStore.getState()
+        const fork = forkConversationBeforeMessage(
+          current.runState,
+          current.messages,
+          editId,
+        )
+        if (fork.status !== 'ready') {
+          showClipboardMessage(fork.reason, { durationMs: 5000 })
+          return
+        }
+        current.pushMessageSnapshot()
+        clearMessages(fork.runState)
+        current.setMessages(fork.messages)
+        setEditingMessageId(null)
+        committedEdit = true
+      }
 
       // P6.1: Guard the top-level submit path so an unexpected rejection is
       // caught, logged, and surfaced as a visible inline error message instead
-      // of becoming an unhandled rejection that can crash the TUI. The final
-      // restore of input/attachments still runs in the finally block below.
+      // of becoming an unhandled rejection that can crash the TUI. Action
+      // submissions never write to the draft, even while awaiting a result.
       try {
-        const result = await routeUserPrompt({
+        const submission = routeUserPrompt({
           abortControllerRef,
           agentMode: mode,
           inputRef,
           inputValue: content,
+          preserveInputValue: preserveInput,
+          preservePromptWhitespace: options?.preservePromptWhitespace,
+          onPromptAccepted: options?.onAccepted,
           isChainInProgressRef,
           isStreaming,
           streamMessageIdRef,
+          getPromptTurnState,
           addToQueue,
+          parkRejectedPrompt,
+          pauseQueue,
           clearMessages,
           saveToHistory,
           scrollToLatest,
@@ -601,10 +1255,15 @@ export const Chat = ({
           setCanProcessQueue,
           setInputFocused,
           setInputValue,
+          restoreComposerDraft: useChatStore.getState().setInputValue,
           setMessages,
           stopStreaming,
         })
-
+        // The send drains the edit's attachments before its first await.
+        // Restore the earlier draft immediately; never restore after a run.
+        if (committedEdit && useChatStore.getState().inputValue === '')
+          restoreEditDraft()
+        const result = await submission
         return result
       } catch (error) {
         logger.error(
@@ -618,84 +1277,90 @@ export const Chat = ({
           ),
         ])
         setTimeout(() => scrollToLatest(), 0)
-        // The caller receives undefined (no command result) and errors attached
-        // to this path are handled above rather than propagating as an
-        // unhandled rejection.
+        if (options?.propagateError) throw error
         return undefined
-      } finally {
-        if (previousInputValue) {
-          setInputValue({
-            text: previousInputValue.text,
-            cursorPosition: previousInputValue.cursorPosition,
-            lastEditDueToNav: previousInputValue.lastEditDueToNav,
-          })
-        }
-
-        // Restore attachments if they were preserved and none have been added since
-        if (
-          preservedAttachments &&
-          useChatStore.getState().pendingAttachments.length === 0
-        ) {
-          useChatStore.setState((state) => {
-            state.pendingAttachments = preservedAttachments
-          })
-        }
       }
     },
   )
 
-  // Handle followup suggestion clicks
-  useEffect(() => {
-    const handleFollowupClick = (event: Event) => {
-      const customEvent = event as CustomEvent<{
-        prompt: string
-        index: number
-        toolCallId: string
-      }>
-      const { prompt, index, toolCallId } = customEvent.detail
-
-      logger.info(
-        { promptLength: prompt.length, index, toolCallId, agentMode },
-        '[followup-click] Followup clicked',
-      )
-
-      // Track analytics event
-      trackEvent(AnalyticsEvent.FOLLOWUP_CLICKED, {
-        promptLength: prompt.length,
-        index,
-        agentMode,
-      })
-
-      // Mark this followup as clicked (persisted per toolCallId)
-      useChatStore.getState().markFollowupClicked(toolCallId, index)
-
-      // Send the followup prompt directly, preserving the user's current input
-      onSubmitPrompt(prompt, agentMode, {
-        preserveInputValue: true,
-      })
-        .then((result) => {
-          logger.info(
-            { hasResult: !!result },
-            '[followup-click] onSubmitPrompt completed',
-          )
-        })
-        .catch((error) => {
-          logger.error(
-            { error },
-            '[followup-click] onSubmitPrompt failed with error',
-          )
-          showClipboardMessage('Failed to send followup', { durationMs: 3000 })
-        })
+  const handleFollowupClick = useEvent((event: Event) => {
+    const request = event as CustomEvent<
+      import('./utils/followup-request').FollowupSubmissionDetail
+    >
+    const detail = request.detail
+    if (!detail || typeof detail.complete !== 'function') return
+    event.preventDefault()
+    if (
+      typeof detail.prompt !== 'string' ||
+      !Number.isInteger(detail.index) ||
+      typeof detail.toolCallId !== 'string'
+    ) {
+      detail.complete(false, 'This followup has invalid captured content.')
+      return
     }
-
+    if (
+      modeMenuOpenRef.current ||
+      attachmentManagerOpenRef.current ||
+      conversationControls.activeRef.current ||
+      useOutputReaderStore.getState().request !== null ||
+      queueScreenOpen ||
+      commandPaletteOpen ||
+      promptHistoryOpen ||
+      modelRoutePickerOpen ||
+      providerFlowOpen ||
+      askUserState ||
+      reviewMode ||
+      planSessionPickerCommand
+    ) {
+      detail.complete(
+        false,
+        'Return to the conversation before sending this followup.',
+      )
+      return
+    }
+    let accepted = false
+    void onSubmitPrompt(detail.prompt, agentMode, {
+      preserveInputValue: true,
+      preservePromptWhitespace: true,
+      propagateError: true,
+      onAccepted: () => {
+        if (accepted) return
+        accepted = true
+        useChatStore
+          .getState()
+          .markFollowupClicked(detail.toolCallId, detail.index)
+        trackEvent(AnalyticsEvent.FOLLOWUP_CLICKED, {
+          promptLength: detail.prompt.length,
+          index: detail.index,
+          agentMode,
+        })
+        detail.complete(true)
+      },
+    })
+      .then(() => {
+        if (!accepted)
+          detail.complete(
+            false,
+            'The followup was not accepted. Check the conversation for the readiness or validation issue, then retry.',
+          )
+      })
+      .catch((error) => {
+        detail.complete(
+          false,
+          error instanceof Error
+            ? error.message
+            : 'Failed to send this followup. Try again.',
+        )
+      })
+  })
+  useEffect(() => {
     globalThis.addEventListener('codebuff:send-followup', handleFollowupClick)
-    return () => {
+    return () =>
       globalThis.removeEventListener(
         'codebuff:send-followup',
         handleFollowupClick,
       )
-    }
-  }, [onSubmitPrompt, agentMode])
+  }, [handleFollowupClick])
 
   // handleSlashItemClick is defined later after feedback/publish stores are available
 
@@ -703,31 +1368,27 @@ export const Chat = ({
     (index: number) => {
       if (mentionContext.startIndex < 0) return
 
-      let replacement: string
-      if (index < agentMatches.length) {
-        const selected = agentMatches[index]
-        if (!selected) return
-        replacement = `@${selected.id} `
-      } else {
-        const fileIndex = index - agentMatches.length
-        const selectedFile = fileMatches[fileIndex]
-        if (!selectedFile) return
+      const resolved = resolveMentionReplacement(
+        index,
+        agentMatches,
+        fileMatches,
+        false,
+      )
+      if (!resolved) return
+      if (resolved.selectedFile) {
         addPendingFileMention(
-          selectedFile.filePath,
-          selectedFile.isDirectory,
+          resolved.selectedFile.filePath,
+          resolved.selectedFile.isDirectory,
           getProjectRoot(),
         )
-        replacement = `@${selectedFile.filePath} `
       }
-      const before = inputValue.slice(0, mentionContext.startIndex)
-      const after = inputValue.slice(
-        mentionContext.startIndex + 1 + mentionContext.query.length,
+      const { text, cursorPosition } = buildMentionReplacement(
+        inputValue,
+        mentionContext.startIndex,
+        mentionContext.query,
+        resolved.replacement,
       )
-      setInputValue({
-        text: before + replacement + after,
-        cursorPosition: before.length + replacement.length,
-        lastEditDueToNav: false,
-      })
+      setInputValue({ text, cursorPosition, lastEditDueToNav: false })
       setAgentSelectedIndex(0)
     },
     [
@@ -741,14 +1402,15 @@ export const Chat = ({
   )
 
   const { inputWidth, handleBuildFast } = useChatInput({
-    setInputValue,
     agentMode,
     setAgentMode,
     separatorWidth,
     initialPrompt,
+    claimInitialPrompt,
     onSubmitPrompt,
     isCompactHeight,
     isNarrowWidth,
+    modeWidthAdjustment: getInputModeConfig(inputMode).widthAdjustment,
   })
 
   const {
@@ -790,9 +1452,21 @@ export const Chat = ({
 
   const publishMutation = usePublishMutation()
 
+  const beginPresetSetup = useCallback((preset: string, scope?: ProviderConfigEditScope) => {
+    if (preset === 'codex' && !getChatGptOAuthStatus().connected) {
+      setCodexSetupScope(scope)
+      setProviderPickerOpen(false)
+      setInputMode('connect:chatgpt')
+      return
+    }
+    const draft = buildPresetSetupDraft(preset)
+    setProviderSetup({ draft, scope })
+    setProviderPickerOpen(false)
+  }, [setInputMode])
+
   const handleCommandResult = useCallback(
     (result?: CommandResult) => {
-      if (!result) return
+      if (!result || 'status' in result) return
 
       if (result.openFeedbackMode) {
         // Save the feedback text that was set by the command handler before opening feedback mode
@@ -817,7 +1491,8 @@ export const Chat = ({
       }
 
       if (result.openChatHistory) {
-        useChatHistoryStore.getState().openChatHistory()
+        if (getAttachTarget()) showClipboardMessage('Attached sessions do not open local history. Use Workspace to reattach.')
+        else useChatHistoryStore.getState().openChatHistory()
       }
 
       if (result.openPromptHistorySearch) {
@@ -828,8 +1503,15 @@ export const Chat = ({
         setModelRoutePickerOpen(true)
       }
 
-      if (result.openProviderPicker) {
-        setProviderPickerOpen(true)
+      if (result.openProviderPicker) setProviderPickerOpen(true)
+      if (result.openWorkspaceJobs) openWorkspaceJobs()
+      if (result.openWorkspace) openWorkspace()
+      if (result.providerEdit) setProviderEdit(result.providerEdit)
+      if (result.providerSetup) {
+        try { beginPresetSetup(result.providerSetup.preset, result.providerSetup.scope) }
+        catch (error) {
+          setMessages((prev) => [...prev, getSystemMessage(error instanceof Error ? error.message : 'Provider setup could not be opened.')])
+        }
       }
 
       if (result.openPlanSessionPicker) {
@@ -846,6 +1528,10 @@ export const Chat = ({
       openPublishMode,
       preSelectAgents,
       setPromptHistoryOpen,
+      beginPresetSetup,
+      openWorkspaceJobs,
+      openWorkspace,
+      setMessages,
     ],
   )
 
@@ -898,13 +1584,10 @@ export const Chat = ({
 
   const inputValueRef = useRef(inputValue)
   const cursorPositionRef = useRef(cursorPosition)
-  useEffect(() => {
-    inputValueRef.current = inputValue
-  }, [inputValue])
-
-  useEffect(() => {
-    cursorPositionRef.current = cursorPosition
-  }, [cursorPosition])
+  // Sync refs synchronously during render — no useEffect needed, avoids
+  // scheduling overhead on the hot keystroke path.
+  inputValueRef.current = inputValue
+  cursorPositionRef.current = cursorPosition
 
   const handleOpenFeedbackForMessage = useCallback(
     (
@@ -937,11 +1620,27 @@ export const Chat = ({
 
   // Edit & resend: capture the edited message id at click time so a re-render
   // between click and submit cannot desync the truncation index lookup.
-  const editingMessageIdRef = useRef<string | null>(null)
-
   const handleEditMessage = useCallback(
     (messageId: string, content: string) => {
-      editingMessageIdRef.current = messageId
+      if (hasProcessingImages() || hasProcessingFiles()) {
+        showClipboardMessage(
+          'Wait for attachments to finish before editing an earlier prompt.',
+        )
+        return
+      }
+      if (!editOriginDraft.current) {
+        const current = useChatStore.getState()
+        editOriginDraft.current = {
+          input: {
+            text: current.inputValue,
+            cursorPosition: current.cursorPosition,
+            lastEditDueToNav: current.lastEditDueToNav,
+          },
+          attachments: [...current.pendingAttachments],
+        }
+        current.clearPendingAttachments()
+      }
+      setEditingMessageId(messageId)
       setInputValue({
         text: content,
         cursorPosition: content.length,
@@ -958,6 +1657,7 @@ export const Chat = ({
   // the input so the user can hit Enter to submit or edit the text first.
   const handleInsertCommand = useCallback(
     (command: string) => {
+      restoreEditDraft()
       setInputValue({
         text: command,
         cursorPosition: command.length,
@@ -966,7 +1666,7 @@ export const Chat = ({
       setInputFocused(true)
       inputRef.current?.focus()
     },
-    [setInputValue, setInputFocused, inputRef],
+    [setInputValue, setInputFocused, inputRef, restoreEditDraft],
   )
 
   const handleExitFeedback = useCallback(() => {
@@ -1036,25 +1736,76 @@ export const Chat = ({
     [publishMutation],
   )
 
-  // Ensure bracketed paste events target the active chat input
+  // Focus the composer only while its conversation scope is visible.
   useEffect(() => {
-    if (feedbackMode) {
-      inputRef.current?.focus()
+    if (
+      permissionsOpen ||
+      readerRequest ||
+      agentActivity ||
+      queueScreenOpen ||
+      attachmentManagerOpen ||
+      commandPaletteOpen ||
+      promptHistoryOpen ||
+      modelRoutePickerOpen ||
+      providerFlowOpen ||
+      askUserState ||
+      reviewMode ||
+      planSessionPickerCommand ||
+      modeMenuOpen ||
+      conversationControls.activeRef.current
+    )
       return
-    }
-    if (!askUserState) {
-      inputRef.current?.focus()
-    }
-  }, [feedbackMode, askUserState, inputRef])
+    inputRef.current?.focus()
+  }, [
+    feedbackMode,
+    askUserState,
+    permissionsOpen,
+    readerRequest,
+    agentActivity,
+    queueScreenOpen,
+    attachmentManagerOpen,
+    commandPaletteOpen,
+    promptHistoryOpen,
+    modelRoutePickerOpen,
+    providerFlowOpen,
+    reviewMode,
+    planSessionPickerCommand,
+    modeMenuOpen,
+    inputRef,
+  ])
 
-  const handleSubmit = useCallback(async () => {
-    // Update terminal title with truncated user input
-    if (inputValue.trim()) {
-      setTerminalTitle(inputValue)
-    }
-    const result = await onSubmitPrompt(inputValue, agentMode)
-    handleCommandResult(result)
-  }, [onSubmitPrompt, inputValue, agentMode, handleCommandResult])
+  const handleSubmit = useCallback(
+    async (latest?: InputValue) => {
+      if (
+        agentActivityOpenRef.current ||
+        modeMenuOpenRef.current ||
+        attachmentManagerOpenRef.current ||
+        conversationControls.activeRef.current ||
+        usePermissionsStore.getState().isOpen ||
+        useOutputReaderStore.getState().request !== null
+      )
+        return
+      const submittedText = latest?.text ?? useChatStore.getState().inputValue
+      // Provider commands may contain credential-like arguments; never copy them into the terminal title.
+      if (submittedText.trim() && !/^\s*\/(setup|provider|models)(?:\s|$)/i.test(submittedText)) {
+        setTerminalTitle(submittedText)
+      }
+      const result = await onSubmitPrompt(
+        submittedText,
+        agentMode,
+        {
+          editMessageId: editingMessageId ?? undefined,
+        },
+      )
+      handleCommandResult(result)
+    },
+    [
+      onSubmitPrompt,
+      agentMode,
+      handleCommandResult,
+      editingMessageId,
+    ],
+  )
 
   const totalMentionMatches = agentMatches.length + fileMatches.length
   const historyNavUpEnabled =
@@ -1096,6 +1847,7 @@ export const Chat = ({
       nextCtrlCWillExit,
       queuePaused,
       queuedCount,
+      editingMessageId,
     }),
     [
       inputMode,
@@ -1118,6 +1870,7 @@ export const Chat = ({
       nextCtrlCWillExit,
       queuePaused,
       queuedCount,
+      editingMessageId,
     ],
   )
 
@@ -1146,14 +1899,16 @@ export const Chat = ({
         useFeedbackStore.getState().setFeedbackCursor(0)
       },
       onClearInput: () =>
-        setInputValue({ text: '', cursorPosition: 0, lastEditDueToNav: false }),
+        editingMessageId
+          ? restoreEditDraft()
+          : setInputValue({
+              text: '',
+              cursorPosition: 0,
+              lastEditDueToNav: false,
+            }),
+      onCancelEdit: restoreEditDraft,
       onBackspaceExitMode: () => setInputMode('default'),
-      onInterruptStream: () => {
-        abortControllerRef.current?.abort()
-        if (queuedMessages.length > 0) {
-          pauseQueue()
-        }
-      },
+      onInterruptStream: () => interruptStreaming(abortControllerRef.current),
       onSlashMenuDown: () => setSlashSelectedIndex((prev) => prev + 1),
       onSlashMenuUp: () => setSlashSelectedIndex((prev) => prev - 1),
       onSlashMenuTab: () => {
@@ -1218,31 +1973,27 @@ export const Chat = ({
         if (mentionContext.startIndex < 0) return
 
         const trySelectAtIndex = (index: number): boolean => {
-          let replacement: string
-          if (index < agentMatches.length) {
-            const selected = agentMatches[index]
-            if (!selected) return false
-            replacement = `@${selected.id} `
-          } else {
-            const fileIndex = index - agentMatches.length
-            const selectedFile = fileMatches[fileIndex]
-            if (!selectedFile) return false
+          const resolved = resolveMentionReplacement(
+            index,
+            agentMatches,
+            fileMatches,
+            false,
+          )
+          if (!resolved) return false
+          if (resolved.selectedFile) {
             addPendingFileMention(
-              selectedFile.filePath,
-              selectedFile.isDirectory,
+              resolved.selectedFile.filePath,
+              resolved.selectedFile.isDirectory,
               getProjectRoot(),
             )
-            replacement = `@${selectedFile.filePath} `
           }
-          const before = inputValue.slice(0, mentionContext.startIndex)
-          const after = inputValue.slice(
-            mentionContext.startIndex + 1 + mentionContext.query.length,
+          const { text, cursorPosition } = buildMentionReplacement(
+            inputValue,
+            mentionContext.startIndex,
+            mentionContext.query,
+            resolved.replacement,
           )
-          setInputValue({
-            text: before + replacement + after,
-            cursorPosition: before.length + replacement.length,
-            lastEditDueToNav: false,
-          })
+          setInputValue({ text, cursorPosition, lastEditDueToNav: false })
           setAgentSelectedIndex(0)
           return true
         }
@@ -1254,38 +2005,27 @@ export const Chat = ({
         // Complete the word without executing - same as select for mentions
         if (mentionContext.startIndex < 0) return
 
-        let replacement: string
-        const index = agentSelectedIndex
-        if (index < agentMatches.length) {
-          const selected =
-            agentMatches.length > 0
-              ? agentMatches[index] || agentMatches[0]
-              : undefined
-          if (!selected) return
-          replacement = `@${selected.id} `
-        } else {
-          const fileIndex = index - agentMatches.length
-          const selectedFile =
-            fileMatches.length > 0
-              ? fileMatches[fileIndex] || fileMatches[0]
-              : undefined
-          if (!selectedFile) return
+        const resolved = resolveMentionReplacement(
+          agentSelectedIndex,
+          agentMatches,
+          fileMatches,
+          true,
+        )
+        if (!resolved) return
+        if (resolved.selectedFile) {
           addPendingFileMention(
-            selectedFile.filePath,
-            selectedFile.isDirectory,
+            resolved.selectedFile.filePath,
+            resolved.selectedFile.isDirectory,
             getProjectRoot(),
           )
-          replacement = `@${selectedFile.filePath} `
         }
-        const before = inputValue.slice(0, mentionContext.startIndex)
-        const after = inputValue.slice(
-          mentionContext.startIndex + 1 + mentionContext.query.length,
+        const { text, cursorPosition } = buildMentionReplacement(
+          inputValue,
+          mentionContext.startIndex,
+          mentionContext.query,
+          resolved.replacement,
         )
-        setInputValue({
-          text: before + replacement + after,
-          cursorPosition: before.length + replacement.length,
-          lastEditDueToNav: false,
-        })
+        setInputValue({ text, cursorPosition, lastEditDueToNav: false })
         setAgentSelectedIndex(0)
       },
       onOpenFileMenuWithTab: () => {
@@ -1311,7 +2051,7 @@ export const Chat = ({
         setInputFocused(true)
         inputRef.current?.focus()
       },
-      onClearQueue: clearQueue,
+      onClearQueue: cancelQueuedMessages,
       onExitAppWarning: () => handleCtrlC(),
       onExitApp: () => handleCtrlC(),
       onBashHistoryUp: navigateUp,
@@ -1369,6 +2109,9 @@ export const Chat = ({
       onScrollDown: scrollDown,
       onToggleAll: handleToggleAll,
       onToggleCommandPalette: () => setCommandPaletteOpen((prev) => !prev),
+      onOpenAgentActivity: openAgentActivity,
+      onOpenWorkspaceJobs: openWorkspaceJobs,
+      onOpenWorkspace: openWorkspace,
       onTogglePromptHistory: () => setPromptHistoryOpen((prev) => !prev),
     }),
     [
@@ -1376,8 +2119,7 @@ export const Chat = ({
       setFeedbackText,
       setInputValue,
       abortControllerRef,
-      queuedMessages.length,
-      pauseQueue,
+      interruptStreaming,
       setSlashSelectedIndex,
       slashMatches,
       slashSelectedIndex,
@@ -1401,12 +2143,17 @@ export const Chat = ({
       setInputFocused,
       inputRef,
       handleCtrlC,
-      clearQueue,
+      cancelQueuedMessages,
       scrollUp,
       scrollDown,
       handleToggleAll,
+      editingMessageId,
+      restoreEditDraft,
       handlePasteLongText,
       setPromptHistoryOpen,
+      openAgentActivity,
+      openWorkspaceJobs,
+      openWorkspace,
     ],
   )
 
@@ -1414,15 +2161,61 @@ export const Chat = ({
   useChatKeyboard({
     state: chatKeyboardState,
     handlers: chatKeyboardHandlers,
+    isDisabled: () =>
+      agentActivityOpenRef.current ||
+      modeMenuOpenRef.current ||
+      attachmentManagerOpenRef.current ||
+      conversationControls.activeRef.current ||
+      usePermissionsStore.getState().isOpen ||
+      inputRef.current?.hasFocus?.() === false ||
+      useOutputReaderStore.getState().request !== null,
     disabled:
+      modeMenuOpen ||
+      permissionsOpen ||
+      attachmentManagerOpen ||
+      conversationControls.active ||
+      readerRequest !== null ||
+      queueScreenOpen ||
       askUserState !== null ||
       reviewMode ||
       commandPaletteOpen ||
       promptHistoryOpen ||
       modelRoutePickerOpen ||
-      providerPickerOpen ||
+      providerFlowOpen ||
       planSessionPickerCommand !== null,
   })
+  useLayoutEffect(() => {
+    if (
+      (permissionsOpen ||
+        readerRequest ||
+        agentActivity ||
+        queueScreenOpen ||
+        attachmentManagerOpen ||
+        commandPaletteOpen ||
+        promptHistoryOpen ||
+        modelRoutePickerOpen ||
+        providerFlowOpen ||
+        askUserState ||
+        reviewMode ||
+        planSessionPickerCommand) &&
+      conversationControls.activeRef.current
+    )
+      conversationControls.leave(false)
+  }, [
+    permissionsOpen,
+    readerRequest,
+    agentActivity,
+    queueScreenOpen,
+    attachmentManagerOpen,
+    commandPaletteOpen,
+    promptHistoryOpen,
+    modelRoutePickerOpen,
+    providerFlowOpen,
+    askUserState,
+    reviewMode,
+    planSessionPickerCommand,
+    conversationControls.leave,
+  ])
 
   // Sync message block context to zustand store for child components
   const setMessageBlockContext = useMessageBlockStore(
@@ -1431,6 +2224,11 @@ export const Chat = ({
   const setMessageBlockCallbacks = useMessageBlockStore(
     (state) => state.setCallbacks,
   )
+  useEffect(() => {
+    useMessageBlockStore
+      .getState()
+      .pruneViews(messages.map((message) => message.id))
+  }, [messages])
 
   // Update context when values change - useLayoutEffect ensures synchronous updates
   // to prevent message loss during rapid streaming (race condition fix)
@@ -1492,30 +2290,59 @@ export const Chat = ({
     fileMatchCount: fileSuggestionItems.length,
   })
 
-  const inputLayoutMetrics = useMemo(() => {
-    // In bash mode, layout is based on the actual input (no ! prefix needed)
-    const text = inputValue ?? ''
-    const layoutContent = text.length > 0 ? text : ' '
-    const safeCursor = Math.max(
-      0,
-      Math.min(cursorPosition, layoutContent.length),
-    )
-    const cursorProbe =
-      safeCursor >= layoutContent.length
-        ? layoutContent
-        : layoutContent.slice(0, safeCursor)
-    const cols = Math.max(1, inputWidth)
-    return computeInputLayoutMetrics({
-      layoutContent,
-      cursorProbe,
-      cols,
-      maxHeight: Math.floor(terminalHeight / 2),
-    })
-  }, [inputValue, cursorPosition, inputWidth, terminalHeight])
-  const isMultilineInput = inputLayoutMetrics.heightLines > 1
+  const { metrics: inputLayoutMetrics, measurementKey: inputMeasurementKey } =
+    useMemo(() => {
+      const text = inputValue ?? ''
+      const contentFit = inputContentFit(text, cursorPosition, inputFocused)
+      // Measure at the columns the text actually wraps at. MultilineInput draws
+      // inside its own 1-column horizontal wrapper padding, so measuring at the
+      // outer inputWidth here would count fewer rows than the box renders — and
+      // that disagreement is what let a wrapped value still be treated as
+      // single-line (centered) while the box needed several rows.
+      //
+      // `inputWrapColumns` is the ONE definition of that subtraction: the box
+      // derives the columns it checks the forwarded key against from the same
+      // helper, so the two cannot drift by a column and the row count computed
+      // here is exactly the one the box would compute — that equality is what
+      // lets the box reuse this measurement instead of re-wrapping the same
+      // value on every keystroke.
+      const cols = inputWrapColumns(inputWidth)
+      return {
+        metrics: computeInputLayoutMetrics({
+          layoutContent: text,
+          cursorOffset: cursorPosition,
+          contentFit,
+          cols,
+          // UNCAPPLED row measurement. The forwarded `totalLines` is a PRE-CLAMP row
+          // fact: chat-input-bar forwards it to two MultilineInput mounts that are
+          // given different `maxHeight`s, and each box derives its own height AND
+          // its own `isScrollable` by comparing that row count against the cap it
+          // actually draws with. Measuring to a cap here would saturate the count at
+          // this caller's cap, and a box with a taller cap would then be told the
+          // content fits on a frame where it must scroll. This caller's own
+          // centering decision is clamped separately below.
+          maxHeight: Number.MAX_SAFE_INTEGER,
+        }),
+        // Supplied to the box as the identity of the measurement: a producer-side
+        // key over the same raw value and columns the box derives its own key
+        // from. The box trusts the forwarded count only while the two keys
+        // match, which is what turns a stale or wrong-width count into one extra
+        // local wrap pass instead of a mis-sized box.
+        measurementKey: multilineInputMeasurementKey(text, cols, contentFit),
+      }
+    }, [inputValue, cursorPosition, inputWidth, inputFocused])
+  // The screen still owns a ceiling for its own layout decision ("is the input
+  // taller than the box I give it"), applied to the uncapped row fact rather
+  // than baked into the measurement the box consumes.
+  const inputHeightCap = Math.floor(terminalHeight / 2)
+  const inputHeightLines = Math.min(
+    inputLayoutMetrics.heightLines,
+    Math.max(1, inputHeightCap),
+  )
+  const isMultilineInput = inputLayoutMetrics.totalLines > 1
   const shouldCenterInputVertically = !hasSuggestionMenu && !isMultilineInput
   const statusIndicatorState = getStatusIndicatorState({
-    statusMessage,
+    statusMessage: null,
     streamStatus,
     nextCtrlCWillExit,
     isConnected,
@@ -1525,7 +2352,8 @@ export const Chat = ({
     isAskUserActive: askUserState !== null,
     activeAgentTypes,
   })
-  const hasStatusIndicatorContent = statusIndicatorState.kind !== 'idle'
+  const hasStatusIndicatorContent =
+    statusIndicatorState.kind !== 'idle' || Boolean(statusMessage)
 
   const inputBoxTitle = useMemo(() => {
     const segments: string[] = []
@@ -1546,45 +2374,41 @@ export const Chat = ({
   const shouldShowStatusLine =
     !feedbackMode &&
     (hasStatusIndicatorContent ||
+      hasUnreadCoordination ||
       shouldShowQueuePreview ||
       shouldForceStatusLineForIndex(indexStatus) ||
       !isAtBottom)
+  // The attached server owns its routing and checkout; don't show local
+  // configuration as if it described that remote session.
+  const showComposerContext = !attachedBackend && !feedbackMode && !reviewMode && terminalHeight >= 8
+  useEffect(() => {
+    const keys = conversationUpdateKeys(messages)
+    const observed = observedUpdates.current
+    const unseen = observed
+      ? [...keys].filter((key) => !observed.has(key)).length
+      : 0
+    observedUpdates.current = keys
+    if (isAtBottom && !readerRequest && !queueScreenOpen && !agentActivity)
+      setUnreadUpdates(0)
+    else if (unseen) setUnreadUpdates((previous) => previous + unseen)
+  }, [messages, isAtBottom, readerRequest, queueScreenOpen, agentActivity])
 
   const handleCloseModelRoutePicker = useCallback(() => {
     setModelRoutePickerOpen(false)
     setInputFocused(true)
   }, [setInputFocused])
 
-  const handleProviderPickerSelect = useCallback(
-    async (selection: ProviderPickerSelection) => {
+  const handleProviderPickerSelect = useCallback((selection: ProviderPickerSelection) => {
+    if (selection.type === 'cancel') {
       setProviderPickerOpen(false)
       setInputFocused(true)
-
-      if (selection.type === 'cancel') return
-
-      let message: string
-      try {
-        if (selection.type === 'preset') {
-          message = setupOpenbuffProviderFromArgs(selection.preset)
-        } else if (selection.type === 'connect-codex') {
-          const setupMessage = setupOpenbuffProviderFromArgs('codex')
-          const connectResult =
-            await handleOpenbuffProviderCommand('connect codex')
-          message = `${setupMessage}\n\n${connectResult.message}`
-          if (connectResult.connectCodex) {
-            setInputMode('connect:chatgpt')
-          }
-        } else {
-          message = addCustomOpenbuffProvider(selection.provider)
-        }
-      } catch (error) {
-        message = error instanceof Error ? error.message : String(error)
-      }
-
-      setMessages((prev) => [...prev, getSystemMessage(message)])
-    },
-    [setInputFocused, setInputMode, setMessages],
-  )
+    } else if (selection.type === 'custom') {
+      setProviderSetup({ draft: buildCustomProviderSetupDraft(selection.provider) })
+      setProviderPickerOpen(false)
+    } else if (selection.type === 'preset' || selection.type === 'connect-codex') {
+      beginPresetSetup(selection.type === 'preset' ? selection.preset : 'codex')
+    }
+  }, [beginPresetSetup, setInputFocused])
 
   const handlePlanSessionPickerCancel = useCallback(() => {
     setPlanSessionPickerCommand(null)
@@ -1599,15 +2423,11 @@ export const Chat = ({
       setPlanSessionPickerCommand(null)
       setInputFocused(true)
 
-      // Picker-driven resume previously submitted with the mode captured when
-      // the picker opened. Switch first so both the visible persistent toggle
-      // and command routing enter EXECUTE_PLAN immediately.
-      const submitMode = command === 'resume-plan' ? 'EXECUTE_PLAN' : agentMode
-      if (command === 'resume-plan') {
-        setAgentMode('EXECUTE_PLAN')
-      }
-
-      onSubmitPrompt(`/${command} ${sessionDir}`, submitMode)
+      // The registry switches mode only after the prompt passes preflight.
+      // A picker selection is an action, not ownership of a newer draft.
+      onSubmitPrompt(`/${command} ${sessionDir}`, agentMode, {
+        preserveInputValue: true,
+      })
         .then((result) => handleCommandResult(result))
         .catch((error) => {
           logger.error(
@@ -1624,23 +2444,78 @@ export const Chat = ({
       setInputFocused,
       onSubmitPrompt,
       agentMode,
-      setAgentMode,
       handleCommandResult,
     ],
   )
 
-  // Model route picker is a full-screen overlay — skip rendering chat UI
-  // to avoid keyboard event conflicts.
-  if (modelRoutePickerOpen) {
+  if (sessionRestore) {
     return (
-      <ModelRoutePicker
-        onClose={handleCloseModelRoutePicker}
-        onConfigUpdated={() => {
-          // Keep picker open after a config write so the user can edit
-          // more routes. Status is shown inside the picker.
+      <SessionRestoreScreen
+        state={sessionRestore}
+        onRetry={retryRestore}
+        onCancel={cancelRestore}
+      />
+    )
+  }
+
+  if (permissionsOpen) {
+    return (
+      <PermissionsScreen
+        onClose={() => usePermissionsStore.getState().close()}
+        onApplied={(message) => {
+          setMessages((previous) => [...previous, getSystemMessage(message)])
+          usePermissionsStore.getState().close()
+          setTimeout(() => scrollToLatest(), 0)
         }}
       />
     )
+  }
+
+  if (inputMode === 'connect:chatgpt' && !attachedBackend) {
+    return <ChatGptConnectBanner
+      onClose={() => { setCodexSetupScope(undefined); setInputFocused(true) }}
+      onConfigure={() => {
+        try { setProviderSetup({ draft: buildPresetSetupDraft('codex'), scope: codexSetupScope }) }
+        catch (error) {
+          setMessages((prev) => [...prev, getSystemMessage(error instanceof Error ? error.message : 'Codex setup could not be opened.')])
+        }
+        setCodexSetupScope(undefined)
+        setInputMode('default')
+        setInputFocused(true)
+      }}
+    />
+  }
+  if (providerEdit && !attachedBackend) {
+    return <ProviderEditScreen
+      intent={providerEdit.intent}
+      preferredScope={providerEdit.scope}
+      onBack={() => { setProviderEdit(null); setInputFocused(true) }}
+      onApplied={(outcome) => {
+        setProviderEdit(null)
+        setProviderSetup(null)
+        setInputFocused(true)
+        setMessages((prev) => [...prev, getSystemMessage(describeProviderEditOutcome(outcome))])
+      }}
+    />
+  }
+  if (providerSetup && !attachedBackend) {
+    return <ProviderSetupModelScreen
+      draft={providerSetup.draft}
+      currentModel={displayModelId(loadProviderConfigSync().config.defaultModel)}
+      onBack={() => { setProviderSetup(null); setProviderPickerOpen(true) }}
+      onSelect={(intent) => setProviderEdit({ intent, scope: providerSetup.scope })}
+    />
+  }
+
+  // The model route picker owns keyboard focus while open.
+  if (modelRoutePickerOpen && !attachedBackend) {
+    return <ModelRoutePicker
+      onClose={handleCloseModelRoutePicker}
+      onOpenProviderSetup={() => {
+        setModelRoutePickerOpen(false)
+        setProviderPickerOpen(true)
+      }}
+    />
   }
 
   if (commandPaletteOpen) {
@@ -1648,10 +2523,111 @@ export const Chat = ({
       <CommandPaletteScreen
         slashCommands={filteredSlashCommands}
         fileTree={fileTree}
+        fileInventoryState={fileInventoryState}
+        actions={[
+          {
+            id: 'attachments',
+            label: 'Attachments',
+            description: 'Inspect, retry and recover composer attachments',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              attachmentManagerOpenRef.current = true
+              setAttachmentManagerOpen(true)
+            },
+          },
+          {
+            id: 'activity',
+            label: 'Activity',
+            description: 'Switch agents, inspect live output, and send guidance (F8)',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              openAgentActivity()
+            },
+          },
+          {
+            id: 'changes',
+            label: 'Changes',
+            description: 'Browse captured files, hunks and mutation receipts',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              useOutputReaderStore
+                .getState()
+                .open({ kindFilter: ['diff', 'receipt'] })
+            },
+          },
+          {
+            id: 'session-details',
+            label: 'Session details',
+            description:
+              'Inspect configured routing, context and source health',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              useOutputReaderStore.getState().open({
+                document: createJsonDocument(
+                  'session-details',
+                  'Session details · captured now',
+                  {
+                    capturedAt: new Date().toISOString(),
+                    workspace: getProjectRoot(),
+                    selectedMode: agentMode,
+                    configuredModelForSelectedMode: modelName ?? 'Not resolved',
+                    run: statusIndicatorState.kind,
+                    context: contextWindowUsage ?? 'Not reported',
+                    compaction: compactionNotice ?? 'Not reported',
+                    sessionCostCents,
+                    index: indexStatus ?? 'No source status reported',
+                    freshness:
+                      'This is a retained UI snapshot; reopen Session details to refresh it.',
+                  },
+                ),
+              })
+            },
+          },
+          {
+            id: 'work-queue',
+            label: 'Work queue',
+            description: 'Inspect, edit, reorder and recover queued prompts',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              pauseQueue()
+              setQueueScreenOpen(true)
+            },
+          },
+          {
+            id: 'browse-output',
+            label: 'Browse output',
+            description: 'Inspect captured text, logs and tool results',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              useOutputReaderStore.getState().open()
+            },
+          },
+          {
+            id: 'find-conversation',
+            label: 'Find in conversation',
+            description: 'Search retained collapsed and offscreen output',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              useOutputReaderStore.getState().open({ findConversation: true })
+            },
+          },
+        ]}
         onClose={() => setCommandPaletteOpen(false)}
+        onInsertText={(text) => {
+          setInputValue((previous) => ({
+            text:
+              previous.text.slice(0, previous.cursorPosition) +
+              text +
+              previous.text.slice(previous.cursorPosition),
+            cursorPosition: previous.cursorPosition + text.length,
+            lastEditDueToNav: false,
+          }))
+          setInputFocused(true)
+        }}
         onExecuteCommand={async (commandString) => {
           setCommandPaletteOpen(false)
-          const result = await onSubmitPrompt(commandString, agentMode)
+          const preserveInputValue = /^\/(setup|provider|models)(?:\s|$)/i.test(commandString)
+          const result = await onSubmitPrompt(commandString, agentMode, { preserveInputValue })
           handleCommandResult(result)
         }}
         onSelectFile={(filePath, isDirectory) => {
@@ -1692,7 +2668,7 @@ export const Chat = ({
     )
   }
 
-  if (providerPickerOpen) {
+  if (providerPickerOpen && !attachedBackend) {
     return <ProviderPickerScreen onSelect={handleProviderPickerSelect} />
   }
 
@@ -1712,23 +2688,48 @@ export const Chat = ({
         flexDirection: 'column',
         gap: 0,
         flexGrow: 1,
+        minHeight: 0,
       }}
     >
+      {/* D47 Stage 1: OpenTUI 0.5's native stickyScroll/stickyStart is
+          deliberately NOT enabled here. With stickyScroll live, OpenTUI's
+          native code re-pins scrollTop to the bottom on every content
+          growth, so it would be a SECOND independent writer of scrollTop on
+          this scrollbox alongside use-scroll-management's auto-scroll
+          effect — two writers with no evidence they cooperate (e.g. a user
+          scrolling up during streaming: native stickyScroll re-pins on the
+          next content growth while the JS effect may also force
+          scrollTop = maxScroll, fighting the user's scroll intent or
+          resurrecting auto-follow after they deliberately scrolled away).
+          use-scroll-management remains the single validated scrollTop
+          writer: its auto-scroll effect follows new content only while the
+          user is at/near the bottom (autoScrollEnabledRef), and
+          scrollUp/scrollDown/scrollToLatest stay available for keyboard
+          paging and the jump-to-latest control. */}
       <scrollbox
         ref={scrollRef as React.Ref<ScrollBoxRenderable>}
-        stickyScroll
-        stickyStart="bottom"
         scrollX={false}
         scrollbarOptions={{ visible: false }}
         verticalScrollbarOptions={{
-          visible: !isStreaming && !isWaitingForResponse && hasOverflow,
+          // Visibility depends only on hasOverflow: the scrollbar track is a
+          // layout SIBLING of the message content column, so toggling
+          // visibility with streaming state would shift the message wrap
+          // width on every agent-response start AND end while availableWidth
+          // (terminal-derived) stays fixed — silently staling every
+          // width-tagged measured height exactly when a response completes.
+          // Keeping the track in layout whenever content overflows keeps the
+          // content width stable for those measurements.
+          visible: hasOverflow,
           trackOptions: { width: 1 },
         }}
         {...appliedScrollboxProps}
         style={{
           flexGrow: 1,
+          minHeight: 0,
           rootOptions: {
             flexGrow: 1,
+            flexShrink: 1,
+            minHeight: 0,
             padding: 0,
             gap: 0,
             flexDirection: 'row',
@@ -1753,27 +2754,39 @@ export const Chat = ({
           },
         }}
       >
-        <TopBanner gitRoot={gitRoot} onSwitchToGitRoot={onSwitchToGitRoot} />
-
-        {headerContent}
-        {hiddenMessageCount > 0 && (
-          <LoadPreviousButton
-            hiddenCount={hiddenMessageCount}
-            onLoadMore={handleLoadPreviousMessages}
-          />
-        )}
-        {visibleTopLevelMessages.map((message, idx) => {
-          const isLast = idx === visibleTopLevelMessages.length - 1
-          return (
-            <MessageWithAgents
-              key={message.id}
-              message={message}
-              depth={0}
-              isLastMessage={isLast}
-              availableWidth={messageAvailableWidth}
+        <box
+          ref={transcriptHeaderRef}
+          style={{ flexDirection: 'column', flexShrink: 0, width: '100%' }}
+        >
+          <TopBanner gitRoot={gitRoot} onSwitchToGitRoot={onSwitchToGitRoot} />
+          {headerContent}
+          {hiddenMessageCount > 0 && (
+            <LoadPreviousButton
+              hiddenCount={hiddenMessageCount}
+              onLoadMore={handleLoadPreviousMessages}
             />
-          )
-        })}
+          )}
+        </box>
+        {/* P1-T10: viewport-windowed message list. Only the messages
+            intersecting the current scroll viewport (plus a small overscan)
+            mount real MessageWithAgents components; off-screen messages
+            collapse into fixed spacer boxes that preserve total scroll height
+            and scroll position. Keys stay on the message ids so per-message
+            state survives the window moving as the user scrolls. The scroll
+            subscription is confined to MessageListWindow so scrolling does not
+            re-render the rest of the chat screen. */}
+        <MessageListWindow
+          messages={visibleTopLevelMessages}
+          scrollRef={scrollRef}
+          availableWidth={messageAvailableWidth}
+          hasLoadPrevious={hiddenMessageCount > 0}
+          headerRef={transcriptHeaderRef}
+          scrollTarget={transcriptTarget}
+          scrollIntentRef={scrollIntentRef}
+          adjustScrollTop={adjustScrollTop}
+          isAtBottomNow={isAtBottomNow}
+          scrollToLatest={scrollToLatest}
+        />
         {/* Pending bash messages as ghost messages (only show those not already in history) */}
         {pendingBashMessages
           .filter((msg) => !msg.addedToHistory)
@@ -1788,22 +2801,51 @@ export const Chat = ({
           backgroundColor: 'transparent',
         }}
       >
+        {editingMessageId && (
+          <box flexDirection="row" gap={1}>
+            <text fg={theme.secondary}>
+              Editing earlier prompt · forks conversation
+            </text>
+            <Button onClick={restoreEditDraft}>
+              <text fg={theme.foreground}>Cancel (Esc)</text>
+            </Button>
+          </box>
+        )}
         {shouldShowStatusLine && (
           <StatusBar
             timerStartTime={timerStartTime}
             isAtBottom={isAtBottom}
-            scrollToLatest={scrollToLatest}
+            unreadUpdates={unreadUpdates}
+            scrollToLatest={() => {
+              if (conversationControls.activeRef.current)
+                conversationControls.leave()
+              scrollToLatest()
+            }}
             statusIndicatorState={statusIndicatorState}
+            notice={statusMessage}
+            runActive={isStreaming || isChainInProgressRef.current}
             contextWindowUsage={contextWindowUsage}
             compactionNotice={compactionNotice}
             sessionCostCents={sessionCostCents}
-            modelName={modelName}
+            modelName={showComposerContext ? null : modelName}
             diffStats={diffStats}
             indexStatus={indexStatus}
             onStop={chatKeyboardHandlers.onInterruptStream}
+            onAgentActivity={askUserState ? undefined : openAgentActivity}
+            unreadCoordination={hasUnreadCoordination}
           />
         )}
 
+        {/* Keep the active checklist outside the transcript's scrollbox. */}
+        {!reviewMode && !feedbackMode && terminalHeight >= 8 && (
+          <PinnedTodos
+            list={activeTodoList}
+            width={terminalWidth}
+            compact={
+              isCompactHeight || hasSuggestionMenu || inputHeightLines > 4
+            }
+          />
+        )}
         {reviewMode ? (
           <ReviewScreen
             onSelectOption={handleReviewOptionSelect}
@@ -1822,6 +2864,12 @@ export const Chat = ({
             agentMode={agentMode}
             toggleAgentMode={toggleAgentMode}
             setAgentMode={setAgentMode}
+            onAgentModeMenuOpenChange={(open) => {
+              modeMenuOpenRef.current = open
+              setModeMenuOpen(open)
+              setInputFocused(!open)
+              if (!open) inputRef.current?.focus()
+            }}
             hasSlashSuggestions={hasSlashSuggestions}
             hasMentionSuggestions={hasMentionSuggestions}
             hasSuggestionMenu={hasSuggestionMenu}
@@ -1841,15 +2889,40 @@ export const Chat = ({
             terminalHeight={terminalHeight}
             separatorWidth={separatorWidth}
             shouldCenterInputVertically={shouldCenterInputVertically}
-            inputBoxTitle={inputBoxTitle}
+            inputBoxTitle={managedLead ? 'Lead conversation' : inputBoxTitle}
             isCompactHeight={isCompactHeight}
             isNarrowWidth={isNarrowWidth}
+            inputWidth={inputWidth}
+            inputMinHeight={1}
+            inputTotalLines={inputLayoutMetrics.totalLines}
+            inputMeasurementKey={inputMeasurementKey}
+            inputInputCap={inputHeightLines}
+            inputGutterEnabled={inputLayoutMetrics.gutterEnabled}
             feedbackMode={feedbackMode}
             handleExitFeedback={handleExitFeedback}
             publishMode={publishMode}
             handleExitPublish={handleExitPublish}
             handlePublish={handlePublish}
             handleSubmit={handleSubmit}
+            onManageAttachments={() => {
+              attachmentManagerOpenRef.current = true
+              setAttachmentManagerOpen(true)
+            }}
+            pasteEnabled={
+              !agentActivity &&
+              !readerRequest &&
+              !queueScreenOpen &&
+              !modeMenuOpen &&
+              !attachmentManagerOpen
+            }
+            isInputActive={() =>
+              !agentActivityOpenRef.current &&
+              !modeMenuOpenRef.current &&
+              !attachmentManagerOpenRef.current &&
+              !conversationControls.activeRef.current &&
+              useOutputReaderStore.getState().request === null &&
+              !queueScreenOpen
+            }
             onPaste={createPasteHandler({
               text: inputValue,
               cursorPosition,
@@ -1864,7 +2937,211 @@ export const Chat = ({
             fileTree={fileTree}
           />
         )}
+        {showComposerContext && (
+          <ComposerContext
+            width={terminalWidth}
+            compact={isCompactHeight}
+            model={composerModel?.model ?? null}
+            provider={composerModel?.provider ?? null}
+            effort={composerModel?.effort ?? null}
+            branch={composerGit?.branch ?? null}
+            worktree={composerGit?.worktree ?? null}
+            remoteRepo={composerGit?.remoteRepo ?? null}
+            usage={composerUsage}
+            onSetup={setupNeeded && !askUserState && inputMode === 'default' && !agentActivity && !readerRequest && !queueScreenOpen && !attachmentManagerOpen ? () => setProviderPickerOpen(true) : undefined}
+            onDismissSetup={() => dismissSetupNotice(true)}
+          />
+        )}
       </box>
+      {agentActivity && !askUserState && !permissionsOpen && (
+        <box
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: 100,
+            backgroundColor: theme.surface,
+          }}
+        >
+          {activityDestination === 'workspace' ? (
+            <WorkspaceScreen
+              key={workspaceViewScope}
+              scope={workspaceViewScope}
+              projectLabel={workspaceRoot}
+              rows={projectWorkspaceSessions({
+                current: { id: activityChatId, attached: attachedBackend, ...(managedLead && { title: 'Lead conversation' }),
+                  active: isStreaming || isChainInProgressRef.current || activityRows.some((row) => row.status === 'Running' || row.status === 'Starting'),
+                  stopping: streamStatus === 'cancelling', waitingForInput: !!askUserState || permissionsOpen,
+                  blocked: !isStreaming && !isChainInProgressRef.current && workspaceAcceptance === 'rejected', termination: workspaceRunOutcome,
+                  checkpoint: workspaceCheckpoint,
+                },
+                saved: workspaceScope && workspaceSaved?.scope === workspaceScope ? workspaceSaved.rows : undefined,
+                peers: workspaceScope ? coordination.snapshot?.peers : undefined,
+                peerPresenceStale: !!coordination.error,
+              })}
+              historyNotice={!workspaceScope ? 'Worktree identity is unavailable.' : attachedBackend ? 'Attached history is not opened from the local index.' : workspaceSaved?.notice}
+              inboxNotice={coordination.error && coordination.snapshot ? (attachedBackend ? 'Linked presence is last seen; reattach to refresh.' : 'Linked presence is last seen; inbox is reconnecting.') : undefined}
+              unread={coordination.snapshot?.inbox.filter((item) => !item.read).length ?? 0}
+              sessionSwitchBlocked={workspaceSwitchBlocked()}
+              recoveryNotice={workspaceRecoveryNotice}
+              onRecoverSession={attachedBackend ? recoverFromWorkspace : undefined}
+              onClose={closeAgentActivity}
+              onActivity={() => drillFromWorkspace('activity')}
+              onJobs={() => drillFromWorkspace('jobs')}
+              onCoordination={(id) => drillFromWorkspace('coordination', id)}
+              onSelectSession={resumeFromWorkspace}
+              onManagedWorkers={!attachedBackend ? openManagedWorkers : undefined}
+            />
+          ) : activityDestination === 'managed' ? (
+            <ManagedWorkersScreen
+              key={activityScope}
+              available={!!managed}
+              agentIds={managed?.scope.host.agentIds ?? []}
+              grants={managed?.grants ?? []}
+              workers={managed?.workers ?? []}
+              onClose={closeWorkspaceDestination}
+              onGrant={workerGrant}
+              onDelegate={workerDelegate}
+              onGrantControl={workerGrantControl}
+              onCancel={(id) => withManaged(({ host }, lead) => host.cancel(lead, id) ? 'Cancellation requested.' : 'The exact live worker is unavailable.')}
+              onSteer={(id, message) => withManaged(({ host }, lead) => host.steer(lead, id, message).status === 'queued' ? 'Guidance queued.' : 'The exact live worker is unavailable.')}
+            />
+          ) : activityDestination === 'coordination' ? (
+            <CoordinationPanel coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
+              rows={activityRows} initialPeerId={workspacePeer} onClose={closeWorkspaceDestination} />
+          ) : activityDestination === 'jobs' ? (
+            <WorkspaceJobsScreen key={jobsRoot ?? 'unavailable'} {...workspaceJobs} onClose={closeWorkspaceDestination} />
+          ) : <AgentActivityScreen
+            key={activityScope}
+            rows={activityRows.length ? activityRows : projectAgentActivity(undefined, false)}
+            omittedActors={attachedBackend && servedActivity.omittedActors}
+            selectedKey={activitySelection?.scope === activityScope ? activitySelection.key : workspaceNavigation.selection(activityScope)}
+            onSelectionChange={(key) => {
+              workspaceNavigation.select(activityScope, key)
+              setActivitySelection({ scope: activityScope, key })
+            }}
+            connection={attachedBackend ? servedActivity.connection : undefined}
+            onRetry={attachedBackend ? servedActivity.retry : undefined}
+            onClose={closeWorkspaceDestination}
+            canSteer={attachedBackend ? servedActivity.canSteer : canSteerRun}
+            onSteer={attachedBackend ? servedActivity.steer : steerRun}
+            drafts={activityDrafts}
+            setDrafts={setActivityDrafts}
+            canRetainDraft={() => workspaceNavigation.canRetainActivityDraft(activityScope)}
+            coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
+          />}
+        </box>
+      )}
+      {readerRequest && (
+        <box
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: 100,
+            backgroundColor: theme.surface,
+          }}
+        >
+          <OutputReaderScreen
+            messages={messages}
+            documentId={readerRequest.documentId}
+            initialDocument={readerRequest.document}
+            findConversation={readerRequest.findConversation}
+            kindFilter={readerRequest.kindFilter}
+            onReturnToMessage={(messageId) => {
+              const rootId = revealMessage(messageId)
+              if (!rootId) return
+              setTranscriptTarget({ messageId: rootId, token: Date.now() })
+              useOutputReaderStore.getState().close()
+            }}
+            onClose={() => useOutputReaderStore.getState().close()}
+          />
+        </box>
+      )}
+      {attachmentManagerOpen && (
+        <box
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: 100,
+            backgroundColor: theme.surface,
+          }}
+        >
+          <AttachmentRecoveryScreen
+            onClose={() => {
+              attachmentManagerOpenRef.current = false
+              setAttachmentManagerOpen(false)
+            }}
+          />
+        </box>
+      )}
+      {queueScreenOpen && (
+        <box
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: 100,
+            backgroundColor: theme.surface,
+          }}
+        >
+          <QueueScreen
+            queuedMessages={queuedMessages}
+            queuePaused={queuePaused}
+            queueError={queueError}
+            queueAttachmentNotice={queueAttachmentNotice}
+            hasQueuedAttachmentReads={hasQueuedAttachmentReads}
+            attachmentRemovalCount={attachmentRemovalCount}
+            getQueuedAttachmentRevision={getQueuedAttachmentRevision}
+            updateQueuedAttachment={updateQueuedAttachment}
+            cancelQueuedAttachmentRetry={cancelQueuedAttachmentRetry}
+            removeQueuedAttachment={removeQueuedAttachment}
+            undoQueuedAttachmentRemoval={undoQueuedAttachmentRemoval}
+            retryAttachment={(_id, attachment, signal) =>
+              retryPendingAttachment(
+                attachment,
+                ('sourceRoot' in attachment
+                  ? attachment.sourceRoot
+                  : undefined) ?? getProjectRoot(),
+                signal,
+              )
+            }
+            queueRemovalCount={queueRemovalCount}
+            cancelQueuedMessages={cancelQueuedMessages}
+            updateQueuedMessage={updateQueuedMessage}
+            removeQueuedMessage={removeQueuedMessage}
+            moveQueuedMessage={moveQueuedMessage}
+            undoQueueRemoval={undoQueueRemoval}
+            pauseQueue={pauseQueue}
+            resumeQueue={resumeQueue}
+            onClose={() => setQueueScreenOpen(false)}
+            onRestore={(message) => {
+              const store = useChatStore.getState()
+              if (store.inputValue.trim() || store.pendingAttachments.length)
+                return false
+              store.setInputValue({
+                text: message.content,
+                cursorPosition: message.content.length,
+                lastEditDueToNav: false,
+              })
+              store.setAgentMode(message.agentMode)
+              useChatStore.setState({
+                pendingAttachments: [...message.attachments],
+              })
+              return true
+            }}
+          />
+        </box>
+      )}
     </box>
   )
 }

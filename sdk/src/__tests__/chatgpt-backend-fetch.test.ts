@@ -19,8 +19,7 @@ async function runSseThroughTransform(
   return text
     .split('\n\n')
     .filter(
-      (line) =>
-        line.startsWith('data: ') && line.trim() !== 'data: [DONE]',
+      (line) => line.startsWith('data: ') && line.trim() !== 'data: [DONE]',
     )
     .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>)
 }
@@ -30,9 +29,11 @@ function accumulateToolArgs(
 ): Map<number, string> {
   const accumulated = new Map<number, string>()
   for (const chunk of chunks) {
-    const delta = (chunk.choices as
-      | Array<{ index: number; delta?: Record<string, unknown> }>
-      | undefined)?.[0]?.delta
+    const delta = (
+      chunk.choices as
+        | Array<{ index: number; delta?: Record<string, unknown> }>
+        | undefined
+    )?.[0]?.delta
     const toolCalls = delta?.tool_calls as
       | Array<{ index: number; function?: { arguments?: string } }>
       | undefined
@@ -148,7 +149,7 @@ describe('chatgpt backend SSE transform - tool-call argument reassembly', () => 
     expect(accumulated.get(0)).toBe('{"a":1,"b":2}')
   })
 
-  test('divergent done args do not append corrupted input; streamed prefix is kept', async () => {
+  test('divergent done args replace streamed draft arguments', async () => {
     suppressDebug()
     const chunks = await runSseThroughTransform([
       functionCallAddedEvent(),
@@ -160,7 +161,7 @@ describe('chatgpt backend SSE transform - tool-call argument reassembly', () => 
     ])
 
     const accumulated = accumulateToolArgs(chunks)
-    expect(accumulated.get(0)).toBe('{"a":1,')
+    expect(accumulated.get(0)).toBe('{"a":9,"b":2}')
   })
 
   test('output_item.done extends the streamed accumulation with only the tail', async () => {
@@ -194,9 +195,9 @@ describe('chatgpt backend SSE transform - tool-call argument reassembly', () => 
     ])
 
     const finishChunk = chunks.find((chunk) => {
-      const choice = (chunk.choices as
-        | Array<{ finish_reason?: string }>
-        | undefined)?.[0]
+      const choice = (
+        chunk.choices as Array<{ finish_reason?: string }> | undefined
+      )?.[0]
       return choice?.finish_reason === 'tool_calls'
     })
     expect(finishChunk).toBeDefined()

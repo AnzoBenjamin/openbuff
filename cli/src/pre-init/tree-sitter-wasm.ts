@@ -39,7 +39,13 @@ const candidates = (
   .map((p) => (isAbsolute(p) ? p : resolve(p)))
   .map((p) => join(dirname(p), 'tree-sitter.wasm'))
 
-const siblingPath = candidates.find((p) => existsSync(p))
+// A manifested release owns its asset set even if the parser runtime is
+// missing. The legacy layout, which has no manifest, is anchored by the WASM.
+const packagedPath = candidates.find((p) =>
+  existsSync(join(dirname(p), 'tree-sitter-manifest.json')),
+)
+const siblingPath = packagedPath ?? candidates.find((p) => existsSync(p))
+const hasSiblingWasm = !!siblingPath && (!packagedPath || existsSync(siblingPath))
 
 // Pre-init diagnostic — only fires when --smoke-tree-sitter is set so we
 // don't spam every run. We need to see what argv[0] / execPath looked
@@ -60,28 +66,52 @@ if (siblingPath) {
   // is. The locateFile callback there will hand this path to
   // emscripten, which fs.readFile's it.
   process.env.CODEBUFF_TREE_SITTER_WASM_PATH = siblingPath
-  process.env.CODEBUFF_WASM_DIR = dirname(siblingPath)
+  const override = process.env.CODEBUFF_WASM_DIR
+  if (!override || !isAbsolute(override) || override.includes('..')) {
+    process.env.CODEBUFF_WASM_DIR = dirname(siblingPath)
+  }
 
-  // Also publish on globalThis so the smoke handler in index.tsx can
-  // read it without touching process.env (which is gated by the env
-  // architecture check outside the allowlisted pre-init files).
-  ;(
-    globalThis as { __CODEBUFF_TREE_SITTER_WASM_PATH__?: string }
-  ).__CODEBUFF_TREE_SITTER_WASM_PATH__ = siblingPath
+  // Also publish on globalThis for the parser resolver and smoke command.
+  const assets = globalThis as {
+    __CODEBUFF_TREE_SITTER_WASM_PATH__?: string
+    __OPENBUFF_PACKAGED_CLI_ASSET_DIR__?: string
+  }
+  assets.__CODEBUFF_TREE_SITTER_WASM_PATH__ = siblingPath
+  if (packagedPath) assets.__OPENBUFF_PACKAGED_CLI_ASSET_DIR__ = dirname(packagedPath)
+}
 
-  // Also try the synchronous-bytes path: hand the bytes straight to
-  // Parser.init({ wasmBinary }) so the SDK doesn't need to round-trip
-  // through emscripten's path resolution. Both channels feed the same
-  // tree-sitter init; whichever one trips first wins.
+/**
+ * Read + publish the sibling tree-sitter.wasm bytes.
+ *
+ * Memoized so the bytes are read at most once per process; the bytes are
+ * handed straight to Parser.init({ wasmBinary }) so the SDK doesn't need to
+ * round-trip through emscripten's path resolution. The path env/global
+ * published above remains available as a fallback channel either way.
+ *
+ * Compatibility: this is invoked at module-import time below. code-map's
+ * init-node.ts reads __CODEBUFF_TREE_SITTER_WASM_BINARY__ at its own
+ * Parser.init, and publishing the bytes only on the --smoke-tree-sitter
+ * diagnostic path would force the normal startup/highlight path back onto
+ * the path-resolution fallback that is unreliable for Windows bun --compile
+ * binaries (bunfs paths ENOENT under fs.existsSync). The single ~200KB
+ * readFileSync is cheap relative to the rest of startup.
+ */
+export function publishWasmBinary(): Uint8Array | null {
+  const globalWithBinary = globalThis as {
+    __CODEBUFF_TREE_SITTER_WASM_BINARY__?: Uint8Array
+  }
+  const cached = globalWithBinary.__CODEBUFF_TREE_SITTER_WASM_BINARY__
+  if (cached && cached.byteLength > 0) {
+    return cached
+  }
+  if (!hasSiblingWasm || !siblingPath) {
+    return null
+  }
   try {
     const buf = readFileSync(siblingPath)
-    ;(
-      globalThis as { __CODEBUFF_TREE_SITTER_WASM_BINARY__?: Uint8Array }
-    ).__CODEBUFF_TREE_SITTER_WASM_BINARY__ = new Uint8Array(
-      buf.buffer,
-      buf.byteOffset,
-      buf.byteLength,
-    )
+    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    globalWithBinary.__CODEBUFF_TREE_SITTER_WASM_BINARY__ = bytes
+    return bytes
   } catch (err) {
     console.error(
       '[tree-sitter pre-init] readFileSync failed for sibling wasm at',
@@ -89,8 +119,16 @@ if (siblingPath) {
       '—',
       err instanceof Error ? err.message : String(err),
     )
+    return null
   }
 }
 
 // `--smoke-tree-sitter` is the deterministic CI gate. The handler lives at
 // the top of main() in cli/src/index.tsx (before parseArgs).
+
+// Publish the sibling wasm bytes eagerly on the NORMAL startup/highlight
+// path too — not just the --smoke-tree-sitter diagnostic gate — so
+// code-map's init-node.ts finds __CODEBUFF_TREE_SITTER_WASM_BINARY__
+// already published when its Parser.init runs (see the compatibility note
+// on publishWasmBinary). Memoized: the smoke path's later call is a no-op.
+publishWasmBinary()

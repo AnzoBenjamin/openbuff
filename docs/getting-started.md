@@ -22,44 +22,43 @@ openbuff
 
 ## 2. Configure a provider
 
-Openbuff runs no models of its own — point it at a provider you have a key
-for. Provider config is read from the following sources, in priority order:
-
-1. `OPENBUFF_PROVIDER_CONFIG` — env var pointing at a single config file
-2. `~/.config/openbuff/provider-config.json` — user-global config
-3. `~/.config/openbuff/openbuff.json` — user-global config (alternate name)
-4. `openbuff.json` in the current directory and each ancestor directory up to
-   (and including) `$HOME` — project-local config
-
-See [configuration.md](./configuration.md) for multi-file merge semantics.
-
-You have two quick paths.
+Openbuff runs no hosted inference. Start with `/setup`: choose a service, connect
+it or reference a key, choose a model, and review the change before saving.
+Select **Global** to use it across projects, **This project** for a repository
+override, or the pinned file if `OPENBUFF_PROVIDER_CONFIG` is set. The review
+shows the exact path and which settings will actually be active.
 
 ### Inside the TUI (recommended)
 
-Run the preset command for your provider:
-
 ```text
-/setup openai   # presets: openai, anthropic, codex, openrouter, ollama,
-                # glm, opencode-go, bedrock, freemodel
+/setup                # guided setup and custom gateways
+/setup openai         # go straight to the OpenAI preset review
+/provider connect codex  # connect a ChatGPT subscription, then offer activation
+/models               # select a model or named route
 ```
 
-Or use the interactive wizard, including custom providers:
+**OpenCode Go** uses an eligible OpenCode Console key (`OPENCODE_API_KEY`),
+not an OpenAI key, even when you select Responses or Chat Completions. Use
+`/setup opencode-go`; `opencode-go-legacy` is for existing legacy endpoints
+and `OPENCODE_GO_API_KEY`. Direct OpenAI Platform uses `OPENAI_API_KEY`;
+ChatGPT/Codex uses its own OAuth connection.
 
-```text
-/provider add
+### From a shell or CI
+
+```sh
+openbuff provider add openai --scope global --set-default
+openbuff provider account openai work --scope global --key-env OPENAI_WORK_KEY
+openbuff provider doctor --json
 ```
 
-For a ChatGPT/Codex subscription, connect OAuth first:
-
-```text
-/provider connect codex
-```
+`openbuff provider` by itself shows status without writing anything.
+Mutations require `--scope`; `--dry-run` previews without writing or consuming
+key stdin. `--key-env` takes the name of a variable, not its value.
 
 ### Manual (`openbuff.json`)
 
-Create an `openbuff.json` (project-local or user-global, per the search order
-above) with one provider and a default route:
+Create a project-local or [user-global](./configuration.md#config-file-locations)
+`openbuff.json` with one provider and a default route:
 
 ```jsonc
 {
@@ -98,9 +97,9 @@ Openbuff fails with:
 No model configured for agent '<id>'. Run /setup or set defaultModel ...
 ```
 
-Use `/models` to open the model routing picker, or `/models configure` for the
-interactive routing wizard. The full resolution order is described in
-[local-mode.md](./local-mode.md).
+Use `/models` to select or configure a route. To give one route ordered backup
+providers or accounts without changing other agents, use
+[named routes](./configuration.md#failover-routing).
 
 ## 4. Verify
 
@@ -111,11 +110,10 @@ Inside the TUI:
 /models            # model routing picker
 ```
 
-Optionally run the smoke test after exporting your API key:
-
-```bash
-bun run smoke:openbuff
-```
+`openbuff provider doctor` checks local readiness without sending a request.
+Use `--catalog <provider-id>` to check model discovery, or `--inference` to send
+one short fixed prompt without project content. Inference verification may
+consume quota or incur a charge and does not test tool support.
 
 ## 5. Troubleshooting
 
@@ -128,8 +126,8 @@ bun run smoke:openbuff
 - **`chatgpt-oauth` provider fails** — the ChatGPT/Codex OAuth provider needs
   `/provider connect codex` before it can serve traffic.
 - **Config not picked up** — `/provider status` shows which file loaded.
-  Check the priority order in section 2; when several files match, the merge
-  rules in [configuration.md](./configuration.md) decide which values win.
+  [config layering](./configuration.md#config-file-locations); when multiple
+  files match, the review shows which source supplies the effective value.
 
 ## Where to go next
 

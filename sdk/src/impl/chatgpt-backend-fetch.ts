@@ -1,39 +1,17 @@
-/**
- * Custom fetch for routing ChatGPT OAuth requests through the ChatGPT backend API.
- *
- * The AI SDK's OpenAICompatibleChatLanguageModel speaks Chat Completions format,
- * but ChatGPT OAuth tokens only work with the ChatGPT backend (chatgpt.com/backend-api)
- * which uses the Responses API format.
- *
- * This module transforms:
- * - Request: Chat Completions body → Responses API body
- * - Response: Responses API SSE → Chat Completions SSE
- */
+/** ChatGPT OAuth's distinct request profile, using the shared Responses decoder. */
+import { transformResponseStream, translatedHeaders } from './responses-output'
 
 import type { FetchFunction } from '@ai-sdk/provider-utils'
 
-type FetchLike = (
-  input: RequestInfo | URL,
-  init?: RequestInit,
-) => Promise<Response>
-
-// ============================================================================
-// JWT / Account ID
-// ============================================================================
-
-function base64UrlDecode(str: string): string {
-  let base64 = str.replace(/-/g, '+').replace(/_/g, '/')
-  const pad = base64.length % 4
-  if (pad === 2) base64 += '=='
-  else if (pad === 3) base64 += '='
-  return Buffer.from(base64, 'base64').toString('utf-8')
-}
+export { transformResponseStream } from './responses-output'
 
 export function extractChatGptAccountId(accessToken: string): string | null {
   try {
     const parts = accessToken.split('.')
     if (parts.length !== 3) return null
-    const payload = JSON.parse(base64UrlDecode(parts[1]))
+    const payload = JSON.parse(
+      Buffer.from(parts[1], 'base64url').toString('utf-8'),
+    )
     const auth = payload?.['https://api.openai.com/auth']
     return typeof auth?.chatgpt_account_id === 'string'
       ? auth.chatgpt_account_id
@@ -43,20 +21,14 @@ export function extractChatGptAccountId(accessToken: string): string | null {
   }
 }
 
-// ============================================================================
-// Request Transform: Chat Completions → Responses API
-// ============================================================================
-
-interface ChatCompletionsToolCall {
-  id: string
-  type: string
-  function: { name: string; arguments: string }
-}
-
 interface ChatCompletionsMessage {
   role: string
   content?: unknown
-  tool_calls?: ChatCompletionsToolCall[]
+  tool_calls?: Array<{
+    id: string
+    type: string
+    function: { name: string; arguments: string }
+  }>
   tool_call_id?: string
 }
 
@@ -74,14 +46,13 @@ function convertUserContentParts(content: unknown): unknown {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return String(content ?? '')
   return content.map((part: Record<string, unknown>) => {
-    if (part.type === 'text') {
-      return { type: 'input_text', text: part.text }
-    }
+    if (part.type === 'text') return { type: 'input_text', text: part.text }
     if (part.type === 'image_url') {
-      const imageUrl = part.image_url as Record<string, unknown> | undefined
+      const image = part.image_url as Record<string, unknown> | undefined
       return {
         type: 'input_image',
-        image_url: imageUrl?.url ?? imageUrl,
+        image_url: image?.url ?? image,
+        detail: image?.detail ?? 'auto',
       }
     }
     return part
@@ -90,52 +61,38 @@ function convertUserContentParts(content: unknown): unknown {
 
 export function convertMessages(messages: ChatCompletionsMessage[]): unknown[] {
   const input: unknown[] = []
-
   for (const msg of messages) {
     switch (msg.role) {
-      case 'system': {
-        // System messages are extracted to top-level `instructions` field;
-        // if any slip through, convert to developer role
-        if (msg.content) {
+      case 'system':
+        if (msg.content)
           input.push({
             type: 'message',
             role: 'developer',
             content: msg.content,
           })
-        }
         break
-      }
-
       case 'user': {
         const content = convertUserContentParts(msg.content)
-        if (content) {
-          input.push({ type: 'message', role: 'user', content })
-        }
+        if (content) input.push({ type: 'message', role: 'user', content })
         break
       }
-
-      case 'assistant': {
-        if (msg.content) {
+      case 'assistant':
+        if (msg.content)
           input.push({
             type: 'message',
             role: 'assistant',
             content: msg.content,
           })
-        }
-        if (msg.tool_calls) {
-          for (const tc of msg.tool_calls) {
-            input.push({
-              type: 'function_call',
-              call_id: tc.id,
-              name: tc.function.name,
-              arguments: tc.function.arguments,
-            })
-          }
+        for (const call of msg.tool_calls ?? []) {
+          input.push({
+            type: 'function_call',
+            call_id: call.id,
+            name: call.function.name,
+            arguments: call.function.arguments,
+          })
         }
         break
-      }
-
-      case 'tool': {
+      case 'tool':
         input.push({
           type: 'function_call_output',
           call_id: msg.tool_call_id ?? 'unknown',
@@ -145,27 +102,23 @@ export function convertMessages(messages: ChatCompletionsMessage[]): unknown[] {
               : JSON.stringify(msg.content),
         })
         break
-      }
     }
   }
-
   return input
 }
 
 export function convertTools(tools: ChatCompletionsTool[]): unknown[] {
   return tools.map((tool) => {
-    if (tool.type === 'function' && tool.function) {
-      return {
-        type: 'function',
-        name: tool.function.name,
-        description: tool.function.description,
-        parameters: tool.function.parameters,
-        ...(tool.function.strict !== undefined && {
-          strict: tool.function.strict,
-        }),
-      }
+    if (tool.type !== 'function' || !tool.function) return tool
+    return {
+      type: 'function',
+      name: tool.function.name,
+      description: tool.function.description,
+      parameters: tool.function.parameters,
+      ...(tool.function.strict !== undefined && {
+        strict: tool.function.strict,
+      }),
     }
-    return tool
   })
 }
 
@@ -174,464 +127,80 @@ export function transformChatGptBackendRequestBody(
 ): Record<string, unknown> {
   const messages = (body.messages ?? []) as ChatCompletionsMessage[]
   const tools = body.tools as ChatCompletionsTool[] | undefined
-
-  // Extract system messages into the top-level `instructions` field
-  // (required by the ChatGPT backend API)
-  const systemMessages = messages.filter((m) => m.role === 'system')
-  const nonSystemMessages = messages.filter((m) => m.role !== 'system')
-  const instructions = systemMessages
+  const instructions = messages
+    .filter((m) => m.role === 'system')
     .map((m) =>
       typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
     )
     .join('\n\n')
-
   const transformed: Record<string, unknown> = {
     model: body.model,
     instructions: instructions || 'You are a helpful assistant.',
-    input: convertMessages(nonSystemMessages),
+    input: convertMessages(messages.filter((m) => m.role !== 'system')),
     stream: true,
     store: false,
   }
-
-  if (tools?.length) {
-    transformed.tools = convertTools(tools)
-  }
-  if (body.tool_choice != null) {
-    transformed.tool_choice = body.tool_choice
-  }
-
-  // The ChatGPT backend does not support: max_output_tokens, max_tokens,
-  // temperature, top_p, stop, frequency_penalty, presence_penalty, logprobs,
-  // n, stream_options — omit them all.
-
-  const reasoningEffort = body.reasoning_effort as string | undefined
-  transformed.reasoning = {
-    effort: reasoningEffort || 'low',
-  }
-
+  if (tools?.length) transformed.tools = convertTools(tools)
+  if (body.tool_choice != null) transformed.tool_choice = body.tool_choice
+  // Codex does not accept SDK sampling parameters or maximum token fields.
+  transformed.reasoning = { effort: body.reasoning_effort || 'low' }
   transformed.text = { verbosity: 'medium' }
-
   return transformed
 }
 
-// ============================================================================
-// Response Transform: Responses API SSE → Chat Completions SSE
-// ============================================================================
-
-function createSseTransformStream(): {
-  transform: TransformStream<Uint8Array, Uint8Array>
-  error: (err: unknown) => void
-} {
-  const encoder = new TextEncoder()
-  const decoder = new TextDecoder()
-
-  let buffer = ''
-  let responseId: string | null = null
-  let responseModel: string | null = null
-  let nextToolCallIndex = 0
-  const outputIndexToToolIndex = new Map<number, number>()
-  const outputIndexToArguments = new Map<number, string>()
-  let emittedRole = false
-
-  function emit(
-    controller: TransformStreamDefaultController<Uint8Array>,
-    chunk: Record<string, unknown>,
-  ) {
-    controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`))
-  }
-
-  /**
-   * Emit the authoritative done-time arguments for a tool call. The
-   * chat-completions delta channel is append-only (the AI SDK's tool-call
-   * chunk accumulation appends `argumentsDelta`, so a returned delta can
-   * never REPLACE accumulated tool input). The only honest emissions are:
-   * - a repeated done event (identical args): emit nothing;
-   * - a pure extension (done args prefix-match the streamed accumulation):
-   *   emit only the not-yet-streamed tail;
-   * - divergence (the provider rewrote the arguments out from under the
-   *   already-streamed deltas): emit nothing and log a bounded
-   *   provider-protocol observation. Appending the full authoritative value
-   *   here used to reassemble `previousArguments + doneArguments` — malformed
-   *   tool input — so keeping the streamed accumulation (and per-tool
-   *   validation erroring downstream) is the safe behavior (M2-T5).
-   */
-  function emitDoneArgumentsCorrection(
-    controller: TransformStreamDefaultController<Uint8Array>,
-    outputIdx: number,
-    previousArguments: string,
-    doneArguments: string,
-  ): void {
-    if (!doneArguments || doneArguments === previousArguments) return
-
-    const tcIdx = outputIndexToToolIndex.get(outputIdx) ?? 0
-
-    if (!doneArguments.startsWith(previousArguments)) {
-      outputIndexToArguments.set(outputIdx, doneArguments)
-      console.debug(
-        `ChatGPT backend tool-call arguments diverged from the streamed deltas ` +
-          `(output index ${outputIdx}, tool call index ${tcIdx}); keeping the ` +
-          `already-streamed accumulation to avoid appending corrupted tool input`,
-      )
-      return
-    }
-
-    const tail = doneArguments.slice(previousArguments.length)
-    if (!tail) return
-    outputIndexToArguments.set(outputIdx, doneArguments)
-    emit(controller, {
-      id: responseId,
-      choices: [
-        {
-          index: 0,
-          delta: {
-            tool_calls: [
-              {
-                index: tcIdx,
-                function: { arguments: tail },
-              },
-            ],
-          },
-          finish_reason: null,
-        },
-      ],
-    })
-  }
-
-  function processEvent(
-    controller: TransformStreamDefaultController<Uint8Array>,
-    data: Record<string, unknown>,
-  ) {
-    const type = data.type as string | undefined
-    if (!type) return
-
-    switch (type) {
-      case 'response.created': {
-        const resp = data.response as Record<string, unknown> | undefined
-        responseId = (resp?.id as string) ?? null
-        responseModel = (resp?.model as string) ?? null
-        if (!emittedRole) {
-          emit(controller, {
-            id: responseId,
-            model: responseModel,
-            choices: [
-              { index: 0, delta: { role: 'assistant' }, finish_reason: null },
-            ],
-          })
-          emittedRole = true
-        }
-        break
-      }
-
-      case 'response.output_text.delta': {
-        emit(controller, {
-          id: responseId,
-          choices: [
-            {
-              index: 0,
-              delta: { content: data.delta as string },
-              finish_reason: null,
-            },
-          ],
-        })
-        break
-      }
-
-      case 'response.reasoning_summary_text.delta':
-      case 'response.reasoning_text.delta':
-      case 'response.reasoning.delta': {
-        // Do not forward hidden/reasoning text to the chat-completions facade.
-        // Some GPT/Codex models otherwise surface only "*thinking*" blocks in
-        // the TUI instead of actionable assistant text/tool calls.
-        break
-      }
-
-      case 'response.output_item.added': {
-        const item = data.item as Record<string, unknown> | undefined
-        if (item?.type === 'function_call') {
-          const tcIndex = nextToolCallIndex++
-          const outputIdx = (data.output_index as number) ?? 0
-          outputIndexToToolIndex.set(outputIdx, tcIndex)
-          outputIndexToArguments.set(outputIdx, '')
-          emit(controller, {
-            id: responseId,
-            choices: [
-              {
-                index: 0,
-                delta: {
-                  tool_calls: [
-                    {
-                      index: tcIndex,
-                      id:
-                        ((item.call_id ?? item.id) as string | undefined) ??
-                        `${responseId ?? 'resp'}-call-${outputIdx}`,
-                      function: {
-                        name: item.name as string,
-                        arguments: '',
-                      },
-                    },
-                  ],
-                },
-                finish_reason: null,
-              },
-            ],
-          })
-        }
-        break
-      }
-
-      case 'response.function_call_arguments.delta': {
-        const outputIdx = (data.output_index as number) ?? 0
-        const delta = (data.delta as string) ?? ''
-        const previousArguments = outputIndexToArguments.get(outputIdx) ?? ''
-        outputIndexToArguments.set(outputIdx, previousArguments + delta)
-        const tcIdx = outputIndexToToolIndex.get(outputIdx) ?? 0
-        emit(controller, {
-          id: responseId,
-          choices: [
-            {
-              index: 0,
-              delta: {
-                tool_calls: [
-                  {
-                    index: tcIdx,
-                    function: { arguments: delta },
-                  },
-                ],
-              },
-              finish_reason: null,
-            },
-          ],
-        })
-        break
-      }
-
-      case 'response.function_call_arguments.done': {
-        const outputIdx = (data.output_index as number) ?? 0
-        const doneArguments = (data.arguments as string | undefined) ?? ''
-        const previousArguments = outputIndexToArguments.get(outputIdx) ?? ''
-        // On prefix mismatch the authoritative value is kept in the map but
-        // nothing is emitted: emitting the old append-delta corrupted tool
-        // input (M2-T5).
-        emitDoneArgumentsCorrection(
-          controller,
-          outputIdx,
-          previousArguments,
-          doneArguments,
-        )
-        break
-      }
-
-      case 'response.output_item.done': {
-        const item = data.item as Record<string, unknown> | undefined
-        if (item?.type === 'function_call') {
-          const outputIdx = (data.output_index as number) ?? 0
-          const doneArguments = (item.arguments as string | undefined) ?? ''
-          const previousArguments = outputIndexToArguments.get(outputIdx) ?? ''
-          // Same correction rules as response.function_call_arguments.done.
-          emitDoneArgumentsCorrection(
-            controller,
-            outputIdx,
-            previousArguments,
-            doneArguments,
-          )
-        }
-        break
-      }
-
-      case 'response.completed':
-      case 'response.done': {
-        const resp = data.response as Record<string, unknown> | undefined
-        const usage = resp?.usage as Record<string, unknown> | undefined
-        const status = resp?.status as string | undefined
-
-        let finishReason = 'stop'
-        if (status === 'incomplete') {
-          finishReason = 'length'
-        } else if (nextToolCallIndex > 0) {
-          finishReason = 'tool_calls'
-        }
-
-        const chunk: Record<string, unknown> = {
-          id: responseId,
-          choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
-        }
-
-        if (usage) {
-          const outputDetails = usage.output_tokens_details as
-            | Record<string, unknown>
-            | undefined
-          chunk.usage = {
-            prompt_tokens: usage.input_tokens,
-            completion_tokens: usage.output_tokens,
-            total_tokens: usage.total_tokens,
-            ...(outputDetails?.reasoning_tokens != null && {
-              completion_tokens_details: {
-                reasoning_tokens: outputDetails.reasoning_tokens,
-              },
-            }),
-          }
-        }
-
-        emit(controller, chunk)
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-        break
-      }
-
-      case 'response.failed': {
-        const resp = data.response as Record<string, unknown> | undefined
-        const errorObj = (resp?.error ?? data.error) as
-          | Record<string, unknown>
-          | undefined
-        emit(controller, {
-          error: {
-            message:
-              (errorObj?.message as string) ?? 'ChatGPT backend request failed',
-            type: (errorObj?.type as string) ?? 'server_error',
-          },
-        })
-        controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-        break
-      }
-
-      case 'error': {
-        const errorObj = (data.error ?? data) as Record<string, unknown>
-        emit(controller, {
-          error: {
-            message:
-              (errorObj.message as string) ??
-              'Unknown error from ChatGPT backend',
-            type: (errorObj.type as string) ?? 'server_error',
-          },
-        })
-        break
-      }
-
-      // Skip all other events silently (content_part.added, output_text.done, etc.)
-    }
-  }
-
-  let streamController: TransformStreamDefaultController<Uint8Array> | undefined
-  const stream: TransformStream<Uint8Array, Uint8Array> = new TransformStream<Uint8Array, Uint8Array>({
-    start(controller) {
-      streamController = controller
-    },
-    transform(chunk, controller) {
-      buffer += decoder.decode(chunk, { stream: true })
-
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue
-
-        const jsonStr = line.slice(6).trim()
-        if (!jsonStr || jsonStr === '[DONE]') {
-          continue
-        }
-
-        try {
-          const parsed = JSON.parse(jsonStr) as Record<string, unknown>
-          processEvent(controller, parsed)
-        } catch {
-          // Skip unparseable lines
-        }
-      }
-    },
-
-    flush(controller) {
-      if (buffer.trim().startsWith('data: ')) {
-        const jsonStr = buffer.trim().slice(6).trim()
-        if (jsonStr && jsonStr !== '[DONE]') {
-          try {
-            const parsed = JSON.parse(jsonStr) as Record<string, unknown>
-            processEvent(controller, parsed)
-          } catch {
-            // skip
-          }
-        }
-      }
-    },
-  })
-
-  return {
-    transform: stream,
-    error: (err: unknown) => {
-      try {
-        streamController?.error(err)
-      } catch {
-        // TransformStream already errored/closed; the readable still surfaces
-        // the original failure.
-      }
-    },
-  }
-}
-
-export function transformResponseStream(
-  inputStream: ReadableStream<Uint8Array>,
-): ReadableStream<Uint8Array> {
-  const { transform, error } = createSseTransformStream()
-  inputStream.pipeTo(transform.writable).catch((err) => {
-    // Surface the backend stream failure in the readable instead of silently
-    // truncating the response to a clean completion.
-    error(err)
-  })
-  return transform.readable
-}
-
-// ============================================================================
-// Custom Fetch
-// ============================================================================
-
-export function createChatGptBackendFetch(): FetchFunction {
-  const fetchFn: FetchLike = async (
+export function createChatGptBackendFetch(options?: {
+  modelId: string
+  headers: Record<string, string>
+}): FetchFunction {
+  const fetchFn = async (
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> => {
-    let transformedInit = init
-
-    if (init?.body && typeof init.body === 'string') {
-      try {
-        const body = JSON.parse(init.body) as Record<string, unknown>
-        const transformedBody = transformChatGptBackendRequestBody(body)
-        transformedInit = { ...init, body: JSON.stringify(transformedBody) }
-      } catch {
-        // If body can't be parsed, pass through unchanged
-      }
+    if (typeof init?.body !== 'string')
+      throw new Error('Cannot serialize Codex Responses request.')
+    const body = transformChatGptBackendRequestBody(JSON.parse(init.body))
+    const headers = new Headers(init.headers)
+    if (options) {
+      body.model = options.modelId
+      for (const name of [
+        'authorization',
+        'api-key',
+        'x-api-key',
+        'chatgpt-account-id',
+        'x-opencode-session',
+      ])
+        headers.delete(name)
+      for (const [name, value] of Object.entries(options.headers))
+        headers.set(name, value)
     }
-
-    const response = await globalThis.fetch(input, transformedInit)
-
+    const response = await globalThis.fetch(input, {
+      ...init,
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+    })
     if (!response.ok) {
-      // Map 404 usage-limit errors to 429 (same as opencode plugin)
+      // Preserve the legacy Codex plan-rate-limit classification.
       if (response.status === 404) {
         try {
           const text = await response.clone().text()
           if (/usage_limit|rate_limit/i.test(text)) {
             return new Response(text, {
               status: 429,
-              statusText: 'Too Many Requests',
               headers: response.headers,
             })
           }
         } catch {
-          // Fall through to return original response
+          /* Return the original provider error. */
         }
       }
       return response
     }
-
     if (!response.body) return response
-
-    const transformedStream = transformResponseStream(response.body)
-
-    return new Response(transformedStream, {
+    return new Response(transformResponseStream(response.body), {
       status: response.status,
-      statusText: response.statusText,
-      headers: new Headers({
-        'content-type': 'text/event-stream; charset=utf-8',
-      }),
+      headers: translatedHeaders(response, 'text/event-stream; charset=utf-8'),
     })
   }
-
   return fetchFn as FetchFunction
 }

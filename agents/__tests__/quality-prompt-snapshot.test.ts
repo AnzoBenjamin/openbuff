@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 
 import { PLACEHOLDER } from '@codebuff/agent-runtime/templates/types'
+import { buildBase2TurnContextMessage } from '@codebuff/agent-runtime/util/base2-turn-prompt'
+import { mockFileContext, testLogger } from '@codebuff/common/testing/fixtures/agent-runtime'
 import { frontendSection } from '@codebuff/common/constants/prompt-sections'
 
 import { createBaseDeep } from '../base2/base-deep'
@@ -11,6 +13,7 @@ import {
   decisionCapturePolicySection,
   gateAwarenessSection,
   gitDisciplineSection,
+  outputHygieneSection,
   preReviewSelfCheckSection,
   qualitySection,
   securityReviewSection,
@@ -256,8 +259,9 @@ describe('shared craftsmanship prompt sections', () => {
   })
 
   test('all three consumers interpolate shared sections and leave conditional sections gated', () => {
-    // Frontend and language guidance are runtime placeholders so unrelated
-    // repos do not receive prompt pollution.
+    // Frontend guidance stays conditional. Base2 opts into a request-tail
+    // language profile instead of putting volatile project data in its
+    // cached system prompt; base-deep and editor still use placeholders.
     // base2 progressive disclosure defaults ON (pointers to agents/guides/*);
     // force OFF here so this test asserts the full shared-section wiring.
     // Default-on pointer relocation is covered by base2-progressive-disclosure.
@@ -269,7 +273,8 @@ describe('shared craftsmanship prompt sections', () => {
 
     expect(base2.systemPrompt).toContain(qualitySection)
     expect(base2.systemPrompt).toContain(PLACEHOLDER.FRONTEND_SECTION)
-    expect(base2.systemPrompt).toContain(PLACEHOLDER.LANGUAGE_PROFILE)
+    expect(base2.programmaticConfig?.base2TurnContext).toBe(true)
+    expect(base2.systemPrompt).not.toContain(PLACEHOLDER.LANGUAGE_PROFILE)
     expect(base2.systemPrompt).not.toContain(frontendSection)
     expect(base2.systemPrompt).toContain(gateAwarenessSection)
     expect(base2.systemPrompt).toContain(gitDisciplineSection)
@@ -301,6 +306,23 @@ describe('shared craftsmanship prompt sections', () => {
     // implementer self-checks its diff against the reviewer rubric before
     // returning.
     expect(editor.instructionsPrompt).toContain(preReviewSelfCheckSection)
+  })
+
+  test('base2 emits project language guidance only in its advisory turn context', () => {
+    const common = { taskText: 'Update src/widget.rs', now: 0, logger: testLogger }
+    const empty = buildBase2TurnContextMessage({ ...common, taskText: 'Summarize the project overview', fileContext: mockFileContext })
+    const rust = buildBase2TurnContextMessage({
+      ...common,
+      fileContext: {
+        ...mockFileContext,
+        fileTree: [{ type: 'file', name: 'widget.rs', filePath: 'src/widget.rs' }],
+      },
+    })
+
+    expect(rust.tags).toContain('BASE2_TURN_CONTEXT')
+    expect(rust.timeToLive).toBe('agentStep')
+    expect(JSON.stringify(rust.content)).toContain('Rust')
+    expect(JSON.stringify(empty.content)).not.toContain('Rust')
   })
 
   test('base2 inline Code Editing Mandates keeps topic parity with qualitySection', () => {
@@ -377,5 +399,23 @@ describe('shared craftsmanship prompt sections', () => {
     const base2 = createBase2('default')
 
     expect(base2.systemPrompt).toContain('params.command')
+  })
+})
+
+describe('outputHygieneSection', () => {
+  test('is byte-stable (snapshot) and interpolates into both deep consumers', () => {
+    expect(outputHygieneSection).toMatchSnapshot()
+    expect(outputHygieneSection).toContain('# Output hygiene')
+    // The named failure mode: models echo harness-injected pseudo-XML into
+    // visible output, so the contract must name the tag explicitly.
+    expect(outputHygieneSection).toContain('<system_warning>')
+
+    const base2 = createBase2('default', {
+      progressivePromptDisclosure: false,
+    })
+    const baseDeep = createBaseDeep()
+
+    expect(base2.systemPrompt).toContain(outputHygieneSection)
+    expect(baseDeep.systemPrompt).toContain(outputHygieneSection)
   })
 })

@@ -1,0 +1,63 @@
+{
+  "calls": [
+    "WORKER_HOLD",
+    "WORKER_SECOND",
+    "WORKER_HOLD",
+    "WORKER_REASSIGNED",
+    "LEAD_DELEGATE",
+    "WORKER_FROM_LEAD",
+    "LEAD_DELEGATE",
+    "LEAD_DELEGATE",
+    "LEAD_DELEGATE",
+    "LEAD_DELEGATE",
+    "LEAD_DELEGATE"
+  ],
+  "reservations": [
+    {
+      "sessionId": "5ca4e80c-51fe-4977-ab51-acfa9a99ada5",
+      "phase": "settled",
+      "terminal": {
+        "outcome": "cancelled",
+        "summary": "The operation was aborted."
+      }
+    },
+    {
+      "sessionId": "16c08e1c-8f45-4d79-be34-57b3988bae52",
+      "phase": "settled",
+      "terminal": {
+        "outcome": "completed",
+        "summary": "WORKER_SECOND receipt."
+      }
+    },
+    {
+      "sessionId": "9f0328fa-d61a-4b5a-a333-071b7256e720",
+      "phase": "settled",
+      "terminal": {
+        "outcome": "completed",
+        "summary": "WORKER_REASSIGNED receipt."
+      }
+    },
+    {
+      "sessionId": "6f1c428b-c920-46bd-bd73-822e4e30e243",
+      "phase": "settled",
+      "terminal": {
+        "outcome": "completed",
+        "summary": "WORKER_FROM_LEAD receipt."
+      }
+    }
+  ],
+  "captures": [
+    {
+      "label": "wide-two-workers",
+      "contents": " Managed workers · exact local Lead\n Tab Workers / Grants · G Grant · D Delegate\n ↑↓ select · I Inspect · X Cancel · S Steer · R Reassign\n › admitted · base2 · 5ca4e80c-51fe-4977-ab51-acfa9a99ada5\n  admitted · base2 · 16c08e1c-8f45-4d79-be34-57b3988bae52\n Worker started.\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+    },
+    {
+      "label": "narrow-joined-cancellation",
+      "contents": " Managed workers · exact local Lead\n Tab Workers / Grants · G Grant · D Delegate\n ↑↓ select · I Inspect · X Cancel · S Steer · R Reassign\n › settled · base2 · 5ca4e80c-51fe-4977-ab51-acfa9a99ada5\n  settled · base2 · 16c08e1c-8f45-4d79-be34-57b3988bae52\n Cancellation requested.\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+    },
+    {
+      "label": "narrow-lead-after-wait",
+      "contents": "                                                                 █\n  Openbuff                                                       █\n  Project /tmp/ob-managed-j4UGpc/project                         █\n                                                                 █\n                                                                 █\n ─────────────────────────── DEFAULT ──────────────────────────  █\n                                                                 █\n   [03:17 AM]                                                    █\n   LEAD_DELEGATE\n   Copy prompt\n                                                      [✎ edit]\n\n  ▾ Git status\n    Working tree (0 files) · failed\n    fatal: not a git repository (or any parent up to mount\n Receiving response · Reading earlier ·  ctx 19%  Latest   ■ Esc\n╭─Lead conversation──────────────────────────────────────────────╮\n│ ▍Enter a coding task or / for commands             Default ▾   │\n╰────────────────────────────────────────────────────────────────╯\n test · fixture · Effort Auto\n"
+    }
+  ]
+}

@@ -4,16 +4,113 @@ import path from 'path'
 
 import { describe, expect, test, beforeEach, afterEach } from 'bun:test'
 
+import type { SpendingPolicy } from '@codebuff/common/types/request-admission'
+
 import {
   PROVIDER_CONFIG_ENV_VAR,
   clearProviderConfigCacheForTest,
   loadProviderConfigSync,
   providerConfigFileSchema,
   resolveContextWindowTokens,
+  resolveConfiguredProviderModel,
   writeProviderConfigFile,
 } from '../provider-config'
 
 const originalEnv = { ...process.env }
+
+test('reasoning replay defaults for IFM and can be configured for other endpoints', () => {
+  function resolve(baseURL: string, reasoningReplay?: 'required' | 'none') {
+    const config = providerConfigFileSchema.parse({
+      providers: {
+        example: {
+          baseURL,
+          models: ['model'],
+          ...(reasoningReplay && { compatibility: { reasoningReplay } }),
+        },
+      },
+    })
+    return resolveConfiguredProviderModel({
+      model: 'example/model',
+      loadedConfig: { config, sourceFilePaths: [] },
+      env: {},
+    })?.compatibility.reasoningReplay
+  }
+  expect(resolve('https://api.ifm.ai/v1')).toBe('required')
+  expect(resolve('https://api.ifm.ai/v1', 'none')).toBe('none')
+  expect(resolve('https://example.com/v1')).toBeUndefined()
+  expect(resolve('https://example.com/v1', 'required')).toBe('required')
+  expect(resolve('https://api.ifm.ai.example.com/v1')).toBeUndefined()
+})
+test('preserves compatible usage negotiation and cache pricing fields', () => {
+  const config = providerConfigFileSchema.parse({
+    providers: {
+      example: {
+        type: 'openai-compatible',
+        baseURL: 'https://example.com/v1',
+        models: ['model'],
+        compatibility: { includeUsage: true },
+        defaultCapabilities: {
+          pricing: {
+            inputPerMillionTokens: 3,
+            outputPerMillionTokens: 15,
+            cachedInputPerMillionTokens: 0.3,
+            cacheWriteInputPerMillionTokens: 3.75,
+            currency: 'USD',
+          },
+        },
+      },
+    },
+  })
+  const provider = config.providers.example
+  if (provider.type !== 'openai-compatible')
+    throw new Error('Expected an OpenAI-compatible fixture provider')
+  expect(provider.compatibility.includeUsage).toBe(true)
+  expect(provider.defaultCapabilities?.pricing).toEqual({
+    inputPerMillionTokens: 3,
+    outputPerMillionTokens: 15,
+    cachedInputPerMillionTokens: 0.3,
+    cacheWriteInputPerMillionTokens: 3.75,
+    currency: 'USD',
+  })
+})
+
+test('validates strict, estimated, and uncapped request spending policies', () => {
+  const valid = [
+    { mode: 'uncapped' },
+    { mode: 'strict-capped', capCents: 25, currency: 'USD' },
+    {
+      mode: 'estimated-capped',
+      capCents: 25,
+      currency: 'USD',
+      estimator: {
+        id: 'conservative-v1',
+        reservationCents: 2.5,
+        maxConcurrentAttempts: 2,
+      },
+    },
+  ] satisfies SpendingPolicy[]
+  for (const spending of valid) {
+    const parsed = providerConfigFileSchema.parse({ spending })
+    expect(parsed.spending).toEqual(spending)
+  }
+  for (const spending of [
+    { mode: 'strict-capped', capCents: 1, currency: 'EUR' },
+    { mode: 'strict-capped', capCents: -1, currency: 'USD' },
+    { mode: 'estimated-capped', capCents: 1, currency: 'USD' },
+    {
+      mode: 'estimated-capped',
+      capCents: 1,
+      currency: 'USD',
+      estimator: {
+        id: 'bad',
+        reservationCents: 0,
+        maxConcurrentAttempts: 0,
+      },
+    },
+  ])
+    expect(providerConfigFileSchema.safeParse({ spending }).success).toBe(false)
+})
+
 const originalCwd = process.cwd()
 
 function resetEnv() {
@@ -93,10 +190,7 @@ describe('provider-config fragment reactivity', () => {
       'openbuff.d',
       'late.json',
     )
-    fs.writeFileSync(
-      latePath,
-      JSON.stringify({ defaultModel: 'local/late' }),
-    )
+    fs.writeFileSync(latePath, JSON.stringify({ defaultModel: 'local/late' }))
 
     const second = loadProviderConfigSync()
     expect(second.config.defaultModel).toBe('local/late')
@@ -120,6 +214,36 @@ describe('provider-config fragment reactivity', () => {
     const second = loadProviderConfigSync()
     expect(second.config.defaultModel).toBeUndefined()
     expect(second.sourceFilePaths).not.toContain(removablePath)
+  })
+
+  test('keeps semantic indexing from its fragment when later files omit indexing', () => {
+    const { configPath, fragmentDir } = setupFragmentConfig()
+    fs.writeFileSync(
+      path.join(fragmentDir, 'indexing.json'),
+      JSON.stringify({
+        indexing: { semantic: { enabled: true, model: 'local/embedding' } },
+      }),
+    )
+    fs.writeFileSync(
+      path.join(fragmentDir, 'later.json'),
+      JSON.stringify({ defaultModel: 'local/chat' }),
+    )
+    const loaded = loadProviderConfigSync()
+    expect(loaded.config.indexing.semantic).toMatchObject({
+      enabled: true,
+      model: 'local/embedding',
+    })
+    expect(loaded.sourceFiles?.indexing).toBe(
+      path.join(fragmentDir, 'indexing.json'),
+    )
+    // A deliberate declaration in the parent still wins.
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ indexing: { semantic: { enabled: false } } }),
+    )
+    expect(loadProviderConfigSync().config.indexing.semantic.enabled).toBe(
+      false,
+    )
   })
 })
 
@@ -240,13 +364,8 @@ describe('resolveContextWindowTokens legacy field mapping', () => {
   })
 })
 
-// Regression (migration-reviewer:destructive_or_irreversible_operations:
-// backup-deleted-after-failed-rollback / unlink-before-rename-fallback):
-// the provider-config write paths must never destroy the only surviving copy
-// of the user's openbuff.json. writeJsonFilesTransaction's finally block
-// previously unlinked .bak backups even when rollback failed to restore
-// them, and writeJsonFileAtomic's EEXIST/EPERM fallback unlinked the
-// existing config before renaming the temp file into place.
+// Atomic replacement no longer moves the original out of the way or writes to
+// fragments. A failed rename must leave the old config and fragment unchanged.
 describe('provider config atomic write crash safety', () => {
   const makeErrnoError = (code: string): NodeJS.ErrnoException => {
     const error: NodeJS.ErrnoException = new Error(`simulated ${code}`)
@@ -281,33 +400,22 @@ describe('provider config atomic write crash safety', () => {
   }
 
   test(
-    'writeJsonFileAtomic EEXIST fallback swaps via a backup without ever ' +
-      'unlinking the existing config',
+    'a failed atomic replacement leaves the old config present and cleans up staging',
     () => {
       const dir = makeTempDir('openbuff-atomic-eexist-')
       const configPath = path.join(dir, 'openbuff.json')
-      fs.writeFileSync(configPath, JSON.stringify({}))
+      const old = JSON.stringify({})
+      fs.writeFileSync(configPath, old)
 
-      // Call 1: temp -> target rename fails, forcing the backup swap path.
       const restoreRename = stubRenameFailures([1])
-
       try {
-        writeProviderConfigFile({
+        expect(() => writeProviderConfigFile({
           cwd: dir,
           config: { providers: {}, defaultModel: 'local/new' },
           force: true,
-        })
-
-        // The new config is in place and the target was never missing.
-        expect(fs.existsSync(configPath)).toBe(true)
-        const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'))
-        expect(parsed.defaultModel).toBe('local/new')
-
-        // Backup and temp files were cleaned up after the successful swap.
-        const leftovers = fs
-          .readdirSync(dir)
-          .filter((name) => /\.bak\.|\.tmp\./.test(name))
-        expect(leftovers).toEqual([])
+        })).toThrow('simulated EEXIST')
+        expect(fs.readFileSync(configPath, 'utf8')).toBe(old)
+        expect(fs.readdirSync(dir)).toEqual(['openbuff.json'])
       } finally {
         restoreRename()
       }
@@ -315,46 +423,7 @@ describe('provider config atomic write crash safety', () => {
   )
 
   test(
-    'writeJsonFileAtomic restores the original config when the ' +
-      'post-backup rename fails — the config file is never left missing',
-    () => {
-      const dir = makeTempDir('openbuff-atomic-restore-')
-      const configPath = path.join(dir, 'openbuff.json')
-      const oldContent = JSON.stringify({ defaultModel: 'local/old' })
-      fs.writeFileSync(configPath, oldContent)
-
-      // Call 1: temp -> target fails (EEXIST). Call 2: target -> backup
-      // succeeds. Call 3: temp -> target fails again, forcing the restore
-      // rename (call 4) that puts the original content back.
-      const restoreRename = stubRenameFailures([1, 3], 'EPERM')
-
-      try {
-        expect(() =>
-          writeProviderConfigFile({
-            cwd: dir,
-            config: { providers: {}, defaultModel: 'local/new' },
-            force: true,
-          }),
-        ).toThrow()
-
-        // The original config survived at the target path.
-        expect(fs.existsSync(configPath)).toBe(true)
-        expect(fs.readFileSync(configPath, 'utf8')).toBe(oldContent)
-
-        // The backup was restored to the target, so no .bak files remain.
-        const bakLeftovers = fs
-          .readdirSync(dir)
-          .filter((name) => /\.bak\./.test(name))
-        expect(bakLeftovers).toEqual([])
-      } finally {
-        restoreRename()
-      }
-    },
-  )
-
-  test(
-    'writeJsonFilesTransaction preserves .bak backups when rollback ' +
-      'fails to restore them',
+    'a failed root write never changes a discovered fragment',
     () => {
       const dir = makeTempDir('openbuff-txn-rollback-')
       const configPath = path.join(dir, 'openbuff.json')
@@ -368,18 +437,7 @@ describe('provider config atomic write crash safety', () => {
       const fragmentPath = path.join(fragmentDir, 'providers.json')
       fs.writeFileSync(fragmentPath, originalFragment)
 
-      // Staged order: index 0 = fragment, index 1 = root. Calls 1-2 install
-      // the fragment; call 3 moves the root to its backup; call 4 fails
-      // installing the root, and call 5 fails restoring the root backup
-      // during rollback, so the backup is the only surviving copy.
-      const restoreRename = stubRenameFailures([4, 5], 'EPERM')
-
-      const originalConsoleError = console.error
-      const logged: string[] = []
-      console.error = (...args: unknown[]) => {
-        logged.push(args.map((a) => String(a)).join(' '))
-      }
-
+      const restoreRename = stubRenameFailures([1], 'EPERM')
       try {
         expect(() =>
           writeProviderConfigFile({
@@ -387,37 +445,18 @@ describe('provider config atomic write crash safety', () => {
             config: { providers: { extra: testProvider } },
             force: true,
           }),
-        ).toThrow()
-
-        // The fragment file was rolled back to its original content.
-        expect(fs.existsSync(fragmentPath)).toBe(true)
+        ).toThrow('simulated EPERM')
         expect(fs.readFileSync(fragmentPath, 'utf8')).toBe(originalFragment)
-
-        // The root target itself is gone (rollback failed), but the .bak
-        // backup holding the original root config MUST survive.
-        expect(fs.existsSync(configPath)).toBe(false)
-        const backupNames = fs
-          .readdirSync(dir)
-          .filter((name) => name.startsWith('openbuff.json.bak.'))
-        expect(backupNames.length).toBe(1)
-        expect(fs.readFileSync(path.join(dir, backupNames[0]), 'utf8')).toBe(
-          originalRoot,
-        )
-
-        // The surviving backup was reported so the user can recover it.
-        expect(
-          logged.some((line) => line.includes('preserving backup')),
-        ).toBe(true)
+        expect(fs.readFileSync(configPath, 'utf8')).toBe(originalRoot)
+        expect(fs.readdirSync(dir).sort()).toEqual(['openbuff.d', 'openbuff.json'])
       } finally {
-        console.error = originalConsoleError
         restoreRename()
       }
     },
   )
 
   test(
-    'fragmented transactional write succeeds and leaves no temp or ' +
-      'backup files behind',
+    'fragmented config writes use only the root overlay and leave no temp files',
     () => {
       const dir = makeTempDir('openbuff-txn-success-')
       const configPath = path.join(dir, 'openbuff.json')
@@ -437,7 +476,10 @@ describe('provider config atomic write crash safety', () => {
       })
 
       const parsedFragment = JSON.parse(fs.readFileSync(fragmentPath, 'utf8'))
-      expect(Object.keys(parsedFragment.providers)).toEqual(['extra'])
+      expect(Object.keys(parsedFragment.providers)).toEqual(['custom'])
+      const root = JSON.parse(fs.readFileSync(configPath, 'utf8'))
+      expect(root.extends).toBe('openbuff.d')
+      expect(Object.keys(root.providers)).toEqual(['extra'])
 
       const leftovers = fs
         .readdirSync(dir, { recursive: true })

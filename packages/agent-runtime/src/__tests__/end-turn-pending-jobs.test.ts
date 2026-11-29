@@ -53,6 +53,7 @@ const runHandler = async (params?: {
   clientSessionId: string
   agentId: string
   runId: string
+  inbox?: boolean
 }) => {
   const result = await handleEndTurn({
     previousToolCallFinished: Promise.resolve(),
@@ -64,6 +65,7 @@ const runHandler = async (params?: {
     ...(params
       ? {
           clientSessionId: params.clientSessionId,
+          agentTemplate: params.inbox ? { toolNames: ['agent_inbox'] } : undefined,
           agentState: {
             agentId: params.agentId,
             runId: params.runId,
@@ -139,6 +141,25 @@ describe('handleEndTurn', () => {
         agentType: 'researcher-web',
       }),
     ])
+  })
+
+  test('distinguishes retained, live-only, and unmanaged delivery at turn exit', async () => {
+    const jobIds = new Map<string, string>()
+    for (const delivery of ['durable', 'live-only', 'unmanaged'] as const) {
+      const job = allocateBackgroundAgentJob({
+        agentType: delivery,
+        agentName: delivery,
+        owner: { clientSessionId: 'session', rootRunId: 'root', parentRunId: 'root', parentAgentId: 'root', userInputId: 'turn' },
+      })
+      job.delivery = delivery
+      jobIds.set(delivery, job.jobId)
+    }
+    const value = await runHandler({ clientSessionId: 'session', agentId: 'root', runId: 'root', inbox: true })
+    expect(value.message).toContain('Only durably reserved worker outcomes can reach a later turn')
+    expect(value.message).toContain('unmanaged jobs have no inbox delivery')
+    expect(value.pendingBackgroundAgentJobs).toEqual(expect.arrayContaining(
+      [...jobIds.entries()].map(([delivery, jobId]) => expect.objectContaining({ jobId, delivery })),
+    ))
   })
 
   test('only surfaces background agent jobs owned by this root run', async () => {

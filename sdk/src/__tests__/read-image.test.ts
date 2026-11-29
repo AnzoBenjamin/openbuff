@@ -63,7 +63,166 @@ function createMockFs(files: Record<string, Buffer>): CodebuffFileSystem {
   } as unknown as CodebuffFileSystem
 }
 
+function cancelledReadOutput(
+  paths: string[],
+): Awaited<ReturnType<typeof readImages>> {
+  return [
+    {
+      type: 'json',
+      value: {
+        images: paths.map((path) => ({
+          path,
+          status: 'error',
+          message: 'Image read cancelled.',
+        })),
+      },
+    },
+  ]
+}
+
 describe('readImages', () => {
+  test('does no filesystem work for a pre-aborted signal', async () => {
+    const paths = ['first.png', 'second.png']
+    const disk = createMockFs({})
+    const probes: string[] = []
+    disk.realpath = (async (file: PathLike) => {
+      probes.push(String(file))
+      return String(file)
+    }) as typeof disk.realpath
+    const output = await readImages({
+      paths,
+      cwd: '/project',
+      fs: disk,
+      signal: AbortSignal.abort(),
+    })
+    expect(probes).toEqual([])
+    expect(output).toEqual(cancelledReadOutput(paths))
+  })
+
+  test.each(['realpath', 'stat', 'readFile'] as const)(
+    'does not continue the pipeline or attach media after cancellation during %s',
+    async (stopAt) => {
+      const file = '/project/current.png'
+      const disk = createMockFs({ [file]: Buffer.from([0x89, 0x50, 0xff]) })
+      const entered = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const probes: string[] = []
+      const wrap =
+        <T>(name: string, work: (path: PathLike) => Promise<T>) =>
+        async (requested: PathLike) => {
+          if (String(requested) === file) {
+            probes.push(name)
+            if (name === stopAt) {
+              entered.resolve()
+              await release.promise
+            }
+          }
+          return work(requested)
+        }
+      const controller = new AbortController()
+      const paths = ['current.png']
+      const pending = readImages({
+        paths,
+        cwd: '/project',
+        signal: controller.signal,
+        fs: {
+          ...disk,
+          realpath: wrap('realpath', disk.realpath) as typeof disk.realpath,
+          stat: wrap('stat', disk.stat) as typeof disk.stat,
+          readFile: wrap('readFile', disk.readFile) as typeof disk.readFile,
+        },
+      })
+      await entered.promise
+      controller.abort()
+      release.resolve()
+      const stages = ['realpath', 'stat', 'readFile']
+      expect(await pending).toEqual(cancelledReadOutput(paths))
+      expect(probes).toEqual(stages.slice(0, stages.indexOf(stopAt) + 1))
+    },
+  )
+
+  test.each(['finish', 'abort'] as const)(
+    'bounds active reads and preserves output order when asked to %s',
+    async (mode) => {
+      const paths = Array.from(
+        { length: 12 },
+        (_, index) => `image-${index}.png`,
+      )
+      const originals = paths.map((_, index) =>
+        Buffer.from([0x89, index, 0xff]),
+      )
+      const disk = createMockFs(
+        Object.fromEntries(
+          paths.map((file, index) => [`/project/${file}`, originals[index]!]),
+        ),
+      )
+      const readFile = disk.readFile
+      const releaseFirst = Promise.withResolvers<void>()
+      const releaseOthers = Promise.withResolvers<void>()
+      const releaseLater = Promise.withResolvers<void>()
+      const reachedLimit = Promise.withResolvers<void>()
+      const secondEnded = Promise.withResolvers<void>()
+      const laterStarted = Promise.withResolvers<void>()
+      let issued = 0
+      let active = 0
+      let peak = 0
+      disk.readFile = (async (file: PathLike) => {
+        const index = paths.indexOf(path.basename(String(file)))
+        peak = Math.max(peak, ++active)
+        if (++issued === 4) reachedLimit.resolve()
+        try {
+          if (index === 0) await releaseFirst.promise
+          else if (index < 4) await releaseOthers.promise
+          else if (mode === 'abort') {
+            laterStarted.resolve()
+            await releaseLater.promise
+          }
+          return await readFile(file)
+        } finally {
+          active--
+          if (index === 1) secondEnded.resolve()
+        }
+      }) as typeof disk.readFile
+      const controller = new AbortController()
+      const pending = readImages({
+        paths,
+        cwd: '/project',
+        fs: disk,
+        signal: controller.signal,
+      })
+      await reachedLimit.promise
+      // One read really does complete out of order.
+      releaseOthers.resolve()
+      await secondEnded.promise
+      releaseFirst.resolve()
+      if (mode === 'abort') {
+        // Media from the first window has already passed its I/O barriers.
+        await laterStarted.promise
+        controller.abort()
+      }
+      releaseLater.resolve()
+      const output = await pending
+      expect(peak).toBe(4)
+      if (mode === 'abort') {
+        expect(issued).toBeLessThanOrEqual(8)
+        expect(output).toEqual(cancelledReadOutput(paths))
+      } else {
+        expect(output[0]).toMatchObject({
+          type: 'json',
+          value: {
+            images: paths.map((path) => ({ path, status: 'attached' })),
+          },
+        })
+        expect(output.slice(1)).toEqual(
+          originals.map((bytes) => ({
+            type: 'media',
+            data: bytes.toString('base64'),
+            mediaType: 'image/png',
+          })),
+        )
+      }
+    },
+  )
   test('returns metadata and media for supported images', async () => {
     const image = Buffer.from('fake-png-bytes')
     const output = await readImages({

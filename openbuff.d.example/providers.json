@@ -1,5 +1,47 @@
 {
   "providers": {
+    "openai": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.openai.com/v1",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "apis": ["chat-completions", "responses"],
+      "defaultApi": "responses",
+      "supportsStructuredOutputs": true,
+      "models": ["gpt-5.5", "gpt-5.4-mini"],
+      "accounts": {
+        "primary": { "apiKeyEnv": "OPENAI_API_KEY", "quotaGroup": "openai-shared" },
+        "secondary": { "apiKeyEnv": "OPENAI_BACKUP_API_KEY", "quotaGroup": "openai-shared" }
+      }
+    },
+    "opencode-go-current": {
+      "type": "openai-compatible",
+      "baseURL": "https://opencode.ai/inference/go/openai/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "apis": ["chat-completions", "responses"],
+      "defaultApi": "chat-completions",
+      "models": ["kimi-k3", "glm-5.3"],
+      "accounts": {
+        "subscription": { "apiKeyEnv": "OPENCODE_API_KEY", "quotaGroup": "opencode-go-subscription" }
+      }
+    },
+    "opencode-go-anthropic": {
+      "type": "anthropic-compatible",
+      "baseURL": "https://opencode.ai/inference/go/anthropic/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "models": ["kimi-k3", "glm-5.3"],
+      "accounts": {
+        "subscription": { "apiKeyEnv": "OPENCODE_API_KEY", "quotaGroup": "opencode-go-subscription" }
+      }
+    },
+    "opencode-console": {
+      "type": "openai-compatible",
+      "baseURL": "https://opencode.ai/inference/openai/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "apis": ["chat-completions", "responses"],
+      "defaultApi": "chat-completions",
+      "models": ["kimi-k3"],
+      "accounts": { "payg": { "apiKeyEnv": "OPENCODE_API_KEY" } }
+    },
     "opencode-go": {
       "type": "openai-compatible",
       "baseURL": "https://opencode.ai/zen/go/v1",
@@ -173,6 +215,7 @@
       "type": "openai-compatible",
       "baseURL": "https://api.pioneer.ai/v1",
       "apiKeyEnv": "PIONEER_API_KEY",
+      "accounts": { "gateway": { "apiKeyEnv": "PIONEER_API_KEY" } },
       "models": [
         "claude-opus-4-8",
         "claude-sonnet-4-6",

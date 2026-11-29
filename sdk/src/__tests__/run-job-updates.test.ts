@@ -57,6 +57,28 @@ const FOREIGN: JobOwner = {
 }
 
 describe('run job_update forwarding', () => {
+  it('forwards the exact per-turn agent owner, but not process or foreign-root jobs under that id', () => {
+    const registry = new JobRegistry()
+    const observed: string[] = []
+    const dispose = registry.subscribeAll(createJobUpdateForwarder({
+      owner: OWNER,
+      agentClientSessionId: 'runtime-turn',
+      shouldForward: () => true,
+      handleEvent: (event) => {
+        if (event.type === 'job_update') observed.push(event.jobId)
+      },
+    }))
+    try {
+      const turnOwner = { ...OWNER, clientSessionId: 'runtime-turn' }
+      const agent = registry.create({ kind: 'agent', label: 'agent', owner: turnOwner })
+      registry.create({ kind: 'process', label: 'process', owner: turnOwner })
+      registry.create({ kind: 'agent', label: 'foreign', owner: { ...turnOwner, rootRunId: FOREIGN.rootRunId } })
+      expect(observed).toEqual([agent.jobId])
+    } finally {
+      dispose()
+    }
+  })
+
   it('forwards lifecycle + output job_update events for the run-owned session', async () => {
     const registry = new JobRegistry()
     const events: Extract<PrintModeEvent, { type: 'job_update' }>[] = []

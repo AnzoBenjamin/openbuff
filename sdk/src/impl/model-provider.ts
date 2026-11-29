@@ -10,6 +10,8 @@
  * Openbuff intentionally has no Codebuff hosted inference fallback.
  */
 
+import { createHash, createHmac } from 'node:crypto'
+
 import {
   CHATGPT_BACKEND_BASE_URL,
   CHATGPT_OAUTH_ENABLED,
@@ -27,9 +29,11 @@ import { getValidChatGptOAuthCredentials } from '../credentials'
 import {
   DEFAULT_PROVIDER_COMPATIBILITY,
   OPENCODE_GO_RESPONSES_MODELS,
+  isLegacyOpenCodeGoResponsesRoute,
   loadProviderConfigSync,
   resolveConfiguredAgentModelConfig,
   resolveConfiguredProviderModel,
+  resolveConfiguredProviderModelMetadata,
   resolveModelCapabilities,
 } from '../provider-config'
 import type { ModelPricing } from './llm'
@@ -37,15 +41,27 @@ import {
   createChatGptBackendFetch,
   extractChatGptAccountId,
 } from './chatgpt-backend-fetch'
-import { createOpenCodeGoResponsesFetch } from './opencode-go-responses-fetch'
-import { getSystemProcessEnv } from '../env'
+import {
+  createOpenAIResponsesFetch,
+  createOpenCodeGoResponsesFetch,
+} from './opencode-go-responses-fetch'
+import {
+  assertProviderHostContext,
+  getCapturedProviderConfig,
+} from '../host-config'
+import { shouldDefaultIncludeUsage } from '../model-capability-catalog'
+import type { ProviderHostContext } from '../host-config'
 import { resolveModelsToTry } from './failover'
 
 import type {
+  OpenAIApi,
   OpenbuffReasoningEffort,
+  ProviderRouteCandidate,
   LoadedProviderConfig,
   ProviderCompatibility,
   ResolvedProviderModel,
+  ResolvedProviderModelMetadata,
+  ProviderRouteTarget,
 } from '../provider-config'
 import type { FetchFunction } from '@ai-sdk/provider-utils'
 import type { LanguageModel } from 'ai'
@@ -118,25 +134,89 @@ export function resetChatGptOAuthRateLimit(): void {
 export const OPENCODE_GO_SESSION_HEADER = 'x-opencode-session'
 export const OPENBUFF_USER_AGENT = 'openbuff'
 
-export function isOpenCodeGoProvider(params: {
-  providerId: string
-  baseURL?: string
-}): boolean {
-  if (params.providerId === 'opencode-go') return true
-  if (params.providerId.startsWith('opencode-go-')) return true
-  return (params.baseURL ?? '').includes('opencode.ai/zen/go')
+const LEGACY_GO_PATH = '/zen/go/v1'
+const GO_OPENAI_PATH = '/inference/go/openai/v1'
+const GO_ANTHROPIC_PATH = '/inference/go/anthropic/v1'
+
+function parseProviderURL(value: string): URL | undefined {
+  try {
+    return new URL(value)
+  } catch {
+    return undefined
+  }
 }
 
-export function isOpenCodeGoResponsesModel(providerModel: string): boolean {
-  return (OPENCODE_GO_RESPONSES_MODELS as readonly string[]).includes(
-    providerModel,
+function canonicalGoPath(baseURL?: string): string | undefined {
+  if (!baseURL) return undefined
+  const url = parseProviderURL(baseURL)
+  if (
+    !url ||
+    url.origin !== 'https://opencode.ai' ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
   )
+    return undefined
+  return url.pathname.replace(/\/+$/, '')
+}
+
+function isOpenCodeGoProvider(baseURL?: string): boolean {
+  const path = canonicalGoPath(baseURL)
+  return (
+    path === LEGACY_GO_PATH ||
+    path === `${LEGACY_GO_PATH}/responses` ||
+    path === `${LEGACY_GO_PATH}/chat/completions` ||
+    path === `${LEGACY_GO_PATH}/messages` ||
+    path === GO_OPENAI_PATH ||
+    path === `${GO_OPENAI_PATH}/responses` ||
+    path === `${GO_OPENAI_PATH}/chat/completions` ||
+    path === GO_ANTHROPIC_PATH ||
+    path === `${GO_ANTHROPIC_PATH}/messages`
+  )
+}
+
+type InferencePath = '/chat/completions' | '/responses' | '/messages'
+
+function validateProviderURL(baseURL: string): URL {
+  const url = parseProviderURL(baseURL)
+  if (
+    !url ||
+    !['http:', 'https:'].includes(url.protocol) ||
+    url.username ||
+    url.password ||
+    baseURL.includes('#')
+  ) {
+    throw new Error(
+      'Invalid provider inference URL: expected an HTTP(S) URL without user information or a fragment.',
+    )
+  }
+  return url
+}
+
+function inferenceURL(baseURL: string, path: InferencePath): URL {
+  const url = validateProviderURL(baseURL)
+  const basePath = url.pathname.replace(/\/+$/, '')
+  const expanded = ['/chat/completions', '/responses', '/messages'].find(
+    (suffix) => basePath.endsWith(suffix),
+  )
+  if (expanded && expanded !== path) {
+    throw new Error(
+      'Configured inference URL does not match the selected API protocol.',
+    )
+  }
+  url.pathname = expanded
+    ? basePath
+    : `${basePath}${path === '/messages' && !basePath ? '/v1' : ''}${path}`
+  return url
 }
 
 /**
  * Parameters for requesting a model.
  */
 export interface ModelRequestParams {
+  /** SDK host dependency; never sourced from a model or wire payload. */
+  providerContext?: ProviderHostContext
   /** Historical Codebuff API key slot. Openbuff local provider routing does not require it. */
   apiKey: string
   /** Model ID requested by an agent. Can be remapped by openbuff.json. If omitted, resolved entirely from openbuff.json. */
@@ -154,11 +234,15 @@ export interface ModelRequestParams {
    * OpenCode Go for routing and prompt caching. Callers pass fingerprintId
    * (stable per client) falling back to clientSessionId. */
   sessionId?: string
+  /** Stable conversation identity used only to derive an opaque, route-scoped prompt cache key. */
+  promptCacheSessionId?: string
   /** When true, an explicit `model` wins over mode/agent/defaultModel routing
    *  in openbuff.json. Used by the provider-failover loop so each configured
    *  failover model is actually attempted instead of being re-resolved to the
    *  same primary model (M8.1). */
   preferModelParam?: boolean
+  /** One already selected attempt. A concrete target must not be re-routed. */
+  routeCandidate?: ProviderRouteCandidate
 }
 
 /**
@@ -167,6 +251,10 @@ export interface ModelRequestParams {
 export interface ModelResult {
   /** The language model to use for requests */
   model: LanguageModel
+  /** Actual configured provider ID (or named provider for an implicit route). */
+  providerId?: string
+  /** Protocol actually used on the wire rather than the SDK facade's protocol. */
+  apiProtocol?: OpenAIApi | 'anthropic-messages' | 'codex-responses'
   /** Whether this model uses ChatGPT OAuth direct (affects cost tracking) */
   isChatGptOAuth: boolean
   /** Compatibility behavior requested by the provider config. */
@@ -177,9 +265,9 @@ export interface ModelResult {
   effectiveModel: string
   /** Context window in tokens for the resolved configured model, when known from provider metadata. */
   contextWindowTokens?: number
-  /** Configured per-million-token pricing for the resolved model, from
-   *  openbuff.json `modelCapabilities.pricing`. Used by the cost-accounting
-   *  fallback when the provider does not return OpenRouter-style cost metadata. */
+  /** Adapter usage semantics selected from the configured provider type; never inferred from a model-name substring. */
+  usageFormat?: 'anthropic' | 'compatible'
+  /** Resolved per-million-token pricing for the selected model. Explicit config/discovery wins over exact-route catalog fallback. */
   pricing?: ModelPricing
   /** Configured per-response output token ceiling for the resolved model, from
    *  provider config `defaultCapabilities`/`modelCapabilities`
@@ -231,37 +319,139 @@ export function selectAdaptiveReasoningEffort(params: {
 export async function getModelForRequest(
   params: ModelRequestParams,
 ): Promise<ModelResult> {
-  const { model, agentId, skipChatGptOAuth, preferModelParam } = params
+  const { model, agentId, skipChatGptOAuth, preferModelParam, routeCandidate } =
+    params
+  const target = routeCandidate?.target
   const sessionId = params.sessionId
-  const loadedProviderConfig = loadProviderConfigSync()
+  if (params.providerContext) assertProviderHostContext(params.providerContext)
+  let loadedProviderConfig = params.providerContext
+    ? getCapturedProviderConfig(params.providerContext.snapshot)
+    : loadProviderConfigSync()
   const effectiveAgentModelConfig = resolveConfiguredAgentModelConfig({
     agentId,
-    model,
+    model: routeCandidate?.model ?? model,
     loadedConfig: loadedProviderConfig,
-    preferModelParam,
+    preferModelParam: Boolean(routeCandidate) || preferModelParam,
   })
   let effectiveModel = effectiveAgentModelConfig.model
   let reasoningEffort = effectiveAgentModelConfig.reasoningEffort
 
-  let configuredProviderModel = resolveConfiguredProviderModel({
+  let configuredProviderMetadata = resolveConfiguredProviderModelMetadata({
     model: effectiveModel,
     loadedConfig: loadedProviderConfig,
+    target,
   })
-  if (params.requiresVision && configuredProviderModel) {
+  if (target && !configuredProviderMetadata) {
+    throw Object.assign(
+      new Error('Openbuff could not route the selected provider target.'),
+      {
+        name: 'ProviderRoutingError',
+        code: 'provider_route_excluded',
+      },
+    )
+  }
+  if (!target && !configuredProviderMetadata) {
+    // Old saved configurations sometimes predate the old Go Responses
+    // entries. Admit only an explicitly qualified, known legacy route.
+    const legacyConfig = addLegacyGoResponsesMapping(
+      effectiveModel,
+      loadedProviderConfig,
+    )
+    if (legacyConfig) {
+      loadedProviderConfig = legacyConfig
+      configuredProviderMetadata = resolveConfiguredProviderModelMetadata({
+        model: effectiveModel,
+        loadedConfig: legacyConfig,
+      })
+    }
+  }
+  const isOAuthRoute =
+    configuredProviderMetadata?.provider.type === 'chatgpt-oauth' ||
+    (!configuredProviderMetadata &&
+      isOpenAIProviderModel(effectiveModel) &&
+      isChatGptOAuthModelAllowed(effectiveModel))
+  if (isOAuthRoute && (skipChatGptOAuth || isChatGptOAuthRateLimited())) {
+    const fallback =
+      !target &&
+      loadedProviderConfig.config.failoverModels?.find((candidate) => {
+        const metadata = resolveConfiguredProviderModelMetadata({
+          model: candidate,
+          loadedConfig: loadedProviderConfig,
+        })
+        return metadata && metadata.provider.type !== 'chatgpt-oauth'
+      })
+    if (fallback)
+      return getModelForRequest({
+        ...params,
+        routeCandidate: undefined,
+        model: fallback,
+        skipChatGptOAuth: true,
+        preferModelParam: true,
+      })
+    throw Object.assign(
+      new Error(
+        `Openbuff could not route model '${effectiveModel}': ChatGPT/Codex OAuth is ${skipChatGptOAuth ? 'excluded for this request' : 'rate limited'}. Configure an eligible BYOK failoverModels route or reconnect with /connect:chatgpt.`,
+      ),
+      { name: 'ProviderRoutingError', code: 'provider_route_excluded' },
+    )
+  }
+  if (params.requiresVision && configuredProviderMetadata && target) {
+    const support = getModelVisionSupport({
+      configuredProviderModel: configuredProviderMetadata,
+      effectiveModel,
+      target,
+      loadedConfig: loadedProviderConfig,
+    })
+    if (support !== 'yes') {
+      throw Object.assign(
+        new Error('Selected provider target does not support image input.'),
+        {
+          name: 'ProviderRoutingError',
+          code: 'provider_route_excluded',
+        },
+      )
+    }
+  } else if (params.requiresVision && configuredProviderMetadata) {
     const visionRoute = resolveVisionModelIfNeeded({
-      configuredProviderModel,
+      configuredProviderModel: configuredProviderMetadata,
       effectiveModel,
       loadedConfig: loadedProviderConfig,
       reasoningEffort,
+      excludeChatGptOAuth: Boolean(
+        skipChatGptOAuth || isChatGptOAuthRateLimited(),
+      ),
     })
     effectiveModel = visionRoute.effectiveModel
     reasoningEffort = visionRoute.reasoningEffort
-    configuredProviderModel = visionRoute.configuredProviderModel
+    configuredProviderMetadata = visionRoute.configuredProviderModel
+  }
+  // Only the final selected route validates its credentials. Metadata scans
+  // above never inspect dormant provider keys.
+  const configuredProviderModel = configuredProviderMetadata
+    ? resolveConfiguredProviderModel({
+        model: effectiveModel,
+        loadedConfig: loadedProviderConfig,
+        env: params.providerContext?.credentialEnvironment,
+        credentialStoreDir: params.providerContext
+          ? (params.providerContext.snapshot.configDir ?? null)
+          : undefined,
+        target,
+      })
+    : undefined
+  if (target && !configuredProviderModel) {
+    throw Object.assign(
+      new Error('Openbuff could not materialize the selected provider target.'),
+      {
+        name: 'ProviderRoutingError',
+        code: 'provider_route_excluded',
+      },
+    )
   }
   const resolvedCapabilities = configuredProviderModel
     ? resolveModelCapabilities({
         providerId: configuredProviderModel.providerId,
         model: effectiveModel,
+        target,
         loadedConfig: loadedProviderConfig,
       })
     : undefined
@@ -280,96 +470,84 @@ export async function getModelForRequest(
   const maxOutputTokens = resolvedCapabilities?.context?.outputTokens
 
   if (configuredProviderModel) {
+    const { openAIApi, providerId, compatibility } = configuredProviderModel
+    const routeDetails = {
+      providerId,
+      compatibility,
+      reasoningEffort,
+      effectiveModel: target
+        ? configuredProviderModel.requestedModel
+        : effectiveModel,
+      contextWindowTokens,
+      pricing,
+      maxOutputTokens,
+    }
     if (
-      isOpenCodeGoResponsesModel(configuredProviderModel.providerModel) ||
-      isOpenCodeGoResponsesModel(effectiveModel) ||
-      isOpenCodeGoResponsesModel(configuredProviderModel.requestedModel)
+      configuredProviderModel.provider.type === 'openai-compatible' &&
+      (openAIApi === 'responses' ||
+        (openAIApi === undefined &&
+          isLegacyOpenCodeGoResponsesRoute(
+            configuredProviderModel.provider,
+            configuredProviderModel.providerModel,
+          )))
     ) {
       return {
-        model: createConfiguredOpenCodeGoResponsesModel(
+        ...routeDetails,
+        model: createConfiguredResponsesModel(
           configuredProviderModel,
           sessionId,
+          params.promptCacheSessionId,
         ),
+        apiProtocol: 'responses',
         isChatGptOAuth: false,
-        compatibility: configuredProviderModel.compatibility,
-        reasoningEffort,
-        effectiveModel,
-        contextWindowTokens,
-        pricing,
-        maxOutputTokens,
       }
     }
     if (configuredProviderModel.provider.type === 'chatgpt-oauth') {
-      const chatGptOAuthCredentials = await getValidChatGptOAuthCredentials()
+      const chatGptOAuthCredentials = await (params.providerContext
+        ? params.providerContext.credentials.getValidChatGptOAuthCredentials()
+        : getValidChatGptOAuthCredentials())
       if (!chatGptOAuthCredentials) {
-        throw new Error(
+        const error = new Error(
           `ChatGPT/Codex OAuth credentials unavailable for provider '${configuredProviderModel.providerId}'. Please reconnect with /connect.`,
         )
+        throw target
+          ? Object.assign(error, { code: 'provider_candidate_unavailable' })
+          : error
       }
 
       return {
+        ...routeDetails,
         model: createOpenAIOAuthModel(
           configuredProviderModel.providerModel,
           chatGptOAuthCredentials.accessToken,
         ),
+        apiProtocol: 'codex-responses',
         isChatGptOAuth: true,
-        compatibility: configuredProviderModel.compatibility,
-        reasoningEffort,
-        effectiveModel,
-        contextWindowTokens,
-        pricing,
-        maxOutputTokens,
       }
     }
 
     if (configuredProviderModel.provider.type === 'anthropic-compatible') {
       return {
+        ...routeDetails,
         model: createConfiguredAnthropicModel(
           configuredProviderModel,
           sessionId,
         ),
+        apiProtocol: 'anthropic-messages',
+        usageFormat: 'anthropic',
         isChatGptOAuth: false,
-        compatibility: configuredProviderModel.compatibility,
-        reasoningEffort,
-        effectiveModel,
-        contextWindowTokens,
-        pricing,
-        maxOutputTokens,
       }
     }
 
     return {
+      ...routeDetails,
       model: createConfiguredOpenAICompatibleModel(
         configuredProviderModel,
         sessionId,
+        params.promptCacheSessionId,
       ),
+      apiProtocol: 'chat-completions',
       isChatGptOAuth: false,
-      compatibility: configuredProviderModel.compatibility,
-      reasoningEffort,
-      effectiveModel,
-      contextWindowTokens,
-      pricing,
-      maxOutputTokens,
-    }
-  }
-
-  const responsesFallback = resolveOpenCodeGoResponsesFallback({
-    effectiveModel,
-    loadedConfig: loadedProviderConfig,
-  })
-  if (responsesFallback) {
-    return {
-      model: createConfiguredOpenCodeGoResponsesModel(
-        responsesFallback,
-        sessionId,
-      ),
-      isChatGptOAuth: false,
-      compatibility: responsesFallback.compatibility,
-      reasoningEffort,
-      effectiveModel,
-      contextWindowTokens,
-      pricing,
-      maxOutputTokens,
     }
   }
 
@@ -386,7 +564,9 @@ export async function getModelForRequest(
         'ChatGPT rate limit reached. Please wait a few minutes and try again.',
       )
     } else {
-      const chatGptOAuthCredentials = await getValidChatGptOAuthCredentials()
+      const chatGptOAuthCredentials = await (params.providerContext
+        ? params.providerContext.credentials.getValidChatGptOAuthCredentials()
+        : getValidChatGptOAuthCredentials())
 
       if (chatGptOAuthCredentials) {
         return {
@@ -394,6 +574,8 @@ export async function getModelForRequest(
             effectiveModel,
             chatGptOAuthCredentials.accessToken,
           ),
+          providerId: 'openai',
+          apiProtocol: 'codex-responses',
           isChatGptOAuth: true,
           compatibility: {
             ...DEFAULT_PROVIDER_COMPATIBILITY,
@@ -429,8 +611,9 @@ export async function getModelForRequest(
 export function resolveModelContextWindow(params: {
   agentId?: string
   model?: string
+  loadedConfig?: LoadedProviderConfig
 }): number | undefined {
-  const loadedConfig = loadProviderConfigSync()
+  const loadedConfig = params.loadedConfig ?? loadProviderConfigSync()
   const effectiveModel = resolveConfiguredAgentModelConfig({
     agentId: params.agentId,
     model: params.model,
@@ -438,7 +621,7 @@ export function resolveModelContextWindow(params: {
   }).model
   const windows = resolveModelsToTry(effectiveModel, loadedConfig).flatMap(
     (candidateModel) => {
-      const configured = resolveConfiguredProviderModel({
+      const configured = resolveConfiguredProviderModelMetadata({
         model: candidateModel,
         loadedConfig,
       })
@@ -466,8 +649,9 @@ export function resolveModelContextWindow(params: {
 export function resolveModelContextWindows(params: {
   agentId?: string
   model?: string
+  loadedConfig?: LoadedProviderConfig
 }): { primary?: number; failoverFloor?: number } {
-  const loadedConfig = loadProviderConfigSync()
+  const loadedConfig = params.loadedConfig ?? loadProviderConfigSync()
   const effectiveModel = resolveConfiguredAgentModelConfig({
     agentId: params.agentId,
     model: params.model,
@@ -475,7 +659,7 @@ export function resolveModelContextWindows(params: {
   }).model
   const windows = resolveModelsToTry(effectiveModel, loadedConfig).flatMap(
     (candidateModel) => {
-      const configured = resolveConfiguredProviderModel({
+      const configured = resolveConfiguredProviderModelMetadata({
         model: candidateModel,
         loadedConfig,
       })
@@ -510,14 +694,17 @@ function isLikelyNonVisionModelName(modelNames: string): boolean {
 }
 
 function getModelVisionSupport(params: {
-  configuredProviderModel: ResolvedProviderModel
+  configuredProviderModel: ResolvedProviderModelMetadata
   effectiveModel: string
+  target?: ProviderRouteTarget
   loadedConfig: LoadedProviderConfig
 }): VisionSupport {
-  const { configuredProviderModel, effectiveModel, loadedConfig } = params
+  const { configuredProviderModel, effectiveModel, target, loadedConfig } =
+    params
   const capabilities = resolveModelCapabilities({
     providerId: configuredProviderModel.providerId,
     model: effectiveModel,
+    target,
     loadedConfig,
   })
 
@@ -565,8 +752,9 @@ function getVisionFallbackRank(model: string): number {
 }
 
 function findProviderVisionFallback(params: {
-  configuredProviderModel: ResolvedProviderModel
+  configuredProviderModel: ResolvedProviderModelMetadata
   loadedConfig: LoadedProviderConfig
+  excludeChatGptOAuth?: boolean
 }): string | undefined {
   const { configuredProviderModel, loadedConfig } = params
   // Search the currently-configured provider first (intra-provider fallback)
@@ -584,11 +772,16 @@ function findProviderVisionFallback(params: {
     if (!provider) continue
     const providerModels = getProviderRoutableModels(providerId, provider)
     for (const candidate of providerModels) {
-      const candidateProviderModel = resolveConfiguredProviderModel({
+      const candidateProviderModel = resolveConfiguredProviderModelMetadata({
         model: candidate,
         loadedConfig,
       })
       if (!candidateProviderModel) continue
+      if (
+        params.excludeChatGptOAuth &&
+        candidateProviderModel.provider.type === 'chatgpt-oauth'
+      )
+        continue
       const support = getModelVisionSupport({
         configuredProviderModel: candidateProviderModel,
         effectiveModel: candidate,
@@ -607,12 +800,13 @@ function findProviderVisionFallback(params: {
 }
 
 function resolveVisionModelIfNeeded(params: {
-  configuredProviderModel: ResolvedProviderModel
+  configuredProviderModel: ResolvedProviderModelMetadata
   effectiveModel: string
   loadedConfig: LoadedProviderConfig
   reasoningEffort?: OpenbuffReasoningEffort
+  excludeChatGptOAuth?: boolean
 }): {
-  configuredProviderModel: ResolvedProviderModel
+  configuredProviderModel: ResolvedProviderModelMetadata
   effectiveModel: string
   reasoningEffort?: OpenbuffReasoningEffort
 } {
@@ -631,6 +825,7 @@ function resolveVisionModelIfNeeded(params: {
     findProviderVisionFallback({
       configuredProviderModel,
       loadedConfig,
+      excludeChatGptOAuth: params.excludeChatGptOAuth,
     })
   if (!visionModel) {
     throw new Error(
@@ -642,13 +837,24 @@ function resolveVisionModelIfNeeded(params: {
     )
   }
 
-  const visionProviderModel = resolveConfiguredProviderModel({
+  const visionProviderModel = resolveConfiguredProviderModelMetadata({
     model: visionModel,
     loadedConfig,
   })
   if (!visionProviderModel) {
     throw new Error(
       `Configured visionModel '${visionModel}' could not be routed to a provider. Add it to openbuff.json providers before sending image input.`,
+    )
+  }
+  if (
+    params.excludeChatGptOAuth &&
+    visionProviderModel.provider.type === 'chatgpt-oauth'
+  ) {
+    throw Object.assign(
+      new Error(
+        `Configured visionModel '${visionModel}' uses excluded ChatGPT/Codex OAuth. Configure an eligible BYOK image-capable visionModel.`,
+      ),
+      { name: 'ProviderRoutingError', code: 'provider_route_excluded' },
     )
   }
 
@@ -671,9 +877,45 @@ function resolveVisionModelIfNeeded(params: {
   }
 }
 
+function derivePromptCacheKey(
+  resolvedModel: ResolvedProviderModel,
+  api: OpenAIApi,
+  sessionId?: string,
+): string | undefined {
+  const { provider, providerId, providerModel, apiKey, compatibility } =
+    resolvedModel
+  if (!sessionId || provider.type !== 'openai-compatible') return undefined
+  const enabled =
+    'promptCacheKey' in compatibility ? compatibility.promptCacheKey : undefined
+  if (api === 'chat-completions' ? enabled !== true : enabled === false)
+    return undefined
+
+  // Bind authenticated routes to the selected credential without including its
+  // bytes in the cache key or serializing them into the digest input.
+  const digest = apiKey ? createHmac('sha256', apiKey) : createHash('sha256')
+  return digest
+    .update(
+      JSON.stringify([
+        'openbuff.prompt-cache.v1',
+        sessionId,
+        providerId,
+        providerModel,
+        api,
+        inferenceURL(
+          provider.baseURL,
+          api === 'responses' ? '/responses' : '/chat/completions',
+        ).href,
+        resolvedModel.credentialEnv ?? provider.apiKeyEnv ?? null,
+        resolvedModel.account ?? null,
+      ]),
+    )
+    .digest('hex')
+}
+
 function createConfiguredOpenAICompatibleModel(
   resolvedModel: ResolvedProviderModel,
   sessionId?: string,
+  promptCacheSessionId?: string,
 ): LanguageModel {
   const { providerId, provider, providerModel, apiKey } = resolvedModel
   if (provider.type !== 'openai-compatible') {
@@ -681,27 +923,41 @@ function createConfiguredOpenAICompatibleModel(
       `Provider '${providerId}' is not an OpenAI-compatible provider.`,
     )
   }
-  const baseURL = provider.baseURL.replace(/\/$/, '')
+  const endpoint = inferenceURL(provider.baseURL, '/chat/completions')
+  const headers = createOpenAICompatibleHeaders(apiKey, {
+    baseURL: provider.baseURL,
+    sessionId,
+  })
 
   return new OpenAICompatibleChatLanguageModel(providerModel, {
     provider: providerId,
-    url: ({ path: endpoint }: { path: string }) => `${baseURL}${endpoint}`,
-    headers: () =>
-      createOpenAICompatibleHeaders(apiKey, {
-        providerId,
+    url: () => endpoint.href,
+    headers: () => headers,
+    fetch: createConfiguredProviderFetch(resolvedModel, endpoint, headers, {
+      key: derivePromptCacheKey(
+        resolvedModel,
+        'chat-completions',
+        promptCacheSessionId,
+      ),
+    }),
+    includeUsage:
+      ('includeUsage' in resolvedModel.compatibility
+        ? resolvedModel.compatibility.includeUsage
+        : undefined) ??
+      shouldDefaultIncludeUsage({
+        providerType: provider.type,
         baseURL: provider.baseURL,
-        sessionId,
       }),
-    fetch: createConfiguredProviderFetch(resolvedModel),
-    includeUsage: undefined,
     supportsStructuredOutputs: provider.supportsStructuredOutputs,
     stringifyTextContent: resolvedModel.compatibility.stringifyTextContent,
+    reasoningReplay: resolvedModel.compatibility.reasoningReplay === 'required',
   })
 }
 
-function createConfiguredOpenCodeGoResponsesModel(
+function createConfiguredResponsesModel(
   resolvedModel: ResolvedProviderModel,
   sessionId?: string,
+  promptCacheSessionId?: string,
 ): LanguageModel {
   const { providerId, provider, providerModel, apiKey } = resolvedModel
   if (provider.type !== 'openai-compatible') {
@@ -709,77 +965,80 @@ function createConfiguredOpenCodeGoResponsesModel(
       `Provider '${providerId}' is not an OpenAI-compatible provider.`,
     )
   }
-  const baseURL = provider.baseURL.replace(/\/$/, '')
+  const endpoint = inferenceURL(provider.baseURL, '/responses')
+  const headers = createOpenAICompatibleHeaders(apiKey, {
+    baseURL: provider.baseURL,
+    sessionId,
+  })
 
   return new OpenAICompatibleChatLanguageModel(providerModel, {
     provider: providerId,
-    url: () => `${baseURL}/responses`,
-    headers: () =>
-      createOpenAICompatibleHeaders(apiKey, {
-        providerId,
-        baseURL: provider.baseURL,
-        sessionId,
-      }),
-    fetch: createOpenCodeGoResponsesFetch(),
+    url: () => endpoint.href,
+    headers: () => headers,
+    fetch:
+      resolvedModel.openAIApi === 'responses'
+        ? createOpenAIResponsesFetch({
+            modelId: providerModel,
+            protectedHeaders: headers,
+            promptCacheKey: derivePromptCacheKey(
+              resolvedModel,
+              'responses',
+              promptCacheSessionId,
+            ),
+            supportsRequiredToolChoice:
+              resolvedModel.compatibility.supportsRequiredToolChoice,
+          })
+        : createOpenCodeGoResponsesFetch({
+            modelId: providerModel,
+            protectedHeaders: headers,
+          }),
     includeUsage: undefined,
     supportsStructuredOutputs: provider.supportsStructuredOutputs,
     stringifyTextContent: resolvedModel.compatibility.stringifyTextContent,
   })
 }
 
-function resolveOpenCodeGoResponsesFallback(params: {
-  effectiveModel: string
-  loadedConfig: LoadedProviderConfig
-}): ResolvedProviderModel | undefined {
-  const { effectiveModel, loadedConfig } = params
-  const providerModel = effectiveModel.includes('/')
-    ? effectiveModel.slice(effectiveModel.indexOf('/') + 1)
-    : effectiveModel
-  if (!isOpenCodeGoResponsesModel(providerModel)) {
+function addLegacyGoResponsesMapping(
+  effectiveModel: string,
+  loadedConfig: LoadedProviderConfig,
+): LoadedProviderConfig | undefined {
+  if (effectiveModel.includes('#')) return undefined
+  const slash = effectiveModel.indexOf('/')
+  if (slash < 1) return undefined
+  const providerId = effectiveModel.slice(0, slash)
+  const providerModel = effectiveModel.slice(slash + 1)
+  const provider = Object.hasOwn(loadedConfig.config.providers, providerId)
+    ? loadedConfig.config.providers[providerId]
+    : undefined
+  if (
+    provider?.type !== 'openai-compatible' ||
+    provider.apis !== undefined ||
+    canonicalGoPath(provider.baseURL) !== LEGACY_GO_PATH ||
+    !(OPENCODE_GO_RESPONSES_MODELS as readonly string[]).includes(providerModel)
+  )
     return undefined
-  }
-  const entries = Object.entries(loadedConfig.config.providers)
-  const match =
-    entries.find(
-      ([providerId, provider]) =>
-        providerId === 'opencode-go' && provider.type === 'openai-compatible',
-    ) ??
-    entries.find(
-      ([, provider]) =>
-        provider.type === 'openai-compatible' &&
-        provider.baseURL.includes('opencode.ai/zen/go'),
-    )
-  if (!match) {
-    return undefined
-  }
-  const [providerId, provider] = match
-  if (provider.type !== 'openai-compatible') {
-    return undefined
-  }
-  const env = getSystemProcessEnv()
   return {
-    providerId,
-    provider,
-    requestedModel: effectiveModel,
-    providerModel,
-    apiKey: provider.apiKeyEnv ? env[provider.apiKeyEnv] : undefined,
-    compatibility: {
-      ...DEFAULT_PROVIDER_COMPATIBILITY,
-      ...(provider.compatibility ?? {}),
+    ...loadedConfig,
+    config: {
+      ...loadedConfig.config,
+      providers: {
+        ...loadedConfig.config.providers,
+        [providerId]: {
+          ...provider,
+          models: Array.isArray(provider.models)
+            ? [...provider.models, providerModel]
+            : { ...provider.models, [providerModel]: providerModel },
+        },
+      },
     },
   }
 }
 
 export function createOpenAICompatibleHeaders(
   apiKey?: string,
-  opts?: { providerId?: string; baseURL?: string; sessionId?: string },
+  opts?: { baseURL?: string; sessionId?: string },
 ): Record<string, string> {
-  const isGo = opts?.providerId
-    ? isOpenCodeGoProvider({
-        providerId: opts.providerId,
-        baseURL: opts.baseURL,
-      })
-    : false
+  const isGo = isOpenCodeGoProvider(opts?.baseURL)
   return {
     ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
     'user-agent': isGo
@@ -801,10 +1060,10 @@ export function createOpenAICompatibleHeaders(
  * segment (e.g. .../v1, .../anthropic/v1), leave it untouched.
  */
 export function normalizeAnthropicBaseURL(baseURL: string): string {
-  const trimmed = baseURL.replace(/\/+$/, '')
-  const url = new URL(trimmed)
-  const hasPathSegment = url.pathname !== '' && url.pathname !== '/'
-  return hasPathSegment ? trimmed : `${trimmed}/v1`
+  const endpoint = inferenceURL(baseURL, '/messages')
+  endpoint.pathname = endpoint.pathname.slice(0, -'/messages'.length)
+  endpoint.search = '' // the scoped fetch preserves configured query parameters
+  return endpoint.href
 }
 
 function createConfiguredAnthropicModel(
@@ -818,22 +1077,29 @@ function createConfiguredAnthropicModel(
     )
   }
 
-  const isGo = isOpenCodeGoProvider({
-    providerId,
-    baseURL: provider.baseURL,
-  })
+  const endpoint = inferenceURL(provider.baseURL, '/messages')
+  const isGo = isOpenCodeGoProvider(provider.baseURL)
+  const modernGo =
+    canonicalGoPath(provider.baseURL) === GO_ANTHROPIC_PATH ||
+    canonicalGoPath(provider.baseURL) === `${GO_ANTHROPIC_PATH}/messages`
+  const headers = {
+    'user-agent': isGo
+      ? OPENBUFF_USER_AGENT
+      : `ai-sdk/anthropic/${VERSION}/openbuff-custom-provider`,
+    ...(isGo && sessionId ? { [OPENCODE_GO_SESSION_HEADER]: sessionId } : {}),
+    ...(apiKey
+      ? modernGo
+        ? { authorization: `Bearer ${apiKey}` }
+        : { 'x-api-key': apiKey }
+      : {}),
+  }
   const anthropic = createAnthropic({
     baseURL: normalizeAnthropicBaseURL(provider.baseURL),
-    // Sent as the `x-api-key` header. Pass an empty string rather than letting
-    // the SDK fall back to ANTHROPIC_API_KEY when no key is configured for a
-    // local gateway.
-    apiKey: apiKey ?? '',
-    headers: {
-      'user-agent': isGo
-        ? OPENBUFF_USER_AGENT
-        : `ai-sdk/anthropic/${VERSION}/openbuff-custom-provider`,
-      ...(isGo && sessionId ? { [OPENCODE_GO_SESSION_HEADER]: sessionId } : {}),
-    },
+    // Explicit empty placeholder prevents reading ambient ANTHROPIC_API_KEY.
+    // The scoped transport sets the correct auth header for the route.
+    apiKey: '',
+    headers,
+    fetch: createConfiguredProviderFetch(resolvedModel, endpoint, headers),
     name: providerId,
   })
 
@@ -896,7 +1162,8 @@ export function applyConfiguredProviderRequestCompatibility(
     shouldDowngradeRequiredToolChoiceForProviderModel(resolvedModel) &&
     body.tool_choice === 'required'
   const shouldStripStopSequences =
-    shouldStripStopSequencesForProviderModel(resolvedModel) && 'stop' in body
+    shouldStripStopSequencesForProviderModel(resolvedModel) &&
+    ('stop' in body || 'stop_sequences' in body)
 
   const transformed: Record<string, unknown> = {
     ...body,
@@ -915,6 +1182,7 @@ export function applyConfiguredProviderRequestCompatibility(
 
   if (shouldStripStopSequences) {
     delete transformed.stop
+    delete transformed.stop_sequences
   }
 
   return transformed
@@ -922,32 +1190,63 @@ export function applyConfiguredProviderRequestCompatibility(
 
 function createConfiguredProviderFetch(
   resolvedModel: ResolvedProviderModel,
-): FetchFunction | undefined {
-  if (!shouldTransformRequestForProviderModel(resolvedModel)) {
-    return undefined
-  }
+  endpoint: URL,
+  protectedHeaders: Record<string, string>,
+  chatPromptCache?: { key: string | undefined },
+): FetchFunction {
+  const transformCompatibility =
+    shouldTransformRequestForProviderModel(resolvedModel)
 
   const fetchFn = async (
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> => {
-    let transformedInit = init
+    const sdkURL = new URL(input instanceof Request ? input.url : input)
+    if (
+      sdkURL.origin !== endpoint.origin ||
+      sdkURL.pathname !== endpoint.pathname
+    ) {
+      throw new Error(
+        'The provider adapter attempted a request outside its configured endpoint.',
+      )
+    }
+    const url = new URL(endpoint)
+    // Anthropic may append its own beta query flag. Configured parameters win.
+    for (const [key, value] of sdkURL.searchParams) {
+      if (!url.searchParams.has(key)) url.searchParams.set(key, value)
+    }
+    const headers = new Headers(init?.headers)
+    for (const name of [
+      'authorization',
+      'api-key',
+      'x-api-key',
+      OPENCODE_GO_SESSION_HEADER,
+      'user-agent',
+    ])
+      headers.delete(name)
+    for (const [name, value] of Object.entries(protectedHeaders))
+      headers.set(name, value)
+    let transformedInit: RequestInit = { ...init, headers, redirect: 'error' }
 
     if (init?.body && typeof init.body === 'string') {
-      try {
-        const body = JSON.parse(init.body) as Record<string, unknown>
-        transformedInit = {
-          ...init,
-          body: JSON.stringify(
-            applyConfiguredProviderRequestCompatibility(body, resolvedModel),
-          ),
-        }
-      } catch {
-        // If the body is not JSON, pass it through unchanged.
+      const body = JSON.parse(init.body) as Record<string, unknown>
+      const transformed = transformCompatibility
+        ? applyConfiguredProviderRequestCompatibility(body, resolvedModel)
+        : body
+      // Raw Chat provider options must not change the selected wire model.
+      transformed.model = resolvedModel.providerModel
+      if (chatPromptCache) {
+        delete transformed.prompt_cache_key
+        if (chatPromptCache.key)
+          transformed.prompt_cache_key = chatPromptCache.key
+      }
+      transformedInit = {
+        ...transformedInit,
+        body: JSON.stringify(transformed),
       }
     }
 
-    return globalThis.fetch(input, transformedInit)
+    return globalThis.fetch(url.href, transformedInit)
   }
 
   return fetchFn as FetchFunction
@@ -963,20 +1262,21 @@ function createOpenAIOAuthModel(
 ): LanguageModel {
   const openAIModelId = toOpenAIModelId(model)
   const accountId = extractChatGptAccountId(oauthToken)
+  const headers = {
+    Authorization: `Bearer ${oauthToken}`,
+    'Content-Type': 'application/json',
+    'OpenAI-Beta': 'responses=experimental',
+    originator: 'codex_cli_rs',
+    accept: 'text/event-stream',
+    'user-agent': `ai-sdk/openai-compatible/${VERSION}/openbuff-chatgpt-oauth`,
+    ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
+  }
 
   return new OpenAICompatibleChatLanguageModel(openAIModelId, {
     provider: 'openai',
     url: () => `${CHATGPT_BACKEND_BASE_URL}/codex/responses`,
-    headers: () => ({
-      Authorization: `Bearer ${oauthToken}`,
-      'Content-Type': 'application/json',
-      'OpenAI-Beta': 'responses=experimental',
-      originator: 'codex_cli_rs',
-      accept: 'text/event-stream',
-      'user-agent': `ai-sdk/openai-compatible/${VERSION}/openbuff-chatgpt-oauth`,
-      ...(accountId ? { 'chatgpt-account-id': accountId } : {}),
-    }),
-    fetch: createChatGptBackendFetch(),
+    headers: () => headers,
+    fetch: createChatGptBackendFetch({ modelId: openAIModelId, headers }),
     supportsStructuredOutputs: true,
     stringifyTextContent: true,
     includeUsage: undefined,

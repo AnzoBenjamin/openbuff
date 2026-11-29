@@ -1,345 +1,277 @@
-/**
- * Chat Completions <-> OpenAI Responses API translation for OpenCode Go
- * responses-only models (`.../zen/go/v1/responses`).
- *
- * Openbuff's provider stack speaks Chat Completions (`/chat/completions`)
- * and Anthropic Messages (`/messages`). Models in
- * `OPENCODE_GO_RESPONSES_MODELS` (e.g. `muse-spark-1.3-contributor`,
- * `grok-4.6`, `gpt-5.6-luna`) are only served on Go's `/responses`
- * endpoint, so this module translates in both directions:
- *
- * - Request: Chat Completions body -> Responses API body
- *   (`model`, `instructions`, `input`, `tools`, `tool_choice`, `stream`).
- *   Unlike the ChatGPT-backend translator, the `stream` flag is preserved
- *   so `doGenerate` (non-streaming JSON) and `doStream` (SSE) both work,
- *   and sampling params (`temperature`, `top_p`, `max_tokens`,
- *   `reasoning_effort`) pass through instead of being forced to
- *   backend-specific defaults.
- * - Response (streaming): Responses API SSE -> Chat Completions SSE via the
- *   battle-tested `transformResponseStream` shared with the Codex backend.
- * - Response (non-streaming): Responses JSON object -> Chat Completions
- *   JSON object so `OpenAICompatibleChatResponseSchema` validates.
- *
- * Source: https://opencode.ai/docs/go/#endpoints
- */
-
+/** Transport bridge from the existing V2 Chat model to configured Responses. */
+import { convertMessages, convertTools } from './chatgpt-backend-fetch'
 import {
-  convertMessages,
-  convertTools,
+  asRecord,
+  decodeResponsesOutput,
+  outputItems,
   transformResponseStream,
-} from './chatgpt-backend-fetch'
+  translatedHeaders,
+} from './responses-output'
 
 import type { FetchFunction } from '@ai-sdk/provider-utils'
 
-type FetchLike = (
-  input: RequestInfo | URL,
-  init?: RequestInit,
-) => Promise<Response>
+type ChatMessage = Parameters<typeof convertMessages>[0][number]
+type ChatTool = Parameters<typeof convertTools>[0][number]
 
-interface ChatCompletionsTool {
-  type: string
-  function?: {
-    name: string
-    description?: string
-    parameters?: unknown
-    strict?: boolean
-  }
+type OpenAIResponsesOptions = {
+  modelId?: string
+  promptCacheKey?: string
+  supportsRequiredToolChoice?: boolean
+  protectedHeaders?: Record<string, string>
 }
 
-interface ChatCompletionsMessage {
-  role: string
-  content?: unknown
-  tool_calls?: Array<{
-    id: string
-    type: string
-    function: { name: string; arguments: string }
-  }>
-  tool_call_id?: string
-}
-
-/**
- * Repair Chat Completions history so every assistant `tool_call` has a
- * matching later `tool` message and vice versa. Upstream (Console Go ->
- * model provider) rejects `function_call` items without
- * `function_call_output` (`No tool output found for function call ...`,
- * `... must be followed by tool messages ...`). Dangling entries arise
- * from interrupted streams, failed tools that yield no message, or history
- * compaction dropping one side of the pair; dropping them here keeps the
- * request valid. Histories that already pair up pass through untouched.
- */
-function repairToolCallHistory(
-  messages: ChatCompletionsMessage[],
-): ChatCompletionsMessage[] {
-  // Right -> left: keep only tool calls that have a matching tool message
-  // later in the array.
-  const repaired: ChatCompletionsMessage[] = []
-  const outputsAfter = new Set<string>()
-  for (let i = messages.length - 1; i >= 0; i--) {
+/** Pair calls only with results in the same contiguous tool turn. */
+function repairToolCallHistory(messages: ChatMessage[]): ChatMessage[] {
+  const history: ChatMessage[] = []
+  for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
-    if (msg.role === 'tool') {
-      if (typeof msg.tool_call_id === 'string') {
-        outputsAfter.add(msg.tool_call_id)
-      }
-      repaired.unshift(msg)
-    } else if (
-      msg.role === 'assistant' &&
-      Array.isArray(msg.tool_calls) &&
-      msg.tool_calls.length > 0
-    ) {
-      const kept = msg.tool_calls.filter(
-        (tc) => typeof tc.id === 'string' && outputsAfter.has(tc.id),
-      )
-      if (kept.length === msg.tool_calls.length) {
-        repaired.unshift(msg)
-      } else if (kept.length > 0 || msg.content) {
-        const { tool_calls: _dropped, ...rest } = msg
-        repaired.unshift(
-          kept.length > 0 ? { ...rest, tool_calls: kept } : rest,
-        )
-      }
-    } else {
-      repaired.unshift(msg)
+    if (msg.role === 'tool') continue
+    if (msg.role !== 'assistant' || !msg.tool_calls?.length) {
+      history.push(msg)
+      continue
     }
-  }
-
-  // Left -> right: drop tool outputs with no preceding assistant tool call.
-  const result: ChatCompletionsMessage[] = []
-  const declaredBefore = new Set<string>()
-  for (const msg of repaired) {
-    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls)) {
-      for (const tc of msg.tool_calls) {
-        if (typeof tc.id === 'string') declaredBefore.add(tc.id)
+    const outputs = new Map<string, ChatMessage>()
+    while (messages[i + 1]?.role === 'tool') {
+      const output = messages[++i]
+      if (output.tool_call_id && !outputs.has(output.tool_call_id)) {
+        outputs.set(output.tool_call_id, output)
       }
-      result.push(msg)
-    } else if (msg.role === 'tool') {
-      if (
-        typeof msg.tool_call_id === 'string' &&
-        declaredBefore.has(msg.tool_call_id)
-      ) {
-        result.push(msg)
-      }
-    } else {
-      result.push(msg)
     }
+    const used = new Set<string>()
+    const kept = msg.tool_calls.filter((call) => {
+      if (!outputs.has(call.id) || used.has(call.id)) return false
+      used.add(call.id)
+      return true
+    })
+    if (kept.length || msg.content) history.push({ ...msg, tool_calls: kept })
+    for (const [id, output] of outputs) if (used.has(id)) history.push(output)
   }
-
-  return result
+  return history
 }
 
-/**
- * Convert a Chat Completions request body into an OpenAI Responses API
- * request body, preserving streaming mode and sampling params.
- */
 export function transformOpenCodeGoResponsesRequestBody(
   body: Record<string, unknown>,
+  options?: OpenAIResponsesOptions,
 ): Record<string, unknown> {
-  const messages = (body.messages ?? []) as ChatCompletionsMessage[]
-  const tools = body.tools as ChatCompletionsTool[] | undefined
-
-  // System messages become top-level `instructions`; the rest become `input`.
-  const systemMessages = messages.filter((m) => m.role === 'system')
-  const nonSystemMessages = messages.filter((m) => m.role !== 'system')
-  const instructions = systemMessages
+  const messages = (body.messages ?? []) as ChatMessage[]
+  const tools = body.tools as ChatTool[] | undefined
+  const instructions = messages
+    .filter((m) => m.role === 'system')
     .map((m) =>
-      typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
+      typeof m.content === 'string'
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content
+              .filter(
+                (part) =>
+                  part?.type === 'text' && typeof part.text === 'string',
+              )
+              .map((part) => part.text)
+              .join('\n')
+          : '',
     )
     .join('\n\n')
 
+  // Stateless only: retain normalized history and never accept a raw store,
+  // conversation, previous_response_id, item_reference or cache key option.
   const transformed: Record<string, unknown> = {
-    model: body.model,
+    model: options?.modelId ?? body.model,
     ...(instructions ? { instructions } : {}),
-    input: convertMessages(repairToolCallHistory(nonSystemMessages)),
-    // Preserve the caller's streaming mode: doGenerate sends no `stream`
-    // flag (JSON response), doStream sends `stream: true` (SSE response).
+    input: convertMessages(
+      repairToolCallHistory(messages.filter((m) => m.role !== 'system')),
+    ),
     stream: body.stream === true,
     store: false,
   }
-
   if (tools?.length) {
-    transformed.tools = convertTools(tools)
+    transformed.tools = convertTools(
+      options
+        ? tools.map((tool) =>
+            tool.type === 'function' &&
+            tool.function &&
+            tool.function.strict === undefined
+              ? { ...tool, function: { ...tool.function, strict: false } }
+              : tool,
+          )
+        : tools,
+    )
   }
-  if (body.tool_choice != null) {
-    transformed.tool_choice = body.tool_choice
+  const choice = body.tool_choice
+  if (
+    choice != null &&
+    !(options?.supportsRequiredToolChoice === false && choice === 'required')
+  ) {
+    const named = asRecord(choice)
+    transformed.tool_choice =
+      named?.type === 'function' &&
+      typeof asRecord(named.function)?.name === 'string'
+        ? { type: 'function', name: asRecord(named.function)?.name }
+        : choice
   }
 
-  // Responses API field names / passthrough sampling params.
-  if (typeof body.max_tokens === 'number') {
-    transformed.max_output_tokens = body.max_tokens
-  }
-  if (body.temperature != null) {
-    transformed.temperature = body.temperature
-  }
-  if (body.top_p != null) {
-    transformed.top_p = body.top_p
-  }
-  if (
-    typeof body.reasoning_effort === 'string' &&
-    body.reasoning_effort.length > 0
-  ) {
+  const maxTokens =
+    typeof body.max_completion_tokens === 'number'
+      ? body.max_completion_tokens
+      : body.max_tokens
+  if (typeof maxTokens === 'number') transformed.max_output_tokens = maxTokens
+  if (body.temperature != null) transformed.temperature = body.temperature
+  if (body.top_p != null) transformed.top_p = body.top_p
+  if (typeof body.reasoning_effort === 'string' && body.reasoning_effort) {
     transformed.reasoning = { effort: body.reasoning_effort }
   }
-
+  if (options) {
+    const textFormat = asRecord(body.response_format)
+    const jsonSchema = asRecord(textFormat?.json_schema)
+    const format =
+      textFormat?.type === 'json_schema' && jsonSchema
+        ? { ...jsonSchema, type: 'json_schema' }
+        : textFormat?.type === 'json_object'
+          ? { type: 'json_object' }
+          : undefined
+    const verbosity =
+      typeof body.verbosity === 'string' ? body.verbosity : undefined
+    if (format || verbosity) transformed.text = { format, verbosity }
+    if (typeof body.parallel_tool_calls === 'boolean')
+      transformed.parallel_tool_calls = body.parallel_tool_calls
+    if (options.promptCacheKey)
+      transformed.prompt_cache_key = options.promptCacheKey
+  }
   return transformed
 }
 
-interface ResponsesOutputItem {
-  type?: string
-  role?: string
-  content?: Array<{ type?: string; text?: string }>
-  call_id?: string
-  id?: string
-  name?: string
-  arguments?: unknown
-}
-
-/**
- * Convert a non-streaming Responses API JSON object into a Chat Completions
- * JSON object matching `OpenAICompatibleChatResponseSchema`.
- */
 export function transformResponsesJsonToChatCompletions(
   body: Record<string, unknown>,
+  generic = false,
 ): Record<string, unknown> {
-  const output = Array.isArray(body.output)
-    ? (body.output as ResponsesOutputItem[])
-    : []
-
-  let text = ''
-  const toolCalls: Array<{
-    id: string
-    type: 'function'
-    function: { name: string; arguments: string }
-  }> = []
-
-  for (const item of output) {
-    if (item.type === 'message') {
-      for (const part of item.content ?? []) {
-        if (part.type === 'output_text' && typeof part.text === 'string') {
-          text += part.text
-        }
-      }
-    } else if (item.type === 'function_call') {
-      const id =
-        typeof item.call_id === 'string'
-          ? item.call_id
-          : typeof item.id === 'string'
-            ? item.id
-            : `call_${toolCalls.length}`
-      toolCalls.push({
-        id,
-        type: 'function',
-        function: {
-          name: typeof item.name === 'string' ? item.name : '',
-          arguments:
-            typeof item.arguments === 'string'
-              ? item.arguments
-              : JSON.stringify(item.arguments ?? ''),
-        },
-      })
-    }
-  }
-
-  const status = body.status as string | undefined
-  let finishReason = 'stop'
-  if (status === 'incomplete') {
-    finishReason = 'length'
-  } else if (toolCalls.length > 0) {
-    finishReason = 'tool_calls'
-  }
-
-  const usage = body.usage as Record<string, unknown> | undefined
-
+  const output = outputItems(body.output)
+  const result = decodeResponsesOutput(body, output ?? new Map(), {
+    legacy: !generic,
+  })
+  if (result.error) return { error: result.error }
+  if (!output) return invalidResponse('Invalid Responses JSON output.')
   return {
-    ...(typeof body.id === 'string' ? { id: body.id } : {}),
-    ...(typeof body.model === 'string' ? { model: body.model } : {}),
+    id: typeof body.id === 'string' ? body.id : undefined,
+    model: typeof body.model === 'string' ? body.model : undefined,
+    created: typeof body.created_at === 'number' ? body.created_at : undefined,
     choices: [
       {
         index: 0,
         message: {
           role: 'assistant',
-          content: text.length > 0 ? text : null,
-          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+          content: result.text || null,
+          ...(result.reasoning ? { reasoning_content: result.reasoning } : {}),
+          ...(result.tools.length ? { tool_calls: result.tools } : {}),
         },
-        finish_reason: finishReason,
+        finish_reason: result.finish,
       },
     ],
-    ...(usage
-      ? {
-          usage: {
-            prompt_tokens: usage.input_tokens,
-            completion_tokens: usage.output_tokens,
-            total_tokens: usage.total_tokens,
-          },
-        }
-      : {}),
+    ...(result.usage ? { usage: result.usage } : {}),
   }
 }
 
-/**
- * Fetch wrapper translating Chat Completions <-> Responses API for the
- * OpenCode Go `/responses` endpoint. Streaming (SSE) responses are
- * translated event-by-event; non-streaming (JSON) responses are converted
- * whole. Non-OK responses pass through untouched for the standard error
- * handler.
- */
-export function createOpenCodeGoResponsesFetch(): FetchFunction {
-  const fetchFn: FetchLike = async (
+function invalidResponse(message: string) {
+  return { error: { message, code: 'invalid_responses_payload' } }
+}
+
+function createResponsesFetch(
+  options?: OpenAIResponsesOptions,
+  legacy?: OpenAIResponsesOptions,
+): FetchFunction {
+  const fetchFn = async (
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> => {
-    let transformedInit = init
-
-    if (init?.body && typeof init.body === 'string') {
-      try {
-        const body = JSON.parse(init.body) as Record<string, unknown>
-        transformedInit = {
-          ...init,
-          body: JSON.stringify(transformOpenCodeGoResponsesRequestBody(body)),
-        }
-      } catch {
-        // If the body can't be parsed, pass through unchanged.
-      }
+    // This fetch is not a general HTTP client; a broken adapter must not
+    // accidentally send the original Chat body to Responses.
+    const original =
+      typeof init?.body === 'string'
+        ? asRecord(JSON.parse(init.body))
+        : undefined
+    if (!original) throw new Error('Cannot serialize Responses request.')
+    const body = transformOpenCodeGoResponsesRequestBody(original, options)
+    if (legacy?.modelId) body.model = legacy.modelId
+    const headers = new Headers(init?.headers)
+    const protectedHeaders =
+      options?.protectedHeaders ?? legacy?.protectedHeaders
+    if (protectedHeaders) {
+      for (const name of [
+        'authorization',
+        'api-key',
+        'x-api-key',
+        'x-opencode-session',
+        'user-agent',
+      ])
+        headers.delete(name)
+      for (const [name, value] of Object.entries(protectedHeaders))
+        headers.set(name, value)
     }
-
-    const response = await globalThis.fetch(input, transformedInit)
-
-    if (!response.ok || !response.body) {
-      return response
-    }
-
-    const contentType = response.headers.get('content-type') ?? ''
-    if (contentType.includes('text/event-stream')) {
-      const transformedStream = transformResponseStream(response.body)
-      return new Response(transformedStream, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: new Headers({
-          'content-type': 'text/event-stream; charset=utf-8',
-        }),
-      })
-    }
-
-    // Non-streaming JSON response: convert the Responses object into a
-    // Chat Completions object. Rebuild the response from the consumed text
-    // in every path since the original body can only be read once.
-    const text = await response.text()
-    try {
-      const json = JSON.parse(text) as Record<string, unknown>
+    const response = await globalThis.fetch(input, {
+      ...init,
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+    })
+    if (!response.ok) return response
+    const isStream = /\btext\/event-stream\b/i.test(
+      response.headers.get('content-type') ?? '',
+    )
+    if (isStream && body.stream && response.body) {
       return new Response(
-        JSON.stringify(transformResponsesJsonToChatCompletions(json)),
+        transformResponseStream(response.body, { legacy: !options }),
         {
           status: response.status,
-          statusText: response.statusText,
-          headers: new Headers({ 'content-type': 'application/json' }),
+          headers: translatedHeaders(
+            response,
+            'text/event-stream; charset=utf-8',
+          ),
         },
       )
-    } catch {
-      return new Response(text, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      })
     }
+    let converted: Record<string, unknown>
+    if (isStream) {
+      await response.body?.cancel()
+      converted = invalidResponse('Unexpected Responses stream content type.')
+    } else {
+      const raw = await response.text()
+      let json: Record<string, unknown> | undefined
+      try {
+        json = asRecord(JSON.parse(raw))
+      } catch {
+        /* invalid response */
+      }
+      converted = json
+        ? transformResponsesJsonToChatCompletions(json, Boolean(options))
+        : invalidResponse('Malformed Responses JSON.')
+      if (body.stream && !converted.error) {
+        converted = invalidResponse(
+          'Expected a Responses SSE stream, not JSON.',
+        )
+      }
+    }
+    const error = asRecord(converted.error)
+    const headersOut = translatedHeaders(response, 'application/json')
+    // SDK's existing HTTP error decoder propagates status and headers to its
+    // retry classifier. A malformed 2xx envelope is not a transient 5xx.
+    return new Response(JSON.stringify(converted), {
+      status: error
+        ? typeof error.status === 'number'
+          ? error.status
+          : 422
+        : 200,
+      headers: headersOut,
+    })
   }
-
   return fetchFn as FetchFunction
+}
+
+export function createOpenCodeGoResponsesFetch(
+  options?: OpenAIResponsesOptions,
+): FetchFunction {
+  return createResponsesFetch(undefined, options)
+}
+
+export function createOpenAIResponsesFetch(
+  options: OpenAIResponsesOptions = {},
+): FetchFunction {
+  return createResponsesFetch(options)
 }
