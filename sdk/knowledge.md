@@ -1,5 +1,10 @@
 # SDK Package Knowledge
 
+## Workspace worker and service custody
+
+- `workspace-worker-authority.ts` holds owner-private grants and one-use reservations. `workspace-worker-host.ts` pins a managed run to that scope, reserves a strict provider budget, and requires exact edit approval. Unconfirmed cleanup holds the write slot across restart. Linked assignments and general ACP prompts cannot consume these grants.
+- Saved ACP reattachment requires the original private owner record. Workspace status and passive reads do not create replacement sessions. Shared services remain with their original process host even when the initiating consumer releases its lease. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
+
 ## Typed documentation and filesystem results
 
 - `read_docs` requires a dedicated `CONTEXT7_API_KEY`. An absent or blank key returns `auth_required` with a next step before any request. Authenticated empty results, rate limits, and outages remain distinct. The provider key is not used for Context7.
@@ -51,7 +56,7 @@
 ## Command defaults and attached job lifetime
 
 - `sdk/src/tools/run-terminal-command.ts` resolves timeouts through `resolveTerminalTimeout`: omission adds no automatic SYNC local timeout; explicit values and captured host defaults/caps remain effective. A selected default SYNC execution budget starts after admission, while explicit action limits include startup/approval. SYNC stdin is closed (`ignore-pipe-pipe`). A 30 s silence adds `idleOutputHint`/`idleOutputMs` without stopping the command, and cancellation keeps partial output and the spool artifact.
-- `sdk/src/tools/attached-job-lifetime.ts` owns attached BACKGROUND jobs: it unrefs their handles, runs the cooperative `owner-shutdown` scope stop on `beforeExit` and SIGINT/SIGTERM/SIGHUP, exits with 128 + signal only when no other listener owns the signal, and SIGTERM→SIGKILLs groups synchronously on `exit`. Hooks exist only while an attached job is live. Transferred jobs are not registered. Real-process coverage: `sdk/src/__tests__/attached-job-exit.test.ts`, `terminal-sync-defaults.test.ts`.
+- `sdk/src/tools/attached-job-lifetime.ts` owns attached BACKGROUND jobs. It unrefs their handles, runs cooperative scope stop on `beforeExit` and shutdown signals, and uses a bounded SIGTERM→SIGKILL fallback on `exit`. A host-handled SIGINT/SIGTERM can release a shared-service consumer without stopping other consumers' service; actual host exit still cleans up attached jobs. Transferred jobs are not registered. Coverage includes `sdk/src/__tests__/attached-job-lifetime.test.ts` and the CLI's real TCP service fixture.
 
 ## Routine execution and CI controls
 

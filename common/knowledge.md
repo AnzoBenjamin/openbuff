@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Worktree coordination contracts
+
+- `managed-workspace-workers.ts` bounds managed task requests, and `agent_inbox` exposes them as a separate `managed-task` operation. The in-process Lead port is not the relay or ACP wire contract. The existing `task` operation still describes consent-bound linked assignments; `workspace` addresses only the host-authorized Jobs or service lease surface.
+- `served-jobs.ts`, `served-activity.ts` and `served-conversation.ts` carry bounded observations. A retained checkpoint, lost job or last-seen actor is evidence to display, not authority to replay, steer or stop on a replacement host.
+
 ## Cooperative supervised child settlement
 
 - `PreparedLaunch.admit` can observe extra host-owned cancellation. The extra signal may retire a pending admission, but never grants policy permission or widens the captured request or resource lifetime. A late approval cannot dispatch a cancelled job.

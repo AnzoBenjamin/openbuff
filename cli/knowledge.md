@@ -1,5 +1,11 @@
 # CLI Package Knowledge
 
+## Worktree navigation and managed Lead sessions
+
+- **F7** or `/workspace` opens Workspace without sending a prompt. **F8** opens Activity and **F10** opens Jobs. `workspace-navigation.ts` keeps selections and unsent drafts scoped to their conversation; navigating to a saved chat does not restore into an attached seat.
+- In an attached Workspace, **R** reloads only the exact privately saved owner. `--attach --continue <client-chat-id>` never falls back to local history or provisions a substitute if the saved owner is unavailable.
+- **F8 → C → L** makes the current local chat a Lead explicitly. **F7 → M** opens managed worker controls; `managed-workspace-workers.ts` binds them to the current Lead and worktree and presents one-shot edit reviews. Seeing a grant, navigating, or receiving mail alone cannot start work. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
+
 ## Provider authentication warnings and compaction outcomes
 
 - A 401 or 403 failover keeps a persistent warning naming the configured environment variable and the replacement route, without exposing a credential. Transient recovery messages do not replace the warning. `cli/src/utils/__tests__/sdk-event-handlers.test.ts` exercises both status projections. An emergency mechanical trim is shown separately from the semantic pruner pass: it does not consume the pending card or erase a later skip/failure reason.
