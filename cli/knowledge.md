@@ -2,7 +2,7 @@
 
 ## Worktree navigation and managed Lead sessions
 
-- **F7** or `/workspace` opens Workspace without sending a prompt. **F8** opens Activity and **F10** opens Jobs. `workspace-navigation.ts` keeps selections and unsent drafts scoped to their conversation; navigating to a saved chat does not restore into an attached seat.
+- Idle local launches restore a usable conversation, then open Workspace without sending a prompt or replaying work. **Esc** returns to the chat; set `"landingView": "chat"` in the profile's `settings.json` to land there directly. Explicit prompts, `--continue`, and `--attach` bypass the default landing. **F7** or `/workspace` still opens Workspace; **F8** opens Activity and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.
 - In an attached Workspace, **R** reloads only the exact privately saved owner. `--attach --continue <client-chat-id>` never falls back to local history or provisions a substitute if the saved owner is unavailable.
 - **F8 → C → L** makes the current local chat a Lead explicitly. **F7 → M** opens managed worker controls; `managed-workspace-workers.ts` binds them to the current Lead and worktree and presents one-shot edit reviews. Seeing a grant, navigating, or receiving mail alone cannot start work. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
 
@@ -20,7 +20,7 @@
 
 - `prepareUserMessage` retains canonical transcript history instead of discarding messages above 100; `use-chat-messages.ts` and `message-list-window.tsx` independently page and virtualize presentation. The real 500-send/save/fresh-process fixture and mounted earliest-message reveal controls are under `cli/src/utils/__tests__/b13-transcript-restart.test.ts` and `cli/src/hooks/__tests__/use-chat-messages-retention.test.tsx`.
 - Selected missing/corrupt session restoration blocks submission before draft/attachment drain and SDK entry. `session-restore-screen.tsx` exposes Retry/Cancel; cancel keeps drafts and pauses queued work, and late aborted loads cannot overwrite the new conversation.
-- The Memory V2 SQLite schema is 7. `context-archive-original-store.ts` stores verified original text once, publishes checked snapshot references transactionally and enforces host-captured rolling 32 MiB/30-day/500-snapshot policy. Pins protect their body closure; quota/expiry cutoffs prevent old-envelope resurrection, including current-run expiry. SQLite/WAL allocation is reported separately from logical bytes; incompatible older writers refuse the schema.
+- The Memory V2 SQLite schema is 7. `context-archive-original-store.ts` stores verified original text once, including visible user and assistant text, and keeps exact matched UTF-8 offsets distinct from clipped previews. Settled transcript batches append independently of compaction and eviction snapshots. The archive retains its host-captured rolling 32 MiB/30-day/500-snapshot policy; pins protect body closure, and quota or expiry prevents resurrection. SQLite/WAL allocation is reported separately from logical bytes.
 - `/memory playbooks --apply` verification preserves enabled procedure loading/gating after SQLite reopen. B14's actual gate/operator fixtures measure outcomes rather than seeding success counters; inject-only rendering does not invent firings. Local/source verification is distinct from the still-blocked formal acceptance ledger.
 
 ## Local usage event inspection
@@ -33,6 +33,7 @@
 - Headless `run` accepts stdin or `-p`, per-run `--model`, validated `--output-schema` and private project-scoped `--continue [id]`. Continuation starts a new turn and disables the legacy interrupted-effect reader; it is not uncertain-tool replay. Provider readiness uses the TUI checker before journal admission. See [local mode](../docs/local-mode.md).
 - The shipped `knowledge-retriever`, `knowledge-reviewer` and `memory-manager` return evidence-backed proposals only. Their authenticated strict reads require the guarded Linux descriptor backend; raw index/archive/control readers and disk skill bootstrap are withheld. Ordinary unrestricted defaults are unchanged. See [agent boundaries](../docs/agents-and-tools.md#read-only-knowledge-and-memory-agents).
 - Plan artifact prefix/page/resume reads validate held no-follow regular single-link targets; command discovery/menu/help share static metadata. Queue admission checks live turn and backlog ownership, not the last render. Interrupt and refusal park work until explicit Resume; only a started revision is removed, and late preparation cannot discard a newer draft or its context. Current verification and formal acceptance limits are in the [body checkpoint](../docs/execution/body-roadmap/STATE.md).
+- `/resume-plan` carries the selected plan slug with the admitted prompt, including via the queue. `plan-compaction-recovery.ts` reads the linked plan through guarded artifact readers; the global `/plan-use` pointer does not retarget an existing conversation link.
 
 ## Render-path performance checks
 
