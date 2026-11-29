@@ -430,6 +430,7 @@ export const handleWebSearch = (async (params: {
       depth ?? 'standard',
       AbortSignal.any([signal, AbortSignal.timeout(WEBSEARCH_TIMEOUT_MS)]),
       webEgress,
+      now,
     )
 
     if ('error' in searchResult) {

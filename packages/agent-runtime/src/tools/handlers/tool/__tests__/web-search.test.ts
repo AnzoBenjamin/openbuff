@@ -38,7 +38,7 @@ const egressWith = (response: () => Response): WebEgressOptions => ({
   fetchImpl: (async () => response()) as unknown as typeof globalThis.fetch,
 })
 
-async function runSearch(egress: WebEgressOptions) {
+async function runSearch(egress: WebEgressOptions, now?: () => number) {
   const toolCall: CodebuffToolCall<'web_search'> = {
     toolName: 'web_search',
     toolCallId: 'tc-1',
@@ -56,6 +56,7 @@ async function runSearch(egress: WebEgressOptions) {
     userInputId: 'u',
     userId: undefined,
     webEgress: egress,
+    now,
   })
   return output[0].value as Record<string, unknown>
 }
@@ -237,6 +238,18 @@ describe('web_search typed failures (N04)', () => {
     )
     expect(value).toMatchObject({ status: 'blocked', retryAfterSeconds: 30 })
     expect(String(value.nextStep)).toContain('30s')
+  })
+
+  test('an HTTP-date Retry-After uses the injected search clock', async () => {
+    const now = Date.UTC(2030, 0, 1)
+    const value = await runSearch(
+      egressWith(() => new Response('rate limited', {
+        status: 429,
+        headers: { 'retry-after': new Date(now + 25_000).toUTCString() },
+      })),
+      () => now,
+    )
+    expect(value).toMatchObject({ status: 'blocked', retryAfterSeconds: 25 })
   })
 
   test('a real empty results page stays no_results', async () => {

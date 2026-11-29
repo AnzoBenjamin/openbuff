@@ -222,13 +222,15 @@ export function isDuckDuckGoBlockedPage(html: string): boolean {
   return DDG_BLOCK_MARKERS.some((marker) => marker.test(html))
 }
 
-export const parseRetryAfterSeconds = (value: string | null, now = Date.now()): number | undefined => {
+export const parseRetryAfterSeconds = (
+  value: string | null,
+  now: number,
+): number | undefined => {
   if (!value) return undefined
   const seconds = Number(value)
   if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds)
   const date = Date.parse(value)
   if (Number.isNaN(date)) return undefined
-  // NOTE(P2-T1): wall clock converts an HTTP-date Retry-After into seconds; not persisted.
   return Math.max(0, Math.ceil((date - now) / 1000))
 }
 
@@ -254,6 +256,7 @@ export const executeWebSearch = async (
   depth: 'standard' | 'deep' = 'standard',
   signal: AbortSignal = AbortSignal.timeout(WEBSEARCH_TIMEOUT_MS),
   egress: WebEgressOptions = {},
+  now: () => number = Date.now,
 ): Promise<{ results: WebSearchResult[] } | WebSearchFailure> => {
   const limit = depth === 'deep' ? 10 : 5
 
@@ -270,6 +273,7 @@ export const executeWebSearch = async (
     })
     const retryAfterSeconds = parseRetryAfterSeconds(
       response.headers.get('retry-after'),
+      now(),
     )
     if (response.status === 429 || response.status === 403) {
       await response.body?.cancel()
