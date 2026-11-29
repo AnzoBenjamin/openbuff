@@ -46,6 +46,7 @@ export type TerminalBranchCaseR3 = Readonly<{
   origin?: 'action' | 'host-operation' | 'host-observation'
   sourceFile?: string
   hookTimeout?: number
+  skipSecurityScan?: boolean
   sdkActionTool?: string
   targetOccurrence?: number
   supportsEarlierBranchExhaustion?: boolean
@@ -229,7 +230,15 @@ export function createTerminalBranchFixtureR3(testCase: TerminalBranchCaseR3, st
         if (argv.includes('--porcelain')) return { stdout: '' }
         return { stdout: '## r3-work\n' }
       }
-      if (argv[0] === 'diff' && argv.includes('HEAD~1')) return { stdout: 'diff --git a/tracked.ts b/tracked.ts\n--- a/tracked.ts\n+++ b/tracked.ts\n@@ -1 +1 @@\n-export const tracked = 0\n+export const tracked = 1\n' }
+      if (argv[0] === 'diff') {
+        const committed = argv.includes('HEAD~1')
+        const worktree = testCase.skipSecurityScan && testCase.worktree === 'changed'
+          && argv.includes('--binary') && argv.includes('HEAD')
+        if (committed || worktree) {
+          const after = committed ? 'export const tracked = 1' : 'fixture source'
+          return { stdout: `diff --git a/tracked.ts b/tracked.ts\n--- a/tracked.ts\n+++ b/tracked.ts\n@@ -1 +1 @@\n-export const tracked = 0\n+${after}\n` }
+        }
+      }
       return { stdout: '' }
     }
     if (executable === 'eslint' || executable === 'ruff') return { stdout: '[]' }

@@ -548,10 +548,10 @@
       "branchId": "git-status.bounded.status.all",
       "producerId": "sdk.bundle",
       "applicability": "reachable-prepared-unexecuted",
-      "explanation": "Actual caller selects this timeout, path, and include_diff/staged combination.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -583,10 +583,10 @@
       "branchId": "git-status.bounded.status.filtered",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -617,11 +617,13 @@
     {
       "branchId": "git-status.bounded.diff-unstaged.all",
       "producerId": "sdk.bundle",
-      "applicability": "reachable-prepared-unexecuted",
-      "explanation": "Actual caller selects this timeout, path, and include_diff/staged combination.",
+      "applicability": "source-backed-not-applicable",
+      "explanation": "getChangeReviewBundle calls gitStatus with include_diff=false. Its changed-worktree presentation diff comes from bundle.full-binary-diff; the standalone gitStatus adapter still covers this branch.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/tools/get-change-review-bundle.ts:753",
+        "sdk/src/tools/get-change-review-bundle.ts:588",
+        "sdk/src/tools/get-change-review-bundle.ts:885",
+        "sdk/src/tools/git-status.ts:306"
       ],
       "executed": false
     },
@@ -653,10 +655,10 @@
       "branchId": "git-status.bounded.diff-unstaged.filtered",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -688,10 +690,10 @@
       "branchId": "git-status.bounded.diff-staged.all",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -723,10 +725,10 @@
       "branchId": "git-status.bounded.diff-staged.filtered",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -758,10 +760,10 @@
       "branchId": "git-status.legacy.status.all",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -793,10 +795,10 @@
       "branchId": "git-status.legacy.status.filtered",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -828,10 +830,10 @@
       "branchId": "git-status.legacy.diff-unstaged.all",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -863,10 +865,10 @@
       "branchId": "git-status.legacy.diff-unstaged.filtered",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -898,10 +900,10 @@
       "branchId": "git-status.legacy.diff-staged.all",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -933,10 +935,10 @@
       "branchId": "git-status.legacy.diff-staged.filtered",
       "producerId": "sdk.bundle",
       "applicability": "source-backed-not-applicable",
-      "explanation": "getChangeReviewBundle fixes timeoutMs, include_diff=true, and no path/staged input. Only bounded status.all and bounded diff-unstaged.all are selected.",
+      "explanation": "getChangeReviewBundle calls gitStatus with a timeout and no path filter for the status summary, with include_diff=false.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:751"
       ],
       "executed": false
     },
@@ -1064,12 +1066,11 @@
       "branchId": "bundle.full-binary-diff",
       "producerId": "sdk.bundle",
       "applicability": "reachable-prepared-unexecuted",
-      "explanation": "Actual named consumer selects the concrete branch; planned cases expand applicable phase and clean/worktree selectors.",
+      "explanation": "The bounded Git diff against HEAD supplies both the worktree snapshot and the changed-worktree presentation. Controls cover the default bundle and explicit skip_security_scan static-review input.",
       "sourceRefs": [
-        "sdk/src/run.ts:3537",
-        "sdk/src/tools/get-change-review-bundle.ts:523",
-        "sdk/src/tools/get-change-review-bundle.ts:652",
-        "sdk/src/tools/get-change-review-bundle.ts:744"
+        "sdk/src/run.ts:6118",
+        "sdk/src/tools/get-change-review-bundle.ts:588",
+        "sdk/src/tools/get-change-review-bundle.ts:885"
       ],
       "executed": false
     },

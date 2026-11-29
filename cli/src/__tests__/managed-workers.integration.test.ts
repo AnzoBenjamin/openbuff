@@ -100,8 +100,11 @@ terminalTest('an explicit local Lead starts, inspects, pauses and cancels exact 
     await wait(() => existsSync(join(profile, 'state', 'coordination', 'standalone', 'endpoint')), 'local relay', false)
     tm(['new-session', '-d', '-s', 'workers', '-x', '112', '-y', '26', '-c', cwd,
       process.execPath, '--no-env-file', '--no-install', entry])
-    await see('Openbuff')
-    press('F8'); await see('Agent activity'); press('c'); await see('Own ·', 'Role: Orchestrator')
+    // F8 in Workspace drills in and returns there on Escape. Open from Chat so
+    // closing Managed workers returns to the Lead conversation instead.
+    await see('Workspace ·', 'M Managed workers', 'Current · Ready', 'Esc Chat')
+    press('Escape'); await see('Enter a coding task')
+    press('F8'); await see('Agent activity ·', 'C Sessions + inbox'); press('c'); await see('Own ·', 'Role: Orchestrator')
     press('l'); await see('Role: Lead')
     press('m'); await see('Managed workers')
     expect(calls).toEqual([])
