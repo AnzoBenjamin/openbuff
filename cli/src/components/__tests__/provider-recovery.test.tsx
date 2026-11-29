@@ -37,7 +37,7 @@ renderTest(
         setup.mockInput.pressEnter()
       })
       await setup.renderOnce()
-      expect(setup.captureCharFrame()).toContain('Custom provider · Step 1/6')
+      expect(setup.captureCharFrame()).toContain('Custom provider · Step 1/7')
     } finally {
       await React.act(async () => setup.renderer.destroy())
     }
@@ -194,6 +194,8 @@ renderTest(
         await React.act(async () => setup.mockInput.pressBackspace())
       await enterText('local')
       await enterText('')
+      expect(setup.captureCharFrame()).toContain('Chat Completions')
+      await enterText('')
       await enterText('https://example.test/v1')
       await enterText('LOCAL_KEY')
       await enterText('kept-model')
@@ -216,6 +218,67 @@ renderTest(
     }
   },
 )
+
+for (const [label, down, apis, defaultApi] of [
+  ['Responses', 1, ['responses'], 'responses'],
+  ['Both', 2, ['chat-completions', 'responses'], 'chat-completions'],
+] as const) {
+  renderTest(`custom setup can opt into ${label} without a connection test`, async () => {
+    let saved: ProviderPickerSelection | undefined
+    const setup = await renderFixture(
+      <ProviderPickerScreen
+        onSelect={(value) => {
+          saved = value
+        }}
+        diagnosticsDependencies={{
+          providers: () => [],
+          check: async () => {
+            throw new Error('Unexpected provider check')
+          },
+        }}
+      />,
+      { width: 60, height: 18 },
+    )
+    const enterText = async (value = '') => {
+      await React.act(async () => {
+        if (value) await setup.mockInput.typeText(value)
+        setup.mockInput.pressEnter()
+      })
+      await setup.renderOnce()
+    }
+    try {
+      await enterText('custom')
+      await enterText('gateway')
+      await enterText()
+      expect(setup.captureCharFrame()).toContain('OpenAI API')
+      expect(setup.captureCharFrame()).toContain('Chat Completions')
+      expect(setup.captureCharFrame()).toContain('Responses')
+      expect(setup.captureCharFrame()).toContain('Both')
+      for (let index = 0; index < down; index++)
+        await React.act(async () => setup.mockInput.pressArrow('down'))
+      await enterText()
+      await enterText('https://example.test/v1')
+      await enterText('GATEWAY_KEY')
+      await enterText('model')
+      expect(setup.captureCharFrame()).toContain(`API: ${label}`)
+      await enterText()
+      expect(saved).toEqual({
+        type: 'custom',
+        provider: {
+          id: 'gateway',
+          type: 'openai-compatible',
+          baseURL: 'https://example.test/v1',
+          apiKeyEnv: 'GATEWAY_KEY',
+          models: ['model'],
+          apis: [...apis],
+          defaultApi,
+        },
+      })
+    } finally {
+      await React.act(async () => setup.renderer.destroy())
+    }
+  })
+}
 
 renderTest(
   '100 choices stay bounded, last focus is visible and stopping requires draft confirmation',
@@ -269,6 +332,7 @@ renderTest(
   async () => {
     const { testRender } = await import('@opentui/react/test-utils')
     let exchanged = ''
+    let setupRequested = 0
     const dependencies = {
       connect: () => ({
         authUrl: 'https://auth.example.test',
@@ -286,10 +350,9 @@ renderTest(
         >,
       stop: () => {},
       open: async () => false,
-      hasCodexProvider: () => true,
     }
     const setup = await renderFixture(
-      <ChatGptConnectBanner dependencies={dependencies} />,
+      <ChatGptConnectBanner dependencies={dependencies} onConfigure={() => { setupRequested++ }} />,
       { width: 80, height: 24 },
     )
     try {
@@ -302,7 +365,7 @@ renderTest(
         await Bun.sleep(40)
       })
       await setup.renderOnce()
-      expect(setup.captureCharFrame()).toContain('OAuth state mismatch')
+      expect(setup.captureCharFrame()).toContain('Callback exchange failed')
       expect(setup.captureCharFrame()).toContain('Submit callback')
       await React.act(async () => {
         await setup.mockInput.typeText('valid-callback')
@@ -312,7 +375,11 @@ renderTest(
       await setup.renderOnce()
       expect(exchanged).toBe('valid-callback')
       expect(setup.captureCharFrame()).toContain('ChatGPT connected')
+      expect(setup.captureCharFrame()).toContain('Routes unchanged')
+      expect(setupRequested).toBe(0)
       expect(setup.captureCharFrame()).not.toContain('valid-callback')
+      await React.act(async () => setup.mockInput.pressEnter())
+      expect(setupRequested).toBe(1)
     } finally {
       await React.act(async () => setup.renderer.destroy())
     }

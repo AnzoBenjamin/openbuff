@@ -1,6 +1,50 @@
 # Roadmap evidence archive
 
-## R14: current accepted ledger
+## R16: current accepted ledger
+
+Restore **R12, R13, R14, R15, and then R16** in a disposable checkout of the
+matching source. The [R16 delta](r16/manifest.json) preserves 1,655 paths
+in 9.6 MB. Together the layers validate **26 accepted base nodes**, including
+B17, all five RWEB tasks, and eight product tasks. R16 binds the ACP
+restart, reconnect, remote readiness, and recorded replay proofs and renews
+older receipts affected by those changes.
+
+```sh
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r12 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r13 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r14 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r15 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r16 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/validate-ledger.py
+```
+
+Restoration verifies preserved evidence bytes. It does not install a release,
+rebuild the tested products, or rerun the checks.
+
+<a id="r15-current-accepted-ledger"></a>
+
+## R15: previous accepted ledger
+
+Restore **R12, R13, R14, and then R15** in a disposable checkout of the
+matching source. The [R15 delta](r15/manifest.json) preserves 2,029 paths
+in 36.5 MB. Together the layers validate **25 accepted base nodes**, all five
+RWEB tasks, and eight product tasks. The evidence binds the B19 and B20
+renewals, B33/RWEB and N08; it is not a release.
+
+```sh
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r12 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r13 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r14 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/archive/restore.py --snapshot r15 --destination "$PWD"
+python3 -B docs/execution/body-roadmap/validate-ledger.py
+```
+
+Restore verifies original bytes and refuses to replace different files. It does
+not rebuild or reinstall the tested products or rerun acceptance commands.
+
+<a id="r14-current-accepted-ledger"></a>
+
+## R14: previous accepted ledger
 
 Restore **R12, then R13, then R14**. The [R14 delta](r14/manifest.json) adds
 442 paths across 374 distinct objects in 27.0 MB. It contains the N04 acceptance,

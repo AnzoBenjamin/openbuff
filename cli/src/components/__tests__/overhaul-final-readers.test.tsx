@@ -144,7 +144,6 @@ renderTest(
           status: () => ({ connected: false }) as never,
           stop: () => {},
           open: async () => false,
-          hasCodexProvider: () => true,
         }}
       />,
       80,

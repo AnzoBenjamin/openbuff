@@ -25,7 +25,7 @@
       "id": "RWEB",
       "requestedBy": "user",
       "requestedDate": "2026-11-07",
-      "status": "planned",
+      "status": "accepted",
       "title": "Overhaul researcher-web with agent-browser",
       "document": {
         "path": "docs/execution/body-roadmap/researcher-web-agent-browser.md",
@@ -45,38 +45,509 @@
       "tasks": [
         {
           "id": "RWEB-0",
-          "status": "planned",
-          "prerequisites": []
+          "status": "accepted",
+          "prerequisites": [],
+          "acceptanceNode": {
+            "nodeId": "RWEB-0",
+            "parentCardId": null,
+            "repositoryId": "https://github.com/AnzoBenjamin/openbuff",
+            "prerequisites": [],
+            "status": "accepted",
+            "acceptedPrerequisites": [],
+            "sourceContractHashes": {
+              ".tmp/b33-browser-closure-r1/record-rweb0.py": "1d1f13690a1c6f140c274db03903919b0f0e2ea3f9074d2c451bd6d338e44419",
+              "sdk/src/tools/agent-browser-process.ts": "c4249b0a4f4d9b9a1207f8acf5713b6784dd7cab67fe461d8d81c5a62f3796f7",
+              "test/fixtures/body/toolchain-manifest.json": "5ad9d62bc535e64e3394401dcc728aab6bedcf034e25ae8ba0a2442236104fc0"
+            },
+            "backend": "ts",
+            "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
+            "coverageTier": "verified local Linux x64 browser integration",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/RWEB-0/accepted/20261128T061242724565Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:42.731007+00:00",
+            "verification": {
+              "independentReviews": [
+                {
+                  "reviewer": "b33-independent-browser-final",
+                  "implementationOwners": [
+                    "/root",
+                    "b33-receipt-renewal-producer"
+                  ],
+                  "scope": "verified local Linux x64 browser integration",
+                  "decision": "approve",
+                  "evidence": {
+                    "path": ".tmp/closure-r15/seal-rweb/RWEB-0-implementation-review.json",
+                    "sha256": "b71875d630b539e67fba9f9d51e740f0d249242b8386904f6a6a245697faa512"
+                  }
+                }
+              ],
+              "requiredCommandCount": 1
+            },
+            "risks": [
+              "Linux x64 local keyless proof, no live provider or additional host claimed."
+            ],
+            "addendumId": "RWEB",
+            "contextContractHashes": {
+              ".agents/sessions/body-capability-review-2026-11-05/PLAN.md": "60f28ae636ac0511266526d80221caf09c34c7ff8b0c53b79aba2d85787f8241",
+              ".agents/sessions/body-capability-review-2026-11-05/SPEC.md": "d9596d9b8ecc9a43589a12e6cbbbcdfde76860fe4510dc0605af6c968ce82b31",
+              "docs/execution/body-roadmap/researcher-web-agent-browser.md": "26bc7f378dca9c4d1d847b0cc989b8b9655ff63d0a54d7f9a17e5bd1d819b30e"
+            },
+            "acceptanceReceipt": {
+              "path": "docs/execution/body-roadmap/evidence/RWEB-0/accepted/20261128T061242724565Z-acceptance.json",
+              "sha256": "6b6d22638fcd8f924238f0ebdd92ab408409778cb1a4344d12eb02d312011ac1"
+            }
+          }
         },
         {
           "id": "RWEB-1",
-          "status": "planned",
+          "status": "accepted",
           "prerequisites": [
             "RWEB-0",
             "B19",
             "B20",
             "B28"
-          ]
+          ],
+          "acceptanceNode": {
+            "nodeId": "RWEB-1",
+            "parentCardId": null,
+            "repositoryId": "https://github.com/AnzoBenjamin/openbuff",
+            "prerequisites": [
+              "RWEB-0",
+              "B19",
+              "B20",
+              "B28"
+            ],
+            "status": "accepted",
+            "acceptedPrerequisites": [
+              "RWEB-0",
+              "B19",
+              "B20",
+              "B28"
+            ],
+            "sourceContractHashes": {
+              "agents/__tests__/quality-prompt-snapshot.test.ts": "e8aa5b8db9e5bd8b0308aae32c2af0a0cabfe4020dd4d83ca6da4d6210841cc1",
+              "agents/__tests__/researcher-web.test.ts": "c0ea0161ccc8284718b9e2fabb8c69a1f675e4ac08f84e7456e1c77e01d80ff7",
+              "agents/base2/tool-tiers.ts": "3f350d53675918496dca85562b098513c2c35079000f4d659a1afdda76fc0131",
+              "agents/browser-use/browser-use.test.ts": "b7d2c935a479b6680d4c14a02e7c897cee4faba65ac472b6a4d73d271d68fe33",
+              "agents/browser-use/browser-use.ts": "083a4cccd79e924585e6eaac8dc3d39707d5e01524935e0da97b2ebfab4e0da9",
+              "agents/researcher/researcher-web.ts": "a345058fba9c822aa499989a1b26f1cd3d0edfc0fceff81811a4af5c4b9ea4e8",
+              "cli/src/components/blocks/tool-branch.tsx": "14783c81020cc381b7f442878ef110510618acbbdbb052747a44058b9c8c0f82",
+              "cli/src/components/pending-attachments-banner.tsx": "fc1f353a5b0fbed833c0f10ce0d5de58d62908a39b3a8bb8be3126f3c6c8c91c",
+              "cli/src/components/tools/__tests__/render-ui.test.tsx": "76e07197a90f1b294dc70a49100254d92e061aa38afeeb76004764a73901a52d",
+              "cli/src/components/tools/plan-intelligence-tools.tsx": "f020448adb21185315e6d88a8537631fadedb8f5eede4bf3fe6b03db2bf5bfbe",
+              "cli/src/components/tools/render-ui.tsx": "fb353d64a5aed5e33094436adf5b37dc64bea7ea43e23c648d98ad8747eb9268",
+              "cli/src/hooks/__tests__/use-directory-browser.test.ts": "b67b85083cf55a9b76ea45100a066a3aef08afb28c208fd08123c871ad316d16",
+              "cli/src/hooks/helpers/send-message.ts": "8978f9960053592ed52c55db887afb9f25fcf6c7c0200e1e3a2ad4ba0495f66b",
+              "cli/src/hooks/use-directory-browser.ts": "fc75e137769430aa5a93325d7410303071ed4c9a2935b114bb1c774c49e038c7",
+              "cli/src/hooks/use-send-message.ts": "6506ce84aa211041c598144017e4a3e3086bc76ffe41a5b4bc5b307571fd3c9b",
+              "cli/src/types/chat.ts": "46b444c4889e8c797b4d8538d65a5638739731fbec0df0a9741f7c16a5affae1",
+              "cli/src/utils/__tests__/image-processor.test.ts": "3d53a31ee109cecce3baef5ff11f09c25e60798ece91ba3173c26584ca95ae36",
+              "cli/src/utils/__tests__/pending-attachments.test.ts": "0c196fb73b8f2fdec8637ab191947d7f0dda0c62a5f94a6507df6b5dd952bdbf",
+              "cli/src/utils/directory-browser.ts": "a0ccc6452ab4ca0ecbb30676de4baf507882bdb6cf192f50b85f3f51140c05ae",
+              "cli/src/utils/image-handler.ts": "8b6badf3e52470897e3451434d8dc7a260a27593a749fff420b3709ed8d260b4",
+              "cli/src/utils/image-processor.ts": "76cb68561f6537db878e6e9a7e86375e8ab0f79d4e3af42442271e4ab16524a9",
+              "cli/src/utils/message-block-helpers.ts": "90ed53be7c7e530261088067319365b28f179dbbdfa3bc7f58ce106f485485d3",
+              "cli/src/utils/pending-attachments.ts": "d2a91bfed12e2affdbae1aed6d0ae7f5702353e8fc2ec44c786e86cccdfbb151",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
+              "common/src/browser-actions.ts": "55f51622a64b51b77fb98fb6f031cda6f0b97936a033a23dbaa0480d5906cd4f",
+              "common/src/tools/browser-policy.ts": "fc7bc2c60fea0bdc80b666eb445865e05be654744ac22773429beca2595797be",
+              "common/src/tools/list.ts": "bf245c9b1f85fce8b862bd66a071933d1455df9e44a95b495e7ba67a811a4ec3",
+              "common/src/tools/params/tool/browser-logs.ts": "9f5e8d9e7bb88c95b183a6cc6e92efc6f048719fe015619c6ee6689733760849",
+              "common/src/tools/params/tool/read-image.ts": "4a31e4f1c1bc60883fd822ba005a930451606e7b0765152a8a76f0978dc1edfe",
+              "common/src/tools/params/tool/render-ui.ts": "28fbf9becab5c048637d283a492fd13ba494f5a336f35f818dc6e1279e26c33e",
+              "common/src/tools/params/tool/web-search.ts": "9eeb81bd04fc8646392fcd20872ccbe19f818879f4aa12793a120d34f84f67bf",
+              "common/src/types/browser-evidence.ts": "ca29272702db062ef2280035296eda140d767aa6844b5ea6dd584556a46fdbc9",
+              "common/src/types/contracts/llm.ts": "96246327f1d319e80b9ac9244d49c198f9181db75e54a8ab1370fe23414f73f1",
+              "common/src/types/print-mode.ts": "d26b6088d35fafb78261218e7c86f2dfb3153adb512a42cd410462a6dbf1e9aa",
+              "common/src/types/run-outcome.ts": "0d591006c34d116747a291249fcf9ba8170de214887a36fdef2c996512427054",
+              "common/src/util/action-outcomes.ts": "b63140a08e0fcd172514f58270ef1c8e049ef0a3ed4b237457962318ab79fe2a",
+              "common/src/util/ip-address-policy.ts": "d857c92d34c785005258fdc591787234f04271dbb911229e36b9275cf0b84bb6",
+              "common/src/util/node-process-scope.ts": "4f37545c0d546ec647d3ffaa9c2a31671e3c683d7ba0e6e22797a2078a98f98f",
+              "common/src/util/owned-process-scope.ts": "95c1ec7e9d37a51a340c2786929e0129917d4c039bab82125fc0735f19c77111",
+              "common/src/util/web-source-observation.ts": "0055e066501b0d8edf58d1cadc0f87d20f0278ea300273978416d893be29e383",
+              "packages/agent-runtime/src/__tests__/browser-logs-policy.test.ts": "358257c9e1911e278d45e60c9bfdb3355512cbde45daa85bc41afe43e1455909",
+              "packages/agent-runtime/src/prompt-agent-stream.ts": "bbeadd1994ad94b6231fb75f2f1f1eeff3e6f75ed4e7d8861361572066cf0192",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
+              "packages/agent-runtime/src/supervision/bridge-protocol.ts": "753e2d26e4e900b0b66c5d42ae44e1ebf82589dda3585af887916ec604355fce",
+              "packages/agent-runtime/src/supervision/parent-bridge-server.ts": "844ca51d669751ceca4a28355e561213ca9e4a57b0e8230e68ddde8ae8e450da",
+              "packages/agent-runtime/src/supervision/supervised-spawn.ts": "69f59593c85b05ddeb88f449bb15fcc821e166793d47d269eb718e93f5fb0aec",
+              "packages/agent-runtime/src/tools/__tests__/browser-policy.test.ts": "5cd4f0849a98fe1e63cb76ba66f1e427a6e54006eea9b48219a59fda49027174",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/research-evidence.test.ts": "0aeb48aeecdafad165c6068dd87f302a50d57bf34cc519ca631bac6df0763276",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-security.test.ts": "4b7512255f70a2543a1d79daa62842a661639eafe9774fe89d8ee030d03ee3fb",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-utils.test.ts": "14cd4f9831b257b29387ad7dd2d77dbb0224a83354210b7bbbc20135533b46ca",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "68772eadb30a706f2f71583c74478d6012398db5f16d03afffa264bddc00fab5",
+              "packages/agent-runtime/src/tools/handlers/tool/browser-logs.ts": "7e4bf407fd6f101d1953e41881bbcea79028dd0ee610ff0ed8b1f121d3273053",
+              "packages/agent-runtime/src/tools/handlers/tool/read-image.ts": "6b869bc617eaa24a2747bcf1d7abc98650ff7dc82b203164a0b3af50f03b9635",
+              "packages/agent-runtime/src/tools/handlers/tool/render-ui.ts": "ddefbec7f21b5a3ded67682a2f89f460f6c18c57aa37466ac01c6f385344cf8f",
+              "packages/agent-runtime/src/tools/handlers/tool/research-evidence.ts": "0d4105298f98a02f4edaf335a731ca8812633d0919bdcde58b8dfdd1e6eb8480",
+              "packages/agent-runtime/src/tools/handlers/tool/set-output.ts": "f9078c0f882b4152327682d86ebe347df122131469f45329ad55b1b6d265a9cd",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "302878898396a21ac10225ae9d113b94f2f84a8f3a9d69797c058afa3c1a4318",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "4ffcacbd7401ca2499eb20c46e0f9b105e5c668c630425e7cef690aff6548c76",
+              "packages/agent-runtime/src/tools/tool-executor.ts": "1e3aee748004ffc2d6c054e6980c761c64278e2299ee4635715df3176aa0e3e2",
+              "packages/agent-runtime/src/util/context-overflow.ts": "27cefde30788c52deaf288ba7f66d6084a35ca7e05a15dc65c318f8366833f72",
+              "sdk/scripts/build.ts": "6828800813cf21e280646928d7e136f707d6a6ff73a2f6fe3b32de2d3590eebc",
+              "sdk/src/__tests__/acp-browser-evidence-wire.test.ts": "5d2fd1167738e5d1332d7103ad6a95a88fd4157d669fa8b5667eaa42493a550c",
+              "sdk/src/__tests__/browser-cleanup.integration.test.ts": "89d7345d21e98548c74bc433356a7e69d31d5e9efabf465e459c7e1e0f7ba874",
+              "sdk/src/__tests__/browser-evidence.test.ts": "35ce840708666bce85bf6ffbe8241160b2d1c13ef006b07e662f08a9b488604a",
+              "sdk/src/__tests__/browser-logs-sandbox.test.ts": "7a6a992a6fa4121d5db531d4726a570e660d428966d0056c3ee2fb03613396ae",
+              "sdk/src/__tests__/browser-logs.test.ts": "4842eb9c8c335cc7f249491664d147325abc56db436f51fd7f8340aac31fa425",
+              "sdk/src/__tests__/browser-research-egress.test.ts": "25ec3cb47b999919ea12b1a29d7b7a5a07ce3c6db792f5d6dfa85efde9e0cf68",
+              "sdk/src/__tests__/browser-research.integration.test.ts": "0c6a5e89817f7b1202e77edbe1f92afd86cf3708bcf05c8e059c5dbd3cd9e77b",
+              "sdk/src/__tests__/read-image.test.ts": "69e0bb4b746f325a671978681e294db15b27305a276f75ad75914a92b75e6235",
+              "sdk/src/__tests__/render-ui.test.ts": "d7f276c039547f93cd680133530e2a7ec21e0b55fb5ab691358eb33367a8e454",
+              "sdk/src/client/acp-client.ts": "57d8ca9df3cc2c5c124a4b489923e11ea8c70820fd06b650452bec641177da38",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
+              "sdk/src/serve/__tests__/event-bridge-browser.test.ts": "dc05093dcf6941d03aac11bcd05a59844ccd073f06bbbf97f639c991d92fdaad",
+              "sdk/src/serve/bridge.ts": "fba7d2db0c0eb3c60d1e65d2d1a3770b73ae4e247bb6160f557423b06563891a",
+              "sdk/src/serve/event-bridge.ts": "e22ad3b5bc669676b98a81c4035b2166e8dce5b2a4764ae58acd24b4aca2468d",
+              "sdk/src/services/acp/acp-agent.ts": "ac0d9405381d23d38c85c5d2c32d1a381f3b162444eb607ab4da7d339b67ff95",
+              "sdk/src/tools/agent-browser-process.ts": "c4249b0a4f4d9b9a1207f8acf5713b6784dd7cab67fe461d8d81c5a62f3796f7",
+              "sdk/src/tools/browser-logs.ts": "cf2e666262beb729c0dd90b14acd89f1f33ab52460b906d2d3ef4d7a67d9a8eb",
+              "sdk/src/tools/browser-research-artifacts.ts": "163f4f1d95fc3e40253a2030edb58568a3995dd2fbeaec0a77ed31eb7602626c",
+              "sdk/src/tools/browser-research-egress.ts": "aeea41bc4a1c9067a1661a4d38878d24c18fa1774d7ee24fa1c1c97777e7a445",
+              "sdk/src/tools/browser-research-pressure.ts": "c662346f975c43543910e5808bf1d7aa87607f3a9ef805a904b6011f2bde634d",
+              "sdk/src/tools/browser-research.ts": "f5d3117509174e9088df4d7972cd5d0cc63e30f633f7e361085055a2f2a1a7b6",
+              "sdk/src/tools/read-image.ts": "d5cf3f7e8a4b85f8e34bf9e66e12d0f9af3019808416939517ef143ba998ef6e",
+              "test/fixtures/body/local-browser.ts": "452c4df1e245a9dc3cef9944148673de43b7b1de8a5682c8fad92ca60e329083",
+              "test/fixtures/body/local-render-ui.ts": "6534c2c499187f7aada3ac50254f3583c21d1721dca98fd675ee41cbfefde7d0",
+              "test/fixtures/body/toolchain-manifest.json": "5ad9d62bc535e64e3394401dcc728aab6bedcf034e25ae8ba0a2442236104fc0"
+            },
+            "backend": "ts",
+            "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
+            "coverageTier": "verified local Linux x64 browser integration",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/RWEB-1/accepted/20261128T075137714844Z-manifest.json",
+            "acceptedAt": "2026-11-28T07:51:37.722134+00:00",
+            "verification": {
+              "independentReviews": [
+                {
+                  "reviewer": "b17-rweb-delivery-review",
+                  "implementationOwners": [
+                    "/root",
+                    "b17-implementation-producer"
+                  ],
+                  "scope": "verified local Linux x64 browser integration",
+                  "decision": "approve",
+                  "evidence": {
+                    "path": ".tmp/closure-b17/seal-renewal/RWEB-1-implementation-review.json",
+                    "sha256": "dd7816f7c12d020f2234bdfe4332ae35b499b80b7fefb4edf01e0012c19251ab"
+                  }
+                }
+              ],
+              "requiredCommandCount": 1
+            },
+            "risks": [
+              "Linux x64 local keyless proof, no live provider or additional host claimed."
+            ],
+            "addendumId": "RWEB",
+            "contextContractHashes": {
+              ".agents/sessions/body-capability-review-2026-11-05/PLAN.md": "60f28ae636ac0511266526d80221caf09c34c7ff8b0c53b79aba2d85787f8241",
+              ".agents/sessions/body-capability-review-2026-11-05/SPEC.md": "d9596d9b8ecc9a43589a12e6cbbbcdfde76860fe4510dc0605af6c968ce82b31",
+              "docs/execution/body-roadmap/researcher-web-agent-browser.md": "26bc7f378dca9c4d1d847b0cc989b8b9655ff63d0a54d7f9a17e5bd1d819b30e"
+            },
+            "acceptanceReceipt": {
+              "path": "docs/execution/body-roadmap/evidence/RWEB-1/accepted/20261128T075137714844Z-acceptance.json",
+              "sha256": "097867414b466aee04c32b256e3374fc7f3976fcd0916066921c9e351638c06f"
+            }
+          }
         },
         {
           "id": "RWEB-2",
-          "status": "planned",
+          "status": "accepted",
           "prerequisites": [
             "RWEB-1"
-          ]
+          ],
+          "acceptanceNode": {
+            "nodeId": "RWEB-2",
+            "parentCardId": null,
+            "repositoryId": "https://github.com/AnzoBenjamin/openbuff",
+            "prerequisites": [
+              "RWEB-1"
+            ],
+            "status": "accepted",
+            "acceptedPrerequisites": [
+              "RWEB-1"
+            ],
+            "sourceContractHashes": {
+              "agents/__tests__/quality-prompt-snapshot.test.ts": "e8aa5b8db9e5bd8b0308aae32c2af0a0cabfe4020dd4d83ca6da4d6210841cc1",
+              "agents/__tests__/researcher-web.test.ts": "c0ea0161ccc8284718b9e2fabb8c69a1f675e4ac08f84e7456e1c77e01d80ff7",
+              "agents/base2/tool-tiers.ts": "3f350d53675918496dca85562b098513c2c35079000f4d659a1afdda76fc0131",
+              "agents/browser-use/browser-use.test.ts": "b7d2c935a479b6680d4c14a02e7c897cee4faba65ac472b6a4d73d271d68fe33",
+              "agents/browser-use/browser-use.ts": "083a4cccd79e924585e6eaac8dc3d39707d5e01524935e0da97b2ebfab4e0da9",
+              "agents/researcher/researcher-web.ts": "a345058fba9c822aa499989a1b26f1cd3d0edfc0fceff81811a4af5c4b9ea4e8",
+              "cli/src/components/blocks/tool-branch.tsx": "14783c81020cc381b7f442878ef110510618acbbdbb052747a44058b9c8c0f82",
+              "cli/src/components/pending-attachments-banner.tsx": "fc1f353a5b0fbed833c0f10ce0d5de58d62908a39b3a8bb8be3126f3c6c8c91c",
+              "cli/src/components/tools/__tests__/render-ui.test.tsx": "76e07197a90f1b294dc70a49100254d92e061aa38afeeb76004764a73901a52d",
+              "cli/src/components/tools/plan-intelligence-tools.tsx": "f020448adb21185315e6d88a8537631fadedb8f5eede4bf3fe6b03db2bf5bfbe",
+              "cli/src/components/tools/render-ui.tsx": "fb353d64a5aed5e33094436adf5b37dc64bea7ea43e23c648d98ad8747eb9268",
+              "cli/src/hooks/__tests__/use-directory-browser.test.ts": "b67b85083cf55a9b76ea45100a066a3aef08afb28c208fd08123c871ad316d16",
+              "cli/src/hooks/helpers/send-message.ts": "8978f9960053592ed52c55db887afb9f25fcf6c7c0200e1e3a2ad4ba0495f66b",
+              "cli/src/hooks/use-directory-browser.ts": "fc75e137769430aa5a93325d7410303071ed4c9a2935b114bb1c774c49e038c7",
+              "cli/src/hooks/use-send-message.ts": "6506ce84aa211041c598144017e4a3e3086bc76ffe41a5b4bc5b307571fd3c9b",
+              "cli/src/types/chat.ts": "46b444c4889e8c797b4d8538d65a5638739731fbec0df0a9741f7c16a5affae1",
+              "cli/src/utils/__tests__/image-processor.test.ts": "3d53a31ee109cecce3baef5ff11f09c25e60798ece91ba3173c26584ca95ae36",
+              "cli/src/utils/__tests__/pending-attachments.test.ts": "0c196fb73b8f2fdec8637ab191947d7f0dda0c62a5f94a6507df6b5dd952bdbf",
+              "cli/src/utils/directory-browser.ts": "a0ccc6452ab4ca0ecbb30676de4baf507882bdb6cf192f50b85f3f51140c05ae",
+              "cli/src/utils/image-handler.ts": "8b6badf3e52470897e3451434d8dc7a260a27593a749fff420b3709ed8d260b4",
+              "cli/src/utils/image-processor.ts": "76cb68561f6537db878e6e9a7e86375e8ab0f79d4e3af42442271e4ab16524a9",
+              "cli/src/utils/message-block-helpers.ts": "90ed53be7c7e530261088067319365b28f179dbbdfa3bc7f58ce106f485485d3",
+              "cli/src/utils/pending-attachments.ts": "d2a91bfed12e2affdbae1aed6d0ae7f5702353e8fc2ec44c786e86cccdfbb151",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
+              "common/src/browser-actions.ts": "55f51622a64b51b77fb98fb6f031cda6f0b97936a033a23dbaa0480d5906cd4f",
+              "common/src/tools/browser-policy.ts": "fc7bc2c60fea0bdc80b666eb445865e05be654744ac22773429beca2595797be",
+              "common/src/tools/list.ts": "bf245c9b1f85fce8b862bd66a071933d1455df9e44a95b495e7ba67a811a4ec3",
+              "common/src/tools/params/tool/browser-logs.ts": "9f5e8d9e7bb88c95b183a6cc6e92efc6f048719fe015619c6ee6689733760849",
+              "common/src/tools/params/tool/read-image.ts": "4a31e4f1c1bc60883fd822ba005a930451606e7b0765152a8a76f0978dc1edfe",
+              "common/src/tools/params/tool/render-ui.ts": "28fbf9becab5c048637d283a492fd13ba494f5a336f35f818dc6e1279e26c33e",
+              "common/src/tools/params/tool/web-search.ts": "9eeb81bd04fc8646392fcd20872ccbe19f818879f4aa12793a120d34f84f67bf",
+              "common/src/types/browser-evidence.ts": "ca29272702db062ef2280035296eda140d767aa6844b5ea6dd584556a46fdbc9",
+              "common/src/types/contracts/llm.ts": "96246327f1d319e80b9ac9244d49c198f9181db75e54a8ab1370fe23414f73f1",
+              "common/src/types/print-mode.ts": "d26b6088d35fafb78261218e7c86f2dfb3153adb512a42cd410462a6dbf1e9aa",
+              "common/src/types/run-outcome.ts": "0d591006c34d116747a291249fcf9ba8170de214887a36fdef2c996512427054",
+              "common/src/util/action-outcomes.ts": "b63140a08e0fcd172514f58270ef1c8e049ef0a3ed4b237457962318ab79fe2a",
+              "common/src/util/ip-address-policy.ts": "d857c92d34c785005258fdc591787234f04271dbb911229e36b9275cf0b84bb6",
+              "common/src/util/node-process-scope.ts": "4f37545c0d546ec647d3ffaa9c2a31671e3c683d7ba0e6e22797a2078a98f98f",
+              "common/src/util/owned-process-scope.ts": "95c1ec7e9d37a51a340c2786929e0129917d4c039bab82125fc0735f19c77111",
+              "common/src/util/web-source-observation.ts": "0055e066501b0d8edf58d1cadc0f87d20f0278ea300273978416d893be29e383",
+              "packages/agent-runtime/src/__tests__/browser-logs-policy.test.ts": "358257c9e1911e278d45e60c9bfdb3355512cbde45daa85bc41afe43e1455909",
+              "packages/agent-runtime/src/prompt-agent-stream.ts": "bbeadd1994ad94b6231fb75f2f1f1eeff3e6f75ed4e7d8861361572066cf0192",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
+              "packages/agent-runtime/src/supervision/bridge-protocol.ts": "753e2d26e4e900b0b66c5d42ae44e1ebf82589dda3585af887916ec604355fce",
+              "packages/agent-runtime/src/supervision/parent-bridge-server.ts": "844ca51d669751ceca4a28355e561213ca9e4a57b0e8230e68ddde8ae8e450da",
+              "packages/agent-runtime/src/supervision/supervised-spawn.ts": "69f59593c85b05ddeb88f449bb15fcc821e166793d47d269eb718e93f5fb0aec",
+              "packages/agent-runtime/src/tools/__tests__/browser-policy.test.ts": "5cd4f0849a98fe1e63cb76ba66f1e427a6e54006eea9b48219a59fda49027174",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/research-evidence.test.ts": "0aeb48aeecdafad165c6068dd87f302a50d57bf34cc519ca631bac6df0763276",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-security.test.ts": "4b7512255f70a2543a1d79daa62842a661639eafe9774fe89d8ee030d03ee3fb",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-utils.test.ts": "14cd4f9831b257b29387ad7dd2d77dbb0224a83354210b7bbbc20135533b46ca",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "68772eadb30a706f2f71583c74478d6012398db5f16d03afffa264bddc00fab5",
+              "packages/agent-runtime/src/tools/handlers/tool/browser-logs.ts": "7e4bf407fd6f101d1953e41881bbcea79028dd0ee610ff0ed8b1f121d3273053",
+              "packages/agent-runtime/src/tools/handlers/tool/read-image.ts": "6b869bc617eaa24a2747bcf1d7abc98650ff7dc82b203164a0b3af50f03b9635",
+              "packages/agent-runtime/src/tools/handlers/tool/render-ui.ts": "ddefbec7f21b5a3ded67682a2f89f460f6c18c57aa37466ac01c6f385344cf8f",
+              "packages/agent-runtime/src/tools/handlers/tool/research-evidence.ts": "0d4105298f98a02f4edaf335a731ca8812633d0919bdcde58b8dfdd1e6eb8480",
+              "packages/agent-runtime/src/tools/handlers/tool/set-output.ts": "f9078c0f882b4152327682d86ebe347df122131469f45329ad55b1b6d265a9cd",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "302878898396a21ac10225ae9d113b94f2f84a8f3a9d69797c058afa3c1a4318",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "4ffcacbd7401ca2499eb20c46e0f9b105e5c668c630425e7cef690aff6548c76",
+              "packages/agent-runtime/src/tools/tool-executor.ts": "1e3aee748004ffc2d6c054e6980c761c64278e2299ee4635715df3176aa0e3e2",
+              "packages/agent-runtime/src/util/context-overflow.ts": "27cefde30788c52deaf288ba7f66d6084a35ca7e05a15dc65c318f8366833f72",
+              "sdk/scripts/build.ts": "6828800813cf21e280646928d7e136f707d6a6ff73a2f6fe3b32de2d3590eebc",
+              "sdk/src/__tests__/acp-browser-evidence-wire.test.ts": "5d2fd1167738e5d1332d7103ad6a95a88fd4157d669fa8b5667eaa42493a550c",
+              "sdk/src/__tests__/browser-cleanup.integration.test.ts": "89d7345d21e98548c74bc433356a7e69d31d5e9efabf465e459c7e1e0f7ba874",
+              "sdk/src/__tests__/browser-evidence.test.ts": "35ce840708666bce85bf6ffbe8241160b2d1c13ef006b07e662f08a9b488604a",
+              "sdk/src/__tests__/browser-logs-sandbox.test.ts": "7a6a992a6fa4121d5db531d4726a570e660d428966d0056c3ee2fb03613396ae",
+              "sdk/src/__tests__/browser-logs.test.ts": "4842eb9c8c335cc7f249491664d147325abc56db436f51fd7f8340aac31fa425",
+              "sdk/src/__tests__/browser-research-egress.test.ts": "25ec3cb47b999919ea12b1a29d7b7a5a07ce3c6db792f5d6dfa85efde9e0cf68",
+              "sdk/src/__tests__/browser-research.integration.test.ts": "0c6a5e89817f7b1202e77edbe1f92afd86cf3708bcf05c8e059c5dbd3cd9e77b",
+              "sdk/src/__tests__/read-image.test.ts": "69e0bb4b746f325a671978681e294db15b27305a276f75ad75914a92b75e6235",
+              "sdk/src/__tests__/render-ui.test.ts": "d7f276c039547f93cd680133530e2a7ec21e0b55fb5ab691358eb33367a8e454",
+              "sdk/src/client/acp-client.ts": "57d8ca9df3cc2c5c124a4b489923e11ea8c70820fd06b650452bec641177da38",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
+              "sdk/src/serve/__tests__/event-bridge-browser.test.ts": "dc05093dcf6941d03aac11bcd05a59844ccd073f06bbbf97f639c991d92fdaad",
+              "sdk/src/serve/bridge.ts": "fba7d2db0c0eb3c60d1e65d2d1a3770b73ae4e247bb6160f557423b06563891a",
+              "sdk/src/serve/event-bridge.ts": "e22ad3b5bc669676b98a81c4035b2166e8dce5b2a4764ae58acd24b4aca2468d",
+              "sdk/src/services/acp/acp-agent.ts": "ac0d9405381d23d38c85c5d2c32d1a381f3b162444eb607ab4da7d339b67ff95",
+              "sdk/src/tools/agent-browser-process.ts": "c4249b0a4f4d9b9a1207f8acf5713b6784dd7cab67fe461d8d81c5a62f3796f7",
+              "sdk/src/tools/browser-logs.ts": "cf2e666262beb729c0dd90b14acd89f1f33ab52460b906d2d3ef4d7a67d9a8eb",
+              "sdk/src/tools/browser-research-artifacts.ts": "163f4f1d95fc3e40253a2030edb58568a3995dd2fbeaec0a77ed31eb7602626c",
+              "sdk/src/tools/browser-research-egress.ts": "aeea41bc4a1c9067a1661a4d38878d24c18fa1774d7ee24fa1c1c97777e7a445",
+              "sdk/src/tools/browser-research-pressure.ts": "c662346f975c43543910e5808bf1d7aa87607f3a9ef805a904b6011f2bde634d",
+              "sdk/src/tools/browser-research.ts": "f5d3117509174e9088df4d7972cd5d0cc63e30f633f7e361085055a2f2a1a7b6",
+              "sdk/src/tools/read-image.ts": "d5cf3f7e8a4b85f8e34bf9e66e12d0f9af3019808416939517ef143ba998ef6e",
+              "test/fixtures/body/local-browser.ts": "452c4df1e245a9dc3cef9944148673de43b7b1de8a5682c8fad92ca60e329083",
+              "test/fixtures/body/local-render-ui.ts": "6534c2c499187f7aada3ac50254f3583c21d1721dca98fd675ee41cbfefde7d0",
+              "test/fixtures/body/toolchain-manifest.json": "5ad9d62bc535e64e3394401dcc728aab6bedcf034e25ae8ba0a2442236104fc0"
+            },
+            "backend": "ts",
+            "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
+            "coverageTier": "verified local Linux x64 browser integration",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/RWEB-2/accepted/20261128T075137714844Z-manifest.json",
+            "acceptedAt": "2026-11-28T07:51:37.731356+00:00",
+            "verification": {
+              "independentReviews": [
+                {
+                  "reviewer": "b17-rweb-delivery-review",
+                  "implementationOwners": [
+                    "/root",
+                    "b17-implementation-producer"
+                  ],
+                  "scope": "verified local Linux x64 browser integration",
+                  "decision": "approve",
+                  "evidence": {
+                    "path": ".tmp/closure-b17/seal-renewal/RWEB-2-implementation-review.json",
+                    "sha256": "793625588c7f4b0e666465366ddd01526352598b02a6c49e962f8d9b002abbde"
+                  }
+                }
+              ],
+              "requiredCommandCount": 1
+            },
+            "risks": [
+              "Linux x64 local keyless proof, no live provider or additional host claimed."
+            ],
+            "addendumId": "RWEB",
+            "contextContractHashes": {
+              ".agents/sessions/body-capability-review-2026-11-05/PLAN.md": "60f28ae636ac0511266526d80221caf09c34c7ff8b0c53b79aba2d85787f8241",
+              ".agents/sessions/body-capability-review-2026-11-05/SPEC.md": "d9596d9b8ecc9a43589a12e6cbbbcdfde76860fe4510dc0605af6c968ce82b31",
+              "docs/execution/body-roadmap/researcher-web-agent-browser.md": "26bc7f378dca9c4d1d847b0cc989b8b9655ff63d0a54d7f9a17e5bd1d819b30e"
+            },
+            "acceptanceReceipt": {
+              "path": "docs/execution/body-roadmap/evidence/RWEB-2/accepted/20261128T075137714844Z-acceptance.json",
+              "sha256": "45ec7750d182ce56151aba5a6bef2acd76cb9c588ff997ae2066e716dbbe4e8a"
+            }
+          }
         },
         {
           "id": "RWEB-3",
-          "status": "planned",
+          "status": "accepted",
           "prerequisites": [
             "RWEB-2",
             "B03",
             "B05"
-          ]
+          ],
+          "acceptanceNode": {
+            "nodeId": "RWEB-3",
+            "parentCardId": null,
+            "repositoryId": "https://github.com/AnzoBenjamin/openbuff",
+            "prerequisites": [
+              "RWEB-2",
+              "B03",
+              "B05"
+            ],
+            "status": "accepted",
+            "acceptedPrerequisites": [
+              "RWEB-2",
+              "B03",
+              "B05"
+            ],
+            "sourceContractHashes": {
+              ".tmp/closure-r15/rweb3-expiry-wire.ts": "4bcffd8c8def366e0e072aebf38ea610e4b4b8c0e498d8a1210a915036f7cd57",
+              "agents/__tests__/quality-prompt-snapshot.test.ts": "e8aa5b8db9e5bd8b0308aae32c2af0a0cabfe4020dd4d83ca6da4d6210841cc1",
+              "agents/__tests__/researcher-web.test.ts": "c0ea0161ccc8284718b9e2fabb8c69a1f675e4ac08f84e7456e1c77e01d80ff7",
+              "agents/base2/tool-tiers.ts": "3f350d53675918496dca85562b098513c2c35079000f4d659a1afdda76fc0131",
+              "agents/browser-use/browser-use.test.ts": "b7d2c935a479b6680d4c14a02e7c897cee4faba65ac472b6a4d73d271d68fe33",
+              "agents/browser-use/browser-use.ts": "083a4cccd79e924585e6eaac8dc3d39707d5e01524935e0da97b2ebfab4e0da9",
+              "agents/researcher/researcher-web.ts": "a345058fba9c822aa499989a1b26f1cd3d0edfc0fceff81811a4af5c4b9ea4e8",
+              "cli/src/components/blocks/tool-branch.tsx": "14783c81020cc381b7f442878ef110510618acbbdbb052747a44058b9c8c0f82",
+              "cli/src/components/pending-attachments-banner.tsx": "fc1f353a5b0fbed833c0f10ce0d5de58d62908a39b3a8bb8be3126f3c6c8c91c",
+              "cli/src/components/tools/__tests__/render-ui.test.tsx": "76e07197a90f1b294dc70a49100254d92e061aa38afeeb76004764a73901a52d",
+              "cli/src/components/tools/plan-intelligence-tools.tsx": "f020448adb21185315e6d88a8537631fadedb8f5eede4bf3fe6b03db2bf5bfbe",
+              "cli/src/components/tools/render-ui.tsx": "fb353d64a5aed5e33094436adf5b37dc64bea7ea43e23c648d98ad8747eb9268",
+              "cli/src/hooks/__tests__/use-directory-browser.test.ts": "b67b85083cf55a9b76ea45100a066a3aef08afb28c208fd08123c871ad316d16",
+              "cli/src/hooks/helpers/send-message.ts": "8978f9960053592ed52c55db887afb9f25fcf6c7c0200e1e3a2ad4ba0495f66b",
+              "cli/src/hooks/use-directory-browser.ts": "fc75e137769430aa5a93325d7410303071ed4c9a2935b114bb1c774c49e038c7",
+              "cli/src/hooks/use-send-message.ts": "6506ce84aa211041c598144017e4a3e3086bc76ffe41a5b4bc5b307571fd3c9b",
+              "cli/src/types/chat.ts": "46b444c4889e8c797b4d8538d65a5638739731fbec0df0a9741f7c16a5affae1",
+              "cli/src/utils/__tests__/image-processor.test.ts": "3d53a31ee109cecce3baef5ff11f09c25e60798ece91ba3173c26584ca95ae36",
+              "cli/src/utils/__tests__/pending-attachments.test.ts": "0c196fb73b8f2fdec8637ab191947d7f0dda0c62a5f94a6507df6b5dd952bdbf",
+              "cli/src/utils/directory-browser.ts": "a0ccc6452ab4ca0ecbb30676de4baf507882bdb6cf192f50b85f3f51140c05ae",
+              "cli/src/utils/image-handler.ts": "8b6badf3e52470897e3451434d8dc7a260a27593a749fff420b3709ed8d260b4",
+              "cli/src/utils/image-processor.ts": "76cb68561f6537db878e6e9a7e86375e8ab0f79d4e3af42442271e4ab16524a9",
+              "cli/src/utils/message-block-helpers.ts": "90ed53be7c7e530261088067319365b28f179dbbdfa3bc7f58ce106f485485d3",
+              "cli/src/utils/pending-attachments.ts": "d2a91bfed12e2affdbae1aed6d0ae7f5702353e8fc2ec44c786e86cccdfbb151",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
+              "common/src/browser-actions.ts": "55f51622a64b51b77fb98fb6f031cda6f0b97936a033a23dbaa0480d5906cd4f",
+              "common/src/tools/browser-policy.ts": "fc7bc2c60fea0bdc80b666eb445865e05be654744ac22773429beca2595797be",
+              "common/src/tools/list.ts": "bf245c9b1f85fce8b862bd66a071933d1455df9e44a95b495e7ba67a811a4ec3",
+              "common/src/tools/params/tool/browser-logs.ts": "9f5e8d9e7bb88c95b183a6cc6e92efc6f048719fe015619c6ee6689733760849",
+              "common/src/tools/params/tool/read-image.ts": "4a31e4f1c1bc60883fd822ba005a930451606e7b0765152a8a76f0978dc1edfe",
+              "common/src/tools/params/tool/render-ui.ts": "28fbf9becab5c048637d283a492fd13ba494f5a336f35f818dc6e1279e26c33e",
+              "common/src/tools/params/tool/web-search.ts": "9eeb81bd04fc8646392fcd20872ccbe19f818879f4aa12793a120d34f84f67bf",
+              "common/src/types/browser-evidence.ts": "ca29272702db062ef2280035296eda140d767aa6844b5ea6dd584556a46fdbc9",
+              "common/src/types/contracts/llm.ts": "96246327f1d319e80b9ac9244d49c198f9181db75e54a8ab1370fe23414f73f1",
+              "common/src/types/print-mode.ts": "d26b6088d35fafb78261218e7c86f2dfb3153adb512a42cd410462a6dbf1e9aa",
+              "common/src/types/run-outcome.ts": "0d591006c34d116747a291249fcf9ba8170de214887a36fdef2c996512427054",
+              "common/src/util/action-outcomes.ts": "b63140a08e0fcd172514f58270ef1c8e049ef0a3ed4b237457962318ab79fe2a",
+              "common/src/util/ip-address-policy.ts": "d857c92d34c785005258fdc591787234f04271dbb911229e36b9275cf0b84bb6",
+              "common/src/util/node-process-scope.ts": "4f37545c0d546ec647d3ffaa9c2a31671e3c683d7ba0e6e22797a2078a98f98f",
+              "common/src/util/owned-process-scope.ts": "95c1ec7e9d37a51a340c2786929e0129917d4c039bab82125fc0735f19c77111",
+              "common/src/util/web-source-observation.ts": "0055e066501b0d8edf58d1cadc0f87d20f0278ea300273978416d893be29e383",
+              "packages/agent-runtime/src/__tests__/browser-logs-policy.test.ts": "358257c9e1911e278d45e60c9bfdb3355512cbde45daa85bc41afe43e1455909",
+              "packages/agent-runtime/src/prompt-agent-stream.ts": "bbeadd1994ad94b6231fb75f2f1f1eeff3e6f75ed4e7d8861361572066cf0192",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
+              "packages/agent-runtime/src/supervision/bridge-protocol.ts": "753e2d26e4e900b0b66c5d42ae44e1ebf82589dda3585af887916ec604355fce",
+              "packages/agent-runtime/src/supervision/parent-bridge-server.ts": "844ca51d669751ceca4a28355e561213ca9e4a57b0e8230e68ddde8ae8e450da",
+              "packages/agent-runtime/src/supervision/supervised-spawn.ts": "69f59593c85b05ddeb88f449bb15fcc821e166793d47d269eb718e93f5fb0aec",
+              "packages/agent-runtime/src/tools/__tests__/browser-policy.test.ts": "5cd4f0849a98fe1e63cb76ba66f1e427a6e54006eea9b48219a59fda49027174",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/research-evidence.test.ts": "0aeb48aeecdafad165c6068dd87f302a50d57bf34cc519ca631bac6df0763276",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-security.test.ts": "4b7512255f70a2543a1d79daa62842a661639eafe9774fe89d8ee030d03ee3fb",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-utils.test.ts": "14cd4f9831b257b29387ad7dd2d77dbb0224a83354210b7bbbc20135533b46ca",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "68772eadb30a706f2f71583c74478d6012398db5f16d03afffa264bddc00fab5",
+              "packages/agent-runtime/src/tools/handlers/tool/browser-logs.ts": "7e4bf407fd6f101d1953e41881bbcea79028dd0ee610ff0ed8b1f121d3273053",
+              "packages/agent-runtime/src/tools/handlers/tool/read-image.ts": "6b869bc617eaa24a2747bcf1d7abc98650ff7dc82b203164a0b3af50f03b9635",
+              "packages/agent-runtime/src/tools/handlers/tool/render-ui.ts": "ddefbec7f21b5a3ded67682a2f89f460f6c18c57aa37466ac01c6f385344cf8f",
+              "packages/agent-runtime/src/tools/handlers/tool/research-evidence.ts": "0d4105298f98a02f4edaf335a731ca8812633d0919bdcde58b8dfdd1e6eb8480",
+              "packages/agent-runtime/src/tools/handlers/tool/set-output.ts": "f9078c0f882b4152327682d86ebe347df122131469f45329ad55b1b6d265a9cd",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "302878898396a21ac10225ae9d113b94f2f84a8f3a9d69797c058afa3c1a4318",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "4ffcacbd7401ca2499eb20c46e0f9b105e5c668c630425e7cef690aff6548c76",
+              "packages/agent-runtime/src/tools/tool-executor.ts": "1e3aee748004ffc2d6c054e6980c761c64278e2299ee4635715df3176aa0e3e2",
+              "packages/agent-runtime/src/util/context-overflow.ts": "27cefde30788c52deaf288ba7f66d6084a35ca7e05a15dc65c318f8366833f72",
+              "sdk/scripts/build.ts": "6828800813cf21e280646928d7e136f707d6a6ff73a2f6fe3b32de2d3590eebc",
+              "sdk/src/__tests__/acp-browser-evidence-wire.test.ts": "5d2fd1167738e5d1332d7103ad6a95a88fd4157d669fa8b5667eaa42493a550c",
+              "sdk/src/__tests__/browser-cleanup.integration.test.ts": "89d7345d21e98548c74bc433356a7e69d31d5e9efabf465e459c7e1e0f7ba874",
+              "sdk/src/__tests__/browser-evidence.test.ts": "35ce840708666bce85bf6ffbe8241160b2d1c13ef006b07e662f08a9b488604a",
+              "sdk/src/__tests__/browser-logs-sandbox.test.ts": "7a6a992a6fa4121d5db531d4726a570e660d428966d0056c3ee2fb03613396ae",
+              "sdk/src/__tests__/browser-logs.test.ts": "4842eb9c8c335cc7f249491664d147325abc56db436f51fd7f8340aac31fa425",
+              "sdk/src/__tests__/browser-research-egress.test.ts": "25ec3cb47b999919ea12b1a29d7b7a5a07ce3c6db792f5d6dfa85efde9e0cf68",
+              "sdk/src/__tests__/browser-research.integration.test.ts": "0c6a5e89817f7b1202e77edbe1f92afd86cf3708bcf05c8e059c5dbd3cd9e77b",
+              "sdk/src/__tests__/read-image.test.ts": "69e0bb4b746f325a671978681e294db15b27305a276f75ad75914a92b75e6235",
+              "sdk/src/__tests__/render-ui.test.ts": "d7f276c039547f93cd680133530e2a7ec21e0b55fb5ab691358eb33367a8e454",
+              "sdk/src/client/acp-client.ts": "57d8ca9df3cc2c5c124a4b489923e11ea8c70820fd06b650452bec641177da38",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
+              "sdk/src/serve/__tests__/event-bridge-browser.test.ts": "dc05093dcf6941d03aac11bcd05a59844ccd073f06bbbf97f639c991d92fdaad",
+              "sdk/src/serve/bridge.ts": "fba7d2db0c0eb3c60d1e65d2d1a3770b73ae4e247bb6160f557423b06563891a",
+              "sdk/src/serve/event-bridge.ts": "e22ad3b5bc669676b98a81c4035b2166e8dce5b2a4764ae58acd24b4aca2468d",
+              "sdk/src/services/acp/acp-agent.ts": "ac0d9405381d23d38c85c5d2c32d1a381f3b162444eb607ab4da7d339b67ff95",
+              "sdk/src/tools/agent-browser-process.ts": "c4249b0a4f4d9b9a1207f8acf5713b6784dd7cab67fe461d8d81c5a62f3796f7",
+              "sdk/src/tools/browser-logs.ts": "cf2e666262beb729c0dd90b14acd89f1f33ab52460b906d2d3ef4d7a67d9a8eb",
+              "sdk/src/tools/browser-research-artifacts.ts": "163f4f1d95fc3e40253a2030edb58568a3995dd2fbeaec0a77ed31eb7602626c",
+              "sdk/src/tools/browser-research-egress.ts": "aeea41bc4a1c9067a1661a4d38878d24c18fa1774d7ee24fa1c1c97777e7a445",
+              "sdk/src/tools/browser-research-pressure.ts": "c662346f975c43543910e5808bf1d7aa87607f3a9ef805a904b6011f2bde634d",
+              "sdk/src/tools/browser-research.ts": "f5d3117509174e9088df4d7972cd5d0cc63e30f633f7e361085055a2f2a1a7b6",
+              "sdk/src/tools/read-image.ts": "d5cf3f7e8a4b85f8e34bf9e66e12d0f9af3019808416939517ef143ba998ef6e",
+              "test/fixtures/body/local-browser.ts": "452c4df1e245a9dc3cef9944148673de43b7b1de8a5682c8fad92ca60e329083",
+              "test/fixtures/body/local-render-ui.ts": "6534c2c499187f7aada3ac50254f3583c21d1721dca98fd675ee41cbfefde7d0",
+              "test/fixtures/body/toolchain-manifest.json": "5ad9d62bc535e64e3394401dcc728aab6bedcf034e25ae8ba0a2442236104fc0"
+            },
+            "backend": "ts",
+            "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
+            "coverageTier": "verified local Linux x64 browser integration",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/RWEB-3/accepted/20261128T075137714844Z-manifest.json",
+            "acceptedAt": "2026-11-28T07:51:37.743194+00:00",
+            "verification": {
+              "independentReviews": [
+                {
+                  "reviewer": "b17-rweb-delivery-review",
+                  "implementationOwners": [
+                    "/root",
+                    "b17-implementation-producer"
+                  ],
+                  "scope": "verified local Linux x64 browser integration",
+                  "decision": "approve",
+                  "evidence": {
+                    "path": ".tmp/closure-b17/seal-renewal/RWEB-3-implementation-review.json",
+                    "sha256": "7e8d724c2c33bd422dc4865eb60aa988fccbc883926b2c3e013228c339a923f3"
+                  }
+                }
+              ],
+              "requiredCommandCount": 2
+            },
+            "risks": [
+              "Linux x64 local keyless proof, no live provider or additional host claimed."
+            ],
+            "addendumId": "RWEB",
+            "contextContractHashes": {
+              ".agents/sessions/body-capability-review-2026-11-05/PLAN.md": "60f28ae636ac0511266526d80221caf09c34c7ff8b0c53b79aba2d85787f8241",
+              ".agents/sessions/body-capability-review-2026-11-05/SPEC.md": "d9596d9b8ecc9a43589a12e6cbbbcdfde76860fe4510dc0605af6c968ce82b31",
+              "docs/execution/body-roadmap/researcher-web-agent-browser.md": "26bc7f378dca9c4d1d847b0cc989b8b9655ff63d0a54d7f9a17e5bd1d819b30e"
+            },
+            "acceptanceReceipt": {
+              "path": "docs/execution/body-roadmap/evidence/RWEB-3/accepted/20261128T075137714844Z-acceptance.json",
+              "sha256": "2b370ccec49cdbf12df2f687162c833d188c93f8a74b5634d6f4209813d17642"
+            }
+          }
         },
         {
           "id": "RWEB-4",
-          "status": "planned",
+          "status": "accepted",
           "prerequisites": [
             "RWEB-3",
             "B03",
@@ -84,7 +555,154 @@
             "B19",
             "B20",
             "B28"
-          ]
+          ],
+          "acceptanceNode": {
+            "nodeId": "RWEB-4",
+            "parentCardId": null,
+            "repositoryId": "https://github.com/AnzoBenjamin/openbuff",
+            "prerequisites": [
+              "RWEB-3",
+              "B03",
+              "B05",
+              "B19",
+              "B20",
+              "B28"
+            ],
+            "status": "accepted",
+            "acceptedPrerequisites": [
+              "RWEB-3",
+              "B03",
+              "B05",
+              "B19",
+              "B20",
+              "B28"
+            ],
+            "sourceContractHashes": {
+              "agents/__tests__/quality-prompt-snapshot.test.ts": "e8aa5b8db9e5bd8b0308aae32c2af0a0cabfe4020dd4d83ca6da4d6210841cc1",
+              "agents/__tests__/researcher-web.test.ts": "c0ea0161ccc8284718b9e2fabb8c69a1f675e4ac08f84e7456e1c77e01d80ff7",
+              "agents/base2/tool-tiers.ts": "3f350d53675918496dca85562b098513c2c35079000f4d659a1afdda76fc0131",
+              "agents/browser-use/browser-use.test.ts": "b7d2c935a479b6680d4c14a02e7c897cee4faba65ac472b6a4d73d271d68fe33",
+              "agents/browser-use/browser-use.ts": "083a4cccd79e924585e6eaac8dc3d39707d5e01524935e0da97b2ebfab4e0da9",
+              "agents/researcher/researcher-web.ts": "a345058fba9c822aa499989a1b26f1cd3d0edfc0fceff81811a4af5c4b9ea4e8",
+              "cli/src/components/blocks/tool-branch.tsx": "14783c81020cc381b7f442878ef110510618acbbdbb052747a44058b9c8c0f82",
+              "cli/src/components/pending-attachments-banner.tsx": "fc1f353a5b0fbed833c0f10ce0d5de58d62908a39b3a8bb8be3126f3c6c8c91c",
+              "cli/src/components/tools/__tests__/render-ui.test.tsx": "76e07197a90f1b294dc70a49100254d92e061aa38afeeb76004764a73901a52d",
+              "cli/src/components/tools/plan-intelligence-tools.tsx": "f020448adb21185315e6d88a8537631fadedb8f5eede4bf3fe6b03db2bf5bfbe",
+              "cli/src/components/tools/render-ui.tsx": "fb353d64a5aed5e33094436adf5b37dc64bea7ea43e23c648d98ad8747eb9268",
+              "cli/src/hooks/__tests__/use-directory-browser.test.ts": "b67b85083cf55a9b76ea45100a066a3aef08afb28c208fd08123c871ad316d16",
+              "cli/src/hooks/helpers/send-message.ts": "8978f9960053592ed52c55db887afb9f25fcf6c7c0200e1e3a2ad4ba0495f66b",
+              "cli/src/hooks/use-directory-browser.ts": "fc75e137769430aa5a93325d7410303071ed4c9a2935b114bb1c774c49e038c7",
+              "cli/src/hooks/use-send-message.ts": "6506ce84aa211041c598144017e4a3e3086bc76ffe41a5b4bc5b307571fd3c9b",
+              "cli/src/types/chat.ts": "46b444c4889e8c797b4d8538d65a5638739731fbec0df0a9741f7c16a5affae1",
+              "cli/src/utils/__tests__/image-processor.test.ts": "3d53a31ee109cecce3baef5ff11f09c25e60798ece91ba3173c26584ca95ae36",
+              "cli/src/utils/__tests__/pending-attachments.test.ts": "0c196fb73b8f2fdec8637ab191947d7f0dda0c62a5f94a6507df6b5dd952bdbf",
+              "cli/src/utils/directory-browser.ts": "a0ccc6452ab4ca0ecbb30676de4baf507882bdb6cf192f50b85f3f51140c05ae",
+              "cli/src/utils/image-handler.ts": "8b6badf3e52470897e3451434d8dc7a260a27593a749fff420b3709ed8d260b4",
+              "cli/src/utils/image-processor.ts": "76cb68561f6537db878e6e9a7e86375e8ab0f79d4e3af42442271e4ab16524a9",
+              "cli/src/utils/message-block-helpers.ts": "90ed53be7c7e530261088067319365b28f179dbbdfa3bc7f58ce106f485485d3",
+              "cli/src/utils/pending-attachments.ts": "d2a91bfed12e2affdbae1aed6d0ae7f5702353e8fc2ec44c786e86cccdfbb151",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
+              "common/src/browser-actions.ts": "55f51622a64b51b77fb98fb6f031cda6f0b97936a033a23dbaa0480d5906cd4f",
+              "common/src/tools/browser-policy.ts": "fc7bc2c60fea0bdc80b666eb445865e05be654744ac22773429beca2595797be",
+              "common/src/tools/list.ts": "bf245c9b1f85fce8b862bd66a071933d1455df9e44a95b495e7ba67a811a4ec3",
+              "common/src/tools/params/tool/browser-logs.ts": "9f5e8d9e7bb88c95b183a6cc6e92efc6f048719fe015619c6ee6689733760849",
+              "common/src/tools/params/tool/read-image.ts": "4a31e4f1c1bc60883fd822ba005a930451606e7b0765152a8a76f0978dc1edfe",
+              "common/src/tools/params/tool/render-ui.ts": "28fbf9becab5c048637d283a492fd13ba494f5a336f35f818dc6e1279e26c33e",
+              "common/src/tools/params/tool/web-search.ts": "9eeb81bd04fc8646392fcd20872ccbe19f818879f4aa12793a120d34f84f67bf",
+              "common/src/types/browser-evidence.ts": "ca29272702db062ef2280035296eda140d767aa6844b5ea6dd584556a46fdbc9",
+              "common/src/types/contracts/llm.ts": "96246327f1d319e80b9ac9244d49c198f9181db75e54a8ab1370fe23414f73f1",
+              "common/src/types/print-mode.ts": "d26b6088d35fafb78261218e7c86f2dfb3153adb512a42cd410462a6dbf1e9aa",
+              "common/src/types/run-outcome.ts": "0d591006c34d116747a291249fcf9ba8170de214887a36fdef2c996512427054",
+              "common/src/util/action-outcomes.ts": "b63140a08e0fcd172514f58270ef1c8e049ef0a3ed4b237457962318ab79fe2a",
+              "common/src/util/ip-address-policy.ts": "d857c92d34c785005258fdc591787234f04271dbb911229e36b9275cf0b84bb6",
+              "common/src/util/node-process-scope.ts": "4f37545c0d546ec647d3ffaa9c2a31671e3c683d7ba0e6e22797a2078a98f98f",
+              "common/src/util/owned-process-scope.ts": "95c1ec7e9d37a51a340c2786929e0129917d4c039bab82125fc0735f19c77111",
+              "common/src/util/web-source-observation.ts": "0055e066501b0d8edf58d1cadc0f87d20f0278ea300273978416d893be29e383",
+              "packages/agent-runtime/src/__tests__/browser-logs-policy.test.ts": "358257c9e1911e278d45e60c9bfdb3355512cbde45daa85bc41afe43e1455909",
+              "packages/agent-runtime/src/prompt-agent-stream.ts": "bbeadd1994ad94b6231fb75f2f1f1eeff3e6f75ed4e7d8861361572066cf0192",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
+              "packages/agent-runtime/src/supervision/bridge-protocol.ts": "753e2d26e4e900b0b66c5d42ae44e1ebf82589dda3585af887916ec604355fce",
+              "packages/agent-runtime/src/supervision/parent-bridge-server.ts": "844ca51d669751ceca4a28355e561213ca9e4a57b0e8230e68ddde8ae8e450da",
+              "packages/agent-runtime/src/supervision/supervised-spawn.ts": "69f59593c85b05ddeb88f449bb15fcc821e166793d47d269eb718e93f5fb0aec",
+              "packages/agent-runtime/src/tools/__tests__/browser-policy.test.ts": "5cd4f0849a98fe1e63cb76ba66f1e427a6e54006eea9b48219a59fda49027174",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/research-evidence.test.ts": "0aeb48aeecdafad165c6068dd87f302a50d57bf34cc519ca631bac6df0763276",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-security.test.ts": "4b7512255f70a2543a1d79daa62842a661639eafe9774fe89d8ee030d03ee3fb",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-utils.test.ts": "14cd4f9831b257b29387ad7dd2d77dbb0224a83354210b7bbbc20135533b46ca",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "68772eadb30a706f2f71583c74478d6012398db5f16d03afffa264bddc00fab5",
+              "packages/agent-runtime/src/tools/handlers/tool/browser-logs.ts": "7e4bf407fd6f101d1953e41881bbcea79028dd0ee610ff0ed8b1f121d3273053",
+              "packages/agent-runtime/src/tools/handlers/tool/read-image.ts": "6b869bc617eaa24a2747bcf1d7abc98650ff7dc82b203164a0b3af50f03b9635",
+              "packages/agent-runtime/src/tools/handlers/tool/render-ui.ts": "ddefbec7f21b5a3ded67682a2f89f460f6c18c57aa37466ac01c6f385344cf8f",
+              "packages/agent-runtime/src/tools/handlers/tool/research-evidence.ts": "0d4105298f98a02f4edaf335a731ca8812633d0919bdcde58b8dfdd1e6eb8480",
+              "packages/agent-runtime/src/tools/handlers/tool/set-output.ts": "f9078c0f882b4152327682d86ebe347df122131469f45329ad55b1b6d265a9cd",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "302878898396a21ac10225ae9d113b94f2f84a8f3a9d69797c058afa3c1a4318",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "4ffcacbd7401ca2499eb20c46e0f9b105e5c668c630425e7cef690aff6548c76",
+              "packages/agent-runtime/src/tools/tool-executor.ts": "1e3aee748004ffc2d6c054e6980c761c64278e2299ee4635715df3176aa0e3e2",
+              "packages/agent-runtime/src/util/context-overflow.ts": "27cefde30788c52deaf288ba7f66d6084a35ca7e05a15dc65c318f8366833f72",
+              "sdk/scripts/build.ts": "6828800813cf21e280646928d7e136f707d6a6ff73a2f6fe3b32de2d3590eebc",
+              "sdk/src/__tests__/acp-browser-evidence-wire.test.ts": "5d2fd1167738e5d1332d7103ad6a95a88fd4157d669fa8b5667eaa42493a550c",
+              "sdk/src/__tests__/browser-cleanup.integration.test.ts": "89d7345d21e98548c74bc433356a7e69d31d5e9efabf465e459c7e1e0f7ba874",
+              "sdk/src/__tests__/browser-evidence.test.ts": "35ce840708666bce85bf6ffbe8241160b2d1c13ef006b07e662f08a9b488604a",
+              "sdk/src/__tests__/browser-logs-sandbox.test.ts": "7a6a992a6fa4121d5db531d4726a570e660d428966d0056c3ee2fb03613396ae",
+              "sdk/src/__tests__/browser-logs.test.ts": "4842eb9c8c335cc7f249491664d147325abc56db436f51fd7f8340aac31fa425",
+              "sdk/src/__tests__/browser-research-egress.test.ts": "25ec3cb47b999919ea12b1a29d7b7a5a07ce3c6db792f5d6dfa85efde9e0cf68",
+              "sdk/src/__tests__/browser-research.integration.test.ts": "0c6a5e89817f7b1202e77edbe1f92afd86cf3708bcf05c8e059c5dbd3cd9e77b",
+              "sdk/src/__tests__/read-image.test.ts": "69e0bb4b746f325a671978681e294db15b27305a276f75ad75914a92b75e6235",
+              "sdk/src/__tests__/render-ui.test.ts": "d7f276c039547f93cd680133530e2a7ec21e0b55fb5ab691358eb33367a8e454",
+              "sdk/src/client/acp-client.ts": "57d8ca9df3cc2c5c124a4b489923e11ea8c70820fd06b650452bec641177da38",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
+              "sdk/src/serve/__tests__/event-bridge-browser.test.ts": "dc05093dcf6941d03aac11bcd05a59844ccd073f06bbbf97f639c991d92fdaad",
+              "sdk/src/serve/bridge.ts": "fba7d2db0c0eb3c60d1e65d2d1a3770b73ae4e247bb6160f557423b06563891a",
+              "sdk/src/serve/event-bridge.ts": "e22ad3b5bc669676b98a81c4035b2166e8dce5b2a4764ae58acd24b4aca2468d",
+              "sdk/src/services/acp/acp-agent.ts": "ac0d9405381d23d38c85c5d2c32d1a381f3b162444eb607ab4da7d339b67ff95",
+              "sdk/src/tools/agent-browser-process.ts": "c4249b0a4f4d9b9a1207f8acf5713b6784dd7cab67fe461d8d81c5a62f3796f7",
+              "sdk/src/tools/browser-logs.ts": "cf2e666262beb729c0dd90b14acd89f1f33ab52460b906d2d3ef4d7a67d9a8eb",
+              "sdk/src/tools/browser-research-artifacts.ts": "163f4f1d95fc3e40253a2030edb58568a3995dd2fbeaec0a77ed31eb7602626c",
+              "sdk/src/tools/browser-research-egress.ts": "aeea41bc4a1c9067a1661a4d38878d24c18fa1774d7ee24fa1c1c97777e7a445",
+              "sdk/src/tools/browser-research-pressure.ts": "c662346f975c43543910e5808bf1d7aa87607f3a9ef805a904b6011f2bde634d",
+              "sdk/src/tools/browser-research.ts": "f5d3117509174e9088df4d7972cd5d0cc63e30f633f7e361085055a2f2a1a7b6",
+              "sdk/src/tools/read-image.ts": "d5cf3f7e8a4b85f8e34bf9e66e12d0f9af3019808416939517ef143ba998ef6e",
+              "test/fixtures/body/local-browser.ts": "452c4df1e245a9dc3cef9944148673de43b7b1de8a5682c8fad92ca60e329083",
+              "test/fixtures/body/local-render-ui.ts": "6534c2c499187f7aada3ac50254f3583c21d1721dca98fd675ee41cbfefde7d0",
+              "test/fixtures/body/toolchain-manifest.json": "5ad9d62bc535e64e3394401dcc728aab6bedcf034e25ae8ba0a2442236104fc0"
+            },
+            "backend": "ts",
+            "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
+            "coverageTier": "verified local Linux x64 browser integration",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/RWEB-4/accepted/20261128T075137714844Z-manifest.json",
+            "acceptedAt": "2026-11-28T07:51:37.757390+00:00",
+            "verification": {
+              "independentReviews": [
+                {
+                  "reviewer": "b17-rweb4-installed-review",
+                  "implementationOwners": [
+                    "/root",
+                    "b17-implementation-producer"
+                  ],
+                  "scope": "verified local Linux x64 browser integration",
+                  "decision": "approve",
+                  "evidence": {
+                    "path": ".tmp/closure-b17/seal-renewal/RWEB-4-implementation-review.json",
+                    "sha256": "c67cc41cde9195a5f992ba49949305a08ab762ba53530c261786132d8d93fd01"
+                  }
+                }
+              ],
+              "requiredCommandCount": 1
+            },
+            "risks": [
+              "Linux x64 local keyless proof, no live provider or additional host claimed."
+            ],
+            "addendumId": "RWEB",
+            "contextContractHashes": {
+              ".agents/sessions/body-capability-review-2026-11-05/PLAN.md": "60f28ae636ac0511266526d80221caf09c34c7ff8b0c53b79aba2d85787f8241",
+              ".agents/sessions/body-capability-review-2026-11-05/SPEC.md": "d9596d9b8ecc9a43589a12e6cbbbcdfde76860fe4510dc0605af6c968ce82b31",
+              "docs/execution/body-roadmap/researcher-web-agent-browser.md": "26bc7f378dca9c4d1d847b0cc989b8b9655ff63d0a54d7f9a17e5bd1d819b30e"
+            },
+            "acceptanceReceipt": {
+              "path": "docs/execution/body-roadmap/evidence/RWEB-4/accepted/20261128T075137714844Z-acceptance.json",
+              "sha256": "777e41436996840927c7f3baec67b3b6de272d971739b6879936fa116eb04543"
+            }
+          }
         }
       ],
       "readyPreparationTasks": [
@@ -159,47 +777,47 @@
             "status": "accepted",
             "acceptedPrerequisites": [],
             "sourceContractHashes": {
-              "agents/__tests__/base2-progressive-tool-disclosure.test.ts": "99bf9175c3479925545168788b1106978b4ce9359216dd1fa0fc884c7c82d312",
-              "agents/base2/base2.ts": "ccef6d2d6000c6cdf21e99398fb06f1ad7ba9e6c2f504073c696ab23dc0c3dab",
+              "agents/__tests__/base2-progressive-tool-disclosure.test.ts": "32cfc1a7c725af2ed4fca0ba0460315d05fb280e0a86b2b55526f6ab732ebf12",
+              "agents/base2/base2.ts": "651b902a360e805bfad80958e0b611345ce5ce8d988e87cda910432b2f48fa19",
               "bun.lock": "afa916c11dada1095d99f3709f9a58e4376273f3b4e2c95afcd725357036222a",
               "cli/package.json": "a161152e44033fecfb3ab87b49a7e62dd10840f050cf86ccbf3710a49f86a50e",
               "cli/src/components/__tests__/message-block.completion.test.tsx": "5d10b177bd7a89f2ecbacb9cee0a9a2e629369be953f852adb9ef29f00af2033",
               "cli/src/hooks/helpers/__tests__/send-message.test.ts": "fdf10a5a3f1634f2d23bc9ad5a90270651173c5d789b2932d199a17d2335e02b",
-              "cli/src/hooks/helpers/send-message.ts": "d9075e618c240dddb6fd3361593b9eb3cb76bcf64a17123949e7e16c981b0528",
+              "cli/src/hooks/helpers/send-message.ts": "8978f9960053592ed52c55db887afb9f25fcf6c7c0200e1e3a2ad4ba0495f66b",
               "common/package.json": "1d91d39d907a30c9c3a760efd38d6594a3e9a37ed2b69481d07ef6108c7b40d1",
               "package.json": "0d34ad47da7e51f751c0eec306299b39ddf129732323676e6dc22728a6b48b3f",
               "packages/agent-runtime/package.json": "83c372831ef34d63494b2298ce722a22fb8b18bad2fef632866af6f4b372a24f",
               "packages/agent-runtime/src/__tests__/cache-token-aggregation.test.ts": "40442097840fd83edeca7a6b4c11c420b1c2b13fc417ff697e00b06184c0a2e2",
-              "packages/agent-runtime/src/__tests__/loop-agent-steps.test.ts": "e8e2f3f3193ef6cbb0f935b4df0859cb1ceef9b907b396eaa869d4c445dd6b4d",
+              "packages/agent-runtime/src/__tests__/loop-agent-steps.test.ts": "f5d59db946f74c2ecfd3ecef9997a6f8fc234aba8ff77c5cef3e8390bfa56b83",
               "packages/agent-runtime/src/__tests__/main-prompt.test.ts": "96f2bfee9fa516c90e577e0cb71e9059a3f2d5a39ee7ad8c3ae66561e5f71ea1",
               "packages/agent-runtime/src/__tests__/plan-mode-dispatch.test.ts": "0d34f561568dd42e3f39e45b5abced2abde936c80ea473fa5c06c4412a06a9c9",
-              "packages/agent-runtime/src/run-agent-step.ts": "3091d937fcbf7a42dc00e58f4bab13e68b82c9e1b6b699197e134c35f954fcf0",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
               "packages/agent-runtime/src/system-prompt/__tests__/prompts-ledger.test.ts": "0260ebece7991331eb18407845aff70f85ead7a77d40bdd5173716977a3f4304",
               "packages/internal/src/openai-compatible/chat/openai-compatible-chat-language-model.ts": "58fbe85769982c8be114fa457a509df15477e5ebcf119101f4997d24d26fabaf",
               "sdk/package.json": "3669c54112026681f87a6f1b8e9a321aa306117379b533b597e63cc3134ff49e",
               "sdk/src/__tests__/llm-cache-control-wire.test.ts": "df383f129d74483051640419f1c917943e9c96f98d9581eb447c8bc5efd0cfb9",
-              "sdk/src/impl/agent-runtime.ts": "500745e9d51947176cb9614673a49064448b9dcf35ae19beef0c6443c91a2b19",
-              "sdk/src/impl/llm.ts": "ebaecf5fb45f4c81847ddc38c689036d18ed0c82323463424cf8d4b5616974ce",
-              "sdk/src/run.ts": "27b7ba1a76b0f0e0cd0108ba7f169f920e5c3e892a8b533d4267e76dda78c956"
+              "sdk/src/impl/agent-runtime.ts": "6a260d6f59d7310e34f03e162af92c2187377cfdb3dc8db45233f276d730b072",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f"
             },
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "PROD N01 (2026-11-24 practical scope): local fake-provider prompt-cache wire behavior, shipped base2 plan/execute marked tool prefixes, plan mutation refusal, and complete-usage-only CLI cache display.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N01/accepted/20261127T074332254143Z-manifest.json",
-            "acceptedAt": "2026-11-27T07:43:32.259350+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N01/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.112701+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "prod-approval-successor",
+                  "reviewer": "r15-result-cache-review",
                   "implementationOwners": [
                     "/root",
-                    "prod-exact-wire-fixes"
+                    "b33-receipt-renewal-producer"
                   ],
                   "scope": "PROD N01 (2026-11-24 practical scope): local fake-provider prompt-cache wire behavior, shipped base2 plan/execute marked tool prefixes, plan mutation refusal, and complete-usage-only CLI cache display.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/b16-final/implementation-r2/N01.json",
-                    "sha256": "c266b725bf605fc22e9d1cdd7f717b33073fa49d5b4a74d82ad3bbbd55f3ee52"
+                    "path": ".tmp/closure-r15/seal-rweb/N01-implementation-review.json",
+                    "sha256": "21afccfa1be3b8e72d77779259928150b6875f2acbe245066bac6bbfca1923cd"
                   }
                 }
               ],
@@ -215,8 +833,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N01/accepted/20261127T074332254143Z-acceptance.json",
-              "sha256": "0381828fa0b3a629d0872c97194ad4b605965b8ba83ae5774149dd8168e6d990"
+              "path": "docs/execution/body-roadmap/evidence/N01/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "6783c3ca3429270740832787ad924bc992aa35dba8f48c1c83ec19f2293df072"
             }
           }
         },
@@ -240,7 +858,7 @@
               "cli/package.json": "a161152e44033fecfb3ab87b49a7e62dd10840f050cf86ccbf3710a49f86a50e",
               "cli/src/components/__tests__/project-trust-screen.test.tsx": "05079adb994b528f2140b712b3da23b99cedac9d6e7fac1da4f0296aa8446e2b",
               "cli/src/components/project-trust-screen.tsx": "5bfc07bf97f3950e57183553d0528cbf064aaf15c5b9e325329bcb855fcecc8c",
-              "cli/src/index.tsx": "46fd65864f0406af6e52b4115742d5d784c80861bc0bd29bf2bd8380ca2196a5",
+              "cli/src/index.tsx": "eade66c3cf554931b01f090e7bdc22b5159d87aaca0c0a7b21bdf9d8c50e65fb",
               "cli/src/utils/__tests__/project-trust-gate.test.ts": "95436dc1a3c261addba2d48daa142c965c052bf783770d2dea63babb15f2506b",
               "cli/src/utils/__tests__/project-trust-launch.test.ts": "03fcc6225f486d6b8a479610ad7524423af50fb8aae537c2b7e6ee4db47cfddd",
               "cli/src/utils/project-trust-gate.ts": "933d8ff6b6fbe8db1c0b1d19018624439d5253646b7f4fbe20931f7b67e38ba6",
@@ -253,27 +871,27 @@
               "sdk/src/__tests__/provider-config.test.ts": "b6fcec3738b957afb6bcef3f23258d7ee3eee3dd0d09da5d168ac3a37464ed0a",
               "sdk/src/__tests__/run-project-trust.test.ts": "67b6bc8c9bb6507e00f32b7db91bfcddd674fca6508d8b5ce4ec5250f9834822",
               "sdk/src/host-config.ts": "ec4c1a97119ea1604066e906fa4a2a1d53cb3d76aa982511421468635e5491be",
-              "sdk/src/provider-config.ts": "9a84d5084e61058d47c83ecb30d33b34ffa7fd70ef34b13391600d03767ea44f",
-              "sdk/src/run.ts": "27b7ba1a76b0f0e0cd0108ba7f169f920e5c3e892a8b533d4267e76dda78c956"
+              "sdk/src/provider-config.ts": "5abad69d81d77a9625efd0c3e2f76e6240c03b91dc16a5aeedac82a665ecad2d",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f"
             },
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "PROD N02: local project-trust producer and consumer gates, mounted startup and config-hash re-prompt, persisted explicit flag grants, and real headless/ACP transport behavior with synthetic credentials only.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N02/accepted/20261127T074332254143Z-manifest.json",
-            "acceptedAt": "2026-11-27T07:43:32.263799+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N02/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.119910+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "prod-approval-transport-r2",
+                  "reviewer": "r15-product-prereq-review",
                   "implementationOwners": [
                     "/root",
-                    "prod-exact-wire-fixes"
+                    "b33-receipt-renewal-producer"
                   ],
                   "scope": "PROD N02: local project-trust producer and consumer gates, mounted startup and config-hash re-prompt, persisted explicit flag grants, and real headless/ACP transport behavior with synthetic credentials only.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/b16-final/implementation-r2/N02.json",
-                    "sha256": "d283b9e9c5d63ddbf8e925b1b85fe15ab5b0d40c3da78b34d8507b90ca2c9667"
+                    "path": ".tmp/closure-r15/seal-rweb/N02-implementation-review.json",
+                    "sha256": "b71ffe91a104853e9b5b44cb99491a4be6cb44c5f283a87b7177463764a59369"
                   }
                 }
               ],
@@ -289,8 +907,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N02/accepted/20261127T074332254143Z-acceptance.json",
-              "sha256": "6e46e9d9c347d04d09cae29d147ce6e1b957b1b7c974a54043365a7256290254"
+              "path": "docs/execution/body-roadmap/evidence/N02/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "93854a1c978c4798577e99c4afe2d7bda95ddc48aa92a36aec31a175839ff52b"
             }
           }
         },
@@ -319,18 +937,18 @@
               "cli/knowledge.md": "bc29831656be0f632a2d814d8ddb6d41d91bf68d58baa624ed93e5c2027ce55e",
               "cli/package.json": "a161152e44033fecfb3ab87b49a7e62dd10840f050cf86ccbf3710a49f86a50e",
               "cli/scripts/preload-opentui.ts": "61321edda85e92351d5fde14a82e78c7e5a377509566c7d5fbae65aac905e283",
-              "cli/src/components/__tests__/compact-queue-status.test.tsx": "d7941cae174535ab421129abdbcfe3fee2ee85a7baf59eb0b8b32055542f1462",
+              "cli/src/components/__tests__/compact-queue-status.test.tsx": "03ae8b9871cb401edfc336a717409b4adeccd34b53fe469c6de0a9026909637d",
               "cli/src/components/__tests__/sweep-boxes.test.tsx": "2530379fea0d2515e087db9275c93d7536e862ff08a1afcd8d8f6fc8e52a1c33",
               "cli/src/hooks/stream-state.ts": "426ae8ff4bf0eb0613c25834968ceebb60bd5e67e5995a30cdb1ebdecfcb2164",
               "cli/src/utils/__tests__/n04-provider-failover-consumer.test.ts": "f32f672baebb6b0c94e066b8ca57f8084e40c9e012c63d18da230e9457786123",
               "cli/src/utils/__tests__/sdk-event-handlers.test.ts": "6fa5a0a5fd874854ff34ba20366629ff7457d3ab63254fcb1e10dc96361d0a2b",
               "cli/src/utils/__tests__/tool-result-normalizer.test.ts": "27c88d5d0f6e7893f7fc547ca15f52d82e0f30d753eaff8ad4c25ff5c6c94700",
               "cli/src/utils/message-updater.ts": "cd717a2c54f3e1a7d81de5ec1ece6438bfec200c236672a06e420e9fad4a3d98",
-              "cli/src/utils/sdk-event-handlers.ts": "f002ef0ba51215f85555b870939cc9c86b06ab0bc3e6effadc4017bbdb00e995",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
               "cli/src/utils/tool-result-normalizer.ts": "9e108810743a2883bb69e46097cfcd001cd88c42adab3090017d1dfaca9978a4",
               "common/package.json": "1d91d39d907a30c9c3a760efd38d6594a3e9a37ed2b69481d07ef6108c7b40d1",
               "common/src/tools/params/tool/kill-job.ts": "219b87981fc03ef2cc886bcb77403ea90f762ad5653654c8f54390cd252b3447",
-              "common/src/types/print-mode.ts": "7ac1a68c110f3e364cfbb0585a231250fb525977dc077dc1b2a9007e029eb384",
+              "common/src/types/print-mode.ts": "d26b6088d35fafb78261218e7c86f2dfb3153adb512a42cd410462a6dbf1e9aa",
               "package.json": "0d34ad47da7e51f751c0eec306299b39ddf129732323676e6dc22728a6b48b3f",
               "packages/agent-runtime/package.json": "83c372831ef34d63494b2298ce722a22fb8b18bad2fef632866af6f4b372a24f",
               "packages/agent-runtime/src/__tests__/pruner-output.test.ts": "4d493cd2d00d4965e623bc1da2b267e96aedad63b447c31803b322e6586d9455",
@@ -338,17 +956,17 @@
               "packages/agent-runtime/src/llm-api/context7-api.ts": "63566d69d1f35efebf17d150f9c936966a484ce52e8eb48b3ce23e7e9a73891e",
               "packages/agent-runtime/src/orchestration/__tests__/discovery-coordinator.test.ts": "4a1af08ac0b62ad815f5e3fd9504cb89ff71ea76615ebbd9f7a9c24f848e9544",
               "packages/agent-runtime/src/orchestration/discovery-coordinator.ts": "0c48dbb7f3e32aeac0d81c324efa9d8667fe6b99f2dfe831d1888e86a47b6e70",
-              "packages/agent-runtime/src/run-agent-step.ts": "3091d937fcbf7a42dc00e58f4bab13e68b82c9e1b6b699197e134c35f954fcf0",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
               "packages/agent-runtime/src/tools/handlers/__tests__/glob.test.ts": "19af7015489b2b6701e3089cab25174365fb006c8e7daf1477a686884dfb99d8",
               "packages/agent-runtime/src/tools/handlers/tool/__tests__/code-search-memory.test.ts": "fa7027545ea97fb6ff0c3ea0a875f1187b4c71b98bf47758d469253659db8c28",
               "packages/agent-runtime/src/tools/handlers/tool/__tests__/kill-job.test.ts": "605c3f6afdf2a5e7c1316090695b56914eb05b9fb202c970e36af7825cefac3c",
               "packages/agent-runtime/src/tools/handlers/tool/__tests__/list-directory-memory.test.ts": "fc389640e44f5556a1f09c965aaeb14330c2ef985cfe9b0eadbe5dba26d068c9",
               "packages/agent-runtime/src/tools/handlers/tool/__tests__/read-docs.test.ts": "29c30ece4efc401dac33f554a03c9d9ed9b45c6b21ae316eca31f5d50a319b95",
-              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "666c0dd6d3c84102dff8c9f67de293afba04c793930ee831846bad414ecf511b",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "68772eadb30a706f2f71583c74478d6012398db5f16d03afffa264bddc00fab5",
               "packages/agent-runtime/src/tools/handlers/tool/glob.ts": "ff1453b9952b4fb0d5ab58a25966de57b1f706495e144cb2ee70cb6268cc0709",
               "packages/agent-runtime/src/tools/handlers/tool/read-docs.ts": "791439a8ebe3dd6f9b10cda3f504f293b2b8334ee7e79d5b5187c4badcb7ef7b",
-              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "0a3beb7f4eef49cd7ee5698121ae50a7158d29c6d5858b87b890c3d4e30fced5",
-              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "c46e4f2409d3340cfea2d85773910916aac3caec77bff190a15f0effc1f08ec6",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "302878898396a21ac10225ae9d113b94f2f84a8f3a9d69797c058afa3c1a4318",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "4ffcacbd7401ca2499eb20c46e0f9b105e5c668c630425e7cef690aff6548c76",
               "packages/agent-runtime/src/util/__tests__/programmatic-compaction-outcome.test.ts": "0a64adfcfac9c06a855ed407de2f0e2cb23c610a34aa3942eca9cdf85561baab",
               "packages/agent-runtime/src/util/__tests__/runtime-semantic-compaction-outcome.test.ts": "274838ba55f8fd404c10691d2dfc0140c2009c6d80e72dfb336de68524099235",
               "sdk/knowledge.md": "b5aafd7b22ae5e9a9f77d0a7bbb4e5776eca0146cbcc14d9f496bc3c34b4a001",
@@ -361,10 +979,10 @@
               "sdk/src/__tests__/n04-typed-results-consumers.test.ts": "366be435c03dc8a26268e88df07bacf64e94a773d91f146a7103a003396df42d",
               "sdk/src/client.ts": "e0c56f2f36d4921129f7b57e9e9ccb8523046a75b15c6242aaf09ff5945d9968",
               "sdk/src/impl/failover.ts": "ed686c418db9cd6ddbc4cee446c425162ff1130233fcaa95a60416092a8ad2d6",
-              "sdk/src/impl/llm.ts": "ebaecf5fb45f4c81847ddc38c689036d18ed0c82323463424cf8d4b5616974ce",
-              "sdk/src/provider-config.ts": "9a84d5084e61058d47c83ecb30d33b34ffa7fd70ef34b13391600d03767ea44f",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/provider-config.ts": "5abad69d81d77a9625efd0c3e2f76e6240c03b91dc16a5aeedac82a665ecad2d",
               "sdk/src/run-state.ts": "d9318cbdb9ea571996f15f8e3808ed9ec5311de2f6bdc1f9a9dd86f6686821e1",
-              "sdk/src/run.ts": "27b7ba1a76b0f0e0cd0108ba7f169f920e5c3e892a8b533d4267e76dda78c956",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
               "sdk/src/services/execution-launch.ts": "4b33ec3ac4fd8de8d26b7d8b9e6f213cad2e1445a4293a8b32f5cabc276697d0",
               "sdk/src/services/language-intelligence.ts": "11bcd7b8e5ab165613adf71eec02b0d51fd8fa3fdc9c1b9abbf78433749ffb16",
               "sdk/src/services/lsp-multiplexer.ts": "600679927f1b10a74ce8e5250bbfd2d182517a136bba7869bb4dcd4c06c41d52",
@@ -379,23 +997,21 @@
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "PROD N04 only: independent source and behavior review of .tmp/r14-n04-final at R13 base 366a392ce3f5cbf196d20fd11b5edb398836e8de and the exact candidate bytes named in the R14 intake. Reviewed the frozen N04 scope, acceptance criteria and verification commands against the two original source-bound matrices, their invocation provenance, and the historical compaction regression log.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N04/accepted/20261127T134512684784Z-manifest.json",
-            "acceptedAt": "2026-11-27T13:45:12.689976+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N04/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.129562+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "r14-n04-independent-approval",
+                  "reviewer": "r15-result-cache-review",
                   "implementationOwners": [
                     "/root",
-                    "r14-n04-fs-lsp",
-                    "r14-n04-kill-proof",
-                    "r14-n04-provider-consumer"
+                    "b33-receipt-renewal-producer"
                   ],
                   "scope": "PROD N04 only: independent source and behavior review of .tmp/r14-n04-final at R13 base 366a392ce3f5cbf196d20fd11b5edb398836e8de and the exact candidate bytes named in the R14 intake. Reviewed the frozen N04 scope, acceptance criteria and verification commands against the two original source-bound matrices, their invocation provenance, and the historical compaction regression log.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/r14/seal-successor/implementation/N04.json",
-                    "sha256": "4cd1907ebc7ef2d6962debfc8fe6d6676ba36bd923048b15d8f6413362724e35"
+                    "path": ".tmp/closure-r15/seal-rweb/N04-implementation-review.json",
+                    "sha256": "1274209e372d4b98f9fd8066ca1881204af680dae2fb4c7bdadefe259a4a64e9"
                   }
                 }
               ],
@@ -413,8 +1029,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N04/accepted/20261127T134512684784Z-acceptance.json",
-              "sha256": "22db08f74cb8337773e3a7e0e26f3b53f7fcfff173f253338ff855a33e2de7d0"
+              "path": "docs/execution/body-roadmap/evidence/N04/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "ab9b633e38e25c1a4055bffe977042e1fae55f2aa3cbb680133939c970691e0d"
             }
           }
         },
@@ -445,29 +1061,30 @@
               "package.json": "0d34ad47da7e51f751c0eec306299b39ddf129732323676e6dc22728a6b48b3f",
               "packages/agent-runtime/package.json": "83c372831ef34d63494b2298ce722a22fb8b18bad2fef632866af6f4b372a24f",
               "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search-utils.test.ts": "14cd4f9831b257b29387ad7dd2d77dbb0224a83354210b7bbbc20135533b46ca",
-              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "666c0dd6d3c84102dff8c9f67de293afba04c793930ee831846bad414ecf511b",
-              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "0a3beb7f4eef49cd7ee5698121ae50a7158d29c6d5858b87b890c3d4e30fced5",
-              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "c46e4f2409d3340cfea2d85773910916aac3caec77bff190a15f0effc1f08ec6",
+              "packages/agent-runtime/src/tools/handlers/tool/__tests__/web-search.test.ts": "68772eadb30a706f2f71583c74478d6012398db5f16d03afffa264bddc00fab5",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search-utils.ts": "302878898396a21ac10225ae9d113b94f2f84a8f3a9d69797c058afa3c1a4318",
+              "packages/agent-runtime/src/tools/handlers/tool/web-search.ts": "4ffcacbd7401ca2499eb20c46e0f9b105e5c668c630425e7cef690aff6548c76",
               "sdk/package.json": "3669c54112026681f87a6f1b8e9a321aa306117379b533b597e63cc3134ff49e",
               "sdk/src/__tests__/mcp-address-policy.test.ts": "aefc7b60da3adf041878fb8bf55fcce5f846d91d9d0670a2ac141be710077a1f"
             },
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "Frozen N05 web egress clauses on published R12 (3783f6da50beb677f61948834fa88ecd15b0b68c): the shipped web handler and public fetch policy, and client-origin MCP Streamable HTTP/SSE on the bound source. This review adjudicates the original local run records, not a live Internet or packaged deployment.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N05/accepted/20261127T103417773642Z-manifest.json",
-            "acceptedAt": "2026-11-27T10:34:17.777804+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N05/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.136648+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "r13-n05-independent-approval",
+                  "reviewer": "r15-product-prereq-review",
                   "implementationOwners": [
-                    "/root"
+                    "/root",
+                    "b33-receipt-renewal-producer"
                   ],
                   "scope": "Frozen N05 web egress clauses on published R12 (3783f6da50beb677f61948834fa88ecd15b0b68c): the shipped web handler and public fetch policy, and client-origin MCP Streamable HTTP/SSE on the bound source. This review adjudicates the original local run records, not a live Internet or packaged deployment.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/r13/n05/implementation-review.json",
-                    "sha256": "61c934eff94546ba447365d27581756d3aee4d952be385aa1697215d00600b9b"
+                    "path": ".tmp/closure-r15/seal-rweb/N05-implementation-review.json",
+                    "sha256": "a9f6e47d4a252c2b40184492d87fa6c8ccb620b6e55b1da22c0a445fc0782c1e"
                   }
                 }
               ],
@@ -484,8 +1101,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N05/accepted/20261127T103417773642Z-acceptance.json",
-              "sha256": "db7c40071c7a22d305553d47644c88270fea5ead1deef64f72af5adead8d077d"
+              "path": "docs/execution/body-roadmap/evidence/N05/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "d0a555d4a093005401d3f9fe12c68053f4320c4a4175df4baef184ceed72c249"
             }
           }
         },
@@ -507,9 +1124,96 @@
         },
         {
           "id": "N08",
-          "status": "implemented",
+          "status": "accepted",
           "prerequisites": [],
-          "receipt": ".agents/sessions/product-audit-2026-11-12/execution/N08.md"
+          "receipt": ".agents/sessions/product-audit-2026-11-12/execution/N08.md",
+          "acceptanceNode": {
+            "nodeId": "N08",
+            "parentCardId": null,
+            "repositoryId": "https://github.com/AnzoBenjamin/openbuff",
+            "prerequisites": [],
+            "status": "accepted",
+            "acceptedPrerequisites": [],
+            "sourceContractHashes": {
+              "agents/base2/base2.ts": "651b902a360e805bfad80958e0b611345ce5ce8d988e87cda910432b2f48fa19",
+              "cli/src/commands/__tests__/router.test.ts": "381ff30fcb310ea855dbb135b1ec100a90d7d4c05d5aa60d5963ace55f7763b9",
+              "cli/src/commands/command-registry.ts": "644dac9b84e61480dcb47561411810dafce01fb33f6bc85fc0017eee874e1d30",
+              "cli/src/commands/context.ts": "29aeded1d480365770325225f86ee61c5a19cfa4431830a8ee94f5fd56492b04",
+              "cli/src/commands/router.ts": "d02e92def47a4b22390422b0be1a147b9ac71146fce4093bacf3bcf7e7407349",
+              "cli/src/components/renderers/context-box.tsx": "47fb6695f02d168f45fc1125dede5ef7125f557ba757543102fcd49f1154b7dc",
+              "cli/src/data/slash-commands.ts": "28b1b8ecb8463053e8421ab2ae9bcf2c943d6e626669793382efd7a0ad9f6c49",
+              "cli/src/types/chat.ts": "46b444c4889e8c797b4d8538d65a5638739731fbec0df0a9741f7c16a5affae1",
+              "cli/src/utils/captured-diagnostic-document.ts": "efbcdc845594d575b557b5046898f09117513a406b39732105eaea62daab32e3",
+              "cli/src/utils/run-state-storage.ts": "0c820ca5a625bce4b32b47161893482a3261a63f808440b96a36af8bcf66a532",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
+              "common/src/types/contracts/llm.ts": "96246327f1d319e80b9ac9244d49c198f9181db75e54a8ab1370fe23414f73f1",
+              "common/src/types/print-mode.ts": "d26b6088d35fafb78261218e7c86f2dfb3153adb512a42cd410462a6dbf1e9aa",
+              "common/src/util/file.ts": "f36609894118d7f541d49ffb8f18ec54e5fc353786f3d20a4ddbdc879a590618",
+              "common/src/util/instruction-files.ts": "88ffb80b284264daeb00285018d5b3945a4a09fa7927eaedb3ca0233806eaabd",
+              "docs/execution/body-roadmap/record-renewal-checks.py": "ab2427f2dd0c2cde82cd5aa4a671128cf8d7627479dc4230cb6a6aaefe05b8b3",
+              "packages/agent-runtime/src/__tests__/run-agent-step.test.ts": "c6e5ee90a23f50d2e70cd52c81e40682f5f5060ad26060d98551cf033cfd93a0",
+              "packages/agent-runtime/src/prompt-agent-stream.ts": "bbeadd1994ad94b6231fb75f2f1f1eeff3e6f75ed4e7d8861361572066cf0192",
+              "packages/agent-runtime/src/run-agent-step.ts": "e070837172520194d8495a05303c84034a6b82726ecfd0e6eb53156ed76c35a3",
+              "packages/agent-runtime/src/supervision/bridge-protocol.ts": "753e2d26e4e900b0b66c5d42ae44e1ebf82589dda3585af887916ec604355fce",
+              "packages/agent-runtime/src/supervision/child-bridge-client.ts": "46cbb43757aa5cdd28fbbdbe71106b30332ebad6c5fe1e828994b34b0181f95d",
+              "packages/agent-runtime/src/supervision/child-entry.ts": "dfa443ab42693549ca77d26efe6b4bfa872007fe8c91300eb85bddfab6741645",
+              "packages/agent-runtime/src/supervision/parent-bridge-server.ts": "844ca51d669751ceca4a28355e561213ca9e4a57b0e8230e68ddde8ae8e450da",
+              "packages/agent-runtime/src/system-prompt/prompts.ts": "6023f9fb0d3cddbbf9dcf039e0cc017a7b0399b1183aa92ee859a95517c4e88b",
+              "packages/agent-runtime/src/templates/strings.ts": "de10e97760b72501ba3ac97466de59007ba6604039e060e93d7533f218f1c731",
+              "packages/agent-runtime/src/util/context-overflow.ts": "27cefde30788c52deaf288ba7f66d6084a35ca7e05a15dc65c318f8366833f72",
+              "packages/agent-runtime/src/util/nested-instruction-files.ts": "94903296dae7e14a34339f036b727d2130a6616727b09a20f4b3c8c824c04592",
+              "packages/agent-runtime/src/util/task-memory.ts": "55969d890c5e0b923f22a6591d987ded3572a8c83bace2876bcd4cfd2d0e0bf7",
+              "sdk/src/__tests__/fixtures/fake-llm-server.ts": "61d68ccc0905700984d1ef7bd9f9fe58c10ff9afe0898a7cac0fc2c94f402597",
+              "sdk/src/__tests__/provider-resilience-wire.test.ts": "5bb8c9ff893c974e374a6700bb29cd5dba7e2ce89d086377bd281a7444b91628",
+              "sdk/src/__tests__/run-model-override.test.ts": "b782bed048a92c2da97e438ee11be958ea0c6703127e27fa516aba7591fce386",
+              "sdk/src/__tests__/run-state.test.ts": "847f3a144a4457486da2c482ec054ab6273c25b18799826d6fcde81719b8b626",
+              "sdk/src/client.ts": "e0c56f2f36d4921129f7b57e9e9ccb8523046a75b15c6242aaf09ff5945d9968",
+              "sdk/src/impl/__tests__/llm-context-window.test.ts": "4356a8919cf4ed7e99b36ef2821ce94c518718195a1276c304e7f26131e9a7fd",
+              "sdk/src/impl/agent-runtime.ts": "6a260d6f59d7310e34f03e162af92c2187377cfdb3dc8db45233f276d730b072",
+              "sdk/src/impl/llm.ts": "05445e63b2a48cb66ebf12d25c09c7b5a6840a0af288ec319e37b8d9ba906422",
+              "sdk/src/instruction-files.ts": "45cd7ce611c9448d0f8d3443ff03762c53aa0bb0990fec53873f314dd5ca19fd",
+              "sdk/src/run-state.ts": "d9318cbdb9ea571996f15f8e3808ed9ec5311de2f6bdc1f9a9dd86f6686821e1",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
+              "test/fixtures/body/toolchain-manifest.json": "5ad9d62bc535e64e3394401dcc728aab6bedcf034e25ae8ba0a2442236104fc0"
+            },
+            "backend": "ts",
+            "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
+            "coverageTier": "local focused N08 CLI/runtime and real direct/supervised provider wire",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N08/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.143166+00:00",
+            "verification": {
+              "independentReviews": [
+                {
+                  "reviewer": "r15-n08-evidence-review",
+                  "implementationOwners": [
+                    "/root",
+                    "b33-receipt-renewal-producer"
+                  ],
+                  "scope": "local focused N08 CLI/runtime and real direct/supervised provider wire",
+                  "decision": "approve",
+                  "evidence": {
+                    "path": ".tmp/closure-r15/seal-rweb/N08-implementation-review.json",
+                    "sha256": "6cc997601849b0585d30751ad62ec0b916aaf8b01004caa0d4f2c51d6395de4b"
+                  }
+                }
+              ],
+              "requiredCommandCount": 2
+            },
+            "risks": [
+              "Local deterministic CLI/runtime and production SDK fake-provider wire; no live service claim.",
+              "No change to standalone SDK context adaptation or the separate normal transient retry policy."
+            ],
+            "addendumId": "PROD",
+            "contextContractHashes": {
+              ".agents/sessions/body-capability-review-2026-11-05/PLAN.md": "60f28ae636ac0511266526d80221caf09c34c7ff8b0c53b79aba2d85787f8241",
+              ".agents/sessions/body-capability-review-2026-11-05/SPEC.md": "d9596d9b8ecc9a43589a12e6cbbbcdfde76860fe4510dc0605af6c968ce82b31",
+              "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
+            },
+            "acceptanceReceipt": {
+              "path": "docs/execution/body-roadmap/evidence/N08/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "69be2406c1680d7bf725306c9832738bf984c022af1998dc4eb0b59a5fbd9396"
+            }
+          }
         },
         {
           "id": "N09",
@@ -553,7 +1257,7 @@
               "cli/src/utils/__tests__/sdk-event-handlers.test.ts": "6fa5a0a5fd874854ff34ba20366629ff7457d3ab63254fcb1e10dc96361d0a2b",
               "cli/src/utils/code-map-smoke.ts": "492ac923a02ee4bb6479f8d4c01a357e6641d0ac88d20cd2ef4e02518f2eb3bc",
               "cli/src/utils/index-status.ts": "e28f53179048dc001a6ab1044e3e056ce80ba16f5daa7e2b13fbfad50a7f7c78",
-              "cli/src/utils/sdk-event-handlers.ts": "f002ef0ba51215f85555b870939cc9c86b06ab0bc3e6effadc4017bbdb00e995",
+              "cli/src/utils/sdk-event-handlers.ts": "fc55722bfae824036c032cc2d9636dd492519b6a5044af3c8ff925ba333a1999",
               "cli/tsconfig.json": "ac970656163e4a82300b0bce1d19260654eaf2876ff983e3559c654014dd4c3f",
               "common/knowledge.md": "573117dbba1fe8f1590fdb6cb593db15763fa1c65b6a4854de867cdee0244f99",
               "common/package.json": "1d91d39d907a30c9c3a760efd38d6594a3e9a37ed2b69481d07ef6108c7b40d1",
@@ -620,14 +1324,14 @@
               "scripts/__tests__/release-eval-workflows.test.ts": "057995ae6bc7b686cf28fe0f46cd3479b707d26d43b9857463a00c7ba1335096",
               "sdk/knowledge.md": "b5aafd7b22ae5e9a9f77d0a7bbb4e5776eca0146cbcc14d9f496bc3c34b4a001",
               "sdk/package.json": "3669c54112026681f87a6f1b8e9a321aa306117379b533b597e63cc3134ff49e",
-              "sdk/scripts/build.ts": "39d563fdd9526596e979d0d4179ccb8b94877e039e77d35e3a2d973b5e07681f",
+              "sdk/scripts/build.ts": "6828800813cf21e280646928d7e136f707d6a6ff73a2f6fe3b32de2d3590eebc",
               "sdk/scripts/esm-export-fixup.ts": "6832995930d39fd11e115aa3866187f47f48627f164cae73871f295869edc08a",
               "sdk/scripts/fixtures/custom-tool-consumer.ts": "e3ab16aa1ed405eb67c9b140e7d0026d0ebc73255ff30b63f161c7e305d07df6",
               "sdk/scripts/verify-public-declarations.ts": "c66c4a360ac2ed930f42f00c9046dcd79758b5faa94c1b128b374ce1395f21cd",
               "sdk/src/__tests__/n04-kill-job-owned.test.ts": "07b22d5447a51292ac6e21ef0b9cbe612967eca7a4d0e62001b6cc28669a5814",
               "sdk/src/__tests__/n04-lsp-consumer.test.ts": "a8bcbe328f2e814b248eaab96fbe6a3bbc1eda0c486ae46254ef6788a694c021",
               "sdk/src/__tests__/n04-typed-results-consumers.test.ts": "366be435c03dc8a26268e88df07bacf64e94a773d91f146a7103a003396df42d",
-              "sdk/src/index.ts": "016043249f4973d3950ff0274ca8c6f6423c1f8173496af831f5da7cfb83294d",
+              "sdk/src/index.ts": "8fc680ddd6a6943953d5084fb33efce9f3a530efcabbc277ff6bfdbadba42191",
               "sdk/src/run-state.ts": "d9318cbdb9ea571996f15f8e3808ed9ec5311de2f6bdc1f9a9dd86f6686821e1",
               "sdk/src/services/immutable-replay-program.ts": "11e5a3b548a6c854bc384908ee6e131dfe0ff344de038caffcddb67d4f105ccf",
               "sdk/src/services/private-replay-journal.ts": "8065f1e37e7c63e2350949fdb093650662c75c14ebe7a39b9165ed18a6a39842",
@@ -642,21 +1346,21 @@
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "PROD N09, 2026-11-24 authorized practical scope: local SDK query packaging and actual isolated CJS/ESM consumers, code-map import and CLI missing-query controls, and source-count guard behavior in synthetic CLI tar layouts.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N09/accepted/20261127T134512684784Z-manifest.json",
-            "acceptedAt": "2026-11-27T13:45:12.717136+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N09/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.155827+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "r14-n09-renewal-approval",
+                  "reviewer": "r15-product-prereq-review",
                   "implementationOwners": [
                     "/root",
-                    "r14-n09-fresh-gate"
+                    "b33-receipt-renewal-producer"
                   ],
                   "scope": "PROD N09, 2026-11-24 authorized practical scope: local SDK query packaging and actual isolated CJS/ESM consumers, code-map import and CLI missing-query controls, and source-count guard behavior in synthetic CLI tar layouts.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/r14/seal-successor/implementation/N09.json",
-                    "sha256": "f885d12332e555a74855626628b6b1c38a141279a89549ada21967a89ada2fe1"
+                    "path": ".tmp/closure-r15/seal-rweb/N09-implementation-review.json",
+                    "sha256": "ac9fefa0cc8319801d1d039a831520971b4144fb83321326bef2b951267a5794"
                   }
                 }
               ],
@@ -672,8 +1376,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N09/accepted/20261127T134512684784Z-acceptance.json",
-              "sha256": "704f6909f9c952aeeb9a9e09908f4760a9fe63544db8a7646416857f87d9da88"
+              "path": "docs/execution/body-roadmap/evidence/N09/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "3f55c94ea87e56cdfe957f909eee22ebd6f1a6caea59622dd2bdf0cbb5f1386d"
             }
           }
         },
@@ -698,7 +1402,7 @@
             "sourceContractHashes": {
               ".github/workflows/eval-pr-subset.yml": "1cafd46c145b6e44d52e8c8b1cf07388878f672223b6d550942c72265cf9dee1",
               ".github/workflows/nightly-evals.yml": "9876448f482d4d103acd19318624975c0ac7585803794ce2704a08c9968f35d4",
-              "agents/base2/base2.ts": "ccef6d2d6000c6cdf21e99398fb06f1ad7ba9e6c2f504073c696ab23dc0c3dab",
+              "agents/base2/base2.ts": "651b902a360e805bfad80958e0b611345ce5ce8d988e87cda910432b2f48fa19",
               "bun.lock": "afa916c11dada1095d99f3709f9a58e4376273f3b4e2c95afcd725357036222a",
               "cli/package.json": "a161152e44033fecfb3ab87b49a7e62dd10840f050cf86ccbf3710a49f86a50e",
               "common/package.json": "1d91d39d907a30c9c3a760efd38d6594a3e9a37ed2b69481d07ef6108c7b40d1",
@@ -720,21 +1424,21 @@
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "PROD N10 (2026-11-24 practical scope): offline base2 nightly and exact two-task PR dry runs, injected-runner artifact/metrics and deliberate regression gate, and static package-script/workflow verification.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N10/accepted/20261127T074332254143Z-manifest.json",
-            "acceptedAt": "2026-11-27T07:43:32.270400+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N10/accepted/20261128T061230106821Z-manifest.json",
+            "acceptedAt": "2026-11-28T06:12:30.163014+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "prod-approval-successor",
+                  "reviewer": "r15-product-prereq-review",
                   "implementationOwners": [
                     "/root",
-                    "prod-exact-wire-fixes"
+                    "b33-receipt-renewal-producer"
                   ],
                   "scope": "PROD N10 (2026-11-24 practical scope): offline base2 nightly and exact two-task PR dry runs, injected-runner artifact/metrics and deliberate regression gate, and static package-script/workflow verification.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/b16-final/implementation-r2/N10.json",
-                    "sha256": "9f93c3c53b4f2fbd4becc0e71b68eebf6ac3086923f47c59cbd7f274375bb5e7"
+                    "path": ".tmp/closure-r15/seal-rweb/N10-implementation-review.json",
+                    "sha256": "936a37fca754368ef9d1e3617b796a54c964b6d958fc21706b75da53056b110e"
                   }
                 }
               ],
@@ -750,8 +1454,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N10/accepted/20261127T074332254143Z-acceptance.json",
-              "sha256": "12d85424223ca6f36add17aee7c1dcee7091b210e75be0290fb8671431502562"
+              "path": "docs/execution/body-roadmap/evidence/N10/accepted/20261128T061230106821Z-acceptance.json",
+              "sha256": "e77b005d32d30f4f4fb6fdd1b43c88acb3fdf32f1f1a408574e36573cc00412a"
             }
           }
         },
@@ -790,7 +1494,7 @@
               "cli/src/binary-entry.ts": "d7d7f9a9fb00cf0574754842683210429364f43da27a2b4476f7f6f6e6d40273",
               "cli/src/cli-args.ts": "73e15a22f0fef2e97a62d1f7f735ee8c9e9abd5665e9e97d58744ee21c1907d8",
               "cli/src/commands/run-command.ts": "b9d8e889c6517b80dcf56cc0306956631fafd34e445fe6d311260aef4758ec76",
-              "cli/src/hooks/use-send-message.ts": "c8513fccabc5363a7a5eb70873ed719d2d9e894ebd2a2d7e00a10df3cedf0e40",
+              "cli/src/hooks/use-send-message.ts": "6506ce84aa211041c598144017e4a3e3086bc76ffe41a5b4bc5b307571fd3c9b",
               "cli/src/utils/headless-sessions.ts": "ddc2db9b96ff6cbbd732b61b53dc42963aeee1b067a5a956cc7a199c139d9ed2",
               "common/package.json": "1d91d39d907a30c9c3a760efd38d6594a3e9a37ed2b69481d07ef6108c7b40d1",
               "package.json": "0d34ad47da7e51f751c0eec306299b39ddf129732323676e6dc22728a6b48b3f",
@@ -800,35 +1504,35 @@
               "sdk/package.json": "3669c54112026681f87a6f1b8e9a321aa306117379b533b597e63cc3134ff49e",
               "sdk/src/__tests__/acp-agent-p1t2.test.ts": "de99a5d386b4d11cb3bf689e1faf7282f209462bb155b0fdb141b92849e32d28",
               "sdk/src/__tests__/acp-agent.test.ts": "164effb83c44d60395edc56021b741f7a94e15a39b05fb4f45f448a7d56fc2ce",
-              "sdk/src/__tests__/acp-client.test.ts": "df9c8111c0e80e8f52f8216473f41e559bdcac2ae593766f6bef4308e0fc7e11",
+              "sdk/src/__tests__/acp-client.test.ts": "a903743b49ff3dce5150bbe01c167621b5bc425927a935d0f06fd8533ce1c7a4",
               "sdk/src/__tests__/acp-extensions.test.ts": "d42524e546555deb024b8920f5e11fd796d58b294a30de47b3b801ba817231c3",
               "sdk/src/__tests__/acp-outcomes.test.ts": "afef7a65bb163d70a41d95a64c0c82eac5cc1501690a498b415328740fe243e5",
               "sdk/src/__tests__/acp-prompt-content-wire.test.ts": "356560af7d490d6f7b883014c8c470511bfb7243e610398f540337f746d815e5",
               "sdk/src/__tests__/acp-session-data.test.ts": "1efa6c66d785b603cd1386426f938510c1e3fc3b64aeafdf00bb27ce7ce98a87",
               "sdk/src/client.ts": "e0c56f2f36d4921129f7b57e9e9ccb8523046a75b15c6242aaf09ff5945d9968",
-              "sdk/src/run.ts": "27b7ba1a76b0f0e0cd0108ba7f169f920e5c3e892a8b533d4267e76dda78c956",
-              "sdk/src/serve/bridge.ts": "5f5d76182f9578c93100d9389ab899129d6aca6758a6d6d7cbb8497b93789a93",
+              "sdk/src/run.ts": "1c030c152702a1330f2de2e35b7cf077a9bb2ac5a3bbc8e39fc602eda736ce1f",
+              "sdk/src/serve/bridge.ts": "fba7d2db0c0eb3c60d1e65d2d1a3770b73ae4e247bb6160f557423b06563891a",
               "sdk/src/services/acp/__tests__/ext-methods.test.ts": "f7e519b75dfe856b864722ecc1447694e4c729a4965798ce373d32bf60a77db2",
-              "sdk/src/services/acp/acp-agent.ts": "a6adb379a9252c1be7108aecf5f95de199401bffda9b63b40dcc15d7a4b2a53e"
+              "sdk/src/services/acp/acp-agent.ts": "ac0d9405381d23d38c85c5d2c32d1a381f3b162444eb607ab4da7d339b67ff95"
             },
             "backend": "ts",
             "epoch": "03a1c562717b1794c898510c694db6d6f5b485d9",
             "coverageTier": "PROD N12: Linux local source CLI exact plain piped schema output, fresh-process headless continuation and TUI readiness parity, ACP file-link intake, and executable SDK README examples using an owned loopback provider.",
-            "evidenceManifest": "docs/execution/body-roadmap/evidence/N12/accepted/20261127T134512684784Z-manifest.json",
-            "acceptedAt": "2026-11-27T13:45:12.723327+00:00",
+            "evidenceManifest": "docs/execution/body-roadmap/evidence/N12/accepted/20261128T073234755944Z-manifest.json",
+            "acceptedAt": "2026-11-28T07:32:34.761390+00:00",
             "verification": {
               "independentReviews": [
                 {
-                  "reviewer": "prod-approval-successor",
+                  "reviewer": "b17-intake-renewal-review",
                   "implementationOwners": [
                     "/root",
-                    "prod-exact-wire-fixes"
+                    "b17-implementation-producer"
                   ],
                   "scope": "PROD N12: Linux local source CLI exact plain piped schema output, fresh-process headless continuation and TUI readiness parity, ACP file-link intake, and executable SDK README examples using an owned loopback provider.",
                   "decision": "approve",
                   "evidence": {
-                    "path": ".tmp/b16-final/implementation-r2/N12.json",
-                    "sha256": "4329d5c7b76f668b4b59c018961f6078ab82a2d1ac06c74fa36f6a109b53830d"
+                    "path": ".tmp/closure-b17/b17-intake-seed/N12-implementation-review.json",
+                    "sha256": "74d0f1aa045bdd4db89c5296e7fea7e4b75340d0c4986e99b2946a123ae19308"
                   }
                 }
               ],
@@ -844,8 +1548,8 @@
               "docs/execution/body-roadmap/product-audit-addendum.md": "2ffe21b824ed050a15f967098d65574d41fe1b05958565b00fe5279bb67a65d3"
             },
             "acceptanceReceipt": {
-              "path": "docs/execution/body-roadmap/evidence/N12/accepted/20261127T134512684784Z-acceptance.json",
-              "sha256": "d1e1523288ac8cb667a79ae65c65800267cf1ca54fa651d86b0407f2abb250a5"
+              "path": "docs/execution/body-roadmap/evidence/N12/accepted/20261128T073234755944Z-acceptance.json",
+              "sha256": "407375a73aa1560ae43e3f278034da540d4f527a7ef099a4f121018c54a1dc4c"
             }
           }
         },

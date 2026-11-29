@@ -42,6 +42,9 @@ type ModeGates = {
 export const MODE_NEUTRAL_TOOL_NAMES = [
   'add_subgoal',
   'add_message',
+  // The host supplies the coordination scope and enforces per-operation ownership.
+  // Mode selection alone cannot enable the tool or authorize a message or cancellation.
+  'agent_inbox',
   'browser_logs',
   'check_background_agent',
   'check_job',

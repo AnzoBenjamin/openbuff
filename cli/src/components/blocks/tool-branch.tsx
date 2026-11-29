@@ -25,6 +25,7 @@ import { documentForTool } from '../../utils/output-catalog'
 import { createJsonDocument } from '../../utils/output-document'
 import { useOutputReaderStore } from '../../state/output-reader-store'
 import { InlineResultScope } from '../tools/inline-results'
+import { copyTextToClipboard } from '../../utils/clipboard'
 
 import type { ContentBlock } from '../../types/chat'
 import {
@@ -254,6 +255,51 @@ export const ToolBranch = memo(
               scope={`tool:${toolBlock.toolCallId}`}
             >
               {toolRenderConfig?.content ?? renderableDisplayContent}
+              {toolBlock.browserEvidence
+                ?.slice(0, 12)
+                .map(({ artifact, status, reason }, index) => (
+                  <box
+                    key={`${artifact.sha256}:${index}`}
+                    style={{ flexDirection: 'column', width: '100%' }}
+                  >
+                    <text fg={theme.muted} style={{ wrapMode: 'word' }}>
+                      {`Browser evidence · ${artifact.mediaType} · ${artifact.bytes} bytes${artifact.width && artifact.height ? ` · ${artifact.width}×${artifact.height}` : ''}`}
+                    </text>
+                    {status === 'local' ? (
+                      <>
+                        <text
+                          fg={theme.foreground}
+                          style={{ wrapMode: 'word' }}
+                        >
+                          {cleanPreviewText(artifact.path)}
+                        </text>
+                        <Button
+                          onClick={() =>
+                            void copyTextToClipboard(artifact.path)
+                          }
+                        >
+                          <text fg={theme.link}>Copy artifact path</text>
+                        </Button>
+                      </>
+                    ) : (
+                      <text
+                        fg={
+                          status === 'unavailable' ? theme.warning : theme.muted
+                        }
+                        style={{ wrapMode: 'word' }}
+                      >
+                        {status === 'inline'
+                          ? 'Delivered by the remote host'
+                          : cleanPreviewText(reason ?? 'Evidence unavailable')}
+                      </text>
+                    )}
+                  </box>
+                ))}
+              {(toolBlock.browserEvidence?.length ?? 0) > 12 ? (
+                <text fg={theme.muted}>
+                  Additional evidence is listed in the captured output.
+                </text>
+              ) : null}
             </InlineResultScope>
           }
           isCollapsed={isCollapsed}

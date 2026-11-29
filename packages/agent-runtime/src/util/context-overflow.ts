@@ -1,9 +1,8 @@
 /**
  * Recognises provider "request exceeds the context window" errors across the
- * BYOK providers (N08 / memory-context-07). The SDK's own adaptive retry only
- * fires when it can read a numeric limit from the OpenAI/Anthropic wordings;
- * anything else reaches the agent loop, which compacts harder and retries
- * once when this classifier matches.
+ * BYOK providers (N08 / memory-context-07). The agent loop owns recovery for
+ * these errors: it compacts harder and retries once when nothing was committed.
+ * Standalone SDK streams can still adapt to a reported numeric limit.
  */
 
 export type ContextOverflowClassification = {
@@ -11,6 +10,25 @@ export type ContextOverflowClassification = {
   matched: string
   /** Context limit the provider reported, when the message carries one. */
   providerLimitTokens?: number
+}
+
+// The supervision bridge transports the message, not the provider's raw error.
+// Use a recognized, bounded message so status-only overflows and numeric limits
+// survive the bridge without sending back response bodies or headers.
+export class AgentContextOverflowError extends Error {
+  constructor(
+    readonly overflow: ContextOverflowClassification,
+    cause: unknown,
+  ) {
+    const limit = overflow.providerLimitTokens
+    super(
+      limit === undefined
+        ? 'Provider rejected the prompt: context window exceeded.'
+        : `Provider rejected the prompt: maximum context length is ${limit} tokens.`,
+      { cause },
+    )
+    this.name = 'AgentContextOverflowError'
+  }
 }
 
 const OVERFLOW_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
@@ -107,6 +125,7 @@ function collectErrorTexts(error: unknown): { texts: string[]; status?: number }
 export function classifyContextOverflowError(
   error: unknown,
 ): ContextOverflowClassification | undefined {
+  if (error instanceof AgentContextOverflowError) return error.overflow
   const { texts, status } = collectErrorTexts(error)
   const text = texts.join('\n')
   if (status === 429 || NOT_OVERFLOW.test(text)) return undefined
@@ -116,7 +135,7 @@ export function classifyContextOverflowError(
   for (const pattern of LIMIT_PATTERNS) {
     const value = text.match(pattern)?.[1]
     const parsed = value ? Number.parseInt(value.replace(/,/g, ''), 10) : NaN
-    if (Number.isFinite(parsed) && parsed > 0) {
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
       return { matched, providerLimitTokens: parsed }
     }
   }

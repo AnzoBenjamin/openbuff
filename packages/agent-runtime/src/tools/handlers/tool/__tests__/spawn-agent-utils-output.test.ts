@@ -56,7 +56,7 @@ describe('B02 authoritative runtime receipt outcomes', () => {
         status: 'completed',
       })
       expect(receipt.status).toBe(
-        termination === 'cancelled' ? 'cancelled' : 'failed',
+        termination === 'cancelled' ? 'cancelled' : termination === 'failed' ? 'failed' : 'partial',
       )
       expect(receipt.runOutcome).toEqual(state.runOutcome)
       expect(receipt.taskAcceptance).toEqual({ status: 'unknown' })
@@ -1370,7 +1370,7 @@ describe('buildRuntimeAgentReceipt typed handoff outcome', async () => {
         'src/edited.ts',
       ])
       expect(receipt.status).toBe(
-        termination === 'cancelled' ? 'cancelled' : 'failed',
+        termination === 'cancelled' ? 'cancelled' : termination === 'failed' ? 'failed' : 'partial',
       )
       expect(receipt.runOutcome).toEqual({ termination })
     }

@@ -1086,7 +1086,12 @@ describe('model-provider', () => {
         expect(provider.models as string[]).toContain(
           'muse-spark-1.3-contributor',
         )
-        expect(provider.models as string[]).toContain('kimi-k2.6')
+        expect(provider.models as string[]).toContain('kimi-k3')
+        expect(
+          OPENBUFF_PROVIDER_PRESETS['opencode-go-legacy'].config.providers[
+            'opencode-go-legacy'
+          ].models,
+        ).toContain('kimi-k2.6')
       }
     })
 
@@ -1953,7 +1958,7 @@ describe('model-provider', () => {
             config: opencodeConfig,
           },
         }),
-      ).toBe('opencode-go/glm-5.1')
+      ).toBe('opencode-go/glm-5.3')
     })
 
     test('mode routing takes precedence over root agent overrides', () => {
@@ -2171,7 +2176,7 @@ describe('model-provider', () => {
       expect(mergedConfig.maxMissingOutputRetries).toBe(3)
     })
 
-    test('updates fragmented provider config without flattening the root', () => {
+    test('updates the fragmented root overlay without rewriting its includes', () => {
       const tempDir = makeTempDir('openbuff-provider-fragments-')
       const fragmentDir = path.join(tempDir, 'openbuff.d')
       fs.mkdirSync(fragmentDir)
@@ -2203,12 +2208,11 @@ describe('model-provider', () => {
         fs.readFileSync(path.join(fragmentDir, 'routes.json'), 'utf8'),
       )
       expect(root.extends).toEqual(['./openbuff.d'])
-      expect(root.providers).toBeUndefined()
+      expect(root.providers.openai).toBeDefined()
       expect(root.defaultModel).toBeUndefined()
-      expect(root.agents).toBeUndefined()
-      expect(providers.providers.openai).toBeDefined()
-      expect(routes.defaultModel).toBe('custom/existing')
-      expect(routes.agents['repair-editor']).toBeDefined()
+      expect(root.agents['repair-editor']).toBeDefined()
+      expect(providers.providers).toEqual({})
+      expect(routes).toEqual({ defaultModel: 'custom/existing', agents: {} })
     })
 
     test('does not flatten config when a fragment is malformed', () => {

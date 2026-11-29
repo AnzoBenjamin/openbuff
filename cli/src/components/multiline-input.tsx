@@ -34,8 +34,10 @@ import { LONG_TEXT_THRESHOLD, type PasteHandler } from '../utils/strings'
 import {
   computeMultilineInputHeight,
   createPlaceholderLineMemo,
+  inputContentFit,
   inputWrapColumns,
   multilineInputMeasurementKey,
+  MULTILINE_INPUT_TAB_WIDTH as TAB_WIDTH,
 } from '../utils/text-layout'
 
 import type { InputValue } from '../types/store'
@@ -166,7 +168,6 @@ export function multilineInputWrapColumns(
 }
 
 const CONTROL_CHAR_REGEX = /[\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f]/
-const TAB_WIDTH = 4
 
 /**
  * Check if a key event represents printable character input (not a special key).
@@ -248,6 +249,8 @@ interface MultilineInputProps {
   shouldBlinkCursor?: boolean
   maxHeight?: number
   minHeight?: number
+  /** Fit the character-wrapped chat draft without a decorative blank row. */
+  fitToContent?: boolean
   /**
    * Columns the caller reserved for this component, wrapper padding included.
    * Supplying it makes the wrapped row count (and therefore the box height)
@@ -319,6 +322,7 @@ export const MultilineInput = forwardRef<
     shouldBlinkCursor,
     maxHeight = 5,
     minHeight = 1,
+    fitToContent = false,
     wrapWidth,
     measuredTotalLines,
     measuredGutterEnabled,
@@ -1469,8 +1473,12 @@ export const MultilineInput = forwardRef<
   // when this component re-renders, so using it alone sized the box shorter
   // than its wrapped content and the excess rows were painted above the box.
   // lineInfo stays the source for cursor row / visual-line navigation only.
+  const contentFit = fitToContent
+    ? inputContentFit(value, cursorPosition, focused)
+    : undefined
   const layoutMetrics = computeMultilineInputHeight({
     value,
+    contentFit,
     // The placeholder is drawn through the same wrapped text renderable, so the
     // height has to cover it too. The caller's measurement covers only the value
     // it was given (chat.tsx measures a single space for an empty input), so a
@@ -1497,12 +1505,8 @@ export const MultilineInput = forwardRef<
     // can only ever agree with itself, which is why the shipped caller always
     // supplies one.
     //
-    // Both sides key on the raw `value` with no empty-input substitution: the
-    // producer measures a single space for an empty input but derives its key
-    // from the raw text it forwards, so the identities agree on the idle empty
-    // frame. `multilineInputWrapColumns` keeps the `undefined` wrapWidth case
-    // explicit (the helper encodes it as 'unwrapped') instead of asserting it
-    // away.
+    // The key uses raw input; the height helper measures a drawn placeholder
+    // separately. The content fit also keys on any extra cell for the caret.
     measuredTotalLines,
     measurementKey:
       measuredTotalLines === undefined
@@ -1511,6 +1515,7 @@ export const MultilineInput = forwardRef<
           multilineInputMeasurementKey(
             value,
             multilineInputWrapColumns(wrapWidth),
+            contentFit,
           )),
     measuredGutterEnabled,
     callerHeightCap,
@@ -1649,6 +1654,9 @@ export const MultilineInput = forwardRef<
       >
         <text
           ref={textRef}
+          // Use the measured width for the native wrap too, rather than the
+          // scrollbox content's intrinsic width (which can include padding).
+          width={fitToContent ? wrapColumns : undefined}
           style={{ bg: 'transparent', fg: inputColor, wrapMode: 'char' }}
         >
           {showCursor ? (

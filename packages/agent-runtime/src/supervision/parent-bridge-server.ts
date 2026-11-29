@@ -42,6 +42,7 @@ import { convertJsonSchemaToZod } from 'zod-from-json-schema'
 import { z } from 'zod/v4'
 
 import { realIdGen } from '@codebuff/common/deps/real-runtime-deps'
+import { runOutcomeSchema } from '@codebuff/common/types/run-outcome'
 import { authenticateReadFilesItem } from '../util/authenticated-read-source'
 import { retainJournalForChild } from '../util/run-journal'
 import { readSupervisedJournalAppend } from './supervised-journal'
@@ -88,6 +89,9 @@ import {
   type PromptAiSdkStreamStopParams,
   type PromptAiSdkStructuredFn,
   type SendActionFn,
+  BridgedStreamRouteError,
+  projectStreamRouteUpdate,
+  type StreamRouteUpdate,
   type TelemetryCaptors,
   type TrackEventFn,
 } from './bridge-protocol'
@@ -181,6 +185,7 @@ export type IncrementalStreamEntry = {
    * to its loop's callbacks (observational parity with the in-process
    * path). */
   telemetry: TelemetryCaptors
+  route: { take: () => StreamRouteUpdate }
 }
 
 /**
@@ -203,6 +208,8 @@ export type ParentBridgeHandlers = Partial<
  */
 export type SupervisedBridgeHandlerTable = ParentBridgeHandlers & {
   readonly bridgeNonce: string
+  readonly runSteeringEnabled?: true
+  readonly agentMailboxEnabled?: true
   readonly journalOwnership?: { initialRunId(): string | undefined; release(): void }
   /**
    * Cancels every in-flight `promptAiSdkStream` iterator this table is
@@ -362,6 +369,7 @@ export function startParentBridgeServer(
           ok: false,
           error: {
             message: error instanceof Error ? error.message : String(error),
+            ...(error instanceof BridgedStreamRouteError ? error.routeUpdate : {}),
             ...(error &&
             typeof error === 'object' &&
             'code' in error &&
@@ -456,6 +464,8 @@ export function startParentBridgeServer(
  * into the live shapes the real deps expect.
  */
 export type SupervisedBridgeHandlerDeps = {
+  receiveRunSteering?: import('@codebuff/common/types/contracts/agent-runtime').ReceiveRunSteering
+  agentMailbox?: import('@codebuff/common/types/agent-coordination').AgentMailboxFn
   resolveMemoryAuthority?: import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['resolveMemoryAuthority']
   readContextArchiveBodyPage?: import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['readContextArchiveBodyPage']
   searchContextArchive?: import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['searchContextArchive']
@@ -484,6 +494,7 @@ export type SupervisedBridgeHandlerDeps = {
   /** A trusted host-bound ownership key, not a wire field. */
   journalOwner?: { id: string; parentRunId: string }
   finishAgentRun: FinishAgentRunFn
+  resolveRunOutcome?: import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['resolveRunOutcome']
   addAgentStep: AddAgentStepFn
   fetchAgentFromDatabase: FetchAgentFromDatabaseFn
   consumeCreditsWithFallback: ConsumeCreditsWithFallbackFn
@@ -1029,6 +1040,25 @@ export function buildSupervisedBridgeHandlers(
     }
   }
 
+  const makeStreamRouteCaptor = () => {
+    let update: StreamRouteUpdate = {}
+    return {
+      callbacks: {
+        onModelContextResolved: (window: number | undefined) => {
+          update.resolvedContextWindowTokens = window ?? null
+        },
+        onModelRouteResolved: (route: NonNullable<StreamRouteUpdate['resolvedModelRoute']>) => {
+          update.resolvedModelRoute = route
+        },
+      },
+      take: () => {
+        const projected = projectStreamRouteUpdate(update)
+        update = {}
+        return projected
+      },
+    }
+  }
+
   const collectPromptStream = async (
     params: PromptAiSdkStreamParams,
   ): Promise<BridgedPromptStreamResult> => {
@@ -1045,6 +1075,7 @@ export function buildSupervisedBridgeHandlers(
     // prompt-param callbacks (request-context trim + cache-debug) are
     // captured parent-side and relayed on the reply.
     const telemetry = makeTelemetryCaptors()
+    const route = makeStreamRouteCaptor()
     // The rehydrated signal is OWNED by this collection: cancelling the
     // collection aborts it, so the real provider stream stops producing
     // (provider spend stops) even though no consumer will read the tail.
@@ -1059,6 +1090,7 @@ export function buildSupervisedBridgeHandlers(
       trackEvent: deps.trackEvent,
       onCostCalculated: cost.onCostCalculated,
       ...telemetry.callbacks,
+      ...route.callbacks,
       logger,
       signal: streamAbort.signal,
     } as unknown as PromptAiSdkStreamParams
@@ -1114,6 +1146,7 @@ export function buildSupervisedBridgeHandlers(
                   : {}),
                 ...costSpread(cost.read()),
                 ...telemetrySpread(telemetry.read),
+                ...route.take(),
               }
             : {
                 chunks,
@@ -1123,6 +1156,7 @@ export function buildSupervisedBridgeHandlers(
                   : {}),
                 ...costSpread(cost.read()),
                 ...telemetrySpread(telemetry.read),
+                ...route.take(),
               }
         }
         if (!truncated) {
@@ -1144,6 +1178,8 @@ export function buildSupervisedBridgeHandlers(
           chunks.push(next.value)
         }
       }
+    } catch (error) {
+      throw new BridgedStreamRouteError(error, route.take())
     } finally {
       activeStreamCancels.delete(cancelStream)
     }
@@ -1178,6 +1214,7 @@ export function buildSupervisedBridgeHandlers(
     streamAbort: AbortController,
     cost: ReturnType<typeof makeCostCaptor>,
     telemetry: TelemetryCaptors,
+    route: ReturnType<typeof makeStreamRouteCaptor>,
   ): PromptAiSdkStreamStartParams =>
     ({
       ...(rehydratePromptParamsForBridge(params, logger, bridgeNonce) as Record<
@@ -1189,6 +1226,7 @@ export function buildSupervisedBridgeHandlers(
       trackEvent: deps.trackEvent,
       onCostCalculated: cost.onCostCalculated,
       ...telemetry.callbacks,
+      ...route.callbacks,
       logger,
       signal: streamAbort.signal,
     }) as unknown as PromptAiSdkStreamStartParams
@@ -1210,9 +1248,10 @@ export function buildSupervisedBridgeHandlers(
     // observational counterpart, stored on the registry entry so the DONE
     // reply can relay it alongside the cost.
     const telemetry = makeTelemetryCaptors()
+    const route = makeStreamRouteCaptor()
     const iterator = deps
       .promptAiSdkStream(
-        buildStreamParams(params, streamAbort, cost, telemetry),
+        buildStreamParams(params, streamAbort, cost, telemetry, route),
       )
       [Symbol.asyncIterator]()
     const streamId = realIdGen.uuid()
@@ -1226,6 +1265,7 @@ export function buildSupervisedBridgeHandlers(
         reservedBytes: 0,
         cost,
         telemetry,
+        route,
       })
     }
     incrementalStreams.set(streamId, {
@@ -1235,6 +1275,7 @@ export function buildSupervisedBridgeHandlers(
       reservedBytes: 0,
       cost,
       telemetry,
+      route,
     })
     activeStreamCancels.add(cancel)
     // SUCCESS reply only: the resolved route window rides the start reply so
@@ -1266,8 +1307,9 @@ export function buildSupervisedBridgeHandlers(
       // (never a crash, never a silent drop).
       incrementalStreams.delete(params.streamId)
       activeStreamCancels.delete(entry.cancel)
-      throw error instanceof Error ? error : new Error(String(error))
+      throw new BridgedStreamRouteError(error, entry.route.take())
     }
+    const routeUpdate = entry.route.take()
     if (next.done) {
       // The stream finished: the final reply CARRIES the PromptResult (the
       // loop's final result flows back exactly like today — see the Risks
@@ -1287,6 +1329,7 @@ export function buildSupervisedBridgeHandlers(
         result: next.value,
         ...costSpread(entry.cost.read()),
         ...telemetrySpread(entry.telemetry.read),
+        ...routeUpdate,
       }
     }
     // Per-reply cap contract (reviewer-facing; see
@@ -1327,9 +1370,10 @@ export function buildSupervisedBridgeHandlers(
           params.streamId,
           Number.isFinite(chunkBytes) ? chunkBytes : -1,
         ),
+        ...routeUpdate,
       }
     }
-    return { done: false, chunk }
+    return { done: false, chunk, ...routeUpdate }
   }
 
   const handleIncrementalStreamStop = (
@@ -1445,6 +1489,18 @@ export function buildSupervisedBridgeHandlers(
     // marker garbage across the exported dep boundary.
     sendAction: (params) =>
       deps.sendAction(rehydrateParams(params, logger, bridgeNonce) as never),
+    ...(deps.resolveRunOutcome
+      ? {
+          resolveRunOutcome: (params: unknown) => {
+            const input = z.object({
+              runId: z.string().min(1),
+              ancestorRunIds: z.array(z.string()),
+              outcome: runOutcomeSchema,
+            }).parse(params)
+            return deps.resolveRunOutcome!(input)
+          },
+        }
+      : {}),
     onExecutionActionStart: async (params) => {
       await deps.onExecutionActionStart?.(
         rehydrateParams(params, logger, bridgeNonce) as Parameters<
@@ -1514,6 +1570,10 @@ export function buildSupervisedBridgeHandlers(
         matches: [],
         snapshotsSearched: 0,
       },
+    ...(deps.agentMailbox ? { agentMailbox: deps.agentMailbox } : {}),
+    ...(deps.receiveRunSteering
+      ? { receiveRunSteering: (request: Parameters<NonNullable<SupervisedBridgeHandlerDeps['receiveRunSteering']>>[0]) => deps.receiveRunSteering!(request) }
+      : {}),
     prepareRepositoryContext: async (params) =>
       (await deps.prepareRepositoryContext?.(
         rehydrateParams(params, logger, bridgeNonce) as Parameters<
@@ -1763,6 +1823,8 @@ export function buildSupervisedBridgeHandlers(
   return {
     ...handlers,
     bridgeNonce,
+    ...(deps.receiveRunSteering ? { runSteeringEnabled: true as const } : {}),
+    ...(deps.agentMailbox ? { agentMailboxEnabled: true as const } : {}),
     ...(journalOwnership ? { journalOwnership } : {}),
     cancelInFlightStreams: () => {
       for (const cancel of activeStreamCancels) {

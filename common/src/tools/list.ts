@@ -3,6 +3,7 @@ import z from 'zod/v4'
 import { CHANGES, FileChangeSchema } from '../actions'
 import { addMessageParams } from './params/tool/add-message'
 import { addSubgoalParams } from './params/tool/add-subgoal'
+import { agentInboxParams } from './params/tool/agent-inbox'
 import { askUserParams } from './params/tool/ask-user'
 import { browserLogsParams } from './params/tool/browser-logs'
 import { checkBackgroundAgentParams } from './params/tool/check-background-agent'
@@ -87,6 +88,7 @@ import type { ToolCallPart } from '../types/messages/content-part'
 const canonicalToolParams = {
   add_message: addMessageParams,
   add_subgoal: addSubgoalParams,
+  agent_inbox: agentInboxParams,
   ask_user: askUserParams,
   browser_logs: browserLogsParams,
   check_background_agent: checkBackgroundAgentParams,
@@ -188,6 +190,10 @@ export const clientToolCallSchema = z.discriminatedUnion('toolName', [
   z.object({
     toolName: z.literal('browser_logs'),
     input: toolParams.browser_logs.inputSchema,
+  }),
+  z.object({
+    toolName: z.literal('web_search'),
+    input: toolParams.web_search.inputSchema,
   }),
   z.object({
     toolName: z.literal('check_job'),

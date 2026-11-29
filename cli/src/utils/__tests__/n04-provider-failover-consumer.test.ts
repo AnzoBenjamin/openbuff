@@ -221,7 +221,7 @@ test.each([401, 403])(
         type: 'text',
         textType: 'status',
         color: 'yellow',
-        content: `Provider failover: n04-primary/primary (n04-primary) returned ${statusCode}; check ${apiKeyEnv}. Using n04-backup/backup for the rest of this session (/provider resets it).`,
+        content: `Provider failover: n04-primary/primary (n04-primary) returned ${statusCode}; check ${apiKeyEnv}. Trying n04-backup/backup. The failed route is deprioritized until credentials change or Openbuff restarts.`,
       } as const
       expect(statusBlocks()).toEqual([warning])
       handleEvent(recovered)

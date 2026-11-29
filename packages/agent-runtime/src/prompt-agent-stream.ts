@@ -17,6 +17,9 @@ import type { ToolSet } from 'ai'
 
 export const getAgentStreamFromTemplate = (params: {
   agentId?: string
+  requestScope?: Parameters<PromptAiSdkStreamFn>[0]['requestScope']
+  contextOverflowRecoveryOwner?: Parameters<PromptAiSdkStreamFn>[0]['contextOverflowRecoveryOwner']
+  requestRepairId?: string
   apiKey: string
   clientSessionId: string
   costMode?: string
@@ -41,6 +44,7 @@ export const getAgentStreamFromTemplate = (params: {
   }) => void
   onCacheDebugUsageReceived?: (usage: CacheDebugUsageData) => void
   onModelContextResolved?: (contextWindowTokens: number | undefined) => void
+  onModelRouteResolved?: Parameters<PromptAiSdkStreamFn>[0]['onModelRouteResolved']
   onRequestContextTrimmed?: (info: RequestContextTrimInfo) => void
 
   onCostCalculated?: (providerCostCents: number) => Promise<void>
@@ -96,6 +100,10 @@ export const getAgentStreamFromTemplate = (params: {
     logger,
     localAgentTemplates,
     maxRetries: 3,
+    ...(params.contextOverflowRecoveryOwner && {
+      contextOverflowRecoveryOwner: params.contextOverflowRecoveryOwner,
+    }),
+    ...(params.requestRepairId && { requestRepairId: params.requestRepairId }),
     messages,
     model,
     // Optional per-template output ceiling forwarded to streamText. Without
@@ -103,6 +111,7 @@ export const getAgentStreamFromTemplate = (params: {
     // tokens) truncate large tool-call payloads such as multi-edit
     // edit_transaction transactions mid-JSON.
     maxOutputTokens: template.maxOutputTokens,
+    requestScope: params.requestScope,
     runId,
     signal: params.signal,
     spawnableAgents: getModelVisibleSpawnableAgents(template.spawnableAgents),
@@ -118,6 +127,7 @@ export const getAgentStreamFromTemplate = (params: {
     onCacheDebugProviderRequestBuilt,
     onCacheDebugUsageReceived,
     onModelContextResolved,
+    onModelRouteResolved: params.onModelRouteResolved,
     onRequestContextTrimmed,
 
     onCostCalculated,

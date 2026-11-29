@@ -12,6 +12,43 @@ export type {
 // can read the same journal-recorded moves hydration uses; without them,
 // moved-file evidence reconciles stale and prune deletes it.
 export { captureRunDeadline, collectWorkspaceMoves, run } from './run'
+export { openLocalWorkspaceJobs } from './services/workspace-jobs'
+export { openWorktreeJobDirectory, worktreeScope } from './services/worktree-job-directory'
+export { connectWorktreeJobsViewer, connectWorktreeJobsOwner } from './services/worktree-jobs-relay'
+export { publishWorkspaceJobs } from './services/worktree-jobs-publisher'
+export { ensureWorkspaceService } from './services/ensure-workspace-service'
+export { openWorkspaceWorkerAuthority } from './services/workspace-worker-authority'
+export { createWorkspaceWorkerHost } from './services/workspace-worker-host'
+export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview } from './services/workspace-worker-host'
+export type {
+  WorkspaceWorkerAuthority,
+  WorkspaceWorkerApproval,
+  WorkspaceWorkerTerminal,
+  WorkspaceWorkerGrant,
+  WorkspaceWorkerRequest,
+  WorkspaceWorkerReservation,
+  WorkspaceWorkerReserveResult,
+  WorkspaceWorkerLaunchResult,
+} from './services/workspace-worker-authority'
+export type { ApprovedWorkspaceService, WorkspaceServiceLease, EnsureWorkspaceServiceResult } from './services/ensure-workspace-service'
+export type { WorktreeJobsOwnerIdentity } from './services/worktree-jobs-publisher'
+export type { WorktreeJobsEndpoint, WorktreeJobsViewer, WorktreeJobsPublisherPort } from './services/worktree-jobs-relay'
+export type { LocalWorkspaceJobs, WorkspaceJobSummary, WorkspaceJobStop } from './services/workspace-jobs'
+export type * from '@codebuff/common/types/served-jobs'
+export type * from '@codebuff/common/types/worktree-services'
+export type { WorkspaceJobsAuthority } from './serve/workspace-jobs'
+export { createRunSteering, readDetachedWorkers, watchRunSteering } from './run-steering'
+export type { DetachedWorkerActivity, RunSteering, RunSteeringReceipt } from './run-steering'
+export { CoordinationHost, readLegacyLocalInbox } from './services/coordination-session'
+export { connectCoordinationRelay, deriveCoordinationRelayDigest, installCoordinationMailboxes, serveCoordinationRelay } from './services/coordination-relay'
+export type { RelayCoordinationSession } from './services/coordination-relay'
+export type { CoordinationMailboxTransfer, CoordinationPort, CoordinationSession } from './services/coordination-session'
+export type * from '@codebuff/common/types/agent-coordination'
+export type { WorkspaceAgentJobsAccess } from './services/agent-workspace-jobs'
+export type * from '@codebuff/common/types/coordination-tasks'
+export type * from '@codebuff/common/types/managed-workspace-workers'
+export type { CoordinationTaskCustody } from './services/run-assigned-coordination-task'
+export type * from '@codebuff/common/types/served-activity'
 export {
   createDirectHostExecution,
   createHostExecutionServices,
@@ -45,6 +82,7 @@ export type {
 export type { NativeHostExecution } from './services/native-host-execution'
 export {
   captureAmbientHostInputs,
+  getCapturedProviderConfig,
   loadHostConfigSnapshot,
   nodeConfigReadFs,
 } from './host-config'
@@ -255,6 +293,8 @@ export { serveAcpOverSocket } from './serve/socket-listener'
 export type { ServeAcpOverSocketOptions } from './serve/socket-listener'
 export { runServe } from './serve/serve'
 export type { RunServeOptions } from './serve/serve'
+export { openServedConversationStore } from './serve/conversation-store'
+export type { ServedConversationStore } from './serve/conversation-store'
 // P2-T7: local dashboard over run journals, receipts, and gate timelines —
 // a localhost+token HTTP server (127.0.0.1 ONLY, constant-time bearer/query
 // token auth) plus a static HTML export that inlines the data (never the
@@ -300,6 +340,7 @@ export * from './run-state'
 export { ToolHelpers } from './tools'
 export * from './constants'
 export * from './provider-config'
+export * from './provider-config-editor'
 export {
   USD_MICROS_PER_CENT,
   centsToUsdMicros,
@@ -323,8 +364,12 @@ export {
 export type { ModelsDevCatalogProvenance } from './model-capability-catalog'
 export * from './project-trust'
 export * from './model-discovery'
+export { probeProviderRoute } from './provider-probe'
+export type { ProviderProbeResult } from './provider-probe'
 export { getUserInfoFromApiKey } from './impl/database'
 export * from './credentials'
+export { saveProviderCredential, removeProviderCredential } from './provider-credential-store'
+export type { ProviderCredentialBinding } from './provider-credential-store'
 export { loadLocalAgents } from './agents/load-agents'
 export { loadMCPConfig, loadMCPConfigSync } from './agents/load-mcp-config'
 export { loadSkills } from './skills/load-skills'

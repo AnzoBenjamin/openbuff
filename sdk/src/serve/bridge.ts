@@ -9,6 +9,7 @@ import {
   OPENBUFF_GATE_STATE_NOTIFICATION,
   defaultCapabilityMapV1,
 } from '../services/acp/ext-methods'
+import { observeActivityPrompt } from './actor-activity'
 import { OutboundHoldback } from './outbound'
 import { assembleAcpPrompt } from './prompt-content'
 import type { AssembledAcpPrompt } from './prompt-content'
@@ -18,6 +19,7 @@ import type {
   AcpReverseRequests,
 } from '../services/acp/acp-agent'
 import type { AcpSessionData } from '../services/acp/session-data'
+import { projectProviderTelemetry } from '../services/acp/provider-telemetry'
 import type { HarnessApprovalRequest } from '../services/harness-enforcement'
 import type {
   FilesystemMutationEvent,
@@ -32,17 +34,24 @@ import type {
   ElicitationPropertySchema,
   McpServer,
   RequestPermissionRequest,
+  SessionUpdate,
 } from '@agentclientprotocol/sdk'
 import type { MCPConfig } from '@codebuff/common/types/mcp'
 import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
 import {
+  browserToolForAgentType,
+  isBrowserEvidenceTool,
+  matchingBrowserSpawn,
+  portableResearchReport,
   printModeErrorToRpcError,
   printModeToSessionUpdates,
   projectOutcomesForWire,
+  redactWireErrorText,
 } from './event-bridge'
-import type { PrintModeRpcError } from './event-bridge'
+import type { BrowserSpawnCard, PrintModeRpcError } from './event-bridge'
+import { projectServedConversation } from './conversation-checkpoint'
 
 /**
  * The structural slice of `OpenbuffClient` the bridge needs: just `.run`. The
@@ -56,6 +65,7 @@ export type ServeBridgeClient = {
 }
 
 export type ServeBridgeOptions = {
+  workspaceAgentJobs?: (cwd: string) => import('../services/agent-workspace-jobs').WorkspaceAgentJobsAccess | undefined
   /** Structurally-typed run seam (see {@link ServeBridgeClient}). */
   client: ServeBridgeClient
   /**
@@ -171,6 +181,10 @@ const DEFAULT_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000
  * advertises resume/replay that `session/load` cannot honor.
  */
 
+type ServePromptHandler = (
+  input: Parameters<AcpPromptHandler>[0],
+) => ReturnType<AcpPromptHandler>
+
 /**
  * The seam the `openbuff serve` CLI (LATER wave) instantiates: it binds the
  * ACP `AcpPromptHandler` to the real `OpenbuffClient.run()` loop and feeds the
@@ -184,8 +198,10 @@ const DEFAULT_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000
  *   an event carries such text the bridge DROPS it.
  * - When the host supplies `onSessionUpdate` (P1-T2b), the §4.2-mapped tool
  *   cards, plan entries, usage updates, and `_openbuff.dev/event` ext
- *   notifications flow through that seam; `rawOutput` is still never emitted
- *   and tool results cross only as capped `content` text.
+ *   notifications flow through that seam. `rawOutput` is still never emitted;
+ *   native browser captures may attach bounded, receipt-backed resources.
+ * - A turn-bound ACP consumer receives browser cards only, preserving the
+ *   text-only default for unrelated tool output on real connections.
  * - Every forwarded chunk passes through {@link sanitizeOutbound} before it
  *   crosses the ACP wire, so a cap.v3 token or provider secret that slipped
  *   into assistant text is redacted as a last line of defense.
@@ -197,7 +213,7 @@ const DEFAULT_APPROVAL_TIMEOUT_MS = 30 * 60 * 1000
  * callbacks. The CLI wave supplies the real client and the stdio transport.
  */
 export function createServeBridge(options: ServeBridgeOptions): {
-  promptHandler: AcpPromptHandler
+  promptHandler: ServePromptHandler
   sessionData: AcpSessionData
 } {
   const { client, sessionData } = options
@@ -291,7 +307,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
     })
   }
 
-  const promptHandler: AcpPromptHandler = async (input) => {
+  const promptHandler: ServePromptHandler = async (input) => {
     // Resolve untrusted attachments BEFORE any per-turn listener, timer, MCP
     // ingest or capability update. A failed/cancelled capture must start no run.
     let assembled: AssembledAcpPrompt
@@ -309,6 +325,18 @@ export function createServeBridge(options: ServeBridgeOptions): {
     }
     if (input.signal.aborted) return { stopReason: 'cancelled' }
 
+    // This sink is a seat-bound owner capability, not a session notification
+    // or a linked-peer observation. Never forward its expanded evidence below.
+    const actorActivity = input.actorActivity
+    if (actorActivity) observeActivityPrompt(actorActivity.event, input.promptText)
+
+    // A connection can opt into browser session updates per turn. The legacy
+    // host callback keeps its full event stream; the connection-bound seam
+    // does not opt unrelated tool results into the wire.
+    const browserSessionUpdate = input.onSessionUpdate
+    const browserSpawns = new Map<string, BrowserSpawnCard>()
+    const browserCalls = new Set<string>()
+
     /**
      * §5/§4.2 production wiring: ONE bridge instance serves every ACP
      * connection, so the reverse-request seams are selected PER TURN — the
@@ -317,6 +345,9 @@ export function createServeBridge(options: ServeBridgeOptions): {
      * supply them on the prompt-handler input; the static options remain the
      * fallback for hosts that wire a single connection directly.
      */
+    const reverseSignal = input.connectionSignal ? AbortSignal.any([input.signal, input.connectionSignal]) : input.signal
+    let reverseOpen = true
+    const canReverse = () => reverseOpen && !reverseSignal.aborted
     const reverseRequests = input.reverseRequests ?? options.reverseRequests
     const clientCapabilities =
       input.clientCapabilities ?? options.clientCapabilities
@@ -435,7 +466,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
         settleReverseRequest(requestId, false)
       }
     }
-    input.signal.addEventListener('abort', cancelAllPendingReverseRequests)
+    reverseSignal.addEventListener('abort', cancelAllPendingReverseRequests)
     /**
      * Terminal-error slot: the FIRST terminal `error` PrintModeEvent is
      * recorded (via `handleEvent`) and thrown after the run settles so the
@@ -461,7 +492,53 @@ export function createServeBridge(options: ServeBridgeOptions): {
      * holdback's emit path and the NEW-4 chokepoint still redact the
      * outbound copy.
      */
+    let providerCost: { currency: 'USD'; amount: number } | undefined
+    let hasProviderCostObservation = false
     const handleEvent = async (event: PrintModeEvent): Promise<void> => {
+      actorActivity?.event(event)
+      if (event.type === 'usage' || event.type === 'provider_status') {
+        if (input.onProviderTelemetry) {
+          const observation = projectProviderTelemetry(event, credentialValues)
+          if (observation) {
+            if (observation.type === 'usage' && observation.costCents !== undefined) {
+              hasProviderCostObservation = true
+            }
+            await input.onProviderTelemetry(observation)
+          }
+        }
+        return
+      }
+      if (event.type === 'finish' && input.onProviderTelemetry) {
+        // ACP usage_update requires real context used/size. Settle the cost on
+        // the prompt response instead of inventing context counts to carry it.
+        if (Number.isFinite(event.totalCost) && (event.totalCost > 0 ||
+            (event.totalCost === 0 && hasProviderCostObservation))) {
+          providerCost = { currency: 'USD', amount: event.totalCost / 100 }
+        }
+        return
+      }
+      let browserSpawn: BrowserSpawnCard | undefined
+      let browserUpdate = false
+      if (event.type === 'subagent_start' && event.spawnToolCallId && browserToolForAgentType(event.agentType)) {
+        browserSpawns.set(event.agentId, {
+          spawnToolCallId: event.spawnToolCallId, agentId: event.agentId,
+          parentAgentId: event.parentAgentId, agentType: event.agentType,
+        })
+        browserUpdate = true
+      } else if (event.type === 'subagent_finish') {
+        const spawn = browserSpawns.get(event.agentId)
+        if (spawn && spawn.spawnToolCallId === event.spawnToolCallId && spawn.agentType === event.agentType) {
+          browserSpawns.delete(event.agentId)
+          browserUpdate = true
+        }
+      } else if (event.type === 'tool_call' || event.type === 'tool_result') {
+        browserSpawn = event.agentId ? matchingBrowserSpawn(event, browserSpawns.get(event.agentId)) : undefined
+        browserUpdate = isBrowserEvidenceTool(event.toolName) && (event.parentAgentId === undefined || browserSpawn !== undefined)
+        if (event.type === 'tool_call' && browserUpdate) browserCalls.add(event.toolCallId)
+        if (event.type === 'tool_result') browserCalls.delete(event.toolCallId)
+      } else if (event.type === 'tool_start') {
+        browserUpdate = browserCalls.has(event.toolCallId)
+      }
       // Terminal-error surfacing (§4.2): an `error` event WITHOUT
       // `autoRecovering: true` is terminal. It is never emitted as a session
       // update; instead it is recorded so the turn rejects the
@@ -484,6 +561,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
         // rawInput, which the streaming holdback does not cover.
         credentialValues,
         toolKind,
+        browserSpawn,
       })
       for (const payload of payloads) {
         if (!isPlainRecord(payload)) {
@@ -544,7 +622,12 @@ export function createServeBridge(options: ServeBridgeOptions): {
           }
           continue
         }
-        await options.onSessionUpdate?.(payload)
+        if (options.onSessionUpdate) {
+          await options.onSessionUpdate(payload)
+        } else if (browserUpdate && !input.signal.aborted && !input.connectionSignal?.aborted) {
+          // The browser mapping above produces only ACP tool card variants.
+          await browserSessionUpdate?.(payload as SessionUpdate)
+        }
       }
     }
 
@@ -583,7 +666,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
     const requestApproval = async (
       request: HarnessApprovalRequest,
     ): Promise<boolean> => {
-      if (!reverseRequests) return false
+      if (!reverseRequests || !canReverse()) return false
       const requestId = `approval-${reverseRequestCounter++}`
       // GV-21 display sanitization is applied inside
       // `buildApprovalPermissionRequest` BEFORE anything is emitted, so no
@@ -624,8 +707,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
               response.outcome.outcome === 'selected' &&
               (response.outcome as { optionId?: string }).optionId ===
                 'allow_once' &&
-              pendingReverseRequests.has(requestId) &&
-              !input.signal.aborted
+              pendingReverseRequests.has(requestId) && canReverse()
             settleReverseRequest(requestId, allow)
           },
           () => {
@@ -656,6 +738,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
       const skippedResult: ToolResultOutput[] = [
         { type: 'json', value: { skipped: true } },
       ]
+      if (!canReverse()) return skippedResult
       const timeoutMs = options.approvalTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS
       const elicitationForm =
         clientCapabilities?.elicitation?.form !== undefined
@@ -692,10 +775,10 @@ export function createServeBridge(options: ServeBridgeOptions): {
           timeout,
         })
         void Promise.resolve()
-          .then(invoke)
+          .then(() => canReverse() ? invoke() : undefined)
           .then(
             (payload) => {
-              if (settled || input.signal.aborted) {
+              if (settled || !canReverse()) {
                 settleReverseRequest(requestId, false)
                 return
               }
@@ -776,18 +859,45 @@ export function createServeBridge(options: ServeBridgeOptions): {
     await maybeNotifyCapabilitiesChanged(input.sessionId)
 
     let result: RunState
+    let continuation: ReturnType<NonNullable<typeof input.beginConversation>> | undefined
     try {
       // The capability sink above can yield; cancel must still prevent SDK entry.
       if (input.signal.aborted) return { stopReason: 'cancelled' }
+      continuation = input.beginConversation?.()
       result = projectRunOutcomes(
         await client.run({
           agent: agentId,
+          workspaceSessionId: input.sessionId,
+          ...(input.coordination && input.cwd && options.workspaceAgentJobs ? { workspaceAgentJobs: options.workspaceAgentJobs(input.cwd) } : {}),
           prompt: assembled.promptText,
+          ...(input.coordinationTaskId ? { coordinationTaskId: input.coordinationTaskId } : {}),
           ...(assembled.content ? { content: assembled.content } : {}),
           handleEvent,
+          ...(options.onSessionUpdate || (browserSessionUpdate && !input.connectionSignal?.aborted)
+            ? { browserEvidenceDelivery: 'inline' }
+            : {}),
+          ...(actorActivity ? {
+            steering: actorActivity.steering,
+            handleDetachedWorkerText: (agentId, text) => actorActivity.text(text, agentId),
+            handleStreamChunk: (chunk) => {
+              if (typeof chunk === 'string') actorActivity.text(chunk)
+              else if (chunk.type === 'subagent_chunk') actorActivity.text(chunk.chunk, chunk.agentId)
+              else if (chunk.type === 'reasoning_chunk') actorActivity.event({
+                type: 'reasoning_delta', text: chunk.chunk,
+                agentId: chunk.agentId, ancestorRunIds: chunk.ancestorRunIds,
+                // StreamChunk does not expose runId; the owner projection uses
+                // actor ID plus lineage depth, never a guessed run ID.
+                runId: '',
+              })
+            },
+          } : {}),
           onFilesystemMutation: (event: FilesystemMutationEvent) =>
             sessionData.recordReceiptFromMutationEvent(input.sessionId, event),
           signal: input.signal,
+          ...(continuation ? { servedConversation: { previous: continuation.previous, interrupted: continuation.interrupted } } : {}),
+          ...(input.coordination
+            ? { coordination: input.coordination, cwd: input.cwd }
+            : { agentCoordination: false }),
           // §5: bridge the core approval callback to session/request_permission.
           // Without a reverseRequests seam the callback resolves `false`, so a
           // high-impact action is denied rather than silently approved.
@@ -799,6 +909,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
         }),
       )
     } finally {
+      reverseOpen = false
       // §12.8 NEW-3 flush contract: turn end AND cancel release everything
       // held; the idle timer is stopped so no per-turn timer outlives the turn.
       // The final flush is best-effort: a rejected emit (e.g. a client
@@ -821,7 +932,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
       // Turn teardown: detach the cancel listener and resolve every still-
       // pending approval/elicitation `false` so no timer or promise outlives
       // the turn.
-      input.signal.removeEventListener('abort', cancelAllPendingReverseRequests)
+      reverseSignal.removeEventListener('abort', cancelAllPendingReverseRequests)
       cancelAllPendingReverseRequests()
     }
 
@@ -833,7 +944,7 @@ export function createServeBridge(options: ServeBridgeOptions): {
     // response directly, while many JSON-RPC implementations wrap or discard
     // plain-object (non-Error) throws, which would silently turn the
     // terminal error into a generic failure without the openbuff.dev data.
-    const terminalMetadata = projectOutcomesForWire(result)
+    const terminalMetadata = projectOutcomesForWire(result, credentialValues)
     const cancelled =
       input.signal.aborted || result.runOutcome?.termination === 'cancelled'
     const failure = runFailureMessage(result)
@@ -842,16 +953,33 @@ export function createServeBridge(options: ServeBridgeOptions): {
       ? failure
       : (terminalError?.data['openbuff.dev'].message ?? failure)
     if (failureMessage && !cancelled) {
-      throw new RequestError(terminalError?.code ?? -32603, failureMessage, {
-        'openbuff.dev': { ...terminalMetadata, message: failureMessage },
+      const safeMessage = redactWireErrorText(failureMessage, credentialValues)
+      throw new RequestError(terminalError?.code ?? -32603, safeMessage, {
+        'openbuff.dev': { ...terminalMetadata, message: safeMessage },
       })
+    }
+
+    if (continuation && !cancelled && !failureMessage) {
+      const checkpoint = projectServedConversation(result, options.credentialValues ?? [])
+      try {
+        continuation.commit(checkpoint ?? continuation.previous ?? { version: 1, messages: [], omitted: false })
+      } catch {
+        throw new RequestError(-32603, 'The turn ended but its conversation checkpoint could not be committed. Do not repeat effects without verifying their outcome.')
+      }
     }
 
     // A run that ended via the abort signal maps to 'cancelled'; a naturally
     // settled run is 'end_turn'.
+    const research = !cancelled && agentId === 'researcher-web' && result.output.type === 'structuredOutput' &&
+      (options.onSessionUpdate || browserSessionUpdate) && !input.connectionSignal?.aborted
+      ? portableResearchReport(result.output.value, credentialValues) : undefined
     return {
       stopReason: cancelled ? 'cancelled' : 'end_turn',
-      _meta: { 'openbuff.dev': terminalMetadata },
+      _meta: { 'openbuff.dev': {
+        ...terminalMetadata,
+        ...(!cancelled && providerCost ? { providerCost } : {}),
+        ...(research ? { research } : {}),
+      } },
     }
   }
 

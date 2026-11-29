@@ -85,6 +85,7 @@ export function forkConversationBeforeMessage(
       ...runState,
       sessionState: {
         ...session,
+        promptCacheSessionId: undefined,
         mainAgentState: {
           ...agent,
           messageHistory: agent.messageHistory.slice(0, historyIndex),

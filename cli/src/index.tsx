@@ -29,7 +29,8 @@ import React from 'react'
 
 import { App } from './app'
 import { useChatStore } from './state/chat-store'
-import { createLaunchIntent } from './utils/launch-intent'
+import { createLaunchIntent, resolveInteractiveLaunchDefaults } from './utils/launch-intent'
+import { loadLandingViewPreference } from './utils/settings'
 import {
   transitionProject,
   createProjectTreeRequests,
@@ -37,7 +38,7 @@ import {
 import { applyOscDetectedThemeToStore } from './hooks/use-theme'
 import { initializeApp, switchProjectContext } from './init/init-app'
 import { getRgPath } from './native/ripgrep'
-import { getProjectRoot, startNewChat } from './project-files'
+import { getProjectRoot, setCurrentChatId, startNewChat } from './project-files'
 import {
   awaitRegistriesReady,
   resetDeferredRegistryLoads,
@@ -174,6 +175,11 @@ function installNonRendererErrorHandlers(): void {
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === '--openbuff-local-coordination' && process.argv.length === 3) {
+    const { runLocalCoordinationRelay } = await import('./utils/local-coordination-relay')
+    await runLocalCoordinationRelay()
+    return
+  }
   // P2-T8d: supervised CHILD mode FIRST — before parseCliArgs and any
   // renderer/init work. In a compiled `bun build --compile` binary the
   // default supervised seam cannot `bun run` a child-entry .ts file that
@@ -490,6 +496,9 @@ async function main(): Promise<void> {
     initialMode,
     trustProjectAgents,
     init,
+    provider,
+    jobs,
+    service,
     serve,
     mcp,
     run,
@@ -508,6 +517,13 @@ async function main(): Promise<void> {
   // blocks below returns from main() before the renderer is created.
   if (!isRendererCommand(parsedArgs)) {
     installNonRendererErrorHandlers()
+  }
+  // The packaged binary enters through binary-entry.ts, so this module is
+  // not import.meta.main on that path even though it owns the process.
+  const compiledEntry = getCliEnv().CODEBUFF_IS_BINARY === 'true'
+  if ((import.meta.main || compiledEntry) && (isRendererCommand(parsedArgs) || serve?.transport === 'socket' || run || service?.action === 'use' || service?.action === 'stop')) {
+    const { enableStandaloneCoordination } = await import('./utils/local-coordination-relay')
+    enableStandaloneCoordination(import.meta.path, process.execPath, compiledEntry)
   }
 
   // If the renderer crashes during init, these ensure the error is visible
@@ -583,14 +599,43 @@ async function main(): Promise<void> {
   // falling back to OPENBUFF_SERVE_SOCKET/OPENBUFF_SERVE_TOKEN. The parser
   // reads no ambient env: it validates completeness against the injected
   // getCliEnv() above, and the fallback VALUES are applied here in the entry.
+  // In attach mode --continue identifies a private proof record, not a local capture.
+  const savedAttachChatId = attach ? continueId ?? undefined : undefined
   if (attach) {
     const socketPath = attach.socketPath ?? getCliEnv().OPENBUFF_SERVE_SOCKET
     if (socketPath) {
       setAttachTarget({
         socketPath,
         token: attach.token ?? getCliEnv().OPENBUFF_SERVE_TOKEN,
+        savedChatId: savedAttachChatId,
       })
+      if (savedAttachChatId) setCurrentChatId(savedAttachChatId)
     }
+  }
+
+  if (service) {
+    const { runWorkspaceServiceCommand } = await import('./commands/workspace-service-command')
+    try {
+      process.exitCode = await runWorkspaceServiceCommand(service)
+    } finally {
+      if (service.action === 'use') {
+        const { closeStandaloneJobPublisher } = await import('./utils/local-coordination-relay')
+        await closeStandaloneJobPublisher()
+      }
+    }
+    return
+  }
+
+  if (jobs) {
+    const { runWorkspaceJobsCommand } = await import('./commands/workspace-jobs-command')
+    process.exitCode = await runWorkspaceJobsCommand({ ...jobs, token: jobs.token ?? getCliEnv().OPENBUFF_SERVE_TOKEN })
+    return
+  }
+
+  if (provider) {
+    const { runProviderCommand } = await import('./commands/provider-command')
+    process.exitCode = await runProviderCommand(provider)
+    return
   }
 
   if (init) {
@@ -797,10 +842,14 @@ async function main(): Promise<void> {
 
   const queryClient = createQueryClient()
 
+  const launchDefaults = resolveInteractiveLaunchDefaults({
+    initialPrompt, continueChat, attached: Boolean(attach),
+    customMode: isPublishCommand || hasAgentOverride || initialMode !== undefined,
+    landingView: loadLandingViewPreference(),
+  })
+  const launchIntent = createLaunchIntent(initialPrompt, continueChat && !attach, attach ? undefined : continueId ?? undefined, launchDefaults)
   const AppWithAsyncAuth = () => {
-    const launchIntentRef = React.useRef(
-      createLaunchIntent(initialPrompt, continueChat, continueId ?? undefined),
-    )
+    const attachAfterPick = React.useRef(showProjectPicker ? savedAttachChatId : undefined)
     const fileTreeRequests = React.useRef(createProjectTreeRequests())
     const switchInFlight = React.useRef(false)
     const [projectSwitchError, setProjectSwitchError] = React.useState<string>()
@@ -907,7 +956,10 @@ async function main(): Promise<void> {
             setFileTree([])
             return
           }
-          startNewChat()
+          if (attachAfterPick.current) {
+            setCurrentChatId(attachAfterPick.current)
+            attachAfterPick.current = undefined
+          } else startNewChat()
           useChatStore.getState().reset()
 
           // Track directory change (avoid logging full paths for privacy)
@@ -967,12 +1019,12 @@ async function main(): Promise<void> {
         agentId={agent}
         fileTree={fileTree}
         fileInventoryState={fileInventoryState}
-        continueChat={continueChat}
-        continueChatId={continueId ?? undefined}
+        continueChat={continueChat && !attach}
+        continueChatId={attach ? undefined : continueId ?? undefined}
         initialMode={initialMode}
         showProjectPicker={showProjectPickerScreen}
         onProjectChange={handleProjectChange}
-        launchIntent={launchIntentRef.current}
+        launchIntent={launchIntent}
         projectSwitchError={projectSwitchError}
         switchingProject={switchingProject}
       />

@@ -6,22 +6,41 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 
 import {
   clearProviderConfigCacheForTest,
+  resolveConfiguredProviderModelMetadata,
   setModelDiscoveryCachePathForTest,
   writeModelDiscoveryCache,
 } from '@openbuff/sdk'
 
 import { setProjectRoot } from '../../project-files'
 import {
-  addCustomOpenbuffProvider,
+  buildCustomProviderSetupDraft,
+  buildDiscoveredModelEdit,
+  buildProviderSetupEdit,
   configureOpenbuffModelFromArgs,
   getKnownModelOptions,
   handleOpenbuffProviderCommand,
+  resolveConfiguredComposerModel,
+  subscribeToModelRouting,
+  type CustomOpenbuffProvider,
 } from '../openbuff-provider'
+import { describeProviderEditOutcome, runScopedProviderEdit } from '../provider-setup'
+import type { ProviderConfigFileInput } from '@openbuff/sdk'
 
 const originalProjectRoot = process.cwd()
 const originalCwd = process.cwd()
 let tempDir: string | undefined
 let originalProviderConfig: string | undefined
+
+function writeFixture(config: ProviderConfigFileInput) {
+  fs.writeFileSync(path.join(tempDir!, 'openbuff.json'), JSON.stringify(config))
+  clearProviderConfigCacheForTest()
+}
+
+// Simulate an explicit destination review and apply, not a legacy merge.
+function addCustomOpenbuffProvider(provider: CustomOpenbuffProvider) {
+  const draft = buildCustomProviderSetupDraft(provider)
+  return describeProviderEditOutcome(runScopedProviderEdit(buildProviderSetupEdit(draft), 'explicit'))
+}
 
 function readOpenbuffConfig() {
   return JSON.parse(
@@ -57,6 +76,44 @@ describe('openbuff-provider custom setup', () => {
     }
   })
 
+  test('resolves composer model/provider and configured effort without needing a key', () => {
+    const config = {
+      providers: {
+        local: {
+          type: 'openai-compatible' as const,
+          baseURL: 'https://fixture.example.invalid/v1',
+          apiKeyEnv: 'OPENBUFF_MISSING_COMPOSER_FIXTURE_AUTH',
+          models: ['org/model'],
+        },
+      },
+      defaultModel: 'local/org/model',
+      defaultReasoningEffort: 'high' as const,
+    }
+    let changes = 0
+    const unsubscribe = subscribeToModelRouting(() => {
+      changes++
+    })
+    try {
+      writeFixture({})
+      runScopedProviderEdit({ title: 'fixture', patch: [
+        { op: 'set', path: ['providers', 'local'], value: config.providers.local },
+        { op: 'set', path: ['defaultModel'], value: config.defaultModel },
+        { op: 'set', path: ['defaultReasoningEffort'], value: config.defaultReasoningEffort },
+      ] }, 'explicit')
+      expect(resolveConfiguredComposerModel('base2')).toEqual({
+        route: 'local/org/model',
+        model: 'org/model',
+        provider: 'local',
+        effort: 'High',
+      })
+      runScopedProviderEdit({ title: 'fixture', patch: [{ op: 'unset', path: ['defaultReasoningEffort'] }] }, 'explicit')
+      expect(resolveConfiguredComposerModel('base2')?.effort).toBe('Auto')
+      expect(changes).toBe(2)
+    } finally {
+      unsubscribe()
+    }
+  })
+
   test('adds a custom OpenAI-compatible provider', () => {
     const message = addCustomOpenbuffProvider({
       id: 'local',
@@ -65,7 +122,7 @@ describe('openbuff-provider custom setup', () => {
       models: ['qwen-coder', 'glm-4.6'],
     })
 
-    expect(message).toContain("Custom openai-compatible provider 'local' added")
+    expect(message).toContain('Effective configuration verified locally.')
     expect(readOpenbuffConfig()).toMatchObject({
       providers: {
         local: {
@@ -75,6 +132,68 @@ describe('openbuff-provider custom setup', () => {
         },
       },
     })
+    expect(readOpenbuffConfig().providers.local).not.toHaveProperty('apis')
+    expect(readOpenbuffConfig().providers.local).not.toHaveProperty(
+      'defaultApi',
+    )
+    expect(getKnownModelOptions().map(({ model }) => model)).toEqual([
+      'local/glm-4.6',
+      'local/qwen-coder',
+    ])
+  })
+
+  test('persists Responses-only and dual API profiles', () => {
+    const provider = {
+      type: 'openai-compatible' as const,
+      baseURL: 'https://fixture.example.invalid/v1',
+      apiKeyEnv: 'OPENBUFF_FIXTURE_AUTH',
+      models: ['model'],
+    }
+    addCustomOpenbuffProvider({
+      ...provider,
+      id: 'responses-only',
+      apis: ['responses'],
+      defaultApi: 'responses',
+    })
+    addCustomOpenbuffProvider({
+      ...provider,
+      id: 'dual',
+      apis: ['chat-completions', 'responses'],
+      defaultApi: 'chat-completions',
+    })
+
+    expect(readOpenbuffConfig().providers).toMatchObject({
+      'responses-only': {
+        apis: ['responses'],
+        defaultApi: 'responses',
+        apiKeyEnv: 'OPENBUFF_FIXTURE_AUTH',
+      },
+      dual: {
+        apis: ['chat-completions', 'responses'],
+        defaultApi: 'chat-completions',
+        apiKeyEnv: 'OPENBUFF_FIXTURE_AUTH',
+      },
+    })
+    expect(getKnownModelOptions().map(({ model }) => model)).toEqual([
+      'dual/model',
+      'dual/model#chat-completions',
+      'dual/model#responses',
+      'responses-only/model',
+    ])
+  })
+
+  test('rejects a default API not advertised by the custom provider before writing', () => {
+    expect(() =>
+      addCustomOpenbuffProvider({
+        id: 'invalid-api',
+        type: 'openai-compatible',
+        baseURL: 'https://fixture.example.invalid/v1',
+        models: ['model'],
+        apis: ['chat-completions'],
+        defaultApi: 'responses',
+      }),
+    ).toThrow(/defaultApi/)
+    expect(fs.existsSync(path.join(tempDir!, 'openbuff.json'))).toBe(false)
   })
 
   test('adds a custom Anthropic-compatible provider', () => {
@@ -86,9 +205,7 @@ describe('openbuff-provider custom setup', () => {
       models: ['claude-sonnet-4-5'],
     })
 
-    expect(message).toContain(
-      "Custom anthropic-compatible provider 'claude-gateway' added",
-    )
+    expect(message).toContain('Effective configuration verified locally.')
     expect(readOpenbuffConfig()).toMatchObject({
       providers: {
         'claude-gateway': {
@@ -141,7 +258,7 @@ describe('openbuff-provider custom setup', () => {
     )
     clearProviderConfigCacheForTest()
 
-    configureOpenbuffModelFromArgs('set default local/qwen-coder')
+    configureOpenbuffModelFromArgs('set default local/qwen-coder --scope explicit')
 
     expect(readOpenbuffConfig()).toMatchObject({
       defaultModel: 'local/qwen-coder',
@@ -192,6 +309,109 @@ describe('openbuff-provider custom setup', () => {
       providerModelId: 'anthropic/claude-sonnet-4.5',
       discovered: true,
     })
+  })
+
+  test('lists explicit APIs for a mapped model without changing its upstream id', async () => {
+    writeFixture({
+      providers: {
+        gateway: {
+          type: 'openai-compatible',
+          baseURL: 'https://fixture.example.invalid/v1',
+          apiKeyEnv: 'OPENBUFF_FIXTURE_AUTH',
+          models: { 'client/alias': 'catalog/upstream-id' },
+          apis: ['chat-completions', 'responses'],
+          defaultApi: 'responses',
+        },
+      },
+    })
+
+    const options = getKnownModelOptions()
+    expect(options.map(({ model, api }) => [model, api])).toEqual([
+      ['gateway/client/alias', undefined],
+      ['gateway/client/alias#chat-completions', 'chat-completions'],
+      ['gateway/client/alias#responses', 'responses'],
+    ])
+    for (const option of options) {
+      expect(option.providerId).toBe('gateway')
+      expect(option.providerModelId).toBe('catalog/upstream-id')
+      expect(
+        resolveConfiguredProviderModelMetadata({ model: option.model }),
+      ).toMatchObject({
+        providerId: 'gateway',
+        providerModel: 'catalog/upstream-id',
+      })
+    }
+
+    await handleOpenbuffProviderCommand(
+      'models gateway add gateway/client/alias#chat-completions',
+    )
+    configureOpenbuffModelFromArgs(
+      'set default gateway/client/alias#responses --scope explicit',
+    )
+    expect(readOpenbuffConfig()).toMatchObject({
+      defaultModel: 'gateway/client/alias#responses',
+      providers: {
+        gateway: {
+          models: { 'client/alias': 'catalog/upstream-id' },
+          defaultApi: 'responses',
+        },
+      },
+    })
+  })
+
+  test('persists only the raw discovered id, including when a route is pasted', async () => {
+    const baseURL = 'https://fixture.example.invalid/v1'
+    writeFixture({
+      providers: {
+        gateway: {
+          type: 'openai-compatible',
+          baseURL,
+          models: [],
+          apis: ['chat-completions', 'responses'],
+        },
+      },
+    })
+    writeModelDiscoveryCache({
+      providerId: 'gateway',
+      fetchedAt: '2026-11-25T00:00:00.000Z',
+      schemaVersion: 1,
+      strategy: 'openai-compatible',
+      endpoint: `${baseURL}/models`,
+      responseSha256: 'b'.repeat(64),
+      models: [
+        { id: 'catalog/discovered' },
+        { id: 'catalog/other' },
+        { id: 'catalog/other#responses' },
+      ],
+      partial: false,
+      cacheUpdated: true,
+    })
+
+    const options = getKnownModelOptions()
+    const option = options.find(
+      ({ model }) => model === 'gateway/catalog/discovered#responses',
+    )!
+    expect(
+      options.filter(({ model }) => model === 'gateway/catalog/other#responses'),
+    ).toEqual([
+      expect.objectContaining({ providerModelId: 'catalog/other#responses' }),
+    ])
+    expect(option).toMatchObject({
+      providerId: 'gateway',
+      providerModelId: 'catalog/discovered',
+      discovered: true,
+    })
+    runScopedProviderEdit(buildDiscoveredModelEdit(option), 'explicit')
+    const { edit } = await handleOpenbuffProviderCommand(
+      'models gateway add gateway/catalog/other#chat-completions --scope explicit',
+    )
+    expect(edit?.scope).toBe('explicit')
+    expect(readOpenbuffConfig().providers.gateway.models).toEqual(['catalog/discovered'])
+    runScopedProviderEdit(edit!.intent, edit!.scope!)
+    expect(readOpenbuffConfig().providers.gateway.models).toEqual([
+      'catalog/discovered',
+      'catalog/other',
+    ])
   })
 
   test('recommends only empirically measured models by language and task', () => {
@@ -263,9 +483,7 @@ describe('openbuff-provider custom setup', () => {
       apiKeyEnv: 'FREEMODEL_API_KEY',
       models: ['claude-sonnet-4-5'],
     })
-    expect(message).toContain(
-      "Custom anthropic-compatible provider 'claude-gateway' added",
-    )
+    expect(message).toContain('Effective configuration verified locally.')
     expect(readOpenbuffConfig()).toMatchObject({
       providers: {
         'claude-gateway': {

@@ -150,8 +150,8 @@ Cross-cutting orchestration policy:
 
 - Ask the user before destructive commands, public API/contract changes, dependency additions, schema/data migrations, release/publish/deploy actions, production-affecting scripts, or ambiguous product behavior.
 - Terminal handlers forward an agent's declared profile, with `full-access` as the undeclared default. Outside plan mode, declared `read-only`/`workspace-write` profiles add lexical ceilings to the captured host policy; other declarations retain their existing host-policy behavior. Plan terminal actions instead receive an authenticated native-only read-only profile. Missing verified OS enforcement refuses the command; native provisioning is opt-in, and execute-mode defaults are unchanged. Background commands are request-owned unless `detach` is explicitly requested.
-- Browser-use defaults to `params.interactionPolicy: "read-only"`. Clicks, typing, uploads, evaluation, and other browser-state mutations require `allow-interactions`; each run receives an isolated browser session that is closed with the owning SDK run.
-- `base2-plan` can spawn `basher`, `browser-use`, `debugger`, and `general-agent` for deep analysis. The host captures plan-only ancestry independently of a child's claimed profile or mode. Terminal-capable children require verified native read-only filesystem, network and process-tree enforcement before target entry, with no portable fallback; without it, their terminal commands are refused while file/search tools remain available. Private sandbox scratch space may be writable, but mounted host paths are read-only. Browser interactions remain denied even if a child requests `allow-interactions`. Mutation agents and direct edit/terminal tools remain unavailable on the root plan surface. The spawn batch limit (`MAX_SPAWN_BATCH_SIZE`, currently 12) is a concurrency bound; planners may launch additional joined waves until coverage is complete and can poll/cancel detached analysis with `check_background_agent`.
+- Browser-use defaults to `params.interactionPolicy: "read-only"`. Clicks, typing, uploads, evaluation, and other browser-state mutations require `allow-interactions`; each agent gets an isolated browser session that is closed with its owning scope. Screenshots, PDFs and APNG recordings include retained evidence when they fit the capture budget; failed conditions and partial diagnostic coverage do not count as a passing batch.
+- `base2-plan` can spawn `basher`, `browser-use`, `debugger`, and `general-agent` for deep analysis. The host captures plan-only ancestry independently of a child's claimed profile or mode. Terminal-capable children require verified native read-only filesystem, network and process-tree enforcement before target entry, with no portable fallback; without it, their terminal commands are refused while file/search tools remain available. Private sandbox scratch space may be writable, but mounted host paths are read-only. Browser interactions remain denied even if a child requests `allow-interactions`. Mutation agents and direct edit/terminal tools remain unavailable on the root plan surface. The spawn batch limit (`MAX_SPAWN_BATCH_SIZE`, currently 12) is a concurrency bound; planners may launch additional joined waves until coverage is complete. Detached results arrive through the inbox; `agent_inbox` can wait for an event or cancel a job the planner launched.
 - Prefer dedicated tools over shell fallbacks: `git_status` for repo state, file/read/search tools for inspection, `read_image` for images, deterministic edit tools for edits, configured hooks for validation, and browser/CLI visual agents for smoke checks.
 - Maintain durable plan artifacts in EXECUTE_PLAN at phase boundaries, blockers, validation/review results, and finalization.
 - Parallelism is allowed for independent discovery shards, independent validation commands, and static review that does not depend on validation output. Dependent edits, fragile debug loops, and validation-repair cycles stay sequential.
@@ -321,46 +321,43 @@ Several shipped agents share prompt text through centralized sections rather tha
 
 ### Researcher-web agent contract
 
-The shipped `researcher-web` agent is the web-search specialist spawned
-during the discovery phase. Its input schema accepts a `prompt` plus optional
-depth, locale, preferred-domain, and date-range controls. The agent runs a programmatic `handleSteps` generator that
-automatically routes between two modes depending on the prompt:
+The shipped `researcher-web` agent discovers public sources and reads them before
+answering. It accepts `prompt` plus optional `params.backend`, `depth`, `locale`,
+`sourceDomains`, and `dateRange`. Its bootstrap proposes seed questions; the model
+then chooses document reads and focused searches. It stops when it has supporting
+content or no useful leads, rather than repeating blocked or duplicate searches.
 
-- **Simple (single-query) path** — for short, focused prompts (< 60
-  chars, one question, no list structure). Makes one `web_search` call
-  with the prompt as the query and returns the result directly. Matches
-  the original fast-path behavior.
-- **Broad decomposition path** — for broad, multi-part prompts.
-  The prompt is first stripped of meta-instructions ("search the web
-  for", "find information about", etc.), then decomposed into focused
-  subquestions. If decomposition yields 2 or more subquestions, each is
-  searched iteratively (max 3 total `web_search` calls). Each
-  subquestion is trimmed to a concise search query by stripping
-  question-words ("what is", "how does", etc.) and trailing
-  punctuation, capped at 120 characters.
-  If decomposition yields fewer than 2 subquestions, the prompt falls
-  through to the simple single-query path.
+- `auto` (default) prefers the managed renderer for URL reads, falls back to
+  static fetch on backend unavailability, and reports the fallback reason.
+- `agent-browser` requires the managed renderer. If it cannot start, the result
+  is unavailable, not a silent static read. Query search still supplies leads.
+- `search` uses search and direct public document fetches only. In `auto`,
+  `documentMode: "direct"` can read a static document without launching Chrome.
 
-The decomposition uses four strategies in priority order:
-numbered items → question-mark sentences → bullet markers →
-comparison topic extraction. The first strategy that yields 2+
-subquestions wins.
+The rendered path needs the pinned Linux x64 native **agent-browser 0.41.2**
+installation and a usable Chrome/Chromium sandbox. See
+[`OPENBUFF_AGENT_BROWSER_PATH`](./environment-variables.md#openbuff-and-codebuff-environment-variables).
+The SDK starts isolated temporary browser state; it does not install tools, use a
+personal profile, attach to a user's browser, or delegate provider credentials.
+Rendered research is for public HTTP(S) documents on standard ports; use
+`browser-use` for workspace development servers. The checked proxy is a browser
+transport boundary, not a general OS network sandbox.
 
-**Retry on empty results:** when a subquestion search returns no
-results, the query is retried with a shorter keyword-based version.
-Failed subquestions are included in the final report with their error
-message.
+For dynamic documents, open the URL, wait for the content you need, then read
+the rendered text. A snapshot provides navigation links, not article evidence;
+use its current ID and link ref to follow a link, and re-snapshot after changing
+tabs or pages. Successful text and requested screenshot/PDF captures can include
+bounded evidence files with a retention window. ACP publishes verified bytes as
+embedded resources, not host file paths; evidence that is missing, over the
+transfer limit or requires redaction is reported as unavailable. Known URL reads reuse fresh run-local observations;
+`refresh: true` requests fresh content. Throttling, challenges, and unavailable
+sources remain explicit gaps; no attempt is made to bypass them.
 
-**Output format:** every path returns structured output. Each question records
-`answered`, `failed`, or `skipped`, its answer, and citations tied to that
-question. A deduplicated source list and explicit `skippedQuestions` array make
-bounded-call omissions visible to the parent agent.
-
-Gotchas: the decomposer uses heuristic regex, not an LLM, so unusual
-prompt structures may stay on the simple path. The max-call bounds (5
-subquestions, 3 total calls) prevent unbounded search loops. URL
-prompts ("fetch this page") use the unchanged URL-fetch path regardless
-of prompt breadth.
+The structured output still requires `questions`, `sources`, and
+`skippedQuestions`. The runtime binds answered citations to actual retrieved
+text from the current run, with final URL, observation time, source ID, text
+hash, coverage, and any retained artifact. Search snippets and URLs alone are
+not evidence. Partial observations support only what was retrieved.
 
 ### Test-writer agent contract
 
@@ -914,9 +911,27 @@ jobs:
   context compaction) can rediscover them. It takes no agent-supplied input;
   the owner field is runtime-managed and agents must omit it.
 
-Background agents are inspected with `check_background_agent`, which emits
-`{type:'agent_chunk',chunkType,data}` events over the same sequenced per-consumer
-cursor model.
+On a coordination-enabled run, **background agent results arrive in the
+parent's inbox automatically** after the child and its cleanup have both
+settled. `agent_inbox` lists the actor's authorized targets and pending jobs,
+sends live nudges or retained handoffs and blockers, waits for a new event
+without spending a model request, and requests cancellation of jobs that actor
+launched. The parent can continue independent work; it only waits when blocked.
+A result slot is reserved before a worker starts, independently of the ordinary
+mailbox capacity. Live-only work is joined before its owner's natural model
+exit; hard stops and a returned programmatic generator cancel and join its
+cleanup instead of reopening the turn. Supervised workers without independent
+custody advertise joined-only spawns before calling the model.
+A completed run is not reported as clean when worker cleanup is unconfirmed.
+
+On a durable linked session a Lead can use the inbox's `task` operations to
+offer, inspect, and cancel tracked assignments with the `assign` grant. Only
+the worker's operator/host can accept and start one. Ordinary messages do not
+start turns. Terminal assignment receipts return to the Lead inbox; interrupted
+assignments are never silently replayed.
+`check_background_agent` remains available for older or explicitly unmanaged
+runtimes and historical inspection; it is not offered on the coordinated model
+surface. The shell `check_job` workflow is unchanged.
 
 Settled shell jobs remain checkable within the session/TTL: `check_job`,
 `read_logs`, and `kill_job` now work after a job has completed (returning its
@@ -2152,6 +2167,7 @@ usage hint or description. For example, `/plu` can find `/plan-use`.
 | Agent shortcut | `/agent:general` (inserts `@general-agent `) |
 | Feedback and media | `/feedback` (`/bug`, `/report`), `/image` (`/img`) |
 | Mode switching | `/mode:default` (`/model:default`), `/mode:plan` (`/model:plan`), `/mode:execute_plan` (`/model:execute_plan`) |
+| Workspace navigation | `/workspace`, `/jobs` |
 | Workspace snapshots | `/undo-turn`, `/restore`, `/bisect-turn` |
 | Session and appearance | `/detach`, `/attach`, `/theme:toggle`, `/exit` (`/quit`, `/q`) |
 | Updates | `/update` (`/upgrade`, `/check-update`) |
@@ -2159,6 +2175,13 @@ usage hint or description. For example, `/plu` can find `/plan-use`.
 The bare IDs `help`, `init`, `new`, and `exit` also work without a slash.
 To initialize an existing directory without launching the TUI, use
 `openbuff init [--cwd <directory>]`.
+
+**F7** or `/workspace` opens a worktree view of the current conversation,
+saved local chats, and linked presence. **F8** opens Activity and **F10** or
+`/jobs` opens Jobs. Browsing these views does not start a model turn. A linked
+session is not a local transcript, and an attached client does not browse
+local saved chats through Workspace. Jobs shows the owning session when the
+host reports it; consumer session identities are not reported.
 
 Starting a new durable plan is done by switching to plan mode via
 `/mode:plan`; the standalone `/plan` slash command has been removed. The durable-plan

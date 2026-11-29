@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
-import { createLaunchIntent } from '../../utils/launch-intent'
+import { createLaunchIntent, resolveInteractiveLaunchDefaults } from '../../utils/launch-intent'
 import { useChatInput } from '../use-chat-input'
 import { useChatStore } from '../../state/chat-store'
 
@@ -12,6 +12,25 @@ test('New Chat discards both launch prompt and explicit continuation', () => {
   expect(intent.peekPrompt()).toBeNull()
   expect(intent.peekContinuation()).toEqual({ enabled: false, id: undefined })
   expect(intent.claimPrompt('launch')).toBe(false)
+})
+
+test('idle local launches resume once and honor the configured landing view', () => {
+  const input = { initialPrompt: null, continueChat: false, attached: false, customMode: false, landingView: 'workspace' as const }
+  const defaults = resolveInteractiveLaunchDefaults(input)
+  expect(defaults).toEqual({ resumeRecent: true, workspaceLanding: true })
+  expect(resolveInteractiveLaunchDefaults({ ...input, landingView: 'chat' })).toEqual({ resumeRecent: true, workspaceLanding: false })
+  for (const override of [{ initialPrompt: 'explicit launch' }, { continueChat: true }, { attached: true }, { customMode: true }])
+    expect(resolveInteractiveLaunchDefaults({ ...input, ...override })).toEqual({ resumeRecent: false, workspaceLanding: false })
+  const intent = createLaunchIntent(null, false, undefined, defaults)
+  expect(intent.claimRecentChat()).toBe(true)
+  expect(intent.claimRecentChat()).toBe(false)
+  expect(intent.claimWorkspaceLanding()).toBe(true)
+  expect(intent.claimWorkspaceLanding()).toBe(false)
+
+  const discarded = createLaunchIntent(null, false, undefined, defaults)
+  discarded.discard()
+  expect(discarded.claimRecentChat()).toBe(false)
+  expect(discarded.claimWorkspaceLanding()).toBe(false)
 })
 
 renderTest(

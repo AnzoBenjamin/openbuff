@@ -282,7 +282,7 @@ describe('launch-specific project trust', () => {
 })
 
 function snapshot() {
-  const projectConfig = getProjectTrustOverride(project)
+  const projectConfig = getProjectTrustOverride(project, { rootGrantOnly: true })
   const captured = loadHostConfigSnapshot({
     inputs: {
       environment: { N02_FIXTURE_KEY: 'not-a-real-provider-key' },
@@ -409,7 +409,8 @@ describe('stored launch decisions with real configuration loaders', () => {
       prompt: async () => true,
     })
     await resolveLaunchProjectTrust(launch(), h.deps)
-    setProjectTrustOverride(undefined)
+    expect(getProjectTrustOverride(project)).toBe('trusted')
+    expect(getProjectTrustOverride(project, { rootGrantOnly: true })).toBeUndefined()
     fs.writeFileSync(
       path.join(project, 'openbuff.json'),
       JSON.stringify({

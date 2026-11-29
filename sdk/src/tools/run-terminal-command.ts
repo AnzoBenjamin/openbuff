@@ -1321,6 +1321,9 @@ export async function runTerminalCommand({
   env: requestedEnv,
   signal: requestedSignal,
   owner: requestedOwner,
+  workspaceSessionId,
+  workspaceService,
+  workspaceServiceApproval,
   executionContext,
   terminalShell,
   getTerminalLaunchMetadata,
@@ -1345,6 +1348,11 @@ export async function runTerminalCommand({
   /** Child inheritance is captured by the root host before this call. */
   inheritEnv?: boolean
   signal?: AbortSignal
+  /** Operator attribution from the host; not a model tool parameter. */
+  workspaceSessionId?: string
+  /** Internal to the approved named-service launcher, never a model parameter. */
+  workspaceService?: import('@codebuff/common/types/worktree-services').WorkspaceServiceLaunchTag
+  workspaceServiceApproval?: () => boolean
   owner?: {
     clientSessionId: string
     rootRunId: string
@@ -1559,10 +1567,12 @@ export async function runTerminalCommand({
       const dirtyBefore = await observeDirty('terminal.safety.dirty-before')
       if (requestedSignal?.aborted) return refused(dirtyObservationRefusal ?? refusalForSignal(requestedSignal))
       if (dirtyObservationRefusal && (dirtyObservationCleanupFailed || dirtyObservationRefusal.reason === 'cancelled' || dirtyObservationRefusal.reason === 'deadline-exhausted')) return refused(dirtyObservationRefusal)
+      if (workspaceService && workspaceServiceApproval && !workspaceServiceApproval())
+        return refused(executionRefusal('denied', 'The local named-service approval was withdrawn.'))
       let job
       try {
         job = startBackgroundJob({
-          command, cwd: containedCwd, owner,
+          command, cwd: containedCwd, owner, workspaceSessionId, workspaceService,
           projectRoot: effectiveProjectRoot,
           dirtyBeforePaths: dirtyBefore ? [...dirtyBefore] : undefined,
           admittedLaunch: admitted.value,

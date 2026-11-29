@@ -24,6 +24,27 @@ function exitImageModeIfActive(): void {
   }
 }
 
+// A new file read is a new capture, not an update of the old image bytes.
+function stagePendingImage(
+  image: PendingImageAttachment,
+  replacePlaceholder?: string,
+): void {
+  const previousPath = replacePlaceholder ?? image.path
+  useChatStore.setState((state) => {
+    const index = state.pendingAttachments.findIndex(
+      (att) => att.kind === 'image' && att.path === previousPath,
+    )
+    if (index === -1) {
+      // A clipboard callback must not resurrect a removed placeholder.
+      if (replacePlaceholder !== undefined) return state
+      return { pendingAttachments: [...state.pendingAttachments, image] }
+    }
+    const pendingAttachments = [...state.pendingAttachments]
+    pendingAttachments[index] = image
+    return { pendingAttachments }
+  })
+}
+
 /**
  * Process an image file and add it to the pending images state.
  * This handles compression/resizing and caches the result so we don't
@@ -36,48 +57,19 @@ export async function addPendingImageFromFile(
   cwd: string,
   replacePlaceholder?: string,
 ): Promise<{ success: boolean; error?: string }> {
-  const filename = path.basename(imagePath)
   const id = crypto.randomUUID()
-
-  if (replacePlaceholder) {
-    // Replace existing placeholder with actual image info (still processing)
-    useChatStore.setState((state) => ({
-      pendingAttachments: state.pendingAttachments.map((att) =>
-        att.kind === 'image' && att.path === replacePlaceholder
-          ? {
-              ...att,
-              id,
-              path: imagePath,
-              filename,
-              sourcePath: imagePath,
-              sourceRoot: cwd,
-            }
-          : att,
-      ),
-    }))
-  } else {
-    const nextImage: PendingImageAttachment = {
+  stagePendingImage(
+    {
       kind: 'image',
       id,
       path: imagePath,
       sourcePath: imagePath,
       sourceRoot: cwd,
-      filename,
+      filename: path.basename(imagePath),
       status: 'processing',
-    }
-    useChatStore.setState((state) => ({
-      pendingAttachments: state.pendingAttachments.some(
-        (attachment) =>
-          attachment.kind === 'image' && attachment.path === imagePath,
-      )
-        ? state.pendingAttachments.map((attachment) =>
-            attachment.kind === 'image' && attachment.path === imagePath
-              ? { ...attachment, ...nextImage }
-              : attachment,
-          )
-        : [...state.pendingAttachments, nextImage],
-    }))
-  }
+    },
+    replacePlaceholder,
+  )
 
   // Process the image in background
   const result = await processImageFile(imagePath, cwd).catch(
@@ -99,22 +91,23 @@ export async function addPendingImageFromFile(
     }
   }
 
+  const imagePart = result.success ? result.imagePart : undefined
   // Update the pending image with processed data
   useChatStore.setState((state) => ({
     pendingAttachments: state.pendingAttachments.map((att) => {
       if (att.kind !== 'image' || att.id !== id) return att
 
-      if (result.success && result.imagePart) {
+      if (imagePart) {
         return {
           ...att,
           status: 'ready' as const,
-          size: result.imagePart.size,
-          width: result.imagePart.width,
-          height: result.imagePart.height,
+          size: imagePart.size,
+          width: imagePart.width,
+          height: imagePart.height,
           note: result.wasCompressed ? 'compressed' : undefined,
           processedImage: {
-            base64: result.imagePart.image,
-            mediaType: result.imagePart.mediaType,
+            base64: imagePart.image,
+            mediaType: imagePart.mediaType,
           },
         }
       }
@@ -128,12 +121,11 @@ export async function addPendingImageFromFile(
   }))
 
   // Exit image mode after successfully processing an image
-  if (result.success) {
+  if (imagePart) {
     exitImageModeIfActive()
+    return { success: true }
   }
-  return result.success
-    ? { success: true }
-    : { success: false, error: result.error ?? 'Failed to process image' }
+  return { success: false, error: result.error ?? 'Failed to process image' }
 }
 
 /**
@@ -189,12 +181,12 @@ export function addPendingImageWithError(
   imagePath: string,
   note: string,
 ): void {
-  const filename = path.basename(imagePath)
-  useChatStore.getState().addPendingImage({
+  stagePendingImage({
+    kind: 'image',
     id: crypto.randomUUID(),
     path: imagePath,
     sourcePath: imagePath,
-    filename,
+    filename: path.basename(imagePath),
     status: 'error',
     note,
   })
@@ -627,7 +619,27 @@ export function getPendingAttachmentId(attachment: PendingAttachment): string {
     : attachment.id
 }
 
-/** Retry reads a fresh source snapshot; failures preserve previously captured content. */
+// Retry UIs replace the row, but a queued admission can still hold its old
+// ready object. Track a revision by capture identity, not by path or queue ID.
+const imageRetryRevisions = new WeakMap<
+  PendingImageAttachment,
+  { signal?: AbortSignal; cancelled: boolean }
+>()
+
+export function captureImageReadiness(
+  image: PendingImageAttachment,
+): () => boolean {
+  const retry = imageRetryRevisions.get(image)
+  const ready =
+    image.status === 'ready' &&
+    (!retry || retry.cancelled || retry.signal?.aborted === true)
+  return () =>
+    ready &&
+    image.status === 'ready' &&
+    imageRetryRevisions.get(image) === retry
+}
+
+/** Retry reads a fresh snapshot. Failed captures are retained for inspection, not sending. */
 export async function retryPendingAttachment(
   attachment: PendingAttachment,
   cwd: string,
@@ -636,6 +648,10 @@ export async function retryPendingAttachment(
 ): Promise<PendingAttachment> {
   if (attachment.kind === 'text') return attachment
   signal?.throwIfAborted()
+  const retry =
+    attachment.kind === 'image' ? { signal, cancelled: false } : undefined
+  if (attachment.kind === 'image' && retry)
+    imageRetryRevisions.set(attachment, retry)
   const sourcePath = attachment.sourcePath ?? attachment.path
   const sourceRoot = attachment.sourceRoot ?? cwd
   try {
@@ -688,6 +704,13 @@ export async function retryPendingAttachment(
       ...attachment,
       status: 'error',
       note: `Retry failed: ${error instanceof Error ? error.message : String(error)} · previous capture retained`,
+    }
+  } finally {
+    if (retry) {
+      // Explicit cancellation may restore the old row, but an admission that
+      // began before this revision still cannot commit it.
+      retry.cancelled = signal?.aborted === true
+      retry.signal = undefined
     }
   }
 }

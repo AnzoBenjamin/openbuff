@@ -758,6 +758,8 @@ export type AgentTemplateType =
 export type SessionState = {
   fileContext: ProjectFileContext
   mainAgentState: AgentState
+  /** Opaque conversation-local affinity seed, never a credential or policy grant. */
+  promptCacheSessionId?: string
   /** Durable root-shared provider-request admission authority for interrupted resume. */
   requestAdmission?: RequestAdmissionReference
 }

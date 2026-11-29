@@ -257,7 +257,10 @@ export function createSupervisedExecutionScope(p: {
   registerExecutionActor: RegisterExecutionActor
   onExecutionActionStart: OnExecutionActionStart
   onNativeToolObservation?: AgentRuntimeDeps['onNativeToolObservation']
+  resolveRunOutcome?: AgentRuntimeDeps['resolveRunOutcome']
   synchronizeWorkspace?: AgentRuntimeDeps['synchronizeWorkspace']
+  receiveRunSteering?: AgentRuntimeDeps['receiveRunSteering']
+  agentMailbox?: AgentRuntimeDeps['agentMailbox']
   prepareRepositoryContext?: AgentRuntimeDeps['prepareRepositoryContext']
   resolveMemoryAuthority?: AgentRuntimeDeps['resolveMemoryAuthority']
   readContextArchiveBodyPage?: AgentRuntimeDeps['readContextArchiveBodyPage']
@@ -655,6 +658,44 @@ export function createSupervisedExecutionScope(p: {
       signal,
     })
   }
+  const handleMailbox = p.agentMailbox
+  const agentMailbox: AgentRuntimeDeps['agentMailbox'] = handleMailbox
+    ? (request) => {
+        const actor = request.op === 'closed' ? requireCompletedActor(request.actor) : requireActor(request.actor)
+        if (request.op === 'ack' && (!Array.isArray(request.ids) || request.ids.length > 12 || request.ids.some((id) => typeof id !== 'string' || id.length > 160)))
+          throw new Error('Invalid mailbox acknowledgement')
+        if (request.op === 'tool') {
+          if (typeof request.actionId !== 'string' || !request.actionId || request.actionId.length > 256) throw new Error('Invalid mailbox action identity')
+          return handleMailbox({ ...request, actor, signal: actors.get(actor.runId)?.context.execution.signal })
+        }
+        if (request.op === 'await-owned') {
+          return handleMailbox({ ...request, actor, signal: actors.get(actor.runId)?.context.execution.signal })
+        }
+        return handleMailbox({ ...request, actor })
+      }
+    : undefined
+  const handleSteering = p.receiveRunSteering
+  const receiveRunSteering: AgentRuntimeDeps['receiveRunSteering'] = handleSteering
+    ? (request) => {
+        if (request.kind === 'closed') {
+          return handleSteering({
+            kind: 'closed',
+            actor: requireCompletedActor(request.actor),
+          })
+        }
+        const actor = requireActor(request.actor)
+        if (request.kind === 'take') return handleSteering({ kind: 'take', actor })
+        if (
+          (request.kind !== 'authorize' && request.kind !== 'applied') ||
+          !Array.isArray(request.ids) ||
+          request.ids.length > 8 ||
+          request.ids.some((id) => typeof id !== 'string' || id.length !== 36)
+        ) {
+          throw new Error('Invalid supervised steering acknowledgement')
+        }
+        return handleSteering({ kind: request.kind, actor, ids: request.ids })
+      }
+    : undefined
   const synchronizeWorkspace: AgentRuntimeDeps['synchronizeWorkspace'] = (
     actor,
   ) => p.synchronizeWorkspace?.(requireActor(actor))
@@ -728,10 +769,21 @@ export function createSupervisedExecutionScope(p: {
     (actor) =>
       p.getPlaybookValidationEvidence?.(requireActor(actor)) ??
       Promise.resolve(undefined)
+  const resolveRunOutcome: AgentRuntimeDeps['resolveRunOutcome'] =
+    p.resolveRunOutcome
+      ? (input) => {
+          const owned = actors.get(input.runId)
+          if (!owned) throw new Error('Unregistered supervised outcome actor')
+          return p.resolveRunOutcome!({ ...input, ancestorRunIds: owned.ancestors })
+        }
+      : undefined
   return {
     startAgentRun,
+    resolveRunOutcome,
     onExecutionActionStart,
     synchronizeWorkspace,
+    receiveRunSteering,
+    agentMailbox,
     requestToolCall,
     requestMcpToolData,
     requestFiles,
@@ -753,6 +805,7 @@ export function getAgentRuntimeImpl(
     apiKey: string
     hostServices?: RunHostServices
     requestAdmissionStore?: RequestAdmissionStore
+    promptCacheSessionId?: string
     spendingPolicy?: SpendingPolicy
     requestAdmissionAuthorityId?: string
     supervisedExecutionForRequest?: (
@@ -768,6 +821,7 @@ export function getAgentRuntimeImpl(
     ) => ExecutionAdapterContext
     registerExecutionActor?: RegisterExecutionActor
     // SDK host-only binding for an already selected replayable-read recipe.
+    pinnedWorkerRoot?: Readonly<{ runId: string; owns(): boolean }>
     bindReadPlanRoot?: (input: { agentId: string; userInputId: string | undefined; allocateRunId(): Promise<string | undefined> }) => Promise<string>
     onExecutionActionStart?: OnExecutionActionStart
     clientEnv?: ClientEnv
@@ -785,6 +839,9 @@ export function getAgentRuntimeImpl(
     | 'resolveRunOutcome'
     | 'readPlanStepOffset'
     | 'synchronizeWorkspace'
+    | 'receiveRunSteering'
+    | 'agentMailbox'
+    | 'backgroundAgentLifecycle'
     | 'authorizeToolRead'
     | 'playbookGateMode'
     | 'prepareRepositoryContext'
@@ -836,12 +893,17 @@ export function getAgentRuntimeImpl(
     return
   }
   const baseLlmDeps = params.hostServices?.llm
-  const llmDeps =
-    baseLlmDeps && params.requestAdmissionStore
-      ? { ...baseLlmDeps, requestAdmission: params.requestAdmissionStore }
-      : baseLlmDeps
-  const withAdmission = <T extends Record<string, unknown>>(p: T): T =>
-    ({
+  const llmDeps = baseLlmDeps
+    ? {
+        ...baseLlmDeps,
+        requestAdmission: params.requestAdmissionStore ?? baseLlmDeps.requestAdmission,
+        promptCacheSessionId: params.promptCacheSessionId,
+      }
+    : baseLlmDeps
+  const withAdmission = <T extends Record<string, unknown>>(p: T): T => {
+    if (params.pinnedWorkerRoot && !params.pinnedWorkerRoot.owns())
+      throw new Error('Workspace worker no longer owns its admission.')
+    return {
       ...p,
       ...(params.spendingPolicy
         ? { spendingPolicy: params.spendingPolicy }
@@ -851,7 +913,8 @@ export function getAgentRuntimeImpl(
             requestAdmissionAuthorityId: params.requestAdmissionAuthorityId,
           }
         : {}),
-    }) as T
+    } as T
+  }
   const boundStream: typeof promptAiSdkStream = (p) =>
     promptAiSdkStream(withAdmission(p), llmDeps)
   const boundPlain: typeof promptAiSdk = (p) =>
@@ -964,9 +1027,11 @@ export function getAgentRuntimeImpl(
     ) {
       throw new Error('Root actor cannot adopt a child spawning identity')
     }
-    const runId = ancestorRunIds.length === 0 && params.bindReadPlanRoot
+    if (params.pinnedWorkerRoot && (ancestorRunIds.length !== 0 || !params.pinnedWorkerRoot.owns()))
+      throw new Error('Workspace worker ownership is unavailable.')
+    const runId = params.pinnedWorkerRoot?.runId ?? (ancestorRunIds.length === 0 && params.bindReadPlanRoot
       ? await params.bindReadPlanRoot({ agentId, userInputId: runtimeInput.userInputId, allocateRunId: async () => (await localStartAgentRun(input)) ?? undefined })
-      : await localStartAgentRun(input)
+      : await localStartAgentRun(input))
     if (runId) {
       executionSignal?.throwIfAborted()
       executionContext?.signal?.throwIfAborted()
@@ -1144,7 +1209,10 @@ export function getAgentRuntimeImpl(
                       onExecutionActionStart: params.onExecutionActionStart!,
                       registerExecutionActor: params.registerExecutionActor!,
                       onNativeToolObservation: params.onNativeToolObservation,
+                      resolveRunOutcome: params.resolveRunOutcome,
                       synchronizeWorkspace: params.synchronizeWorkspace,
+                      receiveRunSteering: params.receiveRunSteering,
+                      agentMailbox: params.agentMailbox,
                       prepareRepositoryContext: params.prepareRepositoryContext,
                       resolveMemoryAuthority: params.resolveMemoryAuthority,
                       readContextArchiveBodyPage:
@@ -1186,6 +1254,8 @@ export function getAgentRuntimeImpl(
                     onNativeToolObservation:
                       executionScope?.onNativeToolObservation,
                     synchronizeWorkspace: executionScope?.synchronizeWorkspace,
+                    receiveRunSteering: executionScope?.receiveRunSteering,
+                    agentMailbox: executionScope?.agentMailbox,
                     authorizeToolRead:
                       executionScope?.authorizeToolRead ??
                       params.authorizeToolRead,
@@ -1220,6 +1290,7 @@ export function getAgentRuntimeImpl(
                       },
                     } : {}),
                     finishAgentRun: localFinishAgentRun,
+                    resolveRunOutcome: executionScope?.resolveRunOutcome,
                     addAgentStep: localAddAgentStep,
                     fetchAgentFromDatabase: localFetchAgentFromDatabase,
                     consumeCreditsWithFallback: localConsumeCreditsWithFallback,
@@ -1270,6 +1341,9 @@ export function getAgentRuntimeImpl(
         params.hostServices?.provider.snapshot.inputs.environment ?? clientEnv,
       ),
     prepareRepositoryContext: params.prepareRepositoryContext,
+    receiveRunSteering: params.receiveRunSteering,
+    agentMailbox: params.agentMailbox,
+    backgroundAgentLifecycle: params.backgroundAgentLifecycle,
     resolveMemoryAuthority: params.resolveMemoryAuthority,
     readContextArchiveBodyPage: params.readContextArchiveBodyPage,
     searchContextArchive: params.searchContextArchive,

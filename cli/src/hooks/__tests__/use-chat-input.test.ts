@@ -116,7 +116,7 @@ describe('useChatInput', () => {
     expect(result.current.inputWidth).toBe(63)
   })
 
-  test('hides toggle width when isCompactHeight is true', () => {
+  test('uses the borderless width without reserving toggle columns at compact heights', () => {
     // isCompactHeight exercises the same estimatedToggleWidth=0 branch as
     // bash mode (inputMode !== 'default'), without needing store mutation
     // which is invisible during SSR via useSyncExternalStore.
@@ -127,8 +127,8 @@ describe('useChatInput', () => {
       isCompactHeight: true,
     })
 
-    // Toggle width = 0, so inputWidth = 80 - 2 = 78
-    expect(result.current.inputWidth).toBe(78)
+    // Compact mode has no border, so separatorWidth already excludes all padding.
+    expect(result.current.inputWidth).toBe(80)
   })
 
   test('hides toggle width when isNarrowWidth is true', () => {
@@ -155,7 +155,7 @@ describe('useChatInput', () => {
       modeWidthAdjustment: 4,
     })
 
-    expect(result.current.inputWidth).toBe(80 - 2 - 4)
+    expect(result.current.inputWidth).toBe(80 - 4)
   })
 
   test('clamps inputWidth to at least 1 for tiny separators', () => {

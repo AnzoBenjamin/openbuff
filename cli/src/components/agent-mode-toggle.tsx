@@ -15,6 +15,8 @@ export const OPEN_DELAY_MS = 0 // Delay before expanding on hover
 export const CLOSE_DELAY_MS = 250 // Delay before collapsing when mouse leaves
 export const REOPEN_SUPPRESS_MS = 250 // Time to block reopening after explicit close (prevents flicker)
 
+const COLLAPSED_HEIGHT = 1
+
 export const agentModeLabel = (mode: AgentMode): string => {
   return {
     DEFAULT: 'Default',
@@ -285,7 +287,7 @@ export const AgentModeToggle = ({
   return (
     <box
       width={stringWidth(`${label} ▾`) + 4}
-      height={3}
+      height={COLLAPSED_HEIGHT}
       flexShrink={0}
       justifyContent="center"
       overflow="visible"
@@ -296,7 +298,8 @@ export const AgentModeToggle = ({
         <box
           position="absolute"
           right={0}
-          bottom={5}
+          // Clear the control itself, the composer border, and one empty row.
+          bottom={COLLAPSED_HEIGHT + 2}
           zIndex={20}
           width={
             Math.max(...AGENT_MODES.map((value) => stringWidth(value))) + 6

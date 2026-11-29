@@ -34,7 +34,7 @@ cd your-project
 openbuff
 ```
 
-Configure a provider: inside the TUI run `/setup <preset>` (e.g. `/setup openai`) for a quick preset, or declare providers and model routing in `openbuff.json`. Then export the API key env var named by your provider's `apiKeyEnv` (e.g. `export OPENAI_API_KEY="..."`) and tell Openbuff what you want.
+Configure a provider: inside the TUI run `/setup` (or press **F9**) to choose a provider, model, and save scope. Choose **Global** to use it across projects. Export the API key variable named by the provider (e.g. `OPENAI_API_KEY`), or connect Codex with OAuth. In a shell, `openbuff provider doctor` checks what's active without a network request.
 
 The full walkthrough — install → provider config → model routing → verification — is in [Getting Started](./docs/getting-started.md).
 
@@ -156,7 +156,7 @@ Inside the CLI:
 /provider connect codex
 /models             # open the model routing picker
 /models configure   # interactive model routing wizard
-/models set editor-proposal 2 opencode-go/glm-5.1
+/provider account set openai work OPENAI_WORK_KEY
 ```
 
 From the shell:

@@ -143,6 +143,8 @@ export const BRIDGE_METHODS = [
   'onNativeToolObservation',
   'synchronizeWorkspace',
   'prepareRepositoryContext',
+  'receiveRunSteering',
+  'agentMailbox',
   'resolveMemoryAuthority',
   'readContextArchiveBodyPage',
   'searchContextArchive',
@@ -158,6 +160,7 @@ export const BRIDGE_METHODS = [
   'fetch',
   'startAgentRun',
   'appendRunJournal',
+  'resolveRunOutcome',
   'finishAgentRun',
   'addAgentStep',
   'fetchAgentFromDatabase',
@@ -255,7 +258,7 @@ export type BridgeSuccess = {
 export type BridgeFailure = {
   id: string
   ok: false
-  error: { message: string; code?: string }
+  error: { message: string; code?: string } & StreamRouteUpdate
 }
 
 export type BridgeReply = BridgeSuccess | BridgeFailure
@@ -430,7 +433,45 @@ export type PromptAiSdkStreamStartResult = {
  * prompt param type aliases below). OPTIONAL so partial handler tables keep
  * the exact old reply shape.
  */
-export type PromptAiSdkStreamNextResult =
+export type StreamRouteUpdate = {
+  /** `null` clears a previous seed; omitted means not reported. */
+  resolvedContextWindowTokens?: number | null
+  /** Only bounded capability facts, never raw route or provider config. */
+  resolvedModelRoute?: Parameters<NonNullable<PromptAiSdkStreamParams['onModelRouteResolved']>>[0]
+}
+
+export class BridgedStreamRouteError extends Error {
+  readonly code?: string
+
+  constructor(error: unknown, readonly routeUpdate: StreamRouteUpdate) {
+    super(error instanceof Error ? error.message : String(error), { cause: error })
+    if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+      this.code = error.code
+    }
+  }
+}
+
+export function projectStreamRouteUpdate(value: unknown): StreamRouteUpdate {
+  if (!value || typeof value !== 'object') return {}
+  const { resolvedContextWindowTokens: window, resolvedModelRoute: route } = value as StreamRouteUpdate
+  const positive = (n: unknown): n is number =>
+    typeof n === 'number' && Number.isSafeInteger(n) && n > 0
+  return {
+    ...(window === null || positive(window) ? { resolvedContextWindowTokens: window } : {}),
+    ...(route && typeof route === 'object' && !Array.isArray(route) ? {
+      resolvedModelRoute: {
+        ...(positive(route.contextWindowTokens) ? { contextWindowTokens: route.contextWindowTokens } : {}),
+        ...(positive(route.maxOutputTokens) ? { maxOutputTokens: route.maxOutputTokens } : {}),
+        ...(typeof route.supportsTools === 'boolean' ? { supportsTools: route.supportsTools } : {}),
+        ...(typeof route.supportsVision === 'boolean' ? { supportsVision: route.supportsVision } : {}),
+        ...(typeof route.supportsStructuredOutput === 'boolean' ? { supportsStructuredOutput: route.supportsStructuredOutput } : {}),
+        ...(route.reasoningReplay === 'required' || route.reasoningReplay === 'none' ? { reasoningReplay: route.reasoningReplay } : {}),
+      },
+    } : {}),
+  }
+}
+
+export type PromptAiSdkStreamNextResult = StreamRouteUpdate & (
   | { done: false; chunk: StreamChunk }
   | {
       done: true
@@ -460,6 +501,7 @@ export type PromptAiSdkStreamNextResult =
        */
       cacheDebugUsage?: CacheDebugUsageData
     }
+)
 
 /**
  * PromptResult-styled failure returned for a SINGLE incremental-stream chunk
@@ -776,7 +818,7 @@ export type TelemetryCaptors = {
 }
 
 /** Wire result of the bridged `promptAiSdkStream` (streaming limitation). */
-export type BridgedPromptStreamResult = {
+export type BridgedPromptStreamResult = StreamRouteUpdate & {
   chunks: StreamChunk[]
   result: PromptResult<string | null>
   /**

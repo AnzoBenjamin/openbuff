@@ -1,5 +1,12 @@
-import { extractImagePaths, processImageFile } from './image-handler'
+import path from 'node:path'
+
+import {
+  extractImagePaths,
+  processImageFile,
+  resolveFilePath,
+} from './image-handler'
 import { logger } from './logger'
+import { captureImageReadiness } from './pending-attachments'
 
 import type { PendingImageAttachment } from '../types/store'
 import type { MessageContent } from '@openbuff/sdk'
@@ -34,82 +41,66 @@ export const processImagesForMessage = async (params: {
     log = logger,
   } = params
 
-  const attachments = pendingImages.map((img) => ({
-    path: img.path,
-    filename: img.filename,
-    size: img.size,
-  }))
+  const validImageParts: Array<
+    ProcessedImagePart & { filename: string; isCurrent?: () => boolean }
+  > = []
+  const pendingPaths = new Set(pendingImages.map((img) => img.path))
+  const pendingSourcePaths = new Set<string>()
 
-  const validImageParts: ProcessedImagePart[] = []
-
-  // First, use pre-processed data from pendingImages (already processed when attached)
-  // This avoids re-reading from disk, which can fail if the path is relative to a different cwd
-  const pendingImagePaths = new Set<string>()
   for (const img of pendingImages) {
-    pendingImagePaths.add(img.path)
+    const source = img.sourcePath ?? img.path
+    const root = img.sourceRoot ?? projectRoot
+    // Even failed/processing rows own their path. An inline spelling of the
+    // same file must not silently bypass the retry.
+    pendingSourcePaths.add(path.normalize(resolveFilePath(source, root)))
+    const isCurrent = captureImageReadiness(img)
+    if (!isCurrent()) continue
 
     if (img.processedImage) {
-      // Use the already-processed image data
       validImageParts.push({
         type: 'image',
         image: img.processedImage.base64,
         mediaType: img.processedImage.mediaType,
         filename: img.filename,
         size: img.size,
-        width: img.width,
-        height: img.height,
         path: img.path,
+        isCurrent,
       })
-    } else if (img.status === 'ready') {
-      // Backwards compatibility: if processedImage is missing but status is ready,
-      // try to process from disk (shouldn't happen in normal flow)
+    } else {
+      // Legacy ready rows may not have cached data. Read only their source.
       log.warn(
         { imagePath: img.path },
         'Pending image marked ready but missing processedImage data, re-processing from disk',
       )
-      const result = await processor(img.path, projectRoot)
+      const result = await processor(source, root)
       if (result.success && result.imagePart) {
         validImageParts.push({
-          type: 'image',
-          image: result.imagePart.image,
-          mediaType: result.imagePart.mediaType,
-          filename: result.imagePart.filename,
-          size: result.imagePart.size,
-          width: result.imagePart.width,
-          height: result.imagePart.height,
+          ...result.imagePart,
+          filename: img.filename,
           path: img.path,
+          isCurrent,
         })
-      } else if (!result.success) {
+      } else {
         log.warn(
           { imagePath: img.path, error: result.error },
           'Failed to process pending image from disk',
         )
       }
     }
-    // Skip images with status 'processing' or 'error' - they shouldn't be sent
   }
 
-  // Then, process any inline image paths from the message content that aren't already in pendingImages
-  const detectedImagePaths = extractImagePaths(content)
-  for (const imagePath of detectedImagePaths) {
-    // Skip if this path is already handled by pendingImages
-    if (pendingImagePaths.has(imagePath)) {
-      continue
-    }
+  for (const imagePath of extractImagePaths(content)) {
+    const source = path.normalize(resolveFilePath(imagePath, projectRoot))
+    if (pendingPaths.has(imagePath) || pendingSourcePaths.has(source)) continue
 
     const result = await processor(imagePath, projectRoot)
     if (result.success && result.imagePart) {
       validImageParts.push({
-        type: 'image',
-        image: result.imagePart.image,
-        mediaType: result.imagePart.mediaType,
-        filename: result.imagePart.filename,
-        size: result.imagePart.size,
-        width: result.imagePart.width,
-        height: result.imagePart.height,
+        ...result.imagePart,
+        filename: result.imagePart.filename ?? path.basename(source),
         path: imagePath,
       })
-    } else if (!result.success) {
+    } else {
       log.warn(
         { imagePath, error: result.error },
         'Failed to process inline image path for SDK',
@@ -117,17 +108,23 @@ export const processImagesForMessage = async (params: {
     }
   }
 
-  let messageContent: MessageContent[] | undefined
-  if (validImageParts.length > 0) {
-    messageContent = validImageParts.map((img) => ({
-      type: 'image',
-      image: img.image,
-      mediaType: img.mediaType,
-    }))
-  }
-
+  // An image retry may have started while another path was being read. Both
+  // transcript labels and SDK media are projections of the same eligible list.
+  const images = validImageParts.filter(
+    ({ isCurrent }) => isCurrent?.() !== false,
+  )
   return {
-    attachments,
-    messageContent,
+    attachments: images.map(({ path, filename, size }) => ({
+      path,
+      filename,
+      size,
+    })),
+    messageContent: images.length
+      ? images.map(({ image, mediaType }) => ({
+          type: 'image',
+          image,
+          mediaType,
+        }))
+      : undefined,
   }
 }

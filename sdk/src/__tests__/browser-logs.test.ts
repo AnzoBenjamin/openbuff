@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { z } from 'zod/v4'
 import { executionFixture } from '../../../common/src/mcp/__tests__/execution-fixture'
 
@@ -37,11 +39,28 @@ import {
   rollbackBrowserSpawn,
   shareInFlightBrowserSpawn,
   stopBrowserSession,
+  summarizeDiagnosticStep,
   sweepDeferredBrowserUserDataDirs,
   translateFramePoint,
   waitForEvent,
   writePngChunk,
 } from '../tools/browser-logs'
+import type { CdpPipeMessage } from '../tools/cdp-pipe-transport'
+
+describe('diagnostic observations', () => {
+  test('reports observed conditions rather than echoing them as success', () => {
+    const step = { action: { type: 'snapshot' as const }, expectedLogs: ['ready'], noJsErrors: true, noNetworkErrors: true }
+    const observed = {
+      success: true,
+      logs: [{ type: 'info' as const, message: 'page ready', source: 'browser' as const, timestamp: 0 }],
+      networkEvents: [],
+    }
+    expect(summarizeDiagnosticStep(step, observed).passed).toBe(true)
+    expect(summarizeDiagnosticStep(step, { ...observed, networkEvents: [{ url: 'https://example.com', method: 'GET', timestamp: 0, status: 404 }] }).passed).toBe(false)
+    expect(summarizeDiagnosticStep({ ...step, customCondition: 'return true' }, observed).passed).toBe(false)
+    expect(summarizeDiagnosticStep(step, { ...observed, networkEvents: undefined }).passed).toBe(false)
+  })
+})
 
 describe('browser_logs', () => {
   test('isolates session keys by root run and owning agent', () => {
@@ -1218,6 +1237,258 @@ describe('detectPipeSupport concurrent probe dedup', () => {
     await expect(first).resolves.toBe(false)
     await expect(second).resolves.toBe(false)
     expect(spawnCalls()).toBe(1)
+  })
+})
+
+describe('legacy CDP navigation', () => {
+  const url = 'https://fixture.invalid/next'
+  const frameId = 'main-frame'
+  const loaderId = 'next-loader'
+  const sessionId = 'navigation-session'
+  const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
+  let close: (() => Promise<void>) | undefined
+
+  afterEach(async () => {
+    await close?.()
+    close = undefined
+    __resetPipeSupportProbeCacheForTest()
+  })
+
+  function makeBrowser(handleCommand: (command: CdpPipeMessage) => unknown) {
+    const fixture = executionFixture()
+    const methods: string[] = []
+    const pageInfo = { url, title: 'ready' }
+    const replies: Record<string, unknown> = {
+      'Target.getTargets': { targetInfos: [{ type: 'page', targetId: 'page-target' }] },
+      'Target.attachToTarget': { sessionId },
+      'Page.getFrameTree': { frameTree: { frame: { id: frameId, loaderId: 'old-loader' } } },
+      'Runtime.evaluate': { result: { value: pageInfo } },
+    }
+    let send: (message: CdpPipeMessage) => void
+    const spawn = () => {
+      const output = new PassThrough()
+      const reply = (message: CdpPipeMessage) => {
+        output.write(JSON.stringify(message) + '\0')
+      }
+      send = reply
+      const input = new Writable({
+        write(chunk, _encoding, done) {
+          const command: CdpPipeMessage & { method: string } = JSON.parse(
+            chunk.toString().slice(0, -1),
+          )
+          methods.push(command.method)
+          const result = handleCommand(command) ?? replies[command.method] ?? {}
+          reply({ id: command.id, result })
+          done()
+        },
+      })
+      const child = Object.assign(new EventEmitter(), {
+        pid: 12345,
+        exitCode: null as number | null,
+        stdio: [null, null, null, input, output],
+        kill() {
+          if (child.exitCode === null) {
+            child.exitCode = 0
+            input.end()
+            output.end()
+            child.emit('exit', 0)
+            child.emit('close', 0)
+          }
+          return true
+        },
+      })
+      queueMicrotask(() => child.emit('spawn'))
+      return child as unknown as ChildProcess
+    }
+    const run = async (action: BrowserAction, signal?: AbortSignal) => {
+      const output = await browserLogs(action, 'navigation-test', {
+        ...fixture.context(signal),
+        resources: fixture.resources,
+        executablePath: '/usr/bin/fake-chrome',
+        sandboxArgs: [],
+        spawn,
+      })
+      return output.find((item) => item.type === 'json')?.value
+    }
+    close = async () => {
+      try {
+        await run({ type: 'stop' })
+      } finally {
+        fixture.close()
+      }
+    }
+    return {
+      run,
+      methods,
+      lifecycle: (name: string, loader = loaderId, frame = frameId) =>
+        send({
+          method: 'Page.lifecycleEvent',
+          sessionId,
+          params: { name, loaderId: loader, frameId: frame },
+        }),
+      restoreFromCache: () =>
+        send({
+          method: 'Page.frameNavigated',
+          sessionId,
+          params: { type: 'BackForwardCacheRestore', frame: { id: frameId } },
+        }),
+      sameDocument: (frame = frameId) => {
+        const fragmentUrl = `${url}#anchor`
+        if (frame === frameId) pageInfo.url = fragmentUrl
+        send({
+          method: 'Page.navigatedWithinDocument',
+          sessionId,
+          params: { frameId: frame, url: fragmentUrl },
+        })
+      },
+    }
+  }
+
+  test.each([
+    ['net::ERR_CONNECTION_REFUSED', { errorText: 'net::ERR_CONNECTION_REFUSED' }],
+    ['download', { isDownload: true, errorText: 'net::ERR_ABORTED' }],
+  ] as const)(
+    'reports %s instead of a successful navigation',
+    async (error, result) => {
+      const browser = makeBrowser(({ method }) =>
+        method === 'Page.navigate' ? { frameId, loaderId, ...result } : undefined,
+      )
+      expect(await browser.run({ type: 'navigate', url, timeout: 50 })).toMatchObject({
+        action: 'navigate',
+        success: false,
+        error: expect.stringContaining(error),
+      })
+      expect(browser.methods).not.toContain('Runtime.evaluate')
+    },
+  )
+
+  test.each(['start', 'navigate'] as const)(
+    '%s accepts DOM readiness before the navigation reply',
+    async (type) => {
+      const browser = makeBrowser(({ method }) => {
+        if (method !== 'Page.navigate') return
+        browser.lifecycle('DOMContentLoaded') // cached document: event before command ACK
+        return { frameId, loaderId }
+      })
+      expect(await browser.run({ type, url, timeout: 500 })).toMatchObject({
+        success: true,
+        title: 'ready',
+      })
+      expect(browser.methods).toContain('Page.setLifecycleEventsEnabled')
+    },
+  )
+
+  test.each([
+    ['load', 'DOMContentLoaded', 'load'],
+    ['networkidle0', 'load', 'networkIdle'],
+  ] as const)(
+    '%s waits for the requested milestone on the matching loader and frame',
+    async (waitUntil, earlier, milestone) => {
+      const sent = Promise.withResolvers<void>()
+      const browser = makeBrowser(({ method }) => {
+        if (method !== 'Page.navigate') return
+        sent.resolve()
+        return { frameId, loaderId }
+      })
+      const pending = browser.run({ type: 'navigate', url, waitUntil, timeout: 500 })
+      await sent.promise
+      browser.lifecycle(earlier)
+      browser.lifecycle(milestone, 'old-loader')
+      browser.lifecycle(milestone, loaderId, 'iframe')
+      await nextTurn()
+      expect(browser.methods).not.toContain('Runtime.evaluate')
+      browser.lifecycle(milestone)
+      expect(await pending).toMatchObject({ success: true, title: 'ready' })
+    },
+  )
+
+  test('same-document navigation waits for the fragment change, not a new document load', async () => {
+    const sent = Promise.withResolvers<void>()
+    const browser = makeBrowser(({ method }) => {
+      if (method !== 'Page.navigate') return
+      sent.resolve()
+      return { frameId }
+    })
+    const pending = browser.run({
+      type: 'navigate',
+      url: `${url}#anchor`,
+      timeout: 500,
+    })
+    await sent.promise
+    browser.lifecycle('DOMContentLoaded')
+    browser.sameDocument('iframe')
+    await nextTurn()
+    expect(browser.methods).not.toContain('Runtime.evaluate')
+    browser.sameDocument()
+    expect(await pending).toMatchObject({ success: true, url: `${url}#anchor` })
+  })
+
+  test.each(['new document', 'same document', 'back/forward cache restore'])(
+    'click observes a %s navigation before the mouse release reply',
+    async (kind) => {
+      const browser = makeBrowser(({ method, params }) => {
+        if (method !== 'Input.dispatchMouseEvent' || params?.type !== 'mouseReleased') return
+        if (kind === 'new document') browser.lifecycle('load')
+        else if (kind === 'same document') browser.sameDocument()
+        else browser.restoreFromCache()
+      })
+      expect(
+        await browser.run({
+          type: 'click',
+          x: 10,
+          y: 20,
+          waitForNavigation: true,
+          timeout: 500,
+        }),
+      ).toMatchObject({
+        success: true,
+        url: kind === 'same document' ? `${url}#anchor` : url,
+        result: { clicked: { x: 10, y: 20 } },
+      })
+      expect(browser.methods).toContain('Page.getFrameTree')
+    },
+  )
+
+  test.each([
+    { type: 'navigate', url, waitUntil: 'load', timeout: 30 },
+    { type: 'click', x: 10, y: 20, waitForNavigation: true, timeout: 30 },
+  ] as const)(
+    '$type reports a timeout when only unrelated load events arrive',
+    async (action) => {
+      const browser = makeBrowser(({ method, params }) => {
+        if (method !== 'Page.navigate' && params?.type !== 'mouseReleased') return
+        browser.lifecycle('load', 'old-loader')
+        browser.lifecycle('load', loaderId, 'iframe')
+        return { frameId, loaderId }
+      })
+      expect(await browser.run(action)).toMatchObject({
+        action: action.type,
+        success: false,
+        error: expect.stringContaining('timed out'),
+      })
+      expect(browser.methods).not.toContain('Runtime.evaluate')
+    },
+  )
+
+  test('cancellation interrupts a pending navigation wait and allows later navigation', async () => {
+    const sent = Promise.withResolvers<void>()
+    const stop = new AbortController()
+    const browser = makeBrowser(({ method }) => {
+      if (method !== 'Page.navigate') return
+      if (stop.signal.aborted) browser.lifecycle('DOMContentLoaded')
+      sent.resolve()
+      return { frameId, loaderId }
+    })
+    const action = { type: 'navigate', url, timeout: 500 } as const
+    const pending = browser.run(action, stop.signal)
+    await sent.promise
+    await nextTurn()
+    stop.abort(new Error('navigation cancelled by caller'))
+    expect(await pending).toMatchObject({
+      success: false,
+      error: 'navigation cancelled by caller',
+    })
+    expect(await browser.run(action)).toMatchObject({ success: true })
   })
 })
 

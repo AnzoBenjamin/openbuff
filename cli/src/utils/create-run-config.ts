@@ -11,7 +11,7 @@ import { getCliEnv } from './env'
 import { notifyTerminal } from './terminal-notify'
 import { writeToTty } from './terminal-title'
 import {
-  createEventHandler,
+  createRunEventHandlers,
   createStreamChunkHandler,
 } from './sdk-event-handlers'
 import { ensureIndexWorkspaceWatcher } from './index-workspace-watcher'
@@ -36,6 +36,7 @@ export type CreateRunConfigParams = {
   previousRunState: RunState | null
   agentDefinitions: AgentDefinition[]
   eventHandlerState: EventHandlerState
+  isRenderUIActive?: () => boolean
   signal: AbortSignal
   costMode?: 'lite' | 'normal' | 'max' | 'experimental' | 'ask'
   extraCodebuffMetadata?: Record<string, string>
@@ -253,7 +254,7 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
     maxAgentSteps: resolveMaxAgentSteps(),
     maxMissingOutputRetries: resolveMaxMissingOutputRetries(),
     handleStreamChunk: createStreamChunkHandler(eventHandlerState),
-    handleEvent: createEventHandler(eventHandlerState),
+    ...createRunEventHandlers(eventHandlerState, params.isRenderUIActive),
     signal: params.signal,
     costMode,
     extraCodebuffMetadata,

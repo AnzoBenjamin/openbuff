@@ -236,12 +236,12 @@ describe('collectCredentialValues (NEW-3 host seam)', () => {
 
   test('getConfiguredCredentialEnvKeys reads the built-in preset provider surface', () => {
     const presetConfig = createProviderPresetConfig('opencode-go')
-    expect(
-      getConfiguredCredentialEnvKeys({}, {
-        config: presetConfig,
-        sourceFilePaths: [],
-      }),
-    ).toContain('OPENCODE_GO_API_KEY')
+    expect(getConfiguredCredentialEnvKeys({}, {
+      config: presetConfig, sourceFilePaths: [],
+    })).toEqual(['OPENCODE_API_KEY'])
+    expect(getConfiguredCredentialEnvKeys({}, {
+      config: createProviderPresetConfig('opencode-go-legacy'), sourceFilePaths: [],
+    })).toEqual(['OPENCODE_GO_API_KEY'])
 
     // A preset whose providers declare no apiKeyEnv yields no configured keys.
     const ollamaConfig = createProviderPresetConfig('ollama')

@@ -9,7 +9,8 @@ import {
   appendBackgroundAgentChunk,
   attachBackgroundAgentPromise,
   BACKGROUND_AGENT_CANCEL_REASON,
-  backgroundAgentJobWasCancelled,
+  beginBackgroundAgentSettlement,
+  cancelBackgroundAgentJob,
   emitBackgroundAgentStatus,
   reconcileInterruptedBackgroundAgentIntents,
 } from '../../../util/background-agent-jobs'
@@ -23,12 +24,18 @@ import {
   buildSpawnParamsWithHandoff,
   deriveSpawnTemplateCapabilities,
   validateVersionedAgentHandoff,
+  buildRuntimeAgentReceipt,
   buildRuntimeAgentReceiptWithArtifacts,
   reconcileAgentReceiptIntoParent,
   mergeChildEvidenceIntoParent,
   createCombinedAbortSignal,
 } from './spawn-agent-utils'
 import { appendOrchestrationEvent } from '../../../util/orchestration-ledger'
+import {
+  createBackgroundCompletion,
+  isPartialExhaustion,
+  SUPERVISED_CLEANUP_UNCONFIRMED,
+} from '../../../util/agent-coordination'
 import { selectAgentAttempt } from '../../../orchestration/select-agent-attempt'
 import { retainJournalForChild } from '../../../util/run-journal'
 import {
@@ -55,11 +62,13 @@ import type {
 } from '@codebuff/common/tools/list'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { AgentHandoff, AgentReceipt } from '@codebuff/common/types/agent-handoff'
+import type { BackgroundAgentLifecycle } from '@codebuff/common/types/agent-coordination'
 import type { Clock } from '@codebuff/common/types/contracts/agent-runtime'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { ParamsExcluding } from '@codebuff/common/types/function-params'
 import type { JSONObject, JSONValue } from '@codebuff/common/types/json'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+import type { RunOutcome } from '@codebuff/common/types/run-outcome'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import type { SharedSpawnCloneCache } from './spawn-agent-utils'
 import type { ToolSet } from 'ai'
@@ -197,17 +206,23 @@ export const handleSpawnAgents = (async (
 
   await previousToolCallFinished
 
-  // A worker's socket and process belong to its own foreground settlement.
-  // Refuse the entire batch before acquiring any leases or starting an actor.
-  if (params.detachedAgentUnavailable && agents.some((agent) => agent.background)) {
-    return {
-      output: jsonToolResult(agents.map((agent) => ({
-        agentType: agent.agent_type,
-        agentName: agent.agent_type,
-        value: { errorMessage: 'Detached background agents require an independent owner; the batch did not start. Use a foreground child in a supervised worker.' },
-      }))),
+  const reports: Array<SpawnAgentReport | undefined> = new Array(agents.length)
+  const nestedWithoutCustody = !!parentAgentState.parentId && !params.backgroundAgentLifecycle
+  const eligibleAgents = agents.flatMap((input, spawnIndex) => {
+    // Refuse only entries that cannot transfer custody. Independently valid
+    // joined siblings can run, including in unmanaged nested runtimes.
+    if ((params.detachedAgentUnavailable || nestedWithoutCustody) && input.background) {
+      reports[spawnIndex] = {
+        agentType: input.agent_type,
+        agentName: input.agent_type,
+        value: { status: 'rejected', errorMessage: params.detachedAgentUnavailable
+          ? 'Detached background agents are unavailable in a supervised worker. Use a joined spawn.'
+          : 'This nested worker has no background custody. Use a joined spawn.' },
+      }
+      return []
     }
-  }
+    return [{ input, spawnIndex }]
+  })
 
   if (agents.length > MAX_SPAWN_BATCH_SIZE) {
     throw new Error(
@@ -239,7 +254,7 @@ export const handleSpawnAgents = (async (
   // this preflight, an invalid later entry could throw after earlier
   // background agents had started but before their job ids were returned.
   const validatedAgents: ValidatedSpawnAgent[] = await Promise.all(
-    agents.map(async (input, spawnIndex) => {
+    eligibleAgents.map(async ({ input, spawnIndex }) => {
       const {
         agent_type: agentTypeStr,
         prompt,
@@ -327,9 +342,6 @@ export const handleSpawnAgents = (async (
   // spawn_agents returns immediately with a per-agent jobId report. The parent
   // polls progress via check_background_agent. Only foreground (blocking)
   // agents go through the Promise.allSettled aggregation path.
-  const reports: Array<SpawnAgentReport | undefined> = new Array(
-    validatedAgents.length,
-  )
   const backgroundAgents = validatedAgents.filter(
     (validated) => validated.input.background,
   )
@@ -455,12 +467,12 @@ export const handleSpawnAgents = (async (
   // agent that was never launched. Agents whose coroutines already launched
   // (see `wiredBackgroundAgentIds`) are skipped: their settle handlers own
   // every terminal transition.
-  const rollbackValidatedClaims = (reason: string) => {
-    releaseUnlaunchedPathLeases()
-    for (const validated of validatedAgents) {
+  const rollbackValidatedClaims = (reason: string, entries = validatedAgents) => {
+    for (const validated of entries) {
       if (wiredBackgroundAgentIds.has(validated.subAgentState.agentId)) {
         continue
       }
+      validated.releasePathLease?.()
       parentAgentState.discoveryCoverage = completeDiscoveryShard({
         existing: parentAgentState.discoveryCoverage,
         shardKey: validated.discoveryShardKey,
@@ -604,6 +616,7 @@ export const handleSpawnAgents = (async (
 
       // jobId pre-allocated with the rest of the batch above.
       const job = backgroundJobs[backgroundIndex]
+      job.managedCancellation = true
       // Keep the combined signal in its own binding: it installs an abort
       // listener on BOTH inputs, and neither fires when the job settles
       // normally, so its cleanup() must run on settle or that listener (plus a
@@ -638,24 +651,35 @@ export const handleSpawnAgents = (async (
       // must never fail the background job.
       const backgroundWriter = params.journalWriter
       const parentRunId = parentAgentState.runId
-      let retainedSettlement = false
       const recordSettlement = async (receipt: AgentReceipt, childRunId?: string) => {
-        if (retainedSettlement || !parentRunId || !releaseJournal.has(job.jobId) || !backgroundWriter?.appendDurable) return
-        // Record the joined outcome under the original parent, not a later
-        // turn, and never treat it as replay or transaction-recovery authority.
-        await backgroundWriter.appendDurable(parentRunId, {
-          eventType: 'spawn',
-          stepNumber: 0,
-          correlation: job.jobId,
-          payload: {
-            backgroundSettled: true,
-            jobId: job.jobId,
-            agentType,
-            ...(childRunId ? { childRunId } : {}),
-            receipt,
-          },
-        })
-        retainedSettlement = true
+        if (!parentRunId || !releaseJournal.has(job.jobId) || !backgroundWriter?.appendDurable) return
+        // Do not let a journal outage rewrite the decided child receipt. The
+        // original journal interest survives the parent turn and this retry.
+        let retryIn = 25
+        for (;;) {
+          try {
+            await backgroundWriter.appendDurable(parentRunId, {
+              eventType: 'spawn',
+              stepNumber: 0,
+              correlation: job.jobId,
+              payload: {
+                backgroundSettled: true,
+                jobId: job.jobId,
+                agentType,
+                ...(childRunId ? { childRunId } : {}),
+                receipt,
+              },
+            })
+            return
+          } catch (error) {
+            if (retryIn === 25) logger.warn({ jobId: job.jobId, error: String(error) }, 'Retrying durable background settlement')
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, retryIn)
+              timer.unref?.()
+            })
+            retryIn = Math.min(retryIn * 2, 2_000)
+          }
+        }
       }
       const recordLaunch = async () => {
         if (!parentRunId || !backgroundWriter) return
@@ -680,7 +704,56 @@ export const handleSpawnAgents = (async (
           }
         }
       }
-      await recordLaunch()
+      const lifecycle = {
+        parent: {
+          agentId: parentAgentState.agentId,
+          runId: job.owner.parentRunId,
+          rootRunId: job.owner.rootRunId,
+        },
+        jobId: job.jobId,
+        agentId: subAgentState.agentId,
+        agentType,
+      }
+      const publishLifecycle = async (event: BackgroundAgentLifecycle) => {
+        if (event.state === 'launched') return await params.backgroundAgentLifecycle?.(event)
+        try { return await params.backgroundAgentLifecycle?.(event) } catch {
+          logger.warn({ jobId: job.jobId }, 'Background agent notice could not be retained')
+        }
+      }
+      let retainedByMailbox: boolean | void
+      try {
+        await recordLaunch()
+        retainedByMailbox = await publishLifecycle({
+          ...lifecycle,
+          state: 'launched',
+          cancel: () => {
+            const result = cancelBackgroundAgentJob(job.jobId, leaseClock.now())
+            return 'errorMessage' in result ? 'unavailable' : result.cancelled ? 'requested' : 'too-late'
+          },
+        })
+      } catch (error) {
+        // Admission is per entry once a prior worker may be live. Never hide
+        // an accepted ID or suppress joined siblings behind a later refusal.
+        combinedSignal?.cleanup()
+        releaseJournal.get(job.jobId)?.()
+        releaseJournal.delete(job.jobId)
+        const reason = error instanceof Error ? error.message : String(error)
+        abandonPreLaunchBackgroundAgentJob(job, reason, leaseClock.now())
+        const intent = parentAgentState.backgroundAgentJobs!.find((entry) => entry.jobId === job.jobId)!
+        intent.status = 'error'
+        intent.completedAt = leaseClock.now()
+        intent.error = reason
+        rollbackValidatedClaims(reason, [validated])
+        reports[spawnIndex] = {
+          agentType,
+          agentName: agentTemplate.displayName,
+          value: { status: 'rejected', errorMessage: reason },
+        }
+        continue
+      }
+      job.delivery = retainedByMailbox === true && parentAgentState.ancestorRunIds.length === 0
+        ? 'durable'
+        : retainedByMailbox !== undefined ? 'live-only' : 'unmanaged'
 
       // Detached coroutine: do NOT await. The unified job-registry core (via
       // the background-agent adapter) is the source of truth for lifecycle
@@ -764,213 +837,191 @@ export const handleSpawnAgents = (async (
       wiredBackgroundJobIds.add(job.jobId)
       wiredBackgroundAgentIds.add(subAgentState.agentId)
       const scopeClosed = Promise.withResolvers<void>()
-      attachBackgroundAgentPromise(
-        job,
-        detachedPromise
-          .then(async (result) => {
-            // Shard completion still runs if a receipt step throws. The lease
-            // stays held through the error settlement below, too.
-            let settleSucceeded = false
-            let childSucceeded = false
+      let terminalReceipt: AgentReceipt | undefined
+      let terminalOutcome: RunOutcome | undefined
+      let childState = subAgentState
+      let terminalError: string | undefined
+      const settle = async (result?: Awaited<typeof detachedPromise>, error?: unknown) => {
+        const cancelRequested = beginBackgroundAgentSettlement(job)
+        combinedSignal?.cleanup()
+        childState = result?.agentState ?? subAgentState
+        const cleanupUnconfirmed = childState.runOutcome?.cause?.code === SUPERVISED_CLEANUP_UNCONFIRMED
+        const cancelled = cancelRequested && !cleanupUnconfirmed
+        const receiptState: AgentState = cancelled ? {
+          ...childState,
+          runOutcome: {
+            termination: 'cancelled',
+            cause: { code: 'background_agent_cancelled', message: BACKGROUND_AGENT_CANCEL_REASON },
+          },
+          taskAcceptance: { status: 'unknown' },
+        } : childState
+        terminalOutcome = receiptState.runOutcome
+        terminalError = cancelled ? BACKGROUND_AGENT_CANCEL_REASON
+          : error !== undefined ? (error instanceof Error ? error.message : String(error))
+          : undefined
+        const receiptInput = {
+          agentType,
+          agentId: childState.agentId,
+          handoff: validated.handoff,
+          spawnParams: runtimeSpawnParams,
+          output: result?.output,
+          agentState: receiptState,
+          status: cancelled ? 'cancelled' as const : result ? undefined : 'failed' as const,
+          error: cancelled ? undefined : error,
+        }
+        let childSucceeded = false
+        let receiptReconciled = false
+        try {
+          const supervised = result?.supervisedReceipt
+          let receipt: AgentReceipt
+          if (supervised) {
+            receipt = cancelled
+              ? { ...supervised, status: 'cancelled', runOutcome: receiptState.runOutcome, taskAcceptance: receiptState.taskAcceptance }
+              : supervised
+          } else {
             try {
-              // The coroutine settled: detach the combined signal's abort
-              // listeners from the long-lived parent signal (idempotent, and a
-              // no-op when there was no parent signal to combine).
-              combinedSignal?.cleanup?.()
-              // P2-T8: a supervised spawn carries its own validated receipt
-              // from the supervisor settle; it is used verbatim so
-              // reconcileAgentReceiptIntoParent and the lease/ledger chain
-              // run unchanged. The in-process path keeps building the
-              // receipt here exactly as before.
-              const receipt =
-                result.supervisedReceipt ??
-                (await buildRuntimeAgentReceiptWithArtifacts({
-                  agentType,
-                  agentId: result.agentState.agentId,
-                  handoff: validated.handoff,
-                  spawnParams: validated.runtimeSpawnParams,
-                  output: result.output,
-                  agentState: result.agentState,
-                }))
-              await recordSettlement(receipt, result.agentState.runId)
-              childSucceeded = receipt.runOutcome
-                ? receipt.runOutcome.termination === 'completed'
-                : receipt.status !== 'failed' && receipt.status !== 'cancelled'
-              // Fold the child's in-process playbook-gate evidence into the
-              // parent's ledger before reconciling, so delegated work (e.g.
-              // CI run inside basher) satisfies the parent's rules. No-op for
-              // a supervised settle: result.agentState is the parent-built
-              // state carrying no ledger.
-              mergeChildEvidenceIntoParent({
-                parentAgentState,
-                childAgentState: result.agentState,
-              })
-              reconcileAgentReceiptIntoParent({
-                parentAgentState,
-                receipt,
-                agentType,
-                objective: validated.handoff?.objective,
-                // Ledger pairing keys on the parent-side spawn id (see
-                // reconcileAgentReceiptIntoParent's spawnId doc).
-                spawnId: subAgentState.agentId,
-              })
-              const intent = parentAgentState.backgroundAgentJobs?.find(
-                (entry) => entry.jobId === job.jobId,
-              )
-              if (intent) {
-                intent.status = (
-                  receipt.runOutcome
-                    ? receipt.runOutcome.termination === 'cancelled'
-                    : receipt.status === 'cancelled'
-                )
-                  ? 'cancelled'
-                  : childSucceeded
-                    ? 'completed'
-                    : 'error'
-                intent.completedAt = (params.clock ?? realClock).now()
-                intent.childRunId = result.agentState.runId
-                intent.receipt = receipt
+              receipt = await buildRuntimeAgentReceiptWithArtifacts(receiptInput)
+            } catch (receiptError) {
+              const message = receiptError instanceof Error ? receiptError.message : String(receiptError)
+              logger.warn({ jobId: job.jobId, error: message }, 'Could not build background receipt with artifacts')
+              if (!cancelled && !cleanupUnconfirmed) {
+                terminalError = message
+                terminalOutcome = { termination: 'failed', cause: { code: 'background_receipt_unavailable', message } }
               }
-              if (childSucceeded)
-                parentAgentState.discoveryCoverage = recordDiscoveryResult({
-                  existing: parentAgentState.discoveryCoverage,
-                  agentType,
-                  question: buildDiscoveryQuestion({
-                    agentType,
-                    prompt: validated.input.prompt,
-                    objective: validated.handoff?.objective,
-                    spawnParams: validated.runtimeSpawnParams,
-                  }),
-                  result: result.output,
-                  workspaceRevision: parentAgentState.workspaceState?.revision,
-                  workspaceSnapshotId:
-                    parentAgentState.workspaceState?.snapshotId,
-                  verifiedPaths: getVerifiedMemoryPaths(parentAgentState),
-                })
-              // Fold the background child's cost into the parent exactly
-              // like the foreground settle path aggregates subagent cost.
-              const backgroundCredits = result.agentState.creditsUsed || 0
-              if (backgroundCredits > 0) {
-                parentAgentState.creditsUsed += backgroundCredits
-              }
-              settleSucceeded = true
-              return {
-                agentId: result.agentState.agentId,
-                agentName: agentTemplate.displayName,
-                agentType,
-                output: receipt.output,
-                agentReceipt: receipt,
-                creditsUsed: result.agentState.creditsUsed || 0,
-              }
-            } finally {
-              parentAgentState.discoveryCoverage = completeDiscoveryShard({
-                existing: parentAgentState.discoveryCoverage,
-                shardKey: validated.discoveryShardKey,
-                status: settleSucceeded
-                  ? childSucceeded
-                    ? 'completed'
-                    : 'failed'
-                  : 'interrupted',
-                now: (params.clock ?? realClock).now(),
-              })
-            }
-          })
-          .catch(async (error) => {
-            // A fault on the failure/cancellation path must not strand the
-            // shard; the outer finally owns lease release on every path.
-            try {
-              combinedSignal?.cleanup?.()
-              // A rejection driven by THIS job's own
-              // check_background_agent({ cancel: true }) abort is a
-              // cancellation, not a failure: the registry already recorded
-              // 'cancelled', so stamping 'error'/'failed' onto the parent's
-              // durable intent and receipt would make one job report two
-              // different terminal outcomes. Ordinary rejections — including
-              // subagent timeouts and a parent-signal abort — keep the
-              // error/failed path unchanged.
-              const cancelled = backgroundAgentJobWasCancelled(job)
-              const receipt = await buildRuntimeAgentReceiptWithArtifacts({
-                agentType,
-                agentId: subAgentState.agentId,
-                handoff: validated.handoff,
-                spawnParams: validated.runtimeSpawnParams,
+              receipt = buildRuntimeAgentReceipt({
+                ...receiptInput,
                 output: undefined,
-                agentState: subAgentState,
                 status: cancelled ? 'cancelled' : 'failed',
-                // Any `error` is folded into the receipt's `errors`, which forces
-                // status 'failed', so the cancelled case requests 'cancelled'
-                // with no error and carries the reason on the intent instead.
-                error: cancelled ? undefined : error,
-              })
-              await recordSettlement(receipt, subAgentState.runId)
-              // Same evidence fold on the failure path: an in-process child
-              // may have recorded gate evidence before it rejected, and the
-              // pre-allocated subAgentState is the object it recorded onto.
-              mergeChildEvidenceIntoParent({
-                parentAgentState,
-                childAgentState: subAgentState,
-              })
-              reconcileAgentReceiptIntoParent({
-                parentAgentState,
-                receipt,
-                agentType,
-                objective: validated.handoff?.objective,
-                // Ledger pairing keys on the parent-side spawn id (see
-                // reconcileAgentReceiptIntoParent's spawnId doc).
-                spawnId: subAgentState.agentId,
-              })
-              const intent = parentAgentState.backgroundAgentJobs?.find(
-                (entry) => entry.jobId === job.jobId,
-              )
-              if (intent) {
-                intent.status = cancelled ? 'cancelled' : 'error'
-                intent.completedAt = (params.clock ?? realClock).now()
-                // Keep the cancellation reason check_background_agent already
-                // recorded; fall back to the adapter's canonical reason.
-                intent.error = cancelled
-                  ? (intent.error ?? BACKGROUND_AGENT_CANCEL_REASON)
-                  : error instanceof Error
-                    ? error.message
-                    : String(error)
-                intent.childRunId = subAgentState.runId
-                intent.receipt = receipt
-              }
-              // A failed/cancelled background child may still have incurred
-              // partial cost: fold it into the parent exactly like the
-              // foreground failed-agent path does.
-              const failedBackgroundCredits = subAgentState.creditsUsed || 0
-              if (failedBackgroundCredits > 0) {
-                parentAgentState.creditsUsed += failedBackgroundCredits
-              }
-            } finally {
-              parentAgentState.discoveryCoverage = completeDiscoveryShard({
-                existing: parentAgentState.discoveryCoverage,
-                shardKey: validated.discoveryShardKey,
-                status: 'failed',
-                now: (params.clock ?? realClock).now(),
+                error: cancelled ? undefined : receiptError,
+                agentState: { ...receiptState, runOutcome: terminalOutcome },
               })
             }
-            throw error
-          })
-          .finally(() => {
-            afterSubagentCleanup(subAgentState, () => {
-              try {
-                validated.releasePathLease?.()
-              } finally {
-                try {
-                  releaseJournal.get(job.jobId)?.()
-                } finally {
-                  scopeClosed.resolve()
-                }
-              }
+          }
+          if (isPartialExhaustion(receipt.runOutcome?.termination) && receipt.status !== 'partial') {
+            receipt = { ...receipt, status: 'partial' }
+          }
+          terminalReceipt = receipt
+          const childCancelled = receipt.runOutcome?.termination === 'cancelled' || receipt.status === 'cancelled'
+          childSucceeded = receipt.runOutcome
+            ? receipt.runOutcome.termination === 'completed'
+            : receipt.status === 'completed'
+          const intent = parentAgentState.backgroundAgentJobs?.find((entry) => entry.jobId === job.jobId)
+          if (intent) {
+            intent.status = childCancelled ? 'cancelled' : childSucceeded ? 'completed' : 'error'
+            intent.completedAt = leaseClock.now()
+            intent.childRunId = childState.runId
+            intent.receipt = receipt
+            intent.error = terminalError ?? receipt.runOutcome?.cause?.message
+          }
+          // Receipt retention and execution status are independent of parent
+          // ledger/projection failures. Never reclassify a decided receipt.
+          try {
+            mergeChildEvidenceIntoParent({ parentAgentState, childAgentState: childState })
+            reconcileAgentReceiptIntoParent({
+              parentAgentState,
+              receipt,
+              agentType,
+              objective: validated.handoff?.objective,
+              spawnId: subAgentState.agentId,
             })
-          }),
-      )
-      if (releaseJournal.has(job.jobId)) {
-        // Only a genuine owned job with a retained writer may defer successful
-        // turn teardown. The registry may settle logically before a recovery.
-        params.retainDetachedAgent?.(Promise.allSettled([job.promise, scopeClosed.promise]))
+            receiptReconciled = true
+            if (childSucceeded) {
+              parentAgentState.discoveryCoverage = recordDiscoveryResult({
+                existing: parentAgentState.discoveryCoverage,
+                agentType,
+                question: buildDiscoveryQuestion({
+                  agentType,
+                  prompt: validated.input.prompt,
+                  objective: validated.handoff?.objective,
+                  spawnParams: runtimeSpawnParams,
+                }),
+                result: result?.output,
+                workspaceRevision: parentAgentState.workspaceState?.revision,
+                workspaceSnapshotId: parentAgentState.workspaceState?.snapshotId,
+                verifiedPaths: getVerifiedMemoryPaths(parentAgentState),
+              })
+            }
+          } catch (projectionError) {
+            logger.warn({ jobId: job.jobId, error: String(projectionError) }, 'Background receipt could not be reconciled into the parent')
+          }
+          return {
+            agentId: childState.agentId,
+            agentName: agentTemplate.displayName,
+            agentType,
+            output: receipt.output,
+            agentReceipt: receipt,
+            creditsUsed: childState.creditsUsed || 0,
+          }
+        } finally {
+          parentAgentState.creditsUsed += childState.creditsUsed || 0
+          parentAgentState.discoveryCoverage = completeDiscoveryShard({
+            existing: parentAgentState.discoveryCoverage,
+            shardKey: validated.discoveryShardKey,
+            status: receiptReconciled ? childSucceeded ? 'completed' : 'failed' : 'interrupted',
+            now: leaseClock.now(),
+          })
+        }
       }
+      attachBackgroundAgentPromise(job, detachedPromise.then(
+        (result) => settle(result),
+        (error) => settle(undefined, error),
+      ).finally(() => {
+        afterSubagentCleanup(subAgentState, () => {
+          try {
+            validated.releasePathLease?.()
+          } finally {
+            scopeClosed.resolve()
+          }
+        })
+      }))
+      const executed = job.promise.then(() => undefined, (error: unknown) =>
+        error instanceof Error ? error.message : String(error),
+      )
+      const joined = executed.then(async (error) => {
+        const outcome = createBackgroundCompletion({
+          jobId: job.jobId,
+          agentId: subAgentState.agentId,
+          label: agentTemplate.displayName,
+          receipt: terminalReceipt,
+          runOutcome: terminalReceipt?.runOutcome ?? terminalOutcome,
+          error: terminalError ?? error,
+          childRunId: childState.runId,
+          now: leaseClock.now(),
+        })
+        if (outcome.completion?.status === 'cleanup-unconfirmed') {
+          // Notification is not release: the original scope/lease remains
+          // quarantined, even when there is no cleanup successor yet.
+          if (job.delivery !== 'durable' && !releaseJournal.has(job.jobId)) {
+            params.retainDetachedAgent?.(scopeClosed.promise)
+          }
+        } else {
+          await scopeClosed.promise
+        }
+        return { publication: publishLifecycle({ ...lifecycle, state: 'settled', outcome }) }
+      })
+      const journalInterest = releaseJournal.get(job.jobId)
+      const persisted = executed.then(async () => {
+        if (terminalReceipt) await recordSettlement(terminalReceipt, childState.runId)
+      })
+      const custody = Promise.allSettled([
+        joined.then(({ publication }) => publication),
+        persisted,
+        scopeClosed.promise,
+      ]).then(() => { journalInterest?.() })
+      if (job.delivery === 'durable' || journalInterest) {
+        try {
+          params.retainDetachedAgent?.(custody, {
+            agentId: subAgentState.agentId,
+            agentType,
+            parentAgentId: parentAgentState.agentId,
+            jobId: job.jobId,
+            label: agentTemplate.displayName,
+          })
+        } catch (error) {
+          logger.warn({ jobId: job.jobId, error: String(error) }, 'Background host custody could not be registered')
+        }
+      }
+      void custody.catch(() => logger.warn({ jobId: job.jobId }, 'Background scope release failed'))
 
       reports[spawnIndex] = {
         agentId: subAgentState.agentId,
@@ -979,35 +1030,41 @@ export const handleSpawnAgents = (async (
         value: {
           background: true,
           jobId: job.jobId,
-          message: `Agent launched in background. Poll progress with check_background_agent({ jobId: "${job.jobId}" }).`,
+          delivery: job.delivery,
+          message: job.delivery === 'durable'
+            ? 'Agent launched with a durable inbox reservation. Use agent_inbox wait only when blocked on an event.'
+            : job.delivery === 'live-only'
+              ? 'Agent launched in this actor’s live inbox. Join the outcome before exiting; it is not delivered to a successor actor.'
+              : `Agent launched without managed inbox delivery. If available, use check_background_agent({ jobId: "${job.jobId}" }) while this run is active.`,
         } as JSONValue,
       }
     }
   } catch (error) {
-    const abandonReason =
-      'Background agent spawn failed before its coroutine was launched.'
-    const abandonedAt = (params.clock ?? realClock).now()
-    for (const job of backgroundJobs) {
+    const abandonReason = error instanceof Error ? error.message : String(error)
+    const abandonedAt = leaseClock.now()
+    const abandoned = backgroundAgents.filter((_, index) => !wiredBackgroundJobIds.has(backgroundJobs[index].jobId))
+    for (const [index, job] of backgroundJobs.entries()) {
       if (wiredBackgroundJobIds.has(job.jobId)) continue
       releaseJournal.get(job.jobId)?.()
       abandonPreLaunchBackgroundAgentJob(job, abandonReason, abandonedAt)
-      // The durable intent doubles as the per-root background budget, so an
-      // abandoned job's intent must settle here too instead of counting as
-      // 'running' for the rest of the turn. Jobs whose coroutine WAS launched
-      // keep their intent and their settle handlers, untouched.
-      const intent = parentAgentState.backgroundAgentJobs?.find(
-        (entry) => entry.jobId === job.jobId,
-      )
+      const intent = parentAgentState.backgroundAgentJobs?.find((entry) => entry.jobId === job.jobId)
       if (intent && intent.status === 'running') {
         intent.status = 'error'
         intent.completedAt = abandonedAt
         intent.error = abandonReason
       }
+      const { spawnIndex, agentType, agentTemplate } = backgroundAgents[index]
+      reports[spawnIndex] ??= {
+        agentType,
+        agentName: agentTemplate.displayName,
+        value: { status: 'rejected', errorMessage: abandonReason },
+      }
     }
-    rollbackValidatedClaims(
-      'Background agent launch failed before the spawn was launched.',
-    )
-    throw error
+    if (wiredBackgroundJobIds.size === 0) {
+      rollbackValidatedClaims(abandonReason)
+      throw error
+    }
+    rollbackValidatedClaims(abandonReason, abandoned)
   }
 
   const foregroundAgents = validatedAgents.filter(
@@ -1114,7 +1171,7 @@ export const handleSpawnAgents = (async (
     ),
   )
 
-  await Promise.all(
+  const foregroundSettlements = await Promise.allSettled(
     results.map(async (result, index): Promise<void> => {
       // Exception-safe foreground settle chain (mirrors the background settle
       // handlers and the inline handler): every settle step runs inside one
@@ -1272,6 +1329,17 @@ export const handleSpawnAgents = (async (
     }),
   )
 
+  for (const [index, settlement] of foregroundSettlements.entries()) {
+    if (settlement.status !== 'rejected') continue
+    if (!wiredBackgroundJobIds.size) throw settlement.reason
+    const { spawnIndex, agentType, agentTemplate } = foregroundAgents[index]
+    reports[spawnIndex] ??= {
+      agentType,
+      agentName: agentTemplate.displayName,
+      value: { errorMessage: `Joined agent receipt could not be reconciled: ${String(settlement.reason)}` },
+    }
+  }
+
   // Aggregate costs from subagents (foreground only; background agent costs
   // are accumulated into their own AgentState and surfaced on poll).
   results.forEach((result, index) => {
@@ -1321,8 +1389,8 @@ export const handleSpawnAgents = (async (
       reports.map(
         (report, index) =>
           report ?? {
-            agentType: validatedAgents[index].agentType,
-            agentName: validatedAgents[index].agentTemplate.displayName,
+            agentType: agents[index].agent_type,
+            agentName: agents[index].agent_type,
             value: { errorMessage: 'Agent did not produce a spawn report.' },
           },
       ),

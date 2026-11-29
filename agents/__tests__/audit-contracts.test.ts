@@ -4,16 +4,24 @@ import browserUse from '../browser-use/browser-use'
 import researcherDocs from '../researcher/researcher-docs'
 
 describe('audited specialist contracts', () => {
-  test('browser-use defaults to allow-interactions and workspace-write terminal profile', () => {
+  test('browser-use advertises read-only inspection and requires an explicit browser opt-in', () => {
     expect(
       browserUse.inputSchema?.params?.properties?.interactionPolicy,
     ).toMatchObject({
-      default: 'allow-interactions',
+      default: 'read-only',
       enum: ['read-only', 'allow-interactions'],
     })
-    expect(browserUse.terminalPermissionProfile).toBe('workspace-write')
+    expect(browserUse.toolNames).not.toContain('run_terminal_command')
+    expect(browserUse.terminalPermissionProfile).toBeUndefined()
+    expect(browserUse.spawnerPrompt).toContain('allow-interactions')
+    expect(browserUse.spawnerPrompt).toContain('user authorization')
+    expect(browserUse.spawnerPrompt).not.toContain('Chrome: installed')
 
     const prompts = `${browserUse.systemPrompt}\n${browserUse.instructionsPrompt}`
+    expect(prompts).toContain('tab list/switch')
+    expect(prompts).toContain('plan-only')
+    expect(prompts).not.toContain('defaults to allow-interactions')
+    expect(prompts).not.toContain('Chrome: installed')
     expect(prompts).toContain('Do not generate all media types')
     expect(prompts).toContain('Use PDF only')
     expect(prompts).toContain('recording start/stop only')

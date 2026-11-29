@@ -20,16 +20,23 @@ const createToolBlock = (
 })
 
 describe('RenderUIComponent', () => {
-  test('renders a button widget', () => {
+  test('renders a button widget even without a confirmed render result', () => {
+    const block = createToolBlock({
+      widget: {
+        type: 'button',
+        text: 'Open preview',
+        link: 'https://example.com/preview',
+        variant: 'primary',
+      },
+    })
+    block.outputRaw = [
+      {
+        type: 'json',
+        value: { status: 'not_rendered', message: 'No render was confirmed.' },
+      },
+    ]
     const result = RenderUIComponent.render(
-      createToolBlock({
-        widget: {
-          type: 'button',
-          text: 'Open preview',
-          link: 'https://example.com/preview',
-          variant: 'primary',
-        },
-      }),
+      block,
       chatThemes.light,
       {
         availableWidth: 80,

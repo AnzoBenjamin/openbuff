@@ -38,6 +38,8 @@ export type OnExecutionActionStart = (start: Readonly<{
   toolName: string
   input: unknown
   signal: AbortSignal
+  /** Trusted runtime provenance; automated checks cannot receive live nudges. */
+  fromHandleSteps?: true
 }>) => void | Promise<void>
 
 export type RequestToolCallFn = (params: {

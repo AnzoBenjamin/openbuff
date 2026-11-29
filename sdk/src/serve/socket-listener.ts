@@ -1,24 +1,25 @@
 import { timingSafeEqual } from 'node:crypto'
-import {
-  chmodSync,
-  closeSync,
-  lstatSync,
-  openSync,
-  statSync,
-  unlinkSync,
-} from 'node:fs'
+import { chmodSync, lstatSync, statSync } from 'node:fs'
 import { createServer } from 'node:net'
-import type { Socket } from 'node:net'
-import { dirname } from 'node:path'
+import type { Server, Socket } from 'node:net'
+import { dirname, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 
 import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
 
 import {
+  connectCoordinatedAcp,
   createAcpAgent,
+  limitNdJsonLineBytes,
   resolveAcpServeOptions,
 } from '../services/acp/acp-agent'
-import type { AcpAgentOptions } from '../services/acp/acp-agent'
+import type { AcpAgentOptions, AcpConversationBinding } from '../services/acp/acp-agent'
+import type { ServedMailboxAuthority } from '../services/acp/coordination'
+import { createMemoryConversationStore, type ServedConversationStore } from './conversation-store'
+import { acquireServeSocketLease } from './socket-lease'
+import { WorkspaceJobsAuthority, ServedWorkspaceJobs } from './workspace-jobs'
+import { openWorkspaceJobStopStore } from './workspace-job-stop-store'
+import type { CoordinationHost } from '../services/coordination-session'
 import {
   OutboundQueue,
   OUTBOUND_QUEUE_MAX_BYTES,
@@ -33,7 +34,17 @@ import {
  * unix-socket transport surface; the callbacks are observability seams the
  * CLI/tests bind.
  */
-export type ServeAcpOverSocketOptions = Omit<AcpAgentOptions, 'connection'> & {
+export type ServeAcpOverSocketOptions = Omit<AcpAgentOptions, 'connection' | 'coordination'> & {
+  /** Host-selected coordination registry, shared across authenticated connections. */
+  coordinationHost?: CoordinationHost
+  openCoordinationHost?: () => CoordinationHost | undefined
+  openMailbox?: (host: CoordinationHost) => ServedMailboxAuthority
+  openConversationStore?: () => ServedConversationStore
+  conversationAgentId?: string
+  activityCredentialValues?: readonly string[]
+  /** Explicit opt-in for authenticated workspace operators on this listener. */
+  allowWorkspaceJobs?: boolean
+  openWorkspaceJobsAuthority?: () => WorkspaceJobsAuthority
   /** Absolute path of the unix domain socket to bind. NEVER a TCP address. */
   socketPath: string
   /**
@@ -41,7 +52,7 @@ export type ServeAcpOverSocketOptions = Omit<AcpAgentOptions, 'connection'> & {
    * below). Compared in constant time; never logged.
    */
   token: string
-  /** Fired once the socket is bound and chmod'd 0o600. */
+  /** Fired once the socket is bound, chmod'd 0o600, and recorded in the lease. */
   onListening?: (info: { socketPath: string }) => void
   /**
    * Fired when a connection is rejected. Receives a reason STRING only
@@ -85,11 +96,10 @@ const MAX_AUTH_LINE_BYTES = 64 * 1024
  *     first line before any ACP framing. The token defends against that
  *     same-uid peer.
  *
- * Stale-socket handling takes an exclusive `${socketPath}.lock` first
- * (`openSync(..., 'wx')`); only while holding the lock is a pre-existing
- * SOCKET at `socketPath` unlinked (a non-socket path is refused). The lock is
- * released/unlinked on close, and also if binding fails, so a crash cannot
- * strand it.
+ * Linux listeners hold a kernel-backed lease for the endpoint's lifetime.
+ * Only the exact socket inode recorded by a previous cooperating owner can
+ * be recovered after that owner's lock disappears; unknown paths are refused.
+ * Other Unix hosts refuse stale or foreign paths without automatic recovery.
  *
  * Auth-line/stream boundary contract (documented so the client wave matches):
  * the client sends exactly one JSON line
@@ -101,10 +111,12 @@ const MAX_AUTH_LINE_BYTES = 64 * 1024
  * like `serveAcpOverStdio`. No ack byte is sent — a valid token is silently
  * followed by ACP framing.
  *
- * @returns `{ close }` — closes the server, unlinks the socket + lock, and is
- * idempotent. Closes automatically if `options.signal` aborts.
+ * @returns `ready` resolves after bind, chmod, and lease publication, or rejects
+ * after cleanup if the listener fails or closes before then. Synchronous setup
+ * errors still throw. `close` is idempotent and also runs if `options.signal` aborts.
  */
 export function serveAcpOverSocket(options: ServeAcpOverSocketOptions): {
+  ready: Promise<void>
   close: () => Promise<void>
 } {
   const {
@@ -114,6 +126,14 @@ export function serveAcpOverSocket(options: ServeAcpOverSocketOptions): {
     onAuthFailure,
     signal,
     authTimeoutMs = 5000,
+    coordinationHost: configuredCoordinationHost,
+    openCoordinationHost,
+    openMailbox,
+    openConversationStore,
+    conversationAgentId,
+    activityCredentialValues,
+    allowWorkspaceJobs,
+    openWorkspaceJobsAuthority,
     ...agentOptions
   } = options
 
@@ -121,102 +141,126 @@ export function serveAcpOverSocket(options: ServeAcpOverSocketOptions): {
   // platform) BEFORE binding or touching the lock.
   assertSocketDirSafe(socketPath)
 
-  const lockPath = `${socketPath}.lock`
-  // SEC-4 step 2: take an exclusive lock. 'wx' fails if the lock already
-  // exists — another server may own this socket, so refuse rather than race.
-  let lockFd: number
-  try {
-    lockFd = openSync(lockPath, 'wx')
-  } catch {
-    throw new Error(
-      `refusing to serve: lock file already exists (another server may own it): ${lockPath}`,
-    )
-  }
+  const endpoint = acquireServeSocketLease(socketPath)
 
-  let lockReleased = false
-  const releaseLock = (): void => {
-    if (lockReleased) return
-    lockReleased = true
-    try {
-      closeSync(lockFd)
-    } catch {}
-    try {
-      unlinkSync(lockPath)
-    } catch {}
-  }
+  let resolveReady!: () => void
+  let rejectReady!: (error: Error) => void
+  const ready = new Promise<void>((resolve, reject) => {
+    resolveReady = resolve
+    rejectReady = reject
+  })
+  // Legacy callers may only use close/onListening; keep their rejection handled
+  // without replacing the original promise that awaiting callers receive.
+  void ready.catch(() => {})
 
-  try {
-    // SEC-4 step 3: only while HOLDING the lock, remove a stale socket. A path
-    // that exists but is NOT a socket is refused (never blindly unlinked).
-    const existing = lstatSync(socketPath, { throwIfNoEntry: false })
-    if (existing) {
-      if (!existing.isSocket()) {
-        throw new Error(
-          `refusing to serve: path exists and is not a socket: ${socketPath}`,
-        )
+  let mailboxAuthority: ServedMailboxAuthority | undefined
+  let workspaceJobs: WorkspaceJobsAuthority | undefined
+  let coordinationSockets: Set<Socket> | undefined
+  let server: Server | undefined
+  let bound = false
+  let started = false
+  let closing: Promise<void> | undefined
+  const onAbort = (): void => {
+    void close().catch(() => {})
+  }
+  const stop = (startupError?: Error): Promise<void> => closing ??= (async () => {
+    signal?.removeEventListener('abort', onAbort)
+    try {
+      // A coordination wait has no deadline. Shut down owned sockets before
+      // awaiting server.close(), which otherwise waits for idle peers forever.
+      for (const socket of coordinationSockets ?? []) socket.destroy()
+      const listener = server
+      if (listener && bound) {
+        await new Promise<void>((resolve) => listener.close(() => resolve()))
       }
-      unlinkSync(socketPath)
+    } finally {
+      try {
+        // Only release this listener's clients; the relay may be shared.
+        if (mailboxAuthority) await mailboxAuthority.close()
+      } finally {
+        try { await workspaceJobs?.close() }
+        finally { endpoint.close() }
+      }
     }
+  })().finally(() => {
+    if (!started) rejectReady(startupError ?? new Error('Serve socket closed before listening.'))
+  })
+  const close = (): Promise<void> => stop()
+  const onServerError = (error: Error): void => {
+    void stop(error).catch(() => {})
+  }
+
+  try {
+    endpoint.prepareBind()
 
     // Auto-derive the session/load restore handler once, then reuse it for
     // every connection's agent (mirrors serveAcpOverStdio).
     const resolvedOptions = resolveAcpServeOptions(agentOptions)
 
-    const server = createServer((socket) => {
-      handleConnection(socket, token, authTimeoutMs, resolvedOptions, onAuthFailure)
+    const coordinationHost = configuredCoordinationHost ?? openCoordinationHost?.()
+    if (allowWorkspaceJobs) {
+      if (!coordinationHost || !agentOptions.projectRoot) throw new Error('Workspace Jobs require owner-scoped coordination and a project root.')
+      const privateParent = dirname(resolve(socketPath))
+      if (lstatSync(privateParent).mode & 0o077) throw new Error('Workspace Jobs require an owner-private socket directory.')
+      workspaceJobs = openWorkspaceJobsAuthority?.() ?? new ServedWorkspaceJobs({
+        store: openWorkspaceJobStopStore(`${resolve(socketPath)}.job-stops.json`),
+        credentialValues: activityCredentialValues,
+      })
+    }
+    if (coordinationHost) mailboxAuthority = openMailbox?.(coordinationHost)
+    const conversation: AcpConversationBinding | undefined = coordinationHost ? {
+      store: openConversationStore?.() ?? createMemoryConversationStore(),
+      agentId: conversationAgentId ?? 'base',
+      durable: openConversationStore !== undefined,
+    } : undefined
+    coordinationSockets = coordinationHost ? new Set<Socket>() : undefined
+    server = createServer((socket) => {
+      if (coordinationSockets) {
+        coordinationSockets.add(socket)
+        socket.once('close', () => coordinationSockets?.delete(socket))
+      }
+      handleConnection(
+        socket, token, authTimeoutMs, resolvedOptions, onAuthFailure,
+        coordinationHost, conversation, activityCredentialValues, mailboxAuthority, workspaceJobs,
+      )
     })
+    // Failed binds must close the mailbox and release the lock as well.
+    server.on('error', onServerError)
 
     // SEC-4 step 4: bind, then chmod 0o600 so ONLY the owner uid can connect.
-    // The chmod runs SYNCHRONOUSLY right after listen() returns, before any
-    // event-loop turn: node binds a unix socket inside the listen() call
-    // (uv_pipe_bind creates the socket inode), while the 'listening' and
-    // connection callbacks only run on a later turn. chmod'ing in the
-    // listening callback left a bind→chmod window in which the inode existed
-    // with the process-default mode and a same-uid peer could connect()
-    // before the mode was tightened. A failed bind leaves no inode (ENOENT):
-    // the real bind error then surfaces through the server 'error' handler
-    // below; any OTHER chmod failure is fail-loud.
+    // Node binds a unix socket inside listen(), before the later 'listening'
+    // callback. Tighten the mode and record the inode synchronously, without
+    // waiting for that callback. On bind failure, do not touch the path; the
+    // server's 'error' event supplies the bind error.
     server.listen(socketPath, () => {
+      if (closing) return
+      if (!bound) {
+        // The listening event confirms a handle to close, but the required
+        // synchronous chmod and lease publication did not happen.
+        bound = true
+        onServerError(new Error('Serve socket was not secured before listening.'))
+        return
+      }
+      started = true
+      resolveReady()
       onListening?.({ socketPath })
     })
-    try {
+    bound = server.listening
+    if (bound) {
       chmodSync(socketPath, 0o600)
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw err
-      }
+      endpoint.recordBoundSocket()
     }
 
-    let closed = false
-    const onAbort = (): void => {
-      void close()
-    }
-    const close = async (): Promise<void> => {
-      if (closed) return
-      closed = true
-      if (signal) signal.removeEventListener('abort', onAbort)
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-      try {
-        unlinkSync(socketPath)
-      } catch {}
-      releaseLock()
-    }
-
-    // A late bind error (e.g. the socket path became unusable) must not strand
-    // the lock: release it so a retry is not blocked by our own stale lock.
-    server.on('error', () => {
-      releaseLock()
-    })
-
-    if (signal) {
-      if (signal.aborted) void close()
+    if (signal && !closing) {
+      if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort)
     }
 
-    return { close }
+    return { ready, close }
   } catch (err) {
-    // A failed stale-socket check / bind setup must not leave a stale lock.
-    releaseLock()
+    // The entry point is synchronous; start cleanup without hiding the
+    // original setup error. The lock remains held until cleanup settles.
+    onAbort()
     throw err
   }
 }
@@ -272,8 +316,13 @@ function handleConnection(
   socket: Socket,
   token: string,
   authTimeoutMs: number,
-  resolvedOptions: Omit<AcpAgentOptions, 'connection'>,
+  resolvedOptions: Omit<AcpAgentOptions, 'connection' | 'coordination'>,
   onAuthFailure?: (reason: string) => void,
+  coordinationHost?: CoordinationHost,
+  conversation?: AcpConversationBinding,
+  activityCredentialValues?: readonly string[],
+  mailboxAuthority?: ServedMailboxAuthority,
+  workspaceJobs?: WorkspaceJobsAuthority,
 ): void {
   let buffer = Buffer.alloc(0)
   let settled = false
@@ -287,6 +336,7 @@ function handleConnection(
   }, authTimeoutMs)
   // Never let the auth-timeout timer keep the event loop / process alive.
   timer.unref()
+  socket.once('close', () => clearTimeout(timer))
 
   const onData = (chunk: Buffer): void => {
     if (settled) return
@@ -333,10 +383,19 @@ function handleConnection(
     // socket's backpressure; an overflow abort destroys the connection
     // (fail closed), which cancels the in-flight turn via the normal
     // owner-disconnect path.
+    const input = Readable.toWeb(socket) as unknown as ReadableStream<Uint8Array>
     const stream = ndJsonStream(
       sanitizeOutboundStream(createOutboundQueueWritable(socket)),
-      Readable.toWeb(socket) as unknown as ReadableStream<Uint8Array>,
+      coordinationHost ? limitNdJsonLineBytes(input, 16 * 1024 * 1024, () => socket.destroy()) : input,
     )
+    if (coordinationHost) {
+      const connection = connectCoordinatedAcp(
+        resolvedOptions, coordinationHost, stream, conversation, activityCredentialValues, mailboxAuthority, workspaceJobs,
+      )
+      socket.once('close', () => connection.close())
+      connection.signal.addEventListener('abort', () => socket.destroy(), { once: true })
+      return
+    }
     // A fresh AgentSideConnection per socket: the session map inside
     // createAcpAgent is per-connection, so a session is tied to the connection
     // that created it.

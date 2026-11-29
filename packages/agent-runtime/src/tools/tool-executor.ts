@@ -1,8 +1,4 @@
 import { endsAgentStepParam, toolNames } from '@codebuff/common/tools/constants'
-import {
-  browserActionBlockedMessage,
-  isBrowserActionAllowed,
-} from '@codebuff/common/tools/browser-policy'
 import { toolParams } from '@codebuff/common/tools/list'
 import { executionRefusalSchema } from '@codebuff/common/tools/params/execution-refusal'
 import { decodeJsonObjectString } from '@codebuff/common/util/model-payload-recovery'
@@ -85,6 +81,10 @@ import {
 import { formatValueForError } from '../util/format-value'
 import { lifecycleTagsForToolResult } from '../util/tool-result-lifecycle'
 import { codebuffToolHandlers } from './handlers/list'
+import {
+  beginRenderUIDelivery,
+  pendingRenderUIDelivery,
+} from './handlers/tool/render-ui'
 import { checkPlanModeToolCall } from './plan-mode-guard'
 import {
   getMatchingSpawn,
@@ -2772,12 +2772,7 @@ export type ExecuteToolCallParams<T extends string = ToolName> = {
    * error-message heuristic.
    */
   providerReportedTruncation?: boolean
-  /**
-   * The params this agent was spawned with (browser-use's
-   * `interactionPolicy` etc). Threaded from the step loop; the tool executor
-   * is the enforcement point for spawn-param policies because it sees both
-   * the params and every outgoing tool call.
-   */
+  /** Spawn params threaded from the step loop to native tool handlers. */
   spawnParams?: Record<string, unknown>
   repoId: string | undefined
   repoUrl: string | undefined
@@ -2870,6 +2865,7 @@ type ToolAttemptParams = {
   authorizeToolRead?: import('@codebuff/common/types/contracts/client').AuthorizeToolRead
   onExecutionActionStart?: import('@codebuff/common/types/contracts/client').OnExecutionActionStart
   ancestorRunIds?: string[]
+  fromHandleSteps?: boolean
   synchronizeWorkspace?: import('@codebuff/common/types/contracts/client').SynchronizeWorkspace
   fileProcessingState?: FileProcessingState
 }
@@ -3032,8 +3028,15 @@ async function trackToolAttempt<P extends ToolAttemptParams>(
     params.signal.throwIfAborted()
     // Capture the original B02 attempt before any setup/preflight await. The
     // parent registers synchronously; supervised peers await its RPC barrier.
-    const started = params.onExecutionActionStart?.({ identity: executionIdentity,
-      toolName: params.toolName, input: cloneDeep(capturedInput), signal: params.signal })
+    const started = params.onExecutionActionStart?.({
+      identity: executionIdentity,
+      toolName: params.toolName,
+      input: cloneDeep(capturedInput),
+      signal: params.signal,
+      ...(params.toolName === 'spawn_agents' && params.fromHandleSteps
+        ? { fromHandleSteps: true }
+        : {}),
+    })
     if (started) await started
     params.signal.throwIfAborted()
     const readAccess = await params.authorizeToolRead?.({ identity: executionIdentity, toolName: params.toolName })
@@ -3131,7 +3134,6 @@ async function executeNativeToolCall<T extends ToolName>(
     requestToolCall,
     queued,
     providerReportedTruncation,
-    spawnParams,
   } = params
   const toolCallId = params.toolCallId ?? generateCompactId()
   const abortablePreviousToolCallFinished = makeAbortableBarrier(
@@ -3219,28 +3221,6 @@ async function executeNativeToolCall<T extends ToolName>(
       }),
     })
     return abortablePreviousToolCallFinished
-  }
-
-  // Spawn-param policy enforcement: an explicit read-only browser spawn may
-  // only issue non-mutating browser_logs actions. Prompt text was the only
-  // previous enforcement; this is the data-driven backstop. Unknown action
-  // types fail CLOSED under read-only (allowlist, not blocklist).
-  if (toolName === 'browser_logs' && spawnParams) {
-    const actionType = (toolCall.input as Record<string, unknown> | undefined)
-      ?.type
-    if (!isBrowserActionAllowed(actionType, spawnParams.interactionPolicy)) {
-      const message = browserActionBlockedMessage(actionType)
-      logger.warn(
-        { toolName, actionType, agentId: agentTemplate.id },
-        'Blocked mutating browser_logs action under read-only interactionPolicy',
-      )
-      onResponseChunk({
-        type: 'error',
-        message,
-        autoRecovering: true,
-      })
-      return abortablePreviousToolCallFinished
-    }
   }
 
   if ('error' in toolCall) {
@@ -4178,7 +4158,11 @@ async function executeNativeToolCall<T extends ToolName>(
     }
   }
 
-  // Only emit tool_call event after permission check passes
+  // Only emit tool_call event after permission check passes. Give a local
+  // interactive host a capability tied to this exact event, not to an id or input field.
+  const renderDelivery = toolName === 'render_ui' && params.awaitRenderUIDelivery
+    ? beginRenderUIDelivery(params.signal)
+    : undefined
   onResponseChunk({
     type: 'tool_call',
     toolCallId,
@@ -4188,6 +4172,7 @@ async function executeNativeToolCall<T extends ToolName>(
     parentAgentId: agentState.parentId,
     includeToolCall: !excludeToolFromMessageHistory,
     ...(queued !== undefined && { queued }),
+    ...(renderDelivery && { [pendingRenderUIDelivery]: renderDelivery.offer }),
   })
 
   // When this write is queued behind a prior same-path write, emit a
@@ -4227,6 +4212,7 @@ async function executeNativeToolCall<T extends ToolName>(
     return handler({
       ...params,
       toolCall: finalToolCall,
+      renderUIAcknowledgement: renderDelivery?.acknowledgement,
       previousToolCallFinished: abortablePreviousToolCallFinished,
       writeToClient: onResponseChunk,
       requestClientToolCall: (async (

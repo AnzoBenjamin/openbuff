@@ -1,7 +1,11 @@
 import { run } from '../run'
 
 import type { OpenbuffClientOptions, RunOptions } from '../run'
+import type { ServedActivityReply, ServedActivityRequest } from '@codebuff/common/types/served-activity'
+import type { ServedJobsReply, ServedJobsRequest } from '@codebuff/common/types/served-jobs'
 import type { RunState } from '../run-state'
+import type { ServedConversationStatus } from '@codebuff/common/types/served-conversation'
+import type { CoordinationControl, CoordinationControlReply } from '@codebuff/common/types/agent-coordination'
 
 /**
  * Pluggable execution backend behind `OpenbuffClient.run()` (P1-T3).
@@ -24,6 +28,8 @@ export interface ClientBackend {
    * `signal`) and resolve a RunState-compatible result.
    */
   run(options: RunOptions & OpenbuffClientOptions): Promise<RunState>
+  /** Authenticate and establish this backend's session without starting a turn. */
+  prepareSession?(options?: Pick<OpenbuffClientOptions, 'cwd'>): Promise<void>
   /**
    * Detaches from the live session WITHOUT cancelling the in-flight run: the
    * remote agent keeps working and the session id is returned so a later
@@ -35,10 +41,19 @@ export interface ClientBackend {
    * Reattaches to a previously detached live session via `session/load`.
    */
   attach?(sessionId: string): Promise<void>
+  /** Host-authorized operator actions; never starts a model turn. */
+  coordinate?(request: CoordinationControl, options?: { cwd?: string; signal?: AbortSignal; existingOnly?: boolean }): Promise<CoordinationControlReply>
+  /** Load only the privately saved, proof-bound socket seat. Does not create a session or send a prompt. */
+  recoverSavedConversation?(options?: { cwd?: string; signal?: AbortSignal }): Promise<boolean>
   /**
    * Releases the underlying transport (socket/stdio). MUST be idempotent so
    * detach/reattach cycles and final teardown never leak a connection.
    */
+  activity?(request: ServedActivityRequest, options?: { cwd?: string; signal?: AbortSignal; existingOnly?: boolean }): Promise<ServedActivityReply>
+  /** Observe the currently owned durable seat without creating or loading a session. */
+  conversationStatus?(options?: { cwd?: string; signal?: AbortSignal }): Promise<ServedConversationStatus | undefined>
+  /** Authenticated operator status/control on the owning host; never starts a turn. */
+  jobs?(request: ServedJobsRequest, options?: { cwd?: string; signal?: AbortSignal; existingOnly?: boolean }): Promise<ServedJobsReply>
   close?(): Promise<void>
 }
 

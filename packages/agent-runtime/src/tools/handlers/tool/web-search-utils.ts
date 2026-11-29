@@ -222,14 +222,14 @@ export function isDuckDuckGoBlockedPage(html: string): boolean {
   return DDG_BLOCK_MARKERS.some((marker) => marker.test(html))
 }
 
-const parseRetryAfterSeconds = (value: string | null): number | undefined => {
+export const parseRetryAfterSeconds = (value: string | null, now = Date.now()): number | undefined => {
   if (!value) return undefined
   const seconds = Number(value)
   if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds)
   const date = Date.parse(value)
   if (Number.isNaN(date)) return undefined
   // NOTE(P2-T1): wall clock converts an HTTP-date Retry-After into seconds; not persisted.
-  return Math.max(0, Math.ceil((date - Date.now()) / 1000))
+  return Math.max(0, Math.ceil((date - now) / 1000))
 }
 
 const blockedFailure = (

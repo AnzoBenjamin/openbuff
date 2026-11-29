@@ -1,8 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { useKeyboard } from '@opentui/react'
 
-import { loadProviderConfigSync } from '@openbuff/sdk'
-
 import { MultilineInput } from './multiline-input'
 import { createTextPasteHandler } from '../utils/strings'
 import { safeOpen } from '../utils/open-url'
@@ -17,7 +15,7 @@ import {
   getChatGptOAuthStatus,
   stopChatGptOAuthServer,
 } from '../utils/chatgpt-oauth'
-import { setupOpenbuffProviderFromArgs } from '../utils/openbuff-provider'
+import { notifyProviderRoutingChanged } from '../utils/provider-setup'
 import { BORDER_CHARS } from '../utils/ui-constants'
 
 import type { KeyEvent } from '@opentui/core'
@@ -29,9 +27,9 @@ type FlowState =
   | 'connected'
   | 'error'
 
-type AutoConfigState = 'idle' | 'prompt' | 'done'
-
 export const ChatGptConnectBanner = ({
+  onClose,
+  onConfigure,
   dependencies = {
     connect: connectChatGptOAuth,
     exchange: exchangeChatGptCodeForTokens,
@@ -40,13 +38,14 @@ export const ChatGptConnectBanner = ({
     open: safeOpen,
   },
 }: {
+  onClose?: () => void
+  onConfigure?: () => void
   dependencies?: {
     connect: typeof connectChatGptOAuth
     exchange: typeof exchangeChatGptCodeForTokens
     status: typeof getChatGptOAuthStatus
     stop: typeof stopChatGptOAuthServer
     open: typeof safeOpen
-    hasCodexProvider?: () => boolean
   }
 } = {}) => {
   const theme = useTheme()
@@ -66,22 +65,6 @@ export const ChatGptConnectBanner = ({
   const [isDisconnectHovered, setIsDisconnectHovered] = useState(false)
   const [isConnectHovered, setIsConnectHovered] = useState(false)
   const [isRetryHovered, setIsRetryHovered] = useState(false)
-  const [autoConfigState, setAutoConfigState] =
-    useState<AutoConfigState>('idle')
-  const [autoConfigError, setAutoConfigError] = useState<string | null>(null)
-
-  function maybePromptAutoConfig(): void {
-    try {
-      const hasCodexProvider = dependencies.hasCodexProvider
-        ? dependencies.hasCodexProvider()
-        : loadProviderConfigSync().config.providers?.codex != null
-      if (!hasCodexProvider) {
-        setAutoConfigState('prompt')
-      }
-    } catch {
-      // If config can't be read, quietly skip the prompt; the user can still run /setup codex
-    }
-  }
 
   const handleConnect = () => {
     const revision = ++flowRevision.current
@@ -91,8 +74,6 @@ export const ChatGptConnectBanner = ({
     setError(null)
     setCallback('')
     setCallbackCursor(0)
-    setAutoConfigState('idle')
-    setAutoConfigError(null)
     setBrowserOpened(null)
     const result = dependencies.connect()
     setAuthUrl(result.authUrl)
@@ -103,12 +84,12 @@ export const ChatGptConnectBanner = ({
     void result.credentials
       .then(() => {
         if (!mounted.current || revision !== flowRevision.current) return
+        notifyProviderRoutingChanged()
         setFlowState('connected')
-        maybePromptAutoConfig()
       })
-      .catch((err) => {
+      .catch(() => {
         if (!mounted.current || revision !== flowRevision.current) return
-        setError(err instanceof Error ? err.message : 'Failed to connect')
+        setError('Could not connect to ChatGPT. Retry or cancel.')
         setFlowState('error')
       })
   }
@@ -116,10 +97,7 @@ export const ChatGptConnectBanner = ({
   useEffect(() => {
     mounted.current = true
     if (!dependencies.status().connected) handleConnect()
-    else {
-      setFlowState('connected')
-      maybePromptAutoConfig()
-    }
+    else setFlowState('connected')
     return () => {
       mounted.current = false
       flowRevision.current++
@@ -146,13 +124,11 @@ export const ChatGptConnectBanner = ({
       // Ignore the loopback promise rejection caused by disposing its server.
       flowRevision.current++
       dependencies.stop()
+      notifyProviderRoutingChanged()
       setFlowState('connected')
-      maybePromptAutoConfig()
-    } catch (err) {
+    } catch {
       if (mounted.current && revision === flowRevision.current)
-        setError(
-          err instanceof Error ? err.message : 'Callback exchange failed',
-        )
+        setError('Callback exchange failed. Verify the current callback or retry.')
     } finally {
       if (exchangeOwner.current === owner) {
         exchangeOwner.current = null
@@ -165,22 +141,8 @@ export const ChatGptConnectBanner = ({
     exchangeOwner.current = null
     setExchanging(false)
     disconnectChatGptOAuth()
+    notifyProviderRoutingChanged()
     setFlowState('not-connected')
-    setAutoConfigState('idle')
-    setAutoConfigError(null)
-  }
-
-  const handleAutoConfigure = () => {
-    try {
-      setupOpenbuffProviderFromArgs('codex')
-      setAutoConfigError(null)
-      setAutoConfigState('done')
-    } catch (err) {
-      setAutoConfigError(
-        err instanceof Error ? err.message : 'Failed to auto-configure',
-      )
-      // Keep the button visible so the user can retry
-    }
   }
 
   useKeyboard((key: KeyEvent) => {
@@ -198,8 +160,8 @@ export const ChatGptConnectBanner = ({
     key.preventDefault()
     if (flowState === 'error' || flowState === 'not-connected') {
       handleConnect()
-    } else if (flowState === 'connected' && autoConfigState === 'prompt') {
-      handleAutoConfigure()
+    } else if (flowState === 'connected') {
+      onConfigure?.()
     }
   })
 
@@ -226,6 +188,7 @@ export const ChatGptConnectBanner = ({
     flowRevision.current++
     dependencies.stop()
     setInputMode('default')
+    onClose?.()
   }
 
   const closeButton = (
@@ -239,30 +202,15 @@ export const ChatGptConnectBanner = ({
   )
 
   if (flowState === 'connected') {
-    const showAutoConfig = autoConfigState === 'prompt'
-    const showAutoConfigError =
-      autoConfigState === 'prompt' && autoConfigError != null
-    const statusText =
-      autoConfigState === 'done'
-        ? '✓ ChatGPT connected · Codex provider added'
-        : showAutoConfigError
-          ? `✓ ChatGPT connected · ${autoConfigError}`
-          : showAutoConfig
-            ? '✓ ChatGPT connected · Route requests through Codex?'
-            : '✓ ChatGPT connected'
+    const statusText = 'ChatGPT connected · Routes unchanged'
 
     return (
       <box
-        style={{
-          ...panelStyle,
-          flexDirection: 'row',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-        }}
+        style={{ ...panelStyle, flexDirection: 'column' }}
       >
         <text style={{ fg: theme.foreground }}>{statusText}</text>
         <box style={{ flexDirection: 'row', gap: 1, alignItems: 'center' }}>
-          {showAutoConfig && (
+          {onConfigure && (
             <Button
               style={{
                 ...actionButtonStyle,
@@ -270,12 +218,12 @@ export const ChatGptConnectBanner = ({
                   ? theme.foreground
                   : theme.border,
               }}
-              onClick={handleAutoConfigure}
+              onClick={onConfigure}
               onMouseOver={() => setIsAutoConfigHovered(true)}
               onMouseOut={() => setIsAutoConfigHovered(false)}
             >
               <text wrapMode="none">
-                <span fg={theme.success}>Use Codex preset</span>
+                <span fg={theme.success}>Review setup (Enter)</span>
               </text>
             </Button>
           )}
@@ -443,17 +391,15 @@ export async function handleChatGptAuthCode(code: string): Promise<{
   try {
     await exchangeChatGptCodeForTokens(code)
     stopChatGptOAuthServer()
+    notifyProviderRoutingChanged()
     return {
       success: true,
-      message: `Successfully connected your ChatGPT subscription! If needed, run /setup codex to route requests through Codex, or click Use Codex preset if the banner is still open.`,
+      message: 'ChatGPT connected. Routes are unchanged. Run /setup codex to review model routing.',
     }
-  } catch (err) {
+  } catch {
     return {
       success: false,
-      message:
-        err instanceof Error
-          ? err.message
-          : 'Failed to exchange ChatGPT authorization code',
+      message: 'Failed to exchange ChatGPT authorization code.',
     }
   }
 }

@@ -953,6 +953,7 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
     const fullSurface = [
       ...BASE2_CORE_TOOL_NAMES,
       ...BASE2_TIER_TOOL_NAMES.implement,
+      ...BASE2_TIER_TOOL_NAMES.audit,
       'end_turn',
     ]
     return {
@@ -985,10 +986,11 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
     // agentState.unlockedToolTiers (do not branch on a call counter and only
     // yield once — that ends the generator early).
     //
-    // Covers BOTH directions of a mid-turn tier change:
-    //   step 1 → core-only; programmatic unlocks implement
-    //   step 2 → implement tools present; programmatic shrinks back to []
-    //   step 3 → implement tools removed again (smaller rebuilt ToolSet)
+    // Unlock audit before implement, then publish both in reversed order.
+    // The provider prefix should grow monotonically until an actual re-lock.
+    // Include a base custom tool (which getToolSet appends after built-ins) so
+    // the prefix test cannot pass solely from static native ordering.
+    agentTemplate.toolNames.push('fixture_read')
     agentTemplate.handleSteps = function* ({
       agentState,
     }: {
@@ -997,10 +999,10 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
       // Step 1: core-only before first LLM call.
       agentState.unlockedToolTiers = []
       yield 'STEP'
-      // Step 2: unlock implement before second LLM call (EXPAND).
-      agentState.unlockedToolTiers = ['implement']
+      agentState.unlockedToolTiers = ['audit']
       yield 'STEP'
-      // Step 3: shrink back to core-only before third LLM call (SHRINK).
+      agentState.unlockedToolTiers = ['implement', 'audit']
+      yield 'STEP'
       agentState.unlockedToolTiers = []
       yield 'STEP'
     } as () => StepGenerator
@@ -1013,20 +1015,22 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
 
     // Capture the tool names offered to the LLM on each step.
     const offeredToolNamesPerStep: string[][] = []
+    const offeredDefinitions: string[][] = []
     const cacheBreakpointsPerStep: Array<string | undefined> = []
     let llmCallCount = 0
     runtimeParams.promptAiSdkStream = mock(async function* ({
       tools,
       cacheControlToolBreakpoint,
-    }) {
+    }: Parameters<Parameters<typeof loopAgentSteps>[0]['promptAiSdkStream']>[0]) {
       llmCallCount += 1
       offeredToolNamesPerStep.push(Object.keys(tools ?? {}))
+      offeredDefinitions.push(Object.entries(tools ?? {}).map(([name, tool]) =>
+        JSON.stringify([name, tool.description, tool.inputSchema]),
+      ))
       cacheBreakpointsPerStep.push(cacheControlToolBreakpoint)
       yield { type: 'text' as const, text: 'LLM response\n\n' }
-      if (llmCallCount < 3) {
-        // Steps 1 & 2: a non-ending tool call (read_files) so the loop
-        // continues to the next iteration, where handleSteps changes
-        // unlockedToolTiers (expand, then shrink).
+      if (llmCallCount < 4) {
+        // A non-ending read continues to the next tier state.
         yield {
           type: 'tool-call' as const,
           toolName: 'read_files',
@@ -1034,7 +1038,7 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
           input: { paths: ['file1.txt'] },
         }
       } else {
-        // Step 3: end the turn.
+        // Step 4: end the turn.
         yield {
           type: 'tool-call' as const,
           toolName: 'end_turn',
@@ -1068,7 +1072,12 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
       prompt: 'Test prompt',
       spawnParams: undefined,
       fingerprintId: 'test-fingerprint',
-      fileContext: runtimeParams.fileContext,
+      fileContext: {
+        ...runtimeParams.fileContext,
+        customToolDefinitions: {
+          fixture_read: { description: 'A core external definition', inputSchema: { type: 'object' } },
+        },
+      },
       userId: TEST_USER_ID,
       clientSessionId: 'test-session',
       ancestorRunIds: [],
@@ -1076,35 +1085,24 @@ describe('progressive tool disclosure — runtime wiring (loopAgentSteps)', () =
       signal: new AbortController().signal,
     })
 
-    // Three LLM steps ran (one per loop iteration before end_turn).
-    expect(llmCallCount).toBe(3)
+    expect(llmCallCount).toBe(4)
     expect(cacheBreakpointsPerStep).toEqual([
+      'read_files',
       'read_files',
       'read_files',
       'read_files',
     ])
 
-    // Step 1: core-only surface — no implement-tier tool is offered.
-    const step1Tools = offeredToolNamesPerStep[0]
-    expect(step1Tools).toContain('read_files')
-    expect(step1Tools).not.toContain('edit_transaction')
-    expect(step1Tools).not.toContain('run_terminal_command')
-
-    // Step 2 (EXPAND): the implement tier unlocked during the step-1
-    // programmatic step is now reflected in the rebuilt ToolSet.
-    const step2Tools = offeredToolNamesPerStep[1]
-    expect(step2Tools).toContain('read_files')
-    expect(step2Tools).toContain('edit_transaction')
-    expect(step2Tools).toContain('create_plan')
-
-    // Step 3 (SHRINK ['implement'] -> []): the implement tier re-locked during
-    // the step-2 programmatic step is removed from the rebuilt, smaller ToolSet.
-    const step3Tools = offeredToolNamesPerStep[2]
-    expect(step3Tools).toContain('read_files')
-    expect(step3Tools).toContain('end_turn')
-    expect(step3Tools).not.toContain('edit_transaction')
-    expect(step3Tools).not.toContain('create_plan')
-    expect(step3Tools).not.toContain('run_terminal_command')
-    expect(step3Tools.length).toBeLessThan(step2Tools.length)
+    const [core, audit, expanded, relocked] = offeredToolNamesPerStep as [string[], string[], string[], string[]]
+    expect(core).toContain('read_files')
+    expect(core).toContain('fixture_read')
+    expect(core).not.toContain('run_terminal_command')
+    expect(audit).toContain('get_change_review_bundle')
+    expect(audit).not.toContain('edit_transaction')
+    expect(expanded).toContain('edit_transaction')
+    expect(expanded).toContain('create_plan')
+    expect(relocked).toEqual(core)
+    expect(offeredDefinitions[1]!.slice(0, core.length)).toEqual(offeredDefinitions[0]!)
+    expect(offeredDefinitions[2]!.slice(0, audit.length)).toEqual(offeredDefinitions[1]!)
   })
 })

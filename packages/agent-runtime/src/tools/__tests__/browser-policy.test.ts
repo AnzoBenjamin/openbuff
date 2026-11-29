@@ -1,79 +1,123 @@
 import { describe, expect, test } from 'bun:test'
 
-import {
-  READ_ONLY_BROWSER_ACTIONS,
-  browserActionBlockedMessage,
-  isBrowserActionAllowed,
-} from '@codebuff/common/tools/browser-policy'
+import { checkBrowserActionPolicy } from '@codebuff/common/tools/browser-policy'
 
-describe('isBrowserActionAllowed', () => {
-  test('read-only permits the documented non-mutating actions', () => {
-    for (const action of [
-      'navigate',
-      'snapshot',
-      'screenshot',
-      'design_tokens',
-      'wait_for',
-      'scroll',
-      'pdf',
-      'pixel_diff',
-      'diagnose',
-      'tab',
-      'stop',
-    ]) {
-      expect(isBrowserActionAllowed(action, 'read-only')).toBe(true)
-    }
-  })
-
-  test('read-only blocks every mutating action, fail-closed on unknown', () => {
-    for (const action of [
-      'click',
-      'type',
-      'key',
-      'mouse',
-      'hover',
-      'drag',
-      'select',
-      'upload',
-      'evaluate',
-      'cookie',
-      'storage',
-      'network',
-      'viewport',
-      'recording',
-      'not-a-real-action',
-      '',
-    ]) {
-      expect(isBrowserActionAllowed(action, 'read-only')).toBe(false)
-    }
-    // Unknown/absent action types fail closed under read-only.
-    expect(isBrowserActionAllowed(undefined, 'read-only')).toBe(false)
-    expect(isBrowserActionAllowed(42, 'read-only')).toBe(false)
-  })
-
-  test('any other policy value allows everything (schema default contract)', () => {
-    expect(isBrowserActionAllowed('click', 'allow-interactions')).toBe(true)
-    expect(isBrowserActionAllowed('evaluate', undefined)).toBe(true)
-    expect(isBrowserActionAllowed('click', 'typo-value')).toBe(true)
-  })
-
-  test('the allowlist matches the browser-use prompt taxonomy exactly', () => {
-    // navigate/snapshot/screenshot/design_tokens/wait_for/scroll/pdf/
-    // pixel_diff/diagnose/tab(list|switch)/stop — from the agent's own
-    // read-only guardrail text.
-    expect(READ_ONLY_BROWSER_ACTIONS.size).toBe(11)
-  })
+const tab = (operation: string) => ({ type: 'tab', operation })
+const diagnose = (...actions: unknown[]) => ({
+  type: 'diagnose',
+  steps: actions.map((action) => ({ action })),
 })
 
-describe('browserActionBlockedMessage', () => {
-  test('names the action and the remediation', () => {
-    const message = browserActionBlockedMessage('click')
-    expect(message).toContain('"click"')
-    expect(message).toContain('read-only')
-    expect(message).toContain('allow-interactions')
+const inspectionActions = [
+  { type: 'start', url: 'about:blank' },
+  { type: 'navigate', url: 'about:blank' },
+  { type: 'snapshot' },
+  { type: 'screenshot' },
+  { type: 'design_tokens', selector: 'main' },
+  { type: 'wait_for', selector: 'main' },
+  { type: 'scroll', selector: 'main' },
+  { type: 'pdf' },
+  { type: 'pixel_diff', expectedImagePath: 'expected.png' },
+  tab('list'),
+  tab('switch'),
+  { type: 'stop' },
+]
+
+const interactionActions = [
+  ...[
+    'click',
+    'type',
+    'key',
+    'mouse',
+    'hover',
+    'drag',
+    'select',
+    'upload',
+    'evaluate',
+    'cookie',
+    'storage',
+    'network',
+    'viewport',
+    'recording',
+  ].map((type) => ({ type })),
+  tab('create'),
+  tab('close'),
+]
+
+describe('checkBrowserActionPolicy', () => {
+  test.each([undefined, 'read-only', 'allow_interactions', null, true])(
+    'policy %j allows inspection only',
+    (interactionPolicy) => {
+      for (const action of inspectionActions) {
+        expect(
+          checkBrowserActionPolicy(action, { interactionPolicy }),
+        ).toBeUndefined()
+      }
+      for (const action of interactionActions) {
+        expect(
+          checkBrowserActionPolicy(action, { interactionPolicy }),
+        ).toContain('read-only')
+      }
+    },
+  )
+
+  test('only an explicit opt-in outside plan lineage permits interactions', () => {
+    for (const action of interactionActions) {
+      expect(
+        checkBrowserActionPolicy(action, {
+          interactionPolicy: 'allow-interactions',
+        }),
+      ).toBeUndefined()
+      const refusal = checkBrowserActionPolicy(action, {
+        interactionPolicy: 'allow-interactions',
+        planOnly: true,
+      })
+      expect(refusal).toContain('plan-only ancestry')
+      expect(refusal).not.toContain('allow-interactions')
+    }
   })
 
-  test('tolerates a missing action type', () => {
-    expect(browserActionBlockedMessage(undefined)).toContain('(missing type)')
+  test('diagnose checks every nested action, including steps beyond maxSteps', () => {
+    const context = { planOnly: true, interactionPolicy: 'allow-interactions' }
+    const inspection = diagnose(
+      { type: 'scroll' },
+      diagnose(tab('list'), tab('switch')),
+    )
+    expect(checkBrowserActionPolicy(inspection, context)).toBeUndefined()
+
+    const interaction = {
+      ...diagnose({ type: 'snapshot' }, diagnose(tab('close'))),
+      maxSteps: 1,
+    }
+    expect(checkBrowserActionPolicy(interaction, context)).toContain(
+      'plan-only ancestry',
+    )
+    expect(checkBrowserActionPolicy(interaction, {})).toContain(
+      'allow-interactions',
+    )
+    expect(
+      checkBrowserActionPolicy(interaction, {
+        interactionPolicy: 'allow-interactions',
+      }),
+    ).toBeUndefined()
+  })
+
+  test('unknown and malformed action shapes fail closed for inspection', () => {
+    const cyclic = diagnose()
+    cyclic.steps.push({ action: cyclic })
+    for (const action of [
+      'snapshot',
+      undefined,
+      { type: 'not-a-real-action' },
+      { type: 'tab' },
+      tab('LIST'),
+      { type: 'diagnose', steps: 2 },
+      { type: 'diagnose', steps: [null] },
+      { type: 'diagnose', steps: [{ action: 'snapshot' }] },
+      diagnose(diagnose({ type: 'not-a-real-action' })),
+      cyclic,
+    ]) {
+      expect(checkBrowserActionPolicy(action, {})).toContain('read-only')
+    }
   })
 })

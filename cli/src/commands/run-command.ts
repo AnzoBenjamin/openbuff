@@ -2,6 +2,7 @@ import { getProjectRoot } from '../project-files'
 import { runFailureMessage } from '@codebuff/common/types/run-outcome'
 import { captureRunDeadline, projectRunOutcomes } from '@openbuff/sdk'
 import { getCodebuffClient } from '../utils/codebuff-client'
+import { localAgentWorkspaceJobs } from '../utils/agent-workspace-jobs'
 import { AGENT_MODE_TO_ID } from '../utils/constants'
 import { readRunOutputSchema } from '../utils/run-output-schema'
 import { getOpenbuffProviderReadiness } from '../utils/openbuff-provider'
@@ -333,6 +334,7 @@ export async function runHeadlessCommand(
     openJournal()
     const client = await getClient()
     if (runSignal?.aborted) throw runSignal.reason
+    const workspaceAgentJobs = localAgentWorkspaceJobs(projectRoot)
     const result = projectRunOutcomes(
       await client.run({
         agent: agentId,
@@ -340,6 +342,8 @@ export async function runHeadlessCommand(
         ...(args.model !== undefined ? { model: args.model } : {}),
         ...(outputContract ? { outputSchema: outputContract.schema } : {}),
         cwd: projectRoot,
+        ...(workspaceAgentJobs && { workspaceAgentJobs }),
+        ...(session && { workspaceSessionId: session.sessionId }),
         projectContextMode: 'paths',
         ...(session?.previousRun ? { previousRun: session.previousRun } : {}),
         // Conversation continuation deliberately does not enable interrupted effect replay.

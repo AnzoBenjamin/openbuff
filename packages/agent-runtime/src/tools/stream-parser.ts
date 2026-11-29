@@ -74,6 +74,8 @@ export async function processStream(
 
     onCostCalculated: (providerCostCents: number) => Promise<void>
     onResponseChunk: (chunk: string | PrintModeEvent) => void
+    /** Monotonic attempt barrier; called before publication or dispatch. */
+    commitStreamAttempt?: (reason: 'visible-output' | 'tool-dispatch') => void
   } & Omit<
     ExecuteToolCallParams<any>,
     | 'fileProcessingState'
@@ -102,11 +104,23 @@ export async function processStream(
     fullResponse,
     logger,
     onCostCalculated,
-    onResponseChunk,
+    onResponseChunk: sendResponseChunk,
     runId,
     signal,
     userId,
   } = params
+  const onResponseChunk: typeof sendResponseChunk = (chunk) => {
+    // Text has two delivery channels; either may be visible before history
+    // finalizes. Non-text events here are reasoning and tool/parser results.
+  if (typeof chunk === 'string' || chunk.type === 'text' || chunk.type === 'reasoning_delta') {
+      if ((typeof chunk === 'string' ? chunk : chunk.text).length > 0) {
+        params.commitStreamAttempt?.('visible-output')
+      }
+    } else {
+      params.commitStreamAttempt?.('visible-output')
+    }
+    sendResponseChunk(chunk)
+  }
   const fullResponseChunks: string[] = [fullResponse]
   const includeReasoningInMessageHistory =
     agentTemplate.includeReasoningInMessageHistory ??
@@ -691,7 +705,9 @@ export async function processStream(
               : Promise.all(allWriteBarriers).then(() => {})
         }
 
-        // Determine which executor to use and with what parameters
+        // Dispatch can run inline, hide its result, or fail after entry.
+        // None of those cases can be inferred from retained message pairs.
+        params.commitStreamAttempt?.('tool-dispatch')
         let toolPromise: Promise<void>
         if (isNativeTool || transformed) {
           // Use executeToolCall for native tools or transformed agent calls

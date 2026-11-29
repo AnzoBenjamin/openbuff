@@ -601,6 +601,9 @@ export function buildDefaultSpawnSupervised(
     // parent recognizes on an EXACT match only (see bridge-protocol.ts).
     let bridgeNonce: string | undefined
     let journalOwnership: SupervisedBridgeHandlerTable['journalOwnership']
+    let runSteeringEnabled: true | undefined
+    let agentMailboxEnabled: true | undefined
+    let outcomeResolverEnabled = false
     let settled: SettledSubagentResult | undefined
     try {
       if (handlers) {
@@ -619,6 +622,9 @@ export function buildDefaultSpawnSupervised(
         // (no bridgeNonce) leaves the request without one: markers cross the
         // bridge as data, exactly like agent-authored values.
         journalOwnership = (table as Partial<SupervisedBridgeHandlerTable>).journalOwnership
+        runSteeringEnabled = (table as Partial<SupervisedBridgeHandlerTable>).runSteeringEnabled
+        agentMailboxEnabled = (table as Partial<SupervisedBridgeHandlerTable>).agentMailboxEnabled
+        outcomeResolverEnabled = typeof table.resolveRunOutcome === 'function'
         const tableNonce = (table as Partial<SupervisedBridgeHandlerTable>)
           .bridgeNonce
         if (typeof tableNonce === 'string' && tableNonce.length > 0) {
@@ -635,6 +641,9 @@ export function buildDefaultSpawnSupervised(
               rpcSocketPath: socketPath,
               ...(bridgeNonce ? { rpcBridgeNonce: bridgeNonce } : {}),
               ...(journalOwnership ? { rpcJournal: true as const } : {}),
+              ...(runSteeringEnabled ? { rpcRunSteering: true as const } : {}),
+              ...(agentMailboxEnabled ? { rpcAgentMailbox: true as const } : {}),
+              ...(outcomeResolverEnabled ? { rpcResolveRunOutcome: true as const } : {}),
             }
           : request
       // The request file carries the user prompt, the child systemPrompt, and

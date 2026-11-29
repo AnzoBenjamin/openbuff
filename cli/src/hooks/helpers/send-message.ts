@@ -12,7 +12,10 @@ import {
 import { formatElapsedTime } from '../../utils/format-elapsed-time'
 import { processImagesForMessage } from '../../utils/image-processor'
 import { logger } from '../../utils/logger'
-import { getFileAttachmentContextMetadata } from '../../utils/pending-attachments'
+import {
+  captureImageReadiness,
+  getFileAttachmentContextMetadata,
+} from '../../utils/pending-attachments'
 import {
   appendInterruptionNotice,
   dropTransientCompactionBlocks,
@@ -263,6 +266,18 @@ export const prepareUserMessage = async (params: {
   const pendingImages = allAttachments.filter(
     (a): a is PendingImageAttachment => a.kind === 'image',
   )
+  const capturedImageReadiness = pendingImages
+    .filter((image) => image.status === 'ready')
+    .map(captureImageReadiness)
+  const assertCurrentImages = () => {
+    if (capturedImageReadiness.some((isCurrent) => !isCurrent())) {
+      throw new PromptPreparationBlocked(
+        'An image attachment was retried before sending. Review it and retry the prompt.',
+      )
+    }
+  }
+  assertCurrentImages()
+
   const pendingTextAttachments = allAttachments.filter(
     (a): a is PendingTextAttachment => a.kind === 'text',
   )
@@ -303,6 +318,7 @@ export const prepareUserMessage = async (params: {
     })
   await yieldToEventLoop()
   assertCurrent()
+  assertCurrentImages()
   const context = useChatStore.getState()
   if (
     consumeComposerAttachments &&
@@ -351,9 +367,6 @@ export const prepareUserMessage = async (params: {
     fileAttachmentsForMessage,
   )
   const userMessageId = userMessage.id
-  if (imageAttachments.length > 0) {
-    userMessage.attachments = imageAttachments
-  }
 
   params.beforeCommit?.()
   setMessages((prev) => {

@@ -213,6 +213,10 @@ export type RetryPolicy = {
   maxTotalAttempts?: number
   retryAfterMaxDelayMs?: number
   maxTotalDelayMs?: number
+  /** Total elapsed time across resolution, all attempts, wait and settlement. */
+  maxElapsedMs?: number
+  /** Optional per-attempt ceiling, bounded by the total elapsed deadline. */
+  attemptTimeoutMs?: number
   /** Clock for HTTP-date `Retry-After` values. Defaults to `Date.now`. */
   now?: () => number
 }
@@ -451,8 +455,9 @@ export function parseRetryAfterMs(params: {
   // Delta-seconds form: strictly a non-negative integer.
   if (/^\d+$/.test(trimmed)) {
     const seconds = Number.parseInt(trimmed, 10)
-    if (!Number.isFinite(seconds) || seconds < 0) return undefined
-    // Cap at the policy max so a hostile 1-year Retry-After cannot stall a run.
+    if (seconds < 0 || (!Number.isFinite(seconds) && maxDelayMs !== Infinity))
+      return undefined
+    // Named routes pass Infinity to obtain the full no-earlier-than hint.
     return Math.min(seconds * 1000, maxDelayMs)
   }
 
@@ -478,7 +483,7 @@ export function parseRetryAfterMs(params: {
  * some wrappers expose `headers`); only string values from those shapes are
  * trusted, and everything else yields `undefined` so parsing fails closed.
  */
-function getRetryAfterHeader(error: unknown): string | undefined {
+export function getRetryAfterHeader(error: unknown): string | undefined {
   if (!error || typeof error !== 'object') return undefined
   for (const record of providerErrorChain(error)) {
     for (const candidate of [record.responseHeaders, record.headers]) {

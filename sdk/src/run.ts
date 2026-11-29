@@ -15,6 +15,10 @@ import { existsSync, rmSync } from 'node:fs'
 
 import { callMainPrompt } from '@codebuff/agent-runtime/main-prompt'
 import { nativeToolObservationInputHash } from '@codebuff/agent-runtime/tools/tool-executor'
+import {
+  pendingRenderUIDelivery,
+  type RenderUICallWithDelivery,
+} from '@codebuff/agent-runtime/tools/handlers/tool/render-ui'
 import { withFilesystemSandbox } from '@codebuff/common/util/filesystem-sandbox'
 import {
   buildUserMessageContent,
@@ -118,6 +122,15 @@ import { joinNativeScopeCleanup } from './services/native-exec'
 import type { NativeHostExecution } from './services/native-host-execution'
 import { configureHostExecution } from './services/configured-host-execution'
 import { initialSessionState, applyOverridesToSessionState } from './run-state'
+import { bindRunSteering, createRunSteering, type RunSteering } from './run-steering'
+import { createRunAgentMailbox } from './services/run-agent-mailbox'
+import { createAgentWorkspaceJobs, type WorkspaceAgentJobsAccess } from './services/agent-workspace-jobs'
+import { hydrateServedConversation } from './serve/conversation-checkpoint'
+import type { ServedConversation } from '@codebuff/common/types/served-conversation'
+import { agentInboxInputSchema } from '@codebuff/common/tools/params/tool/agent-inbox'
+import type { CoordinationPort } from './services/coordination-session'
+import { runAssignedCoordinationTask, type CoordinationTaskCustody } from './services/run-assigned-coordination-task'
+import { collectCredentialValues } from './serve/outbound'
 import {
   codebuffFsToNodePromises,
   saveMergedTaskMemory,
@@ -183,6 +196,9 @@ import {
   stopBrowserSessionsByOwner,
   type BrowserSessionOwner,
 } from './tools/browser-logs'
+import { createBrowserResearch } from './tools/browser-research'
+import { projectBrowserEvidence } from './tools/browser-research-artifacts'
+import type { WebArtifact } from '@codebuff/common/types/browser-evidence'
 import { replaceRange } from './tools/replace-range'
 import { runTerminalCommand } from './tools/run-terminal-command'
 import {
@@ -285,6 +301,7 @@ import type {
   AgentRuntimeDeps,
   JournalReader,
   JournalWriter,
+  PresentRenderUI,
 } from '@codebuff/common/types/contracts/agent-runtime'
 import { createRunResumeDriver } from './services/run-resume-driver'
 import type {
@@ -668,9 +685,31 @@ export type RunOptions = {
   /** Content array for multimodal messages (text + images) */
   content?: MessageContent[]
   params?: Record<string, any>
+  /** Optional single-use local control for the current turn. Not a new user turn. */
+  steering?: RunSteering
+  /** Host-only stream, scoped to an admitted retained worker, not the prompt callback. */
+  handleDetachedWorkerText?: (agentId: string, text: string) => void
+  /** Trusted host opt-in to attach verified browser artifact bytes to live tool-result events. */
+  browserEvidenceDelivery?: 'inline'
+  /** Optional host-owned session inbox shared across turns; not part of RunState. */
+  coordination?: CoordinationPort
+  /** Host-captured stable session for operator job attribution, not a stop grant. */
+  workspaceSessionId?: string
+  /** Opt-in host worktree Jobs capability; scope and stop grants are not model parameters. */
+  workspaceAgentJobs?: WorkspaceAgentJobsAccess
+  /** Exact local Lead capability, unavailable to linked workers or ACP peers. */
+  workspaceManagedWorkers?: ManagedWorkerLeadPort
+  /** Start a worker-owned accepted assignment. Its persisted prompt is authoritative. */
+  coordinationTaskId?: string
+  /** Preserve legacy native tool catalogs for hosts that did not negotiate an inbox. */
+  agentCoordination?: boolean
+  /** Host-provided context only; fresh runtime and tool authority are rebuilt. */
+  servedConversation?: { previous?: ServedConversation; interrupted: boolean }
   previousRun?: RunState
   extraToolResults?: ToolMessage[]
   signal?: AbortSignal
+  /** Local interactive hosts only. Acknowledge only after committing the button. */
+  presentRenderUI?: PresentRenderUI
   costMode?: string
   /** Root-shared provider request policy. Explicit run policy overrides captured config; omitted defaults to config/legacy root cap/uncapped. */
   spending?: SpendingPolicy
@@ -921,10 +960,15 @@ export async function persistRunTaskMemory(params: {
   }
 }
 
+import { managedWorkspaceWorker, type ManagedWorkspaceWorkerRun } from './services/workspace-worker-run-policy'
+import type { ManagedWorkerLeadPort } from '@codebuff/common/types/managed-workspace-workers'
+const ownedCoordinationTask = Symbol('owned-coordination-task')
 type RunExecutionOptions = RunOptions &
   OpenbuffClientOptions & {
     apiKey: string
     fingerprintId: string
+    [ownedCoordinationTask]?: CoordinationTaskCustody
+    [managedWorkspaceWorker]?: ManagedWorkspaceWorkerRun
   }
 type RunReturnType = RunState
 
@@ -957,6 +1001,27 @@ export function captureRunDeadline(
 }
 
 export async function run(options: RunExecutionOptions): Promise<RunState> {
+  if (options.coordinationTaskId !== undefined) {
+    const admitted = { ...options }
+    const credentialsEnv = admitted.hostConfiguration?.environment ?? admitted.env ?? {}
+    const configured = collectCredentialValues(credentialsEnv, Object.keys(credentialsEnv).filter(
+      (key) => /(?:^|_)(?:KEY|SECRET|TOKEN|PASSWORD)(?:$|_)/i.test(key),
+    ))
+    return runAssignedCoordinationTask({
+      id: options.coordinationTaskId,
+      port: admitted.agentCoordination === false || admitted.resumeInterruptedTurn ? undefined : admitted.coordination,
+      signal: admitted.signal,
+      credentials: admitted.apiKey ? [...configured, admitted.apiKey] : configured,
+      execute: ({ id, token, prompt }, signal) => run({
+        ...admitted,
+        coordinationTaskId: undefined,
+        prompt,
+        content: undefined,
+        signal,
+        [ownedCoordinationTask]: { id, token },
+      }),
+    })
+  }
   const admittedMemoryV2 =
     options.memoryV2 && Object.freeze({ ...options.memoryV2 })
   const memoryAuthorityMode = admittedMemoryV2
@@ -1529,6 +1594,7 @@ async function runOnce(
 
     handleEvent,
     handleStreamChunk,
+    presentRenderUI,
 
     fileFilter,
     filesystemPolicy,
@@ -1560,6 +1626,17 @@ async function runOnce(
     extraCodebuffMetadata,
     onCheckpoint,
     resumeInterruptedTurn,
+    steering,
+    handleDetachedWorkerText,
+    browserEvidenceDelivery,
+    coordination,
+    workspaceSessionId,
+    workspaceAgentJobs,
+    workspaceManagedWorkers,
+    [ownedCoordinationTask]: taskCustody,
+    [managedWorkspaceWorker]: managedWorker,
+    agentCoordination,
+    servedConversation,
   }: RunExecutionOptions,
   host: RunHostBootstrap,
 ): Promise<RunState> {
@@ -1578,9 +1655,9 @@ async function runOnce(
   const loadedProviderConfig = getCapturedProviderConfig(snapshot)
   const capturedHookConfiguration: CapturedHookConfiguration = Object.freeze({
     autoFileChangeHooks:
-      loadedProviderConfig.config.autoFileChangeHooks === true,
+      !managedWorker && loadedProviderConfig.config.autoFileChangeHooks === true,
     fileChangeHooks: Object.freeze(
-      loadedProviderConfig.config.fileChangeHooks.map((hook) =>
+      (managedWorker ? [] : loadedProviderConfig.config.fileChangeHooks).map((hook) =>
         Object.freeze({ ...hook }),
       ),
     ),
@@ -1782,7 +1859,7 @@ async function runOnce(
   const preparedContent = wrapContentForUserMessage(content)
 
   // Per-run client session id (also the trusted process-job owner session).
-  const promptId = host.readPlan?.original?.userInputId ?? Math.random().toString(36).substring(2, 15)
+  const promptId = managedWorker?.runId ?? host.readPlan?.original?.userInputId ?? Math.random().toString(36).substring(2, 15)
 
   // Init session state
   let agentId
@@ -1872,7 +1949,18 @@ async function runOnce(
       workspaceMoves: persistedWorkspaceMoves,
     })
   }
+  const cachedSessionId = sessionState.promptCacheSessionId
+  const promptCacheSessionId =
+    typeof cachedSessionId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(cachedSessionId)
+      ? cachedSessionId
+      : crypto.randomUUID()
+  sessionState.promptCacheSessionId = promptCacheSessionId
   const mainAgentState = sessionState.mainAgentState
+  if (servedConversation) {
+    if (previousRun || resumeInterruptedTurn || host.readPlan)
+      throw new Error('Served conversation context cannot be combined with continuation or replay state.')
+    mainAgentState.messageHistory = hydrateServedConversation(servedConversation)
+  }
   if (host.readPlan?.original) {
     mainAgentState.agentId = host.readPlan.original.agentId
   }
@@ -2071,6 +2159,12 @@ async function runOnce(
       ancestors: readonly string[]
     }
   >()
+  const actorsByInstanceId = new Map<string, ExecutionActor>()
+  const retireActorCoordination = (agentId: string) => {
+    steeringReceiver?.finish(agentId)
+    const actor = actorsByInstanceId.get(agentId)
+    if (actor) void Promise.resolve(mailboxController?.receive({ op: 'closed', actor })).catch(() => {})
+  }
   const executionScopes = new Map<string, ExecutionScope>()
   const actionContexts = new Map<string, ExecutionAdapterContext>()
   const actionStarts = new Map<
@@ -2078,6 +2172,7 @@ async function runOnce(
     {
       identity: ToolExecutionIdentity
       toolName: string
+      fromHandleSteps: boolean
       context: ExecutionAdapterContext
       scope: ExecutionScope
       nativeObservation?: Readonly<{ inputHash?: string; signal: AbortSignal }>
@@ -2095,6 +2190,8 @@ async function runOnce(
     const registered = executionScopeRegistry.register(context.execution, scope)
     if (!registered.ok) throw new ExecutionRefusalError(registered)
   }
+  const inboxActions = new Map<string, { hash: string; signal: AbortSignal }>()
+  const inboxActionKey = (actor: ExecutionActor, actionId: string) => JSON.stringify([actorKey(actor), actionId])
   const internalOperationActors = new Map<string, ExecutionActor>()
   const internalActorContexts = new Map<string, ExecutionAdapterContext>()
   const actorKey = (actor: ExecutionActor) =>
@@ -2195,6 +2292,8 @@ async function runOnce(
         cause: 'Runtime root actor does not match this run',
       })
     }
+    let steerable = !parentActor
+    let mailable = !parentActor
     if (executionContext) {
       const registered = hostServices.execution.actionRegistration(
         executionContext.execution,
@@ -2209,6 +2308,14 @@ async function runOnce(
         correlation.kind === 'host-operation'
           ? internalOperationActors.get(correlation.operationId)
           : undefined
+      const sourceIsSpawn = source?.toolName === 'spawn_agents' || source?.toolName === 'spawn_agent_inline'
+      // Host-internal work and automatic attestations must have an independent
+      // context. Ordinary named agents delegated by handleSteps are still peers.
+      const shortType = agentType?.split('@')[0]?.split('/').at(-1) ?? ''
+      const internal = shortType === 'context-pruner' ||
+        (source?.fromHandleSteps === true && /(?:^|[-_])reviewer(?:$|[-_])/.test(shortType))
+      mailable = sourceIsSpawn && !internal
+      steerable = mailable && (source?.toolName === 'spawn_agents' || source?.fromHandleSteps === true)
       const contextActor =
         source &&
         correlation.kind === 'action' &&
@@ -2290,6 +2397,11 @@ async function runOnce(
         ancestors: Object.freeze([...ancestorRunIds]),
       }),
     )
+    actorsByInstanceId.set(actor.agentId, actor)
+    if (steerable) steeringReceiver?.open(actor)
+    if (mailable && !isProjectOnlyReadPolicy(readPolicy)) {
+      mailboxController?.open(actor, agentType ?? actor.agentId, !registeredActors.get(key)!.planOnly, parentActor?.agentId)
+    }
   }
   function fileSystemForActor(actor?: ExecutionActor): CodebuffFileSystem {
     const registered = actor && registeredActors.get(actorKey(actor))
@@ -2558,6 +2670,7 @@ async function runOnce(
         basis: Object.freeze({ ...identity.basis }),
       }),
       toolName,
+      fromHandleSteps: start.fromHandleSteps === true,
       nativeObservation:
         toolName === 'record_decision'
           ? {
@@ -2584,6 +2697,14 @@ async function runOnce(
     }
     actionStarts.set(key, entry)
     actionContexts.set(key, registered.value)
+    if (toolName === 'agent_inbox') {
+      const parsed = agentInboxInputSchema.safeParse(input)
+      if (parsed.success) {
+        inboxActions.set(inboxActionKey(identity, identity.actionId), {
+          hash: hashActionInput('agent_inbox', parsed.data), signal,
+        })
+      }
+    }
     rememberExecutionScope(registered.value, scope)
   }
   const refreshHostWorkspace = () => {
@@ -2663,6 +2784,15 @@ async function runOnce(
   host.onMcpReady(mcpExecution.dispose)
   const capturedChromeSandboxArgs = Object.freeze(chromeSandboxArgs())
   let capturedChromeExecutable: string | undefined
+  const captureChromeExecutable = () => (capturedChromeExecutable ??= resolveChromeExecutable(
+    hostEnvironment,
+    snapshot.inputs.platform as NodeJS.Platform,
+    existsSync,
+  ))
+  const browserResearch = createBrowserResearch({
+    environment: hostEnvironment,
+    inheritedNames: [...new Set([...Object.keys(hostEnvironment), ...Object.keys(env ?? {})])],
+  })
   // M5: forward this run's own live background-job activity to the host via
   // handleEvent. Subscribe once here (never inside a loop) and dispose on
   // every terminal path so the process-wide registry singleton never leaks
@@ -2670,6 +2800,7 @@ async function runOnce(
   const unsubscribeJobEvents = jobRegistry.subscribeAll(
     createJobUpdateForwarder({
       owner: trustedJobOwner,
+      agentClientSessionId: promptId,
       handleEvent: (event) => handleEvent?.(event),
       shouldForward: () =>
         callbacksEnabled && !runSignal.aborted && !!handleEvent,
@@ -2777,6 +2908,33 @@ async function runOnce(
     timeoutAbortController.signal,
   ])
   let terminalRequested = false
+  let parentCompleted = false
+  const detachedWork = new Map<string, Promise<unknown>>()
+  // The original captured actor chain remains authoritative after a parent
+  // settles. Neither a caller-supplied agentId nor an unrelated turn can use it.
+  const ownsDetachedWork = (actor: ExecutionActor | undefined): boolean => {
+    if (!actor) return false
+    let registered = registeredActors.get(actorKey(actor))
+    while (registered?.parentActor) {
+      if (detachedWork.has(registered.actor.agentId)) return true
+      registered = registeredActors.get(actorKey(registered.parentActor))
+    }
+    return false
+  }
+  const canUseDetachedScope = (actor: ExecutionActor | undefined): boolean =>
+    parentCompleted && ownsDetachedWork(actor)
+  const afterDetachedJoin = async (dispose: () => void | Promise<void>) => {
+    if (!parentCompleted || !detachedWork.size) {
+      await dispose()
+      return
+    }
+    const joined = (async () => {
+      while (detachedWork.size) await Promise.allSettled([...detachedWork.values()])
+      await dispose()
+    })()
+    host.retainDetachedAgent(joined)
+    void joined.catch((error) => logger?.warn({ error }, 'Detached local resources failed to close'))
+  }
   let callbacksEnabled = true
   let callbackQueue: Promise<void> = Promise.resolve()
   let callbackFailure: unknown
@@ -2787,12 +2945,26 @@ async function runOnce(
   hostServices.rootSignal.addEventListener('abort', markRootDeadline, {
     once: true,
   })
+  let releaseCoordination: (() => void | Promise<void>) | null | undefined
+  let coordinationReleased: Promise<void> | undefined
+  const releaseLiveCoordination = () => {
+    const release = releaseCoordination
+    releaseCoordination = undefined
+    if (release) coordinationReleased = Promise.resolve().then(release).catch(() => {
+      logger?.warn({}, 'The live coordination seat could not be released.')
+    })
+  }
   let resolveTerminal: (value: RunReturnType) => void = () => {}
   const terminalPromise = new Promise<RunReturnType>((res) => {
     resolveTerminal = (value) => {
       if (terminalRequested) return
       terminalRequested = true
-      res(projectRunOutcomes(value))
+      releaseLiveCoordination()
+      const result = projectRunOutcomes(value)
+      parentCompleted = result.runOutcome?.termination === 'completed' && !runSignal.aborted
+      if (parentCompleted) steeringReceiver?.finishTurn()
+      else steeringReceiver?.close()
+      res(result)
     }
   })
 
@@ -2910,6 +3082,52 @@ async function runOnce(
     return terminalState
   }
 
+  // Only a live, admitted browser adapter can register a capture. Do not
+  // accept paths or receipts from model JSON, MCP, overrides or replay.
+  const browserEvidenceByCall = new Map<string, WebArtifact[]>()
+  const browserEvidenceKey = (toolName: string, callId: string, actorId?: string) =>
+    JSON.stringify([toolName, callId, actorId ?? null])
+  const legacyBrowserArtifactBudget = { bytes: 0, files: 0 }
+  const browserActorOwners = new Map<string, { key: string; owner: BrowserSessionOwner }>()
+  const resolveBrowserRunOutcome: NonNullable<AgentRuntimeDeps['resolveRunOutcome']> = async (input) => {
+    const isRoot = input.ancestorRunIds.length === 0
+    const scopes = [...browserActorOwners].filter(([runId, scope]) =>
+      runId === input.runId || (isRoot && !ownsDetachedWork({
+        runId,
+        rootRunId: scope.owner.rootRunId,
+        agentId: scope.owner.parentAgentId,
+      })),
+    )
+    const completed = await Promise.all(scopes.map(async ([runId, scope]) => {
+      const settled = await Promise.allSettled([
+        browserResearch.closeOwner(scope.key),
+        stopBrowserSessionsByOwner(scope.owner),
+      ])
+      if (settled.some(result => result.status === 'rejected')) return false
+      browserActorOwners.delete(runId)
+      return true
+    }))
+    if (completed.every(Boolean)) return host.resolveRunOutcome(input)
+    // Journal and all clients must observe one outcome, selected only after
+    // the captured actor's physical cleanup has returned.
+    const outcome: RunOutcome = input.outcome.termination === 'completed'
+      ? { termination: 'cleanup_failure', cause: {
+          code: 'browser_cleanup_unconfirmed',
+          message: 'Owned browser cleanup could not be confirmed.',
+        } }
+      : input.outcome
+    return host.resolveRunOutcome({ ...input, outcome })
+  }
+  const retryBrowserCleanup = async (close: () => Promise<void>) => {
+    try {
+      await close()
+    } catch (error) {
+      // This is the recovery path. The awaited resolver already selected the
+      // terminal outcome for the owning run; a failed retry cannot replace it.
+      logger?.warn({ error }, 'Owned browser cleanup retry remains unconfirmed')
+    }
+  }
+
   const onResponseChunk = async (
     action: ServerAction<'response-chunk'>,
   ): Promise<void> => {
@@ -2926,6 +3144,21 @@ async function runOnce(
           agentId: chunk.agentId ?? chunk.runId,
           ancestorRunIds: chunk.ancestorRunIds,
         })
+      } else if (chunk.type === 'tool_result' && handleEvent) {
+        const key = browserEvidenceKey(chunk.toolName, chunk.toolCallId, chunk.agentId)
+        const receipts = browserEvidenceByCall.get(key)
+        browserEvidenceByCall.delete(key)
+        const browserEvidence = receipts
+          ? await projectBrowserEvidence(receipts, browserEvidenceDelivery === 'inline', runSignal).catch(error => {
+              if (runSignal.aborted) return undefined
+              throw error
+            })
+          : undefined
+        if (!runSignal.aborted) await handleEvent(browserEvidence ? { ...chunk, browserEvidence } : chunk)
+      } else if (chunk.type === 'tool_call' && pendingRenderUIDelivery in chunk) {
+        const { [pendingRenderUIDelivery]: offer, ...call } = chunk as RenderUICallWithDelivery
+        offer(terminalRequested || call.includeToolCall === false ? undefined : presentRenderUI, call)
+        await handleEvent?.(call)
       } else {
         await handleEvent?.(chunk)
       }
@@ -3032,7 +3265,49 @@ async function runOnce(
           }),
         })
       : undefined
+  const observeDetachedText = (agentId: string, text: string) => {
+    steeringReceiver?.recordDetachedText(agentId, text)
+    try { handleDetachedWorkerText?.(agentId, text) } catch {
+      // Observability is not action authority and cannot fail the worker.
+    }
+  }
+  const liveCoordination = resumeInterruptedTurn || host.readPlan || agentCoordination === false ? undefined : coordination
+  const steeringHandle = steering ?? (liveCoordination ? createRunSteering() : undefined)
+  const steeringReceiver =
+    resumeInterruptedTurn || host.readPlan
+      ? undefined
+      : bindRunSteering(steeringHandle, runSignal, () => mailboxController?.onOperatorSteering())
+  // An explicit host can enable inboxes for any agent. Without that opt-in,
+  // only orchestrators or agents declaring the tool get new native tools.
+  // A minimal SDK template must keep its original provider tool contract.
+  let agentJobs: ReturnType<typeof createAgentWorkspaceJobs> | undefined
+  if (workspaceAgentJobs && cwd && !fsSource && !projectFiles && !resumeInterruptedTurn && !host.readPlan && agentCoordination !== false) {
+    try { agentJobs = createAgentWorkspaceJobs(cwd, workspaceAgentJobs, runSignal) }
+    catch { /* A changed or missing worktree cannot grant this capability. */ }
+  }
+  const hasInbox = !!liveCoordination || !!agentJobs || agentCoordination === true ||
+    !!rootTemplate?.spawnableAgents?.length || rootTemplate?.toolNames?.includes('agent_inbox') === true
+  const mailboxController = resumeInterruptedTurn || host.readPlan || agentCoordination === false || !hasInbox ? undefined : createRunAgentMailbox({
+    session: liveCoordination,
+    retainRootJobs: taskCustody === undefined,
+    workspaceJobs: agentJobs,
+    managedWorkers: workspaceManagedWorkers,
+    signal: runSignal,
+    hasOperatorSteering: (actor) => steeringReceiver?.hasQueued(actor.agentId) === true,
+    authorizeTool(actor, actionId, input) {
+      const captured = inboxActions.get(inboxActionKey(actor, actionId))
+      return !!captured && !captured.signal.aborted && captured.hash === hashActionInput('agent_inbox', input)
+    },
+    warn: () => logger?.warn({}, 'Coordination inbox could not retain a notice'),
+  })
   try {
+    if (liveCoordination && !runSignal.aborted) {
+      releaseCoordination = await liveCoordination.bindLive((text, allowed) => {
+        const receipt = steeringReceiver?.steerFromLinkedOperator(text, allowed)
+        return receipt?.status === 'queued' ? receipt.settled : undefined
+      }, taskCustody)
+      if (!releaseCoordination) throw new Error('A turn already owns this coordination session.')
+    }
     const intelligence =
       cwd && repositoryIntelligence !== false
         ? new RepositoryIntelligenceService({
@@ -3078,7 +3353,21 @@ async function runOnce(
       },
     }
     const agentRuntimeImpl = getAgentRuntimeImpl({
+      pinnedWorkerRoot: managedWorker,
+      receiveRunSteering: steeringReceiver?.receive,
+      agentMailbox: mailboxController?.receive,
+      backgroundAgentLifecycle: mailboxController || steeringReceiver
+        ? (event) => {
+            if (event.state === 'settled') {
+              const status = event.outcome?.completion?.status
+              if (status) steeringReceiver?.recordDetachedOutcome(event.agentId, status)
+              retireActorCoordination(event.agentId)
+            }
+            return mailboxController?.onBackgroundLifecycle(event)
+          }
+        : undefined,
       requestAdmissionStore: activeRequestAdmissionStore,
+      promptCacheSessionId,
       spendingPolicy: selectedSpendingPolicy,
       requestAdmissionAuthorityId: sessionState.requestAdmission?.authorityId,
       readContextArchiveBodyPage: memoryV2
@@ -3171,8 +3460,28 @@ async function runOnce(
       classifyPlaybookTerminalActions: async (command) =>
         classifyTerminalProcedureActions(command),
       logger,
-      retainDetachedAgent: host.retainDetachedAgent,
-      resolveRunOutcome: host.resolveRunOutcome,
+      retainDetachedAgent: (settled, worker) => {
+        host.retainDetachedAgent(settled)
+        if (!worker || detachedWork.has(worker.agentId)) return
+        detachedWork.set(worker.agentId, settled)
+        steeringReceiver?.retainDetached(worker, settled)
+        const unsubscribe = jobRegistry.subscribeAll((job, event) => {
+          if (job.jobId !== worker.jobId || job.kind !== 'agent' ||
+              job.owner.rootRunId !== trustedJobOwner.rootRunId || job.owner.clientSessionId !== promptId ||
+              job.owner.parentAgentId !== worker.parentAgentId || runSignal.aborted) return
+          const payload = event.payload
+          if (payload.type !== 'agent_chunk' || payload.chunkType !== 'text' || typeof payload.data !== 'string') return
+          observeDetachedText(worker.agentId, payload.data)
+        })
+        const release = () => {
+          if (detachedWork.get(worker.agentId) === settled) detachedWork.delete(worker.agentId)
+          unsubscribe()
+          runSignal.removeEventListener('abort', unsubscribe)
+        }
+        runSignal.addEventListener('abort', unsubscribe, { once: true })
+        void settled.then(release, release)
+      },
+      resolveRunOutcome: resolveBrowserRunOutcome,
       registerExecutionActor,
       readPlanStepOffset: host.readPlan?.original ? runId =>
         runId === host.readPlan!.original!.basis.runId ? host.readPlan!.completedBatches : 0 : undefined,
@@ -3256,7 +3565,7 @@ async function runOnce(
         executionIdentity,
         executionRequestHash,
       }) => {
-        if (runSignal.aborted || terminalRequested) {
+        if (runSignal.aborted || (terminalRequested && !canUseDetachedScope(executionIdentity))) {
           throw createAbortError(runSignal)
         }
         const trustedCallId =
@@ -3305,6 +3614,16 @@ async function runOnce(
             cause:
               'Tool request does not match a registered B02 action and exact forwarded input',
           })
+        if (managedWorker) {
+          const denied = { output: [{ type: 'json' as const, value: { errorCode: 'worker_tool_denied', errorMessage: 'This worker does not have authority for that action.' } }] }
+          if (!managedWorker.owns() || capturedExternalAlias || !managedWorker.allowedTools.has(toolName)) return denied
+          if (toolName === 'edit_transaction') {
+            if (executionIdentity?.runId !== managedWorker.runId || !managedWorker.reviewEdit) return denied
+            const approved = await raceAgainstAbort(managedWorker.reviewEdit(trustedCallId, structuredClone(parsedInput), processSignal), processSignal)
+            if (approved !== true || processSignal.aborted || !managedWorker.owns() ||
+                executionRequestHash !== hashActionInput(toolName, input)) return denied
+          }
+        }
         const actorFileSystem = fileSystemForActor(executionIdentity)
         if (
           isProjectOnlyReadPolicy(actorFileSystem.hostReadPolicy) &&
@@ -3446,6 +3765,20 @@ async function runOnce(
               })
             : undefined
         let externalHandlerEntered = false
+        const scopedBrowserOwner: BrowserSessionOwner = executionIdentity ? {
+          clientSessionId: trustedJobOwner.clientSessionId,
+          rootRunId: executionIdentity.rootRunId,
+          parentRunId: executionIdentity.runId,
+          parentAgentId: executionIdentity.agentId,
+        } : trustedJobOwner
+        const scopedBrowserActor = executionIdentity ? actorKey(executionIdentity) : JSON.stringify(trustedJobOwner)
+        if (!capturedExternalAlias && (toolName === 'browser_logs' || toolName === 'web_search')) {
+          browserActorOwners.set(scopedBrowserOwner.parentRunId, { key: scopedBrowserActor, owner: scopedBrowserOwner })
+        }
+        const capturedBrowserArtifacts: WebArtifact[] = []
+        const captureBrowserArtifact = (receipt: WebArtifact) => {
+          if (capturedBrowserArtifacts.length < 120) capturedBrowserArtifacts.push(receipt)
+        }
         let handled:
           | (Awaited<ReturnType<typeof handleToolCall>> & {
               workspaceState?: WorkspaceStateV1
@@ -3544,19 +3877,24 @@ async function runOnce(
               backgroundReceiver.value.prepareLaunch(executionContext, target),
             resolveMcpRequest: (config) =>
               mcpExecution.request(config, scope, executionContext),
-            getBrowserExecution: () => {
-              capturedChromeExecutable ??= resolveChromeExecutable(
-                hostEnvironment,
-                snapshot.inputs.platform as NodeJS.Platform,
-                existsSync,
-              )
-              return Object.freeze({
+            getBrowserExecution: () => Object.freeze({
+              ...executionContext,
+              resources: scope.resources,
+              executablePath: captureChromeExecutable(),
+              sandboxArgs: capturedChromeSandboxArgs,
+              captureArtifact: captureBrowserArtifact,
+              artifactBudget: legacyBrowserArtifactBudget,
+            }),
+            runBrowserResearch: (input) => browserResearch.execute(
+              scopedBrowserActor,
+              input,
+              {
                 ...executionContext,
                 resources: scope.resources,
-                executablePath: capturedChromeExecutable,
-                sandboxArgs: capturedChromeSandboxArgs,
-              })
-            },
+                chromePath: captureChromeExecutable,
+                captureArtifact: captureBrowserArtifact,
+              },
+            ),
             customToolDefinitions: customToolDefinitions
               ? Object.fromEntries(
                   customToolDefinitions.map((def) => [def.toolName, def]),
@@ -3569,6 +3907,8 @@ async function runOnce(
             intentLog,
             brokerRecoveryBlocked,
             trustedJobOwner,
+            workspaceSessionId: workspaceSessionId ?? coordination?.id,
+            browserOwner: scopedBrowserOwner,
             logger,
             capabilityIssuer: cwd
               ? {
@@ -3765,6 +4105,9 @@ async function runOnce(
           lastGitStatusFingerprint = gated.nextFingerprint
           return { ...handled, output: gated.output }
         }
+        if (handleEvent && callId && capturedBrowserArtifacts.length > 0 && !processSignal.aborted) {
+          browserEvidenceByCall.set(browserEvidenceKey(toolName, callId, executionIdentity?.agentId ?? trustedJobOwner.parentAgentId), capturedBrowserArtifacts)
+        }
         return handled
       },
       requestMcpToolData: async (request) => {
@@ -3840,7 +4183,7 @@ async function runOnce(
         const readSignal = requestSignal
           ? AbortSignal.any([runSignal, requestSignal])
           : runSignal
-        if (readSignal.aborted || terminalRequested) {
+        if (readSignal.aborted || (terminalRequested && !canUseDetachedScope(executionActor))) {
           throw createAbortError(readSignal)
         }
         if (
@@ -3912,7 +4255,7 @@ async function runOnce(
         const readSignal = requestSignal
           ? AbortSignal.any([runSignal, requestSignal])
           : runSignal
-        if (readSignal.aborted || terminalRequested) {
+        if (readSignal.aborted || (terminalRequested && !canUseDetachedScope(executionActor))) {
           throw createAbortError(readSignal)
         }
         // File-editing tools (str_replace / write_file) validate and
@@ -3998,6 +4341,12 @@ async function runOnce(
       fileSystem: admittedRootReadFileSystem,
       fileFilter,
       sendAction: ({ action }) => {
+        // Parent-owned retirement, even after terminal UI output or a hard
+        // process exit where the child could not send its own `closed` RPC.
+        if ((action.type === 'response-chunk' || action.type === 'subagent-response-chunk') &&
+            typeof action.chunk === 'object' && action.chunk.type === 'subagent_finish') {
+          retireActorCoordination(action.chunk.agentId)
+        }
         if (!callbacksEnabled || terminalRequested) {
           return
         }
@@ -4040,6 +4389,14 @@ async function runOnce(
         chunkKind,
         ancestorRunIds,
       }) => {
+        // Supervised children send their text directly across their private
+        // bridge, rather than through the native background-job chunk ring.
+        if (!runSignal.aborted && chunkKind !== 'reasoning' && detachedWork.has(agentId) &&
+            [...registeredActors.values()].some((registered) =>
+              registered.actor.agentId === agentId && registered.userInputId === userInputId)) {
+          observeDetachedText(agentId, chunk)
+          if (handleDetachedWorkerText) return
+        }
         if (!callbacksEnabled || terminalRequested) {
           return
         }
@@ -4113,6 +4470,7 @@ async function runOnce(
     const promptExecution = callMainPrompt({
       ...(outputSchema !== undefined ? { runOutputSchema: outputSchema } : {}),
       ...agentRuntimeImpl,
+      awaitRenderUIDelivery: presentRenderUI && !resumeInterruptedTurn && !host.readPlan ? true : undefined,
       promptId,
       action: {
         type: 'prompt',
@@ -4208,18 +4566,17 @@ async function runOnce(
     callbacksEnabled = false
     unsubscribeJobEvents()
     hostServices.rootSignal.removeEventListener('abort', markRootDeadline)
-    await stopBrowserSessionsByOwner({
-      // Same resolved owner identity the job tools scope by: browser sessions
-      // follow the stable session seed (not the per-turn promptId), so
-      // browses opened this run are still owned next turn until stopped here.
-      clientSessionId: trustedJobOwner.clientSessionId,
+    await afterDetachedJoin(async () => {
+      await retryBrowserCleanup(() => stopBrowserSessionsByOwner({
+        clientSessionId: trustedJobOwner.clientSessionId,
+        rootRunId: trustedJobOwner.rootRunId,
+      }))
+      try {
+        await languageIntelligenceService?.dispose()
+      } catch {
+        // Best-effort teardown for this run's warm language servers.
+      }
     })
-    // Dispose warm language servers; no-op when no language-intelligence tool ran.
-    try {
-      await languageIntelligenceService?.dispose()
-    } catch {
-      // best-effort
-    }
     const cleanupLibrarianClone = (cloneDir: string) => {
       try {
         rmSync(cloneDir, { recursive: true, force: true })
@@ -4260,7 +4617,7 @@ async function runOnce(
     // aborted, and errored runs still contribute the committed memory the
     // session produced (saveMergedTaskMemory merges rather than overwrites).
     // Do not re-add an output.type === 'error' gate here.
-    await persistRunTaskMemory({
+    if (!managedWorker) await persistRunTaskMemory({
       cwd,
       terminalState,
       priorMemory: hydratedTaskMemory,
@@ -4269,7 +4626,17 @@ async function runOnce(
     })
     return terminalState
   } finally {
-    ;(validationReceipts as { close?: () => void } | undefined)?.close?.()
+    releaseLiveCoordination()
+    if (!parentCompleted || runSignal.aborted) steeringReceiver?.close()
+    await coordinationReleased
+    await afterDetachedJoin(async () => {
+      try {
+        await agentJobs?.close()
+        await retryBrowserCleanup(() => browserResearch.close())
+      } finally {
+        ;(validationReceipts as { close?: () => void } | undefined)?.close?.()
+      }
+    })
   }
 }
 
@@ -4651,6 +5018,8 @@ export async function handleToolCall({
   intentLog,
   brokerRecoveryBlocked = false,
   trustedJobOwner,
+  workspaceSessionId,
+  browserOwner,
   capabilityIssuer,
   logger,
   env,
@@ -4685,6 +5054,7 @@ export async function handleToolCall({
   prepareTransferredLaunch,
   resolveMcpRequest,
   getBrowserExecution,
+  runBrowserResearch,
   signal: requestedSignal,
 }: {
   action: ServerAction<'tool-call-request'>
@@ -4700,6 +5070,8 @@ export async function handleToolCall({
   brokerRecoveryBlocked?: boolean
   /** Trusted owner injected into every process-job op; never model-derived. */
   trustedJobOwner: JobOwner
+  workspaceSessionId?: string
+  browserOwner?: BrowserSessionOwner
   capabilityIssuer?: ReadCapabilityIssuer
   logger?: Logger
   env?: Record<string, string | undefined>
@@ -4763,6 +5135,7 @@ export async function handleToolCall({
   >[0]['prepareTransferredLaunch']
   resolveMcpRequest?: (config: MCPConfig) => Promise<MediatedMcpRequest>
   getBrowserExecution?: () => Parameters<typeof browserLogs>[2]
+  runBrowserResearch?: (input: Parameters<ReturnType<typeof createBrowserResearch>['execute']>[1]) => ReturnType<ReturnType<typeof createBrowserResearch>['execute']>
   signal?: AbortSignal
 }): Promise<{
   output: ToolResultOutput[]
@@ -5429,6 +5802,9 @@ export async function handleToolCall({
           // Ownership identity is runtime-injected from trusted run state; any
           // model-supplied `owner` in terminalInput is overridden here.
           owner: trustedJobOwner,
+          workspaceSessionId,
+          workspaceService: undefined,
+          workspaceServiceApproval: undefined,
           cwd: path.resolve(projectRoot, terminalInput.cwd ?? '.'),
           projectRoot,
           env,
@@ -5534,6 +5910,15 @@ export async function handleToolCall({
         execution: executionContext,
         fileFilter,
       })
+    } else if (toolName === 'web_search') {
+      if (!runBrowserResearch || fs.hostProcessView === false) {
+        result = [{ type: 'json', value: {
+          backend: 'agent-browser', status: 'unavailable',
+          errorMessage: 'The SDK host has no managed browser execution context.',
+        } }]
+      } else {
+        result = await runBrowserResearch(input as Parameters<NonNullable<typeof runBrowserResearch>>[0])
+      }
     } else if (toolName === 'browser_logs') {
       // M1-T7: any model-supplied `_browserOwner` in the tool input is
       // IGNORED — owner identity is stamped from trusted runtime state
@@ -5547,7 +5932,7 @@ export async function handleToolCall({
       void _browserOwner
       result = await browserLogs(
         browserAction as Parameters<typeof browserLogs>[0],
-        { ...trustedJobOwner, projectRoot: cwd },
+        { ...(browserOwner ?? trustedJobOwner), projectRoot: cwd },
         getBrowserExecution?.(),
       )
     } else if (toolName === 'code_search') {

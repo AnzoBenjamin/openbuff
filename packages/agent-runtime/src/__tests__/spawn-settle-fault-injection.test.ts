@@ -495,8 +495,7 @@ describe('spawn settle fault injection (M2-T1)', () => {
     // agent (its settle handlers own the lease, shard, and ledger closure)
     // and still roll back the never-launched second one.
     extractFaultAtCall = 2
-    await expect(
-      handleSpawnAgents({
+    const { output } = await handleSpawnAgents({
         ...baseParams,
         agentState: parent,
         agentTemplate: parentAgent,
@@ -515,8 +514,8 @@ describe('spawn settle fault injection (M2-T1)', () => {
             ],
           },
         },
-      } as never),
-    ).rejects.toThrow(INJECTED_ERROR)
+      } as never)
+    expect(JSON.stringify(output)).toContain(INJECTED_ERROR)
 
     // Ledger order matches batch order: the first spawn_started belongs to
     // the wired job, the second to the abandoned one.
@@ -531,14 +530,16 @@ describe('spawn settle fault injection (M2-T1)', () => {
     // handlers: completed job and a spawn_finished ledger closure.
     const wiredIntent = parent.backgroundAgentJobs?.[0]
     expect(wiredIntent?.jobId).toBeDefined()
+    expect(JSON.stringify(output)).toContain(wiredIntent!.jobId)
     const settled = await waitForBackgroundAgentJob(wiredIntent!.jobId, {
       timeoutMs: 5_000,
       signal: new AbortController().signal,
     })
     expect(settled?.state).toBe('completed')
     expect(wiredIntent?.status).toBe('completed')
+    const finalEvents = parent.orchestrationLedger?.events ?? []
     expect(
-      events.some(
+      finalEvents.some(
         (event) =>
           event.type === 'spawn_finished' && event.spawnId === wiredSpawnId,
       ),
@@ -547,7 +548,7 @@ describe('spawn settle fault injection (M2-T1)', () => {
     // event on the coroutine-owned agent (which would pair interrupted with
     // the finished settlement above) nor freed its lease mid-flight.
     expect(
-      events.some(
+      finalEvents.some(
         (event) =>
           event.type === 'interrupted' &&
           event.subjectType === 'spawn' &&
@@ -556,7 +557,7 @@ describe('spawn settle fault injection (M2-T1)', () => {
     ).toBe(false)
     // The never-launched agent is still rolled back: interrupted closure.
     expect(
-      events.some(
+      finalEvents.some(
         (event) =>
           event.type === 'interrupted' &&
           event.subjectType === 'spawn' &&

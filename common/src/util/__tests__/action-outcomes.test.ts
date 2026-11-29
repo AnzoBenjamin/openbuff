@@ -3,6 +3,41 @@ import { committedMutationFixture } from '../../testing/fixtures/file-mutation'
 import { buildFileMutationResultFromReceiptV1 } from '../../tools/results/filesystem'
 import { classifyActionOutput, hashActionInput } from '../action-outcomes'
 
+test('preserves browser refusal, cancellation and incomplete observations', () => {
+  const web = (value: unknown) =>
+    classifyActionOutput('web_search', [{ type: 'json', value }])
+  expect(
+    web({
+      backend: 'agent-browser',
+      status: 'blocked',
+      errorMessage: 'HTTP 429',
+    }),
+  ).toMatchObject({
+    outcome: 'refused',
+    cause: { code: 'web_blocked', message: 'HTTP 429' },
+  })
+  expect(web({ backend: 'agent-browser', status: 'cancelled' }).outcome).toBe(
+    'cancelled',
+  )
+  expect(
+    web({ status: 'partial', source: { coverage: 'partial' } }).outcome,
+  ).toBe('uncertain')
+  expect(
+    web({ backend: 'search', source: { coverage: 'partial' } }).outcome,
+  ).toBe('uncertain')
+  expect(
+    classifyActionOutput('browser_logs', [
+      {
+        type: 'json',
+        value: { success: false, error: 'Navigation timed out.' },
+      },
+    ]),
+  ).toMatchObject({
+    outcome: 'failed',
+    cause: { code: 'browser_action_failed', message: 'Navigation timed out.' },
+  })
+})
+
 test('unbacked application cannot confirm an action or an effect', () => {
   const { authorityReceipt: _receipt, ...unbacked } = committedMutationFixture([
     { path: 'a.ts', content: 'after' },
@@ -41,29 +76,33 @@ test('lost commit acknowledgement is uncertain but retains confirmed effect path
     transactionId: 'tx-1',
     status: 'acknowledgement_pending',
     actions: receipt!.actions.map((action) => ({
-      ...action, status: 'forward_verified',
+      ...action,
+      status: 'forward_verified',
     })),
   })
   const value = JSON.parse(JSON.stringify(mutation))
-  expect(classifyActionOutput('edit_transaction', [{ type: 'json', value }]))
-    .toMatchObject({
-      outcome: 'uncertain',
-      cause: { code: 'recovery_required' },
-      effect: {
-        status: 'partial',
-        confirmedPaths: ['a.ts', 'b.ts'],
-        receiptIds: [receipt!.receiptId],
-        forward: receipt!.actions.map((action) => ({
-          actionId: action.actionId, ...action.forward,
-        })),
-      },
-    })
+  expect(
+    classifyActionOutput('edit_transaction', [{ type: 'json', value }]),
+  ).toMatchObject({
+    outcome: 'uncertain',
+    cause: { code: 'recovery_required' },
+    effect: {
+      status: 'partial',
+      confirmedPaths: ['a.ts', 'b.ts'],
+      receiptIds: [receipt!.receiptId],
+      forward: receipt!.actions.map((action) => ({
+        actionId: action.actionId,
+        ...action.forward,
+      })),
+    },
+  })
   delete value.authorityReceipt
-  expect(classifyActionOutput('edit_transaction', [{ type: 'json', value }]))
-    .toMatchObject({
-      outcome: 'uncertain',
-      effect: { status: 'unobserved', confirmedPaths: [] },
-    })
+  expect(
+    classifyActionOutput('edit_transaction', [{ type: 'json', value }]),
+  ).toMatchObject({
+    outcome: 'uncertain',
+    effect: { status: 'unobserved', confirmedPaths: [] },
+  })
 })
 
 test('input identity is stable across key order and distinguishes values', () => {

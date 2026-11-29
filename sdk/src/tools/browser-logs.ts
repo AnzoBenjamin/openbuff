@@ -30,6 +30,8 @@ import {
   type CdpPipeMessage,
   type CdpWebSocket,
 } from './cdp-pipe-transport'
+import { createBrowserArtifacts, MAX_BROWSER_MEDIA_BYTES, readCapturedBrowserMedia } from './browser-research-artifacts'
+import type { WebArtifact } from '@codebuff/common/types/browser-evidence'
 import { resolveFilePathForOperation } from './path-utils'
 
 type BrowserPage = {
@@ -39,6 +41,7 @@ type BrowserPage = {
   /** Owning session transport used for every command sent from this page. */
   transport: CdpPipeTransport
   eventWaiters: Map<string, Array<() => void>>
+  navigationObservers?: Set<(event: CdpPipeMessage) => void>
   executionContexts: Map<string, number>
 }
 
@@ -46,6 +49,7 @@ type RecordingState = {
   targetId: string
   startedAt: number
   frameCount: number
+  bufferedChars?: number
   frames: Array<{ data: string; timestamp: number }>
 }
 
@@ -56,6 +60,7 @@ type BrowserSession = {
   child: ChildProcess
   transport: CdpPipeTransport
   userDataDir: string
+  persistEvidence?: ReturnType<typeof createBrowserArtifacts>
   /**
    * For sessions spawned on the WebSocket fallback
    * (--remote-debugging-port=0), closes the underlying ws socket
@@ -123,6 +128,8 @@ export type BrowserExecutionContext = ExecutionAdapterContext &
     resources: BoundResourceFactory
     executablePath: string
     sandboxArgs: readonly string[]
+    captureArtifact?: (artifact: WebArtifact) => void
+    artifactBudget?: { bytes: number; files: number }
   }>
 
 function scopedBrowserKey(
@@ -211,6 +218,7 @@ function sendBrowserCommand(
 }
 
 const MAX_RECORDING_FRAMES = 600
+const MAX_RECORDING_BUFFER_CHARS = 16 * 1024 * 1024
 const MAX_SESSION_LOG_ENTRIES = 5000
 const MAX_SESSION_NETWORK_EVENTS = 5000
 const MAX_TRACKED_NETWORK_REQUESTS = 2000
@@ -324,16 +332,12 @@ export async function browserLogs(
         await enablePageDomains(page)
 
         if (action.type === 'start' || action.type === 'navigate') {
-          const url = normalizeBrowserUrl(action.url)
-          const waitUntil =
-            action.type === 'navigate' ? action.waitUntil : undefined
-          await waitForCommand(
+          await navigatePage(
             page,
-            'Page.navigate',
-            { url },
-            action.timeout ?? 15_000,
+            normalizeBrowserUrl(action.url),
+            action.type === 'navigate' ? action.waitUntil : undefined,
+            action.timeout,
           )
-          await waitForLoad(page, waitUntil, action.timeout ?? 15_000)
           return [jsonResult(await buildResponse(session, page, action.type))]
         }
 
@@ -356,6 +360,10 @@ export async function browserLogs(
             response.elements = Array.isArray(snapshot.elements)
               ? (snapshot.elements as BrowserResponse['elements'])
               : undefined
+            if (isRecord(snapshot.coverage)) response.coverage = {
+              textTruncated: snapshot.coverage.textTruncated === true,
+              elementsTruncated: snapshot.coverage.elementsTruncated === true,
+            }
           }
           return [jsonResult(response)]
         }
@@ -375,22 +383,19 @@ export async function browserLogs(
             timeout: action.timeout,
           })
           const mediaType = format === 'png' ? 'image/png' : 'image/jpeg'
+          const artifact = await retainBrowserEvidence(session, Buffer.from(result, 'base64'), mediaType, execution)
           return [
             jsonResult({
               ...(await buildResponse(session, page, action.type)),
-              screenshotAttached: result.length > 0,
+              screenshotAttached: true,
+              artifact,
             }),
-            ...(result
-              ? [{ type: 'media' as const, data: result, mediaType }]
-              : []),
+            { type: 'media' as const, data: result, mediaType },
           ]
         }
 
         if (action.type === 'click') {
           const result = await clickElement(page, action)
-          if (action.waitForNavigation) {
-            await waitForLoad(page, 'load', action.timeout ?? 15_000)
-          }
           return [
             jsonResult(await buildResponse(session, page, action.type, result)),
           ]
@@ -660,7 +665,7 @@ export async function browserLogs(
         }
 
         if (action.type === 'recording') {
-          const output = await handleRecordingAction(session, page, action)
+          const output = await handleRecordingAction(session, page, action, execution)
           return output
         }
 
@@ -681,48 +686,68 @@ export async function browserLogs(
             isRecord(result) && typeof result.data === 'string'
               ? result.data
               : ''
+          if (!data) throw new Error('Chrome did not return any PDF bytes.')
+          const pdf = Buffer.from(data, 'base64')
+          if (pdf.length > MAX_BROWSER_MEDIA_BYTES) throw new Error('Browser PDF exceeded the retained evidence size limit.')
+          const artifact = await retainBrowserEvidence(session, pdf, 'application/pdf', execution)
           return [
             jsonResult({
-              ...(await buildResponse(session, page, action.type)),
+              ...(await buildResponse(session, page, action.type, { artifact })),
+              artifact,
               ...buildPdfAttachmentMetadata(data),
             }),
           ]
         }
 
         if (action.type === 'pixel_diff') {
-          const output = await pixelDiff(session, page, action)
+          const output = await pixelDiff(session, page, action, execution)
           return output
         }
 
         if (action.type === 'diagnose') {
+          const budgetMs = action.sessionTimeoutMs
+          const localDeadline = budgetMs === undefined ? undefined : AbortSignal.timeout(Math.min(2_147_483_647, Math.max(0, Math.floor(budgetMs))))
+          const admittedDeadline = budgetMs !== undefined && budgetMs > 0
+            ? execution.execution.derive({ memoKey: 'chrome.diagnose', limit: { kind: 'finite', durationMs: Math.max(1, Math.floor(budgetMs)) } })
+            : undefined
+          if (admittedDeadline && !admittedDeadline.ok) throw browserAdmissionError(admittedDeadline)
+          const signals = [execution.signal, localDeadline, admittedDeadline?.value.signal].filter((signal): signal is AbortSignal => signal !== undefined)
+          const diagnosticSignal = signals.length ? AbortSignal.any(signals) : undefined
+          const diagnosticExecution = { ...execution, execution: admittedDeadline?.value ?? execution.execution, signal: diagnosticSignal }
           const results = []
-          for (const step of action.steps.slice(
-            0,
-            action.maxSteps ?? action.steps.length,
-          )) {
-            const stepOutput = await browserLogs(
-              step.action,
-              owner ?? originalSessionKey,
-              execution,
-            )
-            const json = stepOutput.find((item) => item.type === 'json')
-            results.push({
-              label: step.label,
-              response: json?.value ?? null,
-              expectedLogs: step.expectedLogs,
-              noJsErrors: step.noJsErrors,
-              noNetworkErrors: step.noNetworkErrors,
-              customCondition: step.customCondition,
-            })
+          const media: Array<Extract<CodebuffToolOutput<'browser_logs'>[number], { type: 'media' }>> = []
+          let retainedMediaChars = 0
+          let omittedMedia = 0
+          const limit = Math.max(0, Math.min(action.steps.length, action.maxSteps ?? action.steps.length))
+          for (const step of action.steps.slice(0, limit)) {
+            if (diagnosticSignal?.aborted || budgetMs !== undefined && budgetMs <= 0) break
+            const stepOutput = await browserLogs(step.action, owner ?? originalSessionKey, diagnosticExecution)
+            const response = stepOutput.find((item) => item.type === 'json')?.value
+            const mediaIndices: number[] = []
+            for (const part of stepOutput) {
+              if (part.type !== 'media') continue
+              if (retainedMediaChars + part.data.length > 12_000_000) {
+                omittedMedia++
+                continue
+              }
+              retainedMediaChars += part.data.length
+              mediaIndices.push(media.length)
+              media.push(part)
+            }
+            results.push({ ...summarizeDiagnosticStep(step, response), mediaIndices })
           }
-          const activePage = await getActivePage(session)
-          return [
-            jsonResult(
-              await buildResponse(session, activePage, action.type, {
-                results,
-              }),
-            ),
-          ]
+          const skippedSteps = action.steps.length - results.length
+          const passedSteps = results.filter(step => step.passed).length
+          const timedOut = localDeadline?.aborted === true || budgetMs !== undefined && budgetMs <= 0
+          const success = !timedOut && skippedSteps === 0 && omittedMedia === 0 && passedSteps === results.length
+          return [jsonResult({
+            success, action: action.type,
+            url: results.at(-1)?.response?.url,
+            title: results.at(-1)?.response?.title,
+            ...(success ? {} : { error: 'Browser diagnostic failed or coverage is incomplete.' }),
+            logs: [],
+            result: toJsonValue({ results, passedSteps, skippedSteps, omittedMedia, timedOut }),
+          }), ...media]
         }
 
         const unsupportedAction = action as BrowserAction
@@ -747,6 +772,43 @@ export async function browserLogs(
       }),
     ]
   }
+}
+
+async function retainBrowserEvidence(
+  session: BrowserSession,
+  buffer: Buffer,
+  mediaType: WebArtifact['mediaType'],
+  execution?: BrowserExecutionContext,
+) {
+  const signal = browserRequestSignal.getStore() ?? execution?.signal
+  signal?.throwIfAborted()
+  const persist = (session.persistEvidence ??= createBrowserArtifacts(execution?.artifactBudget))
+  const receipt = await persist(buffer, mediaType)
+  signal?.throwIfAborted()
+  execution?.captureArtifact?.(receipt)
+  return receipt
+}
+
+export function summarizeDiagnosticStep(
+  step: Extract<BrowserAction, { type: 'diagnose' }>['steps'][number],
+  response: BrowserResponse | undefined,
+) {
+  const checks = (step.expectedLogs ?? []).map(expected => ({
+    condition: 'expected_log', detail: expected,
+    passed: response?.logs.some(log => log.message.includes(expected)) === true,
+  }))
+  if (step.noJsErrors) checks.push({
+    condition: 'no_js_errors', detail: 'No error log in the observed action window',
+    passed: response?.networkEvents !== undefined && response.logs.every(log => log.type !== 'error'),
+  })
+  if (step.noNetworkErrors) checks.push({
+    condition: 'no_network_errors', detail: 'No failed request or HTTP ≥400 in the observed action window',
+    passed: response?.networkEvents?.every(event => !event.errorText && (event.status ?? 0) < 400) === true,
+  })
+  if (step.customCondition) checks.push({
+    condition: 'custom_condition', detail: 'Not evaluated. Use wait_for for a selector or text condition.', passed: false,
+  })
+  return { label: step.label, passed: response?.success === true && checks.every(check => check.passed), checks, response: response ?? null }
 }
 
 function jsonResult(value: BrowserResponse) {
@@ -946,6 +1008,8 @@ export function rollbackBrowserSpawn(attempt: {
 }
 
 const pendingBrowserSessions = new Map<string, Promise<unknown>>()
+const pendingBrowserOwners = new Map<string, BrowserSessionOwner>()
+const unconfirmedBrowserSessions = new Map<string, BrowserSession>()
 
 /**
  * Collapse concurrent spawns for the same sessionKey into a single in-flight
@@ -1091,6 +1155,9 @@ async function ensureBrowserSession(
   // dying Chrome child still held them open) before possibly spawning a
   // fresh session, so a leaked dir is retried on the next session activity.
   sweepDeferredBrowserUserDataDirs()
+  if (unconfirmedBrowserSessions.has(sessionKey)) {
+    throw new Error('The prior owned Chrome cleanup is still unconfirmed.')
+  }
   const existingSession = browserSessions.get(sessionKey)
   if (existingSession) {
     if (existingSession.child.exitCode === null) {
@@ -1112,9 +1179,12 @@ async function ensureBrowserSession(
   // never reaps, so clearStaleStopMarkerForFreshSpawn holds the marker for
   // the whole teardown window and the racing spawn is rolled back instead.
   clearStaleStopMarkerForFreshSpawn(sessionKey)
-  return shareInFlightBrowserSpawn(sessionKey, () =>
-    spawnBrowserSession(sessionKey, owner, execution),
-  )
+  return shareInFlightBrowserSpawn(sessionKey, () => {
+    if (owner) pendingBrowserOwners.set(sessionKey, owner)
+    return spawnBrowserSession(sessionKey, owner, execution).finally(() => {
+      pendingBrowserOwners.delete(sessionKey)
+    })
+  })
 }
 
 /**
@@ -2141,16 +2211,17 @@ export function __setBrowserUserDataDirRemoverForTest(
  * observed to exit within the timeout.
  */
 async function waitForChildExit(
-  child: Pick<ChildProcess, 'exitCode'>,
+  child: Pick<ChildProcess, 'exitCode'> & Partial<Pick<ChildProcess, 'signalCode'>>,
   timeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs
-  while (child.exitCode === null && Date.now() < deadline) {
+  const exited = () => child.exitCode !== null || child.signalCode != null
+  while (!exited() && Date.now() < deadline) {
     await new Promise((resolve) =>
       setTimeout(resolve, browserTeardownTiming.childExitPollMs),
     )
   }
-  return child.exitCode !== null
+  return exited()
 }
 
 /**
@@ -2186,6 +2257,7 @@ export function sweepDeferredBrowserUserDataDirs(): void {
  * rollbackStaleBrowserSession cleanup can never run for this session.
  */
 async function teardownBrowserSessionResources(session: {
+  resource?: BoundResourcePort
   child: ChildProcess
   transport: Pick<CdpPipeTransport, 'close'>
   userDataDir: string
@@ -2206,10 +2278,12 @@ async function teardownBrowserSessionResources(session: {
   } catch {
     // ignore
   }
-  await waitForChildExit(
-    session.child,
-    browserTeardownTiming.childExitTimeoutMs,
-  )
+  let exited = await waitForChildExit(session.child, browserTeardownTiming.childExitTimeoutMs)
+  if (session.resource && !exited) {
+    try { session.child.kill('SIGKILL') } catch { /* Observe the result below. */ }
+    exited = await waitForChildExit(session.child, browserTeardownTiming.childExitTimeoutMs)
+    if (!exited) throw new Error('Chrome termination could not be observed for the owned session.')
+  }
   let removed = false
   for (
     let attempt = 0;
@@ -2225,6 +2299,7 @@ async function teardownBrowserSessionResources(session: {
   }
   if (!removed) {
     deferredUserDataDirCleanups.add(session.userDataDir)
+    if (session.resource) throw new Error('The owned Chrome profile could not be removed.')
   }
 }
 
@@ -2248,7 +2323,7 @@ export async function stopBrowserSession(sessionKey: string) {
     (activeStopSessionCounts.get(sessionKey) ?? 0) + 1,
   )
   try {
-    const session = browserSessions.get(sessionKey)
+    const session = browserSessions.get(sessionKey) ?? unconfirmedBrowserSessions.get(sessionKey)
     browserSessions.delete(sessionKey)
     if (session) {
       // Closing the transport rejects every pending request (its destroy path
@@ -2257,8 +2332,18 @@ export async function stopBrowserSession(sessionKey: string) {
       // WebSocket fallback (--remote-debugging-port=0), disposeTransport also
       // closes the underlying ws socket deterministically here; the pipe
       // transport needs no extra disposal.
-      await teardownBrowserSessionResources(session)
+      try {
+        await teardownBrowserSessionResources(session)
+        unconfirmedBrowserSessions.delete(sessionKey)
+      } catch (error) {
+        // Preserve the exact child handle and owner for a later verified stop.
+        unconfirmedBrowserSessions.set(sessionKey, session)
+        throw error
+      }
     }
+    // SDK-owned in-flight spawns must finish rolling back before their run
+    // can complete. Compatibility/test string keys have no captured owner.
+    if (pendingBrowserOwners.has(sessionKey)) await pendingBrowserSessions.get(sessionKey)?.catch(() => undefined)
   } finally {
     const activeStops = (activeStopSessionCounts.get(sessionKey) ?? 1) - 1
     if (activeStops <= 0) {
@@ -2298,18 +2383,20 @@ export async function stopBrowserSessionsByPrefix(prefix: string) {
 }
 
 export async function stopBrowserSessionsByOwner(
-  owner: Pick<BrowserSessionOwner, 'clientSessionId'>,
+  owner: Pick<BrowserSessionOwner, 'clientSessionId'> & Partial<Pick<BrowserSessionOwner, 'rootRunId' | 'parentRunId' | 'parentAgentId'>>,
 ) {
-  const keys = [...browserSessions.entries()]
-    .filter(
-      ([, session]) =>
-        session.owner?.clientSessionId === owner.clientSessionId ||
-        // Ownerless sessions (bare-string keys such as the default session)
-        // store no owner, so without this branch they would never be reaped
-        // at run end and would leak fds, processes, and temp dirs.
-        session.owner === undefined,
-    )
-    .map(([key]) => key)
+  const knownOwners = new Map([
+    ...[...browserSessions.entries()].map(([key, session]) => [key, session.owner] as const),
+    ...[...unconfirmedBrowserSessions.entries()].map(([key, session]) => [key, session.owner] as const),
+    ...pendingBrowserOwners,
+  ])
+  const keys = [...knownOwners].filter(([, current]) => {
+    if (!current) return owner.rootRunId === undefined && owner.parentRunId === undefined && owner.parentAgentId === undefined
+    return current.clientSessionId === owner.clientSessionId &&
+      (owner.rootRunId === undefined || current.rootRunId === owner.rootRunId) &&
+      (owner.parentRunId === undefined || current.parentRunId === owner.parentRunId) &&
+      (owner.parentAgentId === undefined || current.parentAgentId === owner.parentAgentId)
+  }).map(([key]) => key)
   await Promise.all(keys.map((key) => stopBrowserSession(key)))
 }
 
@@ -2431,6 +2518,16 @@ function deliverEvent(
   message: CdpPipeMessage,
 ): void {
   recordEvent(session, page, message)
+  if (
+    page.navigationObservers?.size &&
+    message.sessionId === page.sessionId &&
+    (message.method === 'Page.lifecycleEvent' ||
+      message.method === 'Page.navigatedWithinDocument' ||
+      (message.method === 'Page.frameNavigated' &&
+        message.params?.type === 'BackForwardCacheRestore'))
+  ) {
+    for (const observe of page.navigationObservers) observe(message)
+  }
   // deliverEvent is only invoked for messages that carry a `method` (events);
   // response messages resolve through the transport's pending map instead.
   if (typeof message.method !== 'string') return
@@ -2535,10 +2632,14 @@ function recordEvent(
   if (message.method === 'Page.screencastFrame' && session.recording) {
     const data = typeof params.data === 'string' ? params.data : undefined
     if (data && session.recording.targetId === page.targetId) {
-      session.recording.frames.push({ data, timestamp })
-      session.recording.frameCount++
-      if (session.recording.frames.length > MAX_RECORDING_FRAMES) {
-        session.recording.frames.shift()
+      const recording = session.recording
+      recording.frameCount++
+      if (data.length <= MAX_RECORDING_BUFFER_CHARS) {
+        recording.frames.push({ data, timestamp })
+        recording.bufferedChars = (recording.bufferedChars ?? 0) + data.length
+        while (recording.frames.length > MAX_RECORDING_FRAMES || recording.bufferedChars > MAX_RECORDING_BUFFER_CHARS) {
+          recording.bufferedChars -= recording.frames.shift()!.data.length
+        }
       }
     }
     if (typeof params.sessionId === 'number') {
@@ -2629,19 +2730,101 @@ function waitForCommand(
   })
 }
 
-async function waitForLoad(
+const NAVIGATION_MILESTONES = {
+  load: 'load',
+  domcontentloaded: 'DOMContentLoaded',
+  networkidle0: 'networkIdle',
+} as const
+const MAX_BUFFERED_NAVIGATION_EVENTS = 256
+
+type NavigationWaitUntil = keyof typeof NAVIGATION_MILESTONES
+type NavigationMatch = (event: CdpPipeMessage) => boolean
+
+async function waitForNavigation(
   page: BrowserPage,
-  waitUntil: 'load' | 'domcontentloaded' | 'networkidle0' | undefined,
+  waitUntil: NavigationWaitUntil,
   timeoutMs: number,
+  trigger: () => Promise<NavigationMatch>,
 ) {
-  const event =
-    waitUntil === 'domcontentloaded'
-      ? 'Page.domContentEventFired'
-      : 'Page.loadEventFired'
-  await waitForEvent(page, event, timeoutMs).catch(() => undefined)
-  if (waitUntil === 'networkidle0') {
-    await new Promise((resolve) => setTimeout(resolve, 750))
+  await waitForCommand(
+    page,
+    'Page.setLifecycleEventsEnabled',
+    { enabled: true },
+    timeoutMs,
+  )
+  const signal = browserRequestSignal.getStore()
+  const deadline = performance.now() + timeoutMs
+  const milestone = NAVIGATION_MILESTONES[waitUntil]
+  const observers = (page.navigationObservers ??= new Set())
+  const buffered: CdpPipeMessage[] = []
+  let onNavigation: ((event: CdpPipeMessage) => void) | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const observe = (event: CdpPipeMessage) => {
+    if (event.method === 'Page.lifecycleEvent' && event.params?.name !== milestone) return
+    if (onNavigation) {
+      onNavigation(event)
+    } else {
+      // Fast or cached pages can finish before the CDP command replies with
+      // the frame and loader IDs needed to identify this navigation.
+      if (buffered.length === MAX_BUFFERED_NAVIGATION_EVENTS) buffered.shift()
+      buffered.push(event)
+    }
   }
+  observers.add(observe)
+  try {
+    const matches = await trigger()
+    signal?.throwIfAborted()
+    if (buffered.some(matches)) return
+    buffered.length = 0
+
+    const timeoutError = new Error(
+      `Navigation (${waitUntil}) timed out after ${timeoutMs}ms`,
+    )
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) throw timeoutError
+    await waitForBrowserRequest(
+      new Promise<void>((resolve, reject) => {
+        onNavigation = (event) => {
+          if (matches(event)) resolve()
+        }
+        timer = setTimeout(() => reject(timeoutError), remaining)
+      }),
+      signal,
+    )
+  } finally {
+    clearTimeout(timer)
+    observers.delete(observe)
+  }
+}
+
+async function navigatePage(
+  page: BrowserPage,
+  url: string,
+  waitUntil: NavigationWaitUntil = 'domcontentloaded',
+  timeoutMs = 15_000,
+) {
+  await waitForNavigation(page, waitUntil, timeoutMs, async () => {
+    const reply = await waitForCommand(page, 'Page.navigate', { url }, timeoutMs)
+    if (!isRecord(reply)) throw new Error('Chrome did not return a navigation result')
+    const { frameId, loaderId, errorText, isDownload } = reply
+    if (isDownload === true) {
+      throw new Error('Navigation resulted in a download instead of a page')
+    }
+    if (typeof errorText === 'string' && errorText) {
+      throw new Error(`Navigation failed: ${errorText}`)
+    }
+    if (typeof frameId !== 'string') {
+      throw new Error('Chrome did not return a frame for navigation')
+    }
+    return ({ method, params }) => {
+      if (params?.frameId !== frameId) return false
+      // Chrome omits loaderId on same-document navigations, whose commit
+      // can still arrive after the command response.
+      return typeof loaderId === 'string'
+        ? method === 'Page.lifecycleEvent' && params.loaderId === loaderId
+        : method === 'Page.navigatedWithinDocument'
+    }
+  })
 }
 
 /**
@@ -2992,27 +3175,54 @@ async function clickElement(
   page: BrowserPage,
   action: Extract<BrowserAction, { type: 'click' }>,
 ): Promise<unknown> {
-  if (action.x !== undefined || action.y !== undefined) {
-    const point = await pointInTarget(
-      page,
-      requirePoint(action.x, action.y),
-      action,
-    )
-    await dispatchMouse(page, 'click', point, {
+  const byCoordinates = action.x !== undefined || action.y !== undefined
+  const point = byCoordinates
+    ? await pointInTarget(page, requirePoint(action.x, action.y), action)
+    : action.selector
+      ? await elementPoint(page, action.selector, action)
+      : undefined
+  if (!point) throw new Error('click requires selector or x/y')
+  const dispatch = () =>
+    dispatchMouse(page, 'click', point, {
       button: action.button ?? 'left',
       clickCount: action.clickCount ?? 1,
       timeout: action.timeout,
     })
-    return { clicked: point }
+  if (action.waitForNavigation) {
+    const timeoutMs = action.timeout ?? 15_000
+    // Clicks have no navigate reply. Use the current top-level loader to
+    // exclude readiness events from the old document or child frames.
+    const tree = await waitForCommand(page, 'Page.getFrameTree', {}, timeoutMs)
+    const frame =
+      isRecord(tree) && isRecord(tree.frameTree) ? tree.frameTree.frame : undefined
+    if (
+      !isRecord(frame) ||
+      typeof frame.id !== 'string' ||
+      typeof frame.loaderId !== 'string'
+    ) {
+      throw new Error('Chrome did not return the active document for click navigation')
+    }
+    const { id: frameId, loaderId } = frame
+    await waitForNavigation(page, 'load', timeoutMs, async () => {
+      await dispatch()
+      return ({ method, params }) => {
+        if (method === 'Page.frameNavigated') {
+          // A back/forward-cache restore commits without another load event.
+          const restored = params?.frame
+          return isRecord(restored) && restored.id === frameId
+        }
+        return params?.frameId === frameId && (
+          method === 'Page.navigatedWithinDocument' ||
+          (typeof params.loaderId === 'string' && params.loaderId !== loaderId)
+        )
+      }
+    })
+  } else {
+    await dispatch()
   }
-  if (!action.selector) throw new Error('click requires selector or x/y')
-  const point = await elementPoint(page, action.selector, action)
-  await dispatchMouse(page, 'click', point, {
-    button: action.button ?? 'left',
-    clickCount: action.clickCount ?? 1,
-    timeout: action.timeout,
-  })
-  return { clicked: action.selector, ...point }
+  return byCoordinates
+    ? { clicked: point }
+    : { clicked: action.selector, ...point }
 }
 
 async function typeIntoElement(
@@ -3552,6 +3762,7 @@ export async function handleRecordingAction(
   session: BrowserSession,
   page: BrowserPage,
   action: Extract<BrowserAction, { type: 'recording' }>,
+  execution?: BrowserExecutionContext,
 ): Promise<CodebuffToolOutput<'browser_logs'>> {
   if (action.operation === 'start') {
     if (session.recording)
@@ -3592,36 +3803,32 @@ export async function handleRecordingAction(
   const recording = session.recording
   if (!recording) throw new Error('No browser recording is active')
   session.recording = null
-  await waitForCommand(
-    page,
-    'Page.stopScreencast',
-    {},
-    action.timeout ?? 15_000,
-  ).catch(() => undefined)
+  const recordingPage = recording.targetId === page.targetId ? page : session.pages.get(recording.targetId)
+  if (!recordingPage) throw new Error('The tab being recorded is no longer open.')
+  await waitForCommand(recordingPage, 'Page.stopScreencast', {}, action.timeout ?? 15_000)
   const apng = buildApng(
     recording.frames.map((frame) => ({
       buffer: Buffer.from(frame.data, 'base64'),
       timestamp: frame.timestamp,
     })),
   )
+  const omittedFrames = recording.frameCount - recording.frames.length
+  if (!apng.length) return [jsonResult({
+    ...(await buildResponse(session, recordingPage, action.type)),
+    success: false, error: 'No frames were captured.', recordingAttached: false,
+    coverage: { omittedFrames },
+  })]
+  const artifact = await retainBrowserEvidence(session, apng, 'image/apng', execution)
   return [
     jsonResult({
-      ...(await buildResponse(session, page, action.type, {
-        recording: 'stopped',
-        frameCount: recording.frameCount,
+      ...(await buildResponse(session, recordingPage, action.type, {
+        recording: 'stopped', frameCount: recording.frameCount,
         durationMs: Date.now() - recording.startedAt,
       })),
-      recordingAttached: apng.length > 0,
+      ...(omittedFrames ? { success: false, error: 'Recording exceeded the frame budget; only the retained frames are available.' } : {}),
+      recordingAttached: true, artifact, coverage: { omittedFrames },
     }),
-    ...(apng.length > 0
-      ? [
-          {
-            type: 'media' as const,
-            data: apng.toString('base64'),
-            mediaType: 'image/apng',
-          },
-        ]
-      : []),
+    { type: 'media', data: apng.toString('base64'), mediaType: 'image/apng' },
   ]
 }
 
@@ -3629,6 +3836,7 @@ async function pixelDiff(
   session: BrowserSession,
   page: BrowserPage,
   action: Extract<BrowserAction, { type: 'pixel_diff' }>,
+  execution?: BrowserExecutionContext,
 ): Promise<CodebuffToolOutput<'browser_logs'>> {
   const actualBase64 = await captureScreenshot(page, {
     format: 'png',
@@ -3656,7 +3864,7 @@ async function pixelDiff(
             action.expectedImagePath,
         )
       }
-      expectedBuffer = readFileSync(resolved.operationPath)
+      expectedBuffer = await readCapturedBrowserMedia(resolved.operationPath)
     }
   }
   if (!expectedBuffer) {
@@ -3666,12 +3874,20 @@ async function pixelDiff(
   }
   const actual = PNG.sync.read(Buffer.from(actualBase64, 'base64'))
   const expected = PNG.sync.read(expectedBuffer)
-  const width = Math.min(actual.width, expected.width)
-  const height = Math.min(actual.height, expected.height)
+  const width = actual.width
+  const height = actual.height
+  if (width !== expected.width || height !== expected.height) {
+    return [jsonResult({
+      ...(await buildResponse(session, page, action.type)),
+      success: false,
+      error: `Image dimensions differ: browser ${width}×${height}, reference ${expected.width}×${expected.height}. No same-size diff was computed.`,
+      result: { actualWidth: width, actualHeight: height, expectedWidth: expected.width, expectedHeight: expected.height },
+    })]
+  }
   const diff = new PNG({ width, height })
   const mismatchedPixels = pixelmatch(
-    cropPngData(actual, width, height),
-    cropPngData(expected, width, height),
+    actual.data,
+    expected.data,
     diff.data,
     width,
     height,
@@ -3679,7 +3895,9 @@ async function pixelDiff(
   )
   const totalPixels = width * height
   const mismatchRatio = totalPixels === 0 ? 0 : mismatchedPixels / totalPixels
-  const diffBase64 = PNG.sync.write(diff).toString('base64')
+  const diffBytes = PNG.sync.write(diff)
+  const artifact = await retainBrowserEvidence(session, diffBytes, 'image/png', execution)
+  const diffBase64 = diffBytes.toString('base64')
   return [
     jsonResult({
       ...(await buildResponse(session, page, action.type, {
@@ -3694,20 +3912,10 @@ async function pixelDiff(
         mismatchRatio,
       })),
       diffAttached: true,
+      artifact,
     }),
     { type: 'media' as const, data: diffBase64, mediaType: 'image/png' },
   ]
-}
-
-function cropPngData(png: PNG, width: number, height: number): Uint8Array {
-  if (png.width === width && png.height === height) return png.data
-  const data = Buffer.alloc(width * height * 4)
-  for (let y = 0; y < height; y++) {
-    const sourceStart = y * png.width * 4
-    const targetStart = y * width * 4
-    png.data.copy(data, targetStart, sourceStart, sourceStart + width * 4)
-  }
-  return data
 }
 
 function snapshotScript(): string {
@@ -3734,7 +3942,10 @@ function snapshotScript(): string {
       }
       return parts.join(' > ');
     }
-    const elements = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role],h1,h2,h3,p,li,label')).slice(0, 200).map((el, index) => ({
+    const controls = document.querySelectorAll('a[href],button,input,textarea,select,[role=button],[role=link],[contenteditable=true]');
+    const content = document.querySelectorAll('h1,h2,h3,p,li,label');
+    const candidates = [...Array.from(controls).slice(0, 200), ...Array.from(content).slice(0, Math.max(0, 200 - controls.length))];
+    const elements = candidates.map((el, index) => ({
       index,
       tag: el.tagName.toLowerCase(),
       selector: selectorFor(el),
@@ -3743,11 +3954,16 @@ function snapshotScript(): string {
       label: el.getAttribute('aria-label') || el.getAttribute('alt') || undefined,
       placeholder: el.getAttribute('placeholder') || undefined,
     }));
+    const bodyText = (document.body || document.documentElement)?.innerText || '';
     return {
       url: location.href,
       title: document.title,
-      text: document.body.innerText.slice(0, 12000),
+      text: bodyText.slice(0, 12000),
       elements,
+      coverage: {
+        textTruncated: bodyText.length > 12000,
+        elementsTruncated: controls.length + content.length > candidates.length,
+      },
     };
   })()`
 }

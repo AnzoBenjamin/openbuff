@@ -1,12 +1,15 @@
 import { TextAttributes, parseColor } from '@opentui/core'
+import { renderUIButtonWidgetSchema } from '@codebuff/common/tools/params/tool/render-ui'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { defineToolComponent } from './types'
 import { useTheme } from '../../hooks/use-theme'
 import { safeOpen } from '../../utils/open-url'
 import { copyTextToClipboard } from '../../utils/clipboard'
+import { LIVE_RENDER_UI_COMMIT } from '../../types/chat'
 import { Button } from '../button'
 import type { ToolRenderConfig } from './types'
 import type { RenderUIButtonWidget } from '@codebuff/common/tools/params/tool/render-ui'
+import type { BoxRenderable } from '@opentui/core'
 import type { ChatTheme } from '../../types/theme-system'
 
 type Variant = NonNullable<RenderUIButtonWidget['variant']>
@@ -17,21 +20,6 @@ export interface RenderUILinkDependencies {
 const dependencies: RenderUILinkDependencies = {
   open: safeOpen,
   copy: (text) => copyTextToClipboard(text, { suppressGlobalMessage: true }),
-}
-
-const isButtonWidget = (value: unknown): value is RenderUIButtonWidget => {
-  if (!value || typeof value !== 'object') return false
-  const widget = value as Partial<RenderUIButtonWidget>
-  return (
-    widget.type === 'button' &&
-    typeof widget.text === 'string' &&
-    Boolean(widget.text.trim()) &&
-    typeof widget.link === 'string' &&
-    Boolean(widget.link.trim()) &&
-    (widget.variant === undefined ||
-      widget.variant === 'primary' ||
-      widget.variant === 'secondary')
-  )
 }
 
 /** Choose the higher-contrast opaque foreground for a controlled primary fill. */
@@ -71,15 +59,22 @@ export function getRenderUIButtonColors(
 export function RenderUIButton({
   widget,
   services = dependencies,
+  onCommitted,
 }: {
   widget: RenderUIButtonWidget
   services?: RenderUILinkDependencies
+  onCommitted?: () => void
 }) {
   const theme = useTheme()
   const [hovered, setHovered] = useState(false)
   const [state, setState] = useState<
     'idle' | 'opening' | 'launched' | 'failed' | 'copied' | 'copy_failed'
   >('idle')
+  const button = useRef<BoxRenderable>(null)
+  useEffect(() => {
+    // Only an attached native button in a committed tree can confirm delivery.
+    if (button.current) onCommitted?.()
+  }, [onCommitted])
   const pending = useRef(false)
   const generation = useRef(0)
   const launchedAt = useRef(-Infinity)
@@ -141,6 +136,7 @@ export function RenderUIButton({
   return (
     <box style={{ flexDirection: 'column', width: '100%' }}>
       <Button
+        ref={button}
         onClick={open}
         onMouseOver={() => setHovered(true)}
         onMouseOut={() => setHovered(false)}
@@ -190,10 +186,12 @@ export function RenderUIButton({
 export const RenderUIComponent = defineToolComponent({
   toolName: 'render_ui',
   render(block): ToolRenderConfig {
-    const widget = block.input?.widget
-    if (!isButtonWidget(widget)) return { content: null }
+    // Persisted and remote events are untrusted too. Only display safe buttons.
+    const parsed = renderUIButtonWidgetSchema.safeParse(block.input?.widget)
+    if (!parsed.success) return { content: null }
+    const widget = parsed.data
     return {
-      content: <RenderUIButton widget={widget} />,
+      content: <RenderUIButton widget={widget} onCommitted={block[LIVE_RENDER_UI_COMMIT]} />,
       collapsedPreview: `${widget.text} -> ${widget.link}`,
     }
   },

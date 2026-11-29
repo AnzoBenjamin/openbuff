@@ -3,6 +3,7 @@
  */
 export type ToolName =
   | 'add_message'
+  | 'agent_inbox'
   | 'ask_user'
   | 'check_background_agent'
   | 'check_job'
@@ -71,6 +72,7 @@ export type ToolName =
  */
 export interface ToolParamsMap {
   add_message: AddMessageParams
+  agent_inbox: AgentInboxParams
   ask_user: AskUserParams
   check_background_agent: CheckBackgroundAgentParams
   check_job: CheckJobParams
@@ -141,6 +143,105 @@ export interface ToolParamsMap {
 export interface AddMessageParams {
   role: 'user' | 'assistant'
   content: string
+}
+
+/**
+ * Parameters for agent_inbox tool
+ */
+export interface AgentInboxParams {
+  op:
+    | 'list'
+    | 'send'
+    | 'wait'
+    | 'cancel'
+    | 'task'
+    | 'workspace'
+    | 'managed-task'
+  /** Owned managed worker request for op=managed-task (explicit grant required). */
+  managedTask?:
+    | {
+        action: 'list'
+      }
+    | {
+        action: 'delegate'
+        grantId: string
+        requestId: string
+        agentId: string
+        budgetUsdMicros: number
+        prompt: string
+      }
+    | {
+        action: 'reassign'
+        grantId: string
+        requestId: string
+        agentId: string
+        budgetUsdMicros: number
+        prompt: string
+        sessionId: string
+      }
+    | {
+        action: 'inspect'
+        sessionId: string
+      }
+    | {
+        action: 'cancel'
+        sessionId: string
+      }
+    | {
+        action: 'wait'
+        sessionId: string
+        timeoutSeconds: number
+      }
+  /** Worktree Jobs or service lease request for op=workspace. */
+  workspace?:
+    | {
+        action: 'list-jobs'
+      }
+    | {
+        action: 'list-services'
+      }
+    | {
+        action: 'borrow-service'
+        name: string
+      }
+    | {
+        action: 'release-service'
+        leaseId: string
+      }
+    | {
+        action: 'stop-job'
+        jobId: string
+      }
+  /** Tracked assignment operation for op=task. */
+  task?:
+    | {
+        action: 'list'
+      }
+    | {
+        action: 'offer'
+        to: string
+        text: string
+      }
+    | {
+        action: 'status'
+        id: string
+      }
+    | {
+        action: 'cancel'
+        id: string
+      }
+  /** Continue listing targets after this address. */
+  after?: string
+  /** Target address for send. */
+  to?: string
+  /** Message kind for send. */
+  kind?: 'nudge' | 'handoff' | 'blocker'
+  /** Message for send. */
+  text?: string
+  /** Maximum wait, if op is wait. */
+  timeout_seconds?: number
+  /** Owned job id for cancel. */
+  jobId?: string
 }
 
 /**
@@ -1020,7 +1121,7 @@ export interface SpawnAgentsParams {
     agent_type: string
     /** Prompt to send to the agent */
     prompt?: string
-    /** If true, return jobId immediately and run as in-process coroutine; poll with check_background_agent. Defaults to false (blocking). Cannot outlive this CLI session. */
+    /** If true, return jobId immediately. Continue independent work; the completion arrives through the agent inbox. Defaults to false (joined). */
     background?: boolean
     /** Optional structured handoff; additive — non-consumers still get prompt/params. */
     handoff?:
@@ -1264,19 +1365,60 @@ export interface UpdatePlanStatusParams {
 }
 
 /**
- * Search the web for current information, or fetch the content of a specific URL.
+ * Search the web, fetch a public document, or inspect a rendered page using researcher-web.
  */
 export interface WebSearchParams {
-  /** The search query to find relevant web content. Required unless url is provided. */
+  /** A search query to discover potential sources. */
   query?: string
-  /** A specific URL to fetch and read the full text content of. When provided, fetches this page directly instead of searching. Useful for reading documentation, GitHub READMEs, blog posts, or any public web page. */
+  /** A specific document URL to read. */
   url?: string
-  /** Search depth - 'standard' for quick results, 'deep' for more comprehensive search. Default is 'standard'. Ignored when url is provided. */
+  /** Search depth. Ignored for document URLs. */
   depth?: 'standard' | 'deep'
-  /** When fetching a URL, also extract and return links found on the page. Enables navigation by letting you see what pages are linked. Default: true. */
+  /** Include links when fetching a static HTML document. */
   include_links?: boolean
-  /** Maximum number of links to extract when include_links is true. Default: 40. */
   max_links?: number
+  /** A read-only rendered browser action for researcher-web. Do not combine with query or url. */
+  browser?:
+    | {
+        type: 'open'
+        url: string
+      }
+    | {
+        type: 'read'
+      }
+    | {
+        type: 'snapshot'
+      }
+    | {
+        type: 'wait_for_text'
+        text: string
+      }
+    | {
+        type: 'follow'
+        snapshotId: string
+        ref: string
+      }
+    | {
+        type: 'tabs'
+      }
+    | {
+        type: 'new_tab'
+        url: string
+      }
+    | {
+        type: 'switch_tab'
+        tab: string
+      }
+    | {
+        type: 'screenshot'
+      }
+    | {
+        type: 'pdf'
+      }
+  /** For a URL: auto follows the selected researcher backend; direct reads a static document when the browser is not required. */
+  documentMode?: 'auto' | 'direct'
+  /** For a URL: retrieve fresh content instead of reusing a run-local observation. */
+  refresh?: boolean
 }
 
 /**

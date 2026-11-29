@@ -1,4 +1,5 @@
 import { type ChildProcess } from 'child_process'
+import { workspaceServiceLaunchTagSchema, type WorkspaceServiceLaunchTag } from '@codebuff/common/types/worktree-services'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -93,6 +94,12 @@ export function terminateProcessTree(
 export interface BackgroundJob {
   jobId: string
   command: string
+  /** Stable operator correlation, never restored from PID metadata. */
+  workspaceSessionId?: string
+  /** In-memory evidence only, stamped at the admitted local launch. */
+  workspaceService?: Readonly<WorkspaceServiceLaunchTag>
+  serviceLineReady?: true
+  serviceLineTruncated?: true
   child: ChildProcess
   /** In-process launch capability/state; never reconstructed from metadata. */
   nodeLaunch?: NodeDispatchHandle
@@ -194,6 +201,39 @@ export interface BackgroundJob {
  * lifecycle state and events live in the shared `jobRegistry`.
  */
 const jobs = new Map<string, BackgroundJob>()
+// Stamped only during an admitted launch. Recovered metadata and the
+// model-facing owner fields never grant workspace operator custody.
+type AdmittedWorktree = Readonly<{ cwd: string; key: string }>
+const admittedWorktrees = new WeakMap<BackgroundJob, AdmittedWorktree>()
+
+function captureLocalBackgroundWorktree(projectRoot: string): AdmittedWorktree {
+  const canonical = fs.realpathSync.native(projectRoot)
+  const stat = fs.statSync(canonical, { bigint: true })
+  if (!stat.isDirectory()) throw new Error('Workspace root is not a directory.')
+  return { cwd: canonical, key: JSON.stringify([canonical, String(stat.dev), String(stat.ino)]) }
+}
+
+export function localBackgroundWorktreeKey(projectRoot: string): string {
+  return captureLocalBackgroundWorktree(projectRoot).key
+}
+
+/** Only a locally admitted adapter supplies publisher worktree identity. */
+export function workspaceBackgroundJobOwner(jobId: string): AdmittedWorktree | undefined {
+  const job = jobs.get(jobId)
+  return job?.nodeLaunch ? admittedWorktrees.get(job) : undefined
+}
+
+export function workspaceBackgroundJobAdapter(worktreeKey: string, jobId: string): BackgroundJob | undefined {
+  const job = jobs.get(jobId)
+  return job?.nodeLaunch && admittedWorktrees.get(job)?.key === worktreeKey ? job : undefined
+}
+
+export function workspaceBackgroundServiceEvidence(worktreeKey: string, jobId: string) {
+  const job = workspaceBackgroundJobAdapter(worktreeKey, jobId)
+  const tag = job?.workspaceService
+  return tag && { id: tag.id, fingerprint: tag.fingerprint, ready: job.serviceLineReady === true }
+}
+
 const terminationInProgress = new WeakSet<BackgroundJob>()
 
 function signalLiveJob(job: BackgroundJob, signal: 'SIGTERM' | 'SIGKILL'): boolean {
@@ -662,11 +702,16 @@ function emitJobOutputLines(job: BackgroundJob, text: string): void {
   job.lineCarry = (job.lineCarry ?? '') + text
   let newlineIndex = job.lineCarry.indexOf('\n')
   while (newlineIndex !== -1) {
-    emitJobOutput(job, job.lineCarry.slice(0, newlineIndex + 1))
+    const line = job.lineCarry.slice(0, newlineIndex + 1)
+    if (job.workspaceService && !job.serviceLineTruncated && line.slice(0, -1).replace(/\r$/, '') === job.workspaceService.readyLine)
+      job.serviceLineReady = true
+    job.serviceLineTruncated = undefined
+    emitJobOutput(job, line)
     job.lineCarry = job.lineCarry.slice(newlineIndex + 1)
     newlineIndex = job.lineCarry.indexOf('\n')
   }
   if (job.lineCarry.length > MAX_LINE_BYTES) {
+    if (job.workspaceService) job.serviceLineTruncated = true
     emitJobOutput(job, job.lineCarry)
     job.lineCarry = ''
   }
@@ -727,6 +772,8 @@ export function startBackgroundJob(params: {
   admittedLaunch?: AdmittedNodeLaunch
   executionContext?: ExecutionAdapterContext
   owner?: BackgroundJob['owner']
+  workspaceSessionId?: string
+  workspaceService?: WorkspaceServiceLaunchTag
   /** Project root for settlement dirty-delta attribution (in-memory only). */
   projectRoot?: string
   /** Pre-start dirty paths snapshot; omitted when git unavailable. */
@@ -743,6 +790,16 @@ export function startBackgroundJob(params: {
     throw new ExecutionRefusalError(executionRefusal('unavailable', 'Admitted background execution is unavailable'))
   }
   const owner = params.owner ?? UNKNOWN_JOB_OWNER
+  const service = workspaceServiceLaunchTagSchema.safeParse(params.workspaceService)
+  let worktree: AdmittedWorktree | undefined
+  if (params.executionContext) {
+    try {
+      worktree = captureLocalBackgroundWorktree(params.executionContext.projectRoot)
+    } catch {
+      // Host setups without a real workspace remain usable. They simply do
+      // not mint a broader workspace-scoped operator view for this job.
+    }
+  }
   sweepOrphanedJobFiles()
   // Bound the Map at every spawn to the jobs settled within the TTL window,
   // so a long agent session does not accumulate dead process handles.
@@ -836,6 +893,9 @@ export function startBackgroundJob(params: {
     hasLiveDrainer: true,
     decoder: new StringDecoder('utf8'),
     owner,
+    ...(params.workspaceSessionId && /^[A-Za-z0-9_.:-]{1,160}$/.test(params.workspaceSessionId)
+      ? { workspaceSessionId: params.workspaceSessionId } : {}),
+    ...(service.success && { workspaceService: Object.freeze(service.data) }),
     childProcessStartTime: child.pid
       ? readProcessStartTime(child.pid)
       : undefined,
@@ -846,6 +906,7 @@ export function startBackgroundJob(params: {
       ? { dirtyBeforePaths: params.dirtyBeforePaths }
       : {}),
   }
+  if (worktree) admittedWorktrees.set(job, worktree)
   jobRegistry.start(jobId)
 
   let quotaExceeded = false
@@ -937,6 +998,7 @@ export function startBackgroundJob(params: {
     if (cleanup.status !== 'complete') {
       job.failureReason ??= cleanup.cause
       writeBackgroundJobMetadata(job)
+      jobRegistry.emit(jobId, { type: 'status', message: 'Process cleanup remains unconfirmed.' })
       return
     }
     if (!exitOutcome || finalized) { writeBackgroundJobMetadata(job); return }
@@ -1053,6 +1115,7 @@ export function startBackgroundJob(params: {
   if (params.attached) {
     registerAttachedJob({
       jobId, child, started: nodeLaunch.started,
+      sharedService: service.success,
       // Same cooperative scope stop as kill_job, with the owner-shutdown reason.
       stop: () => {
         if (job.processCleanup?.status === 'complete') return Promise.resolve(job.processCleanup)
@@ -1437,6 +1500,30 @@ function scheduleKillEscalation(job: BackgroundJob, recovered: boolean): void {
   job.killEscalationTimer = timer
 }
 
+function requestOwnedBackgroundScopeStop(job: BackgroundJob, signal: 'SIGTERM' | 'SIGKILL'): boolean {
+  if (!job.nodeLaunch || job.processCleanup?.status === 'complete' || !job.child.pid) return false
+  if (job.status === 'running') {
+    jobRegistry.emit(job.jobId, { type: 'lifecycle', state: 'stopping' })
+    job.status = 'stopping'
+  }
+  const cleanup = job.processCleanup
+    ? job.nodeLaunch.scope.retryCleanup(signal === 'SIGKILL')
+    : job.nodeLaunch.scope.requestStop('job-kill', signal === 'SIGKILL')
+  void cleanup.then(result => {
+    if (job.finalizeCleanup) job.finalizeCleanup(result)
+    else { job.processCleanup = result; writeBackgroundJobMetadata(job) }
+  })
+  return true
+}
+
+/** Only the admitted live scope is reachable here, never a recovered PID. */
+export function stopWorkspaceBackgroundJob(worktreeKey: string, jobId: string): 'requested' | 'not-running' | 'unavailable' {
+  const job = workspaceBackgroundJobAdapter(worktreeKey, jobId)
+  if (!job || !jobRegistry.get(jobId)) return 'unavailable'
+  if (job.status !== 'running' && (!job.processCleanup || job.processCleanup.status === 'complete')) return 'not-running'
+  return requestOwnedBackgroundScopeStop(job, 'SIGTERM') ? 'requested' : 'not-running'
+}
+
 export function killBackgroundJob(
   jobId: string,
   signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM',
@@ -1457,18 +1544,7 @@ export function killBackgroundJob(
     }
   }
 
-  if (job.nodeLaunch && job.processCleanup?.status !== 'complete' && job.child.pid) {
-    if (job.status === 'running') {
-      jobRegistry.emit(jobId, { type: 'lifecycle', state: 'stopping' })
-      job.status = 'stopping'
-    }
-    const cleanup = job.processCleanup
-      ? job.nodeLaunch.scope.retryCleanup(signal === 'SIGKILL')
-      : job.nodeLaunch.scope.requestStop('job-kill', signal === 'SIGKILL')
-    void cleanup.then(result => {
-      if (job.finalizeCleanup) job.finalizeCleanup(result)
-      else { job.processCleanup = result; writeBackgroundJobMetadata(job) }
-    })
+  if (requestOwnedBackgroundScopeStop(job, signal)) {
     return { jobId, status: job.status, killed: true, signal, exitCode: job.exitCode }
   }
 

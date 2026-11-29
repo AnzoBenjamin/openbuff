@@ -72,6 +72,7 @@ import type {
   BackgroundAgentJob,
   BackgroundAgentJobOwner,
 } from '../util/background-agent-jobs'
+import type { AgentEnvelope, BackgroundAgentLifecycle } from '@codebuff/common/types/agent-coordination'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { ParamsExcluding } from '@codebuff/common/types/function-params'
 
@@ -1397,6 +1398,205 @@ describe('spawn_agents background intent reconciliation', () => {
     mock.restore()
   })
 
+  test('a late refusal reports each accepted background ID and still runs joined siblings', async () => {
+    const { mainAgentState } = getInitialSessionState(mockFileContext)
+    const started: string[] = []
+    const events: BackgroundAgentLifecycle[] = []
+    spyOn(runAgentStep, 'loopAgentSteps').mockImplementation(async (options) => {
+      started.push(options.prompt!)
+      return { agentState: options.agentState, output: { type: 'lastMessage', value: [assistantMessage('done')] } }
+    })
+    const { output } = await handleSpawnAgents({
+      ...baseParams,
+      agentState: mainAgentState,
+      agentTemplate: createMockAgent('parent', ['thinker']),
+      localAgentTemplates: { thinker: createMockAgent('thinker') },
+      backgroundAgentLifecycle(event) {
+        if (event.state !== 'launched') return
+        events.push(event)
+        if (events.length === 2) throw new Error('durable reservation refused')
+        return true
+      },
+      toolCall: {
+        toolName: 'spawn_agents', toolCallId: 'admission-refusal', input: {
+          agents: [
+            { agent_type: 'thinker', prompt: 'first', background: true },
+            { agent_type: 'thinker', prompt: 'refused', background: true },
+            { agent_type: 'thinker', prompt: 'joined' },
+          ],
+        },
+      },
+    })
+    const reports = (output[0] as any).value
+    expect(reports[0].value).toMatchObject({ background: true, jobId: events[0]!.jobId, delivery: 'durable' })
+    expect(reports[1].value).toEqual({ status: 'rejected', errorMessage: 'durable reservation refused' })
+    expect(reports[2].agentReceipt.status).toBe('completed')
+    expect(started).toEqual(['first', 'joined'])
+    expect(getBackgroundAgentJob(events[1]!.jobId)).toBeUndefined()
+    await getBackgroundAgentJob(events[0]!.jobId)!.promise
+  })
+
+  test('a supervised worker refuses only detached entries rather than valid joined siblings', async () => {
+    const { mainAgentState } = getInitialSessionState(mockFileContext)
+    const nested = spyOn(runAgentStep, 'loopAgentSteps')
+    const { output } = await handleSpawnAgents({
+      ...baseParams,
+      detachedAgentUnavailable: true,
+      agentState: mainAgentState,
+      agentTemplate: createMockAgent('parent', ['thinker']),
+      localAgentTemplates: { thinker: createMockAgent('thinker') },
+      toolCall: { toolName: 'spawn_agents', toolCallId: 'worker-mixed', input: { agents: [
+        { agent_type: 'thinker', prompt: 'not independently owned', background: true },
+        { agent_type: 'thinker', prompt: 'joined' },
+      ] } },
+    })
+    const reports = (output[0] as any).value
+    expect(reports[0].value).toMatchObject({ status: 'rejected', errorMessage: expect.stringContaining('supervised worker') })
+    expect(reports[1].agentReceipt.status).toBe('completed')
+    expect(nested).toHaveBeenCalledTimes(1)
+    expect(mainAgentState.backgroundAgentJobs).toHaveLength(0)
+  })
+
+  test('cancellation accepted before the cutoff wins over a late successful execution response', async () => {
+    const { mainAgentState } = getInitialSessionState(mockFileContext)
+    const barrier = Promise.withResolvers<void>()
+    const done = Promise.withResolvers<AgentEnvelope>()
+    let launched: BackgroundAgentLifecycle | undefined
+    spyOn(runAgentStep, 'loopAgentSteps').mockImplementation(async (options) => {
+      await barrier.promise
+      options.agentState.runOutcome = { termination: 'completed' }
+      return { agentState: options.agentState, output: { type: 'lastMessage', value: [assistantMessage('work raced cancellation')] } }
+    })
+    try {
+      const { output } = await handleSpawnAgents({
+        ...baseParams,
+        agentState: mainAgentState,
+        agentTemplate: createMockAgent('parent', ['thinker']),
+        localAgentTemplates: { thinker: createMockAgent('thinker') },
+        backgroundAgentLifecycle(event) {
+          if (event.state === 'launched') { launched = event; return false }
+          done.resolve(event.outcome!)
+          return undefined
+        },
+        toolCall: { toolName: 'spawn_agents', toolCallId: 'early-cancel', input: { agents: [
+          { agent_type: 'thinker', prompt: 'races cancel', background: true },
+        ] } },
+      })
+      expect((output[0] as any).value[0].value.delivery).toBe('live-only')
+      const job = getBackgroundAgentJob(launched!.jobId)!
+      expect(launched!.cancel?.()).toBe('requested')
+      expect(job.abortController.signal.aborted).toBe(true)
+      expect(job.status).toBe('running')
+      expect(launched!.cancel?.()).toBe('too-late')
+      barrier.resolve()
+      expect((await done.promise).completion).toMatchObject({ status: 'cancelled', termination: 'cancelled' })
+      expect(job.status).toBe('cancelled')
+      expect(mainAgentState.backgroundAgentJobs?.[0]?.receipt?.status).toBe('cancelled')
+      expect(getBackgroundAgentJobCore(job.jobId)?.result).toMatchObject({ agentReceipt: { status: 'cancelled' } })
+    } finally {
+      barrier.resolve()
+    }
+  })
+
+  test('inline and supervised exhaustion publish the same typed partial outcomes', async () => {
+    for (const supervised of [false, true]) {
+      for (const termination of ['step_exhausted', 'budget_exhausted'] as const) {
+        const { mainAgentState } = getInitialSessionState(mockFileContext)
+        const runOutcome = { termination, cause: { code: termination, message: `fixture ${termination}` } }
+        const answer = { type: 'lastMessage' as const, value: [assistantMessage('partial work')] }
+        const done = Promise.withResolvers<AgentEnvelope>()
+        spyOn(runAgentStep, 'loopAgentSteps').mockImplementation(async (options) => {
+          options.agentState.runOutcome = runOutcome
+          return { agentState: options.agentState, output: answer }
+        })
+        await handleSpawnAgents({
+          ...baseParams,
+          processSupervision: supervised,
+          spawnSupervised: async () => ({
+            outcome: 'ok', exitCode: 0, durationMs: 1, stdoutBytes: 0, killed: false, stderrTail: '',
+            receipt: {
+              ...buildRuntimeAgentReceipt({ agentType: 'thinker', agentId: 'fixture-supervised-child', output: answer }),
+              // Simulate a worker with an older generic failure projection.
+              runOutcome, status: 'failed',
+            },
+          }),
+          agentState: mainAgentState,
+          agentTemplate: createMockAgent('parent', ['thinker']),
+          localAgentTemplates: { thinker: createMockAgent('thinker') },
+          backgroundAgentLifecycle(event) {
+            if (event.state === 'launched') return false
+            done.resolve(event.outcome!)
+            return undefined
+          },
+          toolCall: { toolName: 'spawn_agents', toolCallId: 'exhausted', input: { agents: [
+            { agent_type: 'thinker', prompt: 'report useful unfinished work', background: true },
+          ] } },
+        })
+        const outcome = await done.promise
+        const intent = mainAgentState.backgroundAgentJobs![0]!
+        expect(outcome.completion).toEqual({ jobId: intent.jobId, status: 'partial', termination })
+        expect(outcome.text).toContain(runOutcome.cause.message)
+        expect(intent.receipt).toMatchObject({ status: 'partial', runOutcome })
+      }
+    }
+  })
+
+  test('cleanup-unconfirmed is reported immediately while the original lease remains quarantined', async () => {
+    const { mainAgentState } = getInitialSessionState(mockFileContext)
+    const done = Promise.withResolvers<AgentEnvelope>()
+    const cleanup = Promise.withResolvers<void>()
+    let custody: Promise<unknown> | undefined
+    try {
+      await handleSpawnAgents({
+        ...baseParams,
+        processSupervision: true,
+        spawnSupervised: async () => ({
+          outcome: 'crashed', exitCode: null, durationMs: 1, stdoutBytes: 0, killed: true, stderrTail: '',
+          cleanup: {
+            attemptId: 'attempt', scopeId: 'scope', status: 'unknown', selectedTier: 'posix-owned-group',
+            observedTier: 'posix-owned-group', satisfiesSelectedTier: false, trigger: 'normal-leader-exit',
+            originalDeadline: { kind: 'unbounded', limitId: 'scope' }, firstStopAtMs: 0, killAtMs: 1, observeUntilMs: 2,
+            signals: [], finalObservation: {
+              sampledAtMs: 2, clockDomainId: 'fixture', leader: 'exited-reaped', scopePresence: 'unknown',
+              members: [], membershipComplete: false, identity: 'verified',
+              streams: { stdin: 'closed', stdout: 'drained', stderr: 'drained' },
+            },
+            output: { stdoutSeenBytes: 0, stderrSeenBytes: 0, retainedBytes: 0, droppedBytes: 0, complete: true },
+            cleanupAuthorityRetained: true, selectedLimitSatisfied: false,
+          },
+          whenCleanupConfirmed: cleanup.promise,
+        }),
+        agentState: mainAgentState,
+        agentTemplate: createMockAgent('parent', ['thinker']),
+        localAgentTemplates: { thinker: createMockAgent('thinker') },
+        workspacePathLeaseOptions: { scheduleHeartbeat: () => () => {} },
+        retainDetachedAgent: (settled) => { custody = settled },
+        backgroundAgentLifecycle(event) {
+          if (event.state === 'launched') return false
+          done.resolve(event.outcome!)
+          return undefined
+        },
+        toolCall: { toolName: 'spawn_agents', toolCallId: 'unconfirmed-cleanup', input: { agents: [
+          { agent_type: 'thinker', prompt: 'quarantine required', background: true, handoff: {
+            schemaVersion: 1, taskId: 'quarantine-fixture', role: 'thinker', objective: 'Exercise cleanup quarantine',
+            requirements: [], acceptanceCriteria: [], context: [], nonGoals: [], findings: [],
+            permissions: { readablePaths: [], writablePaths: ['src/cleanup-quarantine.ts'], allowedTools: [] },
+          } },
+        ] } },
+      })
+      const outcome = await done.promise
+      expect(outcome.completion).toMatchObject({ status: 'cleanup-unconfirmed', termination: 'cleanup_failure' })
+      expect(outcome.text).toContain('recovery is required')
+      expect(custody).toBeDefined()
+      expect(mainAgentState.workspacePathLeases?.[0]?.status).toBe('active')
+      expect(mainAgentState.backgroundAgentJobs?.[0]?.receipt?.runOutcome).toMatchObject({ termination: 'cleanup_failure' })
+    } finally {
+      cleanup.resolve()
+      await custody
+    }
+    expect(mainAgentState.workspacePathLeases?.[0]?.status).toBe('released')
+  })
+
   test('B02 real failed/cancelled child runs survive foreground and background fulfilled settlement', async () => {
     spyOn(runAgentStep, 'loopAgentSteps').mockImplementation(realLoopAgentSteps)
     for (const background of [false, true]) {
@@ -1943,6 +2143,21 @@ describe('background agent journaling (P2-T2)', () => {
       path: journalPath,
       batching: { maxBatchEvents: 32, maxBatchDelayMs: 60_000 },
     })
+    let settlementAttempts = 0
+    const appendDurable = journal.appendDurable!.bind(journal)
+    const firstSettlement = Promise.withResolvers<void>()
+    const allowPersistence = Promise.withResolvers<void>()
+    journal.appendDurable = async (runId, event) => {
+      if ((event.payload as { backgroundSettled?: boolean })?.backgroundSettled && terminal === 'completed') {
+        settlementAttempts++
+        if (settlementAttempts === 1) {
+          firstSettlement.resolve()
+          throw new Error('fixture transient settlement failure')
+        }
+        await allowPersistence.promise
+      }
+      return appendDurable(runId, event)
+    }
     let entered!: () => void
     const atModel = new Promise<void>((resolve) => {
       entered = resolve
@@ -2008,7 +2223,14 @@ describe('background agent journaling (P2-T2)', () => {
         expect(cancelBackgroundAgentJob(mainAgentState.backgroundAgentJobs![0]!.jobId)).toEqual({ cancelled: true, status: 'cancelled' })
       }
       allowFinish()
+      if (terminal === 'completed') {
+        await firstSettlement.promise
+        expect(cancelBackgroundAgentJob(mainAgentState.backgroundAgentJobs![0]!.jobId)).toEqual({ cancelled: false, status: 'completed' })
+        expect(closed).toBe(false)
+        allowPersistence.resolve()
+      }
       await physicalClose
+      if (terminal === 'completed') expect(settlementAttempts).toBe(2)
       expect(closed).toBe(true)
       // A fresh runtime process has no job registry or local run object. It
       // may hydrate a completed result from the original stream, never drive it.
@@ -2075,6 +2297,7 @@ describe('background agent journaling (P2-T2)', () => {
       }
     } finally {
       allowFinish()
+      allowPersistence.resolve()
       await (physicalClose ?? journal.close())
       rmSync(root, { recursive: true, force: true })
     }

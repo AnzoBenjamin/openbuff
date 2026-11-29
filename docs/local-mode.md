@@ -46,6 +46,247 @@ starter `knowledge.md` and `.agents/types/` locally without loading provider
 configuration or starting a model run. Existing files are left unchanged;
 missing project directories and symlinked agent output directories are refused.
 
+## Coordinate running sessions
+
+Press **F8** in chat to open Activity. Select an agent and press **S** to give
+it live guidance, **I** to inspect its captured output, or **C** to open
+**Sessions + inbox**. In the inbox, **U** filters unread items and **T** filters
+items needing attention. Background worker receipts arrive without a status
+check, including after the prompt has returned. A retained worker stays visible
+and steerable in its original Activity row until it settles, even while a newer
+orchestrator turn runs. Reading an inbox item does not remove it from the
+orchestrator's pending context.
+
+Two Unix CLI sessions under the same Openbuff config profile can link whether
+running independently or attached to a local `openbuff serve --socket` host.
+Model execution stays in the original process. Openbuff lazily starts a local,
+model-free relay. It chooses a private Unix socket in
+the config profile when the path fits, or a short owner-private directory
+under `XDG_RUNTIME_DIR` or the operating system’s temporary directory. Clients
+use the address recorded by the relay, even if their temp directories differ.
+Standalone linking is unavailable on Windows.
+
+The served host still owns conversation checkpoints and client admission. Its
+mailbox uses the same profile relay as standalone sessions. An upgraded host
+migrates its prior mailbox state atomically, preserving explicit grants and
+read status. Attach to the host as before:
+
+```text
+openbuff --attach --serve-socket /path/to/openbuff.sock --serve-token <token>
+```
+
+In **F8 → C → Sessions**, press **G**, select the scopes to share, then confirm.
+In the other terminal, press **K** and enter the invite code. Observe shares
+presence, Message allows live nudges and durable handoffs or blockers, and Steer
+allows operator guidance to a live orchestrator. Assign allows tracked task
+requests and the sharing of a bounded terminal result. Each grant is separate;
+unlinking revokes future coordination and requests cancellation of running
+assignments between the two sessions. No grant shares the other session's
+transcript, workspace permissions, provider credentials, or approvals.
+
+**L** on your own session marks it as Lead. Select an Assign-linked worker and
+press **A** to offer a task. In **Tasks** (use **Tab** to change views), the
+worker's operator can **A**ccept the offer, inspect its full instructions, then
+**S**tart the work. **X** requests cancellation without cancelling unrelated
+work. **R** acknowledges a terminal result when the Lead has reviewed it;
+unacknowledged results aren't evicted to make room for newer tasks. The worker uses its
+own workspace, model, budget, and approval settings; the Lead sees the task's
+status and receives the terminal receipt without polling. **W** opens a separate
+idle worker chat in the same workspace. Link that chat explicitly before
+assigning it work. An offer or a regular message never starts a model request.
+
+Activity can show captured task text, thinking when available, and bounded
+command arguments and results for the exact worker, including in attached
+sessions. **I** inspects output, **B** browses captured commands in the reader,
+**P** jumps to the parent, and the left/right and Page Up/Down keys move
+between turns and pages. A disconnected session's last snapshot is not shown
+as a completed run.
+
+Coordination is local to the config profile. The private mailbox retains completed
+worker receipts and durable messages across a restart. Nudges are live-only;
+unfinished work with no joined receipt is marked interrupted, not replayed.
+Managed assignments are tracked durably; an interrupted execution is never
+started automatically after restart. The server does not start a new model
+turn just because ordinary mail arrived.
+
+### Workspace navigation
+
+A plain interactive launch opens the most recent usable saved conversation for
+this worktree, or an empty chat if none is available. It does not send a prompt
+or replay an interrupted turn. Explicit prompts, `--continue`, and `--attach`
+keep their own launch behavior.
+
+The default landing view is chat. To open Workspace instead on an idle local
+launch, set `"landingView": "workspace"` in your profile's `settings.json`
+(the Openbuff config directory). Use **F7** or `/workspace` at any time to
+browse saved chats and linked presence without sending a prompt.
+
+For an authenticated attachment with durable session support, Workspace shows
+whether the current seat has an active turn or a saved checkpoint. It labels
+an uncommitted turn without a live owner as interrupted. If the connection
+is lost, the same attachment can show its last observed status. This is
+read-only metadata, not a recovered transcript or permission to replay.
+
+Select the current attachment in Workspace and press **R** to reattach to its
+saved seat. To reopen that seat from another invocation of the same CLI
+profile, use `--attach --continue <client-chat-id>` with the client chat ID
+shown in Workspace, the same socket, and the same working directory. The
+socket token alone is not sufficient. A missing or refused owner record does
+not fall back to local history or start a replacement session. Reattachment
+keeps unsent drafts in place and does not send a prompt.
+
+### Local Lead and managed workers
+
+Managed workers are opt-in on Linux with `/usr/bin/flock`. Open **F8 → C**,
+select **Own**, and press **L** to designate this exact chat as Lead. Open
+**M** there or **F7 → M** in Workspace. Direct chat remains direct until you
+explicitly choose a Lead. Merely opening a view, changing roles, accepting
+mail, and issuing a grant do not start a model turn.
+
+In the Managed panel, **G** grants a named local worker a mode, budget,
+concurrency limit and expiry. Enter `agent read-only|write USD-micros
+concurrency minutes` and confirm. For example, `base2 read-only 1000000 2 15`
+allows two simultaneous read-only workers with a total allocation of USD 1
+for fifteen minutes. Strict provider admission requires a priced, bounded
+route; the worker fails closed if the route cannot fit its slice. A grant
+is separate from linked **Assign**, which still requires the peer operator's
+acceptance and start.
+
+Use **D** to delegate under the selected active grant. Prefix the task with
+`<USD-micros>:` to choose a slice; the panel otherwise uses at most 100,000
+micros per delegation. **I** inspects the exact worker, **S** directs guidance
+to that live run, **X** requests cancellation, and **R** creates a fresh
+attempt only after the selected predecessor has a confirmed terminal receipt
+or was released before launch. On the Grants tab, **P/U/V** pause, resume or
+revoke admission. Pause and revoke do not silently cancel admitted work.
+An authorized Lead can use `agent_inbox`'s `managed-task` operation and
+wait for the exact receipt without inferring completion from a message.
+
+Managed workers currently run only on the owning local host; attached
+ACP/stdio clients, older clients, and unsupported platforms do not acquire
+this capability. Workers cannot spawn agents, run shell commands, use MCP
+or browsers, or inherit parent approvals. Write grants require separate
+one-shot approval of each exact structured edit. Borrowing and stopping
+dev services remains on the separate, explicitly approved Jobs/Services path.
+
+The private profile records grants and worker receipts under
+`state/workspace-workers/`. One owning host may write that ledger at a time.
+The ledger conservatively retains allocations once a worker is admitted;
+normal usage telemetry is not a refund. Its bounded capacity is 64 grants
+and 256 reservations; it refuses new entries rather than deleting receipts
+or uncertain custody. A restart never replays a worker or frees a write
+slot with unconfirmed cleanup. Do not remove or restore the ledger while
+workers might still be live. To opt out, do not grant access or revoke active
+grants, and cancel exact live workers before downgrading. Older versions
+ignore the additive ledger and still use their original linked/Jobs protocols;
+no old chat or approval is migrated into a managed grant.
+
+### Workspace Jobs
+
+Press **F10** or enter `/jobs` to see background jobs for this worktree. On
+Unix, the shared view includes participating Openbuff processes in the same
+private config profile; press **L** to switch explicitly to the current
+process's inventory. Jobs started by a chat or served turn display its stable
+session ID when available. Use **Enter** to inspect captured logs, **F9** to
+load an older shared or attached page when available, or **X** to confirm a
+stop. Only the original live process owner can perform the stop, and only
+verified process-scope cleanup is reported as confirmed. If that owner goes
+away, its last observed running jobs are marked lost, not stopped.
+
+Attached Jobs requires explicit host opt-in and an owner-scoped Unix socket
+session. Start `openbuff serve --socket <path> --workspace-jobs` from the
+project, with the socket in an existing owner-private directory (`0700`).
+Only give that socket token to operators allowed to inspect logs and stop
+Openbuff-owned processes in their admitted worktree. This doesn't expose
+other worktrees, separate config profiles, or unverified recovered process
+handles, and it doesn't broaden agent tools. After disconnect the screen
+labels its last snapshot and disables remote controls until it receives a
+fresh one. Durable stop receipts survive relay restart; an interrupted stop
+is unconfirmed, never replayed automatically.
+
+For a read-only machine-readable snapshot from an opted-in host, use
+`openbuff jobs --serve-socket <path> --cwd <worktree> --json` with the token
+in `OPENBUFF_SERVE_TOKEN` (or `--serve-token`). This command doesn't start
+an agent turn or inspect the invoking process's local inventory.
+
+### Approved named services
+
+On Unix, use a named service when two callers in the same worktree and config
+profile should share one background process:
+
+```sh
+openbuff service approve dev --command 'npm run dev' --ready-line 'Ready on port 5173' --port 5173
+openbuff service use dev
+```
+
+Use the actual complete readiness line emitted by your service. Openbuff
+checks that line in the exact owned job's output; it doesn't treat another
+process listening on the port as proof of readiness. `--port` declares a
+reservation and can be repeated. Approval stores the reviewed command in a
+private file for this worktree and **does not launch it**. Approvals aren't
+imported from workspace files. Don't put secret values in command arguments.
+The service starts through the existing user terminal policy with a limited
+runtime environment, not inherited provider credentials.
+
+`service use` holds a foreground lease. Run it in a second terminal to borrow
+the same ready job. Ctrl+C releases only that terminal's lease. If the original
+launcher releases first, its process stays in the foreground to retain custody
+while other leases are active. The last release stops the owned job and waits
+for cleanup. `openbuff service list --json` lists approvals without starting
+services. To change a definition, use `openbuff service revoke dev` and approve
+it again; revocation prevents new uses without killing existing borrowers.
+To interrupt the live service deliberately, use `openbuff service stop dev
+--force`, which reports the active lease count and verifies the stop receipt.
+Uncertain cleanup is never treated as permission to start a duplicate.
+
+Add `--allow-agent-borrow` to `service approve` if admitted agents should also
+be able to borrow this service. Start it with `service use` under that approval
+first; an agent can only borrow the matching, verified ready job, not launch it.
+Existing approvals are not implicitly upgraded. Reapproving does not grant
+agents access to a job started under a different approval.
+
+Agents use `agent_inbox` with `op: "workspace"` to inspect bounded Jobs
+metadata, list ready borrowable services, or borrow and release their own
+lease. Worktree scope is selected by the host, not by the agent. The tool does
+not return shell commands, logs, or other worktree inventories. The host
+releases known leases when their owning agent retires; if the relay is
+unreachable, they expire. Read-only planning can inspect but cannot borrow.
+CLI agents keep their existing exact-run job controls; stopping a shared job
+is not implied by seeing it or borrowing it. Shared agent stops require a
+separate explicit SDK host grant for the exact job.
+
+## Connect an ACP editor or attach to a served session
+
+In Zed settings, register Openbuff as a custom agent server:
+
+```json
+{
+  "agent_servers": {
+    "Openbuff": {
+      "type": "custom",
+      "command": "openbuff",
+      "args": ["serve", "--stdio"]
+    }
+  }
+}
+```
+
+Use the absolute executable path if the editor cannot find `openbuff`, then
+select Openbuff in the editor's agent panel. Configure a model for the server
+as described below. ACP can pass supported file links, embedded resources and
+images; unsupported prompt blocks produce an explicit error. A stdio editor
+connection does not inherit the resumable ownership of a separate served
+socket.
+
+For `openbuff --attach`, provider configuration belongs to the server. The
+client checks the socket and session before submitting the prompt; it does not
+need local model credentials. On Linux, socket restart recovery requires
+`/usr/bin/flock` and a private socket directory. The `.lock` file is retained
+intentionally: its kernel lease ends when the listener exits. Openbuff can
+reclaim a socket recorded by a prior cooperating listener; it refuses foreign
+sockets, legacy anonymous locks, or incomplete ownership records rather than
+unlinking them.
+
 ## Configure providers
 
 Openbuff looks for provider config in this order (see
@@ -58,10 +299,15 @@ Openbuff looks for provider config in this order (see
 4. `openbuff.json` in the current directory and each ancestor directory up to
    (and including) the user's home directory — project-local config
 
-The quickest setup path is the built-in preset command:
+The quickest setup path is `/setup` or **F9** inside the TUI. Choose the model,
+review the exact Global, This project, or pinned config path, then save.
+Headless setup uses `openbuff provider add <preset> --scope global` (add
+`--set-default` to activate it explicitly). Built-in presets include:
 
 ```text
-/setup opencode-go
+/setup opencode-go    # OpenCode Console key in OPENCODE_API_KEY
+/setup opencode-console  # separate, pay-as-you-go endpoint
+/setup opencode-go-legacy # older endpoint and OPENCODE_GO_API_KEY
 /setup openai
 /setup anthropic
 /setup codex
@@ -72,8 +318,9 @@ The quickest setup path is the built-in preset command:
 /setup freemodel
 ```
 
-Use `/provider status` to inspect the loaded config and missing environment variables.
-Use `/models` to open the model routing picker.
+Use `/provider status` or `openbuff provider doctor` to inspect local readiness.
+Use `/models` to select routes, and [named routes](./configuration.md#failover-routing)
+to give a model ordered fallback providers or accounts.
 
 ### Plan artifact commands (PlanLink)
 
@@ -155,8 +402,8 @@ For guided setup/configuration inside the TUI:
 /models configure
 /models set mode plan codex/gpt-5.5
 /models set agent code-reviewer openai/gpt-5.5
-/models set editor-proposal 2 opencode-go/glm-5.1
-/models set editor-selector codex/gpt-5.5
+/provider account set openai work OPENAI_WORK_KEY
+/provider route set coding openai/gpt-5.5,responses,work opencode-go/kimi-k3
 ```
 
 Openbuff supports OpenAI-compatible providers, Anthropic-compatible Claude
@@ -233,10 +480,10 @@ step resolves the model in this priority order:
 configured for agent '<id>'. Run /setup or set defaultModel (or
 agents['<id>']) in your openbuff.json.`
 
-Failover to backup providers on auth/server errors is a separate layer on top
-of routing — see the [Failover routing](./configuration.md#failover-routing)
-subsection for the `failoverModels` field, eligible HTTP status codes
-(401/403/5xx), the no-content-yielded gate, and the `preferModelParam` bypass.
+Use a `route:<id>` selection for an ordered provider and account chain. The
+legacy `failoverModels` list still works for existing configs. See
+[Failover routing](./configuration.md#failover-routing) for eligibility and the
+no-replay boundary.
 
 Agent keys may use the exact ID (`thinker`), a published ID
 (`publisher/agent@1.2.3`), or the unversioned/unpublished short ID.
@@ -247,50 +494,28 @@ never silently override explicit routing. Use
 `/models recommend <language> [task-type] [agent-role]` for an opt-in,
 transparent recommendation; unmeasured models are excluded.
 
-Provider `models` can be either a list:
+Provider `models` can be either a list. For example, the modern Go preset
+uses an OpenCode Console key and advertises both OpenAI-shaped APIs:
 
 ```json
 {
   "providers": {
     "opencode-go": {
       "type": "openai-compatible",
-      "baseURL": "https://opencode.ai/zen/go/v1",
-      "apiKeyEnv": "OPENCODE_GO_API_KEY",
-      "models": [
-        "glm-5.3-flash",
-        "glm-5.3",
-        "glm-5.2",
-        "glm-5.1",
-        "kimi-k3",
-        "kimi-k2.7-code",
-        "kimi-k2.6",
-        "longcat-2.0",
-        "mimo-v2.5-pro",
-        "mimo-v2.5",
-        "deepseek-v4.1-flash",
-        "deepseek-v4-pro",
-        "deepseek-v4-flash",
-        "hy4-preview",
-        "hy3"
-      ]
+      "baseURL": "https://opencode.ai/inference/go/openai/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "apis": ["chat-completions", "responses"],
+      "defaultApi": "chat-completions",
+      "models": ["kimi-k3", "glm-5.3", "deepseek-v4-pro"]
     },
     "opencode-go-anthropic": {
       "type": "anthropic-compatible",
-      "baseURL": "https://opencode.ai/zen/go/v1",
-      "apiKeyEnv": "OPENCODE_GO_API_KEY",
-      "models": [
-        "minimax-m3",
-        "minimax-m2.7",
-        "minimax-m2.5",
-        "qwen3.8-max",
-        "qwen3.8-flash",
-        "qwen3.7-max",
-        "qwen3.7-plus",
-        "qwen3.6-plus"
-      ]
+      "baseURL": "https://opencode.ai/inference/go/anthropic/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "models": ["minimax-m3", "qwen3.8-flash"]
     }
   },
-  "defaultModel": "opencode-go/kimi-k2.6"
+  "defaultModel": "opencode-go/kimi-k3"
 }
 ```
 

@@ -504,6 +504,7 @@ async function parsePersistedAsync<T>(
 export async function loadChatStateFromDirectoryAsync(
   chatDir: string,
   signal?: AbortSignal,
+  mode: 'explicit' | 'startup' = 'explicit',
 ): Promise<SavedChatState | null> {
   const options = { encoding: 'utf8' as const, signal }
   const compatibility = async (): Promise<SavedChatState | null> => {
@@ -537,7 +538,7 @@ export async function loadChatStateFromDirectoryAsync(
     raw = await fs.promises.readFile(filePath, options)
   } catch (error) {
     if (signal?.aborted) return null
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    if (mode === 'explicit' && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
       quarantineCorruptStateFile(filePath)
     }
     return compatibility()
@@ -548,7 +549,7 @@ export async function loadChatStateFromDirectoryAsync(
     parsed = await parsePersistedAsync<unknown>(raw, signal)
   } catch {
     if (signal?.aborted) return null
-    quarantineCorruptStateFile(filePath)
+    if (mode === 'explicit') quarantineCorruptStateFile(filePath)
     return compatibility()
   }
   if (hasUnrecognizedEnvelopeVersion(parsed)) return compatibility()
@@ -561,7 +562,7 @@ export async function loadChatStateFromDirectoryAsync(
     !persisted.runState ||
     validatePersistedMessages(persisted.messages) === null
   ) {
-    quarantineCorruptStateFile(filePath)
+    if (mode === 'explicit') quarantineCorruptStateFile(filePath)
     return compatibility()
   }
   return {
@@ -574,6 +575,7 @@ export async function loadChatStateFromDirectoryAsync(
 export async function loadMostRecentChatStateAsync(
   chatId?: string,
   signal?: AbortSignal,
+  mode: 'explicit' | 'startup' = 'explicit',
 ): Promise<SavedChatState | null> {
   try {
     let chatDir: string | null = null
@@ -594,9 +596,10 @@ export async function loadMostRecentChatStateAsync(
         candidates.push(
           ...(await Promise.all(
             names.slice(start, start + 32).map(async (name) => {
+              if (mode === 'startup' && (!isValidChatId(name) || name.trim() !== name)) return null
               const fullPath = path.join(chatsDir, name)
               try {
-                const stat = await fs.promises.stat(fullPath)
+                const stat = await (mode === 'startup' ? fs.promises.lstat(fullPath) : fs.promises.stat(fullPath))
                 return stat.isDirectory()
                   ? { fullPath, mtime: stat.mtimeMs }
                   : null
@@ -610,11 +613,20 @@ export async function loadMostRecentChatStateAsync(
       const dirs = candidates.filter(
         (item): item is { fullPath: string; mtime: number } => item !== null,
       )
-      dirs.sort((a, b) => b.mtime - a.mtime)
+      dirs.sort((a, b) => b.mtime - a.mtime || a.fullPath.localeCompare(b.fullPath))
+      if (mode === 'startup') {
+        // Implicit resume is read-only and bounded; skip empty or broken captures.
+        for (const { fullPath } of dirs.slice(0, 16)) {
+          if (signal?.aborted) return null
+          const saved = await loadChatStateFromDirectoryAsync(fullPath, signal, mode)
+          if (saved?.messages.length && typeof saved.runState === 'object' && !Array.isArray(saved.runState)) return saved
+        }
+        return null
+      }
       chatDir = dirs[0]?.fullPath ?? null
     }
     if (!chatDir || signal?.aborted) return null
-    return await loadChatStateFromDirectoryAsync(chatDir, signal)
+    return await loadChatStateFromDirectoryAsync(chatDir, signal, mode)
   } catch {
     return null
   }

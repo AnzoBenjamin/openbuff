@@ -96,6 +96,119 @@ const child: AgentDefinition = {
   displayName: 'Model wire child',
 }
 
+describe('context overflow recovery on the SDK agent wire', () => {
+  test.each(['recovers', 'overflows again'] as const)(
+    'compacts and retries once when the provider %s',
+    async (outcome) => {
+      const overflow = {
+        kind: 'status',
+        status: 400,
+        body: {
+          error: {
+            code: 'context_length_exceeded',
+            message: 'This model’s maximum context length is 4096 tokens',
+          },
+        },
+      } as const
+      server.script.push(overflow)
+      if (outcome === 'overflows again') server.script.push(overflow)
+      const compactionStates: string[] = []
+      const client = new OpenbuffClient(options({
+        handleEvent(event) {
+          if (event.type === 'context_compaction_status') {
+            compactionStates.push(event.state)
+          }
+        },
+      }))
+      const result = await client.run({
+        agent: rootAgent,
+        prompt: 'Say ok',
+        model: 'fake/selected-a',
+      })
+      expect(server.requests.map((request) => request.body.model)).toEqual([
+        'selected-a', 'selected-a',
+      ])
+      expect(compactionStates).toEqual(['started', 'settled'])
+      expect(result.runOutcome?.termination).toBe(
+        outcome === 'recovers' ? 'completed' : 'failed',
+      )
+    },
+  )
+})
+
+describe('context overflow recovery across supervision', () => {
+  test.each([
+    { label: 'numeric limit, another overflow', status: 400, persistent: true },
+    { label: 'HTTP 413 without a limit, recovers', status: 413, persistent: false },
+  ])('compacts and retries once: $label', async ({ status, persistent }) => {
+    const parent: AgentDefinition = {
+      ...rootAgent,
+      toolNames: ['spawn_agents', 'set_output'],
+      spawnableAgents: [child.id],
+      outputMode: 'structured_output',
+      handleSteps: function* () {
+        const spawned = yield {
+          toolName: 'spawn_agents',
+          input: {
+            agents: [{ agent_type: 'model-wire-child', prompt: 'Say ok' }],
+          },
+        }
+        yield { toolName: 'set_output', input: { spawned: spawned.toolResult } }
+      },
+    }
+    const overflow = {
+      kind: 'status',
+      status,
+      body: {
+        error: status === 400
+          ? { code: 'context_length_exceeded', message: 'Maximum context length is 4096 tokens' }
+          : { message: 'Request rejected by gateway' },
+      },
+    } as const
+    server.script.push(overflow)
+    if (persistent) server.script.push(overflow)
+    const launches: string[] = []
+    const finishes: Array<string | undefined> = []
+    const compactionEvents: Array<{ runId: string; state: string }> = []
+    const base = options()
+    const result = await new OpenbuffClient(options({
+      hostConfiguration: {
+        ...base.hostConfiguration!,
+        environment: {
+          ...base.hostConfiguration!.environment,
+          OPENBUFF_PROCESS_SUPERVISION: '1',
+        },
+      },
+      recordExecution(event) {
+        if (event.phase === 'spawn-observed') launches.push(event.facts.branchId)
+      },
+      handleEvent(event) {
+        if (event.type === 'subagent_finish' && event.agentType === child.id) {
+          finishes.push(event.runOutcome?.termination)
+        }
+        if (event.type === 'context_compaction_status' && event.ancestorRunIds.length > 0) {
+          compactionEvents.push(event)
+        }
+      },
+    })).run({
+      agent: parent,
+      agentDefinitions: [child],
+      prompt: 'Call the child',
+      model: 'fake/selected-a',
+    })
+    expect(result.runOutcome?.termination, JSON.stringify(result.output)).toBe('completed')
+    expect(launches).toContain('supervised.source.initial')
+    expect(server.requests.map((request) => request.body.model)).toEqual([
+      'selected-a', 'selected-a',
+    ])
+    // Scope the oracle to the child: the root may independently check the
+    // context budget around its programmatic steps without calling a provider.
+    expect(new Set(compactionEvents.map((event) => event.runId)).size).toBe(1)
+    expect(compactionEvents.map((event) => event.state)).toEqual(['started', 'settled'])
+    expect(finishes).toEqual([persistent ? 'failed' : 'completed'])
+  }, 20_000)
+})
+
 describe('captured per-run model wire routing', () => {
   test('explicit run model wins over configured agent routing; a later run returns to config', async () => {
     const client = new OpenbuffClient(options())

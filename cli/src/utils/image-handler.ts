@@ -79,7 +79,8 @@ function normalizeUserProvidedPath(filePath: string): string {
     (_, bracedCode, shortCode) => {
       const code = bracedCode || shortCode
       const value = Number.parseInt(code, 16)
-      return Number.isNaN(value) ? _ : String.fromCodePoint(value)
+      // An out-of-range escape is literal path text, not a fatal parse error.
+      return value <= 0x10ffff ? String.fromCodePoint(value) : _
     },
   )
 

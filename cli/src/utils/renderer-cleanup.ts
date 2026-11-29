@@ -90,7 +90,10 @@ function cleanup(): CliRenderer | null {
 export function cleanupRenderer(): Promise<void> {
   if (!closingPromise) {
     const current = cleanup()
-    closingPromise = current?.closed.catch(() => undefined) ?? Promise.resolve()
+    closingPromise = Promise.allSettled([
+      current?.closed ?? Promise.resolve(),
+      import('./managed-workspace-workers').then(({ closeLocalWorkspaceWorkers }) => closeLocalWorkspaceWorkers()),
+    ]).then(() => undefined)
   }
   return closingPromise
 }

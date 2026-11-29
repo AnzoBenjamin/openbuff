@@ -15,6 +15,7 @@ import {
 import { getAgentTemplate } from '../../../templates/agent-registry'
 import { reviewerVerdictIssue } from '../../../util/reviewer-output'
 import { formatValueForError } from '../../../util/format-value'
+import { groundResearchOutput, researchMemo } from './research-evidence'
 import {
   forgetLiveArtifact,
   hashOversizeArtifactPayload,
@@ -567,6 +568,8 @@ export const handleSetOutput = (async (params: {
    */
   signal?: AbortSignal
   clock?: Clock
+  clientSessionId?: string
+  userInputId?: string
 }): Promise<{ output: CodebuffToolOutput<ToolName> }> => {
   const { previousToolCallFinished, toolCall, agentState, logger, signal } =
     params
@@ -1055,6 +1058,19 @@ export const handleSetOutput = (async (params: {
     const keys = Object.keys(decodedOutput)
     const hasOnlyDataField = keys.length === 1 && keys[0] === 'data'
     finalOutput = hasOnlyDataField ? decodedOutput.data : decodedOutput
+  }
+
+  if (agentTemplate?.id === 'researcher-web' && params.clientSessionId && params.userInputId && agentState.runId) {
+    const grounded = groundResearchOutput(researchMemo({
+      clientSessionId: params.clientSessionId,
+      userInputId: params.userInputId,
+      agentRunId: agentState.runId,
+    }), finalOutput)
+    if ('error' in grounded) {
+      agentState.lastSetOutputError = grounded.error
+      return { output: jsonToolResult({ message: grounded.error, errorMessage: grounded.error }) }
+    }
+    finalOutput = grounded.value
   }
 
   // A degraded or absent schema must not let a reviewer publish a receipt the

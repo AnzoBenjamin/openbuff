@@ -282,6 +282,14 @@ function callerHarness(run: () => Promise<unknown>) {
     useRef: (value: unknown) => ({ current: value }),
     useCallback: (fn: unknown) => fn,
     useEffect: noop,
+    // These tests invoke the hook once, without a renderer. Exercise state
+    // updaters without scheduling a render, just as refs are kept per caller.
+    useState: (initial: unknown) => {
+      let value = typeof initial === 'function' ? initial() : initial
+      return [value, (next: unknown) => {
+        value = typeof next === 'function' ? next(value) : next
+      }]
+    },
   }
   useChatStore.getState().reset()
   spyOn(registries, 'whenRegistriesReady').mockResolvedValue(undefined)

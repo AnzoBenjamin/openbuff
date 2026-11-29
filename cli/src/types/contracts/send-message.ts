@@ -26,6 +26,8 @@ export type SendMessageFn = (params: {
   agentMode: AgentMode
   postUserMessage?: PostUserMessageFn
   attachments?: PendingAttachment[]
+  /** An accepted assignment; this text is only the local display label. */
+  coordinationTaskId?: string
   /** Compatibility projection fired exactly once for an accepted admission. */
   onAccepted?: () => void
 }, queuedAdmission?: QueuedPromptAdmission) => Promise<PromptAdmissionResult>

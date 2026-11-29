@@ -381,13 +381,26 @@ export const WebSearchComponent = defineToolComponent({
     const error = errorOf(toolBlock)
     const width = rowWidth(options.availableWidth)
     const links = readRecordArray(record?.links)
+    const source = isRecord(record?.source) ? record.source : undefined
+    const body =
+      readString(source?.excerpt) ??
+      readString(record?.result) ??
+      readString(record?.text) ??
+      readString(record?.content) ??
+      readString(record?.description)
+    const backend = readString(record?.backend)
+    const status = readString(record?.status)
+    const fallback = readString(record?.fallbackReason)
+    const finalUrl = readString(source?.url) ?? readString(record?.url)
     const statuses = statusGlyphFor(
       error ? 'failed' : outcomeForTool(toolBlock).label,
       theme,
     )
-    const summary = error
-      ? 'Web search failed'
-      : `Web search · ${record ? 'captured result' : (toolBlock.lifecycle ?? 'output unavailable')}`
+    const summary = status
+      ? `Web ${status.replaceAll('_', ' ')}${backend ? ` · ${backend}` : ''}`
+      : error
+        ? 'Web search failed'
+        : `Web search · ${backend ?? (record ? 'captured result' : (toolBlock.lifecycle ?? 'output unavailable'))}`
 
     return {
       collapsedPreview: previewWithGlyph(summary, statuses.glyph),
@@ -401,26 +414,21 @@ export const WebSearchComponent = defineToolComponent({
           />
           <ResultBody>
             {error ? <ErrorRow message={error} width={width} /> : null}
-            {(readString(record?.text) ??
-            readString(record?.content) ??
-            readString(record?.description)) ? (
+            {fallback ? (
               <DetailRow
-                value={(
-                  readString(record?.text) ??
-                  readString(record?.content) ??
-                  readString(record?.description) ??
-                  ''
-                ).slice(0, 600)}
+                label="Static fallback"
+                value={fallback}
                 width={width}
               />
             ) : null}
-            {(readString(record?.text) ??
-            readString(record?.content) ??
-            readString(record?.description)) ? (
-              <DetailRow
-                value="Captured text preview · Inspect for full retained body"
-                width={width}
-              />
+            {finalUrl ? (
+              <DetailRow label="Final URL" value={finalUrl} width={width} />
+            ) : null}
+            {source?.coverage === 'partial' ? (
+              <DetailRow value="Partial observation" width={width} />
+            ) : null}
+            {body ? (
+              <DetailRow value={body.slice(0, 600)} width={width} />
             ) : null}
             <InlineResults
               items={links}

@@ -10,7 +10,7 @@ import { getValidChatGptOAuthCredentials, refreshChatGptOAuthToken } from './cre
 import { CREDENTIAL_ENV_KEYS } from './credential-env-keys'
 import { getSystemProcessEnv, getChatGptOAuthTokenFromEnv } from './env'
 import { PROJECT_TRUST_ENV_VAR, getProjectTrustOverride } from './project-trust'
-import { loadProviderConfigForHost, resolveConfiguredProviderModelMetadata } from './provider-config'
+import { loadProviderConfigForHost, providerCredentialEnvironmentNames, resolveConfiguredProviderModelMetadata } from './provider-config'
 
 import type { HostReadPolicy } from '@codebuff/common/util/project-path-containment'
 import type { ChatGptOAuthCredentials } from './credentials'
@@ -109,7 +109,7 @@ export function captureAmbientHostInputs(p: {
   const configDir = environment.OPENBUFF_CONFIG_DIR ??
     (platform === 'win32' && environment.APPDATA ? path.join(environment.APPDATA, 'openbuff') : undefined) ??
     (environment.XDG_CONFIG_HOME ? path.join(environment.XDG_CONFIG_HOME, 'openbuff') : path.join(home, '.config', 'openbuff'))
-  const projectConfig = p.projectTrust ?? getProjectTrustOverride(projectRoot) ??
+  const projectConfig = p.projectTrust ?? getProjectTrustOverride(projectRoot, { rootGrantOnly: true }) ??
     (environment[PROJECT_TRUST_ENV_VAR] === '1' ? 'trusted' as const : undefined)
   return freezeCopy({ environment, platform, invocationCwd, projectRoot,
     home: { kind: 'path', path: home }, globals: { kind: 'directory', path: absoluteFrom(invocationCwd, configDir) },
@@ -150,8 +150,7 @@ export function isTrustedProviderConfigPathForContext(filePath: string, inputs: 
 }
 
 export function extractConfiguredCredentialNames(loaded: DeepReadonly<LoadedProviderConfig>): readonly string[] {
-  return Object.freeze([...new Set(Object.values(loaded.config.providers).flatMap(provider =>
-    'apiKeyEnv' in provider && provider.apiKeyEnv ? [provider.apiKeyEnv] : []))].sort())
+  return Object.freeze([...new Set(Object.values(loaded.config.providers).flatMap(providerCredentialEnvironmentNames))].sort())
 }
 
 export const nodeConfigReadFs: ConfigReadFs = Object.freeze({
@@ -232,7 +231,7 @@ export function loadHostConfigSnapshot(p: { inputs: HostConfigurationInputs; fs:
       (realConfigDir !== undefined && inside(realConfigDir, candidate)) || candidate === realExplicit
     const loaded = loadProviderConfigForHost({ configPaths, reader, isTrustedPath: isTrusted,
       projectTrust: { projectRoot: realProjectRoot, isUserScope, isUserTimeoutDeclaration, explicit: inputs.trust.projectConfig,
-        storeDir: realConfigDir } })
+        allowLegacyEnvIncludes: inputs.trust.ancestorConfig, storeDir: realConfigDir } })
     const executionFile = loaded.sourceFiles?.execution
     const executionOrigin = executionFile === undefined ? undefined : Object.freeze({
       filePath: executionFile,

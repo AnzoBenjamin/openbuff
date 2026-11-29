@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from 'bun:test'
 import { loopAgentSteps } from '../run-agent-step'
 
 import type { AgentTemplate } from '../templates/types'
+import type { PromptAiSdkStreamFn } from '@codebuff/common/types/contracts/llm'
 import type { ParamsExcluding } from '@codebuff/common/types/function-params'
 import type { Message } from '@codebuff/common/types/messages/codebuff-message'
 import type { TextPart } from '@codebuff/common/types/messages/content-part'
@@ -44,6 +45,8 @@ const mockFileContext: ProjectFileContext = {
 describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
   let mockLocalAgentTemplates: Record<string, AgentTemplate>
   let capturedMessages: Message[] = []
+  let capturedTools: Parameters<PromptAiSdkStreamFn>[0]['tools']
+  let capturedScope: 'root' | 'subagent' | undefined
   let loopAgentStepsBaseParams: ParamsExcluding<
     typeof loopAgentSteps,
     | 'agentState'
@@ -56,6 +59,8 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
 
   beforeEach(() => {
     capturedMessages = []
+    capturedTools = undefined
+    capturedScope = undefined
 
     // Setup mock agent templates
     mockLocalAgentTemplates = {
@@ -99,6 +104,8 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
       promptAiSdkStream: async function* (options) {
         // Capture the messages sent to the LLM
         capturedMessages = options.messages
+        capturedTools = options.tools
+        capturedScope = options.requestScope
 
         // Simulate immediate end turn
         yield {
@@ -499,6 +506,69 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
     )
     expect(instructionsMessage).toBeTruthy()
   })
+
+  it.each(['matching', 'stale', 'different-schema', 'parent-plan', 'child-plan', 'parent-mcp'] as const)(
+    'uses fresh native child definitions and only aligns a compatible parent tool prefix (%s)',
+    async (scenario) => {
+      const parent = mockLocalAgentTemplates.parent!
+      const child = mockLocalAgentTemplates.child!
+      parent.spawnableAgentToolMode = 'generic'
+      parent.toolNames = ['code_search', 'spawn_agents', 'read_files']
+      child.spawnableAgentToolMode = 'generic'
+      child.toolNames = ['read_files', 'spawn_agents', 'code_search']
+      child.spawnableAgents = scenario === 'different-schema' ? ['other'] : ['child']
+      if (scenario === 'parent-plan') parent.programmaticConfig = { planOnly: true }
+      if (scenario === 'child-plan') child.programmaticConfig = { planOnly: true }
+      if (scenario === 'parent-mcp') {
+        parent.mcpServers = { scoped: { type: 'stdio', command: 'not-executed', args: [], env: {} } }
+      }
+      let discoveries = 0
+      const parentState = getInitialSessionState(mockFileContext).mainAgentState
+      await loopAgentSteps({
+        ...loopAgentStepsBaseParams,
+        userInputId: 'prefix-parent',
+        prompt: 'Parent task',
+        agentType: parent.id,
+        agentState: parentState,
+        agentTemplate: parent,
+        requestMcpToolData: async () => { discoveries++; return [] },
+      })
+      expect(capturedScope).toBe('root')
+      expect(discoveries).toBe(scenario === 'parent-mcp' ? 1 : 0)
+      const parentTools = capturedTools!
+      const parentSystemPrompt = parentState.systemPrompt
+      const childState = {
+        ...getInitialSessionState(mockFileContext).mainAgentState,
+        agentId: 'rewritten-child-id',
+        agentType: child.id,
+        parentId: parentState.agentId,
+        ancestorRunIds: [parentState.runId!],
+      }
+      await loopAgentSteps({
+        ...loopAgentStepsBaseParams,
+        userInputId: 'prefix-child',
+        prompt: 'Child task',
+        agentType: child.id,
+        agentState: childState,
+        agentTemplate: child,
+        parentSystemPrompt,
+        parentTools: scenario === 'stale' ? { ...parentTools } : parentTools,
+      })
+      const childTools: typeof parentTools = capturedTools!
+      expect(capturedScope).toBe('subagent')
+      expect(childState.systemPrompt).toBe(parentSystemPrompt)
+      expect(childState.messageHistory.some((message) => message.tags?.includes('SUBAGENT_CONTEXT'))).toBe(false)
+      expect(Object.keys(childTools)).toEqual(
+        scenario === 'matching' ? Object.keys(parentTools) : child.toolNames,
+      )
+      expect(childTools.read_files).not.toBe(parentTools.read_files)
+      expect(childTools.read_files?.inputSchema).toEqual(parentTools.read_files?.inputSchema)
+      if (scenario === 'different-schema') {
+        expect(childTools.spawn_agents?.inputSchema).not.toEqual(parentTools.spawn_agents?.inputSchema)
+        expect(JSON.stringify(childTools.spawn_agents?.inputSchema)).toContain('other')
+      }
+    },
+  )
 
   it('should support both inheritParentSystemPrompt and includeMessageHistory together', async () => {
     const sessionState = getInitialSessionState(mockFileContext)

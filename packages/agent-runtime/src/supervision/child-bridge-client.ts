@@ -59,6 +59,8 @@ import {
   BRIDGE_SIGNAL_MARKER,
   BridgeClosedError,
   BridgeProtocolError,
+  BridgedStreamRouteError,
+  projectStreamRouteUpdate,
   createBridgeDateWireMarker,
   createBridgeStderrLogger,
   createBridgeWireMarker,
@@ -379,9 +381,10 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
       if (parsed.ok) {
         entry.resolve(parsed.result)
       } else {
-        const error = new Error(parsed.error.message) as Error & {
-          code?: string
-        }
+        const routeUpdate = projectStreamRouteUpdate(parsed.error)
+        const error = (Object.keys(routeUpdate).length
+          ? new BridgedStreamRouteError(parsed.error.message, routeUpdate)
+          : new Error(parsed.error.message)) as Error & { code?: string }
         if (parsed.error.code) error.code = parsed.error.code
         entry.reject(error)
       }
@@ -796,17 +799,16 @@ export function buildBridgedChildDeps(
   const bridgedPromptAiSdkStream = (
     params: PromptAiSdkStreamParams,
   ): ReturnType<PromptAiSdkStreamFn> => {
-    // The loop's onModelContextResolved is a FUNCTION, so the sanitizer drops
-    // it from the wire params and the parent's handler table never re-injects
-    // it. Instead: the parent relays the resolved route context window
-    // (contextWindowTokens) in the stream replies, and this wrapper
-    // re-applies it to the loop's callback locally so a mid-run failover to a
-    // different-window model keeps the child's compaction budget accurate.
-    const onModelContextResolved = (
-      params as {
-        onModelContextResolved?: (window: number | undefined) => void
+    // Start replies still carry the legacy pre-attempt seed. Actual route
+    // updates arrive with pulls (including failure) and can clear that seed.
+    const onModelContextResolved = params.onModelContextResolved
+    const relayRouteUpdate = (value: unknown): void => {
+      const { resolvedContextWindowTokens, resolvedModelRoute } = projectStreamRouteUpdate(value)
+      if (resolvedContextWindowTokens !== undefined) {
+        onModelContextResolved?.(resolvedContextWindowTokens ?? undefined)
       }
-    ).onModelContextResolved
+      if (resolvedModelRoute) params.onModelRouteResolved?.(resolvedModelRoute)
+    }
     const relayWindow = (value: unknown): void => {
       if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
         onModelContextResolved?.(value)
@@ -892,6 +894,7 @@ export function buildBridgedChildDeps(
         relayWindow(
           (wire as { contextWindowTokens?: unknown }).contextWindowTokens,
         )
+        relayRouteUpdate(wire)
         // Re-apply the relayed provider cost BEFORE yielding chunks (defensive:
         // an absent/non-finite/negative value means "no update", never a
         // 0-cost call — the loop's cost accounting is credited exactly once).
@@ -929,6 +932,7 @@ export function buildBridgedChildDeps(
      * call budget already protects the socket; the parent registry is bounded
      * either way (MAX_CONCURRENT_BRIDGE_STREAMS + forced close()).
      */
+    let incrementalOpened = false
     const incrementalPromptAiSdkStream = async function* (): AsyncGenerator<
       import('@codebuff/common/types/contracts/llm').StreamChunk,
       PromptResultType<string | null>,
@@ -948,6 +952,7 @@ export function buildBridgedChildDeps(
           (start as { contextWindowTokens?: unknown }).contextWindowTokens,
         )
         streamId = start.streamId
+        incrementalOpened = true
         for (;;) {
           // One chunk per round trip; when done, the reply INCLUDES the final
           // PromptResult (the loop's result flows back exactly like today) and
@@ -960,6 +965,7 @@ export function buildBridgedChildDeps(
           const reply = (await client.call('promptAiSdkStreamNext', {
             streamId,
           })) as PromptAiSdkStreamNextResult
+          relayRouteUpdate(reply)
           if (reply.done) {
             finished = true
             // A done reply WITHOUT a result is the wire marker for an
@@ -1014,14 +1020,20 @@ export function buildBridgedChildDeps(
         // generator's TReturn is never void.
         return yield* incrementalPromptAiSdkStream()
       } catch (error) {
-        if (!isIncrementalStreamUnsupportedError(error)) throw error
+        if (error instanceof BridgedStreamRouteError) relayRouteUpdate(error.routeUpdate)
+        if (incrementalOpened || !isIncrementalStreamUnsupportedError(error)) throw error
         // Partial handler table (no incremental start/next method supplied by
         // the parent): fall back to the LEGACY full-collection path. Safe from
         // duplication: the fallback decision can only fire on the FIRST
         // incremental round trip (method presence is static per table), before
         // any incremental chunk has been yielded; a best-effort stop for an
         // already-started stream rode the incremental generator's finally.
-        return yield* legacyFullCollectionPromptAiSdkStream()
+        try {
+          return yield* legacyFullCollectionPromptAiSdkStream()
+        } catch (legacyError) {
+          if (legacyError instanceof BridgedStreamRouteError) relayRouteUpdate(legacyError.routeUpdate)
+          throw legacyError
+        }
       }
     })() as ReturnType<PromptAiSdkStreamFn>
   }

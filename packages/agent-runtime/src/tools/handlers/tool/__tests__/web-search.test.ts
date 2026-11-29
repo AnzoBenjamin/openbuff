@@ -2,6 +2,9 @@ import { describe, expect, test } from 'bun:test'
 
 import { isDuckDuckGoBlockedPage } from '../web-search-utils'
 import { handleWebSearch } from '../web-search'
+import { getInitialAgentState } from '@codebuff/common/types/session-state'
+import { createWebSourceObservation } from '@codebuff/common/util/web-source-observation'
+import { webSearchParams } from '@codebuff/common/tools/params/tool/web-search'
 
 import type { WebEgressOptions } from '../web-search-utils'
 import type { CodebuffToolCall } from '@codebuff/common/tools/list'
@@ -82,6 +85,126 @@ async function runUrlFetch(egress: WebEgressOptions) {
   })
   return output[0].value as Record<string, unknown>
 }
+
+const researchScope = {
+  agentStepId: 's',
+  clientSessionId: 'c',
+  fingerprintId: 'f',
+  repoId: undefined,
+  userInputId: 'u',
+  userId: undefined,
+}
+
+describe('research browser routing', () => {
+  test('does not accept model-supplied session settings or a mixed browser/search call', () => {
+    const schema = webSearchParams.inputSchema
+    expect(schema.safeParse({ browser: { type: 'read' } }).success).toBe(true)
+    expect(
+      schema.safeParse({ browser: { type: 'read', session: 'other' } }).success,
+    ).toBe(false)
+    expect(
+      schema.safeParse({ query: 'test', browser: { type: 'read' } }).success,
+    ).toBe(false)
+  })
+
+  test('auto falls back to a direct read only for backend unavailability', async () => {
+    let fetched = 0
+    const result = await handleWebSearch({
+      previousToolCallFinished: Promise.resolve(),
+      toolCall: {
+        toolName: 'web_search',
+        toolCallId: 'r1',
+        input: { url: 'https://docs.example.com/' },
+      } as CodebuffToolCall<'web_search'>,
+      logger: noopLogger,
+      signal: new AbortController().signal,
+      ...researchScope,
+      agentTemplate: { id: 'researcher-web' },
+      spawnParams: { backend: 'auto' },
+      requestClientToolCall: async () => [
+        {
+          type: 'json',
+          value: {
+            backend: 'agent-browser',
+            status: 'unavailable',
+            errorMessage: 'Missing native browser',
+          },
+        },
+      ],
+      webEgress: egressWith(() => {
+        fetched++
+        return new Response('Document evidence')
+      }),
+    } as Parameters<typeof handleWebSearch>[0])
+    expect(fetched).toBe(1)
+    expect(result.output[0].value).toMatchObject({
+      backend: 'search',
+      fallbackReason: 'Missing native browser',
+      result: 'Document evidence',
+      source: { url: 'https://docs.example.com/', coverage: 'complete' },
+    })
+  })
+
+  test('search-service backoff does not block an already-known rendered document', async () => {
+    const url = 'https://docs.example.com/guide'
+    const source = createWebSourceObservation({ url, title: 'Guide', text: 'Observed documentation', backend: 'agent-browser', truncated: false, now: 0 })
+    let queries = 0
+    let rendered = 0
+    const call = (input: { query?: string; url?: string }) => handleWebSearch({
+      ...researchScope, userInputId: 'research-backoff-control', previousToolCallFinished: Promise.resolve(),
+      toolCall: { toolName: 'web_search', toolCallId: 'research-backoff', input: webSearchParams.inputSchema.parse(input) },
+      logger: noopLogger, signal: new AbortController().signal,
+      agentTemplate: { id: 'researcher-web' }, agentState: { ...getInitialAgentState(), runId: 'backoff-control' },
+      spawnParams: { backend: 'auto' }, now: () => 1000,
+      requestClientToolCall: async () => {
+        rendered++
+        return [{ type: 'json', value: { backend: 'agent-browser', status: 'ok', source } }]
+      },
+      webEgress: egressWith(() => {
+        queries++
+        return new Response('Throttled search', { status: 429, headers: { 'Retry-After': '15' } })
+      }),
+    })
+    expect((await call({ query: 'Known guide' })).output[0].value).toMatchObject({ status: 'blocked', retryAfterSeconds: 15 })
+    expect((await call({ query: 'Known guide' })).output[0].value).toMatchObject({ status: 'blocked', retryAfterSeconds: 15 })
+    expect((await call({ url })).output[0].value).toMatchObject({ status: 'ok', source })
+    expect(queries).toBe(1)
+    expect(rendered).toBe(1)
+  })
+
+  test('an explicitly required browser never silently degrades', async () => {
+    const result = await handleWebSearch({
+      previousToolCallFinished: Promise.resolve(),
+      toolCall: {
+        toolName: 'web_search',
+        toolCallId: 'r2',
+        input: { url: 'https://docs.example.com/' },
+      } as CodebuffToolCall<'web_search'>,
+      logger: noopLogger,
+      signal: new AbortController().signal,
+      ...researchScope,
+      agentTemplate: { id: 'researcher-web' },
+      spawnParams: { backend: 'agent-browser' },
+      requestClientToolCall: async () => [
+        {
+          type: 'json',
+          value: {
+            backend: 'agent-browser',
+            status: 'unavailable',
+            errorMessage: 'Missing native browser',
+          },
+        },
+      ],
+      webEgress: egressWith(() => {
+        throw new Error('must not fall back')
+      }),
+    } as Parameters<typeof handleWebSearch>[0])
+    expect(result.output[0].value).toMatchObject({
+      backend: 'agent-browser',
+      status: 'unavailable',
+    })
+  })
+})
 
 describe('web_search typed failures (N04)', () => {
   test('a DuckDuckGo anomaly page (HTTP 202) is blocked, with a reason and next step', async () => {

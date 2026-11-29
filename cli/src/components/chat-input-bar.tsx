@@ -371,30 +371,33 @@ export const ChatInputBar = ({
               </text>
             </box>
           )}
-          <MultilineInput
-            value={inputValue}
-            historyContext={inputMode}
-            onRestoreHistoryContext={(mode) =>
-              useChatStore.getState().setInputMode(mode as typeof inputMode)
-            }
-            onChange={handleInputChange}
-            onSubmit={handleSubmit}
-            onPaste={onPaste}
-            pasteEnabled={pasteEnabled}
-            isInputActive={isInputActive}
-            onKeyIntercept={handleKeyIntercept}
-            placeholder={effectivePlaceholder}
-            focused={inputFocused && !feedbackMode}
-            maxHeight={compactMaxHeight}
-            wrapWidth={inputWidth}
-            minHeight={inputMinHeight}
-            measuredTotalLines={inputTotalLines}
-            callerHeightCap={inputInputCap}
-            measuredGutterEnabled={inputGutterEnabled}
-            measurementKey={inputMeasurementKey}
-            ref={inputRef}
-            cursorPosition={cursorPosition}
-          />
+          <box style={{ flexGrow: 1, minWidth: 0 }}>
+            <MultilineInput
+              value={inputValue}
+              historyContext={inputMode}
+              onRestoreHistoryContext={(mode) =>
+                useChatStore.getState().setInputMode(mode as typeof inputMode)
+              }
+              onChange={handleInputChange}
+              onSubmit={handleSubmit}
+              onPaste={onPaste}
+              pasteEnabled={pasteEnabled}
+              isInputActive={isInputActive}
+              onKeyIntercept={handleKeyIntercept}
+              placeholder={effectivePlaceholder}
+              focused={inputFocused && !feedbackMode}
+              maxHeight={compactMaxHeight}
+              fitToContent
+              wrapWidth={inputWidth}
+              minHeight={inputMinHeight}
+              measuredTotalLines={inputTotalLines}
+              callerHeightCap={inputInputCap}
+              measuredGutterEnabled={inputGutterEnabled}
+              measurementKey={inputMeasurementKey}
+              ref={inputRef}
+              cursorPosition={cursorPosition}
+            />
+          </box>
         </box>
         <InputModeBanner fileTree={fileTree} />
       </>
@@ -448,7 +451,6 @@ export const ChatInputBar = ({
             justifyContent: shouldCenterInputVertically
               ? 'center'
               : 'flex-start',
-            minHeight: shouldCenterInputVertically ? 3 : undefined,
             gap: 0,
           }}
         >
@@ -496,6 +498,7 @@ export const ChatInputBar = ({
                 placeholder={effectivePlaceholder}
                 focused={inputFocused && !feedbackMode}
                 maxHeight={Math.floor(terminalHeight / 2)}
+                fitToContent
                 wrapWidth={inputWidth}
                 minHeight={inputMinHeight}
                 measuredTotalLines={inputTotalLines}

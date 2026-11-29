@@ -31,6 +31,7 @@ import type { Logger } from './logger'
 import type { CodebuffFileSystem } from '../filesystem'
 import type { MemoryAuthorityMode } from '../memory-v2'
 import type { PlaybookGateOutcomeEvent } from '../memory-playbook'
+import type { PrintModeToolCall } from '../print-mode'
 import type { RunOutcome } from '../run-outcome'
 
 /** Deterministic id generation (P2-T1). */
@@ -273,6 +274,12 @@ export type SupervisedSpawnRequest = {
   rpcBridgeNonce?: string
   /** Parent bridge has an authenticated durable journal sink for this attempt. */
   rpcJournal?: true
+  /** Parent bridge exposes the actor-scoped steering inbox. */
+  rpcRunSteering?: true
+  /** Parent bridge supports authenticated agent inbox requests. */
+  rpcAgentMailbox?: true
+  /** Parent can settle this authenticated actor's host-owned resources. */
+  rpcResolveRunOutcome?: true
 }
 
 /**
@@ -367,8 +374,32 @@ export type NativeToolObservation = Readonly<{
   signal: AbortSignal
 }>
 
+export type RunSteeringMessage = Readonly<{ id: string; text: string }>
+
+/** Host-only runtime channel. Revalidate a taken batch at request assembly, then acknowledge it after inference. */
+export type ReceiveRunSteering = (
+  request: Readonly<{ actor: ExecutionActor }> &
+    ({ kind: 'take' | 'closed' } | { kind: 'authorize' | 'applied'; ids: readonly string[] }),
+) => readonly RunSteeringMessage[] | Promise<readonly RunSteeringMessage[]>
+
+/** In-process only. Acknowledges a committed button, not a click or browser effect. */
+export type RenderUIDelivery = Readonly<{
+  /** The exact event subsequently given to the local event observer. */
+  call: Readonly<PrintModeToolCall>
+  /** Returns true only for the first acknowledgement before expiry or cancellation. */
+  acknowledge(): boolean
+}>
+
+export type PresentRenderUI = (delivery: RenderUIDelivery) => void | Promise<void>
+
 /** Shared dependencies */
 export type AgentRuntimeDeps = {
+  /** Opt in to attaching one-shot delivery to live in-process render_ui calls. */
+  awaitRenderUIDelivery?: true
+  receiveRunSteering?: ReceiveRunSteering
+  agentMailbox?: import('../agent-coordination').AgentMailboxFn
+  /** A true launch result means a durable host has accepted custody. */
+  backgroundAgentLifecycle?: (event: import('../agent-coordination').BackgroundAgentLifecycle) => boolean | void | Promise<boolean | void>
   /**
    * Host-selected memory source metadata, independent of retrieval success.
    * Authenticate the exact registered actor and full task input before returning
@@ -428,7 +459,7 @@ export type AgentRuntimeDeps = {
     runId: string
     ancestorRunIds: readonly string[]
     outcome: RunOutcome
-  }) => RunOutcome
+  }) => RunOutcome | Promise<RunOutcome>
   // Environment
   clientEnv: ClientEnv
   ciEnv: CiEnv
@@ -476,7 +507,10 @@ export type AgentRuntimeDeps = {
   /** Run-journal reader for crash classification + replay short-circuit. */
   journalReader?: JournalReader
   /** Host retains resources for a journal-owned background child until physical settlement. */
-  retainDetachedAgent?: (settled: Promise<unknown>) => void
+  retainDetachedAgent?: (
+    settled: Promise<unknown>,
+    worker?: import('../agent-coordination').DetachedWorkerIdentity,
+  ) => void
   /** Worker lifetime has no independent owner for a detached grandchild. */
   detachedAgentUnavailable?: true
 

@@ -1,4 +1,5 @@
 import type { ChatTheme } from './theme-system'
+import type { BrowserEvidence } from '@codebuff/common/types/browser-evidence'
 import type { ToolName } from '@openbuff/sdk'
 import type {
   ActionOutcome,
@@ -44,13 +45,19 @@ export type HtmlContentBlock = {
   marginBottom?: number
   render: (context: { textColor: string; theme: ChatTheme }) => ReactNode
 }
+export const LIVE_RENDER_UI_COMMIT = Symbol('liveRenderUICommit')
+
 export type ToolContentBlock = {
   type: 'tool'
+  /** Local commit callback from the exact live SDK delivery; never serialized. */
+  [LIVE_RENDER_UI_COMMIT]?: () => void
   toolCallId: string
   toolName: ToolName
   input: any
   output?: string
   outputRaw?: unknown
+  /** Host-verified local or transported artifacts; never retain bulk event bytes in chat state. */
+  browserEvidence?: Array<Omit<BrowserEvidence, 'data'>>
   actionOutcome?: ActionOutcome
   agentId?: string
   includeToolCall?: boolean

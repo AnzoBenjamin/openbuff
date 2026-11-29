@@ -9,6 +9,7 @@ import { assistantMessage, userMessage } from '@codebuff/common/util/messages'
 import { afterEach, describe, expect, it, mock } from 'bun:test'
 import z from 'zod/v4'
 
+import base2 from '../../../../agents/base2/base2'
 import contextPruner from '../../../../agents/context-pruner'
 import {
   BASE2_CORE_TOOL_NAMES,
@@ -30,6 +31,7 @@ import type { AgentTemplate } from '../templates/types'
 import type { StepGenerator } from '@codebuff/common/types/agent-template'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import type { Message } from '@codebuff/common/types/messages/codebuff-message'
+import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
 
 describe('loopAgentSteps', () => {
   let runtimeParams: Omit<
@@ -107,6 +109,61 @@ describe('loopAgentSteps', () => {
       signal: new AbortController().signal,
     }
   }
+
+  it('does not consume live guidance or start a new request after the step cap', async () => {
+    setup()
+    agentState.stepsRemaining = 1
+    let queued = false
+    const operations: string[] = []
+    const promptAiSdkStream = mock(async function* () {
+      queued = true
+      yield { type: 'text' as const, text: 'The only response.' }
+      return promptSuccess('last-safe-step')
+    })
+    await loopAgentSteps({
+      ...baseParams,
+      agentTemplate: { ...agentTemplate, outputMode: 'last_message' },
+      promptAiSdkStream,
+      receiveRunSteering: ({ kind }) => {
+        operations.push(kind)
+        return kind === 'take' && queued ? [{ id: 'late', text: 'Do not exceed the step cap' }] : []
+      },
+    })
+    expect(promptAiSdkStream).toHaveBeenCalledTimes(1)
+    expect(operations).toEqual(['take', 'closed'])
+    expect(JSON.stringify(agentState.messageHistory)).not.toContain('Do not exceed the step cap')
+  })
+
+  it('does not acknowledge guidance when a single-step generator returns', async () => {
+    setup()
+    let queued = false
+    const operations: string[] = []
+    const promptAiSdkStream = mock(async function* () {
+      queued = true
+      yield { type: 'text' as const, text: 'The only response.' }
+      return promptSuccess('one-step-generator')
+    })
+    await loopAgentSteps({
+      ...baseParams,
+      agentTemplate: {
+        ...agentTemplate,
+        outputMode: 'last_message',
+        handleSteps: function* () {
+          yield 'STEP'
+        },
+      },
+      promptAiSdkStream,
+      receiveRunSteering: ({ kind }) => {
+        operations.push(kind)
+        return kind === 'take' && queued
+          ? [{ id: 'late', text: 'No second step allowed' }]
+          : []
+      },
+    })
+    expect(promptAiSdkStream).toHaveBeenCalledTimes(1)
+    expect(operations).toEqual(['take', 'take', 'closed'])
+    expect(JSON.stringify(agentState.messageHistory)).not.toContain('No second step allowed')
+  })
 
   it.each(['interrupted-turn', 'pinned-child'] as const)(
     'B15 refuses %s re-entry before live dispatch when a retained tool outcome is unknown',
@@ -466,6 +523,38 @@ describe('loopAgentSteps', () => {
       expect.objectContaining({
         payload: expect.objectContaining({ status: 'failed', terminal: true }),
       }),
+    ])
+  })
+
+  it('B02 joins asynchronous resource settlement before publishing the terminal outcome', async () => {
+    setup()
+    agentTemplate.handleSteps = function* () {}
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const events: any[] = []
+    const failure = { termination: 'cleanup_failure' as const, cause: {
+      code: 'browser_cleanup_unconfirmed', message: 'Owned browser cleanup could not be confirmed.',
+    } }
+    const finish = mock(async (_params: Parameters<typeof baseParams.finishAgentRun>[0]) => {})
+    const result = loopAgentSteps({
+      ...baseParams,
+      resolveRunOutcome: async ({ outcome }) => {
+        expect(outcome.termination).toBe('completed')
+        entered.resolve()
+        await release.promise
+        return failure
+      },
+      finishAgentRun: finish,
+      journalWriter: { append: (_runId: string, event: unknown) => events.push(event) } as any,
+    })
+    await entered.promise
+    expect(events.filter(event => event.payload?.terminal)).toHaveLength(0)
+    expect(finish).not.toHaveBeenCalled()
+    release.resolve()
+    expect((await result).agentState.runOutcome).toEqual(failure)
+    expect(finish.mock.calls[0]?.[0]).toMatchObject({ status: 'failed', runOutcome: failure })
+    expect(events.filter(event => event.payload?.terminal)).toEqual([
+      expect.objectContaining({ payload: expect.objectContaining({ status: 'cleanup_failure', runOutcome: failure }) }),
     ])
   })
 
@@ -2798,6 +2887,154 @@ describe('loopAgentSteps', () => {
     expect(compacted).not.toContain('Goal: stale goal')
   })
 
+  it('keeps identical Base2 root instructions in place, but replaces changed, mode-mismatched or empty instructions', async () => {
+    setup()
+    agentState.agentType = 'base2'
+    const catalogChild = { ...agentTemplate, id: 'cache-child', spawnerPrompt: 'Original catalog contract' }
+    const template: AgentTemplate = {
+      ...agentTemplate,
+      id: 'base2',
+      programmaticConfig: base2.programmaticConfig,
+      instructionsPrompt: 'Stable root instructions',
+      spawnableAgents: ['cache-child'],
+    }
+    const batches: Message[][] = []
+    const stream: Parameters<typeof loopAgentSteps>[0]['promptAiSdkStream'] = async function* ({ messages }) {
+      batches.push(messages)
+      yield { type: 'text', text: 'Done' }
+      yield createToolCallChunk('end_turn', {})
+      return promptSuccess('cache-turn')
+    }
+    const turn = (prompt: string, selected = template) => loopAgentSteps({
+      ...baseParams,
+      agentType: selected.id,
+      agentTemplate: selected,
+      localAgentTemplates: { [selected.id]: selected, 'cache-child': catalogChild },
+      userInputId: prompt,
+      prompt,
+      promptAiSdkStream: stream,
+    })
+    const instructions = (messages: Message[]) =>
+      messages.filter((message) => message.tags?.includes('INSTRUCTIONS_PROMPT'))
+
+    await turn('first task')
+    const original = instructions(batches[0]!)
+    expect(original).toHaveLength(1)
+    agentState.messageHistory.push(userMessage({
+      content: 'Expired task data must not ride along with the stable prefix',
+      tags: ['TASK_MEMORY_CONTEXT'],
+      timeToLive: 'agentStep',
+    }))
+    await turn('second task')
+    expect(instructions(batches[1]!)[0]).toBe(original[0])
+    expect(batches[1]!.slice(0, batches[0]!.indexOf(original[0]!) + 1)).toEqual(
+      batches[0]!.slice(0, batches[0]!.indexOf(original[0]!) + 1),
+    )
+    expect(JSON.stringify(batches[1])).not.toContain('Expired task data')
+
+    catalogChild.spawnerPrompt = 'Revised catalog contract'
+    await turn('third task')
+    const updated = instructions(batches[2]!)
+    expect(updated).toHaveLength(1)
+    expect(JSON.stringify(batches[2])).toContain('Revised catalog contract')
+    expect(JSON.stringify(batches[2])).not.toContain('Original catalog contract')
+
+    const switched = { ...template, id: 'base2-plan', programmaticConfig: { ...template.programmaticConfig, planOnly: true } }
+    // The caller may already have selected the new agent type on persisted state.
+    agentState.agentType = switched.id
+    await turn('fourth task', switched)
+    expect(instructions(batches[3]!).map((message) => message.content)).toEqual(
+      updated.map((message) => message.content),
+    )
+    expect(instructions(batches[3]!)[0]).not.toBe(updated[0])
+    expect(batches[3]!.indexOf(instructions(batches[3]!)[0]!)).toBeGreaterThan(
+      batches[3]!.findLastIndex((message) => message.tags?.includes('USER_PROMPT')),
+    )
+
+    await turn('fifth task', { ...switched, instructionsPrompt: '', spawnableAgents: [] })
+    expect(instructions(batches[4]!)).toEqual([])
+    expect(instructions(agentState.messageHistory)).toEqual([])
+  })
+
+  it('keeps fresh Base2 context out of the system while retaining current repo and user policy there', async () => {
+    setup()
+    agentState.agentType = 'base2'
+    const template: AgentTemplate = {
+      ...agentTemplate,
+      id: 'base2',
+      systemPrompt: base2.systemPrompt ?? '',
+      stepPrompt: base2.stepPrompt ?? '',
+      programmaticConfig: base2.programmaticConfig,
+    }
+    let now = new Date(2025, 6, 1, 12).getTime()
+    const fileContext: typeof mockFileContext = {
+      ...mockFileContext,
+      projectRoot: new URL('../../../..', import.meta.url).pathname,
+      knowledgeFiles: { 'AGENTS.md': 'Repository policy fixture A' },
+      userKnowledgeFiles: { 'user.md': 'User policy fixture' },
+      fileTree: [
+        { type: 'file', name: 'task_first.py', filePath: 'task_first.py' },
+        { type: 'file', name: 'project.godot', filePath: 'project.godot' },
+      ],
+    }
+    let sent: Message[] = []
+    const stream: Parameters<typeof loopAgentSteps>[0]['promptAiSdkStream'] = async function* ({ messages }) {
+      sent = messages
+      yield { type: 'text', text: 'Done' }
+      yield createToolCallChunk('end_turn', {})
+      return promptSuccess('context-turn')
+    }
+    const turn = (prompt: string) => loopAgentSteps({
+      ...baseParams,
+      agentType: template.id,
+      agentTemplate: template,
+      localAgentTemplates: { [template.id]: template },
+      fileContext,
+      clock: { now: () => now },
+      prompt,
+      promptAiSdkStream: stream,
+    })
+    await turn('Inspect task_first.py')
+    const firstSystem = sent.find((message) => message.role === 'system')!
+    const firstPrefix = firstSystem.content.map((part) => part.text).join('')
+    const firstTail = JSON.stringify(sent.slice(1))
+    expect(firstPrefix).toContain('Repository policy fixture A')
+    expect(firstPrefix).toContain('User policy fixture')
+    expect(firstPrefix).not.toContain('## Language profile')
+    expect(firstPrefix).not.toContain('## Engine profile')
+    expect(firstPrefix).not.toContain('## Patterns library')
+    expect(firstPrefix).not.toContain('Current date:')
+    expect(firstPrefix).not.toContain('<project_file_tree>')
+    expect(firstTail).toContain('July 1, 2025')
+    expect(firstTail).toContain('Detected: Python')
+    expect(firstTail).toContain('Detected: Godot')
+    expect(firstTail).toContain('## Patterns library')
+    expect(firstTail).toContain('<project_file_tree>')
+
+    now = new Date(2025, 6, 2, 12).getTime()
+    fileContext.fileTree = [
+      { type: 'file', name: 'task_second.rs', filePath: 'task_second.rs' },
+      ...Array.from({ length: 900 }, (_, index) => {
+        const name = `runner_fixture_${index}_cache_budget.rs`
+        return { type: 'file' as const, name, filePath: name }
+      }),
+    ]
+    await turn('Inspect task_second.rs')
+    expect(sent[0]).toEqual(firstSystem)
+    const secondTail = JSON.stringify(sent.slice(1))
+    expect(secondTail).toContain('July 2, 2025')
+    expect(secondTail).toContain('Detected: Rust')
+    expect(secondTail).not.toContain('July 1, 2025')
+    expect(secondTail).not.toContain('Detected: Godot')
+    expect(secondTail.match(/runner_fixture_/g)?.length ?? 0).toBeLessThan(900)
+    expect(JSON.stringify(agentState.messageHistory)).not.toContain('July 2, 2025')
+
+    fileContext.knowledgeFiles = { 'AGENTS.md': 'Repository policy fixture B' }
+    await turn('Confirm the new policy')
+    expect(JSON.stringify(sent[0])).toContain('Repository policy fixture B')
+    expect(JSON.stringify(sent)).not.toContain('Repository policy fixture A')
+  })
+
   it('populates contextBudgetLedger on prompt-build turns and keeps it on cached-prompt turns', async () => {
     setup()
     // Include the placeholder builders that record into the per-turn ledger
@@ -3758,6 +3995,9 @@ describe('loopAgentSteps', () => {
 
     // Exactly one extra attempt for the same step input: max 2 generations.
     expect(llmCalls).toBe(2)
+    const [[initial], [repair]] = runtimeParams.promptAiSdkStream.mock.calls
+    expect(initial.requestRepairId).toBeTruthy()
+    expect(repair.requestRepairId).toBe(initial.requestRepairId)
     // A CLI-visible retry chunk with the same provider_status field shape the
     // sdk layer emits for its own retries.
     expect(events).toContainEqual(
@@ -3804,6 +4044,31 @@ describe('loopAgentSteps', () => {
     expect(
       events.filter((event) => event.type === 'provider_status'),
     ).toHaveLength(1)
+  })
+
+  it.each([
+    ['empty stream', emptyCloseError],
+    ['context overflow', () => new Error('maximum context length is 4096 tokens')],
+  ])('does not replay visible, unpersisted reasoning on %s', async (_kind, failure) => {
+    setup()
+    agentTemplate.includeReasoningInMessageHistory = false
+    const events: (string | PrintModeEvent)[] = []
+    const stream = mock(async function* () {
+      yield { type: 'reasoning' as const, text: 'Already visible reasoning' }
+      throw failure()
+    })
+    const result = await loopAgentSteps({
+      ...baseParams,
+      promptAiSdkStream: stream,
+      localAgentTemplates: { 'test-agent': agentTemplate },
+      onResponseChunk: (event) => events.push(event),
+    })
+    expect(stream).toHaveBeenCalledTimes(1)
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'reasoning_delta', text: 'Already visible reasoning',
+    }))
+    expect(JSON.stringify(result.agentState.messageHistory)).not.toContain('Already visible reasoning')
+    expect(result.output).toMatchObject({ type: 'error' })
   })
 
   it('does not retry when a tool call executed before the empty end', async () => {

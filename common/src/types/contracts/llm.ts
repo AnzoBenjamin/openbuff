@@ -169,6 +169,8 @@ export type PromptAiSdkStreamFn = (
   params: {
     apiKey: string
     runId: string
+    /** Role of this inference in the active root turn (not a routing hint). */
+    requestScope?: 'root' | 'subagent'
     /** Root-shared provider-request admission policy captured by the host. */
     spendingPolicy?: SpendingPolicy
     /** Durable authority shared by this root and every descendant attempt. */
@@ -183,6 +185,10 @@ export type PromptAiSdkStreamFn = (
     userInputId: string
     agentId?: string
     maxRetries?: number
+    /** The caller owns overflow compaction and retry; this travels across the supervision bridge. */
+    contextOverflowRecoveryOwner?: 'agent-runtime'
+    /** Host-generated identity for one generation across caller-driven context repair. */
+    requestRepairId?: string
     onCostCalculated?: (providerCostCents: number) => Promise<void>
     onCacheDebugProviderRequestBuilt?: (params: {
       provider: string
@@ -192,6 +198,15 @@ export type PromptAiSdkStreamFn = (
     onCacheDebugUsageReceived?: (usage: CacheDebugUsageData) => void
     /** Reports the post-routing model context window to the runtime. */
     onModelContextResolved?: (contextWindowTokens: number | undefined) => void
+    /** Selected attempt capabilities, with no credentials, for the runtime or supervised child. */
+    onModelRouteResolved?: (route: {
+      contextWindowTokens?: number
+      maxOutputTokens?: number
+      supportsTools?: boolean
+      supportsVision?: boolean
+      supportsStructuredOutput?: boolean
+      reasoningReplay?: 'required' | 'none'
+    }) => void
     /**
      * Reports a request-time emergency trim that actually dropped messages.
      * Purely observational: the callback can never affect the trim result, and

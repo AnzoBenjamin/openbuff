@@ -66,6 +66,20 @@ describe('attached-job shutdown containment', () => {
     expect(stopped).toEqual(['broken', 'healthy'])
   })
 
+  test('a host-handled lease interrupt preserves the shared service but still stops ordinary jobs', async () => {
+    const { events, proc, exits } = processFixture()
+    const stopped: string[] = []
+    events.on('SIGINT', () => {})
+    registerAttachedJob({ jobId: 'ordinary', child: childFixture(), stop: async () => { stopped.push('ordinary') } }, proc)
+    registerAttachedJob({ jobId: 'service', child: childFixture(), sharedService: true, stop: async () => { stopped.push('service') } }, proc)
+    events.emit('SIGINT')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(stopped).toEqual(['ordinary'])
+    expect(exits).toEqual([])
+    await stopAttachedJobs()
+    expect(stopped).toEqual(['ordinary', 'ordinary', 'service'])
+  })
+
   test('closing the last job during cooperative shutdown removes only the SDK listeners', async () => {
     const { proc, events, exits } = processFixture()
     let finish!: () => void

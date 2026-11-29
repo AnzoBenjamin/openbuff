@@ -22,6 +22,7 @@ export const TOOLS_WHICH_WONT_FORCE_NEXT_STEP = [
 export const toolNames = [
   'add_subgoal',
   'add_message',
+  'agent_inbox',
   'ask_user',
   'browser_logs',
   'check_background_agent',
@@ -94,6 +95,7 @@ export const toolNames = [
 
 export const publishedTools = [
   'add_message',
+  'agent_inbox',
   'ask_user',
   'check_background_agent',
   'check_job',

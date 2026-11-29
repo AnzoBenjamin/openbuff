@@ -1,5 +1,5 @@
 import { existsSync } from 'fs'
-import { dirname, join } from 'path'
+import { basename, dirname, join } from 'path'
 import { execSync, execFile } from 'child_process'
 import { promisify } from 'util'
 
@@ -18,6 +18,92 @@ export function findGitRoot(params: { cwd: string }): string | null {
   }
 
   return null
+}
+
+export interface GitCheckoutContext {
+  worktree: string
+  branch: string | null
+  remoteRepo: string | null
+}
+
+const inlineGitLabel = (value: string) =>
+  value.replace(/[\p{Cc}\p{Cf}]/gu, '').trim()
+
+/** Show a repository identity, never an authenticated Git URL or full local path. */
+export function formatGitRemoteRepository(remoteUrl: string): string | null {
+  const url = inlineGitLabel(remoteUrl)
+  if (!url || url.startsWith('ext::')) return null
+  const cleanPath = (value: string) =>
+    value
+      .split(/[?#]/u, 1)[0]
+      .replace(/^\/+|\/+$/gu, '')
+      .replace(/\.git$/iu, '')
+  if (/^\w[\w+-]*:\/\//u.test(url)) {
+    try {
+      const parsed = new URL(url)
+      const repo = cleanPath(parsed.pathname)
+      if (!repo) return null
+      if (parsed.protocol === 'file:') return basename(repo) || null
+      if (
+        !['git:', 'http:', 'https:', 'ssh:'].includes(parsed.protocol) ||
+        !parsed.host
+      )
+        return null
+      return `${parsed.host}/${repo}`
+    } catch {
+      return null
+    }
+  }
+  // Git's scp syntax (e.g. git@host:org/repo.git) is not a URL.
+  const scp = /^(?:[^@/:\s]+@)?([A-Za-z0-9._-]+):([^:].*)$/u.exec(url)
+  if (scp && !/^[A-Za-z]:[\\/]/u.test(url)) {
+    const repo = cleanPath(scp[2])
+    return repo ? `${scp[1]}/${repo}` : null
+  }
+  return basename(cleanPath(url)) || null
+}
+
+/** Read only local checkout/config state; nothing contacts the remote. */
+export async function getGitCheckoutContextAsync(params: {
+  cwd: string
+  signal?: AbortSignal
+}): Promise<GitCheckoutContext | null> {
+  const { cwd, signal } = params
+  const root = findGitRoot({ cwd })
+  if (!root || signal?.aborted) return null
+  const run = async (args: string[]): Promise<string> => {
+    if (signal?.aborted) return ''
+    try {
+      const { stdout } = await execFileAsync('git', args, {
+        cwd: root,
+        encoding: 'utf-8',
+        timeout: 2000,
+        maxBuffer: 16_384,
+        signal,
+      })
+      return stdout.trim()
+    } catch {
+      return ''
+    }
+  }
+  const branch = await run(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  const [head, upstream] = await Promise.all([
+    branch ? '' : run(['rev-parse', '--short', 'HEAD']),
+    branch ? run(['config', '--get', `branch.${branch}.remote`]) : '',
+  ])
+  if (!branch && !head) return null
+  const remote = upstream && upstream !== '.' ? upstream : 'origin'
+  let url = await run(['remote', 'get-url', '--', remote])
+  if (!url && remote !== 'origin')
+    url = await run(['remote', 'get-url', '--', 'origin'])
+  if (signal?.aborted) return null
+  return {
+    worktree: inlineGitLabel(basename(root)),
+    branch: branch
+      ? inlineGitLabel(branch)
+      : `Detached ${inlineGitLabel(head)}`,
+    remoteRepo: formatGitRemoteRepository(url),
+  }
 }
 
 export interface DiffStats {

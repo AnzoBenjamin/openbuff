@@ -57,7 +57,8 @@ import {
   processTextChunk,
 } from './stream-chunk-processor'
 import { computeCompletionSummary } from './completion-summary'
-import { CLI_LIVE_SESSION_ID } from '../types/chat'
+import { CLI_LIVE_SESSION_ID, LIVE_RENDER_UI_COMMIT } from '../types/chat'
+import type { RenderUIDelivery } from '@codebuff/common/types/contracts/agent-runtime'
 
 import type { AgentMode } from './constants'
 import type { MessageUpdater } from './message-updater'
@@ -548,9 +549,11 @@ const handleSpawnAgentsToolCall = (
 const handleRegularToolCall = (
   state: EventHandlerState,
   event: PrintModeToolCall,
+  onCommitted?: () => void,
 ) => {
   const newToolBlock: ToolContentBlock = {
     type: 'tool',
+    ...(onCommitted && { [LIVE_RENDER_UI_COMMIT]: onCommitted }),
     toolCallId: event.toolCallId,
     toolName: event.toolName as ToolName,
     input: event.input,
@@ -669,7 +672,11 @@ const adoptOrphanedToolBlock = (
   return adopted
 }
 
-const handleToolCall = (state: EventHandlerState, event: PrintModeToolCall) => {
+const handleToolCall = (
+  state: EventHandlerState,
+  event: PrintModeToolCall,
+  onCommitted?: () => void,
+) => {
   // Close any open native reasoning blocks when a tool call happens
   // (agent may go directly from thinking to tool calls without emitting text)
   // This must happen BEFORE any early returns (spawn_agents, hidden tools).
@@ -703,7 +710,7 @@ const handleToolCall = (state: EventHandlerState, event: PrintModeToolCall) => {
   // appending an orphaned ROOT copy. Registering after the call left the
   // registry empty at result time under the batched updater.
   updateStreamingAgents(state, { add: event.toolCallId })
-  handleRegularToolCall(state, event)
+  handleRegularToolCall(state, event, onCommitted)
 }
 
 /**
@@ -1116,6 +1123,7 @@ const appendResultOnlyToolBlockToAgent = (
         {
           toolCallId: event.toolCallId,
           toolOutput: event.output,
+          browserEvidence: event.browserEvidence?.map(({ data: _data, ...metadata }) => metadata),
         },
       ),
     }
@@ -1182,6 +1190,7 @@ const handleToolResult = (
     const updatedBlocks = updateToolBlockWithOutput(blocks, {
       toolCallId: event.toolCallId,
       toolOutput: event.output,
+      browserEvidence: event.browserEvidence?.map(({ data: _data, ...metadata }) => metadata),
     })
     const backgroundShellJobId =
       event.toolName === 'run_terminal_command'
@@ -2337,16 +2346,29 @@ const handleRuntimeError = (
 
 const PROVIDER_FAILOVER_COLOR = 'yellow'
 
+const providerLabel = (provider?: string, account?: string) =>
+  provider || account ? ` (${[provider, account].filter(Boolean).join(' · ')})` : ''
+
+const providerFailureText = {
+  authentication: ' could not authenticate',
+  unavailable: ' is unavailable',
+  'model-not-found': ' no longer serves that model',
+  quota: ' exhausted its quota',
+  'rate-limit': ' is rate limited',
+  transport: ' could not connect',
+  'legacy-failover': ' failed',
+  'retry-only': ' failed',
+} as const
+
 const describeProviderFailover = (
   event: Extract<SDKEvent, { type: 'provider_status' }>,
 ): string => {
   const from = event.model ?? 'primary model'
   const to = event.nextModel ?? 'backup model'
-  const status = event.statusCode !== undefined ? ` returned ${event.statusCode}` : ' failed'
-  const provider = event.providerId ? ` (${event.providerId})` : ''
+  const issue = event.failureKind ? providerFailureText[event.failureKind] : event.statusCode !== undefined ? ` returned ${event.statusCode}` : ' failed'
   const key = event.apiKeyEnv ? `; check ${event.apiKeyEnv}` : ''
-  const scope = event.degraded ? ' for the rest of this session (/provider resets it)' : ''
-  return `Provider failover: ${from}${provider}${status}${key}. Using ${to}${scope}.`
+  const scope = event.degraded ? ' The failed route is deprioritized until credentials change or Openbuff restarts.' : ''
+  return `Provider failover: ${from}${providerLabel(event.providerId, event.accountId)}${issue}${key}. Trying ${to}${providerLabel(event.nextProviderId, event.nextAccountId)}.${scope}`
 }
 
 const handleProviderStatus = (
@@ -2362,7 +2384,7 @@ const handleProviderStatus = (
       ? `Provider request failed; retrying${event.attempt ? ` (attempt ${event.attempt}/${event.maxAttempts})` : ''}${waitLabel}.`
       : failover
         ? describeProviderFailover(event)
-        : `Provider connection recovered${event.model ? ` on ${event.model}` : ''}.`
+        : `Provider connection recovered${event.model ? ` on ${event.model}` : ''}${providerLabel(event.providerId, event.accountId)}${event.apiProtocol ? ` via ${event.apiProtocol}` : ''}.`
   // Transient connection status is NOT assistant prose: it renders as a muted
   // status line (textType 'status', color honored by the text renderers) and
   // COALESCES — each event replaces the previous transient status block, so a
@@ -2423,14 +2445,20 @@ export const createStreamChunkHandler =
     )
   }
 
-export const createEventHandler =
-  (state: EventHandlerState) => {
+export const createEventHandler = (
+  state: EventHandlerState,
+  renderUICommits?: WeakMap<Readonly<PrintModeToolCall>, () => void>,
+) => {
     const usageSessionId = useChatStore.getState().chatSessionId
     return (event: SDKEvent) => match(event)
       .with({ type: 'usage' }, event => recordUsageObservation(usageSessionId, state.message.aiMessageId, event))
       .with({ type: 'subagent_start' }, (e) => handleSubagentStart(state, e))
       .with({ type: 'subagent_finish' }, (e) => handleSubagentFinish(state, e))
-      .with({ type: 'tool_call' }, (e) => handleToolCall(state, e))
+      .with({ type: 'tool_call' }, (e) => {
+        const onCommitted = renderUICommits?.get(e)
+        renderUICommits?.delete(e)
+        return handleToolCall(state, e, onCommitted)
+      })
       .with({ type: 'tool_start' }, (e) => handleToolStart(state, e))
       .with({ type: 'tool_result' }, (e) => handleToolResult(state, e))
       .with({ type: 'finish' }, (e) => handleFinish(state, e))
@@ -2453,4 +2481,26 @@ export const createEventHandler =
       .with({ type: 'job_update' }, (e) => handleJobUpdate(state, e))
       .with({ type: 'memory_reuse' }, (e) => handleMemoryReuse(state, e))
       .otherwise(() => undefined)
+}
+
+/** The trusted presenter pairs with one exact event object, never a replayable call id. */
+export function createRunEventHandlers(
+  state: EventHandlerState,
+  isRenderUIActive?: () => boolean,
+) {
+  if (!isRenderUIActive) return { handleEvent: createEventHandler(state) }
+
+  const commits = new WeakMap<Readonly<PrintModeToolCall>, () => void>()
+  return {
+    handleEvent: createEventHandler(state, commits),
+    presentRenderUI({ call, acknowledge }: RenderUIDelivery) {
+      if (call.toolName !== 'render_ui' || !isRenderUIActive()) return
+      let pending: (() => boolean) | undefined = acknowledge
+      commits.set(call, () => {
+        const commit = pending
+        pending = undefined
+        if (commit && isRenderUIActive()) commit()
+      })
+    },
   }
+}

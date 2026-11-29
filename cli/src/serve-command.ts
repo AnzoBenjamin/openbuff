@@ -14,6 +14,9 @@ import { getSystemProcessEnv } from './utils/env'
 import { getCodebuffClient } from './utils/codebuff-client'
 import { AGENT_MODE_TO_ID } from './utils/constants'
 import { resolveTrustedRootsPath } from './utils/trusted-roots'
+import { openSharedWorkspaceJobsAuthority } from './utils/worktree-jobs'
+import { localAgentWorkspaceJobs } from './utils/agent-workspace-jobs'
+import { hasStandaloneCoordination, openServeCoordination, openServeConversation, openServeMailbox } from './utils/coordination'
 
 import type { ServeBridgeClient } from '@openbuff/sdk'
 
@@ -36,6 +39,7 @@ export type ServeCommandArgs =
       transport: 'socket'
       socketPath: string
       token?: string
+      allowWorkspaceJobs?: boolean
       agentId?: string
       trustProjectAgents?: boolean
     }
@@ -201,10 +205,27 @@ export async function runAcpServeCommand(
   assertSocketPathSafe(args.socketPath)
 
   const token = args.token ?? generateToken()
+  const openHost = () => {
+    try {
+      return openServeCoordination(args.socketPath, projectRoot)
+    } catch {
+      writeStderr('openbuff serve: private coordination store unavailable; session linking is disabled')
+      return undefined
+    }
+  }
   const listener = runServeImpl({
     client,
     sessionData,
+    ...(!deps?.runServeImpl ? {
+      openCoordinationHost: openHost,
+      ...(hasStandaloneCoordination() ? {
+        openMailbox: (host) => openServeMailbox(host, args.socketPath, projectRoot),
+        ...(args.allowWorkspaceJobs === true ? { openWorkspaceJobsAuthority: openSharedWorkspaceJobsAuthority, workspaceAgentJobs: localAgentWorkspaceJobs } : {}),
+      } : {}),
+      openConversationStore: () => openServeConversation(args.socketPath, projectRoot),
+    } : {}),
     transport: { kind: 'socket', socketPath: args.socketPath, token },
+    ...(args.allowWorkspaceJobs === true ? { allowWorkspaceJobs: true } : {}),
     agentId,
     signal: deps?.signal,
     // NEW-3 (§12.8): same credential-allowlisted collection for the socket
@@ -214,6 +235,9 @@ export async function runAcpServeCommand(
     // decided once here at serve start (never per connection).
     projectRoot,
   })
+  // A returned listener is not yet bound. Never announce a socket before its
+  // owner-private permissions and process lease have been published.
+  await listener.ready
   // Connection info to STDERR so a client can connect; token never hits stdout.
   writeStderr(`openbuff serve: ACP v1 over unix socket ${args.socketPath}`)
   writeStderr(`openbuff serve token: ${token}`)

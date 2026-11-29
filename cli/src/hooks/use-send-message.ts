@@ -1,10 +1,24 @@
-import { useCallback, useEffect, useRef } from 'react'
+import {
+  ACTIVITY_MAX_ACTORS,
+  ACTIVITY_MAX_TASK,
+  ACTIVITY_MAX_THINKING,
+  ACTIVITY_MAX_RECENT_TURNS,
+} from '@codebuff/common/types/served-activity'
+import {
+  createRunSteering,
+  readDetachedWorkers,
+  watchRunSteering,
+} from '@openbuff/sdk'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { setCurrentChatId } from '../project-files'
+import { getCurrentChatId, getProjectRoot, setCurrentChatId } from '../project-files'
 import { createStreamController } from './stream-state'
 import { useChatStore } from '../state/chat-store'
 import { stampRunPromptBoundary } from '../utils/conversation-fork'
-import { getCodebuffClient } from '../utils/codebuff-client'
+import { getCodebuffClient, getAttachTarget } from '../utils/codebuff-client'
+import { getLocalCoordination } from '../utils/coordination'
+import { captureManagedWorkerLead } from '../utils/managed-workspace-workers'
+import { localAgentWorkspaceJobs } from '../utils/agent-workspace-jobs'
 import { AGENT_MODE_TO_COST_MODE, AGENT_MODE_TO_ID } from '../utils/constants'
 import { createEventHandlerState } from '../utils/create-event-handler-state'
 import { createRunConfig } from '../utils/create-run-config'
@@ -50,18 +64,40 @@ import type {
   PromptAdmissionResult,
   SendMessageFn,
 } from '../types/contracts/send-message'
+import type { ActivityThinking, LocalActivityTurn } from '../utils/agent-activity'
 import type { AgentMode } from '../utils/constants'
 import type { SendMessageTimerEvent } from '../utils/send-message-timer'
 import type {
   SetCompactionNoticeFn,
   SetContextWindowUsageFn,
 } from '../utils/sdk-event-handlers'
-import type { AgentDefinition, MessageContent, RunState } from '@openbuff/sdk'
+import type {
+  AgentDefinition,
+  DetachedWorkerActivity,
+  MessageContent,
+  RunState,
+  RunSteering,
+  RunSteeringReceipt,
+} from '@openbuff/sdk'
 import {
   openRunJournalForRun,
   resolveRunJournalPath,
 } from '../utils/run-journal-path'
 import { describeRunConfigForLog } from '../utils/run-config-digest'
+
+type TrackedSteering = {
+  chatId: string
+  handle: RunSteering
+  running: boolean
+  task: string
+  taskTruncated: boolean
+  thinking: Map<string | undefined, ActivityThinking>
+  thinkingChars: number
+  thinkingTimer?: ReturnType<typeof setTimeout>
+  stopWatching: () => void
+}
+
+type ArchivedActivityTurn = LocalActivityTurn & { chatId: string }
 
 interface UseSendMessageOptions {
   inputRef: React.MutableRefObject<any>
@@ -88,6 +124,7 @@ interface UseSendMessageOptions {
   pauseQueue?: () => void
   continueChat: boolean
   continueChatId?: string
+  claimRecentChat?(): boolean
 }
 
 // Choose the agent definition by explicit selection or mode-based fallback.
@@ -181,11 +218,21 @@ export const useSendMessage = ({
   pauseQueue,
   continueChat,
   continueChatId,
+  claimRecentChat,
 }: UseSendMessageOptions): {
   sendMessage: SendMessageFn
   clearMessages: (runState?: RunState | null) => void
   retryRestore: () => void
   cancelRestore: () => void
+  getSteeringTurnId: () => string | null
+  getDetachedTurns: () => LocalActivityTurn[]
+  activityRevision: number
+  canSteerRun: (turnId: string, agentId?: string) => boolean
+  steerRun: (
+    turnId: string,
+    agentId: string | undefined,
+    text: string,
+  ) => RunSteeringReceipt
 } => {
   // Read store setters fresh on each callback invocation via useChatStore.getState()
   // rather than capturing them once at component scope. If the zustand store is ever
@@ -210,10 +257,99 @@ export const useSendMessage = ({
   const streamRefs = streamRefsRef.current
   const activeRunOwnerRef = useRef<symbol | null>(null)
   const sdkExecutionRef = useRef<symbol | null>(null)
+  // The foreground turn and only those completed turns that still retain a live
+  // worker. Entries never migrate between chats or get rebound to a newer run.
+  const steeringTurnsRef = useRef(new Map<string, TrackedSteering>())
+  const activityHistoryRef = useRef(new Map<string, ArchivedActivityTurn>())
+  const trackingSteeringRef = useRef(true)
+  const [activityRevision, setSteeringRevision] = useState(0)
+  const chatId = getCurrentChatId()
+  const discardSteering = useCallback((keepChatId?: string) => {
+    const turns = steeringTurnsRef.current
+    for (const [turnId, turn] of turns) {
+      if (turn.chatId === keepChatId) continue
+      turns.delete(turnId)
+      turn.stopWatching()
+    }
+    for (const [turnId, turn] of activityHistoryRef.current)
+      if (turn.chatId !== keepChatId) activityHistoryRef.current.delete(turnId)
+  }, [])
+  useEffect(() => {
+    trackingSteeringRef.current = true
+    return () => {
+      trackingSteeringRef.current = false
+      discardSteering()
+    }
+  }, [discardSteering])
+  useEffect(() => discardSteering(getCurrentChatId()), [chatId, discardSteering])
+
+  const refreshSteering = useCallback((turnId: string, turn: TrackedSteering) => {
+    const turns = steeringTurnsRef.current
+    if (turns.get(turnId) !== turn) return
+    const currentChat = turn.chatId === getCurrentChatId()
+    const workers = readDetachedWorkers(turn.handle)
+    if (!currentChat || (!turn.running && !workers.some((worker) => worker.active))) {
+      turns.delete(turnId)
+      turn.stopWatching()
+      if (currentChat) {
+        // Evidence is data only. Neither the handle, observer nor turn-owned
+        // callbacks survive the last detached worker's settlement.
+        const history = activityHistoryRef.current
+        history.set(turnId, {
+          chatId: turn.chatId, turnId, workers, task: turn.task,
+          taskTruncated: turn.taskTruncated, thinking: turn.thinking,
+        })
+        if (history.size > ACTIVITY_MAX_RECENT_TURNS)
+          history.delete(history.keys().next().value!)
+      }
+    }
+    if (currentChat) setSteeringRevision((revision) => revision + 1)
+  }, [])
+  const getSteeringTurnId = useCallback(() => {
+    const owner = getCurrentChatId()
+    for (const [turnId, turn] of steeringTurnsRef.current)
+      if (turn.chatId === owner && turn.running) return turnId
+    return null
+  }, [])
+  const getDetachedTurns = useCallback(() => {
+    const owner = getCurrentChatId()
+    const activity: LocalActivityTurn[] = []
+    for (const turn of activityHistoryRef.current.values())
+      if (turn.chatId === owner) activity.push(turn)
+    for (const [turnId, turn] of steeringTurnsRef.current) {
+      if (turn.chatId !== owner) continue
+      activity.push({ turnId, workers: readDetachedWorkers(turn.handle), task: turn.task,
+        taskTruncated: turn.taskTruncated, thinking: turn.thinking })
+    }
+    return activity
+  }, [])
+  const steerableHandle = useCallback((turnId: string, agentId?: string) => {
+    const turn = steeringTurnsRef.current.get(turnId)
+    if (turn?.chatId !== getCurrentChatId() || !turn.handle.canSend(agentId))
+      return undefined
+    if (
+      turn.running ||
+      readDetachedWorkers(turn.handle).some((worker) =>
+        worker.agentId === agentId && worker.active && worker.steerable,
+      )
+    ) return turn.handle
+    return undefined
+  }, [])
+  const canSteerRun = useCallback(
+    (turnId: string, agentId?: string) => steerableHandle(turnId, agentId) !== undefined,
+    [steerableHandle],
+  )
+  const steerRun = useCallback(
+    (turnId: string, agentId: string | undefined, text: string): RunSteeringReceipt =>
+      steerableHandle(turnId, agentId)?.send({ agentId, text }) ??
+      { status: 'rejected', reason: 'unavailable' },
+    [steerableHandle],
+  )
   const snapshotCompletionRef = useRef<Promise<void> | null>(null)
   const restorePromiseRef = useRef<Promise<void> | null>(null)
   const restoreAbortRef = useRef<AbortController | null>(null)
-  const restoreBlockedRef = useRef(continueChat && !previousRunStateRef.current)
+  const recentClaim = useRef<boolean | undefined>(undefined)
+  const restoreBlockedRef = useRef((continueChat || Boolean(claimRecentChat)) && !previousRunStateRef.current)
   const restoreRetryRef = useRef<(() => void) | null>(null)
   const restoreOwnerRef = useRef(Symbol('selected-session-restore'))
 
@@ -231,7 +367,12 @@ export const useSendMessage = ({
   })
 
   useEffect(() => {
-    if (!continueChat || previousRunStateRef.current) return
+    const startup = !continueChat && (recentClaim.current ??= claimRecentChat?.() === true)
+    if ((!continueChat && !startup) || previousRunStateRef.current) {
+      restoreBlockedRef.current = false
+      return
+    }
+    const startupScope = startup ? { cwd: getProjectRoot(), chatId: getCurrentChatId() } : undefined
     let cancelled = false
     let scrollTimer: ReturnType<typeof setTimeout> | undefined
     let activeRestoreController: AbortController | null = null
@@ -246,10 +387,9 @@ export const useSendMessage = ({
         chatId: continueChatId,
         owner: restoreOwnerRef.current,
       })
-      const loadedState = await loadMostRecentChatStateAsync(
-        continueChatId ?? undefined,
-        controller.signal,
-      )
+      const loadedState = startup
+        ? await loadMostRecentChatStateAsync(undefined, controller.signal, 'startup')
+        : await loadMostRecentChatStateAsync(continueChatId, controller.signal)
       if (
         cancelled ||
         controller.signal.aborted ||
@@ -257,7 +397,12 @@ export const useSendMessage = ({
           restoreOwnerRef.current
       )
         return
-      if (!loadedState) {
+      if (!loadedState || (startupScope && (startupScope.cwd !== getProjectRoot() || startupScope.chatId !== getCurrentChatId()))) {
+        if (startup) {
+          restoreBlockedRef.current = false
+          useChatStore.getState().setSessionRestore(null)
+          return
+        }
         useChatStore.getState().setSessionRestore({
           status: 'error',
           chatId: continueChatId,
@@ -275,6 +420,7 @@ export const useSendMessage = ({
       const restoreIsLive = () => !cancelled && !controller.signal.aborted
       const { setRunState, setMessages } = useChatStore.getState()
       if (!restoreIsLive()) return
+      if (loadedState.chatId) setCurrentChatId(loadedState.chatId)
       previousRunStateRef.current = loadedState.runState
       setRunState(loadedState.runState)
       setMessages(loadedState.messages)
@@ -366,9 +512,9 @@ export const useSendMessage = ({
             )
           })
       }
-      if (loadedState.chatId) {
-        setCurrentChatId(loadedState.chatId)
-      }
+      // Idle launch can hydrate a saved conversation, not resume an
+      // interrupted turn. Its checkpoint remains available to explicit restore.
+      if (startup) return
       // P2-3: Check for a mid-turn checkpoint from an interrupted (crashed)
       // turn. Validate that checkpointTurnId matches a message id in the
       // restored messages — if not, the checkpoint is stale and discarded.
@@ -439,7 +585,7 @@ export const useSendMessage = ({
     // scrollToLatestRef above): this is a one-shot restore per
     // continueChat/continueChatId and must never be aborted or restarted by
     // scroll or UI-state identity changes.
-  }, [continueChat, continueChatId])
+  }, [continueChat, continueChatId, claimRecentChat])
 
   const updateChainInProgress = useCallback(
     (value: boolean) => {
@@ -489,6 +635,8 @@ export const useSendMessage = ({
 
   function clearMessages(runState: RunState | null = null) {
     activeRunOwnerRef.current = null
+    discardSteering()
+    setSteeringRevision((revision) => revision + 1)
     abortControllerRef.current?.abort()
     const stillCancelling =
       sdkExecutionRef.current !== null && snapshotCompletionRef.current === null
@@ -553,7 +701,7 @@ export const useSendMessage = ({
 
   const sendMessage = useCallback<SendMessageFn>(
     async (
-      { content, agentMode, postUserMessage, attachments, onAccepted },
+      { content, agentMode, postUserMessage, attachments, onAccepted, coordinationTaskId },
       queuedAdmission,
     ) => {
       const removedFromQueue = {
@@ -574,7 +722,7 @@ export const useSendMessage = ({
       }
       // A direct caller owns only the composer revision it submitted. An
       // explicit capture (queue or action) never reads from the composer.
-      const attachmentCandidates = [
+      const attachmentCandidates = coordinationTaskId ? [] : [
         ...(attachments ?? useChatStore.getState().pendingAttachments),
       ]
       // Read setters fresh from the live store on each invocation so they always
@@ -674,6 +822,8 @@ export const useSendMessage = ({
       blocked = checkPendingAdmission()
       if (blocked) return blocked
 
+      const ownerChatId = getCurrentChatId()
+      const ownerChatSessionId = useChatStore.getState().chatSessionId
       const attachmentBlock = getPromptAttachmentBlockReason(attachmentCandidates)
       if (attachmentBlock) {
         releaseUnstartedAdmission()
@@ -740,26 +890,39 @@ export const useSendMessage = ({
 
       let agentDefinitions: ReturnType<typeof loadAgentDefinitions>
       let resolvedAgent: ReturnType<typeof resolveAgent>
+      const attached = getAttachTarget() !== undefined
       try {
         agentDefinitions = loadAgentDefinitions()
         resolvedAgent = resolveAgent(agentMode, agentId, agentDefinitions)
-        const providerReadiness = getOpenbuffProviderReadiness({
-          agent: resolvedAgent,
-          agentMode,
-        })
-        if (!providerReadiness.ok) {
-          return rejectAdmission(
-            providerReadiness.message,
-            providerReadiness.message,
-          )
+        if (attached) {
+          const backend = client.backend
+          if (!backend?.prepareSession)
+            throw new Error('The attached client cannot prepare an ACP session.')
+          await backend.prepareSession({ cwd: client.options.cwd })
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+        } else {
+          const providerReadiness = getOpenbuffProviderReadiness({
+            agent: resolvedAgent,
+            agentMode,
+          })
+          if (!providerReadiness.ok) {
+            return rejectAdmission(
+              providerReadiness.message,
+              providerReadiness.message,
+            )
+          }
         }
       } catch (error) {
         blocked = checkPendingAdmission()
         if (blocked) return blocked
+        const reason = error instanceof Error ? error.message : String(error)
         logger.error({ error }, '[send-message] Provider readiness failed')
         return rejectAdmission(
-          error instanceof Error ? error.message : String(error),
-          '⚠️ Unable to resolve provider readiness. Check provider configuration and retry.',
+          reason,
+          attached
+            ? `⚠️ Unable to prepare the attached server: ${reason}`
+            : '⚠️ Unable to resolve provider readiness. Check provider configuration and retry.',
         )
       }
 
@@ -824,6 +987,33 @@ export const useSendMessage = ({
       // Create AI message shell and setup streaming context
       const aiMessageId = generateAiMessageId()
       const aiMessage = createAiMessageShell(aiMessageId)
+      const steering = createRunSteering()
+      const steeringTurn: TrackedSteering = {
+        chatId: ownerChatId,
+        handle: steering,
+        running: true,
+        task: finalContent.slice(0, ACTIVITY_MAX_TASK),
+        taskTruncated: finalContent.length > ACTIVITY_MAX_TASK,
+        thinking: new Map(),
+        thinkingChars: 0,
+        stopWatching: () => {},
+      }
+      if (trackingSteeringRef.current && ownerChatId === getCurrentChatId()) {
+        discardSteering(ownerChatId)
+        const unsubscribe = watchRunSteering(steering, () =>
+          refreshSteering(aiMessageId, steeringTurn),
+        )
+        steeringTurn.stopWatching = () => {
+          unsubscribe()
+          clearTimeout(steeringTurn.thinkingTimer)
+        }
+        steeringTurnsRef.current.set(aiMessageId, steeringTurn)
+      }
+      const finishSteeringTurn = () => {
+        if (!steeringTurn.running) return
+        steeringTurn.running = false
+        refreshSteering(aiMessageId, steeringTurn)
+      }
 
       const { updater, hasReceivedContentRef, abortController } =
         setupStreamingContext({
@@ -951,6 +1141,12 @@ export const useSendMessage = ({
             previousRunState,
             agentDefinitions,
             eventHandlerState,
+            isRenderUIActive: !getAttachTarget() && !resumeInterruptedTurn
+              ? () => !getAttachTarget() &&
+                  isCurrentRunActive(abortController.signal) &&
+                  getCurrentChatId() === ownerChatId &&
+                  useChatStore.getState().chatSessionId === ownerChatSessionId
+              : undefined,
             signal: abortController.signal,
             costMode: AGENT_MODE_TO_COST_MODE[agentMode],
             onCheckpoint: (agentState) => {
@@ -971,8 +1167,52 @@ export const useSendMessage = ({
           )
           executionToken = Symbol('sdk-execution')
           sdkExecutionRef.current = executionToken
+          let coordination: import('@openbuff/sdk').CoordinationPort | undefined
+          if (!getAttachTarget() && !resumeInterruptedTurn) {
+            try { coordination = await getLocalCoordination() } catch {
+              logger.warn({}, '[send-message] Private coordination inbox unavailable')
+            }
+          }
+          if (!isCurrentRunOwner() || abortController.signal.aborted) return
+          const workspaceManagedWorkers = coordination && !attached && !coordinationTaskId && client.options?.cwd
+            ? captureManagedWorkerLead(client.options.cwd, coordination, () => isCurrentRunOwner() && !abortController.signal.aborted && getCurrentChatId() === ownerChatId && !getAttachTarget())
+            : undefined
           let runState = await client.run({
             ...runConfig,
+            ...(workspaceManagedWorkers && { workspaceManagedWorkers }),
+            workspaceSessionId: ownerChatId,
+            ...(!attached && !resumeInterruptedTurn && { workspaceAgentJobs: localAgentWorkspaceJobs(client.options?.cwd ?? process.cwd()) }),
+            // Capture only native reasoning events. The transcript also has
+            // prompt hints and <think> tags in its reasoning block type.
+            ...(!attached && { handleStreamChunk: (chunk: Parameters<ReturnType<typeof createRunConfig>['handleStreamChunk']>[0]) => {
+              if (typeof chunk !== 'string' && chunk.type === 'reasoning_chunk' &&
+                  chunk.chunk && isCurrentRunActive(abortController.signal) &&
+                  steeringTurnsRef.current.get(aiMessageId) === steeringTurn) {
+                const id = chunk.agentId === 'main-agent' ? undefined : chunk.agentId
+                const depth = chunk.ancestorRunIds.length
+                const previous = steeringTurn.thinking.get(id)
+                if ((!previous || previous.depth === depth) &&
+                    (previous || steeringTurn.thinking.size < ACTIVITY_MAX_ACTORS)) {
+                  const previousText = previous?.text ?? ''
+                  const limit = Math.min(ACTIVITY_MAX_THINKING,
+                    32 * 1024 - steeringTurn.thinkingChars + previousText.length)
+                  if (limit > 0) {
+                    const text = (previousText + chunk.chunk.slice(-limit)).slice(-limit)
+                    steeringTurn.thinkingChars += text.length - previousText.length
+                    steeringTurn.thinking.set(id, { text, depth,
+                      truncated: previous?.truncated || previousText.length + chunk.chunk.length > limit })
+                    steeringTurn.thinkingTimer ??= setTimeout(() => {
+                      steeringTurn.thinkingTimer = undefined
+                      refreshSteering(aiMessageId, steeringTurn)
+                    }, 60)
+                  }
+                }
+              }
+              return runConfig.handleStreamChunk?.(chunk)
+            } }),
+            steering,
+            ...(coordination ? { coordination } : {}),
+            ...(coordinationTaskId ? { coordinationTaskId } : {}),
             // P2-T7: thread the live run journal into the SDK run so tool
             // calls/results, spawns, and step boundaries are journaled for
             // crash-safe resume + `openbuff dash`/replay. Conditional spread:
@@ -982,6 +1222,8 @@ export const useSendMessage = ({
               ? { journalWriter: runJournal, journalReader: runJournal }
               : {}),
           })
+
+          finishSteeringTurn()
 
           // Accept an aborted run's preserved state while it still owns the send.
           // This serializes cancel-A/send-B and prevents continuation from forking
@@ -1039,6 +1281,7 @@ export const useSendMessage = ({
             },
           })
         } catch (error) {
+          finishSteeringTurn()
           if (isCurrentRunOwner() && !abortController.signal.aborted) {
             handleRunError({
               error,
@@ -1065,6 +1308,7 @@ export const useSendMessage = ({
             }
           }
         } finally {
+          finishSteeringTurn()
           updater.dispose()
           if (isCurrentRunOwner()) {
             // Unexpected early return: settle this owner without touching
@@ -1113,6 +1357,7 @@ export const useSendMessage = ({
       abortControllerRef,
       addActiveSubagent,
       agentId,
+      discardSteering,
       inputRef,
       isChainInProgressRef,
       isProcessingQueueRef,
@@ -1121,6 +1366,7 @@ export const useSendMessage = ({
       onBeforeMessageSend,
       onTimerEvent,
       prepareUserMessage,
+      refreshSteering,
       removeActiveSubagent,
       resumeQueue,
       scrollToLatest,
@@ -1138,5 +1384,10 @@ export const useSendMessage = ({
     clearMessages,
     retryRestore,
     cancelRestore,
+    getSteeringTurnId,
+    getDetachedTurns,
+    activityRevision,
+    canSteerRun,
+    steerRun,
   }
 }

@@ -21,6 +21,7 @@ const silentLogger = {
   error: () => {},
 }
 
+let fixtureDirectory: string
 let root: string
 
 function write(relative: string, content: string) {
@@ -30,8 +31,11 @@ function write(relative: string, content: string) {
 }
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'n08-instr-')))
-  fs.mkdirSync(path.join(root, '.git'))
+  fixtureDirectory = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'n08-instr-')),
+  )
+  root = path.join(fixtureDirectory, 'repo')
+  fs.mkdirSync(path.join(root, '.git'), { recursive: true })
   write('AGENTS.md', '# root agents\nUse bun.')
   write('CLAUDE.md', '# root claude\nPrefer DI.')
   write('pkg/AGENTS.md', '# pkg agents\nSee @docs/x.md for the API notes.')
@@ -40,7 +44,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  fs.rmSync(root, { recursive: true, force: true })
+  fs.rmSync(fixtureDirectory, { recursive: true, force: true })
 })
 
 describe('instruction files', () => {
@@ -161,10 +165,38 @@ describe('instruction files', () => {
 
   test('without a git root no ancestor directory is read', async () => {
     fs.rmSync(path.join(root, '.git'), { recursive: true })
+    // This case models a project outside any repository. Do not let a Git
+    // marker in an ambient directory (including the OS temp dir) redefine it.
+    const fixtureFs = {
+      ...fs.promises,
+      stat: new Proxy(fs.promises.stat, {
+        apply(stat, receiver, args) {
+          const [candidate] = args
+          if (
+            typeof candidate === 'string' &&
+            path.basename(candidate) === '.git'
+          ) {
+            const relative = path.relative(root, candidate)
+            if (
+              relative === '..' ||
+              relative.startsWith(`..${path.sep}`) ||
+              path.isAbsolute(relative)
+            ) {
+              return Promise.reject(
+                Object.assign(new Error('No Git marker outside the fixture'), {
+                  code: 'ENOENT',
+                }),
+              )
+            }
+          }
+          return Reflect.apply(stat, receiver, args)
+        },
+      }),
+    }
     const loaded = await loadInstructionFiles({
       projectRoot: path.join(root, 'pkg'),
       filePaths: ['AGENTS.md'],
-      fs: fs.promises,
+      fs: fixtureFs,
       logger: silentLogger,
     })
     expect(loaded.instructionFiles.map((record) => record.path)).toEqual([

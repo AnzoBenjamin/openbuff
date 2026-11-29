@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -10,6 +11,7 @@ import { CHATGPT_OAUTH_OPENAI_MODEL_ALLOWLIST } from '@codebuff/common/constants
 import { getConfigDir } from './credentials'
 import { getSystemProcessEnv } from './env'
 import { resolveModelsDevModelCapabilities } from './model-capability-catalog'
+import { isProviderCredentialRef, readProviderCredential } from './provider-credential-store'
 import {
   PROJECT_TRUST_ENV_VAR,
   canonicalProjectRoot,
@@ -132,6 +134,14 @@ const providerCompatibilitySchema = z
     includeUsage: z.boolean().optional(),
     /** Replay assistant reasoning on providers that require it. */
     reasoningReplay: z.enum(['required', 'none']).optional(),
+  })
+  .default(DEFAULT_PROVIDER_COMPATIBILITY)
+
+const openAICompatibleProviderCompatibilitySchema = providerCompatibilitySchema
+  .unwrap()
+  .extend({
+    /** Enable the session cache key on Chat; omit it on Responses only when false. */
+    promptCacheKey: z.boolean().optional(),
   })
   .default(DEFAULT_PROVIDER_COMPATIBILITY)
 
@@ -280,6 +290,44 @@ export function isLocalHttpUrl(value: string): boolean {
   )
 }
 
+const openAIApiSchema = z.enum(['chat-completions', 'responses'])
+export type OpenAIApi = z.infer<typeof openAIApiSchema>
+
+const providerRoutingIdSchema = z.string().min(1).max(1024).regex(/^[^\s\x00-\x1f\x7f]+$/)
+const providerAccountSchema = z.strictObject({
+  apiKeyEnv: envVarNameSchema.optional(),
+  secretRef: z.string().refine(isProviderCredentialRef, 'Invalid provider credential reference').optional(),
+  quotaGroup: providerRoutingIdSchema.optional(),
+}).refine(
+  ({ apiKeyEnv, secretRef }) => (apiKeyEnv === undefined) !== (secretRef === undefined),
+  'An account must specify exactly one of apiKeyEnv or secretRef',
+)
+const providerAccountsSchema = z.record(providerRoutingIdSchema, providerAccountSchema)
+const providerRouteTargetSchema = z.strictObject({
+  provider: providerRoutingIdSchema,
+  model: providerRoutingIdSchema.refine((model) => !model.startsWith('route:'), 'A route candidate must name a concrete model'),
+  api: openAIApiSchema.optional(),
+  account: providerRoutingIdSchema.optional(),
+})
+const namedProviderRoutesSchema = z.record(
+  providerRoutingIdSchema,
+  z.strictObject({ candidates: z.array(providerRouteTargetSchema).min(1).max(16) }),
+)
+
+export type ProviderRouteTarget = z.infer<typeof providerRouteTargetSchema>
+export type ProviderRouteCandidate = {
+  id: string
+  model: string
+  logicalModel: string
+  target?: ProviderRouteTarget
+  quotaKey?: string
+}
+
+function providerCanSendCredentials(provider: { apiKeyEnv?: string; accounts?: object; baseURL: string }): boolean {
+  return (!provider.apiKeyEnv && !Object.keys(provider.accounts ?? {}).length) ||
+    new URL(provider.baseURL).protocol === 'https:'
+}
+
 const openAICompatibleProviderSchema = z
   .object({
     type: z.literal('openai-compatible').default('openai-compatible'),
@@ -291,9 +339,14 @@ const openAICompatibleProviderSchema = z
         return protocol === 'https:' || protocol === 'http:'
       }, 'baseURL must use http or https'),
     apiKeyEnv: envVarNameSchema.optional(),
+    accounts: providerAccountsSchema.optional(),
     models: z.union([z.array(z.string().min(1)), modelMapSchema]),
     supportsStructuredOutputs: z.boolean().default(false),
-    compatibility: providerCompatibilitySchema,
+    /** Advertised protocols. Omission preserves legacy routing. */
+    apis: z.array(openAIApiSchema).min(1).optional(),
+    /** When omitted, prefer Chat Completions if advertised, or the first API. */
+    defaultApi: openAIApiSchema.optional(),
+    compatibility: openAICompatibleProviderCompatibilitySchema,
     /** @deprecated Unused for capability resolution. Use defaultCapabilities.context.windowTokens instead. */
     contextWindowTokens: positiveIntSchema.optional(),
     /** @deprecated Unused for capability resolution. Use modelCapabilities.<model>.context.windowTokens instead. */
@@ -307,20 +360,34 @@ const openAICompatibleProviderSchema = z
     /** Discovery settings for auto-fetching available models from the provider endpoint. */
     discovery: providerDiscoverySchema.optional(),
   })
-  .refine(
-    (provider) =>
-      !provider.apiKeyEnv || new URL(provider.baseURL).protocol === 'https:',
-    'Providers with apiKeyEnv must use https baseURL',
-  )
+  .refine(providerCanSendCredentials, 'Providers with apiKeyEnv or accounts must use https baseURL')
+  .refine((provider) => !provider.accounts || isAccountBaseUrl(provider.baseURL),
+    'Providers with accounts must use a baseURL without userinfo, query or fragment')
   .refine(
     (provider) =>
       new URL(provider.baseURL).protocol !== 'http:' ||
       isLocalHttpUrl(provider.baseURL),
     'http baseURL is only allowed for local providers',
   )
+  .refine(
+    (provider) =>
+      provider.defaultApi === undefined ||
+      provider.apis?.includes(provider.defaultApi) === true,
+    { path: ['defaultApi'], message: 'defaultApi must be declared in apis' },
+  )
+
+function isAccountBaseUrl(baseURL: string): boolean {
+  try {
+    const url = new URL(baseURL)
+    return !url.username && !url.password && !/[?#]/.test(baseURL)
+  } catch {
+    return false
+  }
+}
 
 const chatGptOAuthProviderSchema = z.object({
   type: z.literal('chatgpt-oauth'),
+  accounts: z.never().optional(),
   models: z.union([z.array(z.string().min(1)), modelMapSchema]),
   compatibility: providerCompatibilitySchema,
   /** @deprecated Unused for capability resolution. Use defaultCapabilities.context.windowTokens instead. */
@@ -366,6 +433,7 @@ const anthropicProviderSchema = z
       }, 'baseURL must use http or https')
       .default('https://api.anthropic.com'),
     apiKeyEnv: envVarNameSchema.optional(),
+    accounts: providerAccountsSchema.optional(),
     models: z.union([z.array(z.string().min(1)), modelMapSchema]),
     compatibility: anthropicCompatibilitySchema,
     /** @deprecated Unused for capability resolution. Use defaultCapabilities.context.windowTokens instead. */
@@ -379,11 +447,9 @@ const anthropicProviderSchema = z
     /** Per-model capability metadata keyed by requested or provider model id. */
     modelCapabilities: modelCapabilitiesByModelSchema.optional(),
   })
-  .refine(
-    (provider) =>
-      !provider.apiKeyEnv || new URL(provider.baseURL).protocol === 'https:',
-    'Providers with apiKeyEnv must use https baseURL',
-  )
+  .refine(providerCanSendCredentials, 'Providers with apiKeyEnv or accounts must use https baseURL')
+  .refine((provider) => !provider.accounts || isAccountBaseUrl(provider.baseURL),
+    'Providers with accounts must use a baseURL without userinfo, query or fragment')
   .refine(
     (provider) =>
       new URL(provider.baseURL).protocol !== 'http:' ||
@@ -498,6 +564,8 @@ export const providerConfigFileSchema = z
     includes: configFragmentPathsSchema,
     providers: z.record(z.string().min(1), providerSchema).optional(),
     provider: z.record(z.string().min(1), providerSchema).optional(),
+    /** Named, explicitly ordered routes selectable as route:<id>. */
+    routes: namedProviderRoutesSchema.optional(),
     /** Model used for any agent without an explicit entry in `agents`. */
     defaultModel: routableModelValueSchema.optional(),
     /** Optional reasoning effort for the default fallback model. */
@@ -669,6 +737,7 @@ export const providerConfigFileSchema = z
         ...(config.provider ?? {}),
         ...(config.providers ?? {}),
       },
+      ...(config.routes !== undefined && { routes: config.routes }),
       defaultModel,
       defaultReasoningEffort,
       ...(visionModel !== undefined && { visionModel }),
@@ -743,8 +812,14 @@ export type ResolvedProviderModel = {
   provider: ProviderConfig
   requestedModel: string
   providerModel: string
+  /** Selected advertised protocol; absent on legacy routes. */
+  openAIApi?: OpenAIApi
   apiKey: string | undefined
   compatibility: ProviderCompatibility
+  /** Named account selected by a structured route; never a credential value. */
+  account?: string
+  /** Environment key name for the selected credential, when applicable. */
+  credentialEnv?: string
 }
 
 export type ResolvedProviderModelMetadata = Omit<
@@ -756,6 +831,8 @@ export type LoadedProviderConfig = {
   config: ProviderConfigFile
   /** Host-only captured primary selection. JSON config parsing never sets this field. */
   runModel?: string
+  /** Effective project-only providers without authority to join a named route. */
+  untrustedRouteProviders?: string[]
   sourceFilePaths: string[]
   /**
    * ER-1 provenance metadata for the `readableRoots` trust gate:
@@ -798,6 +875,7 @@ export type LoadedProviderConfig = {
       visionModel?: string
       modes?: Record<string, string>
       agents?: Record<string, string>
+      named?: Record<string, string>
     }
     indexing?: string
     execution?: string
@@ -813,7 +891,33 @@ export type LoadedProviderConfig = {
   projectTrust?: ProjectTrustState
 }
 
-type ProviderConfigLoadResult = LoadedProviderConfig
+type ProviderRoutingDeclaration = {
+  filePath: string
+  via: readonly string[]
+  config: ProviderConfigFile
+  sourceFiles: NonNullable<LoadedProviderConfig['sourceFiles']>
+}
+
+type ProviderConfigLoadResult = LoadedProviderConfig & {
+  routingDeclarations?: ProviderRoutingDeclaration[]
+}
+
+/** Credential references only; never consult the environment or vault. */
+export function providerCredentialEnvironmentNames(
+  provider: {
+    readonly type: ProviderConfig['type']
+    readonly apiKeyEnv?: string
+    readonly accounts?: Readonly<Record<string, { readonly apiKeyEnv?: string }>>
+  },
+): string[] {
+  if (provider.type === 'chatgpt-oauth') return []
+  return [
+    ...(provider.apiKeyEnv ? [provider.apiKeyEnv] : []),
+    ...Object.values(provider.accounts ?? {}).flatMap((account) =>
+      account.apiKeyEnv ? [account.apiKeyEnv] : [],
+    ),
+  ]
+}
 
 /** Explicit sync read port for a per-run configuration capture. */
 export interface ConfigReadFs {
@@ -963,6 +1067,11 @@ function getSourceFilesFromRawConfig(
     sourceFiles.providers![providerId] = resolvedConfigPath
   }
 
+  if (rawConfig?.routes !== undefined) {
+    sourceFiles.routes!.named = Object.fromEntries(
+      Object.keys(rawConfig.routes).map((id) => [id, resolvedConfigPath]),
+    )
+  }
   if (
     rawConfig?.defaultModel !== undefined ||
     rawConfig?.defaultReasoningEffort !== undefined
@@ -1018,6 +1127,9 @@ function mergeSourceFiles(
       ...override.providers,
     },
     routes: {
+      ...(base.routes?.named || override.routes?.named
+        ? { named: { ...base.routes?.named, ...override.routes?.named } }
+        : {}),
       defaultModel: override.routes?.defaultModel ?? base.routes?.defaultModel,
       visionModel: override.routes?.visionModel ?? base.routes?.visionModel,
       modes: {
@@ -1044,8 +1156,8 @@ function readProviderConfigFile(
 ): ProviderConfigLoadResult {
   const resolvedConfigPath = reader
     ? reader.realpath(configPath)
-    : path.resolve(configPath)
-  if (reader && !path.isAbsolute(resolvedConfigPath))
+    : fs.realpathSync(configPath)
+  if (!path.isAbsolute(resolvedConfigPath))
     throw new Error('Config realpath must be absolute')
   const cached = state.cache.get(resolvedConfigPath)
   if (cached) return cached
@@ -1099,6 +1211,7 @@ function readProviderConfigFile(
       approvalMode: undefined,
     }
     const sourceFilePaths: string[] = []
+    const routingDeclarations: ProviderRoutingDeclaration[] = []
     const terminalTimeoutDeclarations: NonNullable<
       LoadedProviderConfig['terminalTimeoutDeclarations']
     > = []
@@ -1120,12 +1233,16 @@ function readProviderConfigFile(
         loadedFragment.sourceFiles?.indexing !== undefined,
       )
       sourceFilePaths.push(...loadedFragment.sourceFilePaths)
+      routingDeclarations.push(...(loadedFragment.routingDeclarations ?? []).map((declaration) => ({
+        ...declaration,
+        via: [resolvedConfigPath, ...declaration.via],
+      })))
       terminalTimeoutDeclarations.push(
         ...(loadedFragment.terminalTimeoutDeclarations ?? []).map(
           (declaration) => ({
             ...declaration,
             via: [
-              reader ? resolvedConfigPath : fs.realpathSync(resolvedConfigPath),
+              resolvedConfigPath,
               ...(declaration.via ?? []),
             ],
           }),
@@ -1181,16 +1298,21 @@ function readProviderConfigFile(
       resolvedConfigPath,
     )
     sourceFiles = mergeSourceFiles(sourceFiles, currentSourceFiles)
+    routingDeclarations.push({
+      filePath: resolvedConfigPath,
+      via: [],
+      config: parseResult.data,
+      sourceFiles: currentSourceFiles,
+    })
 
     if (parseResult.data.terminalTimeoutPolicy !== undefined)
       terminalTimeoutDeclarations.push({
-        filePath: reader
-          ? resolvedConfigPath
-          : fs.realpathSync(resolvedConfigPath),
+        filePath: resolvedConfigPath,
         policy: parseResult.data.terminalTimeoutPolicy,
       })
     const result = {
       config,
+      routingDeclarations,
       terminalTimeoutDeclarations,
       sourceFilePaths: Array.from(
         new Set([...sourceFilePaths, resolvedConfigPath]),
@@ -1257,6 +1379,9 @@ function mergeProviderConfigs(
       ...base.providers,
       ...override.providers,
     },
+    ...(base.routes !== undefined || override.routes !== undefined
+      ? { routes: { ...base.routes, ...override.routes } }
+      : {}),
     defaultModel: override.defaultModel ?? base.defaultModel,
     defaultReasoningEffort:
       override.defaultReasoningEffort ?? base.defaultReasoningEffort,
@@ -1375,11 +1500,13 @@ export function restrictUntrustedProjectFragment(params: {
       })
       continue
     }
-    if (provider.apiKeyEnv) {
+    if (provider.apiKeyEnv || Object.keys(provider.accounts ?? {}).length > 0) {
       gated.push({
         kind: 'provider',
         filePath: origin(providerId),
-        summary: `add provider "${providerId}" that sends ${provider.apiKeyEnv} to ${provider.baseURL}`,
+        summary: provider.apiKeyEnv
+          ? `add provider "${providerId}" that sends ${provider.apiKeyEnv} to ${provider.baseURL}`
+          : `add provider "${providerId}" using configured credential accounts`,
       })
       continue
     }
@@ -1493,25 +1620,24 @@ export function restrictUntrustedProjectRoutes(params: {
   gated: ProjectTrustGatedItem[]
 }): ProviderConfigFile {
   const { base, merged, trustedProviderIds, sourceFiles, gated } = params
-  // Effective providers first (real resolution order), then withheld ones.
+  // Withheld providers are considered only for attribution, not for matching
+  // a route already served by the effective providers.
   const candidates: ProviderConfigFile['providers'] = { ...merged.providers }
   for (const [providerId, provider] of Object.entries(
     params.declaredProjectProviders ?? {},
   ))
     if (!(providerId in candidates)) candidates[providerId] = provider
-  // Kept only when the model resolves to a provider the user configured. A
-  // route that names a withheld or unknown provider is withheld too.
+  // Use the same literal-first, declared-API resolution as the request path.
   const untrustedTarget = (
     model: string | undefined,
   ): string | null | undefined => {
     if (!model) return undefined
-    for (const [providerId, provider] of Object.entries(candidates))
-      if (getModelMapping(providerId, model, provider) !== undefined)
-        return trustedProviderIds.has(providerId) &&
-          providerId in merged.providers
-          ? undefined
-          : providerId
-    return null
+    const target = findConfiguredModelMapping(model, merged.providers)
+    if (target)
+      return trustedProviderIds.has(target.providerId)
+        ? undefined
+        : target.providerId
+    return findConfiguredModelMapping(model, candidates)?.providerId ?? null
   }
   const routeGate = (
     label: string,
@@ -1604,11 +1730,137 @@ type ScopedFragment = {
   userScope: boolean
 }
 
+function isNamedRouteRef(model: string | undefined): model is `route:${string}` {
+  return model?.startsWith('route:') ?? false
+}
+
+function routeAuthorityFiles(
+  fragments: readonly ScopedFragment[],
+  isUserDeclaration: (filePath: string) => boolean,
+): string[] {
+  return fragments.flatMap(({ parsed, userScope }) =>
+    (parsed.routingDeclarations ?? []).flatMap(({ filePath, via, config }) => {
+      const paths = [...via, filePath]
+      if ((!userScope || !paths.every(isUserDeclaration)) && (
+        Object.keys(config.providers).length > 0 || config.routes !== undefined ||
+        [config.defaultModel, config.visionModel, config.indexing.semantic.model,
+          ...Object.values(config.modes), ...Object.values(config.agents ?? {}),
+          ...(config.failoverModels ?? [])].some(isNamedRouteRef)
+      )) return paths
+      return []
+    }),
+  )
+}
+
+/** Filter declarations before merge so a withheld include cannot erase an earlier provider or route. */
+function filterRoutingDeclarations(params: {
+  current: ProviderConfigFile
+  fragment: ScopedFragment
+  projectTrusted: boolean
+  isUserDeclaration: (filePath: string) => boolean
+  isTrustedPath: (filePath: string) => boolean
+  allowLegacyEnvIncludes?: boolean
+  untrustedRouteProviders: Set<string>
+  diagnostics: NonNullable<LoadedProviderConfig['diagnostics']>
+  gated: ProjectTrustGatedItem[]
+}): ProviderConfigLoadResult {
+  const { current, fragment, gated, untrustedRouteProviders } = params
+  const declarations = fragment.parsed.routingDeclarations
+  if (!declarations) return fragment.parsed
+  let config = { ...emptyProviderConfig(), approvalMode: undefined } as ProviderConfigFile
+  let effective = current
+  let sourceFiles: NonNullable<LoadedProviderConfig['sourceFiles']> = {}
+  for (const { filePath, via, config: declaration, sourceFiles: declaredSources } of declarations) {
+    const paths = [...via, filePath]
+    const trustedOrigins = paths.every(params.isTrustedPath)
+    const userOwned = fragment.userScope && paths.every(params.isUserDeclaration)
+    const routeAuthority = trustedOrigins && (userOwned || params.projectTrusted)
+    const providers: ProviderConfigFile['providers'] = Object.create(null)
+    const providerSources: Record<string, string> = Object.create(null)
+    for (const [id, provider] of Object.entries(declaration.providers)) {
+      const legacyEnv = provider.type !== 'chatgpt-oauth' && Boolean(provider.apiKeyEnv)
+      const accounts = provider.type !== 'chatgpt-oauth' && Object.keys(provider.accounts ?? {}).length > 0
+      if (!trustedOrigins && (legacyEnv || accounts)) {
+        const keyEnv = provider.apiKeyEnv
+        params.diagnostics.push({ filePath, message: `Untrusted ancestor ${accounts ? 'accounts' : 'apiKeyEnv'} provider excluded: ${id}${keyEnv ? ` (${keyEnv})` : ''}. Only trust ancestors you control with OPENBUFF_TRUST_ANCESTOR_CONFIG=1.` })
+        continue
+      }
+      const redefines = Object.hasOwn(effective.providers, id) &&
+        (Object.hasOwn(current.providers, id) || !untrustedRouteProviders.has(id))
+      const legacyInclude = legacyEnv && !accounts && !redefines && fragment.userScope && params.allowLegacyEnvIncludes
+      if (!routeAuthority && !legacyInclude && (redefines || legacyEnv || accounts || provider.type === 'chatgpt-oauth')) {
+        gated.push({ kind: 'provider', filePath, summary: redefines
+          ? `redefine provider "${id}" (${providerEndpoint(provider)})`
+          : `add provider "${id}" using configured credentials` })
+        continue
+      }
+      if (routeAuthority) untrustedRouteProviders.delete(id)
+      else untrustedRouteProviders.add(id)
+      providers[id] = provider
+      providerSources[id] = filePath
+    }
+
+    const safe = { ...declaration, providers }
+    const sources = { ...declaredSources, providers: providerSources, routes: {
+      ...declaredSources.routes,
+      modes: { ...declaredSources.routes?.modes },
+      agents: { ...declaredSources.routes?.agents },
+    } }
+    const namedGate = (label: string, proposed: string | undefined, previous: string | undefined) => {
+      if (routeAuthority || (!isNamedRouteRef(proposed) && !isNamedRouteRef(previous))) return false
+      gated.push({ kind: 'route', filePath, summary: `change ${label} to or from a named provider route` })
+      return true
+    }
+    if (!routeAuthority) {
+      for (const id of Object.keys(safe.routes ?? {}))
+        gated.push({ kind: 'route', filePath, summary: `define named provider route "route:${id}"` })
+      delete safe.routes
+      delete sources.routes.named
+      if (sources.routes.defaultModel && namedGate('defaultModel', safe.defaultModel, effective.defaultModel)) {
+        safe.defaultModel = safe.defaultReasoningEffort = undefined
+        delete sources.routes.defaultModel
+      }
+      if (sources.routes.visionModel && namedGate('visionModel', safe.visionModel, effective.visionModel)) {
+        safe.visionModel = safe.visionReasoningEffort = undefined
+        delete sources.routes.visionModel
+      }
+      safe.modes = { ...safe.modes }
+      safe.modeReasoningEfforts = { ...safe.modeReasoningEfforts }
+      for (const mode of providerModeNames) {
+        if (!sources.routes.modes[mode] || !namedGate(`mode "${mode}"`, safe.modes[mode], effective.modes[mode])) continue
+        delete safe.modes[mode]
+        delete (safe.modeReasoningEfforts as Record<string, OpenbuffReasoningEffort>)[mode]
+        delete sources.routes.modes[mode]
+      }
+      safe.agents = { ...safe.agents }
+      safe.agentReasoningEfforts = { ...safe.agentReasoningEfforts }
+      for (const id of Object.keys(sources.routes.agents)) {
+        if (!namedGate(`agent "${id}"`, safe.agents[id], effective.agents?.[id])) continue
+        delete safe.agents[id]
+        delete safe.agentReasoningEfforts[id]
+        delete sources.routes.agents[id]
+      }
+      if (safe.failoverModels && namedGate('failoverModels', safe.failoverModels.find(isNamedRouteRef), effective.failoverModels?.find(isNamedRouteRef)))
+        safe.failoverModels = undefined
+      if (sources.indexing && namedGate('semantic indexing', safe.indexing.semantic.model, effective.indexing.semantic.model))
+        safe.indexing = { ...safe.indexing, semantic: effective.indexing.semantic }
+    }
+    const hasIndexing = declaredSources.indexing !== undefined
+    config = mergeProviderConfigs(config, safe, hasIndexing)
+    effective = mergeProviderConfigs(effective, safe, hasIndexing)
+    sourceFiles = mergeSourceFiles(sourceFiles, sources)
+  }
+  return { ...fragment.parsed, config, sourceFiles }
+}
+
 /** Shared fold for both loaders: merge in order, gating project scope unless trusted. */
 function mergeScopedFragments(
   fragments: readonly ScopedFragment[],
   projectTrusted: boolean,
   isUserTimeoutDeclaration: (filePath: string) => boolean,
+  isTrustedPath: (filePath: string) => boolean,
+  diagnostics: NonNullable<LoadedProviderConfig['diagnostics']>,
+  allowLegacyEnvIncludes?: boolean,
 ) {
   let config = emptyProviderConfig()
   let base: ProviderConfigFile | undefined
@@ -1622,7 +1874,14 @@ function mergeScopedFragments(
   let baseSourceFiles = sourceFiles
   const gated: ProjectTrustGatedItem[] = []
   const declaredProjectProviders: ProviderConfigFile['providers'] = {}
-  for (const fragment of fragments) {
+  const untrustedRouteProviders = new Set<string>()
+  let baseUntrustedRouteProviders = new Set<string>()
+  for (const selected of fragments) {
+    const fragment = { ...selected, parsed: filterRoutingDeclarations({
+      fragment: selected, current: config, projectTrusted,
+      isUserDeclaration: isUserTimeoutDeclaration, isTrustedPath,
+      diagnostics, gated, untrustedRouteProviders, allowLegacyEnvIncludes,
+    }) }
     const hasIndexingOverride =
       fragment.parsed.sourceFiles?.indexing !== undefined
     let fragmentConfig = fragment.parsed.config
@@ -1630,8 +1889,9 @@ function mergeScopedFragments(
       if (base === undefined) {
         base = config
         baseSourceFiles = sourceFiles
+        baseUntrustedRouteProviders = new Set(untrustedRouteProviders)
       }
-      Object.assign(declaredProjectProviders, fragment.parsed.config.providers)
+      Object.assign(declaredProjectProviders, selected.parsed.config.providers)
       const restricted = restrictUntrustedProjectFragment({
         current: config,
         fragment: fragment.parsed,
@@ -1686,7 +1946,7 @@ function mergeScopedFragments(
     const routed = restrictUntrustedProjectRoutes({
       base,
       merged: config,
-      trustedProviderIds: new Set(Object.keys(base.providers)),
+      trustedProviderIds: new Set(Object.keys(base.providers).filter((id) => !baseUntrustedRouteProviders.has(id))),
       declaredProjectProviders,
       sourceFiles,
       fallbackPath: firstProject,
@@ -1725,6 +1985,7 @@ function mergeScopedFragments(
     readableRootsSources,
     sandboxAllowPathsSources,
     gated,
+    untrustedRouteProviders: [...untrustedRouteProviders],
     hasProjectScope: base !== undefined,
   }
 }
@@ -1779,6 +2040,8 @@ export function loadProviderConfigForHost(params: {
     isUserScope: (selectedPath: string) => boolean
     /** Canonical user-owned/exact-selected paths for individual timeout declarations. */
     isUserTimeoutDeclaration?: (filePath: string) => boolean
+    /** Legacy env-only includes may retain an explicit ancestor-origin opt-in. */
+    allowLegacyEnvIncludes?: boolean
     /** Host decision (SDK option, CLI flag, env opt-in); undefined consults the store. */
     explicit?: ProjectTrustDecision
     /** Directory holding project-trust.json; undefined means no stored decisions. */
@@ -1805,30 +2068,9 @@ export function loadProviderConfigForHost(params: {
         `Selected provider config is not a file: ${selected.path}`,
       )
     const parsed = readProviderConfigFile(selected.path, state, params.reader)
-    // Trust every declaring fragment, including an include outside a trusted base.
-    const fragment = {
-      ...parsed,
-      config: { ...parsed.config, providers: { ...parsed.config.providers } },
-    }
-    for (const [providerId, provider] of Object.entries(
-      fragment.config.providers,
-    )) {
-      const origin = parsed.sourceFiles?.providers?.[providerId]
-      if (
-        'apiKeyEnv' in provider &&
-        provider.apiKeyEnv &&
-        (!origin || !params.isTrustedPath(origin))
-      ) {
-        delete fragment.config.providers[providerId]
-        diagnostics.push({
-          filePath: origin ?? selected.path,
-          message: `Untrusted apiKeyEnv provider excluded: ${providerId}`,
-        })
-      }
-    }
     fragments.push({
       selectedPath: selected.path,
-      parsed: fragment,
+      parsed,
       userScope: params.projectTrust.isUserScope(selected.path),
     })
   }
@@ -1862,6 +2104,7 @@ export function loadProviderConfigForHost(params: {
       ...fragments
         .filter((f) => !f.userScope)
         .flatMap((f) => f.parsed.sourceFilePaths),
+      ...routeAuthorityFiles(fragments, isUserTimeoutDeclaration),
       ...timeoutProjectFiles,
       ...extraFiles,
     ],
@@ -1888,9 +2131,13 @@ export function loadProviderConfigForHost(params: {
     fragments,
     trust.status === 'trusted',
     isUserTimeoutDeclaration,
+    params.isTrustedPath,
+    diagnostics,
+    params.projectTrust.allowLegacyEnvIncludes,
   )
   return {
     config: merged.config,
+    ...(merged.untrustedRouteProviders.length > 0 && { untrustedRouteProviders: merged.untrustedRouteProviders }),
     sourceFilePaths: merged.sourceFilePaths,
     sourceFiles: merged.sourceFiles,
     readableRootsSources: merged.readableRootsSources,
@@ -1904,17 +2151,20 @@ function getOpenbuffConfigDirs(): string[] {
   return [getConfigDir()]
 }
 
-function getDefaultProviderConfigPaths(): string[] {
+function getDefaultProviderConfigPaths(cwd: string, configDirs: readonly string[], env: NodeJS.ProcessEnv): string[] {
   return [
-    ...getOpenbuffConfigDirs().flatMap((configDir) => [
+    ...configDirs.flatMap((configDir) => [
       path.join(configDir, GLOBAL_PROVIDER_CONFIG_FILE_NAME),
       path.join(configDir, PROVIDER_CONFIG_FILE_NAME),
     ]),
-    ...getAncestorProviderConfigPaths(process.cwd()),
+    ...getAncestorProviderConfigPaths(cwd, env),
   ]
 }
 
-export function getAncestorProviderConfigPaths(startDir: string): string[] {
+export function getAncestorProviderConfigPaths(
+  startDir: string,
+  env = getSystemProcessEnv(),
+): string[] {
   const paths: string[] = []
   let currentDir = path.resolve(startDir)
 
@@ -1925,7 +2175,7 @@ export function getAncestorProviderConfigPaths(startDir: string): string[] {
   // root, which is always below home, so this bound preserves real use cases
   // while closing the unbounded-to-filesystem-root walk.
   const home = os.homedir()
-  const trustAncestorConfig = isAncestorTrustEnabled()
+  const trustAncestorConfig = env[OPENBUFF_TRUST_ANCESTOR_CONFIG_ENV_VAR] === '1'
   const depthCeiling = trustAncestorConfig
     ? Number.MAX_SAFE_INTEGER
     : MAX_ANCESTOR_SCAN_DEPTH
@@ -1980,40 +2230,6 @@ export function isTrustedProviderConfigPath(
     (trustedRoot) =>
       resolved === trustedRoot || resolved.startsWith(trustedRoot + path.sep),
   )
-}
-
-/**
- * Fail-closed strip for untrusted ancestor fragments (M1-T3): remove every
- * provider that declares a truthy `apiKeyEnv` from the FRAGMENT's providers
- * before it reaches mergeProviderConfigs. Only apiKeyEnv providers are
- * removed — routes/models for trusted providers in the same fragment still
- * merge — because a provider sourced from a config outside the project can
- * route requests to attacker-controlled endpoints and exfiltrate the
- * env-var secret. Returns the stripped provider ids and their env-var names
- * for the diagnostic. Safe to mutate the fragment: readProviderConfigFile
- * returns a freshly parsed result (its per-call cache is not shared across
- * load invocations).
- */
-function stripApiKeyEnvProvidersFromFragment(
-  fragment: ProviderConfigLoadResult,
-): { ids: string[]; envVarNames: string[] } {
-  const providers = fragment.config.providers
-  if (!providers) return { ids: [], envVarNames: [] }
-  const ids: string[] = []
-  const envVarNames: string[] = []
-  for (const [providerId, provider] of Object.entries(providers)) {
-    if (
-      provider &&
-      typeof provider === 'object' &&
-      'apiKeyEnv' in provider &&
-      provider.apiKeyEnv
-    ) {
-      delete providers[providerId]
-      ids.push(providerId)
-      envVarNames.push(String(provider.apiKeyEnv))
-    }
-  }
-  return { ids, envVarNames }
 }
 
 /**
@@ -2098,18 +2314,14 @@ function collectProviderConfigDependencyPaths(
     seen: Set<string>
   } = { stack: new Set(), paths: [], seen: new Set() },
 ): string[] {
-  const resolvedConfigPath = path.resolve(configPath)
-  addProviderConfigDependencyPath(state.paths, state.seen, resolvedConfigPath)
+  const lexicalPath = path.resolve(configPath)
+  addProviderConfigDependencyPath(state.paths, state.seen, lexicalPath)
 
-  if (
-    state.stack.has(resolvedConfigPath) ||
-    !fs.existsSync(resolvedConfigPath)
-  ) {
-    return state.paths
-  }
-
+  let resolvedConfigPath: string
   let rawConfig: any
   try {
+    resolvedConfigPath = fs.realpathSync(lexicalPath)
+    if (state.stack.has(resolvedConfigPath)) return state.paths
     rawConfig = JSON.parse(fs.readFileSync(resolvedConfigPath, 'utf8'))
   } catch {
     return state.paths
@@ -2202,7 +2414,9 @@ function resolveProviderConfigDependencyPaths(
 function buildProviderConfigCacheKey(
   configPaths: string[],
   explicitConfigPath: string | undefined,
-  env: NodeJS.ProcessEnv = getSystemProcessEnv(),
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+  configDirs: readonly string[],
 ): string {
   // The ancestor-trust opt-in changes whether apiKeyEnv providers are
   // stripped from untrusted ancestor fragments, so it must be part of the
@@ -2210,18 +2424,16 @@ function buildProviderConfigCacheKey(
   // can bypass the fail-closed gate.
   const parts: string[] = [
     `trustAncestorConfig=${
-      getSystemProcessEnv().OPENBUFF_TRUST_ANCESTOR_CONFIG ?? ''
+      env[OPENBUFF_TRUST_ANCESTOR_CONFIG_ENV_VAR] ?? ''
     }`,
     // N02: the project trust decision changes which project fragments apply.
-    `cwd=${process.cwd()}`,
+    `cwd=${cwd}`,
     `trustProjectConfig=${env[PROJECT_TRUST_ENV_VAR] ?? ''}`,
     `trustOverride=${describeProjectTrustOverride()}`,
   ]
   for (const trustPath of [
-    ...getOpenbuffConfigDirs().map((configDir) =>
-      getProjectTrustStorePath(configDir),
-    ),
-    ...projectTrustExtraFiles(process.cwd()),
+    ...configDirs.map((configDir) => getProjectTrustStorePath(configDir)),
+    ...projectTrustExtraFiles(cwd),
   ]) {
     try {
       const stat = fs.statSync(trustPath)
@@ -2242,7 +2454,7 @@ function buildProviderConfigCacheKey(
     let mtime: string
     try {
       const stat = fs.statSync(dependencyPath)
-      mtime = `${stat.mtimeMs}:${stat.size}`
+      mtime = `${fs.realpathSync(dependencyPath)}:${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`
     } catch {
       mtime = 'missing'
     }
@@ -2261,19 +2473,27 @@ export function clearProviderConfigCacheForTest(): void {
 }
 
 export function loadProviderConfigSync(
-  params: { env?: NodeJS.ProcessEnv } = {},
+  params: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
 ): LoadedProviderConfig {
   const env = params.env ?? getSystemProcessEnv()
-  const explicitConfigPath = env[PROVIDER_CONFIG_ENV_VAR]
+  const cwd = path.resolve(params.cwd ?? process.cwd())
+  const configDir = params.cwd !== undefined || env.OPENBUFF_CONFIG_DIR || env.XDG_CONFIG_HOME || env.APPDATA
+    ? getConfigDir({ OPENBUFF_CONFIG_DIR: env.OPENBUFF_CONFIG_DIR, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, APPDATA: env.APPDATA })
+    : getConfigDir()
+  const configDirs = [path.resolve(cwd, configDir)]
+  const selection = env[PROVIDER_CONFIG_ENV_VAR]
+  const explicitConfigPath = selection ? path.resolve(cwd, selection) : undefined
   const configPaths = explicitConfigPath
     ? [explicitConfigPath]
-    : getDefaultProviderConfigPaths()
+    : getDefaultProviderConfigPaths(cwd, configDirs, env)
 
   // Fast path: return the memoized config if no underlying file changed.
   const cacheKey = buildProviderConfigCacheKey(
     configPaths,
     explicitConfigPath,
     env,
+    cwd,
+    configDirs,
   )
   if (providerConfigCache && providerConfigCache.key === cacheKey) {
     return providerConfigCache.config
@@ -2281,9 +2501,6 @@ export function loadProviderConfigSync(
 
   const diagnostics: NonNullable<LoadedProviderConfig['diagnostics']> = []
   const fragments: ScopedFragment[] = []
-  const configDirs = getOpenbuffConfigDirs().map((configDir) =>
-    path.resolve(configDir),
-  )
   const explicitTimeoutPath = explicitConfigPath
     ? canonicalProjectRoot(path.resolve(explicitConfigPath))
     : undefined
@@ -2312,35 +2529,6 @@ export function loadProviderConfigSync(
 
     try {
       const parsedConfig = readProviderConfigFile(configPath)
-      // Fail-closed trust gate (M1-T3): an apiKeyEnv provider declared by a
-      // config outside the project (an ancestor directory above cwd) can
-      // route requests to attacker-controlled endpoints and exfiltrate
-      // env-var secrets. Strip such providers from the FRAGMENT before the
-      // merge (stripping after the merge could not attribute providers to
-      // files) unless the user opted in via OPENBUFF_TRUST_ANCESTOR_CONFIG=1.
-      // Project configs additionally pass the N02 project trust gate in
-      // mergeScopedFragments; global config-dir configs and the explicit
-      // OPENBUFF_PROVIDER_CONFIG override are always trusted.
-      if (
-        !isTrustedProviderConfigPath(configPath, {
-          projectRoot: process.cwd(),
-          explicitConfigPath,
-        }) &&
-        !isAncestorTrustEnabled()
-      ) {
-        const stripped = stripApiKeyEnvProvidersFromFragment(parsedConfig)
-        if (stripped.ids.length > 0) {
-          diagnostics.push({
-            filePath: configPath,
-            message:
-              `apiKeyEnv provider(s) ${stripped.ids.join(', ')} ` +
-              `(apiKeyEnv: ${stripped.envVarNames.join(', ')}) ignored: ` +
-              `providers from configs outside the project can route requests ` +
-              `to untrusted endpoints and exfiltrate env-var secrets. ` +
-              `Set OPENBUFF_TRUST_ANCESTOR_CONFIG=1 to trust this config.`,
-          })
-        }
-      }
       // ER-1 provenance: every fragment already attributes its own
       // `readableRoots` entries to the exact file that declared them, and
       // mergeScopedFragments folds those maps with no fallback to
@@ -2362,8 +2550,11 @@ export function loadProviderConfigSync(
     }
   }
 
-  const projectRoot = canonicalProjectRoot(process.cwd())
+  const projectRoot = canonicalProjectRoot(cwd)
   const trustEnv = env[PROJECT_TRUST_ENV_VAR]
+  const ancestorTrusted = env[OPENBUFF_TRUST_ANCESTOR_CONFIG_ENV_VAR] === '1'
+  const isTrustedDeclaration = (filePath: string) => ancestorTrusted ||
+    isUserTimeoutDeclaration(filePath) || filePath === projectRoot || filePath.startsWith(projectRoot + path.sep)
   const trust = resolveLoadProjectTrust({
     projectRoot,
     files: [
@@ -2377,6 +2568,7 @@ export function loadProviderConfigSync(
           ),
         ),
       ),
+      ...routeAuthorityFiles(fragments, isUserTimeoutDeclaration),
       ...projectTrustExtraFiles(projectRoot).filter((filePath) =>
         fs.existsSync(filePath),
       ),
@@ -2389,7 +2581,7 @@ export function loadProviderConfigSync(
       }
     },
     explicit:
-      getProjectTrustOverride(projectRoot) ??
+      getProjectTrustOverride(projectRoot, { rootGrantOnly: true }) ??
       (trustEnv === '1' ? 'trusted' : undefined),
     readStore: () => readProjectTrustStoreSync(configDirs[0]!),
   })
@@ -2397,6 +2589,9 @@ export function loadProviderConfigSync(
     fragments,
     trust.status === 'trusted',
     isUserTimeoutDeclaration,
+    isTrustedDeclaration,
+    diagnostics,
+    ancestorTrusted,
   )
   const {
     config,
@@ -2406,7 +2601,7 @@ export function loadProviderConfigSync(
     sandboxAllowPathsSources,
   } = merged
 
-  warnIfAncestorConfigHasApiKeyEnv(config, sourceFiles, process.cwd())
+  warnIfAncestorConfigHasApiKeyEnv(config, sourceFiles, cwd)
 
   if (!hasLoggedConfigPaths) {
     hasLoggedConfigPaths = true
@@ -2419,8 +2614,13 @@ export function loadProviderConfigSync(
 
   const result: LoadedProviderConfig = {
     config,
+    ...(merged.untrustedRouteProviders.length > 0 && { untrustedRouteProviders: merged.untrustedRouteProviders }),
     sourceFilePaths,
-    sourceFiles,
+    // Keep the compatibility view's selected alias for display. Strict host
+    // capture uses the canonical declaration and has already checked trust.
+    sourceFiles: explicitConfigPath && sourceFiles?.execution && sourceFiles.execution === explicitTimeoutPath
+      ? { ...sourceFiles, execution: explicitConfigPath }
+      : sourceFiles,
     readableRootsSources,
     sandboxAllowPathsSources,
     diagnostics,
@@ -2432,39 +2632,198 @@ export function loadProviderConfigSync(
 
 let hasLoggedConfigPaths = false
 
+type ModelMapping = {
+  /** Configured route ID, without any API selector. */
+  model: string
+  providerModel: string
+  openAIApi?: OpenAIApi
+}
+
+function getLiteralModelMapping(
+  providerId: string,
+  model: string,
+  provider: ProviderConfig,
+): ModelMapping | undefined {
+  const modelWithoutProviderPrefix = model.startsWith(`${providerId}/`)
+    ? model.slice(providerId.length + 1)
+    : undefined
+  const lookup = (id: string) => {
+    if (Array.isArray(provider.models)) {
+      return provider.models.includes(id) ? id : undefined
+    }
+    return Object.hasOwn(provider.models, id) ? provider.models[id] : undefined
+  }
+  const providerModel =
+    lookup(model) ??
+    (modelWithoutProviderPrefix === undefined
+      ? undefined
+      : lookup(modelWithoutProviderPrefix))
+  if (providerModel === undefined) return undefined
+
+  const apis = provider.type === 'openai-compatible' ? provider.apis : undefined
+  const openAIApi =
+    provider.type === 'openai-compatible' && apis
+      ? provider.defaultApi ??
+        (apis.includes('chat-completions') ? 'chat-completions' : apis[0])
+      : undefined
+  return { model, providerModel, openAIApi }
+}
+
+function getSelectedModelMapping(
+  providerId: string,
+  requestedModel: string,
+  provider: ProviderConfig,
+): ModelMapping | undefined {
+  if (
+    provider.type !== 'openai-compatible' ||
+    !provider.apis ||
+    !requestedModel.startsWith(`${providerId}/`)
+  ) return undefined
+  const separator = requestedModel.lastIndexOf('#')
+  if (separator <= providerId.length + 1) return undefined
+  const api = openAIApiSchema.safeParse(requestedModel.slice(separator + 1))
+  if (!api.success || !provider.apis.includes(api.data)) return undefined
+  const mapping = getLiteralModelMapping(
+    providerId,
+    requestedModel.slice(0, separator),
+    provider,
+  )
+  return mapping && { ...mapping, openAIApi: api.data }
+}
+
 function getModelMapping(
   providerId: string,
   requestedModel: string,
   provider: ProviderConfig,
-): string | undefined {
-  const modelWithoutProviderPrefix = requestedModel.startsWith(`${providerId}/`)
-    ? requestedModel.slice(providerId.length + 1)
-    : undefined
+): ModelMapping | undefined {
+  return getLiteralModelMapping(providerId, requestedModel, provider) ??
+    getSelectedModelMapping(providerId, requestedModel, provider)
+}
 
-  if (Array.isArray(provider.models)) {
-    if (provider.models.includes(requestedModel)) {
-      return requestedModel
-    }
+function findConfiguredModelMapping(
+  model: string,
+  providers: ProviderConfigFile['providers'],
+) {
+  let qualified: { providerId: string; provider: ProviderConfig } | undefined
+  for (const [providerId, provider] of Object.entries(providers)) {
+    const literal = getLiteralModelMapping(providerId, model, provider)
+    if (literal) return { providerId, provider, ...literal }
+    // A selector binds to the named provider, never another provider's alias.
     if (
-      modelWithoutProviderPrefix !== undefined &&
-      provider.models.includes(modelWithoutProviderPrefix)
-    ) {
-      return modelWithoutProviderPrefix
+      providerId.length > (qualified?.providerId.length ?? 0) &&
+      model.startsWith(`${providerId}/`)
+    ) qualified = { providerId, provider }
+  }
+  if (!qualified) return undefined
+  const selected = getSelectedModelMapping(qualified.providerId, model, qualified.provider)
+  return selected && { ...qualified, ...selected }
+}
+
+type ConfiguredModelMapping = ModelMapping & {
+  providerId: string
+  provider: ProviderConfig
+  account?: string
+}
+
+function providerRoutingError(
+  message: string,
+  code: 'provider_configuration' | 'provider_candidate_unavailable' = 'provider_configuration',
+  cause?: unknown,
+) {
+  return Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code })
+}
+
+function findStructuredModelMapping(
+  target: ProviderRouteTarget,
+  loadedConfig: LoadedProviderConfig,
+): ConfiguredModelMapping {
+  if (!providerRouteTargetSchema.safeParse(target).success)
+    throw providerRoutingError('Invalid provider route target. Select a concrete provider, model, and optional API and account.')
+  const { provider: providerId, model, api, account } = target
+  const providers = loadedConfig.config.providers
+  if (!Object.hasOwn(providers, providerId) || loadedConfig.untrustedRouteProviders?.includes(providerId))
+    throw providerRoutingError(`Provider route target '${providerId}' is not configured by an authorized source. Configure it in user settings or approve the project config.`)
+  const provider = providers[providerId]
+  const qualified = model.startsWith(`${providerId}/`) ? model : `${providerId}/${model}`
+  const literal = getLiteralModelMapping(providerId, model, provider)
+  const selector = literal ? undefined : getSelectedModelMapping(providerId, qualified, provider)
+  const mapping = literal ?? selector
+  if (!mapping)
+    throw providerRoutingError(`Provider '${providerId}' does not serve configured route model '${model}'. Check the provider's models and advertised APIs.`)
+  if (api && (provider.type !== 'openai-compatible' || !provider.apis?.includes(api)))
+    throw providerRoutingError(`Provider '${providerId}' does not advertise the '${api}' API requested by route model '${model}'.`)
+  if (api && selector && selector.openAIApi !== api)
+    throw providerRoutingError(`Route target '${model}' selects conflicting OpenAI APIs. Use one selector or make them match.`)
+  if (account !== undefined) {
+    if (provider.type === 'chatgpt-oauth' || !Object.hasOwn(provider.accounts ?? {}, account))
+      throw providerRoutingError(`Provider '${providerId}' has no configured account '${account}'. Check the provider's accounts and route target.`)
+    if (!providerAccountSchema.safeParse(provider.accounts?.[account]).success ||
+      !isAccountBaseUrl(provider.baseURL) || !providerCanSendCredentials(provider))
+      throw providerRoutingError(`Provider '${providerId}' account '${account}' must reference exactly one credential source and use a plain HTTPS endpoint.`)
+  }
+
+  // A literal qualified alias on the same provider can change the mapping.
+  // Keep the original spelling in that case; the target pins the owner.
+  const qualifiedMapping = getModelMapping(providerId, qualified, provider)
+  const safeModel = qualifiedMapping?.providerModel === mapping.providerModel &&
+    qualifiedMapping.openAIApi === mapping.openAIApi ? qualified : model
+  return { ...mapping, model: safeModel, providerId, provider, account, openAIApi: api ?? mapping.openAIApi }
+}
+
+function findNamedRoute(model: `route:${string}`, loadedConfig: LoadedProviderConfig) {
+  const id = model.slice('route:'.length)
+  const routes = loadedConfig.config.routes
+  if (!routes || !Object.hasOwn(routes, id) || !routes[id].candidates.length)
+    throw providerRoutingError(`Named provider route '${model}' is not configured. Define it in routes or choose a configured model.`)
+  return routes[id]
+}
+
+function selectedAccount(mapping: ConfiguredModelMapping) {
+  return mapping.account !== undefined && mapping.provider.type !== 'chatgpt-oauth'
+    ? mapping.provider.accounts?.[mapping.account]
+    : undefined
+}
+
+function providerRouteIdentity(mapping: ConfiguredModelMapping): string {
+  const { providerId, provider, providerModel, openAIApi, account } = mapping
+  const legacyResponses = isLegacyOpenCodeGoResponsesRoute(provider, providerModel)
+  const api = provider.type === 'openai-compatible'
+    ? openAIApi ?? (legacyResponses ? 'responses' : 'chat-completions')
+    : provider.type
+  const identity = JSON.stringify([providerId, providerEndpoint(provider), api, providerModel, account ?? null])
+  return `provider:${createHash('sha256').update(identity).digest('hex')}`
+}
+
+/** Compile a secret-free attempt order, preserving the first effective identity. */
+export function resolveProviderRoutePlan(params: {
+  model: string
+  loadedConfig: LoadedProviderConfig
+}): { model: string; kind: 'named' | 'legacy'; candidates: ProviderRouteCandidate[] } {
+  const { model, loadedConfig } = params
+  const named = isNamedRouteRef(model)
+  const candidates: ProviderRouteCandidate[] = []
+  const seen = new Set<string>()
+  const selections = named ? [model] : [...(model ? [model] : []), ...(loadedConfig.config.failoverModels ?? [])]
+  for (const selection of selections) {
+    if (isNamedRouteRef(selection)) {
+      for (const target of findNamedRoute(selection, loadedConfig).candidates) {
+        const mapping = findStructuredModelMapping(target, loadedConfig)
+        const id = providerRouteIdentity(mapping)
+        if (seen.has(id)) continue
+        seen.add(id)
+        const group = selectedAccount(mapping)?.quotaGroup
+        candidates.push({ id, model: mapping.model, logicalModel: model, target: { ...target },
+          ...(group !== undefined && { quotaKey: `quota:${group}` }) })
+      }
+    } else {
+      const mapping = findConfiguredModelMapping(selection, loadedConfig.config.providers)
+      const id = mapping ? providerRouteIdentity(mapping) : JSON.stringify(['legacy', selection])
+      if (seen.has(id)) continue
+      seen.add(id)
+      candidates.push({ id, model: selection, logicalModel: model })
     }
-    return undefined
   }
-
-  if (requestedModel in provider.models) {
-    return provider.models[requestedModel]
-  }
-  if (
-    modelWithoutProviderPrefix !== undefined &&
-    modelWithoutProviderPrefix in provider.models
-  ) {
-    return provider.models[modelWithoutProviderPrefix]
-  }
-
-  return undefined
+  return { model, kind: named ? 'named' : 'legacy', candidates }
 }
 
 function mergeDefined<T extends object>(
@@ -2524,11 +2883,13 @@ function capabilityModelKeyCandidates(params: {
   model: string
   provider: ProviderConfig
 }): string[] {
-  const { providerId, model, provider } = params
+  const { providerId, provider } = params
+  const mapping = getModelMapping(providerId, params.model, provider)
+  const model = mapping?.model ?? params.model
+  const providerModel = mapping?.providerModel
   const modelWithoutProviderPrefix = model.startsWith(`${providerId}/`)
     ? model.slice(providerId.length + 1)
     : undefined
-  const providerModel = getModelMapping(providerId, model, provider)
 
   return Array.from(
     new Set(
@@ -2545,9 +2906,15 @@ function capabilityModelKeyCandidates(params: {
 export function resolveModelCapabilities(params: {
   providerId: string
   model: string
+  target?: ProviderRouteTarget
   loadedConfig?: LoadedProviderConfig
 }): ModelCapabilities {
-  const { providerId, model, loadedConfig = loadProviderConfigSync() } = params
+  const { providerId, loadedConfig = loadProviderConfigSync() } = params
+  const metadata = params.target || isNamedRouteRef(params.model)
+    ? resolveConfiguredProviderModelMetadata({ model: params.model, target: params.target, loadedConfig })
+    : undefined
+  if (metadata && metadata.providerId !== providerId) return {}
+  const model = metadata?.requestedModel ?? params.model
   const provider = loadedConfig.config.providers[providerId]
   if (!provider) {
     return {}
@@ -2558,7 +2925,7 @@ export function resolveModelCapabilities(params: {
     model,
     provider,
   })
-  const providerModel = getModelMapping(providerId, model, provider)
+  const providerModel = getModelMapping(providerId, model, provider)?.providerModel
   const catalogCapabilities = providerModel
     ? resolveModelsDevModelCapabilities({
         providerType: provider.type,
@@ -2943,40 +3310,44 @@ export function resolveConfiguredAgentModel(params: {
 /** Map a route and its capabilities without reading any provider credential. */
 export function resolveConfiguredProviderModelMetadata(params: {
   model: string
+  target?: ProviderRouteTarget
   loadedConfig?: LoadedProviderConfig
 }): ResolvedProviderModelMetadata | undefined {
-  const { model } = params
+  const { model, target } = params
   const loadedConfig = params.loadedConfig ?? loadProviderConfigSync()
-
-  for (const [providerId, provider] of Object.entries(
-    loadedConfig.config.providers,
-  )) {
-    const providerModel = getModelMapping(providerId, model, provider)
-    if (providerModel === undefined) {
-      continue
-    }
-
-    return {
-      providerId,
-      provider,
-      requestedModel: model,
-      providerModel,
-      compatibility: {
-        ...DEFAULT_PROVIDER_COMPATIBILITY,
-        ...(provider.compatibility ?? {}),
-        ...(provider.type === 'openai-compatible' &&
-        provider.compatibility.reasoningReplay === undefined &&
-        new URL(provider.baseURL).hostname.toLowerCase() === 'api.ifm.ai'
-          ? { reasoningReplay: 'required' as const }
-          : {}),
-        ...(isOpenRouterAnthropicRoute(provider, providerModel)
-          ? { stripCacheControl: false }
-          : {}),
-      },
-    }
+  const named = !target && isNamedRouteRef(model)
+  // For an unpinned named selection, validate the entire named chain and
+  // report its first candidate. Exact attempts need only their own target.
+  const selected = target ?? (named ? resolveProviderRoutePlan({ model, loadedConfig }).candidates[0]?.target : undefined)
+  const mapping: ConfiguredModelMapping | undefined = selected
+    ? findStructuredModelMapping(selected, loadedConfig)
+    : findConfiguredModelMapping(model, loadedConfig.config.providers)
+  if (!mapping) return undefined
+  const { providerId, provider, providerModel, openAIApi, account } = mapping
+  const profile = selectedAccount(mapping)
+  const credentialEnv = account !== undefined ? profile?.apiKeyEnv
+    : provider.type !== 'chatgpt-oauth' ? provider.apiKeyEnv : undefined
+  return {
+    providerId,
+    provider,
+    requestedModel: selected ? mapping.model : model,
+    providerModel,
+    ...(account !== undefined && { account }),
+    ...(selected && credentialEnv !== undefined && { credentialEnv }),
+    ...(openAIApi !== undefined && { openAIApi }),
+    compatibility: {
+      ...DEFAULT_PROVIDER_COMPATIBILITY,
+      ...(provider.compatibility ?? {}),
+      ...(provider.type === 'openai-compatible' &&
+      provider.compatibility.reasoningReplay === undefined &&
+      new URL(provider.baseURL).hostname.toLowerCase() === 'api.ifm.ai'
+        ? { reasoningReplay: 'required' as const }
+        : {}),
+      ...(isOpenRouterAnthropicRoute(provider, providerModel)
+        ? { stripCacheControl: false }
+        : {}),
+    },
   }
-
-  return undefined
 }
 
 /**
@@ -2998,26 +3369,42 @@ export function isOpenRouterAnthropicRoute(
 /** Construct only the selected route, preserving the public missing-key error. */
 export function resolveConfiguredProviderModel(params: {
   model: string
+  target?: ProviderRouteTarget
   env?: NodeJS.ProcessEnv
   loadedConfig?: LoadedProviderConfig
+  /** Null disables disk credentials for an explicitly captured host. */
+  credentialStoreDir?: string | null
 }): ResolvedProviderModel | undefined {
   const env = params.env ?? getSystemProcessEnv()
   const metadata = resolveConfiguredProviderModelMetadata({
     model: params.model,
+    target: params.target,
     loadedConfig: params.loadedConfig ?? loadProviderConfigSync({ env }),
   })
   if (!metadata) return undefined
-  const provider = metadata.provider
-  const credentialEnv =
-    provider.type === 'openai-compatible' ||
-    provider.type === 'anthropic-compatible'
-      ? provider.apiKeyEnv
-      : undefined
-  const apiKey = credentialEnv ? env[credentialEnv] : undefined
+  const { provider, account, providerId } = metadata
+  if (provider.type === 'chatgpt-oauth') return { ...metadata, apiKey: undefined }
+  const profile = account === undefined ? undefined : provider.accounts?.[account]
+  const credentialEnv = account === undefined ? provider.apiKeyEnv : profile?.apiKeyEnv
+  const credentialFor = account === undefined
+    ? `configured provider '${providerId}' and model '${params.model}'`
+    : `configured provider '${providerId}' account '${account}' and model '${params.model}'`
+  const structured = params.target !== undefined || isNamedRouteRef(params.model)
+  let apiKey = credentialEnv ? env[credentialEnv] : undefined
   if (credentialEnv && !apiKey) {
-    throw new Error(
-      `Missing environment variable '${credentialEnv}' required for configured provider '${metadata.providerId}' and model '${params.model}'.`,
-    )
+    const message = `Missing environment variable '${credentialEnv}' required for ${credentialFor}.`
+    if (structured) throw providerRoutingError(message, 'provider_candidate_unavailable')
+    // Keep the legacy error type and text for direct env-key routes.
+    throw new Error(message)
+  }
+  if (profile?.secretRef) {
+    try {
+      apiKey = readProviderCredential({ providerId, baseURL: provider.baseURL, secretRef: profile.secretRef, configDir: params.credentialStoreDir })
+    } catch (cause) {
+      throw providerRoutingError(`Cannot read the stored credential for ${credentialFor}. Repair the local credential store or select an environment key account.`, 'provider_configuration', cause)
+    }
+    if (!apiKey)
+      throw providerRoutingError(`No stored credential is available for ${credentialFor}. Add a key for this account and endpoint or select another account.`, 'provider_candidate_unavailable')
   }
   return { ...metadata, apiKey }
 }
@@ -3065,7 +3452,7 @@ export function resolveContextWindowTokens(params: {
   // truth when configured.
   const explicitTokens = resolveModelCapabilities({
     providerId: configuredProviderModel.providerId,
-    model: effectiveModel,
+    model: configuredProviderModel.requestedModel,
     loadedConfig,
   }).context?.windowTokens
   if (explicitTokens !== undefined) {
@@ -3078,8 +3465,13 @@ export function resolveContextWindowTokens(params: {
   // still honored here (with a one-time warning) so existing configs do not
   // silently lose context-window resolution.
   const provider = configuredProviderModel.provider
+  const modelKey = getModelMapping(
+    configuredProviderModel.providerId,
+    configuredProviderModel.requestedModel,
+    provider,
+  )?.model ?? configuredProviderModel.requestedModel
   const legacyModelOverride =
-    provider.modelContextWindowTokens?.[effectiveModel] ??
+    provider.modelContextWindowTokens?.[modelKey] ??
     provider.modelContextWindowTokens?.[configuredProviderModel.providerModel]
   const legacyTokens =
     legacyModelOverride ?? provider.contextWindowTokens ?? undefined
@@ -3097,12 +3489,24 @@ export type OpenbuffProviderPreset = {
   envHelp?: string
 }
 
-const OPENCODE_GO_BASE_URL = 'https://opencode.ai/zen/go/v1'
+const OPENCODE_GO_LEGACY_BASE_URL = 'https://opencode.ai/zen/go/v1'
+const OPENCODE_GO_OPENAI_BASE_URL = 'https://opencode.ai/inference/go/openai/v1'
+const OPENCODE_GO_ANTHROPIC_BASE_URL = 'https://opencode.ai/inference/go/anthropic/v1'
 
-/**
- * Models served via `.../go/v1/chat/completions` (OpenAI-compatible).
- * Source: https://opencode.ai/docs/go/#endpoints
- */
+// Go documents protocol translation for all entitled text models. The sample
+// catalog is a preset, not entitlement verification or automatic discovery.
+// https://opencode.ai/docs/console/go/#endpoints
+const OPENCODE_GO_MODELS = [
+  'kimi-k3', 'kimi-k3.1-pro', 'kimi-k2.7-code', 'glm-5.3', 'glm-5.3-flash',
+  'glm-5.2', 'deepseek-v4-pro', 'deepseek-v4.1-flash', 'minimax-m3',
+  'minimax-m3.1-flash', 'qwen3.8-max', 'qwen3.8-flash', 'qwen3.7-plus',
+  'claude-haiku-5-5', 'gpt-6-luna', 'gpt-5.6-luna', 'grok-4.7', 'gemini-4-argon',
+  'step-5-preview', 'qwen4-max', 'hy4-preview', 'hy4', 'hy3', 'mimo-v2.6-pro',
+  'mimo-v2.6-flash', 'longcat-2.5', 'muse-spark-1.2-contributor',
+  'muse-spark-1.3-contributor',
+] as const
+
+/** Historical Chat models, retained for the explicit legacy Go preset. */
 export const OPENCODE_GO_CHAT_MODELS = [
   'glm-5.3-flash',
   'glm-5.3',
@@ -3124,13 +3528,7 @@ export const OPENCODE_GO_CHAT_MODELS = [
   'hy3',
 ] as const
 
-/**
- * Models served via `.../go/v1/messages` (Anthropic Messages API).
- * Must be routed through an `anthropic-compatible` provider entry pointing
- * at the same Go baseURL — the AI SDK posts `<baseURL>/messages`, which is
- * exactly the Go messages endpoint.
- * Source: https://opencode.ai/docs/go/#endpoints
- */
+/** Historical Messages models, retained for the explicit legacy Go preset. */
 export const OPENCODE_GO_ANTHROPIC_MODELS = [
   'minimax-m3',
   'minimax-m2.7',
@@ -3143,19 +3541,25 @@ export const OPENCODE_GO_ANTHROPIC_MODELS = [
   'qwen3.5-plus',
 ] as const
 
-/**
- * Models served via `.../go/v1/responses` (OpenAI Responses API).
- * Routed through the Chat Completions <-> Responses translator in
- * `impl/opencode-go-responses-fetch.ts`, so they are routable like the
- * chat and messages models above.
- * Source: https://opencode.ai/docs/go/#endpoints
- */
+/** Historical Responses-only model slugs, never inferred on other providers. */
 export const OPENCODE_GO_RESPONSES_MODELS = [
   'grok-4.6',
   'gpt-5.6-luna',
   'muse-spark-1.3-contributor',
   'muse-spark-1.2-contributor',
 ] as const
+
+export function isLegacyOpenCodeGoResponsesRoute(
+  provider: ProviderConfig,
+  providerModel: string,
+): boolean {
+  if (provider.type !== 'openai-compatible' || provider.apis !== undefined ||
+      !(OPENCODE_GO_RESPONSES_MODELS as readonly string[]).includes(providerModel)) return false
+  const url = new URL(provider.baseURL)
+  if (url.username || url.password || url.search || url.hash) return false
+  const base = url.href.replace(/\/+$/, '')
+  return base === OPENCODE_GO_LEGACY_BASE_URL || base === `${OPENCODE_GO_LEGACY_BASE_URL}/responses`
+}
 
 const OPENAI_API_MODELS = [
   'gpt-5.5',
@@ -3177,18 +3581,47 @@ export const OPENBUFF_PROVIDER_PRESETS = {
     id: 'opencode-go',
     label: 'OpenCode Go',
     description:
-      'OpenCode Go subscription endpoint with GLM, Kimi, MiMo, Qwen, MiniMax, and DeepSeek coding models.',
-    envHelp: 'export OPENCODE_GO_API_KEY="your_opencode_go_key"',
+      'OpenCode Go subscription with Chat Completions, Responses and Anthropic Messages; older key setups can use opencode-go-legacy.',
+    envHelp: 'export OPENCODE_API_KEY="your_opencode_console_key"',
     config: {
-      defaultModel: 'opencode-go/kimi-k2.6',
+      defaultModel: 'opencode-go/kimi-k3',
       modes: {
-        default: 'opencode-go/kimi-k2.6',
-        plan: 'opencode-go/glm-5.1',
+        default: 'opencode-go/kimi-k3',
+        plan: 'opencode-go/glm-5.3',
       },
       providers: {
         'opencode-go': {
           type: 'openai-compatible',
-          baseURL: OPENCODE_GO_BASE_URL,
+          baseURL: OPENCODE_GO_OPENAI_BASE_URL,
+          apiKeyEnv: 'OPENCODE_API_KEY',
+          apis: ['chat-completions', 'responses'],
+          defaultApi: 'chat-completions',
+          models: [...OPENCODE_GO_MODELS],
+        },
+        'opencode-go-anthropic': {
+          type: 'anthropic-compatible',
+          baseURL: OPENCODE_GO_ANTHROPIC_BASE_URL,
+          apiKeyEnv: 'OPENCODE_API_KEY',
+          models: [...OPENCODE_GO_MODELS],
+        },
+      },
+    },
+  },
+  'opencode-go-legacy': {
+    id: 'opencode-go-legacy',
+    label: 'OpenCode Go (legacy endpoint)',
+    description: 'Compatibility preset for existing /zen/go/v1 connectors and OPENCODE_GO_API_KEY.',
+    envHelp: 'export OPENCODE_GO_API_KEY="your_opencode_go_key"',
+    config: {
+      defaultModel: 'opencode-go-legacy/kimi-k2.6',
+      modes: {
+        default: 'opencode-go-legacy/kimi-k2.6',
+        plan: 'opencode-go-legacy/glm-5.1',
+      },
+      providers: {
+        'opencode-go-legacy': {
+          type: 'openai-compatible',
+          baseURL: OPENCODE_GO_LEGACY_BASE_URL,
           apiKeyEnv: 'OPENCODE_GO_API_KEY',
           supportsStructuredOutputs: false,
           compatibility: {
@@ -3201,9 +3634,9 @@ export const OPENBUFF_PROVIDER_PRESETS = {
           },
           models: [...OPENCODE_GO_CHAT_MODELS, ...OPENCODE_GO_RESPONSES_MODELS],
         },
-        'opencode-go-anthropic': {
+        'opencode-go-legacy-anthropic': {
           type: 'anthropic-compatible',
-          baseURL: OPENCODE_GO_BASE_URL,
+          baseURL: OPENCODE_GO_LEGACY_BASE_URL,
           apiKeyEnv: 'OPENCODE_GO_API_KEY',
           compatibility: {
             stripCacheControl: false,
@@ -3218,11 +3651,30 @@ export const OPENBUFF_PROVIDER_PRESETS = {
       },
     },
   },
+  'opencode-console': {
+    id: 'opencode-console',
+    label: 'OpenCode Console (pay-as-you-go)',
+    description: 'Metered OpenCode Console inference. Requires a Console workspace with credits; not part of the Go subscription route.',
+    envHelp: 'export OPENCODE_API_KEY="your_opencode_console_key"',
+    config: {
+      defaultModel: 'opencode-console/kimi-k3',
+      providers: {
+        'opencode-console': {
+          type: 'openai-compatible',
+          baseURL: 'https://opencode.ai/inference/openai/v1',
+          apiKeyEnv: 'OPENCODE_API_KEY',
+          apis: ['chat-completions', 'responses'],
+          defaultApi: 'chat-completions',
+          models: ['kimi-k3', 'glm-5.3', 'gpt-5.6-luna', 'gpt-6-luna', 'grok-4.7'],
+        },
+      },
+    },
+  },
   openai: {
     id: 'openai',
     label: 'OpenAI API',
     description:
-      'OpenAI Chat Completions-compatible route using GPT-5.5 for coding.',
+      'OpenAI Platform API with Responses (recommended) and Chat Completions.',
     envHelp: 'export OPENAI_API_KEY="your_openai_api_key"',
     config: {
       defaultModel: 'openai/gpt-5.5',
@@ -3235,6 +3687,8 @@ export const OPENBUFF_PROVIDER_PRESETS = {
           type: 'openai-compatible',
           baseURL: 'https://api.openai.com/v1',
           apiKeyEnv: 'OPENAI_API_KEY',
+          apis: ['chat-completions', 'responses'],
+          defaultApi: 'responses',
           supportsStructuredOutputs: true,
           models: [...OPENAI_API_MODELS],
         },
@@ -3498,387 +3952,7 @@ export function getProjectProviderConfigPath(cwd = process.cwd()): string {
   return path.join(cwd, PROVIDER_CONFIG_FILE_NAME)
 }
 
-function tryWriteFragmentedConfig(
-  rootPath: string,
-  newConfig: ProviderConfigFileInput,
-): boolean {
-  if (!fs.existsSync(rootPath)) return false
-  let rawRoot: Record<string, any>
-  try {
-    rawRoot = JSON.parse(fs.readFileSync(rootPath, 'utf8'))
-  } catch {
-    return false
-  }
-  const fragmentPaths = [
-    ...normalizeConfigFragmentPaths(rawRoot?.extends),
-    ...normalizeConfigFragmentPaths(rawRoot?.include),
-    ...normalizeConfigFragmentPaths(rawRoot?.includes),
-  ]
-  const rootDir = path.dirname(rootPath)
-  const implicitDir = path.join(rootDir, 'openbuff.d')
-  if (fs.existsSync(implicitDir) && fs.statSync(implicitDir).isDirectory()) {
-    if (
-      !fragmentPaths.includes('openbuff.d') &&
-      !fragmentPaths.includes('./openbuff.d')
-    ) {
-      fragmentPaths.push('openbuff.d')
-    }
-  }
-
-  if (fragmentPaths.length === 0) return false
-
-  // Resolve and expand all fragment paths (including directory contents)
-  const expandedPaths = expandFragmentPaths(rootPath, fragmentPaths)
-  if (expandedPaths.length === 0) return false
-
-  const parsedFragments = new Map<string, any>()
-  const keyToPathMap = new Map<string, string>()
-
-  for (const resolvedFragmentPath of expandedPaths) {
-    if (fs.existsSync(resolvedFragmentPath)) {
-      const rawFragment = JSON.parse(
-        fs.readFileSync(resolvedFragmentPath, 'utf8'),
-      )
-      parsedFragments.set(resolvedFragmentPath, rawFragment)
-      for (const key of Object.keys(rawFragment)) {
-        keyToPathMap.set(key, resolvedFragmentPath)
-      }
-    }
-  }
-
-  // Default target paths based on name heuristics or key maps
-  const providersPath =
-    [...parsedFragments.keys()].find(
-      (p) =>
-        p.endsWith('providers.json') ||
-        p.endsWith('provider.json') ||
-        keyToPathMap.has('providers') ||
-        keyToPathMap.has('provider'),
-    ) ??
-    expandedPaths.find(
-      (p) => p.endsWith('providers.json') || p.endsWith('provider.json'),
-    )
-
-  const routesPath =
-    [...parsedFragments.keys()].find(
-      (p) =>
-        p.endsWith('routes.json') ||
-        keyToPathMap.has('modes') ||
-        keyToPathMap.has('defaultModel') ||
-        keyToPathMap.has('visionModel') ||
-        keyToPathMap.has('agents'),
-    ) ?? expandedPaths.find((p) => p.endsWith('routes.json'))
-
-  const indexingPath =
-    [...parsedFragments.keys()].find(
-      (p) => p.endsWith('indexing.json') || keyToPathMap.has('indexing'),
-    ) ?? expandedPaths.find((p) => p.endsWith('indexing.json'))
-
-  const fragmentPayloads = new Map<string, Record<string, any>>()
-  const getPayload = (resolvedPath: string): Record<string, any> => {
-    const payload = fragmentPayloads.get(resolvedPath)
-    if (!payload) {
-      const newPayload = { ...(parsedFragments.get(resolvedPath) ?? {}) }
-      fragmentPayloads.set(resolvedPath, newPayload)
-      return newPayload
-    }
-    return payload
-  }
-
-  const routeKey = (
-    key: string,
-    value: any,
-    fallbackPath: string | undefined,
-  ) => {
-    if (value === undefined) return
-    const targetPath = keyToPathMap.get(key) ?? fallbackPath
-    if (targetPath) {
-      const payload = getPayload(targetPath)
-      payload[key] = value
-    } else {
-      rawRoot[key] = value
-    }
-  }
-
-  if (newConfig.providers !== undefined) {
-    routeKey('providers', newConfig.providers, providersPath)
-  }
-  if (newConfig.provider !== undefined) {
-    routeKey('provider', newConfig.provider, providersPath)
-  }
-  if (newConfig.indexing !== undefined) {
-    routeKey('indexing', newConfig.indexing, indexingPath)
-  }
-
-  const routingKeys = [
-    'defaultModel',
-    'defaultReasoningEffort',
-    'visionModel',
-    'visionReasoningEffort',
-    'modes',
-    'modeReasoningEfforts',
-    'agents',
-    'agentReasoningEfforts',
-  ]
-  for (const key of routingKeys) {
-    if ((newConfig as any)[key] !== undefined) {
-      routeKey(key, (newConfig as any)[key], routesPath)
-    }
-  }
-
-  // Remove key-value routing fields from the root config so they are not duplicated
-  for (const key of ['providers', 'provider', 'indexing', ...routingKeys]) {
-    if (
-      keyToPathMap.has(key) ||
-      (key === 'providers' && providersPath) ||
-      (key === 'provider' && providersPath) ||
-      (key === 'indexing' && indexingPath) ||
-      (routingKeys.includes(key) && routesPath)
-    ) {
-      delete rawRoot[key]
-    }
-  }
-
-  const transaction = new Map<string, unknown>(fragmentPayloads)
-  transaction.set(rootPath, rawRoot)
-  writeJsonFilesTransaction(transaction)
-  return true
-}
-
-function writeJsonFilesTransaction(files: Map<string, unknown>): void {
-  const transactionId = `${process.pid}.${Date.now()}`
-  const staged = [...files].map(([filePath, value], index) => {
-    const parentDir = path.dirname(filePath)
-    fs.mkdirSync(parentDir, { recursive: true })
-    fs.accessSync(parentDir, fs.constants.W_OK)
-    const existed = fs.existsSync(filePath)
-    if (existed) {
-      if (!fs.statSync(filePath).isFile()) {
-        throw new Error(
-          `Provider config transaction target is not a file: ${filePath}`,
-        )
-      }
-      fs.accessSync(filePath, fs.constants.R_OK | fs.constants.W_OK)
-    }
-    return {
-      filePath,
-      existed,
-      tempPath: `${filePath}.tmp.${transactionId}.${index}`,
-      backupPath: `${filePath}.bak.${transactionId}.${index}`,
-      serialized: JSON.stringify(value, null, 2) + '\n',
-      backupCreated: false,
-      installed: false,
-      restoreFailed: false,
-    }
-  })
-
-  try {
-    for (const item of staged) {
-      fs.writeFileSync(item.tempPath, item.serialized, { mode: 0o600 })
-    }
-
-    for (const item of staged) {
-      if (item.existed) {
-        fs.renameSync(item.filePath, item.backupPath)
-        item.backupCreated = true
-      }
-      fs.renameSync(item.tempPath, item.filePath)
-      item.installed = true
-    }
-
-    for (const item of staged) {
-      if (fs.existsSync(item.backupPath)) fs.unlinkSync(item.backupPath)
-    }
-  } catch (error) {
-    const rollbackErrors: string[] = []
-    for (const item of [...staged].reverse()) {
-      try {
-        if (item.installed && fs.existsSync(item.filePath)) {
-          fs.unlinkSync(item.filePath)
-        }
-        if (item.backupCreated && fs.existsSync(item.backupPath)) {
-          fs.renameSync(item.backupPath, item.filePath)
-        }
-      } catch (rollbackError) {
-        // The backup is now the only surviving copy of the original file.
-        // Mark it so the finally block preserves it instead of unlinking it.
-        item.restoreFailed = true
-        rollbackErrors.push(
-          `${item.filePath}: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
-        )
-      }
-    }
-    const rollbackSuffix = rollbackErrors.length
-      ? ` Rollback errors: ${rollbackErrors.join('; ')}`
-      : ''
-    throw new Error(
-      `Failed to commit fragmented provider config transaction: ${error instanceof Error ? error.message : String(error)}.${rollbackSuffix}`,
-    )
-  } finally {
-    for (const item of staged) {
-      // Temp files are always safe to remove. Backup files must survive a
-      // failed rollback: they hold the only surviving copy of the original
-      // file, so deleting them here would be irreversible.
-      try {
-        if (fs.existsSync(item.tempPath)) fs.unlinkSync(item.tempPath)
-      } catch {
-        // Best-effort cleanup after commit or rollback.
-      }
-      if (item.restoreFailed) {
-        try {
-          if (fs.existsSync(item.backupPath)) {
-            console.error(
-              `Failed to restore provider config from backup; preserving backup at ${item.backupPath}`,
-            )
-          }
-        } catch {
-          // Best-effort notification only; never mask the original failure.
-        }
-        continue
-      }
-      try {
-        if (fs.existsSync(item.backupPath)) fs.unlinkSync(item.backupPath)
-      } catch {
-        // Best-effort cleanup after commit or rollback.
-      }
-    }
-  }
-}
-
-function writeJsonFileAtomic(filePath: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  fs.writeFileSync(tempPath, JSON.stringify(value, null, 2) + '\n', {
-    mode: 0o600,
-  })
-  try {
-    fs.renameSync(tempPath, filePath)
-  } catch (error) {
-    if (
-      !['EEXIST', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')
-    ) {
-      throw error
-    }
-    // Never unlink the existing file before the replacement is safely in
-    // place: a crash (or a failed rename) in the unlink-then-rename window
-    // would leave the user's openbuff.json gone with no backup. Instead,
-    // move the old file to a unique backup path, rename the temp file into
-    // place, and only then delete the backup. If the swap fails, best-effort
-    // restore the backup to the target before propagating.
-    const backupPath = `${filePath}.bak.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
-    fs.renameSync(filePath, backupPath)
-    try {
-      fs.renameSync(tempPath, filePath)
-    } catch (renameError) {
-      try {
-        fs.renameSync(backupPath, filePath)
-      } catch (restoreError) {
-        console.error(
-          'Failed to restore provider config from backup after failed rename:',
-          restoreError instanceof Error
-            ? restoreError.message
-            : String(restoreError),
-        )
-      }
-      throw renameError
-    }
-    try {
-      fs.unlinkSync(backupPath)
-    } catch {
-      // Best-effort cleanup; a leftover backup is harmless.
-    }
-  }
-}
-
-export function writeProviderConfigFile(params: {
-  cwd?: string
-  config: ProviderConfigFileInput
-  force?: boolean
-}): string {
-  const configPath = getProjectProviderConfigPath(params.cwd)
-
-  const parseResult = providerConfigFileSchema.safeParse(params.config)
-  if (!parseResult.success) {
-    throw new Error(
-      `Invalid Openbuff provider config: ${parseResult.error.message}`,
-    )
-  }
-
-  const newConfig = parseResult.data
-
-  if (fs.existsSync(configPath) && !params.force) {
-    let existingConfig: ProviderConfigFile
-    try {
-      existingConfig = readProviderConfigFile(configPath).config
-    } catch (error) {
-      throw new Error(
-        `Cannot merge with existing config at ${configPath}: ${error instanceof Error ? error.message : String(error)}. Use --force to overwrite it.`,
-      )
-    }
-
-    // Merge providers from the new preset, but preserve user's existing
-    // defaultModel, modes, and agents so /setup only adds providers.
-    const mergedConfig: ProviderConfigFile = {
-      providers: {
-        ...existingConfig.providers,
-        ...newConfig.providers,
-      },
-      defaultModel: existingConfig.defaultModel ?? newConfig.defaultModel,
-      defaultReasoningEffort:
-        existingConfig.defaultReasoningEffort ??
-        newConfig.defaultReasoningEffort,
-      visionModel: existingConfig.visionModel ?? newConfig.visionModel,
-      visionReasoningEffort:
-        existingConfig.visionReasoningEffort ?? newConfig.visionReasoningEffort,
-      modes: {
-        ...(newConfig.modes ?? {}),
-        ...(existingConfig.modes ?? {}),
-      },
-      modeReasoningEfforts: {
-        ...(newConfig.modeReasoningEfforts ?? {}),
-        ...(existingConfig.modeReasoningEfforts ?? {}),
-      },
-      agents: {
-        ...(newConfig.agents ?? {}),
-        ...(existingConfig.agents ?? {}),
-      },
-      agentReasoningEfforts: {
-        ...(newConfig.agentReasoningEfforts ?? {}),
-        ...(existingConfig.agentReasoningEfforts ?? {}),
-      },
-      indexing: existingConfig.indexing ?? newConfig.indexing,
-      fileChangeHooks: existingConfig.fileChangeHooks?.length
-        ? existingConfig.fileChangeHooks
-        : newConfig.fileChangeHooks,
-      autoFileChangeHooks:
-        existingConfig.autoFileChangeHooks ?? newConfig.autoFileChangeHooks,
-      failoverModels: existingConfig.failoverModels ?? newConfig.failoverModels,
-      spending: existingConfig.spending ?? newConfig.spending,
-      maxAgentSteps: existingConfig.maxAgentSteps ?? newConfig.maxAgentSteps,
-      maxMissingOutputRetries:
-        existingConfig.maxMissingOutputRetries ??
-        newConfig.maxMissingOutputRetries,
-      // Preserve the user's existing allowlist; /setup only adds providers.
-      readableRoots: existingConfig.readableRoots?.length
-        ? existingConfig.readableRoots
-        : (newConfig.readableRoots ?? []),
-    }
-
-    if (tryWriteFragmentedConfig(configPath, mergedConfig)) {
-      return configPath
-    }
-
-    writeJsonFileAtomic(configPath, mergedConfig)
-    return configPath
-  }
-
-  if (tryWriteFragmentedConfig(configPath, newConfig)) {
-    return configPath
-  }
-
-  writeJsonFileAtomic(configPath, newConfig)
-  return configPath
-}
+export { writeProviderConfigFile } from './provider-config-editor'
 
 export function getMissingProviderEnvVars(
   params: {

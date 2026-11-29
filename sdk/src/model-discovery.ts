@@ -8,10 +8,12 @@ import { z } from 'zod/v4'
 import {
   loadProviderConfigSync,
   modelCapabilitiesSchema,
-  providerConfigFileSchema,
-  writeProviderConfigFile,
 } from './provider-config'
+import { applyProviderConfigPatch, getProviderConfigEditTargets, previewProviderConfigPatch } from './provider-config-editor'
 import { getSystemProcessEnv } from './env'
+import { readProviderCredential } from './provider-credential-store'
+
+import type { ProviderConfigEditScope, ProviderConfigPatch } from './provider-config-editor'
 
 import type {
   LoadedProviderConfig,
@@ -82,6 +84,11 @@ export type ModelDiscoveryFetch = (
 
 export type DiscoverProviderModelsParams = {
   providerId: string
+  /** Optionally check one named account without sharing its catalog with other accounts. */
+  account?: string
+  credentialStoreDir?: string | null
+  /** Status probes may request no cache mutation. */
+  cache?: boolean
   loadedConfig?: LoadedProviderConfig
   env?: NodeJS.ProcessEnv
   fetch: ModelDiscoveryFetch
@@ -270,19 +277,17 @@ function normalizeEndpoint(
   provider: ProviderConfig,
   discovery: NonNullable<ModelDiscoveryConfig>,
 ): string {
-  if (discovery.endpoint) return discovery.endpoint
-  if (provider.type !== 'openai-compatible') {
-    throw new Error(
-      'Only OpenAI-compatible providers can infer discovery endpoints.',
-    )
+  const explicit = discovery.endpoint
+  if (!explicit && provider.type !== 'openai-compatible') {
+    throw new Error('Only OpenAI-compatible providers can infer discovery endpoints.')
   }
-  if (discovery.strategy === 'ollama') {
-    const url = new URL(provider.baseURL)
-    url.pathname = '/api/tags'
-    url.search = ''
-    return url.toString()
-  }
-  return `${provider.baseURL.replace(/\/$/, '')}/models`
+  const url = new URL(explicit ?? ('baseURL' in provider ? provider.baseURL : ''))
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Model discovery requires an HTTP or HTTPS endpoint.')
+  if (url.username || url.password || url.hash) throw new Error('Model discovery endpoints must not contain userinfo or fragments.')
+  if (explicit) return explicit
+  url.search = ''
+  url.pathname = discovery.strategy === 'ollama' ? '/api/tags' : `${url.pathname.replace(/\/+$/, '')}/models`
+  return url.toString()
 }
 
 function shouldSendAuthorizationHeader(params: {
@@ -301,17 +306,31 @@ function shouldSendAuthorizationHeader(params: {
   return endpointOrigin === providerOrigin
 }
 
-function authorizationHeaders(
-  provider: ProviderConfig,
-  env: NodeJS.ProcessEnv,
-): Record<string, string> {
-  if (provider.type !== 'openai-compatible' || !provider.apiKeyEnv) return {}
-  const apiKey = env[provider.apiKeyEnv]
-  if (!apiKey) {
-    throw new Error(
-      `Missing environment variable '${provider.apiKeyEnv}' required to discover provider models.`,
-    )
-  }
+function authorizationHeaders(params: {
+  provider: ProviderConfig
+  providerId: string
+  account?: string
+  credentialStoreDir?: string | null
+  endpoint: string
+  discovery: NonNullable<ModelDiscoveryConfig>
+  env: NodeJS.ProcessEnv
+}): Record<string, string> {
+  const { provider, providerId, account, env } = params
+  if (account && (provider.type !== 'openai-compatible' || !Object.hasOwn(provider.accounts ?? {}, account)))
+    throw new Error('This named account is not configured for OpenAI-compatible model discovery.')
+  if (provider.type !== 'openai-compatible' || !shouldSendAuthorizationHeader(params)) return {}
+  const profile = account ? provider.accounts?.[account] : undefined
+  const keyEnv = profile ? profile.apiKeyEnv : provider.apiKeyEnv
+  if (!keyEnv && !profile?.secretRef) return {}
+  const endpoint = new URL(params.endpoint)
+  if (endpoint.protocol !== 'https:') throw new Error('Authenticated model discovery requires HTTPS.')
+  if (profile && endpoint.origin !== new URL(provider.baseURL).origin)
+    throw new Error('Named-account discovery requires the same origin as the provider endpoint.')
+  const apiKey = profile?.secretRef ? readProviderCredential({ providerId, baseURL: provider.baseURL,
+    secretRef: profile.secretRef, configDir: params.credentialStoreDir }) : keyEnv && env[keyEnv]
+  if (!apiKey) throw new Error(keyEnv
+    ? `Missing environment variable '${keyEnv}' required to discover provider models.`
+    : 'The named account credential is not available for model discovery.')
   return { Authorization: `Bearer ${apiKey}` }
 }
 
@@ -667,6 +686,8 @@ export async function discoverProviderModels(
     )
   const strategy = discovery.strategy ?? 'openai-compatible'
   const endpoint = normalizeEndpoint(provider, discovery)
+  const authorization = authorizationHeaders({ ...params, provider, discovery, endpoint, env })
+  const shouldCache = params.cache !== false && params.account === undefined
   const timeoutMs = params.timeoutMs ?? DEFAULT_MODEL_DISCOVERY_TIMEOUT_MS
   const { signal, cleanup } = createDiscoveryAbortSignal({
     parent: params.signal,
@@ -674,22 +695,24 @@ export async function discoverProviderModels(
   })
 
   try {
-    const response = await params.fetch(endpoint, {
-      signal,
-      headers: {
-        Accept: 'application/json',
-        ...(shouldSendAuthorizationHeader({ provider, discovery, endpoint })
-          ? authorizationHeaders(provider, env)
-          : {}),
-      },
-    })
+    let response: Response
+    try {
+      response = await params.fetch(endpoint, {
+        signal,
+        redirect: 'error',
+        headers: { Accept: 'application/json', ...authorization },
+      })
+    } catch {
+      if (signal?.aborted) throw signal.reason
+      throw new Error(`Model discovery could not reach '${params.providerId}' (redirects are not followed).`)
+    }
     if (!response.ok) {
-      throw new Error(
-        `Model discovery failed for '${params.providerId}' (${response.status} ${response.statusText}).`,
-      )
+      throw new Error(`Model discovery failed for '${params.providerId}' (HTTP ${response.status}).`)
     }
     const responseText = await readBoundedDiscoveryResponse(response, signal)
-    const json = JSON.parse(responseText) as unknown
+    let json: unknown
+    try { json = JSON.parse(responseText) as unknown }
+    catch { throw new Error('Model discovery returned invalid JSON.') }
     const paths = resolvedDiscoveryPaths({
       strategy,
       arrayPath: discovery.arrayPath,
@@ -717,7 +740,7 @@ export async function discoverProviderModels(
       modelsSha256: hashNormalizedModels(normalized.models),
       models: normalized.models,
       partial,
-      cacheUpdated: !partial,
+      cacheUpdated: !partial && shouldCache,
       ...(normalized.skippedRows
         ? { skippedRows: normalized.skippedRows }
         : {}),
@@ -725,7 +748,7 @@ export async function discoverProviderModels(
         ? { duplicateModelIds: normalized.duplicateModelIds }
         : {}),
     }
-    if (!partial) writeModelDiscoveryCache(result)
+    if (!partial && shouldCache) writeModelDiscoveryCache(result)
     return result
   } catch (error) {
     if (signal?.aborted && signal.reason instanceof Error) throw signal.reason
@@ -1213,78 +1236,60 @@ function hasCapabilities(capabilities: ModelCapabilities): boolean {
   return Object.values(capabilities).some((value) => value !== undefined)
 }
 
+export function buildDiscoveredModelConfigPatch(params: {
+  providerId: string
+  modelId: string
+  /** Discovery results are wire IDs, which may start with the provider's name. */
+  rawModelId?: boolean
+  loadedConfig: LoadedProviderConfig
+}): ProviderConfigPatch {
+  const { loadedConfig, providerId } = params
+  const provider = Object.hasOwn(loadedConfig.config.providers, providerId)
+    ? loadedConfig.config.providers[providerId] : undefined
+  if (!provider) throw new Error(`Provider '${providerId}' is not configured.`)
+  const prefix = `${providerId}/`
+  const modelId = !params.rawModelId && params.modelId.startsWith(prefix) ? params.modelId.slice(prefix.length) : params.modelId
+  if (!modelId || modelId.length > MAX_MODEL_DISCOVERY_ID_CHARS || CONTROL_CHARACTERS.test(modelId)) throw new Error('Invalid discovered model ID.')
+  const models = Array.isArray(provider.models)
+    ? [...new Set([...provider.models, modelId])].sort()
+    : { ...provider.models, ...(Object.hasOwn(provider.models, modelId) ? {} : { [modelId]: modelId }) }
+  const patch: Array<ProviderConfigPatch[number]> = [{ op: 'set', path: ['providers', providerId, 'models'], value: models }]
+  const cached = readModelDiscoveryCache(loadedConfig)[providerId]
+  const matched = discoveryCacheMatchesProvider({ providerId, provider, cached })
+    ? cached!.models.filter(model => model.id === modelId) : []
+  if (matched.length === 1 && matched[0]!.capabilities) {
+    const merged = mergeDiscoveredCapabilities(matched[0]!.capabilities!, provider.defaultCapabilities, provider.modelCapabilities?.[modelId])
+    if (hasCapabilities(merged)) {
+      // Capability merges use undefined to mean omitted. Patch values are
+      // JSON data; drop those optional fields rather than materializing them.
+      const value = JSON.parse(JSON.stringify(merged)) as ModelCapabilities
+      patch.push({ op: 'set', path: ['providers', providerId, 'modelCapabilities', modelId], value })
+    }
+  }
+  return patch
+}
+
 export function addDiscoveredModelToProviderConfig(params: {
   providerId: string
   modelId: string
   cwd?: string
+  env?: NodeJS.ProcessEnv
+  scope?: ProviderConfigEditScope
   loadedConfig?: LoadedProviderConfig
 }): string {
-  const loadedConfig = params.loadedConfig ?? loadProviderConfigSync()
-  const provider = loadedConfig.config.providers[params.providerId]
-  if (!provider)
-    throw new Error(`Provider '${params.providerId}' is not configured.`)
-
-  // Strip provider prefix if the caller passed a full routable ID like
-  // "ollama/llama3" so we store "llama3" rather than "ollama/llama3" inside
-  // the provider's models array (which would produce double-prefixed routes).
-  const prefix = `${params.providerId}/`
-  const modelId = params.modelId.startsWith(prefix)
-    ? params.modelId.slice(prefix.length)
-    : params.modelId
-
-  const config = structuredClone(loadedConfig.config)
-  const editableProvider = config.providers?.[params.providerId]
-  if (!editableProvider)
-    throw new Error(`Provider '${params.providerId}' is not editable.`)
-  if (Array.isArray(editableProvider.models)) {
-    editableProvider.models = Array.from(
-      new Set([...editableProvider.models, modelId]),
-    ).sort()
-  } else {
-    editableProvider.models = {
-      ...editableProvider.models,
-      [modelId]: modelId,
-    }
-  }
-
-  const cachedDiscovery =
-    readModelDiscoveryCache(loadedConfig)[params.providerId]
-  const matchingDiscoveryRecords = discoveryCacheMatchesProvider({
-    providerId: params.providerId,
-    provider,
-    cached: cachedDiscovery,
-  })
-    ? cachedDiscovery!.models.filter((model) => model.id === modelId)
-    : []
-  if (
-    matchingDiscoveryRecords.length === 1 &&
-    matchingDiscoveryRecords[0]!.capabilities
-  ) {
-    const existing = editableProvider.modelCapabilities?.[modelId]
-    const merged = mergeDiscoveredCapabilities(
-      matchingDiscoveryRecords[0]!.capabilities!,
-      editableProvider.defaultCapabilities,
-      existing,
-    )
-    if (hasCapabilities(merged)) {
-      editableProvider.modelCapabilities = {
-        ...(editableProvider.modelCapabilities ?? {}),
-        [modelId]: merged,
-      }
-    }
-  }
-  const parseResult = providerConfigFileSchema.safeParse(config)
-  if (!parseResult.success)
-    throw new Error(
-      `Invalid provider config after adding model: ${parseResult.error.message}`,
-    )
-  const sourceConfigPath = loadedConfig.sourceFilePaths.at(-1)
-  return writeProviderConfigFile({
-    cwd:
-      params.cwd ??
-      (sourceConfigPath ? path.dirname(sourceConfigPath) : undefined),
-    config,
-  })
+  const cwd = params.cwd ?? process.cwd()
+  const env = params.env ?? getSystemProcessEnv()
+  const loadedConfig = params.loadedConfig ?? loadProviderConfigSync({ cwd, env })
+  const context = { cwd, env }
+  const targets = getProviderConfigEditTargets(context)
+  const origin = loadedConfig.sourceFiles?.providers?.[params.providerId]
+  const scope = params.scope ?? targets.find(target => origin && path.resolve(origin) === path.resolve(target.path))?.scope ??
+    (targets.length === 1 ? targets[0]!.scope : origin === undefined ? 'project' : undefined)
+  if (!scope) throw new Error('The provider is defined in an included or ancestor config; select its owner document before editing.')
+  const patch = buildDiscoveredModelConfigPatch({ ...params, loadedConfig })
+  const preview = previewProviderConfigPatch({ ...context, scope, patch })
+  const result = applyProviderConfigPatch({ ...context, scope, patch, expectedRevision: preview.revision })
+  return result.path
 }
 
 // ---------------------------------------------------------------------------

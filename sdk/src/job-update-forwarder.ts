@@ -59,21 +59,20 @@ function summarizeAgentChunk(payload: AgentChunkPayload): string | null {
  */
 export function createJobUpdateForwarder(params: {
   owner: { clientSessionId: string; rootRunId: string }
+  /** The original per-turn owner still used by the native background-agent tools. */
+  agentClientSessionId?: string
   handleEvent: (event: PrintModeEvent) => void | Promise<void>
   /** Read at emit time: forward only while callbacks are enabled and not aborted. */
   shouldForward: () => boolean
 }): (job: Job, event: JobEvent) => void {
-  const { owner, handleEvent, shouldForward } = params
+  const { owner, agentClientSessionId, handleEvent, shouldForward } = params
   return (job, event) => {
     if (!shouldForward()) return
     // Owner scope: only this run's own jobs. Never the UNKNOWN placeholder
     // owner (unattributable) or a foreign session.
-    if (
-      job.owner.clientSessionId !== owner.clientSessionId ||
-      job.owner.rootRunId !== owner.rootRunId
-    ) {
-      return
-    }
+    const sessionMatches = job.owner.clientSessionId === owner.clientSessionId ||
+      (job.kind === 'agent' && job.owner.clientSessionId === agentClientSessionId)
+    if (!sessionMatches || job.owner.rootRunId !== owner.rootRunId) return
     const payload = event.payload
     let outputDelta: string | undefined
     if (payload.type === 'lifecycle') {

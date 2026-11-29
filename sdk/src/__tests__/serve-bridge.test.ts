@@ -12,6 +12,8 @@ import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { McpServer } from '@agentclientprotocol/sdk'
 
 import { createServeBridge } from '../serve/bridge'
+import { ServedActorActivity } from '../serve/actor-activity'
+import { createRunSteering } from '../run-steering'
 import type { ServeBridgeClient } from '../serve/bridge'
 import type {
   FilesystemMutationEvent,
@@ -60,6 +62,48 @@ function collectUpdates() {
 }
 
 describe('createServeBridge', () => {
+  test('captures private exact root and child tool evidence without broadening ACP notifications', async () => {
+    const state = new ServedActorActivity(['credential-canary'])
+    const steering = createRunSteering()
+    state.start('turn', steering)
+    const notices: unknown[] = []
+    const { promptHandler } = createServeBridge({
+      sessionData: new AcpSessionData(),
+      credentialValues: ['credential-canary'],
+      client: {
+        async run(options) {
+          await options.handleEvent?.({ type: 'start', messageHistoryLength: 1, agentId: 'root-template' })
+          await options.handleEvent?.({ type: 'subagent_start', agentId: 'worker', parentAgentId: 'main-agent',
+            agentType: 'researcher', displayName: 'Worker', onlyChild: false, prompt: 'Worker task' })
+          for (const [agentId, parentAgentId, output] of [
+            ['main-agent', undefined, 'private-root-result'], ['worker', 'main-agent', 'private-child-result'],
+          ] as const) {
+            await options.handleEvent?.({ type: 'tool_call', toolCallId: 'shared-id', agentId, parentAgentId,
+              toolName: 'run_terminal_command', input: { command: `echo ${agentId}` } })
+            await options.handleEvent?.({ type: 'tool_result', toolCallId: 'shared-id', agentId, parentAgentId,
+              toolName: 'run_terminal_command', output: [{ type: 'json', value: { stdout: output, exitCode: 0 } }] })
+          }
+          await options.handleStreamChunk?.({ type: 'reasoning_chunk', agentId: 'worker',
+            ancestorRunIds: ['root-run'], chunk: 'Only this worker thought so' })
+          return DONE_STATE
+        },
+      },
+    })
+    await promptHandler({
+      sessionId: 'owner', promptText: 'Task credential-canary', signal: new AbortController().signal,
+      update: async (text) => { notices.push(text) },
+      onSessionUpdate: async (update) => { notices.push(update) },
+      actorActivity: { steering, event: (event) => state.event('turn', event),
+        text: (chunk, actor) => state.text('turn', chunk, actor) },
+    })
+    state.finish('turn', 'completed')
+    expect(state.snapshot().turn?.actors).toMatchObject([
+      { id: 'root', task: 'Task [REDACTED_SECRET]', tools: [{ id: 'shared-id', result: expect.stringContaining('private-root-result') }] },
+      { id: 'worker', parent: 'root', task: 'Worker task', thinking: 'Only this worker thought so',
+        tools: [{ id: 'shared-id', result: expect.stringContaining('private-child-result') }] },
+    ])
+    expect(JSON.stringify(notices)).not.toMatch(/private-(root|child)-result|shared-id|worker thought/)
+  })
   test('resolved empty errors and rejected task verdicts remain unsuccessful', async () => {
     for (const result of [
       {
@@ -545,6 +589,9 @@ describe('createServeBridge', () => {
     const sessionData = new AcpSessionData()
     const received: unknown[] = []
     const client = makeFakeClient({
+      beforeResolve: (options) => {
+        expect(options.browserEvidenceDelivery).toBe('inline')
+      },
       events: [
         {
           type: 'tool_call',
@@ -597,6 +644,9 @@ describe('createServeBridge', () => {
   test('without onSessionUpdate, non-text payloads are dropped (Wave-1 behavior)', async () => {
     const sessionData = new AcpSessionData()
     const client = makeFakeClient({
+      beforeResolve: (options) => {
+        expect('browserEvidenceDelivery' in options).toBe(false)
+      },
       events: [
         { type: 'tool_start', toolCallId: 't1' },
         {

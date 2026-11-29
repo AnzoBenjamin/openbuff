@@ -218,12 +218,10 @@ export function recordProjectTrustDecision(params: {
 }
 
 // ---------------------------------------------------------------------------
-// Process-scoped host decision. A host (the CLI after its trust prompt or
-// `--trust-project-agents`) sets this once; both loaders honour it for the
-// matching canonical project root only. Explicit per-call SDK options win.
-// ---------------------------------------------------------------------------
+// Only explicit root grants can authorize new config bytes in a warm process.
+// A reviewed/stored decision is rechecked against the current hash by loaders.
 let processDecision:
-  | { projectRoot: string; decision: ProjectTrustDecision }
+  | { projectRoot: string; decision: ProjectTrustDecision; reviewed?: boolean }
   | undefined
 
 export function canonicalProjectRoot(projectRoot: string): string {
@@ -236,20 +234,22 @@ export function canonicalProjectRoot(projectRoot: string): string {
 }
 
 export function setProjectTrustOverride(
-  value: { projectRoot: string; decision: ProjectTrustDecision } | undefined,
+  value: { projectRoot: string; decision: ProjectTrustDecision; reviewed?: boolean } | undefined,
 ): void {
   processDecision = value
     ? {
         projectRoot: canonicalProjectRoot(value.projectRoot),
         decision: value.decision,
+        reviewed: value.reviewed,
       }
     : undefined
 }
 
 export function getProjectTrustOverride(
   projectRoot: string,
+  options?: { rootGrantOnly?: boolean },
 ): ProjectTrustDecision | undefined {
-  if (!processDecision) return undefined
+  if (!processDecision || (options?.rootGrantOnly && processDecision.reviewed)) return undefined
   return processDecision.projectRoot === canonicalProjectRoot(projectRoot)
     ? processDecision.decision
     : undefined
@@ -258,7 +258,7 @@ export function getProjectTrustOverride(
 /** Cache-key fragment for loaders that memoize on trust inputs. */
 export function describeProjectTrustOverride(): string {
   return processDecision
-    ? `${processDecision.projectRoot}=${processDecision.decision}`
+    ? `${processDecision.projectRoot}=${processDecision.decision}:${processDecision.reviewed ? 'reviewed' : 'root'}`
     : ''
 }
 

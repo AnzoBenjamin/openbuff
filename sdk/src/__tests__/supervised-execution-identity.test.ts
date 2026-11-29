@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, mock, test } from 'bun:test'
 import { hashActionInput } from '@codebuff/common/util/action-outcomes'
 import { createInitialWorkspaceState, advanceWorkspaceState } from '@codebuff/common/types/workspace-state'
 import type { ExecutionAdapterContext } from '@codebuff/common/types/contracts/execution-context'
@@ -21,7 +21,7 @@ function identity(owner: ExecutionActor, input: unknown, actionId = 'action'): T
   return { ...owner, actionId, attemptId: 'attempt', basis,
     basisId: hashActionInput('openbuff.execution-b02-basis.v1', { basis, workspaceSnapshotId: null }) }
 }
-function fixture(onStart?: OnExecutionActionStart, hostOperation = false, synchronizeWorkspace?: import('@codebuff/common/types/contracts/client').SynchronizeWorkspace) {
+function fixture(onStart?: OnExecutionActionStart, hostOperation = false, synchronizeWorkspace?: import('@codebuff/common/types/contracts/client').SynchronizeWorkspace, receiveRunSteering?: import('@codebuff/common/types/contracts/agent-runtime').ReceiveRunSteering) {
   const controller = new AbortController()
   const executionContext = { execution: { signal: controller.signal }, signal: controller.signal } as ExecutionAdapterContext
   const registrations: Parameters<RegisterExecutionActor>[0][] = []
@@ -35,6 +35,7 @@ function fixture(onStart?: OnExecutionActionStart, hostOperation = false, synchr
       } : { executionIdentity: identity(actor, { agents: [] }, 'spawn') }) },
     executionContext, registerExecutionActor: value => { registrations.push(value) },
     synchronizeWorkspace,
+    receiveRunSteering,
     executionForAction: () => executionContext,
     executionForActorOperation: () => executionContext,
     onExecutionActionStart: async start => { starts.push(start); await onStart?.(start) },
@@ -176,6 +177,18 @@ describe('supervised descendant authority with real host registries', () => {
 })
 
 describe('parent-scoped supervised execution identity', () => {
+  test('steering RPC delivers only to actors owned by this bridge', async () => {
+    const expected = [{ id: 'guidance-id', text: 'for this worker only' }]
+    const receive = mock(() => expected)
+    const f = fixture(undefined, false, undefined, receive)
+    await f.startRun()
+    const registered = f.registrations[0]!.actor
+    expect(await f.scope.receiveRunSteering!({ kind: 'take', actor: registered })).toEqual(expected)
+    expect(() => f.scope.receiveRunSteering!({ kind: 'take', actor })).toThrow('Unregistered')
+    expect(() => f.scope.receiveRunSteering!({ kind: 'take', actor: { ...registered, runId: 'sibling-run' } })).toThrow('Unregistered')
+    expect(() => f.scope.receiveRunSteering!({ kind: 'applied', actor: registered, ids: ['invalid'] })).toThrow('acknowledgement')
+    expect(receive).toHaveBeenCalledTimes(1)
+  })
   test('workspace snapshots cross the bridge only for registered child actors, without renewing actions', async () => {
     let workspace = createInitialWorkspaceState(1)
     const f = fixture(undefined, false, () => structuredClone(workspace))

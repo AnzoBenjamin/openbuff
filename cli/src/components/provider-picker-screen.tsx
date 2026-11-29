@@ -7,8 +7,11 @@ import { createTextDocument } from '../utils/output-document'
 import { Button } from './button'
 import { sliceTextCells } from '../utils/text-boundaries'
 import {
+  OPENAI_COMPATIBLE_API_LABELS,
+  parseCustomOpenbuffProviderType,
   testProviderConnection,
   validateCustomOpenbuffProvider,
+  type CustomOpenbuffProvider,
 } from '../utils/openbuff-provider'
 import {
   runProviderDiagnostics,
@@ -16,6 +19,7 @@ import {
 } from '../utils/provider-diagnostics'
 
 import { MultilineInput } from './multiline-input'
+import { SelectableList, type SelectableListItem } from './selectable-list'
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
 import { useTheme } from '../hooks/use-theme'
 import { getSystemProcessEnv } from '../utils/env'
@@ -25,6 +29,8 @@ import type { KeyEvent } from '@opentui/core'
 
 export type ProviderPickerPresetId =
   | 'opencode-go'
+  | 'opencode-go-legacy'
+  | 'opencode-console'
   | 'openrouter'
   | 'openai'
   | 'anthropic'
@@ -40,13 +46,7 @@ export type ProviderPickerSelection =
   | { type: 'connect-codex' }
   | {
       type: 'custom'
-      provider: {
-        id: string
-        type: CustomProviderType
-        baseURL: string
-        apiKeyEnv?: string
-        models: string[]
-      }
+      provider: CustomOpenbuffProvider
     }
   | { type: 'cancel' }
 
@@ -65,10 +65,26 @@ const DEFAULT_PRESETS: ProviderPickerPreset[] = [
     id: 'opencode-go',
     label: 'OpenCode Go',
     description:
-      'OpenCode Go subscription endpoint with coding-focused models.',
-    env: 'OPENCODE_GO_API_KEY',
+      'OpenCode Go subscription with Chat Completions, Responses, and Anthropic Messages.',
+    env: 'OPENCODE_API_KEY',
     category: 'Subscriptions',
     aliases: ['opencode', 'go', 'zai', 'glm', 'kimi', 'qwen'],
+  },
+  {
+    id: 'opencode-console',
+    label: 'OpenCode Console',
+    description: 'Pay-as-you-go OpenCode Console access, separate from a Go subscription.',
+    env: 'OPENCODE_API_KEY',
+    category: 'API Providers',
+    aliases: ['zen', 'pay as you go'],
+  },
+  {
+    id: 'opencode-go-legacy',
+    label: 'OpenCode Go (legacy)',
+    description: 'Use only with a legacy Go endpoint or an existing OPENCODE_GO_API_KEY setup.',
+    env: 'OPENCODE_GO_API_KEY',
+    category: 'Subscriptions',
+    aliases: ['old go', 'legacy'],
   },
   {
     id: 'codex',
@@ -80,7 +96,7 @@ const DEFAULT_PRESETS: ProviderPickerPreset[] = [
   {
     id: 'openai',
     label: 'OpenAI',
-    description: 'GPT models through OpenAI.',
+    description: 'OpenAI Platform: Responses by default; Chat Completions is also available.',
     env: 'OPENAI_API_KEY',
     category: 'API Providers',
     aliases: ['gpt'],
@@ -137,14 +153,13 @@ const DEFAULT_PRESETS: ProviderPickerPreset[] = [
   },
 ]
 
-type CustomProviderType = 'openai-compatible' | 'anthropic-compatible'
 type EditableCustomField =
   | 'id'
   | 'providerType'
   | 'baseURL'
   | 'apiKeyEnv'
   | 'models'
-type CustomField = EditableCustomField | 'review'
+type CustomField = EditableCustomField | 'api' | 'review'
 
 type CustomProviderDraft = {
   id: string
@@ -192,16 +207,48 @@ const FIELD_LABELS: Record<EditableCustomField, string> = {
   id: 'Provider id',
   providerType: 'Provider type (openai-compatible or anthropic-compatible)',
   baseURL: 'Base URL',
-  apiKeyEnv: 'API key env (blank for none)',
+  apiKeyEnv: 'API key environment variable name (not the key; blank for none)',
   models: 'Models (comma-separated)',
 }
 
-const FIELD_ORDER: EditableCustomField[] = [
+const OPENAI_FIELD_ORDER: CustomField[] = [
   'id',
   'providerType',
+  'api',
   'baseURL',
   'apiKeyEnv',
   'models',
+  'review',
+]
+const ANTHROPIC_FIELD_ORDER = OPENAI_FIELD_ORDER.filter(
+  (field) => field !== 'api',
+)
+
+const CUSTOM_API_OPTIONS: Array<
+  SelectableListItem & {
+    config: Pick<CustomOpenbuffProvider, 'apis' | 'defaultApi'>
+  }
+> = [
+  {
+    id: 'chat-completions',
+    label: OPENAI_COMPATIBLE_API_LABELS['chat-completions'],
+    secondary: 'Legacy default',
+    config: {}, // Retain the legacy behavior and config shape for the default.
+  },
+  {
+    id: 'responses',
+    label: OPENAI_COMPATIBLE_API_LABELS.responses,
+    config: { apis: ['responses'], defaultApi: 'responses' },
+  },
+  {
+    id: 'both',
+    label: 'Both',
+    secondary: 'Chat Completions by default; choose either in /models',
+    config: {
+      apis: ['chat-completions', 'responses'],
+      defaultApi: 'chat-completions',
+    },
+  },
 ]
 
 function providerMatches(item: PickerItem, query: string): boolean {
@@ -225,24 +272,20 @@ function normalizeModels(value: string): string[] {
     .filter(Boolean)
 }
 
-function normalizeCustomProviderType(value: string): CustomProviderType | null {
-  const normalized = value.trim().toLowerCase()
-  if (
-    normalized === '1' ||
-    normalized === 'openai' ||
-    normalized === 'openai-compatible'
-  ) {
-    return 'openai-compatible'
+function customProviderFromDraft(
+  draft: CustomProviderDraft,
+  type: CustomOpenbuffProvider['type'],
+  apiIndex: number,
+): CustomOpenbuffProvider {
+  const base = {
+    id: draft.id.trim(),
+    baseURL: draft.baseURL.trim(),
+    apiKeyEnv: draft.apiKeyEnv.trim() || undefined,
+    models: normalizeModels(draft.models),
   }
-  if (
-    normalized === '2' ||
-    normalized === 'anthropic' ||
-    normalized === 'anthropic-compatible' ||
-    normalized === 'claude'
-  ) {
-    return 'anthropic-compatible'
-  }
-  return null
+  return type === 'openai-compatible'
+    ? { ...base, type, ...CUSTOM_API_OPTIONS[apiIndex].config }
+    : { ...base, type }
 }
 
 function envStatus(env: string | undefined): string | null {
@@ -253,24 +296,32 @@ function envStatus(env: string | undefined): string | null {
 function isEditableCustomField(
   field: CustomField,
 ): field is EditableCustomField {
-  return field !== 'review'
+  return field !== 'api' && field !== 'review'
 }
 
-function getPreviousCustomField(field: CustomField): CustomField {
-  if (field === 'review') return 'models'
-  const index = FIELD_ORDER.indexOf(field)
-  return index <= 0 ? 'id' : FIELD_ORDER[index - 1]
+function getCustomFieldOrder(providerType: string): CustomField[] {
+  return parseCustomOpenbuffProviderType(providerType) === 'anthropic-compatible'
+    ? ANTHROPIC_FIELD_ORDER
+    : OPENAI_FIELD_ORDER
 }
 
-function getNextCustomField(field: EditableCustomField): CustomField {
-  const index = FIELD_ORDER.indexOf(field)
-  return index === FIELD_ORDER.length - 1 ? 'review' : FIELD_ORDER[index + 1]
+function getAdjacentCustomField(
+  field: CustomField,
+  providerType: string,
+  direction: -1 | 1,
+): CustomField {
+  const order = getCustomFieldOrder(providerType)
+  const index = Math.max(
+    0,
+    Math.min(order.length - 1, order.indexOf(field) + direction),
+  )
+  return order[index]
 }
 
 function canSubmitCustomProvider(provider: CustomProviderDraft): boolean {
   return Boolean(
     provider.id.trim() &&
-    normalizeCustomProviderType(provider.providerType) !== null &&
+    parseCustomOpenbuffProviderType(provider.providerType) !== null &&
     provider.baseURL.trim() &&
     normalizeModels(provider.models).length > 0,
   )
@@ -393,6 +444,7 @@ export function ProviderPickerScreen({
   const [mode, setMode] = useState<'picker' | 'custom'>('picker')
   const [customField, setCustomField] = useState<CustomField>('id')
   const [customCursor, setCustomCursor] = useState(0)
+  const [customApiIndex, setCustomApiIndex] = useState(0)
   const [customProvider, setCustomProvider] = useState<CustomProviderDraft>({
     id: '',
     providerType: 'openai-compatible',
@@ -410,18 +462,18 @@ export function ProviderPickerScreen({
       {
         kind: 'test' as const,
         id: 'test-connections',
-        label: 'Test connections',
+        label: 'Check local readiness',
         description:
-          'Live-check every configured provider endpoint and API key via model discovery.',
+          'Check local credential availability and cached catalogs without sending a request.',
         category: 'Diagnostics' as const,
-        aliases: ['test', 'check', 'validate', 'ping'],
+        aliases: ['test connections', 'test', 'check', 'validate', 'ping'],
       },
       {
         kind: 'custom' as const,
         id: 'custom',
         label: 'Custom OpenAI/Anthropic-compatible provider',
         description:
-          'Enter an id, provider type, base URL, API key environment variable, and model ids.',
+          'Enter an id, provider type, supported API, base URL, key environment variable, and model ids.',
         category: 'Custom' as const,
         aliases: [
           'custom',
@@ -434,7 +486,7 @@ export function ProviderPickerScreen({
 
     const trimmedQuery = query.trim()
     return trimmedQuery
-      ? pickerItems.filter((item) => providerMatches(item, trimmedQuery))
+      ? pickerItems.filter((item) => providerMatches(item, trimmedQuery)).sort((a, b) => Number(b.id === trimmedQuery.toLowerCase()) - Number(a.id === trimmedQuery.toLowerCase()))
       : pickerItems
   }, [query, visiblePresets])
 
@@ -467,11 +519,11 @@ export function ProviderPickerScreen({
     (submittedQuery?: string) => {
       const selectedRow =
         submittedQuery !== undefined && submittedQuery !== query
-          ? displayRows.find(
+          ? (displayRows.find((row) => row.type === 'item' && row.item.id === submittedQuery.trim().toLowerCase()) ?? displayRows.find(
               (row) =>
                 row.type === 'item' &&
                 providerMatches(row.item, submittedQuery.trim()),
-            )
+            ))
           : displayRows.find(
               (row) =>
                 row.type === 'item' && row.selectableIndex === selectedIndex,
@@ -610,28 +662,44 @@ export function ProviderPickerScreen({
         ? { ...customProvider, [customField]: input.text }
         : customProvider
       setCustomProvider(draft)
-      const providerType = normalizeCustomProviderType(draft.providerType)
-      const validation = validateCustomOpenbuffProvider({
-        id: draft.id,
-        type: providerType ?? 'openai-compatible',
-        baseURL: draft.baseURL,
-        apiKeyEnv: draft.apiKeyEnv,
-        models: normalizeModels(draft.models),
-      })
+      const providerType = parseCustomOpenbuffProviderType(draft.providerType)
       if (customField === 'providerType' && !providerType) {
         setError('Choose openai-compatible or anthropic-compatible.')
         return
       }
+      const validation = validateCustomOpenbuffProvider(
+        customProviderFromDraft(
+          draft,
+          providerType ?? 'openai-compatible',
+          customApiIndex,
+        ),
+      )
       if (validation?.field === customField) {
         setError(validation.message)
         return
       }
       setError(null)
-      const nextField = getNextCustomField(customField)
+      const nextField = getAdjacentCustomField(
+        customField,
+        draft.providerType,
+        1,
+      )
       setCustomField(nextField)
-      setCustomCursor(nextField === 'review' ? 0 : draft[nextField].length)
+      setCustomCursor(
+        isEditableCustomField(nextField) ? draft[nextField].length : 0,
+      )
     },
-    [customField, customProvider],
+    [customApiIndex, customField, customProvider],
+  )
+
+  const selectCustomApi = useCallback(
+    (index: number) => {
+      setCustomApiIndex(index)
+      setError(null)
+      setCustomField('baseURL')
+      setCustomCursor(customProvider.baseURL.length)
+    },
+    [customProvider.baseURL.length],
   )
 
   const handleCustomKey = useCallback(
@@ -646,47 +714,62 @@ export function ProviderPickerScreen({
           setCustomCursor(0)
           return true
         }
-        const previousField = getPreviousCustomField(customField)
+        const previousField = getAdjacentCustomField(
+          customField,
+          customProvider.providerType,
+          -1,
+        )
         setCustomField(previousField)
         setCustomCursor(
-          previousField === 'review' ? 0 : customProvider[previousField].length,
+          isEditableCustomField(previousField)
+            ? customProvider[previousField].length
+            : 0,
         )
         return true
       }
 
+      if (customField === 'api') {
+        if (key.name === 'up' || key.name === 'down') {
+          key.preventDefault()
+          const direction = key.name === 'up' ? -1 : 1
+          setCustomApiIndex((index) =>
+            Math.min(CUSTOM_API_OPTIONS.length - 1, Math.max(0, index + direction)),
+          )
+          return true
+        }
+        if (key.name === 'return' || key.name === 'enter') {
+          key.preventDefault()
+          selectCustomApi(customApiIndex)
+          return true
+        }
+        return false
+      }
       if (customField !== 'review') return false
 
       if (key.name === 'return' || key.name === 'enter' || key.name === 'y') {
         key.preventDefault()
-        const models = normalizeModels(customProvider.models)
-        const providerType = normalizeCustomProviderType(
+        const providerType = parseCustomOpenbuffProviderType(
           customProvider.providerType,
         )
         if (!providerType || !canSubmitCustomProvider(customProvider))
           return true
-        const validation = validateCustomOpenbuffProvider({
-          id: customProvider.id,
-          type: providerType,
-          baseURL: customProvider.baseURL,
-          apiKeyEnv: customProvider.apiKeyEnv,
-          models,
-        })
+        const provider = customProviderFromDraft(
+          customProvider,
+          providerType,
+          customApiIndex,
+        )
+        const validation = validateCustomOpenbuffProvider(provider)
         if (validation) {
           setError(validation.message)
           setCustomField(validation.field)
-          setCustomCursor(customProvider[validation.field].length)
+          setCustomCursor(
+            isEditableCustomField(validation.field)
+              ? customProvider[validation.field].length
+              : 0,
+          )
           return true
         }
-        void saveSelection({
-          type: 'custom',
-          provider: {
-            id: customProvider.id.trim(),
-            type: providerType,
-            baseURL: customProvider.baseURL.trim(),
-            apiKeyEnv: customProvider.apiKeyEnv.trim() || undefined,
-            models,
-          },
-        })
+        void saveSelection({ type: 'custom', provider })
         return true
       }
       if (key.name === 'n') {
@@ -697,7 +780,14 @@ export function ProviderPickerScreen({
       }
       return false
     },
-    [customField, customProvider, mode, saveSelection],
+    [
+      customApiIndex,
+      customField,
+      customProvider,
+      mode,
+      selectCustomApi,
+      saveSelection,
+    ],
   )
 
   useKeyboard(
@@ -708,7 +798,7 @@ export function ProviderPickerScreen({
           handlePickerKey(key)
           return
         }
-        if (mode === 'custom' && customField === 'review') {
+        if (mode === 'custom' && !isEditableCustomField(customField)) {
           handleCustomKey(key)
         }
       },
@@ -820,6 +910,7 @@ export function ProviderPickerScreen({
     const currentField = isEditableCustomField(customField) ? customField : null
     const currentValue = currentField ? customProvider[currentField] : ''
     const canSubmit = canSubmitCustomProvider(customProvider)
+    const fieldOrder = getCustomFieldOrder(customProvider.providerType)
 
     return (
       <box
@@ -834,8 +925,7 @@ export function ProviderPickerScreen({
       >
         <text fg={theme.foreground} style={{ flexShrink: 0 }} wrapMode="none">
           Custom provider · Step{' '}
-          {customField === 'review' ? 6 : FIELD_ORDER.indexOf(customField) + 1}
-          /6
+          {fieldOrder.indexOf(customField) + 1}/{fieldOrder.length}
         </text>
         {currentField ? (
           <box style={{ flexDirection: 'column', flexGrow: 1 }}>
@@ -871,12 +961,31 @@ export function ProviderPickerScreen({
               cursorPosition={customCursor}
             />
           </box>
+        ) : customField === 'api' ? (
+          <box style={{ flexDirection: 'column', flexGrow: 1 }}>
+            <text fg={theme.primary} style={{ flexShrink: 0 }}>
+              OpenAI API
+            </text>
+            <box style={{ flexGrow: 1, flexShrink: 1 }}>
+              <SelectableList
+                items={CUSTOM_API_OPTIONS}
+                focusedIndex={customApiIndex}
+                onFocusChange={setCustomApiIndex}
+                onSelect={(_item, index) => selectCustomApi(index)}
+              />
+            </box>
+          </box>
         ) : (
           <scrollbox style={{ flexGrow: 1 }} scrollX={false}>
             <text fg={theme.foreground}>ID: {customProvider.id}</text>
             <text fg={theme.foreground}>
               Type: {customProvider.providerType}
             </text>
+            {fieldOrder.includes('api') && (
+              <text fg={theme.foreground}>
+                API: {CUSTOM_API_OPTIONS[customApiIndex].label}
+              </text>
+            )}
             <text fg={theme.foreground}>
               Base URL: {customProvider.baseURL}
             </text>
@@ -893,7 +1002,7 @@ export function ProviderPickerScreen({
         )}
         {saving && (
           <text fg={theme.muted} style={{ flexShrink: 0 }}>
-            Saving provider…
+            Checking selection…
           </text>
         )}
         <text
@@ -901,9 +1010,11 @@ export function ProviderPickerScreen({
           style={{ flexShrink: 0 }}
           wrapMode="none"
         >
-          {currentField
-            ? 'Enter next · Esc back'
-            : 'Enter save · N edit · Esc back'}
+          {customField === 'api'
+            ? '↑↓ choose · Enter next · Esc back'
+            : currentField
+              ? 'Enter next · Esc back'
+              : 'Enter choose a model · N edit · Esc back'}
         </text>
       </box>
     )
@@ -1016,7 +1127,7 @@ export function ProviderPickerScreen({
         </text>
       )}
       {error && <text fg={theme.error}>{error}</text>}
-      {saving && <text fg={theme.muted}>Saving provider…</text>}
+      {saving && <text fg={theme.muted}>Checking selection…</text>}
       <text fg={theme.muted}>
         ↑↓ choose · Enter select · Ctrl+O details · Esc back
       </text>

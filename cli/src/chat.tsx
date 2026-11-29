@@ -7,11 +7,29 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 
 import { routeUserPrompt, addBashMessageToHistory } from './commands/router'
+import { AgentActivityScreen } from './components/agent-activity-screen'
+import { WorkspaceJobsScreen } from './components/workspace-jobs-screen'
+import { WorkspaceScreen } from './components/workspace-screen'
+import { ManagedWorkersScreen, type ManagedWorkersScreenProps } from './components/managed-workers-screen'
+import { useManagedWorkspaceWorkers } from './hooks/use-managed-workspace-workers'
+import { CoordinationPanel } from './components/coordination-panel'
+import { getAllChatsAsync, type ChatHistoryEntry } from './utils/chat-history'
+import {
+  projectWorkspaceSessions,
+  workspaceActivityScope,
+  workspaceNavigation,
+  workspaceSelectionScope,
+  type WorkspaceDraftTarget,
+} from './utils/workspace-navigation'
 import { ChatInputBar } from './components/chat-input-bar'
+import { ComposerContext } from './components/composer-context'
+import { ChatGptConnectBanner } from './components/chatgpt-connect-banner'
+import { ProviderEditScreen, ProviderSetupModelScreen } from './components/provider-edit-screen'
 import { Button } from './components/button'
 import { CommandPaletteScreen } from './components/command-palette-screen'
 import { OutputReaderScreen } from './components/output-reader-screen'
@@ -31,6 +49,7 @@ import { LoadPreviousButton } from './components/load-previous-button'
 import { MessageListWindow } from './components/message-list-window'
 import { ReviewScreen } from './components/review-screen'
 import { PendingBashMessage } from './components/pending-bash-message'
+import { PinnedTodos } from './components/pinned-todos'
 import { StatusBar } from './components/status-bar'
 import { TopBanner } from './components/top-banner'
 import { getSlashCommandsWithSkills } from './data/slash-commands'
@@ -45,6 +64,9 @@ import { useChatMessages } from './hooks/use-chat-messages'
 import { useChatState } from './hooks/use-chat-state'
 import { useChatStreaming } from './hooks/use-chat-streaming'
 import { useChatUI } from './hooks/use-chat-ui'
+import { useCoordinationActivity } from './hooks/use-coordination-activity'
+import { useServedActivity } from './hooks/use-served-activity'
+import { useWorkspaceCheckpoint } from './hooks/use-workspace-checkpoint'
 import { useClipboard } from './hooks/use-clipboard'
 import { useEvent } from './hooks/use-event'
 
@@ -55,7 +77,7 @@ import {
   getMentionSuggestionStatus,
   useSuggestionEngine,
 } from './hooks/use-suggestion-engine'
-import { getProjectRoot } from './project-files'
+import { getCurrentChatId, getProjectRoot, setCurrentChatId } from './project-files'
 import { useChatHistoryStore } from './state/chat-history-store'
 import { useChatStore } from './state/chat-store'
 import { useReviewStore } from './state/review-store'
@@ -63,20 +85,29 @@ import { usePermissionsStore } from './state/permissions-store'
 import { useFeedbackStore } from './state/feedback-store'
 import { useMessageBlockStore } from './state/message-block-store'
 import { usePublishStore } from './state/publish-store'
+import { getActiveTodoList } from './utils/active-todos'
+import { projectAgentActivity, projectLocalActivity, type ActivityDrafts } from './utils/agent-activity'
 import { trackEvent } from './utils/analytics'
 import { showClipboardMessage } from './utils/clipboard'
 import { readClipboardImage } from './utils/clipboard-image'
 import { consumeCapturedEarlyInput } from './utils/early-input-capture'
+import type { LaunchIntent } from './utils/launch-intent'
 import { getSystemMessage } from './utils/message-history'
 import { createErrorMessage } from './utils/send-message-helpers'
 import { forkConversationBeforeMessage } from './utils/conversation-fork'
 import { isTurnBisectionRunning } from './utils/turn-snapshots'
 import { getInputModeConfig } from './utils/input-modes'
+import { getAttachTarget } from './utils/codebuff-client'
 import {
-  addCustomOpenbuffProvider,
-  handleOpenbuffProviderCommand,
-  setupOpenbuffProviderFromArgs,
+  buildCustomProviderSetupDraft,
+  buildPresetSetupDraft,
+  displayModelId,
+  getOpenbuffProviderReadiness,
+  loadProviderConfigSync,
+  type ProviderSetupDraft,
 } from './utils/openbuff-provider'
+import { describeProviderEditOutcome } from './utils/provider-setup'
+import { getChatGptOAuthStatus } from './utils/chatgpt-oauth'
 import { getDiffStatsAsync, type DiffStats } from './utils/git'
 import {
   peekIndexStatus,
@@ -108,16 +139,27 @@ import { createPasteHandler, LONG_TEXT_THRESHOLD } from './utils/strings'
 import { setTerminalTitle } from './utils/terminal-title'
 import {
   computeInputLayoutMetrics,
+  inputContentFit,
   inputWrapColumns,
   multilineInputMeasurementKey,
 } from './utils/text-layout'
 
 import type { CommandResult } from './commands/command-registry'
+import { openLocalWorkspaceJobs, worktreeScope } from '@openbuff/sdk'
+import { getCodebuffClient } from './utils/codebuff-client'
+import { hasStandaloneCoordination } from './utils/local-coordination-relay'
+import { sharedWorktreeJobsClient } from './utils/worktree-jobs'
+import type { ProviderConfigEditScope } from '@openbuff/sdk'
+import type { ProviderEditIntent } from './utils/provider-setup'
 import type { InputValue, PendingAttachment } from './types/store'
 import type { MultilineInputHandle } from './components/multiline-input'
 import type { MatchedSlashCommand } from './hooks/use-suggestion-engine'
-import { type AgentMode } from './utils/constants'
-import { useConfiguredModelName } from './hooks/use-configured-model-name'
+import { AGENT_MODE_TO_ID, type AgentMode } from './utils/constants'
+import {
+  useComposerGitContext,
+  useComposerModel,
+  useComposerUsage,
+} from './hooks/use-composer-context'
 import type { FileTreeNode } from '@codebuff/common/util/file'
 import type {
   CompactionNotice,
@@ -164,6 +206,7 @@ export const Chat = ({
   headerContent,
   initialPrompt,
   claimInitialPrompt,
+  startupIntent,
   agentId,
   fileTree,
   fileInventoryState,
@@ -175,10 +218,13 @@ export const Chat = ({
   initialMode,
   gitRoot,
   onSwitchToGitRoot,
+  onWorkspaceResume,
+  workspaceRestore,
 }: {
   headerContent: React.ReactNode
   initialPrompt: string | null
   claimInitialPrompt?: (prompt: string) => boolean
+  startupIntent?: Pick<LaunchIntent, 'claimRecentChat' | 'claimWorkspaceLanding'>
   agentId?: string
   fileTree: FileTreeNode[]
   fileInventoryState?: 'loading' | 'loaded' | 'unavailable'
@@ -190,10 +236,20 @@ export const Chat = ({
   initialMode?: AgentMode
   gitRoot?: string | null
   onSwitchToGitRoot?: () => void
+  onWorkspaceResume?: (target: WorkspaceDraftTarget) => boolean
+  workspaceRestore?: WorkspaceDraftTarget
 }) => {
   const [forceFileOnlyMentions, setForceFileOnlyMentions] = useState(false)
   const [modelRoutePickerOpen, setModelRoutePickerOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [activityOwner, setAgentActivity] = useState<string | null>(null)
+  const [activityDestination, setActivityDestination] = useState<'activity' | 'jobs' | 'workspace' | 'coordination' | 'managed'>('activity')
+  const workspaceReturn = useRef(false)
+  const workspaceSwitching = useRef(false)
+  const [workspacePeer, setWorkspacePeer] = useState<string>()
+  const activityChatId = getCurrentChatId()
+  const agentActivity = activityOwner === activityChatId ? activityOwner : null
+  const agentActivityOpenRef = useRef(false)
   const [promptHistoryOpen, setPromptHistoryOpen] = useState(false)
   const [queueScreenOpen, setQueueScreenOpen] = useState(false)
   const [attachmentManagerOpen, setAttachmentManagerOpen] = useState(false)
@@ -215,6 +271,7 @@ export const Chat = ({
       readerRequest ||
       queueScreenOpen ||
       attachmentManagerOpen ||
+      agentActivity ||
       permissionsOpen
     ) {
       useChatStore.getState().setInputFocused(false)
@@ -228,6 +285,7 @@ export const Chat = ({
     readerRequest,
     queueScreenOpen,
     attachmentManagerOpen,
+    agentActivity,
     permissionsOpen,
     inputRef,
   ])
@@ -255,6 +313,13 @@ export const Chat = ({
     inputRef.current?.focus()
   })
   const [providerPickerOpen, setProviderPickerOpen] = useState(false)
+  const [providerSetup, setProviderSetup] = useState<{ draft: ProviderSetupDraft; scope?: ProviderConfigEditScope } | null>(null)
+  const [providerEdit, setProviderEdit] = useState<{ intent: ProviderEditIntent; scope?: ProviderConfigEditScope } | null>(null)
+  const [codexSetupScope, setCodexSetupScope] = useState<ProviderConfigEditScope>()
+  const [setupNoticeDismissed, dismissSetupNotice] = useState(false)
+  const inputMode = useChatStore((state) => state.inputMode)
+  const setInputMode = useChatStore((state) => state.setInputMode)
+  const providerFlowOpen = providerPickerOpen || providerSetup !== null || providerEdit !== null || inputMode === 'connect:chatgpt'
   const [planSessionPickerCommand, setPlanSessionPickerCommand] = useState<
     string | null
   >(null)
@@ -295,6 +360,7 @@ export const Chat = ({
   } = useChatState()
 
   const { statusMessage } = useClipboard()
+  const activeTodoList = useMemo(() => getActiveTodoList(messages), [messages])
 
   // Set initial mode from CLI flag on mount
   useEffect(() => {
@@ -371,6 +437,7 @@ export const Chat = ({
     isUserCollapsing,
     readingPaused:
       readerRequest !== null ||
+      agentActivity !== null ||
       queueScreenOpen ||
       attachmentManagerOpen ||
       permissionsOpen,
@@ -378,6 +445,7 @@ export const Chat = ({
   const conversationControls = useConversationControls({
     scrollRef,
     enabled: () =>
+      !agentActivityOpenRef.current &&
       !modeMenuOpenRef.current &&
       !attachmentManagerOpenRef.current &&
       !usePermissionsStore.getState().isOpen &&
@@ -386,7 +454,7 @@ export const Chat = ({
       !commandPaletteOpen &&
       !promptHistoryOpen &&
       !modelRoutePickerOpen &&
-      !providerPickerOpen &&
+      !providerFlowOpen &&
       !askUserState &&
       !reviewMode,
     onEnter: () => {
@@ -421,8 +489,6 @@ export const Chat = ({
     () => loadLocalAgents(agentMode),
     [agentMode, registriesLoaded],
   )
-  const inputMode = useChatStore((state) => state.inputMode)
-  const setInputMode = useChatStore((state) => state.setInputMode)
   const askUserState = useChatStore((state) => state.askUserState)
 
   // Get loaded skills for slash commands (re-read once the deferred
@@ -650,11 +716,26 @@ export const Chat = ({
   const [diffStats, setDiffStats] = useState<DiffStats | null>(null)
   const [indexStatus, setIndexStatus] = useState<IndexStatusPeek>(null)
 
-  // Resolve the model name for the active agent mode from the provider config.
-  const modelName = useConfiguredModelName(
+  // Present the configured route distinctly from observed usage: a failover
+  // request need not have used the selected route or its configured effort.
+  const composerModel = useComposerModel(
     agentMode,
-    `${modelRoutePickerOpen}:${providerPickerOpen}:${registriesLoaded}`,
+    `${modelRoutePickerOpen}:${providerFlowOpen}:${registriesLoaded}`,
+    agentId,
   )
+  const modelName = displayModelId(composerModel?.route) ?? null
+  const attachTarget = getAttachTarget()
+  const attachedBackend = attachTarget !== undefined
+  const setupNeeded = useMemo(() => {
+    if (attachedBackend || providerFlowOpen || setupNoticeDismissed) return false
+    return !getOpenbuffProviderReadiness({ agent: agentId ?? AGENT_MODE_TO_ID[agentMode], agentMode }).ok
+  }, [attachedBackend, providerFlowOpen, setupNoticeDismissed, agentId, agentMode, composerModel])
+  const composerGit = useComposerGitContext(
+    attachedBackend ? null : (getProjectRoot() ?? process.cwd()),
+    isStreaming,
+  )
+  const usageSessionId = useChatStore((state) => state.chatSessionId)
+  const composerUsage = useComposerUsage(usageSessionId)
 
   // Current isStreaming value, readable from the effects below so they do
   // not have to re-subscribe when it changes.
@@ -773,34 +854,312 @@ export const Chat = ({
     }
   }, [isStreaming, pendingBashMessages, setMessages])
 
-  const { sendMessage, clearMessages, retryRestore, cancelRestore } =
-    useSendMessage({
-      inputRef,
-      activeSubagentsRef,
-      isChainInProgressRef,
-      setStreamStatus,
-      setContextWindowUsage,
-      setCompactionNotice,
-      setCanProcessQueue,
-      abortControllerRef,
-      agentId,
-      onBeforeMessageSend: validateAgents,
-      mainAgentTimer,
-      scrollToLatest: (options) => {
-        if (isProcessingQueueRef.current && !isAtBottomNow()) return
-        scrollToLatest(options)
-      },
-      onTotalCost: (costCents) =>
-        setSessionCostCents((prev) => prev + costCents),
-      onTimerEvent: () => {},
-      isQueuePausedRef,
-      pauseQueue,
-      continueChat,
-      continueChatId,
-    })
+  const {
+    sendMessage,
+    clearMessages,
+    retryRestore,
+    cancelRestore,
+    getSteeringTurnId,
+    getDetachedTurns,
+    activityRevision,
+    canSteerRun,
+    steerRun,
+  } = useSendMessage({
+    inputRef,
+    activeSubagentsRef,
+    isChainInProgressRef,
+    setStreamStatus,
+    setContextWindowUsage,
+    setCompactionNotice,
+    setCanProcessQueue,
+    abortControllerRef,
+    agentId,
+    onBeforeMessageSend: validateAgents,
+    mainAgentTimer,
+    scrollToLatest: (options) => {
+      if (isProcessingQueueRef.current && !isAtBottomNow()) return
+      scrollToLatest(options)
+    },
+    onTotalCost: (costCents) => setSessionCostCents((prev) => prev + costCents),
+    onTimerEvent: () => {},
+    isQueuePausedRef,
+    pauseQueue,
+    continueChat,
+    continueChatId,
+    claimRecentChat: startupIntent?.claimRecentChat,
+  })
 
   const sessionRestore = useChatStore((state) => state.sessionRestore)
+  const workspaceRoot = getProjectRoot()
+  const workspaceScope = useMemo(() => {
+    try { return worktreeScope(workspaceRoot) } catch { return undefined }
+  }, [workspaceRoot, activityOwner, workspaceRestore])
+  const workspaceViewScope = workspaceSelectionScope(workspaceScope ?? workspaceRoot, attachTarget?.socketPath)
+  const activityScope = workspaceActivityScope(workspaceViewScope, activityChatId)
+  const [activitySelection, setActivitySelection] = useState<{ scope: string; key: string | null }>()
+  const readActivityDrafts = useCallback(() => workspaceNavigation.activityDrafts(activityScope), [activityScope])
+  const activityDrafts = useSyncExternalStore(workspaceNavigation.subscribeActivityDrafts, readActivityDrafts)
+  const setActivityDrafts = useCallback((update: ActivityDrafts | ((drafts: ActivityDrafts) => ActivityDrafts)) => {
+    workspaceNavigation.updateActivityDrafts(activityScope, typeof update === 'function' ? update : () => update)
+  }, [activityScope])
+  const [workspaceSaved, setWorkspaceSaved] = useState<{ scope: string; rows: ChatHistoryEntry[]; notice?: string }>()
+  useEffect(() => {
+    if (activityDestination !== 'workspace' || !agentActivity || !workspaceScope || attachedBackend) return
+    const abort = new AbortController()
+    const { signal } = abort
+    const scope = workspaceScope
+    setWorkspaceSaved((old) => ({ scope, rows: old?.scope === scope ? old.rows : [], notice: 'Loading scoped saved sessions…' }))
+    let notice: string | undefined
+    void getAllChatsAsync(64, signal, undefined, undefined, ({ state, omitted }) => {
+      notice = state === 'unavailable' ? 'Saved session index is unavailable.' : state === 'partial' ? `Saved sessions: ${omitted ?? 0} omitted.` : undefined
+    }).then((rows) => {
+      if (!signal.aborted && getProjectRoot() === workspaceRoot) setWorkspaceSaved({ scope, rows, notice })
+    })
+    return () => abort.abort()
+  }, [activityDestination, agentActivity, workspaceScope, workspaceRoot, attachedBackend])
+  useLayoutEffect(() => {
+    if (!workspaceRestore || attachedBackend || sessionRestore || activityChatId !== workspaceRestore.chatId || workspaceScope !== workspaceRestore.scope) return
+    const state = useChatStore.getState()
+    if (state.inputValue || state.pendingAttachments.length) return
+    const draft = workspaceNavigation.takeDraft(workspaceRestore)
+    if (draft) state.setInputValue(draft.input, draft.attachments)
+  }, [workspaceRestore, attachedBackend, sessionRestore, activityChatId, workspaceScope])
+  const workspaceRunOutcome = useChatStore((state) => state.runState?.runOutcome?.termination)
+  const workspaceAcceptance = useChatStore((state) => state.runState?.taskAcceptance?.status)
+  const browsingWorkspace = activityDestination === 'workspace' || workspaceReturn.current
+  const servedActivity = useServedActivity(
+    attachedBackend && agentActivity !== null && activityDestination === 'activity' && sessionRestore === null,
+    browsingWorkspace,
+  )
+  const [checkpointRefresh, refreshCheckpoint] = useState(0)
+  const [workspaceRecoveryNotice, setWorkspaceRecoveryNotice] = useState<string>()
+  const recoveryRequest = useRef<AbortController | undefined>(undefined)
+  const checkpointOpen = attachedBackend && agentActivity !== null && activityDestination === 'workspace' && sessionRestore === null
+  const workspaceCheckpoint = useWorkspaceCheckpoint(checkpointOpen, checkpointRefresh)
+  useLayoutEffect(() => {
+    if (!checkpointOpen) return
+    return () => {
+      recoveryRequest.current?.abort()
+      recoveryRequest.current = undefined
+    }
+  }, [checkpointOpen, attachTarget, workspaceRoot, activityChatId])
+  const jobsRoot = agentActivity && activityDestination === 'jobs' ? getProjectRoot() : null
+  const workspaceJobs = useMemo(() => {
+    if (!jobsRoot) return {}
+    if (attachTarget) {
+      return { served: {
+        cwd: jobsRoot,
+        existingOnly: browsingWorkspace,
+        isCurrent: () => getCurrentChatId() === activityChatId && getProjectRoot() === jobsRoot && getAttachTarget() === attachTarget,
+        getBackend: async () => (await getCodebuffClient()).backend,
+      } }
+    }
+    try {
+      const jobs = openLocalWorkspaceJobs(jobsRoot)
+      if (!hasStandaloneCoordination()) return { jobs }
+      const client = sharedWorktreeJobsClient(jobsRoot)
+      return { jobs, shared: true, release: () => client.close(), served: {
+        cwd: jobsRoot,
+        isCurrent: () => getCurrentChatId() === activityChatId && getProjectRoot() === jobsRoot && !getAttachTarget(),
+        getBackend: async () => client,
+      } }
+    } catch { return { unavailable: 'The current workspace is unavailable.' } }
+  }, [jobsRoot, attachTarget, activityChatId, browsingWorkspace])
+  useEffect(() => () => { void workspaceJobs.release?.() }, [workspaceJobs])
+  const localActivity = useMemo(
+    () => agentActivity && !attachedBackend
+      ? projectLocalActivity(messages, getSteeringTurnId(), getDetachedTurns(), isStreaming)
+      : [],
+    [agentActivity, attachedBackend, messages, activityRevision, isStreaming, getSteeringTurnId, getDetachedTurns],
+  )
+  const activityRows = attachedBackend ? servedActivity.rows : localActivity
+  const coordination = useCoordinationActivity({
+    attached: attachedBackend,
+    interested: isStreaming || (agentActivity !== null && (!attachedBackend ||
+      activityDestination !== 'workspace' || workspaceCheckpoint?.freshness === 'live')),
+    restoring: sessionRestore !== null,
+    existingOnly: browsingWorkspace,
+  })
+  const managedLead = !attachedBackend && coordination.canLink && !coordination.error && coordination.snapshot?.role === 'lead'
+    ? coordination.snapshot.id : undefined
+  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, agentActivity !== null && activityDestination === 'managed')
+  const withManaged = useEvent((perform: (scope: NonNullable<typeof managed>['scope'], lead: string) => string) => {
+    const state = useChatStore.getState()
+    if (!managed || !managedLead || !agentActivityOpenRef.current || activityDestination !== 'managed' ||
+        getCurrentChatId() !== activityChatId || getProjectRoot() !== workspaceRoot || getAttachTarget() ||
+        state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen)
+      return 'The local Lead or worker host is no longer available.'
+    try { const notice = perform(managed.scope, managedLead); managed.refresh(); return notice }
+    catch { return 'The worker action could not be authorized.' }
+  })
+  const workerGrant = (input: Parameters<ManagedWorkersScreenProps['onGrant']>[0]) => withManaged(({ host, authority }, leadSessionId) => {
+    if (!host.agentIds.includes(input.agentId)) return 'That worker is not in the local roster.'
+    authority.approveGrant({ cwd: workspaceRoot, leadSessionId, roster: [input.agentId], mode: input.mode,
+      approvalMode: 'strict', capUsdMicros: input.capUsdMicros, maxConcurrent: input.maxConcurrent,
+      expiresAt: Date.now() + input.ttlMinutes * 60_000 })
+    return 'Grant created.'
+  })
+  const workerDelegate = (input: Parameters<ManagedWorkersScreenProps['onDelegate']>[0]) => withManaged(({ host }, leadSessionId) => {
+    const requestId = crypto.randomUUID()
+    const decision = host.delegate({ leadSessionId, requestId, taskId: `managed:${requestId}`,
+      grantId: input.grantId, agentId: input.agentId, budgetUsdMicros: input.budgetUsdMicros, prompt: input.prompt,
+      ...(input.retrySessionId && { replacesSessionId: input.retrySessionId }) })
+    return decision.status === 'started' ? 'Worker started.' : `Worker not started (${decision.status}).`
+  })
+  const workerGrantControl = (grantId: string, action: 'pause' | 'resume' | 'revoke') => withManaged(({ host, authority }, leadSessionId) => {
+    if (!host.list(leadSessionId).grants.some(({ id }) => id === grantId)) return 'The exact grant is not available.'
+    const updated = action === 'revoke' ? authority.revokeGrant(grantId) : authority.setGrantPaused(grantId, action === 'pause')
+    return updated ? 'Grant updated. Existing work remains owned.' : 'The grant is no longer available.'
+  })
+  const startCoordinationTask = useEvent(async (task: import('@codebuff/common/types/coordination-tasks').CoordinationTaskView) => {
+    const admission = await sendMessage({
+      content: `Assignment: ${task.title}`,
+      agentMode,
+      coordinationTaskId: task.id,
+      attachments: [],
+    })
+    const started = admission.status === 'accepted' && admission.disposition === 'started'
+    if (started) closeAgentActivity()
+    return started
+  })
+  const openNewWorker = useEvent(() => {
+    const state = useChatStore.getState()
+    if (isChainInProgressRef.current || state.sessionRestore || state.askUserState || usePermissionsStore.getState().isOpen)
+      return false
+    // A distinct chat owns a fresh mailbox identity and its own run state.
+    // Provisioning the local/served mailbox is lazy and never calls a model.
+    pauseQueue()
+    closeAgentActivity()
+    clearMessages()
+    setCurrentChatId(crypto.randomUUID())
+    state.setMessages([])
+    return true
+  })
+  const hasUnreadCoordination = coordination.snapshot?.inbox.some((item) => !item.read) === true
   sendMessageRef.current = sendMessage
+
+  const openActivityOverlay = useEvent((destination: 'activity' | 'jobs' | 'workspace') => {
+    const state = useChatStore.getState()
+    if (
+      state.askUserState ||
+      state.sessionRestore ||
+      useOutputReaderStore.getState().request ||
+      usePermissionsStore.getState().isOpen ||
+      modeMenuOpenRef.current ||
+      attachmentManagerOpenRef.current ||
+      queueScreenOpen ||
+      feedbackMode
+    ) return
+    agentActivityOpenRef.current = true
+    workspaceReturn.current = false
+    setWorkspacePeer(undefined)
+    setWorkspaceRecoveryNotice(undefined)
+    setActivityDestination(destination)
+    setAgentActivity(getCurrentChatId())
+  })
+  const openAgentActivity = useEvent(() => openActivityOverlay('activity'))
+  const openWorkspaceJobs = useEvent(() => openActivityOverlay('jobs'))
+  const openWorkspace = useEvent(() => openActivityOverlay('workspace'))
+  useEffect(() => {
+    // The restore effect starts first. Check the live store on the initial commit.
+    if (!sessionRestore && !useChatStore.getState().sessionRestore && startupIntent?.claimWorkspaceLanding())
+      openWorkspace()
+  }, [openWorkspace, sessionRestore, startupIntent])
+  const closeAgentActivity = useEvent(() => {
+    recoveryRequest.current?.abort()
+    workspaceReturn.current = false
+    agentActivityOpenRef.current = false
+    setAgentActivity(null)
+  })
+  const drillFromWorkspace = useEvent((destination: 'activity' | 'jobs' | 'coordination' | 'managed', peerId?: string) => {
+    if (!agentActivityOpenRef.current || getCurrentChatId() !== agentActivity || activityDestination !== 'workspace' || !workspaceScope || workspaceReturn.current || useChatStore.getState().askUserState || usePermissionsStore.getState().isOpen) return
+    try { if (worktreeScope(getProjectRoot()) !== workspaceScope) return } catch { return }
+    if (peerId && (coordination.error || !coordination.snapshot?.peers.some((peer) => peer.id === peerId))) return
+    recoveryRequest.current?.abort()
+    setWorkspaceRecoveryNotice(undefined)
+    workspaceReturn.current = true
+    setWorkspacePeer(peerId)
+    setActivityDestination(destination)
+  })
+  const openManagedWorkers = useEvent(() => {
+    if (!agentActivityOpenRef.current || getCurrentChatId() !== agentActivity || getAttachTarget() ||
+        useChatStore.getState().askUserState || usePermissionsStore.getState().isOpen) return
+    if (activityDestination === 'workspace') drillFromWorkspace('managed')
+    else setActivityDestination('managed')
+  })
+  const closeWorkspaceDestination = useEvent(() => {
+    if (workspaceReturn.current && agentActivity) {
+      workspaceReturn.current = false
+      setWorkspacePeer(undefined)
+      setActivityDestination('workspace')
+    } else closeAgentActivity()
+  })
+  const recoverFromWorkspace = useEvent(async (chatId: string) => {
+    if (!attachTarget || !checkpointOpen || !workspaceScope || chatId !== agentActivity || recoveryRequest.current) return
+    const ownerIsCurrent = () => agentActivityOpenRef.current && !workspaceReturn.current &&
+      getCurrentChatId() === chatId && getProjectRoot() === workspaceRoot && getAttachTarget() === attachTarget
+    const canRecover = () => {
+      const state = useChatStore.getState()
+      return ownerIsCurrent() && !state.isChainInProgress && !isChainInProgressRef.current &&
+        !state.askUserState && !state.sessionRestore && !usePermissionsStore.getState().isOpen
+    }
+    if (!canRecover()) {
+      if (ownerIsCurrent()) setWorkspaceRecoveryNotice('Finish the current turn or approval before reattaching.')
+      return
+    }
+    try { if (worktreeScope(workspaceRoot) !== workspaceScope) return } catch { return }
+    const request = new AbortController()
+    recoveryRequest.current = request
+    const current = () => recoveryRequest.current === request && !request.signal.aborted && canRecover()
+    setWorkspaceRecoveryNotice('Reattaching to the saved session…')
+    try {
+      const { backend } = await getCodebuffClient()
+      if (!current()) return
+      const recovered = await backend.recoverSavedConversation?.({ cwd: workspaceRoot, signal: request.signal })
+      if (!current()) return
+      setWorkspaceRecoveryNotice(recovered ? 'Reattached to the saved session.' : 'Saved session unavailable.')
+      if (recovered) refreshCheckpoint((revision) => revision + 1)
+    } catch {
+      if (current()) setWorkspaceRecoveryNotice('Saved session unavailable.')
+    } finally {
+      if (recoveryRequest.current === request) recoveryRequest.current = undefined
+    }
+  })
+  const workspaceSwitchBlocked = useEvent(() => {
+    const state = useChatStore.getState()
+    if (attachedBackend || !onWorkspaceResume) return 'This host does not open local saved sessions from Workspace.'
+    if (workspaceSwitching.current) return 'A session switch is already in progress.'
+    if (isStreaming || state.isChainInProgress || isChainInProgressRef.current || state.sessionRestore || state.askUserState || usePermissionsStore.getState().isOpen || isTurnBisectionRunning() ||
+        getDetachedTurns().some((turn) => turn.workers.some((worker) => worker.active)))
+      return 'Finish the current turn or worker before switching sessions.'
+    if (queuedMessages.length || editingMessageId !== null) return 'Finish editing or resolve the prompt queue before switching sessions.'
+    if (state.inputMode !== 'default' || state.pendingBashMessages.length) return 'Resolve pending terminal context or exit the current input mode before switching.'
+    if (hasProcessingFiles() || hasProcessingImages()) return 'Wait for attachment processing before switching sessions.'
+    if ((state.inputValue || state.pendingAttachments.length) && (workspaceSaved?.scope !== workspaceScope || !workspaceSaved?.rows.some((row) => row.chatId === getCurrentChatId() && !row.captureUnavailable)))
+      return 'This draft has no saved session to return to. Copy or clear it before switching.'
+    return undefined
+  })
+  const resumeFromWorkspace = useEvent((chatId: string) => {
+    if (!workspaceScope || !agentActivityOpenRef.current || activityDestination !== 'workspace' ||
+        getCurrentChatId() !== agentActivity || !onWorkspaceResume || workspaceSwitchBlocked()) return false
+    try { if (worktreeScope(getProjectRoot()) !== workspaceScope) return false } catch { return false }
+    if (workspaceSaved?.scope !== workspaceScope || !workspaceSaved.rows.some((row) => row.chatId === chatId && !row.captureUnavailable)) return false
+    // The old renderer may receive another Enter before the session remounts.
+    workspaceSwitching.current = true
+    let switched = false
+    try {
+      switched = onWorkspaceResume({ chatId, scope: workspaceScope })
+      return switched
+    } finally {
+      if (!switched) workspaceSwitching.current = false
+    }
+  })
+  useLayoutEffect(() => {
+    // A new question/approval takes precedence. Keep the separate guidance draft.
+    if (agentActivityOpenRef.current && (askUserState || permissionsOpen || activityOwner !== agentActivity)) {
+      closeAgentActivity()
+    }
+  }, [askUserState, permissionsOpen, activityOwner, agentActivity, closeAgentActivity])
 
   const onSubmitPrompt = useEvent(
     async (
@@ -948,7 +1307,7 @@ export const Chat = ({
       commandPaletteOpen ||
       promptHistoryOpen ||
       modelRoutePickerOpen ||
-      providerPickerOpen ||
+      providerFlowOpen ||
       askUserState ||
       reviewMode ||
       planSessionPickerCommand
@@ -1093,6 +1452,18 @@ export const Chat = ({
 
   const publishMutation = usePublishMutation()
 
+  const beginPresetSetup = useCallback((preset: string, scope?: ProviderConfigEditScope) => {
+    if (preset === 'codex' && !getChatGptOAuthStatus().connected) {
+      setCodexSetupScope(scope)
+      setProviderPickerOpen(false)
+      setInputMode('connect:chatgpt')
+      return
+    }
+    const draft = buildPresetSetupDraft(preset)
+    setProviderSetup({ draft, scope })
+    setProviderPickerOpen(false)
+  }, [setInputMode])
+
   const handleCommandResult = useCallback(
     (result?: CommandResult) => {
       if (!result || 'status' in result) return
@@ -1120,7 +1491,8 @@ export const Chat = ({
       }
 
       if (result.openChatHistory) {
-        useChatHistoryStore.getState().openChatHistory()
+        if (getAttachTarget()) showClipboardMessage('Attached sessions do not open local history. Use Workspace to reattach.')
+        else useChatHistoryStore.getState().openChatHistory()
       }
 
       if (result.openPromptHistorySearch) {
@@ -1131,8 +1503,15 @@ export const Chat = ({
         setModelRoutePickerOpen(true)
       }
 
-      if (result.openProviderPicker) {
-        setProviderPickerOpen(true)
+      if (result.openProviderPicker) setProviderPickerOpen(true)
+      if (result.openWorkspaceJobs) openWorkspaceJobs()
+      if (result.openWorkspace) openWorkspace()
+      if (result.providerEdit) setProviderEdit(result.providerEdit)
+      if (result.providerSetup) {
+        try { beginPresetSetup(result.providerSetup.preset, result.providerSetup.scope) }
+        catch (error) {
+          setMessages((prev) => [...prev, getSystemMessage(error instanceof Error ? error.message : 'Provider setup could not be opened.')])
+        }
       }
 
       if (result.openPlanSessionPicker) {
@@ -1149,6 +1528,10 @@ export const Chat = ({
       openPublishMode,
       preSelectAgents,
       setPromptHistoryOpen,
+      beginPresetSetup,
+      openWorkspaceJobs,
+      openWorkspace,
+      setMessages,
     ],
   )
 
@@ -1358,12 +1741,13 @@ export const Chat = ({
     if (
       permissionsOpen ||
       readerRequest ||
+      agentActivity ||
       queueScreenOpen ||
       attachmentManagerOpen ||
       commandPaletteOpen ||
       promptHistoryOpen ||
       modelRoutePickerOpen ||
-      providerPickerOpen ||
+      providerFlowOpen ||
       askUserState ||
       reviewMode ||
       planSessionPickerCommand ||
@@ -1377,12 +1761,13 @@ export const Chat = ({
     askUserState,
     permissionsOpen,
     readerRequest,
+    agentActivity,
     queueScreenOpen,
     attachmentManagerOpen,
     commandPaletteOpen,
     promptHistoryOpen,
     modelRoutePickerOpen,
-    providerPickerOpen,
+    providerFlowOpen,
     reviewMode,
     planSessionPickerCommand,
     modeMenuOpen,
@@ -1392,6 +1777,7 @@ export const Chat = ({
   const handleSubmit = useCallback(
     async (latest?: InputValue) => {
       if (
+        agentActivityOpenRef.current ||
         modeMenuOpenRef.current ||
         attachmentManagerOpenRef.current ||
         conversationControls.activeRef.current ||
@@ -1399,12 +1785,13 @@ export const Chat = ({
         useOutputReaderStore.getState().request !== null
       )
         return
-      // Update terminal title with truncated user input
-      if (inputValue.trim()) {
-        setTerminalTitle(inputValue)
+      const submittedText = latest?.text ?? useChatStore.getState().inputValue
+      // Provider commands may contain credential-like arguments; never copy them into the terminal title.
+      if (submittedText.trim() && !/^\s*\/(setup|provider|models)(?:\s|$)/i.test(submittedText)) {
+        setTerminalTitle(submittedText)
       }
       const result = await onSubmitPrompt(
-        latest?.text ?? useChatStore.getState().inputValue,
+        submittedText,
         agentMode,
         {
           editMessageId: editingMessageId ?? undefined,
@@ -1414,7 +1801,6 @@ export const Chat = ({
     },
     [
       onSubmitPrompt,
-      inputValue,
       agentMode,
       handleCommandResult,
       editingMessageId,
@@ -1723,6 +2109,9 @@ export const Chat = ({
       onScrollDown: scrollDown,
       onToggleAll: handleToggleAll,
       onToggleCommandPalette: () => setCommandPaletteOpen((prev) => !prev),
+      onOpenAgentActivity: openAgentActivity,
+      onOpenWorkspaceJobs: openWorkspaceJobs,
+      onOpenWorkspace: openWorkspace,
       onTogglePromptHistory: () => setPromptHistoryOpen((prev) => !prev),
     }),
     [
@@ -1762,6 +2151,9 @@ export const Chat = ({
       restoreEditDraft,
       handlePasteLongText,
       setPromptHistoryOpen,
+      openAgentActivity,
+      openWorkspaceJobs,
+      openWorkspace,
     ],
   )
 
@@ -1770,6 +2162,7 @@ export const Chat = ({
     state: chatKeyboardState,
     handlers: chatKeyboardHandlers,
     isDisabled: () =>
+      agentActivityOpenRef.current ||
       modeMenuOpenRef.current ||
       attachmentManagerOpenRef.current ||
       conversationControls.activeRef.current ||
@@ -1788,19 +2181,20 @@ export const Chat = ({
       commandPaletteOpen ||
       promptHistoryOpen ||
       modelRoutePickerOpen ||
-      providerPickerOpen ||
+      providerFlowOpen ||
       planSessionPickerCommand !== null,
   })
   useLayoutEffect(() => {
     if (
       (permissionsOpen ||
         readerRequest ||
+        agentActivity ||
         queueScreenOpen ||
         attachmentManagerOpen ||
         commandPaletteOpen ||
         promptHistoryOpen ||
         modelRoutePickerOpen ||
-        providerPickerOpen ||
+        providerFlowOpen ||
         askUserState ||
         reviewMode ||
         planSessionPickerCommand) &&
@@ -1810,12 +2204,13 @@ export const Chat = ({
   }, [
     permissionsOpen,
     readerRequest,
+    agentActivity,
     queueScreenOpen,
     attachmentManagerOpen,
     commandPaletteOpen,
     promptHistoryOpen,
     modelRoutePickerOpen,
-    providerPickerOpen,
+    providerFlowOpen,
     askUserState,
     reviewMode,
     planSessionPickerCommand,
@@ -1897,19 +2292,8 @@ export const Chat = ({
 
   const { metrics: inputLayoutMetrics, measurementKey: inputMeasurementKey } =
     useMemo(() => {
-      // In bash mode, layout is based on the actual input (no ! prefix needed)
       const text = inputValue ?? ''
-      // An empty input still occupies one row, so the row count is measured from a
-      // single space. The measurement KEY is derived from the raw `text` (no
-      // substitution): the box compares it against the key IT derives from the
-      // value prop it was handed, which is also the raw value, so the two
-      // identities agree on the idle empty frame — the space never enters the
-      // identity, only the row count.
-      const layoutContent = text.length > 0 ? text : ' '
-      const safeCursor = Math.max(
-        0,
-        Math.min(cursorPosition, layoutContent.length),
-      )
+      const contentFit = inputContentFit(text, cursorPosition, inputFocused)
       // Measure at the columns the text actually wraps at. MultilineInput draws
       // inside its own 1-column horizontal wrapper padding, so measuring at the
       // outer inputWidth here would count fewer rows than the box renders — and
@@ -1925,11 +2309,9 @@ export const Chat = ({
       const cols = inputWrapColumns(inputWidth)
       return {
         metrics: computeInputLayoutMetrics({
-          layoutContent,
-          // The metrics only ever need the offset: slicing the prefix string here
-          // allocated an O(cursor) copy on every keystroke and cursor move just to
-          // hand over its length.
-          cursorOffset: safeCursor,
+          layoutContent: text,
+          cursorOffset: cursorPosition,
+          contentFit,
           cols,
           // UNCAPPLED row measurement. The forwarded `totalLines` is a PRE-CLAMP row
           // fact: chat-input-bar forwards it to two MultilineInput mounts that are
@@ -1946,9 +2328,9 @@ export const Chat = ({
         // from. The box trusts the forwarded count only while the two keys
         // match, which is what turns a stale or wrong-width count into one extra
         // local wrap pass instead of a mis-sized box.
-        measurementKey: multilineInputMeasurementKey(text, cols),
+        measurementKey: multilineInputMeasurementKey(text, cols, contentFit),
       }
-    }, [inputValue, cursorPosition, inputWidth])
+    }, [inputValue, cursorPosition, inputWidth, inputFocused])
   // The screen still owns a ceiling for its own layout decision ("is the input
   // taller than the box I give it"), applied to the uncapped row fact rather
   // than baked into the measurement the box consumes.
@@ -1992,9 +2374,13 @@ export const Chat = ({
   const shouldShowStatusLine =
     !feedbackMode &&
     (hasStatusIndicatorContent ||
+      hasUnreadCoordination ||
       shouldShowQueuePreview ||
       shouldForceStatusLineForIndex(indexStatus) ||
       !isAtBottom)
+  // The attached server owns its routing and checkout; don't show local
+  // configuration as if it described that remote session.
+  const showComposerContext = !attachedBackend && !feedbackMode && !reviewMode && terminalHeight >= 8
   useEffect(() => {
     const keys = conversationUpdateKeys(messages)
     const observed = observedUpdates.current
@@ -2002,45 +2388,27 @@ export const Chat = ({
       ? [...keys].filter((key) => !observed.has(key)).length
       : 0
     observedUpdates.current = keys
-    if (isAtBottom && !readerRequest && !queueScreenOpen) setUnreadUpdates(0)
+    if (isAtBottom && !readerRequest && !queueScreenOpen && !agentActivity)
+      setUnreadUpdates(0)
     else if (unseen) setUnreadUpdates((previous) => previous + unseen)
-  }, [messages, isAtBottom, readerRequest, queueScreenOpen])
+  }, [messages, isAtBottom, readerRequest, queueScreenOpen, agentActivity])
 
   const handleCloseModelRoutePicker = useCallback(() => {
     setModelRoutePickerOpen(false)
     setInputFocused(true)
   }, [setInputFocused])
 
-  const handleProviderPickerSelect = useCallback(
-    async (selection: ProviderPickerSelection) => {
-      if (selection.type === 'cancel') {
-        setProviderPickerOpen(false)
-        setInputFocused(true)
-        return
-      }
-
-      if (selection.type === 'test-connections') return
-
-      let message: string
-      if (selection.type === 'preset') {
-        message = setupOpenbuffProviderFromArgs(selection.preset)
-      } else if (selection.type === 'connect-codex') {
-        const setupMessage = setupOpenbuffProviderFromArgs('codex')
-        const connectResult =
-          await handleOpenbuffProviderCommand('connect codex')
-        message = `${setupMessage}\n\n${connectResult.message}`
-        if (connectResult.connectCodex) {
-          setInputMode('connect:chatgpt')
-        }
-      } else {
-        message = addCustomOpenbuffProvider(selection.provider)
-      }
+  const handleProviderPickerSelect = useCallback((selection: ProviderPickerSelection) => {
+    if (selection.type === 'cancel') {
       setProviderPickerOpen(false)
       setInputFocused(true)
-      setMessages((prev) => [...prev, getSystemMessage(message)])
-    },
-    [setInputFocused, setInputMode, setMessages],
-  )
+    } else if (selection.type === 'custom') {
+      setProviderSetup({ draft: buildCustomProviderSetupDraft(selection.provider) })
+      setProviderPickerOpen(false)
+    } else if (selection.type === 'preset' || selection.type === 'connect-codex') {
+      beginPresetSetup(selection.type === 'preset' ? selection.preset : 'codex')
+    }
+  }, [beginPresetSetup, setInputFocused])
 
   const handlePlanSessionPickerCancel = useCallback(() => {
     setPlanSessionPickerCommand(null)
@@ -2103,18 +2471,51 @@ export const Chat = ({
     )
   }
 
-  // Model route picker is a full-screen overlay — skip rendering chat UI
-  // to avoid keyboard event conflicts.
-  if (modelRoutePickerOpen) {
-    return (
-      <ModelRoutePicker
-        onClose={handleCloseModelRoutePicker}
-        onConfigUpdated={() => {
-          // Keep picker open after a config write so the user can edit
-          // more routes. Status is shown inside the picker.
-        }}
-      />
-    )
+  if (inputMode === 'connect:chatgpt' && !attachedBackend) {
+    return <ChatGptConnectBanner
+      onClose={() => { setCodexSetupScope(undefined); setInputFocused(true) }}
+      onConfigure={() => {
+        try { setProviderSetup({ draft: buildPresetSetupDraft('codex'), scope: codexSetupScope }) }
+        catch (error) {
+          setMessages((prev) => [...prev, getSystemMessage(error instanceof Error ? error.message : 'Codex setup could not be opened.')])
+        }
+        setCodexSetupScope(undefined)
+        setInputMode('default')
+        setInputFocused(true)
+      }}
+    />
+  }
+  if (providerEdit && !attachedBackend) {
+    return <ProviderEditScreen
+      intent={providerEdit.intent}
+      preferredScope={providerEdit.scope}
+      onBack={() => { setProviderEdit(null); setInputFocused(true) }}
+      onApplied={(outcome) => {
+        setProviderEdit(null)
+        setProviderSetup(null)
+        setInputFocused(true)
+        setMessages((prev) => [...prev, getSystemMessage(describeProviderEditOutcome(outcome))])
+      }}
+    />
+  }
+  if (providerSetup && !attachedBackend) {
+    return <ProviderSetupModelScreen
+      draft={providerSetup.draft}
+      currentModel={displayModelId(loadProviderConfigSync().config.defaultModel)}
+      onBack={() => { setProviderSetup(null); setProviderPickerOpen(true) }}
+      onSelect={(intent) => setProviderEdit({ intent, scope: providerSetup.scope })}
+    />
+  }
+
+  // The model route picker owns keyboard focus while open.
+  if (modelRoutePickerOpen && !attachedBackend) {
+    return <ModelRoutePicker
+      onClose={handleCloseModelRoutePicker}
+      onOpenProviderSetup={() => {
+        setModelRoutePickerOpen(false)
+        setProviderPickerOpen(true)
+      }}
+    />
   }
 
   if (commandPaletteOpen) {
@@ -2137,30 +2538,10 @@ export const Chat = ({
           {
             id: 'activity',
             label: 'Activity',
-            description: 'Inspect active agents, queued work and failures',
+            description: 'Switch agents, inspect live output, and send guidance (F8)',
             onSelect: () => {
               setCommandPaletteOpen(false)
-              const state = useChatStore.getState()
-              useOutputReaderStore.getState().open({
-                document: createJsonDocument(
-                  'activity',
-                  'Activity · captured now',
-                  {
-                    capturedAt: new Date().toISOString(),
-                    run: isStreaming ? 'Running' : 'Idle',
-                    agents: [...state.streamingAgents].map(
-                      (id) => state.activeAgentTypes.get(id) ?? 'Agent',
-                    ),
-                    queue: queuedMessages.map((message) => ({
-                      prompt: message.content,
-                      mode: message.agentMode,
-                      attachments: message.attachments.length,
-                    })),
-                    queuePaused,
-                    lastQueueFailure: queueError,
-                  },
-                ),
-              })
+              openAgentActivity()
             },
           },
           {
@@ -2245,7 +2626,8 @@ export const Chat = ({
         }}
         onExecuteCommand={async (commandString) => {
           setCommandPaletteOpen(false)
-          const result = await onSubmitPrompt(commandString, agentMode)
+          const preserveInputValue = /^\/(setup|provider|models)(?:\s|$)/i.test(commandString)
+          const result = await onSubmitPrompt(commandString, agentMode, { preserveInputValue })
           handleCommandResult(result)
         }}
         onSelectFile={(filePath, isDirectory) => {
@@ -2286,7 +2668,7 @@ export const Chat = ({
     )
   }
 
-  if (providerPickerOpen) {
+  if (providerPickerOpen && !attachedBackend) {
     return <ProviderPickerScreen onSelect={handleProviderPickerSelect} />
   }
 
@@ -2306,6 +2688,7 @@ export const Chat = ({
         flexDirection: 'column',
         gap: 0,
         flexGrow: 1,
+        minHeight: 0,
       }}
     >
       {/* D47 Stage 1: OpenTUI 0.5's native stickyScroll/stickyStart is
@@ -2342,8 +2725,11 @@ export const Chat = ({
         {...appliedScrollboxProps}
         style={{
           flexGrow: 1,
+          minHeight: 0,
           rootOptions: {
             flexGrow: 1,
+            flexShrink: 1,
+            minHeight: 0,
             padding: 0,
             gap: 0,
             flexDirection: 'row',
@@ -2441,13 +2827,25 @@ export const Chat = ({
             contextWindowUsage={contextWindowUsage}
             compactionNotice={compactionNotice}
             sessionCostCents={sessionCostCents}
-            modelName={modelName}
+            modelName={showComposerContext ? null : modelName}
             diffStats={diffStats}
             indexStatus={indexStatus}
             onStop={chatKeyboardHandlers.onInterruptStream}
+            onAgentActivity={askUserState ? undefined : openAgentActivity}
+            unreadCoordination={hasUnreadCoordination}
           />
         )}
 
+        {/* Keep the active checklist outside the transcript's scrollbox. */}
+        {!reviewMode && !feedbackMode && terminalHeight >= 8 && (
+          <PinnedTodos
+            list={activeTodoList}
+            width={terminalWidth}
+            compact={
+              isCompactHeight || hasSuggestionMenu || inputHeightLines > 4
+            }
+          />
+        )}
         {reviewMode ? (
           <ReviewScreen
             onSelectOption={handleReviewOptionSelect}
@@ -2491,7 +2889,7 @@ export const Chat = ({
             terminalHeight={terminalHeight}
             separatorWidth={separatorWidth}
             shouldCenterInputVertically={shouldCenterInputVertically}
-            inputBoxTitle={inputBoxTitle}
+            inputBoxTitle={managedLead ? 'Lead conversation' : inputBoxTitle}
             isCompactHeight={isCompactHeight}
             isNarrowWidth={isNarrowWidth}
             inputWidth={inputWidth}
@@ -2511,12 +2909,14 @@ export const Chat = ({
               setAttachmentManagerOpen(true)
             }}
             pasteEnabled={
+              !agentActivity &&
               !readerRequest &&
               !queueScreenOpen &&
               !modeMenuOpen &&
               !attachmentManagerOpen
             }
             isInputActive={() =>
+              !agentActivityOpenRef.current &&
               !modeMenuOpenRef.current &&
               !attachmentManagerOpenRef.current &&
               !conversationControls.activeRef.current &&
@@ -2537,7 +2937,103 @@ export const Chat = ({
             fileTree={fileTree}
           />
         )}
+        {showComposerContext && (
+          <ComposerContext
+            width={terminalWidth}
+            compact={isCompactHeight}
+            model={composerModel?.model ?? null}
+            provider={composerModel?.provider ?? null}
+            effort={composerModel?.effort ?? null}
+            branch={composerGit?.branch ?? null}
+            worktree={composerGit?.worktree ?? null}
+            remoteRepo={composerGit?.remoteRepo ?? null}
+            usage={composerUsage}
+            onSetup={setupNeeded && !askUserState && inputMode === 'default' && !agentActivity && !readerRequest && !queueScreenOpen && !attachmentManagerOpen ? () => setProviderPickerOpen(true) : undefined}
+            onDismissSetup={() => dismissSetupNotice(true)}
+          />
+        )}
       </box>
+      {agentActivity && !askUserState && !permissionsOpen && (
+        <box
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            zIndex: 100,
+            backgroundColor: theme.surface,
+          }}
+        >
+          {activityDestination === 'workspace' ? (
+            <WorkspaceScreen
+              key={workspaceViewScope}
+              scope={workspaceViewScope}
+              projectLabel={workspaceRoot}
+              rows={projectWorkspaceSessions({
+                current: { id: activityChatId, attached: attachedBackend, ...(managedLead && { title: 'Lead conversation' }),
+                  active: isStreaming || isChainInProgressRef.current || activityRows.some((row) => row.status === 'Running' || row.status === 'Starting'),
+                  stopping: streamStatus === 'cancelling', waitingForInput: !!askUserState || permissionsOpen,
+                  blocked: !isStreaming && !isChainInProgressRef.current && workspaceAcceptance === 'rejected', termination: workspaceRunOutcome,
+                  checkpoint: workspaceCheckpoint,
+                },
+                saved: workspaceScope && workspaceSaved?.scope === workspaceScope ? workspaceSaved.rows : undefined,
+                peers: workspaceScope ? coordination.snapshot?.peers : undefined,
+                peerPresenceStale: !!coordination.error,
+              })}
+              historyNotice={!workspaceScope ? 'Worktree identity is unavailable.' : attachedBackend ? 'Attached history is not opened from the local index.' : workspaceSaved?.notice}
+              inboxNotice={coordination.error && coordination.snapshot ? (attachedBackend ? 'Linked presence is last seen; reattach to refresh.' : 'Linked presence is last seen; inbox is reconnecting.') : undefined}
+              unread={coordination.snapshot?.inbox.filter((item) => !item.read).length ?? 0}
+              sessionSwitchBlocked={workspaceSwitchBlocked()}
+              recoveryNotice={workspaceRecoveryNotice}
+              onRecoverSession={attachedBackend ? recoverFromWorkspace : undefined}
+              onClose={closeAgentActivity}
+              onActivity={() => drillFromWorkspace('activity')}
+              onJobs={() => drillFromWorkspace('jobs')}
+              onCoordination={(id) => drillFromWorkspace('coordination', id)}
+              onSelectSession={resumeFromWorkspace}
+              onManagedWorkers={!attachedBackend ? openManagedWorkers : undefined}
+            />
+          ) : activityDestination === 'managed' ? (
+            <ManagedWorkersScreen
+              key={activityScope}
+              available={!!managed}
+              agentIds={managed?.scope.host.agentIds ?? []}
+              grants={managed?.grants ?? []}
+              workers={managed?.workers ?? []}
+              onClose={closeWorkspaceDestination}
+              onGrant={workerGrant}
+              onDelegate={workerDelegate}
+              onGrantControl={workerGrantControl}
+              onCancel={(id) => withManaged(({ host }, lead) => host.cancel(lead, id) ? 'Cancellation requested.' : 'The exact live worker is unavailable.')}
+              onSteer={(id, message) => withManaged(({ host }, lead) => host.steer(lead, id, message).status === 'queued' ? 'Guidance queued.' : 'The exact live worker is unavailable.')}
+            />
+          ) : activityDestination === 'coordination' ? (
+            <CoordinationPanel coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
+              rows={activityRows} initialPeerId={workspacePeer} onClose={closeWorkspaceDestination} />
+          ) : activityDestination === 'jobs' ? (
+            <WorkspaceJobsScreen key={jobsRoot ?? 'unavailable'} {...workspaceJobs} onClose={closeWorkspaceDestination} />
+          ) : <AgentActivityScreen
+            key={activityScope}
+            rows={activityRows.length ? activityRows : projectAgentActivity(undefined, false)}
+            omittedActors={attachedBackend && servedActivity.omittedActors}
+            selectedKey={activitySelection?.scope === activityScope ? activitySelection.key : workspaceNavigation.selection(activityScope)}
+            onSelectionChange={(key) => {
+              workspaceNavigation.select(activityScope, key)
+              setActivitySelection({ scope: activityScope, key })
+            }}
+            connection={attachedBackend ? servedActivity.connection : undefined}
+            onRetry={attachedBackend ? servedActivity.retry : undefined}
+            onClose={closeWorkspaceDestination}
+            canSteer={attachedBackend ? servedActivity.canSteer : canSteerRun}
+            onSteer={attachedBackend ? servedActivity.steer : steerRun}
+            drafts={activityDrafts}
+            setDrafts={setActivityDrafts}
+            canRetainDraft={() => workspaceNavigation.canRetainActivityDraft(activityScope)}
+            coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
+          />}
+        </box>
+      )}
       {readerRequest && (
         <box
           style={{

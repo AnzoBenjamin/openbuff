@@ -10,9 +10,11 @@ import {
   addPendingFileFromPath,
   addPendingFileMention,
   addPendingImageFromBase64,
+  addPendingImageFromFile,
   addPendingImageWithError,
   capturePendingAttachments,
   getFileAttachmentContextMetadata,
+  validateAndAddImage,
 } from '../pending-attachments'
 
 /** Helper to get only image attachments from the unified pendingAttachments array */
@@ -213,6 +215,70 @@ describe('pending-attachments', () => {
       const pendingImages = getPendingImages()
       // Size should be approximately 750 bytes (3/4 of 1000)
       expect(pendingImages[0].size).toBe(750)
+    })
+  })
+
+  describe('image reattachment', () => {
+    test('starts a new capture without old bytes and only installs the newest original bytes', async () => {
+      const file = path.join(tempDir, 'sample.png')
+      const initial = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWNgZGL+DwABFAEGJMkltwAAAABJRU5ErkJggg==',
+        'base64',
+      )
+      const replacement = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4AWNgYmb5DwABHQEJiVBKVwAAAABJRU5ErkJggg==',
+        'base64',
+      )
+      fs.writeFileSync(file, initial)
+      expect(await addPendingImageFromFile(file, tempDir)).toEqual({
+        success: true,
+      })
+      expect(getPendingImages()[0].processedImage?.base64).toBe(
+        initial.toString('base64'),
+      )
+
+      const stale = addPendingImageFromFile(file, tempDir)
+      expect(getPendingImages()[0].status).toBe('processing')
+      expect(getPendingImages()[0].processedImage).toBeUndefined()
+      expect(getPendingImages()[0].size).toBeUndefined()
+
+      fs.writeFileSync(file, replacement)
+      const newest = addPendingImageFromFile(file, tempDir)
+      expect(await stale).toMatchObject({ success: false })
+      expect(await newest).toEqual({ success: true })
+      expect(getPendingImages()).toEqual([
+        expect.objectContaining({
+          path: file,
+          status: 'ready',
+          size: replacement.length,
+          width: 1,
+          height: 1,
+          processedImage: {
+            base64: replacement.toString('base64'),
+            mediaType: 'image/png',
+          },
+        }),
+      ])
+    })
+
+    test('replaces a prior ready capture with an error when the source disappeared', async () => {
+      const file = path.join(tempDir, 'missing.png')
+      await addPendingImageFromBase64(
+        'previous-capture',
+        'image/png',
+        'missing.png',
+        file,
+      )
+      expect(await validateAndAddImage(file, tempDir)).toEqual({
+        success: false,
+        error: 'file not found',
+      })
+      expect(getPendingImages()).toHaveLength(1)
+      expect(getPendingImages()[0]).toMatchObject({
+        status: 'error',
+        path: file,
+      })
+      expect(getPendingImages()[0].processedImage).toBeUndefined()
     })
   })
 

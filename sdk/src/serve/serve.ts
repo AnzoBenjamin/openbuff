@@ -7,7 +7,12 @@ import { serveAcpOverStdio } from '../services/acp/acp-agent'
 
 import type { ServeBridgeClient } from './bridge'
 import type { AcpSessionData } from '../services/acp/session-data'
+import type { ServedMailboxAuthority } from '../services/acp/coordination'
+import type { CoordinationHost } from '../services/coordination-session'
+import type { ServedConversationStore } from './conversation-store'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
+
+export type { ServedMailboxAuthority } from '../services/acp/coordination'
 
 /**
  * Programmatic entry the `openbuff serve` CLI invokes. It wires the Wave-1
@@ -15,7 +20,7 @@ import type { Logger } from '@codebuff/common/types/contracts/logger'
  *  - `stdio` (default): serves ACP over the process stdio streams; the
  *    transport's lifetime IS the process, so `close` is a no-op.
  *  - `socket`: serves ACP over a SEC-4-authenticated unix domain socket and
- *    returns that listener's real `close`.
+ *    returns that listener's `ready` and `close` handles.
  *
  * The CLI owns the pieces this layer never constructs: the real
  * `OpenbuffClient`, a journal-backed `AcpSessionData`, and the socket token.
@@ -70,17 +75,29 @@ export type RunServeOptions = {
    * spawned. stdio is unaffected: it keeps today's permissive behavior.
    */
   allowClientMcp?: boolean
+  /** Opt in to Jobs control by authenticated owner sessions in their exact worktree. */
+  allowWorkspaceJobs?: boolean
+  /** Host-selected coordination registry; only used on authenticated Unix sockets. */
+  coordinationHost?: CoordinationHost
+  /** Open durable state only once the socket ownership lock is held. */
+  openCoordinationHost?: () => CoordinationHost | undefined
+  /** Optional mailbox factory for coordinated Unix sessions; opened under the socket lock. */
+  openMailbox?: (host: CoordinationHost) => ServedMailboxAuthority
+  /** Optional owner-private continuation; opened under the socket lifetime lock. */
+  openConversationStore?: () => ServedConversationStore
+  /** Optional shared worktree authority; opened under the listener lock when Jobs is allowed. */
+  openWorkspaceJobsAuthority?: import('./socket-listener').ServeAcpOverSocketOptions['openWorkspaceJobsAuthority']
+  workspaceAgentJobs?: (cwd: string) => import('../services/agent-workspace-jobs').WorkspaceAgentJobsAccess | undefined
 }
 
 /**
  * Builds the serve bridge and starts the selected transport.
  *
- * @returns `{ close }` — a no-op for stdio (process-scoped), or the socket
- * listener's idempotent close for socket mode.
+ * @returns `ready` resolves immediately for stdio or after socket startup; it
+ * rejects if asynchronous socket startup fails. `close` is a no-op for stdio,
+ * or the socket listener's idempotent close for socket mode.
  */
-export function runServe(options: RunServeOptions): {
-  close: () => Promise<void>
-} {
+export function runServe(options: RunServeOptions): ReturnType<typeof serveAcpOverSocket> {
   const { client, sessionData, transport, logger, signal, agentId } = options
   // SEC-7 (audit HIGH #1): the containment decision is made EXACTLY ONCE,
   // here at serve start — never per connection (the socket transport resolves
@@ -92,6 +109,7 @@ export function runServe(options: RunServeOptions): {
     projectRoot: options.projectRoot,
     logger,
   })
+  const credentialValues = collectCredentialValues(options.credentialEnv ?? {})
   const { promptHandler } = createServeBridge({
     client,
     sessionData,
@@ -100,11 +118,12 @@ export function runServe(options: RunServeOptions): {
     // Bind file attachments and event locations to the SAME captured host root
     // the transports use for session containment, including the default root.
     projectRoot: containmentRoot,
+    workspaceAgentJobs: transport.kind === 'socket' && options.allowWorkspaceJobs === true ? options.workspaceAgentJobs : undefined,
     // NEW-3 (§12.8): collect the configured credential VALUES from the
     // host-supplied environment so the streaming holdback can enforce the
     // no-split invariant for real credentials (an empty environment yields
     // the bridge's default empty list).
-    credentialValues: collectCredentialValues(options.credentialEnv ?? {}),
+    credentialValues,
   })
   // Both transports spread these into AcpAgentOptions, where createAcpAgent
   // enforces SEC-7 cwd containment and the additionalDirectories allowlist
@@ -120,7 +139,7 @@ export function runServe(options: RunServeOptions): {
     // stdio keeps the PERMISSIVE GV-18 posture: allowClientMcpServers is left
     // unset so client-supplied mcpServers are still accepted (the default).
     serveAcpOverStdio({ promptHandler, sessionData, ...containmentOptions })
-    return { close: async () => {} }
+    return { ready: Promise.resolve(), close: async () => {} }
   }
 
   // GV-18: the socket transport REFUSES client-supplied mcpServers unless
@@ -133,6 +152,14 @@ export function runServe(options: RunServeOptions): {
     signal,
     ...containmentOptions,
     allowClientMcpServers: options.allowClientMcp === true,
+    allowWorkspaceJobs: options.allowWorkspaceJobs,
+    openWorkspaceJobsAuthority: options.openWorkspaceJobsAuthority,
+    coordinationHost: options.coordinationHost,
+    openCoordinationHost: options.openCoordinationHost,
+    openMailbox: options.openMailbox,
+    openConversationStore: options.openConversationStore,
+    conversationAgentId: agentId,
+    activityCredentialValues: credentialValues,
   })
 }
 

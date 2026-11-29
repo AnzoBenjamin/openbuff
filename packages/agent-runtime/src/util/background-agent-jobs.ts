@@ -173,6 +173,11 @@ export interface BackgroundAgentJob {
   droppedChunks: number
   /** Controller owned by this job and used for explicit cancellation. */
   abortController: AbortController
+  /** Spawn handlers keep cancellation pending until the actual joined decision. */
+  managedCancellation?: boolean
+  cancelRequested?: boolean
+  finalizing?: boolean
+  delivery?: 'live-only' | 'durable' | 'unmanaged'
   /** The detached coroutine promise. Stored for lifecycle bookkeeping only. */
   promise: Promise<unknown>
 }
@@ -929,10 +934,17 @@ export function cancelBackgroundAgentJob(
     // reported as the idempotent no-op it is.
     return { cancelled: false, status: jobStateToStatus(coreJob.state) }
   }
-  if (job.status !== 'running') {
+  if (job.status !== 'running' || job.finalizing || job.cancelRequested) {
     return { cancelled: false, status: job.status }
   }
   const error = BACKGROUND_AGENT_CANCEL_REASON
+  if (job.managedCancellation) {
+    // A cancellation request is not proof of cleanup or a terminal result.
+    // The joined decision will settle the core, including its typed receipt.
+    job.cancelRequested = true
+    job.abortController.abort(new Error(error))
+    return { cancelled: true, status: 'cancelled' }
+  }
   // The core folds lifecycle(cancelled) into its state machine (legal from
   // 'running', absorbing once terminal); the adapter performs the real abort.
   registry.cancel(jobId)
@@ -960,7 +972,7 @@ export function cancelBackgroundAgentJob(
 export function backgroundAgentJobWasCancelled(
   job: BackgroundAgentJob,
 ): boolean {
-  if (job.status === 'cancelled') return true
+  if (job.cancelRequested || job.status === 'cancelled') return true
   if (registry.get(job.jobId)?.state === 'cancelled') return true
   const reason: unknown = job.abortController.signal.aborted
     ? job.abortController.signal.reason
@@ -972,6 +984,12 @@ export function backgroundAgentJobWasCancelled(
         ? reason
         : undefined
   return message === BACKGROUND_AGENT_CANCEL_REASON
+}
+
+export function beginBackgroundAgentSettlement(job: BackgroundAgentJob): boolean {
+  // No await between closing cancellation and reading the accepted request.
+  job.finalizing = true
+  return backgroundAgentJobWasCancelled(job)
 }
 
 /**

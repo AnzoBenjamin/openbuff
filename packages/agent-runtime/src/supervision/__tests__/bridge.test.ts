@@ -1984,6 +1984,49 @@ describe('incremental promptAiSdkStream bridging (P2-T8c)', () => {
     }
   })
 
+  it('relays selected backup capabilities before output and clears the window before overflow reaches the child', async () => {
+    type StreamParams = Parameters<SupervisedBridgeHandlerDeps['promptAiSdkStream']>[0]
+    const receivedIds: (string | undefined)[] = []
+    const table = buildSupervisedBridgeHandlers({
+      promptAiSdkStream: async function* (params: StreamParams) {
+        receivedIds.push(params.requestRepairId)
+        params.onModelContextResolved?.(1_000_000)
+        params.onModelRouteResolved?.({ contextWindowTokens: 32_000, supportsTools: false })
+        yield { type: 'text', text: 'backup' }
+        params.onModelContextResolved?.(undefined)
+        params.onModelRouteResolved?.({ supportsTools: true, reasoningReplay: 'required' })
+        throw new Error('context window exceeded')
+      },
+      trackEvent: async () => null,
+      fetch: globalThis.fetch,
+      apiKey: 'test-key',
+      resolveModelContextWindow: () => 1_000_000,
+    } as unknown as SupervisedBridgeHandlerDeps)
+    const bridge = await startBridge(table)
+    const windows: (number | undefined)[] = []
+    const routes: unknown[] = []
+    try {
+      const childDeps = buildBridgedChildDeps(bridge.client, { bridgeNonce: table.bridgeNonce })
+      const stream = childDeps.promptAiSdkStream({
+        requestRepairId: 'run-123:5',
+        onModelContextResolved: (value: number | undefined) => { windows.push(value) },
+        onModelRouteResolved: (route: Parameters<NonNullable<StreamParams['onModelRouteResolved']>>[0]) => {
+          routes.push(route)
+          windows.push(route.contextWindowTokens)
+        },
+      } as unknown as StreamParams)
+      expect(await stream.next()).toMatchObject({ value: { text: 'backup' }, done: false })
+      expect(windows.at(-1)).toBe(32_000)
+      expect(routes).toEqual([{ contextWindowTokens: 32_000, supportsTools: false }])
+      await expect(stream.next()).rejects.toThrow('context window exceeded')
+      expect(windows.at(-1)).toBeUndefined()
+      expect(routes.at(-1)).toEqual({ supportsTools: true, reasoningReplay: 'required' })
+      expect(receivedIds).toEqual(['run-123:5'])
+    } finally {
+      await bridge.teardown()
+    }
+  })
+
   it('child wrapper fallback relay: the LEGACY full-collection reply carries contextWindowTokens and the wrapper re-applies it to the loop callback', async () => {
     const windows: Array<number | undefined> = []
     const stubClient: ChildBridgeClient = {

@@ -567,12 +567,77 @@ export function getLastNVisualLines(
   return { lines: lastLines, hasMore }
 }
 
+export const MULTILINE_INPUT_TAB_WIDTH = 4
+
+/** Fit the composer to the character-wrapped text it draws, including the caret. */
+export function inputContentFit(
+  value: string,
+  cursorOffset: number,
+  focused: boolean,
+) {
+  const offset = Math.max(0, Math.min(cursorOffset, value.length))
+  // On ordinary text the cursor highlights a grapheme in place. It only adds
+  // a cell at the end of the value, before a newline/tab, or before a placeholder.
+  return {
+    caretOffset:
+      focused &&
+      (offset === value.length || value[offset] === '\n' || value[offset] === '\t')
+        ? offset
+        : undefined,
+  }
+}
+
+type InputContentFit = ReturnType<typeof inputContentFit>
+const inputGraphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+const inputTabSpaces = ' '.repeat(MULTILINE_INPUT_TAB_WIDTH)
+
+function measureInputContent(
+  text: string,
+  cols: number,
+  { caretOffset }: InputContentFit,
+): number {
+  measureLinesCount += 1
+  let rows = 0
+  for (let start = 0; ; ) {
+    const newline = text.indexOf('\n', start)
+    const end = newline === -1 ? text.length : newline
+    const line = text.slice(start, end)
+    const caret =
+      caretOffset !== undefined && caretOffset >= start && caretOffset <= end
+        ? caretOffset - start
+        : undefined
+
+    if (ASCII_PRINTABLE_REGEX.test(line)) {
+      rows += Math.max(
+        1,
+        Math.ceil((line.length + (caret !== undefined ? 1 : 0)) / cols),
+      )
+    } else {
+      const drawn =
+        caret === undefined ? line : `${line.slice(0, caret)} ${line.slice(caret)}`
+      let used = 0
+      rows += 1
+      for (const { segment } of inputGraphemes.segment(drawn.replaceAll('\t', inputTabSpaces))) {
+        const width = measureWidth(segment)
+        if (used > 0 && used + width > cols) {
+          rows += 1
+          used = 0
+        }
+        used += width
+      }
+    }
+    if (newline === -1) return rows
+    start = newline + 1
+  }
+}
+
 export function computeInputLayoutMetrics({
   layoutContent,
   cursorOffset,
   cols,
   maxHeight,
   minHeight = 1,
+  contentFit,
 }: {
   layoutContent: string
   /**
@@ -585,31 +650,26 @@ export function computeInputLayoutMetrics({
   cols: number
   maxHeight: number
   minHeight?: number
+  contentFit?: InputContentFit
 }): { heightLines: number; totalLines: number; gutterEnabled: boolean } {
   const safeMaxHeight = Math.max(1, maxHeight)
   const effectiveMinHeight = Math.max(
     1,
     Math.min(minHeight ?? 1, safeMaxHeight),
   )
-  // ONE wrap pass answers both questions: the row count and, through the cursor
-  // accounting below, which row the cursor sits on. Deriving the cursor row
-  // from that same pass is what keeps a cursor move inside a two-row value from
-  // re-tokenizing an O(n) prefix on the render loop — chat.tsx recomputes these
-  // metrics on `cursorPosition` as well as `inputValue`, and two-row content is
-  // precisely the gutter case the cursor row exists for. The accounting is an
-  // offset plus a counter, so the multi-row shapes this optimizes for allocate
-  // nothing per row.
-  const cursorRow: CursorRowState = { offset: cursorOffset, breaksBefore: 0 }
-  const totalLines = measureLines(layoutContent, cols, cursorRow)
-  // The cursor row only changes the result when the content wraps to exactly
-  // two rows (the gutter is drawn only there), so every other content shape
-  // short-circuits. A row break strictly before the cursor offset means the
-  // cursor sits on a row below that break.
-  const cursorLines = totalLines !== 2 ? totalLines : 1 + cursorRow.breaksBefore
-
-  // Add bottom gutter when cursor is on line 2 of exactly 2 lines
+  // The legacy gutter decides from the same wrap pass as the row count.
+  // The chat composer has no decorative trailing row and measures the
+  // character wrapping used by its text renderable instead of word wrapping.
+  const cursorRow: CursorRowState | undefined = contentFit
+    ? undefined
+    : { offset: cursorOffset, breaksBefore: 0 }
+  const totalLines = contentFit
+    ? measureInputContent(layoutContent, cols, contentFit)
+    : measureLines(layoutContent, cols, cursorRow)
   const gutterEnabled =
-    totalLines === 2 && cursorLines === 2 && totalLines + 1 <= safeMaxHeight
+    totalLines === 2 &&
+    cursorRow?.breaksBefore === 1 &&
+    totalLines + 1 <= safeMaxHeight
 
   const rawHeight = Math.min(
     totalLines + (gutterEnabled ? 1 : 0),
@@ -651,8 +711,8 @@ export function inputWrapColumns(wrapWidth: number): number {
 }
 
 /**
- * Identity of the exact content and wrap columns a caller's row measurement was
- * taken from.
+ * Identity of the content, wrap columns, and (for the chat composer) caret
+ * occupancy that a caller's row measurement was taken from.
  *
  * A forwarded row count is a cached value, and a cache entry without an identity
  * is a stale-read bug: between the caller's `value` prop arriving and its
@@ -668,8 +728,10 @@ export function inputWrapColumns(wrapWidth: number): number {
 export function multilineInputMeasurementKey(
   value: string,
   wrapColumns: number | undefined,
+  contentFit?: InputContentFit,
 ): string {
-  return `${wrapColumns ?? 'unwrapped'}\u0000${value}`
+  const fitKey = contentFit ? `:char:${contentFit.caretOffset ?? '-'}` : ''
+  return `${wrapColumns ?? 'unwrapped'}${fitKey}\u0000${value}`
 }
 
 /**
@@ -712,14 +774,18 @@ function measurePlaceholderLines(
   memo: PlaceholderLineMemo | undefined,
   placeholder: string,
   wrapColumns: number,
+  contentFit: InputContentFit | undefined,
 ): number {
-  const key = multilineInputMeasurementKey(placeholder, wrapColumns)
-  if (memo === undefined) return measureLines(placeholder, wrapColumns)
-  if (key !== memo.key) {
-    memo.lines = measureLines(placeholder, wrapColumns)
+  const key = multilineInputMeasurementKey(placeholder, wrapColumns, contentFit)
+  if (memo?.key === key) return memo.lines
+  const lines = contentFit
+    ? measureInputContent(placeholder, wrapColumns, contentFit)
+    : measureLines(placeholder, wrapColumns)
+  if (memo) {
     memo.key = key
+    memo.lines = lines
   }
-  return memo.lines
+  return lines
 }
 
 export interface MultilineInputHeightMetrics {
@@ -752,6 +818,7 @@ export function computeMultilineInputHeight({
   maxHeight,
   minHeight = 1,
   cursorRow = 0,
+  contentFit,
   measuredTotalLines,
   measurementKey,
   measuredGutterEnabled,
@@ -770,6 +837,8 @@ export function computeMultilineInputHeight({
   placeholder?: string
   /** Columns the caller reserved for the input, wrapper padding included. */
   wrapWidth?: number
+  /** Character-wrap measurement without an extra gutter row, for the chat composer. */
+  contentFit?: InputContentFit
   /**
    * Rendered row count from the text renderable. Only consulted when no
    * wrapWidth is known: call sites that don't reserve a width have nothing
@@ -862,7 +931,7 @@ export function computeMultilineInputHeight({
   const callerLinesAreCurrent =
     measuredTotalLines !== undefined &&
     measurementKey !== undefined &&
-    measurementKey === multilineInputMeasurementKey(value, wrapColumns)
+    measurementKey === multilineInputMeasurementKey(value, wrapColumns, contentFit)
 
   // The placeholder is what the box actually renders when the value is empty,
   // and the caller's measurement never covers it, so it is measured here —
@@ -882,7 +951,12 @@ export function computeMultilineInputHeight({
   // instance identity to be safe, and this function stays pure instead.
   const placeholderLines =
     value.length === 0 && placeholder !== undefined && wrapColumns !== undefined
-      ? measurePlaceholderLines(placeholderMemo, placeholder, wrapColumns)
+      ? measurePlaceholderLines(
+          placeholderMemo,
+          placeholder,
+          wrapColumns,
+          contentFit,
+        )
       : 0
 
   // Without a reserved width the rendered row count is all there is, and the
@@ -897,7 +971,9 @@ export function computeMultilineInputHeight({
       ? (lineInfoLines ?? 1)
       : value.length === 0
         ? 1
-        : measureLines(value, wrapColumns)
+        : contentFit
+          ? measureInputContent(value, wrapColumns, contentFit)
+          : measureLines(value, wrapColumns)
 
   const totalLines = Math.max(1, valueLines, placeholderLines)
 
@@ -912,7 +988,10 @@ export function computeMultilineInputHeight({
       ? measuredGutterEnabled
       : cursorRow === 1
   const gutterEnabled =
-    totalLines === 2 && cursorOnSecondRow && totalLines + 1 <= safeMaxHeight
+    !contentFit &&
+    totalLines === 2 &&
+    cursorOnSecondRow &&
+    totalLines + 1 <= safeMaxHeight
 
   const rawHeight = Math.min(
     totalLines + (gutterEnabled ? 1 : 0),

@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
-import { connect } from 'node:net'
+import { spawn } from 'node:child_process'
+import {
+  chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync,
+  writeFileSync,
+} from 'node:fs'
+import { connect, createServer } from 'node:net'
 import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -71,7 +75,7 @@ describeUnix('serveAcpOverSocket (SEC-4 unix socket transport)', () => {
       socketPath: string
       token: string
     },
-  ): { close: () => Promise<void> } {
+  ): ReturnType<typeof serveAcpOverSocket> {
     const server = serveAcpOverSocket({
       promptHandler: async () => ({ stopReason: 'end_turn' }),
       ...overrides,
@@ -111,15 +115,21 @@ describeUnix('serveAcpOverSocket (SEC-4 unix socket transport)', () => {
   test('happy path: listens then answers initialize after a valid auth line', async () => {
     const socketPath = join(dir, 'happy.sock')
     const listenInfos: Array<{ socketPath: string }> = []
-    startServer({
+    const server = startServer({
       socketPath,
       token: 'secret-token',
       onListening: (info) => listenInfos.push(info),
     })
 
-    await waitFor(() => listenInfos.length > 0)
+    await server.ready
     expect(listenInfos[0]?.socketPath).toBe(socketPath)
-    expect(existsSync(socketPath)).toBe(true)
+    const bound = lstatSync(socketPath, { bigint: true })
+    expect(bound.mode & 0o777n).toBe(0o600n)
+    if (process.platform === 'linux') {
+      expect(readFileSync(`${socketPath}.lock`, 'utf8')).toContain(
+        `socket ${bound.dev}:${bound.ino}:${bound.ctimeNs}\n`,
+      )
+    }
 
     const { client } = connectAuthedClient(socketPath, 'secret-token')
     const initialized = await client.initialize({
@@ -329,6 +339,83 @@ describeUnix('serveAcpOverSocket (SEC-4 unix socket transport)', () => {
     expect(statSync(socketPath).mode & 0o777).toBe(0o600)
   })
 
+  test('rejects readiness on an asynchronous bind error and releases the lease without close()', async () => {
+    const socketPath = join(dir, 'unavailable.sock')
+    const server = startServer({
+      socketPath,
+      token: 'fixture-token',
+      openCoordinationHost() {
+        // Make the path unavailable after prepareBind, so listen itself fails.
+        writeFileSync(socketPath, 'not a socket', { flag: 'wx' })
+        return undefined
+      },
+      onListening: () => { throw new Error('must not report readiness') },
+    })
+    // A close-only caller may ignore readiness during the failing turn.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await expect(server.ready).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    expect(readFileSync(socketPath, 'utf8')).toBe('not a socket')
+    rmSync(socketPath)
+    await startServer({ socketPath, token: 'fixture-token' }).ready
+  })
+
+  test('rejects readiness when closed before listening', async () => {
+    const socketPath = join(dir, 'early-close.sock')
+    const server = startServer({ socketPath, token: 'fixture-token' })
+    await server.close()
+    await expect(server.ready).rejects.toThrow(/closed before listening/i)
+    expect(existsSync(socketPath)).toBe(false)
+  })
+
+  test('plain session/load refuses client MCP and directories before restoring or admitting the session', async () => {
+    const cases = [
+      {
+        allowClientMcpServers: false,
+        params: { mcpServers: [{ type: 'http' as const, name: 'fixture', url: 'https://mcp.invalid/', headers: [] }] },
+        error: { code: -32602, data: { 'openbuff.dev': { code: 'client_mcp_disabled' } } },
+      },
+      {
+        allowClientMcpServers: true,
+        params: { mcpServers: [{ type: 'sse' as const, name: 'fixture', url: 'http://127.0.0.1/', headers: [] }] },
+        error: { code: -32602, data: { 'openbuff.dev': { code: 'mcp_url_blocked' } } },
+      },
+      {
+        allowClientMcpServers: false,
+        params: { mcpServers: [], additionalDirectories: [join(dir, 'not-allowed')] },
+        error: { code: -32602, message: expect.stringContaining('allowed additional directories') },
+      },
+    ]
+    for (const [index, entry] of cases.entries()) {
+      const restored: string[] = []
+      const received: unknown[] = []
+      const socketPath = join(dir, `load-policy-${index}.sock`)
+      const token = 'fixture-token'
+      await startServer({
+        socketPath,
+        token,
+        projectRoot: dir,
+        allowClientMcpServers: entry.allowClientMcpServers,
+        loadHandler: async ({ sessionId }) => { restored.push(sessionId) },
+        promptHandler: async ({ mcpServers }) => {
+          received.push(mcpServers)
+          return { stopReason: 'end_turn' }
+        },
+      }).ready
+      const { client } = connectAuthedClient(socketPath, token)
+      await client.initialize({ protocolVersion: PROTOCOL_VERSION })
+      const sessionId = `ordinary-history-${index}`
+      const attempted = { sessionId, cwd: dir, ...entry.params }
+      await expect(client.loadSession(attempted)).rejects.toMatchObject(entry.error)
+      expect(restored).toEqual([])
+      await expect(client.prompt({ sessionId, prompt: [] })).rejects.toMatchObject({ code: -32602 })
+      expect(received).toEqual([])
+      await client.loadSession({ sessionId, cwd: dir, mcpServers: [] })
+      await client.prompt({ sessionId, prompt: [] })
+      expect(restored).toEqual([sessionId])
+      expect(received).toEqual([[]])
+    }
+  })
+
   test('assertSocketDirSafe rejects a group/other-writable parent dir', () => {
     const badDir = mkdtempSync(join(tmpdir(), 'acp-sock-bad-'))
     tempDirs.push(badDir)
@@ -342,7 +429,81 @@ describeUnix('serveAcpOverSocket (SEC-4 unix socket transport)', () => {
     ).toThrow(/group\/other-writable/)
   })
 
-  test('close() is idempotent and unlinks the socket + lock', async () => {
+  test('a live foreign listener without a lock is never unlinked', async () => {
+    const socketPath = join(dir, 'foreign.sock')
+    const foreign = createServer()
+    await new Promise<void>((resolve, reject) => {
+      foreign.once('error', reject)
+      foreign.listen(socketPath, resolve)
+    })
+    try {
+      const before = lstatSync(socketPath, { bigint: true })
+      expect(() => startServer({ socketPath, token: 'local control' })).toThrow(/ownership|already exists/i)
+      const after = lstatSync(socketPath, { bigint: true })
+      expect(after.ino).toBe(before.ino)
+      expect(after.ctimeNs).toBe(before.ctimeNs)
+      expect(foreign.listening).toBe(true)
+    } finally {
+      await new Promise<void>((resolve) => foreign.close(() => resolve()))
+    }
+  })
+
+  test.skipIf(process.platform !== 'linux')('a killed lock owner is recoverable; a live owner keeps the exact inode', async () => {
+    const socketPath = join(dir, 'crash.sock')
+    const token = 'local crash control'
+    const modulePath = new URL('../serve/socket-listener.ts', import.meta.url).href
+    const worker = spawn(process.execPath, ['--no-env-file', '--no-install', '-e', `
+      import { serveAcpOverSocket } from ${JSON.stringify(modulePath)};
+      serveAcpOverSocket({ socketPath: ${JSON.stringify(socketPath)}, token: ${JSON.stringify(token)},
+        promptHandler: async () => ({ stopReason: 'end_turn' }),
+        onListening: () => process.stdout.write('READY\\n') });
+    `], { cwd: dir, env: { PATH: '/usr/bin:/bin', HOME: dir }, stdio: ['ignore', 'pipe', 'pipe'] })
+    const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      worker.once('error', reject)
+      worker.once('close', (code, signal) => resolve({ code, signal }))
+    })
+    let out = '', errors = ''
+    worker.stdout!.on('data', chunk => { out += String(chunk) })
+    worker.stderr!.on('data', chunk => { errors += String(chunk) })
+    try {
+      await waitFor(() => out.includes('READY\n') || worker.exitCode !== null)
+      expect(out, errors).toContain('READY\n')
+      const before = lstatSync(socketPath, { bigint: true })
+      expect(() => startServer({ socketPath, token })).toThrow(/another server|owned|already exists/i)
+      expect(lstatSync(socketPath, { bigint: true }).ino).toBe(before.ino)
+      expect(worker.kill('SIGKILL')).toBe(true)
+      expect((await exit).signal).toBe('SIGKILL')
+      expect(existsSync(socketPath)).toBe(true)
+
+      let listening = false
+      startServer({ socketPath, token, onListening: () => { listening = true } })
+      await waitFor(() => listening)
+      const { client } = connectAuthedClient(socketPath, token)
+      expect((await client.initialize({ protocolVersion: PROTOCOL_VERSION })).protocolVersion).toBe(PROTOCOL_VERSION)
+    } finally {
+      if (worker.exitCode === null && worker.signalCode === null) worker.kill('SIGKILL')
+      await exit
+    }
+  }, 15_000)
+
+  test.skipIf(process.platform !== 'linux')('recovers the exact staging alias of an unfinished first-start lease', () => {
+    const socketPath = join(dir, 'init-crash.sock')
+    const lock = `${socketPath}.lock`
+    const nonce = '35ead647-7258-4e5e-ae45-711d2aba2461'
+    const staged = `${lock}.init-${nonce}`
+    writeFileSync(staged, `openbuff-acp-listener-v1\ninitializing ${nonce}\n`, { mode: 0o600, flag: 'wx' })
+    linkSync(staged, lock)
+    const before = lstatSync(lock, { bigint: true })
+    expect(before.nlink).toBe(2n)
+    startServer({ socketPath, token: 'local initialization fixture' })
+    expect(existsSync(staged)).toBe(false)
+    const after = lstatSync(lock, { bigint: true })
+    expect(after.ino).toBe(before.ino)
+    expect(after.nlink).toBe(1n)
+    expect(lstatSync(socketPath).isSocket()).toBe(true)
+  })
+
+  test('close() is idempotent and removes the socket without replacing the Linux lease', async () => {
     const socketPath = join(dir, 'close.sock')
     const lockPath = `${socketPath}.lock`
     let listening = false
@@ -359,7 +520,7 @@ describeUnix('serveAcpOverSocket (SEC-4 unix socket transport)', () => {
 
     await server.close()
     expect(existsSync(socketPath)).toBe(false)
-    expect(existsSync(lockPath)).toBe(false)
+    expect(existsSync(lockPath)).toBe(process.platform === 'linux')
 
     // Idempotent: a second close is a no-op and never throws.
     await server.close()

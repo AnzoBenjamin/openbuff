@@ -24,7 +24,7 @@ function makeHarness(overrides?: Partial<RunAcpServeDeps>) {
   const runServeCalls: Array<Record<string, unknown>> = []
   const runServeImpl = ((options: Record<string, unknown>) => {
     runServeCalls.push(options)
-    return { close }
+    return { close, ready: Promise.resolve() }
   }) as unknown as RunAcpServeDeps['runServeImpl']
 
   let generateTokenCalls = 0
@@ -76,6 +76,7 @@ describe('runAcpServeCommand', () => {
       transport: { kind: string }
     }
     expect((call.transport as { kind: string }).kind).toBe('stdio')
+    expect(h.runServeCalls[0]).not.toHaveProperty('allowWorkspaceJobs')
     expect(call.client).toBe(h.clientStub)
     expect(call.sessionData).toBe(h.sessionDataStub)
     expect((call as { agentId?: string }).agentId).toBe('base2')
@@ -125,6 +126,48 @@ describe('runAcpServeCommand', () => {
     }
     expect(call.transport.token).toBe('gen-tok')
     expect(h.stderrLines.some((l) => l.includes('gen-tok'))).toBe(true)
+  })
+
+  test('socket: forwards only explicit Jobs opt-in without altering the banner', async () => {
+    const args = { transport: 'socket', socketPath: '/tmp/x.sock' } as const
+    const original = makeHarness()
+    await runAcpServeCommand(args, original.deps)
+    expect(original.runServeCalls[0]).not.toHaveProperty('allowWorkspaceJobs')
+
+    for (const allowWorkspaceJobs of [true, false]) {
+      const h = makeHarness()
+      await runAcpServeCommand({ ...args, allowWorkspaceJobs }, h.deps)
+      if (allowWorkspaceJobs) expect(h.runServeCalls[0]).toHaveProperty('allowWorkspaceJobs', true)
+      else expect(h.runServeCalls[0]).not.toHaveProperty('allowWorkspaceJobs')
+      expect(h.stderrLines).toEqual(original.stderrLines)
+    }
+  })
+
+  test('socket: does not announce or print the token until readiness succeeds', async () => {
+    for (const fails of [false, true]) {
+      const started = Promise.withResolvers<void>()
+      const ready = Promise.withResolvers<void>()
+      const h = makeHarness({
+        runServeImpl: () => {
+          started.resolve()
+          return { ready: ready.promise, close: async () => {} }
+        },
+      })
+      const command = runAcpServeCommand({ transport: 'socket', socketPath: '/tmp/x.sock' }, h.deps)
+      await started.promise
+      expect(h.stderrLines.some((line) => line.includes('/tmp/x.sock') || line.includes('gen-tok'))).toBe(false)
+      if (fails) {
+        const bindError = new Error('fixture bind failure')
+        ready.reject(bindError)
+        await expect(command).rejects.toBe(bindError)
+        expect(h.stderrLines.some((line) => line.includes('/tmp/x.sock') || line.includes('gen-tok'))).toBe(false)
+      } else {
+        ready.resolve()
+        await command
+        expect(h.stderrLines).toContain('openbuff serve: ACP v1 over unix socket /tmp/x.sock')
+        expect(h.stderrLines).toContain('openbuff serve token: gen-tok')
+      }
+    }
   })
 
   test('threads the injected journalDir into makeSessionData', async () => {

@@ -67,9 +67,16 @@ import {
   getModelVisibleSpawnableAgents,
 } from './templates/prompts'
 import { getAgentPrompt } from './templates/strings'
-import { getToolSet } from './tools/prompts'
+import { getAdvertisedExternalToolDefinitions, getToolSet } from './tools/prompts'
 import { processStream } from './tools/stream-parser'
+import {
+  BASE2_INSTRUCTIONS_TEMPLATE_PREFIX,
+  INSTRUCTIONS_PROMPT_TAG,
+  buildBase2TurnContextMessage,
+  reconcileBase2RootInstructions,
+} from './util/base2-turn-prompt'
 import { getAgentOutput } from './util/agent-output'
+import { formatAgentInbox } from './util/agent-coordination'
 import { reviewerVerdictIssue } from './util/reviewer-output'
 import {
   initBudgetFromTemplate,
@@ -88,6 +95,7 @@ import {
   extractPinnedContextBlocks,
   getContextCategoryTelemetry,
   messagesWithSystem,
+  parseUserMessage,
 } from './util/messages'
 import {
   getConfirmedAppliedActionsV1,
@@ -466,34 +474,66 @@ async function additionalToolDefinitions(
   return result
 }
 
-function canReuseParentTools(params: {
-  agentTemplate: AgentTemplate
-  parentTools: ToolSet | undefined
+// Only tool sets built by this loop can attest their discovery scope. A child
+// may align its provider order, but never takes the parent's definitions or
+// the external execution bindings attached to its ToolSet.
+const nativeToolSetOwners = new WeakMap<
+  ToolSet,
+  { agentId: string; runId: string }
+>()
+
+function canAlignParentToolOrder(params: {
+  agentState: AgentState
+  childTools: ToolSet
+  parentTools: ToolSet
 }): boolean {
-  const { agentTemplate, parentTools } = params
-  if (!parentTools) {
+  const { agentState, childTools, parentTools } = params
+  const owner = nativeToolSetOwners.get(parentTools)
+  if (
+    !owner ||
+    owner.agentId !== agentState.parentId ||
+    owner.runId !== agentState.ancestorRunIds.at(-1) ||
+    !nativeToolSetOwners.has(childTools)
+  ) {
     return false
   }
-  // An execute parent's schemas may contain external callbacks. Plan lineage
-  // must rebuild through the discovery gate, even if display names match.
-  if (agentTemplate.programmaticConfig?.planOnly === true) return false
-  // MCP descriptors carry a child-specific host reference and catalog
-  // generation. Equal display names cannot authorize reuse across owners.
-  if (Object.keys(agentTemplate.mcpServers ?? {}).length) return false
 
-  const parentToolNames = Object.keys(parentTools)
-  const childToolNames = getEffectiveAgentToolNames(agentTemplate)
-
-  // Only reuse the parent's tool schemas when they exactly match the child
-  // agent's declared tools. Reusing a superset is unsafe: the model sees tools
-  // that the child is not allowed to execute, and `toolChoice: "required"` can
-  // force flaky subagents (notably editors/selectors) onto the wrong
-  // tool. Exact-match reuse preserves prompt-cache stability where it is
-  // actually valid without degrading scoped subagent tool contracts.
+  const childNames = Object.keys(childTools)
   return (
-    parentToolNames.length === childToolNames.length &&
-    childToolNames.every((toolName) => toolName in parentTools)
+    childNames.length === Object.keys(parentTools).length &&
+    childNames.every((name) => {
+      if (!Object.hasOwn(parentTools, name)) return false
+      const parent = parentTools[name]!
+      const child = childTools[name]!
+      // Compare provider schema bytes, including dynamic spawn enums and
+      // skill descriptions, rather than assuming equal names suffice.
+      const parentSchema = parent.inputSchema as { jsonSchema?: unknown }
+      const childSchema = child.inputSchema as { jsonSchema?: unknown }
+      return (
+        parent.type === child.type &&
+        parent.description === child.description &&
+        parentSchema?.jsonSchema !== undefined &&
+        childSchema?.jsonSchema !== undefined &&
+        JSON.stringify(parentSchema.jsonSchema) ===
+          JSON.stringify(childSchema.jsonSchema)
+      )
+    })
   )
+}
+
+/** Keep the order of still-permitted names, appending only new names. */
+function preferToolOrder(tools: ToolSet, prior: ToolSet): void {
+  const currentNames = Object.keys(tools)
+  const orderedNames = [
+    ...Object.keys(prior).filter((name) => Object.hasOwn(tools, name)),
+    ...currentNames.filter((name) => !Object.hasOwn(prior, name)),
+  ]
+  if (orderedNames.every((name, index) => name === currentNames[index])) return
+  // Reorder the freshly built set in place: dispatch looks up its fresh
+  // external descriptors using that exact ToolSet as a WeakMap key.
+  const orderedEntries = orderedNames.map((name) => [name, tools[name]!] as const)
+  for (const name of currentNames) delete tools[name]
+  for (const [name, definition] of orderedEntries) tools[name] = definition
 }
 
 export const runAgentStep = async (
@@ -510,7 +550,9 @@ export const runAgentStep = async (
     agentTemplate: AgentTemplate
     fileContext: ProjectFileContext
     agentState: AgentState
-    /** Ephemeral compiled memory messages rebuilt by loopAgentSteps for this request. */
+    /** Revalidates an offered operator batch after steps, compaction and prompt preparation. */
+    prepareLiveSteering?: () => Promise<Message | undefined>
+    /** Ephemeral context (workspace snapshot and memory) assembled for this request. */
     memoryContextMessages?: Message[]
     localAgentTemplates: Record<string, AgentTemplate>
 
@@ -544,6 +586,7 @@ export const runAgentStep = async (
       | 'includeCacheControl'
       | 'messages'
       | 'onCostCalculated'
+      | 'requestScope'
       | 'template'
     > &
     ParamsExcluding<typeof getAgentTemplate, 'agentId'> &
@@ -739,8 +782,13 @@ export const runAgentStep = async (
     additionalToolDefinitions,
   })
 
+  const liveSteering = await params.prepareLiveSteering?.()
+  params.signal.throwIfAborted()
   const agentMessagesUntruncated = buildArray<Message>(
-    ...expireMessages(agentState.messageHistory, 'agentStep'),
+    ...expireMessages(
+      liveSteering ? [...agentState.messageHistory, liveSteering] : agentState.messageHistory,
+      'agentStep',
+    ),
     ...(params.memoryContextMessages ?? []),
 
     stepPrompt &&
@@ -1206,6 +1254,7 @@ export const runAgentStep = async (
     // generated runtime instance id in agentState.agentId; using that here
     // prevents openbuff.json overrides for generated runtime instance ids from matching.
     agentId: agentState.agentType ?? agentTemplate.id,
+    requestScope: agentState.ancestorRunIds.length ? 'subagent' : 'root',
     costMode: params.costMode,
     cacheDebugCorrelation: cacheDebugCorrelation
       ? serializeCacheDebugCorrelation(cacheDebugCorrelation)
@@ -1226,6 +1275,10 @@ export const runAgentStep = async (
     onCacheDebugProviderRequestBuilt,
     onCacheDebugUsageReceived,
     onModelContextResolved,
+    onModelRouteResolved: (route) => {
+      onModelContextResolved(route.contextWindowTokens)
+      params.onModelRouteResolved?.(route)
+    },
     onRequestContextTrimmed,
     template: agentTemplate,
     onCostCalculated,
@@ -1603,6 +1656,9 @@ export async function loopAgentSteps(
     agentState: AgentState
     agentType: string
     clearUserPromptMessagesAfterResponse?: boolean
+    receiveRunSteering?: AgentRuntimeDeps['receiveRunSteering']
+    agentMailbox?: AgentRuntimeDeps['agentMailbox']
+    backgroundAgentLifecycle?: AgentRuntimeDeps['backgroundAgentLifecycle']
     clientSessionId: string
     content?: Array<TextPart | ImagePart>
     costMode?: string
@@ -2060,6 +2116,32 @@ export async function loopAgentSteps(
     ancestorRunIds: [...initialAgentState.ancestorRunIds],
   }
 
+  const receiveRunSteering =
+    resumeInterruptedTurn || params.pinnedRunId || params.executionHostOperation
+      ? undefined
+      : params.receiveRunSteering
+  const steeringActor = {
+    runId,
+    rootRunId: initialAgentState.ancestorRunIds[0] ?? runId,
+    agentId: initialAgentState.agentId,
+  }
+
+  const mailbox = params.agentMailbox
+  const inboxCapability = await mailbox?.({ op: 'capabilities', actor: steeringActor })
+  const inboxEnabled = inboxCapability?.enabled === true
+  if (inboxEnabled || agentTemplate.toolNames.includes('agent_inbox')) {
+    // Authenticated run-local capability, not a template/restore assertion.
+    // Keep explicit legacy tool configurations on hosts without an inbox.
+    agentTemplate = {
+      ...agentTemplate,
+      toolNames: [
+        ...agentTemplate.toolNames.filter((name) =>
+          name !== 'agent_inbox' && !(inboxEnabled && name === 'check_background_agent')),
+        ...(inboxEnabled ? ['agent_inbox' as const] : []),
+      ],
+    }
+  }
+
   // Live compaction status is announced before a programmatic step and settled
   // after the compaction branches. This flag is run-scoped rather than
   // per-iteration so an exception between the two (a provider crash, a
@@ -2144,11 +2226,11 @@ export async function loopAgentSteps(
     }
     currentAgentState.runOutcome ??= { termination: 'completed' }
     currentAgentState.runOutcome =
-      params.resolveRunOutcome?.({
+      (await params.resolveRunOutcome?.({
         runId,
         ancestorRunIds: currentAgentState.ancestorRunIds,
         outcome: currentAgentState.runOutcome,
-      }) ?? currentAgentState.runOutcome
+      })) ?? currentAgentState.runOutcome
     if (
       currentAgentState.runOutcome.termination === 'cancelled' ||
       currentAgentState.runOutcome.termination === 'deadline_exhausted'
@@ -2248,10 +2330,8 @@ export async function loopAgentSteps(
     }
     const additionalToolDefinitionsForPrompt =
       createAdditionalToolDefinitionsWithCache(() => initialAgentState)
-    // Use parent's tools for prompt caching when inheritParentSystemPrompt is true
-    const useParentTools =
-      agentTemplate.inheritParentSystemPrompt &&
-      canReuseParentTools({ agentTemplate, parentTools })
+    const base2TurnContextEnabled =
+      agentTemplate.programmaticConfig?.base2TurnContext === true
 
     // Initialize message history with user prompt and instructions on first iteration
     // Keep the new user message out of persisted state until the existing
@@ -2285,18 +2365,7 @@ export async function loopAgentSteps(
       : initialAgentState
     const additionalSystemPrompt = getAdditionalSystemPrompt(prompt)
 
-    const instructionsPrompt = await getAgentPrompt({
-      ...params,
-      agentTemplate,
-      agentState: promptFacingAgentState,
-      promptType: { type: 'instructionsPrompt' },
-      agentTemplates: localAgentTemplates,
-      useParentTools,
-      additionalToolDefinitions: additionalToolDefinitionsForPrompt,
-    })
-
-    // Build the initial message history with user prompt and instructions
-    // Generate system prompt once, using parent's if inheritParentSystemPrompt is true
+    // Generate the system prompt once for this turn, using the parent's when allowed.
     // M1-T3: Per-turn context-budget ledger. It is created lazily, only inside
     // the system-prompt rebuild branch below, so inherited prompts and valid
     // interrupted-turn cache hits do not allocate a ledger that would be
@@ -2356,17 +2425,17 @@ export async function loopAgentSteps(
         initialAgentState.contextBudgetLedger === undefined
     }
 
-    // Build agent tools (agents as direct tool calls) for non-inherited tools
-    const agentTools = useParentTools
-      ? {}
-      : await buildAgentToolSet({
-          ...params,
-          spawnableAgents: getModelVisibleSpawnableAgents(
-            agentTemplate.spawnableAgents,
-          ),
-          spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
-          agentTemplates: localAgentTemplates,
-        })
+    // Build the child's own native spawning surface even when its provider
+    // order can be aligned with the parent.
+    const spawnableAgentTypes = getModelVisibleSpawnableAgents(
+      agentTemplate.spawnableAgents,
+    )
+    const agentTools = await buildAgentToolSet({
+      ...params,
+      spawnableAgents: spawnableAgentTypes,
+      spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+      agentTemplates: localAgentTemplates,
+    })
 
     // Build the effective ToolSet from the current agent state. Base2's
     // handleSteps publishes `unlockedToolTiers` under progressive tool
@@ -2401,34 +2470,52 @@ export async function loopAgentSteps(
         toolNames: effectiveToolNames,
       }
     }
-    const buildTools = (state: AgentState): Promise<ToolSet> =>
-      useParentTools
-        ? Promise.resolve(parentTools!)
-        : getToolSet({
-            toolNames: getEffectiveAgentToolNames(agentTemplate, state),
-            // Computed fresh from the passed state (not the prompt cache):
-            // this runs on the per-step rebuild when the programmatic step
-            // just changed `unlockedToolTiers`, so the new surface —
-            // including custom/MCP definitions — must reflect `state`.
-            additionalToolDefinitions: () =>
-              additionalToolDefinitions({
-                ...params,
-                agentTemplate,
-                agentState: state,
-                executionActor: {
-                  runId,
-                  rootRunId: state.ancestorRunIds[0] ?? runId,
-                  agentId: state.agentId,
-                },
-              }),
-            agentTools,
-            skills: fileContext.skills ?? {},
-            spawnableAgentTypes: getModelVisibleSpawnableAgents(
-              agentTemplate.spawnableAgents,
-            ),
-          })
+    const buildTools = async (state: AgentState): Promise<ToolSet> => {
+      const nextTools = await getToolSet({
+        toolNames: getEffectiveAgentToolNames(agentTemplate, state),
+        // Always discover against the active actor and tier state, rather
+        // than reusing the parent or the earlier prompt-facing snapshot.
+        additionalToolDefinitions: () =>
+          additionalToolDefinitions({
+            ...params,
+            agentTemplate,
+            agentState: state,
+            executionActor: {
+              runId,
+              rootRunId: state.ancestorRunIds[0] ?? runId,
+              agentId: state.agentId,
+            },
+          }),
+        agentTools,
+        skills: fileContext.skills ?? {},
+        spawnableAgentTypes,
+      })
+      if (
+        agentTemplate.programmaticConfig?.planOnly !== true &&
+        Object.keys(agentTemplate.mcpServers ?? {}).length === 0 &&
+        Object.keys(agentTemplate.mcpServerReferences ?? {}).length === 0 &&
+        Object.keys(getAdvertisedExternalToolDefinitions(nextTools) ?? {}).length === 0
+      ) {
+        nativeToolSetOwners.set(nextTools, { runId, agentId: state.agentId })
+      }
+      return nextTools
+    }
 
     let tools: ToolSet = await buildTools(initialAgentState)
+    const useParentToolOrder = Boolean(
+      agentTemplate.inheritParentSystemPrompt && parentSystemPrompt && parentTools &&
+      canAlignParentToolOrder({ agentState: initialAgentState, childTools: tools, parentTools }),
+    )
+    if (useParentToolOrder && parentTools) preferToolOrder(tools, parentTools)
+    const instructionsPrompt = await getAgentPrompt({
+      ...params,
+      agentTemplate,
+      agentState: promptFacingAgentState,
+      promptType: { type: 'instructionsPrompt' },
+      agentTemplates: localAgentTemplates,
+      useParentTools: useParentToolOrder,
+      additionalToolDefinitions: additionalToolDefinitionsForPrompt,
+    })
     let effectiveAgentTemplate =
       projectEffectiveAgentTemplate(initialAgentState)
     // Tracks the `unlockedToolTiers` value the current `tools` was built from,
@@ -2442,24 +2529,67 @@ export async function loopAgentSteps(
       ? [...initialAgentState.unlockedToolTiers]
       : initialAgentState.unlockedToolTiers
 
-    const initialMessages = buildArray<Message>(
-      ...initialAgentState.messageHistory,
+    // mainPrompt can overwrite agentType before this loop, so bind the
+    // retained block itself to the authored template and mode. Its rendered
+    // text (including the current catalog/output schema) must also match.
+    const ordinaryRoot = !resumeInterruptedTurn &&
+      !initialAgentState.parentId && initialAgentState.ancestorRunIds.length === 0
+    const templateTag = ordinaryRoot && base2TurnContextEnabled
+      ? BASE2_INSTRUCTIONS_TEMPLATE_PREFIX + createHash('sha256').update(JSON.stringify([
+          systemPromptTemplateIdentity,
+          agentTemplate.instructionsPrompt,
+          agentTemplate.stepPrompt,
+          agentTemplate.programmaticConfig?.planOnly === true,
+          agentTemplate.programmaticConfig?.hasNoValidation === true,
+          agentTemplate.toolNames,
+        ])).digest('hex')
+      : undefined
+    const rootInstructions = ordinaryRoot ? reconcileBase2RootInstructions({
+      history: initialAgentState.messageHistory,
+      rendered: instructionsPrompt,
+      templateTag,
+      // Built-in workflows keep the usual instruction prompt placement.
+      allowReuse: additionalSystemPrompt === undefined,
+    }) : undefined
 
+    const initialMessages = buildArray<Message>(
+      ...(rootInstructions?.history ?? initialAgentState.messageHistory),
+
+      ((('detachedAgentUnavailable' in params && params.detachedAgentUnavailable === true) ||
+        (!!initialAgentState.parentId && !inboxEnabled)) &&
+        (agentTemplate.toolNames.includes('spawn_agents') || !!agentTemplate.spawnableAgents?.length)) && userMessage({
+        content: withSystemTags('This worker cannot detach background subagents because it does not own an independent execution scope. Use joined spawns (omit background or set false).'),
+        tags: ['JOINED_SPAWNS_ONLY'],
+        timeToLive: 'userPrompt',
+      }),
+      inboxCapability?.role === 'lead' && userMessage({
+        content: withSystemTags('The operator designated this session as coordination lead. Use agent_inbox to discover linked orchestrators, send scoped handoffs, and use its task operation to offer tracked work only to peers with an Assign grant. Each worker’s operator accepts and starts its assignment; ordinary notes never start a turn. Continue independent work and use terminal assignment receipts to synthesize results. The Lead role alone grants no tools, approvals, workspace rights, or provider access.'),
+        tags: ['COORDINATION_LEAD'],
+        timeToLive: 'userPrompt',
+      }),
       currentUserMessage && [
         currentUserMessage,
         additionalSystemPrompt !== undefined &&
           userMessage(withSystemInstructionTags(additionalSystemPrompt)),
       ],
 
-      instructionsPrompt &&
+      !rootInstructions?.reused && instructionsPrompt &&
         userMessage({
           content: instructionsPrompt,
-          tags: ['INSTRUCTIONS_PROMPT'],
-
-          // James: Deprecate the below, only use tags, which are not prescriptive.
-          keepLastTags: ['INSTRUCTIONS_PROMPT'],
+          tags: templateTag ? [INSTRUCTIONS_PROMPT_TAG, templateTag] : [INSTRUCTIONS_PROMPT_TAG],
+          keepLastTags: [INSTRUCTIONS_PROMPT_TAG],
         }),
     )
+    const currentRequestPart = currentUserMessage?.content[0]
+    const base2TurnContextMessage = base2TurnContextEnabled
+      ? buildBase2TurnContextMessage({
+          fileContext,
+          taskText: (currentRequestPart?.type === 'text' ? parseUserMessage(currentRequestPart.text) : undefined) ?? prompt ?? '',
+          now: clock.now(),
+          logger,
+          ledger: contextBudgetLedger,
+        })
+      : undefined
 
     // Convert tools to a serializable format for context-pruner token counting
     // (`let`: recomputed mid-turn when a tier unlock rebuilds the tool surface).
@@ -2491,21 +2621,16 @@ export async function loopAgentSteps(
       initialAgentState.systemPromptTemplateIdentity =
         systemPromptTemplateIdentity
     }
-    if (builtSystemPromptThisTurn && contextBudgetLedger) {
-      // Record tool-definition cost on system-prompt rebuild turns only — the
-      // same turns that create/finalize the ledger. toolsForTokenCount is the
-      // Anthropic-shaped list already used for pruning token estimates.
+    if (contextBudgetLedger && (builtSystemPromptThisTurn || base2TurnContextMessage)) {
+      // A Base2 turn also measures its fresh advisory context. Other agents
+      // keep the existing ledger when their rendered system prompt matches.
       applyMeasure(contextBudgetLedger, {
         category: 'tools',
         label: 'tool definitions',
         content: toolsForTokenCount,
       })
-      // M1-T3: Persist the finalized ledger on the session state so the CLI's
-      // /context command can read it across turns. Plain JSON (arrays,
-      // records, numbers, strings), so serialized agent states round-trip. The
-      // ledger only exists on rebuild turns (builtSystemPromptThisTurn), so on
-      // cached-prompt turns this guard is false and the previously persisted
-      // ledger on initialAgentState is left untouched.
+      // Persist a plain-JSON snapshot for /context without treating fresh
+      // advisory blocks as cacheable system-prompt bytes.
       initialAgentState.contextBudgetLedger =
         finalizeLedger(contextBudgetLedger)
     }
@@ -2714,6 +2839,28 @@ export async function loopAgentSteps(
               agentTemplate.outputSchema.safeParse(currentAgentState.output)
                 .success)))
       if (stopForSelectedLimit(!canSettlePriorWork)) break
+      // The previous model stream and its tools have settled. A trusted user
+      // nudge can inform the next step (even after an ordinary final reply),
+      // but cannot renew an exhausted budget or preempt a tool in flight.
+      let steeringBatch =
+        receiveRunSteering && currentAgentState.stepsRemaining !== 0
+          ? await receiveRunSteering({ actor: steeringActor, kind: 'take' })
+          : undefined
+      const takeMail = async () =>
+        (await mailbox!({ op: 'take', actor: steeringActor })).messages
+      let agentMail = inboxEnabled && currentAgentState.stepsRemaining !== 0
+        ? await takeMail()
+        : undefined
+      if (shouldEndTurn && inboxEnabled && currentAgentState.stepsRemaining !== 0 &&
+          !steeringBatch?.length && !agentMail?.length) {
+        // A live-only child cannot transfer custody to a durable inbox. Wait
+        // without spending model steps; ordinary mail or guidance may wake us.
+        await mailbox!({ op: 'await-owned', actor: steeringActor, signal })
+        steeringBatch = await receiveRunSteering?.({ actor: steeringActor, kind: 'take' })
+        agentMail = await takeMail()
+      }
+      if (receiveRunSteering || inboxEnabled) signal.throwIfAborted()
+      if (steeringBatch?.length || agentMail?.length) shouldEndTurn = false
       totalSteps++
 
       // N08: nested AGENTS.md / CLAUDE.md / knowledge.md files reach the
@@ -2833,12 +2980,16 @@ export async function loopAgentSteps(
           })
         )
       }
+      const buildRequestContextMessages = (state: AgentState) => buildArray<Message>(
+        base2TurnContextMessage,
+        buildCompiledRepositoryContextMessage(state),
+        buildCompiledTaskMemoryMessage(state),
+        buildCompiledMemoryV2Message(state),
+        buildCompiledPlaybooksMessage(state),
+      )
       let messagesWithStepPrompt = buildArray(
         ...currentAgentState.messageHistory,
-        buildCompiledRepositoryContextMessage(currentAgentState),
-        buildCompiledTaskMemoryMessage(currentAgentState),
-        buildCompiledMemoryV2Message(currentAgentState),
-        buildCompiledPlaybooksMessage(currentAgentState),
+        ...buildRequestContextMessages(currentAgentState),
         stepPrompt &&
           userMessage({
             content: stepPrompt,
@@ -2942,10 +3093,7 @@ export async function loopAgentSteps(
           // recomputed before the trigger decision reads it.
           messagesWithStepPrompt = buildArray(
             ...currentAgentState.messageHistory,
-            buildCompiledRepositoryContextMessage(currentAgentState),
-            buildCompiledTaskMemoryMessage(currentAgentState),
-            buildCompiledMemoryV2Message(currentAgentState),
-            buildCompiledPlaybooksMessage(currentAgentState),
+            ...buildRequestContextMessages(currentAgentState),
             stepPrompt &&
               userMessage({
                 content: stepPrompt,
@@ -3080,6 +3228,7 @@ export async function loopAgentSteps(
           ...params,
 
           agentState: currentAgentState,
+          backgroundAgentLifecycle: inboxEnabled ? params.backgroundAgentLifecycle : undefined,
           localAgentTemplates,
           nResponses,
           hitStepCap,
@@ -3140,7 +3289,9 @@ export async function loopAgentSteps(
               (tier, index) => tier === prevUnlockedToolTiers[index],
             ))
         if (!tiersUnchanged) {
-          tools = await buildTools(currentAgentState)
+          const nextTools = await buildTools(currentAgentState)
+          preferToolOrder(nextTools, tools)
+          tools = nextTools
           // Keep the execute-time permission template in lockstep with the
           // ToolSet offered to the model for this step.
           effectiveAgentTemplate =
@@ -3262,10 +3413,7 @@ export async function loopAgentSteps(
       // history before applying the deterministic emergency brake.
       messagesWithStepPrompt = buildArray(
         ...currentAgentState.messageHistory,
-        buildCompiledRepositoryContextMessage(currentAgentState),
-        buildCompiledTaskMemoryMessage(currentAgentState),
-        buildCompiledMemoryV2Message(currentAgentState),
-        buildCompiledPlaybooksMessage(currentAgentState),
+        ...buildRequestContextMessages(currentAgentState),
         stepPrompt &&
           userMessage({
             content: stepPrompt,
@@ -3404,10 +3552,7 @@ export async function loopAgentSteps(
         invalidateHistoryAggregate()
         messagesWithStepPrompt = buildArray(
           ...pruningResult.messages,
-          buildCompiledRepositoryContextMessage(currentAgentState),
-          buildCompiledTaskMemoryMessage(currentAgentState),
-          buildCompiledMemoryV2Message(currentAgentState),
-          buildCompiledPlaybooksMessage(currentAgentState),
+          ...buildRequestContextMessages(currentAgentState),
           stepPrompt &&
             userMessage({
               content: stepPrompt,
@@ -3616,47 +3761,68 @@ export async function loopAgentSteps(
         shouldEndTurn = false
       }
 
-      // End turn if programmatic step ended turn, or if the previous runAgentStep ended turn
-      if (shouldEndTurn) {
-        break
+      // Take a late snapshot at the last model boundary. Do not restart a
+      // generator that has returned or lift a selected hard stop.
+      if (inboxEnabled && currentAgentState.stepsRemaining !== 0 &&
+          (!shouldEndTurn || !agentTemplate.handleSteps)) {
+        agentMail = await takeMail()
+        signal.throwIfAborted()
+        if (agentMail?.length) shouldEndTurn = false
       }
+      if (shouldEndTurn) break
 
+      // One tagged request block preserves the order of every item in this
+      // batch. Older batches can age out; two notes in one batch cannot evict
+      // each other. A retry rechecks the guard and removes its uncommitted copy.
+      const steeringTag = `LIVE_USER_STEERING:${runId}:${totalSteps}`
+      let preparedSteeringIds: readonly string[] = []
+      const prepareLiveSteering = receiveRunSteering && steeringBatch?.length
+        ? async () => {
+            const authorized = await receiveRunSteering({
+              actor: steeringActor,
+              kind: 'authorize',
+              ids: steeringBatch!.map(({ id }) => id),
+            })
+            signal.throwIfAborted()
+            preparedSteeringIds = authorized.map(({ id }) => id)
+            return authorized.length ? userMessage({
+              content: authorized.map(({ text }) => text).join('\n\n'),
+              tags: ['LIVE_USER_STEERING', steeringTag],
+              keepLastTags: ['LIVE_USER_STEERING'],
+              keepDuringTruncation: true,
+              timeToLive: 'userPrompt',
+            }) : undefined
+          }
+        : undefined
+
+      if (agentMail?.length) {
+        currentAgentState.messageHistory = [
+          ...currentAgentState.messageHistory,
+          userMessage({
+            content: withSystemTags(formatAgentInbox(agentMail)),
+            tags: ['AGENT_COORDINATION_INBOX'],
+            keepLastTags: ['AGENT_COORDINATION_INBOX'],
+          }),
+        ]
+      }
       const creditsBefore = currentAgentState.directCreditsUsed
       const childrenBefore = currentAgentState.childRunIds.length
-      // END-OF-STREAM EMPTY-OUTPUT RETRY (ai@5 `NoOutputGeneratedError`).
-      // A provider that opens a stream, emits zero chunks, and closes cleanly
-      // makes `runAgentStep` throw with the ai SDK's message-prefixed error
-      // ('No output generated ...') — this loop has no sdk-layer retry/failover
-      // below it, so without a runtime wrap the child dies on its FIRST empty
-      // stream even though its committed state is untouched. The retry is
-      // strictly bounded and guarded on visible mutations:
-      //  - exactly ONE extra attempt for the SAME step input (a per-iteration
-      //    local counter — no new global mutable state and no retry loop);
-      //  - retried ONLY when the failed attempt committed nothing: no tool
-      //    result was recorded and no tool call was fully executed (a fully
-      //    executed call is mirrored by a tool message + result in history),
-      //    so the second call can never double-charge a tool or duplicate an
-      //    edit receipt;
-      //  - attempt 2 also ending empty rethrows into today's catch below, so
-      //    the surfaced `{type:'error', message:'Agent run error: ...'}` and
-      //    any downstream failover/parent-receipt semantics stay identical.
-      //
-      // Matching is message-text-prefixed ('No output generated') rather than
-      // `instanceof NoOutputGeneratedError` because agent-runtime must not
-      // import from the `ai` package at this layer; the SDK (which DOES import
-      // the class) already retries the same condition via the equivalent
-      // message check before this point ever sees a clean close.
-      const runLlmStep = () =>
+      // All repairs of this logical step share the SDK's request ledger.
+      // Runtime may repair context; it does not select providers.
+      const requestRepairId = `${runId}:${totalSteps}`
+      const runLlmStep = (
+        commitStreamAttempt: NonNullable<Parameters<typeof processStream>[0]['commitStreamAttempt']>,
+      ) =>
         runAgentStep({
           ...params,
+          requestRepairId,
+          commitStreamAttempt,
+          contextOverflowRecoveryOwner: 'agent-runtime',
 
           agentState: currentAgentState,
-          memoryContextMessages: buildArray(
-            buildCompiledRepositoryContextMessage(currentAgentState),
-            buildCompiledTaskMemoryMessage(currentAgentState),
-            buildCompiledMemoryV2Message(currentAgentState),
-            buildCompiledPlaybooksMessage(currentAgentState),
-          ),
+          backgroundAgentLifecycle: inboxEnabled ? params.backgroundAgentLifecycle : undefined,
+          prepareLiveSteering,
+          memoryContextMessages: buildRequestContextMessages(currentAgentState),
           // Projected progressive surface so executeToolCall (which gates via
           // getEffectiveAgentToolNames without agentState) accepts unlocked
           // model tools and rejects still-locked ones for this step.
@@ -3796,7 +3962,6 @@ export async function loopAgentSteps(
         })
       }
 
-      let stepHistoryBefore = currentAgentState.messageHistory
       let emptyStreamRetryCount = 0
       let contextOverflowRetried = false
       // Definite-assignment assertion: the only exits from the retry loop
@@ -3807,59 +3972,40 @@ export async function loopAgentSteps(
       let llmStep!: Awaited<ReturnType<typeof runAgentStep>>
       while (true) {
         let stepAttemptError: unknown
+        let committed = false
         try {
-          llmStep = await runLlmStep()
+          llmStep = await runLlmStep(() => {
+            committed = true
+          })
           break
         } catch (error) {
           stepAttemptError = error
+          if (!committed && preparedSteeringIds.length) {
+            currentAgentState.messageHistory = currentAgentState.messageHistory.filter(
+              (message) => !message.tags?.includes(steeringTag),
+            )
+            preparedSteeringIds = []
+            invalidateHistoryAggregate()
+          }
         }
 
-        // The retry guard is narrow by design: it matches ONLY the
-        // provider empty-close marker and requires the failed attempt to
-        // have committed NOTHING visible. The committed-state test compares
-        // PERSISTENT messages (no `timeToLive: 'agentStep'`) before and
-        // after the attempt: the step prompt and the compiled memory-context
-        // messages are APPENDED on every attempt and are all step-TTL, so
-        // they are invisible bookkeeping rather than committed state, while
-        // a fully executed tool call (its tool-call assistant part, its tool
-        // result), a recorded tool-call error, or streamed assistant text
-        // all land as persistent messages and VETO the retry, guaranteeing
-        // the second generation can never double-execute the tool.
+        // Never replay a generation after output or dispatch, including
+        // dispatches that could not leave a fully matched history pair.
+        if (committed || signal.aborted) throw stepAttemptError
+
         const errorMessage =
           stepAttemptError instanceof Error
             ? stepAttemptError.message
             : String(stepAttemptError)
-        const countPersistentMessages = (messages: Message[]) =>
-          messages.filter((message) => message.timeToLive === undefined).length
-        const attemptCommittedNothingVisible =
-          countPersistentMessages(currentAgentState.messageHistory) ===
-          countPersistentMessages(stepHistoryBefore)
-        // N08 (memory-context-07): a provider that rejects the request as
-        // over its context window gets ONE harder compaction (semantic pass
-        // when the template allows it, then a mechanical trim to half the
-        // request or 75% of the reported limit) and one retry. Same
-        // committed-state guard as the empty-stream retry below.
         const contextOverflow = classifyContextOverflowError(stepAttemptError)
-        if (
-          contextOverflow &&
-          !contextOverflowRetried &&
-          attemptCommittedNothingVisible &&
-          !signal.aborted
-        ) {
+        if (contextOverflow && !contextOverflowRetried) {
           contextOverflowRetried = true
           await recoverFromContextOverflow(contextOverflow)
-          // The compacted history is the new committed baseline for the
-          // retried attempt's guards.
-          stepHistoryBefore = currentAgentState.messageHistory
           continue
         }
-        const isCleanEmptyStreamFailure =
-          errorMessage.startsWith('No output generated') &&
-          attemptCommittedNothingVisible
         if (
-          !isCleanEmptyStreamFailure ||
-          emptyStreamRetryCount >= EMPTY_STREAM_RETRY_ATTEMPTS ||
-          signal.aborted
+          !errorMessage.startsWith('No output generated') ||
+          emptyStreamRetryCount >= EMPTY_STREAM_RETRY_ATTEMPTS
         ) {
           throw stepAttemptError
         }
@@ -3985,6 +4131,13 @@ export async function loopAgentSteps(
         logger.error('No runId found for agent state after finishing agent run')
       }
 
+      if (!signal.aborted && (messageId !== null || generatedResponses !== undefined) && preparedSteeringIds.length) {
+        await receiveRunSteering!({ actor: steeringActor, kind: 'applied', ids: preparedSteeringIds })
+      }
+      if (agentMail?.length && !signal.aborted && !newAgentState.runOutcome) {
+        // A failed or unstarted provider step must not consume retained mail.
+        await mailbox!({ op: 'ack', actor: steeringActor, ids: agentMail.map((message) => message.id) })
+      }
       Object.assign(initialAgentState, newAgentState)
       currentAgentState = initialAgentState
       if (currentAgentState.runOutcome) break
@@ -4209,6 +4362,16 @@ export async function loopAgentSteps(
     // leaking generators/latches and removes the window where
     // a recycled runId could resume a stale generator.
     clearAgentGeneratorForRun(runId)
+    if (inboxEnabled) {
+      try { await mailbox!({ op: 'closed', actor: steeringActor }) } catch { /* The run is already settled. */ }
+    }
+    if (receiveRunSteering) {
+      try {
+        await receiveRunSteering({ actor: steeringActor, kind: 'closed' })
+      } catch {
+        // A closed worker bridge cannot change the terminal outcome.
+      }
+    }
   }
 }
 

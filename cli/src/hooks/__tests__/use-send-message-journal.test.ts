@@ -56,6 +56,7 @@ const { useSendMessage } = await import('../use-send-message')
 type ReactInternals = {
   H: {
     useRef: <T>(value: T) => { current: T }
+    useState: <T>(value: T) => [T, () => void]
     useCallback: <T>(callback: T) => T
     useEffect: (effect: () => void) => void
   }
@@ -99,6 +100,7 @@ describe('useSendMessage journal lazy-open ordering', () => {
     originalDispatcher = reactInternals.H
     reactInternals.H = {
       useRef: <T>(value: T) => ({ current: value }),
+      useState: <T>(value: T): [T, () => void] => [value, noop],
       useCallback: <T>(callback: T) => callback,
       useEffect: () => {},
     }

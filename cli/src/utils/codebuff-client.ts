@@ -8,7 +8,8 @@ import {
 } from '@openbuff/sdk'
 
 import { getRgPath } from '../native/ripgrep'
-import { getProjectRoot } from '../project-files'
+import { getCurrentChatId, getProjectRoot } from '../project-files'
+import { coordinationOwnerStore } from './coordination'
 import {
   getProjectMemoryV2Provider,
   resetProjectMemoryV2Provider,
@@ -39,17 +40,14 @@ import type { MemoryV2ProviderResult } from '../services/memory-v2/provider'
  * ACP-remote-backed client against a running `openbuff serve` instead of the
  * in-process client. `undefined` keeps the default in-process behavior.
  */
-let attachTarget: { socketPath: string; token?: string } | undefined
+type AttachTarget = { socketPath: string; token?: string; savedChatId?: string }
+let attachTarget: AttachTarget | undefined
 
-export function setAttachTarget(
-  target: { socketPath: string; token?: string } | undefined,
-): void {
+export function setAttachTarget(target: AttachTarget | undefined): void {
   attachTarget = target
 }
 
-export function getAttachTarget():
-  | { socketPath: string; token?: string }
-  | undefined {
+export function getAttachTarget(): AttachTarget | undefined {
   return attachTarget
 }
 
@@ -189,10 +187,16 @@ export async function getCodebuffClient(): Promise<OpenbuffClient> {
     // P1-T3 attach mode: run prompts against a live `openbuff serve` over ACP
     // instead of in-process. Off by default; set only via --attach.
     if (attachTarget) {
+      const { socketPath, token, savedChatId } = attachTarget
       const backend = new AcpRemoteBackend({
         kind: 'socket',
-        socketPath: attachTarget.socketPath,
-        token: attachTarget.token ?? '',
+        socketPath,
+        token: token ?? '',
+        coordinationOwnerStore: (cwd) => {
+          const chatId = getCurrentChatId()
+          const store = coordinationOwnerStore(socketPath, cwd, chatId)
+          return chatId === savedChatId ? { ...store, requireExisting: true } : store
+        },
       })
       const client = new ManagedOpenbuffClient(
         { cwd: root, logger, backend },

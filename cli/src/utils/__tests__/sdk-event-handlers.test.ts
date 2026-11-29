@@ -220,7 +220,7 @@ describe('sdk-event-handlers', () => {
       .map((block) => (block as { content: string }).content)
     const notice = contents.find((c) => c.startsWith('Provider failover'))
     expect(notice).toBe(
-      `Provider failover: openrouter/anthropic/claude-sonnet-4.5 (openrouter) returned ${statusCode}; check OPENROUTER_API_KEY. Using anthropic/claude-sonnet-4-5 for the rest of this session (/provider resets it).`,
+      `Provider failover: openrouter/anthropic/claude-sonnet-4.5 (openrouter) returned ${statusCode}; check OPENROUTER_API_KEY. Trying anthropic/claude-sonnet-4-5. The failed route is deprioritized until credentials change or Openbuff restarts.`,
     )
     expect(contents.some((c) => c.includes('recovered'))).toBe(true)
   })

@@ -127,6 +127,16 @@ Recorded local preparation timings are in
 4. Calls `loopAgentSteps()` with the agent template, prompt, and session
    state.
 
+### Cache reuse diagnostics
+
+Set `OPENBUFF_CACHE_DIAGNOSTICS=1` when starting a local session, then use
+`/usage` to compare requests. Diagnostics compare bounded request structure in
+memory and report the first changed section (route, system, tools, or history)
+and explicit request-time trimming where observed. They do not emit prompt
+text or hashes, and are not a provider cache-hit prediction. `/usage` reports
+provider-observed counts separately for the latest request, main agent, and
+subagents; missing counts are not treated as zero.
+
 ### 4. Agent Runtime: Agent Loop
 
 **File:** `packages/agent-runtime/src/run-agent-step.ts`

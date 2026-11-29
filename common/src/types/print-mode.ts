@@ -1,5 +1,6 @@
 import z from 'zod/v4'
 
+import { browserEvidenceSchema } from './browser-evidence'
 import { toolResultOutputSchema } from './messages/content-part'
 import { MemoryReuseReceiptV1Schema } from './memory-v2'
 import {
@@ -36,6 +37,8 @@ export const printModeErrorSchema = z.object({
 })
 export type PrintModeError = z.infer<typeof printModeErrorSchema>
 
+const providerApiProtocolSchema = z.enum(['chat-completions', 'responses', 'anthropic-messages', 'codex-responses'])
+
 export const printModeProviderStatusSchema = z.object({
   type: z.literal('provider_status'),
   status: z.enum(['retrying', 'failover', 'recovered']),
@@ -53,6 +56,15 @@ export const printModeProviderStatusSchema = z.object({
   apiKeyEnv: z.string().optional(),
   /** True when the failed route is skipped for the rest of the session. */
   degraded: z.boolean().optional(),
+  /** Safe named-route facts; no endpoint, header, credential value, or error body. */
+  attemptId: z.string().max(128).optional(),
+  candidateId: z.string().max(128).optional(),
+  logicalModel: z.string().max(1024).optional(),
+  accountId: z.string().max(1024).optional(),
+  nextProviderId: z.string().max(1024).optional(),
+  nextAccountId: z.string().max(1024).optional(),
+  apiProtocol: providerApiProtocolSchema.optional(),
+  failureKind: z.enum(['authentication', 'unavailable', 'model-not-found', 'quota', 'rate-limit', 'transport', 'legacy-failover', 'retry-only']).optional(),
 })
 export type PrintModeProviderStatus = z.infer<
   typeof printModeProviderStatusSchema
@@ -101,6 +113,7 @@ export const printModeToolResultSchema = z.object({
   toolCallId: z.string(),
   toolName: z.string(),
   output: toolResultOutputSchema.array(),
+  browserEvidence: browserEvidenceSchema.array().optional(),
   actionOutcome: actionOutcomeSchema.optional(),
   agentId: z.string().optional(),
   parentAgentId: z.string().optional(),
@@ -114,11 +127,23 @@ export const printModeTextSchema = z.object({
 })
 export type PrintModeText = z.infer<typeof printModeTextSchema>
 
+export const cachePrefixObservationSchema = z.object({
+  change: z.enum(['baseline', 'unchanged', 'appended', 'changed', 'shortened', 'compacted']),
+  firstChanged: z.enum(['route', 'system', 'tools', 'history']).optional(),
+  sharedHistoryBlocks: z.number().int().min(0).max(1024),
+})
+export type CachePrefixObservation = z.infer<typeof cachePrefixObservationSchema>
+
 export const printModeUsageSchema = z.object({
   type: z.literal('usage'),
   runId: z.string(),
   agentId: z.string().optional(),
   model: z.string().optional(),
+  providerId: z.string().min(1).max(128).optional(),
+  apiProtocol: providerApiProtocolSchema.optional(),
+  scope: z.enum(['root', 'subagent']).optional(),
+  /** Local, opt-in structural comparison; never includes prompts or hashes. */
+  cachePrefix: cachePrefixObservationSchema.optional(),
   /** Missing/invalid provider counts remain absent, never a manufactured zero. */
   inputTokens: z.number().int().nonnegative().optional(),
   outputTokens: z.number().int().nonnegative().optional(),

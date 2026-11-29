@@ -1,11 +1,77 @@
 import { afterEach, expect, test } from 'bun:test'
 import {
   clearUsageObservations,
+  composerUsageSnapshot,
   recordUsageObservation,
+  subscribeComposerUsage,
   usageSnapshot,
 } from '../usage-observations'
 
 afterEach(clearUsageObservations)
+
+test('composer reads measured cache and counts reactively, with honest missing telemetry', () => {
+  const event = { type: 'usage', runId: 'run', complete: true }
+  let seen = 0
+  const unsubscribe = subscribeComposerUsage('active', () => {
+    seen++
+  })
+  try {
+    expect(composerUsageSnapshot('active')).toBeNull()
+    recordUsageObservation('other', 'turn', {
+      ...event,
+      inputTokens: 16,
+      cachedInputTokens: 8,
+    })
+    expect(seen).toBe(0)
+    recordUsageObservation('active', 'turn', {
+      ...event,
+      inputTokens: 256,
+      outputTokens: 32,
+      cachedInputTokens: 128,
+    })
+    const first = composerUsageSnapshot('active')
+    expect(composerUsageSnapshot('active')).toBe(first)
+    expect(first).toMatchObject({
+      cachePercent: 50,
+      inputTokens: 256,
+      outputTokens: 32,
+    })
+    expect(seen).toBe(1)
+    recordUsageObservation('active', 'turn', {
+      ...event,
+      complete: false,
+      inputTokens: 256,
+    })
+    expect(composerUsageSnapshot('active')).toMatchObject({ inputTokens: 512 })
+    expect(composerUsageSnapshot('active')?.cachePercent).toBeUndefined()
+    expect(composerUsageSnapshot('active')?.outputTokens).toBeUndefined()
+    expect(seen).toBe(2)
+    clearUsageObservations()
+    expect(composerUsageSnapshot('active')).toBeNull()
+    expect(seen).toBe(3)
+  } finally {
+    unsubscribe()
+  }
+})
+
+test('composer keeps a measured zero distinct from an unknown rate or denominator', () => {
+  const event = { type: 'usage', runId: 'root', complete: true }
+  recordUsageObservation('zero', 'turn', {
+    ...event,
+    inputTokens: 100,
+    cachedInputTokens: 0,
+  })
+  expect(composerUsageSnapshot('zero')?.cachePercent).toBe(0)
+  recordUsageObservation('unknown', 'turn', { ...event, inputTokens: 100 })
+  expect(composerUsageSnapshot('unknown')?.cachePercent).toBeUndefined()
+  recordUsageObservation('empty', 'turn', {
+    ...event,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+  })
+  expect(composerUsageSnapshot('empty')?.cachePercent).toBeUndefined()
+})
+
 test('B09 usage preserves root/child model observations, fractional costs and partial token totals', () => {
   recordUsageObservation('session', 'turn', {
     type: 'usage',

@@ -38,6 +38,10 @@ import { formatValueForError } from '../../../util/format-value'
 import { getEffectiveAgentToolNames } from '../../../util/agent-tool-names'
 import { narrowFilesystemPatterns } from '../../../util/filesystem-scope'
 import { holdForSubagentCleanup } from '../../../util/workspace-path-leases'
+import {
+  isPartialExhaustion,
+  SUPERVISED_CLEANUP_UNCONFIRMED,
+} from '../../../util/agent-coordination'
 import { mergeAgentReceiptIntoTaskMemory } from '../../../util/task-memory'
 import { appendOrchestrationEvent } from '../../../util/orchestration-ledger'
 import {
@@ -190,6 +194,9 @@ export function extractSubagentContextParams(
     synchronizeWorkspace: params.synchronizeWorkspace,
     playbookGateMode: params.playbookGateMode,
     prepareRepositoryContext: params.prepareRepositoryContext,
+    receiveRunSteering: params.receiveRunSteering,
+    agentMailbox: params.agentMailbox,
+    backgroundAgentLifecycle: params.backgroundAgentLifecycle,
     resolveMemoryAuthority: params.resolveMemoryAuthority,
     classifyPlaybookTerminalActions: params.classifyPlaybookTerminalActions,
     getPlaybookValidationEvidence: params.getPlaybookValidationEvidence,
@@ -2861,7 +2868,7 @@ function buildRuntimeAgentReceiptOrThrow(params: {
   const resolvedStatus = nonCompletedRun
     ? runOutcome.termination === 'cancelled'
       ? 'cancelled'
-      : 'failed'
+      : isPartialExhaustion(runOutcome.termination) ? 'partial' : 'failed'
     : completionContractFailed
       ? 'partial'
       : errors.length > 0
@@ -4113,8 +4120,8 @@ async function runSupervisedSubagent(params: {
     holdForSubagentCleanup(agentState, settled.whenCleanupConfirmed)
     const message = 'Supervised child cleanup is not verified; recovery is required before releasing its workspace scope.'
     agentState.runOutcome = {
-      termination: 'failed',
-      cause: { code: 'supervised_cleanup_unconfirmed', message },
+      termination: 'cleanup_failure',
+      cause: { code: SUPERVISED_CLEANUP_UNCONFIRMED, message },
     }
     agentState.taskAcceptance = { status: 'unknown' }
     return { agentState, output: { type: 'error', message } }

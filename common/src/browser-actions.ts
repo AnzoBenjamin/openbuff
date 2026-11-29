@@ -1,5 +1,6 @@
 import { z } from 'zod/v4'
 
+import { webArtifactSchema } from './types/browser-evidence'
 import { jsonValueSchema } from './types/json'
 import { coerceToArray } from './tools/params/utils'
 
@@ -21,7 +22,7 @@ export const BROWSER_DEFAULTS = {
   viewportHeight: 720,
 
   // Navigation defaults
-  waitUntil: 'networkidle0' as const,
+  waitUntil: 'domcontentloaded' as const,
 
   // Click defaults
   waitForNavigation: false,
@@ -210,6 +211,13 @@ export const BrowserResponseSchema = z.object({
   recordingAttached: z.boolean().optional(),
   pdfAttached: z.boolean().optional(),
   diffAttached: z.boolean().optional(),
+  artifact: webArtifactSchema.optional(),
+  artifactError: z.string().optional(),
+  coverage: z.object({
+    textTruncated: z.boolean().optional(),
+    elementsTruncated: z.boolean().optional(),
+    omittedFrames: z.number().int().nonnegative().optional(),
+  }).optional(),
   tabs: z.array(BrowserTabSchema).optional(),
   logs: z.array(LogSchema),
   logFilter: LogFilterSchema.optional(),

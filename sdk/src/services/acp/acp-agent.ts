@@ -28,6 +28,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
   SessionNotification,
+  SessionUpdate,
   TerminalHandle,
   WriteTextFileRequest,
   WriteTextFileResponse,
@@ -54,12 +55,40 @@ import type { OpenbuffExtMethod } from './ext-methods'
 import { ACP_EXTENSION_METHODS, acpExtensionSchemas } from './extensions'
 import type { AcpExtensionMethod } from './extensions'
 import type { AcpSessionData } from './session-data'
+import type { CoordinationHost, CoordinationPort } from '../coordination-session'
+import { ServedConversationLookupError, type ServedConversationStore } from '../../serve/conversation-store'
+import { ServedActorActivity } from '../../serve/actor-activity'
+import { createRunSteering, type RunSteering } from '../../run-steering'
+import { ACTIVITY_METHOD, CANCEL_ACTIVITY_WAIT, servedActivityRequestSchema } from '@codebuff/common/types/served-activity'
+import { CONVERSATION_STATUS_METHOD, CONVERSATION_STATUS_VERSION, servedConversationStatusParamsSchema } from '@codebuff/common/types/served-conversation'
+import {
+  CANCEL_WORKSPACE_JOBS_WAIT, WORKSPACE_JOBS_METHOD, WORKSPACE_JOBS_VERSION, WORKSPACE_JOB_ORIGINS_VERSION,
+  cancelServedJobsWaitSchema, servedJobsParamsSchema, withoutWorkspaceJobOrigins,
+} from '@codebuff/common/types/served-jobs'
+import type { WorkspaceJobsAuthority } from '../../serve/workspace-jobs'
+import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+import {
+  COORDINATION_METHOD, COORDINATION_CANCEL_WAIT, COORDINATION_SESSION_PREFIX, COORDINATION_INIT_META,
+  COORDINATION_TASKS_INIT_META, awaitMailboxReady, claimCoordination, coordinationNotOwned, coordinationParamsSchema,
+  coordinationSessionLabel, coordinationTaskIdSchema, coordinationWorkspace, legacyCoordinationReply,
+  makeOwnerProof, offersCoordination, offersCoordinationTasks, openServedMailbox, ownerProofDigest,
+  ownerProofMeta, ownsCoordination, readCoordinationTaskId, readOwnerProof,
+  releaseCoordination, releaseServedMailbox, stageServedMailbox, validOwnerProof,
+  type AcpCoordinationLease, type ServedMailboxAuthority, type StagedServedMailbox,
+} from './coordination'
+import {
+  offersProviderTelemetry,
+  PROVIDER_TELEMETRY_NOTIFICATION,
+  PROVIDER_TELEMETRY_OFFER,
+  type ProviderTelemetryEvent,
+} from './provider-telemetry'
 
 /** §12.6 limits, in bytes. */
 const MAX_INBOUND_FRAME_BYTES = 16 * 1024 * 1024
 const MAX_PROMPT_TOTAL_BYTES = 8 * 1024 * 1024
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 const MAX_LIVE_SESSIONS = 16
+const MAILBOX_ADMISSION_TIMEOUT_MS = 15_000
 
 /**
  * The resolved shape of one prompt turn: the handler reports its own terminal
@@ -87,6 +116,13 @@ export type AcpPromptTurnResult = {
  */
 export type AcpPromptHandler = (input: {
   sessionId: string
+  coordination?: CoordinationPort
+  /** Exact Lead assignment ID, admitted only on a negotiated, owned session. */
+  coordinationTaskId?: string
+  connectionSignal?: AbortSignal
+  /** Admitted session/turn capability. Not accepted on ACP input. */
+  beginConversation?: () => ReturnType<ServedConversationStore['begin']>
+  actorActivity?: { steering: RunSteering; event(event: PrintModeEvent): void; text(chunk: string, agentId?: string): void }
   promptText: string
   /**
    * Original ACP content blocks, including images and embedded resources.
@@ -97,6 +133,10 @@ export type AcpPromptHandler = (input: {
   /** Captured session cwd, validated at session/new or session/load by the host. */
   cwd?: string
   update: (chunkText: string) => Promise<void>
+  /** Live turn-bound capability for browser artifact updates, never accepted from RPC input. */
+  onSessionUpdate?: (update: SessionUpdate) => Promise<void>
+  /** Negotiated, turn-bound provider observations; no fallback to generic events. */
+  onProviderTelemetry?: (event: ProviderTelemetryEvent) => Promise<void>
   signal: AbortSignal
   /**
    * The client-advertised MCP servers for this session (from
@@ -269,15 +309,20 @@ export type AcpAgentOptions = {
   allowedAdditionalDirectories?: string[]
   /**
    * GV-18 (§12.3 transport gating): whether client-supplied `mcpServers`
-   * are accepted at `session/new`. Unset/true is PERMISSIVE (in-process
-   * embeddings and the stdio transport keep today's behavior); the socket
-   * transport passes `false` so a same-uid peer cannot make the serve
-   * process spawn client-directed MCP server processes. When `false` and
-   * the request carries any `mcpServers` entry, `newSession` fails closed
-   * with -32602 and `data['openbuff.dev'].code = 'client_mcp_disabled'`
-   * BEFORE any session record is created or process spawned (GV-18).
+   * are accepted at `session/new` and `session/load`. Unset/true is PERMISSIVE
+   * (in-process embeddings and stdio keep today's behavior); sockets default
+   * to false. On refusal, both methods return -32602 and
+   * `data['openbuff.dev'].code = 'client_mcp_disabled'` before admitting a session.
    */
   allowClientMcpServers?: boolean
+  coordination?: {
+    host: CoordinationHost
+    signal: AbortSignal
+    conversation?: AcpConversationBinding
+    credentialValues?: readonly string[]
+    mailboxAuthority?: ServedMailboxAuthority
+    workspaceJobs?: WorkspaceJobsAuthority
+  }
 }
 
 /** Per-session state kept for later phases (P1-T2 core-run wiring). */
@@ -286,6 +331,7 @@ type AcpSessionState = {
   cwd: string
   mcpServers: McpServer[]
   abortController: AbortController | null
+  coordination?: AcpCoordinationLease
 }
 
 /**
@@ -682,11 +728,92 @@ function reverseRequestsFromConnection(
  * reverse-request seam for prompt turns. The prompt handler and update sink
  * are injected so the real core run (P1-T2) stays out of the protocol layer.
  */
+export type AcpConversationBinding = {
+  store: ServedConversationStore
+  agentId: string
+  durable: boolean
+}
+
+export function connectCoordinatedAcp(
+  options: Omit<AcpAgentOptions, 'connection' | 'coordination'>,
+  host: CoordinationHost,
+  stream: import('@agentclientprotocol/sdk').Stream,
+  conversation?: AcpConversationBinding,
+  credentialValues?: readonly string[],
+  mailboxAuthority?: ServedMailboxAuthority,
+  workspaceJobs?: WorkspaceJobsAuthority,
+) {
+  const lifetime = new AbortController()
+  const wire = new AgentSideConnection((connection) => createAcpAgent({
+    ...options,
+    connection,
+    coordination: { host, signal: lifetime.signal, conversation, credentialValues, mailboxAuthority, workspaceJobs },
+  }), stream)
+  const close = () => lifetime.abort()
+  void wire.closed.then(close, close)
+  return { signal: lifetime.signal, close }
+}
+
 export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
   const sessions = new Map<string, AcpSessionState>()
+  const coordinatedHost = options.coordination?.host
+  const mailboxAuthority = options.coordination?.mailboxAuthority
+  const workspaceJobs = options.coordination?.workspaceJobs
+  const jobsWaits = new WeakMap<AcpCoordinationLease, { id: string; scope: AbortController }>()
+  const lifetime = options.coordination?.signal
+  const continuity = options.coordination?.conversation
+  const mailboxAdmission = () => {
+    const deadline = AbortSignal.timeout(MAILBOX_ADMISSION_TIMEOUT_MS)
+    return lifetime ? AbortSignal.any([lifetime, deadline]) : deadline
+  }
+  const bindConversation = (sessionId: string, cwd: string, checkOnly = false) => {
+    const initialized = coordinatedHost?.hasServedConversation(sessionId) === true
+    if (!continuity || (initialized && !continuity.durable)) {
+      if (initialized) throw new RequestError(-32603, 'The saved conversation store is unavailable.')
+      return
+    }
+    const identity = { sessionId, cwd, agentId: continuity.agentId }
+    try {
+      if (initialized) continuity.store.check(identity)
+      else if (!checkOnly) {
+        // Registration is idempotent for the same binding. A failure between
+        // registering and marking can be retried without resetting a known checkpoint.
+        continuity.store.register(identity)
+      }
+    } catch (error) {
+      if (error instanceof ServedConversationLookupError) {
+        throw new RequestError(
+          -32603,
+          error.code === 'served_conversation_missing'
+            ? 'The saved conversation is missing.'
+            : 'The saved conversation record is invalid.',
+          { [OPENBUFF_ACP_NS]: { code: error.code } },
+        )
+      }
+      throw new RequestError(-32603, 'The saved conversation could not be opened for this session and workspace.')
+    }
+  }
+  const markConversation = (sessionId: string) => {
+    if (!continuity?.durable) return
+    try {
+      coordinatedHost!.markServedConversation(sessionId)
+    } catch {
+      throw new RequestError(-32603, 'The saved conversation could not be opened for this session and workspace.')
+    }
+  }
+  let coordinationNegotiated = false
+  let taskCoordinationNegotiated = false
+  let workspaceJobsNegotiated = false
+  let workspaceJobOriginsNegotiated = false
+  let conversationStatusNegotiated = false
+  const isCoordinatedId = (id: string) => id.startsWith(COORDINATION_SESSION_PREFIX) || coordinatedHost?.has(id) === true
+  options.coordination?.signal.addEventListener('abort', () => {
+    for (const { coordination } of sessions.values()) if (coordination) releaseCoordination(coordination)
+  }, { once: true })
   // §3.2: the negotiated extension set is per-connection, established at
   // initialize and consulted to gate every extension notification.
   let negotiatedExt: NegotiatedExt | undefined
+  let providerTelemetry = false
   // §4.2: the client capabilities snapshot projected for the serve bridge,
   // captured at initialize (always before the first prompt of the session).
   let clientCapabilities: { elicitation?: { form?: unknown } } | undefined
@@ -747,6 +874,33 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
     }
   }
 
+  /** Shared before either session admission path can restore or insert state. */
+  const validateClientMcp = (mcpServers: McpServer[]): void => {
+    if (options.allowClientMcpServers === false && mcpServers.length > 0) {
+      throw makeMcpGateError(
+        'client_mcp_disabled',
+        'Client-supplied MCP servers are disabled on this transport',
+      )
+    }
+    // Refuse private literals before connecting. Connect-time DNS pinning
+    // stays the second layer for non-literals and unparseable URLs.
+    for (const server of mcpServers) {
+      if (!('url' in server) || typeof server.url !== 'string') continue
+      let hostname: string
+      try {
+        hostname = new URL(server.url).hostname
+      } catch {
+        continue
+      }
+      if (isPrivateOrLoopbackHost(hostname)) {
+        throw makeMcpGateError(
+          'mcp_url_blocked',
+          'MCP server URL host is a private/loopback address',
+        )
+      }
+    }
+  }
+
   /**
    * §12.6 LRU session tracking: `sessions` is a plain Map whose insertion
    * order IS the recency order. Re-inserting a session id on every access
@@ -764,38 +918,25 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
   /**
    * §12.6 live-session cap with LRU eviction: the cap bounds per-connection
    * memory, so inserting beyond 16 evicts the least-recently-used session
-   * (the first Map key) instead of rejecting the insert. Eviction is
-   * best-effort cleanup consistent with the existing teardown: the victim's
-   * in-flight AbortController — if any — is aborted, exactly what `cancel`
-   * does, and the session record is dropped.
-   *
-   * An ACTIVE session (one with a prompt turn in flight) is never chosen as
-   * the victim: recency is touched on every access (prompt/cancel/load),
-   * and eviction additionally skips any session whose AbortController is
-   * still live. When EVERY live session has a turn in flight there is
-   * nothing safe to evict and the insert fails closed with the same
-   * limit_exceeded error the cap has always produced.
+   * (the first inactive Map entry) instead of rejecting the insert. Eviction
+   * releases that session's owner lease without touching an admitted turn.
+   * If every session is active, the insert fails closed with limit_exceeded.
    */
-  const insertSessionBounded = (
-    sessionId: string,
-    state: AcpSessionState,
-  ): void => {
-    if (!sessions.has(sessionId) && sessions.size >= MAX_LIVE_SESSIONS) {
-      let victimId: string | undefined
-      for (const candidateId of sessions.keys()) {
-        if (sessions.get(candidateId)?.abortController === null) {
-          victimId = candidateId
-          break
-        }
-      }
-      if (victimId === undefined) {
-        throw makeLimitExceeded(
-          `ACP server holds at most ${MAX_LIVE_SESSIONS} live sessions and every one has a turn in flight.`,
-        )
-      }
-      // Best-effort teardown of the evicted session, consistent with what
-      // `cancel` does for an in-flight turn.
-      sessions.get(victimId)?.abortController?.abort()
+  // Choose, but don't evict, before committing any new session state. The
+  // final selection, durable commit and insert must have no await between them.
+  const selectEviction = (sessionId: string): string | undefined => {
+    if (sessions.has(sessionId) || sessions.size < MAX_LIVE_SESSIONS) return
+    for (const [id, candidate] of sessions) {
+      if (candidate.abortController === null && !candidate.coordination?.seat.turn) return id
+    }
+    throw makeLimitExceeded(
+      `ACP server holds at most ${MAX_LIVE_SESSIONS} live sessions and every one has a turn in flight.`,
+    )
+  }
+  const insertSession = (sessionId: string, state: AcpSessionState, victimId?: string): void => {
+    if (victimId !== undefined) {
+      const evicted = sessions.get(victimId)
+      if (evicted?.coordination) releaseCoordination(evicted.coordination)
       sessions.delete(victimId)
     }
     // Re-inserting (delete + set) refreshes LRU recency for re-loads.
@@ -809,6 +950,10 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
   // per-connection by construction and IS the per-connection session-id
   // registry the ext dispatcher checks against.
   const assertOwnedSession = (sessionId: string): void => {
+    if (isCoordinatedId(sessionId)) {
+      const lease = sessions.get(sessionId)?.coordination
+      if (!lease || !ownsCoordination(lease)) throw coordinationNotOwned()
+    }
     if (!sessions.has(sessionId)) {
       throw RequestError.invalidParams(
         { sessionId },
@@ -824,6 +969,13 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
   return {
     initialize(params: InitializeRequest): InitializeResponse {
       negotiatedExt = negotiateOpenbuffExt(params)
+      coordinationNegotiated = !!coordinatedHost && offersCoordination(params._meta)
+      taskCoordinationNegotiated = coordinationNegotiated && offersCoordinationTasks(params._meta)
+      const workspaceMeta = params._meta?.[OPENBUFF_ACP_NS]
+      workspaceJobsNegotiated = !!workspaceJobs && coordinationNegotiated && isPlainRecord(workspaceMeta) && workspaceMeta.workspaceJobs === WORKSPACE_JOBS_VERSION
+      workspaceJobOriginsNegotiated = workspaceJobsNegotiated && isPlainRecord(workspaceMeta) && workspaceMeta.workspaceJobOrigins === WORKSPACE_JOB_ORIGINS_VERSION
+      conversationStatusNegotiated = coordinationNegotiated && !!continuity?.durable && !!continuity.store.inspect && isPlainRecord(workspaceMeta) && workspaceMeta.conversationStatus === CONVERSATION_STATUS_VERSION
+      providerTelemetry = !!options.connection.notify && offersProviderTelemetry(params._meta)
       // §4.2: project the negotiated client capabilities onto the slice the
       // serve bridge consults. `form: null` means "not advertised" per the
       // ACP schema, so it is treated exactly like an omitted form capability.
@@ -877,6 +1029,17 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
         protocolVersion: PROTOCOL_VERSION,
         agentCapabilities,
         authMethods,
+        ...(coordinationNegotiated || providerTelemetry ? { _meta: {
+          ...(coordinationNegotiated ? {
+            [OPENBUFF_ACP_NS]: {
+              ...(taskCoordinationNegotiated ? COORDINATION_TASKS_INIT_META : COORDINATION_INIT_META)[OPENBUFF_ACP_NS],
+              ...(workspaceJobsNegotiated ? { workspaceJobs: WORKSPACE_JOBS_VERSION } : {}),
+              ...(workspaceJobOriginsNegotiated ? { workspaceJobOrigins: WORKSPACE_JOB_ORIGINS_VERSION } : {}),
+              ...(conversationStatusNegotiated ? { conversationStatus: CONVERSATION_STATUS_VERSION } : {}),
+            },
+          } : {}),
+          ...(providerTelemetry ? PROVIDER_TELEMETRY_OFFER : {}),
+        } } : {}),
       }
     },
 
@@ -892,25 +1055,78 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       // SEC-7 (§12.5 Reload): the client-supplied cwd must resolve inside the
       // project root AND match the session's recorded project root — a loaded
       // session must never silently re-point to a different root.
-      const resolvedCwd = rejectUncontainedCwd(params.cwd)
-      const existing = sessions.get(params.sessionId)
+      const { sessionId } = params
+      let resolvedCwd = rejectUncontainedCwd(params.cwd)
+      let workspace: ReturnType<typeof coordinationWorkspace> | undefined
+      if (isCoordinatedId(sessionId)) {
+        if (!coordinatedHost || options.coordination?.signal.aborted || !options.projectRoot) throw coordinationNotOwned()
+        workspace = coordinationWorkspace(options.projectRoot, resolvedCwd)
+        resolvedCwd = workspace.cwd
+        if (!validOwnerProof(coordinatedHost.ownerProof(sessionId), resolvedCwd, readOwnerProof(params._meta))) throw coordinationNotOwned()
+        // Match coordinated session/new's no-client-MCP boundary on reattach.
+        if (params.mcpServers.length || params.additionalDirectories?.length) throw coordinationNotOwned()
+      } else {
+        rejectUnallowedAdditionalDirectories(params.additionalDirectories)
+        validateClientMcp(params.mcpServers)
+      }
+      const existing = sessions.get(sessionId)
+      const assertLoadOwnership = () => {
+        // A load already in progress on a displaced connection must not be
+        // able to reclaim its seat after a slower mailbox or journal call.
+        const current = sessions.get(sessionId)?.coordination
+        if (options.coordination?.signal.aborted ||
+          (existing?.coordination && !ownsCoordination(existing.coordination)) ||
+          (current && !ownsCoordination(current))) throw coordinationNotOwned()
+      }
+      if (workspace) assertLoadOwnership()
       if (existing !== undefined && existing.cwd !== resolvedCwd) {
         throw RequestError.invalidParams(
           { cwd: params.cwd },
           `ACP session/load cwd does not match the session's recorded project root.`,
         )
       }
-      // Register in the same private map newSession uses so subsequent
-      // prompt/cancel calls work against the loaded session id. The bounded
-      // insert also refreshes the §12.6 LRU recency of the reloaded session,
-      // and a still-live in-flight turn keeps its controller so the
-      // concurrent-prompt guard in `prompt` stays honest.
-      insertSessionBounded(params.sessionId, {
+      let recovered: CoordinationPort | undefined
+      if (workspace && coordinatedHost) {
+        // Check a known checkpoint before outside work, but don't register a
+        // legacy checkpoint until this connection can actually take the seat.
+        bindConversation(sessionId, resolvedCwd, true)
+        const signal = mailboxAdmission()
+        if (mailboxAuthority) {
+          await awaitMailboxReady(mailboxAuthority, signal)
+          assertLoadOwnership()
+        }
+        await options.loadHandler({ sessionId })
+        assertLoadOwnership()
+        recovered = mailboxAuthority
+          ? await openServedMailbox(mailboxAuthority, {
+              sessionId,
+              label: coordinationSessionLabel(workspace.label, sessionId),
+              cwd: resolvedCwd,
+            }, signal)
+          : coordinatedHost.open(sessionId)
+        assertLoadOwnership()
+      }
+      const victim = selectEviction(sessionId)
+      if (recovered) {
+        bindConversation(sessionId, resolvedCwd)
+        markConversation(sessionId)
+      }
+      // Preserve the admitted state object for same-connection loads, so an
+      // in-flight prompt still clears its own AbortController when it settles.
+      const attached = recovered ? sessions.get(sessionId) : undefined
+      const state: AcpSessionState = attached?.coordination ? attached : {
         cwd: resolvedCwd,
         mcpServers: params.mcpServers,
         abortController: existing?.abortController ?? null,
-      })
-      await options.loadHandler({ sessionId: params.sessionId })
+      }
+      insertSession(sessionId, state, victim)
+      if (recovered) {
+        if (!state.coordination) state.coordination = claimCoordination(coordinatedHost!, sessionId, recovered)
+        else if (mailboxAuthority) state.coordination.mailbox = recovered
+        workspaceJobs?.bind(sessionId, state.cwd)
+      } else {
+        await options.loadHandler({ sessionId })
+      }
       // §4.1 (GV-26): replay the persisted chat history as sanitized
       // user/agent message chunks and final-status tool calls — reasoning
       // dropped, no receipts/capabilities — BEFORE the load result.
@@ -922,9 +1138,11 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
           params.sessionId,
           history,
         )) {
+          if (recovered) assertOwnedSession(params.sessionId)
           await options.connection.sessionUpdate(update)
         }
       }
+      if (recovered) assertOwnedSession(sessionId)
       // §6.1: a restored session also never answers capabilities/get with
       // -32601. Journal replay stores an honest re-derived map only when the
       // journal carried a capabilities line, so a restored session whose
@@ -956,47 +1174,49 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       // allowlist BEFORE any session record is created.
       const resolvedCwd = rejectUncontainedCwd(params.cwd)
       rejectUnallowedAdditionalDirectories(params.additionalDirectories)
-      // GV-18 (§12.3 transport gating): a transport that disabled client MCP
-      // refuses any request carrying mcpServers BEFORE any session record is
-      // created or process spawned (the GV-18 fixture expects exactly
-      // -32602 + 'client_mcp_disabled' + zero spawned processes).
-      if (
-        options.allowClientMcpServers === false &&
-        params.mcpServers.length > 0
-      ) {
-        throw makeMcpGateError(
-          'client_mcp_disabled',
-          'Client-supplied MCP servers are disabled on this transport',
-        )
+      validateClientMcp(params.mcpServers)
+      const workspace = coordinationNegotiated && options.projectRoot
+        ? coordinationWorkspace(options.projectRoot, resolvedCwd)
+        : undefined
+      if (coordinationNegotiated && (!workspace || lifetime?.aborted || params.mcpServers.length || params.additionalDirectories?.length)) {
+        throw coordinationNotOwned()
       }
-      // GV-20 (§12.3 SSRF): every client-supplied MCP server entry carrying
-      // an http/sse URL has its literal host checked BEFORE any connection
-      // is attempted. Literal private/loopback/link-local hosts are refused;
-      // non-literal hostnames pass through (connect-time DNS pinning in
-      // common/src/mcp/dns-pinning.ts stays the second layer).
-      for (const server of params.mcpServers) {
-        if (!('url' in server) || typeof server.url !== 'string') continue
-        let hostname: string
+      const sessionId = (workspace ? COORDINATION_SESSION_PREFIX : '') + randomUUID()
+      const cwd = workspace?.cwd ?? resolvedCwd
+      const state: AcpSessionState = { cwd, mcpServers: params.mcpServers, abortController: null }
+      let proof: string | undefined
+      if (workspace && coordinatedHost) {
+        const signal = mailboxAdmission()
+        if (mailboxAuthority) await awaitMailboxReady(mailboxAuthority, signal)
+        if (lifetime?.aborted) throw coordinationNotOwned()
+        selectEviction(sessionId)
+        proof = makeOwnerProof()
+        const label = coordinationSessionLabel(workspace.label, sessionId)
+        const reservation = coordinatedHost.reserveOwned(sessionId, label, ownerProofDigest(cwd, proof))
+        let staging: StagedServedMailbox | undefined
+        let admitted = false
         try {
-          hostname = new URL(server.url).hostname
-        } catch {
-          // An unparseable URL carries no literal host to reject here; the
-          // connect-time DNS pinning stays the second layer.
-          continue
+          if (mailboxAuthority) {
+            staging = await stageServedMailbox(mailboxAuthority, { sessionId, label, cwd }, signal)
+          }
+          if (lifetime?.aborted) throw coordinationNotOwned()
+          if (signal.aborted) throw new RequestError(-32603, 'Coordination session admission timed out.')
+          const victim = selectEviction(sessionId)
+          bindConversation(sessionId, cwd)
+          const local = reservation.commit()
+          markConversation(sessionId)
+          staging?.retain()
+          admitted = true
+          state.coordination = claimCoordination(coordinatedHost, sessionId, staging?.port ?? local)
+          insertSession(sessionId, state, victim)
+          workspaceJobs?.bind(sessionId, state.cwd)
+        } finally {
+          reservation.release()
+          if (staging && !admitted) releaseServedMailbox(staging)
         }
-        if (isPrivateOrLoopbackHost(hostname)) {
-          throw makeMcpGateError(
-            'mcp_url_blocked',
-            'MCP server URL host is a private/loopback address',
-          )
-        }
+      } else {
+        insertSession(sessionId, state, selectEviction(sessionId))
       }
-      const sessionId = randomUUID()
-      insertSessionBounded(sessionId, {
-        cwd: resolvedCwd,
-        mcpServers: params.mcpServers,
-        abortController: null,
-      })
       // §6.1: seed the honest baseline capability map at session creation so
       // `_openbuff.dev/capabilities/get` never fails for an open session —
       // not even between session/new and the first prompt. The journal flags
@@ -1011,7 +1231,7 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
           }),
         )
       }
-      return { sessionId }
+      return { sessionId, ...(proof ? { _meta: ownerProofMeta(proof) } : {}) }
     },
 
     async prompt(params: PromptRequest): Promise<PromptResponse> {
@@ -1034,7 +1254,19 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       // wire shape is pinned BYTE-FOR-BYTE by the GV-14 golden fixture:
       // JSON-RPC -32600, message 'A prompt is already running for this
       // session', data { 'openbuff.dev': { code: 'prompt_in_flight' } }.
-      if (session.abortController !== null) {
+      if (isCoordinatedId(params.sessionId)) assertOwnedSession(params.sessionId)
+      const lease = session.coordination
+      const requestedTask = readCoordinationTaskId(params._meta)
+      let coordinationTaskId: string | undefined
+      if (requestedTask !== undefined) {
+        if (!taskCoordinationNegotiated || !lease || !ownsCoordination(lease)) {
+          throw RequestError.invalidParams(undefined, 'Lead assignments require a negotiated, owned coordination session.')
+        }
+        const task = coordinationTaskIdSchema.safeParse(requestedTask)
+        if (!task.success) throw RequestError.invalidParams(undefined, 'Invalid Lead assignment ID.')
+        coordinationTaskId = task.data
+      }
+      if (session.abortController !== null || lease?.seat.turn) {
         throw new RequestError(
           -32600,
           'A prompt is already running for this session',
@@ -1048,7 +1280,13 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       // flight, and the controller is released when the turn settles so a
       // subsequent prompt is accepted again.
       const abortController = new AbortController()
+      const activity = lease && (lease.seat.activity ??= new ServedActorActivity(options.coordination?.credentialValues))
+      const steering = activity && createRunSteering()
+      const turnId = activity && randomUUID()
+      if (activity && steering && turnId) activity.start(turnId, steering)
+      let finalActorStatus: 'completed' | 'cancelled' | 'failed' = 'failed'
       session.abortController = abortController
+      if (lease) lease.seat.turn = abortController
       // Keep the text projection for existing handlers, while also forwarding
       // every typed block so image and embedded resource content is preserved.
       const promptText = params.prompt
@@ -1057,6 +1295,25 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       try {
         const result = await options.promptHandler({
           sessionId: params.sessionId,
+          ...(lease ? { coordination: lease.mailbox, connectionSignal: lease.lifetime.signal } : {}),
+          ...(coordinationTaskId === undefined ? {} : { coordinationTaskId }),
+          ...(lease && continuity ? { beginConversation: () => {
+            if (lease.seat.turn !== abortController || abortController.signal.aborted)
+              throw coordinationNotOwned()
+            const transaction = continuity.store.begin({ sessionId: params.sessionId, cwd: session.cwd, agentId: continuity.agentId })
+            return { ...transaction, commit: (checkpoint) => {
+              // The admitted turn survives a detach. A different prompt may
+              // neither publish this generation nor run while it owns the seat.
+              if (lease.seat.turn !== abortController || abortController.signal.aborted)
+                throw coordinationNotOwned()
+              transaction.commit(checkpoint)
+            } }
+          } } : {}),
+          ...(activity && steering && turnId ? { actorActivity: {
+            steering,
+            event: (event: PrintModeEvent) => activity.event(turnId, event),
+            text: (chunk: string, agentId?: string) => activity.text(turnId, chunk, agentId),
+          } } : {}),
           promptText,
           promptContent: params.prompt,
           cwd: session.cwd,
@@ -1068,7 +1325,20 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
             : undefined,
           onReverseRequest,
           onCancelRequest,
+          ...(providerTelemetry ? { onProviderTelemetry: async (event) => {
+            if (abortController.signal.aborted || session.abortController !== abortController ||
+                (lease && (lease.seat.turn !== abortController || !ownsCoordination(lease)))) return
+            await options.connection.notify?.(PROVIDER_TELEMETRY_NOTIFICATION, {
+              sessionId: params.sessionId, event,
+            })
+          } } : {}),
+          onSessionUpdate: async (update) => {
+            if (abortController.signal.aborted || session.abortController !== abortController ||
+                (lease && (lease.seat.turn !== abortController || !ownsCoordination(lease)))) return
+            await options.connection.sessionUpdate({ sessionId: params.sessionId, update })
+          },
           update: async (chunkText) => {
+            if (lease && !ownsCoordination(lease)) return
             await options.connection.sessionUpdate({
               sessionId: params.sessionId,
               update: {
@@ -1079,6 +1349,7 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
           },
           signal: abortController.signal,
         })
+        finalActorStatus = result.stopReason === 'cancelled' ? 'cancelled' : 'completed'
         return {
           stopReason: result.stopReason,
           ...(result._meta ? { _meta: result._meta } : {}),
@@ -1087,6 +1358,8 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
         // The turn settled (finished, errored, or was cancelled): release the
         // controller so the session accepts its next prompt. Only this
         // turn's own controller is cleared.
+        if (activity && turnId) activity.finish(turnId, abortController.signal.aborted ? 'cancelled' : finalActorStatus)
+        if (lease?.seat.turn === abortController) delete lease.seat.turn
         if (session.abortController === abortController) {
           session.abortController = null
         }
@@ -1098,13 +1371,146 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       // here rather than an error surface. Recency is touched on cancel too,
       // so an actively-driven session never looks stale to §12.6 LRU
       // eviction.
-      touchSession(params.sessionId)?.abortController?.abort()
+      const session = touchSession(params.sessionId)
+      if (session?.coordination) {
+        if (ownsCoordination(session.coordination)) session.coordination.seat.turn?.abort()
+      } else if (!isCoordinatedId(params.sessionId)) session?.abortController?.abort()
     },
 
     async extMethod(
       method: string,
       params: Record<string, unknown>,
     ): Promise<Record<string, unknown>> {
+      if (method === CONVERSATION_STATUS_METHOD) {
+        if (!conversationStatusNegotiated || !continuity?.store.inspect) throw RequestError.methodNotFound(method)
+        const parsed = servedConversationStatusParamsSchema.safeParse(params)
+        if (!parsed.success) throw RequestError.invalidParams(undefined, 'Invalid conversation status request.')
+        const { sessionId } = parsed.data
+        const session = sessions.get(sessionId)
+        const lease = session?.coordination
+        if (!session || !lease || !ownsCoordination(lease) || !coordinatedHost?.hasServedConversation(sessionId))
+          throw coordinationNotOwned()
+        let status
+        try {
+          status = continuity.store.inspect({ sessionId, cwd: session.cwd, agentId: continuity.agentId })
+        } catch {
+          throw new RequestError(-32603, 'The saved conversation status is unavailable.')
+        }
+        if (!ownsCoordination(lease)) throw coordinationNotOwned()
+        return { ...status, liveTurn: !!lease.seat.turn }
+      }
+      if (method === WORKSPACE_JOBS_METHOD || method === CANCEL_WORKSPACE_JOBS_WAIT) {
+        if (!workspaceJobsNegotiated || !workspaceJobs) throw RequestError.methodNotFound(method)
+        const lease = sessions.get(sessionIdOf(params))?.coordination
+        if (!lease || !ownsCoordination(lease)) throw coordinationNotOwned()
+        if (method === CANCEL_WORKSPACE_JOBS_WAIT) {
+          const parsed = cancelServedJobsWaitSchema.safeParse(params)
+          if (!parsed.success) throw RequestError.invalidParams(undefined, 'Invalid Jobs wait cancellation.')
+          const wait = jobsWaits.get(lease)
+          if (wait?.id === parsed.data.waitId) wait.scope.abort()
+          return { status: 'ok' }
+        }
+        const parsed = servedJobsParamsSchema.safeParse(params)
+        if (!parsed.success) throw RequestError.invalidParams(undefined, 'Invalid workspace Jobs request.')
+        const { sessionId, request } = parsed.data
+        if (request.op !== 'wait') {
+          const result = await workspaceJobs.control(sessionId, request, lease.lifetime.signal)
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          return workspaceJobOriginsNegotiated ? result : withoutWorkspaceJobOrigins(result)
+        }
+        if (jobsWaits.has(lease)) return { status: 'unavailable' }
+        const waiting = { id: request.waitId, scope: new AbortController() }
+        jobsWaits.set(lease, waiting)
+        try {
+          const result = await workspaceJobs.control(sessionId, request, AbortSignal.any([lease.lifetime.signal, waiting.scope.signal]))
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          return workspaceJobOriginsNegotiated ? result : withoutWorkspaceJobOrigins(result)
+        } catch (error) {
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          if (waiting.scope.signal.aborted) return { status: 'unavailable' }
+          throw error
+        } finally {
+          if (jobsWaits.get(lease) === waiting) jobsWaits.delete(lease)
+        }
+      }
+      if (method === ACTIVITY_METHOD || method === CANCEL_ACTIVITY_WAIT) {
+        if (!coordinatedHost) throw RequestError.methodNotFound(method)
+        const id = sessionIdOf(params)
+        const lease = sessions.get(id)?.coordination
+        if (!lease || !ownsCoordination(lease)) throw coordinationNotOwned()
+        if (method === CANCEL_ACTIVITY_WAIT) {
+          if (params.waitId === lease.activityWait?.id) lease.activityWait?.scope.abort()
+          return { status: 'ok' }
+        }
+        const parsed = servedActivityRequestSchema.safeParse(params.request)
+        if (!parsed.success) throw RequestError.invalidParams(undefined, 'Invalid actor activity request.')
+        const request = parsed.data
+        const activity = (lease.seat.activity ??= new ServedActorActivity(options.coordination?.credentialValues))
+        if (request.op === 'snapshot') return { status: 'ok', activity: activity.snapshot() }
+        if (request.op === 'steer') {
+          const response = await activity.steer(request.turnId, request.agentId, request.text, () => ownsCoordination(lease))
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          return response
+        }
+        if (lease.activityWait) return { status: 'unavailable' }
+        const waiting = { id: request.waitId, scope: new AbortController() }
+        lease.activityWait = waiting
+        try {
+          const snapshot = await activity.wait(request.revision, AbortSignal.any([lease.lifetime.signal, waiting.scope.signal]))
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          return { status: 'ok', activity: snapshot }
+        } catch (error) {
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          if (waiting.scope.signal.aborted) return { status: 'unavailable' }
+          throw error
+        } finally {
+          if (lease.activityWait === waiting) delete lease.activityWait
+        }
+      }
+      if (method === COORDINATION_METHOD || method === COORDINATION_CANCEL_WAIT) {
+        if (!coordinatedHost) throw RequestError.methodNotFound(method)
+        const candidate = sessionIdOf(params)
+        if (!isCoordinatedId(candidate)) throw RequestError.methodNotFound(method)
+        const lease = sessions.get(candidate)?.coordination
+        if (!lease || !ownsCoordination(lease)) throw coordinationNotOwned()
+        if (method === COORDINATION_CANCEL_WAIT) {
+          lease.wait?.abort()
+          return { status: 'ok' }
+        }
+        const parsed = coordinationParamsSchema.safeParse(params)
+        if (!parsed.success) throw RequestError.invalidParams(undefined, 'Invalid coordination request.')
+        const request = parsed.data.request
+        if (!taskCoordinationNegotiated && (request.op === 'task' ||
+            (request.op === 'invite' && request.grants.includes('assign')))) {
+          return { status: 'unavailable' }
+        }
+        const projectReply = (reply: Awaited<ReturnType<CoordinationPort['control']>>) => ({
+          ...(taskCoordinationNegotiated ? reply : legacyCoordinationReply(reply)),
+        })
+        if (request.op !== 'wait') {
+          try {
+            return projectReply(await lease.mailbox.control(request, lease.lifetime.signal))
+          } finally {
+            if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          }
+        }
+        if (lease.wait) return { status: 'unavailable' }
+        const waiting = new AbortController()
+        lease.wait = waiting
+        try {
+          const signal = AbortSignal.any([waiting.signal, lease.lifetime.signal])
+          const result = await lease.mailbox.control(request, signal)
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          return projectReply(result)
+        } catch (error) {
+          if (!ownsCoordination(lease)) throw coordinationNotOwned()
+          if (waiting.signal.aborted) return { status: 'unavailable' }
+          throw error
+        } finally {
+          if (lease.wait === waiting) delete lease.wait
+        }
+      }
+      if (isCoordinatedId(sessionIdOf(params))) assertOwnedSession(sessionIdOf(params))
       // Ext-v1 namespaced methods (§6) dispatch first: the legacy `openbuff/*`
       // names below never overlap the `_openbuff.dev/` prefix. Params are
       // validated with the ext-v1 schemas, an injected extensionHandler keeps

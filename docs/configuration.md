@@ -15,8 +15,8 @@ sources override earlier ones (see [Merge semantics](#merge-semantics) for
 the exact rules):
 
 1. **`OPENBUFF_PROVIDER_CONFIG`** — explicit env var pointing at a single
-   config file (or a directory of fragments). When set, Openbuff loads _only_
-   this path and skips the global + ancestor search below.
+   config file. When set, Openbuff loads _only_ this path and its includes
+   and skips the global + ancestor search below.
 2. **`~/.config/openbuff/provider-config.json`** — user-global config.
 3. **`~/.config/openbuff/openbuff.json`** — user-global config (alternate
    name).
@@ -44,10 +44,20 @@ the exact rules):
 > the stored decision). Step 1 (`OPENBUFF_PROVIDER_CONFIG`) and the user
 > config dir are never gated.
 
-> **Credentials** (`credentials.json`, ChatGPT OAuth tokens) live in
-> `~/.config/openbuff/credentials.json` — the same global dir, with no
-> env-suffix variants. The directory is created `0700` and the credentials
-> file `0600`.
+> **Credentials:** Config can contain env variable names, not key values.
+> `openbuff provider account ... --key-stdin` stores a key in the local user
+> config directory on owner-permission platforms and saves an opaque
+> `secretRef` bound to that provider ID and HTTPS endpoint. It is an owner-only
+> file, not a system keychain. Use `--key-env` on Windows or when local storage
+> is unavailable. ChatGPT OAuth remains in its separate `credentials.json`.
+
+Use `/setup` to preview an edit in **Global** (recommended), **This project**,
+or the **pinned config**. New global edits use `openbuff.json` under the user
+config directory; a lone existing `provider-config.json` is edited in place.
+The edit updates only the selected document, not an inherited config or an
+included fragment. Review shows when another layer or project trust will
+prevent the change from becoming effective. Headless writes require `--scope`;
+add `--dry-run` to preview without writing or reading key stdin.
 
 ### Fragmented configs (`openbuff.d/`)
 
@@ -123,6 +133,30 @@ keeps `openbuff.json` / `routes.json` authoritative for BYOK routing.
 
 Fresh presets seed routes for shipped implementation, repair, review, and specialist agents. These route entries reuse the selected preset model; they do not add provider definitions or credentials. Existing installations preserve their provider settings, and a user with one configured model can route every agent to that same model. `providers.json` changes only when a provider itself is added, removed, or edited.
 
+### Selecting a provider API
+
+An `openai-compatible` provider can advertise both `chat-completions` and
+`responses` using `apis`. `defaultApi` selects the API for plain model routes;
+existing configurations without these fields keep their current behavior. Both
+APIs can use the same base URL and credential. For example, inside one provider:
+
+```jsonc
+"apis": ["chat-completions", "responses"],
+"defaultApi": "chat-completions",
+```
+
+`/provider` offers this choice for custom OpenAI-compatible providers. Select
+an API-specific route in `/models`, or use a qualified route such as
+`gateway/gpt-5.5#responses` (or `#chat-completions`) in the config or `--model`.
+The suffix is a local route selector and is not sent as part of the provider's
+model ID. Only declare APIs your gateway actually serves; configuring a route
+does not probe it or fall back to a different API just because a request fails.
+
+Responses requests use a stable conversation-scoped prompt cache key by
+default. Use `compatibility.promptCacheKey: false` on a provider that rejects
+that field; set it to `true` to enable it on Chat Completions only when supported.
+This requests cache affinity, not extended retention or a guaranteed cache hit.
+
 ### Model discovery auth
 
 OpenAI-compatible providers can discover available models from a provider
@@ -163,13 +197,63 @@ When a provider has `apiKeyEnv`, discovery auth is controlled by
 
 ### Failover routing
 
-Failover is a _secondary_ layer that sits on top of the model-routing
-resolution above. It does not change how a request's primary model is chosen;
-it only kicks in _after_ the primary model has been selected and the provider
-request has failed in a failover-eligible way.
+Use a **named route** to specify ordered candidates for one selection. Each
+candidate specifies an exact configured provider, model, and optionally an
+API and account. For example, with your own gateway substituted for the
+illustrative endpoint and model ID:
+
+```jsonc
+{
+  "providers": {
+    "direct": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.openai.com/v1",
+      "apis": ["responses", "chat-completions"],
+      "defaultApi": "responses",
+      "models": ["gpt-5.5"],
+      "accounts": { "work": { "apiKeyEnv": "OPENAI_WORK_KEY" } }
+    },
+    "gateway": {
+      "type": "openai-compatible",
+      "baseURL": "https://gateway.example/v1",
+      "models": ["vendor/gpt-5.5"],
+      "accounts": { "team": { "apiKeyEnv": "TEAM_GATEWAY_KEY" } }
+    }
+  },
+  "routes": {
+    "coding": {
+      "candidates": [
+        { "provider": "direct", "model": "gpt-5.5", "api": "responses", "account": "work" },
+        { "provider": "gateway", "model": "vendor/gpt-5.5", "account": "team" }
+      ]
+    }
+  },
+  "defaultModel": "route:coding"
+}
+```
+
+You can also use `route:coding` in `modes`, `agents`, or `--model`. A named
+route does not inherit the global `failoverModels` list or guess equivalence
+from a model name. Trusted config must authorize the entire chain. Accounts on
+the same service can share quota; use `quotaGroup` to mark shared limits.
+
+Before any output or tool effect, named routes can switch for unavailable
+credentials or model, exhausted quota, a rate limit, or transient transport
+failure. A hinted wait on that provider is not shortened to retry early; an
+explicitly configured independent quota can be tried instead.
+Openbuff avoids returning to a quota-cooled account on subsequent requests
+until its cooldown ends. The next attempt still has to meet request
+capabilities, spending policy, and the remaining attempt and elapsed-time
+budget. Cancellation, content-policy refusals, and
+generic validation or permission errors do not switch providers. Sensitive
+caller headers and provider-specific options are not forwarded to alternatives.
+After observable output or any committed tool dispatch, the generation stops
+on error rather than replaying.
+
+#### Legacy global list
 
 The `failoverModels` field (top-level in `openbuff.json` / `routes.json`)
-lists model IDs to try as backup providers when the primary fails:
+lists model IDs to try as backups for legacy model selections:
 
 ```jsonc
 {
@@ -215,9 +299,8 @@ Behavior, matched to the implementation in `sdk/src/impl/failover.ts` and
   stored OAuth file metadata revisions invalidate health only on OAuth routes,
   without loading dormant token values. Hosts rotating credentials in place
   inside a custom port must clear health or inject their own registry.
-  Restarting or running `/provider` clears the demotion. The CLI
-  keeps a warning line naming the status, the provider and its
-  `apiKeyEnv`.
+  Credential changes or a restart clear the relevant demotion. The CLI keeps
+  a warning line identifying which configured route is being tried next.
 - **Retry-only carve-out:** `429` (rate limit) and `408` (timeout) are **not**
   failover-eligible — backoff is the proven response and failing over on 429
   risks cascading load across providers.
@@ -235,12 +318,13 @@ Behavior, matched to the implementation in `sdk/src/impl/failover.ts` and
   retry status includes a live remaining-time countdown; ticks coalesce into
   one muted CLI line, stop on cancellation/settlement, and do not add attempts
   or renew the captured wait. Historical events without a countdown retain
-  their original static-delay display. Nonstreaming helpers and remote ACP
-  countdown arbitration are not newly covered by this status path.
+  their original static-delay display. There is also an elapsed deadline
+  across the whole generation, not just its backoff waits.
   Content-policy refusals and aborts do not retry or fail over, even when
   wrapped around a retryable HTTP status. Context repair and OAuth recovery
-  consume the same finite request attempt ledger. Nonstreaming requests use
-  the shared retry policy on their selected BYOK route.
+  consume the same finite request attempt ledger. Streaming, text, and
+  structured requests share the coordinator; streaming-only OAuth routes
+  cannot serve a nonstreaming request.
 - **Dormant credentials:** context-window and vision-capability inspection
   use route metadata without validating API keys. Credentials are validated
   only for the selected request route. A missing backup key cannot block a

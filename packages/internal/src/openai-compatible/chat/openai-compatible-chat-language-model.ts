@@ -293,6 +293,7 @@ export class OpenAICompatibleChatLanguageModel implements LanguageModelV2 {
             providerOptions?.[this.providerOptionsName] ?? {},
           ).filter(
             ([key]) =>
+              key !== 'stream' && key !== 'stream_options' &&
               !Object.keys(openaiCompatibleProviderOptions.shape).includes(key),
           ),
         ),

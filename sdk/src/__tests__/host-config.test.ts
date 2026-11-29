@@ -126,7 +126,7 @@ describe('strict host configuration capture', () => {
     const snapshot = capture(explicit(), reader.port)
     expect(Object.keys(snapshot.loaded.config.providers).sort()).toEqual(['keyless', 'local'])
     expect(snapshot.credentialNames).toEqual(['LOCAL_KEY'])
-    expect(snapshot.loaded.diagnostics).toContainEqual({ filePath: '/outside/provider.json', message: 'Untrusted apiKeyEnv provider excluded: external' })
+    expect(snapshot.loaded.diagnostics).toContainEqual({ filePath: '/outside/provider.json', message: expect.stringContaining('Untrusted ancestor apiKeyEnv provider excluded: external (EXTERNAL_KEY)') })
     const trusted = capture({ ...explicit(), trust: { ancestorConfig: true, projectReadableRoots: false } }, reader.port)
     expect(trusted.credentialNames).toEqual(['EXTERNAL_KEY', 'LOCAL_KEY'])
   })

@@ -28,6 +28,8 @@ export type CodebuffToolHandlerFunction<T extends ToolName = ToolName> = (
   params: {
     previousToolCallFinished: Promise<void>
     toolCall: CodebuffToolCall<T>
+    /** In-memory acknowledgement from this render_ui invocation only. */
+    renderUIAcknowledgement?: Promise<boolean>
 
     agentContext: Record<string, Subgoal>
     agentState: AgentState

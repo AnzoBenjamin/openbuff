@@ -14,6 +14,7 @@ export interface ChatHistoryEntry {
   messageCount: number
   messageCountKnown?: boolean
   captureUnavailable?: boolean
+  terminalOutcome?: string
 }
 
 function getChatsDir(): string {
@@ -191,11 +192,14 @@ export async function getAllChatsAsync(
             if (capture.state === 'empty') return null
             if (capture.state === 'unavailable') { omitted++; return unavailableEntry(info) }
             const messages = capture.messages
+            const lastTurn = messages.findLast((message) => message.variant === 'ai' || message.variant === 'user')
+            const terminalOutcome = lastTurn?.variant === 'ai' ? lastTurn.runOutcome?.termination : undefined
             return {
               chatId: info.chatId,
               lastPrompt: getFirstUserPrompt(messages),
               timestamp: info.mtime,
               messageCount: messages.length,
+              ...(terminalOutcome && { terminalOutcome }),
             }
           } catch {
             if (signal?.aborted) return null

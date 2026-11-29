@@ -1,10 +1,121 @@
 import { describe, test, expect } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 import {
   parseDiffStatsPorcelain,
   getDiffStats,
   getDiffStatsAsync,
+  getGitCheckoutContextAsync,
+  formatGitRemoteRepository,
 } from '../git'
+
+describe('formatGitRemoteRepository', () => {
+  test('retains host and repository, not URL credentials, suffixes or queries', () => {
+    expect(
+      formatGitRemoteRepository(
+        'https://name:private@git.example.invalid/team/repo.git?secret=private#x',
+      ),
+    ).toBe('git.example.invalid/team/repo')
+    expect(
+      formatGitRemoteRepository('git@git.example.invalid:team/sub/repo.git'),
+    ).toBe('git.example.invalid/team/sub/repo')
+    expect(
+      formatGitRemoteRepository(
+        'ssh://git@git.example.invalid:2222/team/repo.git',
+      ),
+    ).toBe('git.example.invalid:2222/team/repo')
+    expect(formatGitRemoteRepository('/local/private/checkout.git')).toBe(
+      'checkout',
+    )
+    expect(
+      formatGitRemoteRepository(
+        'ext::ssh -o ConnectTimeout=1 git.example.invalid',
+      ),
+    ).toBeNull()
+  })
+})
+
+describe('getGitCheckoutContextAsync', () => {
+  test('names the linked worktree, branch and tracked remote without credentials', async () => {
+    const sandbox = mkdtempSync(path.join(tmpdir(), 'openbuff-composer-git-'))
+    const repo = path.join(sandbox, 'main-tree')
+    const linked = path.join(sandbox, 'review-tree')
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync(
+        'git',
+        ['-c', 'core.hooksPath=/dev/null', '-C', cwd, ...args],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_CONFIG_GLOBAL: '/dev/null',
+          },
+        },
+      ).trim()
+    try {
+      git(
+        sandbox,
+        'init',
+        '--quiet',
+        '--initial-branch=main',
+        '--template=',
+        repo,
+      )
+      git(
+        repo,
+        '-c',
+        'user.name=Fixture',
+        '-c',
+        'user.email=fixture@example.invalid',
+        'commit',
+        '--quiet',
+        '--allow-empty',
+        '-m',
+        'fixture',
+      )
+      git(
+        repo,
+        'remote',
+        'add',
+        'origin',
+        'https://git.example.invalid/team/original.git',
+      )
+      git(
+        repo,
+        'remote',
+        'add',
+        'fork',
+        'https://user:private@git.example.invalid/team/fork.git?token=private',
+      )
+      git(repo, 'worktree', 'add', '--quiet', '-b', 'feat/context', linked)
+      git(linked, 'config', 'branch.feat/context.remote', 'fork')
+      expect(await getGitCheckoutContextAsync({ cwd: linked })).toEqual({
+        worktree: 'review-tree',
+        branch: 'feat/context',
+        remoteRepo: 'git.example.invalid/team/fork',
+      })
+      git(linked, 'checkout', '--quiet', '--detach')
+      expect(await getGitCheckoutContextAsync({ cwd: linked })).toEqual({
+        worktree: 'review-tree',
+        branch: `Detached ${git(linked, 'rev-parse', '--short', 'HEAD')}`,
+        remoteRepo: 'git.example.invalid/team/original',
+      })
+      expect(
+        await getGitCheckoutContextAsync({
+          cwd: linked,
+          signal: AbortSignal.abort(),
+        }),
+      ).toBeNull()
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+  })
+})
 
 describe('parseDiffStatsPorcelain', () => {
   test('returns zeroed counts for empty output', () => {

@@ -206,6 +206,25 @@ Without the explicit opt-in/platform cell, the test is skipped; that is not OS
 execution credit. This fixture proves selected local behavior, not release
 provenance, cross-platform support or formal roadmap acceptance.
 
+## Workspace orchestration acceptance
+
+Run the owned Linux tmux/Unix socket fixtures after building the SDK. The
+fixtures use private temporary profiles and loopback-only providers:
+
+```bash
+(cd sdk && bun run build)
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/__tests__/managed-workers.integration.test.ts \
+  ./src/__tests__/workspace-navigation.integration.test.ts \
+  ./src/__tests__/workspace-service.integration.test.ts
+```
+
+Set `OPENBUFF_MANAGED_TERMINAL_EVIDENCE` to a new file in an owned directory
+when retaining structured receipts and narrow/wide terminal captures. The
+fixture refuses to overwrite it. These checks do not validate supported
+platforms other than the Linux test host and do not replay managed work.
+
 ## Coding harness experiments
 
 - `bun run --cwd scripts harness:lsp -- <diagnostic-command> <file...>` runs an

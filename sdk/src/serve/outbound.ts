@@ -45,6 +45,7 @@
  * reading stdout, so there is no per-connection backpressure boundary.
  */
 
+import { extractConfiguredCredentialNames } from '../host-config'
 import { loadProviderConfigSync } from '../provider-config'
 import { sanitizeOutbound } from './outbound-filter'
 
@@ -62,6 +63,8 @@ export const CREDENTIAL_ENV_KEYS = [
   'OPENROUTER_API_KEY',
   'ANTHROPIC_API_KEY',
   'OPENAI_API_KEY',
+  'OPENCODE_API_KEY',
+  'OPENCODE_GO_API_KEY',
 ] as const
 
 /** Floor on the holdback window (§12.8 NEW-3). */
@@ -75,32 +78,14 @@ const MIN_HOLDBACK_CHARS = 256
 export const MAX_HELD_WINDOW_CHARS = 64 * 1024
 
 /**
- * Collects the credential env keys the provider configuration surface
- * declares (`apiKeyEnv` on openai-compatible / anthropic-compatible
- * providers — the built-in presets and any custom providers.json entry).
- * These are exactly the providers model routing can select, so their env
- * values are exactly the configured credentials that can reach assistant
- * text. The configuration is loaded through the SAME `env` the caller
- * supplied (no `process.env` access here); pass `loadedConfig` explicitly
- * to keep the call hermetic.
+ * Collects credential environment names from legacy keys and named profiles,
+ * including dormant accounts. Pass `loadedConfig` to use a captured config.
  */
 export function getConfiguredCredentialEnvKeys(
   env: Record<string, string | undefined>,
   loadedConfig?: LoadedProviderConfig,
 ): string[] {
-  const config = loadedConfig ?? loadProviderConfigSync({ env })
-  const providers = config.config.providers ?? {}
-  const keys = new Set<string>()
-  for (const provider of Object.values(providers)) {
-    if (
-      (provider.type === 'openai-compatible' ||
-        provider.type === 'anthropic-compatible') &&
-      provider.apiKeyEnv
-    ) {
-      keys.add(provider.apiKeyEnv)
-    }
-  }
-  return Array.from(keys).sort()
+  return [...extractConfiguredCredentialNames(loadedConfig ?? loadProviderConfigSync({ env }))]
 }
 
 /**
@@ -260,6 +245,17 @@ export class OutboundHoldback {
     return this.emitSlice(window, emitted)
   }
 
+  /** Release a progress prefix without splitting a partial credential or token. */
+  flushSafePrefix(sessionId: string, messageId: string): string[] {
+    const window = this.windows.get(`${sessionId}\u0000${messageId}`)
+    if (!window) return []
+    const safe = this.pullCutBack(window, window.held.length)
+    if (safe === undefined) return []
+    const emitted = window.held.slice(0, safe)
+    window.held = window.held.slice(safe)
+    return this.emitSlice(window, emitted)
+  }
+
   /**
    * Flushes one window (turn end / cancel / tool_call for its message).
    * Returns the sanitized remainder (possibly empty) and clears the window.
@@ -381,28 +377,26 @@ export class OutboundHoldback {
         occurrences.push({ start: idx, end: idx + value.length })
       }
     }
-    // cap.v3 token family (a value shape, not a literal): full tokens are
-    // the anchor plus its trailing token-run characters.
-    const TOKEN_ANCHOR = 'cap.v3.'
+    // Capability handles use a shape, not a configured literal. Preserve an
+    // entire tail-anchored token run until the next character disambiguates it.
     const isTokenRunChar = (ch: string): boolean => /[A-Za-z0-9._-]/.test(ch)
-    let tokenSearchFrom = 0
-    for (;;) {
-      const idx = held.indexOf(TOKEN_ANCHOR, tokenSearchFrom)
-      if (idx === -1) break
-      tokenSearchFrom = idx + 1
-      let end = idx + TOKEN_ANCHOR.length
+    let tailHold: number | undefined
+    for (const anchor of ['cap.v3.', 'cap.v4.']) {
+      let tokenSearchFrom = 0
       for (;;) {
-        const ch = held[end]
-        if (ch === undefined || !isTokenRunChar(ch)) break
-        end += 1
+        const idx = held.indexOf(anchor, tokenSearchFrom)
+        if (idx === -1) break
+        tokenSearchFrom = idx + 1
+        let end = idx + anchor.length
+        while (held[end] !== undefined && isTokenRunChar(held[end]!)) end++
+        occurrences.push({ start: idx, end })
+        if (end === held.length) tailHold = Math.min(tailHold ?? idx, idx)
       }
-      occurrences.push({ start: idx, end })
     }
 
     // Tail-hold ceiling: the earliest start among tail-anchored PARTIAL
     // prefixes. The longest matching prefix gives the earliest start, so the
     // scan stops at the first (longest) match per value.
-    let tailHold: number | undefined
     const considerTail = (value: string, includeFull: boolean): void => {
       const maxPrefix = includeFull
         ? Math.min(value.length, held.length)
@@ -420,6 +414,7 @@ export class OutboundHoldback {
     }
     considerTail('cap.v3.1.', true)
     considerTail('cap.v3.', true)
+    considerTail('cap.v4.', true)
 
     let candidate = tailHold !== undefined ? Math.min(cut, tailHold) : cut
     if (candidate <= 0) return undefined

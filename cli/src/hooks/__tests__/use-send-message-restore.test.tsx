@@ -8,7 +8,7 @@ import {
   spyOn,
 } from 'bun:test'
 import React, { useRef } from 'react'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -42,6 +42,8 @@ let setup:
 let hook: ReturnType<typeof useSendMessage> | undefined
 let validations: number, clientEntries: number, pauses: number
 const selected = 'selected-b13-session'
+let startupRestore = false
+const claimRecentChat = () => true
 
 beforeEach(() => {
   owned = mkdtempSync(path.join(tmpdir(), 'openbuff-b13-restore-'))
@@ -73,6 +75,7 @@ beforeEach(() => {
   validations = 0
   clientEntries = 0
   pauses = 0
+  startupRestore = false
   hook = undefined
   spyOn(registries, 'whenRegistriesReady').mockResolvedValue(undefined)
   spyOn(clients, 'getCodebuffClient').mockImplementation(async () => {
@@ -132,8 +135,9 @@ function Harness() {
       pauses++
       paused.current = true
     },
-    continueChat: true,
-    continueChatId: selected,
+    continueChat: !startupRestore,
+    continueChatId: startupRestore ? undefined : selected,
+    claimRecentChat: startupRestore ? claimRecentChat : undefined,
   })
   const state = useChatStore((value) => value.sessionRestore)
   return state ? (
@@ -175,6 +179,38 @@ const savedState = { output: { type: 'lastMessage' as const, value: [] } }
 const renderIt = process.env.NODE_ENV === 'production' ? it.skip : it
 
 describe('B13 mounted selected-session recovery', () => {
+  renderIt('idle startup restores a usable capture without modifying a newer corrupt capture or sending a turn', async () => {
+    startupRestore = true
+    storage.saveChatState(savedState, savedMessages)
+    await drainPersistenceQueue()
+    const savedDir = path.dirname(storage.getChatStatePath())
+    utimesSync(savedDir, new Date(0), new Date(0))
+    project.setCurrentChatId('corrupt-newer')
+    const brokenPath = storage.getChatStatePath()
+    writeFileSync(brokenPath, '{broken')
+    project.setCurrentChatId('fresh-launch')
+    await mount()
+    await settle(() => useChatStore.getState().runState !== null)
+    expect(project.getCurrentChatId()).toBe(selected)
+    expect(existsSync(brokenPath)).toBe(true)
+    expect(useChatStore.getState().sessionRestore).toBeNull()
+    expect(useChatStore.getState().messages).toEqual(savedMessages)
+    expect(useChatStore.getState().inputValue).toBe('draft must survive')
+    expect(useChatStore.getState().pendingAttachments).toHaveLength(1)
+    expect(validations).toBe(0)
+    expect(clientEntries).toBe(0)
+  })
+
+  renderIt('idle startup with no capture opens an empty chat instead of a restore error', async () => {
+    startupRestore = true
+    await mount()
+    await settle(() => useChatStore.getState().sessionRestore === null)
+    expect(project.getCurrentChatId()).toBe(selected)
+    expect(useChatStore.getState().runState).toBeNull()
+    expect(useChatStore.getState().inputValue).toBe('draft must survive')
+    expect(clientEntries).toBe(0)
+  })
+
   for (const kind of ['missing', 'corrupt'] as const) {
     renderIt(
       `${kind} selection blocks send before draft/attachment drain and retry restores the actual saved file`,

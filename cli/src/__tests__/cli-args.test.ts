@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { isRendererCommand, parseCliArgs } from '../cli-args'
+import { isNonRendererCommandArgv, isRendererCommand, parseCliArgs } from '../cli-args'
 
 const parse = (args: string[], env?: { OPENBUFF_SERVE_SOCKET?: string }) =>
   parseCliArgs(['node', 'openbuff', ...args], {
@@ -8,6 +8,31 @@ const parse = (args: string[], env?: { OPENBUFF_SERVE_SOCKET?: string }) =>
     exitOverride: true,
     env,
   })
+
+describe('provider management commands', () => {
+  test('defaults to read-only status without opening the renderer', () => {
+    const args = parse(['provider', '--cwd', '/repo', '--json'])
+    expect(args.provider).toEqual({ action: 'status', cwd: '/repo', json: true })
+    expect(isRendererCommand(args)).toBe(false)
+    expect(isNonRendererCommandArgv(['node', 'openbuff', 'provider'])).toBe(true)
+    expect(isRendererCommand(parse(['explain', 'provider', 'setup']))).toBe(true)
+  })
+
+  test('requires explicit write scope and never accepts a key as an argument', () => {
+    expect(() => parse(['provider', 'add', 'openai'])).toThrow(/--scope/)
+    expect(() => parse(['provider', 'add', 'openai', '--scope', 'cwd'])).toThrow()
+    expect(() => parse(['provider', 'account', 'openai', 'work', '--scope', 'global', '--key', 'secret'])).toThrow()
+    expect(() => parse(['provider', 'account', 'openai', 'work', '--scope', 'global', '--key-env', 'OPENAI_WORK_KEY', '--key-stdin'])).toThrow()
+    expect(parse(['provider', 'account', 'openai', 'work', '--scope', 'global', '--key-env', 'OPENAI_WORK_KEY']).provider)
+      .toMatchObject({ action: 'account', scope: 'global', providerId: 'openai', accountId: 'work', keyEnv: 'OPENAI_WORK_KEY' })
+  })
+
+  test('preserves candidate order and supports headless previews', () => {
+    const alternate = '{"provider":"gateway","model":"vendor/model","account":"team","api":"responses"}'
+    expect(parse(['provider', 'route', 'coding', '--scope', 'project', '--candidate', 'direct/model', '--candidate', alternate, '--dry-run', '--set-default']).provider)
+      .toMatchObject({ action: 'route', routeId: 'coding', candidates: ['direct/model', alternate], scope: 'project', dryRun: true, setDefault: true })
+  })
+})
 
 describe('production CLI argument parser', () => {
   test.each(['balanced', 'strict', 'allow-all'])(
@@ -159,6 +184,18 @@ describe('serve subcommand parsing', () => {
       socketPath: '/tmp/x.sock',
       trustProjectAgents: false,
     })
+  })
+
+  test('accepts --workspace-jobs only on the socket transport', () => {
+    expect(parse(['serve', '--socket', '/tmp/x.sock', '--workspace-jobs']).serve).toEqual({
+      transport: 'socket',
+      socketPath: '/tmp/x.sock',
+      trustProjectAgents: false,
+      allowWorkspaceJobs: true,
+    })
+    for (const flags of [[], ['--stdio'], ['--stdio', '--socket', '/tmp/x.sock']]) {
+      expect(() => parse(['serve', ...flags, '--workspace-jobs'])).toThrow(/--workspace-jobs requires --socket/)
+    }
   })
 
   test('parses --socket with a path and --socket-token', () => {
@@ -469,6 +506,15 @@ describe('attach flag parsing (P1-T3)', () => {
         'abc',
       ]).attach,
     ).toEqual({ socketPath: '/tmp/x.sock', token: 'abc' })
+  })
+
+  test('attached continuation requires an exact client chat ID', () => {
+    const flags = ['--attach', '--serve-socket', '/tmp/x.sock', '--continue']
+    expect(parse([...flags, 'fixture-chat'])).toMatchObject({ continue: true, continueId: 'fixture-chat' })
+    expect(() => parse(flags)).toThrow()
+    expect(() => parse([...flags, '../foreign'])).toThrow()
+    expect(() => parse([...flags, '   '])).toThrow()
+    expect(parse(['--continue'])).toMatchObject({ continue: true, continueId: null })
   })
 
   test('attach does not poison the top-level prompt/serve/mcp fields', () => {

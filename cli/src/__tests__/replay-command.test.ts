@@ -115,6 +115,31 @@ describe('runReplayCommand', () => {
     expect(h.isClosed()).toBe(true)
   })
 
+  test('--json preserves ordered nonempty assistant replies from the journal', async () => {
+    const responses = [
+      { fullResponse: 'first\nanswer', text: 'obsolete alias' },
+      { fullResponse: '', text: 'second answer' },
+      { fullResponse: '   ', message: 'third answer' },
+      { fullResponse: '', text: '', message: '   ' },
+      { fullResponse: { unexpected: true } },
+    ]
+    const events = responses.map((payload, seq) => ({
+      eventType: 'llm_response' as const,
+      stepNumber: seq + 1,
+      seq,
+      payload,
+    }))
+    const h = makeHarness({ events })
+
+    expect(await runReplayCommand(h.args, h.deps)).toBe(0)
+    expect(h.stdoutChunks.join('').trim().split('\n').map((line) => JSON.parse(line))).toEqual([
+      { type: 'text', text: 'first\nanswer' },
+      { type: 'text', text: 'second answer' },
+      { type: 'text', text: 'third answer' },
+    ])
+    expect(h.isClosed()).toBe(true)
+  })
+
   test('--from-step filters events below the boundary', async () => {
     const events = [toolCall(0, 0), toolCall(1, 1), toolCall(2, 2)]
     const h = makeHarness({ events, args: { json: true, fromStep: 1 } })

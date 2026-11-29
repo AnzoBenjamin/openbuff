@@ -163,6 +163,7 @@ export async function resolveProjectTrust(
     setProjectTrustOverride({
       projectRoot: params.projectRoot,
       decision: 'trusted',
+      reviewed: source === 'stored' || source === 'prompt',
     })
     return { trusted: true, source, state }
   }
@@ -199,17 +200,19 @@ export async function resolveProjectTrust(
   const items = describeProjectTrustRequest(state, extras)
   if (deps.prompt && state) {
     const answer = await deps.prompt(items)
-    recordProjectTrustDecision({
+    const recorded = recordProjectTrustDecision({
       configDir,
       projectRoot: state.projectRoot,
       configHash: state.configHash,
       decision: answer ? 'trusted' : 'untrusted',
       source: 'prompt',
     })
-    if (answer) return grant('prompt', state)
+    if (answer && recorded) return grant('prompt', state)
+    if (answer) deps.notice?.('Project trust could not be saved. The configuration will remain untrusted.')
     setProjectTrustOverride({
       projectRoot: params.projectRoot,
       decision: 'untrusted',
+      reviewed: recorded,
     })
     return { trusted: false, source: 'prompt', state }
   }

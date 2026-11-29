@@ -14,6 +14,7 @@ import type { BaseEnv, ClientEnv } from '@codebuff/common/types/contracts/env'
  */
 export type CliEnv = BaseEnv & {
   OPENBUFF_CONFIG_DIR?: string
+  XDG_RUNTIME_DIR?: string
   OPENBUFF_MEMORY_AUTHORITY?: string
   // Optional cap on the missing-output retry loop (maxMissingOutputRetries).
   OPENBUFF_MAX_MISSING_OUTPUT_RETRIES?: string

@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs'
 
 import { CHATGPT_OAUTH_ENABLED } from '@codebuff/common/constants/chatgpt-oauth'
 import { isValidPlanSlug } from '@codebuff/common/util/plan-artifacts'
-import { clearDegradedProviderRoutes } from '@openbuff/sdk'
 
 import { registerPlanTimelineCommand } from './plan-timeline'
 import { SLASH_COMMANDS } from '../data/slash-commands'
@@ -63,10 +62,10 @@ import { AGENT_MODES } from '../utils/constants'
 import { getSystemMessage, getUserMessage } from '../utils/message-history'
 import {
   configureOpenbuffModelFromArgs,
-  formatOpenbuffModelStatus,
   formatOpenbuffProviderStatus,
   handleOpenbuffProviderCommand,
-  setupOpenbuffProviderFromArgs,
+  parseOpenbuffModelEdit,
+  parseOpenbuffSetupArgs,
 } from '../utils/openbuff-provider'
 import { flushAnalytics } from '../utils/analytics'
 import { logger } from '../utils/logger'
@@ -163,6 +162,8 @@ export type RouterParams = {
   stopStreaming: () => void
 }
 
+const ATTACHED_PROVIDER_MESSAGE = 'Provider configuration and credentials belong to the attached server. Manage them on the server; this session does not edit local provider configuration.'
+
 export type CommandResult =
   | {
       openFeedbackMode?: boolean
@@ -172,6 +173,10 @@ export type CommandResult =
       openReviewScreen?: boolean
       openModelRoutePicker?: boolean
       openProviderPicker?: boolean
+      openWorkspaceJobs?: boolean
+      openWorkspace?: boolean
+      providerSetup?: ReturnType<typeof parseOpenbuffSetupArgs>
+      providerEdit?: ReturnType<typeof parseOpenbuffModelEdit>
       openPlanSessionPicker?: string
       preSelectAgents?: string[]
     }
@@ -1160,96 +1165,63 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
   defineCommandWithArgs({
     name: 'setup',
     handler: (params, args) => {
-      const trimmedArgs = args.trim()
-      if (!trimmedArgs) {
-        params.saveToHistory(params.inputValue.trim())
-        clearInput(params)
-        return { openProviderPicker: true }
-      }
-      try {
-        params.setMessages((prev) => [
-          ...prev,
-          getUserMessage(params.inputValue.trim()),
-          getSystemMessage(setupOpenbuffProviderFromArgs(args)),
-        ])
-      } catch (error) {
-        params.setMessages((prev) => [
-          ...prev,
-          getUserMessage(params.inputValue.trim()),
-          getSystemMessage(
-            error instanceof Error ? error.message : String(error),
-          ),
-        ])
-      }
-      params.saveToHistory(params.inputValue.trim())
+      params.saveToHistory('/setup')
       clearInput(params)
-      return
+      if (getAttachTarget()) {
+        params.setMessages((prev) => [...prev, getSystemMessage(ATTACHED_PROVIDER_MESSAGE)])
+        return
+      }
+      if (!args.trim()) return { openProviderPicker: true }
+      try { return { providerSetup: parseOpenbuffSetupArgs(args) } }
+      catch (error) {
+        params.setMessages((prev) => [...prev, getSystemMessage(error instanceof Error ? error.message : 'Invalid setup command.')])
+        return
+      }
     },
   }),
   defineCommandWithArgs({
     name: 'models',
     handler: (params, args) => {
-      const trimmedArgs = args.trim()
-      if (!trimmedArgs || trimmedArgs.match(/^(configure|wizard)$/)) {
-        params.saveToHistory(params.inputValue.trim() || '/models')
-        clearInput(params)
-        return { openModelRoutePicker: true }
+      const trimmed = args.trim()
+      params.saveToHistory('/models')
+      clearInput(params)
+      if (getAttachTarget()) {
+        params.setMessages((prev) => [...prev, getSystemMessage(ATTACHED_PROVIDER_MESSAGE)])
+        return
       }
-
+      if (!trimmed || /^(configure|wizard)$/.test(trimmed)) return { openModelRoutePicker: true }
       let message: string
       try {
-        message = trimmedArgs
-          ? configureOpenbuffModelFromArgs(args)
-          : formatOpenbuffModelStatus()
+        if (/^set(?:\s|$)/.test(trimmed)) return { providerEdit: parseOpenbuffModelEdit(trimmed) }
+        message = configureOpenbuffModelFromArgs(trimmed)
       } catch (error) {
-        message = error instanceof Error ? error.message : String(error)
+        message = error instanceof Error ? error.message : 'Invalid models command.'
       }
-      params.setMessages((prev) => [
-        ...prev,
-        getUserMessage(params.inputValue.trim()),
-        getSystemMessage(message),
-      ])
-      params.saveToHistory(params.inputValue.trim())
-      clearInput(params)
+      params.setMessages((prev) => [...prev, getSystemMessage(message)])
       return
     },
   }),
   defineCommandWithArgs({
     name: 'provider',
     handler: async (params, args) => {
-      // N07: any /provider action ends the session demotion of routes that
-      // failed authentication, so a fixed key is tried again.
-      clearDegradedProviderRoutes()
-      const trimmedArgs = args.trim()
-      if (!trimmedArgs || trimmedArgs.match(/^(add|wizard)$/)) {
-        params.saveToHistory(params.inputValue.trim() || '/provider')
-        clearInput(params)
-        return { openProviderPicker: true }
-      }
-
-      let message: string
-      let connectCodex = false
-      try {
-        if (trimmedArgs) {
-          const result = await handleOpenbuffProviderCommand(args)
-          message = result.message
-          connectCodex = !!result.connectCodex
-        } else {
-          message = formatOpenbuffProviderStatus()
-        }
-      } catch (error) {
-        message = error instanceof Error ? error.message : String(error)
-      }
-      params.setMessages((prev) => [
-        ...prev,
-        getUserMessage(params.inputValue.trim()),
-        getSystemMessage(message),
-      ])
-      if (connectCodex) {
-        useChatStore.getState().setInputMode('connect:chatgpt')
-      }
-      params.saveToHistory(params.inputValue.trim())
+      const trimmed = args.trim()
+      // Never record setup arguments: a user might have pasted a key by mistake.
+      params.saveToHistory('/provider')
       clearInput(params)
+      if (getAttachTarget()) {
+        params.setMessages((prev) => [...prev, getSystemMessage(ATTACHED_PROVIDER_MESSAGE)])
+        return
+      }
+      if (!trimmed || /^(add|wizard)$/.test(trimmed)) return { openProviderPicker: true }
+      try {
+        const result = await handleOpenbuffProviderCommand(trimmed)
+        if (result.setup) return { providerSetup: result.setup }
+        if (result.edit) return { providerEdit: result.edit }
+        if (result.connectCodex) useChatStore.getState().setInputMode('connect:chatgpt')
+        params.setMessages((prev) => [...prev, getSystemMessage(result.message)])
+      } catch (error) {
+        params.setMessages((prev) => [...prev, getSystemMessage(error instanceof Error ? error.message : 'Invalid provider command.')])
+      }
       return
     },
   }),
@@ -1298,6 +1270,22 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       clearInput(params)
     },
   }),
+  defineCommand({
+    name: 'workspace',
+    handler: (params) => {
+      params.saveToHistory(params.inputValue.trim())
+      clearInput(params)
+      return { openWorkspace: true }
+    },
+  }),
+  defineCommand({
+    name: 'jobs',
+    handler: (params) => {
+      params.saveToHistory(params.inputValue.trim())
+      clearInput(params)
+      return { openWorkspaceJobs: true }
+    },
+  }),
   defineCommandWithArgs({
     // N08: `/compact [focus]` reaches the runtime's manual compaction handler
     // (run-agent-step parseCompactCommand) with the focus text intact. While
@@ -1334,7 +1322,7 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       const diagnostics = getAgentRegistryDiagnostics()
       let providerStatus: string
       try {
-        providerStatus = formatOpenbuffProviderStatus()
+        providerStatus = getAttachTarget() ? ATTACHED_PROVIDER_MESSAGE : formatOpenbuffProviderStatus()
       } catch (error) {
         providerStatus = `Provider configuration error: ${
           error instanceof Error ? error.message : String(error)

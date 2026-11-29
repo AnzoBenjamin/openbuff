@@ -12,7 +12,9 @@
  *   listener owns the signal, this module exits the process afterwards
  *   (128 + signal number), so an SDK host honours Ctrl+C while jobs run. When
  *   the host has its own handler (the CLI), the host decides when to exit and
- *   the `exit` hook backs the cleanup up.
+ *   the `exit` hook backs the cleanup up. A shared service with its own lease
+ *   controller stays alive on host-handled SIGINT/SIGTERM until that host
+ *   stops it or actually exits.
  *
  * Transferred (`detach: true`) jobs are never registered here; they keep the
  * receiver lifetime they were transferred to.
@@ -29,6 +31,8 @@ export type AttachedJobHandle = Readonly<{
   child: ChildProcess
   /** Keep startup I/O referenced until the adapter finishes its handshake. */
   started?: Promise<unknown>
+  /** SIGINT/SIGTERM can release a consumer without shutting down this host. */
+  sharedService?: boolean
   /** Cooperative B20 scope stop (SIGTERM, grace, SIGKILL) with its receipt. */
   stop(): Promise<unknown>
 }>
@@ -76,8 +80,8 @@ function sleepSync(ms: number): void {
 }
 
 /** Cooperative stop of every live attached job; resolves when all scopes report. */
-export function stopAttachedJobs(): Promise<void> {
-  const live = [...attached.values()].filter(isLive)
+export function stopAttachedJobs(preserveSharedServices = false): Promise<void> {
+  const live = [...attached.values()].filter((handle) => isLive(handle) && !(preserveSharedServices && handle.sharedService))
   return Promise.allSettled(live.map(handle => Promise.resolve().then(() => handle.stop()))).then(() => undefined)
 }
 
@@ -98,14 +102,14 @@ export function terminateAttachedJobsSync(graceMs = ATTACHED_JOB_EXIT_GRACE_MS):
   for (const handle of survivors) signalGroup(handle.child, 'SIGKILL')
 }
 
-function boundedStop(): Promise<void> {
+function boundedStop(preserveSharedServices = false): Promise<void> {
   shuttingDown ??= (async () => {
     // A ref'd timer keeps the loop alive while scope timers (unref'd) run.
     const keepAlive = setInterval(() => {}, 1_000)
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
-        stopAttachedJobs(),
+        stopAttachedJobs(preserveSharedServices),
         new Promise<void>(resolve => { timer = setTimeout(resolve, ATTACHED_JOB_SHUTDOWN_TIMEOUT_MS) }),
       ])
     } finally {
@@ -134,7 +138,7 @@ function install(proc: AttachedJobProcess): void {
     const onSignal = () => {
       // Another listener (for example the CLI renderer cleanup) owns exit.
       const hostHandles = proc.listenerCount(signal) > 1
-      const stopping = boundedStop()
+      const stopping = boundedStop(hostHandles && signal !== 'SIGHUP')
       if (hostHandles || signalExitPending) return
       signalExitPending = true
       void stopping.finally(() => {

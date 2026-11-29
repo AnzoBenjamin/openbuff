@@ -51,6 +51,16 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     description: 'Inspect observed session tokens, cache reads, known costs and unknown coverage',
   },
   {
+    id: 'workspace',
+    label: 'workspace',
+    description: 'Navigate worktree sessions, agent activity, inbox and jobs',
+  },
+  {
+    id: 'jobs',
+    label: 'jobs',
+    description: 'Inspect and stop background processes owned by this workspace and host',
+  },
+  {
     id: 'compact',
     label: 'compact',
     description:
@@ -102,7 +112,7 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
   {
     id: 'setup',
     label: 'setup',
-    description: 'Create or inspect a provider config',
+    description: 'Set up credentials, a model, and a reviewed provider configuration destination',
   },
   {
     id: 'models',
@@ -112,7 +122,7 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
   {
     id: 'provider',
     label: 'provider',
-    description: 'Show, add, remove, connect, or disconnect providers',
+    description: 'Status, credentials, accounts, named routes, and catalog checks',
   },
   {
     id: 'permissions',

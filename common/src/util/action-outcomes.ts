@@ -182,6 +182,20 @@ export function classifyActionOutput(
             return failed(error.error.code, error.error.message)
         }
       }
+      if (toolName === 'web_search') {
+        const status = typeof value.status === 'string' ? value.status : undefined
+        const message = typeof value.errorMessage === 'string'
+          ? value.errorMessage : `Web observation ${status ?? 'is incomplete'}.`
+        if (status === 'cancelled') return failed('web_cancelled', message, 'cancelled')
+        if (status === 'denied' || status === 'blocked') return failed(`web_${status}`, message, 'refused')
+        if (status === 'unavailable' || status === 'partial' || record(value.source)?.coverage === 'partial') {
+          return failed(status === 'unavailable' ? 'web_unavailable' : 'web_partial', message, 'uncertain')
+        }
+      }
+      if (toolName === 'browser_logs' && value.success === false) {
+        const message = typeof value.error === 'string' ? value.error : 'The browser did not complete the action.'
+        return failed('browser_action_failed', message)
+      }
       if (typeof value.errorMessage === 'string') {
         return failed(
           value.permissionDenied === true

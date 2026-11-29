@@ -76,10 +76,9 @@ export const useChatInput = ({
     isNarrowWidth,
   )
 
-  // The content box that wraps the input row has paddingLeft/paddingRight = 1
-  // (see cli/src/chat.tsx). Subtract those columns so our MultilineInput width
-  // matches the true drawable area between the borders.
-  const contentPadding = 2 // 1 left + 1 right padding
+  // separatorWidth already excludes two columns. In normal mode those are
+  // the border; in compact mode they are the only horizontal padding.
+  const contentPadding = isCompactHeight ? 0 : 2
   const availableContentWidth = Math.max(1, separatorWidth - contentPadding)
   const inputWidth = Math.max(
     1,

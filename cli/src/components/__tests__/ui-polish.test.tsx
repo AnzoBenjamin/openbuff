@@ -4,9 +4,9 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import stringWidth from 'string-width'
 import { OutputReaderScreen } from '../output-reader-screen'
 import type { MultilineInputHandle } from '../multiline-input'
+import type { AgentMode } from '../../utils/constants'
 import { AgentBranchItem } from '../blocks/agent-branch-item'
 import { MultipleChoiceForm } from '../ask-user'
-import { AgentModeToggle } from '../agent-mode-toggle'
 import { ChatInputBar } from '../chat-input-bar'
 import { CommandPaletteScreen } from '../command-palette-screen'
 import { ProjectPickerScreen } from '../project-picker-screen'
@@ -17,7 +17,19 @@ import {
   useTheme,
   useThemeStore,
 } from '../../hooks/use-theme'
+import { estimatedAgentModeToggleWidth } from '../../hooks/use-chat-input'
+import {
+  HEIGHT_XS_BREAKPOINT,
+  WIDTH_XS_BREAKPOINT,
+} from '../../hooks/use-terminal-layout'
 import { useChatStore } from '../../state/chat-store'
+import { getInputModeConfig } from '../../utils/input-modes'
+import {
+  computeInputLayoutMetrics,
+  inputContentFit,
+  inputWrapColumns,
+  multilineInputMeasurementKey,
+} from '../../utils/text-layout'
 import { useOutputReaderStore } from '../../state/output-reader-store'
 
 initializeThemeStore()
@@ -229,75 +241,303 @@ nativeTest(
   },
 )
 
-nativeTest(
-  'mode menu paints a complete boundary above composer border',
-  async () => {
-    useChatStore.getState().setInputFocused(true)
+nativeTest('standard composer uses one editable row with or without the mode toggle', async () => {
+  for (const width of [100, 48]) {
+    const height = 28
     const setup = await mount(
-      <box width={80} height={24} flexDirection="column">
-        <box flexGrow={1}>
-          <text>Conversation</text>
-        </box>
-        <box
-          width={80}
-          border
-          overflow="visible"
-          zIndex={25}
-          flexDirection="row"
-        >
-          <box flexGrow={1}>
-            <text>Message draft</text>
-          </box>
-          <AgentModeToggle mode="PLAN" onToggle={() => {}} />
-        </box>
-      </box>,
+      <ComposerFixture width={width} height={height} initialDraft="" />,
+      width,
+      height,
     )
     try {
-      let rows = setup.captureCharFrame().split('\n')
-      const y = rows.findIndex((row) => row.includes('Plan ▾'))
-      await React.act(async () =>
-        setup.mockMouse.click(rows[y].indexOf('Plan ▾') + 2, y),
-      )
+      const idle = composerFrame(setup)
+      expect(idle.bottom - idle.top).toBe(2)
+      expect(idle.rows[idle.top + 1]).toContain('▍Enter a coding task')
+      const text = 'A complete editable line stays visible.'.padEnd(width === 100 ? 78 : 41, '.')
+      await React.act(async () => setup.mockInput.typeText(text))
       await setup.renderOnce()
-      const frame = capture(setup, 'mode-80x24')
-      expect(frame).toContain('Execute plan')
-      rows = frame.split('\n')
-      const header = rows.findIndex((row) => row.includes('Mode'))
-      expect(header).toBeGreaterThan(0)
-      expect(rows[header - 1]).toContain('─')
-      expect(rows[header + 5]).toContain('─')
+      const typed = composerFrame(setup)
+      expect(typed.bottom - typed.top).toBe(2)
+      expect(typed.rows[typed.top + 1]).toContain(`${text}▍`)
+      expect(typed.rows[typed.top + 1].includes('Default ▾')).toBe(width === 100)
     } finally {
       await React.act(async () => setup.renderer.destroy())
     }
-  },
-)
+  }
+})
 
-function ApprovalBar({
+nativeTest('mode menu clears the compact composer border and supports hover, click and keyboard', async () => {
+  let submitted = 0
+  const setup = await mount(
+    <box width={80} height={24} flexDirection="column">
+      <box flexGrow={1}>
+        <text>Conversation</text>
+      </box>
+      <ComposerFixture width={80} height={24} barProps={{ handleSubmit: async () => { submitted++ } }} />
+    </box>,
+  )
+  try {
+    const redraw = () => React.act(async () => setup.renderOnce())
+    const closed = composerFrame(setup)
+    const y = closed.top + 1
+    const x = closed.rows[y].indexOf('Default ▾') + 2
+    expect(x).toBeGreaterThan(2)
+    const expectPopup = () => {
+      const { rows, top, bottom } = composerFrame(setup)
+      const popupTop = rows.findIndex((row) => row.includes('┌'))
+      const popupBottom = rows.findIndex((row) => row.includes('└'))
+      expect(popupTop).toBeGreaterThan(0)
+      expect(rows[popupTop]).toMatch(/┌─+┐/)
+      expect(rows[popupBottom]).toMatch(/└─+┘/)
+      expect(popupBottom).toBe(top - 2)
+      expect(rows[top - 1].trim()).toBe('')
+      expect(top).toBe(closed.top)
+      expect(bottom).toBe(closed.bottom)
+      expect(rows.join('\n')).toContain('Execute plan')
+    }
+    await React.act(async () => {
+      await setup.mockMouse.moveTo(x, y)
+      await Bun.sleep(30)
+    })
+    await redraw()
+    expectPopup()
+    capture(setup, 'mode-80x24')
+
+    await React.act(async () => {
+      setup.mockInput.pressEscape()
+      await Bun.sleep(80)
+    })
+    await redraw()
+    expect(setup.captureCharFrame()).not.toContain('Execute plan')
+
+    await React.act(async () => setup.mockMouse.click(x, y))
+    await redraw()
+    expectPopup()
+    await React.act(async () => {
+      setup.mockInput.pressArrow('down')
+      setup.mockInput.pressEnter()
+    })
+    await redraw()
+    expect(submitted).toBe(0)
+    const restored = composerFrame(setup)
+    expect(restored.rows.join('\n')).not.toContain('Execute plan')
+    expect(restored.rows[y]).toContain('retained composer draft▍')
+    expect(restored.rows[y]).toContain('Plan ▾')
+
+    await React.act(async () => setup.mockMouse.click(restored.rows[y].indexOf('Plan ▾') + 2, y))
+    await redraw()
+    const openRows = composerFrame(setup).rows
+    const executeRow = openRows.findIndex((row) => row.includes('Execute plan'))
+    expect(executeRow).toBeGreaterThan(0)
+    await React.act(async () => setup.mockMouse.click(openRows[executeRow].indexOf('Execute plan') + 2, executeRow))
+    await redraw()
+    expect(composerFrame(setup).rows[y]).toContain('Execute plan ▾')
+    expect(submitted).toBe(0)
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+nativeTest('composer grows for newlines and wrapping and shrinks back to a visible caret', async () => {
+  const setup = await mount(<ComposerFixture width={100} height={28} initialDraft="First row" />, 100, 28)
+  try {
+    await React.act(async () => {
+      setup.mockInput.pressKey('\\')
+      setup.mockInput.pressEnter()
+      await setup.mockInput.typeText('Second row')
+    })
+    await setup.renderOnce()
+    const multiline = composerFrame(setup)
+    expect(multiline.bottom - multiline.top).toBeGreaterThan(2)
+    expect(multiline.rows[multiline.top + 1]).toContain('First row')
+    expect(multiline.rows[multiline.top + 2]).toContain('Second row▍')
+
+    await React.act(async () => {
+      for (let i = 0; i < '\nSecond row'.length; i++) setup.mockInput.pressBackspace()
+    })
+    await setup.renderOnce()
+    const collapsed = composerFrame(setup)
+    expect(collapsed.bottom - collapsed.top).toBe(2)
+    expect(collapsed.rows[collapsed.top + 1]).toContain('First row▍')
+
+    await React.act(async () => setup.mockInput.typeText('x'.repeat(80) + ' wrapped tail'))
+    await setup.renderOnce()
+    const wrapped = composerFrame(setup)
+    expect(wrapped.bottom - wrapped.top).toBeGreaterThan(2)
+    expect(wrapped.rows[wrapped.top + 1]).toContain('First rowxxx')
+    expect(wrapped.rows[wrapped.top + 2]).toContain('wrapped tail▍')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+for (const [width, height] of [[100, 28], [54, 17]]) {
+  for (const [kind, initialDraft] of [
+    ['explicit newline', 'First row\nFinal row'],
+    ['automatic wrap', `First row${'x'.repeat(width - 20)} wrapped tail`],
+  ]) {
+    nativeTest(`${kind} fits the input box without a blank row at ${width}x${height}`, async () => {
+      const setup = await mount(
+        <box flexDirection="column">
+          <text height={1}>Above composer</text>
+          <ComposerFixture width={width} height={height} initialDraft={initialDraft} />
+          <text height={1}>Below composer</text>
+        </box>,
+        width,
+        height,
+      )
+      try {
+        const rows = setup.captureCharFrame().split('\n')
+        const compact = height < HEIGHT_XS_BREAKPOINT
+        const top = rows.findIndex((row) => row.startsWith(compact ? 'Above composer' : '╭'))
+        const bottom = rows.findIndex((row) => row.startsWith(compact ? 'Below composer' : '╰'))
+        const first = rows.findIndex((row) => row.includes('First row'))
+        const last = rows.findIndex((row) => row.includes('▍'))
+        expect(top).toBeGreaterThanOrEqual(0)
+        expect(first).toBe(top + 1)
+        expect(last).toBe(first + 1)
+        expect(rows[last]).toContain(kind === 'automatic wrap' ? 'tail▍' : 'Final row▍')
+        expect(bottom).toBe(last + 1)
+      } finally {
+        await React.act(async () => setup.renderer.destroy())
+      }
+    })
+  }
+}
+
+nativeTest('compact input adds a row only when the caret actually crosses the wrap boundary', async () => {
+  const width = 54
+  const height = 17
+  const columns = width - 4 // no border; two columns of padding from each wrapper
+  const setup = await mount(
+    <box flexDirection="column">
+      <ComposerFixture width={width} height={height} initialDraft={'x'.repeat(columns - 1)} />
+      <text height={1}>Below composer</text>
+    </box>,
+    width,
+    height,
+  )
+  try {
+    const rows = () => setup.captureCharFrame().split('\n').map((row) => row.trim())
+    const singleLine = ['x'.repeat(columns - 1) + '▍', 'Below composer']
+    expect(rows().slice(0, 2)).toEqual(singleLine)
+
+    await React.act(async () => setup.mockInput.typeText('x'))
+    await setup.renderOnce()
+    expect(rows().slice(0, 3)).toEqual(['x'.repeat(columns), '▍', 'Below composer'])
+
+    await React.act(async () => setup.mockInput.pressBackspace())
+    await setup.renderOnce()
+    expect(rows().slice(0, 2)).toEqual(singleLine)
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+nativeTest('suggestions and attachments remain visible and clickable around the editable row', async () => {
+  useChatStore.getState().addPendingAttachment({
+    kind: 'text', id: 'geometry-attachment', content: 'attached text', preview: 'attached text', charCount: 13,
+  })
+  const selected: number[] = []
+  let managed = 0
+  const setup = await mount(
+    <ComposerFixture
+      width={100}
+      height={28}
+      initialDraft="/fo"
+      barProps={{
+        slashSuggestionItems: [{ id: 'foo', label: 'foo', description: 'Suggested command' }],
+        onSlashItemClick: (index) => selected.push(index),
+        onManageAttachments: () => { managed++ },
+      }}
+    />,
+    100,
+    28,
+  )
+  try {
+    const { rows, top, bottom } = composerFrame(setup)
+    const suggested = rows.findIndex((row) => row.includes('/foo'))
+    expect(suggested).toBeGreaterThan(top)
+    expect(suggested).toBeLessThan(bottom - 1)
+    expect(rows[bottom - 1]).toContain('/fo▍')
+    expect(rows[bottom + 1]).toContain('1 attachments · Manage attachments')
+    await React.act(async () => setup.mockMouse.click(rows[suggested].indexOf('/foo') + 1, suggested))
+    await React.act(async () => setup.mockMouse.click(rows[bottom + 1].indexOf('Manage attachments'), bottom + 1))
+    expect(selected).toEqual([0])
+    expect(managed).toBe(1)
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+function composerFrame(setup: Awaited<ReturnType<typeof mount>>) {
+  const rows = setup.captureCharFrame().split('\n')
+  const top = rows.findIndex((row) => row.startsWith('╭'))
+  const bottom = rows.findIndex((row) => row.startsWith('╰'))
+  expect(top).toBeGreaterThanOrEqual(0)
+  expect(bottom).toBeGreaterThan(top)
+  return { rows, top, bottom }
+}
+
+function ComposerFixture({
   width,
   height,
   focused = true,
+  initialDraft = 'retained composer draft',
+  barProps,
 }: {
   width: number
   height: number
   focused?: boolean
+  initialDraft?: string
+  barProps?: Partial<Pick<React.ComponentProps<typeof ChatInputBar>,
+    'handleSubmit' | 'slashSuggestionItems' | 'onSlashItemClick' | 'onManageAttachments'
+  >>
 }) {
   const theme = useTheme()
   const inputRef = React.useRef<MultilineInputHandle | null>(null)
+  const inputMode = useChatStore((state) => state.inputMode)
+  const [agentMode, setAgentMode] = React.useState<AgentMode>('DEFAULT')
+  const inputFocused = useChatStore((state) => state.inputFocused)
+  const [draft, setDraft] = React.useState({
+    text: initialDraft,
+    cursorPosition: initialDraft.length,
+    lastEditDueToNav: false,
+  })
+  const isCompactHeight = height < HEIGHT_XS_BREAKPOINT
+  const isNarrowWidth = width < WIDTH_XS_BREAKPOINT
+  const separatorWidth = width - 2
+  const inputWidth = separatorWidth - (isCompactHeight ? 0 : 2) - getInputModeConfig(inputMode).widthAdjustment - estimatedAgentModeToggleWidth(inputMode, agentMode, isCompactHeight, isNarrowWidth)
+  const cols = inputWrapColumns(inputWidth)
+  const contentFit = inputContentFit(draft.text, draft.cursorPosition, focused && inputFocused)
+  const metrics = computeInputLayoutMetrics({
+    layoutContent: draft.text,
+    cursorOffset: draft.cursorPosition,
+    contentFit,
+    cols,
+    maxHeight: Math.floor(height / 2),
+  })
+  const hasSuggestions = !!barProps?.slashSuggestionItems?.length
   return (
     <ChatInputBar
-      inputValue="retained composer draft"
-      cursorPosition={4}
-      setInputValue={useChatStore.getState().setInputValue}
-      inputFocused={focused}
+      inputValue={draft.text}
+      cursorPosition={draft.cursorPosition}
+      setInputValue={setDraft}
+      inputFocused={focused && inputFocused}
       inputRef={inputRef}
       inputPlaceholder="Enter a coding task"
-      lastEditDueToNav={false}
-      agentMode="DEFAULT"
+      lastEditDueToNav={draft.lastEditDueToNav}
+      agentMode={agentMode}
       toggleAgentMode={() => {}}
-      setAgentMode={() => {}}
-      hasSlashSuggestions={false}
+      setAgentMode={setAgentMode}
+      onAgentModeMenuOpenChange={(open) => {
+        useChatStore.getState().setInputFocused(!open)
+        if (!open) inputRef.current?.focus()
+      }}
+      isInputActive={() => useChatStore.getState().inputFocused}
+      hasSlashSuggestions={hasSuggestions}
       hasMentionSuggestions={false}
-      hasSuggestionMenu={false}
+      hasSuggestionMenu={hasSuggestions}
       slashSuggestionItems={[]}
       agentSuggestionItems={[]}
       fileSuggestionItems={[]}
@@ -305,12 +545,17 @@ function ApprovalBar({
       agentSelectedIndex={0}
       theme={theme}
       terminalHeight={height}
-      separatorWidth={width}
-      shouldCenterInputVertically={false}
+      separatorWidth={separatorWidth}
+      shouldCenterInputVertically={!hasSuggestions && metrics.totalLines === 1}
       inputBoxTitle={undefined}
-      isCompactHeight={height < 20}
-      isNarrowWidth={width < 80}
-      inputWidth={width - 6}
+      isCompactHeight={isCompactHeight}
+      isNarrowWidth={isNarrowWidth}
+      inputWidth={inputWidth}
+      inputMinHeight={1}
+      inputTotalLines={metrics.totalLines}
+      inputGutterEnabled={metrics.gutterEnabled}
+      inputInputCap={metrics.heightLines}
+      inputMeasurementKey={multilineInputMeasurementKey(draft.text, cols, contentFit)}
       feedbackMode={false}
       handleExitFeedback={() => {}}
       publishMode={false}
@@ -319,6 +564,7 @@ function ApprovalBar({
       handleSubmit={async () => {}}
       onPaste={() => {}}
       onInterruptStream={() => {}}
+      {...barProps}
     />
   )
 }
@@ -377,7 +623,7 @@ nativeTest(
               backgroundColor={theme.background}
               flexDirection="column"
             >
-              <ApprovalBar width={width} height={24} focused={focused} />
+              <ComposerFixture width={width} height={24} focused={focused} />
             </box>,
             width,
             24,
@@ -403,7 +649,7 @@ nativeTest(
 
       useChatStore.getState().setInputMode('homeDir')
       const warning = await mount(
-        <ApprovalBar width={100} height={24} />,
+        <ComposerFixture width={100} height={24} />,
         100,
         24,
       )
@@ -443,7 +689,7 @@ nativeTest(
             <box flexGrow={1}>
               <text fg={theme.foreground}>Conversation remains visible</text>
             </box>
-            <ApprovalBar width={width} height={height} />
+            <ComposerFixture width={width} height={height} />
           </box>,
           width,
           height,
@@ -529,7 +775,7 @@ nativeTest(
             <text>Conversation remains visible</text>
           </box>
           <box width="100%" flexShrink={0}>
-            <ApprovalBar width={width} height={height} />
+            <ComposerFixture width={width} height={height} />
           </box>
         </box>,
         width,

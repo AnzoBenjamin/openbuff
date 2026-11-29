@@ -1,7 +1,12 @@
+import { createHash } from 'node:crypto'
 import path from 'path'
 
+import type { ToolCallContent } from '@agentclientprotocol/sdk'
+import { webArtifactSchema } from '@codebuff/common/types/browser-evidence'
+import type { BrowserEvidence, WebArtifact } from '@codebuff/common/types/browser-evidence'
+import type { JSONValue } from '@codebuff/common/types/json'
 import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
-import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+import type { PrintModeEvent, PrintModeToolCall, PrintModeToolResult } from '@codebuff/common/types/print-mode'
 import type { FileMutationResultV1 } from '@codebuff/common/tools/results/filesystem'
 import { toWireMutation } from '@codebuff/common/protocol/acp-ext-v1'
 import {
@@ -20,6 +25,8 @@ import type {
   TaskAcceptance,
 } from '@codebuff/common/types/run-outcome'
 
+import { sanitizeOutbound } from './outbound-filter'
+
 /**
  * Pure, transport-free ACP event bridge (P1-T2b, NORMATIVE contract §4.2 of
  * `.agents/sessions/polyglot-roadmap-v2/P1-T1-DESIGN.md`). Maps a
@@ -30,9 +37,8 @@ import type {
  *
  * Security posture inherited from §12.1 (SEC-1/SEC-6):
  * - `rawOutput` is NEVER attached to any emitted payload.
- * - Tool results are surfaced only as bounded `content` text (capped at 64 KiB
- *   with a truncation marker); final `sanitizeOutbound` redaction stays at the
- *   transport chokepoint.
+ * - Tool result text is bounded; only host-verified browser evidence can
+ *   carry inline bytes. Final `sanitizeOutbound` stays at the transport chokepoint.
  * - Auto-recovering errors are never emitted; terminal errors are mapped by
  *   {@link printModeErrorToRpcError} instead of a session update.
  */
@@ -68,6 +74,38 @@ export type EventBridgeContext = {
    * redaction (matching the holdback's default posture).
    */
   credentialValues?: readonly string[]
+  /** An active, allowlisted child's already-visible spawn card for this turn. */
+  browserSpawn?: BrowserSpawnCard
+}
+
+export type BrowserSpawnCard = {
+  spawnToolCallId: string
+  agentId: string
+  parentAgentId?: string
+  agentType: string
+}
+
+export function browserToolForAgentType(agentType: string) {
+  if (agentType === 'researcher-web') return 'web_search'
+  if (agentType === 'browser-use') return 'browser_logs'
+  return undefined
+}
+
+export function isBrowserEvidenceTool(toolName: string) {
+  return toolName === 'web_search' || toolName === 'browser_logs'
+}
+
+export function matchingBrowserSpawn(
+  event: PrintModeToolCall | PrintModeToolResult,
+  spawn: BrowserSpawnCard | undefined,
+): BrowserSpawnCard | undefined {
+  if (
+    spawn && event.parentAgentId !== undefined && event.agentId === spawn.agentId &&
+    // Older child forwarding stamps the child's id as parentAgentId.
+    (event.parentAgentId === spawn.parentAgentId || event.parentAgentId === spawn.agentId) &&
+    event.toolName === browserToolForAgentType(spawn.agentType)
+  ) return spawn
+  return undefined
 }
 
 /**
@@ -301,19 +339,20 @@ function redactCredentialValuesDeep(
   value: unknown,
   credentials: readonly string[],
   depth: number,
+  redact = redactCredentialValuesInString,
 ): unknown {
   if (typeof value === 'string') {
-    return redactCredentialValuesInString(value, credentials)
+    return redact(value, credentials)
   }
   if (depth >= REDACT_WALK_MAX_DEPTH) {
     const serialized = JSON.stringify(value)
     return typeof serialized === 'string'
-      ? redactCredentialValuesInString(serialized, credentials)
+      ? redact(serialized, credentials)
       : value
   }
   if (Array.isArray(value)) {
     return value.map((element) =>
-      redactCredentialValuesDeep(element, credentials, depth + 1),
+      redactCredentialValuesDeep(element, credentials, depth + 1, redact),
     )
   }
   if (isRecord(value)) {
@@ -323,6 +362,7 @@ function redactCredentialValuesDeep(
         fieldValue,
         credentials,
         depth + 1,
+        redact,
       )
     }
     return copy
@@ -398,10 +438,14 @@ function asConfirmedMutation(value: unknown): FileMutationResultV1 | undefined {
 const REDACTED_HASH = 'sha256:redacted'
 
 /** The NEW-6 placeholder text block substituted for a sensitive-path diff. */
-function sensitiveDiffPlaceholder(path: string): Record<string, unknown> {
+function toolText(text: string): ToolCallContent {
+  return { type: 'content', content: { type: 'text', text } }
+}
+
+function sensitiveDiffPlaceholder(path: string): ToolCallContent {
   // The text is constant-shape (no file content), so it leaks nothing beyond
   // the already-disclosed fact that this path changed.
-  return { type: 'text', text: `[sensitive file changed: ${path}]` }
+  return toolText(`[sensitive file changed: ${path}]`)
 }
 
 /**
@@ -413,7 +457,7 @@ function sensitiveDiffPlaceholder(path: string): Record<string, unknown> {
  */
 function mutationActionBlock(
   action: MutationActionSummary,
-): Record<string, unknown> | undefined {
+): ToolCallContent | undefined {
   if (
     isSensitivePath(action.path) ||
     (action.destinationPath && isSensitivePath(action.destinationPath))
@@ -570,21 +614,26 @@ function redactActionOutcome(outcome: ActionOutcome): ActionOutcome {
   }
 }
 
+export function redactWireErrorText(text: string, credentials: readonly string[]): string {
+  return sanitizeOutbound(redactCredentialValuesInString(text, credentials))
+}
+
 /** Additive terminal metadata uses the same redaction as streamed action receipts. */
 export function projectOutcomesForWire(result: {
   runOutcome?: RunOutcome
   taskAcceptance?: TaskAcceptance
   actionOutcomes?: ActionOutcome[]
-}): {
+}, credentials: readonly string[] = []): {
   runOutcome?: RunOutcome
   taskAcceptance?: TaskAcceptance
   actionOutcomes?: ActionOutcome[]
 } {
   return {
-    ...(result.runOutcome ? { runOutcome: result.runOutcome } : {}),
-    ...(result.taskAcceptance ? { taskAcceptance: result.taskAcceptance } : {}),
+    ...(result.runOutcome ? { runOutcome: redactCredentialValuesDeep(result.runOutcome, credentials, 0, redactWireErrorText) as RunOutcome } : {}),
+    ...(result.taskAcceptance ? { taskAcceptance: redactCredentialValuesDeep(result.taskAcceptance, credentials, 0, redactWireErrorText) as TaskAcceptance } : {}),
     ...(result.actionOutcomes
-      ? { actionOutcomes: result.actionOutcomes.map(redactActionOutcome) }
+      ? { actionOutcomes: result.actionOutcomes.map((outcome) =>
+          redactCredentialValuesDeep(redactActionOutcome(outcome), credentials, 0, redactWireErrorText) as ActionOutcome) }
       : {}),
   }
 }
@@ -643,6 +692,304 @@ function capUtf8(text: string, maxBytes: number): string {
     truncated = truncated.slice(0, Math.ceil(truncated.length / 2))
   }
   return `${truncated}\n[truncated]`
+}
+
+// Separate from the legacy 64 KiB JSON display cap. Limit total raw bytes per
+// action and the number of receipts even when reading an untrusted ACP peer.
+const ACP_BROWSER_MAX_BYTES = 4 * 1024 * 1024
+const ACP_BROWSER_MAX_RECEIPTS = 120
+const BROWSER_RESOURCE_PREFIX = 'openbuff://browser/'
+const BROWSER_EVIDENCE_MISSING = 'Browser evidence bytes were not delivered over ACP.'
+
+type WireBrowserArtifact = Omit<WebArtifact, 'path'> & { uri: string }
+type WireBrowserEvidence = {
+  artifact: WireBrowserArtifact
+  status: 'inline' | 'unavailable'
+  reason?: string
+}
+
+function browserArtifactIdentity(artifact: WebArtifact): WireBrowserArtifact | undefined {
+  const parsed = webArtifactSchema.safeParse(artifact)
+  if (!parsed.success || !/^[a-f0-9]{64}$/.test(parsed.data.sha256) || parsed.data.sha256.length !== 64)
+    return undefined
+  const { path: _hostPath, ...identity } = parsed.data
+  return { ...identity, uri: `${BROWSER_RESOURCE_PREFIX}${identity.sha256}` }
+}
+
+function sanitizeBrowserText(text: string, credentials: readonly string[]): string {
+  return sanitizeOutbound(redactCredentialValuesInString(text, credentials))
+    // The streaming chokepoint matches KEY= through non-whitespace. Remove
+    // the prefix on already-redacted pairs so it cannot consume JSON syntax.
+    .replace(/(?:OPENROUTER_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)=(?:\[REDACTED_SECRET\])?/g, CREDENTIAL_VALUE_REDACTED)
+}
+
+/** Decode canonical base64 only after verifying the allocation bound. */
+function decodeBrowserBlob(blob: unknown, bytes: number): Buffer | undefined {
+  if (bytes === 0 || typeof blob !== 'string' || blob.length !== 4 * Math.ceil(bytes / 3)) return undefined
+  const data = Buffer.from(blob, 'base64')
+  return data.length === bytes && data.toString('base64') === blob ? data : undefined
+}
+
+function matchesBrowserDigest(data: Buffer, artifact: WireBrowserArtifact): boolean {
+  return createHash('sha256').update(data).digest('hex') === artifact.sha256
+}
+
+function projectBrowserEvidence(
+  evidence: readonly BrowserEvidence[],
+  credentials: readonly string[],
+) {
+  const metadata: WireBrowserEvidence[] = []
+  const content: ToolCallContent[] = []
+  const receipts = new Map<string, WireBrowserEvidence>()
+  let budget = ACP_BROWSER_MAX_BYTES
+  for (const entry of evidence.slice(0, ACP_BROWSER_MAX_RECEIPTS)) {
+    const artifact = browserArtifactIdentity(entry.artifact)
+    if (!artifact) continue
+    // Only the SDK event's sideband is an authority for bytes. The captured
+    // path is used to match a display receipt below, never for filesystem I/O.
+    artifact.expiresAt = sanitizeBrowserText(artifact.expiresAt, credentials).slice(0, 128)
+    let reason: string | undefined
+    const blob = entry.data
+    if (entry.status !== 'inline') {
+      reason = (entry.artifact.path && entry.reason?.replaceAll(entry.artifact.path, artifact.uri)) || entry.reason || BROWSER_EVIDENCE_MISSING
+    } else if (artifact.bytes > budget) {
+      reason = 'Browser evidence exceeds the ACP inline byte limit.'
+    } else {
+      budget -= artifact.bytes
+      const data = decodeBrowserBlob(blob, artifact.bytes)
+      if (!data || blob === undefined || !matchesBrowserDigest(data, artifact)) {
+        reason = 'Browser evidence bytes do not match the receipt.'
+      } else {
+        // Redacting text changes its hash. The decoded bytes (not just the
+        // base64 envelope) must pass the same policy as ordinary tool text.
+        const text = data.toString('utf8')
+        if (credentials.some((value) => value !== '' && (text.includes(value) || blob.includes(value))) ||
+            sanitizeOutbound(text) !== text) {
+          reason = 'Browser evidence requires credential redaction; original bytes withheld.'
+        } else {
+          content.push({ type: 'content', content: { type: 'resource', resource: {
+            uri: artifact.uri, mimeType: artifact.mediaType, blob,
+          } } })
+        }
+      }
+    }
+    const delivery: WireBrowserEvidence = reason !== undefined
+      ? { artifact, status: 'unavailable', reason: sanitizeBrowserText(reason, credentials).slice(0, 512) || BROWSER_EVIDENCE_MISSING }
+      : { artifact, status: 'inline' }
+    metadata.push(delivery)
+    receipts.set(entry.artifact.path, delivery)
+  }
+  return { metadata, content, receipts, unavailable: evidence.length !== content.length }
+}
+
+/** Recover only receipt-matched embedded resources; a URI is never opened. */
+export function readBrowserEvidenceFromWire(metadata: unknown, content: unknown): BrowserEvidence[] {
+  if (!Array.isArray(metadata)) return []
+  const resources = new Map<string, Record<string, unknown>>()
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (!isRecord(part) || part.type !== 'content' || !isRecord(part.content) || part.content.type !== 'resource') continue
+      const resource = part.content.resource
+      if (isRecord(resource) && typeof resource.uri === 'string' &&
+          resource.uri.length === BROWSER_RESOURCE_PREFIX.length + 64 && resource.uri.startsWith(BROWSER_RESOURCE_PREFIX) &&
+          typeof resource.mimeType === 'string' && resource.mimeType.length <= 32) {
+        resources.set(`${resource.uri}\0${resource.mimeType}`, resource)
+      }
+    }
+  }
+  const evidence: BrowserEvidence[] = []
+  let budget = ACP_BROWSER_MAX_BYTES
+  for (const entry of metadata.slice(0, ACP_BROWSER_MAX_RECEIPTS)) {
+    if (!isRecord(entry) || (entry.status !== 'inline' && entry.status !== 'unavailable') || !isRecord(entry.artifact)) continue
+    const parsed = webArtifactSchema.safeParse({ ...entry.artifact, path: entry.artifact.uri })
+    if (!parsed.success) continue
+    const identity = browserArtifactIdentity(parsed.data)
+    if (!identity || entry.artifact.uri !== identity.uri) continue
+    const artifact = { ...parsed.data, expiresAt: sanitizeBrowserText(parsed.data.expiresAt, []).slice(0, 128) }
+    const resource = resources.get(`${identity.uri}\0${identity.mediaType}`)
+    let reason = entry.status === 'unavailable' && typeof entry.reason === 'string'
+      ? sanitizeBrowserText(entry.reason, []).slice(0, 512) : BROWSER_EVIDENCE_MISSING
+    if (entry.status === 'inline' && identity.bytes > budget) {
+      reason = 'Browser evidence exceeds the ACP inline byte limit.'
+    } else if (entry.status === 'inline' && resource) {
+      budget -= identity.bytes
+      const data = typeof resource.blob === 'string'
+        ? decodeBrowserBlob(resource.blob, identity.bytes)
+        : identity.mediaType === 'text/plain' && identity.bytes > 0 && typeof resource.text === 'string' &&
+            resource.text.length <= identity.bytes && Buffer.byteLength(resource.text) === identity.bytes
+          ? Buffer.from(resource.text)
+          : undefined
+      if (data && matchesBrowserDigest(data, identity)) {
+        evidence.push({ artifact, status: 'inline', data: data.toString('base64') })
+        continue
+      }
+    }
+    evidence.push({ artifact, status: 'unavailable', reason })
+  }
+  return evidence
+}
+
+/** Tool updates carry the bytes; the terminal report carries source identity. */
+export function portableResearchReport(value: unknown, credentials: readonly string[]): Record<string, import('@codebuff/common/types/json').JSONValue> | undefined {
+  if (!isRecord(value) || !Array.isArray(value.questions) || !Array.isArray(value.sources) || !Array.isArray(value.skippedQuestions)) return undefined
+  let partial = false
+  const scrub = (input: string, limit: number) => {
+    if (input.length > limit) partial = true
+    return sanitizeBrowserText(input.slice(0, limit * 2), credentials)
+      .replace(/\/[^\s"<>]{0,4096}ob-web-evidence-[a-zA-Z0-9]+\/[^\s"<>]+/g, '[retained browser evidence]')
+      .slice(0, limit)
+  }
+  const strings = (inputs: unknown, count: number, limit: number) => {
+    if (!Array.isArray(inputs)) return []
+    if (inputs.length > count) partial = true
+    return inputs.slice(0, count).filter((input): input is string => typeof input === 'string').map(input => scrub(input, limit))
+  }
+  const questions = value.questions.slice(0, 32).filter(isRecord).map(question => ({
+    question: scrub(String(question.question ?? ''), 420), status: scrub(String(question.status ?? ''), 32),
+    answer: scrub(String(question.answer ?? ''), 1600), citations: strings(question.citations, 10, 2048), sourceIds: strings(question.sourceIds, 10, 100),
+  }))
+  const fields = ['url', 'title', 'sourceId', 'observedAt', 'excerpt', 'textSha256', 'coverage', 'backend'] as const
+  const sources = value.sources.slice(0, 32).filter(isRecord).map(source => Object.fromEntries(fields.flatMap(field =>
+    typeof source[field] === 'string' ? [[field, scrub(source[field], field === 'url' ? 2048 : field === 'excerpt' ? 1400 : 500)]] as const : [])))
+  const skippedQuestions = strings(value.skippedQuestions, 32, 420)
+  const backendNotes = strings(value.backendNotes, 16, 512)
+  if (value.questions.length > questions.length || value.sources.length > sources.length) partial = true
+  const report = { questions, sources, skippedQuestions, backendNotes, artifactDelivery: 'tool_updates', ...(partial ? { reportProjection: 'partial' } : {}) }
+  if (Buffer.byteLength(JSON.stringify(report)) > TOOL_RESULT_CONTENT_MAX_BYTES) {
+    return { ...report, questions: [], sources: [], skippedQuestions: [], backendNotes: [], reportProjection: 'partial', questionCount: value.questions.length, sourceCount: value.sources.length }
+  }
+  return report
+}
+
+const BROWSER_NON_SUCCESS = new Set(['blocked', 'partial', 'denied', 'unavailable', 'cancelled', 'error'])
+
+export function browserToolFailure(value: unknown): string | undefined {
+  if (!isRecord(value) || isMcpToolResultEnvelope(value)) return undefined
+  if (typeof value.artifactError === 'string' && value.artifactError) return value.artifactError
+  if (typeof value.status === 'string' && BROWSER_NON_SUCCESS.has(value.status))
+    return typeof value.errorMessage === 'string' && value.errorMessage ? value.errorMessage : `Browser action reported ${value.status}.`
+  if (value.success === false)
+    return typeof value.error === 'string' && value.error ? value.error : 'Browser action failed.'
+  return undefined
+}
+
+/** Project native browser JSON for display, not for evidence authorization. */
+function projectBrowserValues(
+  values: readonly unknown[],
+  receipts: ReadonlyMap<string, WireBrowserEvidence>,
+  credentials: readonly string[],
+  unavailable: boolean,
+) {
+  const attachmentTypes = {
+    screenshotAttached: 'image/', diffAttached: 'image/',
+    recordingAttached: 'image/', pdfAttached: 'application/pdf',
+  }
+  const visit = (value: unknown, depth: number): unknown => {
+    if (typeof value === 'string') return sanitizeBrowserText(value, credentials)
+    if (depth >= REDACT_WALK_MAX_DEPTH) return '[omitted]'
+    if (Array.isArray(value)) return value.map((item) => visit(item, depth + 1))
+    if (!isRecord(value)) return value
+    const { artifact, screenshots: _media, mediaIndices: _indices, ...rest } = value
+    const delivery = isRecord(artifact) && typeof artifact.path === 'string'
+      ? receipts.get(artifact.path) : undefined
+    const matches = delivery && isRecord(artifact) && artifact.sha256 === delivery.artifact.sha256 &&
+      artifact.mediaType === delivery.artifact.mediaType && artifact.bytes === delivery.artifact.bytes
+    const fields = Object.fromEntries(Object.entries(rest).map(([key, field]) => [sanitizeBrowserText(key, credentials), visit(field, depth + 1)]))
+    if (matches) {
+      const { uri, ...identity } = delivery.artifact
+      fields.artifact = { ...identity, path: uri }
+    }
+    let missing = artifact !== undefined && (!matches || delivery.status !== 'inline')
+    for (const [key, mediaType] of Object.entries(attachmentTypes)) {
+      if (fields[key] === true && (!matches || delivery.status !== 'inline' || !delivery.artifact.mediaType.startsWith(mediaType))) {
+        fields[key] = false
+        missing = true
+      }
+    }
+    if (missing) {
+      unavailable = true
+      fields.artifactError ??= matches ? delivery.reason ?? BROWSER_EVIDENCE_MISSING : BROWSER_EVIDENCE_MISSING
+    }
+    return fields
+  }
+  const projected = values.map((value) => isRecord(value) && !isMcpToolResultEnvelope(value)
+    ? visit(value, 0) : value)
+  if (unavailable) {
+    const first = projected.find((value) => isRecord(value) && !isMcpToolResultEnvelope(value))
+    if (isRecord(first)) first.artifactError ??= BROWSER_EVIDENCE_MISSING
+  }
+  return { projected, unavailable }
+}
+
+export function projectBrowserOutputFromWire(
+  output: ToolResultOutput[],
+  evidence: readonly BrowserEvidence[],
+  unavailable: boolean,
+): ToolResultOutput[] {
+  const receipts = new Map<string, WireBrowserEvidence>()
+  for (const entry of evidence) {
+    const { path, ...identity } = entry.artifact
+    receipts.set(path, { artifact: { ...identity, uri: path },
+      status: entry.status === 'inline' ? 'inline' : 'unavailable', reason: entry.reason })
+  }
+  const { projected } = projectBrowserValues(
+    output.flatMap((part) => part.type === 'json' ? [part.value] : []),
+    receipts, [], unavailable,
+  )
+  return projected.map((value) => ({ type: 'json', value: value as JSONValue }))
+}
+
+function compactBrowserResult(value: Record<string, unknown>) {
+  // Keep the decision and citation fields even if the page/diagnostic body
+  // overflows. Clip individual display fields before serialization so the
+  // replacement is itself a complete JSON record (not an invalid prefix).
+  const fields = (record: Record<string, unknown>, bounds: Record<string, number>) => {
+    const clipped: Record<string, string | number | boolean> = {}
+    for (const [key, bytes] of Object.entries(bounds)) {
+      const field = record[key]
+      if (typeof field === 'number' || typeof field === 'boolean') clipped[key] = field
+      else if (typeof field === 'string' && bytes) {
+        let preview = field.slice(0, bytes)
+        while (Buffer.byteLength(JSON.stringify(preview)) > bytes) preview = preview.slice(0, preview.length >>> 1)
+        clipped[key] = preview
+      }
+    }
+    return clipped
+  }
+  return {
+    ...fields(value, {
+      backend: 32, status: 32, errorMessage: 768, retryAfterSeconds: 0,
+      url: 4096, title: 500, cached: 0, snapshotId: 64, artifactError: 512,
+      success: 0, action: 64, error: 768, reason: 500, nextStep: 500,
+      fallbackReason: 500, screenshotAttached: 0, diffAttached: 0,
+      recordingAttached: 0, pdfAttached: 0,
+    }),
+    ...(value.artifact ? { artifact: value.artifact } : {}),
+    ...(isRecord(value.source) ? { source: {
+      ...fields(value.source, {
+        sourceId: 128, url: 8192, title: 4096, observedAt: 128, excerpt: 8192,
+        textSha256: 128, coverage: 32, backend: 32,
+      }),
+      ...(value.source.artifact ? { artifact: value.source.artifact } : {}),
+    } } : {}),
+    resultOmittedForLength: true,
+  }
+}
+
+function browserResultText(values: unknown[]): string {
+  const text = values.map((value) => JSON.stringify(value)).join('\n')
+  if (Buffer.byteLength(text) <= TOOL_RESULT_CONTENT_MAX_BYTES) return text
+  const lines: string[] = []
+  let remaining = TOOL_RESULT_CONTENT_MAX_BYTES
+  for (const value of values) {
+    if (!isRecord(value) || isMcpToolResultEnvelope(value)) continue
+    const line = JSON.stringify(compactBrowserResult(value))
+    const bytes = Buffer.byteLength(line) + (lines.length ? 1 : 0)
+    if (bytes > remaining) continue
+    lines.push(line)
+    remaining -= bytes
+  }
+  return lines.join('\n')
 }
 
 type PlanEntry = {
@@ -765,9 +1112,13 @@ export function printModeToSessionUpdates(
         ? redactSensitiveRawInput(event.input)
         : event.input
       const credentials = ctx.credentialValues ?? []
-      payload.rawInput = credentials.some((value) => value.length > 0)
-        ? redactCredentialValuesDeep(rawInput, credentials, 0)
-        : rawInput
+      payload.rawInput = isBrowserEvidenceTool(event.toolName)
+        ? redactCredentialValuesDeep(rawInput, credentials, 0, sanitizeBrowserText)
+        : credentials.some((value) => value.length > 0)
+          ? redactCredentialValuesDeep(rawInput, credentials, 0)
+          : rawInput
+      const browserChild = matchingBrowserSpawn(event, ctx.browserSpawn)
+      if (browserChild) payload._meta = { 'openbuff.dev': { browserChild } }
       return [payload]
     }
     case 'tool_start': {
@@ -780,12 +1131,15 @@ export function printModeToSessionUpdates(
       ]
     }
     case 'tool_result': {
-      // Internal (subagent-forwarded) tool results are never surfaced, even
-      // with events=`full` — the parent's spawn tool card carries the
-      // subagent UI instead (GV-16).
-      if (event.parentAgentId !== undefined) return []
+      // GV-16: keep internal results off the wire except the native browser
+      // tool on an explicitly tracked browser/researcher's spawn card.
+      const browserChild = matchingBrowserSpawn(event, ctx.browserSpawn)
+      if (event.parentAgentId !== undefined && !browserChild) return []
 
       const values = jsonValuesOf(event.output)
+      const browser = isBrowserEvidenceTool(event.toolName) &&
+        values.some((value) => isRecord(value) && !isMcpToolResultEnvelope(value))
+      if (browserChild && !browser) return []
       const planEntries =
         event.toolName === 'write_todos'
           ? planEntriesFromWriteTodos(values)
@@ -821,19 +1175,19 @@ export function printModeToSessionUpdates(
         if (confirmed !== undefined) canonicalMutation = confirmed
       }
 
-      const content: Array<unknown> = []
-      // EV-1: the raw-JSON text block must not echo full post-edit file
-      // content for a sensitive-path action — the separate diff block already
-      // substitutes "[sensitive file changed]", so the content-bearing fields
-      // of any sensitive-path action are replaced with "[sensitive]" before
-      // serialization (each line stays JSON.parse-able).
-      const text = capUtf8(
-        redactSensitiveMutationValues(values)
-          .map((value) => JSON.stringify(value))
-          .join('\n'),
-        TOOL_RESULT_CONTENT_MAX_BYTES,
-      )
-      if (text.length > 0) content.push({ type: 'text', text })
+      const content: ToolCallContent[] = []
+      // EV-1: redact sensitive mutation bodies before projecting JSON. Native
+      // browser results also scrub host paths and keep typed status/coverage
+      // parseable when the display body has to be omitted.
+      const credentials = ctx.credentialValues ?? []
+      const evidence = browser ? projectBrowserEvidence(event.browserEvidence ?? [], credentials) : undefined
+      const browserValues = evidence && projectBrowserValues(values, evidence.receipts, credentials, evidence.unavailable)
+      const text = browserValues
+        ? browserResultText(browserValues.projected)
+        : capUtf8(redactSensitiveMutationValues(values).map((value) => JSON.stringify(value)).join('\n'), TOOL_RESULT_CONTENT_MAX_BYTES)
+      if (browserValues?.unavailable || browser && values.some((value) => browserToolFailure(value) !== undefined)) failed = true
+      if (text.length > 0) content.push(toolText(text))
+      if (evidence) content.push(...evidence.content)
       if (canonicalMutation !== undefined) {
         for (const action of getConfirmedAppliedActionsV1(canonicalMutation)) {
           // Mutations add `diff` content when after-text is available
@@ -857,9 +1211,11 @@ export function printModeToSessionUpdates(
       // envelope to `_meta["openbuff.dev"].receipt` (cap.v3 tokens never
       // leave the core — toWireMutation drops afterContent/patch/editAnchor
       // and pins freshCapabilities to []).
-      if (canonicalMutation !== undefined || event.actionOutcome) {
+      if (canonicalMutation !== undefined || event.actionOutcome || evidence?.metadata.length || browserChild) {
         payload._meta = {
           'openbuff.dev': {
+            ...(evidence?.metadata.length ? { browserEvidence: evidence.metadata } : {}),
+            ...(browserChild ? { browserChild } : {}),
             ...(canonicalMutation
               ? {
                   receipt: buildReceiptEnvelope(canonicalMutation, {
@@ -894,6 +1250,11 @@ export function printModeToSessionUpdates(
                 agentId: event.agentId,
                 agentType: event.agentType,
                 displayName: event.displayName,
+                ...(browserToolForAgentType(event.agentType) ? {
+                  onlyChild: event.onlyChild,
+                  parentAgentId: event.parentAgentId,
+                  spawnIndex: event.spawnIndex,
+                } : {}),
               },
             },
           },
@@ -916,6 +1277,11 @@ export function printModeToSessionUpdates(
                 agentId: event.agentId,
                 agentType: event.agentType,
                 displayName: event.displayName,
+                ...(browserToolForAgentType(event.agentType) ? {
+                  onlyChild: event.onlyChild,
+                  parentAgentId: event.parentAgentId,
+                  spawnIndex: event.spawnIndex,
+                } : {}),
                 ...(event.runOutcome ? { runOutcome: event.runOutcome } : {}),
                 ...(event.taskAcceptance
                   ? { taskAcceptance: event.taskAcceptance }
@@ -945,7 +1311,7 @@ export function printModeToSessionUpdates(
           cost: { amount: event.totalCost, currency: 'USD' },
           ...(event.runOutcome || event.taskAcceptance || event.actionOutcomes
             ? {
-                _meta: { 'openbuff.dev': projectOutcomesForWire(event) },
+                _meta: { 'openbuff.dev': projectOutcomesForWire(event, ctx.credentialValues) },
               }
             : {}),
         },
@@ -961,9 +1327,12 @@ export function printModeToSessionUpdates(
       // No §4.2 row maps `start` onto any client-visible message.
       return []
     }
-    case 'job_update':
     case 'usage':
     case 'provider_status':
+      // Only the turn-bound, separately negotiated provider telemetry channel
+      // may carry these, even when the generic events extension is enabled.
+      return []
+    case 'job_update':
     case 'phase':
     case 'context_compaction':
     case 'context_compaction_status':

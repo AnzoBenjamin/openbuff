@@ -3,7 +3,7 @@ import {
   resolveConfiguredAgentModelConfig,
 } from '@openbuff/sdk'
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { loadAgentDefinitions } from '../utils/local-agent-registry'
 
@@ -15,15 +15,19 @@ import { SelectableList } from './selectable-list'
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
 import { useTheme } from '../hooks/use-theme'
 import { createTextPasteHandler } from '../utils/strings'
+import { ProviderEditScreen } from './provider-edit-screen'
 import {
-  clearAgentRouteOverride,
+  buildAgentInheritanceEdit,
+  buildFailoverEdit,
+  buildRouteEdit,
+  describeProviderEditOutcome,
+  type ProviderEditDependencies,
+  type ProviderEditIntent,
+} from '../utils/provider-setup'
+import {
   getEditableConfig,
-  getFailoverModels,
-  setFailoverModels,
   getKnownModelOptions,
-  persistModelToProviderConfig,
-  setRouteModel,
-  writeMergedConfig,
+  OPENAI_COMPATIBLE_API_LABELS,
 } from '../utils/openbuff-provider'
 
 import type { SelectableListItem } from './selectable-list'
@@ -128,11 +132,12 @@ interface RouteItem {
 interface ModelRoutePickerProps {
   onClose: () => void
   onConfigUpdated?: () => void
+  onOpenProviderSetup?: () => void
+  editDependencies?: ProviderEditDependencies
   dependencies?: {
     readConfig: typeof getEditableConfig
     models: typeof getKnownModelOptions
     agents: typeof loadAgentDefinitions
-    writeConfig: typeof writeMergedConfig
   }
 }
 
@@ -194,11 +199,12 @@ const nextSelectableIndex = (
 export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   onClose,
   onConfigUpdated,
+  onOpenProviderSetup,
+  editDependencies,
   dependencies = {
     readConfig: getEditableConfig,
     models: getKnownModelOptions,
     agents: loadAgentDefinitions,
-    writeConfig: writeMergedConfig,
   },
 }) => {
   const theme = useTheme()
@@ -210,7 +216,8 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   const [leftSearchQuery, setLeftSearchQuery] = useState('')
   // Track the input cursor so paste inserts at the cursor (not always the end).
   const [leftSearchCursor, setLeftSearchCursor] = useState(0)
-  const [leftFocusedIndex, setLeftFocusedIndex] = useState(0)
+  const [leftFocusedIndex, setLeftFocusedIndex] = useState(1)
+  const [pendingEdit, setPendingEdit] = useState<ProviderEditIntent | null>(null)
 
   const [rightView, setRightView] = useState<RightView>('model-select')
   const [rightSearchQuery, setRightSearchQuery] = useState('')
@@ -218,10 +225,8 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
   const [rightFocusedIndex, setRightFocusedIndex] = useState(0)
 
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
-  const [selectedModelDiscovered, setSelectedModelDiscovered] = useState(false)
 
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
-  const statusClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [configKey, setConfigKey] = useState(0) // Force refresh after writes
   const [failoverEditIndex, setFailoverEditIndex] = useState<number | null>(
     null,
@@ -432,13 +437,18 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
 
   const selectableModelItems: SelectableListItem[] = useMemo(
     () =>
-      availableModels.map((option) => ({
-        id: option.model,
-        label: option.capabilitiesSummary
-          ? `${option.model} | ${option.capabilitiesSummary}`
-          : option.model,
-        secondary: option.capabilitiesSummary,
-      })),
+      availableModels.map((option) => {
+        const routeLabel = option.api
+          ? `${OPENAI_COMPATIBLE_API_LABELS[option.api]} · ${option.model}`
+          : option.model
+        return {
+          id: option.model,
+          label: option.capabilitiesSummary
+            ? `${routeLabel} | ${option.capabilitiesSummary}`
+            : routeLabel,
+          secondary: option.accountSummary ?? option.capabilitiesSummary,
+        }
+      }),
     [availableModels],
   )
 
@@ -501,6 +511,9 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
 
   const rightItems = useMemo(() => {
     if (rightView === 'failover-edit') return failoverEditItems
+    if (rightView === 'model-select' && !availableModels.length && onOpenProviderSetup) {
+      return [{ id: 'open-provider-setup', label: 'Set up a provider', secondary: 'No configured or cached models' }]
+    }
     return rightView === 'model-select'
       ? highlightedRoute?.target?.type === 'agent' && !failoverAppendMode
         ? [
@@ -520,6 +533,8 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
     failoverEditItems,
     highlightedRoute,
     failoverAppendMode,
+    availableModels.length,
+    onOpenProviderSetup,
   ])
 
   const rightEmptyMessage = useMemo(() => {
@@ -531,9 +546,10 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
 
   // Bound indexes dynamically
   useEffect(() => {
-    setLeftFocusedIndex((prev) =>
-      Math.min(Math.max(0, filteredRoutes.length - 1), prev),
-    )
+    setLeftFocusedIndex((prev) => {
+      const index = Math.min(Math.max(0, filteredRoutes.length - 1), prev)
+      return isHeaderItem(filteredRoutes[index]) ? firstSelectableIndex(filteredRoutes) : index
+    })
   }, [filteredRoutes])
 
   useEffect(() => {
@@ -541,14 +557,6 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
       Math.min(Math.max(0, rightItems.length - 1), prev),
     )
   }, [rightItems])
-
-  useEffect(() => {
-    return () => {
-      if (statusClearTimerRef.current) {
-        clearTimeout(statusClearTimerRef.current)
-      }
-    }
-  }, [])
 
   // Core Keyboard Dashboard Navigation Interceptor
   const handleKeyIntercept = useCallback(
@@ -651,44 +659,34 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
           const focusedItem = rightItems[rightIndex]
           if (!focusedItem) return true
 
+          if (focusedItem.id === 'open-provider-setup') {
+            onOpenProviderSetup?.()
+            return true
+          }
           if (rightView === 'failover-edit') {
-            const chain = getFailoverModels()
+            const chain = config.failoverModels ?? []
             const index = failoverEditIndex
             if (index === null || chain[index] === undefined) {
               setActivePane('left')
               return true
             }
             let next = [...chain]
-            let msg = ''
+            let changed = false
             if (focusedItem.id === 'failover-op-up' && index > 0) {
               ;[next[index - 1], next[index]] = [next[index]!, next[index - 1]!]
-              msg = `✓ Moved ${chain[index]} up`
+              changed = true
             } else if (
               focusedItem.id === 'failover-op-down' &&
               index < chain.length - 1
             ) {
               ;[next[index + 1], next[index]] = [next[index]!, next[index + 1]!]
-              msg = `✓ Moved ${chain[index]} down`
+              changed = true
             } else if (focusedItem.id === 'failover-op-remove') {
               next = next.filter((_, i) => i !== index)
-              msg = `✓ Removed ${chain[index]} from failover chain`
+              changed = true
             }
-            if (msg) {
-              try {
-                setFailoverModels(next)
-                setConfigKey((k) => k + 1)
-                setStatusMessage(msg)
-                setActivePane('left')
-                setFailoverEditIndex(null)
-                onConfigUpdated?.()
-              } catch (error) {
-                setStatusMessage(
-                  `✗ ${error instanceof Error ? error.message : String(error)}`,
-                )
-              }
-            } else {
-              setActivePane('left')
-            }
+            if (changed) setPendingEdit(buildFailoverEdit(next))
+            else setActivePane('left')
             return true
           }
 
@@ -697,64 +695,17 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
               focusedItem.id === 'use-inherited' &&
               highlightedRoute?.target?.type === 'agent'
             ) {
-              try {
-                const next = dependencies.readConfig()
-                clearAgentRouteOverride(next, highlightedRoute.target.agentId)
-                dependencies.writeConfig(next)
-                setConfigKey((k) => k + 1)
-                setStatusMessage(
-                  `✓ ${highlightedRoute.label} now uses inherited routing`,
-                )
-                setActivePane('left')
-                onConfigUpdated?.()
-              } catch (error) {
-                setStatusMessage(
-                  `✗ ${error instanceof Error ? error.message : String(error)}`,
-                )
-              }
+              setPendingEdit(buildAgentInheritanceEdit(highlightedRoute.target.agentId))
               return true
             }
             if (failoverAppendMode) {
-              // Append the chosen model to the failover chain; no reasoning
-              // step (failover inherits the route's reasoning config).
-              try {
-                const modelOption = availableModels.find(
-                  (opt) => opt.model === focusedItem.id,
-                )
-                if (modelOption?.discovered) {
-                  persistModelToProviderConfig(
-                    modelOption.providerId,
-                    modelOption.providerModelId,
-                  )
-                }
-                const chain = getFailoverModels()
-                if (chain.includes(focusedItem.id)) {
-                  setStatusMessage(
-                    `${focusedItem.id} is already in the failover chain`,
-                  )
-                } else {
-                  setFailoverModels([...chain, focusedItem.id])
-                  setConfigKey((k) => k + 1)
-                  setStatusMessage(
-                    `✓ Added ${focusedItem.id} to failover chain`,
-                  )
-                  onConfigUpdated?.()
-                }
-                setActivePane('left')
-                setFailoverAppendMode(false)
-              } catch (error) {
-                setStatusMessage(
-                  `✗ ${error instanceof Error ? error.message : String(error)}`,
-                )
-              }
+              const option = availableModels.find(({ model }) => model === focusedItem.id)
+              const chain = config.failoverModels ?? []
+              if (chain.includes(focusedItem.id)) setStatusMessage(`${focusedItem.id} is already in the failover chain`)
+              else setPendingEdit(buildFailoverEdit([...chain, focusedItem.id], option))
               return true
             }
-            // Model Selected! Progress to reasoning select
-            const modelOption = availableModels.find(
-              (opt) => opt.model === focusedItem.id,
-            )
             setSelectedModelId(focusedItem.id)
-            setSelectedModelDiscovered(modelOption?.discovered ?? false)
             setRightView('reasoning-select')
             setRightSearchQuery('')
             setRightFocusedIndex(
@@ -768,58 +719,9 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
               ),
             )
           } else {
-            // Reasoning Selected! Commit config to disk
             if (!highlightedRoute?.target || !selectedModelId) return true
-            const reasoningChoice = focusedItem.id as ReasoningChoice
-
-            try {
-              if (selectedModelDiscovered) {
-                const modelOption = availableModels.find(
-                  (option) => option.model === selectedModelId,
-                )
-                if (!modelOption?.discovered)
-                  throw new Error(
-                    `Discovered model provenance is unavailable for '${selectedModelId}'. Refresh the model list and retry.`,
-                  )
-                persistModelToProviderConfig(
-                  modelOption.providerId,
-                  modelOption.providerModelId,
-                )
-              }
-
-              const editableConfig = dependencies.readConfig()
-              setRouteModel(
-                editableConfig,
-                highlightedRoute.target,
-                selectedModelId,
-                reasoningChoice,
-              )
-              dependencies.writeConfig(editableConfig)
-
-              const reasoningDisplay =
-                reasoningChoice === 'default' ? 'default' : reasoningChoice
-              const msg = `✓ Saved: ${highlightedRoute.label} → ${selectedModelId} (reasoning: ${reasoningDisplay})`
-              setStatusMessage(msg)
-
-              if (statusClearTimerRef.current) {
-                clearTimeout(statusClearTimerRef.current)
-              }
-              statusClearTimerRef.current = setTimeout(() => {
-                setStatusMessage((current) =>
-                  current === msg ? null : current,
-                )
-              }, 4000)
-
-              setConfigKey((k) => k + 1)
-              setActivePane('left')
-              setSelectedModelId(null)
-              setSelectedModelDiscovered(false)
-              onConfigUpdated?.()
-            } catch (error) {
-              setStatusMessage(
-                `✗ ${error instanceof Error ? error.message : String(error)}`,
-              )
-            }
+            const option = availableModels.find(({ model }) => model === selectedModelId)
+            setPendingEdit(buildRouteEdit(highlightedRoute.target, selectedModelId, focusedItem.id as ReasoningChoice, option))
           }
           return true
         }
@@ -836,12 +738,33 @@ export const ModelRoutePicker: React.FC<ModelRoutePickerProps> = ({
       rightFocusedIndex,
       rightView,
       selectedModelId,
-      selectedModelDiscovered,
       highlightedRoute,
       availableModels,
+      config.failoverModels,
+      failoverEditIndex,
+      failoverAppendMode,
       onClose,
-      onConfigUpdated,
+      onOpenProviderSetup,
     ],
+  )
+
+  if (pendingEdit) return (
+    <ProviderEditScreen
+      intent={pendingEdit}
+      dependencies={editDependencies}
+      onBack={() => setPendingEdit(null)}
+      onApplied={(outcome) => {
+        setStatusMessage(`${pendingEdit.title}: ${describeProviderEditOutcome(outcome)}`)
+        setPendingEdit(null)
+        setConfigKey((key) => key + 1)
+        setActivePane('left')
+        setRightView('model-select')
+        setSelectedModelId(null)
+        setFailoverEditIndex(null)
+        setFailoverAppendMode(false)
+        if (outcome.status === 'effective') onConfigUpdated?.()
+      }}
+    />
   )
 
   if (inspectedText !== null)

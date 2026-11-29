@@ -1,9 +1,6 @@
 import path from 'path'
 import {
   OPENBUFF_PROVIDER_PRESETS,
-  addDiscoveredModelToProviderConfig,
-  createProviderPresetConfig,
-  describeLoadedProviderConfig,
   discoverProviderModels,
   formatDiscoveredModels,
   formatModelCapabilitiesSummary,
@@ -16,21 +13,36 @@ import {
   resolveConfiguredAgentModel,
   resolveConfiguredAgentModelConfig,
   resolveConfiguredProviderModel,
+  resolveConfiguredProviderModelMetadata,
   resolveModelCapabilities,
-  writeProviderConfigFile,
+  resolveProviderRoutePlan,
   providerConfigFileSchema,
 } from '@openbuff/sdk'
 
 import type { ModelDiscoveryFetch } from '@openbuff/sdk'
 
-import { getProjectRoot } from '../project-files'
 import { disconnectChatGptOAuth, getChatGptOAuthStatus } from './chatgpt-oauth'
 import { AGENT_MODE_TO_ID } from './constants'
+import { getSystemProcessEnv } from './env'
+import {
+  buildRouteEdit,
+  describeProviderEditOutcome,
+  notifyProviderRoutingChanged,
+  readProviderEditArgs,
+  runScopedProviderEdit,
+  type ProviderEditIntent,
+} from './provider-setup'
+
+export { getModelRoutingRevision, subscribeToModelRouting } from './provider-setup'
+export type { ProviderEditIntent } from './provider-setup'
+export type ProviderPresetId = keyof typeof OPENBUFF_PROVIDER_PRESETS
 
 import type {
   AgentDefinition,
   OpenbuffReasoningEffort,
+  ProviderConfigEditScope,
   ProviderConfigFileInput,
+  ProviderConfigPatch,
 } from '@openbuff/sdk'
 import type { AgentMode } from './constants'
 
@@ -66,13 +78,23 @@ export type ModelRouteTarget =
   | { type: 'mode'; mode: 'default' | 'plan' | 'executePlan' }
   | { type: 'agent'; agentId: string }
 
+export const OPENAI_COMPATIBLE_API_LABELS = {
+  'chat-completions': 'Chat Completions',
+  responses: 'Responses',
+} as const
+
+export type OpenAICompatibleApi = keyof typeof OPENAI_COMPATIBLE_API_LABELS
+
 export type KnownModelOption = {
-  /** Full Openbuff route id: <configured-provider>/<provider-model-id>. */
+  /** Full Openbuff route id: <configured-provider>/<model>[#<api>]. */
   model: string
+  /** API explicitly selected by this route; absent for the provider default. */
+  api?: OpenAICompatibleApi
   /** Configured provider that owns this option, retained structurally for ids that contain '/'. */
   providerId: string
   /** Model id sent to that provider, which may itself contain '/'. */
   providerModelId: string
+  accountSummary?: string
   capabilitiesSummary?: string
   /** True if this model was discovered from a provider endpoint but is not yet in the user's config. */
   discovered?: boolean
@@ -240,20 +262,37 @@ export { loadProviderConfigSync }
 export function formatOpenbuffProviderStatus(): string {
   const loadedConfig = loadProviderConfigSync()
   const codexStatus = getChatGptOAuthStatus()
+  const env = getSystemProcessEnv()
+  const defaultModel = displayModelId(loadedConfig.config.defaultModel)
+  const candidates = defaultModel ? inspectOpenbuffRouteReadiness(defaultModel, loadedConfig, { env }).candidates : []
   const presetList = Object.values(OPENBUFF_PROVIDER_PRESETS)
     .map((preset) => `- ${preset.id}: ${preset.description}`)
     .join('\n')
 
   return [
     'Openbuff provider status',
+    `Active config: ${loadedConfig.sourceFilePaths.join(', ') || 'none'}${env.OPENBUFF_PROVIDER_CONFIG ? ' (pinned by OPENBUFF_PROVIDER_CONFIG)' : ''}`,
     '',
-    describeLoadedProviderConfig(loadedConfig),
+    ...(loadedConfig.diagnostics ?? []).map(({ filePath }) => `Invalid or withheld configuration: ${filePath}`),
+    ...(loadedConfig.projectTrust?.gated.length ? ['Project trust policy withheld settings. Review trust before using project credentials.'] : []),
+    ...Object.entries(loadedConfig.config.providers).map(([id, provider]) => {
+      const credentials = provider.type === 'chatgpt-oauth'
+        ? (codexStatus.connected ? 'OAuth connected' : 'OAuth not connected')
+        : provider.apiKeyEnv
+          ? `${provider.apiKeyEnv}: ${env[provider.apiKeyEnv] ? 'present' : 'missing'}`
+          : 'no default key configured'
+      const accounts = 'accounts' in provider ? Object.keys(provider.accounts ?? {}) : []
+      return `- ${id}: ${provider.type}, ${credentials}${accounts.length ? `; accounts: ${accounts.join(', ')}` : ''}`
+    }),
+    `Default model: ${defaultModel ?? 'not set'}`,
+    ...candidates.map(({ label }) => `  ${label}`),
+    'Local readiness checks configuration and credentials, not inference.',
     `Codex subscription: ${codexStatus.connected ? 'connected' : 'not connected'}`,
     '',
     'Provider presets:',
     presetList,
     '',
-    'Use `/setup` (without args) or `/provider add` for the interactive wizard, `/provider connect codex` for Codex OAuth, or `/setup <preset>` for a preset.',
+    'Open /setup to choose a provider, or /models to select a route. Use /provider account and /provider route for scoped management commands.',
   ].join('\n')
 }
 
@@ -279,6 +318,48 @@ export function resolveModelNameForAgent(agentId: string): string | null {
   })
   if (!route?.model || route.model === '(agent default)') return null
   return route.model
+}
+
+export type ConfiguredComposerModel = {
+  route: string
+  model: string
+  provider: string | null
+  effort: string
+}
+
+/** Resolve the selected route without looking up credentials or contacting its provider. */
+export function resolveConfiguredComposerModel(
+  agentId: string,
+  config?: ReturnType<typeof loadProviderConfigSync>,
+): ConfiguredComposerModel | null {
+  try {
+    const loadedConfig = config ?? loadProviderConfigSync()
+    const route = resolveConfiguredAgentModelConfig({
+      agentId,
+      model: '(agent default)',
+      loadedConfig,
+    })
+    if (!route.model || route.model === '(agent default)') return null
+    const metadata = resolveConfiguredProviderModelMetadata({ model: route.model, loadedConfig })
+    const reasoning = metadata && resolveModelCapabilities({
+      providerId: metadata.providerId,
+      model: route.model,
+      loadedConfig,
+    })?.reasoning
+    const explicit = route.reasoningEffort
+    return {
+      route: route.model,
+      model: metadata?.providerModel ?? route.model,
+      provider: metadata?.providerId ?? null,
+      effort: reasoning && reasoning.supported === false
+        ? 'Off'
+        : explicit
+          ? explicit[0].toUpperCase() + explicit.slice(1)
+          : loadedConfig.config.adaptiveReasoning === false ? 'Default' : 'Auto',
+    }
+  } catch {
+    return null
+  }
 }
 
 export function formatOpenbuffModelStatus(): string {
@@ -331,38 +412,14 @@ export function formatOpenbuffModelStatus(): string {
   return lines.join('\n')
 }
 
-export function writeMergedConfig(config: ProviderConfigFileInput): string {
-  return writeProviderConfigFile({
-    cwd: getProjectRoot(),
-    config,
-    force: true,
-  })
-}
-
 export function getEditableConfig(): ProviderConfigFileInput {
-  const loadedConfig = loadProviderConfigSync()
-  // Route/provider edits must start from the complete resolved config. A
-  // projection here silently reset unrelated settings when force-writing.
-  return structuredClone(loadedConfig.config)
+  const loaded = loadProviderConfigSync()
+  if (loaded.diagnostics?.length) throw new Error('Invalid provider configuration; see /provider status.')
+  return loaded.config
 }
 
-/** Persist a discovered model into the provider's config file so it can be routed. */
-export function persistModelToProviderConfig(
-  providerId: string,
-  modelId: string,
-): string {
-  // Strip provider prefix if the caller passed a full routable ID like
-  // "ollama/llama3" so we store "llama3" rather than "ollama/llama3" inside
-  // the provider's models array.
-  const prefix = `${providerId}/`
-  const normalizedModelId = modelId.startsWith(prefix)
-    ? modelId.slice(prefix.length)
-    : modelId
-  return addDiscoveredModelToProviderConfig({
-    providerId,
-    modelId: normalizedModelId,
-    cwd: getProjectRoot(),
-  })
+export function buildDiscoveredModelEdit(option: KnownModelOption): ProviderEditIntent {
+  return { title: `Add ${option.providerModelId} to ${option.providerId} models`, patch: [], discoveredModel: { ...option, discovered: true } }
 }
 
 /** Prefix exactly once; provider-side IDs such as `anthropic/claude-*` retain their seller namespace. */
@@ -373,6 +430,7 @@ function routableModelId(providerId: string, modelId: string): string {
 
 export function getKnownModelOptions(): KnownModelOption[] {
   const loadedConfig = loadProviderConfigSync()
+  const cache = readModelDiscoveryCache(loadedConfig)
   const models: KnownModelOption[] = []
   const seen = new Set<string>()
   for (const [providerId, provider] of Object.entries(
@@ -417,7 +475,7 @@ export function getKnownModelOptions(): KnownModelOption[] {
     // Append cached discovered models not yet in config. Keep provider
     // identity separate from the model string: OpenRouter model IDs commonly
     // contain their own seller prefix (for example `anthropic/claude-*`).
-    for (const discovered of getCachedProviderModels(providerId)) {
+    for (const discovered of cache[providerId]?.models ?? []) {
       const model = routableModelId(providerId, discovered.id)
       if (seen.has(model)) continue
       seen.add(model)
@@ -432,7 +490,34 @@ export function getKnownModelOptions(): KnownModelOption[] {
       })
     }
   }
-  return models.sort((a, b) => a.model.localeCompare(b.model))
+  // Keep the plain route for the provider default. Add pinned variants only
+  // after registering plain IDs, since an actual model ID can contain '#'.
+  const explicitOptions = models.flatMap((option) => {
+    const provider = loadedConfig.config.providers[option.providerId]
+    if (provider.type !== 'openai-compatible') return []
+    const apis = new Set(provider.apis)
+    if (apis.size < 2) return []
+
+    const variants: KnownModelOption[] = []
+    for (const api of apis) {
+      const model = `${option.model}#${api}`
+      if (seen.has(model)) continue
+      seen.add(model)
+      variants.push({ ...option, model, api })
+    }
+    return variants
+  })
+  for (const routeId of Object.keys(loadedConfig.config.routes ?? {})) {
+    const model = `route:${routeId}`
+    const readiness = inspectOpenbuffRouteReadiness(model, loadedConfig)
+    const first = readiness.candidates.find(({ providerId }) => providerId)
+    if (!first?.providerId || !first.providerModel) continue
+    const count = readiness.candidates.filter(({ ready }) => ready).length
+    models.push({ model, providerId: first.providerId, providerModelId: first.providerModel, accountSummary: `${count}/${readiness.candidates.length} locally ready · ${readiness.candidates.map(({ account }) => account ?? 'default').join(', ')}` })
+  }
+  return models
+    .concat(explicitOptions)
+    .sort((a, b) => a.model.localeCompare(b.model))
 }
 
 /**
@@ -456,62 +541,32 @@ export function displayModelId(route: unknown): string | undefined {
  * hand-edited openbuff.json key with no surface to view or change it.
  */
 export function getFailoverModels(): string[] {
-  const config = getEditableConfig() as { failoverModels?: string[] }
+  const config = loadProviderConfigSync().config
   return Array.isArray(config.failoverModels)
     ? config.failoverModels.filter((m): m is string => typeof m === 'string')
     : []
 }
 
-/** Replace the failover chain; returns the config path written. */
-export function setFailoverModels(models: string[]): string {
-  const config = getEditableConfig() as { failoverModels?: string[] }
-  config.failoverModels = models
-  return writeMergedConfig(config)
-}
-
-/**
- * Live connection test for a configured provider: runs the same model
- * discovery call `/provider models <id> --refresh` uses. A cheap models-list
- * request proves the endpoint AND the API key work before the user relies on
- * them mid-session.
- */
+/** Local diagnostics without sending a credential, prompt or request. */
 export async function testProviderConnection(
   providerId: string,
-  signal?: AbortSignal,
+  _signal?: AbortSignal,
 ): Promise<{
   ok: boolean
   message: string
 }> {
-  const loadedConfig = loadProviderConfigSync()
-  const provider = loadedConfig.config.providers[providerId]
-  if (!provider) {
-    return { ok: false, message: `Provider '${providerId}' is not configured.` }
+  const loaded = loadProviderConfigSync()
+  const provider = loaded.config.providers[providerId]
+  if (!provider) return { ok: false, message: `Provider '${providerId}' is not effective.` }
+  if (provider.type === 'chatgpt-oauth') {
+    const ok = getChatGptOAuthStatus().connected
+    return { ok, message: `${providerId}: OAuth ${ok ? 'connected' : 'not connected'}; inference unverified.` }
   }
-  const discoveryConfig = getProviderDiscoveryConfig(providerId, provider)
-  if (!discoveryConfig) {
-    return {
-      ok: false,
-      message: `Provider '${providerId}' does not support live discovery; set its env key (${'apiKeyEnv' in provider && typeof provider.apiKeyEnv === 'string' ? provider.apiKeyEnv : 'its API key env'}).`,
-    }
-  }
-  try {
-    const result = await discoverProviderModels({
-      providerId,
-      loadedConfig,
-      fetch: globalThis.fetch as ModelDiscoveryFetch,
-      signal,
-    })
-    const count = Array.isArray(result.models) ? result.models.length : 0
-    return {
-      ok: true,
-      message: `✓ ${providerId}: connection OK, ${count} model${count === 1 ? '' : 's'} discoverable`,
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      message: `✗ ${providerId}: ${error instanceof Error ? error.message : String(error)}`,
-    }
-  }
+  const key = provider.apiKeyEnv
+  const ok = !key || Boolean(getSystemProcessEnv()[key])
+  const discovery = getProviderDiscoveryConfig(providerId, provider)
+  const cached = readModelDiscoveryCache(loaded)[providerId]
+  return { ok, message: `${providerId}: ${key ? `${key} ${ok ? 'present' : 'missing'}` : 'no default key configured'}; catalog ${!discovery ? 'unsupported' : !cached ? 'not cached' : cached.partial ? 'partial' : `${cached.models.length} cached`}; inference unverified.` }
 }
 
 export function getKnownModels(): string[] {
@@ -577,151 +632,133 @@ export function configureOpenbuffModelFromArgs(args: string): string {
     ].join('\n')
   }
 
-  const config = getEditableConfig()
-  const target = parts[1]
-  if (target === 'reasoning' || target === 'effort') {
-    const routeTarget = parts[2]
-    if (routeTarget === 'default') {
-      const effort = parseReasoningEffort(parts[3])
-      if (!effort)
-        throw new Error('Usage: /models set reasoning default <effort>')
-      setRouteReasoningEffort(config, { type: 'default' }, effort)
-    } else if (routeTarget === 'mode') {
-      const modeInput = parts[3]
-      const mode = (
-        modeInput === 'execute-plan' ? 'executePlan' : modeInput
-      ) as 'default' | 'plan' | 'executePlan'
-      const effort = parseReasoningEffort(parts[4])
-      if (
-        !mode ||
-        !['default', 'plan', 'executePlan'].includes(mode) ||
-        !effort
-      ) {
-        throw new Error(
-          'Usage: /models set reasoning mode <default|plan|execute-plan> <effort>',
-        )
-      }
-      setRouteReasoningEffort(config, { type: 'mode', mode }, effort)
-    } else if (routeTarget === 'agent') {
-      const agentId = parts[3]
-      const effort = parseReasoningEffort(parts[4])
-      if (!agentId || !effort) {
-        throw new Error(
-          'Usage: /models set reasoning agent <agent-id> <effort>',
-        )
-      }
-      setRouteReasoningEffort(config, { type: 'agent', agentId }, effort)
-    } else {
-      throw new Error(
-        'Usage: /models set reasoning default|mode|agent ... <effort>',
-      )
-    }
-  } else if (target === 'default') {
-    const model = parts[2]
-    if (!model)
-      throw new Error(
-        'Usage: /models set default <provider/model> [reasoningEffort]',
-      )
-    setRouteModel(
-      config,
-      { type: 'default' },
-      resolveModelChoice(model),
-      parseReasoningEffort(parts[3]),
-    )
-  } else if (target === 'mode') {
-    const modeInput = parts[2]
-    const mode = (modeInput === 'execute-plan' ? 'executePlan' : modeInput) as
-      | 'default'
-      | 'plan'
-      | 'executePlan'
-    const model = parts[3]
-    if (!mode || !['default', 'plan', 'executePlan'].includes(mode) || !model) {
-      throw new Error(
-        'Usage: /models set mode <default|plan|execute-plan> <provider/model> [reasoningEffort]',
-      )
-    }
-    setRouteModel(
-      config,
-      { type: 'mode', mode },
-      resolveModelChoice(model),
-      parseReasoningEffort(parts[4]),
-    )
-  } else if (target === 'agent') {
-    const agentId = parts[2]
-    const model = parts[3]
-    if (!agentId || !model) {
-      throw new Error(
-        'Usage: /models set agent <agent-id> <provider/model> [reasoningEffort]',
-      )
-    }
-    setRouteModel(
-      config,
-      { type: 'agent', agentId },
-      resolveModelChoice(model),
-      parseReasoningEffort(parts[4]),
-    )
+  const { intent, scope } = parseOpenbuffModelEdit(args)
+  if (!scope) return 'No configuration was written. Open /models to review a destination or pass --scope global|project|explicit.'
+  return describeProviderEditOutcome(runScopedProviderEdit(intent, scope))
+}
+
+export function parseOpenbuffModelEdit(args: string): { intent: ProviderEditIntent; scope?: ProviderConfigEditScope } {
+  const { parts, scope } = readProviderEditArgs(args)
+  const [, verb, ...rest] = parts
+  const reasoningOnly = verb === 'reasoning' || verb === 'effort'
+  const [route, ...values] = reasoningOnly ? rest : [verb, ...rest]
+  let target: ModelRouteTarget
+  if (route === 'default') {
+    target = { type: 'default' }
+  } else if (route === 'agent' && values[0]) {
+    target = { type: 'agent', agentId: values.shift()! }
+  } else if (route === 'mode') {
+    const input = values.shift()
+    const mode = input === 'execute-plan' ? 'executePlan' : input
+    if (mode !== 'default' && mode !== 'plan' && mode !== 'executePlan') throw new Error('Choose a mode: default, plan, or execute-plan.')
+    target = { type: 'mode', mode }
   } else {
-    throw new Error('Usage: /models set default|mode|agent|reasoning ...')
+    throw new Error('Usage: /models set [reasoning] default|mode|agent ...')
   }
-
-  const configPath = writeMergedConfig(config)
-  return [`Updated ${configPath}`, '', formatOpenbuffModelStatus()].join('\n')
+  if (parts[0] !== 'set' || !values.length || values.length > (reasoningOnly ? 1 : 2)) throw new Error('Usage: /models set [reasoning] default|mode|agent ...')
+  const model = reasoningOnly ? undefined : resolveModelChoice(values[0])
+  const effort = parseReasoningEffort(values[reasoningOnly ? 0 : 1])
+  const option = model ? getKnownModelOptions().find(({ model: id }) => id === model) : undefined
+  return { intent: buildRouteEdit(target, model, effort, option), scope }
 }
 
-export function setupOpenbuffProviderFromArgs(args: string): string {
-  const parts = args.trim().split(/\s+/).filter(Boolean)
-  const force = parts.includes('--force')
-  const presetId = parts.find((part) => !part.startsWith('--'))
+export type ProviderSetupDraft = {
+  title: string
+  providers: NonNullable<ProviderConfigFileInput['providers']>
+  models: string[]
+  recommendedModel?: string
+  credentialHints: string[]
+  warnings: string[]
+}
 
-  if (!presetId) {
-    return formatOpenbuffProviderStatus()
-  }
+export function buildPresetSetupDraft(presetId: string): ProviderSetupDraft {
+  if (!Object.hasOwn(OPENBUFF_PROVIDER_PRESETS, presetId)) throw new Error('Unknown provider preset. Open /setup to list presets.')
+  const preset = OPENBUFF_PROVIDER_PRESETS[presetId as ProviderPresetId]
+  const loaded = loadProviderConfigSync()
+  const providers = Object.fromEntries(Object.entries(preset.config.providers ?? {}).filter(([id, proposed]) => {
+    const current = loaded.config.providers[id]
+    if (current && current.type !== proposed.type) throw new Error(`Provider '${id}' already exists with a different protocol. Setup will not replace it.`)
+    return !current
+  }))
+  const effectiveProviders = Object.fromEntries(Object.entries(preset.config.providers ?? {}).map(([id, config]) => [id, loaded.config.providers[id] ?? config]))
+  return makeSetupDraft(preset.label, providers, effectiveProviders, displayModelId(preset.config.defaultModel))
+}
 
-  const preset =
-    OPENBUFF_PROVIDER_PRESETS[
-      presetId as keyof typeof OPENBUFF_PROVIDER_PRESETS
-    ]
-  if (!preset) {
-    return [
-      `Unknown Openbuff provider preset: ${presetId}`,
-      '',
-      'Available presets:',
-      ...Object.values(OPENBUFF_PROVIDER_PRESETS).map(
-        (candidate) => `- ${candidate.id}: ${candidate.label}`,
-      ),
-    ].join('\n')
-  }
-
-  const config = createProviderPresetConfig(presetId)
-  const configPath = writeProviderConfigFile({
-    cwd: getProjectRoot(),
-    config,
-    force,
+function makeSetupDraft(
+  title: string,
+  providers: ProviderSetupDraft['providers'],
+  options: ProviderSetupDraft['providers'],
+  recommendedModel?: string,
+): ProviderSetupDraft {
+  const models = [...new Set(Object.entries(options).flatMap(([id, provider]) => (Array.isArray(provider.models) ? provider.models : Object.keys(provider.models ?? {})).map((model) => routableModelId(id, model))))]
+  const env = getSystemProcessEnv()
+  const credentialHints = Object.entries(options).map(([id, provider]) => {
+    if (provider.type === 'chatgpt-oauth') return `${id}: ${getChatGptOAuthStatus().connected ? 'Connected to ChatGPT' : 'Connect to ChatGPT before routing'}`
+    const key = provider.apiKeyEnv
+    return `${id}: ${key ? `${key} ${env[key] ? 'present locally' : 'missing (set it outside Openbuff)'}` : 'no default key configured'}`
   })
-
-  return [
-    `Wrote ${configPath}`,
-    '',
-    `Preset: ${preset.label}`,
-    preset.description,
-    '',
-    preset.envHelp ? `Next: ${preset.envHelp}` : undefined,
-    'Then send a message, or run `/models` to inspect routing.',
-  ]
-    .filter(Boolean)
-    .join('\n')
+  const warnings = Object.entries(providers).map(([id, provider]) => {
+    if (provider.type === 'chatgpt-oauth') return `${id}: uses the ChatGPT subscription endpoint.`
+    const origin = new URL(provider.baseURL ?? 'https://api.anthropic.com').origin
+    return `${id}: ${provider.type} at ${origin}${provider.type === 'openai-compatible' && provider.apis ? ` (${provider.apis.join(', ')})` : ''}`
+  })
+  return { title, providers, models, recommendedModel: models.includes(recommendedModel ?? '') ? recommendedModel : undefined, credentialHints, warnings }
 }
 
-type CustomOpenbuffProviderType = 'openai-compatible' | 'anthropic-compatible'
+export function buildProviderSetupEdit(draft: ProviderSetupDraft, model?: string): ProviderEditIntent {
+  if (model && !draft.models.includes(model)) throw new Error('Choose a model from the setup list.')
+  const patch: Array<ProviderConfigPatch[number]> = Object.entries(draft.providers).map(([id, value]) => ({ op: 'set', path: ['providers', id], value }))
+  if (model) patch.push({ op: 'set', path: ['defaultModel'], value: model })
+  return {
+    title: `${draft.title} · ${model ? `set default → ${model}` : 'keep existing routes'}`,
+    patch,
+    models: model ? [model] : undefined,
+    warnings: [...draft.warnings, ...draft.credentialHints, ...(model ? ['Mode or agent overrides (and an explicit run model) still take precedence.'] : [])],
+  }
+}
 
-export function validateCustomOpenbuffProvider(provider: {
+export type CustomOpenbuffProvider = {
   id: string
-  type: CustomOpenbuffProviderType
   baseURL: string
   apiKeyEnv?: string
   models: string[]
-}): {
-  field: 'id' | 'baseURL' | 'apiKeyEnv' | 'models' | 'providerType'
+} & (
+  | {
+      type: 'openai-compatible'
+      apis?: OpenAICompatibleApi[]
+      defaultApi?: OpenAICompatibleApi
+    }
+  | { type: 'anthropic-compatible'; apis?: never; defaultApi?: never }
+)
+
+function customProviderConfig(
+  provider: CustomOpenbuffProvider,
+): ProviderConfigFileInput {
+  const apiKeyEnv = provider.apiKeyEnv?.trim()
+  const base = {
+    baseURL: provider.baseURL.trim(),
+    ...(apiKeyEnv ? { apiKeyEnv } : {}),
+    models: provider.models.map((model) => model.trim()).filter(Boolean),
+  }
+  return {
+    providers: {
+      [provider.id.trim()]:
+        provider.type === 'openai-compatible'
+          ? {
+              ...base,
+              type: provider.type,
+              ...(provider.apis ? { apis: provider.apis } : {}),
+              ...(provider.defaultApi ? { defaultApi: provider.defaultApi } : {}),
+            }
+          : { ...base, type: provider.type },
+    },
+  }
+}
+
+export function validateCustomOpenbuffProvider(
+  provider: CustomOpenbuffProvider,
+): {
+  field: 'id' | 'baseURL' | 'apiKeyEnv' | 'models' | 'providerType' | 'api'
   message: string
 } | null {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(provider.id.trim())) {
@@ -731,22 +768,16 @@ export function validateCustomOpenbuffProvider(provider: {
     }
   }
   try {
-    new URL(provider.baseURL.trim())
+    const url = new URL(provider.baseURL.trim())
+    if (url.username || url.password || url.search || url.hash) {
+      return { field: 'baseURL', message: 'Use a base URL without credentials, query parameters, or fragments.' }
+    }
   } catch {
     return { field: 'baseURL', message: 'Enter a valid provider base URL.' }
   }
-  const parsed = providerConfigFileSchema.safeParse({
-    providers: {
-      [provider.id.trim()]: {
-        type: provider.type,
-        baseURL: provider.baseURL.trim(),
-        ...(provider.apiKeyEnv?.trim()
-          ? { apiKeyEnv: provider.apiKeyEnv.trim() }
-          : {}),
-        models: provider.models.map((model) => model.trim()).filter(Boolean),
-      },
-    },
-  })
+  const parsed = providerConfigFileSchema.safeParse(
+    customProviderConfig(provider),
+  )
   if (parsed.success) return null
   const issue = parsed.error.issues[0]
   const pathField = issue.path[2]
@@ -758,7 +789,9 @@ export function validateCustomOpenbuffProvider(provider: {
           ? 'models'
           : pathField === 'type'
             ? 'providerType'
-            : 'baseURL',
+            : pathField === 'apis' || pathField === 'defaultApi'
+              ? 'api'
+              : 'baseURL',
     message: issue.message,
   }
 }
@@ -771,9 +804,9 @@ export function clearAgentRouteOverride(
   delete config.agentReasoningEfforts?.[agentId]
 }
 
-function parseCustomOpenbuffProviderType(
+export function parseCustomOpenbuffProviderType(
   value: string,
-): CustomOpenbuffProviderType | null {
+): CustomOpenbuffProvider['type'] | null {
   const normalized = value.trim().toLowerCase()
   if (
     normalized === '1' ||
@@ -793,57 +826,39 @@ function parseCustomOpenbuffProviderType(
   return null
 }
 
-export function addCustomOpenbuffProvider(provider: {
-  id: string
-  type: CustomOpenbuffProviderType
-  baseURL: string
-  apiKeyEnv?: string
-  models: string[]
-}): string {
-  const id = provider.id.trim()
-  const type = provider.type
-  const baseURL = provider.baseURL.trim()
-  const apiKeyEnv = provider.apiKeyEnv?.trim()
-  const models = provider.models.map((model) => model.trim()).filter(Boolean)
-
-  const validation = validateCustomOpenbuffProvider({
-    ...provider,
-    id,
-    baseURL,
-    apiKeyEnv,
-    models,
-  })
+export function buildCustomProviderSetupDraft(provider: CustomOpenbuffProvider): ProviderSetupDraft {
+  const validation = validateCustomOpenbuffProvider(provider)
   if (validation) throw new Error(validation.message)
-
-  const config: ProviderConfigFileInput = {
-    providers: {
-      [id]: {
-        type,
-        baseURL,
-        ...(apiKeyEnv ? { apiKeyEnv } : {}),
-        models,
-      },
-    },
+  const providers = customProviderConfig(provider).providers!
+  const draft = makeSetupDraft(`Custom provider ${provider.id.trim()}`, providers, providers)
+  if (loadProviderConfigSync().config.providers[provider.id.trim()]) {
+    draft.warnings.push(`Replaces '${provider.id.trim()}' if declared in the selected scope. Existing routes may be affected; use a different ID to keep both.`)
   }
-  const configPath = writeProviderConfigFile({
-    cwd: getProjectRoot(),
-    config,
-  })
+  return draft
+}
 
-  return [
-    `Wrote ${configPath}`,
-    '',
-    `Custom ${type} provider '${id}' added.`,
-    'Run `/models configure` to route a mode or agent to it.',
-  ].join('\n')
+export function parseOpenbuffSetupArgs(args: string): { preset: ProviderPresetId; scope?: ProviderConfigEditScope } {
+  const { parts, scope } = readProviderEditArgs(args)
+  if (parts.length !== 1 || !Object.hasOwn(OPENBUFF_PROVIDER_PRESETS, parts[0])) throw new Error('Choose a valid provider preset; open /setup to list options.')
+  return { preset: parts[0] as ProviderPresetId, scope }
 }
 
 export async function handleOpenbuffProviderCommand(args: string): Promise<{
   message: string
   connectCodex?: true
+  setup?: ReturnType<typeof parseOpenbuffSetupArgs>
+  edit?: { intent: ProviderEditIntent; scope?: ProviderConfigEditScope }
 }> {
-  const parts = args.trim().split(/\s+/).filter(Boolean)
+  const scoped = readProviderEditArgs(args.replace(/(?:^|\s)--(?:refresh|confirm)(?=\s|$)/g, ' '))
+  const { parts, scope } = scoped
   const [command, ...rest] = parts
+  const flags = args.trim().split(/\s+/).filter((token) => token === '--refresh' || token === '--confirm')
+  if (flags.length && (command !== 'models' || rest.length !== 1 || scope || new Set(flags).size !== flags.length || !flags.includes('--refresh'))) {
+    throw new Error('Use --refresh [--confirm] only when listing one provider catalog.')
+  }
+  const pending = (intent: ProviderEditIntent) => ({ message: '', edit: { intent, scope } })
+  const scopedActions = command === 'add' || command === 'wizard' || command === 'remove' || command === 'account' || command === 'route' || (command === 'models' && rest[1] === 'add')
+  if (scope && !scopedActions) throw new Error('--scope is only used for configuration edits.')
   if (!command || command === 'status' || command === 'info') {
     return { message: formatOpenbuffProviderStatus() }
   }
@@ -855,18 +870,53 @@ export async function handleOpenbuffProviderCommand(args: string): Promise<{
           'Run `/provider` (or `/setup`) to open the provider picker — the typed setup wizard was retired.',
       }
     }
-    return { message: setupOpenbuffProviderFromArgs(rest.join(' ')) }
+    return { message: '', setup: parseOpenbuffSetupArgs(rest.join(' ') + (scope ? ` --scope ${scope}` : '')) }
+  }
+
+  if (command === 'retry' && !rest.length) {
+    notifyProviderRoutingChanged()
+    return { message: 'Cleared session provider demotions. The next request can retry your configured routes.' }
   }
 
   if (command === 'remove') {
-    const providerId = rest[0]
-    if (!providerId) throw new Error('Usage: /provider remove <provider-id>')
-    const config = getEditableConfig()
-    const providers = { ...(config.providers ?? {}) }
-    delete providers[providerId]
-    config.providers = providers
-    const configPath = writeMergedConfig(config)
-    return { message: `Removed provider '${providerId}' from ${configPath}.` }
+    const [providerId] = rest
+    if (!providerId || rest.length !== 1) throw new Error('Usage: /provider remove <provider-id>')
+    if (getChatGptOAuthStatus().connected && loadProviderConfigSync().config.providers[providerId]?.type === 'chatgpt-oauth') {
+      // Removing a config entry does not remove subscription credentials.
+      return pending({ title: `Remove provider '${providerId}'`, patch: [{ op: 'unset', path: ['providers', providerId] }], warnings: ['ChatGPT will remain connected. Existing routes that use this provider may stop working.'] })
+    }
+    return pending({ title: `Remove provider '${providerId}'`, patch: [{ op: 'unset', path: ['providers', providerId] }], warnings: ['Existing routes that use this provider may stop working.'] })
+  }
+
+  if (command === 'account') {
+    const [action, provider, account, key, quotaGroup] = rest
+    if (action !== 'set' || !provider || !account || !key || rest.length > 5 || !/^[A-Z_][A-Z0-9_]*$/.test(key)) {
+      return { message: 'Usage: /provider account set <provider> <account> <API_KEY_ENV> [quota-group]. Enter the environment variable name, never the key.' }
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(account) || (quotaGroup && !/^[A-Za-z0-9_-]+$/.test(quotaGroup))) throw new Error('Use letters, numbers, underscores or dashes for account and quota-group labels.')
+    const loaded = loadProviderConfigSync()
+    const config = loaded.config.providers[provider]
+    if (!config || config.type === 'chatgpt-oauth') throw new Error('Choose an effective API provider, not an OAuth provider.')
+    return pending({ title: `Set account ${provider}/${account}`, providerOwner: provider, patch: [{ op: 'set', path: ['providers', provider, 'accounts', account], value: { apiKeyEnv: key, ...(quotaGroup ? { quotaGroup } : {}) } }], warnings: [`${key} is ${getSystemProcessEnv()[key] ? 'available' : 'missing'} locally. No key value is written.`, 'Changing an existing account replaces its credential reference.'] })
+  }
+
+  if (command === 'route') {
+    const [action, id, ...values] = rest
+    if (action !== 'set' || !id || !values.length) {
+      return { message: 'Usage: /provider route set <id> <provider/model[,api[,account]]> … (in order). Use ,,account for the default API. Then select route:<id> in /models.' }
+    }
+    if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error('Use letters, numbers, underscores or dashes for the route ID.')
+    const providers = Object.keys(loadProviderConfigSync().config.providers).sort((a, b) => b.length - a.length)
+    const candidates = values.map((value) => {
+      const [route, api, account, ...extra] = value.split(',')
+      const provider = providers.find((candidate) => route.startsWith(`${candidate}/`))
+      const model = provider ? route.slice(provider.length + 1) : ''
+      if (!provider || !model || extra.length || (api && api !== 'chat-completions' && api !== 'responses') || (account && !/^[A-Za-z0-9_-]+$/.test(account))) {
+        throw new Error('Enter each ordered candidate as provider/model[,api[,account]].')
+      }
+      return { provider, model, ...(api ? { api } : {}), ...(account ? { account } : {}) }
+    })
+    return pending({ title: `Set named route ${id}`, patch: [{ op: 'set', path: ['routes', id], value: { candidates } }], models: [`route:${id}`], warnings: candidates.map(({ provider, model, api, account }) => `${provider}/${model} · ${api ?? 'default API'} · ${account ?? 'default account'}`) })
   }
 
   if (command === 'connect' && (rest[0] === 'codex' || rest[0] === 'chatgpt')) {
@@ -881,6 +931,7 @@ export async function handleOpenbuffProviderCommand(args: string): Promise<{
     (rest[0] === 'codex' || rest[0] === 'chatgpt')
   ) {
     disconnectChatGptOAuth()
+    notifyProviderRoutingChanged()
     return { message: 'Disconnected Codex/ChatGPT subscription credentials.' }
   }
 
@@ -908,43 +959,54 @@ export async function handleOpenbuffProviderCommand(args: string): Promise<{
       // Strip provider prefix if user pasted a full routable ID like "ollama/llama3"
       // so we add "llama3" rather than "ollama/llama3" inside the provider models list.
       const prefix = `${providerId}/`
-      const modelId = rest[2]?.startsWith(prefix)
-        ? rest[2].slice(prefix.length)
-        : rest[2]
+      const input = rest[2]
+      const pastedRoute = input?.startsWith(prefix)
+      let modelId = pastedRoute ? input.slice(prefix.length) : input
+      if (modelId && pastedRoute && provider.type === 'openai-compatible') {
+        const api = provider.apis?.find((api) => input.endsWith(`#${api}`))
+        // An exact catalog match is a literal model ID, not a route selector.
+        if (
+          api &&
+          !getCachedProviderModels(providerId, loadedConfig).some(
+            ({ id }) => id === modelId,
+          )
+        ) {
+          const baseRoute = input.slice(0, -api.length - 1)
+          const alreadyConfigured = [input, baseRoute].some(
+            (model) =>
+              resolveConfiguredProviderModelMetadata({ model, loadedConfig })
+                ?.providerId === providerId,
+          )
+          // Don't replace a configured alias with an identity mapping.
+          if (alreadyConfigured) {
+            return { message: `Model route '${input}' is already configured.` }
+          }
+          modelId = baseRoute.slice(prefix.length)
+        }
+      }
       if (!modelId) {
         return {
           message: 'Usage: /provider models <provider-id> add <model-id>',
         }
       }
-      try {
-        const configPath = addDiscoveredModelToProviderConfig({
-          providerId,
-          modelId,
-          loadedConfig,
-          cwd: getProjectRoot(),
-        })
-        return {
-          message: [
-            `Added model '${modelId}' to provider '${providerId}'.`,
-            `Updated ${configPath}`,
-            '',
-            formatOpenbuffModelStatus(),
-          ].join('\n'),
-        }
-      } catch (error) {
-        return {
-          message: `Failed to add model: ${error instanceof Error ? error.message : String(error)}`,
-        }
-      }
+      if (rest.length !== 3) throw new Error('Usage: /provider models <provider-id> add <model-id>')
+      return pending(buildDiscoveredModelEdit({ providerId, providerModelId: modelId, model: routableModelId(providerId, modelId) }))
     }
 
-    const shouldRefresh = rest.includes('--refresh')
-    if (shouldRefresh) {
+    if (rest.length !== 1) throw new Error('Usage: /provider models <provider-id> [--refresh [--confirm]]')
+    if (flags.includes('--refresh')) {
       const discoveryConfig = getProviderDiscoveryConfig(providerId, provider)
       if (!discoveryConfig) {
         return {
           message: `Provider '${providerId}' does not support live model discovery. Add a 'discovery' field to its config in openbuff.json.`,
         }
+      }
+      const endpoint = new URL(discoveryConfig.endpoint ?? (provider.type === 'chatgpt-oauth' ? '' : provider.baseURL))
+      if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+        return { message: 'Catalog verification refused: use an endpoint without credentials, query parameters, or fragments.' }
+      }
+      if (!flags.includes('--confirm')) {
+        return { message: `Catalog request to ${endpoint.origin} only; it may send the provider's configured default credential. No prompt or project data is sent, and inference is not verified. Add --confirm to run it.` }
       }
       try {
         const result = await discoverProviderModels({
@@ -952,13 +1014,9 @@ export async function handleOpenbuffProviderCommand(args: string): Promise<{
           loadedConfig,
           fetch: globalThis.fetch as ModelDiscoveryFetch,
         })
-        return {
-          message: formatDiscoveredModels(providerId, result, loadedConfig),
-        }
-      } catch (error) {
-        return {
-          message: `Model discovery failed for '${providerId}': ${error instanceof Error ? error.message : String(error)}`,
-        }
+        return { message: `${formatDiscoveredModels(providerId, result, loadedConfig)}\nCatalog only (${result.partial ? 'partial' : 'complete'}); inference unverified.` }
+      } catch {
+        return { message: `Catalog request failed for '${providerId}'. Inference remains unverified.` }
       }
     }
 
@@ -991,8 +1049,46 @@ export async function handleOpenbuffProviderCommand(args: string): Promise<{
       '- /provider models <provider-id> [--refresh]',
       '- /provider models <provider-id> add <model-id>',
       '- /provider connect codex',
+      '- /provider account set <provider> <account> <API_KEY_ENV> [quota-group]',
+      '- /provider route set <id> <provider/model[,api[,account]]> …',
       '- /provider disconnect codex',
+      '- /provider retry',
     ].join('\n'),
+  }
+}
+
+export function inspectOpenbuffRouteReadiness(
+  model: string,
+  loadedConfig = loadProviderConfigSync(),
+  dependencies: { env?: NodeJS.ProcessEnv; oauthConnected?: () => boolean } = {},
+): { candidates: Array<{ ready: boolean; label: string; account?: string; providerId?: string; providerModel?: string }> } {
+  try {
+    const plan = resolveProviderRoutePlan({ model, loadedConfig })
+    const env = dependencies.env ?? getSystemProcessEnv()
+    return {
+      candidates: plan.candidates.map((candidate, index) => {
+        const args = { model: candidate.model, target: candidate.target, loadedConfig }
+        const metadata = resolveConfiguredProviderModelMetadata(args)
+        const account = candidate.target?.account
+        const label = `${index + 1}. ${candidate.model}${account ? ` (${account})` : ''}`
+        if (!metadata) return { ready: false, label: `${label}: unmapped or denied`, account }
+        const info = { account, providerId: metadata.providerId, providerModel: metadata.providerModel }
+        if (metadata.provider.type === 'chatgpt-oauth') {
+          const ready = (dependencies.oauthConnected ?? (() => getChatGptOAuthStatus().connected))()
+          return { ...info, ready, label: `${label}: Codex/ChatGPT ${ready ? 'connected' : 'not connected'}` }
+        }
+        try {
+          const ready = Boolean(resolveConfiguredProviderModel({ ...args, env }))
+          return { ...info, ready, label: `${label}: ${ready ? 'locally ready' : 'unavailable'}` }
+        } catch {
+          const configured = account && 'accounts' in metadata.provider ? metadata.provider.accounts?.[account] : undefined
+          const key = configured ? configured.apiKeyEnv : metadata.provider.apiKeyEnv
+          return { ...info, ready: false, label: `${label}: ${key ? `${key} missing` : 'credential unavailable'}` }
+        }
+      }),
+    }
+  } catch {
+    return { candidates: [] }
   }
 }
 
@@ -1001,11 +1097,11 @@ export function getOpenbuffProviderReadiness(params: {
   agentMode: AgentMode
   /** An explicit run primary must be checked instead of the configured default route. */
   model?: string
-}): { ok: true } | { ok: false; message: string } {
-  const loadedConfig = loadProviderConfigSync()
+}, dependencies: { load?: typeof loadProviderConfigSync; env?: NodeJS.ProcessEnv; oauthConnected?: () => boolean } = {}): { ok: true } | { ok: false; message: string } {
+  const loadedConfig = (dependencies.load ?? loadProviderConfigSync)({ env: dependencies.env })
   if (loadedConfig.diagnostics?.length) {
     const details = loadedConfig.diagnostics
-      .map(({ filePath, message }) => `- ${filePath}: ${message}`)
+      .map(({ filePath }) => `- ${filePath}`)
       .join('\n')
     return {
       ok: false,
@@ -1026,39 +1122,14 @@ export function getOpenbuffProviderReadiness(params: {
   const agentId = asAgentId(params.agent, params.agentMode)
   const fallbackModel = asAgentModel(params.agent)
 
-  try {
-    const requestedModel =
-      params.model ??
-      resolveConfiguredAgentModel({
-        agentId,
-        model: fallbackModel,
-        loadedConfig,
-      })
-    const resolvedProvider = resolveConfiguredProviderModel({
-      model: requestedModel,
-      loadedConfig,
-    })
-    if (!resolvedProvider) {
-      return {
-        ok: false,
-        message: `Openbuff could not route ${agentId} to model '${requestedModel}'. Run /models and add the model to openbuff.json.`,
-      }
-    }
-    if (
-      resolvedProvider.provider.type === 'chatgpt-oauth' &&
-      !getChatGptOAuthStatus().connected
-    ) {
-      return {
-        ok: false,
-        message: `Openbuff routed ${agentId} to '${requestedModel}', but Codex/ChatGPT is not connected. Run /provider connect codex.`,
-      }
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      message: error instanceof Error ? error.message : String(error),
-    }
+  const requestedModel = params.model ?? resolveConfiguredAgentModel({ agentId, model: fallbackModel, loadedConfig })
+  const { candidates } = inspectOpenbuffRouteReadiness(requestedModel, loadedConfig, dependencies)
+  // A credential failure on a mapped primary can fall back. A route that
+  // was never mapped or was withheld by configuration is not an eligible
+  // explicit selection just because an unrelated legacy backup is present.
+  if (candidates[0]?.providerId && candidates.some(({ ready }) => ready)) return { ok: true }
+  if (!candidates[0]?.providerId) {
+    return { ok: false, message: `Openbuff could not route ${agentId} to model '${requestedModel}': unmapped or denied. Open /models to choose an eligible route.` }
   }
-
-  return { ok: true }
+  return { ok: false, message: `No eligible model candidate is locally ready for ${agentId}.\n${candidates.map(({ label }) => label).join('\n')}\nOpen /setup or /models to update credentials or routing.` }
 }

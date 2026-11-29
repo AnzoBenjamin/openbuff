@@ -510,7 +510,9 @@ describe('printModeToSessionUpdates', () => {
         sessionUpdate: 'tool_call_update',
         toolCallId: 't1',
         status: 'completed',
-        content: [{ type: 'text', text: '{"files":["a.ts"]}' }],
+        content: [
+          { type: 'content', content: { type: 'text', text: '{"files":["a.ts"]}' } },
+        ],
       },
     ])
   })
@@ -549,7 +551,9 @@ describe('printModeToSessionUpdates', () => {
         sessionUpdate: 'tool_call_update',
         toolCallId: 't1',
         status: 'failed',
-        content: [{ type: 'text', text: '{"errorMessage":"boom"}' }],
+        content: [
+          { type: 'content', content: { type: 'text', text: '{"errorMessage":"boom"}' } },
+        ],
       },
     ])
   })
@@ -647,9 +651,9 @@ describe('printModeToSessionUpdates', () => {
     )
     expect(updates).toHaveLength(1)
     const payload = updates[0] as {
-      content?: Array<{ type: string; text: string }>
+      content?: Array<{ type: string; content: { type: string; text: string } }>
     }
-    const text = payload.content?.[0]?.text ?? ''
+    const text = payload.content?.[0]?.content.text ?? ''
     expect(text.endsWith('\n[truncated]')).toBe(true)
     expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(
       64 * 1024 + Buffer.byteLength('\n[truncated]') + 2,
@@ -834,7 +838,6 @@ describe('printModeToSessionUpdates', () => {
         state: 'running',
         sequence: 0,
       },
-      { type: 'provider_status', status: 'retrying' },
       { type: 'phase', phase: 'planning' },
       {
         type: 'context_request_trim',
@@ -866,6 +869,13 @@ describe('printModeToSessionUpdates', () => {
       },
       { type: 'download', version: '1.2.3', status: 'complete' },
     ]
+    const providerEvents: PrintModeEvent[] = [
+      { type: 'provider_status', status: 'retrying', apiKeyEnv: 'PRIVATE_KEY_NAME' },
+      { type: 'usage', runId: 'r1', complete: false },
+    ]
+    for (const event of providerEvents) {
+      expect(printModeToSessionUpdates(event, makeCtx({ eventsMode: 'full' }))).toEqual([])
+    }
     for (const event of events) {
       expect(printModeToSessionUpdates(event, makeCtx())).toEqual([])
       expect(
@@ -933,9 +943,9 @@ describe('printModeToSessionUpdates', () => {
       makeCtx(),
     )
     const payload = updates[0] as {
-      content?: Array<{ type: string; text?: string }>
+      content?: Array<{ type: string; content?: { type: string; text?: string } }>
     }
-    const textBlock = payload.content?.find((block) => block.type === 'text')
+    const textBlock = payload.content?.find((block) => block.type === 'content')?.content
     expect(typeof textBlock?.text).toBe('string')
     // Each text block line stays JSON.parse-able for downstream consumers.
     const parsed = JSON.parse(textBlock!.text!) as {
@@ -949,8 +959,8 @@ describe('printModeToSessionUpdates', () => {
     expect(textBlock!.text!).not.toContain('sk-live-echo-secret')
     // The separate diff block is still the sensitive placeholder.
     expect(payload.content).toContainEqual({
-      type: 'text',
-      text: '[sensitive file changed: .env]',
+      type: 'content',
+      content: { type: 'text', text: '[sensitive file changed: .env]' },
     })
   })
 
@@ -971,12 +981,12 @@ describe('printModeToSessionUpdates', () => {
     const payload = updates[0] as {
       content?: Array<{
         type: string
-        text?: string
+        content?: { type: string; text?: string }
         path?: string
         newText?: string
       }>
     }
-    const textBlock = payload.content?.find((block) => block.type === 'text')
+    const textBlock = payload.content?.find((block) => block.type === 'content')?.content
     const parsed = JSON.parse(textBlock!.text!) as {
       actions: Array<Record<string, unknown>>
     }

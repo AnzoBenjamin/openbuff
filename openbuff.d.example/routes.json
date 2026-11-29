@@ -1,4 +1,20 @@
 {
+  "routes": {
+    "example-gpt-5-5": {
+      "candidates": [
+        { "provider": "openai", "model": "gpt-5.5", "api": "responses", "account": "primary" },
+        { "provider": "openai", "model": "gpt-5.5", "api": "responses", "account": "secondary" },
+        { "provider": "pioneer", "model": "gpt-5.5", "account": "gateway" }
+      ]
+    },
+    "example-go-kimi-k3": {
+      "candidates": [
+        { "provider": "opencode-go-current", "model": "kimi-k3", "api": "responses", "account": "subscription" },
+        { "provider": "opencode-go-current", "model": "kimi-k3", "api": "chat-completions", "account": "subscription" },
+        { "provider": "opencode-go-anthropic", "model": "kimi-k3", "account": "subscription" }
+      ]
+    }
+  },
   "defaultModel": "agentrouter/gpt-5.5",
   "visionModel": "agentrouter/gpt-5.5",
   "visionReasoningEffort": "high",

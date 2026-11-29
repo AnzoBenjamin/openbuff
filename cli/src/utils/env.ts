@@ -75,6 +75,7 @@ export const getCliEnv = (): CliEnv => ({
   CODEBUFF_RG_PATH: process.env.CODEBUFF_RG_PATH,
   CODEBUFF_SCROLL_MULTIPLIER: process.env.CODEBUFF_SCROLL_MULTIPLIER,
   CODEBUFF_PERF_TEST: process.env.CODEBUFF_PERF_TEST,
+  XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
   OPENBUFF_CONFIG_DIR: process.env.OPENBUFF_CONFIG_DIR,
   OPENBUFF_MEMORY_AUTHORITY: process.env.OPENBUFF_MEMORY_AUTHORITY,
   // Optional cap on the missing-output retry loop (maxMissingOutputRetries).

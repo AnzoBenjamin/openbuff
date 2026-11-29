@@ -28,7 +28,7 @@ const CAPABILITY_TOKEN_RE = /cap\.v[34]\.[A-Za-z0-9._-]+/g
  * still sees WHICH variable leaked without seeing its value.
  */
 const ENV_KEY_PAIR_RE =
-  /(OPENROUTER_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)=\S+/g
+  /(OPENROUTER_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENCODE_API_KEY|OPENCODE_GO_API_KEY)=\S+/g
 
 /**
  * Bare provider secrets by value shape. Ordered most-specific first so
@@ -43,6 +43,17 @@ const PROVIDER_SECRET_RE =
  * redaction runs before the bare-secret pass so the `KEY=` prefix is kept even
  * when the value itself is a recognizable `sk-` secret.
  */
+function omitToken(match: string): string {
+  return '*'.repeat(match.length)
+}
+
+/** Length-preserving wire redaction before a captured output cursor is cut. */
+export function maskOutboundForPaging(text: string): string {
+  return text.replace(CAPABILITY_TOKEN_RE, omitToken)
+    .replace(ENV_KEY_PAIR_RE, (match: string, key: string) => `${key}=${omitToken(match.slice(key.length + 1))}`)
+    .replace(PROVIDER_SECRET_RE, omitToken)
+}
+
 export function sanitizeOutbound(text: string): string {
   if (text.length === 0) return text
   return text

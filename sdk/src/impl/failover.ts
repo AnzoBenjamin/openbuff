@@ -113,7 +113,76 @@ export function isFailoverEligibleError(error: unknown): boolean {
   return FAILOVER_ELIGIBLE_STATUS_CODES.has(statusCode)
 }
 
-/** Auth statuses that mark a route degraded for the rest of the session. */
+export type ProviderFailure =
+  | 'terminal'
+  | 'authentication'
+  | 'unavailable'
+  | 'model-not-found'
+  | 'quota'
+  | 'rate-limit'
+  | 'transport'
+  | 'legacy-failover'
+  | 'retry-only'
+
+const authenticationCodes = new Set([
+  'authentication_error', 'invalid_api_key', 'invalid_token', 'expired_token',
+  'token_expired', 'unauthenticated', 'invalid_authentication',
+])
+const quotaCodes = new Set([
+  'insufficient_quota', 'quota_exceeded', 'billing_hard_limit_reached',
+  'billing_not_active', 'credit_balance_too_low',
+])
+const modelCodes = new Set(['model_not_found', 'model_not_available', 'unknown_model'])
+const validationCodes = new Set([
+  'invalid_request_error', 'validation_error', 'invalid_argument',
+  'permission_denied', 'authorization_error', 'access_denied',
+])
+const transportCodes = new Set([
+  'ECONNRESET', 'ETIMEDOUT', 'ECONNREFUSED', 'ECONNABORTED', 'ENETUNREACH',
+  'EAI_AGAIN', 'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'EPIPE', 'ENOTFOUND', 'ENETDOWN',
+])
+
+/** Named opt-in switches only for positive route/account signals and common transients. */
+export function classifyNamedProviderFailure(error: unknown): ProviderFailure {
+  if (isProviderAbortError(error) || normalizeProviderContentPolicyError(error))
+    return 'terminal'
+  const records = [...providerErrorChain(error)]
+  for (const record of [...records]) {
+    if (typeof record.responseBody !== 'string' || record.responseBody.length > 65_536)
+      continue
+    try { records.push(...providerErrorChain(JSON.parse(record.responseBody))) } catch { /* non-JSON */ }
+  }
+  const codes = new Set(records.flatMap(({ code, type }) =>
+    [code, type].filter((value): value is string => typeof value === 'string').map((value) => value.toLowerCase()),
+  ))
+  const has = (members: Set<string>) => [...codes].some((code) => members.has(code))
+  if (codes.has('provider_configuration') || codes.has('provider_route_excluded') ||
+      codes.has('request_spend_refused') || codes.has('provider_finish_error')) return 'terminal'
+  if (codes.has('provider_candidate_unavailable')) return 'unavailable'
+  const status = getErrorStatusCode(error)
+  if ((status === undefined || status === 400 || status === 404) && has(modelCodes))
+    return 'model-not-found'
+  if ((status === undefined || status === 402 || status === 403 || status === 429) && has(quotaCodes))
+    return 'quota'
+  if ((status === undefined || status === 401 || status === 403) && has(authenticationCodes))
+    return 'authentication'
+  if (has(validationCodes)) return 'terminal'
+  if (status === 401) return 'authentication'
+  if (status === 429) return 'rate-limit'
+  if (status === 408) return 'transport'
+  if (isFailoverEligibleError(error) && status !== 403) return 'legacy-failover'
+  if (status !== undefined) return 'terminal'
+  if (records.some((record) =>
+    record.code === 'provider_attempt_timeout' || record.name === 'TimeoutError' ||
+    (typeof record.code === 'string' && transportCodes.has(record.code.toUpperCase())) ||
+    (typeof record.message === 'string' &&
+      /^(?:fetch failed|network error|the socket connection was closed unexpectedly|unable to connect)/i.test(record.message)),
+  )) return 'transport'
+  return 'terminal'
+}
+
+/** Auth statuses that mark a legacy route degraded for the rest of the session. */
 export const ROUTE_DEGRADING_STATUS_CODES: ReadonlySet<number> = new Set([
   401, 403,
 ])
@@ -135,6 +204,8 @@ export type DegradedRoute = Readonly<{
 export type RouteHealthRegistry = {
   markDegraded(route: Omit<DegradedRoute, 'markedAtMs'>): void
   get(model: string): DegradedRoute | undefined
+  markCooldown?(quotaKey: string, untilMs: number): void
+  getCooldown?(quotaKey: string): number | undefined
   clear(): void
 }
 
@@ -142,12 +213,24 @@ export function createRouteHealthRegistry(
   now: () => number = Date.now,
 ): RouteHealthRegistry {
   const degraded = new Map<string, DegradedRoute>()
+  const cooldowns = new Map<string, number>()
   return {
     markDegraded(route) {
       degraded.set(route.model, Object.freeze({ ...route, markedAtMs: now() }))
     },
     get: (model) => degraded.get(model),
-    clear: () => degraded.clear(),
+    markCooldown(key, until) {
+      if (!Number.isFinite(until) || until <= now()) return
+      if (!cooldowns.has(key) && cooldowns.size >= 1024) cooldowns.delete(cooldowns.keys().next().value!)
+      cooldowns.set(key, Math.max(cooldowns.get(key) ?? 0, until))
+    },
+    getCooldown(key) {
+      const until = cooldowns.get(key)
+      if (until !== undefined && until > now()) return until
+      cooldowns.delete(key)
+      return undefined
+    },
+    clear() { degraded.clear(); cooldowns.clear() },
   }
 }
 
@@ -189,6 +272,8 @@ export function getScopedSessionRouteHealth(params: {
     return {
       markDegraded: (route) => forModel(route.model).markDegraded(route),
       get: (model) => forModel(model).get(model),
+      markCooldown: (quota, until) => forModel(quota).markCooldown?.(quota, until),
+      getCooldown: quota => forModel(quota).getCooldown?.(quota),
       clear: () => {
         for (const health of visited) health.clear()
       },
@@ -198,9 +283,12 @@ export function getScopedSessionRouteHealth(params: {
     'OPENBUFF_CHATGPT_OAUTH_TOKEN',
     'CODEBUFF_CHATGPT_OAUTH_TOKEN',
   ])
-  for (const provider of Object.values(params.loadedConfig.config.providers))
-    if ('apiKeyEnv' in provider && provider.apiKeyEnv)
-      names.add(provider.apiKeyEnv)
+  for (const provider of Object.values(params.loadedConfig.config.providers)) {
+    if ('apiKeyEnv' in provider && provider.apiKeyEnv) names.add(provider.apiKeyEnv)
+    if ('accounts' in provider) for (const account of Object.values(provider.accounts ?? {})) {
+      if (account.apiKeyEnv) names.add(account.apiKeyEnv)
+    }
+  }
   const key = createHmac('sha256', routeScopeKey)
     .update(
       JSON.stringify([

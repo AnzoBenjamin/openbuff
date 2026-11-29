@@ -11,6 +11,7 @@ import type {
   ToolContentBlock,
   PlanArtifactMetadata,
 } from '../types/chat'
+import { LIVE_RENDER_UI_COMMIT } from '../types/chat'
 
 /**
  * Extracts the base agent name from a potentially scoped/versioned agent type string.
@@ -2074,6 +2075,7 @@ export const transformAskUserBlocks = (
 export interface UpdateToolBlockOptions {
   toolCallId: string
   toolOutput: unknown[]
+  browserEvidence?: Extract<ContentBlock, { type: 'tool' }>['browserEvidence']
 }
 
 const getFirstToolOutputValue = (toolOutput: unknown[]): unknown => {
@@ -2279,6 +2281,8 @@ export const updateToolBlockWithOutput = (
         ...block,
         output: formatToolOutput(block.toolName, displayToolOutput),
         outputRaw: displayToolOutput,
+        ...(options.browserEvidence ? { browserEvidence: options.browserEvidence } : {}),
+        ...(block[LIVE_RENDER_UI_COMMIT] && { [LIVE_RENDER_UI_COMMIT]: undefined }),
         // Wire BACKGROUND shell jobId so live job_update events can correlate.
         // Only set when the result is a successful BACKGROUND launch; do not
         // clear an existing backgroundJobId from spawn_agents agent wiring.

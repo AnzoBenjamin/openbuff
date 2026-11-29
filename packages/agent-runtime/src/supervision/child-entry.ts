@@ -942,6 +942,21 @@ async function runChildWithDeps(
       ...bridgedDeps,
       ...buildLocalChildDeps(),
       ...(journal ? { journalWriter: journal } : {}),
+      ...(request.rpcResolveRunOutcome === true
+        ? {
+            resolveRunOutcome: (input: Parameters<NonNullable<import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['resolveRunOutcome']>>[0]) =>
+              client.call('resolveRunOutcome', input),
+          }
+        : {}),
+      ...(request.rpcAgentMailbox === true
+        ? { agentMailbox: (mail: import('@codebuff/common/types/agent-coordination').AgentMailboxRequest) => {
+            // The parent bridge supplies the authenticated actor lifetime.
+            return client.call('agentMailbox', mail.op === 'tool' || mail.op === 'await-owned' ? { ...mail, signal: undefined } : mail)
+          } }
+        : {}),
+      ...(request.rpcRunSteering === true
+        ? { receiveRunSteering: (message: Parameters<import('@codebuff/common/types/contracts/agent-runtime').ReceiveRunSteering>[0]) => client.call('receiveRunSteering', message) }
+        : {}),
       detachedAgentUnavailable: true as const,
       agentState: childState,
       agentType: request.agentType,

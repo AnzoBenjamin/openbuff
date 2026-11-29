@@ -49,6 +49,14 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {}
 }
 
+function recordedAssistantText(payload: Record<string, unknown>): string | undefined {
+  // The runtime writes fullResponse. Retain older journal spellings as
+  // fallbacks, and don't turn a tool-only step into an empty text event.
+  return [payload.fullResponse, payload.text, payload.message].find(
+    (value): value is string => typeof value === 'string' && value.trim().length > 0,
+  )
+}
+
 /**
  * Map one journaled event to the `PrintModeEvent` the replay stream emits for
  * it, or `null` when the event is structural (an `llm_request`, `spawn`, or
@@ -84,13 +92,8 @@ function journalEventToPrintModeEvent(
       return { type: 'tool_result', toolCallId, toolName, output }
     }
     case 'llm_response': {
-      const text =
-        typeof payload.text === 'string'
-          ? payload.text
-          : typeof payload.message === 'string'
-            ? payload.message
-            : ''
-      return { type: 'text', text }
+      const text = recordedAssistantText(payload)
+      return text === undefined ? null : { type: 'text', text }
     }
     case 'error': {
       const message =
@@ -121,7 +124,7 @@ function formatHumanTrace(
     const payload = asRecord(event.payload)
     const evidence =
       event.eventType === 'llm_response'
-        ? (payload.text ?? payload.message ?? event.payload)
+        ? (recordedAssistantText(payload) ?? event.payload)
         : event.payload
     lines.push(formatBoundedEvidence(evidence), '')
   }

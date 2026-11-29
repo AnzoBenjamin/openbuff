@@ -8,11 +8,15 @@ import { ProjectPickerScreen } from './components/project-picker-screen'
 import { TerminalLink } from './components/terminal-link'
 import { useTerminalFocus } from './hooks/use-terminal-focus'
 import { useTheme } from './hooks/use-theme'
-import { getProjectRoot, startNewChat } from './project-files'
+import { getCurrentChatId, getProjectRoot, startNewChat } from './project-files'
+import { worktreeScope } from '@openbuff/sdk'
+import { workspaceNavigation, type WorkspaceDraftTarget } from './utils/workspace-navigation'
 import { useOutputReaderStore } from './state/output-reader-store'
 import { useChatHistoryStore } from './state/chat-history-store'
 import { useChatStore } from './state/chat-store'
+import { usePermissionsStore } from './state/permissions-store'
 import type { TopBannerType } from './types/store'
+import { getAttachTarget } from './utils/codebuff-client'
 import { findGitRoot } from './utils/git'
 import { createLaunchIntent, type LaunchIntent } from './utils/launch-intent'
 import { openFileAtPath } from './utils/open-file'
@@ -164,9 +168,14 @@ export const App = ({
 
   // State to track which chat to resume (set when user selects from history)
   const [resumeChatId, setResumeChatId] = useState<string | null>(null)
+  const [workspaceRestore, setWorkspaceRestore] = useState<WorkspaceDraftTarget>()
+  const [workspaceNavigationEpoch, bumpWorkspaceNavigationEpoch] = useState(0)
 
   const handleResumeChat = useCallback(
     (chatId: string) => {
+      if (getAttachTarget()) { closeChatHistory(); return }
+      try { setWorkspaceRestore({ chatId, scope: worktreeScope(getProjectRoot()) }) }
+      catch { setWorkspaceRestore(undefined) }
       intent.discard()
       setContinuation({ enabled: false, id: undefined })
       closeChatHistory()
@@ -177,7 +186,25 @@ export const App = ({
     [closeChatHistory, resetChatStore, intent],
   )
 
+  const handleWorkspaceResume = useCallback((target: WorkspaceDraftTarget) => {
+    try { if (worktreeScope(getProjectRoot()) !== target.scope) return false }
+    catch { return false }
+    const state = useChatStore.getState()
+    const current = getCurrentChatId()
+    if (getAttachTarget() || current === target.chatId || state.isChainInProgress ||
+        state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen) return false
+    if (!workspaceNavigation.saveDraft({ scope: target.scope, chatId: current }, {
+      input: { text: state.inputValue, cursorPosition: state.cursorPosition, lastEditDueToNav: state.lastEditDueToNav },
+      attachments: state.pendingAttachments,
+    })) return false
+    handleResumeChat(target.chatId)
+    setWorkspaceRestore(target)
+    bumpWorkspaceNavigationEpoch((value) => value + 1)
+    return true
+  }, [handleResumeChat])
+
   const handleNewChat = useCallback(() => {
+    setWorkspaceRestore(undefined)
     intent.discard()
     setContinuation({ enabled: false, id: undefined })
     closeChatHistory()
@@ -239,7 +266,7 @@ export const App = ({
   }
 
   // Use key to force remount when resuming a different chat from history
-  const chatKey = resumeChatId ?? 'current'
+  const chatKey = workspaceNavigationEpoch ? `${resumeChatId ?? 'current'}:${workspaceNavigationEpoch}` : resumeChatId ?? 'current'
 
   return (
     <AuthedSurface
@@ -247,6 +274,7 @@ export const App = ({
       headerContent={headerContent}
       initialPrompt={intent.peekPrompt()}
       claimInitialPrompt={intent.claimPrompt}
+      startupIntent={intent}
       agentId={agentId}
       fileTree={fileTree}
       fileInventoryState={fileInventoryState}
@@ -259,6 +287,8 @@ export const App = ({
       onSwitchToGitRoot={handleSwitchToGitRoot}
       showChatHistory={showChatHistory}
       onSelectChat={handleResumeChat}
+      onWorkspaceResume={handleWorkspaceResume}
+      workspaceRestore={workspaceRestore}
       onCancelChatHistory={closeChatHistory}
       onNewChat={handleNewChat}
     />
@@ -270,6 +300,7 @@ interface AuthedSurfaceProps {
   headerContent: React.ReactNode
   initialPrompt: string | null
   claimInitialPrompt?: (prompt: string) => boolean
+  startupIntent: Pick<LaunchIntent, 'claimRecentChat' | 'claimWorkspaceLanding'>
   agentId?: string
   fileTree: FileTreeNode[]
   fileInventoryState?: 'loading' | 'loaded' | 'unavailable'
@@ -282,6 +313,8 @@ interface AuthedSurfaceProps {
   onSwitchToGitRoot: () => void
   showChatHistory: boolean
   onSelectChat: (chatId: string) => void
+  onWorkspaceResume: (target: WorkspaceDraftTarget) => boolean
+  workspaceRestore?: WorkspaceDraftTarget
   onCancelChatHistory: () => void
   onNewChat: () => void
 }
@@ -291,6 +324,7 @@ const AuthedSurface = ({
   headerContent,
   initialPrompt,
   claimInitialPrompt,
+  startupIntent,
   agentId,
   fileTree,
   fileInventoryState,
@@ -303,6 +337,8 @@ const AuthedSurface = ({
   onSwitchToGitRoot,
   showChatHistory,
   onSelectChat,
+  onWorkspaceResume,
+  workspaceRestore,
   onCancelChatHistory,
   onNewChat,
 }: AuthedSurfaceProps) => {
@@ -323,6 +359,7 @@ const AuthedSurface = ({
       headerContent={headerContent}
       initialPrompt={initialPrompt}
       claimInitialPrompt={claimInitialPrompt}
+      startupIntent={startupIntent}
       agentId={agentId}
       fileTree={fileTree}
       fileInventoryState={fileInventoryState}
@@ -333,6 +370,8 @@ const AuthedSurface = ({
       initialMode={initialMode}
       gitRoot={gitRoot}
       onSwitchToGitRoot={onSwitchToGitRoot}
+      onWorkspaceResume={onWorkspaceResume}
+      workspaceRestore={workspaceRestore}
     />
   )
 }

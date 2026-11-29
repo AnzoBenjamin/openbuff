@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { chmodSync, mkdtempSync, rmSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -21,7 +22,7 @@ import type { AcpPromptHandler } from '../services/acp/acp-agent'
 
 import type { ClientBackend } from '../client/backend'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
-import type { SessionUpdate } from '@agentclientprotocol/sdk'
+import type { Agent, SessionUpdate } from '@agentclientprotocol/sdk'
 import type { RunState } from '../run-state'
 import type { AgentOutput } from '@codebuff/common/types/session-state'
 
@@ -37,9 +38,10 @@ async function waitFor(
 }
 
 /** Builds an in-memory duplex ACP stream pair linking backend<->agent. */
-function inMemoryAcpPair(): {
-  backend: AcpRemoteBackend
-} {
+function inMemoryAcpPair(
+  overrides?: (connection: AgentSideConnection) => Partial<Agent>,
+  timeoutMs?: number,
+) {
   const clientToAgent = new PassThrough()
   const agentToClient = new PassThrough()
   const agentStream = ndJsonStream(
@@ -126,21 +128,166 @@ function inMemoryAcpPair(): {
         return { stopReason: 'end_turn' }
       },
       cancel: async () => {},
+      ...overrides?.(conn),
     }),
     agentStream,
   )
-  const backend = new AcpRemoteBackend({ kind: 'stream', stream: clientStream })
-  return { backend }
+  const backend = new AcpRemoteBackend({ kind: 'stream', stream: clientStream, timeoutMs })
+  return {
+    backend,
+    disconnect() {
+      clientToAgent.destroy()
+      agentToClient.destroy()
+    },
+  }
 }
 
 describe('AcpRemoteBackend (in-memory ACP roundtrip)', () => {
+  for (const stage of ['initialize', 'newSession', 'loadSession'] as const) {
+    test(`bounds a stalled ${stage} and never publishes late session state`, async () => {
+      const entered = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const block = async () => { entered.resolve(); await resume.promise }
+      const { backend, disconnect } = inMemoryAcpPair(() => ({
+        ...(stage === 'initialize' ? { initialize: async () => { await block(); return { protocolVersion: 1 } } } : {}),
+        ...(stage === 'newSession' ? { newSession: async () => { await block(); return { sessionId: 'late' } } } : {}),
+        ...(stage === 'loadSession' ? { loadSession: async () => { await block(); return {} } } : {}),
+      }), 150)
+      try {
+        const setup = stage === 'loadSession' ? backend.attach('saved') : backend.prepareSession()
+        const rejected = expect(setup).rejects.toThrow(/timed out.*session setup/i)
+        await entered.promise
+        await rejected
+        resume.resolve()
+        expect(backend.currentSessionId).toBe(stage === 'loadSession' ? 'saved' : undefined)
+        await backend.close()
+      } finally {
+        resume.resolve()
+        disconnect()
+      }
+    })
+  }
+
+  test('holds one run slot from setup through finish without crossing sinks or sending stale cancellation', async () => {
+    const initialized = Promise.withResolvers<void>()
+    const releaseSetup = Promise.withResolvers<void>()
+    const prompting = Promise.withResolvers<void>()
+    const releasePrompt = Promise.withResolvers<void>()
+    const finishing = Promise.withResolvers<void>()
+    const releaseFinish = Promise.withResolvers<void>()
+    const cancelled: string[] = []
+    let prompts = 0
+    const { backend, disconnect } = inMemoryAcpPair((connection) => ({
+      initialize: async () => {
+        initialized.resolve()
+        await releaseSetup.promise
+        return { protocolVersion: 1 }
+      },
+      prompt: async ({ sessionId }) => {
+        prompts++
+        prompting.resolve()
+        const update = (id: string, text: string) => connection.sessionUpdate({
+          sessionId: id,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+        })
+        await update(sessionId, 'before ')
+        await releasePrompt.promise
+        await update('other-session', 'ignore')
+        await update(sessionId, 'after')
+        return { stopReason: 'end_turn' }
+      },
+      cancel: async ({ sessionId }) => { cancelled.push(sessionId) },
+    }))
+    const controller = new AbortController()
+    const firstEvents: PrintModeEvent[] = []
+    const secondEvents: PrintModeEvent[] = []
+    const first = backend.run({
+      agent: 'base', prompt: 'first', signal: controller.signal,
+      handleEvent: async (event) => {
+        firstEvents.push(event)
+        if (event.type === 'finish') {
+          finishing.resolve()
+          await releaseFinish.promise
+        }
+      },
+    })
+    const expectBusy = async () => {
+      const contender = new AbortController()
+      const second = await backend.run({
+        agent: 'base', prompt: 'second', signal: contender.signal,
+        handleEvent: (event) => { secondEvents.push(event) },
+      })
+      contender.abort()
+      expect(second.runOutcome).toMatchObject({ termination: 'failed', cause: { code: 'prompt_in_flight' } })
+    }
+    try {
+      await initialized.promise
+      await expectBusy()
+      releaseSetup.resolve()
+      await prompting.promise
+      await expectBusy()
+      releasePrompt.resolve()
+      await finishing.promise
+      await expectBusy()
+      controller.abort() // The remote prompt has settled; only the finish sink is still pending.
+      releaseFinish.resolve()
+      expect((await first).output).toEqual({ type: 'lastMessage', value: [{ type: 'text', text: 'before after' }] })
+      expect(firstEvents.map((event) => event.type)).toEqual(['text', 'text', 'finish'])
+      expect(secondEvents).toEqual([])
+      expect(prompts).toBe(1)
+      expect((await backend.run({ agent: 'base', prompt: 'third' })).runOutcome?.termination).toBe('completed')
+      expect(cancelled).toEqual([])
+    } finally {
+      releaseSetup.resolve()
+      releasePrompt.resolve()
+      releaseFinish.resolve()
+      await first
+      disconnect()
+      await backend.close()
+    }
+  })
+
+  test('an abort during setup sends neither a prompt nor a session cancellation', async () => {
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const { backend, disconnect } = inMemoryAcpPair(() => ({
+      newSession: async () => {
+        entered.resolve()
+        await resume.promise
+        return { sessionId: 'fixture-session' }
+      },
+      prompt: async () => { calls.push('prompt'); return { stopReason: 'end_turn' } },
+      cancel: async () => { calls.push('cancel') },
+    }))
+    const controller = new AbortController()
+    const pending = backend.run({ agent: 'base', prompt: 'cancelled', signal: controller.signal })
+    try {
+      await entered.promise
+      controller.abort()
+      resume.resolve()
+      expect((await pending).runOutcome?.termination).toBe('cancelled')
+      await backend.prepareSession()
+      expect((await backend.run({ agent: 'base', prompt: 'next' })).runOutcome?.termination).toBe('completed')
+      expect(calls).toEqual(['prompt'])
+    } finally {
+      resume.resolve()
+      disconnect()
+      await backend.close()
+    }
+  })
+
   test('maps session/update notifications to PrintModeEvents and finishes', async () => {
     const { backend } = inMemoryAcpPair()
     const events: PrintModeEvent[] = []
     let streamed = ''
+    const streamChunks: string[] = []
     const result = await backend.run({
       agent: 'base',
       prompt: 'hi',
+      handleStreamChunk: (chunk) => {
+        if (typeof chunk === 'string') streamChunks.push(chunk)
+      },
       handleEvent: (e) => {
         events.push(e)
         if (e.type === 'text') streamed += e.text
@@ -149,6 +296,7 @@ describe('AcpRemoteBackend (in-memory ACP roundtrip)', () => {
     // session/update notifications race the prompt resolution on the wire, so
     // wait for the streamed text before asserting on it.
     await waitFor(() => streamed.includes('world'))
+    expect(streamChunks.join('')).toBe('hello world')
     expect(result.output.type).toBe('lastMessage')
     if (result.output.type === 'lastMessage') {
       expect(result.output.value).toEqual([
@@ -322,6 +470,48 @@ describeUnix('AcpRemoteBackend over a real SEC-4 socket', () => {
     for (const server of servers.splice(0)) await server.close()
     rmSync(dir, { recursive: true, force: true })
   })
+
+  for (const mode of ['timeout', 'disconnect', 'close'] as const) {
+    test(`settles and tears down registered socket setup on ${mode}`, async () => {
+      const socketPath = join(dir, 'setup.sock')
+      const connected = Promise.withResolvers<void>()
+      const peer = Promise.withResolvers<void>()
+      const listener = createServer((socket) => {
+        socket.on('error', () => {})
+        socket.once('close', peer.resolve)
+        socket.on('data', () => {
+          connected.resolve()
+          if (mode === 'disconnect') socket.destroy()
+        })
+      })
+      await new Promise<void>((resolve, reject) => {
+        listener.once('error', reject)
+        listener.listen(socketPath, resolve)
+      })
+      const backend = new AcpRemoteBackend({ kind: 'socket', socketPath, token: 'setup-control', timeoutMs: mode === 'timeout' ? 150 : 10_000 })
+      const expected = {
+        timeout: /timed out.*session setup/i,
+        disconnect: /closed.*server status and serve token/i,
+        close: /backend is closed/i,
+      }[mode]
+      try {
+        const preparing = backend.prepareSession({ cwd: dir })
+        // Register a rejection handler immediately without awaiting Bun's
+        // rejection matcher before we have released the close gate.
+        void preparing.catch(() => {})
+        if (mode === 'close') {
+          await connected.promise
+          await backend.close()
+        }
+        await expect(preparing).rejects.toThrow(expected)
+        expect(backend.currentSessionId).toBeUndefined()
+        await peer.promise
+      } finally {
+        await backend.close()
+        await new Promise<void>((resolve) => listener.close(() => resolve()))
+      }
+    })
+  }
 
   test('runs a prompt against serveAcpOverSocket and streams text back', async () => {
     const socketPath = join(dir, 'x.sock')

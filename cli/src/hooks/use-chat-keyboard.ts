@@ -95,6 +95,9 @@ export type ChatKeyboardHandlers = {
 
   // Toggle command palette handler (Ctrl+P)
   onToggleCommandPalette: () => void
+  onOpenAgentActivity?: () => void
+  onOpenWorkspace?: () => void
+  onOpenWorkspaceJobs?: () => void
 
   // Toggle prompt history search handler (Ctrl+R)
   onTogglePromptHistory: () => void
@@ -326,6 +329,21 @@ export function useChatKeyboard({
         }
 
         markReturnKeySeenForKey(key)
+        const openActivity = key.name === 'f8' ? handlers.onOpenAgentActivity
+          : key.name === 'f7' ? handlers.onOpenWorkspace
+          : key.name === 'f10' ? handlers.onOpenWorkspaceJobs : undefined
+        if (
+          openActivity &&
+          !key.ctrl &&
+          !key.meta &&
+          !key.shift &&
+          !state.feedbackMode &&
+          state.inputMode === 'default'
+        ) {
+          key.preventDefault()
+          openActivity()
+          return
+        }
 
         const action = resolveChatKeyboardAction(key, state)
         const handled = dispatchAction(action, handlers)
