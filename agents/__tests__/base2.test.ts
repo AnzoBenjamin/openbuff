@@ -10241,10 +10241,10 @@ describe('base2 evidence-led specialist routing', () => {
       expect(triage?.input?.agents?.[0]?.agent_type).toBe('review-triage')
       expect(triage.input.agents[0].prompt).toContain('-close = restoreFocus')
       if (scenario === 'drift') writeFileSync(absolute, 'close = hide\n')
-      const decision = gen.next(feedJson({ agentType: 'review-triage', value: [{ type: 'json', value: {
+      const decision = gen.next(feedJson({ agentType: 'review-triage', value: { type: 'structuredOutput', value: {
         schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
         recommendations: [{ risk: 'accessibility', evidenceId: scenario === 'foreign-citation' ? 'C9' : 'C1', reason: 'Closing no longer restores focus.' }],
-      } }] })).value as any
+      } } })).value as any
       expect(decision.toolName).toBe('add_message')
       expect(decision.input.content).toContain(scenario === 'drift' ? 'discarded' : scenario === 'valid' ? 'complete' : 'invalid')
       const next = gen.next().value as any

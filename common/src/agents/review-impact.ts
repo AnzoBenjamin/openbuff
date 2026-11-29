@@ -205,7 +205,9 @@ function findReports(value: unknown, depth = 0): Record<string, unknown>[] {
     return value.slice(0, 12).flatMap((item) => findReports(item, depth + 1))
   const record = value as Record<string, unknown>
   if (record.family === 'review-impact') return [record]
-  if (record.type === 'json') return findReports(record.value, depth + 1)
+  if (record.type === 'json' || record.type === 'structuredOutput') {
+    return findReports(record.value, depth + 1)
+  }
   if ('output' in record) return findReports(record.output, depth + 1)
   return []
 }

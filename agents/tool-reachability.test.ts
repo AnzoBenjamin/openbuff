@@ -23,6 +23,7 @@ import memoryManager from './memory/memory-manager'
 import researcherDocs from './researcher/researcher-docs'
 import researcherWeb from './researcher/researcher-web'
 import codeReviewer from './reviewer/code-reviewer'
+import reviewTriage from './reviewer/review-triage'
 import securityReviewer from './security-reviewer/security-reviewer'
 import accessibilityReviewer from './specialists/accessibility-reviewer'
 import architect from './specialists/architect'
@@ -178,6 +179,7 @@ describe('agent tool reachability', () => {
     thinker,
     'browser-use': browserUse,
     'code-reviewer': codeReviewer,
+    'review-triage': reviewTriage,
     'security-reviewer': securityReviewer,
     debugger: debuggerAgent,
     librarian,
