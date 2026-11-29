@@ -68,7 +68,7 @@
 - Containment and sensitive-read fixtures select `sandbox.mode: "project"` explicitly. A host-profile control must choose a profile distinct from the captured default, and direct terminal fixtures inherit that captured profile.
 - `sdk/src/host-execution.ts` retains the run's selected portable execution profile for repository bootstrap observations. An installed native backend uses the portable default for bootstrap; a missing required native installation is reported at target preparation before policy approval or child dispatch.
 - Launch observers include native preparation, transport and target-entry methods alongside portable spawn/failure/cleanup methods. Their presence does not grant native authority: the methods validate the captured native dispatch and bound observer receiver.
-- Full SDK CI discovery includes every non-integration `.test.ts` and `.test.tsx` file under `bun test --isolate`. Local server/IPC scenarios require a host that permits those operations. The current repaired local schedule passes 5,753 tests across 194 files.
+- Full SDK CI discovery includes every non-integration `.test.ts` and `.test.tsx` file under `bun test --isolate`. Local server/IPC scenarios require a host that permits those operations. The local CI replay passed 6,890 tests across 299 files. The retry step streams logs from every attempt but publishes file-and-line errors only if the final attempt fails.
 - The real-child deadline-disarm test gives `printf` a five-second finite lifetime for loaded-runner startup, verifies exit code zero with no termination signal, then waits past the captured native deadline. Its ten-second test budget preserves the no-late-kill assertion; the separate 100 ms backstop case still verifies prompt expiry.
 - Real sidecar cleanup tests wait for Linux process-exit evidence as well as fixture markers before asserting that the leader is gone while its TERM-resistant writer remains. The fixture deliberately delays exit after announcing it, so marker creation cannot substitute for OS observation. Liveness reads treat ENOENT and ESRCH as disappearance; permission and malformed-observation failures still propagate.
 
@@ -80,6 +80,7 @@
 
 ## Polyglot first-wave contracts
 
+- The packed Node SDK resolves the parser runtime, language grammars, and tag queries relative to its installed CJS or ESM entry. Explicit grammar overrides still work; without one, missing or invalid packaged assets degrade symbol extraction instead of falling back to an unrelated dependency or checkout copy.
 - The LSP pool still shares servers by toolchain profile and root. Each `didOpen` carries the source file's document ID instead, so one TypeScript pool can open JavaScript, JSX, TypeScript, and TSX, and clangd can distinguish C from C++.
 
 - SDK reads preserve exact UTF-8 BOM and terminator bytes separately from normalized observation text. Bounded Node readers retain a result buffer plus one fixed chunk, and localized edits verify the captured raw basis before committing. ACP/MCP outbound text redacts both legacy `cap.v3` and current `cap.v4` tokens.

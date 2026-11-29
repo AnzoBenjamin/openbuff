@@ -193,6 +193,9 @@ describe('context overflow recovery across supervision', () => {
     })).run({
       agent: parent,
       agentDefinitions: [child],
+      // Keep this wire fixture focused on provider-rejected context, not the
+      // proactive budget pressure introduced by the coordination tool schema.
+      agentCoordination: false,
       prompt: 'Call the child',
       model: 'fake/selected-a',
     })

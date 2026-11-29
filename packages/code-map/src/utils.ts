@@ -2,6 +2,25 @@ import * as path from 'path'
 import { fileURLToPath } from 'node:url'
 
 declare const __dirname: string | undefined
+// The SDK builder binds this to the emitted entry at runtime. Bun can inline
+// an imported module's __dirname as an absolute checkout path in CJS output.
+declare const __OPENBUFF_SDK_BUNDLE_DIR__: (() => string) | undefined
+
+export function getBundledSdkAssetDir(): string | undefined {
+  // The standalone CLI owns its sibling assets, not the SDK's npm layout.
+  if (process.env.CODEBUFF_IS_BINARY === 'true') return undefined
+  return typeof __OPENBUFF_SDK_BUNDLE_DIR__ === 'function'
+    ? __OPENBUFF_SDK_BUNDLE_DIR__()
+    : undefined
+}
+
+export function getPackagedCliAssetDir(): string | undefined {
+  if (process.env.CODEBUFF_IS_BINARY !== 'true') return undefined
+  // The CLI pre-init selects this beside the executable, even when a
+  // manifested installation is missing tree-sitter.wasm.
+  return (globalThis as { __OPENBUFF_PACKAGED_CLI_ASSET_DIR__?: string })
+    .__OPENBUFF_PACKAGED_CLI_ASSET_DIR__
+}
 
 /**
  * Return the directory of this module, used to resolve on-disk assets

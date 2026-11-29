@@ -279,32 +279,50 @@ jobs:
           # true hang (a hung file would still blow the per-attempt budget).
           timeout_minutes: 25
           max_attempts: 3
+          warning_on_retry: 'false'
           command: |
-            cd ${{ matrix.package }}
-            if [ "${{ matrix.package }}" = ".agents" ] || [ "${{ matrix.package }}" = "agents" ] || [ "${{ matrix.package }}" = "cli" ]; then
-              bun run test
-            else
-              # Run all non-integration tests in a single bun test invocation
-              # This avoids xargs exit code issues with orphaned child processes
-              # M1-T6: search the whole package (not just src/) so packages
-              # whose tests live in __tests__/ (e.g. scripts) actually run.
-              # 2026-10-03b: include '*.test.tsx' too — the OpenTUI render
-              # tests (36 files, 463 tests) were previously invisible to CI;
-              # the full tsx suite passes under the pinned bun 1.4.4.
-              TEST_FILES=$(find . \( -path ./node_modules -o -path ./.git -o -path ./dist \) -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) ! -name '*.integration.test.ts' -print 2>/dev/null | sort | tr '\n' ' ')
-              if [ -n "$TEST_FILES" ]; then
-                # --isolate: per-file test isolation prevents cross-file
-                # mock.module / module-state leakage (e.g. indexer's
-                # p8-degraded-delta mock leaking into p8-lite).
-                bun test --isolate $TEST_FILES
+            set -o pipefail
+            # Stream normal logs for every attempt, but defer Bun's GitHub
+            # error annotations. Each attempt replaces the previous capture.
+            annotations="$RUNNER_TEMP/unit-test-annotations"
+            : > "$annotations" || exit 1
+            (
+              cd ${{ matrix.package }} || exit 1
+              if [ "${{ matrix.package }}" = ".agents" ] || [ "${{ matrix.package }}" = "agents" ] || [ "${{ matrix.package }}" = "cli" ]; then
+                bun run test
               else
-                # M4-T3: an empty glob is a truth failure, not a pass. A
-                # missing/pruned test directory must fail the job instead of
-                # reporting a vacuous green suite.
-                echo "No tests found in ${{ matrix.package }} (expected '*.test.ts'/'*.test.tsx' files; find glob or checkout is broken)" >&2
-                exit 1
+                # Run all non-integration tests in a single bun test invocation
+                # This avoids xargs exit code issues with orphaned child processes
+                # M1-T6: search the whole package (not just src/) so packages
+                # whose tests live in __tests__/ (e.g. scripts) actually run.
+                # 2026-10-03b: include '*.test.tsx' too — the OpenTUI render
+                # tests (36 files, 463 tests) were previously invisible to CI;
+                # the full tsx suite passes under the pinned bun 1.4.4.
+                TEST_FILES=$(find . \( -path ./node_modules -o -path ./.git -o -path ./dist \) -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) ! -name '*.integration.test.ts' -print 2>/dev/null | sort | tr '\n' ' ')
+                if [ -n "$TEST_FILES" ]; then
+                  # --isolate: per-file test isolation prevents cross-file
+                  # mock.module / module-state leakage (e.g. indexer's
+                  # p8-degraded-delta mock leaking into p8-lite).
+                  bun test --isolate $TEST_FILES
+                else
+                  # M4-T3: an empty glob is a truth failure, not a pass. A
+                  # missing/pruned test directory must fail the job instead of
+                  # reporting a vacuous green suite.
+                  echo "No tests found in ${{ matrix.package }} (expected '*.test.ts'/'*.test.tsx' files; find glob or checkout is broken)" >&2
+                  exit 1
+                fi
               fi
-            fi
+            ) 2>&1 | awk -v annotations="$annotations" '
+              /^::error( |::)/ { print >> annotations; fflush(annotations); next }
+              { print; fflush() }
+            '
+
+      - name: Publish final test annotations
+        if: ${{ failure() && steps.tests.outcome == 'failure' }}
+        run: |
+          if [ -s "$RUNNER_TEMP/unit-test-annotations" ]; then
+            cat "$RUNNER_TEMP/unit-test-annotations"
+          fi
 
       # M4-T3: flake ledger — retry@v4 exposes how many attempts the step
       # needed via its `total_attempts` output. Persist that per-suite so

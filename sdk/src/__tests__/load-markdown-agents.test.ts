@@ -162,7 +162,10 @@ describe('trusted declarative Markdown agent loading', () => {
       ),
     ).toBe(true)
   })
-  test('a loaded Markdown agent is actually spawnable with only its declared model tools', async () => {
+  test.each([
+    { label: 'coordination disabled', agentCoordination: false, extraTools: [] },
+    { label: 'default orchestration', agentCoordination: undefined, extraTools: ['agent_inbox'] },
+  ])('a spawned Markdown agent keeps its declared model tools with $label', async ({ agentCoordination, extraTools }) => {
     fs.writeFileSync(path.join(root, 'reader.md'), reader)
     const loaded = await loadLocalAgents({ agentsPath: root, validate: true })
     const server = startFakeLlmServer()
@@ -232,6 +235,7 @@ describe('trusted declarative Markdown agent loading', () => {
       const result = await client.run({
         agent: parent,
         agentDefinitions: Object.values(loaded.agents),
+        agentCoordination,
         prompt: 'Spawn the Markdown reader',
       })
       expect(
@@ -242,7 +246,9 @@ describe('trusted declarative Markdown agent loading', () => {
       const tools = server.requests[0].body.tools as Array<{
         function: { name: string }
       }>
+      // Coordination is a host-granted capability, not a Markdown declaration.
       expect(tools.map((tool) => tool.function.name).sort()).toEqual([
+        ...extraTools,
         'code_search',
         'read_files',
       ])

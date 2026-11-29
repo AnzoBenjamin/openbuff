@@ -125,12 +125,15 @@ async function build() {
     },
   }
 
+  // The raw banners run in the output entry's runtime module scope, before
+  // bundled code. In particular, CJS must not use Bun's baked __dirname.
   console.log('📦 Building ESM format...')
   await Bun.build({
     entrypoints: ['src/index.ts'],
     outdir: 'dist',
     target: 'node',
     format: 'esm',
+    banner: `import { fileURLToPath as __openbuffAssetURLToPath } from 'node:url';\nconst __OPENBUFF_SDK_BUNDLE_DIR__ = () => __openbuffAssetURLToPath(new URL('.', import.meta.url));`,
     minify: false,
     sourcemap: 'linked',
     // lodash is CommonJS and Node cannot reliably import its named exports
@@ -154,6 +157,7 @@ async function build() {
     outdir: 'dist',
     target: 'node',
     format: 'cjs',
+    banner: `"use strict";\nconst __OPENBUFF_SDK_BUNDLE_DIR__ = () => require('node:path').dirname(module.filename);`,
     minify: false,
     sourcemap: 'linked',
     external,

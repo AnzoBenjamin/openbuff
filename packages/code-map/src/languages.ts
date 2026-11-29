@@ -11,7 +11,11 @@ import { initTreeSitterForNode } from './init-node'
 import { repairGrammarWasm } from './grammar-wasm-repair'
 import { DEBUG_PARSING } from './parse'
 
-import { getDirnameDynamically } from './utils'
+import {
+  getBundledSdkAssetDir,
+  getDirnameDynamically,
+  getPackagedCliAssetDir,
+} from './utils'
 import { WASM_FILES } from './wasm-files'
 
 export { WASM_FILES } from './wasm-files'
@@ -265,16 +269,25 @@ function getAssetIdentity(assetPath: string): string {
   }
 }
 
+function hasPackagedAssets(): boolean {
+  return !!(getBundledSdkAssetDir() || getPackagedCliAssetDir())
+}
+
 function getWasmCandidates(wasmFile: string): {
   primary: string
   fallback: string | null
   identity: string
+  packaged: boolean
 } {
   const primary = resolveWasmPath(wasmFile)
-  const fallback = tryResolveFromPackage(wasmFile)
+  // A packaged consumer owns its asset set. An unrelated dependency grammar
+  // must not hide missing or incompatible packaged bytes.
+  const packaged = hasPackagedAssets()
+  const fallback = packaged ? null : tryResolveFromPackage(wasmFile)
   return {
     primary,
     fallback,
+    packaged,
     identity: JSON.stringify([
       primary,
       getAssetIdentity(primary),
@@ -296,7 +309,7 @@ function getWasmAssetIdentity(wasmFile: string): string {
   // A removed/unmounted asset cannot replace a valid grammar already in
   // memory. Keep identifying those loaded bytes; available replacements
   // still invalidate the parser when their bytes differ.
-  return availableIdentity.startsWith('unavailable:') && loaded
+  return availableIdentity.startsWith('unavailable:') && loaded && !candidates.packaged
     ? loaded.digest
     : availableIdentity
 }
@@ -347,6 +360,11 @@ function resolveWasmPath(wasmFileName: string): string {
     // an arbitrary attacker-controlled path.
   }
 
+  const sdkDir = getBundledSdkAssetDir()
+  if (sdkDir) return path.join(sdkDir, 'wasm', wasmFileName)
+  const cliDir = getPackagedCliAssetDir()
+  if (cliDir) return path.join(cliDir, wasmFileName)
+
   // Get the directory of this module
   const moduleDir = (() => {
     const dirname = getDirnameDynamically(import.meta.url)
@@ -358,10 +376,8 @@ function resolveWasmPath(wasmFileName: string): string {
     return process.cwd()
   })()
 
-  // For bundled SDK: WASM files are in a shared wasm directory. We don't check
-  // file existence here; Language.load() handles it and falls back to package
-  // resolution if the path is missing. The first candidate is the shared wasm
-  // directory (new approach to avoid duplication).
+  // In source layouts, Language.load() handles a missing file and falls back
+  // to package resolution. Try the shared development WASM directory first.
   return path.join(moduleDir, '..', 'wasm', wasmFileName)
 }
 
@@ -407,6 +423,9 @@ function resolveQueryPath(queryFileName: string): string {
  * probes exactly the paths the loader reads.
  */
 function getQueryCandidatePaths(queryFileName: string): string[] {
+  const packaged = getBundledSdkAssetDir() ?? getPackagedCliAssetDir()
+  if (packaged) return [path.join(packaged, 'tree-sitter-queries', queryFileName)]
+
   // Get the directory of this module
   const moduleDir = (() => {
     const dirname = getDirnameDynamically(import.meta.url)
@@ -556,6 +575,9 @@ class UnifiedLanguageLoader implements RuntimeLanguageLoader {
 
   constructor() {
     this.parserReady = initTreeSitterForNode()
+    // Bundles initialize eagerly, including during commands that never parse.
+    // Keep failures handled until a consumer requests grammar availability.
+    void this.parserReady.catch(() => {})
   }
 
   async initParser(): Promise<void> {
@@ -594,13 +616,12 @@ class UnifiedLanguageLoader implements RuntimeLanguageLoader {
       if (fallbackPath) {
         lang = await load(fallbackPath)
       } else {
-        // Legacy npm wrappers update the compiled binary but preserved only
-        // tree-sitter.wasm. A compiled CLI can securely repair a missing
-        // language grammar from pinned package bytes; SDK consumers remain
-        // offline and receive the original load error.
+        // Only legacy compiled installs may fetch a pinned replacement.
+        // Current archives have a manifest: report the bad asset promptly
+        // rather than turning a local parse failure into a network retry.
         const repairDir = process.env.CODEBUFF_WASM_DIR
         const repairedPath =
-          process.env.CODEBUFF_IS_BINARY === 'true' && repairDir
+          !candidates.packaged && process.env.CODEBUFF_IS_BINARY === 'true' && repairDir
             ? await repairGrammarWasm({ wasmFile, targetDir: repairDir })
             : null
         if (!repairedPath) throw err
@@ -706,11 +727,10 @@ export async function createLanguageConfig(
     //
     // The whole query block is FAIL-OPEN: a missing/unreadable .scm file
     // or a Query compile failure leaves `cfg.query` undefined and the
-    // cached grammar untouched. P3-T5 note: the tags queries include the
-    // AST import-capture tier (@import.* patterns), so a bad capture
-    // addition degrades to "no import captures" for that language rather
-    // than breaking all parsing for it. Unavailability is logged at most
-    // once per language (DEBUG_PARSING only)
+    // cached grammar untouched. In source/legacy layouts a bad @import.*
+    // pattern may be stripped for compatibility. Packaged grammars and
+    // queries are a matched set; don't hide invalid packaged patterns.
+    // Unavailability is logged at most once per language (DEBUG_PARSING only).
     try {
       cfg.query = undefined
       const queryContent = cfg.queryPathOrContent.endsWith('.scm')
@@ -719,15 +739,11 @@ export async function createLanguageConfig(
       loaded!.query = createHash('sha256').update(queryContent).digest('hex')
       try {
         cfg.query = new Query(cfg.language!, queryContent)
-      } catch {
-        // Query content rejected as written (e.g. a bad @import.* pattern):
-        // retry ONCE with the import-capture patterns stripped. If even the
-        // stripped query fails to compile, the block's catch below leaves
-        // `cfg.query` undefined without throwing away the cached grammar.
+      } catch (error) {
+        if (hasPackagedAssets()) throw error
         const stripped = stripImportCapturePatterns(queryContent)
-        if (stripped !== queryContent) {
-          cfg.query = new Query(cfg.language!, stripped)
-        }
+        if (stripped === queryContent) throw error
+        cfg.query = new Query(cfg.language!, stripped)
       }
     } catch (err) {
       loaded!.query = queryIdentity

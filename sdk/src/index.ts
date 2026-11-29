@@ -444,11 +444,18 @@ export type { RawReadBasisV1 } from '@codebuff/common/util/raw-read-basis'
 
 // Tree-sitter / code-map exports
 export {
+  extractImportSites,
   getFileTokenScores,
   setWasmDir,
   setTreeSitterWasmPath,
 } from '@codebuff/code-map'
-export type { FileTokenData, TokenCallerMap } from '@codebuff/code-map'
+export type {
+  FileTokenData,
+  ImportSite,
+  ParseCoverage,
+  ParseDiagnostic,
+  TokenCallerMap,
+} from '@codebuff/code-map'
 
 export { runTerminalCommand } from './tools/run-terminal-command'
 export type { CapturedTerminalLaunchMetadata } from './tools/run-terminal-command'

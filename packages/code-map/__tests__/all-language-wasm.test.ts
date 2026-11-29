@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { Query } from 'web-tree-sitter'
 
 import { PINNED_GRAMMAR_ASSETS } from '../src/grammar-wasm-repair'
 import { getLanguageConfig, languageTable, setWasmDir } from '../src/languages'
@@ -65,6 +66,13 @@ describe('packaged language WASM coverage', () => {
       const loaded = await getLanguageConfig(`fixture${extension}`)
       expect(loaded?.parser).toBeDefined()
       expect(loaded?.query).toBeDefined()
+      // The packaged loader cannot recover by stripping rejected imports.
+      // Compile the exact shipped query against these grammar bytes too.
+      const shipped = fs.readFileSync(
+        path.join(import.meta.dir, '../src/tree-sitter-queries', config.queryPathOrContent),
+        'utf8',
+      )
+      new Query(loaded!.language!, shipped).delete()
     })
   }
 })

@@ -463,34 +463,43 @@ unixTest('connection-slot refusal after mailbox open leaves no durable identity 
   }),
 )
 
-unixTest('releases the injected authority when listener setup fails', () =>
+unixTest('releases the endpoint lease after authority cleanup on setup failure', () =>
   fixture(async ({ root, start }) => {
+    const cleanup = Promise.withResolvers<void>()
     let closed = 0
-    expect(() =>
-      start({
-        coordinationHost: new CoordinationHost(),
-        openMailbox: () => ({
-          async ready() {},
-          async open() {
-            throw new Error('unexpected mailbox open')
-          },
-          close() {
-            closed++
+    try {
+      expect(() =>
+        start({
+          coordinationHost: new CoordinationHost(),
+          openMailbox: () => ({
+            async ready() {},
+            async open() {
+              throw new Error('unexpected mailbox open')
+            },
+            close() {
+              closed++
+              return cleanup.promise
+            },
+          }),
+          openConversationStore() {
+            throw new Error('fixture setup failure')
           },
         }),
-        openConversationStore() {
-          throw new Error('fixture setup failure')
-        },
-      }),
-    ).toThrow('fixture setup failure')
-    expect(closed).toBe(1)
-    await Promise.resolve()
+      ).toThrow('fixture setup failure')
+      expect(closed).toBe(1)
+      expect(() => start({})).toThrow(/another server owns|file already exists/i)
+    } finally {
+      cleanup.resolve()
+      // A synchronous setup error has no close handle. Let the cleanup
+      // continuations drain instead of assuming a specific microtask count.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
     const socket = join(root, 'serve.sock')
     expect(existsSync(socket)).toBe(false)
     expect(existsSync(`${socket}.lock`)).toBe(process.platform === 'linux')
-    // Linux retains the marker. A fresh bind at the same path, not marker
-    // deletion, demonstrates that setup failure released the endpoint lease.
+    // A fresh bind, not removal of the Linux marker, proves lease release.
     const successor = start({})
+    await successor.ready
     expect(existsSync(socket)).toBe(true)
     await successor.close()
     expect(existsSync(socket)).toBe(false)

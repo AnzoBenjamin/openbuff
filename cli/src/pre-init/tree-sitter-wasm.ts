@@ -39,7 +39,13 @@ const candidates = (
   .map((p) => (isAbsolute(p) ? p : resolve(p)))
   .map((p) => join(dirname(p), 'tree-sitter.wasm'))
 
-const siblingPath = candidates.find((p) => existsSync(p))
+// A manifested release owns its asset set even if the parser runtime is
+// missing. The legacy layout, which has no manifest, is anchored by the WASM.
+const packagedPath = candidates.find((p) =>
+  existsSync(join(dirname(p), 'tree-sitter-manifest.json')),
+)
+const siblingPath = packagedPath ?? candidates.find((p) => existsSync(p))
+const hasSiblingWasm = !!siblingPath && (!packagedPath || existsSync(siblingPath))
 
 // Pre-init diagnostic — only fires when --smoke-tree-sitter is set so we
 // don't spam every run. We need to see what argv[0] / execPath looked
@@ -60,14 +66,18 @@ if (siblingPath) {
   // is. The locateFile callback there will hand this path to
   // emscripten, which fs.readFile's it.
   process.env.CODEBUFF_TREE_SITTER_WASM_PATH = siblingPath
-  process.env.CODEBUFF_WASM_DIR = dirname(siblingPath)
+  const override = process.env.CODEBUFF_WASM_DIR
+  if (!override || !isAbsolute(override) || override.includes('..')) {
+    process.env.CODEBUFF_WASM_DIR = dirname(siblingPath)
+  }
 
-  // Also publish on globalThis so the smoke handler in index.tsx can
-  // read it without touching process.env (which is gated by the env
-  // architecture check outside the allowlisted pre-init files).
-  ;(
-    globalThis as { __CODEBUFF_TREE_SITTER_WASM_PATH__?: string }
-  ).__CODEBUFF_TREE_SITTER_WASM_PATH__ = siblingPath
+  // Also publish on globalThis for the parser resolver and smoke command.
+  const assets = globalThis as {
+    __CODEBUFF_TREE_SITTER_WASM_PATH__?: string
+    __OPENBUFF_PACKAGED_CLI_ASSET_DIR__?: string
+  }
+  assets.__CODEBUFF_TREE_SITTER_WASM_PATH__ = siblingPath
+  if (packagedPath) assets.__OPENBUFF_PACKAGED_CLI_ASSET_DIR__ = dirname(packagedPath)
 }
 
 /**
@@ -94,7 +104,7 @@ export function publishWasmBinary(): Uint8Array | null {
   if (cached && cached.byteLength > 0) {
     return cached
   }
-  if (!siblingPath) {
+  if (!hasSiblingWasm || !siblingPath) {
     return null
   }
   try {
