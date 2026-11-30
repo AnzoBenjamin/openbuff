@@ -82,6 +82,7 @@ import { runReplayCommand } from './commands/replay-command'
 import { runHeadlessCommand } from './commands/run-command'
 import { isRendererCommand, parseCliArgs } from './cli-args'
 import { setCommandApprovalMode } from './utils/command-approvals'
+import { selectInteractiveTmuxExecutable } from './utils/local-tmux-playback'
 import { runDashCommand } from './commands/dash-command'
 
 const require = createRequire(import.meta.url)
@@ -486,6 +487,7 @@ async function main(): Promise<void> {
     env: getCliEnv(),
   })
   setCommandApprovalMode(parsedArgs.approvalMode)
+  selectInteractiveTmuxExecutable(parsedArgs.tmuxPlaybackExecutable)
   const {
     initialPrompt,
     agent,

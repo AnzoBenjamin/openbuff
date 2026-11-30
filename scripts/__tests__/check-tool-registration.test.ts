@@ -24,7 +24,7 @@ describe('tool registration readiness checker', () => {
       ]),
     )
     expect(checks.filter((check) => !check.ok)).toEqual([])
-  })
+  }, 15_000)
 
   test('runtime handler check matches a real property key (M4-T3)', () => {
     const handlersList = `

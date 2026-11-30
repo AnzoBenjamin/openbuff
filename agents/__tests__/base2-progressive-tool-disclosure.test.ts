@@ -108,6 +108,7 @@ describe('base2 progressive tool disclosure (M1)', () => {
       'check_job',
       'check_background_agent',
       'read_logs',
+      'record_decision',
       'edit_transaction',
       'rename_symbol',
       'code_action',
@@ -597,6 +598,7 @@ describe('tier resolution helpers (M1-T3)', () => {
       expect(result).toEqual([
         'spawn_agents',
         'read_files',
+        'record_decision',
         'edit_transaction',
         'rename_symbol',
         'code_action',
@@ -630,6 +632,7 @@ describe('tier resolution helpers (M1-T3)', () => {
       expect(result).toEqual([
         'spawn_agents',
         'read_files',
+        'record_decision',
         'edit_transaction',
         'rename_symbol',
         'code_action',
@@ -654,6 +657,7 @@ describe('tier resolution helpers (M1-T3)', () => {
       expect(result).toEqual([
         'spawn_agents',
         'read_files',
+        'record_decision',
         'edit_transaction',
         'rename_symbol',
         'code_action',
@@ -702,6 +706,7 @@ describe('tier resolution helpers (M1-T3)', () => {
       expect(result).toEqual([
         'spawn_agents',
         'read_files',
+        'record_decision',
         'edit_transaction',
         'rename_symbol',
         'code_action',
@@ -749,6 +754,7 @@ describe('tier resolution helpers (M1-T3)', () => {
         'create_plan',
         'read_files',
         'edit_transaction',
+        'record_decision',
         'rename_symbol',
         'code_action',
         'extract_symbol',
@@ -785,6 +791,7 @@ describe('tier resolution helpers (M1-T3)', () => {
       expect(result).toEqual([
         'spawn_agents',
         'read_files',
+        'record_decision',
         'edit_transaction',
         'rename_symbol',
         'code_action',
@@ -879,9 +886,7 @@ describe('base2 tier membership — resolveModelToolNames stays in sync', () => 
     )
     for (const [tier, toolNames] of Object.entries(BASE2_TIER_TOOL_NAMES)) {
       for (const name of toolNames) {
-        const planArtifactTool =
-          name === 'create_plan' || name === 'update_plan_status'
-        expect(surface.has(name), `${tier}:${name}`).toBe(!planArtifactTool)
+        expect(surface.has(name), `${tier}:${name}`).toBe(name !== 'create_plan')
       }
     }
   })

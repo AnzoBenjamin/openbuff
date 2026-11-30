@@ -120,6 +120,7 @@ function denied(action: string, reason = 'read-only') {
       type: 'json' as const,
       value: {
         success: false,
+        failure: 'policy_denied' as const,
         action,
         error: expect.stringContaining(reason),
         logs: [],

@@ -19,10 +19,11 @@ import { getCodebuffClient, getAttachTarget } from '../utils/codebuff-client'
 import { getLocalCoordination } from '../utils/coordination'
 import { captureManagedWorkerLead } from '../utils/managed-workspace-workers'
 import { localAgentWorkspaceJobs } from '../utils/agent-workspace-jobs'
-import { AGENT_MODE_TO_COST_MODE, AGENT_MODE_TO_ID } from '../utils/constants'
+import { AGENT_MODE_TO_COST_MODE, AGENT_MODE_TO_ID, ATTACHED_MODE_UNAVAILABLE } from '../utils/constants'
 import { createEventHandlerState } from '../utils/create-event-handler-state'
 import { createRunConfig } from '../utils/create-run-config'
-import { loadAgentDefinitions } from '../utils/local-agent-registry'
+import { parseReviewCommand } from '../commands/prompt-builders'
+import { loadAgentDefinitions, resolveLocalRunAdmission, selectLocalAdvisoryReviewer } from '../utils/local-agent-registry'
 import { logger } from '../utils/logger'
 import { getPromptAttachmentBlockReason } from '../utils/pending-attachments'
 import { getOpenbuffProviderReadiness } from '../utils/openbuff-provider'
@@ -85,6 +86,52 @@ import {
 } from '../utils/run-journal-path'
 import { describeRunConfigForLog } from '../utils/run-config-digest'
 
+async function dispatchAdvisoryReview({ content, attached, signal, isCurrent }: {
+  content: string
+  attached: boolean
+  signal: AbortSignal
+  isCurrent: () => boolean
+}): Promise<Pick<RunState, 'advisoryReview' | 'runOutcome'> | undefined> {
+  const scope = parseReviewCommand(content)
+  const gap = (reason: string, code: string, termination: 'failed' | 'cancelled' = 'failed') => ({
+    advisoryReview: { scope, status: 'evidence_gap' as const, reason },
+    runOutcome: { termination, cause: { code, message: reason } },
+  })
+  const unavailable = () => gap(
+    'The attached peer cannot attest a read-only advisory review. No prompt was sent; run /review in a local session.',
+    'remote_advisory_review_unavailable',
+  )
+  const cancelled = () => gap('Advisory review cancelled before dispatch.', 'run_cancelled', 'cancelled')
+  // ACP has no negotiated read-only review lane. Don't even prepare a remote
+  // session, and don't let a cached local client stand in for the attached one.
+  if (attached || getAttachTarget()) return unavailable()
+  try {
+    await whenRegistriesReady()
+    if (!isCurrent()) return
+    if (signal.aborted) return cancelled()
+    if (getAttachTarget()) return unavailable()
+    const selection = selectLocalAdvisoryReviewer()
+    const client = await getCodebuffClient()
+    if (!isCurrent()) return
+    if (signal.aborted) return cancelled()
+    if (getAttachTarget() || client?.options.backend) return unavailable()
+    if (!client) return gap('No local provider client is available for advisory review.', 'advisory_review_dispatch_failed')
+    return await client.run({
+      agent: 'scoped-advisory-review',
+      prompt: content,
+      advisoryReview: scope,
+      advisoryReviewerSource: selection.source,
+      agentDefinitions: selection.definition ? [selection.definition] : [],
+      signal,
+      handleEvent: () => {},
+    })
+  } catch (error) {
+    if (signal.aborted) return cancelled()
+    logger.warn({ error }, '[review] Isolated advisory dispatch failed')
+    return gap('The isolated reviewer could not be dispatched. No independent verdict is available.', 'advisory_review_dispatch_failed')
+  }
+}
+
 type TrackedSteering = {
   chatId: string
   handle: RunSteering
@@ -125,20 +172,6 @@ interface UseSendMessageOptions {
   continueChat: boolean
   continueChatId?: string
   claimRecentChat?(): boolean
-}
-
-// Choose the agent definition by explicit selection or mode-based fallback.
-const resolveAgent = (
-  agentMode: AgentMode,
-  agentId: string | undefined,
-  agentDefinitions: AgentDefinition[],
-): AgentDefinition | string => {
-  const selectedAgentDefinition =
-    agentId && agentDefinitions.length > 0
-      ? agentDefinitions.find((definition) => definition.id === agentId)
-      : undefined
-
-  return selectedAgentDefinition ?? agentId ?? AGENT_MODE_TO_ID[agentMode]
 }
 
 // Respect bash context, but avoid sending empty prompts when only images are attached.
@@ -675,6 +708,7 @@ export const useSendMessage = ({
       postUserMessage?: (prev: ChatMessage[]) => ChatMessage[]
       attachments: PendingAttachment[]
       consumeComposerAttachments: boolean
+      reviewOnly?: true
       isCurrent: () => boolean
       beforeCommit: () => void
     }) => {
@@ -701,7 +735,7 @@ export const useSendMessage = ({
 
   const sendMessage = useCallback<SendMessageFn>(
     async (
-      { content, agentMode, postUserMessage, attachments, onAccepted, coordinationTaskId, compactionPlanSession },
+      { content, agentMode: selectedMode, postUserMessage, attachments, onAccepted, coordinationTaskId, compactionPlanSession, reviewOnly },
       queuedAdmission,
     ) => {
       const removedFromQueue = {
@@ -709,6 +743,7 @@ export const useSendMessage = ({
         reason: 'queued-item-removed',
       } as const
       if (queuedAdmission?.isPending() === false) return removedFromQueue
+      const reviewSubmittedWhileAttached = reviewOnly && getAttachTarget() !== undefined
       if (isTurnBisectionRunning()) {
         return { status: 'not-started', reason: 'bisection-active' }
       }
@@ -722,7 +757,7 @@ export const useSendMessage = ({
       }
       // A direct caller owns only the composer revision it submitted. An
       // explicit capture (queue or action) never reads from the composer.
-      const attachmentCandidates = coordinationTaskId ? [] : [
+      const attachmentCandidates = coordinationTaskId || reviewOnly ? [] : [
         ...(attachments ?? useChatStore.getState().pendingAttachments),
       ]
       // Read setters fresh from the live store on each invocation so they always
@@ -745,10 +780,6 @@ export const useSendMessage = ({
       isChainInProgressRef.current = true
       setCanProcessQueue(false)
       updateChainInProgress(true)
-
-      if (agentMode !== 'PLAN') {
-        setHasReceivedPlanResponse(false)
-      }
 
       // Initialize timer for elapsed time tracking
       const timerController = createSendMessageTimerController({
@@ -830,100 +861,112 @@ export const useSendMessage = ({
         return { status: 'not-started', reason: attachmentBlock }
       }
 
-      try {
-        await whenRegistriesReady()
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        const validationResult = await onBeforeMessageSend()
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        if (!validationResult.success) {
-          const reason =
-            validationResult.errors.map((error) => error.message).join('; ') ||
-            'Agent validation could not be completed.'
-          logger.warn(
-            { errors: validationResult.errors },
-            '[send-message] Validation failed',
-          )
-          return rejectAdmission(
-            reason,
-            `⚠️ ${reason} Fix the agent configuration or retry validation.`,
-          )
-        }
-      } catch (error) {
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        logger.error(
-          { error },
-          '[send-message] Validation before message send failed with exception',
-        )
-        // Yield before settlement so a conversation replacement/new owner can
-        // supersede this failed attempt; the stale attempt must not clear the
-        // newer owner's occupancy.
-        await yieldToEventLoop()
-        return rejectAdmission(
-          error instanceof Error ? error.message : String(error),
-          '⚠️ Agent validation failed unexpectedly. Please try again.',
-        )
-      }
-
-      let client: Awaited<ReturnType<typeof getCodebuffClient>>
-      try {
-        client = await getCodebuffClient()
-      } catch (error) {
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        logger.error({ error }, '[send-message] SDK client factory failed')
-        return rejectAdmission(
-          error instanceof Error ? error.message : String(error),
-          '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
-        )
-      }
-      blocked = checkPendingAdmission()
-      if (blocked) return blocked
-      if (!client) {
-        return rejectAdmission(
-          'No provider client is available.',
-          '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
-        )
-      }
-
-      let agentDefinitions: ReturnType<typeof loadAgentDefinitions>
-      let resolvedAgent: ReturnType<typeof resolveAgent>
       const attached = getAttachTarget() !== undefined
-      try {
-        agentDefinitions = loadAgentDefinitions()
-        resolvedAgent = resolveAgent(agentMode, agentId, agentDefinitions)
-        if (attached) {
-          const backend = client.backend
-          if (!backend?.prepareSession)
-            throw new Error('The attached client cannot prepare an ACP session.')
-          await backend.prepareSession({ cwd: client.options.cwd })
+      if (attached && !reviewOnly && (selectedMode !== 'DEFAULT' || agentId !== undefined)) {
+        return rejectAdmission(ATTACHED_MODE_UNAVAILABLE, ATTACHED_MODE_UNAVAILABLE)
+      }
+      let agentDefinitions: AgentDefinition[] = []
+      let resolvedAgent: AgentDefinition | string = AGENT_MODE_TO_ID.DEFAULT
+      let agentMode: AgentMode = 'DEFAULT'
+      let client: Awaited<ReturnType<typeof getCodebuffClient>> | undefined
+      if (!reviewOnly) {
+        try {
+          await whenRegistriesReady()
           blocked = checkPendingAdmission()
           if (blocked) return blocked
-        } else {
-          const providerReadiness = getOpenbuffProviderReadiness({
-            agent: resolvedAgent,
-            agentMode,
-          })
-          if (!providerReadiness.ok) {
-            return rejectAdmission(
-              providerReadiness.message,
-              providerReadiness.message,
-            )
+          if (!attached) {
+            agentDefinitions = loadAgentDefinitions()
+            const admission = resolveLocalRunAdmission(selectedMode, agentId, agentDefinitions)
+            if (!admission.ok) return rejectAdmission(admission.reason, admission.reason)
+            resolvedAgent = admission.agent
+            agentMode = admission.mode
+            const validationResult = await onBeforeMessageSend()
+            blocked = checkPendingAdmission()
+            if (blocked) return blocked
+            if (!validationResult.success) {
+              const reason =
+                validationResult.errors.map((error) => error.message).join('; ') ||
+                'Agent validation could not be completed.'
+              logger.warn(
+                { errors: validationResult.errors },
+                '[send-message] Validation failed',
+              )
+              return rejectAdmission(
+                reason,
+                `⚠️ ${reason} Fix the agent configuration or retry validation.`,
+              )
+            }
           }
+        } catch (error) {
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+          logger.error(
+            { error },
+            '[send-message] Validation before message send failed with exception',
+          )
+          // Yield before settlement so a conversation replacement/new owner can
+          // supersede this failed attempt; it must not clear newer occupancy.
+          await yieldToEventLoop()
+          return rejectAdmission(
+            error instanceof Error ? error.message : String(error),
+            '⚠️ Agent validation failed unexpectedly. Please try again.',
+          )
         }
-      } catch (error) {
+
+        try {
+          client = await getCodebuffClient()
+        } catch (error) {
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+          logger.error({ error }, '[send-message] SDK client factory failed')
+          return rejectAdmission(
+            error instanceof Error ? error.message : String(error),
+            '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
+          )
+        }
         blocked = checkPendingAdmission()
         if (blocked) return blocked
-        const reason = error instanceof Error ? error.message : String(error)
-        logger.error({ error }, '[send-message] Provider readiness failed')
-        return rejectAdmission(
-          reason,
-          attached
-            ? `⚠️ Unable to prepare the attached server: ${reason}`
-            : '⚠️ Unable to resolve provider readiness. Check provider configuration and retry.',
-        )
+        if (!client) {
+          return rejectAdmission(
+            'No provider client is available.',
+            '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
+          )
+        }
+
+        try {
+          if (attached) {
+            const backend = client.backend
+            if (!backend?.prepareSession)
+              throw new Error('The attached client cannot prepare an ACP session.')
+            await backend.prepareSession({ cwd: client.options.cwd })
+            blocked = checkPendingAdmission()
+            if (blocked) return blocked
+          } else {
+            const providerReadiness = getOpenbuffProviderReadiness({
+              agent: resolvedAgent,
+              agentMode,
+            })
+            if (!providerReadiness.ok) {
+              return rejectAdmission(
+                providerReadiness.message,
+                providerReadiness.message,
+              )
+            }
+          }
+        } catch (error) {
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+          const reason = error instanceof Error ? error.message : String(error)
+          logger.error({ error }, '[send-message] Provider readiness failed')
+          return rejectAdmission(
+            reason,
+            attached
+              ? `⚠️ Unable to prepare the attached server: ${reason}`
+              : '⚠️ Unable to resolve provider readiness. Check provider configuration and retry.',
+          )
+        }
+
+        if (agentMode !== 'PLAN') setHasReceivedPlanResponse(false)
       }
 
       const assertNoBisection = () => {
@@ -937,7 +980,8 @@ export const useSendMessage = ({
           agentMode,
           postUserMessage,
           attachments: attachmentCandidates,
-          consumeComposerAttachments: attachments === undefined,
+          consumeComposerAttachments: !reviewOnly && attachments === undefined,
+          reviewOnly,
           isCurrent: isCurrentRunOwner,
           beforeCommit: () => {
             assertNoBisection()
@@ -1069,6 +1113,40 @@ export const useSendMessage = ({
       // completion without weakening run ownership or cleanup.
       const completion = (async (): Promise<void> => {
         try {
+          if (reviewOnly) {
+            executionToken = Symbol('sdk-advisory-review')
+            sdkExecutionRef.current = executionToken
+            const runState = await dispatchAdvisoryReview({
+              content,
+              attached: reviewSubmittedWhileAttached || attached,
+              signal: abortController.signal,
+              isCurrent: isCurrentRunOwner,
+            })
+            finishSteeringTurn()
+            if (!isCurrentRunOwner() || !runState) return
+            setIsRetrying(false)
+            const review = runState.advisoryReview
+            const lines = [
+              review?.status === 'reviewed' ? `Static advisory review: ${review.verdict}` : 'Static advisory review: evidence gap',
+              ...(review?.reviewer ? [`Reviewer: ${review.reviewer.id} (${review.reviewer.source}: ${review.reviewer.displayName})`] : []),
+              ...(review?.comparison ? [
+                `Comparison: ${review.comparison.base} (${review.comparison.baseCommit}) → ${review.comparison.head} (${review.comparison.headCommit})`,
+                `Scope: ${review.comparison.files.map((file) => JSON.stringify(file)).join(', ')}`,
+              ] : []),
+              ...(review?.status === 'reviewed' ? review.findings.map((finding) => `- ${finding}`) : [review?.reason ?? 'No independent reviewer receipt is available.']),
+              '',
+              'No checks were run; no edit, delivery, or write-gate approval was granted.',
+            ]
+            updater.addBlock({ type: 'text', content: lines.join('\n') })
+            timerController.stop(review?.status === 'reviewed' ? 'success' : 'error')
+            updater.markComplete({ runOutcome: runState.runOutcome })
+            // The visible transcript may be retained, but active work and its
+            // checkpoint stay exactly as they were. Do not snapshot the worktree.
+            const activeState = useChatStore.getState().runState
+            if (activeState) saveChatState(activeState, useChatStore.getState().messages)
+            return
+          }
+          if (!client) return // Only an admitted non-review turn reaches the conversation client.
           // P2-T7: open the run journal ONLY now that the run is actually
           // starting (never at TUI startup, never on a validation failure, and
           // never on a providerReadiness failure early-return above).
@@ -1136,6 +1214,7 @@ export const useSendMessage = ({
           const runConfig = createRunConfig({
             logger,
             agent: resolvedAgent,
+            runAuthority: agentMode === 'PLAN' ? 'plan' : undefined,
             prompt: effectivePrompt,
             content: messageContent,
             previousRunState,

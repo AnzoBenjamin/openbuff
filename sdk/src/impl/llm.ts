@@ -44,7 +44,6 @@ import {
   waitForSignal,
 } from './provider-retry'
 import type { AttemptDecision } from './provider-retry'
-import { buildSpawnAgentsInputForDirectAgentCall } from './direct-agent-tool-repair'
 import { createCachePrefixTracker } from './cache-prefix-tracker'
 import {
   getMaxOutputBytesForModel,
@@ -1819,73 +1818,10 @@ export async function* promptAiSdkStream(
             ...(hasProviderOptions(requestProviderOptions)
               ? { providerOptions: requestProviderOptions }
               : {}),
-            // Handle tool call errors gracefully by passing them through to our validation layer
-            // instead of throwing (which would halt the agent). The only special case is when
-            // the tool name matches a spawnable agent - transform those to spawn_agents calls.
-            experimental_repairToolCall: async ({ toolCall, tools, error }) => {
-              const { spawnableAgents = [], localAgentTemplates = {} } = params
+            // Unknown names must not be repaired into a different authorized tool.
+            // In particular, generic spawn does not grant unpublished direct aliases.
+            experimental_repairToolCall: async ({ toolCall, error }) => {
               const toolName = toolCall.toolName
-
-              // Check if this is a NoSuchToolError for a spawnable agent
-              // If so, transform to spawn_agents call
-              if (
-                NoSuchToolError.isInstance(error) &&
-                'spawn_agents' in tools
-              ) {
-                // Also check for underscore variant (e.g., "file_picker" -> "file-picker")
-                const toolNameWithHyphens = toolName.replace(/_/g, '-')
-
-                const matchingAgentId = spawnableAgents.find((agentId) => {
-                  const withoutVersion = agentId.split('@')[0]
-                  const parts = withoutVersion.split('/')
-                  const agentName = parts[parts.length - 1]
-                  return (
-                    agentName === toolName ||
-                    agentName === toolNameWithHyphens ||
-                    agentId === toolName
-                  )
-                })
-                const isSpawnableAgent = matchingAgentId !== undefined
-                const isLocalAgent =
-                  toolName in localAgentTemplates ||
-                  toolNameWithHyphens in localAgentTemplates
-
-                if (isSpawnableAgent || isLocalAgent) {
-                  // Use the matching agent ID or corrected name with hyphens
-                  const correctedAgentType =
-                    matchingAgentId ??
-                    (toolNameWithHyphens in localAgentTemplates
-                      ? toolNameWithHyphens
-                      : toolName)
-
-                  const spawnAgentsInput =
-                    buildSpawnAgentsInputForDirectAgentCall({
-                      agentType: correctedAgentType,
-                      input: toolCall.input,
-                    })
-                  if (!spawnAgentsInput) {
-                    logger.warn(
-                      { originalToolName: toolName },
-                      'Could not safely parse direct agent tool input; leaving the original call for normal validation',
-                    )
-                    return toolCall
-                  }
-
-                  logger.info(
-                    {
-                      originalToolName: toolName,
-                      transformedInput: spawnAgentsInput,
-                    },
-                    'Transformed agent tool call to spawn_agents',
-                  )
-
-                  return {
-                    ...toolCall,
-                    toolName: 'spawn_agents',
-                    input: JSON.stringify(spawnAgentsInput),
-                  }
-                }
-              }
 
               // InvalidToolInputError: attempt a bounded truncation repair
               // of the tool input JSON. The AI SDK only hands the repair hook

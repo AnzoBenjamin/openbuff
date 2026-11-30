@@ -10,6 +10,7 @@ import {
 } from './orchestration/workflow-engine'
 import { getErrorObject, isAbortError } from '@codebuff/common/util/error'
 import { assistantMessage, userMessage } from '@codebuff/common/util/messages'
+import { CHECK_SELECTED_TESTS } from '@codebuff/common/util/gate-workspace'
 
 import { toolNames } from '@codebuff/common/tools/constants'
 import { getAdvertisedExternalToolDefinitions } from './tools/prompts'
@@ -19,7 +20,10 @@ import {
   MISSING_TOOL_NAME_GUIDANCE,
   MISSING_TOOL_NAME_REASON,
 } from './util/tool-name-key'
-import { getEffectiveAgentToolNames } from './util/agent-tool-names'
+import {
+  getEffectiveAgentToolNames,
+  PROGRAMMATIC_CONTEXT_MANAGEMENT_TOOLS,
+} from './util/agent-tool-names'
 import {
   getModelContextMessageLimit,
   getSemanticCompactionBudget,
@@ -454,7 +458,7 @@ export async function runProgrammaticStep(
       isContextPrunerAgentId(agentState.agentType)
     // Hoisted so the blank-root warning and the control-plane injection below
     // can never diverge on what counts as a base2 run.
-    const isBase2 = template.id.startsWith('base2')
+    const isBase2 = template.programmaticConfig?.base2TurnContext === true || template.id.startsWith('base2')
     const triageTemplate = _localAgentTemplates?.['review-triage']
     const canTriageReview = isBase2 && !!projectRoot && template.spawnableAgents?.includes('review-triage') &&
       triageTemplate?.toolNames?.length === 1 && triageTemplate.toolNames[0] === 'set_output' &&
@@ -496,6 +500,12 @@ export async function runProgrammaticStep(
             ...(toolCallParams ?? {}),
             orchestrationControlPlane: {
               selectSpecialistReviewers,
+              // Captured by the runtime, never taken from a spawn/model payload.
+              gateProjectRoot: projectRoot ?? null,
+              gateWorkspace: params.resolveGateWorkspace?.({
+                actor: { runId: params.runId, rootRunId: params.ancestorRunIds[0] ?? params.runId, agentId: agentState.agentId },
+                userInputId,
+              }) ?? null,
               ...(canTriageReview
                 ? { reviewImpact: { buildReviewImpactPacket, resolveReviewImpact, getSourceLanguageIdentityForPath } }
                 : {}),
@@ -762,7 +772,37 @@ export async function runProgrammaticStep(
       }
 
       // Process tool calls yielded by the generator
-      const toolCall = result.value as ToolCallToExecute
+      const yieldedCall = result.value as ToolCallToExecute
+      if (yieldedCall.toolName === CHECK_SELECTED_TESTS) {
+        // Private generator operation; STEP_TEXT/provider/custom tool dispatch
+        // cannot reach it. Re-resolve the host capability for this exact actor.
+        const check = params.ancestorRunIds.length === 0 &&
+          template.programmaticConfig?.base2TurnContext === true &&
+          template.programmaticConfig.planOnly !== true &&
+          template.programmaticConfig.automaticValidation === true &&
+          params.resolveGateWorkspace?.({
+            actor: { runId: params.runId, rootRunId: params.runId, agentId: agentState.agentId },
+            userInputId,
+          })?.checkSelectedTests
+        if (observation) {
+          // This private process operation is intentionally not replayable.
+          // A source observation cannot be used to run it a second time.
+          await observation.gap(stepNumber, 'unrecordable_data')
+        }
+        const outcome = check
+          ? await check(yieldedCall.input, params.signal)
+          : { status: 'inconclusive', reason: 'Selected test evidence is unavailable in this run.' }
+        params.signal.throwIfAborted()
+        toolResult = [{ type: 'json', value: outcome }]
+        continue
+      }
+      // Gate snapshots must carry a live comparison basis and complete path
+      // membership. This opt-in is host-owned and does not change fixture or
+      // standalone generator behavior without an admitted gate workspace.
+      const toolCall = yieldedCall.toolName === 'git_status' &&
+        template.programmaticConfig?.base2TurnContext === true && params.resolveGateWorkspace
+        ? { ...yieldedCall, input: { ...yieldedCall.input, capture_basis: true } }
+        : yieldedCall
 
       toolResult = await executeSingleToolCall(toolCall, {
         ...params,
@@ -964,13 +1004,6 @@ type ToolCallToExecute = {
   input: Record<string, unknown>
   includeToolCall?: boolean
 }
-
-const PROGRAMMATIC_CONTEXT_MANAGEMENT_TOOLS = new Set([
-  'add_message',
-  'set_messages',
-  'set_output',
-  'end_turn',
-])
 
 function formatProgrammaticToolResultMessage(params: {
   toolName: string

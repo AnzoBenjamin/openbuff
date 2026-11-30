@@ -2,6 +2,7 @@ import { dirname, resolve } from 'node:path'
 
 import {
   createConfiguredEmbedder,
+  getHarnessStateDir,
   loadProviderConfigSync,
   MemoryV2OperatorService,
   ProjectIdSchema,
@@ -143,6 +144,7 @@ export class ProjectMemoryV2Provider<
 
   constructor(
     private readonly opener: RepositoryOpener<Repository> = defaultOpener as RepositoryOpener<Repository>,
+    private readonly getHarnessDir: () => string = getHarnessStateDir,
   ) {}
 
   private unavailable(
@@ -290,7 +292,12 @@ export class ProjectMemoryV2Provider<
           requestedAuthority: authority.requested,
           projectId,
           repository: opened.repository,
-          operator: new MemoryV2OperatorService(opened.repository),
+          operator: new MemoryV2OperatorService(
+            opened.repository,
+            effectiveAuthority === 'sqlite-v2-opt-in'
+              ? { cwd: root, projectId, getStateDir: this.getHarnessDir }
+              : undefined,
+          ),
           leaseCount: 0,
           retired: false,
           closePromise: null,

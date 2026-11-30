@@ -46,6 +46,32 @@ starter `knowledge.md` and `.agents/types/` locally without loading provider
 configuration or starting a model run. Existing files are left unchanged;
 missing project directories and symlinked agent output directories are refused.
 
+### Load local agents
+
+Top-level declarative Markdown agents still load from trusted `.agents/`
+directories. Without a manifest, executable discovery is limited to direct
+`.ts`, `.tsx`, `.js`, `.mjs`, and `.cjs` files, excluding declarations, tests,
+and artifact filenames. The loader does not scan nested directories for code.
+
+To keep an existing nested definition in place, create `.agents/agent-entrypoints.json`:
+
+```json
+["direct-agent.ts", "team/legacy/reader.ts"]
+```
+
+List **all** executable entrypoints, including direct files; omit helpers and
+Markdown. Use literal `/`-separated paths with letters, digits, `_`, `-`, or
+`.` in each segment. Artifact directories (such as `sessions`, `evidence`,
+`fixtures`, `scratch`, and `generated`), hidden paths, and symlinks are refused.
+Malformed manifests do not fall back to auto-loading direct code. This controls
+discovery, not the dependencies a trusted entrypoint can import. Home, parent,
+and project roots apply this rule independently; project and parent definitions
+still require project trust.
+
+## Operator-approved local playback
+
+On a local interactive Linux terminal, `openbuff --tmux-playback-executable <canonical-absolute-path>` lets the shipped `tmux-cli` agent request playback. Selection is not consent: each run still requires **Allow once** on the exact executable, argv, working directory, actions and timeout. The approval reader (`I`) shows the full request. PLAN, attached, headless and project-sandbox sessions cannot use this lane; there is no shell fallback. Capture or exit alone cannot pass without joined cleanup.
+
 ## Coordinate running sessions
 
 Press **F8** in chat to open Activity. Select an agent and press **S** to give
@@ -328,7 +354,12 @@ Durable plan artifacts live under `.agents/sessions/<plan>/` and are
 attached to a TUI session via PlanLink. The available slash commands are:
 
 - `/resume-plan` — re-attach the current session to an existing plan
-  artifact and rehydrate its working context.
+  artifact and rehydrate its working context. Execute Plan can claim one task
+  in the selected session and append status or lesson notes with its current
+  STATE revision. Task completion requires a fresh receipt in the same
+  run; the host verifies the exact task, plan bytes, Git basis and reviewed
+  files. If receipt authority is unavailable, report the evidence without
+  marking the task done.
 - `/update-plan` — open the plan artifact for an incremental edit pass.
 - `/plan-status` — print the current task/milestone status from
   `STATUS.md`.

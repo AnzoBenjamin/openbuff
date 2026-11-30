@@ -1,6 +1,7 @@
 import { resolvePlaybookGateMode } from '@codebuff/agent-runtime/memory/playbook-gate'
 import { nativeToolObservationInputHash } from '@codebuff/agent-runtime/tools/tool-executor'
 import { registerJoinedSupervisedSpawn } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-utils'
+import { bindLibrarianClonePreflight } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-librarian-custody'
 import { toolParams } from '@codebuff/common/tools/list'
 import {
   LOCAL_MODE_USER_EMAIL,
@@ -26,6 +27,7 @@ import { promptAiSdk, promptAiSdkStream, promptAiSdkStructured } from './llm'
 import { resolveModelContextWindow } from './model-provider'
 import { getCapturedProviderConfig } from '../host-config'
 import type { RunHostServices } from '../host-execution'
+import { createLibrarianClonePreflight, type LibrarianCheckoutHost } from '../services/librarian-checkout'
 import type { ExecutionAdapterContext } from '@codebuff/common/types/contracts/execution-context'
 import type { SupervisedSpawnRequest } from '@codebuff/common/types/contracts/agent-runtime'
 import type {
@@ -102,59 +104,10 @@ const capturedClientEnv = (
     { OPENBUFF_PLAYBOOK_GATE: environment.OPENBUFF_PLAYBOOK_GATE },
   )
 
-/**
- * P2-T8: resolution of the `OPENBUFF_PROCESS_SUPERVISION` env var.
- * Supervision is ON by default; the value is trimmed and matched
- * case-insensitively against whole tokens:
- *
- *   unset / empty / whitespace-only  => true  (default on)
- *   `1` / `true` / `yes` / `on`       => true
- *   `0` / `false` / `no` / `off`      => false (opt-out)
- *   any other value                   => true  (keeps the default)
- *
- * Matching is anchored, so e.g. `nothing` is not read as `no`. This only
- * resolves the env var: when the caller passes no `processSupervision`,
- * getAgentRuntimeImpl also requires the supervised child to be launchable
- * (see resolveDefaultProcessSupervision), so under Node, inside the
- * compiled CLI binary, and on Windows subagents stay in-process. Exported so
- * tests can assert the truth table.
- */
+/** Legacy env values (including unset/unknown) are preference; only `require` is strict. */
 export const isProcessSupervisionEnabled = (
   env: Record<string, string | undefined>,
-): boolean => {
-  const raw = env.OPENBUFF_PROCESS_SUPERVISION
-  if (raw === undefined) {
-    return true
-  }
-  return !PROCESS_SUPERVISION_OFF.test(raw.trim())
-}
-
-/**
- * P2-T8: the default when the caller passes no `processSupervision`. On when
- * the env var allows it AND the supervised child can be launched in this
- * runtime (isSupervisedSpawnSupported). If the env var explicitly asks for
- * supervision (`1`/`true`/`yes`/`on`) but the child cannot be launched, a
- * warning is logged and subagents run in-process.
- */
-const resolveDefaultProcessSupervision = (
-  logger: Logger,
-  env = getSystemProcessEnv(),
-): boolean => {
-  if (!isProcessSupervisionEnabled(env)) {
-    return false
-  }
-  if (isSupervisedSpawnSupported()) {
-    return true
-  }
-  const raw = env.OPENBUFF_PROCESS_SUPERVISION
-  if (raw !== undefined && PROCESS_SUPERVISION_ON.test(raw.trim())) {
-    logger.warn(
-      { OPENBUFF_PROCESS_SUPERVISION: raw },
-      'Process supervision was requested, but the supervised child process cannot be launched in this runtime (it needs Bun with the child entry file on disk, not on Windows); subagents will run in-process.',
-    )
-  }
-  return false
-}
+): boolean => !PROCESS_SUPERVISION_OFF.test(env.OPENBUFF_PROCESS_SUPERVISION?.trim() ?? '')
 
 /**
  * P2-T8: the supervised-child env allowlist seed, sourced EXPLICITLY at this
@@ -569,7 +522,7 @@ export function createSupervisedExecutionScope(p: {
             throw new Error(
               'Supervised completed observation lifetime is unavailable',
             )
-          await p.onNativeToolObservation!({
+          return p.onNativeToolObservation!({
             ...observation,
             actor,
             executionIdentity: identity,
@@ -806,6 +759,8 @@ export function getAgentRuntimeImpl(
     logger?: Logger
     apiKey: string
     hostServices?: RunHostServices
+    /** Run-local native/FS composition inputs; never read from agent or tool config. */
+    librarianCheckoutHost?: LibrarianCheckoutHost
     requestAdmissionStore?: RequestAdmissionStore
     promptCacheSessionId?: string
     spendingPolicy?: SpendingPolicy
@@ -845,6 +800,7 @@ export function getAgentRuntimeImpl(
     | 'agentMailbox'
     | 'backgroundAgentLifecycle'
     | 'authorizeToolRead'
+    | 'resolveGateWorkspace'
     | 'playbookGateMode'
     | 'prepareRepositoryContext'
     | 'getCompactionRecoveryPlan'
@@ -1088,9 +1044,53 @@ export function getAgentRuntimeImpl(
   }
 
   const resolveRunOutcome = params.resolveRunOutcome
+  const supervisionEnv = params.hostServices?.provider.credentialEnvironment ?? getSystemProcessEnv()
+  const requestedSupervision = supervisionEnv.OPENBUFF_PROCESS_SUPERVISION?.trim().toLowerCase() ?? ''
+  const supervision = processSupervision ?? (
+    requestedSupervision === 'require' ? 'require'
+      : isProcessSupervisionEnabled(supervisionEnv) ? 'prefer' : 'off'
+  )
+  const supervisionEnabled = supervision !== false && supervision !== 'off'
+  // Without an explicit option, injected adapters still depend on the SDK's
+  // launchability check, preserving the legacy implicit-injection behavior.
+  const hasExplicitAdapter = !!spawnSupervised && processSupervision !== undefined
+  const canLaunch = supervisionEnabled && (hasExplicitAdapter || isSupervisedSpawnSupported())
+  if (supervisionEnabled && !canLaunch && (processSupervision !== undefined ||
+    PROCESS_SUPERVISION_ON.test(requestedSupervision) || requestedSupervision === 'prefer' || supervision === 'require')) {
+    const supervisionLogger = logger ?? noopLogger
+    supervisionLogger.warn({ mode: supervision === 'require' ? 'require' : 'prefer' },
+      supervision === 'require' ? 'Required process supervision is unavailable; subagent launches will be refused.'
+        : 'Process supervision was requested but is unavailable; preferred subagents will run in-process.')
+  }
+  // Librarian has no supervised or preference-based in-process fallback. Its
+  // authority is bound only to the exact run-local callback, not bridge deps.
+  const librarianSpawnActions = new WeakSet<ToolExecutionIdentity>()
+  const librarian = params.hostServices && params.librarianCheckoutHost &&
+    params.executionForAction && params.registerExecutionActor && params.onExecutionActionStart &&
+    params.getFileSystemForActor && !params.pinnedWorkerRoot && !params.bindReadPlanRoot && !fileFilter &&
+    !supervisionEnabled
+    ? createLibrarianClonePreflight({
+        host: params.hostServices,
+        checkoutHost: params.librarianCheckoutHost,
+        registeredSpawn(identity) {
+          const actor = localActors.get(identity.runId)?.actor
+          return actor && actorKey(actor) === actorKey(identity) && librarianSpawnActions.has(identity)
+            ? params.executionForAction!(identity) : undefined
+        },
+        fileSystemForActor: params.getFileSystemForActor,
+      })
+    : undefined
+  if (librarian) bindLibrarianClonePreflight(boundStartAgentRun, librarian)
+  const onExecutionActionStart: OnExecutionActionStart | undefined = librarian
+    ? async (start) => {
+        await params.onExecutionActionStart!(start)
+        if (start.toolName === 'spawn_agents' || start.toolName === 'spawn_agent_inline')
+          librarianSpawnActions.add(start.identity)
+      }
+    : params.onExecutionActionStart
   return {
     readPlanStepOffset: params.readPlanStepOffset,
-    onExecutionActionStart: params.onExecutionActionStart,
+    onExecutionActionStart,
     synchronizeWorkspace: params.synchronizeWorkspace,
     authorizeToolRead: params.authorizeToolRead,
     ...(resolveRunOutcome
@@ -1153,26 +1153,14 @@ export function getAgentRuntimeImpl(
     // one, so the default run's deps carry no resumeDriver field at all.
     ...(resumeDriver ? { resumeDriver } : {}),
 
-    // Process supervision (P2-T8). The keys are present ONLY when
-    // supervision resolves on. An explicit `processSupervision: true` forces
-    // it on and `false` forces it off. When the caller passes nothing, it is
-    // ON by default wherever the supervised child can be launched (Bun
-    // runtime, child entry file on disk, not Windows), off under Node and
-    // inside the compiled CLI binary, and off when
-    // `OPENBUFF_PROCESS_SUPERVISION` is `0`/`false`/`no`/`off` (see
-    // resolveDefaultProcessSupervision). The seam is seeded from this SDK env
-    // seam (via getSystemProcessEnv) — never from ambient process.env inside
-    // agent-runtime. When supervision is on WITHOUT an injected seam, the
-    // default supervisor seam (supervision/supervised-spawn.ts →
-    // supervision/child-entry.ts) is built here.
-    ...(processSupervision === true ||
-    (processSupervision === undefined &&
-      resolveDefaultProcessSupervision(
-        logger ?? noopLogger,
-        params.hostServices?.provider.credentialEnvironment,
-      ))
+    // Keep the legacy enabled-deps shape while carrying declined policies to dispatch.
+    ...(supervisionEnabled && !canLaunch ? {
+      processSupervision: supervision === 'require' ? 'require' as const : 'prefer' as const,
+      supervisionUnavailableReason: 'launcher-unavailable' as const,
+    } : {}),
+    ...(canLaunch
       ? {
-          processSupervision: true,
+          processSupervision: supervision === 'require' ? 'require' as const : true,
           spawnSupervised:
             spawnSupervised ??
             // P2-T8b: the default seam now carries the parent-side RPC handler
@@ -1343,6 +1331,7 @@ export function getAgentRuntimeImpl(
       resolvePlaybookGateMode(
         params.hostServices?.provider.snapshot.inputs.environment ?? clientEnv,
       ),
+    resolveGateWorkspace: params.resolveGateWorkspace,
     prepareRepositoryContext: params.prepareRepositoryContext,
     getCompactionRecoveryPlan: params.getCompactionRecoveryPlan,
     receiveRunSteering: params.receiveRunSteering,

@@ -1,9 +1,10 @@
+import { matchDependencyCommand } from '@codebuff/common/tools/dependency-commands'
+import { hasFilesystemSandbox } from '@codebuff/common/util/filesystem-sandbox'
 import {
   getOwnedTempRoots,
   isOwnedTempPath,
   resolveProjectPath,
 } from '@codebuff/common/util/project-path-containment'
-import { hasFilesystemSandbox } from '@codebuff/common/util/filesystem-sandbox'
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
 import path from 'node:path'
@@ -673,6 +674,8 @@ function findProcessEnvironmentIssueInCommand(
   return findProcessEnvironmentIssueInPieces(segments, style)
 }
 
+// Broader detection for read-only policy: rejected dependency-role shapes
+// must not slip through the read-only profile as ordinary commands.
 const DEPENDENCY_MUTATION_COMMANDS = [
   /^(?:npm|pnpm|yarn|bun)\s+(?:install|add|remove|update)(?:\s|$)/i,
   /^pnpm\s+--filter\s+(?:'[^']+'|"[^"]+"|\S+)\s+(?:install|add|remove|update)(?:\s|$)/i,
@@ -2340,22 +2343,31 @@ export function evaluateTerminalCommandPolicy(params: {
         reason: 'global or user-level dependency mutation is not allowed',
       }
     }
-    const isDependencyCommand = DEPENDENCY_MUTATION_COMMANDS.some((pattern) =>
-      pattern.test(command),
-    )
-    if (!isDependencyCommand) {
-      return {
-        allowed: false,
-        reason:
-          'dependency-manager commands must match a supported ecosystem dependency operation',
-      }
-    }
     const outsidePath = findOutsideAbsolutePath(command, params.projectRoot)
     if (outsidePath) {
       return {
         allowed: false,
         reason: `absolute path is outside the project: ${outsidePath}`,
       }
+    }
+    const dependency = matchDependencyCommand(params.command)
+    if (!dependency) {
+      return {
+        allowed: false,
+        reason:
+          'dependency-manager commands must match a supported ecosystem dependency operation and exact operands',
+      }
+    }
+    const root = resolveProjectPath(params.projectRoot, '.')
+    const cwd = resolveProjectPath(params.projectRoot, params.cwd ?? '.')
+    if (
+      root?.scope !== 'project' || cwd?.scope !== 'project' ||
+      cwd.relativePath !== path.relative(root.realFullPath, cwd.realFullPath)
+    ) {
+      return { allowed: false, reason: 'dependency cwd must resolve to the same project-relative directory' }
+    }
+    if (dependency.workspace !== undefined && cwd.relativePath !== '') {
+      return { allowed: false, reason: 'dependency workspace selectors require the project-root cwd' }
     }
     return { allowed: true }
   }

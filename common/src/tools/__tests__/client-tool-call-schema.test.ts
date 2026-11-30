@@ -14,6 +14,7 @@ describe('clientToolCallSchema run_terminal_command approval_receipt_id', () => 
       },
     })
     expect(parsed.toolName).toBe('run_terminal_command')
+    if (parsed.toolName !== 'run_terminal_command') throw new Error('Expected terminal call variant')
     expect(parsed.input.approval_receipt_id).toBe('rcpt-1')
   })
 
@@ -27,6 +28,7 @@ describe('clientToolCallSchema run_terminal_command approval_receipt_id', () => 
       },
     })
     expect(parsed.toolName).toBe('run_terminal_command')
+    if (parsed.toolName !== 'run_terminal_command') throw new Error('Expected terminal call variant')
     expect(parsed.input.approval_receipt_id).toBeUndefined()
   })
 })

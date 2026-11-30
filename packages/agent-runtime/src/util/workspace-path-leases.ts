@@ -1,8 +1,9 @@
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 
 import { realClock, realIdGen } from '@codebuff/common/deps/real-runtime-deps'
 
-import { normalizeScopedToolPath } from './filesystem-scope'
+import { normalizeScopedToolPath, scopePatternMatches } from './filesystem-scope'
 
 import type { Clock } from '@codebuff/common/types/contracts/agent-runtime'
 import type { AgentState } from '@codebuff/common/types/session-state'
@@ -83,12 +84,22 @@ function leaseDuration(leaseMs = DEFAULT_LEASE_MS): number {
   return Math.max(1, leaseMs)
 }
 
+function workspaceIdentity(root: string): string {
+  const absolute = path.resolve(root)
+  try {
+    return realpathSync(absolute)
+  } catch {
+    return absolute
+  }
+}
+
 function acquire(params: LeaseAcquisition, renewing: boolean): ActiveLease | undefined {
-  const projectRoot = path.resolve(params.projectRoot)
+  const lexicalRoot = path.resolve(params.projectRoot)
+  const projectRoot = workspaceIdentity(lexicalRoot)
   const requested = [
     ...new Set(
       params.paths.filter(Boolean).map((pattern) =>
-        normalizeScopedToolPath(pattern.replace(/\\/g, '/'), projectRoot),
+        normalizeScopedToolPath(pattern.replace(/\\/g, '/'), lexicalRoot),
       ),
     ),
   ]
@@ -143,6 +154,43 @@ function currentReceipt(lease: ActiveLease): LeaseReceipt | undefined {
     lease.state.workspacePathLeases?.includes(receipt)
     ? receipt
     : undefined
+}
+
+type LeaseActor = Readonly<{ agentId: string; runId: string }>
+
+/**
+ * Consult live reservations for exact, already-verified mutation paths. Only
+ * registered actor lineage can use an owned generation; recorded receipt rows
+ * alone do not authorize it. Undeclared writers acquire no isolation claim.
+ */
+export function captureWriterPathLeaseCheck(params: {
+  projectRoot: string
+  lineage: readonly LeaseActor[] // current actor first, root last
+  requiredOwnerDepths: readonly number[]
+}): (relativePath: string) => boolean {
+  const root = workspaceIdentity(params.projectRoot)
+  const owns = (lease: ActiveLease, depth: number) => {
+    const owner = params.lineage[depth]
+    const parent = params.lineage[depth + 1]
+    return owner !== undefined && parent !== undefined &&
+      lease.ownerAgentId === owner.agentId &&
+      lease.state.agentId === parent.agentId && lease.state.runId === parent.runId
+  }
+  const active = [...activeLeases.values()].filter((lease) => lease.projectRoot === root)
+  const generations = params.requiredOwnerDepths.map((depth) =>
+    active.filter((lease) => owns(lease, depth)),
+  )
+  const covers = (lease: ActiveLease, relative: string) =>
+    lease.paths.some((pattern) => scopePatternMatches(relative, pattern))
+  return (relative) => {
+    if (generations.some((leases) => !leases.some((lease) =>
+      activeLeases.get(lease.leaseId) === lease && currentReceipt(lease) && covers(lease, relative),
+    ))) return false
+    return ![...activeLeases.values()].some((lease) =>
+      lease.projectRoot === root && covers(lease, relative) &&
+      !generations.some((leases) => leases.includes(lease) && currentReceipt(lease)),
+    )
+  }
 }
 
 function renew(lease: ActiveLease, leaseMs = lease.leaseMs): number {

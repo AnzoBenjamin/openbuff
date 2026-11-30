@@ -806,11 +806,10 @@ export function buildDefaultSpawnSupervised(
       try {
         rmSync(sandboxCwd, { recursive: true, force: true })
       } finally {
-        const ownership = journalOwnership
-        if (ownership) {
-          if (!settled?.cleanup || settled.cleanup.status === 'complete') ownership.release()
-          else void settled.whenCleanupConfirmed?.then(ownership.release).catch(() => {})
-        }
+        // Terminal process cleanup may remain unconfirmed, but the closed
+        // bridge can no longer issue journal RPCs. Do not retain its journal
+        // until an unrelated cleanup successor finds positive proof.
+        journalOwnership?.release()
       }
     }
   }
@@ -879,6 +878,9 @@ export function buildDefaultSpawnSupervised(
     let result = await runSettledAttempt(request, callOptions)
     let attemptNumber = 0
     while (
+      // No absence-of-receipt retry for detached/strict work: the previous
+      // process might have applied effects before losing its terminal proof.
+      request.detached !== true && request.processSupervision !== 'require' &&
       attemptNumber < policy.maxAttempts &&
       isRestartableCrash(result) &&
       // cancel-softlock fix: a parent-abort kill settles as a RESTARTABLE

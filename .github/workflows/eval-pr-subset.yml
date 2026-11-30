@@ -1,36 +1,56 @@
 name: Eval PR Subset
 
-# N10: run a small fixed buffbench subset (evals/buffbench/main-nightly.ts
-# EVAL_SUBSETS.pr) on changes to agents, tool schemas or system prompts, and
-# fail when it regresses past the noise band against the last green run on
-# main. Pushes to main refresh that baseline.
+# N10: validate the source checkout on evidence-related changes. If a named
+# BYOK credential is available, measure the fixed PR subset and compare it
+# with the most recent eligible main push artifact.
 
 on:
   pull_request:
     paths:
       - 'agents/**'
-      - 'common/src/tools/params/**'
-      - 'packages/agent-runtime/src/system-prompt/**'
-      - 'packages/agent-runtime/src/templates/**'
-      - 'packages/agent-runtime/src/tools/prompts.ts'
-      - 'evals/buffbench/**'
+      - 'cli/**'
+      - 'common/**'
+      - 'evals/**'
+      - 'packages/**'
+      - 'sdk/**'
+      - 'test/fixtures/body/**'
+      - 'scripts/run-workspace-tests.ts'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/nightly-e2e.yml'
+      - '.github/workflows/nightly-evals.yml'
       - '.github/workflows/eval-pr-subset.yml'
+      - '.bun-version'
+      - 'bun.lock'
+      - 'package.json'
   push:
     branches: [main]
     paths:
       - 'agents/**'
-      - 'common/src/tools/params/**'
-      - 'packages/agent-runtime/src/system-prompt/**'
-      - 'packages/agent-runtime/src/templates/**'
-      - 'packages/agent-runtime/src/tools/prompts.ts'
-      - 'evals/buffbench/**'
+      - 'cli/**'
+      - 'common/**'
+      - 'evals/**'
+      - 'packages/**'
+      - 'sdk/**'
+      - 'test/fixtures/body/**'
+      - 'scripts/run-workspace-tests.ts'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/nightly-e2e.yml'
+      - '.github/workflows/nightly-evals.yml'
       - '.github/workflows/eval-pr-subset.yml'
+      - '.bun-version'
+      - 'bun.lock'
+      - 'package.json'
   workflow_dispatch:
 
 permissions:
   contents: read
   # Read the last green main run's results artifact for the baseline.
   actions: read
+
+env:
+  CODEBUFF_GITHUB_ACTIONS: 'true'
+  NEXT_PUBLIC_CB_ENVIRONMENT: test
+  OPENBUFF_TELEMETRY: '0'
 
 concurrency:
   group: eval-pr-subset-${{ github.event.pull_request.number || github.ref }}
@@ -43,6 +63,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -63,86 +85,104 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Key-free: a prompt or agent change that breaks agent loading, the eval
-      # file or the subset task ids fails here, even on fork PRs.
+      # This runs on fork PRs too, with neither credentials nor a live result.
       - name: Validate subset configuration (no LLM calls)
-        run: cd evals && bun run-buffbench-pr-subset --dry-run
+        working-directory: evals
+        run: |
+          bun --no-env-file --no-install run run-buffbench-pr-subset --dry-run \
+            --status-out "$RUNNER_TEMP/eval-evidence/DRY_RUN.json"
 
-      - name: Set environment variables
-        id: env
+      # Repository variable: reviewed Openbuff routing JSON with apiKeyEnv
+      # names, never key values. The fork/no-key lane does not need it.
+      - name: Prepare live BYOK routing
+        if: vars.BUFFBENCH_PROVIDER_CONFIG_JSON != ''
         env:
+          CONFIG_JSON: ${{ vars.BUFFBENCH_PROVIDER_CONFIG_JSON }}
+        run: |
+          umask 077
+          printf '%s' "$CONFIG_JSON" > "$RUNNER_TEMP/eval-provider-config.json"
+
+      - name: Run eval subset (base2, when a named provider key is available)
+        id: run
+        working-directory: evals
+        env:
+          OPENBUFF_PROVIDER_CONFIG: ${{ runner.temp }}/eval-provider-config.json
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CODEBUFF_GITHUB_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
+          CANOPYWAVE_API_KEY: ${{ secrets.CANOPYWAVE_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
           MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPEN_ROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
           SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
         run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts)
-          for name in $(printf '%s' "$VAR_NAMES" | jq -r '.[]'); do
-            value="${!name:-}"
-            if [ -n "$value" ]; then
-              echo "$name=$value" >> $GITHUB_ENV
-            fi
-          done
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_CB_ENVIRONMENT=test" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_INFISICAL_UP=true" >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_TOKEN=$CODEBUFF_GITHUB_TOKEN" >> $GITHUB_ENV
-          # Fork PRs get no secrets: skip the live subset instead of failing.
-          if [ -n "$ANTHROPIC_API_KEY$OPENAI_API_KEY$OPEN_ROUTER_API_KEY$DEEPSEEK_API_KEY$FIREWORKS_API_KEY$MOONSHOT_API_KEY$OPENCODE_API_KEY$SILICONFLOW_API_KEY" ]; then
-            echo "has_keys=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "has_keys=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No provider keys available; skipping the live eval subset."
-          fi
+          set -euo pipefail
+          STATUS="$RUNNER_TEMP/eval-evidence/LIVE.json"
+          # Do not stream provider exceptions or raw task output into CI logs.
+          bun --no-env-file --no-install run run-buffbench-pr-subset \
+            --skip-without-provider-key --status-out "$STATUS" \
+            --results-out "$RUNNER_TEMP/eval-results/FINAL_RESULTS.json" >/dev/null 2>&1
+          bun --no-env-file --no-install -e '
+            const {status} = await Bun.file(process.argv[1]).json()
+            if (status !== "no-key" && status !== "live-measured") process.exit(1)
+            console.log("status=" + status)
+          ' "$STATUS" >> "$GITHUB_OUTPUT"
 
-      - name: Run eval subset (base2)
-        id: run
-        if: steps.env.outputs.has_keys == 'true'
-        run: |
-          cd evals && bun run-buffbench-pr-subset \
-            --results-out "$RUNNER_TEMP/eval-results/FINAL_RESULTS.json"
-
-      - name: Download last green main results
-        if: steps.run.outcome == 'success' && github.event_name != 'push'
+      - name: Find eligible main baseline
+        if: steps.run.outputs.status == 'live-measured'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -uo pipefail
-          RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
-            --workflow eval-pr-subset.yml --branch main --event push \
-            --status success --limit 1 --json databaseId -q '.[0].databaseId // empty')
-          mkdir -p "$RUNNER_TEMP/eval-baseline"
-          if [ -n "$RUN_ID" ]; then
-            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              -n buffbench-pr-subset-results -D "$RUNNER_TEMP/eval-baseline" \
-              || echo "Baseline artifact for run $RUN_ID is unavailable."
-          else
-            echo "No green main run yet; comparison skipped."
-          fi
+          bash evals/scripts/download-eval-baseline.sh eval-pr-subset.yml main push \
+            buffbench-pr-subset-results "$RUNNER_TEMP/eval-baseline"
 
-      - name: Compare with last green run
-        if: steps.run.outcome == 'success'
+      - name: Compare measured results
+        id: gate
+        if: steps.run.outputs.status == 'live-measured'
+        working-directory: evals
         run: |
-          set +e
-          mkdir -p "$RUNNER_TEMP/eval-baseline"
-          cd evals && bun eval-gate \
+          bun --no-env-file --no-install run eval-gate \
             --current "$RUNNER_TEMP/eval-results/FINAL_RESULTS.json" \
             --baseline "$RUNNER_TEMP/eval-baseline" \
-            --report "$RUNNER_TEMP/eval-results/GATE_REPORT.md"
-          STATUS=$?
-          cat "$RUNNER_TEMP/eval-results/GATE_REPORT.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
-          exit $STATUS
+            --report "$RUNNER_TEMP/eval-evidence/GATE_REPORT.md"
 
-      - name: Upload results artifact
-        if: always() && steps.run.outcome != 'skipped'
+      - name: Upload measured result
+        if: steps.gate.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buffbench-pr-subset-results
-          path: ${{ runner.temp }}/eval-results/
+          path: ${{ runner.temp }}/eval-results/FINAL_RESULTS.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish eval outcome
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            printf '# BuffBench PR subset (%s)\n\n' "$JOB_STATUS"
+            if [[ "$JOB_STATUS" != success ]]; then
+              printf 'The workflow did not complete successfully. Regression verified: no.\n\n'
+            fi
+            for report in "$RUNNER_TEMP/eval-evidence/"*.json; do
+              if [[ -f "$report" ]]; then
+                printf '```json\n'
+                cat "$report"
+                printf '```\n\n'
+              fi
+            done
+            report="$RUNNER_TEMP/eval-evidence/GATE_REPORT.md"
+            if [[ -f "$report" ]]; then cat "$report"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload eval evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buffbench-pr-subset-evidence
+          path: ${{ runner.temp }}/eval-evidence/
           if-no-files-found: warn
           retention-days: 90

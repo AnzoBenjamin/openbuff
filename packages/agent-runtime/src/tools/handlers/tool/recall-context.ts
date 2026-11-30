@@ -1,7 +1,15 @@
 import { realClock } from '@codebuff/common/deps/real-runtime-deps'
-import { DEFAULT_CONTEXT_ARCHIVE_TTL_MS } from '@codebuff/common/util/context-archive-body'
+import {
+  CONTEXT_ARCHIVE_PAGE_BYTES,
+  DEFAULT_CONTEXT_ARCHIVE_TTL_MS,
+} from '@codebuff/common/util/context-archive-body'
 import { jsonToolResult } from '@codebuff/common/util/messages'
-import { conversationArchiveKey, conversationArchiveName, isReservedConversationArchiveKey, parseConversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import {
+  conversationArchiveKey,
+  conversationArchiveName,
+  isReservedConversationArchiveKey,
+  parseConversationArchiveKey,
+} from '@codebuff/common/util/context-archive-message'
 import {
   recallEmptyResultMessage,
   recallFromArchiveIndexed,
@@ -23,6 +31,10 @@ import type { AgentRuntimeDeps } from '@codebuff/common/types/contracts/agent-ru
 import type { ToolExecutionIdentity } from '@codebuff/common/types/contracts/client'
 
 type ToolName = 'recall_context'
+type PublicRecallMatch = Extract<
+  CodebuffToolOutput<ToolName>[0]['value'],
+  { matches: unknown[] }
+>['matches'][number]
 
 export const handleRecallContext = (async (params: {
   previousToolCallFinished: Promise<void>
@@ -38,8 +50,15 @@ export const handleRecallContext = (async (params: {
   const { previousToolCallFinished, toolCall, agentState } = params
   await previousToolCallFinished
   const input = toolCall.input
-  if (!input.message && input.toolCallId && isReservedConversationArchiveKey(input.toolCallId) || input.message && (!input.sourceRunId || input.toolCallId || input.query)) return {
-    output: jsonToolResult({ errorMessage: 'Use the typed message selector and sourceRunId for conversation recall.' }),
+  if (
+    (!input.message && input.toolCallId && isReservedConversationArchiveKey(input.toolCallId)) ||
+    (input.message && (!input.sourceRunId || input.toolCallId || input.query))
+  ) {
+    return {
+      output: jsonToolResult({
+        errorMessage: 'Use the typed message selector and sourceRunId for conversation recall.',
+      }),
+    }
   }
   const exactKey = input.message ? conversationArchiveKey(input.message) : input.toolCallId
   const now = (params.clock ?? realClock).now()
@@ -90,8 +109,21 @@ export const handleRecallContext = (async (params: {
           },
           userInputId: params.userInputId,
         })
-        if (page.status === 'ok' && input.message && page.toolName !== conversationArchiveName(input.message.role)) {
-          result = { ...result, matches: [], status: 'corrupt', reason: 'Archived body identity is not a conversation message.' }
+        if (
+          page.status === 'ok' &&
+          (page.toolCallId !== exactKey ||
+            (input.sourceRunId !== undefined && page.runId !== input.sourceRunId) ||
+            (input.expectedSha256 !== undefined && page.sha256 !== input.expectedSha256) ||
+            page.startByte !== (input.offsetBytes ?? 0) ||
+            page.endByte - page.startByte > (input.maxBytes ?? CONTEXT_ARCHIVE_PAGE_BYTES) ||
+            (input.message && page.toolName !== conversationArchiveName(input.message.role)))
+        ) {
+          result = {
+            ...result,
+            matches: [],
+            status: 'corrupt',
+            reason: 'The host archive returned a different source, body, or page range.',
+          }
         } else if (page.status === 'ok') {
           const body = {
             bodyId: page.bodyId,
@@ -261,13 +293,23 @@ export const handleRecallContext = (async (params: {
   return {
     output: jsonToolResult({
       ...result,
-      matches: result.matches.map((match) => {
+      matches: result.matches.map((match): PublicRecallMatch => {
         const { toolCallId, toolName, provenance, ...rest } = match
-        const message = provenance?.message ?? parseConversationArchiveKey(toolCallId, toolName)
-        if (!message) return match
-        if (!provenance) return { ...rest, toolName: 'conversation', message }
-        const { toolCallId: _storageKey, ...publicProvenance } = provenance
-        return { ...rest, toolName: 'conversation', message, provenance: { ...publicProvenance, message } }
+        const message = parseConversationArchiveKey(toolCallId, toolName)
+        const legacyConversation =
+          isReservedConversationArchiveKey(toolCallId) ||
+          (toolName === 'conversation' && /^conversation-(user|assistant|system)-\d+$/.test(toolCallId))
+        if (!message && !legacyConversation) return match
+        const selector = message ? { message } : {}
+        if (!provenance) return { ...rest, toolName: 'conversation', ...selector }
+        const { toolCallId: _storageKey, message: _storageMessage, ...publicProvenance } = provenance
+        // Storage keys (including legacy projections) cannot become tool call IDs.
+        return {
+          ...rest,
+          toolName: 'conversation',
+          ...selector,
+          provenance: { ...publicProvenance, ...selector },
+        }
       }),
       ...(consolidations.length ? { consolidations } : {}),
       ...(result.matches.length === 0 && consolidations.length === 0

@@ -13,7 +13,11 @@ import type { MemoryRepositoryV2 } from '../services/memory-v2/types'
 
 const actor = Object.freeze({ runId: 'child-run', rootRunId: 'root-run', agentId: 'actual-child' })
 const input = { text: 'Use SQLite because decisions must survive process restarts', kind: 'decision' as const, evidenceSelectors: ['src/storage.ts'] }
-const output = () => jsonToolResult({ ...input, message: 'Recorded decision', evidenceCount: 1 })
+const local = {
+  session: { status: 'recorded', revision: 0, evidenceStatus: 'unverified_citations' },
+  durability: { status: 'unavailable' },
+} as const
+const output = () => jsonToolResult({ ...input, ...local, message: 'Recorded decision', evidenceCount: 1 })
 function identity(): ToolExecutionIdentity {
   const basis = { inputHash: hashActionInput('record_decision', input), workspaceRevision: 3 }
   return Object.freeze({ ...actor, actionId: 'call', attemptId: 'attempt', basis,
@@ -90,7 +94,7 @@ describe('host-owned native observation wiring and correlation', () => {
     { signal: new AbortController().signal },
     { output: jsonToolResult({ ...input, evidenceCount: 'invalid' }) },
     { output: jsonToolResult({ errorMessage: 'local record failed' }) },
-    { output: jsonToolResult({ ...input, message: 'Incomplete record', evidenceCount: 1, errorMessage: 'failed record' }) },
+    { output: jsonToolResult({ ...input, ...local, message: 'Incomplete record', evidenceCount: 1, errorMessage: 'failed record' }) },
   ]) {
     test(`rejects completion substitution ${JSON.stringify(substitution)}`, async () => {
       const f = fixture()
@@ -117,7 +121,7 @@ describe('host-owned native observation wiring and correlation', () => {
   test('handler verifiedAt claims are stripped, not forwarded as canonical verification', async () => {
     const f = fixture()
     await buildNativeToolObservationReporter(f.params)!({ ...f.observation,
-      output: jsonToolResult({ ...input, message: 'Recorded decision', evidenceCount: 1, verifiedAt: 100 }) })
+      output: jsonToolResult({ ...input, ...local, message: 'Recorded decision', evidenceCount: 1, verifiedAt: 100 }) })
     expect(f.captures).toHaveLength(1)
     expect(JSON.stringify(f.captures)).not.toContain('verifiedAt')
   })
@@ -167,7 +171,7 @@ function repositoryFixture() {
   }
   const coordinator = new MemoryV2Coordinator({ repository, projectId, authority: 'sqlite-v2-opt-in', capture: 'safe' }, undefined, () => at)
   const state = getInitialAgentState()
-  const capture = () => coordinator.recordToolObservation({ toolName: 'record_decision', callId: 'call', userInputId: 'input', input, output: output(), native: true, mcp: false, completed: true })
+  const capture = (observedOutput = output()) => coordinator.recordToolObservation({ toolName: 'record_decision', callId: 'call', userInputId: 'input', input, output: observedOutput, native: true, mcp: false, completed: true })
   return { coordinator, state, events, capture, hold: (promise?: Promise<void>) => { holdDedup = promise } }
 }
 
@@ -176,11 +180,22 @@ describe('completed-observation coordinator bookkeeping', () => {
     const f = repositoryFixture(), controller = new AbortController()
     await f.coordinator.prepareTurn({ agentState: f.state, trustedUserInputId: 'input', query: 'remember', signal: controller.signal })
     controller.abort()
-    await f.capture()
+    const receipt = await f.capture()
     const observations = f.events.filter(event => event.eventType === 'observation.recorded')
     expect(observations).toHaveLength(1)
-    expect(observations[0].eventType === 'observation.recorded' && observations[0].payload.observation.summary).toBe(input.text)
+    const event = observations[0]
+    expect(event.payload.observation.summary).toBe(input.text)
+    expect(receipt).toEqual({ status: 'committed', disposition: 'recorded', eventId: event.eventId, observationId: event.payload.observation.observationId })
     expect(f.events.some(event => event.eventType === 'evidence.verified')).toBe(false)
+  })
+
+  test('matching action metadata cannot persist a decision whose echoed body contradicts the input', async () => {
+    const f = repositoryFixture()
+    await f.coordinator.prepareTurn({ agentState: f.state, trustedUserInputId: 'input', query: 'remember' })
+    const forged = output()
+    forged[0].value.evidenceSelectors = ['src/unrelated.ts']
+    expect(await f.capture(forged)).toEqual({ status: 'unconfirmed', reason: 'observer_unconfirmed' })
+    expect(f.events.some(event => event.eventType === 'observation.recorded')).toBe(false)
   })
 
   test('ordinary cancellation-sensitive captures are unchanged', async () => {
@@ -201,7 +216,7 @@ describe('completed-observation coordinator bookkeeping', () => {
     f.hold()
     await f.coordinator.prepareTurn({ agentState: f.state, trustedUserInputId: 'next-input', query: 'next' })
     release()
-    await pending
+    expect(await pending).toEqual({ status: 'unconfirmed', reason: 'inactive_turn' })
     expect(f.events.filter(event => event.eventType === 'observation.recorded')).toHaveLength(0)
   })
 
@@ -209,7 +224,7 @@ describe('completed-observation coordinator bookkeeping', () => {
     const f = repositoryFixture()
     await f.coordinator.prepareTurn({ agentState: f.state, trustedUserInputId: 'input', query: 'remember' })
     await f.coordinator.finishTurn({ agentState: f.state, output: { type: 'structuredOutput', value: {} } })
-    await f.capture()
+    expect(await f.capture()).toEqual({ status: 'unconfirmed', reason: 'inactive_turn' })
     expect(f.events.filter(event => event.eventType === 'observation.recorded')).toHaveLength(0)
   })
 })

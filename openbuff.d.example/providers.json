@@ -101,8 +101,8 @@
     },
     "local": {
       "type": "openai-compatible",
-      "baseURL": "http://localhost:11434/v1",
-      "models": ["new-model"],
+      "baseURL": "http://127.0.0.1:11434/v1",
+      "models": ["qwen3:8b"],
       "supportsStructuredOutputs": false,
       "compatibility": {
         "stripCacheControl": true,
@@ -111,11 +111,6 @@
         "supportsRequiredToolChoice": true,
         "supportsStopSequences": false,
         "stripProviderMetadata": true
-      },
-      "defaultCapabilities": {
-        "context": {
-          "windowTokens": 500000
-        }
       }
     },
     "openrouter": {

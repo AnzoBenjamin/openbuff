@@ -9,6 +9,7 @@ import {
   OPENBUFF_GATE_STATE_NOTIFICATION,
   defaultCapabilityMapV1,
 } from '../services/acp/ext-methods'
+import { queryIndexWorkspace } from '../tools/query-index'
 import { observeActivityPrompt } from './actor-activity'
 import { OutboundHoldback } from './outbound'
 import { assembleAcpPrompt } from './prompt-content'
@@ -54,14 +55,16 @@ import type { BrowserSpawnCard, PrintModeRpcError } from './event-bridge'
 import { projectServedConversation } from './conversation-checkpoint'
 
 /**
- * The structural slice of `OpenbuffClient` the bridge needs: just `.run`. The
- * production `openbuff serve` CLI (a LATER wave) passes a real
- * `OpenbuffClient`; unit tests pass a fake whose `.run` invokes the supplied
- * `handleEvent`/`onFilesystemMutation` and resolves a `RunState`. Typed as the
- * exact production run signature so a real client is assignable without a cast.
+ * The structural slice of `OpenbuffClient` used by `openbuff serve`. A
+ * run-only adapter can omit `options`; the real client exposes the host's
+ * workspace and index override so these can be retained for the same cwd.
  */
 export type ServeBridgeClient = {
   run: (runOptions: RunOptions & OpenbuffClientOptions) => Promise<RunState>
+  options?: Pick<
+    OpenbuffClientOptions,
+    'cwd' | 'hostConfiguration' | 'overrideTools'
+  >
 }
 
 export type ServeBridgeOptions = {
@@ -858,6 +861,14 @@ export function createServeBridge(options: ServeBridgeOptions): {
     }
     await maybeNotifyCapabilitiesChanged(input.sessionId)
 
+    // The session cwd has already passed transport containment. Do not reuse
+    // a host callback bound to a different (possibly broader) workspace.
+    const clientOptions = client.options
+    const hostIndexRoot = clientOptions?.hostConfiguration?.projectRoot ?? clientOptions?.cwd
+    const queryIndex =
+      hostIndexRoot && input.cwd && resolve(hostIndexRoot) === resolve(input.cwd)
+        ? clientOptions?.overrideTools?.query_index
+        : undefined
     let result: RunState
     let continuation: ReturnType<NonNullable<typeof input.beginConversation>> | undefined
     try {
@@ -867,6 +878,9 @@ export function createServeBridge(options: ServeBridgeOptions): {
       result = projectRunOutcomes(
         await client.run({
           agent: agentId,
+          // A host that selects the reserved PLAN root still must admit its
+          // actual definition; a client prompt/metadata cannot opt in or out.
+          ...(agentId === 'base2-plan' ? { runAuthority: 'plan' as const } : {}),
           workspaceSessionId: input.sessionId,
           ...(input.coordination && input.cwd && options.workspaceAgentJobs ? { workspaceAgentJobs: options.workspaceAgentJobs(input.cwd) } : {}),
           prompt: assembled.promptText,
@@ -902,9 +916,15 @@ export function createServeBridge(options: ServeBridgeOptions): {
           // Without a reverseRequests seam the callback resolves `false`, so a
           // high-impact action is denied rather than silently approved.
           requestApproval,
-          // §4.2: bridge the ask_user tool onto elicitation / the events ext /
-          // a skipped result, honoring cancel.
-          overrideTools: { ask_user: handleAskUser },
+          // An uncoordinated session may retain the server's run cwd. Do not
+          // let native retrieval substitute that cwd for the admitted session.
+          ...(input.cwd ? { [queryIndexWorkspace]: input.cwd } : {}),
+          // §4.2: ACP owns the per-turn answer. Preserve only the matching
+          // host index callback, not unrelated application overrides.
+          overrideTools: {
+            ...(queryIndex ? { query_index: queryIndex } : {}),
+            ask_user: handleAskUser,
+          },
           ...(clientMcpServers ? { mcpServers: clientMcpServers } : {}),
         }),
       )

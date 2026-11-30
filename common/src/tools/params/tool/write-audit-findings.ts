@@ -1,7 +1,11 @@
 import z from 'zod/v4'
 
 import { jsonToolResultSchema, parseJsonBounded } from '../utils'
-import { auditCoverageDomainSchema, auditCoverageDomains } from './audit-intelligence'
+import {
+  auditArtifactCustodySchema,
+  auditCoverageDomainSchema,
+  auditCoverageDomains,
+} from './audit-intelligence'
 
 import type { $ToolParams } from '../../constants'
 
@@ -458,6 +462,7 @@ export const auditFindingsReceiptSchema = z.object({
       subsystem_ids: z.array(z.string()),
       files: z.array(z.string()),
       domains: z.array(auditCoverageDomainSchema),
+      artifact: auditArtifactCustodySchema.optional(),
     })
     .optional(),
   contentHash: z.string(),
@@ -482,7 +487,7 @@ const toolName = 'write_audit_findings'
 export const writeAuditFindingsParams = {
   toolName,
   endsAgentStep: false,
-  description: `Persist one audit shard's structured findings to a runtime-owned Markdown artifact. The path is derived as .agents/sessions/<sessionSlug>/findings/<shardId>.md; callers cannot choose another path. New audit flows must copy the exact inspect_codebase_structure snapshotId into snapshotId and explicitly list every evaluated coverage domain; the result then includes structuralReceipt for direct use with evaluate_audit_coverage. Legacy calls without both fields remain accepted but do not receive that attestation. Creation is exclusive: when an artifact already exists at the derived path and its contents are byte-identical to this call, no second write happens and the rejection carries a snapshot-bound alreadyPersisted marker the coverage gate accepts, so the retry stays composable; when the existing contents differ, the call is rejected, nothing from it is persisted, and those findings must be written under a distinct shard id. Every rejection returns one generic message, so read the field descriptions of noIssuesFound and coverage for the rules they enforce. Return only the compact receipt after writing—do not repeat findings in prose.`,
+  description: `Persist one audit shard's structured findings to a runtime-owned Markdown artifact. The path is derived as .agents/sessions/<sessionSlug>/findings/<shardId>.md; callers cannot choose another path. New audit flows must copy the exact inspect_codebase_structure snapshotId into snapshotId and explicitly list every evaluated coverage domain; the result then includes structuralReceipt for direct use with evaluate_audit_coverage. Legacy calls without both fields remain accepted but do not receive that attestation. Creation is exclusive: a byte-identical retry of a snapshot-bound call with complete domain coverage returns the original compact structural receipt and content hash without a second write. Legacy retries may use an alreadyPersisted marker; different contents at the same path remain a collision and cannot obtain a new structural receipt. Every rejection returns one generic message, so read the field descriptions of noIssuesFound and coverage for the rules they enforce. Return only the compact receipt after writing—do not repeat findings in prose.`,
   inputSchema,
   providerInputSchema,
   outputSchema: jsonToolResultSchema(

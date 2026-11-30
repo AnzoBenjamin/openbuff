@@ -17,6 +17,16 @@ import { runToolchainNode, runToolchainSync, ToolchainExecutionError } from './t
 import type { ToolchainExecutionContext } from './toolchain-execution'
 
 import { resolveProjectPath } from '@codebuff/common/util/project-path-containment'
+import {
+  displayRoutingCheck,
+  maxRoutingFiles,
+  prepareHarnessRouting,
+  routingDiscovery,
+  routingStatus,
+  verifiedRoutingFile,
+  type HarnessRouting,
+} from './harness-intelligence'
+import { mapWithConcurrency, throwIfAborted } from '../tools/concurrency'
 
 export type BuildGraphConfidence = 'confirmed' | 'inferred' | 'unknown'
 
@@ -55,7 +65,7 @@ export type BuildGraphRunner = (
 ) => { exitCode: number; stdout: string; stderr: string }
 
 /** Per-call cap on resolved files; callers surface truncation honestly via `truncated`. */
-export const maxFilesPerCall = 500
+export const maxFilesPerCall = maxRoutingFiles
 const runnerTimeoutMs = 10_000
 // `cargo metadata` output is large even with --no-deps; bound it generously
 // but finitely so a runaway tool cannot exhaust memory.
@@ -686,7 +696,6 @@ export function resolveOwningTargets(params: {
   // Truncation honesty (P3 coherence audit): files beyond the per-call cap
   // are silently not considered; callers surface `truncated` when that
   // happens instead of leaving the loss invisible.
-  const truncated = params.files.length > maxFilesPerCall
   const files = toProjectRelativeFiles(
     root,
     params.files.slice(0, maxFilesPerCall),
@@ -713,29 +722,125 @@ export function resolveOwningTargets(params: {
   })
 }
 
-/** Async production discovery; retain the synchronous parser/ownership oracle. */
-export async function resolveOwningTargetsAsync(params: {
+type AsyncBuildGraphRequest = {
   cwd: string
   files: string[]
+  signal?: AbortSignal
   executionContext?: ToolchainExecutionContext
   runner?: AsyncBuildGraphRunner
-}): Promise<OwningTargetResolution[]> {
-  const root = path.resolve(params.cwd)
-  const discovered = discoverBuildGraphFiles(root)
-  const commands = [
-    { manifest: 'Cargo.toml', argv: ['cargo', 'metadata', '--no-deps', '--format-version', '1'] },
-    { manifest: 'go.mod', argv: ['go', 'list', '-json', './...'] },
-  ].filter(({ manifest }) => discovered.some(file => file === manifest || file.endsWith(`/${manifest}`)))
-  const outputs = new Map<string, ReturnType<BuildGraphRunner>>()
-  await Promise.all(commands.map(async ({ argv }) => {
-    const result = params.runner
-      ? await params.runner(argv, root)
-      : await runToolchainNode({ context: params.executionContext, argv, cwd: root,
-          branchId: `build.async-production.${argv[0]}`, timeoutMs: runnerTimeoutMs,
-          maxBufferBytes: runnerMaxBufferBytes })
-    outputs.set(argv[0], result)
-  }))
-  // Parsing never spawns: every command result was obtained above.
-  return resolveOwningTargets({ cwd: root, files: params.files,
-    runner: argv => outputs.get(argv[0]) ?? { exitCode: 1, stdout: '', stderr: 'No matching manifest' } })
+}
+
+function manifestTarget(route: HarnessRouting['workspaces'][number]): BuildGraphTarget {
+  const { workspace, name, checks } = route
+  const kind = workspace.ecosystem === 'rust' ? 'crate'
+    : ['java', 'jvm', 'go'].includes(workspace.ecosystem) ? 'module'
+    : ['dotnet', 'c-cpp'].includes(workspace.ecosystem) ? 'project' : 'package'
+  const test = checks.find(({ kind }) => kind === 'test')
+  const build = checks.find(({ kind }) => kind === 'build')
+  // Compatibility labels only. The separate checks carry cwd and argv.
+  return {
+    name, kind, root: workspace.root,
+    ...(test ? { testCommand: displayRoutingCheck(test) } : {}),
+    ...(build ? { buildCommand: displayRoutingCheck(build) } : {}),
+  }
+}
+
+const asyncBuildProbes = {
+  rust: { argv: ['cargo', 'metadata', '--no-deps', '--format-version', '1'], parse: resolveCargoTargets },
+  go: { argv: ['go', 'list', '-json', './...'], parse: resolveGoTargets },
+}
+
+function routingSignal({ signal, executionContext }: AsyncBuildGraphRequest) {
+  const hostSignal = executionContext?.signal
+  return signal && hostSignal ? AbortSignal.any([signal, hostSignal]) : signal ?? hostSignal
+}
+
+async function resolveRoutingOwners(params: AsyncBuildGraphRequest, routing: HarnessRouting, signal?: AbortSignal): Promise<OwningTargetResolution[]> {
+  const { runner, executionContext } = params
+  const metadata = new Map<string, Map<string, IndexedTarget>>()
+  if (runner || executionContext) {
+    const selected = new Map<string, Set<string>>()
+    for (const { file, route } of routing.scopes) {
+      if (!route) continue
+      const { ecosystem, manifest, root } = route.workspace
+      if (ecosystem !== 'go' && ecosystem !== 'rust') continue
+      const dirs = selected.get(manifest) ?? new Set<string>()
+      dirs.add(ecosystem === 'go' ? path.posix.dirname(path.posix.relative(root, file)) : '.')
+      selected.set(manifest, dirs)
+    }
+    const probes = routing.workspaces.flatMap(({ workspace, checks }) => {
+      const { ecosystem, manifest } = workspace
+      const dirs = selected.get(manifest)
+      return dirs && (ecosystem === 'rust' || ecosystem === 'go') && checks.length
+        ? [{ workspace, dirs, ...asyncBuildProbes[ecosystem] }] : []
+    })
+    const probeCap = 16
+    if (probes.length > probeCap) routing.gaps.add('build-graph-unavailable')
+    const contextMatches = !executionContext || [path.resolve(params.cwd), routing.root].includes(path.resolve(executionContext.projectRoot))
+    if (probes.length && (!contextMatches || !await routing.checkRoot())) routing.gaps.add('build-graph-unavailable')
+    else await mapWithConcurrency(probes.slice(0, probeCap), 2, async ({ workspace, dirs, argv, parse }) => {
+      const { cwd, root, manifest } = workspace
+      if (!await verifiedRoutingFile(routing.root, manifest, signal)) {
+        routing.gaps.add('build-graph-unavailable')
+        return
+      }
+      try {
+        throwIfAborted(signal)
+        const result = runner ? await runner([...argv], cwd) : await runToolchainNode({
+          context: executionContext && { ...executionContext, signal }, argv, cwd,
+          branchId: `build.async-production.${argv[0]}${root === '.' ? '' : `:${root}`}`,
+          timeoutMs: runnerTimeoutMs, maxBufferBytes: runnerMaxBufferBytes,
+        })
+        // A full buffer may be truncated. Keep only exact requested package
+        // directories; an ancestor Go package doesn't own a descendant file.
+        const rows = new Map<string, IndexedTarget>()
+        if (Buffer.byteLength(result.stdout) < runnerMaxBufferBytes) {
+          for (const row of parse(cwd, () => result)) {
+            if (dirs.has(row.root) && row.name.length <= 512 && !/[\x00-\x1f\x7f]/.test(row.name)) rows.set(row.root, row)
+          }
+        }
+        if (!rows.size) routing.gaps.add('build-graph-unavailable')
+        metadata.set(manifest, rows)
+      } catch (error) {
+        if (error instanceof ToolchainExecutionError) throw error // Preserve host admission/refusal.
+        throwIfAborted(signal)
+        routing.gaps.add('build-graph-unavailable')
+      }
+    }, signal)
+  }
+  const rootAttached = await routing.checkRoot()
+  if (!rootAttached) routing.workspaces.length = 0
+  return routing.scopes.map(({ file, route }) => {
+    if (!rootAttached || !route) return { file, ecosystem: 'unknown', targets: [], confidence: 'unknown' }
+    const { workspace } = route
+    const localFile = path.posix.relative(workspace.root, file)
+    const dir = workspace.ecosystem === 'go' ? path.posix.dirname(localFile) : '.'
+    const best = metadata.get(workspace.manifest)?.get(dir)
+    if (best) {
+      const { ecosystem, confidence, root, kind, name } = best
+      // Process-reported names/paths are ownership hints, not commands.
+      return { file, ecosystem, confidence, targets: [{ kind, name, root: path.posix.join(workspace.root, root) }] }
+    }
+    return { file, ecosystem: workspace.ecosystem, confidence: workspace.confidence, targets: [manifestTarget(route)] }
+  })
+}
+
+/** Async owning-target discovery uses the same bounded workspace probe as the tool routes. */
+export async function resolveOwningTargetsAsync(params: AsyncBuildGraphRequest): Promise<OwningTargetResolution[]> {
+  const signal = routingSignal(params)
+  const routing = await prepareHarnessRouting(params.cwd, params.files, signal)
+  return resolveRoutingOwners(params, routing, signal)
+}
+
+export async function discoverBuildTargetRoutes(params: AsyncBuildGraphRequest) {
+  const signal = routingSignal(params)
+  const routing = await prepareHarnessRouting(params.cwd, params.files, signal)
+  const owningTargets = await resolveRoutingOwners(params, routing, signal)
+  return {
+    ...routingDiscovery(routing),
+    targets: routing.workspaces.map(({ workspace, checks, legacy }) => ({
+      ...legacy, status: routingStatus(routing, checks.length > 0), workspace, checks,
+    })),
+    owningTargets,
+  }
 }

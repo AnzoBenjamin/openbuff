@@ -65,7 +65,9 @@ export type RequestToolCallFn = (params: {
 
 export type RequestMcpToolDataFn = (params: {
   mcpConfig: MCPConfig
+  /** Null is an explicit all-tools grant, never an unresolved alias selector. */
   toolNames: string[] | null
+  mcpAliasSelectors?: string[]
   mcpReference?: string
   mcpAgentId?: string
   mcpServerName?: string

@@ -14,6 +14,9 @@ import type { MCPConfig } from '@codebuff/common/types/mcp'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { McpServer } from '@agentclientprotocol/sdk'
 
+import { OpenbuffClient } from '../client'
+import { nodeConfigReadFs } from '../host-config'
+import { sdkCallbackOptions } from './sdk-callback-fixture'
 import { createServeBridge } from '../serve/bridge'
 import { hydrateServedConversation } from '../serve/conversation-checkpoint'
 import { createMemoryConversationStore } from '../serve/conversation-store'
@@ -415,6 +418,32 @@ describe('createServeBridge', () => {
     })
 
     expect(captured?.agent).toBe('my-agent')
+  })
+
+  test('server-owned base2-plan refuses a conflicting reserved-root definition before inference', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'openbuff-serve-plan-admission-'))
+    let runOptions: RunOptions | undefined
+    try {
+      const sdk = new OpenbuffClient(sdkCallbackOptions(cwd, {
+        agentDefinitions: [{ id: 'base2-plan', displayName: 'Not PLAN', toolNames: ['edit_transaction'] }],
+        configReadFs: {
+          ...nodeConfigReadFs,
+          stat: () => { throw new Error('PLAN must refuse before configuration or inference') },
+        },
+      }))
+      const { promptHandler } = createServeBridge({
+        agentId: 'base2-plan',
+        sessionData: new AcpSessionData(),
+        client: { run: (options) => { runOptions = options; return sdk.run(options) } },
+      })
+      await expect(promptHandler({
+        sessionId: 'server-plan', promptText: 'Edit fixture.txt',
+        signal: new AbortController().signal, update: async () => {},
+      })).rejects.toThrow(/PLAN was not admitted: base2-plan/)
+      expect(runOptions?.runAuthority).toBe('plan')
+    } finally {
+      rmSync(cwd, { recursive: true, force: true })
+    }
   })
 
   test('defaults the client agentId to base when unset', async () => {

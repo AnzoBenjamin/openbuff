@@ -32,6 +32,7 @@ import {
   getEffectiveAgentToolNames,
   prepareUnlockedToolTiersForTurn,
 } from './util/agent-tool-names'
+import { getWriterCeiling } from './util/writer-scope'
 import {
   recordTokenObservation,
   setTokenCalibrationStorePath,
@@ -63,11 +64,14 @@ import {
 import type { RunResumeReport } from './util/run-journal'
 import { snapshotReplayValue } from './util/recorded-replay-prefix'
 import {
+  bindModelSpawnCatalog,
   buildAgentToolSet,
-  getModelVisibleSpawnableAgents,
+  modelToolNamesWithSpawnCatalog,
+  resolveModelSpawnCatalog,
 } from './templates/prompts'
 import { getAgentPrompt } from './templates/strings'
 import { getAdvertisedExternalToolDefinitions, getToolSet } from './tools/prompts'
+import { formatEffectiveToolHelp, projectEffectiveToolCatalog } from './tools/effective-tool-catalog'
 import { processStream } from './tools/stream-parser'
 import {
   BASE2_INSTRUCTIONS_TEMPLATE_PREFIX,
@@ -441,6 +445,7 @@ async function additionalToolDefinitions(
   >,
 ): Promise<CustomToolDefinitions> {
   const { agentTemplate, fileContext, agentState } = params
+  if (getWriterCeiling(agentTemplate)) return {}
   const effectiveToolNames = getEffectiveAgentToolNames(
     agentTemplate,
     agentState,
@@ -469,6 +474,7 @@ async function additionalToolDefinitions(
     // `agentTemplate` is a required non-optional param and `mcpServers` is a
     // required, schema-defaulted field on AgentTemplate — no assertion needed.
     mcpServers: agentTemplate.mcpServers,
+    mcpAllTools: agentTemplate.mcpAllTools,
     mcpAgentId: agentTemplate.id,
     mcpServerReferences: agentTemplate.mcpServerReferences,
     planOnly: agentTemplate.programmaticConfig?.planOnly === true,
@@ -2347,19 +2353,11 @@ export async function loopAgentSteps(
   // Cancellation during MCP discovery must settle the already started run.
   try {
     signal.throwIfAborted()
-    // Custom/MCP tool definitions are cached per `unlockedToolTiers` snapshot.
-    // Prompt rendering uses the turn-start tool schema snapshot; unchanged
-    // rendered prompts can still reuse provider cache prefixes. The per-step
-    // ToolSet build below bypasses the cache when tiers changed mid-turn so
-    // the model only ever sees the currently unlocked surface.
+    // Share the in-flight publication snapshot between prompt and schema.
+    // Keep only the current tier scope, never a previous or parent's grant.
     let cachedAdditionalToolDefinitions:
-      | { tiersKey: string; defs: CustomToolDefinitions }
+      | { tiersKey: string; defs: Promise<CustomToolDefinitions> }
       | undefined
-    // Single cache-backed implementation shared by both consumers,
-    // parameterized by which agent-state snapshot keys the tier cache: the
-    // prompt-facing callback keys on the initial state while the per-step
-    // callback keys on the live state (tracks mid-turn tier unlocks). Sharing
-    // one factory keeps the two from drifting apart.
     const createAdditionalToolDefinitionsWithCache = (
       getAgentState: () => Pick<
         AgentState,
@@ -2367,18 +2365,17 @@ export async function loopAgentSteps(
       >,
     ) => {
       return async () => {
+        signal.throwIfAborted()
         const agentState = getAgentState()
         const tiersKey = JSON.stringify(agentState.unlockedToolTiers ?? null)
-        if (
-          !cachedAdditionalToolDefinitions ||
-          cachedAdditionalToolDefinitions.tiersKey !== tiersKey
-        ) {
-          cachedAdditionalToolDefinitions = {
+        if (cachedAdditionalToolDefinitions?.tiersKey !== tiersKey) {
+          const snapshot = {
             tiersKey,
-            defs: await additionalToolDefinitions({
+            defs: additionalToolDefinitions({
               ...params,
               agentTemplate,
               agentState,
+              signal,
               executionActor: {
                 runId,
                 rootRunId: agentState.ancestorRunIds[0] ?? runId,
@@ -2386,8 +2383,15 @@ export async function loopAgentSteps(
               },
             }),
           }
+          cachedAdditionalToolDefinitions = snapshot
+          void snapshot.defs.catch(() => {
+            if (cachedAdditionalToolDefinitions === snapshot)
+              cachedAdditionalToolDefinitions = undefined
+          })
         }
-        return cachedAdditionalToolDefinitions.defs
+        const defs = await cachedAdditionalToolDefinitions.defs
+        signal.throwIfAborted()
+        return defs
       }
     }
     const additionalToolDefinitionsForPrompt =
@@ -2438,6 +2442,16 @@ export async function loopAgentSteps(
     // True only when the rendered system prompt changes or no prior ledger
     // exists. Ordinary turns re-render with current inputs, but an identical
     // result still describes the existing ledger and should not replace it.
+    // Resolve against this actor's registry once; each tier projects the same
+    // targets onto its own provider ToolSet and dispatch retains those bindings.
+    const modelSpawnCatalog = await resolveModelSpawnCatalog({
+      ...params,
+      spawnableAgents: agentTemplate.spawnableAgents,
+      spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+      agentTemplates: localAgentTemplates,
+    })
+    const spawnableAgentTypes = modelSpawnCatalog.targets.map(({ agentType }) => agentType)
+
     let builtSystemPromptThisTurn = false
     const systemPromptTemplateIdentity = createHash('sha256')
       .update(
@@ -2477,6 +2491,7 @@ export async function loopAgentSteps(
         agentTemplate,
         agentState: promptFacingAgentState,
         promptType: { type: 'systemPrompt' },
+        modelSpawnCatalog,
         agentTemplates: localAgentTemplates,
         additionalToolDefinitions: additionalToolDefinitionsForPrompt,
         ledger: contextBudgetLedger,
@@ -2489,11 +2504,9 @@ export async function loopAgentSteps(
 
     // Build the child's own native spawning surface even when its provider
     // order can be aligned with the parent.
-    const spawnableAgentTypes = getModelVisibleSpawnableAgents(
-      agentTemplate.spawnableAgents,
-    )
     const agentTools = await buildAgentToolSet({
       ...params,
+      modelSpawnCatalog,
       spawnableAgents: spawnableAgentTypes,
       spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
       agentTemplates: localAgentTemplates,
@@ -2534,24 +2547,13 @@ export async function loopAgentSteps(
     }
     const buildTools = async (state: AgentState): Promise<ToolSet> => {
       const nextTools = await getToolSet({
-        toolNames: getEffectiveAgentToolNames(agentTemplate, state),
-        // Always discover against the active actor and tier state, rather
-        // than reusing the parent or the earlier prompt-facing snapshot.
-        additionalToolDefinitions: () =>
-          additionalToolDefinitions({
-            ...params,
-            agentTemplate,
-            agentState: state,
-            executionActor: {
-              runId,
-              rootRunId: state.ancestorRunIds[0] ?? runId,
-              agentId: state.agentId,
-            },
-          }),
+        toolNames: modelToolNamesWithSpawnCatalog(getEffectiveAgentToolNames(agentTemplate, state), modelSpawnCatalog),
+        additionalToolDefinitions: createAdditionalToolDefinitionsWithCache(() => state),
         agentTools,
         skills: fileContext.skills ?? {},
         spawnableAgentTypes,
       })
+      bindModelSpawnCatalog(nextTools, modelSpawnCatalog)
       if (
         agentTemplate.programmaticConfig?.planOnly !== true &&
         Object.keys(agentTemplate.mcpServers ?? {}).length === 0 &&
@@ -2569,13 +2571,24 @@ export async function loopAgentSteps(
       canAlignParentToolOrder({ agentState: initialAgentState, childTools: tools, parentTools }),
     )
     if (useParentToolOrder && parentTools) preferToolOrder(tools, parentTools)
+    const buildToolHelpMessage = (prepared: ToolSet): Message | undefined => {
+      const help = formatEffectiveToolHelp(projectEffectiveToolCatalog(agentTemplate, prepared))
+      return help ? userMessage({
+        content: withSystemTags(help),
+        tags: ['EFFECTIVE_TOOL_HELP'],
+        timeToLive: 'agentStep',
+      }) : undefined
+    }
+    let toolHelpMessage = buildToolHelpMessage(tools)
     const instructionsPrompt = await getAgentPrompt({
       ...params,
       agentTemplate,
       agentState: promptFacingAgentState,
       promptType: { type: 'instructionsPrompt' },
+      modelSpawnCatalog,
       agentTemplates: localAgentTemplates,
       useParentTools: useParentToolOrder,
+      preparedToolNames: Object.keys(tools),
       additionalToolDefinitions: additionalToolDefinitionsForPrompt,
     })
     let effectiveAgentTemplate =
@@ -3113,6 +3126,7 @@ export async function loopAgentSteps(
         buildCompiledTaskMemoryMessage(state),
         buildCompiledMemoryV2Message(state),
         buildCompiledPlaybooksMessage(state),
+        toolHelpMessage,
       )
       let messagesWithStepPrompt = buildArray(
         ...currentAgentState.messageHistory,
@@ -3412,6 +3426,7 @@ export async function loopAgentSteps(
           const nextTools = await buildTools(currentAgentState)
           preferToolOrder(nextTools, tools)
           tools = nextTools
+          toolHelpMessage = buildToolHelpMessage(tools)
           // Keep the execute-time permission template in lockstep with the
           // ToolSet offered to the model for this step.
           effectiveAgentTemplate =

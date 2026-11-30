@@ -47,9 +47,36 @@ describe('refuseByDeclaredTerminalProfile', () => {
     expect(check('workspace-write', 'touch build.log && bun test')).toBeUndefined()
   })
 
-  it('leaves undeclared, full-access and task-specific profiles to the host profile', () => {
-    for (const profile of [undefined, 'full-access', 'git-commit', 'dependency-mutation', 'tmux-test', 'validation-diagnosis', 'librarian-read-only'])
+  it('leaves undeclared, full-access and nonbinding task profiles to the host profile', () => {
+    for (const profile of [undefined, 'full-access', 'git-commit', 'librarian-read-only'])
       expect(check(profile, 'rm -f old.txt'), String(profile)).toBeUndefined()
+  })
+
+  it('does not give tmux or debugger the broader host shell grant', () => {
+    expect(check('tmux-test', 'tmux list-sessions')?.[0].value).toMatchObject({
+      executionStatus: { version: 1, kind: 'refused' }, permissionProfile: 'tmux-test',
+    })
+    expect(check('validation-diagnosis', 'bun test ; true')?.[0].value).toMatchObject({
+      executionStatus: { version: 1, kind: 'refused' }, permissionProfile: 'validation-diagnosis',
+    })
+  })
+
+  it('adds the dependency-role ceiling without replacing the host policy', () => {
+    expect(check('dependency-mutation', 'npm install --prefix other fixture-pkg')).toBeDefined()
+    expect(check('dependency-mutation', 'npm install fixture-pkg')).toBeUndefined()
+    expect(check('dependency-mutation', 'rm -f old.txt')).toBeDefined()
+    expect(check('dependency-mutation', 'npm install fixture-pkg', 'read-only')).toBeUndefined()
+  })
+
+  it('refuses workspace selectors outside their project-root cwd before host dispatch', () => {
+    for (const hostProfile of ['full-access', 'dependency-mutation']) {
+      const request = { command: "yarn workspace 'server' add fixture-pkg", declaredProfile: 'dependency-mutation' as const, hostProfile, mode: 'assistant' as const, projectRoot }
+      expect(refuseByDeclaredTerminalProfile({ ...request, cwd: 'packages/server' })?.[0].value).toMatchObject({
+        executionStatus: { version: 1, kind: 'refused' },
+        permissionProfile: 'dependency-mutation',
+      })
+      expect(refuseByDeclaredTerminalProfile({ ...request, cwd: '.' })).toBeUndefined()
+    }
   })
 
   it('skips user-mode commands and a host that already runs the declared profile', () => {
@@ -113,6 +140,14 @@ describe('SDK run_terminal_command honours the declared profile (p5)', () => {
     expect(values[0]).toMatchObject({ permissionDenied: true, permissionProfile: 'read-only' })
     expect(nodeFs.existsSync(path.join(projectRoot, 'old.txt'))).toBe(true)
     expect(nodeFs.existsSync(path.join(projectRoot, 'PLAN_MARKER'))).toBe(false)
+  })
+
+  it('blocks unrelated effects on the SDK dependency-role dispatch path', async () => {
+    const { projectRoot, values } = await runCommands([
+      { command: 'touch DEPENDENCY_ROLE_PROBE', permission_profile: 'dependency-mutation' },
+    ])
+    expect(values[0]).toMatchObject({ permissionDenied: true, permissionProfile: 'dependency-mutation', executionStatus: { version: 1, kind: 'refused' } })
+    expect(nodeFs.existsSync(path.join(projectRoot, 'DEPENDENCY_ROLE_PROBE'))).toBe(false)
   })
 
   it('keeps execute-mode behaviour for undeclared (full-access) agents', async () => {

@@ -26,6 +26,8 @@
  */
 import * as net from 'node:net'
 
+import { recordDecisionDurabilitySchema } from '@codebuff/common/tools/params/tool/record-decision'
+
 import { MemoryAuthorityModeSchema } from '@codebuff/common/types/memory-v2'
 import z from 'zod/v4'
 import { encodeReadCapabilityToken } from '@codebuff/common/util/content-hash'
@@ -1269,7 +1271,8 @@ export function buildBridgedChildDeps(
       await client.call('onExecutionActionStart', callParams(params))
     },
     onNativeToolObservation: async (params) => {
-      await client.call('onNativeToolObservation', callParams(params))
+      const receipt = await client.call('onNativeToolObservation', callParams(params))
+      return recordDecisionDurabilitySchema.safeParse(receipt).data
     },
     resolveMemoryAuthority: async (params) => {
       const mode = await client.call(

@@ -1518,7 +1518,7 @@ export function buildSupervisedBridgeHandlers(
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         // Bound only metadata/RPC occupancy; never replace the actor's signal.
-        await Promise.race([
+        return (await Promise.race([
           Promise.resolve().then(() =>
             observer(
               rehydrateParams(params, logger, bridgeNonce) as Parameters<
@@ -1538,11 +1538,10 @@ export function buildSupervisedBridgeHandlers(
             )
             timer.unref?.()
           }),
-        ])
+        ])) ?? null
       } finally {
         if (timer !== undefined) clearTimeout(timer)
       }
-      return null
     },
     resolveMemoryAuthority: async (params) =>
       (await deps.resolveMemoryAuthority?.(

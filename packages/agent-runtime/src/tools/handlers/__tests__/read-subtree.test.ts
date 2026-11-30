@@ -120,6 +120,70 @@ describe('handleReadSubtree', () => {
     }
   })
 
+  it('makes path projection truncation explicit and does not walk for stat', async () => {
+    const fileContext = buildMockFileContext()
+    fileContext.projectRoot = '/fixture'
+    let reads = 0
+    const fileSystem = {
+      ...nodeFs.promises,
+      async realpath(path: string) {
+        return path
+      },
+      async stat(path: string) {
+        return {
+          isDirectory: () => path.endsWith('/src'),
+          isFile: () => !path.endsWith('/src'),
+          atimeMs: 0,
+        }
+      },
+      async readdir() {
+        reads++
+        return ['a lengthy fixture file']
+      },
+    } as unknown as CodebuffFileSystem
+    const invoke = async (mode: 'paths' | 'stat', maxTokens: number) =>
+      (
+        await handleReadSubtree({
+          fileContext,
+          fileSystem,
+          logger: createLogger(),
+          previousToolCallFinished: Promise.resolve(),
+          toolCall: {
+            toolName: 'read_subtree',
+            toolCallId: 'tc-canonical',
+            input: { paths: ['src'], mode, maxTokens },
+          },
+        })
+      ).output[0].value
+    expect(await invoke('stat', 1)).toMatchObject([
+      {
+        type: 'directory',
+        inventory: {
+          kind: 'read_subtree_inventory',
+          version: 1,
+          mode: 'stat',
+          pathBasis: 'project-relative',
+          rootPath: 'src',
+          status: 'complete',
+          filePaths: [],
+          omissions: [],
+        },
+      },
+    ])
+    expect(reads).toBe(0)
+    expect(await invoke('paths', 1)).toMatchObject([
+      {
+        type: 'directory',
+        inventory: {
+          status: 'partial',
+          filePaths: [],
+          omissions: ['entry_limit'],
+        },
+      },
+    ])
+    expect(reads).toBe(1)
+  })
+
   it('returns a directory subtree blob with tokens for a directory path', async () => {
     const fileContext = buildMockFileContext()
     const logger = createLogger()

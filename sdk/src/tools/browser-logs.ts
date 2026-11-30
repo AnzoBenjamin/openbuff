@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
+import { existsSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import path from 'path'
 import { createHash, randomUUID } from 'node:crypto'
@@ -33,6 +33,13 @@ import {
 import { createBrowserArtifacts, MAX_BROWSER_MEDIA_BYTES, readCapturedBrowserMedia } from './browser-research-artifacts'
 import type { WebArtifact } from '@codebuff/common/types/browser-evidence'
 import { resolveFilePathForOperation } from './path-utils'
+import { BrowserObservationWindow } from './browser-observation-window'
+import {
+  BrowserToolError, captureBrowserHostPolicy, checkBrowserHostAction,
+  httpBrowserOrigin, inspectChromeSandbox, permitsBrowserUrl,
+  type BrowserHostPolicy,
+} from './browser-logs-policy'
+import { isReadOnlyBrowserAction } from '@codebuff/common/tools/browser-policy'
 
 type BrowserPage = {
   targetId: string
@@ -43,6 +50,8 @@ type BrowserPage = {
   eventWaiters: Map<string, Array<() => void>>
   navigationObservers?: Set<(event: CdpPipeMessage) => void>
   executionContexts: Map<string, number>
+  originGuard?: BrowserHostPolicy
+  originGuardFailed?: boolean
 }
 
 type RecordingState = {
@@ -54,6 +63,10 @@ type RecordingState = {
 }
 
 type BrowserSession = {
+  id: string
+  policy: BrowserHostPolicy
+  sandbox: NonNullable<BrowserResponse['sandbox']>
+  window?: BrowserObservationWindow
   resource?: BoundResourcePort
   owner?: BrowserSessionOwner
   projectRoot?: string
@@ -122,12 +135,15 @@ const browserSessions = new Map<string, BrowserSession>()
 const DEFAULT_BROWSER_SESSION_KEY = 'default'
 const browserExecutionScopes = new WeakMap<object, string>()
 const browserRequestSignal = new AsyncLocalStorage<AbortSignal | undefined>()
+const queuedBrowserActions = new Map<string, Promise<unknown>>()
+const defaultBrowserPolicy = captureBrowserHostPolicy({})
+const unverifiedSandbox = { status: 'unavailable', basis: 'not-verified' } as const
 
 export type BrowserExecutionContext = ExecutionAdapterContext &
   Readonly<{
     resources: BoundResourceFactory
     executablePath: string
-    sandboxArgs: readonly string[]
+    policy?: BrowserHostPolicy
     captureArtifact?: (artifact: WebArtifact) => void
     artifactBudget?: { bytes: number; files: number }
   }>
@@ -278,6 +294,34 @@ export async function browserLogs(
   sessionOwnerOrKey: BrowserSessionOwner | string = DEFAULT_BROWSER_SESSION_KEY,
   execution?: BrowserExecutionContext,
 ): Promise<CodebuffToolOutput<'browser_logs'>> {
+  const sessionKey = scopedBrowserKey(
+    typeof sessionOwnerOrKey === 'string' ? sessionOwnerOrKey : getBrowserSessionKey(sessionOwnerOrKey),
+    execution,
+  )
+  // Only one leaf at a time can own a target's console/network window.
+  // Nested diagnose steps use dispatchBrowserAction without reentering this queue.
+  const result = Promise.resolve(queuedBrowserActions.get(sessionKey)).catch(() => undefined).then(async () => {
+    const output = await dispatchBrowserAction(action, sessionOwnerOrKey, execution)
+    const response = output.find(part => part.type === 'json')?.value
+    if (response && (response.failure === 'cancelled' || response.failure === 'timed_out') &&
+      (browserSessions.has(sessionKey) || pendingBrowserOwners.has(sessionKey))) {
+      response.cleanup = await cleanupBrowserAction(sessionKey)
+    }
+    return output
+  })
+  queuedBrowserActions.set(sessionKey, result)
+  try {
+    return await result
+  } finally {
+    if (queuedBrowserActions.get(sessionKey) === result) queuedBrowserActions.delete(sessionKey)
+  }
+}
+
+async function dispatchBrowserAction(
+  action: BrowserAction,
+  sessionOwnerOrKey: BrowserSessionOwner | string,
+  execution?: BrowserExecutionContext,
+): Promise<CodebuffToolOutput<'browser_logs'>> {
   const owner =
     typeof sessionOwnerOrKey === 'string' ? undefined : sessionOwnerOrKey
   const projectRoot =
@@ -289,6 +333,10 @@ export async function browserLogs(
       ? sessionOwnerOrKey
       : getBrowserSessionKey(sessionOwnerOrKey)
   const sessionKey = scopedBrowserKey(originalSessionKey, execution)
+  const policy = execution?.policy ?? defaultBrowserPolicy
+  let active: BrowserSession | undefined
+  let window: BrowserObservationWindow | undefined
+  let startup = false
   try {
     // Reject an over-deep diagnose tree before any session work: a step whose
     // action is itself a 'diagnose' recurses into browserLogs, so without this
@@ -306,30 +354,34 @@ export async function browserLogs(
 
     if (!execution || typeof execution.resources !== 'function')
       throw browserAdmissionError({ reason: 'unavailable', cause: 'Captured browser execution context or resource factory is unavailable' })
+    checkBrowserHostAction(action, policy, normalizeBrowserUrl)
 
     if (action.type === 'stop') {
       const existing = browserSessions.get(sessionKey)
-      if (existing)
-        await withBrowserResourceUse(existing, execution, action, () =>
-          stopBrowserSession(sessionKey),
-        )
-      else await stopBrowserSession(sessionKey)
-      return [jsonResult({ success: true, action: action.type, logs: [] })]
+      const stop = () => cleanupBrowserAction(sessionKey)
+      const cleanup = existing ? await withBrowserResourceUse(existing, execution, action, stop) : await stop()
+      return [jsonResult({
+        success: cleanup.status !== 'unconfirmed', action: action.type, logs: [], cleanup,
+        ...(cleanup.status === 'unconfirmed' ? { failure: 'cleanup_unconfirmed', error: 'Owned Chrome cleanup could not be confirmed.' } : {}),
+      })]
     }
 
-    execution?.signal?.throwIfAborted()
-    const session = await waitForBrowserRequest(
-      ensureBrowserSession(sessionKey, owner, execution),
-      execution?.signal,
-    )
+    execution.signal?.throwIfAborted()
+    startup = true
+    const session = await waitForBrowserRequest(ensureBrowserSession(sessionKey, owner, execution), execution.signal)
+    startup = false
+    active = session
     if (owner) session.projectRoot = projectRoot
-    return await withBrowserResourceUse(
+    const output = await withBrowserResourceUse(
       session,
       execution,
       action,
       async () => {
         const page = await getActivePage(session)
-        await enablePageDomains(page)
+        if (action.type !== 'diagnose') {
+          window = session.window = new BrowserObservationWindow(page.targetId, session.id)
+          if (!isReadOnlyBrowserAction(action)) await requireGrantedPage(page, session.policy, action)
+        }
 
         if (action.type === 'start' || action.type === 'navigate') {
           await navigatePage(
@@ -721,7 +773,7 @@ export async function browserLogs(
           const limit = Math.max(0, Math.min(action.steps.length, action.maxSteps ?? action.steps.length))
           for (const step of action.steps.slice(0, limit)) {
             if (diagnosticSignal?.aborted || budgetMs !== undefined && budgetMs <= 0) break
-            const stepOutput = await browserLogs(step.action, owner ?? originalSessionKey, diagnosticExecution)
+            const stepOutput = await dispatchBrowserAction(step.action, owner ?? originalSessionKey, diagnosticExecution)
             const response = stepOutput.find((item) => item.type === 'json')?.value
             const mediaIndices: number[] = []
             for (const part of stepOutput) {
@@ -738,15 +790,19 @@ export async function browserLogs(
           }
           const skippedSteps = action.steps.length - results.length
           const passedSteps = results.filter(step => step.passed).length
-          const timedOut = localDeadline?.aborted === true || budgetMs !== undefined && budgetMs <= 0
-          const success = !timedOut && skippedSteps === 0 && omittedMedia === 0 && passedSteps === results.length
+          const timedOut = localDeadline?.aborted === true || admittedDeadline?.value.signal?.aborted === true || budgetMs !== undefined && budgetMs <= 0
+          const cancelled = execution.signal?.aborted === true
+          const success = !cancelled && !timedOut && results.length > 0 && skippedSteps === 0 && omittedMedia === 0 && passedSteps === results.length
           return [jsonResult({
             success, action: action.type,
             url: results.at(-1)?.response?.url,
             title: results.at(-1)?.response?.title,
-            ...(success ? {} : { error: 'Browser diagnostic failed or coverage is incomplete.' }),
+            ...(success ? {} : {
+              failure: cancelled ? 'cancelled' : timedOut ? 'timed_out' : 'evidence_partial',
+              error: 'Browser diagnostic failed or coverage is incomplete.',
+            }),
             logs: [],
-            result: toJsonValue({ results, passedSteps, skippedSteps, omittedMedia, timedOut }),
+            result: toJsonValue({ results, passedSteps, skippedSteps, omittedMedia, timedOut, cancelled }),
           }), ...media]
         }
 
@@ -761,16 +817,45 @@ export async function browserLogs(
         ]
       },
     )
+    const response = output.find(part => part.type === 'json')?.value
+    if (response) {
+      response.sandbox = session.sandbox
+      if (response.observation && response.artifact) {
+        response.observation.captureId = `${response.observation.stepId}:${response.artifact.sha256}`
+      }
+      if (response.success && window?.blockedRequests) {
+        response.success = false
+        response.failure = 'origin_denied'
+        response.error = 'An attached page request was blocked by the host origin policy.'
+      }
+    }
+    return output
   } catch (error) {
-    return [
-      jsonResult({
-        success: false,
-        action: action.type,
-        error: error instanceof Error ? error.message : String(error),
-        ...(error instanceof Error && 'executionRefusal' in error ? { result: { executionRefusal: error.executionRefusal as { reason: string; cause: string } } } : {}),
-        logs: [],
-      }),
-    ]
+    const failure = execution?.signal?.aborted ? 'cancelled'
+      : window?.blockedRequests ? 'origin_denied'
+      : error instanceof BrowserToolError ? error.failure
+      : error instanceof Error && 'executionRefusal' in error ? 'host_unavailable'
+      : startup ? 'startup_failed' : 'action_failed'
+    return [jsonResult({
+      success: false, action: action.type, failure,
+      error: error instanceof Error ? error.message : String(error),
+      ...(error instanceof Error && 'executionRefusal' in error ? { result: { executionRefusal: error.executionRefusal as { reason: string; cause: string } } } : {}),
+      sandbox: active?.sandbox ?? unverifiedSandbox,
+      logs: [], ...window?.finish(false),
+    })]
+  } finally {
+    if (active && active.window === window && window) active.window = undefined
+  }
+}
+
+async function cleanupBrowserAction(sessionKey: string): Promise<NonNullable<BrowserResponse['cleanup']>> {
+  const session = browserSessions.get(sessionKey) ?? unconfirmedBrowserSessions.get(sessionKey)
+  const id = randomUUID()
+  try {
+    await stopBrowserSession(sessionKey)
+    return { id, sessionId: session?.id, status: session ? 'confirmed' : 'no_session' }
+  } catch {
+    return { id, sessionId: session?.id, status: 'unconfirmed' }
   }
 }
 
@@ -803,12 +888,26 @@ export function summarizeDiagnosticStep(
   })
   if (step.noNetworkErrors) checks.push({
     condition: 'no_network_errors', detail: 'No failed request or HTTP ≥400 in the observed action window',
-    passed: response?.networkEvents?.every(event => !event.errorText && (event.status ?? 0) < 400) === true,
+    passed: response?.networkEvents?.every(event =>
+      !event.errorText && typeof event.status === 'number' && event.status < 400) === true,
   })
   if (step.customCondition) checks.push({
     condition: 'custom_condition', detail: 'Not evaluated. Use wait_for for a selector or text condition.', passed: false,
   })
-  return { label: step.label, passed: response?.success === true && checks.every(check => check.passed), checks, response: response ?? null }
+  const window = response?.observation
+  const complete = window?.status === 'complete' && window.console.dropped === 0 &&
+    window.network.dropped === 0 && window.network.pending === 0 &&
+    window.console.count === response?.logs.length && window.network.count === response?.networkEvents?.length &&
+    !response?.coverage?.textTruncated && !response?.coverage?.elementsTruncated && !response?.coverage?.omittedFrames &&
+    !response?.artifactError && (!response?.artifact || !!window.captureId)
+  return { label: step.label, passed: response?.success === true && complete && checks.every(check => check.passed), checks, response: response ?? null }
+}
+
+function chromeLaunchFlags(execution?: BrowserExecutionContext): string[] {
+  return [
+    '--enable-automation', '--disable-background-networking',
+    ...(execution?.policy?.sandbox === 'degraded' && !execution.policy.planOnly ? ['--no-sandbox'] : []),
+  ]
 }
 
 function jsonResult(value: BrowserResponse) {
@@ -821,145 +920,6 @@ export function buildPdfAttachmentMetadata(data: string) {
     pdfBase64Length: data.length,
     pdfByteLength: data.length > 0 ? Buffer.byteLength(data, 'base64') : 0,
   }
-}
-
-/**
- * Probe seam for the /proc files chromeSandboxArgs reads. Unit tests replace
- * it to model kernel states (Ubuntu 24.04's apparmor userns restriction,
- * unreadable procfs, ...) without touching the real filesystem — the same
- * seam pattern as removeUserDataDirImpl below.
- */
-export type ChromeSandboxProbe = {
-  existsSync: (path: string) => boolean
-  readFileSync: (path: string, encoding: 'utf8') => string
-}
-
-let sandboxProbeImpl: ChromeSandboxProbe = { existsSync, readFileSync }
-
-/** Test seam: restores the real /proc probes between tests. */
-export function __setChromeSandboxProbeForTest(
-  probe: ChromeSandboxProbe | null,
-): void {
-  sandboxProbeImpl = probe ?? { existsSync, readFileSync }
-}
-
-/**
- * Diagnostic sink for undeterminable sandbox probes. chromeSandboxArgs has
- * no logger in scope, so the warn diagnostic goes to console.warn by
- * default; tests swap in a capturing sink here.
- */
-let sandboxDiagnosticImpl: (message: string) => void = (message) => {
-  console.warn(message)
-}
-
-/** Test seam: captures (or silences) sandbox-probe diagnostics. */
-export function __setChromeSandboxDiagnosticForTest(
-  sink: ((message: string) => void) | null,
-): void {
-  sandboxDiagnosticImpl =
-    sink ??
-    ((message) => {
-      console.warn(message)
-    })
-}
-
-function warnUndeterminableSandbox(reason: string): void {
-  sandboxDiagnosticImpl(
-    `chromeSandboxArgs: sandbox state undeterminable (${reason}); failing open to --no-sandbox`,
-  )
-}
-
-/**
- * Decide whether Chrome must be launched with `--no-sandbox`.
- *
- * `--no-sandbox` disables Chrome's own OS-level sandbox and is a last resort:
- * we only pass it when the sandbox genuinely cannot function in the current
- * environment, otherwise Chrome runs sandboxed. Non-Linux platforms (macOS,
- * Windows) never need it — Chrome's sandbox works out of the box there, so we
- * return `[]`. On Linux we probe: running as root can't use the setuid
- * sandbox without extra setup (common in CI/containers), and unprivileged
- * user namespaces must be available for the namespace sandbox. Ubuntu 24.04
- * additionally restricts unprivileged user namespaces with AppArmor
- * (apparmor_restrict_unprivileged_userns=1) even while max_user_namespaces
- * stays positive, so that knob is checked FIRST: when it reads '1' the
- * namespace sandbox cannot create its userns and we treat the host exactly
- * like one without userns. When the sandbox can't work we fail open with
- * `['--no-sandbox']`, since a broken sandbox launch would hang the tool; when
- * availability is UNDETERMINABLE (a probe threw, or no probe file was
- * readable) the same documented fallback applies but a warn diagnostic names
- * the reason instead of disabling the sandbox silently.
- *
- * Note: no `CHROME_DISABLE_SANDBOX` env escape hatch is wired up here. Adding
- * one would require surfacing a new key from getSdkEnv() and editing the
- * SdkEnv type in sdk/src/types/env.ts, which is out of scope per the task
- * constraints (prefer skipping the hatch over a multi-file change).
- */
-export function chromeSandboxArgs(): string[] {
-  // Chrome's sandbox works out of the box on macOS/Windows.
-  if (process.platform !== 'linux') return []
-
-  // The setuid sandbox won't work as root without extra setup; disable it.
-  // This matches common CI/container reality. process.getuid is undefined on
-  // non-POSIX platforms, so guard with a typeof check.
-  if (typeof process.getuid === 'function' && process.getuid() === 0) {
-    return ['--no-sandbox']
-  }
-
-  // Linux, non-root: probe unprivileged user-namespace availability.
-  // apparmor_restrict_unprivileged_userns first: on Ubuntu 24.04 it is the
-  // deciding knob and the probes below would otherwise report 'available'.
-  const apparmorPath = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'
-  try {
-    if (sandboxProbeImpl.existsSync(apparmorPath)) {
-      if (sandboxProbeImpl.readFileSync(apparmorPath, 'utf8').trim() === '1') {
-        // AppArmor restricts unprivileged userns: the namespace sandbox
-        // cannot work, so treat the host as no-userns.
-        return ['--no-sandbox']
-      }
-    }
-  } catch (error) {
-    warnUndeterminableSandbox(
-      `could not read ${apparmorPath} (${error instanceof Error ? error.message : String(error)})`,
-    )
-    return ['--no-sandbox']
-  }
-
-  const clonePath = '/proc/sys/kernel/unprivileged_userns_clone'
-  try {
-    if (sandboxProbeImpl.existsSync(clonePath)) {
-      return sandboxProbeImpl.readFileSync(clonePath, 'utf8').trim() === '1'
-        ? []
-        : ['--no-sandbox']
-    }
-  } catch (error) {
-    warnUndeterminableSandbox(
-      `could not read ${clonePath} (${error instanceof Error ? error.message : String(error)})`,
-    )
-    return ['--no-sandbox']
-  }
-
-  const maxPath = '/proc/sys/user/max_user_namespaces'
-  try {
-    if (sandboxProbeImpl.existsSync(maxPath)) {
-      const max = parseInt(
-        sandboxProbeImpl.readFileSync(maxPath, 'utf8').trim(),
-        10,
-      )
-      return Number.isFinite(max) && max > 0 ? [] : ['--no-sandbox']
-    }
-  } catch (error) {
-    warnUndeterminableSandbox(
-      `could not read ${maxPath} (${error instanceof Error ? error.message : String(error)})`,
-    )
-    return ['--no-sandbox']
-  }
-
-  // Undeterminable: fail open so the tool doesn't hang on a broken sandbox,
-  // and name the reason instead of disabling the sandbox silently.
-  warnUndeterminableSandbox(
-    'none of the /proc probes (apparmor_restrict_unprivileged_userns, unprivileged_userns_clone, max_user_namespaces) was present or readable',
-  )
-  return ['--no-sandbox']
 }
 
 /**
@@ -1217,6 +1177,8 @@ export type PipeProbeAttempt = {
   child: Pick<ChildProcess, 'kill'>
   transport: Pick<CdpPipeTransport, 'send' | 'close'>
   userDataDir: string
+  /** Production probe owns a child process, not just a fake transport. */
+  teardown?: () => Promise<void>
 }
 
 export type PipeProbeHooks = {
@@ -1361,8 +1323,8 @@ async function probePipeSupportOnce(
   try {
     attempt = await hooks.spawn(executablePath)
   } catch (error) {
-    if (error instanceof Error && error.name === 'ExecutionAdmissionError')
-      throw error
+    if (error instanceof BrowserToolError || (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ||
+      (error instanceof Error && error.name === 'ExecutionAdmissionError')) throw error
     // A synchronous spawn throw (e.g. the pipe fds were missing after spawn,
     // or the browser exited immediately) is demonstrable evidence the pipe
     // path cannot work for this binary: fall back to the port transport for
@@ -1370,6 +1332,7 @@ async function probePipeSupportOnce(
     // re-probes.
     return false
   }
+  let confirmedPipe = false
   try {
     const getTargetsResult = await attempt.transport.send(
       'Target.getTargets',
@@ -1401,10 +1364,7 @@ async function probePipeSupportOnce(
       // demonstrable flatten-attach failure, not a timeout.
       return false
     }
-    // A successful CDP round-trip is durable proof this binary supports
-    // --remote-debugging-pipe (and flatten-mode attach): cache the positive
-    // verdict per executable.
-    pipeProbeCache.set(cacheKey, { probedAt: hooks.now() })
+    confirmedPipe = true
     return true
   } catch (error) {
     if (isProbeTimeoutError(error)) {
@@ -1426,11 +1386,10 @@ async function probePipeSupportOnce(
     // fallback.
     return false
   } finally {
-    rollbackBrowserSpawn({
-      child: attempt.child,
-      transport: attempt.transport,
-      userDataDir: attempt.userDataDir,
-    })
+    if (attempt.teardown) await attempt.teardown()
+    else rollbackBrowserSpawn({ child: attempt.child, transport: attempt.transport, userDataDir: attempt.userDataDir })
+    // Do not publish the positive verdict while the probe is still cleaning up.
+    if (confirmedPipe) pipeProbeCache.set(cacheKey, { probedAt: hooks.now() })
   }
 }
 
@@ -1445,6 +1404,7 @@ async function launchChrome(
   stdio: ('ignore' | 'pipe')[],
   context: BrowserExecutionContext | undefined,
   branchId: 'chrome.probe' | 'chrome.pipe' | 'chrome.port-fallback',
+  takeChild?: (child: ChildProcess) => void,
 ): Promise<{ child: ChildProcess; resource?: BoundResourcePort }> {
   if (!context || typeof context.resources !== 'function')
     throw browserAdmissionError({ reason: 'unavailable', cause: 'Captured browser execution context or resource factory is unavailable' })
@@ -1489,16 +1449,27 @@ async function launchChrome(
     const admitted = await prepared.value.admit()
     if (!admitted.ok) throw browserAdmissionError(admitted)
     const child = await new Promise<ChildProcess>((resolve, reject) => {
+      let adapterMissingExecutable = false
       const dispatched = prepared.value.dispatchNow(
         admitted.value.permit,
         (input, observer) => {
-          const child = (context.spawn ?? spawn)(input.executable, input.argv, {
-            cwd: input.cwd,
-            env: input.env,
-            signal: input.resourceSignal,
-            stdio,
-          })
+          let child: ChildProcess
+          try {
+            child = (context.spawn ?? spawn)(input.executable, input.argv, {
+              cwd: input.cwd,
+              env: input.env,
+              signal: input.resourceSignal,
+              stdio,
+            })
+          } catch (error) {
+            // Let execution authority still journal the dispatch failure. It
+            // retains the cause string, not the adapter's structured errno.
+            adapterMissingExecutable = (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+            throw error
+          }
           launchedChild = child
+          // Profile ownership begins at dispatch, even if spawn observation fails.
+          takeChild?.(child)
           child.once('spawn', () => {
             if (
               typeof child.pid !== 'number' ||
@@ -1538,15 +1509,22 @@ async function launchChrome(
           return child
         },
       )
-      if (!dispatched.ok) reject(browserAdmissionError(dispatched))
+      if (!dispatched.ok) {
+        reject(dispatched.reason === 'dispatch-failed' && adapterMissingExecutable
+          ? new BrowserToolError('chrome_missing', 'The captured Chrome executable could not be started (ENOENT).')
+          : browserAdmissionError(dispatched))
+      }
     })
     return { child, resource }
   } catch (error) {
-    // This is a termination request only; lifecycle/death evidence remains B20.
-    try {
-      launchedChild?.kill('SIGTERM')
-    } catch {
-      /* already exited */
+    // The probe owner performs bounded teardown. Other callers still get
+    // the best-effort termination request when launch does not complete.
+    if (!takeChild) {
+      try {
+        launchedChild?.kill('SIGTERM')
+      } catch {
+        /* already exited */
+      }
     }
     throw error
   } finally {
@@ -1561,6 +1539,14 @@ async function spawnPipeProbeAttempt(
   const userDataDir = mkdtempSync(
     path.join(tmpdir(), 'openbuff-browser-probe-'),
   )
+  let launchedProbe: ChildProcess | undefined
+  const teardown = async (child: ChildProcess, transport?: CdpPipeTransport) => {
+    try {
+      await teardownBrowserSessionResources({ child, userDataDir, transport }, true)
+    } catch (error) {
+      throw new BrowserToolError('cleanup_unconfirmed', `Chrome probe cleanup could not be confirmed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   const { child } = await launchChrome(
     // The probed binary is exactly the executable the cache key was derived
     // from, so the verdict cannot describe a different binary than the one
@@ -1572,7 +1558,7 @@ async function spawnPipeProbeAttempt(
       '--disable-dev-shm-usage',
       '--no-first-run',
       '--no-default-browser-check',
-      ...(execution?.sandboxArgs ?? chromeSandboxArgs()),
+      ...chromeLaunchFlags(execution),
       '--remote-debugging-pipe',
       `--user-data-dir=${userDataDir}`,
       'about:blank',
@@ -1580,29 +1566,30 @@ async function spawnPipeProbeAttempt(
     ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
     execution,
     'chrome.probe',
-  ).catch((error) => {
-    try {
-      rmSync(userDataDir, { recursive: true, force: true })
-    } catch {
-      /* retain existing cleanup limits */
+    child => { launchedProbe = child },
+  ).catch(async (error) => {
+    if (launchedProbe) {
+      await teardown(launchedProbe)
+    } else if (!defaultRemoveUserDataDir(userDataDir)) {
+      deferredUserDataDirCleanups.add(userDataDir)
+      throw new BrowserToolError('cleanup_unconfirmed', 'The unused Chrome probe profile could not be removed.')
     }
     throw error
   })
-  const commandWritable = child.stdio[3]
-  const responseReadable = child.stdio[4]
-  if (!commandWritable || !responseReadable) {
-    rollbackBrowserSpawn({ child, userDataDir })
-    throw new Error(
-      'Chrome did not expose the remote debugging pipe file descriptors',
-    )
-  }
-  return {
-    child,
-    transport: new CdpPipeTransport({
+  try {
+    const commandWritable = child.stdio[3]
+    const responseReadable = child.stdio[4]
+    if (!commandWritable || !responseReadable) {
+      throw new Error('Chrome did not expose the remote debugging pipe file descriptors')
+    }
+    const transport = new CdpPipeTransport({
       writable: commandWritable as Writable,
       readable: responseReadable as Readable,
-    }),
-    userDataDir,
+    })
+    return { child, transport, userDataDir, teardown: () => teardown(child, transport) }
+  } catch (error) {
+    await teardown(child)
+    throw error
   }
 }
 
@@ -1816,7 +1803,7 @@ async function spawnPipeConnection(
       '--disable-dev-shm-usage',
       '--no-first-run',
       '--no-default-browser-check',
-      ...(execution?.sandboxArgs ?? chromeSandboxArgs()),
+      ...chromeLaunchFlags(execution),
       // SB-7: drive the DevTools protocol over the stdio pipe file
       // descriptors instead of `--remote-debugging-port`. The old flag opened
       // an UNAUTHENTICATED HTTP+WebSocket listener on 127.0.0.1 that any
@@ -1868,7 +1855,7 @@ async function spawnPortConnection(
       '--disable-dev-shm-usage',
       '--no-first-run',
       '--no-default-browser-check',
-      ...(execution?.sandboxArgs ?? chromeSandboxArgs()),
+      ...chromeLaunchFlags(execution),
       // Compatibility fallback for browsers without --remote-debugging-pipe:
       // port 0 makes Chrome pick a free port and print the DevTools WebSocket
       // URL on stderr. Chrome binds the debugging listener to 127.0.0.1
@@ -1918,17 +1905,24 @@ async function spawnBrowserSession(
   // re-launch a probe browser. A demonstrable pipe failure falls back to the
   // port transport for this session, while a probe timeout fails closed (and
   // nothing negative is cached, so the next session re-probes).
-  const usePipe = await detectPipeSupport(undefined, execution)
-  const connection = usePipe
-    ? await spawnPipeConnection(execution)
-    : await spawnPortConnection(execution)
-  return assembleBrowserSession(sessionKey, owner, connection)
+  const policy = execution?.policy ?? defaultBrowserPolicy
+  try {
+    const usePipe = await detectPipeSupport(undefined, execution)
+    const connection = usePipe ? await spawnPipeConnection(execution) : await spawnPortConnection(execution)
+    return await assembleBrowserSession(sessionKey, owner, connection, policy)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      throw new BrowserToolError('chrome_missing', 'The captured Chrome executable could not be started (ENOENT).')
+    }
+    throw error
+  }
 }
 
 async function assembleBrowserSession(
   sessionKey: string,
   owner: BrowserSessionOwner | undefined,
   connection: BrowserConnection,
+  policy: BrowserHostPolicy,
 ): Promise<BrowserSession> {
   const { child, userDataDir, writable, readable } = connection
   // Register the child exit handler before any await or failure path: if
@@ -1963,6 +1957,9 @@ async function assembleBrowserSession(
     await transport.send('Target.setDiscoverTargets', { discover: true })
     const targetId = await waitForPageTarget(transport)
     session = {
+      id: randomUUID(),
+      policy,
+      sandbox: unverifiedSandbox,
       resource: connection.resource,
       ...(owner ? { owner } : {}),
       ...(owner?.projectRoot !== undefined
@@ -1985,13 +1982,15 @@ async function assembleBrowserSession(
       pendingEventCount: 0,
     }
     const page = await connectPage(session, targetId)
+    session.sandbox = await verifyBrowserSandbox(page, policy)
+    await installBrowserOriginGuard(page, policy)
     session.pages.set(targetId, page)
     session.pagesBySessionId.set(page.sessionId, page)
     // Stop-vs-spawn race guard: a `stop` issued while this spawn was in
     // flight must win over this registration, otherwise the freshly spawned
     // Chrome child, transport, and temp user-data dir would leak past a stop
     // that already returned success.
-    if (honorStopRequestedDuringSpawn(sessionKey, session)) {
+    if (stoppingSessionKeys.has(sessionKey)) {
       throw new Error(
         `Browser session ${sessionKey} was stopped during startup`,
       )
@@ -2008,13 +2007,60 @@ async function assembleBrowserSession(
     // fresh-spawn entry uses, so a marker held by a stop still inside its
     // teardown window is never force-cleared here.
     clearStaleStopMarkerForFreshSpawn(sessionKey)
-    rollbackBrowserSpawn({
-      child,
-      transport,
-      userDataDir,
-      dispose: connection.dispose,
-    })
+    if (session) {
+      try { await teardownBrowserSessionResources(session) }
+      catch { unconfirmedBrowserSessions.set(sessionKey, session) }
+    } else {
+      rollbackBrowserSpawn({ child, transport, userDataDir, dispose: connection.dispose })
+    }
     throw error
+  }
+}
+
+async function verifyBrowserSandbox(
+  page: BrowserPage,
+  policy: BrowserHostPolicy,
+): Promise<NonNullable<BrowserResponse['sandbox']>> {
+  try {
+    const reply = await sendBrowserCommand(page.transport, 'Browser.getBrowserCommandLine')
+    if (!isRecord(reply) || !Array.isArray(reply.arguments)) throw new Error('Chrome did not expose the effective command line.')
+    const unsafe = reply.arguments.some(arg => typeof arg === 'string' &&
+      /^--(?:no-sandbox|disable-seccomp-filter-sandbox|disable-namespace-sandbox|single-process)(?:=|$)/.test(arg))
+    if (policy.sandbox === 'degraded' && !policy.planOnly) {
+      return { status: 'degraded', basis: 'explicit-host-opt-in' }
+    }
+    if (unsafe) throw new Error('The effective command line disables required sandbox isolation.')
+    await navigatePage(page, 'chrome://sandbox/', 'domcontentloaded', 5_000)
+    const report = await evaluate(page, '({ url: location.href, report: document.body.innerText })', 5_000)
+    if (!isRecord(report) || report.url !== 'chrome://sandbox/' || !inspectChromeSandbox(report.report)) {
+      throw new Error('Chromium did not report an adequate Linux renderer sandbox.')
+    }
+    await navigatePage(page, 'about:blank', 'domcontentloaded', 5_000)
+    return { status: 'verified', basis: 'chromium-linux-report' }
+  } catch (error) {
+    throw new BrowserToolError('sandbox_unavailable', `Chrome sandbox could not be verified: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+async function installBrowserOriginGuard(page: BrowserPage, policy: BrowserHostPolicy) {
+  if (!policy.restrictOrigins) return
+  page.originGuard = policy
+  await waitForCommand(page, 'Network.setBypassServiceWorker', { bypass: true })
+  await waitForCommand(page, 'Fetch.enable', { patterns: [{ urlPattern: '*' }] })
+}
+
+async function requireGrantedPage(page: BrowserPage, policy: BrowserHostPolicy, action: BrowserAction) {
+  if (page.originGuardFailed) throw new BrowserToolError('origin_denied', 'The attached target origin guard is no longer available.')
+  const reply = await waitForCommand(page, 'Page.getFrameTree')
+  const pending = [isRecord(reply) ? reply.frameTree : undefined]
+  while (pending.length) {
+    const node = pending.pop()
+    const frame = isRecord(node) ? node.frame : undefined
+    const origin = isRecord(frame) && typeof frame.url === 'string' ? httpBrowserOrigin(frame.url) : undefined
+    if (!origin || !policy.interactionOrigins.includes(origin)) {
+      throw new BrowserToolError('origin_denied', `Browser ${action.type} requires granted origins for the active document and its reported frames.`)
+    }
+    if (isRecord(node) && Array.isArray(node.childFrames)) pending.push(...node.childFrames)
   }
 }
 
@@ -2024,7 +2070,7 @@ async function assembleBrowserSession(
  * child, like RoutableSession for routeEvent.
  */
 export type PageConnectSession = RoutableSession &
-  Pick<BrowserSession, 'transport'>
+  Pick<BrowserSession, 'transport'> & Partial<Pick<BrowserSession, 'policy' | 'sandbox'>>
 
 /**
  * In-flight connectPage promises keyed by session object and then targetId.
@@ -2116,6 +2162,9 @@ async function attachPage(
   flushPendingEvents(session, page)
   try {
     await enablePageDomains(page)
+    if (session.policy && session.sandbox?.status !== 'unavailable') {
+      await installBrowserOriginGuard(page, session.policy)
+    }
   } catch (error) {
     // The flatten session this attach created is now orphaned: without a
     // detach Chrome keeps routing its events to a sessionId no page will ever
@@ -2213,15 +2262,19 @@ export function __setBrowserUserDataDirRemoverForTest(
 async function waitForChildExit(
   child: Pick<ChildProcess, 'exitCode'> & Partial<Pick<ChildProcess, 'signalCode'>>,
   timeoutMs: number,
+  requireConfirmation: boolean,
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
-  const exited = () => child.exitCode !== null || child.signalCode != null
-  while (!exited() && Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs
+  const exited = () => child.exitCode != null || child.signalCode != null ||
+    (!requireConfirmation && child.exitCode === undefined)
+  while (!exited()) {
+    const remaining = deadline - performance.now()
+    if (remaining <= 0) return false
     await new Promise((resolve) =>
-      setTimeout(resolve, browserTeardownTiming.childExitPollMs),
+      setTimeout(resolve, Math.min(browserTeardownTiming.childExitPollMs, remaining)),
     )
   }
-  return exited()
+  return true
 }
 
 /**
@@ -2259,17 +2312,17 @@ export function sweepDeferredBrowserUserDataDirs(): void {
 async function teardownBrowserSessionResources(session: {
   resource?: BoundResourcePort
   child: ChildProcess
-  transport: Pick<CdpPipeTransport, 'close'>
+  transport?: Pick<CdpPipeTransport, 'close'>
   userDataDir: string
   disposeTransport?: () => void
-}): Promise<void> {
+}, requireConfirmation = session.resource !== undefined): Promise<void> {
   try {
     session.disposeTransport?.()
   } catch {
     // ignore
   }
   try {
-    session.transport.close()
+    session.transport?.close()
   } catch {
     // ignore
   }
@@ -2278,11 +2331,11 @@ async function teardownBrowserSessionResources(session: {
   } catch {
     // ignore
   }
-  let exited = await waitForChildExit(session.child, browserTeardownTiming.childExitTimeoutMs)
-  if (session.resource && !exited) {
+  let exited = await waitForChildExit(session.child, browserTeardownTiming.childExitTimeoutMs, requireConfirmation)
+  if (requireConfirmation && !exited) {
     try { session.child.kill('SIGKILL') } catch { /* Observe the result below. */ }
-    exited = await waitForChildExit(session.child, browserTeardownTiming.childExitTimeoutMs)
-    if (!exited) throw new Error('Chrome termination could not be observed for the owned session.')
+    exited = await waitForChildExit(session.child, browserTeardownTiming.childExitTimeoutMs, true)
+    if (!exited) throw new Error('Owned Chrome termination could not be observed.')
   }
   let removed = false
   for (
@@ -2299,7 +2352,7 @@ async function teardownBrowserSessionResources(session: {
   }
   if (!removed) {
     deferredUserDataDirCleanups.add(session.userDataDir)
-    if (session.resource) throw new Error('The owned Chrome profile could not be removed.')
+    if (requireConfirmation) throw new Error('The owned Chrome profile could not be removed.')
   }
 }
 
@@ -2425,7 +2478,7 @@ export type RoutableSession = Pick<
   | 'recording'
   | 'pendingEvents'
   | 'pendingEventCount'
->
+> & Partial<Pick<BrowserSession, 'window'>>
 
 export function routeEvent(session: RoutableSession, message: CdpPipeMessage) {
   if (!message.method) return
@@ -2518,6 +2571,19 @@ function deliverEvent(
   message: CdpPipeMessage,
 ): void {
   recordEvent(session, page, message)
+  if (page.originGuard && message.method === 'Fetch.requestPaused') {
+    const { requestId, request } = message.params ?? {}
+    const allowed = isRecord(request) && typeof request.url === 'string' && permitsBrowserUrl(page.originGuard, request.url)
+    if (!allowed && session.window) session.window.blockedRequests++
+    if (typeof requestId === 'string') {
+      void page.transport.send(allowed ? 'Fetch.continueRequest' : 'Fetch.failRequest', {
+        requestId, ...(allowed ? {} : { errorReason: 'BlockedByClient' }),
+      }, { sessionId: page.sessionId }).catch(() => {
+        page.originGuardFailed = true
+        if (session.window) session.window.blockedRequests++
+      })
+    } else page.originGuardFailed = true
+  }
   if (
     page.navigationObservers?.size &&
     message.sessionId === page.sessionId &&
@@ -2564,6 +2630,14 @@ function recordEvent(
 ) {
   const params = message.params ?? {}
   const timestamp = Date.now()
+  const window = session.window?.targetId === page.targetId && message.sessionId === page.sessionId
+    ? session.window : undefined
+  const saveLog = (log: Log) => {
+    session.logs.push(log)
+    window?.log(log)
+    trimSessionBuffer(session, 'logs')
+  }
+  window?.track(message.method ?? '', params.requestId)
   if (message.method === 'Runtime.executionContextCreated') {
     const context = isRecord(params.context) ? params.context : {}
     const auxData = isRecord(context.auxData) ? context.auxData : {}
@@ -2584,49 +2658,46 @@ function recordEvent(
   }
   if (message.method === 'Runtime.consoleAPICalled') {
     const args = Array.isArray(params.args) ? params.args : []
-    session.logs.push({
+    saveLog({
       type: params.type === 'error' ? 'error' : 'info',
       message: args.map(formatRuntimeValue).join(' '),
       timestamp,
       source: 'browser',
     })
-    trimSessionBuffer(session, 'logs')
   }
   if (message.method === 'Runtime.exceptionThrown') {
     const details = isRecord(params.exceptionDetails)
       ? params.exceptionDetails
       : {}
-    session.logs.push({
+    saveLog({
       type: 'error',
       message:
         typeof details.text === 'string' ? details.text : 'Runtime exception',
       timestamp,
       source: 'browser',
     })
-    trimSessionBuffer(session, 'logs')
   }
   if (message.method === 'Log.entryAdded' && isRecord(params.entry)) {
     const entry = params.entry
-    session.logs.push({
+    saveLog({
       type: entry.level === 'error' ? 'error' : 'info',
       message: typeof entry.text === 'string' ? entry.text : 'Log entry',
       timestamp,
       source: 'browser',
       location: typeof entry.url === 'string' ? entry.url : undefined,
     })
-    trimSessionBuffer(session, 'logs')
   }
   if (
     message.method === 'Network.requestWillBeSent' ||
     message.method === 'Network.responseReceived' ||
     message.method === 'Network.loadingFailed'
   ) {
-    recordNetworkEvent(
-      session.networks,
-      session.networkRequests,
-      message,
-      timestamp,
-    )
+    const before = session.networks.length
+    const event = typeof params.requestId === 'string'
+      ? { ...message, params: { ...params, requestId: `${page.sessionId}:${params.requestId}` } }
+      : message
+    recordNetworkEvent(session.networks, session.networkRequests, event, timestamp)
+    if (session.networks.length > before) window?.network(session.networks.at(-1)!)
     trimSessionBuffer(session, 'networks')
   }
   if (message.method === 'Page.screencastFrame' && session.recording) {
@@ -3017,6 +3088,9 @@ export async function buildResponse(
     session.networks.length,
   )
 
+  const window = session.window
+  const hasPageIdentity = isRecord(pageInfo) && typeof pageInfo.url === 'string' && pageInfo.url.length > 0
+  const bounded = window?.finish(window.targetId === page.targetId && hasPageIdentity && !page.transport.isClosed && !page.originGuardFailed)
   const response: BrowserResponse = {
     success: true,
     action,
@@ -3024,6 +3098,7 @@ export async function buildResponse(
     title: isRecord(pageInfo) ? String(pageInfo.title ?? '') : undefined,
     logs: newLogs,
     networkEvents: newNetworks,
+    ...bounded,
   }
   if (result !== undefined) {
     response.result = toJsonValue(result)
@@ -3131,7 +3206,7 @@ export function resolveChromeExecutable(
   for (const candidate of candidates) {
     if (exists(candidate)) return candidate
   }
-  throw new Error(
+  throw new BrowserToolError('chrome_missing',
     'Chrome or Chromium was not found. Set CHROME_PATH to the browser executable.',
   )
 }
@@ -3676,7 +3751,7 @@ async function handleTabAction(
       session.transport,
       'Target.createTarget',
       {
-        url: normalizeBrowserUrl(action.url ?? 'about:blank'),
+        url: 'about:blank',
       },
     )
     const createdId =
@@ -3690,6 +3765,7 @@ async function handleTabAction(
     session.pages.set(createdId, page)
     session.pagesBySessionId.set(page.sessionId, page)
     session.activeTargetId = createdId
+    if (action.url) await navigatePage(page, normalizeBrowserUrl(action.url), undefined, action.timeout)
     return { targetId: createdId, tabs: await tabsResult(session) }
   }
   const targetId = await resolveTabId(session, action)
@@ -3707,9 +3783,12 @@ async function handleTabAction(
   if (action.operation === 'close') {
     if (session.pages.size <= 1)
       throw new Error('Cannot close the last browser tab')
-    await session.transport
-      .send('Target.closeTarget', { targetId })
-      .catch(() => undefined)
+    const target = (await listTargets(session.transport)).find(candidate => candidate.targetId === targetId)
+    if (!target?.url || !session.policy.interactionOrigins.includes(httpBrowserOrigin(target.url) ?? '')) {
+      throw new BrowserToolError('origin_denied', 'Closing a tab requires a granted origin for that target.')
+    }
+    const closed = await sendBrowserCommand(session.transport, 'Target.closeTarget', { targetId })
+    if (!isRecord(closed) || closed.success !== true) throw new Error('Chrome did not confirm tab closure.')
     const removed = session.pages.get(targetId)
     session.pages.delete(targetId)
     if (removed) session.pagesBySessionId.delete(removed.sessionId)

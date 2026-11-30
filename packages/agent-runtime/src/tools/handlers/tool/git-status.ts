@@ -21,6 +21,7 @@ export const handleGitStatus = (async ({
     toolName: 'git_status',
     toolCallId: toolCall.toolCallId,
     input: {
+      ...(toolCall.input.capture_basis === true ? { capture_basis: true } : {}),
       include_diff: toolCall.input.include_diff,
       staged: toolCall.input.staged,
       path: toolCall.input.path,

@@ -90,6 +90,7 @@ function getAllTsFiles(dir: string): string[] {
 // The canonical set of shipped bundled agent ids, derived from the same scan
 // the prebuild uses. Populated in beforeAll because the collection is async.
 const shippedIds = new Set<string>()
+const shippedSourcePaths: string[] = []
 
 // Union of every id spawnable via an orchestrator/pattern spawnable set.
 const reachableViaOrchestrator = new Set<string>()
@@ -99,8 +100,11 @@ beforeAll(async () => {
     try {
       const module = await import(fullPath)
       const id = module.default?.id
-      if (typeof id === 'string') {
+      if (typeof id === 'string' && id.length > 0) {
         shippedIds.add(id)
+        shippedSourcePaths.push(
+          path.relative(agentsRoot, fullPath).split(path.sep).join('/'),
+        )
       }
     } catch {
       // Match prebuild's tolerant behavior: an unrelated non-agent .ts file
@@ -123,6 +127,13 @@ beforeAll(async () => {
 })
 
 describe('roster drift guard', () => {
+  test('the explicit eval entrypoints match the source files admitted by prebuild', () => {
+    const entrypoints = JSON.parse(
+      fs.readFileSync(path.join(agentsRoot, 'agent-entrypoints.json'), 'utf8'),
+    )
+    expect([...entrypoints].sort()).toEqual([...shippedSourcePaths].sort())
+  })
+
   test('routes.json references only shipped or allowlisted agents', () => {
     const routesPath = path.join(
       agentsRoot,

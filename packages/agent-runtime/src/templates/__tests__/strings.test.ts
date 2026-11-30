@@ -872,6 +872,7 @@ describe('getAgentPrompt', () => {
         displayName: 'Main Agent',
         spawnableAgents: ['typed-child'],
         spawnableAgentToolMode: 'generic',
+        toolNames: ['spawn_agents'],
         instructionsPrompt: 'Main agent instructions.',
       })
       const result = await getAgentPrompt({
@@ -886,7 +887,9 @@ describe('getAgentPrompt', () => {
         databaseAgentCache: TEST_AGENT_RUNTIME_IMPL.databaseAgentCache,
         fetchAgentFromDatabase: TEST_AGENT_RUNTIME_IMPL.fetchAgentFromDatabase,
       })
-      const contractLine = result!.split('\n').find((line) => line.startsWith('Spawn input for typed-child'))!
+      const contractLine = result?.split('\n').find((line) => line.startsWith('Spawn input for typed-child'))
+      if (!contractLine) throw new Error('Expected the generic spawn input contract')
+      expect(result).not.toContain('Direct tool: `typed_child`')
       const schema = JSON.parse(contractLine.slice(contractLine.indexOf(': {') + 2))
       expect(schema.required).toEqual(['params'])
       expect(schema.properties.params.required).toContain('files')
@@ -1021,14 +1024,15 @@ describe('getAgentPrompt', () => {
         '',
         '- file-picker: Spawn to find relevant files in a codebase',
       ].join('\n')
+      const directToolSuffix = ' Direct tool: `file_picker`.'
 
-      expect(withoutResolver).toBe(expectedCatalog)
+      expect(withoutResolver).toBe(`${expectedCatalog}${directToolSuffix}`)
       expect(withoutResolver).not.toContain('[context ~')
-      // Control: the only delta an injected resolver adds is the suffix.
-      expect(withResolver).toBe(`${expectedCatalog} [context ~200k]`)
+      // The window is the only delta and does not change the published tool.
+      expect(withResolver).toBe(`${expectedCatalog} [context ~200k]${directToolSuffix}`)
     })
 
-    test('suffixes only the children whose context window resolves', async () => {
+    test.each(['unknown', 'unavailable'] as const)('omits a %s child context hint without losing the admitted catalog', async (scenario) => {
       const filePickerTemplate = createMockAgentTemplate({
         id: 'file-picker',
         displayName: 'File Picker',
@@ -1054,10 +1058,11 @@ describe('getAgentPrompt', () => {
         'glob-matcher': globMatcherTemplate,
       }
 
-      // Only one route has a declared window; the other resolves to undefined.
-      const resolveModelContextWindow: ResolveModelContextWindow = ({
-        agentId,
-      }) => (agentId === 'file-picker' ? 200_000 : undefined)
+      const resolveModelContextWindow: ResolveModelContextWindow = ({ agentId }) => {
+        if (agentId === 'file-picker') return 200_000
+        if (scenario === 'unavailable') throw new Error('Private child-route detail')
+        return undefined
+      }
 
       const result = await getAgentPrompt({
         agentTemplate: mainAgentTemplate,
@@ -1080,6 +1085,7 @@ describe('getAgentPrompt', () => {
         '- glob-matcher: Mechanically runs multiple glob pattern matches',
       )
       expect((result ?? '').split('[context ~').length - 1).toBe(1)
+      expect(result).not.toContain('Private child-route detail')
     })
 
     test('compact catalog appends the window after the required-params hint', () => {

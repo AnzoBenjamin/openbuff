@@ -64,6 +64,7 @@ export type DiagnosticRunResult = {
   timedOut?: boolean
   cancelled?: boolean
   outputTruncated?: boolean
+  cleanupUnconfirmed?: boolean
   errorCode?: string
   executionRefusal?: Refusal
 }

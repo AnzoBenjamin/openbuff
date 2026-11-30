@@ -14,6 +14,7 @@ import {
   coordinationTaskViewSchema,
 } from '@codebuff/common/types/coordination-tasks'
 import { OPENBUFF_ACP_NS } from '@codebuff/common/protocol/acp-ext-v1'
+import { backgroundSettlementPersistenceSchema } from '@codebuff/common/types/background-settlement'
 import { runOutcomeSchema } from '@codebuff/common/types/run-outcome'
 import z from 'zod/v4'
 
@@ -232,6 +233,7 @@ export const coordinationReplySchema = z.strictObject({
                 'cleanup-unconfirmed',
               ]),
               termination: runOutcomeSchema.shape.termination.optional(),
+              settlementPersistence: backgroundSettlementPersistenceSchema.optional(),
               childRunId: id.optional(),
               truncated: z.literal(true).optional(),
             })

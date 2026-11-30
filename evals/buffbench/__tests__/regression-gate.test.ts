@@ -63,7 +63,7 @@ function agent(
   const runs = [
     ...scores.map((s) => run(s)),
     ...Array.from({ length: errors }, () => run(0, 'boom')),
-  ]
+  ].map((attempt, index) => ({ ...attempt, taskId: `task-${index}` }))
   const average = scores.length
     ? scores.reduce((a, b) => a + b, 0) / scores.length
     : 0
@@ -80,7 +80,15 @@ function agent(
 }
 
 function results(base2: AgentEvalResults, workloadHash = 'w1'): ResultsFile {
-  return { metadata: { workloadHash }, agents: { base2 } }
+  return {
+    metadata: {
+      workloadHash,
+      measurementConfigHash: 'm1',
+      executionScope: 'trusted_task',
+      commitsEvaluated: base2.runs.length,
+    },
+    agents: { base2 },
+  }
 }
 
 const BASELINE = results(agent([7, 7, 7]))
@@ -132,7 +140,8 @@ describe('evaluateRegressionGate (N10)', () => {
 
   test('fails an agent that disappeared or has no measured runs', () => {
     const missing = evaluateRegressionGate(BASELINE, {
-      agents: { other: { ...agent([7]), agentId: 'other' } },
+      metadata: BASELINE.metadata,
+      agents: { other: { ...agent([7, 7, 7]), agentId: 'other' } },
     })
     expect(missing.reasons).toContain('base2: missing from the current run')
     const allErrored = evaluateRegressionGate(
@@ -194,17 +203,16 @@ describe('regression gate CLI exit codes', () => {
     const good = write('good', BASELINE)
     const bad = write('bad', results(agent([5, 5, 5])))
 
-    expect(
-      runRegressionGateCli(['--current', good, '--baseline', baseline])
-        .exitCode,
-    ).toBe(0)
+    const compared = runRegressionGateCli(['--current', good, '--baseline', baseline])
+    expect(compared).toMatchObject({ exitCode: 0, status: 'LIVE_COMPARISON' })
+    expect(compared.report).toContain('Regression verified: yes')
     const regressed = runRegressionGateCli([
       '--current',
       bad,
       '--baseline',
       baseline,
     ])
-    expect(regressed.exitCode).toBe(1)
+    expect(regressed).toMatchObject({ exitCode: 1, status: 'REGRESSION' })
     expect(regressed.report).toContain('# Eval regression gate: REGRESSION')
     expect(regressed.report).toContain(
       'Harness quality (current run, per model)',
@@ -218,15 +226,61 @@ describe('regression gate CLI exit codes', () => {
       '--baseline',
       path.join(dir, 'empty'),
     ])
-    expect(first.exitCode).toBe(0)
+    expect(first).toMatchObject({ exitCode: 0, status: 'LIVE_NO_BASELINE' })
     expect(first.report).toContain('none found')
+    expect(first.report).toContain('Regression verified: no')
 
-    expect(
-      runRegressionGateCli(['--current', path.join(dir, 'nope')]).exitCode,
-    ).toBe(2)
-    expect(
-      runRegressionGateCli(['--current', good, '--score-band', '-1']).exitCode,
-    ).toBe(2)
+    expect(runRegressionGateCli(['--current'])).toMatchObject({ exitCode: 2, status: 'FAILED' })
+    expect(runRegressionGateCli(['--current', good, '--baseline'])).toMatchObject({ exitCode: 2, status: 'FAILED' })
+    expect(runRegressionGateCli(['--current', path.join(dir, 'nope')])).toMatchObject({ exitCode: 2, status: 'FAILED' })
+    expect(runRegressionGateCli(['--current', good, '--score-band', '-1'])).toMatchObject({ exitCode: 2, status: 'FAILED' })
+  })
+
+  test('a baseline without the same measurement identity cannot verify regression', () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-gate-'))
+    const good = write('good', BASELINE)
+    for (const [name, metadata] of [
+      ['other-workload', { ...BASELINE.metadata, workloadHash: 'w2' }],
+      ['other-config', { ...BASELINE.metadata, measurementConfigHash: 'm2' }],
+      ['other-provider-config', { ...BASELINE.metadata, providerConfigHash: 'provider-1' }],
+      ['legacy', {}],
+    ] as const) {
+      const baseline = write(name, { ...BASELINE, metadata })
+      const result = runRegressionGateCli(['--current', good, '--baseline', baseline])
+      expect(result).toMatchObject({ exitCode: 0, status: 'LIVE_INCOMPARABLE_BASELINE' })
+      expect(result.report).toContain('Regression verified: no')
+      expect(result.report).toContain('Comparison not verified')
+    }
+  })
+
+  test('unverified current evidence fails even when there is no baseline', () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-gate-'))
+    const unmeasured = agent([0, 0, 0])
+    for (const attempt of unmeasured.runs) attempt.scoringStatus = 'all_judges_failed'
+    const duplicate = agent([7, 7, 7])
+    duplicate.runs[2]!.taskId = duplicate.runs[1]!.taskId
+    for (const [name, value] of [
+      ['legacy', { agents: BASELINE.agents }],
+      ['key-free', { ...BASELINE, metadata: { ...BASELINE.metadata, executionScope: 'key_free_environment' } }],
+      ['unmeasured', results(unmeasured)],
+      ['duplicate', results(duplicate)],
+      ['partial', { ...BASELINE, metadata: { ...BASELINE.metadata, commitsEvaluated: 4 } }],
+    ] as const) {
+      const current = write(name, value)
+      const result = runRegressionGateCli(['--current', current])
+      expect(result).toMatchObject({ exitCode: 1, status: 'FAILED' })
+      expect(result.report).toContain('Regression verified: no')
+      expect(result.report).not.toContain('seed a baseline')
+    }
+  })
+
+  test('a supplied but malformed baseline is a failure, not a seed', () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'eval-gate-'))
+    const good = write('good', BASELINE)
+    const bad = write('bad', { agents: { base2: { runs: 'not an array' } } })
+    const result = runRegressionGateCli(['--current', good, '--baseline', bad])
+    expect(result).toMatchObject({ exitCode: 2, status: 'FAILED' })
+    expect(result.report).toContain('Regression verified: no')
   })
 
   test('finds FINAL_RESULTS.json inside a downloaded artifact directory', () => {

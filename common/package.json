@@ -26,7 +26,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test": "bun test"
+    "test": "bun --no-env-file --no-install ../scripts/run-workspace-tests.ts common unit"
   },
   "sideEffects": false,
   "engines": {

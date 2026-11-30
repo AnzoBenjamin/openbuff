@@ -514,6 +514,7 @@ async function buildSnapshotIdentity(params: {
   signal?: AbortSignal
   executionContext?: ExecutionAdapterContext
   phase?: string
+  joinCancellation?: boolean
   includePresentationDiff?: boolean
 }): Promise<{
   snapshotId: string
@@ -542,6 +543,7 @@ async function buildSnapshotIdentity(params: {
         executionContext: params.executionContext,
         branchId: 'bundle.clean-parent',
         phase: params.phase,
+        joinCancellation: params.joinCancellation,
       },
     )
     if (parentCheck.executionRefusal) throw new ExecutionRefusalError(parentCheck.executionRefusal)
@@ -556,6 +558,7 @@ async function buildSnapshotIdentity(params: {
           executionContext: params.executionContext,
           branchId: 'bundle.clean-committed-diff',
           phase: params.phase,
+          joinCancellation: params.joinCancellation,
         },
       )
       if (committedDiffResult.executionRefusal) throw new ExecutionRefusalError(committedDiffResult.executionRefusal)
@@ -587,6 +590,7 @@ async function buildSnapshotIdentity(params: {
       executionContext: params.executionContext,
       branchId: 'bundle.full-binary-diff',
       phase: params.phase,
+      joinCancellation: params.joinCancellation,
     },
   )
   if (fullDiff.executionRefusal) throw new ExecutionRefusalError(fullDiff.executionRefusal)
@@ -650,8 +654,15 @@ export async function computeWorktreeSnapshotIdentity(params: {
   signal?: AbortSignal
   executionContext?: ExecutionAdapterContext
   phase?: string
+  joinCancellation?: boolean
 }): Promise<{ snapshotId: string } | { errorMessage: string; executionRefusal?: Refusal }> {
-  params = { ...params, signal: params.executionContext?.signal ?? params.signal }
+  const hostSignal = params.executionContext?.signal
+  params = {
+    ...params,
+    signal: params.signal && hostSignal && params.signal !== hostSignal
+      ? AbortSignal.any([params.signal, hostSignal])
+      : params.signal ?? hostSignal,
+  }
   // Bounded deadline on every identity-path git spawn
   // (perf: identity-git-spawns-no-deadline): runTargetedValidation executes
   // this path twice per call, so a wedged git fails closed instead of hanging.
@@ -665,6 +676,7 @@ export async function computeWorktreeSnapshotIdentity(params: {
       executionContext: params.executionContext,
       branchId: 'bundle.snapshot-head',
       phase: params.phase,
+      joinCancellation: params.joinCancellation,
     },
   )
   if (head.exitCode !== 0) {
@@ -693,6 +705,7 @@ export async function computeWorktreeSnapshotIdentity(params: {
       executionContext: params.executionContext,
       branchId: 'bundle.snapshot-porcelain',
       phase: params.phase,
+      joinCancellation: params.joinCancellation,
     },
   )
   if (porcelain.exitCode !== 0 || porcelain.stdoutTruncated) {
@@ -715,6 +728,7 @@ export async function computeWorktreeSnapshotIdentity(params: {
       signal: params.signal,
       executionContext: params.executionContext,
       phase: params.phase,
+      joinCancellation: params.joinCancellation,
     })
     return { snapshotId: identity.snapshotId }
   } catch (error) {

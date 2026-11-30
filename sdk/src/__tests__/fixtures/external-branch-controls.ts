@@ -16,6 +16,7 @@ import { createRunMcpExecution } from '../../services/run-mcp-execution'
 import { createNodeFileSystem } from '../../tools/node-filesystem'
 import { inspect3dAsset, render3dPreview, edit3dAsset } from '../../tools/3d-assets'
 import { browserLogs } from '../../tools/browser-logs'
+import { captureBrowserHostPolicy } from '../../tools/browser-logs-policy'
 import { hashFileContent } from '../../tools/filesystem-authority'
 import { buildDefaultSpawnSupervised } from '@codebuff/agent-runtime/supervision/supervised-spawn'
 import { spawnSettledSubagent } from '@codebuff/agent-runtime/supervision/process-supervisor'
@@ -146,7 +147,8 @@ export async function runBlenderBranch(f: BranchFixture, branch: typeof BLENDER_
 function cdpReply(message: { id?: number; method?: string }, probeSupported = true) {
   const result = message.method === 'Target.getTargets' ? { targetInfos: probeSupported ? [{ targetId: 'page', type: 'page', url: 'about:blank' }] : [] }
     : message.method === 'Target.attachToTarget' ? { sessionId: 'attached' }
-      : message.method === 'Runtime.evaluate' ? { result: { value: { title: 'branch-fixture', text: 'branch-fixture', elements: [] } } } : {}
+      : message.method === 'Browser.getBrowserCommandLine' ? { arguments: ['--no-sandbox'] }
+        : message.method === 'Runtime.evaluate' ? { result: { value: { url: 'about:blank', title: 'branch-fixture', text: 'branch-fixture', elements: [] } } } : {}
   return { id: message.id, result }
 }
 
@@ -223,7 +225,8 @@ export async function runChromeBranch(f: BranchFixture, branch: typeof CHROME_BR
     })
     return child
   }
-  const execution = { ...f.context, resources: f.scope.resources, executablePath: path.join(f.root, 'chrome-fixture'), sandboxArgs: [], spawn }
+  const execution = { ...f.context, resources: f.scope.resources, executablePath: path.join(f.root, 'chrome-fixture'),
+    policy: captureBrowserHostPolicy({ OPENBUFF_BROWSER_SANDBOX: 'degraded' }), spawn }
   const sessionKey = `branch:${f.root}`
   try {
     trace('snapshot-wait')

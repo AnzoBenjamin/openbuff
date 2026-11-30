@@ -1,7 +1,13 @@
+import Ajv from 'ajv'
 import { describe, expect, it } from 'bun:test'
+import { handleRecallContext } from '@codebuff/agent-runtime/tools/handlers/tool/recall-context'
+import { compactToolInputSchemaForProvider } from '@codebuff/agent-runtime/tools/prompts'
+import { recallContextParams } from '@codebuff/common/tools/params/tool/recall-context'
+import type { ToolExecutionIdentity } from '@codebuff/common/types/contracts/client'
 import type { ContextArchiveSearchMatch } from '@codebuff/common/types/context-archive-search'
-import { createContextArchiveBody } from '@codebuff/common/util/context-archive-body'
-import { conversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import { getInitialAgentState } from '@codebuff/common/types/session-state'
+import { createContextArchiveBody, pageContextArchiveBody } from '@codebuff/common/util/context-archive-body'
+import { conversationArchiveKey, conversationArchiveName } from '@codebuff/common/util/context-archive-message'
 import {
   buildContextArchiveBodyReader,
   buildContextArchiveSearchReader,
@@ -105,6 +111,26 @@ describe('B13 host-bound archive body reader', () => {
     ).toBe('missing')
     expect(reads).toBe(0)
   })
+  it('requires a source run and matching role for a reserved conversation key', async () => {
+    const message = { role: 'user', messageId: 'f'.repeat(64) } as const
+    const toolCallId = conversationArchiveKey(message)
+    let calls = 0
+    const reader = buildContextArchiveBodyReader({
+      allowProjectArchive: true,
+      registeredActor: () => ({ actor, userInputId: 'turn' }),
+      repository: {
+        async readContextArchiveBodyPage() {
+          calls++
+          return { ...page, toolCallId }
+        },
+      },
+    })
+    expect((await reader({ ...request, toolCallId, sourceRunId: undefined })).status).toBe('invalid-cursor')
+    expect(calls).toBe(0)
+    expect((await reader({ ...request, toolCallId })).status).toBe('corrupt')
+    expect(calls).toBe(1)
+  })
+
   it('rejects wrong source/value/hash/range and preserves typed expiry', async () => {
     let outcome: unknown = { ...page, runId: 'different' }
     const reader = buildContextArchiveBodyReader({
@@ -145,6 +171,90 @@ const searchMatch: ContextArchiveSearchMatch = {
 }
 
 describe('host-bound durable archive search', () => {
+  it('composes a host excerpt with a provider-validated exact UTF-8 page, not a different run', async () => {
+    const message = { role: 'assistant', messageId: 'e'.repeat(64) } as const
+    const toolCallId = conversationArchiveKey(message)
+    const toolName = conversationArchiveName(message.role)
+    const text = 'A🙂€B archive match'
+    const { text: _text, ...reference } = createContextArchiveBody(text)
+    const sourceRunId = 'retained/host-source'
+    const executionIdentity: ToolExecutionIdentity = {
+      ...actor,
+      actionId: 'recall',
+      attemptId: 'attempt',
+      basisId: 'fixture',
+      basis: { inputHash: 'fixture' },
+    }
+    const agentState = { ...getInitialAgentState(), runId: actor.runId }
+    const host = { allowProjectArchive: true, registeredActor: () => ({ actor, userInputId: 'turn' }) }
+    let stale = false
+    let storageRunId = sourceRunId
+    let hostProbes = 0
+    const searchContextArchive = buildContextArchiveSearchReader({
+      ...host,
+      repository: {
+        async searchContextArchive() {
+          hostProbes++
+          return {
+            snapshotsSearched: 1,
+            matches: [{ ...searchMatch, runId: sourceRunId, toolCallId, toolName, body: reference }],
+          }
+        },
+      },
+    })
+    const readContextArchiveBodyPage = buildContextArchiveBodyReader({
+      ...host,
+      repository: {
+        async readContextArchiveBodyPage(selector) {
+          hostProbes++
+          if (stale) return { status: 'missing', reason: 'original no longer retained' }
+          const original = createContextArchiveBody(
+            selector.sourceRunId === sourceRunId && storageRunId === sourceRunId
+              ? text : 'A🙂€B FOREIGN-BODY-ONLY',
+          )
+          const selected = pageContextArchiveBody(original, selector)
+          if ('status' in selected) return selected
+          return { ...selected, status: 'ok', runId: storageRunId, step: 7, toolCallId, toolName,
+            bodyId: original.bodyId, sha256: original.sha256, utf8Bytes: original.utf8Bytes }
+        },
+      },
+    })
+    const provider = new Ajv().compile(compactToolInputSchemaForProvider(
+      recallContextParams.inputSchema, { toolName: 'recall_context' },
+    ).jsonSchema as object)
+    const call = async (input: unknown) => {
+      expect(provider(input)).toBe(true)
+      const result = await handleRecallContext({
+        previousToolCallFinished: Promise.resolve(), agentState, executionIdentity, userInputId: 'turn',
+        searchContextArchive, readContextArchiveBodyPage,
+        toolCall: { toolName: 'recall_context', toolCallId: 'recall', input: recallContextParams.inputSchema.parse(input) },
+      })
+      const value = result.output[0].value
+      if (!('matches' in value)) throw new Error(value.errorMessage)
+      return value
+    }
+    const { matches: [hit] } = await call({ query: 'archive match' })
+    expect(hit).toMatchObject({ message, runId: sourceRunId, snippet: 'archive match',
+      body: reference, provenance: { kind: 'excerpt', sourceRunId } })
+    expect(hit.toolCallId).toBeUndefined()
+    expect(hit.page).toBeUndefined()
+    const selector = { message: hit.message!, sourceRunId: hit.provenance!.sourceRunId }
+    const exact = { ...selector, expectedSha256: hit.body!.sha256 }
+    const first = (await call({ ...exact, maxBytes: 5 })).matches[0]
+    expect(first).toMatchObject({ snippet: 'A🙂', page: { nextOffset: 5 }, provenance: { kind: 'excerpt', sourceRunId } })
+    const next = (await call({ ...exact, offsetBytes: first.page?.nextOffset })).matches[0]
+    expect(first.snippet + next.snippet).toBe(text)
+    expect(await call({ ...exact, offsetBytes: 2 })).toMatchObject({ status: 'invalid-cursor', matches: [] })
+
+    // Adversarial storage returns real bytes for a different run with the same key.
+    storageRunId = 'foreign'
+    const crossRun = await call(selector)
+    expect(crossRun).toMatchObject({ status: 'corrupt', matches: [] })
+    expect(JSON.stringify(crossRun)).not.toContain('FOREIGN-BODY-ONLY')
+    stale = true
+    expect(await call(exact)).toMatchObject({ status: 'missing', matches: [] })
+    expect(hostProbes).toBe(6)
+  })
   it('forwards only exact bounded selectors for its registered actor/task', async () => {
     const reads: unknown[] = []
     const params = {

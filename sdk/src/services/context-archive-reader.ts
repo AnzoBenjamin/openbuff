@@ -6,6 +6,7 @@ import {
 } from '@codebuff/common/types/context-archive-search'
 import {
   conversationArchiveName,
+  isReservedConversationArchiveKey,
   parseConversationArchiveKey,
 } from '@codebuff/common/util/context-archive-message'
 import {
@@ -66,10 +67,16 @@ export function buildContextArchiveBodyReader(params: {
       )
     const maxBytes = request.maxBytes ?? CONTEXT_ARCHIVE_PAGE_BYTES,
       offsetBytes = request.offsetBytes ?? 0
+    const message =
+      typeof request.toolCallId === 'string'
+        ? parseConversationArchiveKey(request.toolCallId)
+        : undefined
     if (
       typeof request.toolCallId !== 'string' ||
       !request.toolCallId ||
       request.toolCallId.length > 2048 ||
+      (isReservedConversationArchiveKey(request.toolCallId) &&
+        (!message || !request.sourceRunId)) ||
       (request.sourceRunId !== undefined &&
         (typeof request.sourceRunId !== 'string' ||
           !request.sourceRunId ||
@@ -118,6 +125,8 @@ export function buildContextArchiveBodyReader(params: {
       if (
         outcome.status === 'ok' &&
         (outcome.toolCallId !== selector.toolCallId ||
+          (message !== undefined &&
+            outcome.toolName !== conversationArchiveName(message.role)) ||
           (selector.sourceRunId !== undefined &&
             outcome.runId !== selector.sourceRunId) ||
           (selector.expectedSha256 !== undefined &&

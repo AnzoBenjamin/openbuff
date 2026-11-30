@@ -67,42 +67,56 @@ jobs:
           git add sdk/package.json
           git commit -m "Bump SDK version to ${{ steps.bump_version.outputs.new_version }}"
 
-      - name: Set environment variables
-        env:
-          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
-          ENV_OVERRIDES: '{"NEXT_PUBLIC_CB_ENVIRONMENT": "prod"}'
-        shell: bash
-        run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts --scope client)
-          echo "$SECRETS_CONTEXT" | jq -r --argjson vars "$VAR_NAMES" '
-            to_entries | .[] | select(.key as $k | $vars | index($k)) | .key + "=" + .value
-          ' >> $GITHUB_ENV
-
-          # Set default environment variables
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-
-          echo "CODEBUFF_GITHUB_TOKEN=${{ secrets.OPENBUFF_GITHUB_TOKEN }}" >> $GITHUB_ENV
-
-          # Apply environment variable overrides
-          if [ "$ENV_OVERRIDES" != "{}" ]; then
-            echo "$ENV_OVERRIDES" | jq -r 'to_entries | .[] | .key + "=" + .value' >> $GITHUB_ENV
-          fi
-
-      - name: Build SDK
-        run: |
-          cd sdk
-          bun run verify
-
-      - name: Set up Node.js for npm publishing
+      - name: Set up pinned Node.js for verification and publishing
         uses: actions/setup-node@v6
         with:
           node-version-file: .node-version
           registry-url: https://registry.npmjs.org/
 
-      - name: Publish to npm
+      - name: Prepare offline lifecycle namespaces
         run: |
-          cd sdk
-          bun run scripts/publish.ts
+          command -v ip
+          if ! command -v bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+
+      - name: Build and verify the exact SDK candidate
+        id: candidate
+        working-directory: sdk
+        shell: bash
+        env:
+          SDK_VERSION: ${{ steps.bump_version.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          candidate_parent="$(mktemp -d "$RUNNER_TEMP/openbuff-sdk-release.XXXXXX")"
+          candidate_dir="$(cd "$candidate_parent" && pwd -P)/candidate"
+          bun --no-env-file --no-install run scripts/verify.ts --require-packed-lifecycle --candidate-dir "$candidate_dir"
+          # Use the digest recorded by the successful verifier, not a newly
+          # calculated checksum of whatever happens to be on disk at publish time.
+          digest="$(jq -er --arg version "$SDK_VERSION" 'select(.version == $version) | .sha256 | select(test("^[a-f0-9]{64}$"))' "$candidate_dir/verification.json")"
+          printf 'directory=%s\nsha256=%s\n' "$candidate_dir" "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify a clean locked SDK installation on pinned Node
+        working-directory: sdk
+        env:
+          SDK_CANDIDATE_DIR: ${{ steps.candidate.outputs.directory }}
+          SDK_CANDIDATE_SHA256: ${{ steps.candidate.outputs.sha256 }}
+        run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" DO_NOT_TRACK=1 OPENBUFF_TELEMETRY=0 \
+            bun --no-env-file --no-install run scripts/verify-installed.ts \
+            --candidate-dir "$SDK_CANDIDATE_DIR" --sha256 "$SDK_CANDIDATE_SHA256" \
+            --require-pinned-node --fetch-locked-cache
+
+      - name: Publish the verified SDK archive to npm
+        working-directory: sdk
+        env:
+          SDK_CANDIDATE_DIR: ${{ steps.candidate.outputs.directory }}
+          SDK_CANDIDATE_SHA256: ${{ steps.candidate.outputs.sha256 }}
+          SDK_VERSION: ${{ steps.bump_version.outputs.new_version }}
+        run: |
+          bun --no-env-file --no-install run scripts/publish.ts --publish \
+            --candidate-dir "$SDK_CANDIDATE_DIR" --sha256 "$SDK_CANDIDATE_SHA256" --version "$SDK_VERSION"
 
       - name: Push to git
         run: |

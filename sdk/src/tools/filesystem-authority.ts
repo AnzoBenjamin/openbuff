@@ -7,6 +7,12 @@ import {
   type CommitReceiptV1,
 } from '@codebuff/common/tools/results/filesystem'
 
+import { getWriterMutationConstraint } from '@codebuff/common/types/writer-mutation-authority'
+import {
+  verifyWriterMutationPath,
+  WRITER_SCOPE_ERROR,
+} from '@codebuff/agent-runtime/util/writer-scope'
+import { captureHostMutationBroker } from '../services/host-filesystem'
 import type {
   CodebuffConditionalCommitResult,
   CodebuffConditionalDeleteResult,
@@ -287,6 +293,13 @@ type LockEntry = {
   users: number
 }
 
+// Only this module's default authority wrapper can inherit a registered
+// broker from its exact input adapter. Prototype copies are not registered.
+const authorityBrokerBindings = new WeakMap<
+  CodebuffFileSystem,
+  NonNullable<ReturnType<typeof captureHostMutationBroker>>
+>()
+
 export class FilesystemAuthority {
   readonly capabilities: FilesystemCapabilitySnapshot
 
@@ -321,6 +334,14 @@ export class FilesystemAuthority {
       { followFinalSymlink },
     )
     if (!resolved) return { allowed: false, code: 'path_outside_project' }
+    if (getWriterMutationConstraint() && !(await this.permitsWriterPath({
+      portablePath: toPortablePath(resolved.relativePath),
+      canonicalPath: resolved.realFullPath,
+      operationPath: resolved.operationPath,
+      scope: resolved.scope,
+    }))) {
+      return { allowed: false, code: WRITER_SCOPE_ERROR }
+    }
 
     // The owned-temp scope covers ANY path strictly inside an OS temp root, and
     // it is mutable so tools can manage their own scratch artifacts (mkdtemp
@@ -395,12 +416,54 @@ export class FilesystemAuthority {
     if (!decision.allowed) {
       return { allowed: false, code: decision.code ?? 'policy_denied' }
     }
+    if (getWriterMutationConstraint() && !(await this.permitsWriterPath(authorizedPath))) {
+      return { allowed: false, code: WRITER_SCOPE_ERROR }
+    }
     return {
       allowed: true,
       path: {
         ...authorizedPath,
         redactPath: authorizedPath.redactPath || decision.redactPath === true,
       },
+    }
+  }
+
+  private async permitsWriterPath(target: {
+    portablePath: string
+    canonicalPath: string
+    operationPath: string
+    scope: string
+  }): Promise<boolean> {
+    const writer = getWriterMutationConstraint()
+    if (!writer) return true
+    const identity = { projectRoot: this.projectRoot, ...target }
+    if (!writer.allows(identity)) return false
+    // Other exact-path consumers (e.g. plan-session artifact publication)
+    // retain their own containment and lock contracts.
+    if (writer.leaseOwnerDepths === undefined) return true
+    const broker = authorityBrokerBindings.get(this.fileSystem) ??
+      captureHostMutationBroker(this.fileSystem)
+    if (!broker) return false
+    try {
+      const root = String(await this.fileSystem.realpath(this.projectRoot))
+      if (broker.workspaceRoot !== root) return false
+      const parent = path.dirname(target.operationPath)
+      // Scoped mutations do not use an unguarded recursive mkdir. Creating a
+      // file is supported under an existing physical directory.
+      return target.operationPath === path.join(root, target.portablePath) &&
+        (await this.fileSystem.lstat?.(parent))?.isDirectory() === true &&
+        await verifyWriterMutationPath(this.fileSystem, root, target.portablePath) &&
+        writer.allows(identity)
+    } catch {
+      return false
+    }
+  }
+
+  /** Recheck after staging and just before invoking the registered adapter. */
+  async assertWriterPaths(...paths: readonly AuthorizedFilesystemPath[]): Promise<void> {
+    if (!getWriterMutationConstraint()) return
+    for (const target of paths) {
+      if (!(await this.permitsWriterPath(target))) throw new Error(WRITER_SCOPE_ERROR)
     }
   }
 
@@ -688,6 +751,7 @@ export class FilesystemAuthority {
   > {
     const create = this.fileSystem.createFileExclusive
     if (!create) return { supported: false, reason: 'unsupported' }
+    await this.assertWriterPaths(authorizedPath)
     if (transactionOptions) {
       // The extra symbol-keyed options are understood by the private Node
       // adapter; ordinary embedders retain the public two-argument contract.
@@ -744,6 +808,7 @@ export class FilesystemAuthority {
     }
     const commit = this.fileSystem.conditionalCommit
     if (!commit) return { supported: false, reason: 'unsupported' }
+    await this.assertWriterPaths(authorizedPath)
     const result = await commit.call(
       this.fileSystem,
       authorizedPath.operationPath,
@@ -761,6 +826,7 @@ export class FilesystemAuthority {
     const options = { expectedHash, ...transactionOptions }
     const remove = this.fileSystem.conditionalDelete
     if (!remove) return { supported: false, reason: 'unsupported' }
+    await this.assertWriterPaths(authorizedPath)
     const result = await remove.call(
       this.fileSystem,
       authorizedPath.operationPath,
@@ -782,6 +848,7 @@ export class FilesystemAuthority {
     } as const
     const move = this.fileSystem.conditionalMove
     if (!move) return { supported: false, reason: 'unsupported' }
+    await this.assertWriterPaths(source, destination)
     const result = await move.call(
       this.fileSystem,
       source.operationPath,
@@ -1071,6 +1138,8 @@ export function getDefaultFilesystemAuthority(
       configurable: true,
     },
   }) as CodebuffFileSystem
+  const broker = captureHostMutationBroker(fs)
+  if (broker) authorityBrokerBindings.set(authorityFileSystem, broker)
   const mandatoryMutationPolicy: FilesystemAuthorityPolicy = {
     name: 'mandatory-mutation-policy',
     async evaluate(context) {

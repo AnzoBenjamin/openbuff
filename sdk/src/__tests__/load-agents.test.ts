@@ -238,7 +238,7 @@ describe('loadLocalAgents', () => {
       expect(result['test-file-agent']).toBeUndefined()
     })
 
-    test('loads agents from nested directories', async () => {
+    test('loads nested agents only when declared in the entrypoint manifest', async () => {
       const nestedDir: string = path.join(agentsDir, 'nested', 'deep')
       mkdirSync(nestedDir, { recursive: true })
       writeAgentFile(
@@ -253,11 +253,22 @@ describe('loadLocalAgents', () => {
         `,
       )
 
+      expect(
+        (await loadLocalAgents({ agentsPath: agentsDir }))['nested-agent'],
+      ).toBeUndefined()
+
+      writeAgentFile(
+        agentsDir,
+        'agent-entrypoints.json',
+        JSON.stringify(['nested/deep/nested-agent.ts']),
+      )
       const result: LoadedAgents = await loadLocalAgents({
         agentsPath: agentsDir,
       })
 
-      expect(result['nested-agent']).toBeDefined()
+      expect(result['nested-agent']?._sourceFilePath).toBe(
+        path.join(nestedDir, 'nested-agent.ts'),
+      )
     })
 
     test('skips files inside the skills directory', async () => {

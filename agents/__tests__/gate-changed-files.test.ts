@@ -109,7 +109,7 @@ describe('serialized base2 changed-file helpers', () => {
           {
             type: 'tool-call',
             toolName: 'str_replace',
-            input: { path: './src/a.ts' },
+            input: { path: './src/attempt-only.ts' },
           },
           {
             type: 'tool-call',
@@ -135,6 +135,7 @@ describe('serialized base2 changed-file helpers', () => {
       {
         role: 'tool',
         toolName: 'edit_transaction',
+        toolCallId: 'gate-all:call',
         content: [
           {
             type: 'json',
@@ -188,6 +189,7 @@ describe('serialized base2 changed-file helpers', () => {
       {
         role: 'tool',
         toolName: 'write_file',
+        toolCallId: 'failed-write',
         content: [
           {
             type: 'json',
@@ -202,6 +204,7 @@ describe('serialized base2 changed-file helpers', () => {
       {
         role: 'tool',
         toolName: 'write_file',
+        toolCallId: 'gate-ok:call',
         content: [
           {
             type: 'json',

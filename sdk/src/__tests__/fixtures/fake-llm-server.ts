@@ -88,7 +88,13 @@ function headersRecord(headers: Headers): Record<string, string> {
   return out
 }
 
-export function startFakeLlmServer(): FakeLlmServer {
+export type OpenAiFixtureReply =
+  | { text: string }
+  | { tool: string; input: Record<string, unknown> }
+
+export function startFakeLlmServer(options?: {
+  openAiReply?: (request: CapturedRequest) => OpenAiFixtureReply
+}): FakeLlmServer {
   const requests: CapturedRequest[] = []
   const script: ScriptedReply[] = []
   const cacheReads: number[] = []
@@ -135,11 +141,21 @@ export function startFakeLlmServer(): FakeLlmServer {
     )
   }
 
-  const openAiSuccess = () => {
+  const openAiSuccess = (reply: OpenAiFixtureReply) => {
     const chunk = (delta: Record<string, unknown>, finish: string | null, usage?: Record<string, unknown>) =>
       `data: ${JSON.stringify({ id: 'chatcmpl-1', object: 'chat.completion.chunk', created: 0, model: 'fake', choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) })}\n\n`
-    return chunk({ role: 'assistant', content: 'ok' }, null) +
-      chunk({}, 'stop', { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 }) +
+    const delta = 'tool' in reply
+      ? {
+          tool_calls: [{
+            index: 0,
+            id: `call-fixture-${requests.length}`,
+            type: 'function',
+            function: { name: reply.tool, arguments: JSON.stringify(reply.input) },
+          }],
+        }
+      : { content: reply.text }
+    return chunk({ role: 'assistant', ...delta }, null) +
+      chunk({}, 'tool' in reply ? 'tool_calls' : 'stop', { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 }) +
       'data: [DONE]\n\n'
   }
 
@@ -151,7 +167,8 @@ export function startFakeLlmServer(): FakeLlmServer {
       const url = new URL(req.url)
       let body: Record<string, unknown> = {}
       try { body = JSON.parse(text) as Record<string, unknown> } catch { /* non-JSON body */ }
-      requests.push({ url: req.url, path: url.pathname, headers: headersRecord(req.headers), text, body })
+      const request = { url: req.url, path: url.pathname, headers: headersRecord(req.headers), text, body }
+      requests.push(request)
       const anthropic = url.pathname.endsWith('/v1/messages')
       const reply = script.shift()
       if (reply?.kind === 'status') {
@@ -166,7 +183,10 @@ export function startFakeLlmServer(): FakeLlmServer {
         }) + sse('error', { error: { type: 'overloaded_error', message: 'Overloaded' } })
         return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
       }
-      return new Response(anthropic ? anthropicSuccess(body) : openAiSuccess(), {
+      const stream = anthropic
+        ? anthropicSuccess(body)
+        : openAiSuccess(options?.openAiReply?.(request) ?? { text: 'ok' })
+      return new Response(stream, {
         headers: { 'content-type': 'text/event-stream' },
       })
     },

@@ -10,6 +10,7 @@ Agents in Openbuff can be either prompt-based or programmatic (utilizing `handle
 - Project-local or custom agents live in the `.agents/` folder of your project.
 - Programmatic agent generator functions are trusted executable agent code, not a general-purpose OS sandbox. Calls yielded by `handleSteps` are restricted to declared `toolNames`, declared hidden `programmaticToolNames`, and a small runtime context-management allowlist; templates also define which subagents can be spawned. Native process enforcement is a separate, explicitly selected execution boundary.
 - `spawnableAgentToolMode` controls the provider-facing spawn surface. The compatibility default, `direct`, creates one native tool schema per spawnable agent. `generic` keeps the same spawn permissions and compact capability catalog but routes calls through the single `spawn_agents` tool, substantially reducing baseline context. The shipped base orchestrators use `generic`.
+- MCP server attachment alone adds no callable tools. List model-callable selectors in `toolNames` (for example, the `search` tool on the `docs` server) and hidden generator selectors in `programmaticToolNames`. To opt into the old all-tools surface, explicitly list server names in `mcpAllTools`; `[]` is no all-tools grant. An existing grant does not follow a replacement destination or origin. PLAN does not dispatch MCP tools.
 - Local agent precedence is project `.agents` → parent `.agents` → home `~/.agents`. The loader preserves the winning source path for UI links, supports `.ts`, `.tsx`, `.js`, `.mjs`, and `.cjs`, plus top-level declarative `.md` agents, and reports per-agent validation diagnostics instead of failing the entire registry.
 
 ### Declarative Markdown agents
@@ -90,6 +91,16 @@ proposal. Canonical retirement must preserve history through the operator's
 lifecycle machinery; generated map edges require deterministic producer
 validation/rebuild, not a model-authored rewrite. No automatic recurring sweep
 or unconditional post-turn run is installed.
+
+For supported local targets, `/memory operator` lets the operator select the
+exact target, stage a proposal, preview its bytes and apply with a fresh,
+single-use approval. This covers canonical corrections and retirement, root
+`knowledge.md`, and its deterministic `knowledge-outline-v1` footer. Manager
+outputs are still suggestions. A restarted host can check the native receipt
+against live bytes without replaying an approval; independent postimage
+review requires a separately enrolled Ed25519 reviewer key. Other map/index
+producers are unsupported, and neither a hash nor a signature clears the
+ordinary code-review gate.
 
 `programmaticConfig.strictProjectReads: true` opts these templates into an
 admission-captured, authenticated project-only read boundary, inherited
@@ -201,6 +212,17 @@ The root orchestrator has a versioned, local control-plane surface for work that
 - `write_audit_findings` returns a snapshot-bound `structuralReceipt` when the shard supplies the exact snapshot and explicit domain coverage, and `inspect_feature_completeness` returns a `coverageReceipt`; pass those receipts directly to `evaluate_audit_coverage` instead of reconstructing them from prose or count summaries. Feature receipts remain heuristic until their cited files are verified with exact reads.
 - `evaluate_audit_coverage` blocks a complete audit while structural receipts, verified feature evidence, or explicit out-of-scope decisions are missing. It accepts legacy camelCase receipt fields and the old `api-abi` domain as compatibility inputs, normalizing them to the canonical contract.
 
+Audit source attestation requires Linux `/proc/self/fd` and a stable,
+host-selected workspace root and ancestry. It traverses held directory
+descriptors and checks the opened file identity and change metadata. The
+snapshot includes symlink names and link text, but feature evidence excludes
+symlinks entirely. Regular-file content up to 256,000 bytes is classified from
+the same read used for its hash. Larger files can contribute path matches;
+their full file contents still participate in snapshot freshness. Separate calls
+re-attest membership and bytes; the scope cache grants no freshness. This is not
+an atomic multi-file snapshot or an OS sandbox; it does not infer the external
+provenance of hard links or mount points.
+
 Cross-subsystem requests automatically invoke the structural inventory before the first model step. The legacy structural-map script is only a human-readable renderer over this inventory; normal CLI correctness does not depend on running it or writing into `.agents/`.
 
 Specialists receive only the read intelligence their role requires. For example, dependency and performance review can inspect environment/build targets, while integration and release review can also inspect affected tests. Specialists cannot edit files, approve their own work, or run the validation gate. The orchestrator owns task state, mutation delegation, validation, review reconciliation, approvals, and final user-visible evidence.
@@ -227,6 +249,13 @@ original bounded stdout/stderr remains available for recovery.
 - Configured file-change hooks and terminal commands default to no local time cap. Explicit `timeoutSeconds`/`timeout_seconds`, captured `terminalTimeoutPolicy` defaults/caps and finite parent/run deadlines still apply. Manual `/bash` has no hidden ten-minute cutoff. Host/config timeout policies are validated and captured before setup, apply at admission and execution, and cannot be replaced by tool input or untrusted include replay. The remaining safeguards include user cancellation, cost/token budgets, spawn-depth limits, and context compaction; observational poll bounds (`check_job`, `check_background_agent`) and network/lock timeouts are unchanged. Gate repair and reviewer/specialist no-verdict retries are unlimited by default (finite caps only via `OPENBUFF_MAX_*` env or `createBase2` options); reviewer crashes retry once, and repeated no-verdict outputs keep re-prompting the reviewer instead of parking. Repeated reviewer crashes require the explicit user phrase `bypass reviewer gate` before finalization can continue.
 - Root-orchestrator mutating/control gate operations such as Git-status observation, file-change hooks, and structural inventory are model-hidden programmatic tools. Their results are injected when needed after edits, so the harness remains active without paying for those schemas on every provider request. The orchestrator must **not** treat basher typechecks or `run_targeted_validation` as gate substitutes — only the runtime-owned hooks→reviewer cycle clears the gate. The read-only `get_change_review_bundle` tool remains model-visible so an orchestrator can refresh a stale reviewer snapshot after compaction. Fresh greetings and simple gratitude prompts take a narrow conversational fast path only when no pending work or reviewer blocker exists.
 
+For headless automation, `openbuff run --require-gate` exits non-zero unless
+this run records fresh configured validation and an independent Base2 review
+of its changed source, without waived, skipped, previously reused, or unfinished
+work. Missing evidence does not change the underlying run's termination reason.
+This option checks the configured gate; a typecheck-only hook is not proof that
+a test suite ran. The default headless exit-code behavior is unchanged.
+
 **Pattern-specific agents** have narrow contracts and should be used only by
 their matching workflow. The `synthesizer` is included in the implementation
 roster for `base2` and `base-deep`, but withheld in plan mode because it writes
@@ -239,6 +268,12 @@ it does not read raw source and is not a general review or analysis agent. Add
 new pattern-specific agents to the relevant workflow and test their mode
 availability rather than documenting them as globally spawnable or globally
 excluded.
+
+### Operator-bound audit and dependency work
+
+An in-process Linux SDK host can explicitly call `client.runScopedAudit` with `lane: 'durable'`, `approval: 'write-audit-artifacts'`, feature names, and the operator's selected project scope. This requires a native checkout, existing writable `.agents/sessions` scratch, and private state outside that checkout. The model receives only the verified shard packets or synthesis evidence and can only return structured output. The host owns the unique session, findings and report writes. PLAN and unsupported hosts report an inline/evidence-gap status; agent input and legacy artifact receipts never grant this lane. A written report is source inspection, not release readiness.
+
+Cooperative npm-root hosts can use the internal staged-dependency runner with a trusted producer and exact per-invocation approval. It publishes only approved manifest/lock bytes and uses attributable broker receipts for conditional rollback. Ordinary package CLI commands do not gain rollback authority from a before/after diff; retain partial/unowned effects for operator inspection instead.
 
 ### Model Routing and Configuration
 

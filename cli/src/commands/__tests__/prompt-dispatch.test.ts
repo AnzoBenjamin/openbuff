@@ -26,6 +26,7 @@ function createHarness(inputValue: string) {
     content: string
     attachments: PendingAttachment[]
     agentMode: AgentMode | undefined
+    reviewOnly?: true
   }> = []
   let messages: ChatMessage[] = []
   let input: InputValue = {
@@ -49,8 +50,8 @@ function createHarness(inputValue: string) {
         completion: Promise.resolve(),
       }
     },
-    addToQueue: (content, attachments = [], agentMode) => {
-      queued.push({ content, attachments, agentMode })
+    addToQueue: (content, attachments = [], agentMode, _planSession, reviewOnly) => {
+      queued.push({ content, attachments, agentMode, ...(reviewOnly && { reviewOnly }) })
     },
     setMessages: (value) => {
       messages = typeof value === 'function' ? value(messages) : value
@@ -113,6 +114,15 @@ test('the fuzzy plan-use suggestion opens the local picker without sending a pro
 })
 
 describe('prompt-producing command dispatch', () => {
+  test.each(['slash', 'picker'] as const)('%s review dispatches without touching an unrelated processing attachment', async (entry) => {
+    const attachment = { kind: 'image', path: '/fixture/pending.png', filename: 'pending.png', status: 'processing' } as const
+    useChatStore.getState().addPendingAttachment(attachment)
+    if (entry === 'picker') useChatStore.getState().setInputMode('review')
+    const harness = createHarness(entry === 'picker' ? '--base release' : '/review --base release')
+    await routeUserPrompt(harness.params)
+    expect(harness.sent).toMatchObject([{ content: '/review --base release', reviewOnly: true, attachments: [] }])
+    expect(useChatStore.getState().pendingAttachments).toEqual([attachment])
+  })
   test('acceptance distinguishes queue insertion, readiness rejection and exact ordinary action bytes', async () => {
     const exact = '  inspect\n  retained evidence  \n'
     const harness = createHarness(exact)
@@ -174,6 +184,7 @@ describe('prompt-producing command dispatch', () => {
       expect(harness.sent).toEqual([])
       expect(harness.queued).toHaveLength(1)
       expect(harness.queued[0]?.content).toContain('inspect changes')
+      expect(harness.queued[0]?.reviewOnly).toBe(command.startsWith('/review') ? true : undefined)
       expect(harness.queued[0]?.agentMode).toBe(
         command.startsWith('/mode:') ? 'PLAN' : 'DEFAULT',
       )
@@ -192,6 +203,7 @@ describe('prompt-producing command dispatch', () => {
       expect(harness.sent).toEqual([])
       expect(harness.queued).toHaveLength(1)
       expect(harness.queued[0]?.agentMode).toBe('DEFAULT')
+      expect(harness.queued[0]?.reviewOnly).toBe(inputMode === 'review' ? true : undefined)
       expect(useChatStore.getState().inputMode).toBe('default')
     },
   )

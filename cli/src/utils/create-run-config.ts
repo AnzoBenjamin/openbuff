@@ -17,6 +17,7 @@ import {
 } from './sdk-event-handlers'
 import { ensureIndexWorkspaceWatcher } from './index-workspace-watcher'
 import { resolveCommandApprovalMode } from './command-approvals'
+import { localTmuxPlaybackOptions } from './local-tmux-playback'
 
 import type { EventHandlerState } from './sdk-event-handlers'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
@@ -26,12 +27,14 @@ import type {
   FileFilter,
   MessageContent,
   RunState,
+  RunOptions,
   FilesystemMutationEvent,
 } from '@openbuff/sdk'
 
 export type CreateRunConfigParams = {
   logger: Logger
   agent: AgentDefinition | string
+  runAuthority?: RunOptions['runAuthority']
   prompt: string
   content: MessageContent[] | undefined
   previousRunState: RunState | null
@@ -242,10 +245,18 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
   const approvalMode = resolveCommandApprovalMode(loadedConfig.approvalMode)
   const sandboxMode = loadedConfig.sandbox?.mode ?? 'unrestricted'
   const projectRoot = getProjectRoot()
+  const tmux = localTmuxPlaybackOptions({
+    planOrReplay: params.runAuthority === 'plan' || resumeInterruptedTurn === true,
+    sandboxMode,
+    signal: params.signal,
+    ownsLocalTurn: params.isRenderUIActive,
+    notify: () => notifyTerminal({ body: 'Approval needed: owned tmux playback' }, { write: writeToTty }),
+  })
 
   return {
     logger,
     agent,
+    ...(params.runAuthority === 'plan' ? { runAuthority: params.runAuthority } : {}),
     prompt,
     content,
     repositoryIntelligence: createRepositoryIntelligenceSource(projectRoot, loadedConfig.indexing),
@@ -331,10 +342,10 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
         // Best-effort; never let index bookkeeping affect the run.
       }
     },
-    fileFilter: ((filePath: string) => {
+    ...(tmux ?? { fileFilter: ((filePath: string) => {
       if (sandboxMode === 'project' && isSensitiveFile(filePath)) return { status: 'blocked' }
       if (isEnvTemplateFile(filePath)) return { status: 'allow-example' }
       return { status: 'allow' }
-    }) satisfies FileFilter,
+    }) satisfies FileFilter }),
   }
 }

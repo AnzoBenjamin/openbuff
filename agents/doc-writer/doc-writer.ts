@@ -8,7 +8,7 @@ const definition: SecretAgentDefinition = {
   publisher,
   displayName: 'Doc',
   spawnerPrompt:
-    'Writes or updates documentation (README, API docs, guides, code comments). Spawn when a change requires documentation updates.',
+    'Writes or updates documentation files (README, API docs, guides). Source comments belong to the editor.',
   inputSchema: {
     prompt: {
       type: 'string',
@@ -28,7 +28,7 @@ const definition: SecretAgentDefinition = {
           type: 'array',
           items: { type: 'string' },
           description:
-            'Optional list of source files the documentation should describe. The parent must summarize their verified public contract in the prompt because the doc-writer is runtime-scoped to documentation files.',
+            'Optional list of source files to read and verify. These are not write targets.',
         },
       },
       required: [],
@@ -73,8 +73,7 @@ const definition: SecretAgentDefinition = {
   },
   includeMessageHistory: false,
   filesystemScope: {
-    // Repo-wide read lets the writer verify the documented contract against any
-    // source file; the write list below stays doc-only so nothing else is mutable.
+    // Advisory discovery hints; the runtime checks the shipped writer ceiling separately.
     read: [
       '**/*',
       'docs/**',
@@ -132,8 +131,8 @@ const definition: SecretAgentDefinition = {
 </codebuff_tool_call>
 4. Match the existing doc style: heading depth, code-fence language tags, tone, and section ordering. Look at an adjacent doc file as a style reference.
 5. Document the public contract: what it does, the inputs/outputs, usage examples, and gotchas. Skip internal implementation details unless the prompt asks for them.
-6. For code comments, document why, not what.
-7. Finish with set_output using the declared schema. Use completionKind=changed when documentation was modified. Use completionKind=noop only when the existing docs already accurately cover every requested contract; then changedFiles must be empty and evidence must name the exact sections/files verified. Use status=completed only when every requested documentation deliverable is satisfied. Use status=blocked ONLY for a genuine external blocker (unreadable sources, missing required inputs); for an advisory/no-edit task where the requested documentation already exists or the task is informational-only, use status=completed with completionKind=noop and evidence naming the verified sections — a noop with status=blocked is invalid. List exact changedFiles, requirement/acceptance IDs addressed, unresolved items, and any parent-owned validation requests.
+6. Source-code comments are source edits. Leave them to the editor.
+7. Finish with set_output using the declared schema. Use completionKind=changed when documentation was modified. Use completionKind=noop only when the existing docs already accurately cover every requested contract; then changedFiles must be empty and each evidence item must use "project/relative/doc.md: exact section and why it already satisfies the request". Read each cited path in full using read_files (page all bytes of large files); naming a file that you did not read does not prove a no-op. Use status=completed only when every requested documentation deliverable is satisfied. Use status=blocked ONLY for a genuine external blocker (unreadable sources, missing required inputs); for an advisory/no-edit task where the requested documentation already exists or the task is informational-only, use status=completed with completionKind=noop and evidence naming the verified sections — a noop with status=blocked is invalid. List exact changedFiles, requirement/acceptance IDs addressed, unresolved items, and any parent-owned validation requests.
 Do not modify source code. Do not add marketing language. Keep examples minimal and runnable.`.trim(),
 
   handleSteps: function* ({ params }) {

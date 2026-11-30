@@ -286,7 +286,7 @@ describe('supervised spawn parent-abort cancellation (cancel-softlock fix)', () 
     expect(parentAgentState.childRunIds).toContain('cancel-child-run-1')
   })
 
-  test('a signal that never aborts keeps the byte-identical ok settle (no false cancellation)', async () => {
+  test('a signal that never aborts preserves the ok settle and labels adapter custody', async () => {
     expectLoopUntouched()
     const controller = new AbortController()
     let seenSignal: AbortSignal | undefined
@@ -304,9 +304,12 @@ describe('supervised spawn parent-abort cancellation (cancel-softlock fix)', () 
     )
     // The signal rides the seam's second argument even on the happy path.
     expect(seenSignal).toBe(controller.signal)
-    // The happy path is unchanged: the receipt rides supervisedReceipt and
-    // the parent-visible output is the structured completion.
-    expect(result.supervisedReceipt).toEqual(OK_RECEIPT)
+    // The parent preserves the completion and labels this test seam as an
+    // adapter, not as a joined process supervisor.
+    expect(result.supervisedReceipt).toEqual({
+      ...OK_RECEIPT,
+      supervision: { mode: 'prefer', backend: 'supervised-adapter' },
+    })
     expect(result.output).toEqual({
       type: 'structuredOutput',
       value: { message: 'Supervised subagent thinker completed.' },

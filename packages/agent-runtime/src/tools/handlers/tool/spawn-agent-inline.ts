@@ -27,6 +27,7 @@ import {
 } from '../../../util/workspace-path-leases'
 
 import type { ParentCompactionPermit } from '../../../util/context-compaction-transaction'
+import type { ResolvedSpawnTarget } from './spawn-agent-utils'
 import type { ExecuteToolCallParams } from '../../tool-executor'
 import type { CodebuffToolHandlerFunction } from '../handler-function-type'
 import type {
@@ -62,6 +63,7 @@ export const handleSpawnAgentInline = (async (
     writeToClient: (chunk: string | PrintModeEvent) => void
     clock?: Clock
     takeParentCompactionPermit?: () => ParentCompactionPermit | undefined
+    resolvedInlineSpawnTarget?: ResolvedSpawnTarget
     fileProcessingState?: ExecuteToolCallParams['fileProcessingState']
   } & ParamsExcluding<
     typeof executeSubagent,
@@ -100,7 +102,7 @@ export const handleSpawnAgentInline = (async (
 
   await previousToolCallFinished
 
-  const { agentTemplate, agentType } = await validateAndGetAgentTemplate({
+  const { agentTemplate, agentType } = params.resolvedInlineSpawnTarget ?? await validateAndGetAgentTemplate({
     agentTypeStr,
     parentAgentTemplate,
     localAgentTemplates: params.localAgentTemplates,
@@ -110,15 +112,12 @@ export const handleSpawnAgentInline = (async (
     apiKey: params.apiKey,
   })
 
-  // Pruner identity is an agent-id question, not a string-equality one: the
-  // parent may declare the pruner bare, publisher-qualified, or version-pinned,
-  // and `validateAndGetAgentTemplate` resolves `agentType` to whatever was
-  // declared. Every pruner-specific decision below keys off this single check so
-  // the anti-thrash advisory, the parent-transcript write-back and the
-  // silent-output contract hold identically for all three spellings.
-  const isContextPruner = isContextPrunerAgentId(agentType)
+  const isContextPruner = isContextPrunerAgentId(agentTemplate.id)
+  if (!isContextPruner && (isContextPrunerAgentId(agentType) || isContextPrunerAgentId(agentTypeStr))) {
+    throw new Error('The context-pruner selector did not resolve to a compaction agent.')
+  }
 
-  validateAgentInput(agentTemplate, agentType, prompt, spawnParams)
+  if (!params.resolvedInlineSpawnTarget) validateAgentInput(agentTemplate, agentType, prompt, spawnParams)
   validateVersionedAgentHandoff({ agentType, handoff })
 
   // Validate first, then consume the parent loop's admission exactly once.

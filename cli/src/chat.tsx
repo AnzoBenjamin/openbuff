@@ -101,9 +101,12 @@ import { getAttachTarget } from './utils/codebuff-client'
 import {
   buildCustomProviderSetupDraft,
   buildPresetSetupDraft,
+  createLocalAgentRouteInspector,
   displayModelId,
-  getOpenbuffProviderReadiness,
+  formatAgentRouteReadiness,
+  getModelRoutingRevision,
   loadProviderConfigSync,
+  subscribeToModelRouting,
   type ProviderSetupDraft,
 } from './utils/openbuff-provider'
 import { describeProviderEditOutcome } from './utils/provider-setup'
@@ -119,7 +122,7 @@ import {
   type ChatKeyboardState,
   createDefaultChatKeyboardState,
 } from './utils/keyboard-actions'
-import { loadLocalAgents } from './utils/local-agent-registry'
+import { loadAdmittedMentionAgents, loadAgentDefinitions, resolveLocalRunAdmission } from './utils/local-agent-registry'
 import { logger } from './utils/logger'
 import {
   addClipboardPlaceholder,
@@ -154,7 +157,7 @@ import type { ProviderEditIntent } from './utils/provider-setup'
 import type { InputValue, PendingAttachment } from './types/store'
 import type { MultilineInputHandle } from './components/multiline-input'
 import type { MatchedSlashCommand } from './hooks/use-suggestion-engine'
-import { AGENT_MODE_TO_ID, type AgentMode } from './utils/constants'
+import { AGENT_MODE_TO_ID, ATTACHED_MODE_NOTICE, type AgentMode } from './utils/constants'
 import {
   useComposerGitContext,
   useComposerModel,
@@ -345,7 +348,7 @@ export const Chat = ({
     setFocusedAgentId,
     messages,
     setMessages,
-    agentMode,
+    agentMode: selectedAgentMode,
     setAgentMode,
     toggleAgentMode,
     isRetrying,
@@ -359,15 +362,21 @@ export const Chat = ({
     },
   } = useChatState()
 
+  const attachTarget = getAttachTarget()
+  const attachedBackend = attachTarget !== undefined
+  // DEFAULT is only the unqualified client request on ACP. It is never
+  // displayed as the remote run's authority or taken from saved mode state.
+  const agentMode = attachedBackend ? 'DEFAULT' : selectedAgentMode
+  const lastMessageMode = useChatStore((state) => state.lastMessageMode)
   const { statusMessage } = useClipboard()
   const activeTodoList = useMemo(() => getActiveTodoList(messages), [messages])
 
-  // Set initial mode from CLI flag on mount
-  useEffect(() => {
-    if (initialMode) {
+  // A launcher-requested PLAN must be visible before the composer can submit.
+  useLayoutEffect(() => {
+    if (!attachedBackend && initialMode) {
       setAgentMode(initialMode)
     }
-  }, [initialMode, setAgentMode])
+  }, [attachedBackend, initialMode, setAgentMode])
 
   // Boot-window keystroke replay: main() captures stdin bytes typed before the
   // renderer existed (see utils/early-input-capture.ts) and stops the capture
@@ -485,10 +494,35 @@ export const Chat = ({
     }
   }, [])
 
-  const localAgents = useMemo(
-    () => loadLocalAgents(agentMode),
-    [agentMode, registriesLoaded],
+  const localDefinitions = useMemo(
+    () => attachedBackend ? [] : loadAgentDefinitions(),
+    [attachedBackend, registriesLoaded],
   )
+  const localAdmission = useMemo(
+    () => attachedBackend ? undefined : resolveLocalRunAdmission(agentMode, agentId, localDefinitions),
+    [attachedBackend, agentId, agentMode, localDefinitions],
+  )
+  const modeNotice = attachedBackend ? ATTACHED_MODE_NOTICE
+    : (agentMode === 'PLAN' || agentId === AGENT_MODE_TO_ID.PLAN) && !registriesLoaded
+      ? 'PLAN pending · Checking the root definition'
+      : localAdmission?.ok === false ? localAdmission.reason
+      : localAdmission?.mode === 'PLAN' && agentMode !== 'PLAN'
+        ? 'Selected root runs in PLAN · Read-only'
+        : undefined
+  const localAgents = useMemo(
+    () => loadAdmittedMentionAgents(localAdmission, localDefinitions),
+    [localAdmission, localDefinitions],
+  )
+  const menuProjectRoot = attachedBackend ? undefined : (getProjectRoot() || process.cwd())
+  const routingRevision = useSyncExternalStore(subscribeToModelRouting, getModelRoutingRevision)
+  const getAgentMentionDescriptions = useCallback(() => {
+    // ACP owns its own roster and routes. Without host evidence, only file
+    // mentions are available; local configuration cannot speak for the host.
+    if (!menuProjectRoot) return new Map<string, string>()
+    const inspect = createLocalAgentRouteInspector(menuProjectRoot)
+    const byId = new Map(localDefinitions.map((definition) => [definition.id, definition]))
+    return new Map(localAgents.map(({ id }) => [id, formatAgentRouteReadiness(inspect(byId.get(id)))]))
+  }, [menuProjectRoot, localDefinitions, localAgents, routingRevision])
   const askUserState = useChatStore((state) => state.askUserState)
 
   // Get loaded skills for slash commands (re-read once the deferred
@@ -518,6 +552,7 @@ export const Chat = ({
     cursorPosition,
     slashCommands: filteredSlashCommands,
     localAgents,
+    getAgentDescriptions: getAgentMentionDescriptions,
     fileTree,
     currentAgentMode: agentMode,
   })
@@ -724,12 +759,14 @@ export const Chat = ({
     agentId,
   )
   const modelName = displayModelId(composerModel?.route) ?? null
-  const attachTarget = getAttachTarget()
-  const attachedBackend = attachTarget !== undefined
   const setupNeeded = useMemo(() => {
-    if (attachedBackend || providerFlowOpen || setupNoticeDismissed) return false
-    return !getOpenbuffProviderReadiness({ agent: agentId ?? AGENT_MODE_TO_ID[agentMode], agentMode }).ok
-  }, [attachedBackend, providerFlowOpen, setupNoticeDismissed, agentId, agentMode, composerModel])
+    if (!menuProjectRoot || !localAdmission?.ok || providerFlowOpen || setupNoticeDismissed) return false
+    const { agent } = localAdmission
+    const definition = typeof agent === 'string' ? localDefinitions.findLast(({ id }) => id === agent) : agent
+    if (!definition) return false
+    const readiness = createLocalAgentRouteInspector(menuProjectRoot)(definition)
+    return readiness.status === 'unavailable' || readiness.reason === 'configuration-unavailable'
+  }, [menuProjectRoot, localAdmission, localDefinitions, providerFlowOpen, setupNoticeDismissed, routingRevision, modelRoutePickerOpen])
   const composerGit = useComposerGitContext(
     attachedBackend ? null : (getProjectRoot() ?? process.cwd()),
     isStreaming,
@@ -982,12 +1019,15 @@ export const Chat = ({
   })
   const managedLead = !attachedBackend && coordination.canLink && !coordination.error && coordination.snapshot?.role === 'lead'
     ? coordination.snapshot.id : undefined
-  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, agentActivity !== null && activityDestination === 'managed')
-  const withManaged = useEvent((perform: (scope: NonNullable<typeof managed>['scope'], lead: string) => string) => {
+  const isManagedOperator = useEvent((cwd: string, lead: string) => {
     const state = useChatStore.getState()
-    if (!managed || !managedLead || !agentActivityOpenRef.current || activityDestination !== 'managed' ||
-        getCurrentChatId() !== activityChatId || getProjectRoot() !== workspaceRoot || getAttachTarget() ||
-        state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen)
+    return cwd === workspaceRoot && lead === managedLead && agentActivityOpenRef.current && activityDestination === 'managed' &&
+      getCurrentChatId() === activityChatId && getProjectRoot() === cwd && !getAttachTarget() &&
+      !state.askUserState && !state.sessionRestore && !usePermissionsStore.getState().isOpen
+  })
+  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, agentActivity !== null && activityDestination === 'managed', isManagedOperator)
+  const withManaged = useEvent((perform: (scope: NonNullable<typeof managed>['scope'], lead: string) => string) => {
+    if (!managed || !managedLead || !isManagedOperator(workspaceRoot, managedLead))
       return 'The local Lead or worker host is no longer available.'
     try { const notice = perform(managed.scope, managedLead); managed.refresh(); return notice }
     catch { return 'The worker action could not be authorized.' }
@@ -1403,7 +1443,8 @@ export const Chat = ({
 
   const { inputWidth, handleBuildFast } = useChatInput({
     agentMode,
-    setAgentMode,
+    setAgentMode: attachedBackend ? () => {} : setAgentMode,
+    hideAgentModeToggle: attachedBackend,
     separatorWidth,
     initialPrompt,
     claimInitialPrompt,
@@ -2045,7 +2086,7 @@ export const Chat = ({
       },
       onHistoryUp: navigateUp,
       onHistoryDown: navigateDown,
-      onToggleAgentMode: toggleAgentMode,
+      onToggleAgentMode: () => { if (!attachedBackend) toggleAgentMode() },
       onUnfocusAgent: () => {
         setFocusedAgentId(null)
         setInputFocused(true)
@@ -2569,8 +2610,12 @@ export const Chat = ({
                   {
                     capturedAt: new Date().toISOString(),
                     workspace: getProjectRoot(),
-                    selectedMode: agentMode,
-                    configuredModelForSelectedMode: modelName ?? 'Not resolved',
+                    authority: attachedBackend ? ATTACHED_MODE_NOTICE
+                      : localAdmission?.ok ? localAdmission.mode : localAdmission?.reason,
+                    ...(!attachedBackend && {
+                      selectedMode: agentMode,
+                      configuredModelForSelectedMode: modelName ?? 'Not resolved',
+                    }),
                     run: statusIndicatorState.kind,
                     context: contextWindowUsage ?? 'Not reported',
                     compaction: compactionNotice ?? 'Not reported',
@@ -2827,7 +2872,7 @@ export const Chat = ({
             contextWindowUsage={contextWindowUsage}
             compactionNotice={compactionNotice}
             sessionCostCents={sessionCostCents}
-            modelName={showComposerContext ? null : modelName}
+            modelName={attachedBackend || showComposerContext ? null : modelName}
             diffStats={diffStats}
             indexStatus={indexStatus}
             onStop={chatKeyboardHandlers.onInterruptStream}
@@ -2846,6 +2891,10 @@ export const Chat = ({
             }
           />
         )}
+        {modeNotice && <text fg={theme.secondary}>{modeNotice}</text>}
+        {!attachedBackend && isStreaming && lastMessageMode && lastMessageMode !== (localAdmission?.ok ? localAdmission.mode : agentMode) && (
+          <text fg={theme.secondary}>Running {lastMessageMode} · Selector applies to the next prompt</text>
+        )}
         {reviewMode ? (
           <ReviewScreen
             onSelectOption={handleReviewOptionSelect}
@@ -2862,6 +2911,7 @@ export const Chat = ({
             inputPlaceholder={inputPlaceholder}
             lastEditDueToNav={lastEditDueToNav}
             agentMode={agentMode}
+            hideAgentModeToggle={attachedBackend}
             toggleAgentMode={toggleAgentMode}
             setAgentMode={setAgentMode}
             onAgentModeMenuOpenChange={(open) => {
@@ -3001,6 +3051,7 @@ export const Chat = ({
               agentIds={managed?.scope.host.agentIds ?? []}
               grants={managed?.grants ?? []}
               workers={managed?.workers ?? []}
+              worktrees={managed?.worktrees}
               onClose={closeWorkspaceDestination}
               onGrant={workerGrant}
               onDelegate={workerDelegate}
@@ -3125,6 +3176,7 @@ export const Chat = ({
             resumeQueue={resumeQueue}
             onClose={() => setQueueScreenOpen(false)}
             onRestore={(message) => {
+              if (attachedBackend && message.agentMode !== 'DEFAULT') return false
               const store = useChatStore.getState()
               if (store.inputValue.trim() || store.pendingAttachments.length)
                 return false

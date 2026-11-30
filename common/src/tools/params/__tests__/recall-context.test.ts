@@ -1,16 +1,35 @@
+import Ajv from 'ajv'
 import { describe, expect, it } from 'bun:test'
 
+import { compileToolJsonSchemas } from '../../compile-tool-definitions'
 import { recallContextParams } from '../tool/recall-context'
 
-/**
- * recall_context carries two mutually-alternative retrieval modes: `query`
- * (text search over the archived transcript) and `toolCallId` (exact-ID
- * retrieval of one archived tool body — the recovery path the eviction
- * tombstone names). The input object must reject the NEITHER-present shape
- * and keep the documented query-only example valid.
- */
 describe('recall_context retrieval selectors', () => {
   const { inputSchema } = recallContextParams
+
+  it('publishes the native selector combinations as enforceable provider JSON Schema', () => {
+    const validate = new Ajv().compile(compileToolJsonSchemas().recall_context as object)
+    const message = { role: 'assistant', messageId: 'e'.repeat(64) }
+    const exact = { message, sourceRunId: 'retained-source' }
+    for (const [input, accepted] of [
+      [exact, true],
+      [{ ...exact, offsetBytes: 5, maxBytes: 3, expectedSha256: '1'.repeat(64) }, true],
+      [{ query: 'archive search' }, true],
+      [{ toolCallId: 'call', sourceRunId: 'retained-source', maxBytes: 5 }, true],
+      [{ query: 'archive search', toolCallId: 'legacy-call' }, true],
+      [{ message }, false],
+      [{ ...exact, query: 'archive search' }, false],
+      [{ ...exact, toolCallId: 'call' }, false],
+      [{ ...exact, message: { ...message, role: 'tool' } }, false],
+      [{ ...exact, message: { ...message, messageId: 'bad' } }, false],
+      [{ query: 'archive search', sourceRunId: 'retained-source' }, false],
+      [{ query: 'archive search', offsetBytes: 0 }, false],
+      [{}, false],
+    ] as const) {
+      expect(inputSchema.safeParse(input).success).toBe(accepted)
+      expect(validate(input)).toBe(accepted)
+    }
+  })
 
   it('requires a source run for typed message selectors', () => {
     const message = { role: 'user', messageId: 'e'.repeat(64) }

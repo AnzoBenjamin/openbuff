@@ -33,7 +33,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test": "bun test"
+    "test": "bun --no-env-file --no-install ../../scripts/run-workspace-tests.ts packages/internal unit"
   },
   "sideEffects": false,
   "engines": {

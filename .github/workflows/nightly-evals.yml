@@ -20,21 +20,28 @@ permissions:
   # Read the last green run's results artifact for the baseline.
   actions: read
 
+env:
+  CODEBUFF_GITHUB_ACTIONS: 'true'
+  NEXT_PUBLIC_CB_ENVIRONMENT: test
+  OPENBUFF_TELEMETRY: '0'
+
 jobs:
   run-nightly-evals:
     runs-on: ubuntu-26.04
     timeout-minutes: 360 # 6 hours is the max for any hosted github action
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: '1.4.4'
 
       - name: Cache dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             node_modules
@@ -47,69 +54,109 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Set environment variables
-        env:
-          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
-        run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts)
-          echo "$SECRETS_CONTEXT" | jq -r --argjson vars "$VAR_NAMES" '
-            to_entries | .[] | select(.key as $k | $vars | index($k)) | .key + "=" + .value
-          ' >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_CB_ENVIRONMENT=test" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_INFISICAL_UP=true" >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_TOKEN=${{ secrets.OPENBUFF_GITHUB_TOKEN }}" >> $GITHUB_ENV
-
       - name: Validate eval configuration (no LLM calls)
-        run: cd evals && bun run-buffbench-nightly --dry-run
-
-      - name: Run nightly evals (base2)
-        id: run
+        working-directory: evals
         env:
           TASKS: ${{ inputs.tasks }}
         run: |
-          set -euo pipefail
-          ARGS=(--results-out "$RUNNER_TEMP/eval-results/FINAL_RESULTS.json")
-          if [ -n "${TASKS:-}" ]; then ARGS+=(--tasks "$TASKS"); fi
-          cd evals && bun run-buffbench-nightly "${ARGS[@]}"
+          ARGS=(--dry-run --status-out "$RUNNER_TEMP/eval-evidence/DRY_RUN.json")
+          if [[ -n "${TASKS:-}" ]]; then ARGS+=(--tasks "$TASKS"); fi
+          bun --no-env-file --no-install run run-buffbench-nightly "${ARGS[@]}"
 
-      - name: Download last green nightly results
-        if: steps.run.outcome == 'success'
+      # Repository variable: reviewed Openbuff routing JSON with apiKeyEnv
+      # names, never key values. No routing file is needed for the key-free lane.
+      - name: Prepare live BYOK routing
+        if: vars.BUFFBENCH_PROVIDER_CONFIG_JSON != ''
+        env:
+          CONFIG_JSON: ${{ vars.BUFFBENCH_PROVIDER_CONFIG_JSON }}
+        run: |
+          umask 077
+          printf '%s' "$CONFIG_JSON" > "$RUNNER_TEMP/eval-provider-config.json"
+
+      - name: Run nightly evals (base2, when a named provider key is available)
+        id: run
+        working-directory: evals
+        env:
+          TASKS: ${{ inputs.tasks }}
+          OPENBUFF_PROVIDER_CONFIG: ${{ runner.temp }}/eval-provider-config.json
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CANOPYWAVE_API_KEY: ${{ secrets.CANOPYWAVE_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
+          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPEN_ROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
+          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
+        run: |
+          set -euo pipefail
+          STATUS="$RUNNER_TEMP/eval-evidence/LIVE.json"
+          ARGS=(--skip-without-provider-key --status-out "$STATUS" --results-out "$RUNNER_TEMP/eval-results/FINAL_RESULTS.json")
+          if [[ -n "${TASKS:-}" ]]; then ARGS+=(--tasks "$TASKS"); fi
+          # Do not stream provider exceptions or raw task output into CI logs.
+          bun --no-env-file --no-install run run-buffbench-nightly "${ARGS[@]}" >/dev/null 2>&1
+          bun --no-env-file --no-install -e '
+            const {status} = await Bun.file(process.argv[1]).json()
+            if (status !== "no-key" && status !== "live-measured") process.exit(1)
+            console.log("status=" + status)
+          ' "$STATUS" >> "$GITHUB_OUTPUT"
+
+      # A manual subset run never serves as the nightly baseline.
+      - name: Find eligible scheduled baseline
+        if: steps.run.outputs.status == 'live-measured'
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          set -uo pipefail
-          # Only scheduled runs on the full set serve as the baseline, so a
-          # manual subset run never becomes the comparison point.
-          RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
-            --workflow nightly-evals.yml --event schedule --status success \
-            --limit 1 --json databaseId -q '.[0].databaseId // empty')
-          mkdir -p "$RUNNER_TEMP/eval-baseline"
-          if [ -n "$RUN_ID" ]; then
-            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-              -n buffbench-nightly-results -D "$RUNNER_TEMP/eval-baseline" \
-              || echo "Baseline artifact for run $RUN_ID is unavailable."
-          else
-            echo "No green scheduled nightly yet; this run can become the baseline."
-          fi
+          bash evals/scripts/download-eval-baseline.sh nightly-evals.yml "$BASELINE_BRANCH" schedule \
+            buffbench-nightly-results "$RUNNER_TEMP/eval-baseline"
 
-      - name: Compare with last green run
-        if: steps.run.outcome == 'success'
+      - name: Compare measured results
+        id: gate
+        if: steps.run.outputs.status == 'live-measured'
+        working-directory: evals
         run: |
-          set +e
-          cd evals && bun eval-gate \
+          bun --no-env-file --no-install run eval-gate \
             --current "$RUNNER_TEMP/eval-results/FINAL_RESULTS.json" \
             --baseline "$RUNNER_TEMP/eval-baseline" \
-            --report "$RUNNER_TEMP/eval-results/GATE_REPORT.md"
-          STATUS=$?
-          cat "$RUNNER_TEMP/eval-results/GATE_REPORT.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
-          exit $STATUS
+            --report "$RUNNER_TEMP/eval-evidence/GATE_REPORT.md"
 
-      - name: Upload results artifact
-        if: always()
-        uses: actions/upload-artifact@v7
+      - name: Upload measured result
+        if: steps.gate.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buffbench-nightly-results
-          path: ${{ runner.temp }}/eval-results/
+          path: ${{ runner.temp }}/eval-results/FINAL_RESULTS.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish eval outcome
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            printf '# BuffBench nightly (%s)\n\n' "$JOB_STATUS"
+            if [[ "$JOB_STATUS" != success ]]; then
+              printf 'The workflow did not complete successfully. Regression verified: no.\n\n'
+            fi
+            for report in "$RUNNER_TEMP/eval-evidence/"*.json; do
+              if [[ -f "$report" ]]; then
+                printf '```json\n'
+                cat "$report"
+                printf '```\n\n'
+              fi
+            done
+            report="$RUNNER_TEMP/eval-evidence/GATE_REPORT.md"
+            if [[ -f "$report" ]]; then cat "$report"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload eval evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buffbench-nightly-evidence
+          path: ${{ runner.temp }}/eval-evidence/
           if-no-files-found: warn
           retention-days: 90

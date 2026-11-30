@@ -2,6 +2,7 @@ import * as os from 'os'
 import path from 'path'
 import { createHash } from 'node:crypto'
 
+import { isPatchCompatibilityAlias } from '@codebuff/agent-runtime/templates/prompts'
 import { getFileTokenScores } from '@codebuff/code-map/parse'
 import { getSystemInfo } from '@codebuff/common/util/system-info'
 import {
@@ -93,6 +94,8 @@ export function selectHighestPriorityKnowledgeFile(
 
 export type RunState = {
   sessionState?: SessionState
+  /** Scoped static advisory evidence, independent of write-gate and run outcomes. */
+  advisoryReview?: import('./services/advisory-review').AdvisoryReview
   output: AgentOutput
   runOutcome?: RunOutcome
   taskAcceptance?: TaskAcceptance
@@ -301,7 +304,7 @@ function processCustomToolDefinitions(
         `Duplicate custom tool identity or alias: ${toolDefinition.toolName}`,
       )
     }
-    if (toolNames.includes(alias as (typeof toolNames)[number])) {
+    if (toolNames.includes(alias as (typeof toolNames)[number]) || isPatchCompatibilityAlias(alias)) {
       throw new Error(
         `Custom tool conflicts with built-in tool: ${toolDefinition.toolName}`,
       )

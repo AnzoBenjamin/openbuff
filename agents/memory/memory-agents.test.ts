@@ -209,6 +209,40 @@ describe('read-only memory-management agents', () => {
     }
   })
 
+  test('the operator candidate is an exact advisory target, not a review receipt', () => {
+    const schema = jsonSchemaToZod(reviewer.outputSchema!)
+    const candidate = {
+      action: 'retire',
+      target: {
+        kind: 'canonical-observation',
+        projectId: 'project:here',
+        observationId: 'observation:known',
+        sourceEventId: 'event:known',
+      },
+    }
+    const check = (operatorCandidate: unknown) =>
+      schema.safeParse({
+        ...review,
+        proposals: [
+          { ...review.proposals[0], action: 'retire', operatorCandidate },
+        ],
+      }).success
+    expect(check(candidate)).toBe(true)
+    expect(check({ ...candidate, approvalId: 'fabricated' })).toBe(false)
+    expect(
+      check({
+        ...candidate,
+        target: { ...candidate.target, observationId: 'look up my decision' },
+      }),
+    ).toBe(false)
+    expect(
+      check({
+        ...candidate,
+        target: { ...candidate.target, sourceEventId: 'event:known\n' },
+      }),
+    ).toBe(false)
+  })
+
   test('reviewed schema gaps reject multiline traversal and blank host references', () => {
     const readSchema = jsonSchemaToZod(retriever.outputSchema)
     const reviewSchema = jsonSchemaToZod(reviewer.outputSchema)

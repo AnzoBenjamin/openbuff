@@ -36,6 +36,10 @@ const TOOL_DISCOVERY: Record<
   Base2TierToolName,
   Omit<ToolDiscoveryDetail, 'name'>
 > = {
+  record_decision: {
+    purpose: 'Record a decision with read-backed citations as an unverified memory observation.',
+    aliases: ['record decision', 'decision memory', 'save rationale'],
+  },
   edit_transaction: {
     purpose: 'Apply a guarded batch of file and text edits as a transaction.',
     aliases: ['edit files', 'apply patch', 'edit transaction'],

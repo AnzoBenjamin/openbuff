@@ -2,8 +2,7 @@
  * Integration coverage for the executeToolCall pre-dispatch playbook gate seam
  * (tool-executor.ts). The unit tests in memory/__tests__/playbook-gate.test.ts
  * would stay green if the seam were deleted, so this file drives executeToolCall
- * end-to-end with a minimal `as any` harness (mirroring
- * runtime-path-hardening.test.ts) and proves the seam itself: a gated
+ * end-to-end with locally stubbed dependencies and proves the seam itself: a gated
  * spawn_agents call is refused BEFORE any dispatch, the same call proceeds once
  * the required evidence is recorded on the session ledger, and a failed
  * run_terminal_command result never becomes evidence. The producer-outcome
@@ -17,17 +16,27 @@
  * satisfied arc reports exactly one 'compliedAfterBlock', a heeded warn never
  * correlates, and a repeat allowed call reports nothing more.
  */
-import { describe, expect, it } from 'bun:test'
+import { describe, expect, it, mock } from 'bun:test'
 
+import { mockFileContext, TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/fixtures/agent-runtime'
 import {
   MemoryPlaybookSchema,
   computeValidationDependencyFingerprint,
 } from '@codebuff/common/types/memory-playbook'
+import { getInitialAgentState } from '@codebuff/common/types/session-state'
+import { promptSuccess } from '@codebuff/common/util/error'
 import { jsonToolResult } from '@codebuff/common/util/messages'
 
 import { createSessionEvidenceLog } from '../../memory/session-evidence-log'
+import { bindModelSpawnCatalog, resolveModelSpawnCatalog } from '../../templates/prompts'
 import { getFileProcessingValues } from '../handlers/tool/write-file'
+import { getToolSet } from '../prompts'
 import { executeToolCall, recordToolEvidence } from '../tool-executor'
+
+import type { AgentTemplate } from '@codebuff/common/types/agent-template'
+import type { ToolMessage } from '@codebuff/common/types/messages/codebuff-message'
+import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+import type { AgentState } from '@codebuff/common/types/session-state'
 
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type {
@@ -147,15 +156,30 @@ const entriesOf = (agentState: Record<string, unknown>) =>
 const gateHistoryEntriesOf = (agentState: Record<string, unknown>) =>
   (agentState.sessionGateHistory as { entries: unknown[] }).entries
 
+const spawnCallId = 'playbook-gate-call'
+const gitCommitterTemplate: AgentTemplate = {
+  id: 'git-committer',
+  displayName: 'Git committer fixture',
+  model: 'claude-3-5-sonnet-20241022',
+  inputSchema: {},
+  outputMode: 'last_message',
+  includeMessageHistory: false,
+  inheritParentSystemPrompt: false,
+  mcpServers: {},
+  toolNames: ['end_turn'],
+  spawnableAgents: [],
+  systemPrompt: '',
+  instructionsPrompt: '',
+  stepPrompt: '',
+}
+
 /**
- * Dispatch one spawn_agents(git-committer) call through executeToolCall with
- * the minimal harness preconditions and collect everything it publishes.
- * canSuggestFollowups is left undefined so the commit-scope guards stay
- * inactive, and `requestToolCall` returns [] so an unblocked spawn terminates
- * harmlessly right after the seam.
+ * Use the published generic spawn roster for the modeled call. An allowed
+ * spawn executes an inert child step so a preflight rejection cannot count
+ * as a successful dispatch. No actual Git or terminal commands are run.
  */
 const dispatchGatedSpawn = async (
-  agentState: Record<string, unknown>,
+  agentState: Partial<AgentState>,
   overrides?: {
     agentTemplateId?: string
     toolName?: 'spawn_agents' | 'run_terminal_command'
@@ -175,23 +199,56 @@ const dispatchGatedSpawn = async (
     ) => void | Promise<void>
   },
 ) => {
-  const chunks: Array<Record<string, unknown>> = []
-  const toolResults: unknown[] = []
+  const toolName = overrides?.toolName ?? 'spawn_agents'
+  const agentTemplate: AgentTemplate = {
+    ...gitCommitterTemplate,
+    id: overrides?.agentTemplateId ?? 'test-agent',
+    toolNames: [toolName],
+    spawnableAgents: toolName === 'spawn_agents' ? [gitCommitterTemplate.id] : [],
+    spawnableAgentToolMode: 'generic',
+  }
+  const localAgentTemplates = { [gitCommitterTemplate.id]: gitCommitterTemplate }
+  const catalog = await resolveModelSpawnCatalog({
+    ...TEST_AGENT_RUNTIME_IMPL,
+    agentTemplates: localAgentTemplates,
+    agentTemplate,
+    spawnableAgents: agentTemplate.spawnableAgents,
+    spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+  })
+  const tools = await getToolSet({
+    toolNames: agentTemplate.toolNames,
+    agentTools: {},
+    spawnableAgentTypes: catalog.targets.map(({ agentType }) => agentType),
+    additionalToolDefinitions: async () => ({}),
+    skills: {},
+  })
+  bindModelSpawnCatalog(tools, catalog)
+
+  const runtimeState = Object.assign(agentState, {
+    ...getInitialAgentState(),
+    ...agentState,
+  })
+  const chunks: PrintModeEvent[] = []
+  const toolResults: ToolMessage[] = []
+  const toolResultsToAddToMessageHistory: ToolMessage[] = []
+  const startAgentRun = mock(async () => 'playbook-fixture-child-run')
   await executeToolCall({
-    toolName: overrides?.toolName ?? 'spawn_agents',
+    ...TEST_AGENT_RUNTIME_IMPL,
+    toolName,
+    toolCallId: spawnCallId,
     input: overrides?.input ?? spawnGitCommitterInput,
     runId: 'run-seam',
     ancestorRunIds: ['root-seam'],
-    agentState,
-    agentTemplate: {
-      id: overrides?.agentTemplateId ?? 'test-agent',
-      toolNames: [overrides?.toolName ?? 'spawn_agents'],
-      programmaticToolNames: [overrides?.toolName ?? 'spawn_agents'],
-      spawnableAgents: [],
-    },
+    agentState: runtimeState,
+    agentTemplate,
+    localAgentTemplates,
+    tools,
     logger,
     // The seam reads the gate mode from params.clientEnv, never process.env.
-    clientEnv: overrides?.clientEnv ?? { OPENBUFF_PLAYBOOK_GATE: 'block' },
+    clientEnv: {
+      ...TEST_AGENT_RUNTIME_IMPL.clientEnv,
+      ...(overrides?.clientEnv ?? { OPENBUFF_PLAYBOOK_GATE: 'block' }),
+    },
     // The producer-outcome seam dep: absent (the default) reports nothing.
     onPlaybookGateOutcome: overrides?.onPlaybookGateOutcome,
     getPlaybookValidationEvidence: overrides?.getPlaybookValidationEvidence,
@@ -200,25 +257,77 @@ const dispatchGatedSpawn = async (
     // Once the gate allows the call, post-seam dispatch dereferences
     // fileContext.projectRoot for filesystem containment; a virtual tree keeps
     // the harness free of real filesystem paths.
-    fileContext: {
-      projectRoot: '/tmp/playbook-gate-seam',
-      fileTreeSource: 'virtual',
-      tokenCallers: {},
-    },
+    fileContext: { ...mockFileContext, projectRoot: '/tmp/playbook-gate-seam', fileTreeSource: 'virtual' },
+    agentContext: {},
+    agentStepId: 'playbook-fixture-step',
+    clientSessionId: 'playbook-fixture-session',
+    fingerprintId: 'playbook-fixture-fingerprint',
+    fullResponse: '',
+    prompt: undefined,
+    repoId: undefined,
+    repoUrl: undefined,
+    system: '',
+    userId: undefined,
+    userInputId: 'playbook-fixture-input',
     fileProcessingState: getFileProcessingValues({}),
     previousToolCallFinished: Promise.resolve(),
     signal: new AbortController().signal,
     toolCalls: [],
     toolCallsToAddToMessageHistory: [],
     toolResults,
-    toolResultsToAddToMessageHistory: [],
-    onResponseChunk: (chunk: unknown) => {
-      chunks.push(chunk as Record<string, unknown>)
+    toolResultsToAddToMessageHistory,
+    onResponseChunk: (chunk) => { if (typeof chunk !== 'string') chunks.push(chunk) },
+    requestToolCall: async () => ({ output: [] }),
+    startAgentRun,
+    promptAiSdkStream: async function* () {
+      yield { type: 'text', text: 'Inert fixture child completed.' }
+      yield { type: 'tool-call', toolName: 'end_turn', toolCallId: 'fixture-end-turn', input: {} }
+      return promptSuccess('playbook-fixture-message')
     },
-    requestToolCall: async () => [],
+    sendAction: () => {},
+    sendSubagentChunk: () => {},
     onCostCalculated: async () => undefined,
-  } as any)
-  return { chunks, toolResults }
+  })
+  return { chunks, toolResults, toolResultsToAddToMessageHistory, startAgentRun }
+}
+
+function expectBlockedSpawn(result: Awaited<ReturnType<typeof dispatchGatedSpawn>>) {
+  expect(result.chunks).toEqual([expect.objectContaining({ type: 'error' })])
+  expect(result.startAgentRun).not.toHaveBeenCalled()
+  expect(result.toolResultsToAddToMessageHistory).toEqual([])
+  expect(result.toolResults).toEqual([{
+    role: 'tool',
+    toolName: 'spawn_agents',
+    toolCallId: spawnCallId,
+    sentAt: expect.any(Number),
+    content: jsonToolResult([{
+      spawnIndex: 0,
+      agentType: 'git-committer',
+      agentName: 'git-committer',
+      value: {
+        status: 'rejected',
+        errorCode: 'spawn_playbook_blocked',
+        errorMessage: 'Spawn was refused by the active playbook.',
+      },
+    }]),
+  }])
+}
+
+function expectAllowedSpawn(result: Awaited<ReturnType<typeof dispatchGatedSpawn>>) {
+  expect(result.chunks).toContainEqual(expect.objectContaining({
+    type: 'tool_call',
+    toolName: 'spawn_agents',
+  }))
+  expect(result.startAgentRun).toHaveBeenCalledTimes(1)
+  expect(result.toolResults).toMatchObject([{
+    toolName: 'spawn_agents',
+    toolCallId: spawnCallId,
+    content: [{ type: 'json', value: [{
+      spawnIndex: 0,
+      agentType: 'git-committer',
+      agentReceipt: { status: 'completed' },
+    }] }],
+  }])
 }
 
 describe('executeToolCall playbook gate seam', () => {
@@ -238,8 +347,7 @@ describe('executeToolCall playbook gate seam', () => {
       atMs: 1_000,
     } as any)
     const withoutHostReceipt = await dispatchGatedSpawn(agentState, { clock })
-    expect(withoutHostReceipt.toolResults).toHaveLength(0)
-    expect(withoutHostReceipt.chunks[0]?.type).toBe('error')
+    expectBlockedSpawn(withoutHostReceipt)
 
     const actors: ExecutionActor[] = []
     const allowed = await dispatchGatedSpawn(agentState, {
@@ -252,7 +360,7 @@ describe('executeToolCall playbook gate seam', () => {
     expect(actors).toEqual([
       { runId: 'run-seam', rootRunId: 'root-seam', agentId: 'agent-receipts' },
     ])
-    expect(allowed.toolResults).toHaveLength(1)
+    expectAllowedSpawn(allowed)
     expect(entriesOf(agentState)).toHaveLength(2)
     expect((entriesOf(agentState)[1] as { kind: string }).kind).toBe(
       'validationSucceeded',
@@ -268,8 +376,7 @@ describe('executeToolCall playbook gate seam', () => {
         },
       }),
     })
-    expect(invalidated.toolResults).toHaveLength(0)
-    expect(invalidated.chunks[0]?.type).toBe('error')
+    expectBlockedSpawn(invalidated)
   })
 
   it('keeps validation unsatisfied when the trusted registry is unavailable', async () => {
@@ -281,8 +388,7 @@ describe('executeToolCall playbook gate seam', () => {
         },
       },
     )
-    expect(blocked.toolResults).toHaveLength(0)
-    expect(blocked.chunks[0]?.type).toBe('error')
+    expectBlockedSpawn(blocked)
   })
 
   it('uses the actual editor role and path focus while keeping global and unknown-path obligations', async () => {
@@ -298,10 +404,10 @@ describe('executeToolCall playbook gate seam', () => {
       },
       { agentTemplateId: 'editor' },
     )
-    expect(excluded.toolResults).toHaveLength(1)
+    expectAllowedSpawn(excluded)
     expect(
       excluded.chunks.some((chunk) =>
-        String(chunk.message).includes('Playbook'),
+        chunk.type === 'error' && chunk.message.includes('Playbook'),
       ),
     ).toBe(false)
 
@@ -317,12 +423,12 @@ describe('executeToolCall playbook gate seam', () => {
       },
       { agentTemplateId: 'editor' },
     )
-    expect(outside.toolResults).toHaveLength(1)
+    expectAllowedSpawn(outside)
     const unknown = await dispatchGatedSpawn(
       { agentId: 'editor-paths', playbookContext: [scopedToPaths] },
       { agentTemplateId: 'editor' },
     )
-    expect(unknown.toolResults).toHaveLength(0)
+    expectBlockedSpawn(unknown)
     const global = await dispatchGatedSpawn(
       {
         agentId: 'editor-global',
@@ -330,11 +436,11 @@ describe('executeToolCall playbook gate seam', () => {
       },
       { agentTemplateId: 'editor' },
     )
-    expect(global.toolResults).toHaveLength(0)
+    expectBlockedSpawn(global)
   })
 
   it('consumes canonical host terminal actions for wrapped and compound commands', async () => {
-    const push = {
+    const push: MemoryPlaybook = {
       ...validationPlaybook,
       trigger: {
         ...validationPlaybook.trigger,
@@ -375,20 +481,16 @@ describe('executeToolCall playbook gate seam', () => {
       playbookContext: [ciPlaybook],
     }
 
-    // Missing evidence: the seam emits the playbook error and returns before
-    // any dispatch — no tool_call chunk, no tool result.
+    // Missing evidence: return a typed refusal without dispatching the child
+    // or presenting an unpaired tool result to the model.
     const blocked = await dispatchGatedSpawn(agentState)
-    expect(blocked.chunks).toHaveLength(1)
-    expect(blocked.chunks[0]?.type).toBe('error')
-    const blockedMessage = String(blocked.chunks[0]?.message)
+    expectBlockedSpawn(blocked)
+    const error = blocked.chunks.find((chunk) => chunk.type === 'error')
+    const blockedMessage = error?.message ?? ''
     expect(blockedMessage).toContain('Playbook')
     expect(blockedMessage).toContain(ciPlaybook.title)
     expect(blockedMessage).toContain('*check:ci-local*')
     expect(blockedMessage).toContain('spawn_agents')
-    expect(blocked.chunks.some((chunk) => chunk.type === 'tool_call')).toBe(
-      false,
-    )
-    expect(blocked.toolResults).toHaveLength(0)
 
     // Recording the real successful CI check satisfies the playbook.
     recordToolEvidence({
@@ -399,26 +501,10 @@ describe('executeToolCall playbook gate seam', () => {
     } as any)
     expect(entriesOf(agentState)).toHaveLength(1)
 
-    // The SAME call now proceeds past the seam: the tool_call chunk is
-    // published and the dispatch settles into exactly one tool result. Any
-    // post-seam failure must come from the stubs, never from the playbook.
+    // The SAME call now proceeds past the seam and completes the child.
     const allowed = await dispatchGatedSpawn(agentState)
-    const messages = allowed.chunks
-      .filter((chunk) => typeof chunk.message === 'string')
-      .map((chunk) => String(chunk.message))
-    expect(
-      messages.some(
-        (message) =>
-          message.includes('Playbook') || message.includes('check:ci-local'),
-      ),
-    ).toBe(false)
-    expect(
-      allowed.chunks.some(
-        (chunk) =>
-          chunk.type === 'tool_call' && chunk.toolName === 'spawn_agents',
-      ),
-    ).toBe(true)
-    expect(allowed.toolResults).toHaveLength(1)
+    expectAllowedSpawn(allowed)
+    expect(allowed.chunks.some((chunk) => chunk.type === 'error')).toBe(false)
   })
 
   it('records nothing for a failed run_terminal_command output', () => {
@@ -476,7 +562,7 @@ describe('executeToolCall playbook gate seam', () => {
     }
     const events: PlaybookGateOutcomeEvent[] = []
 
-    const { chunks, toolResults } = await dispatchGatedSpawn(agentState, {
+    const warned = await dispatchGatedSpawn(agentState, {
       // An unset gate env resolves to warn mode; a 'block' playbook only warns.
       clientEnv: {},
       onPlaybookGateOutcome: (event) => {
@@ -492,8 +578,7 @@ describe('executeToolCall playbook gate seam', () => {
       },
     ])
     // The warned verdict is advisory: the spawn still dispatched.
-    expect(chunks.some((chunk) => chunk.type === 'tool_call')).toBe(true)
-    expect(toolResults).toHaveLength(1)
+    expectAllowedSpawn(warned)
   })
 
   it('reports a blocked outcome to the producer when block mode aborts the dispatch', async () => {
@@ -503,7 +588,7 @@ describe('executeToolCall playbook gate seam', () => {
     }
     const events: PlaybookGateOutcomeEvent[] = []
 
-    const { chunks, toolResults } = await dispatchGatedSpawn(agentState, {
+    const blocked = await dispatchGatedSpawn(agentState, {
       onPlaybookGateOutcome: (event) => {
         events.push(event)
       },
@@ -516,10 +601,7 @@ describe('executeToolCall playbook gate seam', () => {
         outcome: 'blocked',
       },
     ])
-    expect(chunks).toHaveLength(1)
-    expect(chunks[0]?.type).toBe('error')
-    expect(chunks.some((chunk) => chunk.type === 'tool_call')).toBe(false)
-    expect(toolResults).toHaveLength(0)
+    expectBlockedSpawn(blocked)
   })
 
   it('isolates a synchronously throwing producer so the blocked abort still happens', async () => {
@@ -532,16 +614,13 @@ describe('executeToolCall playbook gate seam', () => {
       playbookContext: [ciPlaybook],
     }
 
-    const { chunks, toolResults } = await dispatchGatedSpawn(agentState, {
+    const blocked = await dispatchGatedSpawn(agentState, {
       onPlaybookGateOutcome: () => {
         throw new Error('producer callback exploded')
       },
     })
 
-    expect(chunks).toHaveLength(1)
-    expect(chunks[0]?.type).toBe('error')
-    expect(chunks.some((chunk) => chunk.type === 'tool_call')).toBe(false)
-    expect(toolResults).toHaveLength(0)
+    expectBlockedSpawn(blocked)
   })
 
   it('isolates a rejecting producer with no unhandled rejection and unchanged behavior', async () => {
@@ -550,7 +629,7 @@ describe('executeToolCall playbook gate seam', () => {
       playbookContext: [ciPlaybook],
     }
 
-    const { chunks, toolResults } = await dispatchGatedSpawn(agentState, {
+    const blocked = await dispatchGatedSpawn(agentState, {
       onPlaybookGateOutcome: () =>
         Promise.reject(new Error('producer callback rejected')),
     })
@@ -559,27 +638,23 @@ describe('executeToolCall playbook gate seam', () => {
     await Promise.resolve()
     await new Promise((resolve) => setTimeout(resolve, 0))
 
-    expect(chunks).toHaveLength(1)
-    expect(chunks[0]?.type).toBe('error')
-    expect(chunks.some((chunk) => chunk.type === 'tool_call')).toBe(false)
-    expect(toolResults).toHaveLength(0)
+    expectBlockedSpawn(blocked)
   })
 
   it('behaves byte-identically when the producer dep is absent', async () => {
+    const clock = { now: () => 1_500 }
     const withStub = await dispatchGatedSpawn(
       { agentId: 'agent-outcome-absent-a', playbookContext: [ciPlaybook] },
-      { onPlaybookGateOutcome: () => undefined },
+      { clock, onPlaybookGateOutcome: () => undefined },
     )
-    const without = await dispatchGatedSpawn({
-      agentId: 'agent-outcome-absent-b',
-      playbookContext: [ciPlaybook],
-    })
+    const without = await dispatchGatedSpawn(
+      { agentId: 'agent-outcome-absent-b', playbookContext: [ciPlaybook] },
+      { clock },
+    )
 
+    expectBlockedSpawn(without)
     expect(without.chunks).toEqual(withStub.chunks)
     expect(without.toolResults).toEqual(withStub.toolResults)
-    expect(without.chunks.some((chunk) => chunk.type === 'tool_call')).toBe(
-      false,
-    )
   })
 
   it('records a satisfied playbook as an allowed verdict that is invisible to dispatch and to the store', async () => {
@@ -602,24 +677,15 @@ describe('executeToolCall playbook gate seam', () => {
     } as any)
     const events: PlaybookGateOutcomeEvent[] = []
 
-    const { chunks, toolResults } = await dispatchGatedSpawn(agentState, {
+    const allowed = await dispatchGatedSpawn(agentState, {
       onPlaybookGateOutcome: (event) => {
         events.push(event)
       },
     })
 
     expect(events).toEqual([])
-    const messages = chunks
-      .filter((chunk) => typeof chunk.message === 'string')
-      .map((chunk) => String(chunk.message))
-    expect(
-      messages.some(
-        (message) =>
-          message.includes('Playbook') || message.includes('check:ci-local'),
-      ),
-    ).toBe(false)
-    expect(chunks.some((chunk) => chunk.type === 'tool_call')).toBe(true)
-    expect(toolResults).toHaveLength(1)
+    expectAllowedSpawn(allowed)
+    expect(allowed.chunks.some((chunk) => chunk.type === 'error')).toBe(false)
     expect(gateHistoryEntriesOf(agentState)).toHaveLength(1)
     const recorded = gateHistoryEntriesOf(agentState)[0] as {
       playbookId?: string
@@ -652,8 +718,7 @@ describe('executeToolCall playbook gate seam', () => {
     const blocked = await dispatchGatedSpawn(agentState, {
       onPlaybookGateOutcome: producer,
     })
-    expect(blocked.chunks).toHaveLength(1)
-    expect(blocked.chunks[0]?.type).toBe('error')
+    expectBlockedSpawn(blocked)
     expect(events).toEqual([
       {
         playbookId: ciPlaybook.playbookId,
@@ -674,19 +739,8 @@ describe('executeToolCall playbook gate seam', () => {
     const allowed = await dispatchGatedSpawn(agentState, {
       onPlaybookGateOutcome: producer,
     })
-    const messages = allowed.chunks
-      .filter((chunk) => typeof chunk.message === 'string')
-      .map((chunk) => String(chunk.message))
-    expect(
-      messages.some(
-        (message) =>
-          message.includes('Playbook') || message.includes('check:ci-local'),
-      ),
-    ).toBe(false)
-    expect(allowed.chunks.some((chunk) => chunk.type === 'tool_call')).toBe(
-      true,
-    )
-    expect(allowed.toolResults).toHaveLength(1)
+    expectAllowedSpawn(allowed)
+    expect(allowed.chunks.some((chunk) => chunk.type === 'error')).toBe(false)
     expect(events).toEqual([
       {
         playbookId: ciPlaybook.playbookId,

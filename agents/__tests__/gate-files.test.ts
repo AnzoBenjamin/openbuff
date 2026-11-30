@@ -244,41 +244,42 @@ describe('collectToolInputFiles', () => {
 })
 
 describe('collectAgentReceiptChangedFiles', () => {
-  test('collects string and {path} items from a schemaVersion=1 receipt', () => {
+  test('ignores legacy string and path-only summaries without a native envelope', () => {
     const record = {
       schemaVersion: 1,
       receiptId: 'r1',
       changedFiles: ['src/a.ts', { path: 'src/b.ts' }],
     }
-    expect(collectReceipt(record)).toEqual(['src/a.ts', 'src/b.ts'])
+    expect(collectReceipt(record)).toEqual([])
   })
 
   test('drops blank-string and non-path items', () => {
     const record = {
-      schemaVersion: 1,
-      receiptId: 'r2',
-      changedFiles: ['  ', { path: 'src/b.ts' }, { file: 'nope' }, 42],
+      result: {},
+      agentReceipt: { schemaVersion: 1, receiptId: 'r2', changedFiles: [
+        '  ', { path: 'src/b.ts', mutationReceiptId: 'native-b' }, { file: 'nope' }, 42,
+      ] },
     }
     expect(collectReceipt(record)).toEqual(['src/b.ts'])
   })
 
   test('collects from a nested agentReceipt.changedFiles', () => {
     const record = {
-      agentId: 'aux-1',
+      agentId: 'aux-1', agentName: 'Editor', agentType: 'editor', value: {},
       agentReceipt: {
         schemaVersion: 1,
         receiptId: 'r3',
-        changedFiles: [{ path: 'src/c.ts' }, 'src/d.ts'],
+        changedFiles: [{ path: 'src/c.ts', mutationReceiptId: 'native-c' }, 'src/d.ts'],
       },
     }
-    expect(collectReceipt(record)).toEqual(['src/c.ts', 'src/d.ts'])
+    expect(collectReceipt(record)).toEqual(['src/c.ts'])
   })
 
-  test('collects from a nested agentReceipt that omits schemaVersion', () => {
+  test('rejects a nested agentReceipt that omits schemaVersion', () => {
     const record = {
-      agentReceipt: { changedFiles: ['src/e.ts', { path: 'src/f.ts' }] },
+      result: {}, agentReceipt: { changedFiles: ['src/e.ts', { path: 'src/f.ts', mutationReceiptId: 'native-f' }] },
     }
-    expect(collectReceipt(record)).toEqual(['src/e.ts', 'src/f.ts'])
+    expect(collectReceipt(record)).toEqual([])
   })
 
   test('collects nothing from records without changedFiles or receipts', () => {
@@ -336,12 +337,10 @@ describe('visitToolValue', () => {
     expect(collectVisited(receipt)).toEqual([])
   })
 
-  test('collects action paths nested inside a json envelope', () => {
+  test('collects a native action carried directly inside a json envelope', () => {
     const value = {
       type: 'json',
-      value: {
-        nested: [editReceipt('src/d.ts')],
-      },
+      value: editReceipt('src/d.ts'),
     }
     expect(collectVisited(value)).toEqual(['src/d.ts'])
   })

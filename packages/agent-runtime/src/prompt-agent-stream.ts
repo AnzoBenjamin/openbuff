@@ -1,5 +1,5 @@
 import { globalStopSequence } from './constants'
-import { getModelVisibleSpawnableAgents } from './templates/prompts'
+import { getModelSpawnCatalog } from './templates/prompts'
 
 import type { AgentTemplate } from './templates/types'
 import type { TrackEventFn } from '@codebuff/common/types/contracts/analytics'
@@ -87,6 +87,10 @@ export const getAgentStreamFromTemplate = (params: {
 
   const { model } = template
   const resolvedAgentId = agentId ?? template.id
+  const spawnCatalog = getModelSpawnCatalog(tools)
+  const spawnableAgents = spawnCatalog && (Object.hasOwn(tools, 'spawn_agents') || spawnCatalog.directAliases.size > 0)
+    ? spawnCatalog.targets.map(({ agentType }) => agentType)
+    : []
 
   const aiSdkStreamParams: ParamsOf<PromptAiSdkStreamFn> = {
     agentId: resolvedAgentId,
@@ -114,7 +118,7 @@ export const getAgentStreamFromTemplate = (params: {
     requestScope: params.requestScope,
     runId,
     signal: params.signal,
-    spawnableAgents: getModelVisibleSpawnableAgents(template.spawnableAgents),
+    spawnableAgents,
     stopSequences: [globalStopSequence],
     // Keep native tool schemas available. The XML parser remains a fallback for
     // models that print <codebuff_tool_call> blocks, but hiding native schemas

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -7,6 +7,11 @@ import path from 'node:path'
 import { computeWorktreeSnapshotIdentity, getChangeReviewBundle } from '../tools/get-change-review-bundle'
 import { runGitBounded } from '../tools/git-status'
 import { runTargetedValidation } from '../tools/run-targeted-validation'
+import { handleToolCall } from '../run'
+import { createHostReadPolicy } from '@codebuff/common/util/project-path-containment'
+import { bindHostFileSystem } from '../services/host-filesystem'
+import { createNodeFileSystem } from '../tools/node-filesystem'
+import { runTargetedValidationParams } from '@codebuff/common/tools/params/tool/run-targeted-validation'
 import { runFileChangeHooks } from '../tools/file-change-hooks'
 import { preflightDiagnosticDelta } from '../services/diagnostic-delta'
 import {
@@ -57,26 +62,395 @@ function runMediatedGitBounded(
 }
 
 describe('B19 targeted validation execution controls', () => {
-  function recorder() {
-    return createExecutionProcessRecorder({ reply: (executable, argv) => {
-      if (executable !== 'git') throw new Error('Unexpected validation fixture executable')
-      if (argv[0] === 'rev-parse' && argv[1] === 'HEAD~1') return { exitCode: 128, stderr: 'initial commit has no parent' }
-      if (argv[0] === 'rev-parse') return { stdout: `${'a'.repeat(40)}\n` }
+  let scratch: string
+  let cwd: string
+  beforeEach(() => {
+    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-validation-host-'))
+    cwd = path.join(fs.realpathSync(scratch), 'fixture checkout')
+    fs.mkdirSync(cwd)
+  })
+  afterEach(() => fs.rmSync(scratch, { recursive: true, force: true }))
+
+  const hook = { name: 'fixture', command: 'printf fixture-ready', filePattern: '**/*.md' }
+  const legacyPass = { hookName: hook.name, command: hook.command, exitCode: 0 }
+  const typedPass = {
+    ...legacyPass,
+    executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' } as const,
+  }
+
+  function recorder(options: Parameters<typeof createExecutionProcessRecorder>[0] = {}) {
+    return createExecutionProcessRecorder({ ...options, reply: (executable, argv) => {
+      if (executable !== 'git') return options.reply?.(executable, argv) ?? { stdout: 'fixture-ready' }
+      const revParse = argv.indexOf('rev-parse')
+      if (revParse >= 0 && argv[revParse + 1] === '--show-toplevel') {
+        return options.reply?.(executable, argv) ?? { stdout: `${cwd}\n` }
+      }
+      if (revParse >= 0 && argv[revParse + 1] === 'HEAD~1') return { exitCode: 128, stderr: 'initial commit has no parent' }
+      if (revParse >= 0) return { stdout: `${'a'.repeat(40)}\n` }
       return { stdout: '' }
     } })
   }
 
   function host(options: Parameters<typeof createTerminalExecutionFixture>[0]) {
-    const result = createTerminalExecutionFixture({ projectRoot: '/repo', ...options })
+    const result = createTerminalExecutionFixture({ projectRoot: cwd, ...options })
     executionHosts.push(result)
     return result
   }
 
   async function seedSnapshot(captured: ReturnType<typeof createTerminalExecutionFixture>) {
-    const result = await computeWorktreeSnapshotIdentity({ cwd: '/repo', executionContext: captured.context, phase: 'seed' })
+    const result = await computeWorktreeSnapshotIdentity({ cwd: captured.context.projectRoot, executionContext: captured.context, phase: 'seed' })
     if ('errorMessage' in result) throw new Error(result.errorMessage)
     return result.snapshotId
   }
+
+  const adapters = ['native', 'host-bound native', 'false', 'omitted', 'forged true', 'decorated native'] as const
+  test.each(adapters)('the SDK dispatch binds the actual host adapter (%s)', async adapter => {
+    const processes = recorder()
+    const captured = host({ spawn: processes.spawn })
+    const snapshotId = await seedSnapshot(captured)
+    processes.calls.length = 0
+    captured.policyInputs.length = 0
+    let adapterProbes = 0
+    let diagnosticCalls = 0
+    const stat = () => { adapterProbes++; throw new Error('must not probe the custom filesystem') }
+    const native = createNodeFileSystem()
+    const readPolicy = createHostReadPolicy(cwd, [])
+    const accepted = adapter === 'native' || adapter === 'host-bound native'
+    // A genuine read policy or a copied hostProcessView flag doesn't
+    // authenticate the adapter that supplied the visible files.
+    const fileSystem = adapter === 'native' ? native
+      : adapter === 'host-bound native' ? bindHostFileSystem(native, readPolicy)
+      : adapter === 'decorated native' ? Object.assign(native, { stat })
+      : Object.assign(Object.create(native), {
+          stat, hostProcessView: adapter === 'omitted' ? undefined : adapter === 'forged true',
+        })
+    const result = await handleToolCall({
+      action: {
+        type: 'tool-call-request', requestId: 'validation-tool', userInputId: 'validation-input',
+        toolName: 'run_targeted_validation',
+        input: { snapshot_id: snapshotId, files: ['README.md'], artifact_kinds: ['tests'] },
+      },
+      overrides: {}, customToolDefinitions: {}, cwd,
+      fs: adapter === 'forged true' ? bindHostFileSystem(fileSystem, readPolicy) : fileSystem,
+      ...(adapter === 'host-bound native' ? { targetedValidationHostReadPolicy: readPolicy } : {}),
+      approvalReceiptIds: [], approvalMode: 'allow-all',
+      trustedJobOwner: { clientSessionId: 'session', rootRunId: 'root', parentRunId: 'root', parentAgentId: 'agent' },
+      getWorkspaceState: () => undefined, setWorkspaceState: () => {},
+      capturedHookConfiguration: { fileChangeHooks: [hook], autoFileChangeHooks: !accepted },
+      diagnosticPreflightEnabled: !accepted,
+      diagnosticDelta: async () => { diagnosticCalls++; return undefined },
+      executionContext: captured.context,
+    })
+    const value = runTargetedValidationParams.outputSchema.parse(result.output)[0].value
+    expect(adapterProbes).toBe(0)
+    expect(diagnosticCalls).toBe(0)
+    if (accepted) {
+      const checks = [{ kind: 'hook', hookName: hook.name, command: hook.command, exitCode: 0 }]
+      expect(value).toMatchObject({
+        status: 'passed', assurance: 'full', artifactKinds: ['tests'], executedChecks: checks, attestedChecks: checks,
+      })
+      expect(processes.calls.filter(process => process.executable !== 'git')).toHaveLength(1)
+    } else {
+      expect(value).toMatchObject({
+        status: 'failed', assurance: 'none', artifactKinds: ['tests'],
+        executedChecks: [], attestedChecks: [], executionRefusal: { reason: 'invalid-context' },
+        summary: expect.stringContaining('filesystem adapter'),
+      })
+      expect(captured.policyInputs).toHaveLength(0)
+      expect(processes.calls).toHaveLength(0)
+    }
+  })
+
+  test.each(['non-host filesystem', 'other checkout'] as const)('the direct validator refuses a mismatch (%s) before scheduling', async mismatch => {
+    const processes = recorder()
+    const captured = host({ spawn: processes.spawn })
+    let hookCalls = 0
+    const result = await runTargetedValidation({
+      cwd: mismatch === 'other checkout' ? path.join(scratch, 'other') : cwd, snapshotId: 'fixture', files: ['README.md'],
+      fileSystem: mismatch === 'non-host filesystem' ? Object.assign(createNodeFileSystem(), { hostProcessView: false }) : undefined,
+      executionContext: captured.context,
+      runHooks: async () => { hookCalls++; return [{ type: 'json', value: [typedPass] }] },
+    })
+    expect(result[0].value).toMatchObject({ status: 'failed', assurance: 'none', executionRefusal: { reason: 'invalid-context' } })
+    expect(captured.policyInputs).toHaveLength(0)
+    expect(processes.calls).toHaveLength(0)
+    expect(hookCalls).toBe(0)
+  })
+
+  test('refuses a different Git-discovered checkout before status, inference, or hooks', async () => {
+    const processes = recorder({ reply: (_executable, argv) => argv.includes('--show-toplevel')
+      ? { stdout: `${path.dirname(cwd)}\n` } : {} })
+    const captured = host({ spawn: processes.spawn })
+    const snapshotId = await seedSnapshot(captured)
+    processes.calls.length = 0
+    let hooks = 0
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [hook] },
+      runHooks: async () => { hooks++; return [{ type: 'json', value: [typedPass] }] },
+    })
+    expect(result[0].value).toMatchObject({ status: 'failed', assurance: 'none', executionRefusal: { reason: 'invalid-context' } })
+    expect(hooks).toBe(0)
+    expect(processes.calls.map(call => [call.executable, call.argv])).toEqual([['git', ['rev-parse', '--show-toplevel']]])
+  })
+
+  test('refuses when the physical root no longer matches the root admitted by the SDK', async () => {
+    const processes = recorder()
+    const original = path.join(scratch, 'original')
+    fs.mkdirSync(original)
+    const cwdAlias = path.join(scratch, 'checkout link')
+    fs.symlinkSync(original, cwdAlias, 'junction')
+    const readPolicy = createHostReadPolicy(cwdAlias, [])
+    const aliased = host({ projectRoot: cwdAlias, spawn: processes.spawn })
+    fs.unlinkSync(cwdAlias)
+    fs.symlinkSync(cwd, cwdAlias, 'junction')
+    const result = await handleToolCall({
+      action: {
+        type: 'tool-call-request', requestId: 'validation-tool', userInputId: 'validation-input',
+        toolName: 'run_targeted_validation', input: { snapshot_id: 'original', files: ['README.md'] },
+      },
+      overrides: {}, customToolDefinitions: {}, cwd: cwdAlias,
+      fs: bindHostFileSystem(createNodeFileSystem(), readPolicy), targetedValidationHostReadPolicy: readPolicy,
+      approvalReceiptIds: [], approvalMode: 'allow-all',
+      trustedJobOwner: { clientSessionId: 'session', rootRunId: 'root', parentRunId: 'root', parentAgentId: 'agent' },
+      getWorkspaceState: () => undefined, setWorkspaceState: () => {},
+      capturedHookConfiguration: { fileChangeHooks: [hook], autoFileChangeHooks: true },
+      executionContext: aliased.context,
+    })
+    expect(result.output[0]).toMatchObject({ value: { status: 'failed', assurance: 'none', executionRefusal: { reason: 'invalid-context' } } })
+    expect(aliased.policyInputs).toHaveLength(0)
+    expect(processes.calls).toHaveLength(0)
+  })
+
+  test.each([
+    ['missing terminal envelope', []],
+    ['malformed terminal value', [{ type: 'json', value: {} }]],
+    ['mismatched terminal command', [{ type: 'json', value: { command: 'printf other', exitCode: 0 } }]],
+    ['a foreign terminal receipt cwd', [{ type: 'json', value: { exitCode: 0, startingCwd: '/foreign-checkout' } }]],
+    ['an exit code attached to a skipped check', [{ type: 'json', value: { exitCode: 0, status: 'skipped' } }]],
+    ['an exit code attached to a no-op', [{ type: 'json', value: { ...typedPass, status: 'no-op' } }]],
+    ['unclassified terminal exit', [{ type: 'json', value: { exitCode: 0, executionStatus: { version: 1, kind: 'missing' } } }]],
+  ] as const)('rejects %s through the real hook executor', async (_label, terminalOutput) => {
+    const captured = host({ spawn: recorder().spawn })
+    const snapshotId = await seedSnapshot(captured)
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+      runHooks: input => runFileChangeHooks({
+        ...input,
+        runCommand: async () => terminalOutput as unknown as Awaited<ReturnType<NonNullable<Parameters<typeof runFileChangeHooks>[0]['runCommand']>>>,
+      }),
+    })
+    expect(result[0].value).toMatchObject({ status: 'failed', assurance: 'none', executedChecks: [], attestedChecks: [] })
+  })
+
+  test('retains a real hook admission denial without a shell launch or attestation', async () => {
+    const processes = recorder()
+    const captured = host({ spawn: processes.spawn, authorize: input => input.facts.branchId === 'hook.configured.project'
+      ? executionRefusal('denied', 'fixture policy denied this hook')
+      : { ok: true, basis: 'explicit-policy', decisionId: 'fixture-allow-git' },
+    })
+    const snapshotId = await seedSnapshot(captured)
+    let diagnosticCalls = 0
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+      diagnosticPreflightEnabled: true,
+      diagnosticDelta: async () => { diagnosticCalls++; return undefined },
+    })
+    expect(diagnosticCalls).toBe(0)
+    expect(result[0].value).toMatchObject({
+      status: 'failed', assurance: 'none', executedChecks: [], attestedChecks: [], executionRefusal: { reason: 'denied' },
+    })
+    expect(captured.policyInputs.some(input => input.facts.branchId === 'hook.configured.project')).toBe(true)
+    expect(processes.calls.every(process => process.executable === 'git')).toBe(true)
+  })
+
+  test.each([
+    ['empty row', [{ type: 'json', value: [{}] }]],
+    ['malformed row alongside passing evidence', [{ type: 'json', value: [typedPass, null] }]],
+    ['unrecognized second envelope', [{ type: 'json', value: [typedPass] }, { type: 'text', text: 'other' }]],
+    ['absent matching row', [{ type: 'json', value: [] }]],
+    ['absent envelope', []],
+    ['same hook name with wrong command', [{ type: 'json', value: [{ ...typedPass, command: 'printf unrelated' }] }]],
+    ['duplicate hook results', [{ type: 'json', value: [typedPass, legacyPass] }]],
+    ['conflicting execution status', [{ type: 'json', value: [{ ...typedPass, executionStatus: { ...typedPass.executionStatus, exitCode: 1 } }] }]],
+    ['unverified legacy output', [{ type: 'json', value: [{ ...legacyPass, logComplete: false }] }]],
+    ['diagnostics without affirmed status', [{ type: 'json', value: [typedPass, { hookName: 'diagnostic-delta', validationStatus: 'diagnostic_delta_passed' }] }]],
+  ] as const)('rejects %s on the targeted evidence wire', async (_label, hookOutput) => {
+    const captured = host({ spawn: recorder().spawn })
+    const snapshotId = await seedSnapshot(captured)
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+      runHooks: async () => hookOutput as unknown as Awaited<ReturnType<typeof runFileChangeHooks>>,
+    })
+    expect(result[0].value).toMatchObject({ status: 'failed', assurance: 'none', attestedChecks: [] })
+  })
+
+  test('reports a confirmed failing hook as executed but not attested', async () => {
+    const processes = recorder({ reply: executable => executable === 'git' ? { stdout: `${cwd}\n` } : { exitCode: 7 } })
+    const captured = host({ spawn: processes.spawn })
+    const snapshotId = await seedSnapshot(captured)
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+    })
+    expect(result[0].value).toMatchObject({
+      status: 'failed', assurance: 'none',
+      executedChecks: [{ kind: 'hook', hookName: hook.name, command: hook.command, exitCode: 7 }],
+      attestedChecks: [],
+    })
+    expect(processes.calls.filter(process => process.executable !== 'git')).toHaveLength(1)
+  })
+
+  test('caller cancellation while Git admission is pending does not allow late snapshot or hook launches', async () => {
+    const processes = recorder()
+    let observed!: () => void
+    let allow!: (decision: AsyncDecision) => void
+    const waiting = new Promise<void>(resolve => { observed = resolve })
+    const gate = new Promise<AsyncDecision>(resolve => { allow = resolve })
+    const decision = { ok: true, basis: 'explicit-policy', decisionId: 'validation-admission-control' } as const
+    const captured = host({ spawn: processes.spawn, authorize: input => {
+      if (input.target.adapterOptions.phase !== 'before') return decision
+      observed()
+      return gate
+    } })
+    const snapshotId = await seedSnapshot(captured)
+    const beforeSpawns = processes.calls.length
+    const caller = new AbortController()
+    const pending = runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], signal: caller.signal, executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+    })
+    await waiting
+    caller.abort(new Error('cancel while waiting for Git policy'))
+    try {
+      expect(await pending).toMatchObject([{ value: {
+        status: 'failed', assurance: 'none', executionRefusal: { reason: 'cancelled' },
+      } }])
+    } finally {
+      allow(decision)
+    }
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(processes.calls).toHaveLength(beforeSpawns)
+  })
+
+  test('cancellation during a running snapshot waits for Git cleanup and skips hooks', async () => {
+    const seed = recorder()
+    const snapshot = recorder({ autoClose: false, closeOnKill: false })
+    let started!: () => void
+    const waiting = new Promise<void>(resolve => { started = resolve })
+    const stopped = Promise.withResolvers<void>()
+    let seeding = true
+    const captured = host({ spawn: (...input) => {
+      if (seeding) return seed.spawn(...input)
+      const child = snapshot.spawn(...input)
+      child.once('spawn', started)
+      const kill = child.kill.bind(child)
+      child.kill = (signal) => {
+        const delivered = kill(signal)
+        if (signal === 'SIGTERM') stopped.resolve()
+        return delivered
+      }
+      return child
+    } })
+    const snapshotId = await seedSnapshot(captured)
+    seeding = false
+    const caller = new AbortController()
+    let settled = false
+    const pending = runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], signal: caller.signal, executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+    }).finally(() => { settled = true })
+    await waiting
+    caller.abort(new Error('cancel after Git spawn'))
+    const [child] = snapshot.calls
+    try {
+      await stopped.promise
+      expect(child.signals).toContain('SIGTERM')
+      expect(settled).toBe(false)
+    } finally {
+      child.finish(undefined, 'SIGTERM')
+    }
+    expect((await pending)[0].value).toMatchObject({
+      status: 'failed', assurance: 'none', executionRefusal: { reason: 'cancelled' },
+    })
+    expect(snapshot.calls).toHaveLength(1)
+  })
+
+  test.each([legacyPass, typedPass])('attests a matched exit without treating requested labels as executed kinds', async receipt => {
+    const captured = host({ spawn: recorder().spawn })
+    const snapshotId = await seedSnapshot(captured)
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], artifactKinds: ['typecheck', 'tests'],
+      executionContext: captured.context, capturedConfiguration: { fileChangeHooks: [hook] },
+      runHooks: async () => [{ type: 'json', value: [receipt] }],
+    })
+    const checks = [{ kind: 'hook', hookName: hook.name, command: hook.command, exitCode: 0 }]
+    expect(runTargetedValidationParams.outputSchema.parse(result)[0].value).toMatchObject({
+      status: 'passed', assurance: 'full', artifactKinds: ['typecheck', 'tests'], executedChecks: checks, attestedChecks: checks,
+    })
+  })
+
+  test.each([
+    ['hooks_skipped', [hook]],
+    ['no_hooks_configured', []],
+  ] as const)('reports %s as reduced without launching hooks or repeating the snapshot', async (validationStatus, hooks) => {
+    const processes = recorder()
+    const captured = host({ spawn: processes.spawn })
+    const snapshotId = await seedSnapshot(captured)
+    let diagnosticCalls = 0
+    const result = await runTargetedValidation({
+      cwd, snapshotId, files: ['src/a.ts'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: hooks },
+      diagnosticPreflightEnabled: true,
+      diagnosticDelta: async () => { diagnosticCalls++; return undefined },
+    })
+    expect(diagnosticCalls).toBe(0)
+    expect(result[0].value).toMatchObject({
+      status: 'skipped', assurance: 'reduced', executedChecks: [], attestedChecks: [],
+      results: [{ validationStatus }],
+    })
+    expect(captured.policyInputs.some(input => input.target.adapterOptions.phase === 'before')).toBe(true)
+    expect(captured.policyInputs.some(input => input.target.adapterOptions.phase === 'after')).toBe(false)
+    expect(processes.calls.every(process => process.executable === 'git')).toBe(true)
+  })
+
+  test.each(['caller', 'captured'] as const)('joins hook work on %s cancellation and does not start re-attestation', async source => {
+    const processes = recorder()
+    const caller = new AbortController()
+    const owner = new AbortController()
+    const captured = host({ spawn: processes.spawn, signal: owner.signal })
+    const snapshotId = await seedSnapshot(captured)
+    let observed!: () => void
+    let cleanup!: () => void
+    const hookEntered = new Promise<void>(resolve => { observed = resolve })
+    const hookCleanup = new Promise<void>(resolve => { cleanup = resolve })
+    let sawAbort = false
+    let settled = false
+    const pending = runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], signal: caller.signal, executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+      runHooks: async input => {
+        input.signal?.addEventListener('abort', () => { sawAbort = true }, { once: true })
+        observed()
+        await hookCleanup
+        return [{ type: 'json', value: [typedPass] }]
+      },
+    }).finally(() => { settled = true })
+    await hookEntered
+    ;(source === 'caller' ? caller : owner).abort(new Error('fixture canceled'))
+    try {
+      await Promise.resolve()
+      expect(sawAbort).toBe(true)
+      expect(settled).toBe(false)
+    } finally {
+      cleanup()
+    }
+    expect((await pending)[0].value).toMatchObject({ status: 'failed', assurance: 'none', attestedChecks: [], executionRefusal: { reason: 'cancelled' } })
+    expect(captured.policyInputs.some(input => input.target.adapterOptions.phase === 'after')).toBe(false)
+  })
 
   test('before and after snapshot caps are separate and both retain the original action cap', async () => {
     const manual = createControlledExecutionClock()
@@ -90,11 +464,11 @@ describe('B19 targeted validation execution controls', () => {
     })
     const snapshotId = await seedSnapshot(captured)
     const output = await runTargetedValidation({
-      cwd: '/repo', snapshotId, files: ['README.md'], executionContext: captured.context,
-      capturedConfiguration: { fileChangeHooks: [] },
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
       runHooks: async () => {
         manual.advance(2_000)
-        return [{ type: 'json', value: [{ command: 'fixture validation', hookName: 'fixture', exitCode: 0 }] }]
+        return [{ type: 'json', value: [legacyPass] }]
       },
     })
     expect(output[0].value).toMatchObject({ status: 'passed', assurance: 'full' })
@@ -126,12 +500,15 @@ describe('B19 targeted validation execution controls', () => {
     const files = ['README.md']
     const artifactKinds = ['documentation']
     const env = { PROJECT_VALUE: 'before-snapshot' }
-    const capturedConfiguration = { autoFileChangeHooks: false, fileChangeHooks: [{ command: 'printf original' }] }
+    const outputs = ['build/cache']
+    const capturedConfiguration = { autoFileChangeHooks: false, fileChangeHooks: [{ command: 'printf original', sharedOutputs: outputs }] }
     const terminalShell = { executable: '/bin/bash', args: ['-c'] }
+    const workspaceState = createInitialWorkspaceState()
+    const workspaceSnapshotId = workspaceState.snapshotId
     const input: Parameters<typeof runTargetedValidation>[0] = {
-      cwd: '/repo', snapshotId, files, artifactKinds, env, capturedConfiguration, terminalShell,
+      cwd, snapshotId, files, artifactKinds, env, capturedConfiguration, terminalShell, workspaceState,
       executionContext: captured.context,
-      runHooks: async hookInput => { seen = { ...hookInput, snapshotId }; return [{ type: 'json', value: [{ command: 'fixture validation', hookName: 'fixture', exitCode: 0 }] }] },
+      runHooks: async hookInput => { seen = { ...hookInput, snapshotId }; return [{ type: 'json', value: [{ command: 'printf original', hookName: 'printf original', exitCode: 0 }] }] },
     }
     const pending = runTargetedValidation(input)
     await waiting
@@ -142,30 +519,149 @@ describe('B19 targeted validation execution controls', () => {
     env.PROJECT_VALUE = 'after-snapshot'
     capturedConfiguration.fileChangeHooks[0].command = 'printf late'
     capturedConfiguration.autoFileChangeHooks = true
+    outputs[0] = 'build/late'
     terminalShell.executable = '/missing-shell'
     terminalShell.args[0] = '--late'
+    workspaceState.revision++
+    workspaceState.snapshotId = 'late-workspace-snapshot'
     allow({ ok: true, basis: 'explicit-policy', decisionId: 'validation-scope-allow' })
     const output = await pending
-    expect(output[0].value).toMatchObject({ snapshotId, files: ['README.md'], artifactKinds: ['documentation'], status: 'passed' })
+    expect(output[0].value).toMatchObject({
+      snapshotId, workspaceRevision: 0, workspaceSnapshotId,
+      files: ['README.md'], artifactKinds: ['documentation'], status: 'passed',
+    })
     expect(seen).toMatchObject({
-      cwd: '/repo', files: ['README.md'], env: { PROJECT_VALUE: 'before-snapshot' },
-      capturedConfiguration: { autoFileChangeHooks: false, fileChangeHooks: [{ command: 'printf original' }] },
+      cwd, files: ['README.md'], env: { PROJECT_VALUE: 'before-snapshot' },
+      capturedConfiguration: { autoFileChangeHooks: false, fileChangeHooks: [{ command: 'printf original', sharedOutputs: ['build/cache'] }] },
       terminalShell: { executable: '/bin/bash', args: ['-c'] },
     })
     expect(Object.isFrozen(seen?.capturedConfiguration?.fileChangeHooks[0])).toBe(true)
-    for (const actual of processes.calls) expect(actual.options.cwd).toBe('/repo')
+    expect(Object.isFrozen(seen?.capturedConfiguration?.fileChangeHooks[0].sharedOutputs)).toBe(true)
+    for (const actual of processes.calls) expect(actual.options.cwd).toBe(cwd)
   })
 
   test('missing execution context refuses before hooks with no process', async () => {
     const processes = recorder()
     let hookCalls = 0
     const output = await runTargetedValidation({
-      cwd: '/repo', snapshotId: 'unavailable', files: ['README.md'],
+      cwd, snapshotId: 'unavailable', files: ['README.md'],
       runHooks: async () => { hookCalls++; return [{ type: 'json', value: [{ command: 'fixture validation', hookName: 'fixture', exitCode: 0 }] }] },
     })
     expect(output[0].value).toMatchObject({ status: 'failed', assurance: 'none', executionRefusal: { reason: 'unavailable' } })
     expect(hookCalls).toBe(0)
     expect(processes.calls).toHaveLength(0)
+  })
+
+  test('does not probe or launch when host hook configuration is unavailable', async () => {
+    const processes = recorder()
+    const captured = host({ spawn: processes.spawn })
+    const result = await runTargetedValidation({ cwd, snapshotId: 'fixture', files: ['README.md'], executionContext: captured.context })
+    expect(result[0].value).toMatchObject({ status: 'failed', assurance: 'none', executedChecks: [], executionRefusal: { reason: 'unavailable' } })
+    expect(captured.policyInputs).toHaveLength(0)
+    expect(processes.calls).toHaveLength(0)
+  })
+
+  test('a hook waiting for a shared output cannot enter a replacement checkout', async () => {
+    const holderEntered = Promise.withResolvers<void>()
+    const releaseHolder = Promise.withResolvers<void>()
+    const holder = runFileChangeHooks({
+      cwd, files: ['README.md'], executionContext: host({}).context,
+      hooks: [{ command: 'holder', sharedOutputs: ['dist'] }],
+      runCommand: async () => {
+        holderEntered.resolve()
+        await releaseHolder.promise
+        return [{ type: 'json', value: { command: 'holder', exitCode: 0 } }]
+      },
+    })
+    const processes = recorder()
+    const marker = 'printf marker'
+    const markerEntered = Promise.withResolvers<void>()
+    const captured = host({ spawn: (...input) => {
+      const child = processes.spawn(...input)
+      if (input[1]?.includes(marker)) child.once('spawn', () => markerEntered.resolve())
+      return child
+    } })
+    const snapshotId = await seedSnapshot(captured)
+    await holderEntered.promise
+    const validation = runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
+      terminalShell: { executable: '/bin/bash', args: ['-c'] },
+      capturedConfiguration: { fileChangeHooks: [
+        { ...hook, sharedOutputs: ['dist/index'] }, { command: marker },
+      ] },
+    })
+    try {
+      await markerEntered.promise
+      fs.renameSync(cwd, path.join(scratch, 'old checkout'))
+      fs.mkdirSync(cwd)
+    } finally {
+      releaseHolder.resolve()
+      await holder
+    }
+    expect((await validation)[0].value).toMatchObject({
+      status: 'failed', assurance: 'none', attestedChecks: [], executionRefusal: { reason: 'stale-authority' },
+    })
+    expect(processes.calls.filter(call => call.executable !== 'git').map(call => call.argv.at(-1))).toEqual([marker])
+    expect(captured.policyInputs.some(input => input.target.adapterOptions.phase === 'after')).toBe(false)
+  })
+
+  test('does not reuse trusted manifest inference from an older snapshot', async () => {
+    const processes = createExecutionProcessRecorder({ reply: (executable, argv) => {
+      if (executable !== 'git') return {}
+      if (argv.includes('--show-toplevel')) return { stdout: `${cwd}\n` }
+      if (argv.includes('rev-parse')) return { stdout: `${'a'.repeat(40)}\n` }
+      if (argv.includes('status')) return { stdout: '?? package.json\0' }
+      return {}
+    } })
+    const validate = async (script: string) => {
+      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ packageManager: 'bun@1.4.4', scripts: { [script]: 'inert-fixture' } }))
+      const captured = host({ spawn: processes.spawn })
+      const snapshotId = await seedSnapshot(captured)
+      const result = await runTargetedValidation({
+        cwd, snapshotId, files: ['src/a.ts'], executionContext: captured.context,
+        capturedConfiguration: { autoFileChangeHooks: true, fileChangeHooks: [] },
+      })
+      expect(result[0].value).toMatchObject({ status: 'passed', attestedChecks: [{ kind: 'hook', command: `bun run '${script}'`, exitCode: 0 }] })
+      return snapshotId
+    }
+    expect(await validate('typecheck')).not.toBe(await validate('lint'))
+    expect(processes.calls.filter(call => call.executable !== 'git').map(call => call.argv.at(-1))).toEqual(["bun run 'typecheck'", "bun run 'lint'"])
+  })
+
+  test('rejects a confirmed host hook after worktree bytes change while it runs', async () => {
+    const file = path.join(cwd, 'README.md')
+    fs.writeFileSync(file, 'before\n')
+    // Report the same membership on both passes; the changed bytes must matter.
+    const git = createExecutionProcessRecorder({ reply: (_executable, argv) => {
+      if (argv.includes('status')) return { stdout: '?? README.md\0' }
+      if (argv.includes('--show-toplevel')) return { stdout: `${cwd}\n` }
+      if (argv.includes('rev-parse')) return { stdout: `${'a'.repeat(40)}\n` }
+      return {}
+    } })
+    const shell = createExecutionProcessRecorder({ autoClose: false })
+    const started = Promise.withResolvers<void>()
+    const captured = host({ spawn: (executable, argv, options) => {
+      if (executable === 'git') return git.spawn(executable, argv, options)
+      const child = shell.spawn(executable, argv, options)
+      child.once('spawn', () => started.resolve())
+      return child
+    } })
+    const snapshotId = await seedSnapshot(captured)
+    const pending = runTargetedValidation({
+      cwd, snapshotId, files: ['README.md'], artifactKinds: ['tests'], executionContext: captured.context,
+      capturedConfiguration: { fileChangeHooks: [hook] },
+    })
+    await started.promise
+    try {
+      expect(shell.calls[0].options.cwd).toBe(cwd)
+      fs.writeFileSync(file, 'after!\n')
+    } finally {
+      shell.calls[0].finish()
+    }
+    expect((await pending)[0].value).toMatchObject({
+      status: 'failed', assurance: 'none', snapshotId, summary: expect.stringContaining('worktree changed'),
+      executedChecks: [{ kind: 'hook', hookName: hook.name, command: hook.command, exitCode: 0 }], attestedChecks: [],
+    })
   })
 
   test.each(['denied', 'deadline-exhausted'] as const)('after snapshot preserves %s refusal and rejects passing hooks', async reason => {
@@ -179,7 +675,7 @@ describe('B19 targeted validation execution controls', () => {
     })
     const snapshotId = await seedSnapshot(captured)
     const output = await runTargetedValidation({
-      cwd: '/repo', snapshotId, files: ['README.md'], executionContext: captured.context,
+      cwd, snapshotId, files: ['README.md'], executionContext: captured.context,
       runHooks: async () => {
         if (reason === 'deadline-exhausted') manual.advance(200)
         return [{ type: 'json', value: [{ command: 'fixture validation', hookName: 'fixture', exitCode: 0 }] }]
@@ -492,6 +988,14 @@ describe('runTargetedValidation', () => {
         value: {
           status,
           assurance,
+          executedChecks: [
+            { kind: 'hook', hookName: 'check', command: 'check', exitCode: 0 },
+            ...(exitCode === 0 ? [{ kind: 'diagnostic-delta' }] : []),
+          ],
+          attestedChecks: exitCode === 0 ? [
+            { kind: 'hook', hookName: 'check', command: 'check', exitCode: 0 },
+            { kind: 'diagnostic-delta' },
+          ] : [],
           results: expect.arrayContaining([expect.objectContaining({
             hookName: 'diagnostic-delta',
             diagnosticStatus,

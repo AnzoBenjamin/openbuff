@@ -6,8 +6,37 @@ import type { $ToolParams } from '../../constants'
 
 const toolName = 'read_docs'
 const endsAgentStep = true
-const inputSchema = z
-  .object({
+
+// Context7 identifiers are provider-relative paths, never URLs or opaque
+// capability tokens. A ref must fit in one version path segment.
+const idSegment = '[A-Za-z0-9_][A-Za-z0-9._-]*'
+export const context7LibraryIdSchema = z
+  .string()
+  .max(256)
+  .regex(new RegExp(`^(?:/${idSegment}){1,3}$`))
+export const context7RefSchema = z
+  .string()
+  .max(128)
+  .regex(new RegExp(`^${idSegment}$`))
+
+export const context7SelectionRequestSchema = z.object({
+  libraryId: context7LibraryIdSchema.optional().describe(
+    'Exact Context7 project ID (e.g. "/vercel/next.js") or versioned ID (e.g. "/vercel/next.js/v13.5.11"). Not a URL.',
+  ),
+  ref: context7RefSchema.optional().describe(
+    'Exact Context7 reference (e.g. "v13.5.11"). Copy the literal published version, tag or ref segment, not a range or URL. Must agree with any versioned libraryId.',
+  ),
+})
+
+const context7SelectionSchema = context7SelectionRequestSchema.extend({
+  resolvedId: context7LibraryIdSchema.optional(),
+  resolvedRef: context7RefSchema.optional(),
+  candidates: z.array(z.object({ id: z.string(), branch: z.string() })).max(4).optional(),
+})
+export type Context7Selection = z.infer<typeof context7SelectionSchema>
+
+const inputSchema = context7SelectionRequestSchema
+  .extend({
     libraryTitle: z
       .string()
       .min(1, 'Library title cannot be empty')
@@ -28,7 +57,7 @@ const inputSchema = z
       ),
   })
   .describe(
-    `Fetch up-to-date documentation for libraries and frameworks using Context7 API.`,
+    `Fetch public documentation for libraries and frameworks via Context7, optionally pinned to a verified project and ref.`,
   )
 const description = `
 Purpose: Get current, accurate documentation for popular libraries, frameworks, and technologies. This tool searches Context7's database of up-to-date documentation and returns relevant content.
@@ -49,6 +78,8 @@ Use cases:
 
 The tool will search for the library and return the most relevant documentation content. If a topic is specified, it will focus the results on that specific area.
 
+For a version-specific question, always pass the exact \`ref\` or a versioned \`libraryId\`; version text in the title or topic does not pin the result. Prefer giving the known Context7 project ID with the ref. Confirm \`selection.resolvedRef\` before using returned text as version-specific evidence. A typed gap is not permission to use current docs instead.
+
 Example:
 ${$getNativeToolCallExampleString({
   toolName,
@@ -65,8 +96,10 @@ ${$getNativeToolCallExampleString({
   toolName,
   inputSchema,
   input: {
-    libraryTitle: 'MongoDB',
-    topic: 'database setup',
+    libraryTitle: 'Next.js',
+    topic: 'routing',
+    libraryId: '/vercel/next.js',
+    ref: 'v13.5.11',
   },
   endsAgentStep,
 })}
@@ -99,6 +132,9 @@ export const readDocsParams = {
             .optional(),
         })
         .optional(),
+      selection: context7SelectionSchema.optional().describe(
+        'Explicit lookup request, with the verified Context7 endpoint ID/ref only on success. Candidates on failure are leads, not evidence.',
+      ),
       errorMessage: z.string().optional(),
       status: z
         .enum([
@@ -109,6 +145,8 @@ export const readDocsParams = {
           'network_error',
           'unavailable',
           'invalid_response',
+          'invalid_selector',
+          'wrong_version',
           'not_found',
         ])
         .optional()

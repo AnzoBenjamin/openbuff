@@ -91,6 +91,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
       {line(`A Activity · J Jobs · C Sessions & inbox${unread ? ` (${unread} unread)` : ''}`)}
       {line('↑↓ Select · PgUp/PgDn Page · Enter Open · Esc Chat')}
       {onManagedWorkers && line('M Managed workers')}
+      {onRecoverSession && <text fg={theme.foreground} wrapMode="word">Attached worktree allocation is unavailable. Use a manually prepared local worktree.</text>}
       {rows.slice(offset, offset + page).map((row) => (
         <text key={row.key} onMouseDown={() => select(row)} wrapMode="none" fg={row.key === selected?.key ? theme.primary : theme.foreground}>
           {fit(`${row.key === selected?.key ? '›' : ' '} ${source[row.kind]} · ${row.status} · ${row.title}`)}

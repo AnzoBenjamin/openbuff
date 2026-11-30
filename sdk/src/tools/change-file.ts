@@ -10,6 +10,7 @@ import {
   type FileContentChange,
 } from '@codebuff/common/actions'
 import { fileExists } from '@codebuff/common/util/file'
+import { getScopedWriterMutationConstraint } from '@codebuff/common/types/writer-mutation-authority'
 import {
   getContentHash,
   getExactContentHash,
@@ -380,7 +381,9 @@ export async function changeFiles(params: {
         failedIndex: authorized.length,
         error: filesystemError(
           'outside_project',
-          'Transaction path is outside the project or blocked by policy.',
+          source.code === 'filesystem_write_scope_denied'
+            ? `${source.code}: transaction path lacks scoped writer authority or verified native custody.`
+            : 'Transaction path is outside the project or blocked by policy.',
         ),
       })
     }
@@ -400,7 +403,9 @@ export async function changeFiles(params: {
           failedIndex: authorized.length,
           error: filesystemError(
             'outside_project',
-            'Move destination is outside the project or blocked by policy.',
+            result.code === 'filesystem_write_scope_denied'
+              ? `${result.code}: move destination lacks scoped writer authority or verified native custody.`
+              : 'Move destination is outside the project or blocked by policy.',
           ),
         })
       }
@@ -1436,9 +1441,11 @@ async function commitPreparedTransactionChange(
     } else throw new Error('Conditional delete is unsupported')
   }
   if (change.action === 'move') {
-    await fs.mkdir(path.dirname(change.destination!.operationPath), {
-      recursive: true,
-    })
+    if (!getScopedWriterMutationConstraint()) {
+      await fs.mkdir(path.dirname(change.destination!.operationPath), {
+        recursive: true,
+      })
+    }
     const moved = await authority.conditionalMove(
       change.source,
       change.destination!,
@@ -1448,7 +1455,9 @@ async function commitPreparedTransactionChange(
     if (!moved.supported) throw new Error('Conditional move is unsupported')
     return moved.result.applied
   }
-  await fs.mkdir(path.dirname(change.source.operationPath), { recursive: true })
+  if (!getScopedWriterMutationConstraint()) {
+    await fs.mkdir(path.dirname(change.source.operationPath), { recursive: true })
+  }
   if (change.action === 'create') {
     try {
       const created = await authority.createExclusive(
@@ -1533,9 +1542,11 @@ async function rollbackPreparedTransactionChange(
     ) {
       return false
     }
-    await fs.mkdir(path.dirname(change.source.operationPath), {
-      recursive: true,
-    })
+    if (!getScopedWriterMutationConstraint()) {
+      await fs.mkdir(path.dirname(change.source.operationPath), {
+        recursive: true,
+      })
+    }
     const restored = await authority.createExclusive(
       change.source,
       change.beforeContent!,
@@ -1976,7 +1987,9 @@ async function applyChange(params: {
         }
         try {
           if (!exists) {
-            await fs.mkdir(path.dirname(fullPath), { recursive: true })
+            if (!getScopedWriterMutationConstraint()) {
+              await fs.mkdir(path.dirname(fullPath), { recursive: true })
+            }
             const created = await authority.createExclusive(
               commitAuthorization.path,
               newContent,

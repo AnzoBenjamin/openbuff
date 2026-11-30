@@ -20,6 +20,7 @@ export type QueuedMessage = {
   attachments: PendingAttachment[]
   agentMode: AgentMode
   compactionPlanSession?: string
+  reviewOnly?: true
 }
 
 export const createQueueProcessingOwnership = (
@@ -634,6 +635,7 @@ export const useMessageQueue = (
       attachments: PendingAttachment[],
       agentMode: AgentMode,
       compactionPlanSession?: string,
+      reviewOnly?: true,
     ) => {
       const queuedMessage: QueuedMessage = {
         id: crypto.randomUUID(),
@@ -641,6 +643,7 @@ export const useMessageQueue = (
         attachments: [...attachments],
         agentMode,
         ...(compactionPlanSession !== undefined && { compactionPlanSession }),
+        ...(reviewOnly && { reviewOnly }),
       }
       const newQueue = [...queuedMessagesRef.current, queuedMessage]
       queuedMessagesRef.current = newQueue

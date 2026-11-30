@@ -2,6 +2,7 @@ import z from 'zod/v4'
 
 import { MAX_SPAWN_BATCH_SIZE } from '../../../constants/agents'
 import { agentHandoffSchema } from '../../../types/agent-handoff'
+import { normalizeAgentIdForLookup } from '../../../util/agent-id-parsing'
 
 import { jsonObjectSchema } from '../../../types/json'
 import {
@@ -44,11 +45,19 @@ function getSpawnAgentShortName(agentType: string): string {
   return parts[parts.length - 1] ?? agentType
 }
 
-function uniqueSpawnAgentTypeValues(visibleAgentTypes: string[]): string[] {
+export function spawnAgentTypeSelectors(visibleAgentTypes: readonly string[]): string[] {
   const unique = new Set<string>()
   for (const agentType of visibleAgentTypes) {
     const shortName = getSpawnAgentShortName(agentType)
-    for (const value of [agentType, shortName, shortName.replace(/-/g, '_')]) {
+    const canonicalShortName = shortName.replaceAll('_', '-')
+    const underscoreShortName = canonicalShortName.replaceAll('-', '_')
+    const canonicalId = normalizeAgentIdForLookup(agentType)
+    // Only enumerate spelling aliases for this declared target: never drop its
+    // pin from an explicitly qualified selector or accept an arbitrary publisher.
+    const shortNameStart = canonicalId.lastIndexOf('/') + 1
+    const underscoreId = canonicalId.slice(0, shortNameStart) + underscoreShortName +
+      canonicalId.slice(shortNameStart + canonicalShortName.length)
+    for (const value of [agentType, canonicalShortName, underscoreShortName, canonicalId, underscoreId]) {
       if (value) unique.add(value)
     }
   }
@@ -252,7 +261,7 @@ function buildSpawnAgentsProviderSchema(agentTypeSchema: z.ZodTypeAny) {
 export function buildSpawnAgentsProviderInputSchema(
   visibleAgentTypes: string[],
 ) {
-  const uniqueValues = uniqueSpawnAgentTypeValues(visibleAgentTypes)
+  const uniqueValues = spawnAgentTypeSelectors(visibleAgentTypes)
   if (uniqueValues.length === 0) {
     return buildSpawnAgentsProviderSchema(
       z.string().describe(spawnAgentTypeDescription),

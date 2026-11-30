@@ -560,6 +560,8 @@ export interface FindReferencesParams {
  * Read-only git status and (optionally) diff for the current project.
  */
 export interface GitStatusParams {
+  /** Return the exact commit basis and machine-readable full worktree path membership. */
+  capture_basis?: boolean
   /** When true, also return the unified diff of uncommitted changes. */
   include_diff?: boolean
   /** When true with include_diff, returns the staged diff instead of unstaged. */
@@ -634,6 +636,11 @@ export interface Inspect3dAssetParams {
  */
 export interface GetAffectedTestsParams {
   files: string[]
+  /** Previously retrieved index reference paths, grouped by source. They are advisory and are rechecked on disk. */
+  references?: {
+    source: string
+    path: string
+  }[]
 }
 
 /**
@@ -680,6 +687,11 @@ export interface EvaluateAuditCoverageParams {
       | 'test-coverage'
       | 'api-contract'
     )[]
+    /** Copy from write_audit_findings; identifies the exact retained artifact bytes for this shard. */
+    artifact?: {
+      session_slug: string
+      content_hash: string
+    }
   }[]
   features: {
     schema_version: 1
@@ -704,6 +716,10 @@ export interface EvaluateAuditCoverageParams {
       docs: string[]
       failure_states: string[]
     }
+  }[]
+  read_proofs?: {
+    path: string
+    read_capability: string
   }[]
   out_of_scope?: {
     id: string
@@ -820,18 +836,22 @@ export interface RecordDecisionParams {
   text: string
   /** Kind of record to save. Defaults to decision. */
   kind?: 'decision' | 'fact' | 'constraint'
-  /** Required evidence: 1..32 project-relative paths without traversal or glob syntax. */
+  /** Required citations: 1..32 allowed project-relative paths. A citation is not proof of a read or verification. */
   evidenceSelectors: string[]
   /** Optional supporting excerpt, at most 1024 characters. */
   excerpt?: string
-  /** Optional observation ids this decision supersedes (1..16 ids, each 1..128 chars). Emits append-only claim.superseded events; never blocks capture. */
+  /** Optional observation IDs to request superseding (1..16 IDs, each 1..128 chars). The request is not confirmation of a change. */
   supersedes?: string[]
 }
 
 /**
- * Fetch up-to-date documentation for libraries and frameworks using Context7 API.
+ * Fetch public documentation for libraries and frameworks via Context7, optionally pinned to a verified project and ref.
  */
 export interface ReadDocsParams {
+  /** Exact Context7 project ID (e.g. "/vercel/next.js") or versioned ID (e.g. "/vercel/next.js/v13.5.11"). Not a URL. */
+  libraryId?: string
+  /** Exact Context7 reference (e.g. "v13.5.11"). Copy the literal published version, tag or ref segment, not a range or URL. Must agree with any versioned libraryId. */
+  ref?: string
   /** The library or framework name (e.g., "Next.js", "MongoDB", "React"). Use the official name as it appears in documentation if possible. Only public libraries available in Context7's database are supported, so small or private libraries may not be available. */
   libraryTitle: string
   /** Specific topic to focus on (e.g., "routing", "hooks", "authentication") */
@@ -941,6 +961,8 @@ export interface ReadOutlineParams {
 export interface ReadSubtreeParams {
   /** List of paths to directories or files. Absolute or relative to the project root; access follows the configured sandbox policy. If omitted, the entire project tree is used. */
   paths?: string[]
+  /** Opt in to canonical project-relative inventory: paths lists bounded file paths; stat classifies only the named entries without walking directories. Omit for the legacy tree/symbol rendering. */
+  mode?: 'paths' | 'stat'
   /** Maximum token budget for the subtree blob; the tree will be truncated to fit within this budget by first dropping file variables and then removing the most-nested files and directories. */
   maxTokens?: number
 }
@@ -1041,6 +1063,8 @@ export interface RunTerminalCommandParams {
   detach?: boolean
   /** The working directory to run the command in. Default is the project root. */
   cwd?: string
+  /** For SYNC commands, request a host-owned output log even when the inline output fits. Logging does not change the command or its exit code. Use only a returned, verified path. */
+  save_full_log?: boolean
   /** Wall-clock bound in seconds, including startup and approval waits. Omitted or -1 adds no local timeout unless the host explicitly configures a default or cap. Cancellation and any finite parent/run deadline always apply. */
   timeout_seconds?: number
   /** Runtime-managed background job owner; agents must omit. */

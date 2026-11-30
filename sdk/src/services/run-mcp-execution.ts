@@ -9,6 +9,7 @@ import {
   resolveMCPConfigOrigin,
 } from '@codebuff/common/mcp/client'
 import { allowedLoopbackMcpFromEnv } from '@codebuff/common/mcp/dns-pinning'
+import { externalToolAlias } from '@codebuff/common/tools/external-tool'
 import { credentialRoster } from '../host-config'
 import { ExecutionRefusalError } from './execution-launch'
 import { raceAbort } from '../tools/concurrency'
@@ -16,7 +17,7 @@ import { raceAbort } from '../tools/concurrency'
 import type { CapturedMcpConfig } from '@codebuff/common/mcp/client'
 import type { MediatedMcpRequest } from '@codebuff/common/mcp/request'
 import type { BoundResourcePort, DestinationHandle, ExecutionAdapterContext, HostAuthority, LifetimeHandle, TargetDescription } from '@codebuff/common/types/contracts/execution-context'
-import type { MCPConfig } from '@codebuff/common/types/mcp'
+import type { MCPConfig, McpToolCatalog } from '@codebuff/common/types/mcp'
 import type { CodebuffSpawn } from '@codebuff/common/types/spawn'
 import type { ExecutionScope } from '../host-execution'
 import type { HostConfigSnapshot } from '../host-config'
@@ -32,6 +33,12 @@ export function createRunMcpExecution(options: Readonly<{
   const destinations = new WeakMap<CapturedMcpConfig, DestinationHandle>()
   const resources = new WeakMap<ExecutionScope, WeakMap<CapturedMcpConfig, Map<string, BoundResourcePort>>>()
   const clients = new Set<string>()
+  const catalogs = new WeakMap<ExecutionScope, WeakMap<MCPConfig, {
+    grant: string
+    signal: AbortSignal
+    pending: Promise<McpToolCatalog>
+    current?: () => boolean
+  }>>()
   const registeredRootSignal = options.authority.signal(options.rootLifetime)
   if (!registeredRootSignal.ok) throw new ExecutionRefusalError(registeredRootSignal)
   const rootSignal = registeredRootSignal.value
@@ -61,12 +68,17 @@ export function createRunMcpExecution(options: Readonly<{
     const captured = capture(config)
     const resolved = captured.resolved
     if (resolved.type !== 'stdio') {
-      const id = await raceAbort(getCapturedMCPClient(captured, { signal: rootSignal }), signal)
-      clients.add(id)
-      if (disposed) {
-        await closeMCPClient(id)
-        throw new ExecutionRefusalError({ ok: false, reason: 'cancelled', cause: 'Run-owned MCP scope is closed' })
-      }
+      const acquiring = getCapturedMCPClient(captured, { signal: rootSignal }).then(async (id) => {
+        // A discovery deadline can release the waiter before the handshake
+        // finishes. The run still owns the connection and must close it.
+        if (disposed) {
+          await closeMCPClient(id)
+          throw new ExecutionRefusalError({ ok: false, reason: 'cancelled', cause: 'Run-owned MCP scope is closed' })
+        }
+        clients.add(id)
+        return id
+      })
+      const id = await raceAbort(acquiring, signal)
       return Object.freeze({ id, get generation() { return getMCPClientGeneration(id) },
         listToolCatalog: (catalogOptions = {}) => listMCPToolCatalog(id, { ...catalogOptions,
           signal: catalogOptions.signal ? AbortSignal.any([catalogOptions.signal, signal]) : signal }),
@@ -120,6 +132,73 @@ export function createRunMcpExecution(options: Readonly<{
     }
     return access
   }
+  /**
+   * Cache only the actor's current filtered grant. The resource lease tells us
+   * whether a notification/reconnect retired this generation; never retain a
+   * partial or cancelled result or reuse another caller's lifetime.
+   */
+  async function discover(params: {
+    config: MCPConfig
+    scope: ExecutionScope
+    context: ExecutionAdapterContext
+    ownerSignal: AbortSignal
+    serverName: string
+    reference: string
+    toolNames: string[] | null
+    mcpAliasSelectors?: string[]
+  }): Promise<McpToolCatalog> {
+    const { config, scope, context, ownerSignal, serverName, reference } = params
+    context.signal?.throwIfAborted()
+    ownerSignal.throwIfAborted()
+    rootSignal.throwIfAborted()
+    if (disposed) throw new Error('Run-owned MCP scope is closed')
+    const names = params.toolNames && new Set(params.toolNames)
+    const aliases = new Set(params.mcpAliasSelectors ?? [])
+    const grant = JSON.stringify([reference, serverName, names && [...names].sort(), [...aliases].sort()])
+    let scoped = catalogs.get(scope)
+    if (!scoped) {
+      scoped = new WeakMap()
+      catalogs.set(scope, scoped)
+    }
+    const prior = scoped.get(config)
+    if (prior?.grant === grant && prior.signal === ownerSignal && (prior.current?.() ?? true))
+      return raceAbort(prior.pending, context.signal)
+
+    const cache = scoped
+    const entry: NonNullable<typeof prior> = {
+      grant,
+      signal: ownerSignal,
+      pending: load(),
+    }
+    async function load(): Promise<McpToolCatalog> {
+      const access = await request(config, scope, context)
+      try {
+        const catalog = await access.listToolCatalog({ signal: context.signal })
+        context.signal?.throwIfAborted()
+        const generation = catalog.generation
+        entry.current = () => catalog.complete && generation !== null &&
+          !ownerSignal.aborted && access.generation === generation
+        return {
+          ...catalog,
+          origin: resolveMCPConfigOrigin(config),
+          tools: names === null ? catalog.tools : catalog.tools.filter(({ name }) => {
+            if (names.has(name)) return true
+            const identity = { kind: 'mcp' as const, serverName, toolName: name }
+            return aliases.has(externalToolAlias(identity)) || aliases.has(externalToolAlias(identity, true))
+          }),
+        }
+      } finally {
+        access.release()
+      }
+    }
+    cache.set(config, entry)
+    try {
+      return await raceAbort(entry.pending, context.signal)
+    } finally {
+      if (!entry.current?.() && cache.get(config) === entry) cache.delete(config)
+    }
+  }
+
   async function dispose(): Promise<void> {
     if (disposed) return
     disposed = true
@@ -128,5 +207,5 @@ export function createRunMcpExecution(options: Readonly<{
     const failed = results.find(result => result.status === 'rejected')
     if (failed?.status === 'rejected') throw failed.reason
   }
-  return Object.freeze({ capture, request, dispose })
+  return Object.freeze({ capture, request, discover, dispose })
 }

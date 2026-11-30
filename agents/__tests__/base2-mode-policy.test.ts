@@ -47,7 +47,7 @@ describe('base2 mode policy coverage', () => {
     }
   })
 
-  test('disclosure controls are mode-neutral and plan artifacts remain PLAN-only', () => {
+  test('disclosure is mode-neutral; Execute Plan receives bookkeeping only', () => {
     for (const isFast of [false, true]) {
       for (const planOnly of [false, true]) {
         for (const executePlan of [false, true]) {
@@ -56,7 +56,7 @@ describe('base2 mode policy coverage', () => {
             expect(modeAllowsTool('tool_load', gates)).toBe(true)
             expect(modeAllowsTool('tool_search', gates)).toBe(true)
             expect(modeAllowsTool('create_plan', gates)).toBe(planOnly)
-            expect(modeAllowsTool('update_plan_status', gates)).toBe(planOnly)
+            expect(modeAllowsTool('update_plan_status', gates)).toBe(planOnly || executePlan)
           }
         }
       }

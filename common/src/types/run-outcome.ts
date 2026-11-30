@@ -33,6 +33,18 @@ export const taskAcceptanceSchema = z
   })
   .strict()
 
+/** Independent evidence for a settled Base2 change gate, not a generic task verdict. */
+export const base2GateVerificationSchema = z.object({
+  version: z.literal(1),
+  runId: z.string().min(1),
+  validation: z.enum(['passed', 'reused', 'skipped', 'unavailable']),
+  review: z.enum(['passed', 'reused', 'skipped', 'waived']),
+  workRemaining: z.boolean(),
+  snapshotFingerprint: z.string().regex(/^v3:[a-f0-9]{64}$/),
+}).strict()
+
+export type Base2GateVerification = z.infer<typeof base2GateVerificationSchema>
+
 /** Compact, immutable evidence of an individual tool attempt. */
 export const actionOutcomeSchema = z
   .object({

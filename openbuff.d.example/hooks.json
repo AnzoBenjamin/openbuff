@@ -1,4 +1,6 @@
 {
+  "_comment_validation": "These commands target the Openbuff monorepo. Review before trusting the project. typecheck-* only checks types; test-agents-unit runs the agents unit suite, not E2E. No matching hook means no validation evidence.",
+  "autoFileChangeHooks": false,
   "fileChangeHooks": [
     {
       "name": "typecheck-common",
@@ -25,7 +27,7 @@
       "timeoutSeconds": 180
     },
     {
-      "name": "test-agents",
+      "name": "test-agents-unit",
       "command": "cd agents && bun run test",
       "filePattern": "agents/**/*.ts",
       "timeoutSeconds": 300

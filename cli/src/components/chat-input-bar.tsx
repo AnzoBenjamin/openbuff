@@ -39,6 +39,7 @@ interface ChatInputBarProps {
   agentMode: AgentMode
   toggleAgentMode: () => void
   setAgentMode: (mode: AgentMode) => void
+  hideAgentModeToggle?: boolean
   onAgentModeMenuOpenChange?: (open: boolean) => void
 
   // Suggestion menus
@@ -137,6 +138,7 @@ export const ChatInputBar = ({
   agentMode,
   toggleAgentMode,
   setAgentMode,
+  hideAgentModeToggle,
   onAgentModeMenuOpenChange,
   hasSlashSuggestions,
   hasMentionSuggestions,
@@ -509,7 +511,7 @@ export const ChatInputBar = ({
                 cursorPosition={cursorPosition}
               />
             </box>
-            {modeConfig.showAgentModeToggle && !isNarrowWidth && (
+            {!hideAgentModeToggle && modeConfig.showAgentModeToggle && !isNarrowWidth && (
               <box
                 style={{
                   flexShrink: 0,

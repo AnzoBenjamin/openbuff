@@ -15,6 +15,12 @@ export const auditCoverageDomains = [
 ] as const
 
 export const auditCoverageDomainSchema = z.enum(auditCoverageDomains)
+
+/** Inventory and coverage group repository paths by their first directory. */
+export function auditSubsystemId(file: string): string {
+  const slash = file.indexOf('/')
+  return slash === -1 ? '.' : file.slice(0, slash)
+}
 export const capabilityMaturitySchema = z.enum([
   'unknown',
   'absent',
@@ -31,6 +37,30 @@ export const featureCompletenessStatusSchema = z.enum([
   'unknown',
 ])
 
+export const auditReadProofSchema = z
+  .object({
+    path: z.string().min(1).max(4096),
+    read_capability: z.string().min(1).max(1024),
+  })
+  .strict()
+
+export type AuditReadProof = z.infer<typeof auditReadProofSchema>
+
+export const auditArtifactCustodySchema = z
+  .object({
+    session_slug: z
+      .string()
+      .min(1)
+      .max(100)
+      .regex(/^[A-Za-z0-9._-]+$/)
+      .refine((value) => value !== '.' && value !== '..'),
+    content_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  })
+  .strict()
+  .describe(
+    'Copy from write_audit_findings; identifies the exact retained artifact bytes for this shard.',
+  )
+
 function normalizeAuditCoverageInput(value: unknown): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value
   const record = value as Record<string, unknown>
@@ -44,11 +74,15 @@ function normalizeAuditCoverageInput(value: unknown): unknown {
         }
         const item = receipt as Record<string, unknown>
         return {
-          schema_version: item.schema_version ?? item.schemaVersion ?? 1,
+          schema_version:
+            item.schema_version ??
+            item.schemaVersion ??
+            (item.artifact === undefined ? 1 : undefined),
           snapshot_id: item.snapshot_id ?? item.snapshotId,
           shard_id: item.shard_id ?? item.shardId,
           subsystem_ids: item.subsystem_ids ?? item.subsystemIds,
           files: item.files,
+          artifact: item.artifact,
           domains: Array.isArray(item.domains)
             ? item.domains.map((domain) =>
                 domain === 'api-abi' ? 'api-contract' : domain,
@@ -89,11 +123,23 @@ function normalizeAuditCoverageInput(value: unknown): unknown {
         }
       })
     : rawFeatures
+  const rawReadProofs = record.read_proofs ?? record.readProofs
   return {
     ...record,
     snapshot_id: snapshotId,
     structural_receipts: structuralReceipts,
     features,
+    read_proofs: Array.isArray(rawReadProofs)
+      ? rawReadProofs.map((proof) => {
+          if (!proof || typeof proof !== 'object' || Array.isArray(proof))
+            return proof
+          const { readCapability, ...item } = proof as Record<string, unknown>
+          return {
+            ...item,
+            read_capability: item.read_capability ?? readCapability,
+          }
+        })
+      : rawReadProofs,
     out_of_scope: record.out_of_scope ?? record.outOfScope,
   }
 }
@@ -111,7 +157,7 @@ export const inspectFeatureCompletenessParams = {
   toolName: 'inspect_feature_completeness',
   endsAgentStep: true,
   description:
-    'Evaluates one claimed feature across entrypoints, implementation, consumers, tests, docs, and failure-state evidence against an exact structural snapshot. Returns coverageReceipt for direct use with evaluate_audit_coverage; it remains heuristic until the cited files are verified with exact reads.',
+    'Evaluates one claimed feature across entrypoints, implementation, consumers, tests, docs, and failure-state evidence against an exact structural snapshot. Returns a heuristic coverageReceipt for evaluate_audit_coverage. Whole-file read_files capabilities can substantiate its cited paths there.',
   inputSchema: z.object({
     feature: z.string().min(1),
     snapshot_id: z.string().min(1),
@@ -124,7 +170,7 @@ export const evaluateAuditCoverageParams = {
   toolName: 'evaluate_audit_coverage',
   endsAgentStep: true,
   description:
-    'Checks source inspection coverage against a freshly attested snapshot. Every nested receipt carries its own snapshot id. Verified file reads can complete inspection while capability maturity stays unknown, absent, partial or unwired. complete and inspectionComplete describe inspection; readinessComplete requires separate runtime evidence and remains false here.',
+    'Checks source inspection coverage against a freshly attested snapshot. Copy structuralReceipt from write_audit_findings including artifact custody; legacy geometry without custody cannot prove coverage. Copy coverageReceipt from inspect_feature_completeness. Every nested receipt carries its own snapshot id. Provide read_proofs with the exact project-relative path and opaque editAnchor.readCapability copied from each successful whole-file read_files result in this run. Evidence labels alone do not verify reads. Complete means source inspection, not runtime readiness.',
   inputSchema: z.preprocess(
     normalizeAuditCoverageInput,
     z.object({
@@ -138,6 +184,7 @@ export const evaluateAuditCoverageParams = {
             subsystem_ids: z.array(z.string().min(1)).min(1),
             files: z.array(z.string().min(1)).min(1),
             domains: z.array(auditCoverageDomainSchema).min(1),
+            artifact: auditArtifactCustodySchema.optional(),
           })
           .strict(),
       ),
@@ -166,6 +213,7 @@ export const evaluateAuditCoverageParams = {
             .strict(),
         )
         .min(1),
+      read_proofs: z.array(auditReadProofSchema).max(256).optional(),
       out_of_scope: z
         .array(z.object({ id: z.string(), reason: z.string().min(1) }))
         .optional(),

@@ -74,6 +74,66 @@ describe('B13 original result provenance and bounded byte recall', () => {
     expect(match.snippet).toBe(text)
   })
 
+  it('uses edited-branch retained sources for both search backends without reading the host', async () => {
+    const state = { ...stateFor('retained-before-edit'), contextArchiveHydration: 'in-memory-only' as const }
+    const text = 'A🙂€B branch fact --'
+    archivePreCompaction(state, [
+      { role: 'assistant', content: [{ type: 'text', text }] },
+    ], 'semantic_compaction', 0)
+    state.runId = 'edited-branch'
+    let hostProbes = 0
+    const call = async (input: Parameters<typeof handleRecallContext>[0]['toolCall']['input']) => {
+      const { output } = await handleRecallContext({
+        agentState: state, previousToolCallFinished: Promise.resolve(),
+        toolCall: { toolCallId: 'fixture', toolName: 'recall_context', input },
+        executionIdentity: { runId: state.runId, rootRunId: state.runId, agentId: 'agent', actionId: 'id', attemptId: 'attempt', basisId: 'basis', basis: { inputHash: 'fixture' } },
+        userInputId: 'turn',
+        searchContextArchive: async () => { hostProbes++; throw new Error('host search must not run') },
+        readContextArchiveBodyPage: async () => { hostProbes++; throw new Error('host read must not run') },
+      })
+      const value = output[0].value
+      if (!('matches' in value)) throw new Error(value.errorMessage)
+      return value
+    }
+    for (const [query, indexState] of [['branch fact', 'indexed'], ['--', 'fallback']] as const) {
+      const searched = await call({ query })
+      expect(searched).toHaveProperty('indexState', indexState)
+      const [hit] = searched.matches
+      expect(hit).toMatchObject({ message: { role: 'assistant' }, runId: 'retained-before-edit',
+        provenance: { kind: 'excerpt', sourceRunId: 'retained-before-edit' } })
+      expect(hit.toolCallId).toBeUndefined()
+      expect(hit.page).toBeUndefined()
+      const selector = {
+        message: hit.message!,
+        sourceRunId: hit.provenance!.sourceRunId,
+        expectedSha256: hit.body!.sha256,
+      }
+      const first = (await call({ ...selector, maxBytes: 5 })).matches[0]
+      expect(first).toMatchObject({ snippet: 'A🙂', page: { nextOffset: 5 } })
+      const next = (await call({ ...selector, offsetBytes: first.page!.nextOffset! })).matches[0]
+      expect(first.snippet + next.snippet).toBe(text)
+      expect(await call({ ...selector, sourceRunId: state.runId })).toMatchObject({ status: 'missing', matches: [] })
+    }
+    expect(hostProbes).toBe(0)
+  })
+
+  it('does not retrieve another run’s legacy tool text through the snapshot owner', () => {
+    const state = stateFor('snapshot-owner')
+    const archive = [{
+      runId: state.runId,
+      archivedAt: 100,
+      action: 'semantic_compaction' as const,
+      keepRecentSteps: 0,
+      messages: [result('shared', 'FOREIGN LEGACY TEXT')],
+      provenance: [{ kind: 'unknown' as const, step: 9, sourceRunId: 'retained-source', toolCallId: 'shared' }],
+    }]
+    expect(recallFromArchiveByToolCallId(archive, 'shared', { sourceRunId: state.runId }).matches).toEqual([])
+    expect(recallFromArchiveByToolCallId(archive, 'shared', { sourceRunId: 'retained-source' })).toMatchObject({
+      status: 'degraded',
+      matches: [{ snippet: 'FOREIGN LEGACY TEXT', step: 9, runId: 'retained-source', provenance: { kind: 'unknown', sourceRunId: 'retained-source' } }],
+    })
+  })
+
   it('a later real eviction pointer cannot shadow the original 32 KiB body', () => {
     const text = `RESULT-000\n${'x'.repeat(32_748)}\nTAIL-000`
     expect(Buffer.byteLength(text)).toBe(32_768)

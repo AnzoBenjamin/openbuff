@@ -9,10 +9,18 @@ import { toToolCallStreamChunkPayload } from '@codebuff/common/types/contracts/l
 import { processStreamWithTools } from '../tool-stream-parser'
 import { DEFAULT_INCLUDE_REASONING_IN_MESSAGE_HISTORY } from '../constants'
 import {
+  getModelSpawnCatalog,
+  getPublishedDirectSpawnTarget,
+  isPatchCompatibilityAlias,
+  resolveModelSpawnCatalog,
+  spawnSelectorOmissionDiagnostic,
+} from '../templates/prompts'
+import {
   executeCustomToolCall,
   executeToolCall,
-  tryTransformAgentToolCall,
+  wrapDirectAgentToolInput,
 } from './tool-executor'
+import { getAdvertisedExternalToolDefinitions } from './prompts'
 import { remintConfirmedPostEditAnchors } from '../util/read-authorization'
 import { withSystemTags } from '../util/messages'
 import { resolveProjectPath } from '@codebuff/common/util/project-path-containment'
@@ -123,6 +131,15 @@ export async function processStream(
     }
     sendResponseChunk(chunk)
   }
+  const publishedSpawnCatalog = getModelSpawnCatalog(params.tools)
+  const advertisedExternalTools = getAdvertisedExternalToolDefinitions(params.tools)
+  let fallbackSpawnCatalog: ReturnType<typeof resolveModelSpawnCatalog> | undefined
+  const getSpawnCatalog = () => publishedSpawnCatalog ?? (fallbackSpawnCatalog ??= resolveModelSpawnCatalog({
+    ...params,
+    spawnableAgents: agentTemplate.spawnableAgents,
+    spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+    agentTemplates: params.localAgentTemplates,
+  }))
   const fullResponseChunks: string[] = [fullResponse]
   const includeReasoningInMessageHistory =
     agentTemplate.includeReasoningInMessageHistory ??
@@ -391,8 +408,7 @@ export async function processStream(
         // Keep a runtime alias so existing callers still succeed with a deprecation warning
         // and migration guidance instead of a type-only success / runtime failure.
         // See `common/src/tools/params/tool/write-file.ts` for the migration guide.
-        const isApplyPatchAlias =
-          toolName === 'apply_patch' || toolName === 'apply_smart_patch'
+        const isApplyPatchAlias = isPatchCompatibilityAlias(toolName)
         let effectiveToolName = toolName
         let effectiveInput: Record<string, unknown> = input as Record<
           string,
@@ -615,14 +631,33 @@ export async function processStream(
         const isNativeTool =
           toolNames.includes(effectiveToolName as ToolName) || isApplyPatchAlias
 
-        // Check if this is an agent tool call that should be transformed to spawn_agents
-        const transformed = !isNativeTool
-          ? tryTransformAgentToolCall({
-              toolName: effectiveToolName,
-              input: effectiveInput,
-              spawnableAgents: agentTemplate.spawnableAgents,
-            })
-          : null
+        // Both native and legacy XML calls use the exact published alias.
+        // An unknown name is never interpreted as a generic spawn selector.
+        const externalName = Object.hasOwn(advertisedExternalTools ?? {}, effectiveToolName)
+        const catalog = effectiveToolName === 'spawn_agents'
+          ? await getSpawnCatalog()
+          : publishedSpawnCatalog
+        // Only the bound catalog identifies the child behind a direct schema.
+        // An unbound name alone cannot prove which target was published.
+        const directTarget = !isNativeTool && !externalName
+          ? getPublishedDirectSpawnTarget(params.tools, publishedSpawnCatalog, effectiveToolName)
+          : undefined
+        const omission = !isNativeTool && !externalName && !directTarget
+          ? catalog?.omittedSelectors.get(effectiveToolName)
+          : undefined
+        if (omission) {
+          const { errorCode, errorMessage } = spawnSelectorOmissionDiagnostic(omission)
+          responseHandler({ type: 'error', message: `Spawn alias \`${effectiveToolName}\` was omitted (${omission}): ${errorMessage}`, errorCode } as PrintModeEvent)
+          return
+        }
+        const transformed = directTarget ? wrapDirectAgentToolInput({
+          agentType: directTarget.agentType,
+          input: effectiveInput,
+        }) : null
+        if (directTarget && !transformed) {
+          responseHandler({ type: 'error', message: `Invalid parameters for ${effectiveToolName}: expected a complete object.`, invalidArgumentsValidation: true } as InvalidArgumentsValidationError)
+          return
+        }
 
         // Determine if this is a read-only tool. Read-only tools only mutate
         // idempotent bookkeeping in fileProcessingState (read auth grants,
@@ -720,6 +755,8 @@ export async function processStream(
               : (effectiveToolName as ToolName),
             input: transformed ? transformed.input : effectiveInput,
             fromHandleSteps: false,
+            modelSpawnCatalog: catalog,
+            directSpawnToolName: transformed ? effectiveToolName : undefined,
 
             fileProcessingState,
             fullResponse: fullResponseChunks.join(''),
@@ -809,7 +846,7 @@ export async function processStream(
   // === STREAM PROCESSING ===
   const streamWithTags = processStreamWithTools({
     ...params,
-    processors: Object.fromEntries([
+    processors: Object.assign(Object.create(null), Object.fromEntries([
       ...toolNames.map((name) => [
         name,
         createToolExecutionCallback(name, false),
@@ -818,7 +855,7 @@ export async function processStream(
         name,
         createToolExecutionCallback(name, false),
       ]),
-    ]),
+    ])),
     defaultProcessor: (name: string) =>
       createToolExecutionCallback(name, false),
     onParserError: (error) => {
@@ -878,12 +915,12 @@ export async function processStream(
       return onResponseChunk(chunk)
     },
     // Execute XML-parsed tool calls immediately during streaming
-    executeXmlToolCall: async ({ toolName, input }) => {
+    executeXmlToolCall: async ({ toolName, toolCallId, input }) => {
       if (signal.aborted) {
         return
       }
       const callback = createToolExecutionCallback(toolName, true)
-      await callback.onTagEnd(toolName, input as Record<string, string>)
+      await callback.onTagEnd(toolName, input as Record<string, string>, { toolCallId })
     },
   })
 

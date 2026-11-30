@@ -14,6 +14,10 @@ on:
 permissions:
   contents: read
 
+env:
+  CODEBUFF_GITHUB_ACTIONS: 'true'
+  NEXT_PUBLIC_CB_ENVIRONMENT: test
+
 # Define reusable job template
 jobs:
   # Build and check
@@ -47,42 +51,6 @@ jobs:
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Set environment variables
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CANOPYWAVE_API_KEY: ${{ secrets.CANOPYWAVE_API_KEY }}
-          CODEBUFF_GITHUB_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
-          CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
-          GRAVITY_API_KEY: ${{ secrets.GRAVITY_API_KEY }}
-          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
-          LINKUP_API_KEY: ${{ secrets.LINKUP_API_KEY }}
-          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
-          NEXT_PUBLIC_CODEBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_CODEBUFF_APP_URL }}
-          NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID: ${{ secrets.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID }}
-          NEXT_PUBLIC_OPENBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_OPENBUFF_APP_URL }}
-          NEXT_PUBLIC_POSTHOG_API_KEY: ${{ secrets.NEXT_PUBLIC_POSTHOG_API_KEY }}
-          NEXT_PUBLIC_POSTHOG_HOST_URL: ${{ secrets.NEXT_PUBLIC_POSTHOG_HOST_URL }}
-          NEXT_PUBLIC_SUPPORT_EMAIL: ${{ secrets.NEXT_PUBLIC_SUPPORT_EMAIL }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPEN_ROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-        run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts)
-          # Export each required var from its named step env entry above.
-          # generate-ci-env.ts prints a JSON array, so parse it before looping.
-          for name in $(printf '%s' "$VAR_NAMES" | jq -r '.[]'); do
-            value="${!name:-}"
-            if [ -n "$value" ]; then
-              echo "$name=$value" >> $GITHUB_ENV
-            fi
-          done
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_CB_ENVIRONMENT=test" >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_TOKEN=$CODEBUFF_GITHUB_TOKEN" >> $GITHUB_ENV
 
       - name: Check generated tool definitions are current
         run: |
@@ -218,46 +186,9 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Set environment variables
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CANOPYWAVE_API_KEY: ${{ secrets.CANOPYWAVE_API_KEY }}
-          CODEBUFF_GITHUB_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
-          CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
-          GRAVITY_API_KEY: ${{ secrets.GRAVITY_API_KEY }}
-          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
-          LINKUP_API_KEY: ${{ secrets.LINKUP_API_KEY }}
-          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
-          NEXT_PUBLIC_CODEBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_CODEBUFF_APP_URL }}
-          NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID: ${{ secrets.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID }}
-          NEXT_PUBLIC_OPENBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_OPENBUFF_APP_URL }}
-          NEXT_PUBLIC_POSTHOG_API_KEY: ${{ secrets.NEXT_PUBLIC_POSTHOG_API_KEY }}
-          NEXT_PUBLIC_POSTHOG_HOST_URL: ${{ secrets.NEXT_PUBLIC_POSTHOG_HOST_URL }}
-          NEXT_PUBLIC_SUPPORT_EMAIL: ${{ secrets.NEXT_PUBLIC_SUPPORT_EMAIL }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPEN_ROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-        run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts)
-          # Export each required var from its named step env entry above.
-          # generate-ci-env.ts prints a JSON array, so parse it before looping.
-          for name in $(printf '%s' "$VAR_NAMES" | jq -r '.[]'); do
-            value="${!name:-}"
-            if [ -n "$value" ]; then
-              echo "$name=$value" >> $GITHUB_ENV
-            fi
-          done
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_CB_ENVIRONMENT=test" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_INFISICAL_UP=true" >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_TOKEN=$CODEBUFF_GITHUB_TOKEN" >> $GITHUB_ENV
-
       # The SDK memory-management suite also launches the CLI source entry.
-      - name: Build SDK dist for CLI imports and code-map grammar coverage
-        if: matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'packages/code-map'
+      - name: Build SDK dist for CLI, agents and packaged code-map grammars
+        if: matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'agents' || matrix.package == 'packages/code-map'
         run: cd sdk && bun run build
 
       - name: Use packaged grammars for code-map tests
@@ -267,6 +198,16 @@ jobs:
       - name: Prebuild CLI agents
         if: matrix.package == 'cli' || matrix.package == 'sdk'
         run: cd cli && bun run prebuild:agents
+
+      - name: Run shipped Base2 lifecycle with no egress
+        if: matrix.package == 'sdk'
+        run: |
+          command -v ip
+          if ! command -v bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bash scripts/run-offline-base2.sh
 
       - id: tests
         name: Run ${{ matrix.package }} tests
@@ -287,31 +228,8 @@ jobs:
             annotations="$RUNNER_TEMP/unit-test-annotations"
             : > "$annotations" || exit 1
             (
-              cd ${{ matrix.package }} || exit 1
-              if [ "${{ matrix.package }}" = ".agents" ] || [ "${{ matrix.package }}" = "agents" ] || [ "${{ matrix.package }}" = "cli" ]; then
-                bun run test
-              else
-                # Run all non-integration tests in a single bun test invocation
-                # This avoids xargs exit code issues with orphaned child processes
-                # M1-T6: search the whole package (not just src/) so packages
-                # whose tests live in __tests__/ (e.g. scripts) actually run.
-                # 2026-10-03b: include '*.test.tsx' too — the OpenTUI render
-                # tests (36 files, 463 tests) were previously invisible to CI;
-                # the full tsx suite passes under the pinned bun 1.4.4.
-                TEST_FILES=$(find . \( -path ./node_modules -o -path ./.git -o -path ./dist \) -prune -o -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) ! -name '*.integration.test.ts' -print 2>/dev/null | sort | tr '\n' ' ')
-                if [ -n "$TEST_FILES" ]; then
-                  # --isolate: per-file test isolation prevents cross-file
-                  # mock.module / module-state leakage (e.g. indexer's
-                  # p8-degraded-delta mock leaking into p8-lite).
-                  bun test --isolate $TEST_FILES
-                else
-                  # M4-T3: an empty glob is a truth failure, not a pass. A
-                  # missing/pruned test directory must fail the job instead of
-                  # reporting a vacuous green suite.
-                  echo "No tests found in ${{ matrix.package }} (expected '*.test.ts'/'*.test.tsx' files; find glob or checkout is broken)" >&2
-                  exit 1
-                fi
-              fi
+              cd '${{ matrix.package }}' || exit 1
+              OPENBUFF_TEST_RECEIPT="$RUNNER_TEMP/test-receipt.json" bun --no-env-file --no-install run test
             ) 2>&1 | awk -v annotations="$annotations" '
               /^::error( |::)/ { print >> annotations; fflush(annotations); next }
               { print; fflush() }
@@ -345,7 +263,8 @@ jobs:
           fi
           UPDATED=$(LEDGER="$LEDGER" SUITE="$SUITE" ATTEMPTS="${{ steps.tests.outputs.total_attempts }}" bun -e '
             const ledger = JSON.parse(process.env.LEDGER);
-            ledger[process.env.SUITE] = Number(process.env.ATTEMPTS) || 1;
+            const raw = process.env.ATTEMPTS;
+            ledger[process.env.SUITE] = raw ? Number(raw) : null;
             console.log(JSON.stringify(ledger, null, 2) + "\n");
           ')
           printf '%s\n' "$UPDATED" > scripts/flake-ledger.json
@@ -356,7 +275,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flake-ledger-${{ env.FLAKE_SUITE }}
-          path: scripts/flake-ledger.json
+          path: |
+            scripts/flake-ledger.json
+            ${{ runner.temp }}/test-receipt.json
           if-no-files-found: error
 
       # - name: Open interactive debug shell
@@ -370,7 +291,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [cli, common, packages/agent-runtime, sdk]
+        package: [cli, sdk]
     name: test-integration-${{ matrix.package }}
     runs-on: ubuntu-26.04
     steps:
@@ -402,44 +323,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Set environment variables
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CANOPYWAVE_API_KEY: ${{ secrets.CANOPYWAVE_API_KEY }}
-          CODEBUFF_GITHUB_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
-          CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
-          GRAVITY_API_KEY: ${{ secrets.GRAVITY_API_KEY }}
-          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
-          LINKUP_API_KEY: ${{ secrets.LINKUP_API_KEY }}
-          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
-          NEXT_PUBLIC_CODEBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_CODEBUFF_APP_URL }}
-          NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID: ${{ secrets.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID }}
-          NEXT_PUBLIC_OPENBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_OPENBUFF_APP_URL }}
-          NEXT_PUBLIC_POSTHOG_API_KEY: ${{ secrets.NEXT_PUBLIC_POSTHOG_API_KEY }}
-          NEXT_PUBLIC_POSTHOG_HOST_URL: ${{ secrets.NEXT_PUBLIC_POSTHOG_HOST_URL }}
-          NEXT_PUBLIC_SUPPORT_EMAIL: ${{ secrets.NEXT_PUBLIC_SUPPORT_EMAIL }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPEN_ROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-        run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts)
-          # Export each required var from its named step env entry above.
-          # generate-ci-env.ts prints a JSON array, so parse it before looping.
-          for name in $(printf '%s' "$VAR_NAMES" | jq -r '.[]'); do
-            value="${!name:-}"
-            if [ -n "$value" ]; then
-              echo "$name=$value" >> $GITHUB_ENV
-            fi
-          done
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_CB_ENVIRONMENT=test" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_INFISICAL_UP=true" >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_TOKEN=$CODEBUFF_GITHUB_TOKEN" >> $GITHUB_ENV
-
-      - name: Build sdk dist (cli tests import @openbuff/sdk through the ESM import condition)
+      - name: Build SDK dist for CLI integration tests
         if: matrix.package == 'cli'
         run: cd sdk && bun run build
 
@@ -447,18 +331,34 @@ jobs:
         if: matrix.package == 'cli'
         run: cd cli && bun run prebuild:agents
 
-      - name: Run ${{ matrix.package }} integration tests
+      - name: Identify required Linux tmux capability on the runner image
+        if: matrix.package == 'cli'
+        run: tmux -V || { echo '::error::CLI integration requires tmux on the ubuntu-26.04 runner'; exit 1; }
+
+      - id: integration
+        name: Run ${{ matrix.package }} integration tests
         uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         with:
           timeout_minutes: 15
           max_attempts: 3
           command: |
-            cd ${{ matrix.package }}
-            TEST_FILES=$(find . \( -path ./node_modules -o -path ./.git -o -path ./dist \) -prune -o -type f -name '*.integration.test.ts' -print 2>/dev/null | sort | tr '\n' ' ')
-            if [ -n "$TEST_FILES" ]; then
-              bun test --timeout=60000 $TEST_FILES
-            else
-              echo "No integration tests found in ${{ matrix.package }}"
-            fi
+            cd '${{ matrix.package }}' || exit 1
+            OPENBUFF_TEST_RECEIPT="$RUNNER_TEMP/test-receipt.json" bun --no-env-file --no-install run test:integration
+
+      - name: Record integration attempts
+        if: always()
+        env:
+          ATTEMPTS: ${{ steps.integration.outputs.total_attempts }}
+        run: |
+          bun -e 'const attempts = process.env.ATTEMPTS ? Number(process.env.ATTEMPTS) : null;
+          console.log(JSON.stringify({attempts, retries: attempts === null ? null : attempts - 1}))' > "$RUNNER_TEMP/test-attempts.json"
+
+      - name: Upload integration test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-evidence-${{ matrix.package }}
+          path: ${{ runner.temp }}/test-*.json
+          if-no-files-found: error
 
   # E2E tests for web intentionally omitted for now.

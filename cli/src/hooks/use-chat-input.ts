@@ -20,6 +20,7 @@ interface UseChatInputOptions {
   ) => void | Promise<unknown>
   isCompactHeight: boolean
   isNarrowWidth: boolean
+  hideAgentModeToggle?: boolean
   /**
    * Columns the active mode's label/icon box occupies in front of the input
    * text. The input row renders that box as a flex sibling of the text, so the
@@ -64,12 +65,13 @@ export const useChatInput = ({
   onSubmitPrompt,
   isCompactHeight,
   isNarrowWidth,
+  hideAgentModeToggle,
   modeWidthAdjustment,
 }: UseChatInputOptions) => {
   const hasAutoSubmittedRef = useRef(false)
   const inputMode = useChatStore((state) => state.inputMode)
 
-  const estimatedToggleWidth = estimatedAgentModeToggleWidth(
+  const estimatedToggleWidth = hideAgentModeToggle ? 0 : estimatedAgentModeToggleWidth(
     inputMode,
     agentMode,
     isCompactHeight,

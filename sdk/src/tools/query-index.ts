@@ -1,0 +1,441 @@
+import { lstat, realpath } from 'node:fs/promises'
+import path from 'node:path'
+
+import { getPackagedCliAssetDir } from '@codebuff/code-map/utils'
+import {
+  getHostReadProjectRoot,
+  isProjectOnlyReadPolicy,
+} from '@codebuff/common/util/project-path-containment'
+import { IndexManager } from '@codebuff/indexer'
+import { statProjectFiles } from '@codebuff/indexer/file-walker'
+import { sanitizeIndexCacheDir } from '@codebuff/indexer/index-store'
+
+import { getSystemProcessEnv } from '../env'
+
+import type { ClientToolCall } from '@codebuff/common/tools/list'
+import type { NativeToolResultErrorOutputV1 } from '@codebuff/common/tools/results/filesystem'
+import type { HostReadPolicy } from '@codebuff/common/util/project-path-containment'
+import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
+import type {
+  IndexingConfig,
+  IndexStatus,
+  QueryIndexResult,
+} from '@codebuff/indexer'
+
+/** Transport can narrow this tool to its admitted cwd, never select a wider root. */
+export const queryIndexWorkspace = Symbol('openbuff.queryIndexWorkspace')
+
+export type NativeQueryIndexBinding = Readonly<{
+  config: IndexingConfig
+  customView: boolean
+  workspace?: string
+}>
+
+type QueryInput = ClientToolCall<'query_index'>['input']
+const WAIT_MS = 2_000
+const MAX_RELATED = 5
+const MAX_PATH = 1_024
+const MAX_RESULTS_BYTES = 32_000
+const FALLBACK =
+  'Use read_files, glob, or list_directory in the admitted workspace instead.'
+
+type NativeStatus = Pick<
+  IndexStatus,
+  | 'state'
+  | 'ready'
+  | 'stale'
+  | 'refreshing'
+  | 'semantic'
+  | 'totalIndexed'
+  | 'indexAge'
+>
+const disabledStatus: NativeStatus = {
+  state: 'disabled',
+  ready: false,
+  stale: false,
+  refreshing: false,
+  semantic: 'disabled',
+  totalIndexed: 0,
+  indexAge: 0,
+}
+
+function failed(
+  callId: string,
+  message: string,
+  code: 'unsupported' | 'invalid_request' | 'io_error' = 'unsupported',
+): NativeToolResultErrorOutputV1 {
+  return [
+    {
+      type: 'json',
+      value: {
+        kind: 'native_tool_result_error',
+        version: 1,
+        toolName: 'query_index',
+        lifecycle: {
+          kind: 'tool_lifecycle',
+          version: 1,
+          callId,
+          sequence: 0,
+          state: 'failed',
+        },
+        error: {
+          code,
+          retryable: code === 'io_error',
+          message: `query_index_unavailable: ${message} ${FALLBACK}`,
+        },
+        issueCount: 0,
+      },
+    },
+  ]
+}
+
+async function directoryIdentity(root: string): Promise<string | undefined> {
+  const info = await lstat(root, { bigint: true })
+  return info.isDirectory() ? `${info.dev}:${info.ino}` : undefined
+}
+
+async function lstatIfPresent(file: string) {
+  try {
+    return await lstat(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+/** The durable index writes repository identity files. Do not follow a
+ * worktree gitdir, commondir or identity-file link outside this authority. */
+async function hasLocalGitMetadata(root: string): Promise<boolean> {
+  const git = path.join(root, '.git')
+  const entry = await lstatIfPresent(git)
+  if (!entry) return true
+  if (
+    !entry.isDirectory() ||
+    (await lstatIfPresent(path.join(git, 'commondir')))
+  )
+    return false
+  for (const name of ['openbuff-repository-id', 'openbuff-worktree-id']) {
+    const identity = await lstatIfPresent(path.join(git, name))
+    if (identity && (!identity.isFile() || identity.nlink !== 1)) return false
+  }
+  return true
+}
+
+function isQueryablePath(value: string): boolean {
+  return (
+    value.length <= MAX_PATH &&
+    !/[:\\\0]/.test(value) &&
+    value
+      .split('/')
+      .every((part) => part !== '' && part !== '.' && part !== '..')
+  )
+}
+
+/** The in-process index is lexical only. Never attach/reuse an embedder and
+ * never start the old compiled CLI's automatic grammar repair download. */
+export async function runNativeQueryIndex({
+  callId,
+  input,
+  cwd,
+  readPolicy,
+  binding,
+  signal,
+}: {
+  callId: string
+  input: QueryInput
+  cwd?: string
+  readPolicy?: HostReadPolicy
+  binding?: NativeQueryIndexBinding
+  signal?: AbortSignal
+}): Promise<ToolResultOutput[]> {
+  signal?.throwIfAborted()
+  if (!binding || !cwd || !readPolicy || isProjectOnlyReadPolicy(readPolicy)) {
+    return failed(callId, 'No supported local host workspace is admitted.')
+  }
+  const { config } = binding
+  if (binding.customView) {
+    return failed(
+      callId,
+      'The native index cannot enforce a supplied filesystem, file snapshot, or read policy. Provide a query_index override for that view.',
+    )
+  }
+  const admitted = getHostReadProjectRoot(readPolicy)
+  if (
+    path.resolve(cwd) !== admitted.projectRoot ||
+    (binding.workspace !== undefined &&
+      path.resolve(binding.workspace) !== admitted.realProjectRoot)
+  ) {
+    return failed(
+      callId,
+      'The transport and index do not have the same admitted workspace.',
+    )
+  }
+  if (config.enabled === false) {
+    const message = `Indexing is disabled by the captured project configuration. ${FALLBACK}`
+    return [
+      {
+        type: 'json',
+        value: {
+          kind: 'query_index_result',
+          schemaVersion: 1,
+          results: [],
+          totalIndexed: 0,
+          indexAge: 0,
+          status: { ...disabledStatus, diagnostics: [], message },
+          message,
+        },
+      },
+    ]
+  }
+  if (
+    (input.query?.length ?? 0) > 8_192 ||
+    [input.from, input.to, ...(input.pathPrefixes ?? [])].some(
+      (value) => (value?.length ?? 0) > MAX_PATH,
+    ) ||
+    input.fileTypes?.some((value) => value.length > 64)
+  ) {
+    return failed(
+      callId,
+      'The query or path selectors exceed the tool limits.',
+      'invalid_request',
+    )
+  }
+  const env = getSystemProcessEnv()
+  if (
+    env.CODEBUFF_IS_BINARY === 'true' &&
+    env.CODEBUFF_WASM_DIR &&
+    !getPackagedCliAssetDir()
+  ) {
+    return failed(
+      callId,
+      'No packaged parser asset set is bound to this legacy binary. Automatic asset repair is not available for native index calls.',
+    )
+  }
+
+  const root = admitted.realProjectRoot
+  try {
+    const rootIdentity = await directoryIdentity(root)
+    if (!rootIdentity || (await realpath(cwd)) !== root) {
+      return failed(callId, 'The workspace changed since host admission.')
+    }
+    if (!(await hasLocalGitMetadata(root))) {
+      return failed(
+        callId,
+        'Redirected Git metadata is not supported by the native index. Provide a workspace-bound host override for this checkout.',
+      )
+    }
+    signal?.throwIfAborted()
+    // The singleton key includes the canonical workspace and config. Semantic
+    // false also isolates this call from any CLI/MCP manager with an embedder.
+    const manager = IndexManager.getInstance(root, {
+      ...config,
+      semantic: { enabled: false },
+    })
+    await manager.waitUntilReconciled(WAIT_MS)
+    signal?.throwIfAborted()
+    const result = manager.query(input.query ?? '', {
+      limit: input.limit,
+      mode: input.mode,
+      pathPrefixes: input.pathPrefixes,
+      fileTypes: input.fileTypes,
+      from: input.from,
+      to: input.to,
+    })
+    const stale =
+      result.status.stale || result.status.freshness === 'unverified'
+    // An unreconciled cold cache may reflect different excludes or ignore
+    // files. Do not expose its content. Warm hits still need live path checks.
+    const rows = result.status.freshness === 'unverified' ? [] : result.results
+    const candidates = [
+      ...new Set(
+        rows.flatMap((row) => [
+          row.path,
+          ...(row.relatedFiles ?? [])
+            .slice(0, MAX_RELATED)
+            .map((related) => related.path),
+        ]),
+      ),
+    ].filter(isQueryablePath)
+    const canonical = (
+      await Promise.all(
+        candidates.map(async (candidate) => {
+          const fullPath = path.join(root, candidate)
+          return (await realpath(fullPath).catch(() => undefined)) === fullPath
+            ? candidate
+            : undefined
+        }),
+      )
+    ).filter((candidate): candidate is string => candidate !== undefined)
+    signal?.throwIfAborted()
+    const cacheDir = sanitizeIndexCacheDir(config.cacheDir)
+    const allowed = new Set(
+      (
+        await statProjectFiles(root, canonical, [
+          ...(config.exclude ?? []),
+          cacheDir,
+          `${cacheDir}/`,
+        ])
+      ).map((file) => file.relativePath),
+    )
+    if (
+      (await realpath(cwd)) !== root ||
+      (await directoryIdentity(root)) !== rootIdentity
+    ) {
+      return failed(callId, 'The workspace changed during the index query.')
+    }
+    signal?.throwIfAborted()
+
+    const pathOmitted =
+      candidates.some((candidate) => !allowed.has(candidate)) ||
+      rows.some(
+        (row) =>
+          !allowed.has(row.path) ||
+          row.relatedFiles?.some((related) => !allowed.has(related.path)),
+      )
+    const results: ReturnType<typeof projectQueryIndexRow>[] = []
+    let bytes = 0
+    let limited = false
+    for (const row of rows) {
+      if (!allowed.has(row.path)) continue
+      const item = projectQueryIndexRow(
+        row,
+        allowed,
+        pathOmitted ||
+          stale ||
+          (input.mode === 'path' &&
+            (!input.from ||
+              !input.to ||
+              !allowed.has(input.from) ||
+              !allowed.has(input.to))),
+      )
+      bytes += Buffer.byteLength(JSON.stringify(item))
+      if (bytes > MAX_RESULTS_BYTES) {
+        limited = true
+        break
+      }
+      results.push(item)
+    }
+    const withheldColdCache = result.status.freshness === 'unverified'
+    const partial =
+      pathOmitted ||
+      limited ||
+      result.status.coverage?.truncated ||
+      result.status.state === 'degraded'
+    const state = withheldColdCache
+      ? 'stale'
+      : partial
+        ? 'degraded'
+        : result.status.state
+    const ready = result.ready && !withheldColdCache
+    const semantic = config.semantic?.enabled ? 'unavailable' : 'disabled'
+    const message = [
+      `Local index ${state}; ${results.length} ranked discovery hint(s).`,
+      withheldColdCache
+        ? 'Cached hits were withheld pending source reconciliation.'
+        : '',
+      pathOmitted
+        ? 'Paths outside the current live index view were omitted.'
+        : '',
+      limited ? 'Result payload reached its size limit.' : '',
+      result.status.coverage?.truncated ? 'Index coverage is partial.' : '',
+      semantic === 'unavailable'
+        ? 'Native SDK retrieval is lexical only; no embedding service was used.'
+        : '',
+      !ready || stale || partial
+        ? FALLBACK
+        : 'Verify candidate files before relying on them.',
+    ]
+      .filter(Boolean)
+      .join(' ')
+    return [
+      {
+        type: 'json',
+        value: {
+          kind: 'query_index_result',
+          schemaVersion: 1,
+          results,
+          totalIndexed: withheldColdCache ? 0 : result.totalIndexed,
+          indexAge: result.indexAge,
+          indexMutationEpoch: manager.indexMutationEpoch,
+          ...(!withheldColdCache && result.snapshot
+            ? { snapshot: { ...result.snapshot } }
+            : {}),
+          status: {
+            state,
+            ready,
+            stale,
+            refreshing: result.status.refreshing,
+            semantic,
+            totalIndexed: withheldColdCache ? 0 : result.totalIndexed,
+            indexAge: result.indexAge,
+            diagnostics: result.status.diagnostics
+              .filter((item) => allowed.has(item.filePath))
+              .slice(0, 5)
+              .map((item) => ({
+                filePath: item.filePath,
+                stage: item.stage,
+                message: 'Indexed parser diagnostic.',
+              })),
+            message,
+          },
+          message,
+        },
+      },
+    ]
+  } catch {
+    signal?.throwIfAborted()
+    return failed(
+      callId,
+      'The workspace or its index cache could not be verified.',
+      'io_error',
+    )
+  }
+}
+
+export function projectQueryIndexRow(
+  row: QueryIndexResult,
+  allowed: ReadonlySet<string>,
+  omitExplanation: boolean,
+) {
+  const relatedFiles = row.relatedFiles
+    ?.filter((entry) => allowed.has(entry.path))
+    .slice(0, MAX_RELATED)
+  return {
+    path: row.path,
+    score: row.score,
+    matchedOn: row.matchedOn,
+    ...(row.indexedHash ? { indexedHash: row.indexedHash } : {}),
+    ...(row.symbols
+      ? { symbols: row.symbols.slice(0, 10).map((text) => text.slice(0, 256)) }
+      : {}),
+    ...(row.headings
+      ? { headings: row.headings.slice(0, 5).map((text) => text.slice(0, 256)) }
+      : {}),
+    ...(row.matchedSnippets
+      ? {
+          matchedSnippets: row.matchedSnippets
+            .slice(0, 5)
+            .map((text) => text.slice(0, 512)),
+        }
+      : {}),
+    ...(row.matchedSnippets?.some((text) => text.length > 512)
+      ? { matchedSnippetsOmittedForLength: true }
+      : {}),
+    ...(relatedFiles
+      ? {
+          relatedFiles: relatedFiles.map((entry) => ({
+            path: entry.path,
+            score: entry.score,
+            reason: entry.reason.slice(0, 256),
+            ...(entry.via ? { via: entry.via.slice(0, 256) } : {}),
+          })),
+        }
+      : {}),
+    ...(row.relatedFiles?.length !== relatedFiles?.length
+      ? { relatedFilesOmittedForLength: true }
+      : {}),
+    ...(!omitExplanation && row.explanation
+      ? { explanation: row.explanation.slice(0, 1_024) }
+      : {}),
+  }
+}

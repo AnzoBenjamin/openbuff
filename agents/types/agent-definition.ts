@@ -165,7 +165,7 @@ export interface AgentDefinition {
     | 'tmux-test'
     | 'workspace-write'
     | 'full-access'
-  /** Runtime-enforced project-relative glob allowlists for filesystem tools. */
+  /** Advisory project-relative glob hints, not a mutation or read authorization boundary. */
   filesystemScope?: {
     read?: string[]
     write?: string[]

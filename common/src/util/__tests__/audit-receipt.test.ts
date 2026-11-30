@@ -1,6 +1,29 @@
 import { describe, expect, it } from 'bun:test'
 
-import { containsStructuralAuditReceipt } from '../audit-receipt'
+import { containsStructuralAuditReceipt, hasScopedAuditToolReceipt, retainScopedAuditToolReceipt } from '../audit-receipt'
+
+it('recognizes only a canonical native artifact tied to the exact shard and session', () => {
+  const scope = { sessionSlug: 'audit', shardId: 'services', snapshotId: 'snapshot-1' }
+  const contentHash = `sha256:${'a'.repeat(64)}`
+  const artifact = {
+    artifactPath: '.agents/sessions/audit/findings/services.md', contentHash,
+    structuralReceipt: { schema_version: 1, snapshot_id: 'snapshot-1', shard_id: 'services',
+      files: [], subsystem_ids: [], domains: ['runtime'],
+      artifact: { session_slug: 'audit', content_hash: contentHash } },
+  }
+  const output = [{ type: 'json', value: artifact }]
+  const observed = [{ role: 'tool', toolName: 'write_audit_findings', toolCallId: 'native-1', content: output }]
+  expect(hasScopedAuditToolReceipt(observed, scope)).toBe(true)
+  expect(hasScopedAuditToolReceipt(observed, { ...scope, shardId: 'foreign' })).toBe(false)
+  expect(hasScopedAuditToolReceipt(observed, { ...scope, sessionSlug: 'foreign' })).toBe(false)
+  expect(hasScopedAuditToolReceipt([{ ...observed[0], toolName: 'set_output' }], scope)).toBe(false)
+  expect(hasScopedAuditToolReceipt([{ ...observed[0], content: [{ type: 'json', value: { alreadyPersisted: { snapshot_id: scope.snapshotId } } }] }], scope)).toBe(false)
+  expect(hasScopedAuditToolReceipt([{ ...observed[0], content: [{ type: 'json', value: { ...artifact, contentHash: `sha256:${'b'.repeat(64)}` } }] }], scope)).toBe(false)
+  const owner = {}
+  retainScopedAuditToolReceipt(owner, output)
+  expect(hasScopedAuditToolReceipt([], scope, owner)).toBe(true)
+  expect(hasScopedAuditToolReceipt([], scope, {})).toBe(false)
+})
 
 describe('containsStructuralAuditReceipt', () => {
   it('returns true when a nested structuralReceipt.snapshot_id matches the expected id', () => {

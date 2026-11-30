@@ -1,204 +1,221 @@
 #!/usr/bin/env bun
 /**
- * Comprehensive SDK verification script.
- * Runs all build, typecheck, and compatibility tests in one command.
- *
- * Usage:
- *   bun run verify          # Run full verification
- *   bun run verify --skip-build  # Skip build step (use existing dist)
+ * Local SDK candidate verification with staged workspace links. No dependency
+ * installation or publication. For the separate clean lane see verify-installed.ts.
+ * From sdk/: bun --no-env-file --no-install run scripts/verify.ts [--skip-build] [--candidate-dir <new-abs-path>]
+ * By default only print the checked identity. With --candidate-dir retain the
+ * exact archive and completed verification receipt in a new private directory.
  */
+import assert from 'node:assert/strict'
+import {
+  cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
+  realpathSync, renameSync, rmSync, symlinkSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { parseArgs } from 'node:util'
 
-import { execSync, type ExecSyncOptions } from 'child_process'
-import { existsSync, rmSync } from 'fs'
-import { join } from 'path'
+import { resolveGrammarWasmSource } from '../../packages/code-map/src/grammar-wasm-repair'
+import { LANGUAGE_WASM_FILES } from '../../packages/code-map/src/wasm-files'
+import {
+  assertNewSdkCandidateDirectory, assertPublicSdkManifest, retainSdkCandidate, sha256File,
+} from './sdk-candidate'
+import {
+  docs, filesBelow, repo, requiredMembers, rgCells, rgMember, runSdkConsumerProbes,
+  sdkProbeEnvironment, sdkProbeRunner, sdkRoot, wasmFiles,
+} from './sdk-candidate-probes'
 
-const sdkRoot = join(import.meta.dirname, '..')
-const testDir = join(sdkRoot, 'test')
-const distPath = join(sdkRoot, 'dist')
-
-// Test subprojects that use dist copy setup
-const DIST_COPY_SUBPROJECTS = [
-  'cjs-compatibility',
-  'esm-compatibility',
-  'ripgrep-bundling',
-]
-
-// Test subprojects that use file reference (different setup)
-const FILE_REF_SUBPROJECTS = ['tree-sitter-queries']
-
-interface VerifyOptions {
-  skipBuild?: boolean
+function readJson(file: string) {
+  return JSON.parse(readFileSync(file, 'utf8'))
 }
 
-function log(message: string) {
-  console.log(`\n${'='.repeat(60)}`)
-  console.log(`📦 ${message}`)
-  console.log('='.repeat(60))
-}
-
-function step(message: string) {
-  console.log(`\n  → ${message}`)
-}
-
-function success(message: string) {
-  console.log(`  ✅ ${message}`)
-}
-
-function run(command: string, options: ExecSyncOptions = {}) {
-  execSync(command, { cwd: sdkRoot, stdio: 'inherit', ...options })
-}
-
-function removeOldSdk(projectPath: string) {
-  const sdkPath = join(projectPath, 'node_modules', '@codebuff', 'sdk')
-  if (existsSync(sdkPath)) {
-    step(`Removing old SDK at ${sdkPath}`)
-    rmSync(sdkPath, { recursive: true, force: true })
+// The ordinary SDK build may repair a missing grammar from the network. Admit
+// only locally present checksum-pinned inputs before calling that exact build.
+async function assertLocalBuildInputs() {
+  sha256File(join(repo, 'node_modules/web-tree-sitter/tree-sitter.wasm'))
+  for (const wasmFile of LANGUAGE_WASM_FILES) {
+    const sourceName = wasmFile === 'tree-sitter-c-sharp.wasm' ? 'tree-sitter-c_sharp.wasm' : wasmFile
+    await resolveGrammarWasmSource({
+      wasmFile,
+      candidates: [
+        join(repo, 'node_modules/tree-sitter-wasms/out', sourceName),
+        join(repo, 'node_modules/@vscode/tree-sitter-wasm/wasm', wasmFile),
+        join(repo, 'cli/bin', wasmFile),
+      ],
+      repairDir: join(sdkRoot, 'dist/wasm'),
+      repairImpl: async ({ onFailure }) => {
+        onFailure?.('local verification does not download missing build inputs')
+        return null
+      },
+    })
   }
 }
 
-function cleanAndBuild() {
-  log('Step 1: Clean and Build')
-
-  step('Cleaning dist directory...')
-  rmSync(distPath, { recursive: true, force: true })
-
-  step('Building SDK...')
-  run('bun run build')
-
-  success('Build complete')
+type DependencyManifest = {
+  name: string
+  version: string
+  dependencies?: Record<string, string>
+  optionalDependencies?: Record<string, string>
+  peerDependencies?: Record<string, string>
 }
 
-function typecheck() {
-  log('Step 2: TypeScript Check')
-
-  step('Running typecheck on source...')
-  run('tsc --noEmit -p .')
-
-  success('TypeScript check passed')
-}
-
-function smokeTest() {
-  log('Step 3: Smoke Test')
-
-  step('Running dist smoke tests...')
-  run('bun run smoke-test-dist.ts')
-
-  success('Smoke test passed')
-}
-
-function runDistCopySubproject(projectName: string) {
-  const projectPath = join(testDir, projectName)
-
-  if (!existsSync(projectPath)) {
-    throw new Error(`Project not found: ${projectPath}`)
+function stageExistingDependencies(consumer: string, dependencies: Record<string, string>, devDependencies: Record<string, string>) {
+  const modulesRoots = [sdkRoot, repo].map(root => join(root, 'node_modules'))
+  const stage = new Map<string, { directory: string; manifest: DependencyManifest; direct: boolean }>()
+  const localPackage = (from: string, name: string) => {
+    // Never resolve workspace SDK/agent packages or path-like dependency keys.
+    assert(/^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*$/i.test(name) && !/^@(?:codebuff|openbuff)\//.test(name), `Unexpected SDK consumer dependency: ${name}`)
+    const directory = join(from, name)
+    const path = join(directory, 'package.json')
+    if (!existsSync(path)) return undefined
+    const manifest: DependencyManifest = readJson(path)
+    assert.equal(manifest.name, name)
+    return { directory, manifest }
+  }
+  const direct = { ...Object.fromEntries(Object.entries(devDependencies).filter(([name]) => name.startsWith('@types/'))),
+    '@types/node': '*', ...dependencies }
+  for (const [name, range] of Object.entries(direct)) {
+    const available = modulesRoots.flatMap(root => {
+      const observed = localPackage(root, name)
+      return observed ? [observed] : []
+    })
+    const match = available.find(dep => Bun.semver.satisfies(dep.manifest.version, range))
+    assert(match, `No existing ${name}@${range} (${available.map(dep => dep.manifest.version).join(', ') || 'none found'}); lock/cache-backed installs are not supported here`)
+    stage.set(name, { ...match, direct: true })
   }
 
-  step(`Testing ${projectName}...`)
-
-  // Remove old SDK installation
-  removeOldSdk(projectPath)
-
-  // Install dependencies
-  execSync('npm install --silent', { cwd: projectPath, stdio: 'inherit' })
-
-  // Run setup (copies dist to node_modules)
-  execSync('npm run setup', { cwd: projectPath, stdio: 'inherit' })
-
-  // Run all tests (imports + types)
-  execSync('npm run test:all', { cwd: projectPath, stdio: 'inherit' })
-
-  success(`${projectName} passed`)
-}
-
-function runFileRefSubproject(projectName: string) {
-  const projectPath = join(testDir, projectName)
-
-  if (!existsSync(projectPath)) {
-    throw new Error(`Project not found: ${projectPath}`)
-  }
-
-  step(`Testing ${projectName}...`)
-
-  // Install dependencies (uses file: reference)
-  execSync('npm install --silent', { cwd: projectPath, stdio: 'inherit' })
-
-  // Run all tests
-  execSync('npm run test:all', { cwd: projectPath, stdio: 'inherit' })
-
-  success(`${projectName} passed`)
-}
-
-function compatibilityTests() {
-  log('Step 4: Compatibility Tests')
-
-  // Run dist-copy subprojects (CJS, ESM, ripgrep)
-  for (const project of DIST_COPY_SUBPROJECTS) {
-    runDistCopySubproject(project)
-  }
-
-  // Run file-reference subprojects (tree-sitter-queries)
-  for (const project of FILE_REF_SUBPROJECTS) {
-    runFileRefSubproject(project)
-  }
-
-  success('All compatibility tests passed')
-}
-
-function parseArgs(): VerifyOptions {
-  const args = process.argv.slice(2)
-  return {
-    skipBuild: args.includes('--skip-build'),
-  }
-}
-
-async function main() {
-  const options = parseArgs()
-
-  console.log('🔍 SDK Verification Script')
-  console.log('==========================')
-  console.log('')
-  console.log('This script will:')
-  console.log('  1. Clean and build the SDK')
-  console.log('  2. Run TypeScript checks')
-  console.log('  3. Run smoke tests on dist')
-  console.log(
-    '  4. Run all compatibility tests (CJS, ESM, ripgrep, tree-sitter)',
-  )
-
-  if (options.skipBuild) {
-    console.log('\n⚠️  Skipping build step (--skip-build flag)')
-    if (!existsSync(distPath)) {
-      throw new Error(
-        'dist directory not found. Run without --skip-build first.',
-      )
+  // The local packages retain their own nested resolution. Expose only the
+  // observed hoisted dependencies they actually declare, not the whole
+  // workspace node_modules. This is still not an isolated npm install: e.g.
+  // a generated public type can reach an existing transitive hoist here.
+  const visited = new Set<string>()
+  function visit(info: { directory: string; manifest: DependencyManifest }) {
+    const directory = realpathSync(info.directory)
+    if (visited.has(directory)) return
+    visited.add(directory)
+    for (const name of Object.keys({ ...info.manifest.dependencies, ...info.manifest.optionalDependencies, ...info.manifest.peerDependencies })) {
+      for (let from = directory;; from = dirname(from)) {
+        const rel = relative(repo, from)
+        if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) break
+        const observed = localPackage(join(from, 'node_modules'), name)
+        if (!observed) continue
+        if (!stage.has(name) && modulesRoots.some(root => join(root, name) === observed.directory)) {
+          stage.set(name, { ...observed, direct: false })
+        }
+        visit(observed)
+        break
+      }
     }
   }
-
-  const startTime = Date.now()
-
-  // Step 1: Clean and Build
-  if (!options.skipBuild) {
-    cleanAndBuild()
-  }
-
-  // Step 2: TypeScript Check
-  typecheck()
-
-  // Step 3: Smoke Test
-  smokeTest()
-
-  // Step 4: Compatibility Tests
-  compatibilityTests()
-
-  // Summary
-  const duration = ((Date.now() - startTime) / 1000).toFixed(1)
-  console.log('')
-  console.log('='.repeat(60))
-  console.log(`🎉 All verification steps passed! (${duration}s)`)
-  console.log('='.repeat(60))
+  for (const info of stage.values()) visit(info)
+  const versions = Object.fromEntries([...stage].sort(([a], [b]) => a.localeCompare(b)).map(([name, dep]) => {
+    const target = join(consumer, 'node_modules', name)
+    mkdirSync(dirname(target), { recursive: true })
+    symlinkSync(realpathSync(dep.directory), target, 'junction')
+    return [name, dep.manifest.version]
+  }))
+  return { versions, hoistedTransitives: [...stage].filter(([, dep]) => !dep.direct).map(([name]) => name).sort() }
 }
 
-main().catch((error) => {
-  console.error('\n❌ Verification failed:', error.message)
-  process.exit(1)
-})
+async function verify(options: { skipBuild?: boolean; candidateDir?: string; requirePackedLifecycle?: boolean }) {
+  const candidateDir = options.candidateDir === undefined ? undefined : assertNewSdkCandidateDirectory(options.candidateDir)
+  console.log('Scope: extracted local SDK tarball with existing workspace dependencies; no dependency installs, release operations or live providers.')
+  console.log('Not covered: clean npm ci (see scripts/verify-installed.ts), CLI executable/CLI SDK bundle, other host runtime cells.')
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'openbuff-sdk-verify-')))
+  try {
+    const run = sdkProbeRunner(sdkProbeEnvironment(work))
+    assertPublicSdkManifest(readJson(join(sdkRoot, 'package.json')))
+    if (!options.skipBuild) {
+      await assertLocalBuildInputs()
+      run(process.execPath, ['--no-env-file', '--no-install', 'run', 'build'], sdkRoot)
+    } else {
+      console.log('Using prebuilt dist: artifact origin must be established separately.')
+    }
+    run(process.execPath, ['--no-env-file', '--no-install', 'run', 'typecheck'], sdkRoot)
+
+    // Snapshot only the expected build/package paths. Reject private fixture,
+    // profile, source and dependency entries, including stray data inside dist.
+    const packagedDocs = docs.filter(file => existsSync(join(sdkRoot, file)))
+    const allowed = new Set([...requiredMembers, ...packagedDocs, ...rgCells.map(rgMember)])
+    for (const file of requiredMembers) {
+      assert(existsSync(join(sdkRoot, file)), `Incomplete SDK build: missing ${file}; require a successful SDK build before packaging`)
+    }
+    const members = ['package.json', ...packagedDocs, ...filesBelow(sdkRoot, 'dist')].sort()
+    const hashes = Object.fromEntries(members.map(file => {
+      assert(allowed.has(file), `Unexpected SDK candidate member: ${file}`)
+      return [file, sha256File(join(sdkRoot, file))]
+    }))
+    const wasmManifest = readJson(join(sdkRoot, 'dist/wasm/tree-sitter-manifest.json'))
+    assert.equal(wasmManifest.schemaVersion, 1)
+    assert.deepEqual(wasmManifest.files, Object.fromEntries(wasmFiles.map(file => [file, hashes[`dist/wasm/${file}`]])))
+
+    const packDir = join(work, 'pack')
+    mkdirSync(packDir)
+    const packages = JSON.parse(run('npm', [
+      'pack', '--ignore-scripts', '--offline', '--json', '--pack-destination', packDir,
+      '--cache', join(work, 'npm-cache'), '--userconfig', join(work, 'user.npmrc'),
+      '--globalconfig', join(work, 'global.npmrc'), sdkRoot,
+    ], work, true))
+    assert.equal(packages.length, 1)
+    const { filename } = packages[0]
+    assert.match(filename, /^openbuff-sdk-[\w.+-]+\.tgz$/)
+    const archive = join(packDir, filename)
+    const testedSha256 = sha256File(archive)
+    const tarMembers = run('tar', ['-tzf', archive], work, true).trim().split('\n').sort()
+    assert.deepEqual(tarMembers, members.map(file => `package/${file}`), 'Exact npm tarball member list differs from the build snapshot')
+    const relocated = join(work, 'unpack')
+    const consumer = join(work, 'consumer')
+    const sdkPackage = join(consumer, 'node_modules/@openbuff/sdk')
+    mkdirSync(relocated)
+    mkdirSync(dirname(sdkPackage), { recursive: true })
+    run('tar', ['-xzf', archive, '-C', relocated], work)
+    renameSync(join(relocated, 'package'), sdkPackage)
+    for (const file of members) assert.equal(sha256File(join(sdkPackage, file)), hashes[file], `Pack changed ${file}`)
+    const pkg = readJson(join(sdkPackage, 'package.json'))
+    // Capture the dependency declarations before narrowing to the public identity contract.
+    const { dependencies, devDependencies } = pkg
+    assertPublicSdkManifest(pkg)
+    const dependencyEvidence = stageExistingDependencies(consumer, dependencies, devDependencies)
+    const hostCell = `${process.arch}-${process.platform}`
+
+    const bundledRipgrep = Boolean(hashes[rgMember(hostCell)])
+    await runSdkConsumerProbes({ work, consumer, bundledRipgrep, runNode: args => { run('node', args, consumer) } })
+    if (!bundledRipgrep) {
+      console.log(`Skipped bundled ripgrep runtime cell ${hostCell}: no vendored binary in the candidate.`)
+    }
+    if (options.requirePackedLifecycle) {
+      run(process.execPath, ['--no-env-file', '--no-install', 'run', './cli/scripts/prebuild-agents.ts'], repo)
+      run('bash', ['scripts/run-offline-base2.sh', '--packed-consumer', consumer], repo)
+    }
+    // Do not expose a completed handoff until all extracted consumer checks
+    // succeed and the compressed bytes still match the tested identity.
+    assert.equal(sha256File(archive), testedSha256, 'SDK archive changed during verification')
+    const evidence = {
+      name: pkg.name, version: pkg.version, sha256: testedSha256, members: hashes, hostCell,
+      build: options.skipBuild ? 'prebuilt-dist' as const : 'built-in-this-invocation' as const,
+      bun: Bun.version, node: run('node', ['--version'], work, true).trim(),
+      npm: run('npm', ['--version'], work, true).trim(),
+      dependencies: { kind: 'existing-workspace-links-not-lock-verified', ...dependencyEvidence },
+      ripgrep: hashes[rgMember(hostCell)] ? 'passed' : 'skipped-not-in-archive',
+      lifecycle: options.requirePackedLifecycle ? 'packed-esm-loopback-passed' : 'not-run',
+    }
+    const retained = candidateDir && retainSdkCandidate(candidateDir, archive, evidence)
+    console.log('P73_CANDIDATE ' + JSON.stringify({ archive: filename, retained, ...evidence }))
+    console.log(`SDK candidate checks passed for ${hostCell}. Other platform runtime cells were not run; not release acceptance.`)
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({ options: {
+    'skip-build': { type: 'boolean' }, 'candidate-dir': { type: 'string' },
+    'require-packed-lifecycle': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+  } })
+  if (values.help) {
+    console.log('Usage from sdk/: bun --no-env-file --no-install run scripts/verify.ts [--skip-build] [--require-packed-lifecycle] [--candidate-dir <new-abs-path>]')
+    console.log('Choose a new directory with an existing canonical parent on POSIX. --skip-build retains inspection evidence only, not a release handoff.')
+  } else {
+    await verify({ skipBuild: values['skip-build'], candidateDir: values['candidate-dir'], requirePackedLifecycle: values['require-packed-lifecycle'] })
+  }
+}

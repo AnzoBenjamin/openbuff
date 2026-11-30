@@ -1,517 +1,331 @@
-import {
-  OpenbuffClient,
-  type AgentDefinition,
-  type Message,
-} from '@openbuff/sdk'
-import {
-  afterAll,
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-} from 'bun:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 
-import { setupE2eMocks, teardownE2eMocks } from '../../sdk/e2e/utils/e2e-mocks'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+
+import { OpenbuffClient } from '../../sdk/src/client'
 import { createSdkCallbackFixture } from '../../sdk/src/__tests__/sdk-callback-fixture'
+import { createNodeFileSystem } from '../../sdk/src/tools/node-filesystem'
+import fileLister from '../file-explorer/file-lister'
+import filePicker from '../file-explorer/file-picker'
+import generalAgent from '../general-agent/general-agent'
 
-import fileListerDefinition from '../file-explorer/file-lister'
-import filePickerDefinition from '../file-explorer/file-picker'
+import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
 
-import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
-
-// Bun's shared module registry keeps these mocks alive after the file's suite
-// ends; restore the spies so later files re-apply them cleanly (cross-file
-// bleed fix matching the sdk/e2e teardown wiring).
-afterAll(() => teardownE2eMocks())
-
-// Workspace bootstrap needs a physical cwd even when the project files are
-// virtual. The shared fixture isolates host configuration and injects its fs.
 let fixture: ReturnType<typeof createSdkCallbackFixture>
+let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, 'fetch'>>
 beforeEach(() => {
   fixture = createSdkCallbackFixture('file-explorer')
-})
-afterEach(() => fixture.close())
-
-function normalizeFileEntries(entries: unknown[]): string[] {
-  return entries
-    .map((f) => (typeof f === 'string' ? f : (f as { path?: unknown })?.path))
-    .filter((s): s is string => typeof s === 'string' && s.length > 0)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-}
-
-function extractFiles(obj: unknown): unknown[] | undefined {
-  if (!obj || typeof obj !== 'object') return undefined
-  const o = obj as Record<string, unknown>
-  if (Array.isArray(o.files)) return o.files as unknown[]
-  const candidates: unknown[] = [o.output, o.value]
-  for (const c of candidates) {
-    if (
-      c &&
-      typeof c === 'object' &&
-      Array.isArray((c as Record<string, unknown>).files)
-    ) {
-      return (c as Record<string, unknown>).files as unknown[]
-    }
+  const forbid = () => {
+    throw new Error('Discovery fixture forbids provider/network requests')
   }
-  if (
-    o.type === 'structuredOutput' &&
-    o.value &&
-    typeof o.value === 'object' &&
-    Array.isArray((o.value as Record<string, unknown>).files)
-  ) {
-    return (o.value as Record<string, unknown>).files as unknown[]
-  }
-  const inner = o.value as Record<string, unknown> | undefined
-  if (
-    inner?.type === 'structuredOutput' &&
-    inner.value &&
-    typeof inner.value === 'object' &&
-    Array.isArray((inner.value as Record<string, unknown>).files)
-  ) {
-    return (inner.value as Record<string, unknown>).files as unknown[]
-  }
-  return undefined
-}
-
-function isTextContentPart(
-  part: unknown,
-): part is { type: 'text'; text: string } {
-  return (
-    !!part &&
-    typeof part === 'object' &&
-    (part as { type?: unknown }).type === 'text' &&
-    typeof (part as { text?: unknown }).text === 'string'
-  )
-}
-
-function collectAssistantText(messages: Message[]): string {
-  const texts: string[] = []
-  for (const msg of messages) {
-    if (msg.role !== 'assistant' || !Array.isArray(msg.content)) continue
-    for (const part of msg.content) {
-      if (isTextContentPart(part)) {
-        texts.push(part.text)
-      }
-    }
-  }
-  return texts.join('\n')
-}
-
-function splitNewlinePaths(text: string): string[] {
-  return text
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-}
-
-function parseListedPaths(outputStr: string): string[] {
-  try {
-    const parsed = JSON.parse(outputStr)
-    if (Array.isArray(parsed) && parsed.every((v) => typeof v === 'string')) {
-      return normalizeFileEntries(parsed)
-    }
-    const tryExtract = (obj: unknown): string[] | null => {
-      const files =
-        extractFiles(obj) ??
-        (obj &&
-        typeof obj === 'object' &&
-        'value' in (obj as Record<string, unknown>)
-          ? extractFiles((obj as Record<string, unknown>).value)
-          : undefined)
-      if (Array.isArray(files)) return normalizeFileEntries(files)
-      return null
-    }
-    if (Array.isArray(parsed)) {
-      for (const el of parsed) {
-        const res = tryExtract(el)
-        if (res) return res
-      }
-    }
-    const direct = tryExtract(parsed)
-    if (direct) return direct
-    // lastMessage/allMessages hide newline-separated paths as escaped \\n in JSON.
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      const envelope = parsed as { type?: unknown; value?: unknown }
-      if (
-        (envelope.type === 'lastMessage' || envelope.type === 'allMessages') &&
-        Array.isArray(envelope.value)
-      ) {
-        const assistantText = collectAssistantText(envelope.value as Message[])
-        if (assistantText.length > 0) return splitNewlinePaths(assistantText)
-      }
-    }
-  } catch {
-    // fall through to line-based fallback
-  }
-  // Fallback: split only on newlines to avoid mis-splitting paths that contain commas.
-  return splitNewlinePaths(outputStr)
-}
-
-/**
- * Integration tests for agents that use the read_subtree tool.
- * These tests verify that the SDK properly initializes the session state
- * with project files and that agents can access the file tree through
- * the read_subtree tool.
- *
- * The file-lister agent is used directly instead of file-picker because:
- * - file-lister directly uses the read_subtree tool
- * - file-picker spawns file-lister as a subagent, adding complexity
- * - Testing file-lister directly verifies the core functionality
- */
-describe('File Lister Agent Integration - read_subtree tool', () => {
-  beforeAll(() => {
-    setupE2eMocks()
-  })
-  it(
-    'should find relevant files using read_subtree tool',
-    async () => {
-      // Create mock project files that the file-lister should be able to find
-      const projectFiles: Record<string, string> = {
-        'src/index.ts': `
-import { UserService } from './services/user-service'
-import { AuthService } from './services/auth-service'
-
-export function main() {
-  const userService = new UserService()
-  const authService = new AuthService()
-  console.log('Application started')
-}
-`,
-        'src/services/user-service.ts': `
-export class UserService {
-  async getUser(id: string) {
-    return { id, name: 'John Doe' }
-  }
-
-  async createUser(name: string) {
-    return { id: 'new-user-id', name }
-  }
-
-  async deleteUser(id: string) {
-    console.log('User deleted:', id)
-  }
-}
-`,
-        'src/services/auth-service.ts': `
-export class AuthService {
-  async login(email: string, password: string) {
-    return { token: 'mock-token' }
-  }
-
-  async logout() {
-    console.log('Logged out')
-  }
-
-  async validateToken(token: string) {
-    return token === 'mock-token'
-  }
-}
-`,
-        'src/utils/logger.ts': `
-export function log(message: string) {
-  console.log('[LOG]', message)
-}
-
-export function error(message: string) {
-  console.error('[ERROR]', message)
-}
-`,
-        'src/types/user.ts': `
-export interface User {
-  id: string
-  name: string
-  email?: string
-}
-`,
-        'package.json': JSON.stringify({
-          name: 'test-project',
-          version: '1.0.0',
-          dependencies: {},
-        }),
-        'README.md':
-          '# Test Project\n\nA simple test project for integration testing.',
-      }
-
-      const client = new OpenbuffClient({
-        ...fixture.options,
-        projectFiles,
-        agentDefinitions: [
-          {
-            ...fileListerDefinition,
-            model: 'anthropic/claude-haiku-4.5',
-          } as unknown as AgentDefinition,
-        ],
-      })
-
-      const events: PrintModeEvent[] = []
-
-      // Run the file-lister agent to find files related to user service
-      // The file-lister agent uses the read_subtree tool directly
-      const run = await client.run({
-        agent: 'file-lister',
-        prompt: 'Find files related to user authentication and user management',
-        handleEvent: (event) => {
-          events.push(event)
-        },
-      })
-
-      // The output should not be an error
-      expect(run.output.type).not.toEqual('error')
-
-      // Verify we got some output
-      expect(run.output).toBeDefined()
-
-      // The file-lister should have found relevant files — assert structured output, not single-token hallucination
-      const outputStr =
-        typeof run.output === 'string' ? run.output : JSON.stringify(run.output)
-
-      // Require multiple distinct expected files to appear as full paths (not just substring 'user'/'api')
-      const expectedFiles = [
-        'src/services/user-service.ts',
-        'src/services/auth-service.ts',
-        'src/types/user.ts',
-      ]
-      const matchedFiles = expectedFiles.filter((file) =>
-        outputStr.includes(file),
-      )
-      expect(matchedFiles.length).toBeGreaterThanOrEqual(2)
-      // Also assert file-list structured output: try JSON first, then split fallback, and verify at least 2 project files listed
-      const listedPaths = parseListedPaths(outputStr).filter(
-        (s) => s.endsWith('.ts') || s.endsWith('.json') || s.endsWith('.md'),
-      )
-      expect(listedPaths.length).toBeGreaterThanOrEqual(2)
-    },
-    { timeout: 60_000 },
-  )
-
-  it(
-    'should use the file tree from session state',
-    async () => {
-      // Create a different set of project files with a specific structure
-      const projectFiles: Record<string, string> = {
-        'packages/core/src/index.ts': 'export const VERSION = "1.0.0"',
-        'packages/core/src/api/server.ts':
-          'export function startServer() { console.log("started") }',
-        'packages/core/src/api/routes.ts':
-          'export const routes = { health: "/health" }',
-        'packages/utils/src/helpers.ts':
-          'export function formatDate(d: Date) { return d.toISOString() }',
-        'docs/api.md': '# API Documentation\n\nAPI docs here.',
-        'package.json': JSON.stringify({ name: 'mono-repo', version: '2.0.0' }),
-      }
-
-      const client = new OpenbuffClient({
-        ...fixture.options,
-        projectFiles,
-        agentDefinitions: [
-          {
-            ...fileListerDefinition,
-            model: 'anthropic/claude-haiku-4.5',
-          } as unknown as AgentDefinition,
-        ],
-      })
-
-      const events: PrintModeEvent[] = []
-
-      // Run file-lister to find API-related files
-      const run = await client.run({
-        agent: 'file-lister',
-        prompt: 'Find files related to the API server implementation',
-        handleEvent: (event) => {
-          events.push(event)
-        },
-      })
-
-      expect(run.output.type).not.toEqual('error')
-
-      const outputStr =
-        typeof run.output === 'string' ? run.output : JSON.stringify(run.output)
-
-      // Require multiple distinct expected files — prevents hallucinated substring matches
-      const expectedFiles = [
-        'packages/core/src/api/server.ts',
-        'packages/core/src/api/routes.ts',
-        'packages/core/src/index.ts',
-      ]
-      const matchedFiles = expectedFiles.filter((file) =>
-        outputStr.includes(file),
-      )
-      expect(matchedFiles.length).toBeGreaterThanOrEqual(2)
-      const listedPaths = parseListedPaths(outputStr).filter(
-        (s) => s.endsWith('.ts') || s.endsWith('.md'),
-      )
-      expect(listedPaths.length).toBeGreaterThanOrEqual(2)
-    },
-    { timeout: 60_000 },
-  )
-
-  it(
-    'should respect directories parameter',
-    async () => {
-      // Create project with multiple top-level directories
-      const projectFiles: Record<string, string> = {
-        'frontend/src/App.tsx':
-          'export function App() { return <div>App</div> }',
-        'frontend/src/components/Button.tsx':
-          'export function Button() { return <button>Click</button> }',
-        'backend/src/server.ts':
-          'export function start() { console.log("started") }',
-        'backend/src/routes/users.ts':
-          'export function getUsers() { return [] }',
-        'shared/types/common.ts': 'export type ID = string',
-        'package.json': JSON.stringify({ name: 'full-stack-app' }),
-      }
-
-      const client = new OpenbuffClient({
-        ...fixture.options,
-        projectFiles,
-        agentDefinitions: [
-          {
-            ...fileListerDefinition,
-            model: 'anthropic/claude-haiku-4.5',
-          } as unknown as AgentDefinition,
-        ],
-      })
-
-      // Run file-lister with directories parameter to limit to frontend only
-      const run = await client.run({
-        agent: 'file-lister',
-        prompt: 'Find React component files',
-        params: {
-          directories: ['frontend'],
-        },
-        handleEvent: () => {},
-      })
-
-      expect(run.output.type).not.toEqual('error')
-
-      const outputStr =
-        typeof run.output === 'string' ? run.output : JSON.stringify(run.output)
-
-      // Require multiple distinct expected files within the scoped directory
-      const expectedFiles = [
-        'frontend/src/App.tsx',
-        'frontend/src/components/Button.tsx',
-      ]
-      const matchedFiles = expectedFiles.filter((file) =>
-        outputStr.includes(file),
-      )
-      expect(matchedFiles.length).toBeGreaterThanOrEqual(1)
-      // Ensure no backend files leak through the directory filter
-      expect(outputStr).not.toContain('backend/src/server.ts')
-      const listedPaths = parseListedPaths(outputStr).filter(
-        (s) => s.endsWith('.tsx') || s.endsWith('.ts'),
-      )
-      expect(listedPaths.length).toBeGreaterThanOrEqual(1)
-    },
-    { timeout: 60_000 },
+  fetchSpy = spyOn(globalThis, 'fetch').mockImplementation(
+    Object.assign(async () => forbid(), { preconnect: forbid }),
   )
 })
+afterEach(() => {
+  const fetchCalls = fetchSpy.mock.calls.length
+  fetchSpy.mockRestore()
+  fixture.close()
+  expect(fetchCalls).toBe(0)
+})
 
-/**
- * Integration tests for the file-picker agent that spawns subagents.
- * The file-picker spawns file-lister as a subagent to find files.
- * This tests the spawn_agents tool functionality through the SDK.
- *
- * Wired to local subagent resolution via agentDefinitions passed to OpenbuffClient;
- * the spawned file-lister resolves locally rather than via the server registry.
- */
-describe('File Picker Agent Integration - spawn_agents tool', () => {
-  beforeAll(() => {
-    setupE2eMocks()
+function writePaths(paths: string[]) {
+  for (const path of paths) {
+    const target = fixture.file(path)
+    mkdirSync(dirname(target), { recursive: true })
+    writeFileSync(target, 'fixture content\n')
+  }
+}
+
+function client(
+  lister = fileLister,
+  fileFilter?: (path: string) => { status: 'blocked' | 'allow' },
+) {
+  return new OpenbuffClient({
+    ...fixture.options,
+    fileFilter,
+    projectFiles: undefined,
+    repositoryIntelligence: false,
+    fsSource: createNodeFileSystem(),
+    agentDefinitions: [filePicker, lister].map((def) => ({
+      ...def,
+      model: 'offline-fixture',
+    })) as AgentDefinition[],
   })
-  it(
-    'should spawn file-lister subagent and find relevant files',
-    async () => {
-      // Create mock project files
-      const projectFiles: Record<string, string> = {
-        'src/index.ts': `
-import { UserService } from './services/user-service'
-export function main() {
-  const userService = new UserService()
-  console.log('Application started')
 }
-`,
-        'src/services/user-service.ts': `
-export class UserService {
-  async getUser(id: string) {
-    return { id, name: 'John Doe' }
-  }
-}
-`,
-        'src/services/auth-service.ts': `
-export class AuthService {
-  async login(email: string, password: string) {
-    return { token: 'mock-token' }
-  }
-}
-`,
-        'package.json': JSON.stringify({
-          name: 'test-project',
-          version: '1.0.0',
-        }),
-      }
 
-      // Use local agent definitions to test the updated handleSteps
-      const localFilePickerDef = filePickerDefinition
-      const localFileListerDef = fileListerDefinition
+const paths = [
+  'packages/backend/files/example.ts',
+  'packages/backend/bin/Dockerfile',
+  'packages/backend/assets/  contrôle avec espaces  ',
+  'packages/backend/assets/notes 2026',
+  'packages/peer/files/second.ts',
+  'files/example.ts',
+]
 
-      const client = new OpenbuffClient({
-        ...fixture.options,
-        projectFiles,
-        agentDefinitions: [
-          localFilePickerDef as unknown as AgentDefinition,
-          localFileListerDef as unknown as AgentDefinition,
-        ],
-      })
-
-      const events: PrintModeEvent[] = []
-
-      // Run the file-picker agent which spawns file-lister as a subagent
-      const run = await client.run({
-        agent: localFilePickerDef.id,
-        prompt: 'Find files related to user authentication',
-        handleEvent: (event) => {
-          events.push(event)
+test('real joined picker preserves canonical paths in two nested scopes without a host index', async () => {
+  writePaths([
+    ...paths,
+    'packages/backend-extra/escape.ts',
+    'packages/other/not-requested.ts',
+  ])
+  const config = fixture.file('no-index.json')
+  writeFileSync(config, JSON.stringify({
+    defaultModel: 'fixture/offline-fixture',
+    indexing: { enabled: false },
+    providers: { fixture: { type: 'openai-compatible', baseURL: 'http://127.0.0.1:1/v1', models: ['offline-fixture'] } },
+  }))
+  const result = await new OpenbuffClient({
+    ...fixture.options,
+    projectFiles: undefined,
+    repositoryIntelligence: false,
+    fsSource: createNodeFileSystem(),
+    agentDefinitions: [filePicker, fileLister].map((def) => ({ ...def, model: 'offline-fixture' })) as AgentDefinition[],
+    hostConfiguration: { ...fixture.options.hostConfiguration!, selection: { kind: 'explicit', path: config, required: true } },
+  }).run({
+    agent: 'file-picker',
+    prompt: 'Find repository files',
+    params: { directories: ['packages/backend', 'packages/peer', 'files'] },
+  })
+  expect(result.output).toMatchObject({
+    type: 'structuredOutput',
+    value: {
+      files: expect.arrayContaining(
+        paths.map((path) => expect.objectContaining({ path, basis: 'live' })),
+      ),
+      retrieval: {
+        version: 1,
+        pathBasis: 'project-relative',
+        status: 'complete',
+        candidateCount: paths.length,
+        child: {
+          status: 'completed',
+          outcome: 'ok',
+          receiptId: expect.any(String),
         },
-      })
-
-      // Check for errors in the output
-      if (run.output.type === 'error') {
-        console.error('File picker error:', run.output)
-      }
-
-      console.log('File picker output type:', run.output.type)
-      console.log('File picker output:', JSON.stringify(run.output, null, 2))
-
-      // The output should not be an error
-      expect(run.output.type).not.toEqual('error')
-
-      // Verify we got some output
-      expect(run.output).toBeDefined()
-
-      // The file-picker should have found relevant files via its spawned file-lister
-      const outputStr =
-        typeof run.output === 'string' ? run.output : JSON.stringify(run.output)
-
-      // Strengthened: require >=2 distinct full paths like file-lister cases — rejects weak substring `user|auth|service` hallucinations (RF-4).
-      const expectedFiles = [
-        'src/services/user-service.ts',
-        'src/services/auth-service.ts',
-        'src/index.ts',
-      ]
-      const matchedFiles = expectedFiles.filter((file) =>
-        outputStr.includes(file),
-      )
-      expect(matchedFiles.length).toBeGreaterThanOrEqual(2)
-      const listedPaths = parseListedPaths(outputStr).filter(
-        (s) => s.endsWith('.ts') || s.endsWith('.json') || s.endsWith('.md'),
-      )
-      expect(listedPaths.length).toBeGreaterThanOrEqual(2)
+        // The captured configuration explicitly disables indexing; the live
+        // fallback still proves complete coverage of the requested scopes.
+        observations: expect.arrayContaining([
+          { source: 'index', status: 'unavailable' },
+          { source: 'live', status: 'complete', scope: 'packages/backend' },
+        ]),
+      },
     },
-    { timeout: 90_000 },
-  )
+  })
+})
+
+test('local fallback stays completed when the picker itself is joined', async () => {
+  writePaths(['files/Makefile'])
+  const root: AgentDefinition = {
+    id: 'discovery-fixture-root',
+    displayName: 'Discovery fixture',
+    model: 'offline-fixture',
+    toolNames: ['spawn_agents', 'set_output'],
+    spawnableAgents: ['file-picker'],
+    outputMode: 'structured_output',
+    handleSteps: function* () {
+      const { toolResult } = yield {
+        toolName: 'spawn_agents',
+        input: {
+          agents: [
+            {
+              agent_type: 'file-picker',
+              prompt: 'Find files',
+              params: { directories: ['files'] },
+            },
+          ],
+        },
+      }
+      yield { toolName: 'set_output', input: { joined: toolResult ?? [] } }
+    },
+  }
+  const result = await client().run({ agent: root, prompt: 'Join the picker' })
+  expect(result.output).toMatchObject({
+    type: 'structuredOutput',
+    value: {
+      joined: [
+        {
+          type: 'json',
+          value: [
+            {
+              agentReceipt: { status: 'completed', outcome: 'ok' },
+              value: {
+                type: 'structuredOutput',
+                value: {
+                  files: [{ path: 'files/Makefile', basis: 'live' }],
+                  retrieval: {
+                    status: 'complete',
+                    child: { status: 'completed' },
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    },
+  })
+})
+
+test('real empty and capped local inventories are distinguishable', async () => {
+  mkdirSync(fixture.file('scope/empty'), { recursive: true })
+  writePaths(Array.from({ length: 12 }, (_, i) => `scope/full/path-${i}`))
+  const sdk = client()
+  const empty = await sdk.run({
+    agent: 'file-picker',
+    prompt: 'Find files',
+    params: { directories: ['scope/empty'] },
+  })
+  expect(empty.output).toMatchObject({
+    type: 'structuredOutput',
+    value: { files: [], retrieval: { status: 'empty', candidateCount: 0 } },
+  })
+  const capped = await sdk.run({
+    agent: 'file-picker',
+    prompt: 'Find files',
+    params: { directories: ['scope/full'] },
+  })
+  expect(capped.output).toMatchObject({
+    type: 'structuredOutput',
+    value: {
+      retrieval: { status: 'partial', candidateCount: 12, omittedCount: 4 },
+    },
+  })
+  if (capped.output.type !== 'structuredOutput')
+    throw new Error('Missing cap output')
+  expect((capped.output.value as { files: unknown[] }).files).toHaveLength(8)
+})
+
+test('real failed child is not an empty or successful picker result', async () => {
+  const crashedLister = {
+    ...fileLister,
+    handleSteps: function* () {
+      throw new Error('Intentional discovery fixture crash')
+    },
+  }
+  const result = await client(crashedLister).run({
+    agent: 'file-picker',
+    prompt: 'Find files',
+  })
+  expect(result.output).toMatchObject({
+    type: 'structuredOutput',
+    value: {
+      files: [],
+      retrieval: { status: 'failed', child: { status: 'failed' } },
+    },
+  })
+})
+
+test('real general-agent bootstrap dispatch sees exact file contents and reports inventory-only and refused paths', async () => {
+  writePaths([
+    '.gitignore',
+    'bin/run',
+    'service.v2/module.ts',
+    'explicit.dir/file.ts',
+    '.env',
+  ])
+  writeFileSync(fixture.file('.gitignore'), 'build/\n')
+  writeFileSync(fixture.file('bin/run'), '#!/bin/sh\nexit 0\n')
+  // Drive the shipped, serialized bootstrap through the real SDK. Replace
+  // only model inference (and its unrelated pruner) with a scripted answer.
+  const handleSteps = new Function(`return function* (args) {
+    const steps = (${generalAgent.handleSteps!.toString()})(args)
+    let next = steps.next()
+    while (!next.done) {
+      const action = next.value
+      if (action === 'STEP') {
+        next = steps.next({ stepsComplete: true, agentState: { output: { summary: 'Offline fixture answer' } } })
+      } else if (action?.toolName === 'spawn_agent_inline') {
+        next = steps.next({ toolResult: [] })
+      } else {
+        const feedback = yield action
+        if (action?.toolName === 'read_files') {
+          const rows = feedback.toolResult?.find(part => part.type === 'json')?.value?.results ?? []
+          for (const [path, content] of [['.gitignore', 'build/\\n'], ['bin/run', '#!/bin/sh\\nexit 0\\n']]) {
+            if (!rows.some(row => row.path === path && row.selector === 'file' && row.complete && row.content === content)) {
+              throw new Error('Missing exact whole-file content for ' + path + ': ' + JSON.stringify(rows))
+            }
+          }
+          if (rows.some(row => row.path === '.env' && typeof row.content === 'string')) throw new Error('Refused file was disclosed')
+        }
+        next = steps.next(feedback)
+      }
+    }
+  }`)() as AgentDefinition['handleSteps']
+  // Make the fixture denial explicit instead of assuming a sandbox policy
+  // on this otherwise unrestricted SDK client.
+  const result = await client(fileLister, (path) => ({
+    status: path === '.env' ? 'blocked' : 'allow',
+  })).run({
+    // The fixture never delegates; avoid provisioning model routes for children
+    // that SDK setup resolves eagerly even though the scripted turn won't spawn them.
+    agent: {
+      ...generalAgent,
+      model: 'offline-fixture',
+      spawnableAgents: [],
+      handleSteps,
+    } as AgentDefinition,
+    prompt: 'Verify the scoped bootstrap.',
+    params: {
+      filePaths: [
+        '.gitignore',
+        'bin/run',
+        'service.v2',
+        '.env',
+        'not-found',
+        '../escape',
+      ],
+      directoryPaths: ['explicit.dir', 'bin/run'],
+    },
+  })
+  expect(result.output).toMatchObject({
+    type: 'structuredOutput',
+    value: {
+      summary: 'Offline fixture answer',
+      preRead: {
+        version: 1,
+        status: 'partial',
+        entries: expect.arrayContaining([
+          { path: '.gitignore', requestedAs: 'file', status: 'read' },
+          { path: 'bin/run', requestedAs: 'file', status: 'read' },
+          {
+            path: 'service.v2',
+            requestedAs: 'file',
+            status: 'inventoried',
+            reason: 'legacy_directory',
+          },
+          {
+            path: 'explicit.dir',
+            requestedAs: 'directory',
+            status: 'inventoried',
+          },
+          {
+            path: 'bin/run',
+            requestedAs: 'directory',
+            status: 'omitted',
+            reason: 'not_a_directory',
+          },
+          {
+            path: '.env',
+            requestedAs: 'file',
+            status: 'omitted',
+            reason: 'blocked',
+          },
+          {
+            path: 'not-found',
+            requestedAs: 'file',
+            status: 'omitted',
+            reason: 'not_found',
+          },
+          {
+            path: '../escape',
+            requestedAs: 'file',
+            status: 'omitted',
+            reason: 'outside_project',
+          },
+        ]),
+      },
+    },
+  })
 })

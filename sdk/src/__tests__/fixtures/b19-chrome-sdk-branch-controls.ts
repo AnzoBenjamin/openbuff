@@ -84,7 +84,7 @@ export async function runSdkChromeControl(branch: SdkChromeBranch, control: SdkC
   const environment = { PATH: '/usr/bin:/bin', HOME: path.join(root, 'home'), CHROME_PATH: executable,
     PROJECT_VALUE: 'sdk-chrome-captured-public', OPENAI_API_KEY: 'sdk-chrome-canonical-sentinel',
     CUSTOM_PROVIDER_KEY: 'sdk-chrome-configured-sentinel', OPENBUFF_PROCESS_SUPERVISION: '0',
-    OPENBUFF_TELEMETRY: '0', DO_NOT_TRACK: '1' }
+    OPENBUFF_BROWSER_SANDBOX: 'degraded', OPENBUFF_TELEMETRY: '0', DO_NOT_TRACK: '1' }
   const stop = new AbortController()
   const events: LaunchEvent[] = [], policyInputs: PolicyInput[] = [], targetPolicies: PolicyInput[] = []
   const printEvents: PrintModeEvent[] = [], entries: BrowserEntry[] = []
@@ -131,6 +131,7 @@ export async function runSdkChromeControl(branch: SdkChromeBranch, control: SdkC
     const result = message.method === 'Target.getTargets'
       ? { targetInfos: unsupportedProbe ? [] : [{ targetId: 'page', type: 'page', url: 'about:blank' }] }
       : message.method === 'Target.attachToTarget' ? { sessionId: 'attached' }
+        : message.method === 'Browser.getBrowserCommandLine' ? { arguments: [executable, '--no-sandbox'] }
         : message.method === 'Runtime.evaluate'
           ? { result: { value: { title: 'sdk-chrome-fixture', url: 'about:blank', text: 'sdk-chrome-fixture', elements: [] } } } : {}
     return { id: message.id, result }

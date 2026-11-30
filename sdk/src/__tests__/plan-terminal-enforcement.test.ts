@@ -166,6 +166,70 @@ describe('plan terminal enforcement without native provisioning', () => {
     )
   })
 
+  test('a host PLAN requirement refuses an execute root before it can launch anything', async () => {
+    const result = await new OpenbuffClient(options()).run({
+      agent: program(false),
+      prompt: 'bun run test',
+      runAuthority: 'plan',
+    })
+    expect(result.runOutcome?.cause?.code).toBe('plan_admission_refused')
+    expect(shellCalls).toEqual([])
+    expect(fs.existsSync(path.join(root, 'SCRIPT_MARKER'))).toBe(false)
+  })
+
+  test('host PLAN refuses saved-only authority on a new turn', async () => {
+    const client = new OpenbuffClient(options())
+    const saved = await client.run({ agent: program(true), prompt: 'printf saved' })
+    expect(saved.sessionState?.fileContext.agentTemplates?.['plan-enforcement-program']?.programmaticConfig?.planOnly).toBe(true)
+    const continued = await client.run({
+      agent: 'plan-enforcement-program',
+      previousRun: saved,
+      prompt: 'bun run test',
+      runAuthority: 'plan',
+    })
+    expect(continued.runOutcome?.cause?.code).toBe('plan_admission_refused')
+    expect(shellCalls).toEqual([])
+    expect(fs.existsSync(path.join(root, 'SCRIPT_MARKER'))).toBe(false)
+  })
+
+  test('host PLAN retains the native-only terminal bound through nested children', async () => {
+    const leaf = { ...program(false), id: 'plan-fixture-leaf' }
+    const middle: AgentDefinition = {
+      id: 'plan-fixture-middle', displayName: 'Middle', model: 'unused-fixture',
+      toolNames: ['spawn_agents', 'set_output'], spawnableAgents: [leaf.id],
+      outputMode: 'structured_output',
+      handleSteps: function* () {
+        const { toolResult } = yield { toolName: 'spawn_agents', input: {
+          agents: [{ agent_type: 'plan-fixture-leaf', prompt: 'bun run test' }],
+        } }
+        yield { toolName: 'set_output', input: { toolResult } }
+      },
+    }
+    const planner: AgentDefinition = {
+      ...middle, id: 'plan-fixture-root', programmaticConfig: { planOnly: true },
+      spawnableAgents: [middle.id],
+      handleSteps: function* () {
+        const { toolResult } = yield { toolName: 'spawn_agents', input: {
+          agents: [{ agent_type: 'plan-fixture-middle', prompt: 'Inspect read-only' }],
+        } }
+        yield { toolName: 'set_output', input: { toolResult } }
+      },
+    }
+    const result = await new OpenbuffClient(options()).run({
+      agent: planner.id,
+      agentDefinitions: [planner, middle, leaf],
+      prompt: 'Inspect through descendants',
+      runAuthority: 'plan',
+    })
+    const transcript = JSON.stringify({ output: result.output, events })
+    expect(result.runOutcome?.termination, transcript).toBe('completed')
+    expect(events.some((event) => event.type === 'subagent_start' && event.agentType === leaf.id), transcript).toBe(true)
+    expect(transcript).toContain('plan_mode_read_only')
+    expect(transcript).toContain('verified native read-only')
+    expect(shellCalls).toEqual([])
+    expect(fs.existsSync(path.join(root, 'SCRIPT_MARKER'))).toBe(false)
+  })
+
   test('execute mode retains ordinary portable project scripts', async () => {
     const result = await run(false, 'bun run test')
     expect(result.runOutcome?.termination, JSON.stringify(result.output)).toBe(

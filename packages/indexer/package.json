@@ -19,7 +19,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test": "bun test --isolate"
+    "test": "bun --no-env-file --no-install ../../scripts/run-workspace-tests.ts packages/indexer unit"
   },
   "sideEffects": false,
   "engines": {

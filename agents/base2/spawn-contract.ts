@@ -146,6 +146,14 @@ const SPAWN_CONTRACT_DEFINITIONS = {
   'tmux-cli': tmuxCli,
 }
 
+/** Serialize the actual writer capabilities with the root, not a second hand-maintained list. */
+export function getWriterHandoffToolNames() {
+  return {
+    'test-writer': [...(testWriter.toolNames ?? [])],
+    'doc-writer': [...(docWriter.toolNames ?? [])],
+  }
+}
+
 type SpawnContractClause = {
   /**
    * LEGACY wording pinned byte-for-byte to the retired hand-written paragraph

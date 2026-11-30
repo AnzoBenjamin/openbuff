@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 
 import {
   clearBuildGraphCache,
+  discoverBuildTargetRoutes,
   resolveOwningTargets,
 } from '../services/build-graph'
 
@@ -38,6 +39,36 @@ const failingRunner: BuildGraphRunner = () => ({
 })
 
 describe('build graph service', () => {
+  test('probes only requested ecosystems, once per verified workspace, with an aggregate limit', async () => {
+    const root = fs.realpathSync(tempRoot())
+    const files: string[] = []
+    for (let index = 0; index < 20; index++) {
+      const moduleRoot = `mod ${index}`
+      writeFixture(root, `${moduleRoot}/go.mod`, `module fixture.test/mod${index}\n`)
+      writeFixture(root, `${moduleRoot}/Cargo.toml`, '[package]\nname="not-requested"\n')
+      writeFixture(root, `${moduleRoot}/api/handler.go`, 'package api\n')
+      files.push(`${moduleRoot}/api/handler.go`, `${moduleRoot}/api/routes.go`, `${moduleRoot}/unknown/file.go`)
+    }
+    const calls: Array<{ argv: string[]; cwd: string }> = []
+    const result = await discoverBuildTargetRoutes({ cwd: root, files, runner: async (argv, cwd) => {
+      calls.push({ argv, cwd })
+      return { exitCode: 0, stdout: [
+        { ImportPath: 'fixture.test/root', Dir: cwd },
+        { ImportPath: 'fixture.test/api', Dir: path.join(cwd, 'api') },
+      ].map(row => JSON.stringify(row)).join('\n'), stderr: '' }
+    } })
+    expect(calls).toHaveLength(16)
+    expect(new Set(calls.map(({ cwd }) => cwd)).size).toBe(16)
+    expect(calls.every(({ argv }) => JSON.stringify(argv) === JSON.stringify(['go', 'list', '-json', './...']))).toBe(true)
+    expect(result.scan).toMatchObject({ status: 'partial', reasons: ['build-graph-unavailable'] })
+    expect(result.owningTargets.slice(0, 3)).toMatchObject([
+      { confidence: 'confirmed', targets: [{ root: 'mod 0/api' }] },
+      { confidence: 'confirmed', targets: [{ root: 'mod 0/api' }] },
+      { confidence: 'inferred', targets: [{ root: 'mod 0', kind: 'module' }] },
+    ])
+    expect(result.owningTargets[0]?.targets[0]).not.toHaveProperty('testCommand')
+  })
+
   test('resolves rust crate ownership and commands from cargo metadata', () => {
     const root = tempRoot()
     // The sync ecosystem probes are gated on a discovered manifest, so the

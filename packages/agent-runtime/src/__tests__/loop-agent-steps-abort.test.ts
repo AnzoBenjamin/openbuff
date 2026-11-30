@@ -112,6 +112,7 @@ describe('loopAgentSteps abort signal handling', () => {
     )
     const journalEvents: any[] = []
     const discover = mock(async () => [])
+    agentTemplate.toolNames.push('fixture/lookup')
     agentTemplate.mcpServers = {
       fixture: {
         type: 'http',
@@ -160,6 +161,7 @@ describe('loopAgentSteps abort signal handling', () => {
     it(`settles cancellation during MCP setup once with ${label}`, async () => {
       setup()
       const controller = new AbortController()
+      agentTemplate.toolNames.push('fixture/lookup')
       agentTemplate.mcpServers = {
         fixture: {
           type: 'http',
@@ -192,7 +194,13 @@ describe('loopAgentSteps abort signal handling', () => {
         } as any,
       })
       expect(discover).toHaveBeenCalledTimes(1)
+      expect(discover).toHaveBeenCalledWith(expect.objectContaining({
+        mcpServerName: 'fixture',
+        toolNames: ['lookup'],
+        signal: controller.signal,
+      }))
       expect(generatorCalls).toBe(0)
+      expect(runtimeParams.promptAiSdkStream).not.toHaveBeenCalled()
       expect(result.agentState.runOutcome?.termination).toBe('cancelled')
       expect(result.output).toMatchObject({
         type: 'error',

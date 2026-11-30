@@ -979,6 +979,15 @@ export class AcpRemoteBackend implements ClientBackend {
    * the streamed session/update notifications onto the host's handleEvent.
    */
   async run(options: RunOptions & OpenbuffClientOptions): Promise<RunState> {
+    if (options.advisoryReview !== undefined) {
+      const message = 'The ACP peer cannot attest a read-only advisory review. No prompt was sent; run /review in a local session.'
+      return {
+        ...this.buildErrorRunState(message, {
+          runOutcome: { termination: 'failed', cause: { code: 'remote_advisory_review_unavailable', message } },
+        }),
+        advisoryReview: { scope: options.advisoryReview, status: 'evidence_gap', reason: message },
+      }
+    }
     if (options.signal?.aborted) {
       return this.buildErrorRunState('Run cancelled by user.', {
         runOutcome: { termination: 'cancelled' },
@@ -992,6 +1001,10 @@ export class AcpRemoteBackend implements ClientBackend {
         runOutcome: { termination: 'failed', cause: { code, message } },
         taskAcceptance: { status: 'unknown' },
       })
+    if (options.runAuthority !== undefined) {
+      return refuse('remote_plan_authority_unavailable',
+        'The ACP server owns the run mode. This client cannot require or verify PLAN authority on the server; no prompt was sent.')
+    }
     if (options.resumeInterruptedTurn) {
       return refuse('remote_exact_resume_unavailable',
         'The ACP-remote backend does not support exact interrupted-turn replay. Continuing a conversation starts a fresh turn.')

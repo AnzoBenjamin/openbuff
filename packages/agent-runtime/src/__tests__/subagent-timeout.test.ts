@@ -7,10 +7,7 @@ import {
   createCombinedAbortSignal,
 } from '../tools/handlers/tool/spawn-agent-utils'
 import { handleSpawnAgents } from '../tools/handlers/tool/spawn-agents'
-import {
-  createTestAgentRuntimeParams,
-  testFileContext,
-} from '@codebuff/common/testing/fixtures/agent-runtime'
+import { TEST_AGENT_RUNTIME_IMPL, testFileContext } from '@codebuff/common/testing/fixtures/agent-runtime'
 import { getInitialAgentState } from '@codebuff/common/types/session-state'
 
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
@@ -81,29 +78,27 @@ describe('withTimeout abort support', () => {
 })
 
 describe('spawn_agents no longer applies a wall-clock deadline', () => {
-  let mockAgentTemplate: AgentTemplate
-  let baseParams: any
+  let baseParams: Omit<Parameters<typeof handleSpawnAgents>[0], 'toolCall'>
 
   beforeEach(() => {
-    mockAgentTemplate = makeTemplate({
+    const agentTemplate = makeTemplate({
       id: 'test-agent',
       displayName: 'Test Agent',
       spawnableAgents: ['test-agent'],
     })
     baseParams = {
-      ...createTestAgentRuntimeParams(),
-      agentTemplate: mockAgentTemplate,
+      ...TEST_AGENT_RUNTIME_IMPL,
+      agentTemplate,
       agentState: getInitialAgentState(),
       ancestorRunIds: [],
       clientSessionId: 'test-session',
       fileContext: testFileContext,
-      localAgentTemplates: { 'test-agent': mockAgentTemplate },
-      logger: {
-        debug: () => {},
-        info: () => {},
-        warn: () => {},
-        error: () => {},
-      } as any,
+      fingerprintId: 'test-fingerprint',
+      localAgentTemplates: { 'test-agent': agentTemplate },
+      previousToolCallFinished: Promise.resolve(),
+      repoId: undefined,
+      repoUrl: undefined,
+      signal: new AbortController().signal,
       system: '',
       tools: {},
       userId: undefined,
@@ -120,25 +115,23 @@ describe('spawn_agents no longer applies a wall-clock deadline', () => {
   it('never forwards a subagentTimeoutMs option, even when an entry still carries timeout_seconds', async () => {
     const spy = spyOn(spawnAgentUtils, 'executeSubagent').mockResolvedValue({
       agentState: { ...getInitialAgentState(), agentId: 'sub' },
-      output: { type: 'lastMessage' as const, value: [] },
-    } as any)
+      output: { type: 'lastMessage', value: [] },
+      supervision: { mode: 'off', backend: 'in-process', reason: 'disabled' },
+    })
+    const legacyEntry = {
+      agent_type: 'test-agent',
+      prompt: 'do thing',
+      timeout_seconds: 120,
+    }
 
     await handleSpawnAgents({
       ...baseParams,
       toolCall: {
         toolName: 'spawn_agents',
         toolCallId: 'c1',
-        input: {
-          agents: [
-            {
-              agent_type: 'test-agent',
-              prompt: 'do thing',
-              timeout_seconds: 120,
-            },
-          ],
-        },
-      } as any,
-    } as any)
+        input: { agents: [legacyEntry] },
+      },
+    })
 
     expect(spy).toHaveBeenCalledTimes(1)
     expect('subagentTimeoutMs' in spy.mock.calls[0][0]).toBe(false)

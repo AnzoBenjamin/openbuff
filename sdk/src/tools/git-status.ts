@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { realpath, stat } from 'node:fs/promises'
+import path from 'node:path'
 
 import { SIGTERM_GRACE_MS } from '../services/semgrep-baseline'
 import { prepareHarnessGitReadArgv } from '../services/harness-enforcement'
@@ -17,9 +19,14 @@ import {
 import { resolveFilePathWithinProject } from './path-utils'
 
 import type { CodebuffToolOutput } from '../../../common/src/tools/list'
+import type { GitStatusWorkspaceBasis } from '@codebuff/common/tools/params/tool/git-status'
 import type { ExecutionAdapterContext, Refusal } from '@codebuff/common/types/contracts/execution-context'
 
 const DEFAULT_MAX_CHARS = 40_000
+const MAX_STATUS_BYTES = 8 * 1024 * 1024
+const gitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+
+export type GitStatusOutput = CodebuffToolOutput<'git_status'>
 
 /**
  * Hashes every raw byte while retaining only a bounded presentation prefix.
@@ -60,6 +67,8 @@ export type GitExecutionOptions = {
   environmentOverlay?: Readonly<Record<string, string | undefined>>
   timeoutMs?: number
   sigtermGraceMs?: number
+  /** Effectful callers wait for snapshot-process cleanup before returning. */
+  joinCancellation?: boolean
 }
 
 export type GitBoundedResult = {
@@ -118,8 +127,21 @@ async function executeGit(
     },
   })
   if (!launch.ok) return refusedGit(launch)
-  const admitted = await admitNodeLaunch(launch.value, context.value.signal ?? signal)
+  const hostSignal = context.value.signal
+  const admission = admitNodeLaunch(launch.value, hostSignal ?? signal)
+  const admitted = await (captured.joinCancellation && signal && signal !== hostSignal
+    ? new Promise<Awaited<typeof admission>>(resolve => {
+        const onAbort = () => resolve(refusalForSignal(hostSignal?.aborted ? hostSignal : signal))
+        signal.addEventListener('abort', onAbort, { once: true })
+        void admission.then(result => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(result)
+        })
+        if (signal.aborted) onAbort()
+      })
+    : admission)
   if (!admitted.ok) return refusedGit(admitted)
+  if (captured.joinCancellation && signal?.aborted) return refusedGit(refusalForSignal(hostSignal?.aborted ? hostSignal : signal))
   const spawn = trustedNodeSpawn(context.value)
   const dispatched = dispatchNodeLaunch(admitted.value, (input) => spawn(
     input.executable, input.argv, {
@@ -136,12 +158,14 @@ async function executeGit(
     const stdoutCollector = new BoundedOutputCollector(captured.maxOutputBytes)
     const stderrCollector = new BoundedOutputCollector(captured.maxOutputBytes)
     let settled = false
+    let stopping = false
     let cancelDeadline: (() => void) | undefined
     const settle = (result: { exitCode: number; stderrNote?: string; refusal?: Refusal }) => {
       if (settled) return
       settled = true
       cancelDeadline?.()
       resourceSignal.removeEventListener('abort', onAbort)
+      signal?.removeEventListener('abort', onCallerAbort)
       const observed = node.observation()
       const refusal = result.refusal ?? node.resourceRefusal() ?? (!observed.ok ? observed : undefined)
       const exitCode = refusal ? -1 : result.exitCode
@@ -156,28 +180,46 @@ async function executeGit(
         ...(refusal ? { executionRefusal: refusal } : {}),
       })
     }
-    const onAbort = () => {
-      if (settled) return
-      const refusal = refusalForSignal(resourceSignal)
-      settle({ exitCode: -1, refusal })
+    const stop = (refusal: Refusal) => {
+      if (settled || stopping) return
+      if (!captured.joinCancellation) {
+        // Ordinary Git reads report cancellation promptly; the bound scope
+        // still owns termination and escalation. Validation explicitly joins.
+        settle({ exitCode: -1, refusal })
+        return
+      }
+      stopping = true
+      const deadline = refusal.reason === 'deadline-exhausted'
+      void node.scope.requestStop(deadline ? 'deadline' : 'owner-cancel', deadline)
+        .then(() => settle({ exitCode: -1, refusal }))
+    }
+    const onAbort = () => stop(refusalForSignal(resourceSignal))
+    const onCallerAbort = () => {
+      if (captured.joinCancellation && signal) stop(refusalForSignal(hostSignal?.aborted ? hostSignal : signal))
     }
     if (node.input.resourceRemainingMs !== null) {
       cancelDeadline = scheduleNodeDeadline(node.remainingResourceMs, () => {
-        settle({ exitCode: -1, refusal: node.resourceRefusal() ?? (resourceSignal.aborted
-          ? refusalForSignal(resourceSignal) : executionRefusal('deadline-exhausted', 'Git resource deadline exhausted')) })
+        stop(node.resourceRefusal() ?? (resourceSignal.aborted
+          ? refusalForSignal(resourceSignal) : executionRefusal('deadline-exhausted', 'Git resource deadline exhausted')))
       })
     }
     child.stdout?.on('data', (chunk: Buffer) => { if (!settled) stdoutCollector.push(chunk) })
     child.stderr?.on('data', (chunk: Buffer) => { if (!settled) stderrCollector.push(chunk) })
     child.on('error', (error) => {
+      if (resourceSignal.aborted) return onAbort()
+      if (captured.joinCancellation && signal?.aborted) return onCallerAbort()
       const observed = node.observation()
       settle({ exitCode: -1, stderrNote: error.message, refusal: !observed.ok ? observed : undefined })
     })
     child.on('close', (code) => {
-      settle({ exitCode: code ?? -1 })
+      if (resourceSignal.aborted) return onAbort()
+      if (captured.joinCancellation && signal?.aborted) return onCallerAbort()
+      if (!stopping) settle({ exitCode: code ?? -1 })
     })
     resourceSignal.addEventListener('abort', onAbort, { once: true })
+    if (captured.joinCancellation) signal?.addEventListener('abort', onCallerAbort, { once: true })
     if (resourceSignal.aborted) onAbort()
+    else if (signal?.aborted) onCallerAbort()
   })
 }
 
@@ -205,8 +247,147 @@ export async function runGit(
   }
 }
 
+/** NUL records avoid porcelain-v1 pathname quoting and ambiguous rename arrows. */
+function parseGateStatus(output: string) {
+  if (!output.endsWith('\0') || Buffer.byteLength(output) > MAX_STATUS_BYTES) return undefined
+  const records = output.slice(0, -1).split('\0')
+  const changes = new Map<string, { xy: string; headDeletion: boolean }>()
+  let comparisonBasis: string | undefined
+  let branch: string | undefined
+  const add = (file: string, xy: string, headDeletion = false) => {
+    if (!file || /[\x00-\x1f\x7f\ufffd]/.test(file) || !/^[. MADRCUT?!]{2}$/.test(xy)) throw new Error('Invalid Git membership record')
+    changes.set(file, { xy: xy.replaceAll('.', ' '), headDeletion })
+  }
+  try {
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i]!
+      if (record.startsWith('# branch.oid ')) {
+        const oid = record.slice(13)
+        if (comparisonBasis || (oid !== '(initial)' && !gitOid.test(oid))) return undefined
+        comparisonBasis = oid === '(initial)' ? 'unborn' : oid
+      } else if (record.startsWith('# branch.head ')) branch = record.slice(14)
+      else if (record.startsWith('# ')) continue
+      else if (record.startsWith('? ') || record.startsWith('! ')) {
+        add(record.slice(2), record[0]!.repeat(2))
+      } else {
+        const columns = record[0] === '1' ? 8 : record[0] === '2' ? 9 : record[0] === 'u' ? 10 : 0
+        if (!columns) return undefined
+        const fields = record.split(' ', columns)
+        if (fields.length !== columns) return undefined
+        const file = record.slice(fields.join(' ').length + 1)
+        const xy = fields[1]!
+        // In ordinary/rename records mH and hH describe the HEAD entry.
+        // A staged addition removed from disk is AD with no HEAD entry;
+        // unmerged records have stage entries instead of HEAD metadata.
+        const inHead = record[0] !== 'u' && /^(100644|100755|120000|160000)$/.test(fields[3]!) &&
+          gitOid.test(fields[6]!) && /[^0]/.test(fields[6]!)
+        add(file, xy, record[0] === '1' && xy.includes('D') && inHead)
+        if (record[0] === '2') {
+          const previous = records[++i]
+          if (!previous || !/^[RC][0-9]+$/.test(fields[8]!)) return undefined
+          // For a staged rename, the HEAD metadata belongs to the source,
+          // not to the destination (even if the latter was also removed).
+          if (fields[8]!.startsWith('R')) add(previous, 'D ', xy[0] === 'R' && inHead)
+        }
+      }
+      if (changes.size > 100_000) return undefined
+    }
+  } catch {
+    return undefined
+  }
+  return comparisonBasis ? {
+    comparisonBasis, branch,
+    changes: Array.from(changes, ([path, { xy }]) => ({ path, xy })),
+    confirmedDeletions: Array.from(changes).filter(([, row]) => row.headDeletion).map(([file]) => file),
+  } : undefined
+}
+
+// Do not pair the requested physical checkout with a different repository,
+// index or object view injected by the captured process environment.
+const gateGitEnvironment = Object.freeze({
+  GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined,
+  GIT_IMPLICIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_NAMESPACE: undefined,
+  GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,
+  GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: undefined, GIT_NO_REPLACE_OBJECTS: '1',
+})
+
+type UnavailableWorkspaceBasis = Extract<GitStatusWorkspaceBasis, { kind: 'unavailable' }>
+function unavailableBasis(reason: UnavailableWorkspaceBasis['reason']): UnavailableWorkspaceBasis {
+  return { kind: 'unavailable', reason }
+}
+
+type GateStatusCapture =
+  | { gateStatus: NonNullable<ReturnType<typeof parseGateStatus>>; workspaceBasis: GitStatusWorkspaceBasis }
+  | { errorMessage: string; workspaceBasis: UnavailableWorkspaceBasis; executionRefusal?: Refusal }
+
+async function captureGateStatus(params: {
+  cwd: string; signal?: AbortSignal; executionContext?: ExecutionAdapterContext; phase?: string; timeoutMs?: number
+}, statusArgs: readonly string[]): Promise<GateStatusCapture> {
+  const checkout = async () => {
+    try {
+      if (!path.isAbsolute(params.cwd)) return undefined
+      const root = await realpath(params.cwd)
+      const metadata = await stat(root, { bigint: true })
+      if (metadata.isDirectory()) return { root, dev: metadata.dev, ino: metadata.ino }
+    } catch { /* Unable to observe this checkout. */ }
+    return undefined
+  }
+  const fail = (reason: UnavailableWorkspaceBasis['reason'], errorMessage: string, result?: GitBoundedResult) => ({
+    workspaceBasis: unavailableBasis(reason), errorMessage,
+    ...(result?.executionRefusal ? { executionRefusal: result.executionRefusal } : {}),
+  })
+  const before = await checkout()
+  if (!before) return fail('checkout-unavailable', 'Could not resolve the requested Git checkout.')
+  const git = (argv: readonly string[], branch: string, maxOutputBytes = 4096) =>
+    executeGit(argv, before.root, params.signal, {
+      executionContext: params.executionContext, phase: params.phase, timeoutMs: params.timeoutMs,
+      branchId: `git-status.workspace-basis.${branch}`, environmentOverlay: gateGitEnvironment, maxOutputBytes,
+    })
+  const complete = (result: GitBoundedResult) =>
+    result.exitCode === 0 && result.stdoutComplete && !result.stdoutTruncated
+  const readRoot = ['rev-parse', '--show-toplevel'] as const
+  const readHead = ['rev-parse', '--verify', 'HEAD'] as const
+  const matchesRoot = (result: GitBoundedResult) => {
+    const reported = result.stdout.replace(/\r?\n$/, '')
+    return path.isAbsolute(reported) && path.resolve(reported) === before.root
+  }
+  const parseHead = (result: GitBoundedResult) => {
+    // Only porcelain can distinguish an unborn branch from an unresolved
+    // ref. Treat exit 128 as a candidate, never as an observed OID.
+    if (!result.executionRefusal && result.exitCode === 128) return 'unborn'
+    const oid = result.stdout.trim()
+    return complete(result) && gitOid.test(oid) ? oid : undefined
+  }
+
+  const gitRoot = await git(readRoot, 'root-before')
+  if (!complete(gitRoot)) return fail('checkout-unavailable', 'Git checkout root could not be observed.', gitRoot)
+  if (!matchesRoot(gitRoot)) return fail('checkout-root-mismatch', 'Git discovered a different root than the requested checkout.')
+  const firstHead = await git(readHead, 'head-before')
+  const head = parseHead(firstHead)
+  if (!head) return fail('head-unavailable', 'Git HEAD could not be observed before status.', firstHead)
+  const status = await git(statusArgs, 'status', MAX_STATUS_BYTES)
+  const gateStatus = complete(status) ? parseGateStatus(status.stdout) : undefined
+  if (!gateStatus) return fail('status-unavailable', 'Git comparison basis or complete pathname membership could not be observed.', status)
+  const finalRoot = await git(readRoot, 'root-after')
+  if (!complete(finalRoot)) return fail('checkout-unavailable', 'Git checkout root could not be rechecked after status.', finalRoot)
+  if (!matchesRoot(finalRoot)) return fail('checkout-changed', 'Git checkout changed while observing status.')
+  const lastHead = await git(readHead, 'head-after')
+  const finalHead = parseHead(lastHead)
+  if (!finalHead) return fail('head-unavailable', 'Git HEAD could not be observed after status.', lastHead)
+  if (head !== finalHead || head !== gateStatus.comparisonBasis) return fail('head-changed', 'Git HEAD changed while observing status.')
+  const after = await checkout()
+  if (!after || after.root !== before.root || after.dev !== before.dev || after.ino !== before.ino)
+    return fail('checkout-changed', 'Git checkout changed while observing status.')
+
+  const workspaceBasis: GitStatusWorkspaceBasis = head === 'unborn'
+    ? { kind: 'missing', reason: 'unborn-head', checkoutRoot: before.root }
+    : { kind: 'observed', checkoutRoot: before.root, headCommit: head, confirmedDeletions: gateStatus.confirmedDeletions }
+  return { gateStatus, workspaceBasis }
+}
+
 export async function gitStatus(params: {
   cwd: string
+  capture_basis?: boolean
   include_diff?: boolean
   staged?: boolean
   path?: string
@@ -216,19 +397,19 @@ export async function gitStatus(params: {
   phase?: string
   /**
    * Optional wall-clock deadline for both the status and (when requested)
-   * diff spawns (reliability: bundle-rev-parse-head-unbounded): when set,
-   * both route through runGitBounded so a wedged git fails closed instead
-   * of hanging the caller. An omitted local cap still respects the captured
-   * parent budget and never restores ambient execution authority.
+   * diff spawns (and basis probes in capture_basis mode). An omitted local
+   * cap still respects the captured parent budget.
    */
   timeoutMs?: number
-}): Promise<CodebuffToolOutput<'git_status'>> {
+}): Promise<GitStatusOutput> {
   params = { ...params }
   const maxChars = Math.min(
     200_000,
     Math.max(500, params.max_chars ?? DEFAULT_MAX_CHARS),
   )
-  const statusArgs = ['status', '--short', '--branch']
+  const statusArgs = params.capture_basis
+    ? ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all']
+    : ['status', '--short', '--branch']
   if (params.path) {
     const resolvedPath = resolveFilePathWithinProject(params.cwd, params.path)
     if (!resolvedPath) {
@@ -237,6 +418,7 @@ export async function gitStatus(params: {
           type: 'json',
           value: {
             errorMessage: `git_status path traversal blocked: "${params.path}" resolves outside the project root.`,
+            ...(params.capture_basis ? { workspaceBasis: unavailableBasis('status-unavailable') } : {}),
           },
         },
       ]
@@ -249,12 +431,15 @@ export async function gitStatus(params: {
   // the bound.
   const boundedOptions =
     params.timeoutMs !== undefined
-      ? { timeoutMs: params.timeoutMs, maxOutputBytes: 8 * 1024 * 1024 }
+      ? { timeoutMs: params.timeoutMs, maxOutputBytes: MAX_STATUS_BYTES }
       : undefined
   const membership = params.path ? 'filtered' : 'all'
   const statusBranchId = `git-status.${boundedOptions ? 'bounded' : 'legacy'}.status.${membership}`
-  const status =
-    boundedOptions !== undefined
+  const gateCapture = params.capture_basis ? await captureGateStatus(params, statusArgs) : undefined
+  if (gateCapture && 'errorMessage' in gateCapture) return [{ type: 'json', value: gateCapture }]
+  const status = gateCapture
+    ? undefined
+    : boundedOptions !== undefined
       ? await runGitBounded(
           statusArgs,
           params.cwd,
@@ -266,7 +451,7 @@ export async function gitStatus(params: {
           branchId: statusBranchId,
           phase: params.phase,
         })
-  if (status.exitCode !== 0) {
+  if (status && status.exitCode !== 0) {
     return [
       {
         type: 'json',
@@ -279,7 +464,7 @@ export async function gitStatus(params: {
       },
     ]
   }
-  if ('stdoutTruncated' in status && status.stdoutTruncated) {
+  if (status && 'stdoutTruncated' in status && status.stdoutTruncated) {
     return [
       {
         type: 'json',
@@ -291,10 +476,11 @@ export async function gitStatus(params: {
     ]
   }
 
-  const lines = status.stdout.split('\n')
+  const gateStatus = gateCapture?.gateStatus
+  const lines = status?.stdout.split('\n') ?? []
   const branchLine = lines.find((line) => line.startsWith('## '))
-  const branch = branchLine ? branchLine.replace(/^## /, '').trim() : undefined
-  const statusBody = lines
+  const branch = gateStatus?.branch ?? (branchLine ? branchLine.replace(/^## /, '').trim() : undefined)
+  const statusBody = gateStatus ? gateStatus.changes.map(({ path, xy }) => `${xy} ${path}`).join('\n') : lines
     .filter((line) => !line.startsWith('## '))
     .join('\n')
     // Porcelain status uses the first two columns for index/worktree state;
@@ -317,6 +503,7 @@ export async function gitStatus(params: {
             type: 'json',
             value: {
               errorMessage: `git_status path traversal blocked: "${params.path}" resolves outside the project root.`,
+              ...(params.capture_basis ? { workspaceBasis: unavailableBasis('status-unavailable') } : {}),
             },
           },
         ]
@@ -350,6 +537,7 @@ export async function gitStatus(params: {
               diffResult.stderr.trim() ||
               `git diff exited with code ${diffResult.exitCode}.`,
             ...(diffResult.executionRefusal ? { executionRefusal: diffResult.executionRefusal } : {}),
+            ...(params.capture_basis ? { workspaceBasis: unavailableBasis('status-unavailable') } : {}),
           },
         },
       ]
@@ -378,6 +566,11 @@ export async function gitStatus(params: {
       value: {
         ...(branch ? { branch } : {}),
         status: statusBody,
+        ...(gateCapture ? {
+          comparisonBasis: gateCapture.gateStatus.comparisonBasis,
+          changes: gateCapture.gateStatus.changes,
+          workspaceBasis: gateCapture.workspaceBasis,
+        } : {}),
         ...(diff !== undefined ? { diff } : {}),
         ...(truncated ? { truncated: true } : {}),
       },

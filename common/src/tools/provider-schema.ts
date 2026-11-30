@@ -23,7 +23,27 @@ export function applyToolSchemaConstraints(
       properties: { [name]: { minItems: 1 } },
     })),
     read_logs: [{ required: ['path'] }, { required: ['jobId'] }],
-    recall_context: [{ required: ['query'] }, { required: ['toolCallId'] }],
+    recall_context: [
+      {
+        required: ['query'],
+        not: {
+          anyOf: [
+            'toolCallId',
+            'message',
+            'sourceRunId',
+            'expectedSha256',
+            'offsetBytes',
+            'maxBytes',
+          ].map((name) => ({ required: [name] })),
+        },
+      },
+      // Legacy query + toolCallId calls still take the exact-tool path.
+      { required: ['toolCallId'], not: { required: ['message'] } },
+      {
+        required: ['message', 'sourceRunId'],
+        not: { anyOf: [{ required: ['query'] }, { required: ['toolCallId'] }] },
+      },
+    ],
     update_plan_status: [
       { required: ['updates'], properties: { updates: { minItems: 1 } } },
       { required: ['append'] },

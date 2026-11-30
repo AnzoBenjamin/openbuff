@@ -141,7 +141,7 @@ function reviewerResult(params: {
 }
 
 describe('base2 deterministic gate lifecycle e2e', () => {
-  test('recovers across validation and reviewer blockers before allowing finalization', () => {
+  test.each([false, true])('recovers across validation and reviewer blockers; post-check drift=%s', (postCheckDrift) => {
     mkdirSync(path.dirname(LIFECYCLE_FILE), { recursive: true })
     writeFileSync(LIFECYCLE_FILE, 'export const lifecycle = "before"\n')
     const base2 = createBase2('default')
@@ -340,7 +340,7 @@ describe('base2 deterministic gate lifecycle e2e', () => {
             schemaVersion: 1,
             receiptId: 'reviewer-repair-receipt',
             status: 'completed',
-            changedFiles: [{ path: LIFECYCLE_FILE }],
+            changedFiles: [{ path: LIFECYCLE_FILE, mutationReceiptId: 'retained-lifecycle-progress' }],
             findingsAddressed: findingIds,
             requestedValidation: [],
           },
@@ -381,22 +381,17 @@ describe('base2 deterministic gate lifecycle e2e', () => {
     expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({
       toolName: 'git_status',
     })
-    // Invariant 10: the re-entered loop runs validation hooks before the
-    // fresh reviewer (the specialist terminal-failure continue changed the
-    // flow so validation re-runs on re-entry).
-    const reValidation = gen.next(feedJson({ status: ` M ${LIFECYCLE_FILE}` }))
-    expect(reValidation.value).toMatchObject({
-      toolName: 'run_file_change_hooks',
-      input: { files: [LIFECYCLE_FILE] },
-    })
-    // After validation passes, the fresh reviewer runs.
-    const finalPostValidationStatus = gen.next(
-      feedJson([{ hookName: 'typecheck', exitCode: 0, stdout: 'ok' }]),
-    )
-    expect(finalPostValidationStatus.value).toMatchObject({
-      toolName: 'git_status',
-      input: {},
-    })
+    // Use the inline success once when scope and bytes match, but never let
+    // it cover a subsequent same-path rewrite before independent review.
+    if (postCheckDrift) writeFileSync(LIFECYCLE_FILE, 'export const lifecycle = "drift"\n')
+    const resumedGate = gen.next(feedJson({ status: ` M ${LIFECYCLE_FILE}` }))
+    if (postCheckDrift) {
+      expect(resumedGate.value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [LIFECYCLE_FILE] } })
+      expect(gen.next(feedJson([{ hookName: 'typecheck', exitCode: 0, stdout: 'new snapshot' }])).value)
+        .toMatchObject({ toolName: 'git_status' })
+    } else {
+      expect(resumedGate.value).toMatchObject({ toolName: 'git_status', input: {} })
+    }
     const finalReviewerSpawn = gen.next(
       feedJson({ status: ` M ${LIFECYCLE_FILE}` }),
     )
@@ -540,7 +535,7 @@ describe('base2 deterministic gate lifecycle e2e', () => {
             schemaVersion: 1,
             receiptId: 'condone-repair-receipt',
             status: 'completed',
-            changedFiles: [{ path: CONDONE_COVERAGE_FILE }],
+            changedFiles: [{ path: CONDONE_COVERAGE_FILE, mutationReceiptId: 'retained-coverage-progress' }],
             findingsAddressed: findingIds,
             requestedValidation: [],
           },
@@ -572,16 +567,8 @@ describe('base2 deterministic gate lifecycle e2e', () => {
     expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({
       toolName: 'git_status',
     })
-    expect(
-      gen.next(feedJson({ status: ` M ${CONDONE_COVERAGE_FILE}` })).value,
-    ).toMatchObject({
-      toolName: 'run_file_change_hooks',
-      input: { files: [CONDONE_COVERAGE_FILE] },
-    })
-    expect(
-      gen.next(feedJson([{ hookName: 'typecheck', exitCode: 0, stdout: 'ok' }]))
-        .value,
-    ).toMatchObject({ toolName: 'git_status', input: {} })
+    expect(gen.next(feedJson({ status: ` M ${CONDONE_COVERAGE_FILE}` })).value)
+      .toMatchObject({ toolName: 'git_status', input: {} })
     const secondReviewerSpawn = gen.next(
       feedJson({ status: ` M ${CONDONE_COVERAGE_FILE}` }),
     )

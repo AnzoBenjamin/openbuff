@@ -189,6 +189,7 @@ export const DynamicAgentDefinitionSchema = z.object({
 
   // Tools and spawnable agents
   mcpServers: z.record(z.string(), mcpConfigSchema).default(() => ({})),
+  mcpAllTools: z.array(z.string()).optional(),
   mcpServerReferences: z.record(z.string(), z.string()).optional(),
   toolNames: z
     .string()
@@ -209,6 +210,7 @@ export const DynamicAgentDefinitionSchema = z.object({
       'full-access',
     ])
     .optional(),
+  /** Advisory path hints; stock writer ceilings are independent of this metadata. */
   filesystemScope: z
     .object({
       read: z.array(z.string()).optional(),

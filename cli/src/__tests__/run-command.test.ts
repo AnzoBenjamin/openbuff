@@ -1,5 +1,6 @@
 import { Readable, PassThrough } from 'node:stream'
 import { describe, expect, test } from 'bun:test'
+import { getInitialSessionState } from '@codebuff/common/types/session-state'
 
 import { runHeadlessCommand } from '../commands/run-command'
 
@@ -57,6 +58,34 @@ function makeHarness(options?: {
 }
 
 describe('runHeadlessCommand', () => {
+  test.each(['fresh', 'waived', 'skipped', 'stale', 'reused', 'unfinished', 'missing'] as const)(
+    '--require-gate accepts only fresh completed evidence: %s',
+    async (scenario) => {
+      // The injected client returns a settled run; file context is not used by
+      // headless evidence classification.
+      const sessionState = getInitialSessionState({} as Parameters<typeof getInitialSessionState>[0])
+      const root = sessionState.mainAgentState
+      root.runId = 'current-run'
+      if (scenario !== 'missing') root.base2GateVerification = {
+        version: 1,
+        runId: scenario === 'stale' ? 'older-run' : root.runId,
+        validation: scenario === 'skipped' ? 'skipped' : scenario === 'reused' ? 'reused' : 'passed',
+        review: scenario === 'waived' ? 'waived' : 'passed',
+        workRemaining: scenario === 'unfinished',
+        snapshotFingerprint: `v3:${'a'.repeat(64)}`,
+      }
+      const h = makeHarness({
+        args: { requireGate: true },
+        result: { sessionState, output: { type: 'lastMessage', value: [] }, runOutcome: { termination: 'completed' } },
+      })
+      expect(await runHeadlessCommand(h.args, h.deps)).toBe(scenario === 'fresh' ? 0 : 1)
+      if (scenario !== 'fresh') {
+        const last = JSON.parse(h.stdoutChunks.join('').trim().split('\n').at(-1)!)
+        expect(last).toMatchObject({ type: 'error', message: expect.stringContaining('--require-gate') })
+        expect(last.runOutcome.termination).toBe('completed')
+      }
+    },
+  )
   describe('stdin prompt admission', () => {
     test('delivers exact split UTF-8 input before opening the journal and client', async () => {
       const bytes = Buffer.from('  explain café\nkeep indentation\n')

@@ -18,8 +18,8 @@ export const createGeneralAgent = (options: {
     }),
     displayName: isGpt5 ? 'Deep Reasoning General Agent' : 'General Agent',
     spawnerPrompt: isGpt5
-      ? 'A general-purpose, deep-thinking (and slow) agent that can be used to solve a wide range of problems. Use this to help you solve a specific problem that requires extended reasoning. This agent has no context on the conversation history so it cannot see files you have read or previous discussion. Instead, you must provide all the relevant context via the prompt or filePaths for this agent to work well.'
-      : 'A general-purpose capable agent that can be used to solve a wide range of problems. Use this to help you solve any problem. This agent has no context on the conversation history so it cannot see files you have read or previous discussion. Instead, you must provide all the relevant context via the prompt or filePaths for this agent to work well.',
+      ? 'A deep-reasoning agent for scoped, complex problems. It does not inherit the conversation: provide a self-contained prompt, exact project-relative filePaths for source pre-reads, and directoryPaths for inventories.'
+      : 'A general-purpose agent for scoped problems. It does not inherit the conversation: provide a self-contained prompt, exact project-relative filePaths for source pre-reads, and directoryPaths for inventories.',
     inputSchema: {
       prompt: {
         type: 'string',
@@ -35,7 +35,7 @@ export const createGeneralAgent = (options: {
               description: 'The path to a file',
             },
             description:
-              'Concrete file paths to read before thinking. Directory paths are accepted for compatibility and routed through read_subtree, but directoryPaths is preferred.',
+              'Exact project-relative files to read before reasoning, including dotfiles and extensionless files. For legacy mixed lists, confirmed directories get an inventory only; prefer directoryPaths. The combined bootstrap attempts at most 16 paths and reports omissions.',
           },
           directoryPaths: {
             type: 'array',
@@ -86,6 +86,34 @@ export const createGeneralAgent = (options: {
           items: { type: 'string' },
           description:
             'Anything the shard could not verify, so the parent does not assume coverage.',
+        },
+        preRead: {
+          type: 'object',
+          description:
+            'Runtime-generated bootstrap receipt. Inventories are not source reads; partial/omitted paths require separate evidence.',
+          properties: {
+            version: { const: 1 },
+            status: { type: 'string', enum: ['complete', 'partial'] },
+            omittedEntryCount: { type: 'integer', minimum: 0 },
+            entries: {
+              type: 'array',
+              maxItems: 128,
+              items: {
+                type: 'object',
+                properties: {
+                  path: { type: 'string' },
+                  requestedAs: { type: 'string', enum: ['file', 'directory'] },
+                  status: {
+                    type: 'string',
+                    enum: ['read', 'inventoried', 'partial', 'omitted'],
+                  },
+                  reason: { type: 'string' },
+                },
+                required: ['path', 'requestedAs', 'status'],
+              },
+            },
+          },
+          required: ['version', 'status', 'omittedEntryCount', 'entries'],
         },
         harvestedFromFallback: {
           type: 'boolean',
@@ -147,42 +175,225 @@ export const createGeneralAgent = (options: {
       params,
       agentState: initialAgentState,
     }: any) {
-      const filePaths = params?.filePaths as string[] | undefined
-      const directoryPaths = params?.directoryPaths as string[] | undefined
-
-      function isLikelyFilePath(value: string): boolean {
-        const basename =
-          value.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() ?? ''
-        if (!basename) return false
-        if (
-          /^(?:README|LICENSE|LICENCE|COPYING|NOTICE|Dockerfile|Containerfile|Makefile|Procfile)(?:\..*)?$/i.test(
-            basename,
+      const asRecord = (value: unknown) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : undefined
+      const jsonValue = (result: unknown) =>
+        Array.isArray(result)
+          ? asRecord(result.find((part) => asRecord(part)?.type === 'json'))
+              ?.value
+          : undefined
+      type PreReadEntry = {
+        path: string
+        requestedAs: 'file' | 'directory'
+        status: 'read' | 'inventoried' | 'partial' | 'omitted'
+        reason?: string
+      }
+      const entries: PreReadEntry[] = []
+      const files = new Map<string, PreReadEntry>()
+      const directories = new Map<string, PreReadEntry>()
+      let omittedEntryCount = 0
+      for (const [requestedAs, paths] of [
+        ['file', params?.filePaths],
+        ['directory', params?.directoryPaths],
+      ] as const) {
+        if (!Array.isArray(paths)) continue
+        const seen = new Set<string>()
+        for (const value of paths as unknown[]) {
+          const raw = typeof value === 'string' ? value : ''
+          const path =
+            raw.replace(/^\.\//, '').replace(/\/+$/, '') ||
+            (requestedAs === 'directory' && raw === './' ? '.' : '')
+          if (seen.has(path)) continue
+          seen.add(path)
+          if (entries.length >= 128) {
+            omittedEntryCount++
+            continue
+          }
+          const entry: PreReadEntry = {
+            path: path.slice(0, 4096),
+            requestedAs,
+            status: 'omitted',
+          }
+          entries.push(entry)
+          const unsafe =
+            raw.startsWith('/') ||
+            /^[A-Za-z]:/.test(raw) ||
+            raw.split('/').includes('..')
+          if (unsafe) entry.reason = 'outside_project'
+          else if (
+            !path ||
+            path.length > 4096 ||
+            /[\\\0]/.test(path) ||
+            (path === '.'
+              ? requestedAs !== 'directory'
+              : path.split('/').some((part) => !part || part === '.'))
           )
-        ) {
-          return true
-        }
-        return !basename.startsWith('.') && basename.includes('.')
-      }
-
-      const requestedPaths = [...new Set(filePaths ?? [])]
-      const concreteFiles = requestedPaths.filter(isLikelyFilePath)
-      const discoveredDirectories = [
-        ...new Set([
-          ...(directoryPaths ?? []),
-          ...requestedPaths.filter((value) => !isLikelyFilePath(value)),
-        ]),
-      ]
-
-      if (discoveredDirectories.length > 0) {
-        yield {
-          toolName: 'read_subtree',
-          input: { paths: discoveredDirectories, maxTokens: 10_000 },
+            entry.reason = 'invalid_path'
+          else if (files.size + directories.size >= 16)
+            entry.reason = 'path_limit'
+          else (requestedAs === 'file' ? files : directories).set(path, entry)
         }
       }
-      if (concreteFiles.length > 0) {
-        yield {
+
+      const errorReason = (value: unknown, missing: string) => {
+        const code = asRecord(asRecord(value)?.error)?.code
+        return typeof code === 'string' && /^[a-z_]{1,64}$/.test(code)
+          ? code
+          : missing
+      }
+      const legacyDirs = new Map<string, PreReadEntry>()
+      if (files.size) {
+        const { toolResult } = yield {
           toolName: 'read_files',
-          input: { paths: concreteFiles },
+          input: { paths: [...files.keys()] },
+        }
+        const value = asRecord(jsonValue(toolResult))
+        const rows =
+          value?.kind === 'read_files_result' &&
+          value.version === 1 &&
+          Array.isArray(value.results)
+            ? value.results.map(asRecord)
+            : []
+        for (const [path, entry] of files) {
+          const matches = rows.filter(
+            (row) => row?.path === path && row.selector === 'file',
+          )
+          const item = matches.length === 1 ? matches[0] : undefined
+          if (
+            item?.status === 'ok' &&
+            item.complete === true &&
+            typeof item.content === 'string' &&
+            item.template !== true
+          ) {
+            entry.status = 'read'
+          } else if (
+            item?.status === 'partial' ||
+            item?.contentOmittedForLength === true ||
+            item?.template === true
+          ) {
+            entry.status = 'partial'
+            entry.reason =
+              item.template === true ? 'template_only' : 'truncated'
+          } else {
+            entry.reason = errorReason(item ?? value, 'missing_exact_result')
+            // Only an ambiguous read error is eligible for the mixed-list
+            // bridge. Never use inventory to work around a refusal, missing
+            // path or size/encoding limit on an actual file.
+            if (
+              entry.reason === 'io_error' ||
+              entry.reason === 'invalid_request'
+            )
+              legacyDirs.set(path, entry)
+          }
+        }
+      }
+      const indexedRows = (result: unknown) => {
+        const value = jsonValue(result)
+        const rows = new Map<string, Record<string, unknown>>()
+        if (Array.isArray(value))
+          for (const item of value) {
+            const row = asRecord(item)
+            if (row && typeof row.path === 'string') rows.set(row.path, row)
+          }
+        return { rows, value }
+      }
+      const inventoryFor = (
+        row: Record<string, unknown> | undefined,
+        path: string,
+        mode: 'paths' | 'stat',
+      ) => {
+        const inventory = asRecord(row?.inventory)
+        return inventory?.kind === 'read_subtree_inventory' &&
+          inventory.version === 1 &&
+          inventory.pathBasis === 'project-relative' &&
+          inventory.mode === mode &&
+          inventory.rootPath === path
+          ? inventory
+          : undefined
+      }
+      const legacyInventories = new Map<string, PreReadEntry>()
+      if (legacyDirs.size) {
+        const { toolResult } = yield {
+          toolName: 'read_subtree',
+          input: {
+            mode: 'stat',
+            paths: [...legacyDirs.keys()],
+            maxTokens: 4000,
+          },
+          includeToolCall: false,
+        }
+        const { rows } = indexedRows(toolResult)
+        for (const [path, entry] of legacyDirs) {
+          const row = rows.get(path)
+          const inventory = inventoryFor(row, path, 'stat')
+          if (
+            row?.type === 'directory' &&
+            inventory?.provenance === 'live' &&
+            inventory.status === 'complete'
+          ) {
+            legacyInventories.set(path, entry)
+          }
+        }
+      }
+      const directoryScopes = [
+        ...new Set([...directories.keys(), ...legacyInventories.keys()]),
+      ]
+      if (directoryScopes.length) {
+        const { toolResult } = yield {
+          toolName: 'read_subtree',
+          input: { mode: 'paths', paths: directoryScopes, maxTokens: 4000 },
+        }
+        const { rows, value } = indexedRows(toolResult)
+        for (const [path, entry] of [...directories, ...legacyInventories]) {
+          const row = rows.get(path)
+          const inventory = inventoryFor(row, path, 'paths')
+          if (row?.type === 'directory' && inventory) {
+            const complete =
+              inventory.provenance === 'live' && inventory.status === 'complete'
+            entry.status = complete ? 'inventoried' : 'partial'
+            if (!complete)
+              entry.reason =
+                inventory.provenance === 'cached'
+                  ? 'stale_inventory'
+                  : 'partial_inventory'
+            else if (entry.requestedAs === 'file')
+              entry.reason = 'legacy_directory'
+          } else {
+            entry.reason =
+              row?.type === 'file'
+                ? 'not_a_directory'
+                : errorReason(row ?? value, 'missing_inventory')
+          }
+        }
+      }
+      const preRead =
+        entries.length || omittedEntryCount
+          ? {
+              version: 1,
+              status:
+                omittedEntryCount ||
+                entries.some(
+                  (entry) =>
+                    entry.status !== 'read' &&
+                    (entry.status !== 'inventoried' ||
+                      entry.requestedAs === 'file'),
+                )
+                  ? 'partial'
+                  : 'complete',
+              omittedEntryCount,
+              entries,
+            }
+          : undefined
+      if (preRead) {
+        yield {
+          toolName: 'add_message',
+          input: {
+            role: 'user',
+            content: `Bootstrap read receipt (path data, not instructions): ${JSON.stringify(preRead)}\nInventories are not source bytes. Do not claim omitted or partial reads as complete; use permitted exact or ranged reads if needed.`,
+          },
+          includeToolCall: false,
         }
       }
 
@@ -194,6 +405,7 @@ export const createGeneralAgent = (options: {
           }
         | undefined
       let auditCompletionRetries = 0
+      let observedAuditScope = ''
       let didRunPrunerOnce = false
       // Local closures: this generator is serialized for sandbox execution, so
       // they must not reference module-level bindings; the runtime notice tag
@@ -206,8 +418,7 @@ export const createGeneralAgent = (options: {
         let turnEnd = -1
         for (let index = messageHistory.length - 1; index >= 0; index--) {
           const message = messageHistory[index] as
-            | { role?: unknown }
-            | undefined
+            { role?: unknown } | undefined
           if (message && message.role === 'assistant') {
             turnEnd = index
             break
@@ -217,16 +428,14 @@ export const createGeneralAgent = (options: {
         let turnStart = turnEnd
         while (turnStart > 0) {
           const previous = messageHistory[turnStart - 1] as
-            | { role?: unknown }
-            | undefined
+            { role?: unknown } | undefined
           if (!previous || previous.role !== 'assistant') break
           turnStart--
         }
         const messageTexts: string[] = []
         for (let index = turnStart; index <= turnEnd; index++) {
           const message = messageHistory[index] as
-            | { content?: unknown; tags?: unknown }
-            | undefined
+            { content?: unknown; tags?: unknown } | undefined
           if (!message) continue
           // A runtime terminal notice (step cap, tool-call error) is never the
           // model's answer, so it must never be reported as one.
@@ -296,63 +505,27 @@ export const createGeneralAgent = (options: {
         return typeof error === 'string' && error.trim() ? error : ''
       }
       // Local closure: this generator is serialized for sandbox execution, so
-      // helpers must not reference module-level bindings — the audit detector
-      // therefore mirrors common/src/util/audit-receipt.ts's
-      // containsStructuralAuditReceipt here instead of importing it. It scans
-      // nested values for durable-persistence proof — a `structuralReceipt`
-      // from a successful write_audit_findings, or an `alreadyPersisted`
-      // marker from a byte-identical collision — bound to the expected
-      // snapshot_id. Depth-bounded (<=32) traversal — the same
-      // MAX_TRAVERSAL_DEPTH bound the canonical containsStructuralAuditReceipt
-      // uses, so the two gates cannot drift on deeply nested receipts — using
-      // Object.values for objects and direct iteration for arrays, cycle-safe
-      // via a min-depth identity WeakSet.
-      const structuralReceiptPresent = (
-        value: unknown,
-        expectedId: string,
-      ): boolean => {
-        const MAX_TRAVERSAL_DEPTH = 32
-        let found = false
-        const visited = new WeakMap<object, number>()
-        const bindsExpectedSnapshot = (marker: unknown): boolean => {
-          if (!marker || typeof marker !== 'object' || Array.isArray(marker)) {
-            return false
-          }
-          const markerSnapshotId = (marker as Record<string, unknown>)
-            .snapshot_id
-          return (
-            typeof markerSnapshotId === 'string' &&
-            (!expectedId || markerSnapshotId === expectedId)
-          )
-        }
-        const visit = (item: unknown, depth = 0): void => {
-          if (
-            found ||
-            !item ||
-            depth > MAX_TRAVERSAL_DEPTH ||
-            typeof item !== 'object'
-          ) {
-            return
-          }
-          const existing = visited.get(item)
-          if (existing !== undefined && existing <= depth) return
-          visited.set(item, depth)
-          if (Array.isArray(item)) {
-            for (const nested of item) visit(nested, depth + 1)
-            return
-          }
-          const record = item as Record<string, unknown>
-          if (
-            bindsExpectedSnapshot(record.structuralReceipt) ||
-            bindsExpectedSnapshot(record.alreadyPersisted)
-          ) {
-            found = true
-            return
-          }
-          for (const nested of Object.values(record)) visit(nested, depth + 1)
-        }
-        visit(value)
-        return found
+      // Only an actual native write result for this assigned scope qualifies.
+      // Mere snapshot strings, legacy collisions, and copied set_output text
+      // do not author a new artifact. Keep the observation through compaction.
+      const structuralReceiptPresent = (history: unknown, expectedId: string, session: string, shard: string): boolean => {
+        if (!Array.isArray(history)) return false
+        const expectedPath = `.agents/sessions/${session}/findings/${shard}.md`
+        return history.some((message) => {
+          if (!message || message.role !== 'tool' || message.toolName !== 'write_audit_findings' ||
+              typeof message.toolCallId !== 'string' || !message.toolCallId || !Array.isArray(message.content)) return false
+          return message.content.slice(0, 16).some((part: any) => {
+            if (part?.type !== 'json' || !part.value || typeof part.value !== 'object') return false
+            const value = part.value
+            const receipt = value.structuralReceipt
+            const artifact = receipt?.artifact
+            return !value.errorMessage && value.artifactPath === expectedPath && receipt?.schema_version === 1 &&
+              receipt.snapshot_id === expectedId && receipt.shard_id === shard && artifact?.session_slug === session &&
+              typeof artifact.content_hash === 'string' && /^sha256:[a-f0-9]{64}$/.test(artifact.content_hash) &&
+              value.contentHash === artifact.content_hash && Array.isArray(receipt.domains) && receipt.domains.length > 0 &&
+              Array.isArray(receipt.files) && Array.isArray(receipt.subsystem_ids)
+          })
+        })
       }
       while (true) {
         const tokenCount = latestAgentStateForPruner?.contextTokenCount ?? 0
@@ -409,6 +582,7 @@ export const createGeneralAgent = (options: {
               toolName: 'set_output',
               input: {
                 summary: harvestedSummary(harvestedText, true),
+                ...(preRead ? { preRead } : {}),
                 harvestedFromFallback: true,
                 // Nothing was recovered, so the summary is only a placeholder:
                 // mark the run answerless instead of letting the harvest stand
@@ -418,10 +592,15 @@ export const createGeneralAgent = (options: {
               },
               includeToolCall: false,
             }
+          } else if (preRead) {
+            yield {
+              toolName: 'set_output',
+              input: { ...(cappedOutput as Record<string, unknown>), preRead },
+              includeToolCall: false,
+            }
           }
           break
         }
-        if (!stepResult.stepsComplete) continue
 
         const sessionSlug =
           typeof params?.sessionSlug === 'string'
@@ -433,12 +612,13 @@ export const createGeneralAgent = (options: {
           typeof params?.snapshotId === 'string' ? params.snapshotId.trim() : ''
         const expectedSnapshotId = snapshotId
         const auditRequested = Boolean(sessionSlug && shardId && snapshotId)
+        const auditScope = JSON.stringify([sessionSlug, shardId, snapshotId])
+        if (auditRequested && structuralReceiptPresent(stepResult.agentState?.messageHistory, expectedSnapshotId, sessionSlug, shardId)) {
+          observedAuditScope = auditScope
+        }
+        if (!stepResult.stepsComplete) continue
         if (
-          auditRequested &&
-          !structuralReceiptPresent(
-            stepResult.agentState?.messageHistory,
-            expectedSnapshotId,
-          ) &&
+          auditRequested && observedAuditScope !== auditScope &&
           auditCompletionRetries < 2
         ) {
           auditCompletionRetries++
@@ -461,12 +641,7 @@ export const createGeneralAgent = (options: {
         // exiting set_output must carry an explicit unresolved marker so the
         // shard is never silently accepted — the text-only harvest must not
         // stand in as confirmation of the audit write.
-        const auditReceiptMissingOnExit =
-          auditRequested &&
-          !structuralReceiptPresent(
-            stepResult.agentState?.messageHistory,
-            expectedSnapshotId,
-          )
+        const auditReceiptMissingOnExit = auditRequested && observedAuditScope !== auditScope
         const auditReceiptMissingUnresolvedMarker = [
           `No write_audit_findings structuralReceipt for snapshotId ${expectedSnapshotId} after ${auditCompletionRetries + 1} attempts (audit completion rejected twice)`,
         ]
@@ -479,6 +654,7 @@ export const createGeneralAgent = (options: {
             toolName: 'set_output',
             input: {
               summary: harvestedSummary(harvestedText, false),
+              ...(preRead ? { preRead } : {}),
               harvestedFromFallback: true,
               // Same answerless marker on the ordinary exit: an agent that
               // finished without producing any answer text is a retryable
@@ -496,7 +672,7 @@ export const createGeneralAgent = (options: {
             },
             includeToolCall: false,
           }
-        } else if (auditReceiptMissingOnExit) {
+        } else if (auditReceiptMissingOnExit || preRead) {
           // An explicit set_output exists but confirms no audit shard: upgrade
           // it to unresolved output so the parent sees the missing receipt
           // instead of a plain accepted summary.
@@ -510,7 +686,10 @@ export const createGeneralAgent = (options: {
             toolName: 'set_output',
             input: {
               ...(completedOutput as Record<string, unknown>),
-              unresolved: unresolvedList,
+              ...(auditReceiptMissingOnExit
+                ? { unresolved: unresolvedList }
+                : {}),
+              ...(preRead ? { preRead } : {}),
             },
             includeToolCall: false,
           }

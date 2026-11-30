@@ -858,7 +858,13 @@ describe('createMcpServer', () => {
           score: 3.5,
           matchedOn: ['symbol'],
           symbols: ['alpha'],
+          indexedHash: 'indexed-bytes',
+          relatedFiles: [
+            { path: 'src/b.ts', score: 1, reason: 'imports' },
+            { path: 'private/omitted.ts', score: 1, reason: 'not in the response' },
+          ],
         },
+        { path: 'src/b.ts', score: 1, matchedOn: ['path'] },
       ],
     })
     const server = createMcpServer({
@@ -880,8 +886,13 @@ describe('createMcpServer', () => {
         totalIndexed: number
       }
       expect(payload.kind).toBe('query_index_result')
-      expect(payload.totalIndexed).toBe(1)
-      expect(payload.results[0]?.path).toBe('src/a.ts')
+      expect(payload.totalIndexed).toBe(2)
+      expect(payload.results[0]).toMatchObject({
+        path: 'src/a.ts', indexedHash: 'indexed-bytes',
+        relatedFiles: [{ path: 'src/b.ts', score: 1, reason: 'imports' }],
+        relatedFilesOmittedForLength: true,
+      })
+      expect(content[0]!.text).not.toContain('private/omitted.ts')
       // The call shape the indexer saw (bounded options pass through).
       expect(state.waitCalls).toEqual([2_000])
       expect(state.queryCalls).toEqual([

@@ -161,6 +161,8 @@ export type AgentTemplate<
   maxSpawnDepth?: number
 
   mcpServers: Record<string, MCPConfig>
+  /** Attached servers granted model-facing all-tools compatibility. [] is selected-only. */
+  mcpAllTools?: string[]
   /** Opaque per-server references verified by the originating host. */
   mcpServerReferences?: Record<string, string>
   toolNames: (ToolName | (string & {}))[]
@@ -181,7 +183,7 @@ export type AgentTemplate<
     | 'tmux-test'
     | 'workspace-write'
     | 'full-access'
-  /** Runtime-enforced project-relative glob allowlists for filesystem tools. */
+  /** Advisory project-relative glob hints, not a mutation or read authorization boundary. */
   filesystemScope?: {
     read?: string[]
     write?: string[]

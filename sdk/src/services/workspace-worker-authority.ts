@@ -16,7 +16,7 @@ const cwdSchema = z.string().min(1).max(4096).refine((cwd) => isAbsolute(cwd) &&
 const inodeSchema = z.string().regex(/^\d{1,32}$/)
 const worktreeSchema = z.strictObject({ cwd: cwdSchema, dev: inodeSchema, ino: inodeSchema })
 
-const approvalSchema = z.strictObject({
+export const workspaceWorkerApprovalSchema = z.strictObject({
   cwd: cwdSchema,
   leadSessionId: id,
   roster: z.array(id).min(1).max(16).refine((roster) => new Set(roster).size === roster.length),
@@ -26,7 +26,7 @@ const approvalSchema = z.strictObject({
   maxConcurrent: z.number().int().min(1).max(8),
   expiresAt: time,
 })
-const grantSchema = approvalSchema.omit({ cwd: true }).extend({
+const grantSchema = workspaceWorkerApprovalSchema.omit({ cwd: true }).extend({
   id: z.uuid(),
   worktree: worktreeSchema,
   approvedAt: time,
@@ -63,7 +63,7 @@ const cleanupSchema = z.strictObject({ reservationId: z.uuid(), runId: z.uuid(),
 
 export type WorkspaceWorkerAuthority = ReturnType<typeof openWorkspaceWorkerAuthority>
 export type WorkspaceWorkerTerminal = z.infer<typeof receiptSchema>
-export type WorkspaceWorkerApproval = z.input<typeof approvalSchema>
+export type WorkspaceWorkerApproval = z.input<typeof workspaceWorkerApprovalSchema>
 export type WorkspaceWorkerGrant = z.infer<typeof grantSchema>
 export type WorkspaceWorkerRequest = z.input<typeof requestSchema>
 type Reservation = z.infer<typeof reservationSchema>
@@ -172,7 +172,7 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
 
     return {
       approveGrant(input: WorkspaceWorkerApproval): WorkspaceWorkerGrant {
-        const { cwd, ...approval } = approvalSchema.parse(input)
+        const { cwd, ...approval } = workspaceWorkerApprovalSchema.parse(input)
         const { state, now } = current()
         if (state.grants.length >= MAX_GRANTS) throw new Error('Workspace worker grant storage is full.')
         const grant = grantSchema.parse({ ...approval, id: randomUUID(), worktree: captureWorktree(cwd), approvedAt: now })

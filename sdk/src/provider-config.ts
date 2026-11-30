@@ -555,6 +555,16 @@ function routableModelValueToReasoningEffort(
   return typeof value === 'string' ? undefined : value?.reasoningEffort
 }
 
+export const fileChangeHookSharedOutputsSchema = z.array(
+  z.string().min(1).max(1024).refine(value => {
+    const portable = value.replaceAll('\\', '/')
+    return value === value.trim() && !portable.startsWith('/') &&
+      !portable.split('/').includes('..') &&
+      !/[?*{}\[\]:<>|"]/.test(value) &&
+      !Array.from(value).some(character => character.charCodeAt(0) < 32)
+  }, 'Expected a literal workspace-relative output path (no traversal or glob).'),
+).max(32).readonly()
+
 export const providerConfigFileSchema = z
   .object({
     /** Base config fragment(s) loaded before this file. Relative paths resolve from the declaring file. */
@@ -624,6 +634,9 @@ export const providerConfigFileSchema = z
             .optional(),
           /** Run the command once per matching changed file instead of project-wide (FileChangeHook.runPerFile). */
           runPerFile: z.boolean().optional(),
+          sharedOutputs: fileChangeHookSharedOutputsSchema.optional().describe(
+            'Literal workspace-relative files or directories. Intersecting declarations serialize hooks in the same SDK process.',
+          ),
         }),
       )
       .default([]),

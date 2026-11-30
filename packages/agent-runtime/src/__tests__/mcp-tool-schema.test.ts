@@ -18,6 +18,7 @@ describe('MCP tool schemas', () => {
     }
     const definitions = await getMCPToolData({
       toolNames: [],
+      mcpAllTools: ['example'],
       mcpServers: {
         example: { type: 'stdio', command: 'unused', args: [], env: {} },
       },

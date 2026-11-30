@@ -9,7 +9,7 @@ initializeThemeStore()
 // The OpenTUI test renderer requires the development build of React.
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
 
-type Snapshot = Pick<ManagedWorkersScreenProps, 'available' | 'workers' | 'grants' | 'agentIds'>
+type Snapshot = Pick<ManagedWorkersScreenProps, 'available' | 'workers' | 'grants' | 'agentIds' | 'worktrees'>
 const alphaGrant = {
   id: 'grant-alpha',
   roster: ['editor'],
@@ -28,13 +28,13 @@ function worker(id: string, overrides: Partial<Snapshot['workers'][number]> = {}
   }
 }
 
-async function render(width: number, workers: Snapshot['workers'] = []) {
+async function render(width: number, workers: Snapshot['workers'] = [], worktrees?: Snapshot['worktrees']) {
   const { testRender } = await import('@opentui/react/test-utils')
   const calls: unknown[][] = []
   let setSnapshot!: React.Dispatch<React.SetStateAction<Snapshot>>
   function Harness() {
     const [snapshot, update] = useState<Snapshot>({
-      available: true, workers, grants: [alphaGrant, betaGrant], agentIds: ['editor', 'reviewer'],
+      available: true, workers, grants: [alphaGrant, betaGrant], agentIds: ['editor', 'reviewer'], worktrees,
     })
     setSnapshot = update
     return <ManagedWorkersScreen {...snapshot}
@@ -173,5 +173,47 @@ renderTest('steer and delegate use captured IDs; reassign requires a confirmed t
     await ui.update({ available: false })
     await ui.press('escape', 'v', 'y', 'g')
     expect(ui.calls).toHaveLength(2)
+  } finally { await ui.close() }
+})
+
+renderTest('worktree preview needs a rendered confirmation in the exact local operator scope', async () => {
+  const calls: unknown[][] = []
+  const unavailable = () => ({ status: 'unavailable' as const, reason: 'fixture', alternative: 'Use a manually prepared local worktree.' })
+  const source = { cwd: '/fixture/source  with spaces', ref: 'refs/heads/selected', commit: 'a'.repeat(40) }
+  const operator: NonNullable<Snapshot['worktrees']> = {
+    list: () => ({ status: 'listed', rows: [] }), receipt: unavailable, decide: unavailable, cleanup: unavailable, delegate: unavailable, cancel: unavailable,
+    preview(input) {
+      calls.push(['preview', input])
+      return { status: 'previewed', source, approve: () => { calls.push(['approve', source]); return unavailable() } }
+    },
+  }
+  const ui = await render(100, [], operator)
+  try {
+    expect(await ui.press('w')).toContain('N Preview allocation')
+    expect(await ui.press('n')).toContain('refs/heads/<branch>')
+    await ui.type('refs/heads/selected editor 100000 15 /other/project')
+    await ui.press('enter')
+    expect(calls).toEqual([])
+    await ui.press('escape')
+    await ui.press('n')
+    await ui.type('refs/heads/selected editor 100000 15')
+    const preview = await ui.press('enter', 'y')
+    expect(preview).toContain('Approve allocation?')
+    expect(preview).toContain(source.commit)
+    expect(preview).toContain(source.cwd)
+    expect(calls).toEqual([['preview', { ref: source.ref, agentId: 'editor', capUsdMicros: 100_000, ttlMinutes: 15 }]])
+    await ui.update({ worktrees: { ...operator } })
+    await ui.press('y')
+    expect(calls).toHaveLength(1)
+    await ui.update({ available: false })
+    expect(await ui.press('n', 'd', 'a', 'k', 'c', 'y')).toContain('Use a manually prepared local worktree.')
+    expect(calls).toHaveLength(1)
+    expect(ui.calls).toEqual([])
+    await ui.update({ available: true, worktrees: operator })
+    await ui.press('n')
+    await ui.type('refs/heads/selected editor 100000 15')
+    await ui.press('enter')
+    await ui.press('y', 'y')
+    expect(calls.filter(([name]) => name === 'approve')).toEqual([['approve', source]])
   } finally { await ui.close() }
 })

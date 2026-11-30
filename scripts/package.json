@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test": "bun test",
+    "test": "bun --no-env-file --no-install run-workspace-tests.ts scripts unit",
     "guard:byok-wording": "bun run byok-wording-guard.ts",
     "guard:dependency-provenance": "bun run dependency-provenance-guard.ts",
     "guard:types-declaration": "bun run types-declaration-guard.ts",

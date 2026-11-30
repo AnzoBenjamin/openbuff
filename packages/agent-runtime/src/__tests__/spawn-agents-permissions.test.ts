@@ -27,6 +27,8 @@ import {
   validateAgentInput,
 } from '../tools/handlers/tool/spawn-agent-utils'
 import { handleSpawnAgents } from '../tools/handlers/tool/spawn-agents'
+import { getFileProcessingValues } from '../tools/handlers/tool/write-file'
+import { executeToolCall } from '../tools/tool-executor'
 
 import type { CodebuffToolCall } from '@codebuff/common/tools/list'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
@@ -298,7 +300,7 @@ describe('Spawn Agents Permissions', () => {
     ],
     permissions: {
       readablePaths: [],
-      writablePaths: [],
+      writablePaths: ['src/a.ts'],
       allowedTools,
     },
     artifacts: [],
@@ -395,15 +397,14 @@ describe('Spawn Agents Permissions', () => {
 
     // Empty readablePaths must preserve unrestricted static scope, not emit [].
     expect(derived.filesystemScope?.read).toBeUndefined()
-    expect(derived.filesystemScope?.write).toBeUndefined()
+    expect(derived.filesystemScope?.write).toEqual(['src/a.ts'])
   })
 
-  // M2-T2 empty-permission semantics: an empty allowedTools list means "no
-  // change" — the same convention as empty paths — never a zero-tool child.
+  // The legacy allowedTools list still treats empty as no further narrowing.
   it('preserves the static tool set when handoff allowedTools is empty', () => {
     const parentAgent = createMockAgent('orchestrator', ['repair-editor'])
     const childAgent = createMockAgent('repair-editor')
-    childAgent.toolNames = ['edit_transaction', 'code_search']
+    childAgent.toolNames = ['edit_transaction', 'read_outline']
 
     const derived = deriveSpawnTemplateCapabilities({
       agentTemplate: childAgent,
@@ -412,7 +413,7 @@ describe('Spawn Agents Permissions', () => {
       projectRoot: mockFileContext.projectRoot,
     })
 
-    expect(derived.toolNames).toEqual(['edit_transaction', 'code_search'])
+    expect(derived.toolNames).toEqual(['edit_transaction', 'read_outline'])
   })
 
   it('still narrows static tools when handoff allowedTools lists a subset', () => {
@@ -593,6 +594,62 @@ describe('Spawn Agents Permissions', () => {
     ).rejects.toThrow(
       '"read_files" is a tool, not an agent. Call it directly as a tool instead of wrapping it in spawn_agents. Available agents to spawn: thinker, reviewer.',
     )
+  })
+
+  it('keeps the legacy unrestricted policy limited to trusted non-PLAN roots', async () => {
+    const parent = createMockAgent('base')
+    const child = createMockAgent('legacy-child')
+    for (const [context, admitted] of [
+      ['root', true], ['nested', false], ['plan', false], ['declared', false],
+    ] as const) {
+      const { mainAgentState: agentState } = getInitialSessionState(mockFileContext)
+      const toolResults: Parameters<typeof executeToolCall>[0]['toolResults'] = []
+      if (context === 'nested') agentState.ancestorRunIds = ['owner-root']
+      await executeToolCall({
+        ...handleSpawnAgentsBaseParams,
+        ancestorRunIds: agentState.ancestorRunIds,
+        toolName: 'spawn_agents',
+        toolCallId: 'legacy-spawn',
+        input: { agents: [{ agent_type: 'legacy_child', prompt: 'Read' }] },
+        agentTemplate: {
+          ...parent,
+          programmaticToolNames: ['spawn_agents'],
+          ...(context === 'plan' && { programmaticConfig: { planOnly: true } }),
+          ...(context === 'declared' && { spawnableAgents: ['other-child'] }),
+        },
+        agentContext: {}, agentState, agentStepId: '', fullResponse: '',
+        fromHandleSteps: true, localAgentTemplates: { [child.id]: child },
+        fileProcessingState: getFileProcessingValues({}), prompt: undefined,
+        runId: 'legacy-root', tools: {}, toolCalls: [], toolCallsToAddToMessageHistory: [],
+        toolResults, toolResultsToAddToMessageHistory: [],
+        onCostCalculated: async () => {}, onResponseChunk: () => {},
+      })
+      const content = JSON.stringify(toolResults)
+      expect(content.includes('Mock agent response'), context).toBe(admitted)
+      if (!admitted) expect(content, context).toContain('spawn_not_allowed')
+    }
+  })
+
+  it('checks a resolved pruner identity on inline dispatch and consumes a runtime permit only', async () => {
+    const parent = createMockAgent('parent', ['compactor-alias'])
+    const pruner = createMockAgent('context-pruner')
+    const { mainAgentState: agentState } = getInitialSessionState(mockFileContext)
+    const params = {
+      ...handleSpawnAgentInlineBaseParams,
+      agentTemplate: parent, agentState, localAgentTemplates: { 'compactor-alias': pruner },
+      toolCall: {
+        toolName: 'spawn_agent_inline' as const, toolCallId: 'aliased-pruner',
+        input: { agent_type: 'compactor-alias', prompt: 'A model prompt is not permission' },
+      },
+    }
+    const refused = await handleSpawnAgentInline(params)
+    expect(JSON.stringify(refused.output)).toContain('did not authorize')
+    expect(runAgentStep.loopAgentSteps).not.toHaveBeenCalled()
+
+    const takePermit = mock(() => ({ budget: { triggerBudgetTokens: 10, targetBudgetTokens: 5 } }))
+    await handleSpawnAgentInline({ ...params, takeParentCompactionPermit: takePermit })
+    expect(takePermit).toHaveBeenCalledTimes(1)
+    expect(runAgentStep.loopAgentSteps).toHaveBeenCalledTimes(1)
   })
 
   it('rejects spawn batches above the sibling fan-out limit', async () => {

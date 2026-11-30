@@ -590,6 +590,8 @@ interface SuggestionEngineOptions {
   cursorPosition: number
   slashCommands: SlashCommand[]
   localAgents: LocalAgentInfo[]
+  /** Local-only display data for already-admitted rows, loaded on demand. */
+  getAgentDescriptions?: () => ReadonlyMap<string, string>
   fileTree: FileTreeNode[]
   disableAgentSuggestions?: boolean
   currentAgentMode?: AgentMode
@@ -600,6 +602,7 @@ export const useSuggestionEngine = ({
   cursorPosition,
   slashCommands,
   localAgents,
+  getAgentDescriptions,
   fileTree,
   disableAgentSuggestions = false,
   currentAgentMode,
@@ -764,15 +767,20 @@ export const useSuggestionEngine = ({
     })
   }, [slashMatches, currentAgentMode])
 
+  const hasAgentMatches = agentMatches.length > 0
+  const agentDescriptions = useMemo(
+    () => hasAgentMatches ? getAgentDescriptions?.() : undefined,
+    [hasAgentMatches, getAgentDescriptions],
+  )
   const agentSuggestionItems = useMemo<SuggestionItem[]>(() => {
     return agentMatches.map((agent) => ({
       id: agent.id,
       label: agent.id,
       labelHighlightIndices: agent.idHighlightIndices,
-      description: '',
+      description: agentDescriptions?.get(agent.id) ?? '',
       descriptionHighlightIndices: null,
     }))
-  }, [agentMatches])
+  }, [agentMatches, agentDescriptions])
 
   const fileSuggestionItems = useMemo<SuggestionItem[]>(() => {
     return fileMatches.map((file) => {

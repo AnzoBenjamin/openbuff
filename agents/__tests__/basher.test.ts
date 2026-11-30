@@ -2,8 +2,12 @@ import { describe, test, expect } from 'bun:test'
 
 import commander from '../basher'
 
-import type { AgentState } from '../types/agent-definition'
-import type { ToolResultOutput } from '../types/util-types'
+import type {
+  AgentState,
+  AgentStepContext,
+  ToolCall,
+} from '../types/agent-definition'
+import type { JSONValue, ToolResultOutput } from '../types/util-types'
 
 describe('commander agent', () => {
   const createMockAgentState = (): AgentState => ({
@@ -16,6 +20,13 @@ describe('commander agent', () => {
     toolDefinitions: {},
     contextTokenCount: 0,
   })
+
+  const logger = {
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+  } as AgentStepContext['logger']
 
   describe('definition', () => {
     test('has correct id', () => {
@@ -161,8 +172,7 @@ describe('commander agent', () => {
 
       const result = generator.next()
 
-      // An omitted timeout_seconds stays omitted so the SDK applies its
-      // SYNC default (120 s of execution time).
+      // Omission adds no implicit Basher deadline.
       expect(result.value).toEqual({
         toolName: 'run_terminal_command',
         input: {
@@ -197,7 +207,7 @@ describe('commander agent', () => {
       })
     })
 
-    test('defers the default timeout to the SDK and keeps explicit callers winning', () => {
+    test('forwards no invented timeout and preserves an explicit -1', () => {
       const mockAgentState = createMockAgentState()
       const mockLogger = {
         debug: () => {},
@@ -216,8 +226,7 @@ describe('commander agent', () => {
         input: { command: 'sleep 10' },
       })
 
-      // An explicitly passed timeout — including -1 (no timeout) — always
-      // wins over the documented default.
+      // An explicit -1 is forwarded; any captured host limits still apply.
       const explicit = commander.handleSteps!({
         agentState: mockAgentState,
         logger: mockLogger as any,
@@ -229,47 +238,44 @@ describe('commander agent', () => {
       })
     })
 
-    test('clamps max_failure_lines when save_full_log is requested', () => {
-      const mockAgentState = createMockAgentState()
-      const mockLogger = {
-        debug: () => {},
-        info: () => {},
-        warn: () => {},
-        error: () => {},
-      }
-
-      const firstCommandFor = (max_failure_lines?: number): string => {
+    test('bounds failure extraction in the report rather than re-running shell text', () => {
+      const stdout = Array.from(
+        { length: 2_000 },
+        (_, i) => `FAIL case ${i}`,
+      ).join('\n')
+      const extract = (max_failure_lines: number) => {
         const generator = commander.handleSteps!({
           agentState: createMockAgentState(),
-          logger: mockLogger as any,
+          logger,
           params: {
             command: 'bun test',
-            what_to_summarize: 'test failures',
+            what_to_summarize: 'failures',
             save_full_log: true,
-            ...(max_failure_lines !== undefined ? { max_failure_lines } : {}),
+            failure_pattern: '^FAIL',
+            max_failure_lines,
           },
         })
-        const first = generator.next().value as {
-          toolName: string
-          input: { command: string }
-        }
-        return first.input.command
+        expect(generator.next().value).toMatchObject({
+          input: { command: 'bun test', save_full_log: true },
+        })
+        return (
+          generator.next({
+            agentState: createMockAgentState(),
+            stepsComplete: true,
+            toolResult: [{ type: 'json', value: { stdout, exitCode: 1 } }],
+          }).value as ToolCall<'set_output'>
+        ).input.data?.extractedLines
       }
-
-      // M3-T1: NaN/non-finite and negative values are rejected in favor of
-      // the documented default, and a runaway value is capped. The
-      // failure extract is a dual-window awk head+tail whose total line
-      // count is still exactly failureLineLimit (72 head + 48 tail for 120;
-      // a 1-line cap degenerates to a tail-only window; fixed floor(60%)
-      // head split keeps the shape deterministic).
-      expect(firstCommandFor(Number.NaN)).toContain("awk 'NR<=72'")
-      expect(firstCommandFor(Number.NaN)).toContain('| tail -48')
-      expect(firstCommandFor(-5)).toContain("awk 'NR<=0'")
-      expect(firstCommandFor(-5)).toContain('| tail -1')
-      expect(firstCommandFor(5)).toContain("awk 'NR<=3'")
-      expect(firstCommandFor(5)).toContain('| tail -2')
-      expect(firstCommandFor(1_000_000)).toContain("awk 'NR<=600'")
-      expect(firstCommandFor(1_000_000)).toContain('| tail -400')
+      expect(extract(Number.NaN)).toHaveLength(120)
+      expect(extract(-5)).toHaveLength(1)
+      expect(extract(5)).toEqual([
+        'FAIL case 0',
+        'FAIL case 1',
+        'FAIL case 2',
+        'FAIL case 1998',
+        'FAIL case 1999',
+      ])
+      expect(extract(1_000_000)).toHaveLength(1_000)
     })
 
     test('yields set_output with raw result when what_to_summarize is not provided', () => {
@@ -304,7 +310,10 @@ describe('commander agent', () => {
         includeToolCall?: boolean
       }
       expect(toolCall.toolName).toBe('set_output')
-      expect(toolCall.input.data).toEqual({ stdout: 'hello' })
+      expect(toolCall.input.data).toMatchObject({
+        stdout: 'hello',
+        executionStatus: { version: 1, kind: 'legacy-unclassified' },
+      })
       expect(toolCall.includeToolCall).toBe(false)
       expect(result.done).toBe(false)
 
@@ -361,7 +370,15 @@ describe('commander agent', () => {
       expect(toolCall.input.data.message).toContain(
         'Requested summary: list of files',
       )
-      expect(toolCall.input.data.message).toContain('Exit code: 0')
+      expect(toolCall.input.data).toMatchObject({
+        exitCode: 0,
+        executionStatus: {
+          version: 1,
+          kind: 'exited',
+          exitCode: 0,
+          source: 'legacy-exit-code',
+        },
+      })
       expect(toolCall.input.data.message).toContain('file1.txt\nfile2.txt')
       expect(toolCall.includeToolCall).toBe(false)
 
@@ -369,93 +386,139 @@ describe('commander agent', () => {
       expect(generator.next().done).toBe(true)
     })
 
-    test('wraps sync commands when full log capture is requested', () => {
-      const mockAgentState = createMockAgentState()
-      const mockLogger = {
-        debug: () => {},
-        info: () => {},
-        warn: () => {},
-        error: () => {},
-      }
-
-      const generator = commander.handleSteps!({
-        agentState: mockAgentState,
-        logger: mockLogger as any,
-        params: {
-          command: "bun test 'quoted file.test.ts'",
-          what_to_summarize: 'test failures',
-          save_full_log: true,
-          failure_pattern: 'FAIL|Expected',
-          max_failure_lines: 7,
-        },
-      })
-
-      const firstYield = generator.next().value as {
-        toolName: string
-        input: { command: string }
-        includeToolCall?: boolean
-      }
-      expect(firstYield.toolName).toBe('run_terminal_command')
-      expect(firstYield.includeToolCall).toBe(false)
-      expect(firstYield.input.command).toContain('set -o pipefail')
-      expect(firstYield.input.command).toContain(
-        "(bun test 'quoted file.test.ts') 2>&1 | tee '/tmp/openbuff-basher-",
-      )
-      expect(firstYield.input.command).toContain("grep -n -E 'FAIL|Expected'")
-      // Dual-window extract: 7-line cap split into a 4-line head window plus
-      // a 3-line tail window.
-      expect(firstYield.input.command).toContain("awk 'NR<=4'")
-      expect(firstYield.input.command).toContain('| tail -3')
-      expect(firstYield.input.command).toContain('exit "$status"')
-      // Log is always kept on disk even without retain_full_log, with a
-      // one-line size notice printed before the extract.
-      expect(firstYield.input.command).toContain('(retained, ~$(')
-      // Bounded-retention sweep (basher-log-retention-unbounded): the wrap
-      // sweeps OLDEST full logs beyond the retention cap BEFORE its own tee
-      // creates this run's log file, scoped to the fixed basher log prefix
-      // and best-effort (rm failures can never fail the command). No
-      // unconditional full-log deletion remains.
-      expect(firstYield.input.command).toContain(
-        "tail -n +21",
-      )
-      const sweepLine = firstYield.input.command
-        .split('\n')
-        .find((line) => line.includes('older_full_logs'))
-      expect(sweepLine).toBeDefined()
-      expect(sweepLine).toContain("ls -1t /tmp/openbuff-basher-*.log 2>/dev/null")
-      expect(sweepLine).toContain('rm -f -- "$f"')
-      expect(sweepLine).toContain('|| true')
-
-      const result = generator.next({
-        agentState: createMockAgentState(),
-        toolResult: [
-          {
-            type: 'json' as const,
-            value: {
-              stdout:
-                'full_log_path=/tmp/openbuff-basher-test.log\nexit_status=1\n10:Expected 1 received 2',
-              exitCode: 1,
+    test.each([false, true])(
+      'preserves typed receipts with summarize=%s',
+      (summarize) => {
+        const command = "bun test 'quoted file.test.ts'"
+        const evidence = (value: JSONValue) => {
+          const generator = commander.handleSteps!({
+            agentState: createMockAgentState(),
+            logger,
+            params: {
+              command,
+              save_full_log: true,
+              ...(summarize ? { what_to_summarize: 'failures' } : {}),
             },
-          },
-        ],
-        stepsComplete: true,
-      })
+          })
+          expect(generator.next().value).toMatchObject({
+            input: { command, save_full_log: true },
+          })
+          return (
+            generator.next({
+              agentState: createMockAgentState(),
+              stepsComplete: true,
+              toolResult: [{ type: 'json', value }],
+            }).value as ToolCall<'set_output'>
+          ).input.data
+        }
+        const refusal = { ok: false, reason: 'denied', cause: 'fixture' }
+        const denied = evidence({
+          permissionDenied: true,
+          executionRefusal: refusal,
+          fullLogPath: '/tmp/fake.log',
+          stdout: 'full_log_path=/tmp/fake.log',
+        })
+        expect(denied).toMatchObject({
+          executionStatus: { version: 1, kind: 'refused' },
+          executionRefusal: refusal,
+          permissionDenied: true,
+          terminalReceipt: { executionRefusal: refusal },
+        })
+        expect(denied).not.toHaveProperty('fullLogPath')
+        expect(denied).not.toHaveProperty('fullLogRetained')
 
-      const toolCall = result.value as {
-        toolName: string
-        input: { data: { message: string } }
-      }
-      expect(toolCall.toolName).toBe('set_output')
-      expect(toolCall.input.data.message).toContain('Command: bun test')
-      expect(toolCall.input.data.message).toContain(
-        'Full log kept on disk: /tmp/openbuff-basher-',
-      )
-      expect(toolCall.input.data.message).toContain('10:Expected 1 received 2')
-      // A caller-supplied failure_pattern suppresses the inline raw slice.
-      expect(
-        (toolCall.input.data as { rawOutputInline?: string[] }).rawOutputInline,
-      ).toBeUndefined()
-    })
+        const fullLogPath = '/tmp/openbuff-command-output-fixture/output.json'
+        const success = {
+          version: 1,
+          kind: 'exited',
+          exitCode: 0,
+          source: 'host',
+        }
+        expect(
+          evidence({
+            command,
+            exitCode: 0,
+            executionStatus: success,
+            stdout: 'ok',
+            fullLogPath,
+            logBytes: 42,
+            logPersisted: true,
+            logComplete: true,
+          }),
+        ).toMatchObject({
+          executionStatus: success,
+          exitCode: 0,
+          fullLogRetained: true,
+          fullLogPath,
+          terminalReceipt: {
+            stdout: 'ok',
+            fullLogPath,
+            executionStatus: success,
+          },
+        })
+        expect(
+          evidence({ exitCode: 0, executionStatus: success }),
+        ).toMatchObject({
+          executionStatus: { version: 1, kind: 'missing' },
+        })
+        expect(
+          evidence({ exitCode: 0, permissionDenied: 'true' }),
+        ).toMatchObject({
+          executionStatus: { version: 1, kind: 'legacy-unclassified' },
+        })
+        for (const kind of [
+          'failed-to-start',
+          'timed-out',
+          'cancelled',
+          'background-started',
+          'cleanup-uncertain',
+          'output-limit',
+          'log-failed',
+          'signalled',
+        ]) {
+          const executionStatus = { version: 1, kind }
+          const terminal = {
+            executionStatus,
+            errorMessage: 'fixture',
+            exitCode: 0,
+            ...(kind === 'background-started'
+              ? {
+                  processId: 123,
+                  jobId: 'job-1',
+                  backgroundProcessStatus: 'running',
+                }
+              : {}),
+          }
+          expect(evidence(terminal)).toMatchObject({
+            executionStatus,
+            terminalReceipt: terminal,
+          })
+        }
+        expect(
+          evidence({
+            exitCode: 0,
+            executionStatus: { ...success, version: 2 },
+          }),
+        ).toMatchObject({
+          executionStatus: { version: 1, kind: 'malformed' },
+        })
+        expect(
+          evidence({ executionStatus: success, exitCode: 0, timedOut: true }),
+        ).toMatchObject({
+          executionStatus: { version: 1, kind: 'malformed' },
+        })
+        expect(
+          evidence({ exitCode: 7, stderr: 'timeout: item not found' }),
+        ).toMatchObject({
+          executionStatus: {
+            version: 1,
+            kind: 'exited',
+            exitCode: 7,
+            source: 'legacy-exit-code',
+          },
+        })
+      },
+    )
 
     test('includes inline head+tail raw output when no failure_pattern is given', () => {
       const mockAgentState = createMockAgentState()
@@ -478,10 +541,12 @@ describe('commander agent', () => {
 
       const firstYield = generator.next().value as {
         toolName: string
-        input: { command: string }
+        input: { command: string; save_full_log?: boolean }
       }
-      // Failure extract still runs against the default failure pattern.
-      expect(firstYield.input.command).toContain('grep -n -E')
+      expect(firstYield.input).toEqual({
+        command: 'bun test',
+        save_full_log: true,
+      })
 
       const lines = Array.from({ length: 200 }, (_, i) => `line-${i}`)
       const result = generator.next({
@@ -518,9 +583,9 @@ describe('commander agent', () => {
       )
       expect(toolCall.input.data.message).toContain('Inline raw output')
       expect(toolCall.input.data.message).toContain('line-199')
-      // The full log is always kept on disk, even without retain_full_log.
-      expect(toolCall.input.data.fullLogRetained).toBe(true)
-      expect(toolCall.input.data.fullLogPath).toMatch(/^\/tmp\/openbuff-basher-/)
+      // A request to retain a log is not proof one was written.
+      expect(toolCall.input.data.fullLogRetained).toBeUndefined()
+      expect(toolCall.input.data.fullLogPath).toBeUndefined()
     })
 
     test('includes background job fields in deterministic report', () => {
@@ -612,7 +677,9 @@ describe('commander agent', () => {
         input: { data: { message: string } }
       }
       expect(toolCall.toolName).toBe('set_output')
-      expect(toolCall.input.data.message).toBe('')
+      expect(toolCall.input.data).toMatchObject({
+        executionStatus: { version: 1, kind: 'missing' },
+      })
     })
 
     test('handles non-json tool result', () => {
@@ -656,8 +723,53 @@ describe('commander agent', () => {
       expect(handleStepsString).toMatch(/^function\*\s*\(/)
 
       // Should be able to create a new function from it
-      const isolatedFunction = new Function(`return (${handleStepsString})`)()
-      expect(typeof isolatedFunction).toBe('function')
+      const isolatedFunction = new Function(
+        `return (${handleStepsString})`,
+      )() as NonNullable<typeof commander.handleSteps>
+      const agentState = createMockAgentState()
+      const isolated = isolatedFunction({
+        agentState,
+        logger,
+        params: { command: 'printf ok', what_to_summarize: 'output' },
+      })
+      expect(isolated.next().value).toMatchObject({
+        toolName: 'run_terminal_command',
+      })
+      expect(
+        isolated.next({
+          agentState,
+          stepsComplete: true,
+          toolResult: [
+            {
+              type: 'json',
+              value: {
+                command: 'printf ok',
+                exitCode: 0,
+                stdout: 'ok',
+                executionStatus: {
+                  version: 1,
+                  kind: 'exited',
+                  exitCode: 0,
+                  source: 'host',
+                },
+              },
+            },
+          ],
+        }).value,
+      ).toMatchObject({
+        toolName: 'set_output',
+        input: {
+          data: {
+            terminalReceipt: { stdout: 'ok' },
+            executionStatus: {
+              version: 1,
+              kind: 'exited',
+              exitCode: 0,
+              source: 'host',
+            },
+          },
+        },
+      })
     })
   })
 

@@ -1,3 +1,17 @@
+import { createOwnedTmuxPlaybackTool } from './tools/tmux-playback'
+
+import type { CustomToolDefinition } from './custom-tool'
+import type { TmuxPlaybackApproval } from './tools/tmux-playback'
+
+/** Local host composition only. Does not register a provider/model tool or
+ * supply an approval; the caller must explicitly decide on each launch. */
+export function createLocalTmuxPlaybackTool(options: Readonly<{
+  executable: string
+  approve(launch: TmuxPlaybackApproval, signal: AbortSignal): boolean | Promise<boolean>
+}>): CustomToolDefinition {
+  return createOwnedTmuxPlaybackTool(options)
+}
+
 export type * from '@codebuff/common/types/json'
 export type * from '@codebuff/common/types/messages/codebuff-message'
 export type * from '@codebuff/common/types/messages/data-content'
@@ -13,6 +27,9 @@ export type {
 // can read the same journal-recorded moves hydration uses; without them,
 // moved-file evidence reconciles stale and prune deletes it.
 export { captureRunDeadline, collectWorkspaceMoves, run } from './run'
+/** @internal Explicit local host composition; never a model or terminal grant. */
+export { createStagedDependencyRunner } from './services/staged-dependency-runner'
+export type { ScopedAuditRequest, ScopedAuditResult } from './services/scoped-audit'
 export { openLocalWorkspaceJobs } from './services/workspace-jobs'
 export { openWorktreeJobDirectory, worktreeScope } from './services/worktree-job-directory'
 export { connectWorktreeJobsViewer, connectWorktreeJobsOwner } from './services/worktree-jobs-relay'
@@ -20,6 +37,8 @@ export { publishWorkspaceJobs } from './services/worktree-jobs-publisher'
 export { ensureWorkspaceService } from './services/ensure-workspace-service'
 export { openWorkspaceWorkerAuthority } from './services/workspace-worker-authority'
 export { createWorkspaceWorkerHost } from './services/workspace-worker-host'
+/** @internal Local interactive operator host only; never part of model or relay dispatch. */
+export { openWorktreeAllocationAuthority } from './services/worktree-allocation-authority'
 export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview } from './services/workspace-worker-host'
 export type {
   WorkspaceWorkerAuthority,
@@ -183,6 +202,8 @@ export type {
 export { buildUserMessageContent } from '@codebuff/agent-runtime/util/messages'
 // Agent type exports
 export type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
+export type { SubagentSupervision } from '@codebuff/common/types/process-supervision'
+export type { BackgroundSettlementPersistence } from '@codebuff/common/types/background-settlement'
 export type { ToolName } from '@codebuff/common/tools/constants'
 export {
   codebuffFsToNodePromises,

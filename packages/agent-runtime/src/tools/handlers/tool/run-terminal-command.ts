@@ -55,6 +55,9 @@ export const handleRunTerminalCommand = (async ({
       process_type: toolCall.input.process_type,
       detach: toolCall.input.detach,
       timeout_seconds: toolCall.input.timeout_seconds,
+      ...(toolCall.input.save_full_log !== undefined && {
+        save_full_log: toolCall.input.save_full_log,
+      }),
       cwd: toolCall.input.cwd,
       owner: resolveRuntimeJobOwner({ clientSessionId, agentState }),
       approval_receipt_id:

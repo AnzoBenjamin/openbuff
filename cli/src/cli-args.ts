@@ -1,4 +1,4 @@
-import { Command, Option } from 'commander'
+import { Command, InvalidArgumentError, Option } from 'commander'
 import { parseProviderCommandArgs } from './commands/provider-command-args'
 import { parseWorkspaceServiceCommandArgs, type WorkspaceServiceCommandArgs } from './commands/workspace-service-args'
 import { COMMAND_APPROVAL_MODES } from './utils/command-approvals'
@@ -19,6 +19,7 @@ export type ParsedArgs = {
   initialMode?: AgentMode
   trustProjectAgents: boolean
   approvalMode?: HarnessApprovalMode
+  tmuxPlaybackExecutable?: string
   init?: { cwd?: string }
   provider?: ProviderCommandArgs
   jobs?: { socketPath: string; token?: string; cwd?: string; json: boolean }
@@ -62,6 +63,7 @@ export type ParsedArgs = {
     agentId?: string
     model?: string
     outputSchema?: string
+    requireGate?: boolean
     continue?: boolean
     continueId?: string
     timeout?: number
@@ -436,6 +438,10 @@ export function parseCliArgs(
         'Require a bounded JSON object output schema; print validated JSON or a final --json result event',
       )
       .option(
+        '--require-gate',
+        'Exit non-zero without fresh configured validation and independent Base2 review of the resulting source',
+      )
+      .option(
         '--model <id>',
         'Primary provider/model for this run and its descendants; does not change configuration',
       )
@@ -533,6 +539,7 @@ export function parseCliArgs(
         ...(runAgentId ? { agentId: runAgentId } : {}),
         ...(runModel !== undefined ? { model: runModel } : {}),
         ...(outputSchema !== undefined ? { outputSchema } : {}),
+        ...(runOpts.requireGate === true ? { requireGate: true } : {}),
         ...(runOpts.continue !== undefined ? { continue: true } : {}),
         ...(continueId !== undefined ? { continueId } : {}),
         ...(timeoutSeconds !== undefined ? { timeout: timeoutSeconds } : {}),
@@ -753,7 +760,13 @@ export function parseCliArgs(
       '--cwd <directory>',
       'Set the working directory (default: current directory)',
     )
-    .option('--plan', 'Start in PLAN mode')
+    .option('--plan', 'Require a compatible local read-only PLAN root (not available with --attach)')
+    .option('--tmux-playback-executable <path>',
+      'Opt into owned tmux playback in the local Linux TUI (one canonical absolute executable; always asks per playback)',
+      (value: string, previous?: string) => {
+        if (previous !== undefined) throw new InvalidArgumentError('select exactly one executable')
+        return value
+      })
     .option('--local', 'Local/BYOK mode (default; kept for compatibility)')
     .option(
       '--trust-project-agents',
@@ -823,6 +836,12 @@ export function parseCliArgs(
       '--approval-mode is controlled by openbuff serve when using --attach',
     )
   }
+  if (parsed.tmuxPlaybackExecutable !== undefined && (attach || parsed.plan === true)) {
+    program.error('--tmux-playback-executable is not available with --attach or --plan')
+  }
+  if (attach && (parsed.plan === true || parsed.agent !== undefined)) {
+    program.error('--plan and --agent are controlled by openbuff serve when using --attach; the client cannot verify PLAN authority.')
+  }
   if (attach && continueFlag !== undefined && (!continueId || !isHeadlessSessionId(continueId))) {
     program.error('--attach --continue requires the exact client chat ID shown in Workspace.')
   }
@@ -836,6 +855,7 @@ export function parseCliArgs(
     initialMode: parsed.plan ? 'PLAN' : undefined,
     trustProjectAgents: parsed.trustProjectAgents === true,
     ...(parsed.approvalMode ? { approvalMode: parsed.approvalMode } : {}),
+    ...(parsed.tmuxPlaybackExecutable !== undefined ? { tmuxPlaybackExecutable: parsed.tmuxPlaybackExecutable } : {}),
     serve: undefined,
     mcp: undefined,
     ...(attach ? { attach } : {}),

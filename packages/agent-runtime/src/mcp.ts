@@ -15,9 +15,19 @@ import type {
   ProjectFileContext,
 } from '@codebuff/common/util/file'
 
+const encodedMcpAlias = /^openbuff_ext_mcp_[a-f0-9]{32}$/
+
+/** Recognize selectors before discovery, including opaque encoded aliases. */
+export function isMcpToolSelector(name: string, servers: readonly string[]): boolean {
+  return encodedMcpAlias.test(name) || servers.some(
+    (server) => name.startsWith(server + '/') || name.startsWith(server + '__'),
+  )
+}
+
 export async function getMCPToolData(params: {
   toolNames: AgentTemplate['toolNames']
   mcpServers: AgentTemplate['mcpServers']
+  mcpAllTools?: AgentTemplate['mcpAllTools']
   mcpAgentId?: string
   mcpServerReferences?: Record<string, string>
   /** Reserve the host's complete custom namespace, including hidden tools. */
@@ -38,7 +48,12 @@ export async function getMCPToolData(params: {
   const { toolNames, mcpServers, requestMcpToolData, logger } = params
   const writeTo =
     params.writeTo ?? (Object.create(null) as CustomToolDefinitions)
-  const entries = Object.entries(mcpServers)
+  const attached = Object.keys(mcpServers)
+  const entries = Object.entries(mcpServers).filter(([server]) =>
+    params.mcpAllTools?.includes(server) || toolNames.some((name) =>
+      !params.reservedAliases?.includes(name) && isMcpToolSelector(name, [server]),
+    ),
+  )
   // Catalog replacement owns removals too. A failed refresh never leaves a
   // previously discovered tool masquerading as a current descriptor.
   for (const [alias, definition] of Object.entries(writeTo)) {
@@ -56,16 +71,25 @@ export async function getMCPToolData(params: {
         name.startsWith(serverName + '/'),
       )
       const ambiguous = scopedNames.filter((name) =>
-        entries.some(
-          ([other]) => other !== serverName && name.startsWith(other + '/'),
+        attached.some(
+          (other) => other !== serverName && name.startsWith(other + '/'),
         ),
       )
       const requested = scopedNames
         .filter((name) => !ambiguous.includes(name))
         .map((name) => name.slice(serverName.length + 1))
+      const allTools = params.mcpAllTools?.includes(serverName) === true
+      const aliases = toolNames.filter((name) =>
+        !params.reservedAliases?.includes(name) &&
+        (encodedMcpAlias.test(name) || name.startsWith(serverName + '__')),
+      )
+      if (!allTools && aliases.length === 0 && requested.length === 0) {
+        throw new Error('ambiguous_tool_selection')
+      }
       const response = await requestMcpToolData({
         mcpConfig: config,
-        toolNames: null,
+        toolNames: allTools ? null : requested,
+        mcpAliasSelectors: aliases,
         mcpAgentId: params.mcpAgentId,
         mcpServerName: serverName,
         mcpReference: params.mcpServerReferences?.[serverName],
@@ -92,20 +116,6 @@ export async function getMCPToolData(params: {
       const origin =
         catalog.origin ?? resolveMCPConfigOrigin(config as MCPConfig)
       catalog.origin = origin
-      // An encoded alias identifies only its own server's catalog. Selecting
-      // one server must not narrow another server's implicit-all selection.
-      const encodedAliases = new Set(
-        catalog.tools.map((tool) =>
-          externalToolAlias(
-            { kind: 'mcp', serverName, toolName: tool.name },
-            true,
-          ),
-        ),
-      )
-      const aliasSelection = toolNames.some(
-        (name) =>
-          name.startsWith(serverName + '__') || encodedAliases.has(name),
-      )
       for (const tool of catalog.tools) {
         const identity = {
           kind: 'mcp' as const,
@@ -124,9 +134,9 @@ export async function getMCPToolData(params: {
         )
           alias = encodedAlias
         if (
-          (scopedNames.length || aliasSelection) &&
+          !allTools &&
           !requested.includes(tool.name) &&
-          !toolNames.includes(alias)
+          !(toolNames.includes(alias) && !params.reservedAliases?.includes(alias))
         )
           continue
         if (Object.hasOwn(writeTo, alias)) {

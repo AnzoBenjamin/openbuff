@@ -227,6 +227,7 @@ export function useChatStreaming({
           content: message.content,
           agentMode: message.agentMode,
           attachments: message.attachments,
+          ...(message.reviewOnly && { reviewOnly: true as const }),
           ...(message.compactionPlanSession !== undefined && {
             compactionPlanSession: message.compactionPlanSession,
           }),

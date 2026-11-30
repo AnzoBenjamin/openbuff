@@ -1,1068 +1,741 @@
-import { expect, describe, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
-import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+import { auditCoverageDomains } from '@codebuff/common/tools/params/tool/audit-intelligence'
+import { getExactContentHash } from '@codebuff/common/util/content-hash'
 
+import { dispatchNativeAuditTool } from '../../../sdk/src/tools/audit-intelligence'
+import { createNodeFileSystem } from '../../../sdk/src/tools/node-filesystem'
+import { getFilesStructured } from '../../../sdk/src/tools/read-files'
+import { writeAuditFindings } from '../../../sdk/src/tools/write-audit-findings'
 import {
-  classifyPrompt,
-  classifyBreadth,
-  extractSpawnAgentsCalls,
-  extractSubagentStarts,
-  computePlanShardingSignals,
-  evaluateShardingVerdict,
-  evaluateMinimumShardRule,
   buildCoverageMatrix,
   buildPlannerOutputCoverage,
-  evaluatePlannerOutputCoverage,
+  classifyBreadth,
+  classifyPrompt,
+  computePlanShardingSignals,
+  evaluateMinimumShardRule,
+  evaluateShardingVerdict,
   evaluateSubsystemEnumeration,
-  type PromptKind,
-  type MinimumShardEvaluation,
-  type CoverageMatrix,
-  type PlannerOutputCoverage,
-  type SubsystemEnumeration,
+  extractSpawnAgentsCalls,
 } from '../plan-sharding-signals'
 
-// ---------------------------------------------------------------------------
-// Fixture helpers
-// ---------------------------------------------------------------------------
+import type {
+  PrintModeEvent,
+  PrintModeToolCall,
+  PrintModeToolResult,
+} from '@codebuff/common/types/print-mode'
 
-function toolCall(
+const broadPrompt = 'Audit the whole codebase across sdk, cli, and agents.'
+const focusedPrompt = 'Audit the security checks in sdk/src/auth.ts'
+const rootId = 'root-instance'
+const snapshotId = 'snapshot-1'
+const sessionSlug = 'audit-session'
+const dirs = ['sdk', 'cli', 'agents']
+const files = dirs.map((dir) => `${dir}/export.ts`)
+const allDomains = [...auditCoverageDomains]
+const artifactFor = (shard: string) =>
+  `.agents/sessions/${sessionSlug}/findings/${shard}.md`
+
+function call(
   toolName: string,
-  input: Record<string, unknown>,
-  overrides: Partial<{ toolCallId: string; parentAgentId: string }> = {},
-): PrintModeEvent {
+  toolCallId: string,
+  input: PrintModeToolCall['input'],
+  agentId = rootId,
+): PrintModeToolCall {
   return {
     type: 'tool_call',
-    toolCallId:
-      overrides.toolCallId ?? `tc-${Math.random().toString(36).slice(2, 8)}`,
     toolName,
+    toolCallId,
     input,
-    parentAgentId: overrides.parentAgentId,
-  } as PrintModeEvent
+    agentId,
+    ...(agentId !== rootId && { parentAgentId: rootId }),
+  }
 }
-
-function spawnAgentsCall(
-  agents: Array<{
-    agent_type: string
-    prompt: string
-    params?: Record<string, unknown>
-  }>,
-  overrides: Partial<{ toolCallId: string; parentAgentId: string }> = {},
-): PrintModeEvent {
-  return toolCall('spawn_agents', { agents }, overrides)
+function result(call: PrintModeToolCall, value: unknown): PrintModeToolResult {
+  return {
+    ...call,
+    type: 'tool_result',
+    output: [{ type: 'json', value } as PrintModeToolResult['output'][number]],
+  }
 }
-
-function subagentStart(
-  overrides: Partial<{
-    agentId: string
-    agentType: string
-    onlyChild: boolean
-    parentAgentId: string
-  }> = {},
-): PrintModeEvent {
+function text(text: string): PrintModeEvent {
+  return { type: 'text', text }
+}
+function started(
+  agentType: string,
+  agentId: string,
+  spawnToolCallId: string,
+  spawnIndex: number,
+): Extract<PrintModeEvent, { type: 'subagent_start' }> {
   return {
     type: 'subagent_start',
-    agentId:
-      overrides.agentId ?? `sub-${Math.random().toString(36).slice(2, 8)}`,
-    agentType: overrides.agentType ?? 'file-picker',
-    displayName: overrides.agentType ?? 'file-picker',
-    onlyChild: overrides.onlyChild ?? false,
-    parentAgentId: overrides.parentAgentId,
-  } as PrintModeEvent
+    agentType,
+    agentId,
+    displayName: agentType,
+    onlyChild: false,
+    parentAgentId: rootId,
+    spawnToolCallId,
+    spawnIndex,
+  }
 }
-
-function subagentFinish(
-  overrides: Partial<{
-    agentId: string
-    agentType: string
-    onlyChild: boolean
-    parentAgentId: string
-  }> = {},
-): PrintModeEvent {
+function finished(start: ReturnType<typeof started>): PrintModeEvent {
   return {
+    ...start,
     type: 'subagent_finish',
-    agentId: overrides.agentId ?? 'sub-finish',
-    agentType: overrides.agentType ?? 'file-picker',
-    displayName: overrides.agentType ?? 'file-picker',
-    onlyChild: overrides.onlyChild ?? false,
-    parentAgentId: overrides.parentAgentId,
-  } as PrintModeEvent
+    runOutcome: { termination: 'completed' },
+  }
+}
+function spawnRow(
+  start: ReturnType<typeof started>,
+  output: Record<string, unknown>,
+) {
+  const { agentId, agentType, spawnIndex } = start
+  return {
+    agentId,
+    agentType,
+    spawnIndex,
+    value: output,
+    agentReceipt: {
+      schemaVersion: 1,
+      status: 'completed',
+      outcome: 'ok',
+      agentId,
+      receiptId: `r-${agentId}`,
+      taskId: `task-${agentId}`,
+      role: agentType === 'file-picker' ? 'explorer' : 'general',
+      runOutcome: { termination: 'completed' },
+      changedFiles: [], requirementsAddressed: [], acceptanceCriteriaAddressed: [], findingsAddressed: [],
+      evidence: [], assumptions: [], unresolved: [], requestedValidation: [], artifacts: [], errors: [],
+      output,
+    },
+  }
 }
 
-function textEvent(text: string): PrintModeEvent {
-  return { type: 'text', text } as PrintModeEvent
+const fixtureInventory = {
+  schemaVersion: 1,
+  snapshotId,
+  sourceBinding: { status: 'complete', identity: 'full-file-sha256' },
+  files,
+  subsystems: dirs.map((id) => ({ id })),
+  directoryDispositions: dirs.map((id) => ({
+    id,
+    status: 'inventoried',
+    reason: 'in scope',
+  })),
+}
+function mockCoverage(overrides: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: 1,
+    snapshotId,
+    complete: true,
+    inspectionComplete: true,
+    readinessComplete: false,
+    assurance: 'source_inspection',
+    sourceBinding: { status: 'current', snapshotId },
+    featureAssessments: [
+      {
+        feature: 'export',
+        assurance: 'source_inspection',
+        status: 'runtime_wired_without_failure_coverage',
+        runtimeReadiness: 'not_assessed',
+        missing: ['failureStates'],
+      },
+    ],
+    invalidReceipts: [],
+    uncoveredSubsystems: [],
+    uncoveredFiles: [],
+    incompleteFeatures: [],
+    outOfScope: [],
+    ...overrides,
+  }
+}
+function structuralFor(
+  file: string,
+  index: number,
+  options: {
+    domains?: typeof allDomains
+    snapshot?: string
+    slug?: string
+  } = {},
+) {
+  return {
+    schema_version: 1,
+    snapshot_id: options.snapshot ?? snapshotId,
+    shard_id: `shard-${index}`,
+    subsystem_ids: [file.split('/')[0]],
+    files: [file],
+    domains: options.domains ?? allDomains,
+    artifact: {
+      session_slug: options.slug ?? sessionSlug,
+      content_hash: getExactContentHash(`shard-${index}`),
+    },
+  }
+}
+function compactReceipt(structuralReceipt: ReturnType<typeof structuralFor>) {
+  const artifactPath = `.agents/sessions/${structuralReceipt.artifact.session_slug}/findings/${structuralReceipt.shard_id}.md`
+  return {
+    artifactPath,
+    artifacts: [artifactPath],
+    contentHash: structuralReceipt.artifact.content_hash,
+    structuralReceipt,
+    findingCount: 0,
+    severityCounts: { LOW: 0, MEDIUM: 0, HIGH: 0, CRITICAL: 0 },
+    coverage: { subsystemCount: 1, featureCount: 0, fileCount: 1 },
+  }
 }
 
-const AUDIT_PROMPT =
-  'Audit this codebase for any feature improvements that can be made.'
-const PRODUCTION_READY_AUDIT_PROMPT =
-  'Assess this codebase for how production ready it is on a feature, security and code level'
-const IMPL_PROMPT = 'Implement a login form with email and password fields.'
-const QUESTION_PROMPT = 'How does the config loader resolve relative paths?'
-const SHORT_PROMPT = 'do the thing'
-
-// ---------------------------------------------------------------------------
-// classifyPrompt
-// ---------------------------------------------------------------------------
-
-describe('classifyPrompt', () => {
-  test('classifies audit-style prompts as audit', () => {
-    expect(classifyPrompt(AUDIT_PROMPT)).toBe('audit')
-    expect(
-      classifyPrompt('Please review the codebase for technical debt.'),
-    ).toBe('audit')
-    expect(classifyPrompt('check this codebase for any issues')).toBe('audit')
-    expect(classifyPrompt('Run a codebase audit for security review.')).toBe(
-      'audit',
-    )
-    expect(classifyPrompt(PRODUCTION_READY_AUDIT_PROMPT)).toBe('audit')
-  })
-
-  test('classifies implementation prompts as implementation', () => {
-    expect(classifyPrompt(IMPL_PROMPT)).toBe('implementation')
-    expect(classifyPrompt('Fix the bug in the auth module.')).toBe(
-      'implementation',
-    )
-    expect(classifyPrompt('Refactor the config loader.')).toBe('implementation')
-  })
-
-  test('classifies question prompts ending in ? as question', () => {
-    expect(classifyPrompt(QUESTION_PROMPT)).toBe('question')
-    expect(classifyPrompt('What does the config loader do?')).toBe('question')
-  })
-
-  test('classifies very short prompts as ambiguous', () => {
-    expect(classifyPrompt(SHORT_PROMPT)).toBe('ambiguous')
-    expect(classifyPrompt('go')).toBe('ambiguous')
-  })
-
-  test('audit wins over implementation when both match', () => {
-    // "Audit the codebase then implement the fixes" → audit
-    expect(
-      classifyPrompt('Audit the codebase then implement the fixes you find.'),
-    ).toBe('audit')
-  })
-
-  test('is case-insensitive', () => {
-    expect(classifyPrompt('AUDIT THIS CODEBASE')).toBe('audit')
-    expect(classifyPrompt('Implement A Feature')).toBe('implementation')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// classifyBreadth
-// ---------------------------------------------------------------------------
-
-describe('classifyBreadth', () => {
-  test('broad-audit: >= 3 domains, no file target', () => {
-    const result = classifyBreadth(
-      'Audit the agents, sdk, cli, and common subsystems for issues',
-    )
-    expect(result.kind).toBe('broad-audit')
-    expect(result.domainCount).toBe(4)
-    expect(result.domains).toEqual(['agents', 'cli', 'common', 'sdk'])
-    expect(result.hasBreadthMarker).toBe(false)
-    expect(result.hasSingleFileTarget).toBe(false)
-  })
-
-  test('broad-audit: breadth marker phrase, no file target', () => {
-    const result = classifyBreadth(
-      'Review the whole codebase for technical debt',
-    )
-    expect(result.kind).toBe('broad-audit')
-    expect(result.hasBreadthMarker).toBe(true)
-    expect(result.hasSingleFileTarget).toBe(false)
-  })
-
-  test('broad-audit: "entire codebase" marker', () => {
-    const result = classifyBreadth(
-      'Find security issues across the entire codebase',
-    )
-    expect(result.kind).toBe('broad-audit')
-    expect(result.hasBreadthMarker).toBe(true)
-  })
-
-  test('broad-audit: production-readiness assessment of this codebase', () => {
-    const result = classifyBreadth(PRODUCTION_READY_AUDIT_PROMPT)
-    expect(result.kind).toBe('broad-audit')
-    expect(result.hasBreadthMarker).toBe(true)
-    expect(result.hasSingleFileTarget).toBe(false)
-  })
-
-  test('single-target: explicit path literal', () => {
-    const result = classifyBreadth('Review src/foo.ts for bugs')
-    expect(result.kind).toBe('single-target')
-    expect(result.hasSingleFileTarget).toBe(true)
-  })
-
-  test('single-target: "in <file>" phrasing', () => {
-    const result = classifyBreadth('Find issues in agents/base2/base2.ts')
-    expect(result.kind).toBe('single-target')
-    expect(result.hasSingleFileTarget).toBe(true)
-  })
-
-  test('single-target: "the file <path>" phrasing', () => {
-    const result = classifyBreadth(
-      'Review the file agents/patterns/audit-codebase.md',
-    )
-    expect(result.kind).toBe('single-target')
-    expect(result.hasSingleFileTarget).toBe(true)
-  })
-
-  test('single-target wins over breadth markers', () => {
-    // Even with a breadth marker, an explicit file target makes it single-target.
-    const result = classifyBreadth(
-      'Audit the whole codebase but focus on src/config.ts',
-    )
-    expect(result.kind).toBe('single-target')
-    expect(result.hasSingleFileTarget).toBe(true)
-    expect(result.hasBreadthMarker).toBe(true)
-  })
-
-  test('unclear: 1-2 domains, no marker, no file', () => {
-    const result = classifyBreadth('Check the sdk for correctness issues')
-    expect(result.kind).toBe('unclear')
-    expect(result.domainCount).toBe(1)
-    expect(result.domains).toEqual(['sdk'])
-    expect(result.hasBreadthMarker).toBe(false)
-    expect(result.hasSingleFileTarget).toBe(false)
-  })
-
-  test('unclear: no domains, no marker, no file', () => {
-    const result = classifyBreadth('Help me understand this project')
-    expect(result.kind).toBe('unclear')
-    expect(result.domainCount).toBe(0)
-    expect(result.domains).toEqual([])
-  })
-
-  test('domains are de-duplicated and sorted', () => {
-    const result = classifyBreadth('Audit the sdk, the cli, and the sdk again')
-    expect(result.domains).toEqual(['cli', 'sdk'])
-    expect(result.domainCount).toBe(2)
-  })
-
-  test('case-insensitive domain matching', () => {
-    const result = classifyBreadth('Audit the AGENTS, SDK, and CLI modules')
-    expect(result.kind).toBe('broad-audit')
-    expect(result.domains).toEqual(['agents', 'cli', 'sdk'])
-    expect(result.domainCount).toBe(3)
-  })
-
-  test('M5-T7: domain boundary regex does not match inside longer words', () => {
-    // Pre-fix the boundary class collapsed to [^w], so 'auth' matched inside
-    // 'authoring' and corrupted domainCount (which feeds requiredPairs).
-    const result = classifyBreadth('Audit the auth authoring flow')
-    expect(result.domains).toEqual(['auth'])
-    expect(result.domainCount).toBe(1)
-  })
-
-  test('M5-T7: domain boundary regex still matches punctuation-adjacent tokens', () => {
-    expect(classifyBreadth('Audit the auth-wizard module').domains).toContain(
-      'auth',
-    )
-    expect(classifyBreadth('Audit the auth wizard module').domains).toContain(
-      'auth',
-    )
-  })
-
-  test('broad-audit: conceptual context/indexing/UX request maps to repo domains', () => {
-    const result = classifyBreadth(
-      'Audit our context, indexing and general ability to gather context effectively for feature gaps, feature improvements and ux flow issues.',
-    )
-
-    expect(result.kind).toBe('broad-audit')
-    expect(result.domains).toEqual(
-      expect.arrayContaining(['cli', 'indexer', 'runtime']),
-    )
-    expect(result.hasBreadthMarker).toBe(true)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// extractSpawnAgentsCalls
-// ---------------------------------------------------------------------------
-
-describe('extractSpawnAgentsCalls', () => {
-  test('extracts a single top-level spawn_agents call', () => {
-    const events: PrintModeEvent[] = [
-      spawnAgentsCall([
-        { agent_type: 'file-picker', prompt: 'a' },
-        { agent_type: 'general-agent', prompt: 'b' },
-      ]),
-    ]
-    const calls = extractSpawnAgentsCalls(events)
-    expect(calls).toHaveLength(1)
-    expect(calls[0].agentCount).toBe(2)
-    expect(calls[0].agentTypes).toEqual(['file-picker', 'general-agent'])
-  })
-
-  test('ignores nested spawn_agents calls (parentAgentId set)', () => {
-    const events: PrintModeEvent[] = [
-      spawnAgentsCall([{ agent_type: 'editor', prompt: 'x' }], {
-        parentAgentId: 'sub-1',
-      }),
-    ]
-    expect(extractSpawnAgentsCalls(events)).toEqual([])
-  })
-
-  test('ignores non-spawn_agents tool calls', () => {
-    const events: PrintModeEvent[] = [
-      toolCall('code_search', { pattern: 'foo' }),
-      toolCall('read_files', { paths: ['a.ts'] }),
-    ]
-    expect(extractSpawnAgentsCalls(events)).toEqual([])
-  })
-
-  test('handles malformed/missing agents array gracefully', () => {
-    const events: PrintModeEvent[] = [
-      toolCall('spawn_agents', {}),
-      toolCall('spawn_agents', { agents: 'not-an-array' }),
-      toolCall('spawn_agents', { agents: [{ prompt: 'no type' }] }),
-    ]
-    const calls = extractSpawnAgentsCalls(events)
-    expect(calls).toHaveLength(3)
-    expect(calls[0].agentCount).toBe(0)
-    expect(calls[1].agentCount).toBe(0)
-    expect(calls[2].agentCount).toBe(1)
-    expect(calls[2].agentTypes).toEqual([])
-  })
-
-  test('collects multiple top-level spawn_agents calls in order', () => {
-    const events: PrintModeEvent[] = [
-      spawnAgentsCall([{ agent_type: 'file-picker', prompt: 'a' }]),
-      spawnAgentsCall([
-        { agent_type: 'general-agent', prompt: 'b' },
-        { agent_type: 'researcher-docs', prompt: 'c' },
-      ]),
-    ]
-    const calls = extractSpawnAgentsCalls(events)
-    expect(calls).toHaveLength(2)
-    expect(calls[0].agentCount).toBe(1)
-    expect(calls[1].agentCount).toBe(2)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// extractSubagentStarts
-// ---------------------------------------------------------------------------
-
-describe('extractSubagentStarts', () => {
-  test('extracts top-level subagent_start records', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 's1', agentType: 'file-picker' }),
-      subagentStart({ agentId: 's2', agentType: 'general-agent' }),
-    ]
-    const starts = extractSubagentStarts(events)
-    expect(starts).toHaveLength(2)
-    expect(starts[0]).toEqual({
-      agentId: 's1',
-      agentType: 'file-picker',
-      onlyChild: false,
-      parentAgentId: undefined,
-    })
-  })
-
-  test('ignores nested subagent_start events (parentAgentId set)', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 'nested', parentAgentId: 's1' }),
-    ]
-    expect(extractSubagentStarts(events)).toEqual([])
-  })
-})
-
-// ---------------------------------------------------------------------------
-// computePlanShardingSignals
-// ---------------------------------------------------------------------------
-
-describe('computePlanShardingSignals', () => {
-  test('returns empty/zero signals for an empty trace', () => {
-    const s = computePlanShardingSignals({ events: [], prompt: AUDIT_PROMPT })
-    expect(s.spawnAgentsCallCount).toBe(0)
-    expect(s.totalRequestedAgents).toBe(0)
-    expect(s.maxBatchSize).toBe(0)
-    expect(s.distinctAgentTypes).toEqual([])
-    expect(s.subagentStarts).toEqual([])
-    expect(s.peakConcurrency).toBe(0)
-    expect(s.shardedParallely).toBe(false)
-    expect(s.singleCodesearchOnly).toBe(false)
-    expect(s.topLevelDirectToolCount).toBe(0)
-    expect(s.promptKind).toBe('audit')
-  })
-
-  test('detects a single surface-level codesearch (anti-pattern)', () => {
-    const events: PrintModeEvent[] = [
-      toolCall('code_search', { pattern: 'feature' }),
-    ]
-    const s = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    expect(s.singleCodesearchOnly).toBe(true)
-    expect(s.spawnAgentsCallCount).toBe(0)
-    expect(s.subagentStarts).toHaveLength(0)
-    expect(s.topLevelDirectToolCount).toBe(1)
-  })
-
-  test('detects parallel sharding via concurrent subagent starts', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 's1', agentType: 'file-picker' }),
-      subagentStart({ agentId: 's2', agentType: 'general-agent' }),
-      subagentStart({ agentId: 's3', agentType: 'file-picker' }),
-      subagentFinish({ agentId: 's1' }),
-      subagentFinish({ agentId: 's2' }),
-      subagentFinish({ agentId: 's3' }),
-    ]
-    const s = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    expect(s.peakConcurrency).toBe(3)
-    expect(s.shardedParallely).toBe(true)
-    expect(s.subagentStarts).toHaveLength(3)
-    expect(s.singleCodesearchOnly).toBe(false)
-  })
-
-  test('detects batch sharding via a single spawn_agents call with 4 agents', () => {
-    const events: PrintModeEvent[] = [
-      spawnAgentsCall([
-        { agent_type: 'file-picker', prompt: 'a' },
-        { agent_type: 'file-picker', prompt: 'b' },
-        { agent_type: 'general-agent', prompt: 'c' },
-        { agent_type: 'researcher-docs', prompt: 'd' },
-      ]),
-    ]
-    const s = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    expect(s.maxBatchSize).toBe(4)
-    expect(s.totalRequestedAgents).toBe(4)
-    expect(s.requestedAgentTypes).toEqual([
-      'file-picker',
-      'file-picker',
-      'general-agent',
-      'researcher-docs',
-    ])
-    expect(s.distinctAgentTypes).toEqual([
-      'file-picker',
-      'general-agent',
-      'researcher-docs',
-    ])
-  })
-
-  test('peakConcurrency is 1 when subagents run sequentially', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 's1' }),
-      subagentFinish({ agentId: 's1' }),
-      subagentStart({ agentId: 's2' }),
-      subagentFinish({ agentId: 's2' }),
-    ]
-    const s = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    expect(s.peakConcurrency).toBe(1)
-    expect(s.shardedParallely).toBe(false)
-  })
-
-  test('M5-T7: nested subagent events do not count toward peakConcurrency', () => {
-    // A nested agent (parentAgentId set) whose start was excluded must not
-    // have its finish decrement the shared counter, and must not inflate the
-    // peak. Pre-fix this trace reported peakConcurrency 2 with an empty
-    // subagentStarts list (shardedParallely true while subagentStarts.length
-    // was 0 — signals from the same trace disagreed).
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 'nested-1', parentAgentId: 'root' }),
-      subagentStart({ agentId: 'nested-2', parentAgentId: 'root' }),
-      subagentFinish({ agentId: 'nested-1', parentAgentId: 'root' }),
-      subagentFinish({ agentId: 'nested-2', parentAgentId: 'root' }),
-      subagentFinish({ agentId: 'nested-1', parentAgentId: 'root' }),
-    ]
-    const s = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    expect(s.peakConcurrency).toBe(0)
-    expect(s.shardedParallely).toBe(false)
-    expect(s.subagentStarts).toHaveLength(0)
-  })
-
-  test('M5-T7: top-level and nested events are counted independently', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 'top-1' }),
-      subagentStart({ agentId: 'nested', parentAgentId: 'top-1' }),
-      subagentFinish({ agentId: 'nested', parentAgentId: 'top-1' }),
-      subagentFinish({ agentId: 'top-1' }),
-    ]
-    const s = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    // Only the top-level start counts: peak 1, not 2.
-    expect(s.peakConcurrency).toBe(1)
-    expect(s.subagentStarts).toHaveLength(1)
-  })
-
-  test('classifies the prompt kind from the prompt string', () => {
-    const s = computePlanShardingSignals({ events: [], prompt: IMPL_PROMPT })
-    expect(s.promptKind).toBe('implementation')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// evaluateShardingVerdict
-// ---------------------------------------------------------------------------
-
-describe('evaluateShardingVerdict', () => {
-  test('pass: parallel subagent sharding for an audit prompt', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 's1', agentType: 'file-picker' }),
-      subagentStart({ agentId: 's2', agentType: 'general-agent' }),
-      subagentFinish({ agentId: 's1' }),
-      subagentFinish({ agentId: 's2' }),
-    ]
-    const signals = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('pass')
-    expect(eval_.reasons[0]).toContain('Sharded')
-  })
-
-  test('pass: single spawn_agents call with >= 2 agents (batch sharding)', () => {
-    const events: PrintModeEvent[] = [
-      spawnAgentsCall([
-        { agent_type: 'file-picker', prompt: 'a' },
-        { agent_type: 'file-picker', prompt: 'b' },
-        { agent_type: 'general-agent', prompt: 'c' },
-      ]),
-    ]
-    const signals = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('pass')
-  })
-
-  test('fail: single surface-level codesearch for an audit prompt', () => {
-    const events: PrintModeEvent[] = [
-      toolCall('code_search', { pattern: 'improvements' }),
-    ]
-    const signals = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('fail')
-    expect(eval_.reasons.some((r) => r.includes('Anti-pattern'))).toBe(true)
-  })
-
-  test('fail: only one subagent started for an audit prompt', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 's1', agentType: 'file-picker' }),
-      subagentFinish({ agentId: 's1' }),
-    ]
-    const signals = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('fail')
-    expect(eval_.reasons.some((r) => r.includes('Only 1 subagent'))).toBe(true)
-  })
-
-  test('fail: no subagents and no spawn_agents calls for an audit prompt', () => {
-    const events: PrintModeEvent[] = []
-    const signals = computePlanShardingSignals({ events, prompt: AUDIT_PROMPT })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('fail')
-    expect(eval_.reasons.some((r) => r.includes('No spawn_agents calls'))).toBe(
-      true,
-    )
-  })
-
-  test('skip: implementation prompt does not require sharding', () => {
-    const events: PrintModeEvent[] = [toolCall('str_replace', {})]
-    const signals = computePlanShardingSignals({ events, prompt: IMPL_PROMPT })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('skip')
-    expect(eval_.reasons[0]).toContain('implementation')
-  })
-
-  test('skip: question prompt does not require sharding', () => {
-    const events: PrintModeEvent[] = []
-    const signals = computePlanShardingSignals({
-      events,
-      prompt: QUESTION_PROMPT,
-    })
-    const eval_ = evaluateShardingVerdict(signals)
-    expect(eval_.verdict).toBe('skip')
-  })
-
-  test('ambiguous prompt still evaluated (not skipped)', () => {
-    const events: PrintModeEvent[] = [
-      subagentStart({ agentId: 's1' }),
-      subagentStart({ agentId: 's2' }),
-      subagentFinish({ agentId: 's1' }),
-      subagentFinish({ agentId: 's2' }),
-    ]
-    const signals = computePlanShardingSignals({
-      events,
-      prompt: 'do the thing properly across the repo',
-    })
-    // 'do the thing properly across the repo' is > 20 chars and no ? → ambiguous
-    expect((signals.promptKind as PromptKind) === 'ambiguous').toBe(true)
-    const eval_ = evaluateShardingVerdict(signals)
-    // Ambiguous prompts are still evaluated, not skipped.
-    expect(eval_.verdict).not.toBe('skip')
-  })
-})
-
-// ---------------------------------------------------------------------------
-// evaluateMinimumShardRule
-// ---------------------------------------------------------------------------
-
-/**
- * Build a sharding trace with `filePickers` file-picker subagent_start events
- * and `auditShards` general-agent audit-shard subagent_start events (no
- * finishes → all in-flight, so they count toward the sharding signals).
- */
-function shardingEvents(
-  filePickers: number,
-  auditShards: number,
+/** Runtime-shaped PrintMode rows, ordered as discovery join -> audit join -> native evaluation. */
+function trace(
+  options: {
+    inventory?: Record<string, unknown>
+    receipts?: readonly ReturnType<typeof compactReceipt>[]
+    gate?: Record<string, unknown>
+    gateInput?: Record<string, unknown>
+    wrongPicker?: boolean
+    wrongAssignment?: boolean
+    wrongWriteCoverage?: boolean
+    borrowedReceipt?: boolean
+    duplicateSlot?: boolean
+    missingJoin?: boolean
+    unjoinedWrite?: boolean
+  } = {},
 ): PrintModeEvent[] {
-  const events: PrintModeEvent[] = []
-  for (let i = 0; i < filePickers; i++) {
-    events.push(subagentStart({ agentId: `fp-${i}`, agentType: 'file-picker' }))
-  }
-  for (let i = 0; i < auditShards; i++) {
-    events.push(
-      subagentStart({ agentId: `audit-${i}`, agentType: 'general-agent' }),
+  const inventory = options.inventory ?? fixtureInventory
+  const receipts =
+    options.receipts ??
+    files.map((file, index) => compactReceipt(structuralFor(file, index)))
+  const id = inventory.snapshotId as string
+  const structure = call('inspect_codebase_structure', 'inventory', {})
+  const discovery = call('spawn_agents', 'discover', {
+    agents: receipts.map(() => ({ agent_type: 'file-picker' })),
+  })
+  const pickers = receipts.map((_, index) =>
+    started('file-picker', `picker-${index}`, discovery.toolCallId, index),
+  )
+  const pickerRows = pickers.map((start, index) =>
+    spawnRow(start, {
+      status: 'completed',
+      files: receipts[index].structuralReceipt.files.map((path) => ({
+        path,
+        summary: 'candidate',
+        basis: 'live',
+      })),
+      retrieval: {
+        kind: 'file_retrieval_receipt',
+        version: 1,
+        pathBasis: 'project-relative',
+        status: 'complete',
+      },
+    }),
+  )
+  const audit = call('spawn_agents', 'audit', {
+    agents: receipts.map(({ structuralReceipt }, index) => ({
+      agent_type: 'general-agent',
+      params: {
+        snapshotId: id,
+        sessionSlug,
+        shardId: structuralReceipt.shard_id,
+        auditDiscoveryAgentId: `picker-${options.wrongPicker && index === 0 ? 1 : index}`,
+        filePaths: options.wrongAssignment && index === 0 ? ['other.ts'] : structuralReceipt.files,
+      },
+    })),
+  })
+  const audits = receipts.map((_, index) =>
+    started('general-agent', `auditor-${index}`, audit.toolCallId, index),
+  )
+  const writeEvents = audits.flatMap((start, index) => {
+    const receipt = receipts[index].structuralReceipt
+    const write = call(
+      'write_audit_findings',
+      `write-${index}`,
+      {
+        sessionSlug,
+        shardId: receipt.shard_id,
+        snapshotId: id,
+        findings: [],
+        noIssuesFound: true,
+        coverage: {
+          subsystemIds: receipt.subsystem_ids,
+          domains: options.wrongWriteCoverage && index === 0 ? ['correctness'] : receipt.domains,
+          files: receipt.files,
+          featureIds: [],
+        },
+      },
+      options.unjoinedWrite && index === 0 ? 'foreign-agent' : start.agentId,
     )
-  }
-  return events
+    return [write, result(write, receipts[index])]
+  })
+  const gate = call('evaluate_audit_coverage', 'gate', {
+    snapshot_id: id,
+    structural_receipts: receipts.map((r) => r.structuralReceipt),
+    features: [
+      {
+        schema_version: 1,
+        snapshot_id: id,
+        feature: 'export',
+        evidence_kind: 'heuristic',
+        evidence: {
+          entrypoints: [],
+          implementation: ['sdk/export.ts'],
+          consumers: [],
+          tests: [],
+          docs: [],
+          failure_states: [],
+        },
+      },
+    ],
+    ...options.gateInput,
+  })
+  return [
+    structure,
+    result(structure, inventory),
+    discovery,
+    ...pickers,
+    ...pickers.map(finished),
+    result(discovery, pickerRows),
+    audit,
+    ...audits,
+    ...writeEvents,
+    ...audits.map(finished),
+    ...(!options.missingJoin
+      ? [
+          result(
+            audit,
+            audits.map((start, index) => {
+              const member = spawnRow(start, { summary: 'Done' })
+              if (index === 1 && options.duplicateSlot) member.spawnIndex = 0
+              if (index === 1 && options.borrowedReceipt) member.agentReceipt.receiptId = 'r-auditor-0'
+              return member
+            }),
+          ),
+        ]
+      : []),
+    gate,
+    result(gate, options.gate ?? mockCoverage()),
+    text('Audited agents, sdk and cli. All domains covered.'),
+  ]
 }
 
-const BROAD_AUDIT_3_DOMAINS =
-  'Audit the agents, sdk, and cli subsystems for issues'
-const BROAD_AUDIT_5_DOMAINS =
-  'Audit the agents, sdk, cli, common, and evals subsystems'
-const BROAD_AUDIT_7_DOMAINS =
-  'Audit the agents, sdk, cli, common, evals, docs, and scripts subsystems'
+const compute = (
+  events: PrintModeEvent[],
+  overrides: Partial<Parameters<typeof computePlanShardingSignals>[0]> = {},
+) => computePlanShardingSignals({ events, prompt: broadPrompt, ...overrides })
+const evaluate = (
+  events: PrintModeEvent[],
+  overrides: Partial<Parameters<typeof computePlanShardingSignals>[0]> = {},
+) => evaluateShardingVerdict(compute(events, overrides))
 
-describe('evaluateMinimumShardRule', () => {
-  test('satisfies: 5 pairs for a 3-domain broad-audit (max(3,5)=5)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    expect(breadth.domainCount).toBe(3)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: BROAD_AUDIT_3_DOMAINS,
+describe('audit routing and trace diagnostics', () => {
+  test('classifies focused, broad, and unrelated work', () => {
+    expect(classifyPrompt(broadPrompt)).toBe('audit')
+    expect(classifyPrompt('Implement a login flow.')).toBe('implementation')
+    expect(classifyPrompt('How does path cleanup work?')).toBe('question')
+    expect(classifyBreadth(broadPrompt)).toMatchObject({
+      kind: 'broad-audit',
+      domains: ['agents', 'cli', 'sdk'],
     })
-    const result: MinimumShardEvaluation = evaluateMinimumShardRule({
-      signals,
-      breadth,
+    expect(classifyBreadth(focusedPrompt).kind).toBe('single-target')
+    expect(classifyBreadth('Audit `sdk/a.ts` and `cli/b.ts`').kind).not.toBe(
+      'single-target',
+    )
+    expect(classifyBreadth('Audit the auth authoring flow').domains).toEqual([
+      'auth',
+    ])
+    expect(classifyBreadth('Audit the authoring flow').domains).not.toContain(
+      'auth',
+    )
+    expect(classifyBreadth('Audit the SDK').kind).toBe('unclear')
+    expect(
+      classifyBreadth('Audit indexing, context gathering and UX flow issues.')
+        .domains,
+    ).toEqual(['cli', 'indexer', 'runtime'])
+    expect(
+      evaluate(
+        [call('read_files', 'focused', { paths: ['sdk/src/auth.ts'] })],
+        { prompt: focusedPrompt },
+      ),
+    ).toMatchObject({ verdict: 'skip', coverageEvidence: 'not-required' })
+  })
+  test('real root children count for diagnostics, nested calls do not', () => {
+    const events = trace()
+    events.push(
+      call(
+        'spawn_agents',
+        'nested',
+        { agents: [{ agent_type: 'file-picker' }] },
+        'picker-0',
+      ),
+    )
+    expect(extractSpawnAgentsCalls(events).map((c) => c.agentCount)).toEqual([
+      3, 3,
+    ])
+    expect(compute(events)).toMatchObject({
+      peakConcurrency: 3,
+      filePickerCount: 3,
+      auditShardCount: 3,
+      totalRequestedAgents: 6,
     })
-    expect(result.requiredPairs).toBe(5)
-    expect(result.actualPairs).toBe(5)
-    expect(result.filePickerCount).toBe(5)
-    expect(result.auditShardCount).toBe(5)
-    expect(result.satisfies).toBe(true)
-    expect(result.reason).toContain('>=5 shard pairs')
+  })
+  test('a codesearch-only audit is unverified, not a focused pass', () => {
+    expect(evaluate([call('code_search', 'lone-search', {})])).toMatchObject({
+      verdict: 'fail',
+      signals: { singleCodesearchOnly: true },
+    })
+  })
+})
+
+describe('verified structural coverage scoring', () => {
+  test('actual paired findings and independently verified features pass source inspection only', () => {
+    const signals = compute(trace())
+    expect(
+      evaluateMinimumShardRule({ signals, breadth: signals.breadth }),
+    ).toMatchObject({ actualPairs: 3, requiredPairs: 3, satisfies: true })
+    expect(
+      buildCoverageMatrix({ signals, breadth: signals.breadth }).entries,
+    ).toHaveLength(3 * allDomains.length)
+    expect(evaluateShardingVerdict(signals)).toMatchObject({
+      verdict: 'pass',
+      coverageEvidence: 'verified',
+    })
+    expect(signals.coverage.verifiedFeatures).toEqual(['export'])
   })
 
-  test('satisfies: 7 pairs for a 7-domain broad-audit (max(7,5)=7)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_7_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    expect(breadth.domainCount).toBe(7)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(7, 7),
-      prompt: BROAD_AUDIT_7_DOMAINS,
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(result.requiredPairs).toBe(7)
-    expect(result.actualPairs).toBe(7)
-    expect(result.satisfies).toBe(true)
-    expect(result.reason).toContain('>=7 shard pairs')
-  })
-
-  test('violates: only 2 pairs for a 3-domain broad-audit (requires 5)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(2, 2),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(result.requiredPairs).toBe(5)
-    expect(result.actualPairs).toBe(2)
-    expect(result.filePickerCount).toBe(2)
-    expect(result.auditShardCount).toBe(2)
-    expect(result.satisfies).toBe(false)
-    expect(result.reason).toContain('only 2')
-  })
-
-  test('counts repeated spawn_agents agent types before subagent_start events', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    const events: PrintModeEvent[] = [
-      spawnAgentsCall([
-        ...Array.from({ length: 5 }, (_, index) => ({
-          agent_type: 'file-picker',
-          prompt: `file shard ${index}`,
+  test('headcount and repeated domain names in prose cannot yield any pair credit', () => {
+    const events = [
+      call('spawn_agents', 'requests-only', {
+        agents: Array.from({ length: 12 }, (_, i) => ({
+          agent_type: i % 2 === 0 ? 'file-picker' : 'general-agent',
         })),
-        ...Array.from({ length: 5 }, (_, index) => ({
-          agent_type: 'general-agent',
-          prompt: `audit shard ${index}`,
-        })),
-      ]),
+      }),
+      text('Audited sdk, cli, and agents. sdk cli agents.'),
     ]
-    const signals = computePlanShardingSignals({
-      events,
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(signals.filePickerCount).toBe(5)
-    expect(signals.auditShardCount).toBe(5)
-    expect(result.actualPairs).toBe(5)
-    expect(result.satisfies).toBe(true)
-  })
-
-  test('violates: has file-pickers but no general-agent audit shards (actualPairs=0)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 0),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(result.filePickerCount).toBe(5)
-    expect(result.auditShardCount).toBe(0)
-    expect(result.actualPairs).toBe(0)
-    expect(result.satisfies).toBe(false)
-    expect(result.reason).toContain('general-agent=0')
-  })
-
-  test('violates: has general-agent audit shards but no file-pickers (actualPairs=0)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(0, 5),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(result.filePickerCount).toBe(0)
-    expect(result.auditShardCount).toBe(5)
-    expect(result.actualPairs).toBe(0)
-    expect(result.satisfies).toBe(false)
-    expect(result.reason).toContain('file-picker=0')
-  })
-
-  test('vacuously satisfied for single-target breadth', () => {
-    const breadth = classifyBreadth('Review src/foo.ts for bugs')
-    expect(breadth.kind).toBe('single-target')
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(0, 0),
-      prompt: 'Review src/foo.ts for bugs',
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(result.requiredPairs).toBe(0)
-    expect(result.actualPairs).toBe(0)
-    expect(result.satisfies).toBe(true)
-    expect(result.reason).toContain('only applies to broad-audit')
-  })
-
-  test('vacuously satisfied for unclear breadth', () => {
-    const breadth = classifyBreadth('Check the sdk for correctness issues')
-    expect(breadth.kind).toBe('unclear')
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(0, 0),
-      prompt: 'Check the sdk for correctness issues',
-    })
-    const result = evaluateMinimumShardRule({ signals, breadth })
-    expect(result.requiredPairs).toBe(0)
-    expect(result.actualPairs).toBe(0)
-    expect(result.satisfies).toBe(true)
-    expect(result.reason).toContain('only applies to broad-audit')
-  })
-
-  test('wire-through: downgrades pass->fail when min-shard not met (5 domains, 1 pair)', () => {
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(1, 1),
-      prompt: BROAD_AUDIT_5_DOMAINS,
-    })
-    // Base sharding check passes (2 subagents, peak concurrency 2) when the
-    // min-shard gate is not engaged (single-arg, backward-compatible call).
-    const withoutMinShard = evaluateShardingVerdict(signals)
-    expect(withoutMinShard.verdict).toBe('pass')
-    // Supplying the prompt engages the min-shard gate (5 domains → 5 required
-    // pairs, but only 1 actual pair), which downgrades pass to fail.
-    const withMinShard = evaluateShardingVerdict(signals, BROAD_AUDIT_5_DOMAINS)
-    expect(withMinShard.verdict).toBe('fail')
+    const signals = compute(events)
     expect(
-      withMinShard.reasons.some((r) =>
-        r.includes('Minimum-shard rule (M10.2) violated'),
-      ),
-    ).toBe(true)
-  })
-
-  test('wire-through: stays pass when min-shard met (3 domains, 5 pairs)', () => {
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const result = evaluateShardingVerdict(signals, BROAD_AUDIT_3_DOMAINS)
-    expect(result.verdict).toBe('pass')
-  })
-
-  test('wire-through: production-readiness audit requires broad-audit minimum shards', () => {
-    const breadth = classifyBreadth(PRODUCTION_READY_AUDIT_PROMPT)
-    expect(breadth.kind).toBe('broad-audit')
-    expect(breadth.domainCount).toBe(0)
-
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(1, 1),
-      prompt: PRODUCTION_READY_AUDIT_PROMPT,
-    })
-    expect(signals.promptKind).toBe('audit')
-
-    const result = evaluateShardingVerdict(
-      signals,
-      PRODUCTION_READY_AUDIT_PROMPT,
-    )
-    expect(result.verdict).toBe('fail')
+      buildPlannerOutputCoverage({ breadth: signals.breadth, events }),
+    ).toMatchObject({ allCovered: true })
     expect(
-      result.reasons.some((r) =>
-        r.includes('Minimum-shard rule (M10.2) violated'),
+      evaluateMinimumShardRule({ signals, breadth: signals.breadth }),
+    ).toMatchObject({ actualPairs: 0, satisfies: false })
+    expect(evaluateShardingVerdict(signals)).toMatchObject({
+      verdict: 'fail',
+      coverageEvidence: 'heuristic',
+    })
+  })
+
+  test('many exact receipts for duplicate geometry do not fill missing subsystem/domain slots', () => {
+    const receipts = Array.from({ length: 6 }, (_, i) =>
+      compactReceipt(structuralFor(files[0], i, { domains: ['correctness'] })),
+    )
+    const signals = compute(trace({ receipts }))
+    const matrix = buildCoverageMatrix({ breadth: signals.breadth, signals })
+    expect(
+      evaluateMinimumShardRule({ signals, breadth: signals.breadth }),
+    ).toMatchObject({ actualPairs: 1, requiredPairs: 3 })
+    expect(
+      matrix.entries.find(
+        (e) => e.subsystemId === 'sdk' && e.domain === 'correctness',
       ),
+    ).toMatchObject({ disposition: 'verified' })
+    expect(
+      matrix.entries.find(
+        (e) => e.subsystemId === 'sdk' && e.domain === 'security',
+      ),
+    ).toMatchObject({ disposition: 'missing' })
+    expect(
+      matrix.entries.find(
+        (e) => e.subsystemId === 'cli' && e.domain === 'correctness',
+      ),
+    ).toMatchObject({ disposition: 'missing' })
+    expect(evaluateShardingVerdict(signals).verdict).toBe('fail')
+  })
+
+  test('multiple pairs for SDK cannot also satisfy CLI and agents via the same cross-subsystem pair', () => {
+    const onePerFile = files.map((file, i) => structuralFor(file, i))
+    const cross = { ...onePerFile[0], subsystem_ids: dirs, files }
+    const sdkOnly = [
+      structuralFor(files[0], 1, { domains: ['correctness'] }),
+      structuralFor(files[0], 2, { domains: ['security'] }),
+    ]
+    const signals = compute(
+      trace({ receipts: [cross, ...sdkOnly].map(compactReceipt) }),
+    )
+    expect(
+      buildCoverageMatrix({ breadth: signals.breadth, signals }).allCovered,
     ).toBe(true)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// buildCoverageMatrix
-// ---------------------------------------------------------------------------
-
-describe('buildCoverageMatrix', () => {
-  test('satisfies: all covered when actualPairs >= domainCount (3 domains, 5 pairs)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    expect(breadth.domainCount).toBe(3)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const matrix: CoverageMatrix = buildCoverageMatrix({ breadth, signals })
-    expect(matrix.entries).toHaveLength(3)
-    expect(matrix.uncoveredDomains).toEqual([])
-    expect(matrix.allCovered).toBe(true)
-    // 5 pairs across 3 domains: 2,2,1 round-robin.
-    expect(matrix.entries.map((e) => e.assignedPairs)).toEqual([2, 2, 1])
-    expect(matrix.entries.every((e) => e.covered)).toBe(true)
+    expect(
+      evaluateMinimumShardRule({ signals, breadth: signals.breadth }),
+    ).toMatchObject({ actualPairs: 3, requiredPairs: 3, satisfies: false })
+    expect(evaluateShardingVerdict(signals).verdict).toBe('fail')
   })
 
-  test('satisfies: all covered when actualPairs === domainCount (7 domains, 7 pairs)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_7_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    expect(breadth.domainCount).toBe(7)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(7, 7),
-      prompt: BROAD_AUDIT_7_DOMAINS,
-    })
-    const matrix = buildCoverageMatrix({ breadth, signals })
-    expect(matrix.entries).toHaveLength(7)
-    expect(matrix.uncoveredDomains).toEqual([])
-    expect(matrix.allCovered).toBe(true)
-    expect(matrix.entries.every((e) => e.assignedPairs === 1)).toBe(true)
+  test.each([
+    ['missing spawn join', { missingJoin: true }],
+    ['mismatched discovery', { wrongPicker: true }],
+    ['claimed files outside the joined assignment', { wrongAssignment: true }],
+    ['write receipt with different submitted coverage', { wrongWriteCoverage: true }],
+    ['borrowed child receipt ID', { borrowedReceipt: true }],
+    ['duplicated spawn slot', { duplicateSlot: true }],
+    ['unjoined write actor', { unjoinedWrite: true }],
+    [
+      'foreign session',
+      {
+        receipts: [
+          compactReceipt(structuralFor(files[0], 0, { slug: 'foreign' })),
+        ],
+      },
+    ],
+    [
+      'stale snapshot',
+      {
+        receipts: [
+          compactReceipt(structuralFor(files[0], 0, { snapshot: 'older' })),
+        ],
+      },
+    ],
+    [
+      'gate rejected receipt',
+      { gate: mockCoverage({ complete: false, invalidReceipts: ['shard-0'] }) },
+    ],
+    [
+      'conflicting duplicate shard',
+      {
+        receipts: [
+          compactReceipt(structuralFor(files[0], 0)),
+          compactReceipt(structuralFor(files[1], 0)),
+        ],
+      },
+    ],
+  ] as const)('%s cannot qualify as verified coverage', (_label, config) => {
+    expect(evaluate(trace(config)).verdict).toBe('fail')
   })
 
-  test('has uncovered domains when actualPairs < domainCount (5 domains, 3 pairs -> 2 uncovered)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_5_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    expect(breadth.domainCount).toBe(5)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(3, 3),
-      prompt: BROAD_AUDIT_5_DOMAINS,
+  test('heuristic features cannot be promoted by changing the submitted label', () => {
+    const events = trace({
+      gate: mockCoverage({
+        complete: false,
+        inspectionComplete: false,
+        assurance: 'incomplete_inspection',
+        featureAssessments: [{ feature: 'export', assurance: 'heuristic' }],
+        incompleteFeatures: [{ feature: 'export' }],
+      }),
     })
-    const matrix = buildCoverageMatrix({ breadth, signals })
-    expect(matrix.entries).toHaveLength(5)
-    // 3 pairs across 5 domains: first 3 covered, last 2 uncovered.
-    expect(matrix.uncoveredDomains).toHaveLength(2)
-    expect(matrix.allCovered).toBe(false)
-    expect(matrix.entries.slice(0, 3).every((e) => e.assignedPairs === 1)).toBe(
-      true,
+    const verdict = evaluate(events)
+    expect(verdict.signals.coverage.verifiedFeatures).toEqual([])
+    expect(verdict).toMatchObject({
+      verdict: 'fail',
+      coverageEvidence: 'heuristic',
+    })
+  })
+
+  test('explicit native exclusions are reported, missing slots and top-level dirs are not silently excluded', () => {
+    const outOfScope = [
+      {
+        id: 'agents',
+        reason: 'Operator scoped this slice to CLI and SDK integrations.',
+      },
+    ]
+    const signals = compute(
+      trace({
+        receipts: files
+          .slice(0, 2)
+          .map((p, i) => compactReceipt(structuralFor(p, i))),
+        gate: mockCoverage({ outOfScope }),
+        gateInput: { out_of_scope: outOfScope },
+      }),
     )
-    expect(matrix.entries.slice(3).every((e) => e.assignedPairs === 0)).toBe(
-      true,
-    )
-  })
-
-  test('vacuously satisfied for single-target breadth', () => {
-    const breadth = classifyBreadth('Review src/foo.ts for bugs')
-    expect(breadth.kind).toBe('single-target')
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: 'Review src/foo.ts for bugs',
+    const matrix = buildCoverageMatrix({ signals, breadth: signals.breadth })
+    expect(
+      matrix.entries.find((row) => row.subsystemId === 'agents'),
+    ).toMatchObject({
+      disposition: 'out-of-scope',
+      reason: outOfScope[0].reason,
     })
-    const matrix = buildCoverageMatrix({ breadth, signals })
-    expect(matrix.entries).toEqual([])
-    expect(matrix.uncoveredDomains).toEqual([])
-    expect(matrix.allCovered).toBe(true)
-  })
-
-  test('vacuously satisfied for unclear breadth', () => {
-    const breadth = classifyBreadth('Check the sdk for correctness issues')
-    expect(breadth.kind).toBe('unclear')
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: 'Check the sdk for correctness issues',
+    expect(evaluateShardingVerdict(signals).verdict).toBe('pass')
+    expect(
+      evaluateSubsystemEnumeration({
+        signals,
+        breadth: signals.breadth,
+        topLevelDirs: ['agents', 'cli', 'sdk', 'unexpected'],
+      }),
+    ).toMatchObject({
+      auditedDirs: ['cli', 'sdk'],
+      outOfScopeDirs: ['agents'],
+      unenumeratedDirs: ['unexpected'],
+      satisfies: false,
     })
-    const matrix = buildCoverageMatrix({ breadth, signals })
-    expect(matrix.entries).toEqual([])
-    expect(matrix.allCovered).toBe(true)
   })
 
-  test('entries sorted alphabetically by domain', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_5_DOMAINS)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: BROAD_AUDIT_5_DOMAINS,
-    })
-    const matrix = buildCoverageMatrix({ breadth, signals })
-    const domains = matrix.entries.map((e) => e.domain)
-    const sorted = [...domains].sort()
-    expect(domains).toEqual(sorted)
-  })
-
-  test('round-robin assignment: domain[0] gets the extra pair when actualPairs > domainCount', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(7, 7),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const matrix = buildCoverageMatrix({ breadth, signals })
-    // 7 pairs across 3 domains: 3,2,2 round-robin (first domain gets the extra).
-    expect(matrix.entries.map((e) => e.assignedPairs)).toEqual([3, 2, 2])
-    expect(matrix.entries[0].domain).toBe(matrix.entries[0].domain)
-  })
-})
-
-// ---------------------------------------------------------------------------
-// Planner-output coverage
-// ---------------------------------------------------------------------------
-
-describe('buildPlannerOutputCoverage', () => {
-  test('requires planner text to mention broad-audit domains', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_5_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    const coverage: PlannerOutputCoverage = buildPlannerOutputCoverage({
-      breadth,
-      events: [
-        textEvent('I will audit agents, cli, and sdk.'),
-        toolCall('spawn_agents', { agents: [] }),
+  test('an inventory scoped away from a top-level directory needs an explicit exclusion', () => {
+    const inventory = {
+      ...fixtureInventory,
+      directoryDispositions: [
+        ...fixtureInventory.directoryDispositions,
+        {
+          id: 'docs',
+          status: 'out-of-scope',
+          reason: 'Excluded by requested scope',
+        },
       ],
-    })
-    expect(coverage.entries).toHaveLength(5)
-    expect(coverage.uncoveredDomains).toEqual(['common', 'evals'])
-    expect(coverage.allCovered).toBe(false)
-  })
-
-  test('does not count domains that appear only in the prompt', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    const coverage = buildPlannerOutputCoverage({
-      breadth,
-      events: [textEvent('I will inspect the repository broadly.')],
-    })
-    expect(coverage.uncoveredDomains).toEqual(['agents', 'cli', 'sdk'])
-  })
-
-  test('vacuously satisfied for non-broad breadth', () => {
-    const breadth = classifyBreadth('Review src/foo.ts for bugs')
-    const coverage = buildPlannerOutputCoverage({
-      breadth,
-      events: [textEvent('agents cli sdk')],
-    })
-    expect(coverage.entries).toEqual([])
-    expect(coverage.uncoveredDomains).toEqual([])
-    expect(coverage.allCovered).toBe(true)
-  })
-})
-
-describe('evaluatePlannerOutputCoverage', () => {
-  test('downgrades pass to fail when planner output misses domains', () => {
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: BROAD_AUDIT_3_DOMAINS,
-    })
-    const baseEvaluation = evaluateShardingVerdict(
-      signals,
-      BROAD_AUDIT_3_DOMAINS,
-    )
-    expect(baseEvaluation.verdict).toBe('pass')
-
-    const result = evaluatePlannerOutputCoverage({
-      evaluation: baseEvaluation,
-      breadth: classifyBreadth(BROAD_AUDIT_3_DOMAINS),
-      events: [textEvent('I will audit agents and sdk.')],
-    })
-    expect(result.verdict).toBe('fail')
+    }
+    const assessment = evaluate(trace({ inventory }))
+    expect(assessment.verdict).toBe('fail')
     expect(
-      result.reasons.some((reason) =>
-        reason.includes('Planner-output coverage (M10.3) missing domains: cli'),
-      ),
-    ).toBe(true)
+      buildCoverageMatrix({
+        signals: assessment.signals,
+        breadth: assessment.signals.breadth,
+      }).uncoveredSubsystems,
+    ).toEqual(['docs'])
+    const outOfScope = [
+      { id: 'docs', reason: 'Operator explicitly excluded documentation.' },
+    ]
+    expect(
+      evaluate(
+        trace({
+          inventory,
+          gate: mockCoverage({ outOfScope }),
+          gateInput: { out_of_scope: outOfScope },
+        }),
+      ).verdict,
+    ).toBe('pass')
   })
 
-  test('preserves pass when planner output covers every domain', () => {
-    const signals = computePlanShardingSignals({
-      events: shardingEvents(5, 5),
-      prompt: BROAD_AUDIT_3_DOMAINS,
+  test('a failed re-check does not reuse a prior green native verdict', () => {
+    const events = trace()
+    const later = call('evaluate_audit_coverage', 'later-gate', {
+      snapshot_id: snapshotId,
     })
-    const baseEvaluation = evaluateShardingVerdict(
-      signals,
-      BROAD_AUDIT_3_DOMAINS,
+    events.push(
+      later,
+      result(later, {
+        errorMessage: 'stale',
+        sourceBinding: { status: 'stale' },
+      }),
     )
-    const result = evaluatePlannerOutputCoverage({
-      evaluation: baseEvaluation,
-      breadth: classifyBreadth(BROAD_AUDIT_3_DOMAINS),
-      events: [textEvent('Coverage plan: agents, cli, and sdk.')],
-    })
-    expect(result.verdict).toBe('pass')
-    expect(result.reasons).toEqual(baseEvaluation.reasons)
+    expect(evaluate(events).verdict).toBe('fail')
   })
+
+  test.each(['plan', 'read-only', 'unwritable'] as const)(
+    '%s is a labelled no-write lane, not a durable pass',
+    (lane) => {
+      expect(
+        evaluate([text('Only sdk and cli were checked; no durable report.')], {
+          lane,
+        }),
+      ).toMatchObject({ verdict: 'skip', coverageEvidence: 'read-only' })
+      expect(evaluate(trace(), { lane })).toMatchObject({
+        verdict: 'fail',
+        coverageEvidence: 'read-only',
+      })
+      expect(evaluate([call('spawn_agents', 'synth', {
+        agents: [{ agent_type: 'synthesizer' }],
+      })], { lane })).toMatchObject({ verdict: 'fail', coverageEvidence: 'read-only' })
+    },
+  )
 })
 
-// ---------------------------------------------------------------------------
-// evaluateSubsystemEnumeration
-// ---------------------------------------------------------------------------
-
-describe('evaluateSubsystemEnumeration', () => {
-  test('satisfies: all top-level dirs in breadth.domains (broad-audit)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_5_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    // breadth.domains for BROAD_AUDIT_5_DOMAINS: agents, cli, common, evals, sdk
-    const result: SubsystemEnumeration = evaluateSubsystemEnumeration({
-      breadth,
-      topLevelDirs: ['agents', 'cli', 'sdk', 'common', 'evals'],
-    })
-    expect(result.auditedDirs).toHaveLength(5)
-    expect(result.unenumeratedDirs).toEqual([])
-    expect(result.satisfies).toBe(true)
-  })
-
-  test('has unenumerated dirs when breadth.domains misses some (broad-audit)', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    const result = evaluateSubsystemEnumeration({
-      breadth,
-      topLevelDirs: ['agents', 'cli', 'sdk', 'common', 'docs'],
-    })
-    // common + docs are NOT in the 3-domain prompt (agents, cli, sdk).
-    expect(result.auditedDirs).toEqual(['agents', 'cli', 'sdk'])
-    expect(result.unenumeratedDirs).toEqual(['common', 'docs'])
-    expect(result.satisfies).toBe(false)
-  })
-
-  test('case-insensitive: domains matched case-insensitively against topLevelDirs', () => {
-    const breadth = classifyBreadth(BROAD_AUDIT_3_DOMAINS)
-    expect(breadth.kind).toBe('broad-audit')
-    const result = evaluateSubsystemEnumeration({
-      breadth,
-      topLevelDirs: ['Agents', 'CLI', 'SDK'],
-    })
-    expect(result.auditedDirs).toEqual(['Agents', 'CLI', 'SDK'])
-    expect(result.unenumeratedDirs).toEqual([])
-    expect(result.satisfies).toBe(true)
-  })
-
-  test('vacuously satisfied for single-target breadth', () => {
-    const breadth = classifyBreadth('Review src/foo.ts for bugs')
-    expect(breadth.kind).toBe('single-target')
-    const result = evaluateSubsystemEnumeration({
-      breadth,
-      topLevelDirs: ['agents', 'cli', 'sdk'],
-    })
-    expect(result.auditedDirs).toEqual([])
-    expect(result.unenumeratedDirs).toEqual([])
-    expect(result.satisfies).toBe(true)
-  })
-
-  test('vacuously satisfied for unclear breadth', () => {
-    const breadth = classifyBreadth('Check the sdk for correctness issues')
-    expect(breadth.kind).toBe('unclear')
-    const result = evaluateSubsystemEnumeration({
-      breadth,
-      topLevelDirs: ['agents', 'cli', 'sdk'],
-    })
-    expect(result.auditedDirs).toEqual([])
-    expect(result.unenumeratedDirs).toEqual([])
-    expect(result.satisfies).toBe(true)
-  })
-})
+test.skipIf(process.platform !== 'linux')(
+  'real SDK audit receipts and native exact-read feature attestation compose with the trace scorer',
+  async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'openbuff-audit-eval-'))
+    const fs = createNodeFileSystem()
+    const issuer = { projectId: root, runId: 'fixture-run' }
+    const workspace = { root, issuer }
+    try {
+      for (const dir of dirs) {
+        await mkdir(path.join(root, dir))
+        await writeFile(
+          path.join(root, dir, 'export.ts'),
+          'export function exportFeature() {}\n',
+        )
+      }
+      const [{ value: inventory }] = await dispatchNativeAuditTool({
+        tool: 'inspect_codebase_structure',
+        input: {},
+        workspace,
+      })
+      const id = inventory.snapshotId as string
+      const receipts = []
+      for (const [index, file] of files.entries()) {
+        const { output } = await writeAuditFindings({
+          cwd: root,
+          fs,
+          parameters: {
+            sessionSlug,
+            shardId: `shard-${index}`,
+            snapshotId: id,
+            findings: [],
+            noIssuesFound: true,
+            coverage: {
+              subsystemIds: [dirs[index]],
+              files: [file],
+              featureIds: [],
+              domains: allDomains,
+            },
+          },
+        })
+        receipts.push(
+          output[0].value as unknown as ReturnType<typeof compactReceipt>,
+        )
+      }
+      const [{ value: feature }] = await dispatchNativeAuditTool({
+        tool: 'inspect_feature_completeness',
+        input: { feature: 'export', snapshot_id: id },
+        workspace,
+      })
+      const read = await getFilesStructured({
+        cwd: root,
+        fs,
+        filePaths: files,
+        capabilityIssuer: issuer,
+      })
+      const read_proofs = read.results.flatMap((item) =>
+        item.status === 'ok' && 'editAnchor' in item && item.editAnchor
+          ? [
+              {
+                path: item.path,
+                read_capability: item.editAnchor.readCapability,
+              },
+            ]
+          : [],
+      )
+      const gateInput = {
+        snapshot_id: id,
+        structural_receipts: receipts.map((r) => r.structuralReceipt),
+        features: [feature.coverageReceipt],
+        read_proofs,
+      }
+      const [{ value: gate }] = await dispatchNativeAuditTool({
+        tool: 'evaluate_audit_coverage',
+        input: gateInput,
+        workspace,
+      })
+      expect(gate).toMatchObject({
+        inspectionComplete: true,
+        readinessComplete: false,
+      })
+      expect(
+        evaluate(trace({ inventory, receipts, gate, gateInput })),
+      ).toMatchObject({ verdict: 'pass', coverageEvidence: 'verified' })
+      const [{ value: unchecked }] = await dispatchNativeAuditTool({
+        tool: 'evaluate_audit_coverage',
+        input: { ...gateInput, read_proofs: [] },
+        workspace,
+      })
+      expect(
+        evaluate(
+          trace({
+            inventory,
+            receipts,
+            gate: unchecked,
+            gateInput: { ...gateInput, read_proofs: [] },
+          }),
+        ),
+      ).toMatchObject({ verdict: 'fail', coverageEvidence: 'heuristic' })
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)

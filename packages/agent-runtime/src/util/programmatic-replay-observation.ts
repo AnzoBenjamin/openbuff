@@ -26,7 +26,7 @@ export type ProgrammaticReplayRecorder = {
   yielded(stepNumber: number, value: unknown): Promise<void>
   beforeNext(stepNumber: number, values: Record<string, unknown>): Promise<void>
   returned(stepNumber: number, value: unknown): Promise<void>
-  gap(stepNumber: number, reason: 'invalid_yield' | 'exception'): Promise<void>
+  gap(stepNumber: number, reason: 'invalid_yield' | 'exception' | 'unrecordable_data'): Promise<void>
 }
 
 function dataHash(value: unknown): string | null {

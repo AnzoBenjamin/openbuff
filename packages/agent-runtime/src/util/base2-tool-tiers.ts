@@ -65,6 +65,7 @@ export type UnlockedToolTier = Exclude<ToolTier, 'core'>
 /** Tools unlocked by each non-core base2 tier. */
 export const BASE2_TIER_TOOL_NAMES = {
   implement: [
+    'record_decision',
     'edit_transaction',
     'rename_symbol',
     'code_action',

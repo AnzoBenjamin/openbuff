@@ -1354,7 +1354,7 @@ describe('background agent resume policy (P2-T2-DESIGN §4d slice 3)', () => {
     completedAt: 2_000,
   })
 
-  it('interrupted background job is reconciled then re-spawned from its intent', () => {
+  it('interrupted background jobs without terminal proof are reconciled without recommending respawn', () => {
     const state = {
       backgroundAgentJobs: [
         {
@@ -1392,7 +1392,12 @@ describe('background agent resume policy (P2-T2-DESIGN §4d slice 3)', () => {
     expect(
       planBackgroundAgentResume({ intents: state.backgroundAgentJobs! }),
     ).toEqual([
-      { kind: 'respawn', jobId: 'bg-gone-1', agentType: 'file-picker' },
+      {
+        kind: 'needs_confirmation',
+        jobId: 'bg-gone-1',
+        agentType: 'file-picker',
+        reason: expect.stringContaining('must not relaunch'),
+      },
       {
         kind: 'needs_confirmation',
         jobId: 'bg-gone-2',

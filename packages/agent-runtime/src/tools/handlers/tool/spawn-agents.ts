@@ -12,9 +12,16 @@ import {
   beginBackgroundAgentSettlement,
   cancelBackgroundAgentJob,
   emitBackgroundAgentStatus,
+  isCurrentBackgroundAgentJob,
   reconcileInterruptedBackgroundAgentIntents,
 } from '../../../util/background-agent-jobs'
+import {
+  retainBackgroundSettlement,
+  withDetachedSettlementDeadline,
+} from '../../../util/background-settlement'
 
+import type { ResolvedSpawnTarget } from './spawn-agent-utils'
+import { isContextPrunerAgentId } from '../../../util/context-pruner-identity'
 import {
   validateAndGetAgentTemplate,
   validateAgentInput,
@@ -83,7 +90,7 @@ export type SendSubagentChunk = (data: {
 }) => void
 
 type ToolName = 'spawn_agents'
-type SpawnAgentReport = { agentType: string } & JSONObject
+export type SpawnAgentReport = { agentType: string } & JSONObject
 type SpawnAgentInput = CodebuffToolCall<ToolName>['input']['agents'][number]
 type ValidatedSpawnAgent = {
   spawnIndex: number
@@ -166,6 +173,10 @@ export const handleSpawnAgents = (async (
     sendSubagentChunk: SendSubagentChunk
     writeToClient: (chunk: string | PrintModeEvent) => void
     clock?: Clock
+    /** Executor-owned refusals, keyed by position in the original batch. */
+    spawnPreflightRejections?: ReadonlyMap<number, SpawnAgentReport>
+    /** Executor-owned validated targets, indexed by position in the original batch. */
+    resolvedSpawnTargets?: ReadonlyMap<number, ResolvedSpawnTarget>
     /** Host-only lease timing; tool inputs cannot set it. */
     workspacePathLeaseOptions?: WorkspacePathLeaseOptions
   } & ParamsExcluding<
@@ -206,16 +217,20 @@ export const handleSpawnAgents = (async (
 
   await previousToolCallFinished
 
-  const reports: Array<SpawnAgentReport | undefined> = new Array(agents.length)
+  const reports: Array<SpawnAgentReport | undefined> = Array.from(
+    { length: agents.length },
+    (_, index) => params.spawnPreflightRejections?.get(index),
+  )
   const nestedWithoutCustody = !!parentAgentState.parentId && !params.backgroundAgentLifecycle
   const eligibleAgents = agents.flatMap((input, spawnIndex) => {
+    if (reports[spawnIndex]) return []
     // Refuse only entries that cannot transfer custody. Independently valid
     // joined siblings can run, including in unmanaged nested runtimes.
     if ((params.detachedAgentUnavailable || nestedWithoutCustody) && input.background) {
       reports[spawnIndex] = {
         agentType: input.agent_type,
         agentName: input.agent_type,
-        value: { status: 'rejected', errorMessage: params.detachedAgentUnavailable
+        value: { status: 'rejected', errorCode: 'spawn_detached_unavailable', errorMessage: params.detachedAgentUnavailable
           ? 'Detached background agents are unavailable in a supervised worker. Use a joined spawn.'
           : 'This nested worker has no background custody. Use a joined spawn.' },
       }
@@ -253,20 +268,23 @@ export const handleSpawnAgents = (async (
   // Validate the complete batch before launching any detached work. Without
   // this preflight, an invalid later entry could throw after earlier
   // background agents had started but before their job ids were returned.
-  const validatedAgents: ValidatedSpawnAgent[] = await Promise.all(
-    eligibleAgents.map(async ({ input, spawnIndex }) => {
+  const preflight = await Promise.allSettled(
+    eligibleAgents.map(async ({ input, spawnIndex }): Promise<ValidatedSpawnAgent> => {
       const {
         agent_type: agentTypeStr,
         prompt,
         params: spawnParams,
         handoff,
       } = input
-      const { agentTemplate, agentType } = await validateAndGetAgentTemplate({
-        ...params,
-        agentTypeStr,
-        parentAgentTemplate,
-      })
-      validateAgentInput(agentTemplate, agentType, prompt, spawnParams)
+      const resolved = params.resolvedSpawnTargets
+        ? params.resolvedSpawnTargets.get(spawnIndex)
+        : await validateAndGetAgentTemplate({ ...params, agentTypeStr, parentAgentTemplate })
+      if (!resolved || isContextPrunerAgentId(agentTypeStr) ||
+        isContextPrunerAgentId(resolved.agentType) || isContextPrunerAgentId(resolved.agentTemplate.id)) {
+        throw new Error('Agent is unavailable through this spawn route')
+      }
+      const { agentTemplate, agentType } = resolved
+      if (!params.resolvedSpawnTargets) validateAgentInput(agentTemplate, agentType, prompt, spawnParams)
       validateVersionedAgentHandoff({ agentType, handoff })
       const canonicalHandoff =
         handoff && typeof handoff === 'object' && handoff.schemaVersion === 1
@@ -336,6 +354,33 @@ export const handleSpawnAgents = (async (
       }
     }),
   )
+
+  params.signal.throwIfAborted()
+  const validatedAgents: ValidatedSpawnAgent[] = []
+  for (const [index, result] of preflight.entries()) {
+    if (result.status === 'fulfilled') {
+      validatedAgents.push(result.value)
+      continue
+    }
+    const { input, spawnIndex } = eligibleAgents[index]
+    logger.warn(
+      { error: result.reason, toolName: toolCall.toolName, toolCallId: toolCall.toolCallId, spawnIndex },
+      'Agent rejected during spawn preflight',
+    )
+    const routeUnavailable = result.reason !== null && typeof result.reason === 'object' &&
+      result.reason.code === 'provider_configuration'
+    reports[spawnIndex] = {
+      agentType: input.agent_type,
+      agentName: input.agent_type,
+      value: {
+        status: 'rejected',
+        errorCode: routeUnavailable ? 'child_route_unavailable' : 'spawn_preflight_failed',
+        errorMessage: routeUnavailable
+          ? 'The selected child model/provider route is unavailable. Configure a supported route for this agent.'
+          : 'Agent failed preflight. Check its handoff, permissions, and scheduling requirements.',
+      },
+    }
+  }
 
   // Background agents are launched detached: their executeSubagent promise is
   // not awaited, the coroutine runs as a fire-and-forget same-process job, and
@@ -651,34 +696,11 @@ export const handleSpawnAgents = (async (
       // must never fail the background job.
       const backgroundWriter = params.journalWriter
       const parentRunId = parentAgentState.runId
-      const recordSettlement = async (receipt: AgentReceipt, childRunId?: string) => {
-        if (!parentRunId || !releaseJournal.has(job.jobId) || !backgroundWriter?.appendDurable) return
-        // Do not let a journal outage rewrite the decided child receipt. The
-        // original journal interest survives the parent turn and this retry.
-        let retryIn = 25
-        for (;;) {
-          try {
-            await backgroundWriter.appendDurable(parentRunId, {
-              eventType: 'spawn',
-              stepNumber: 0,
-              correlation: job.jobId,
-              payload: {
-                backgroundSettled: true,
-                jobId: job.jobId,
-                agentType,
-                ...(childRunId ? { childRunId } : {}),
-                receipt,
-              },
-            })
-            return
-          } catch (error) {
-            if (retryIn === 25) logger.warn({ jobId: job.jobId, error: String(error) }, 'Retrying durable background settlement')
-            await new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, retryIn)
-              timer.unref?.()
-            })
-            retryIn = Math.min(retryIn * 2, 2_000)
-          }
+      const journalInterest = releaseJournal.get(job.jobId)
+      const releaseInterest = () => {
+        if (journalInterest && releaseJournal.get(job.jobId) === journalInterest) {
+          releaseJournal.delete(job.jobId)
+          journalInterest()
         }
       }
       const recordLaunch = async () => {
@@ -735,8 +757,7 @@ export const handleSpawnAgents = (async (
         // Admission is per entry once a prior worker may be live. Never hide
         // an accepted ID or suppress joined siblings behind a later refusal.
         combinedSignal?.cleanup()
-        releaseJournal.get(job.jobId)?.()
-        releaseJournal.delete(job.jobId)
+        releaseInterest()
         const reason = error instanceof Error ? error.message : String(error)
         abandonPreLaunchBackgroundAgentJob(job, reason, leaseClock.now())
         const intent = parentAgentState.backgroundAgentJobs!.find((entry) => entry.jobId === job.jobId)!
@@ -761,6 +782,7 @@ export const handleSpawnAgents = (async (
       // adapter owns only this job's AbortController and capacity limits.
       const detachedPromise = executeSubagent({
         ...contextParams,
+        detached: true,
         signal: backgroundSignal,
         ancestorRunIds: parentAgentState.ancestorRunIds,
         userInputId: `${userInputId}-${agentType}${subAgentState.agentId}`,
@@ -977,7 +999,34 @@ export const handleSpawnAgents = (async (
       const executed = job.promise.then(() => undefined, (error: unknown) =>
         error instanceof Error ? error.message : String(error),
       )
-      const joined = executed.then(async (error) => {
+      const custody = executed.then(async (error) => {
+        const append = backgroundWriter?.appendDurable?.bind(backgroundWriter)
+        let settlementPersistence: Awaited<ReturnType<typeof retainBackgroundSettlement>> | undefined
+        try {
+          if (parentRunId && journalInterest) {
+            settlementPersistence = append ? await retainBackgroundSettlement({
+              append,
+              reader: params.journalReader,
+              parentRunId,
+              jobId: job.jobId,
+              agentType,
+              childRunId: childState.runId,
+              receipt: terminalReceipt,
+              ownsInterest: () => releaseJournal.get(job.jobId) === journalInterest &&
+                isCurrentBackgroundAgentJob(job),
+            }) : { status: 'unconfirmed', reason: 'write-failed' }
+            const intent = parentAgentState.backgroundAgentJobs?.find((entry) => entry.jobId === job.jobId)
+            if (intent) intent.settlementPersistence = settlementPersistence
+            if (settlementPersistence.status === 'unconfirmed') {
+              logger.warn({ jobId: job.jobId, reason: settlementPersistence.reason }, 'Background settlement retention unconfirmed')
+              emitBackgroundAgentStatus(job.jobId, `Settlement retention unconfirmed: ${settlementPersistence.reason}`)
+            }
+          }
+        } finally {
+          // Retention and the cleanup recovery scope have different owners.
+          // Disk loss or absent cleanup proof must not pin this connection.
+          releaseInterest()
+        }
         const outcome = createBackgroundCompletion({
           jobId: job.jobId,
           agentId: subAgentState.agentId,
@@ -985,29 +1034,22 @@ export const handleSpawnAgents = (async (
           receipt: terminalReceipt,
           runOutcome: terminalReceipt?.runOutcome ?? terminalOutcome,
           error: terminalError ?? error,
+          settlementPersistence,
           childRunId: childState.runId,
           now: leaseClock.now(),
         })
-        if (outcome.completion?.status === 'cleanup-unconfirmed') {
-          // Notification is not release: the original scope/lease remains
-          // quarantined, even when there is no cleanup successor yet.
-          if (job.delivery !== 'durable' && !releaseJournal.has(job.jobId)) {
-            params.retainDetachedAgent?.(scopeClosed.promise)
-          }
-        } else {
+        if (outcome.completion?.status !== 'cleanup-unconfirmed') {
           await scopeClosed.promise
         }
-        return { publication: publishLifecycle({ ...lifecycle, state: 'settled', outcome }) }
+        // For uncertain cleanup the original scope remains quarantined. Only
+        // afterSubagentCleanup's positive confirmation can release that lease.
+        const notice = await withDetachedSettlementDeadline(() => publishLifecycle({
+          ...lifecycle, state: 'settled', outcome,
+        }))
+        if (notice.kind === 'timeout') {
+          logger.warn({ jobId: job.jobId }, 'Background completion notice acknowledgement timed out')
+        }
       })
-      const journalInterest = releaseJournal.get(job.jobId)
-      const persisted = executed.then(async () => {
-        if (terminalReceipt) await recordSettlement(terminalReceipt, childState.runId)
-      })
-      const custody = Promise.allSettled([
-        joined.then(({ publication }) => publication),
-        persisted,
-        scopeClosed.promise,
-      ]).then(() => { journalInterest?.() })
       if (job.delivery === 'durable' || journalInterest) {
         try {
           params.retainDetachedAgent?.(custody, {
@@ -1180,8 +1222,7 @@ export const handleSpawnAgents = (async (
       // workspace path lease nor strand the claimed shard. The
       // catch additionally closes the spawn's `spawn_started` ledger pair
       // with `interrupted` unless the terminal receipt was already
-      // reconciled, then re-throws so Promise.all still rejects with the
-      // original error.
+      // reconciled, then rethrows to the collector for this position.
       const validated = foregroundAgents[index]
       const spawnIndex = validated.spawnIndex
       let receiptReconciled = false
@@ -1331,12 +1372,15 @@ export const handleSpawnAgents = (async (
 
   for (const [index, settlement] of foregroundSettlements.entries()) {
     if (settlement.status !== 'rejected') continue
-    if (!wiredBackgroundJobIds.size) throw settlement.reason
+    if (agents.length === 1) throw settlement.reason
     const { spawnIndex, agentType, agentTemplate } = foregroundAgents[index]
+    logger.warn({ error: settlement.reason, toolCallId: toolCall.toolCallId, spawnIndex }, 'Could not reconcile joined spawn receipt')
+    // An unconfirmed receipt at one position must not erase the confirmed
+    // results of siblings that already ran or the job IDs that were issued.
     reports[spawnIndex] ??= {
       agentType,
       agentName: agentTemplate.displayName,
-      value: { errorMessage: `Joined agent receipt could not be reconciled: ${String(settlement.reason)}` },
+      value: { status: 'failed', errorCode: 'spawn_receipt_unconfirmed', errorMessage: 'Joined agent receipt could not be reconciled.' },
     }
   }
 
@@ -1386,14 +1430,14 @@ export const handleSpawnAgents = (async (
 
   return {
     output: jsonToolResult(
-      reports.map(
-        (report, index) =>
-          report ?? {
-            agentType: agents[index].agent_type,
-            agentName: agents[index].agent_type,
-            value: { errorMessage: 'Agent did not produce a spawn report.' },
-          },
-      ),
+      reports.map((report, spawnIndex) => ({
+        ...(report ?? {
+          agentType: agents[spawnIndex].agent_type,
+          agentName: agents[spawnIndex].agent_type,
+          value: { status: 'failed', errorCode: 'spawn_report_missing', errorMessage: 'Agent did not produce a spawn report.' },
+        }),
+        spawnIndex,
+      })),
     ),
   }
 }) satisfies CodebuffToolHandlerFunction<ToolName>

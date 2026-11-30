@@ -4,6 +4,7 @@ import { browserEvidenceSchema } from './browser-evidence'
 import { ContextPlanReceiptSchema } from './context-planner'
 import { toolResultOutputSchema } from './messages/content-part'
 import { MemoryReuseReceiptV1Schema } from './memory-v2'
+import { subagentSupervisionSchema } from './process-supervision'
 import {
   actionOutcomeSchema,
   runOutcomeSchema,
@@ -187,6 +188,7 @@ export const printModeSubagentStartSchema = z.object({
   /** Correlates this real agent with its optimistic spawn tool card. */
   spawnToolCallId: z.string().optional(),
   spawnIndex: z.number().int().nonnegative().optional(),
+  supervision: subagentSupervisionSchema.optional(),
 })
 export type PrintModeSubagentStart = z.infer<
   typeof printModeSubagentStartSchema
@@ -203,6 +205,7 @@ export const printModeSubagentFinishSchema = z.object({
   prompt: z.string().optional(),
   spawnToolCallId: z.string().optional(),
   spawnIndex: z.number().int().nonnegative().optional(),
+  supervision: subagentSupervisionSchema.optional(),
   // Present when the subagent finished due to an error rather than completing
   // normally. Lets the UI distinguish a failed finish from a successful one.
   error: z.string().optional(),

@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
-import { realpathSync } from 'node:fs'
-import { isAbsolute, relative, sep } from 'node:path'
+import { lstatSync, realpathSync } from 'node:fs'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { z } from 'zod/v4'
 
 import { captureAmbientHostInputs } from '../host-config'
-import { run, type RunOptions } from '../run'
+import { run } from '../run'
 import { createRunSteering, sendGuardedRunSteering } from '../run-steering'
 import { redactWireErrorText } from '../serve/event-bridge'
 import { managedWorkspaceWorker } from './workspace-worker-run-policy'
@@ -22,6 +22,16 @@ const hash = (value: string) => createHash('sha256').update(value, 'utf8').diges
 const relativeWithin = (root: string, target: string) => {
   const name = relative(root, target)
   return !isAbsolute(name) && name !== '..' && !name.startsWith(`..${sep}`) ? name : undefined
+}
+function isIsolatedPath(cwd: string, path: string) {
+  const name = relativeWithin(cwd, path)
+  return name !== undefined && !name.split(sep).some((part) => part.toLowerCase() === '.git')
+}
+function isolatedEntryAllowed(cwd: string, path: string, allowMissing: boolean) {
+  if (!isIsolatedPath(cwd, path)) return false
+  const entry = lstatSync(path, { throwIfNoEntry: false })
+  // Canonical containment alone does not detect a cross-worktree hard link.
+  return entry ? entry.isDirectory() || (entry.isFile() && entry.nlink === 1) : allowMissing
 }
 const readTools = ['read_files', 'list_directory', 'glob', 'end_turn', 'task_completed']
 export type WorkspaceWorkerView = WorkspaceWorkerReservation & {
@@ -59,8 +69,20 @@ function terminal(state: RunState, output: string, credentials: string[]): Works
 
 /** Owns local execution. Neither a relay message nor a linked Assign reaches this host. */
 export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
+  return createHost(options, run)
+}
+
+type WorktreeBinding = Readonly<{ grantId: string; ownsWorktree(): boolean }>
+
+/** Internal: the operator allocation service supplies custody, not a worker request. */
+export function createWorktreeBoundWorkerHost(options: WorkspaceWorkerHostOptions, binding: WorktreeBinding, executeRun: typeof run = run) {
+  return createHost(options, executeRun, binding)
+}
+
+function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run, binding?: WorktreeBinding) {
   const cwd = realpathSync(options.cwd)
   const authority = options.authority
+  const ownsWorktree = () => !binding || binding.ownsWorktree()
   const roster = new Map(options.agentDefinitions.map(({ id, displayName, model }) => [id, { id, displayName, model }]))
   const host = structuredClone(options.hostConfiguration ?? captureAmbientHostInputs({ cwd, projectRoot: cwd, projectTrust: 'untrusted' as const }))
   const hostConfiguration: HostConfigurationInputs = {
@@ -73,7 +95,8 @@ export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
   const observers = new Set<() => void>()
   let closed = false
   const notify = () => { for (const observer of observers) { try { observer() } catch { /* An observer is not an owner. */ } } }
-  const inScope = (grant: { worktree: { cwd: string } }) => grant.worktree.cwd === cwd
+  const inScope = (grant: { id: string; worktree: { cwd: string } }) =>
+    grant.worktree.cwd === cwd && (!binding || grant.id === binding.grantId)
   const snapshots = (leadSessionId: string) => {
     const state = authority.snapshot()
     const grants = state.grants.filter((grant) => inScope(grant) && grant.leadSessionId === leadSessionId)
@@ -86,7 +109,7 @@ export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
     return { ...row, live: !!owner, stopping: owner?.controller.signal.aborted === true, ...(owner?.output ? { output: redactWireErrorText(owner.output, credentials) } : {}) }
   }
   const delegate = (input: WorkerRequest) => {
-    if (closed || !text.safeParse(input.prompt).success || !roster.has(input.agentId)) return { status: 'denied' as const }
+    if (closed || !ownsWorktree() || !text.safeParse(input.prompt).success || !roster.has(input.agentId)) return { status: 'denied' as const }
     const grant = snapshots(input.leadSessionId).grants.find(({ id }) => id === input.grantId)
     if (!grant || (grant.mode === 'write' && !options.reviewEdit)) return { status: 'denied' as const }
     const { prompt, ...rest } = input
@@ -99,7 +122,7 @@ export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
     const claim = { reservationId: sessionId, runId, proof: admitted.proof }
     const controller = new AbortController()
     const steering = createRunSteering()
-    const owns = () => { try { return !controller.signal.aborted && authority.ownsLaunch(claim) } catch { return false } }
+    const owns = () => { try { return !controller.signal.aborted && ownsWorktree() && authority.ownsLaunch(claim) } catch { return false } }
     const canWrite = admitted.grant.mode === 'write'
     const tools = canWrite ? ['read_files', 'end_turn', 'task_completed', 'edit_transaction'] : readTools
     const worker: AgentDefinition = {
@@ -115,7 +138,7 @@ export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
           return
         }
         if (!owns()) throw new Error('Workspace reservation is no longer owned.')
-        const result = await run({
+        const result = await executeRun({
           apiKey: '', fingerprintId: `workspace-worker-${sessionId}`,
           agent: worker, agentDefinitions: [worker], prompt, cwd, hostConfiguration,
           projectContextMode: 'paths', projectFiles: {}, repositoryIntelligence: false,
@@ -123,11 +146,28 @@ export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
           signal: controller.signal, steering, agentCoordination: false, workspaceSessionId: sessionId,
           logger: options.logger, runTimeoutMs: options.runTimeoutMs ?? 120_000, maxAgentSteps: 24,
           spending: { mode: 'strict-capped', currency: 'USD', capCents: reservation.budgetUsdMicros / 10_000 },
+          // read_files resolves its own path aliases and uses fileFilter, not
+          // the mutation authority's filesystemPolicy.
+          ...(binding && { fileFilter(alias: string) {
+            try {
+              const target = resolve(cwd, alias)
+              if (owns() && isIsolatedPath(cwd, target)) {
+                // Missing aliases may be case-folded policy keys or proposed creates.
+                const entry = lstatSync(target, { throwIfNoEntry: false })
+                if (!entry || isolatedEntryAllowed(cwd, realpathSync(target), false)) return { status: 'allow' as const }
+              }
+            } catch { /* Uncertain aliases are blocked. */ }
+            return { status: 'blocked' as const }
+          } }),
           filesystemPolicy: {
             name: 'managed-worktree', evaluate(context) {
               const name = relativeWithin(cwd, context.canonicalPath)
-              const allowed = owns() && name !== undefined && relativeWithin(cwd, context.canonicalParentPath) !== undefined &&
+              let allowed = owns() && name !== undefined && relativeWithin(cwd, context.canonicalParentPath) !== undefined &&
                 (context.operation === 'read' || (canWrite && name !== '' && !/^(?:\.git|\.agents|\.openbuff|openbuff\.d|openbuff\.json)(?:\/|$)/.test(name)))
+              if (allowed && binding) {
+                try { allowed = isolatedEntryAllowed(cwd, context.canonicalPath, context.operation === 'create') }
+                catch { allowed = false }
+              }
               return { allowed, code: 'worker_filesystem_denied', redactPath: !allowed }
             },
           },

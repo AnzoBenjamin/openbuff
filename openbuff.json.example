@@ -1,9 +1,7 @@
 {
-  "includes": [
-    "openbuff.d/providers.json",
-    "openbuff.d/routes.json",
-    "openbuff.d/indexing.json"
-  ],
-  "_comment_provider_examples": "Copy this file to openbuff.json and openbuff.d.example/ to openbuff.d/. Select route:example-gpt-5-5 to see named accounts and same-model provider fallback, or route:example-go-kimi-k3 to see Responses, Chat Completions, and Anthropic Messages sharing one Go quota. The examples do not change the default. OPENAI_BACKUP_API_KEY is optional; OpenCode Console pay-as-you-go is a separate selection, not a Go fallback.",
-  "_comment_agents_modelOverride": "All agents including the orchestrator (base2) are BYOK-routed via openbuff.json — no hardcoded fallback. Configure defaultModel for every agent, modes for base2 variants, and agents for per-agent overrides (including the orchestrator and cheaper subagents like file-picker/code-searcher). Example: { \"defaultModel\": \"openai/gpt-5.5\", \"modes\": { \"default\": \"openai/gpt-5.5\" }, \"agents\": { \"base2\": { \"model\": \"openai/gpt-5.5\" }, \"file-picker\": { \"model\": \"anthropic/claude-haiku-4.5\" }, \"code-searcher\": { \"model\": \"anthropic/claude-haiku-4.5\" } } } — when no route exists for an agent, sdk/src/impl/model-provider.ts:resolveConfiguredAgentModelConfig hard-errors (priority: modes -> agents[agentId] -> defaultModel -> explicit model -> hard error; see docs/configuration.md and docs/local-mode.md)."
+  "includes": ["openbuff.d"],
+  "_comment_local_default": "Copy this file to openbuff.json and openbuff.d.example/ to openbuff.d/. The key-free text default uses qwen3:8b on an already-running Ollama-compatible endpoint at 127.0.0.1:11434. Serve that model or change both the local provider model list and defaultModel. Configure visionModel separately if needed. Copying config neither provisions a provider nor grants project trust.",
+  "_comment_provider_examples": "Select route:example-gpt-5-5 for named accounts and same-model provider fallback, or route:example-go-kimi-k3 for Responses, Chat Completions, and Anthropic Messages sharing one Go quota. These selections are opt-in and require their own credentials. OPENAI_BACKUP_API_KEY is optional; OpenCode Console pay-as-you-go is a separate selection, not a Go fallback.",
+  "_comment_agent_routes": "With no explicit run model, Openbuff resolves a matching modes entry, then agents[agentId], then defaultModel, then an agent's own model if present. The included default covers base2 and its children. To override it, set defaultModel in routes.json or add an eligible modes or agents entry there. A ready root does not imply every overridden child has a valid route.",
+  "_comment_hooks": "hooks.json contains optional, repository-specific commands for trusted projects. Remove that fragment if you do not want those commands. Copying the config does not run any hooks. Only matching, authorized hooks run; a typecheck is not a test run."
 }

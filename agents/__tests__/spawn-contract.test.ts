@@ -14,10 +14,8 @@ import dependencyManager from '../dependency-manager/dependency-manager'
 import generalAgent from '../general-agent/general-agent'
 import librarian from '../librarian/librarian'
 
-// The retired hand-written paragraph from base2's system prompt (D17). The
-// derived builder must reproduce it byte-for-byte, so pin it here and assert
-// equality — a drifting fallback clause fails here without touching any prompt
-// snapshot.
+// Frozen spawn contract. The inherited clauses remain byte-for-byte; the
+// scoped tmux playback clause intentionally follows its new required parameters.
 const EXPECTED_SPAWN_CONTRACT_PARAGRAPH = [
   'basher needs `params.command` (a shell string)',
   'general-agent needs prompt + params.filePaths/directoryPaths (not files)',
@@ -25,6 +23,7 @@ const EXPECTED_SPAWN_CONTRACT_PARAGRAPH = [
   'dependency-manager needs params.manager+params.operation from manifest evidence',
   'architect/advisory needs prompt+files (snapshot_id optional)',
   'reviewer-family manual spawns omit params.snapshot_id (security-reviewer needs changed_files+snapshot_fingerprint)',
+  'tmux-cli needs params.argv (array), params.expect (string)',
 ].join('; ')
 
 type InputParamsLike = {
@@ -80,7 +79,7 @@ describe('base2 spawn contract (D17)', () => {
     expect(first.programmaticToolNames).not.toBe(second.programmaticToolNames)
   })
 
-  test('derived clause emission is byte-identical to the retired prose', () => {
+  test('derived clause emission matches the pinned spawn contract', () => {
     expect(buildSpawnContractClauses()).toBe(EXPECTED_SPAWN_CONTRACT_PARAGRAPH)
   })
 

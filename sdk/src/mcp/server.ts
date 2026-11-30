@@ -17,6 +17,7 @@ import {
   refusalForSignal,
 } from '../services/execution-launch'
 import { getFilesStructured } from '../tools/read-files'
+import { projectQueryIndexRow } from '../tools/query-index'
 import { createNodeFileSystem } from '../tools/node-filesystem'
 import { inspectCodebaseStructure } from '../services/audit-intelligence'
 import { getHarnessStateDir } from '../credentials'
@@ -863,24 +864,31 @@ async function callQueryIndex(
     validated.input.query,
     validated.input.options,
   )
-  // Project to a bounded payload: the per-file symbol/heading lists are
-  // already capped by the indexer; totals/status/message ride along verbatim.
+  // Link only paths already visible in this response. The injected MCP index
+  // may be stale and does not provide the native SDK's live path attestation
+  // for extra neighbors. Keep omission explicit rather than inventing parity.
+  const rows = result.results.filter((item) => !isMandatorySensitiveReadPath(item.path))
+  const visible = new Set(rows.map((item) => item.path))
   return jsonTextResult(
     JSON.stringify(
       {
         kind: 'query_index_result',
         schemaVersion: 1,
-        results: result.results.map((item) => ({
-          path: item.path,
-          score: item.score,
-          matchedOn: item.matchedOn,
-          ...(item.symbols ? { symbols: item.symbols } : {}),
-          ...(item.headings ? { headings: item.headings } : {}),
-          ...(item.matchedSnippets
-            ? { matchedSnippets: item.matchedSnippets }
-            : {}),
-          ...(item.explanation ? { explanation: item.explanation } : {}),
-        })),
+        results: rows.map((item) => {
+          const { indexedHash, relatedFiles, relatedFilesOmittedForLength } = projectQueryIndexRow(item, visible, true)
+          return {
+            path: item.path,
+            score: item.score,
+            matchedOn: item.matchedOn,
+            ...(item.symbols ? { symbols: item.symbols } : {}),
+            ...(item.headings ? { headings: item.headings } : {}),
+            ...(item.matchedSnippets ? { matchedSnippets: item.matchedSnippets } : {}),
+            ...(item.explanation ? { explanation: item.explanation } : {}),
+            ...(indexedHash ? { indexedHash } : {}),
+            ...(relatedFiles ? { relatedFiles } : {}),
+            ...(relatedFilesOmittedForLength ? { relatedFilesOmittedForLength } : {}),
+          }
+        }),
         ready: result.ready,
         totalIndexed: result.totalIndexed,
         indexAge: result.indexAge,

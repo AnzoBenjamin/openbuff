@@ -5,6 +5,7 @@ import type {
   AgentEnvelope,
 } from '@codebuff/common/types/agent-coordination'
 import type { AgentReceipt } from '@codebuff/common/types/agent-handoff'
+import type { BackgroundSettlementPersistence } from '@codebuff/common/types/background-settlement'
 import type { RunOutcome } from '@codebuff/common/types/run-outcome'
 
 export const SUPERVISED_CLEANUP_UNCONFIRMED = 'supervised_cleanup_unconfirmed'
@@ -20,6 +21,7 @@ export function createBackgroundCompletion(input: {
   receipt?: AgentReceipt
   error?: string
   runOutcome?: RunOutcome
+  settlementPersistence?: BackgroundSettlementPersistence
   childRunId?: string
   now: number
 }): AgentEnvelope {
@@ -56,8 +58,11 @@ export function createBackgroundCompletion(input: {
     runOutcome?.cause?.message ??
     input.error ??
     receipt?.errors[0]?.message
+  const persistenceDiagnostic = input.settlementPersistence?.status === 'unconfirmed'
+    ? `Terminal journal retention unconfirmed (${input.settlementPersistence.reason}).`
+    : undefined
   const text =
-    [diagnostic, output].filter(Boolean).join('\n') ||
+    [diagnostic, persistenceDiagnostic, output].filter(Boolean).join('\n') ||
     (status === 'interrupted'
       ? 'No joined receipt was available. Do not assume the work finished.'
       : `Worker ${status}.`)
@@ -73,6 +78,7 @@ export function createBackgroundCompletion(input: {
       jobId: input.jobId,
       status,
       ...(termination ? { termination } : {}),
+      ...(input.settlementPersistence ? { settlementPersistence: input.settlementPersistence } : {}),
       ...(input.childRunId ? { childRunId: input.childRunId } : {}),
       ...(truncated ? { truncated: true } : {}),
     },

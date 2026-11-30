@@ -22,6 +22,7 @@ import {
   WorkspaceJournalService,
 } from '@openbuff/sdk'
 
+import { runReviewedMemoryCommand } from './reviewed-memory-command'
 import { getProjectRoot } from '../project-files'
 import { formatBoundedEvidence } from '../utils/bounded-evidence'
 import {
@@ -229,7 +230,7 @@ function memoryBlockToString(
 }
 
 const MEMORY_USAGE =
-  'Usage: /memory [status|authority|diagnose|audit-migration|query <text>|inspect [eventId]|consolidate [--apply] [--task <id>]|repair [--apply]|revalidate <observationId> <path> [--apply]|correct <observationId> <replacement-summary> [--apply]|forget <observationId...> [--apply]|pin <observationId> [--apply]|export [--format json|markdown] [--include-stale]|import <project-relative-json-path> [--apply]|compact-memory [--apply --confirm]|playbooks [--apply]|playbooks propose <project-relative-json-path> [--apply]|prune]'
+  'Usage: /memory [status|authority|diagnose|audit-migration|query <text>|inspect [eventId]|consolidate [--apply] [--task <id>]|repair [--apply]|revalidate <observationId> <path> [--apply]|correct <observationId> <replacement-summary> [--apply]|forget <observationId...> [--apply]|pin <observationId> [--apply]|export [--format json|markdown] [--include-stale]|import <project-relative-json-path> [--apply]|compact-memory [--apply --confirm]|playbooks [--apply]|playbooks propose <project-relative-json-path> [--apply]|operator|prune]'
 const RELEASE_N_AUTHORITY_WARNING =
   'Release N: json-v1 and shadow-v2 remain supported but are deprecated; sqlite-v2-opt-in is the default and replacement.'
 const CLI_SESSION_ID = 'memory-cli'
@@ -736,6 +737,7 @@ async function runV2Command(
           'The requested canonical event was not found in the bounded inventory.',
         )
       return report('Memory V2 canonical events', [
+        `Project ID: ${v2.projectId}`,
         `Captured inventory: ${inventory.events.length} canonical events${inventory.complete === false ? '; bounded scan — additional source events are not included' : ''}. Showing ${selected.length}${eventId ? ` for ${eventId}` : ` on page ${page} (100 per page)`}.`,
         ...selected.map(
           (event) =>
@@ -2005,6 +2007,8 @@ export async function handleMemoryCommandBlocks(
     const parsed = parseArgs(rawArgs)
     if (parsed.command === 'prune') return await runPruneBlock(deps)
     if (parsed.command === 'status') return await runStatusBlock(deps)
+    if (parsed.command === 'operator')
+      return await runReviewedMemoryCommand(rawArgs, () => getV2(deps))
     return await runV2Command(rawArgs, deps)
   } catch {
     return commandError(

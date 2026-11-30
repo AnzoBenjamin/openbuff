@@ -16,7 +16,8 @@ import type { TaskMemoryV1 } from './task-memory'
 import type { OrchestrationLedgerV1 } from './orchestration-ledger'
 import type { DiscoveryCoverageV1 } from './discovery-coverage'
 import type { AgentReceipt } from './agent-handoff'
-import type { ActionOutcome, RunOutcome, TaskAcceptance } from './run-outcome'
+import type { ActionOutcome, Base2GateVerification, RunOutcome, TaskAcceptance } from './run-outcome'
+import type { PlanExecutionClaim, PlanExecutionProof } from './plan-execution-proof'
 import type { WorkspaceStateV1 } from './workspace-state'
 import { createInitialWorkspaceState } from './workspace-state'
 import type {
@@ -408,6 +409,11 @@ export type AgentState = {
   runOutcome?: RunOutcome
   /** A named task oracle may accept a recovered task or reject a completed run. */
   taskAcceptance?: TaskAcceptance
+  /** Run-scoped Base2 validation and independent-review evidence. */
+  base2GateVerification?: Base2GateVerification
+  /** Runtime-only authority minted under the adopted session's mutation lock. */
+  planExecutionClaim?: PlanExecutionClaim
+  planExecutionProof?: PlanExecutionProof
   /** Earlier failed/refused attempts survive subsequent recovery. */
   actionOutcomes?: ActionOutcome[]
   /**
@@ -572,8 +578,9 @@ export type AgentState = {
     startedAt: number
     completedAt?: number
     error?: string
-    /** Original stream holding the durably joined settlement, when available. */
+    /** Original stream holding the durable settlement, when available. */
     parentRunId?: string
+    settlementPersistence?: import('./background-settlement').BackgroundSettlementPersistence
     childRunId?: string
     receipt?: AgentReceipt
   }>

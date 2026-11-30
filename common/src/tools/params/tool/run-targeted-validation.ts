@@ -1,5 +1,6 @@
 import z from 'zod/v4'
 
+import { executionRefusalSchema } from '../execution-refusal'
 import { jsonToolResultSchema } from '../utils'
 
 import type { $ToolParams } from '../../constants'
@@ -7,11 +8,22 @@ import type { $ToolParams } from '../../constants'
 const toolName = 'run_targeted_validation'
 const endsAgentStep = true
 
+const targetedCheckSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('hook'),
+    hookName: z.string().min(1),
+    command: z.string().min(1),
+    exitCode: z.number().int().nonnegative(),
+  }),
+  z.object({ kind: z.literal('diagnostic-delta') }),
+])
+export type TargetedValidationCheck = z.infer<typeof targetedCheckSchema>
+
 export const runTargetedValidationParams = {
   toolName,
   endsAgentStep,
   description:
-    'Runs configured validation hooks selected by the supplied files against an expected change-review snapshot. artifact_kinds are labels returned in the evidence; they do not select or filter hooks. Fails closed when the snapshot is stale or changes during validation, and returns structured scoped evidence.',
+    'Runs configured validation hooks selected by the supplied files against an expected change-review snapshot. artifact_kinds are requested labels only; executedChecks and attestedChecks report observable checks separately. Fails closed on stale or changed snapshots. This scoped evidence does not replace the review gate.',
   inputSchema: z.object({
     snapshot_id: z.string().min(1),
     files: z.array(z.string().min(1)).min(1),
@@ -31,9 +43,13 @@ export const runTargetedValidationParams = {
       workspaceSnapshotId: z.string().optional(),
       files: z.array(z.string()),
       artifactKinds: z.array(z.string()),
+      // Optional for historical tool outputs. Current producers include both.
+      executedChecks: z.array(targetedCheckSchema).optional(),
+      attestedChecks: z.array(targetedCheckSchema).optional(),
       status: z.enum(['passed', 'failed', 'skipped']),
       assurance: z.enum(['full', 'reduced', 'none']),
       summary: z.string(),
+      executionRefusal: executionRefusalSchema.optional(),
       results: z.array(z.record(z.string(), z.any())),
     }),
   ),

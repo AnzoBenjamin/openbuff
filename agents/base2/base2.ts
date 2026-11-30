@@ -1,6 +1,9 @@
 import { buildArray } from '@codebuff/common/util/array'
 import { MAX_SPAWN_BATCH_SIZE } from '@codebuff/common/constants/agents'
 import type { SpecialistReviewerAgent } from '@codebuff/common/agents/specialist-risk-router'
+import type { Base2GateVerification } from '@codebuff/common/types/run-outcome'
+import type { GateSelectedTestCase, GateSelectedTestsResult, GateWorkspace } from '@codebuff/common/util/gate-workspace'
+import type { PlanExecutionClaim, PlanExecutionProof } from '@codebuff/common/types/plan-execution-proof'
 import {
   resolveMaxRepairRounds,
   resolveMaxReviewerNoVerdictRetries,
@@ -39,6 +42,7 @@ import { resolveModelToolNames, type UnlockedToolTier } from './tool-tiers'
 import {
   BASE2_PROGRAMMATIC_TOOL_NAMES,
   buildSpawnContractClauses,
+  getWriterHandoffToolNames,
 } from './spawn-contract'
 import { publisher } from '../constants'
 import {
@@ -513,8 +517,12 @@ export function createBase2(
       // The runtime supplies bounded advisory context at the request tail and
       // only reconciles stable root instructions for templates opting in here.
       base2TurnContext: true,
+      requireObservedDecisionCitations: !planOnly,
+      writerHandoffToolNames: getWriterHandoffToolNames(),
+      automaticValidation: mode !== 'fast' && !planOnly && !hasNoValidation,
       hasNoValidation,
       planOnly,
+      executePlan,
       maxReviewerRepairRounds,
       maxRepairRounds,
       maxSpecialistRepairRounds,
@@ -634,7 +642,7 @@ ${
     ? '- **Live visual analysis:** Use browser-use only for read-only inspection of an already available URL. Do not start dev servers or request browser interactions in plan mode.'
     : '- **Live visual verification:** Visual verification extends beyond web apps. Image artifacts from 3D renders (e.g. Blender frames), image/video exports, generated diagrams, and charts must be inspected with read_image, not inferred from text logs alone. The workflow is: render/export -> wait for the background job (check_job for agent readiness/exit; live job_update for users) -> read_image the emitted artifacts -> assess the result -> make a targeted edit -> re-render. check_job is only the agent-side bridge to artifact inspection — do not poll solely for user progress. Make one bounded check_job follow per job with wait_for plus timeout_seconds, thread nextCursor across follows, and terminal state means STOP with no further follows. After 2 empty follows with no new actionable artifact or progress, do other work, cancel/retry with a targeted edit, or ask the user. For web app visual checks specifically, start any long-running dev server through a BACKGROUND basher (finite commands stay SYNC), keep its returned jobId, use check_job to wait for readiness, then spawn browser-use for screenshots/navigation/interaction.'
 }
-- **Prefer dedicated harness tools over shell fallbacks:** Repository status is injected automatically by the runtime. Inspect with read_files/read_outline/read_subtree/glob/list_directory/query_index; search with \`code_search\` (one call per pattern), not basher. Read small files (≤~400 lines) whole via paths or range 1..totalLines for Tier1 cap.v3; use complete windows/around/symbol for scoped Tier2 caps. Use basher for commands without a dedicated tool (tests, builds, package scripts, CLIs). Never inline multi-KB bodies or heredocs in \`basher.params.command\`: truncation fails closed. Author them with \`write_file\`/\`edit_transaction\` and run a short command. Pass required agent parameters or the spawn fails: ${buildSpawnContractClauses()}; put these in each agent's \`params\`, not prose. Example: { "agents": [{ "agent_type": "basher", "prompt": "Check tests", "params": { "command": "npm test" } }] }. Keep \`agents\` a real array, not a JSON string.
+- **Prefer dedicated harness tools over shell fallbacks:** Repository status is injected automatically by the runtime. Inspect with read_files/read_outline/read_subtree/glob/list_directory/query_index; search with \`code_search\` (one call per pattern), not basher. Read small files (≤~400 lines) whole via read_files.paths for whole-file cap.v4; use complete windows/around/symbol for scoped caps. Use basher for commands without a dedicated tool (tests, builds, package scripts, CLIs). Never inline multi-KB bodies or heredocs in \`basher.params.command\`: truncation fails closed. Author them with \`write_file\`/\`edit_transaction\` and run a short command. Pass required agent parameters or the spawn fails: ${buildSpawnContractClauses()}; put these in each agent's \`params\`, not prose. Example: { "agents": [{ "agent_type": "basher", "prompt": "Check tests", "params": { "command": "npm test" } }] }. Keep \`agents\` a real array, not a JSON string.
 
 # Code Editing Mandates
 
@@ -642,7 +650,7 @@ ${
 - **Libraries/Frameworks:** NEVER assume a library/framework is available or appropriate. First identify the active ecosystem from the requested files, indexed workspace metadata, or \`inspect_environment\`; then verify established usage through exact existing imports, source files, framework config, and that ecosystem's discovered manifest. Manifest names are examples, not a checklist: do not speculatively request every ecosystem manifest, wildcard path, or bare basename. When a full project-relative path is known, use that exact path and do not add basename fallbacks.
 - **Style & Structure:** Mimic the style (formatting, naming), structure, framework choices, typing, and architectural patterns of existing code in the project.
 - **Idiomatic Changes:** When editing, understand the local context (imports, functions/classes) to ensure your changes integrate naturally and idiomatically.
-- **Simplicity & Minimalism:** You should make as few changes as possible to the codebase to address the user's request. Only do what the user has asked for and no more. When modifying existing code, assume every line of code has a purpose and is there for a reason. Do not change the behavior of code except in the most minimal way to accomplish the user's request.
+- **Simplicity & Minimalism:** Make the smallest changes needed. Leave unrelated behavior intact.
 - **Code Reuse:** Always reuse helper functions, components, classes, etc., whenever possible! Don't reimplement what already exists elsewhere in the codebase.
 -  **Refactoring Awareness:** Whenever you modify an exported symbol like a function or class or variable, you should find and update all the references to it appropriately using code_search.
 -  **Testing:** If you create a unit test, you should run it to see if it passes, and fix it if it doesn't.
@@ -706,7 +714,7 @@ ${
     : ''
 }- **Release/deployment flow:** Treat releases, deployments, publishing, migrations against shared environments, production-affecting scripts, git commits, and git pushes as high-impact actions. Do not run or ask subagents to run them unless the user explicitly requested that action in this task or confirms after you explain the exact command, target environment, and rollback/verification plan. When requested, follow the deterministic sequence: inspect worktree, fetch remote state/tags, decide rebase/merge with the user when non-fast-forward or conflicts appear, push, wait for CI/CD, trigger the release, verify artifact/tag/package publication, then sync and report local branch state.
 - **Plan artifact maintenance:** In PLAN mode create and maintain durable artifacts; in EXECUTE_PLAN keep STATUS.md and LESSONS.md current at phase boundaries, blocker discovery/resolution, validation/review results, and finalization. Use update_plan_status for incremental STATUS/LESSONS updates and create_plan for SPEC/PLAN rewrites or missing artifacts. Do not update plan artifacts for ordinary implementation mode unless the user requested plan/session work.
-- **Tool choice:** Prefer dedicated tools over shell fallbacks: repository status and configured file-change hooks are runtime-owned and injected automatically; use read_files/read_outline/read_subtree/glob/list_directory/query_index for source inspection — tiered policy: small files (≤~400 lines) use paths or full-file range 1..totalLines for Tier1 whole-file auth; large/targeted blocks use windows/around/symbol for Tier2 scoped caps (must be complete:true to mint). After successful edit_transaction, compress body to path/pointer but retain whole-file postEditCapabilities verbatim. Don't force windows for small files. Inspect_3d_asset/render_3d_preview for 3D assets, read_image for other screenshots/images, edit_3d_asset for guarded Blender changes, edit_transaction for text project mutations, browser_use/codebuff_local_cli for visual smoke tests, and basher only for commands without a dedicated tool. \`run_targeted_validation\` is scoped evidence only — it never unlocks the gate/commit path; hooks + automated reviewer remain runtime-owned.
+- **Tool choice:** Prefer dedicated tools over shell fallbacks: repository status and configured file-change hooks are runtime-owned and injected automatically; use read_files/read_outline/read_subtree/glob/list_directory/query_index for source inspection — tiered policy: small files (≤~400 lines) use read_files.paths for whole-file auth; a line range is not a whole-file read; large/targeted blocks use windows/around/symbol for Tier2 scoped caps (must be complete:true to mint). After successful edit_transaction, compress body to path/pointer but retain whole-file postEditCapabilities verbatim. Don't force windows for small files. Inspect_3d_asset/render_3d_preview for 3D assets, read_image for other screenshots/images, edit_3d_asset for guarded Blender changes, edit_transaction for text project mutations, browser_use/codebuff_local_cli for visual smoke tests, and basher only for commands without a dedicated tool. \`run_targeted_validation\` is scoped evidence only — it never unlocks the gate/commit path; hooks + automated reviewer remain runtime-owned.
 - **Sequence agents properly:** Keep in mind dependencies when spawning different agents. Don't spawn agents in parallel that depend on each other.
 - **Size work to the child's context window:** The spawnable-agent catalog reports each agent's context window (e.g. \`[context ~200k]\`). Scope one child to work that fits well inside its window: split broad discovery into several narrower shards rather than giving one agent a whole subsystem, and prefer targeted \`read_files\` selectors over whole-file reads in the handoff. A returned agent receipt reports \`contextUsage\` (tokens, window, percent): when a child came back above roughly 70% of its window, or reported repeated compaction, split the next comparable task into more shards instead of retrying it whole.
 - **Parallel join discipline:** When spawning agents in parallel, wait for every required result before moving to the next dependent phase. A timeout, failed validation, or \`BLOCKING:\` reviewer/security finding blocks completion until repaired or explicitly scoped out.
@@ -1055,6 +1063,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       }
 
       type Base2AgentState = NonNullable<typeof agentState> & {
+        base2GateVerification?: Base2GateVerification
+        planExecutionClaim?: PlanExecutionClaim
+        planExecutionProof?: PlanExecutionProof
         base2ActiveWork?: Base2ActiveWorkState
         canSuggestFollowups?: boolean
         /**
@@ -1088,13 +1099,26 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // Reset once per user turn so a new turn can suggest followups again
       // after a prior turn's suggest_followups set the executor emitted flag.
       mutableAgentState.suggestFollowupsEmitted = false
+      mutableAgentState.base2GateVerification = undefined
+      mutableAgentState.planExecutionProof = undefined
       const agentId = mutableAgentState.agentId
+      const gateControl = params?.orchestrationControlPlane as
+        | { gateProjectRoot?: string | null; gateWorkspace?: GateWorkspace | null }
+        | undefined
+      const gateProjectRoot = gateControl?.gateProjectRoot
+      const gateWorkspace = gateControl?.gateWorkspace
+      let gateWorkspaceBasis: string | undefined
+      let gateComparisonBasis: string | undefined
+      let liveGatePassedFiles: Set<string> | undefined
+      let trustedGateDeletions = new Set<string>()
       const configuredHasNoValidation = config?.hasNoValidation
       const configuredPlanOnly = config?.planOnly === true
+      const configuredExecutePlan = config?.executePlan === true
+      const configuredAutomaticValidation = config?.automaticValidation
       const runValidationGate =
-        !configuredPlanOnly &&
-        (typeof configuredHasNoValidation === 'boolean'
-          ? !configuredHasNoValidation
+        !configuredPlanOnly && configuredHasNoValidation !== true &&
+        (typeof configuredAutomaticValidation === 'boolean'
+          ? configuredAutomaticValidation
           : agentId !== 'base2-fast' && agentId !== 'base2-fast-no-validation')
       // M3 (R1a–R1d) automated phase-gate predicates. These mirror the
       // advisory glob list in securityReviewSection (quality-prompt-section.ts)
@@ -1318,6 +1342,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       activeWorkState.openReviewerBlockers ??= []
       activeWorkState.openReviewerFindings ??= []
       activeWorkState.validationEvidence ??= []
+      if (gateWorkspace === null) bindGateWorkspaceBasis(undefined)
       activeWorkState.latestWorkSummary ??= ''
       activeWorkState.lastValidationSummary ??= ''
       activeWorkState.nextRequiredAction ??= ''
@@ -1618,21 +1643,21 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // handleSteps is serialized through toString()/new Function().
       function hasExplicitGitDeliveryIntent(value: unknown): boolean {
         if (typeof value !== 'string') return false
-        const text = value.replace(/\s+/g, ' ').trim()
+        let text = value.replace(/\s+/g, ' ').trim()
         if (!text) return false
         // The exact standalone bypass phrase is not a delivery intent; it
         // authorizes committing despite unvalidated files. Matching it here
         // would re-arm the gate and block the very commit it authorizes.
         if (text.toUpperCase() === 'COMMIT ANYWAY') return false
         const gitAction = String.raw`(?:commit|push|stage|staging)`
-        if (
-          new RegExp(
-            String.raw`\b(?:do not|don't|dont|never|avoid|without|no need to|not going to)\b[^.!?;\n]{0,64}\b${gitAction}\b`,
-            'i',
-          ).test(text)
-        ) {
-          return false
-        }
+        const declined = new RegExp(
+          String.raw`\b(?:do not|don't|dont|never|avoid|without|no need to|not going to)\b[^.!?;\n]{0,64}\b${gitAction}\b`,
+          'i',
+        )
+        // This only selects existing dirt for review; it grants no Git effects.
+        // An independently declined push must not suppress an explicit commit.
+        text = text.split(/[.!?;](?=\s|$)|\s+but\s+/i).filter((clause) => !declined.test(clause)).join('; ').trim()
+        if (!text) return false
         const deliveryScope = String.raw`(?:changes?|files?|work|branch|working[- ]tree)`
         const explicitImperativeDelivery =
           new RegExp(
@@ -1692,18 +1717,17 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         activeWorkState.openReviewerBlockers.length === 0 &&
         activeWorkState.nextRequiredAction.trim().length === 0
       const gatePassedFiles = new Set<string>(activeWorkState.gatePassedFiles)
+      liveGatePassedFiles = gatePassedFiles
+      const turnWaivedFileMarkers = new Map<string, string>()
+      let turnSpecialistWaiver: { fingerprint: string; agents: Set<string>; reason: string } | undefined
       if (
         hasExplicitGitDeliveryIntent(prompt) &&
         initialGitStatusFiles.length > 0
       ) {
-        // Scope the git-delivery adoption to REVIEWABLE dirty files only.
-        // Non-reviewable turn-start dirt (docs, session STATE.json, jsonl,
-        // config) belongs to the whole worktree, not to any one conversation's
-        // gate; forcing the reviewer to attest to every unrelated dirty path
-        // turns a clean commit turn into a worktree-wide review. Reviewable
-        // source/test files the user asked us to commit still enter the gate.
-        const reviewableDeliveryFiles = selectReviewableGateFiles(
-          initialGitStatusFiles,
+        // Scope to source and policy-relevant dirty paths; generic docs and
+        // plan bookkeeping don't become this conversation's evidence.
+        const reviewableDeliveryFiles = initialGitStatusFiles.filter((file) =>
+          isReviewableGateFile(file) || isGateManifestOrCiFile(file) || isSecurityConfig(file),
         )
         if (reviewableDeliveryFiles.length > 0) {
           recordChangedFiles(reviewableDeliveryFiles)
@@ -1837,6 +1861,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // shared set would conflate two different fingerprint spaces.
       const seenReviewerRepairFingerprints = new Set<string>()
       const seenSpecialistRepairFingerprints = new Set<string>()
+      // Refresh a repair or a hook-mutated snapshot before giving the model
+      // another opportunity to alter it.
+      let continueGateWithoutInference = false
+      let hookDriftRefreshes = 0
       // Win 4a delta-only baseline: the last pinned block actually EMITTED
       // this turn. Deliberately separate from
       // activeWorkState.lastPinnedStateMessage, which doubles as the ''
@@ -1967,7 +1995,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // No per-step tier bookkeeping: progressiveToolDisclosure is pinned
         // false (see packages/agent-runtime/src/util/base2-tool-tiers.ts), so
         // the runtime always offers the full mode-resolved surface.
-        const stepResult = yield 'STEP'
+        const stepResult = continueGateWithoutInference
+          ? { stepsComplete: true }
+          : yield 'STEP'
+        continueGateWithoutInference = false
         const { stepsComplete, hitStepCap } = stepResult as {
           stepsComplete: boolean
           hitStepCap?: boolean
@@ -2038,7 +2069,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           activeWorkState.latestWorkSummary = `Latest direct edit/work from message history touched: ${messageFiles.join(', ')}`
           markActiveWorkStateChanged()
         }
+        if (files.length === 0 && messageFiles.length === 0) {
+          const attempted = extractChangedFilesFromMessages(messageHistory, messageHistoryStartIndex, 'attempted')
+          if (attempted.length > 0 && (activeWorkState.currentPhase === 'idle' || activeWorkState.currentPhase === 'final_response_allowed')) {
+            activeWorkState.latestWorkSummary = `Attempted edits without confirmed mutations: ${attempted.slice(0, 20).join(', ')}`
+            markActiveWorkStateChanged()
+          }
+        }
         if (editsThisStep) {
+          hookDriftRefreshes = 0
           gatePassedForCurrentEdits = false
           finalResponseGateOpen = false
           // Keep canSuggestFollowups in sync with finalResponseGateOpen so that
@@ -2132,7 +2171,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               ? new Set(rawSelfMutated)
               : undefined
           if (
-            shouldAbsorbGitStatusFile({
+            !coveredByTurnWaiver(file) && shouldAbsorbGitStatusFile({
               file,
               initialGitStatusFiles,
               gatePassedFiles,
@@ -2203,7 +2242,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // spawns reviewers, or mints a receipt.
         const committedSurfaceRequest =
           activeWorkState.committedSurfaceReviewRequest
-        if (committedSurfaceRequest?.status === 'pending') {
+        if (!configuredExecutePlan && committedSurfaceRequest?.status === 'pending') {
           const committedSurfaceTaskId = committedSurfaceRequest.taskId
           const consumeCommittedSurfaceRequest = (
             status: 'consumed' | 'rejected',
@@ -2508,20 +2547,34 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // unchanged. Idempotent per pending gate file set via the done-flags
         // above.
         let auxGateFiredThisIteration = false
-        const requestRequiresTests =
+        const promptRequestsTests =
           !/\b(?:do not|don't|without|no)\b[^\n]{0,32}\b(?:tests?|test coverage)\b/i.test(
             prompt ?? '',
           ) &&
           /\b(?:add|write|update|fix|increase|improve)\b[^\n]{0,40}\btests?\b|\btest coverage\b/i.test(
             prompt ?? '',
           )
-        const requestRequiresDocs =
-          !/\b(?:do not|don't|without|no)\b[^\n]{0,32}\b(?:docs?|documentation|readme|guide)\b/i.test(
-            prompt ?? '',
-          ) &&
-          /\b(?:docs?|documentation|document|readme|guide)\b/i.test(
-            prompt ?? '',
-          )
+        // A documentation comment is a source edit, not a separate artifact.
+        const docRequestText = (prompt ?? '').replace(
+          /\b(?:documentation comments?|document\b[^.;\n]{0,80}\b(?:with|using|via|by)\b[^.;\n]{0,40}\b(?:[jt]sdoc|docstrings?|comments?))\b/gi,
+          '',
+        )
+        const promptRequestsDocs =
+          !/\b(?:do not|don't|without|no)\b[^\n]{0,32}\b(?:docs?|documentation|readme|guide)\b/i.test(docRequestText) &&
+          /\b(?:docs?|documentation|document|readme|guide)\b/i.test(docRequestText)
+        if (runValidationGate && editsHappened && currentPendingGateFiles.length > 0) {
+          const request = (prompt ?? '').trim().slice(0, 8_000)
+          if (request && (promptRequestsTests || promptRequestsDocs)) {
+            if (promptRequestsTests) rememberWriterRequest('tests', request)
+            if (promptRequestsDocs) rememberWriterRequest('docs', request)
+          }
+        }
+        const testWriterRequest = activeWorkState.auxWriterRequests?.tests
+        const docWriterRequest = activeWorkState.auxWriterRequests?.docs
+        const requestRequiresTests = !!testWriterRequest || promptRequestsTests
+        const requestRequiresDocs = !!docWriterRequest || promptRequestsDocs
+        if (gateWorkspace && requestRequiresTests && !writerGroupsStillComplete('tests')) activeWorkState.testWriterGateDone = false
+        if (gateWorkspace && requestRequiresDocs && !writerGroupsStillComplete('docs')) activeWorkState.docWriterGateDone = false
         let writerEnvironmentSummary = ''
         let projectTestWriterSelection:
           | {
@@ -2577,20 +2630,45 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           if (requestRequiresTests && testWriterSelection.groups.length > 0) {
             auxGateFiredThisIteration = true
             let testWriterCrash = ''
-            for (const group of testWriterSelection.groups) {
+            const groupProgress = prepareWriterGroups('tests', testWriterSelection.groups.map((group) => ({
+              files: group.targetFiles,
+              basis: [group.packageRoot, group.manifest ?? null, group.testCommand],
+            })))
+            if (gateWorkspace && !groupProgress) {
+              yield reportAuxiliaryWriterFailure('test-writer', 'The writer group scope is unavailable or exceeds the proof limit.') as any
+              break
+            }
+            for (const [index, group] of testWriterSelection.groups.entries()) {
+              const progress = groupProgress?.rows[index]
+              const packageRoot = group.packageRoot
+              if (packageRoot !== '.' && (!packageRoot || normalizeGateFilePath(packageRoot) !== packageRoot ||
+                  /[\\:*?\[\]{}\x00-\x1f\x7f]/.test(packageRoot) ||
+                  packageRoot.split('/').some((part) => !part || part === '.' || part === '..'))) {
+                testWriterCrash = 'The test package does not have a safe project-relative working directory.'
+                if (progress) { progress.status = 'failed'; progress.proof = undefined; markActiveWorkStateChanged() }
+                break
+              }
+              if (!group.testCommand) {
+                testWriterCrash = 'No verified executable test check is available for this package group.'
+                if (progress) { progress.status = 'failed'; progress.proof = undefined; markActiveWorkStateChanged() }
+                break
+              }
+              if (progress?.status === 'complete' && writerProofFresh(progress.proof)) continue
+              const sourceFiles = [...group.targetFiles, ...(group.manifest ? [group.manifest] : [])]
+              const preimage = captureWriterProof(sourceFiles)
               const testWriterResult = yield {
                 toolName: 'spawn_agent_inline',
                 input: {
                   agent_type: 'test-writer',
                   prompt: [
                     'Write the requested regression/behavior coverage for the verified source contract.',
-                    `User request: ${prompt ?? ''}`,
+                    `User request: ${testWriterRequest ?? prompt ?? ''}`,
                     `Source files: ${group.targetFiles.join(', ')}`,
                     `Workspace snapshot: ${mutableAgentState.workspaceState?.snapshotId ?? 'unknown'}`,
                     `Project environment: ${writerEnvironmentSummary || 'not reported'}`,
                     `Existing affected test candidates: ${group.candidateTests.join(', ') || '(none found)'}`,
                     `Parent validation command: ${group.testCommand}`,
-                    'Return the declared structured writer receipt. Empty or partial output blocks finalization.',
+                    'Return the declared structured writer receipt and list the exact case title and test file for each accepted criterion; use criterionId tests-written. Empty or partial output blocks finalization.',
                   ].join('\n'),
                   params: {
                     target_files: group.targetFiles,
@@ -2605,15 +2683,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     requirements: [
                       {
                         id: 'tests-required',
-                        text: prompt ?? 'Add the requested test coverage.',
+                        text: testWriterRequest ?? prompt ?? 'Add the requested test coverage.',
                         required: true,
                       },
                     ],
                     acceptanceCriteria: [
                       {
                         id: 'tests-written',
-                        behavior:
-                          'Focused tests are added in the existing project test structure.',
+                        behavior: testWriterRequest ?? prompt ?? 'Focused tests assert the requested behavior in each affected workspace.',
                         verification: group.testCommand,
                       },
                     ],
@@ -2640,14 +2717,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       writablePaths: [
                         ...testWriterScopePatterns(group.packageRoot),
                       ],
-                      allowedTools: [
-                        'read_files',
-                        'read_outline',
-                        'edit_transaction',
-                        'write_file',
-                        'str_replace',
-                        'set_output',
-                      ],
+                      allowedTools: writerHandoffTools('test-writer'),
                     },
                     workspaceRevision:
                       mutableAgentState.workspaceState?.revision,
@@ -2669,8 +2739,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               const testWriterReceipt = extractAgentReceipt(
                 (testWriterResult as any)?.toolResult ?? testWriterResult,
               )
+              recordWriterMutations(testWriterReceipt)
               const testWriterOutcome = extractWriterOutcome(
-                (testWriterResult as any)?.toolResult ?? testWriterResult,
+                testWriterReceipt?.output ?? (gateWorkspace === undefined ? testWriterResult : undefined),
+              )
+              const testWriterNoop = verifyWriterNoop(
+                'test-writer', testWriterReceipt, testWriterOutcome, [group.packageRoot],
               )
               if (
                 !testWriterCrash &&
@@ -2678,18 +2752,41 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   testWriterReceipt.status !== 'completed' ||
                   (!(
                     testWriterOutcome?.completionKind === 'changed' &&
-                    testWriterReceipt.changedFiles.length > 0
+                    testWriterReceipt.changedFiles.length > 0 &&
+                    testWriterReceipt.changedFiles.every((file) => file.mutationReceiptId)
                   ) &&
-                    !(
-                      testWriterOutcome?.completionKind === 'noop' &&
-                      testWriterReceipt.changedFiles.length === 0 &&
-                      testWriterOutcome.evidence.length > 0
-                    )))
+                    !testWriterNoop))
               ) {
                 testWriterCrash =
                   'Test-writer did not return a completed changed-files receipt or an evidence-backed no-op receipt.'
               }
-              if (!testWriterCrash && group.testCommand) {
+              const artifactFiles = testWriterNoop ?? testWriterReceipt?.changedFiles.map((file) => file.path) ?? []
+              const beforeValidation = captureWriterProof([...sourceFiles, ...artifactFiles])
+              let testEvidence: Extract<GateSelectedTestsResult, { status: 'passed' }> | undefined
+              if (!testWriterCrash && (gateWorkspace?.hasChildRead || gateWorkspace === null)) {
+                const cases = selectedWriterCases(testWriterOutcome?.testCases, artifactFiles)
+                if (!beforeValidation || !cases?.length) {
+                  testWriterCrash = 'The writer did not link the requested criterion to exact cases in its confirmed test artifacts.'
+                } else if (!gateWorkspace?.checkSelectedTests) {
+                  testWriterCrash = 'This host cannot attest the selected test cases; the requested tests remain unverified.'
+                } else {
+                  const { toolResult } = yield {
+                    toolName: 'openbuff_check_selected_tests',
+                    input: {
+                      packageRoot: group.packageRoot,
+                      cases,
+                      files: beforeValidation.files.map((path) => ({ path, marker: readGateFileContentMarker(path) })),
+                    },
+                    includeToolCall: false,
+                  } as any
+                  const receipt = toolResult?.length === 1 && toolResult[0].type === 'json'
+                    ? toolResult[0].value as GateSelectedTestsResult : undefined
+                  if (receipt?.status === 'passed') testEvidence = receipt
+                  else testWriterCrash = receipt?.reason ?? 'The host did not return selected test evidence.'
+                }
+              } else if (!testWriterCrash) {
+                // Older generator harnesses can verify routing with their mock
+                // runner, but a supported SDK never uses this path as test proof.
                 const testValidation = yield {
                   toolName: 'spawn_agents',
                   input: {
@@ -2698,6 +2795,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         agent_type: 'basher',
                         params: {
                           command: group.testCommand,
+                          ...(group.packageRoot !== '.' && { cwd: group.packageRoot }),
                           what_to_summarize:
                             'Report whether the writer-requested validation command passed, including exact failure lines.',
                         },
@@ -2706,18 +2804,25 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   },
                   includeToolCall: false,
                 } as any
-                testWriterCrash =
-                  detectCommandFailure(
-                    (testValidation as any)?.toolResult ?? testValidation,
-                  ) ?? ''
+                const validationResult = (testValidation as any)?.toolResult ?? testValidation
+                testWriterCrash = detectCommandFailure(validationResult) ??
+                  (hasSuccessfulCommandExit(validationResult) ? '' : 'Basher did not return a confirmed successful exit.')
+              }
+              if (!testWriterCrash && progress && (!writerProofFresh(preimage) || !writerProofFresh(beforeValidation))) {
+                testWriterCrash = 'Writer source or artifact bytes could not be confirmed across validation.'
+              }
+              if (progress) {
+                progress.status = testWriterCrash ? 'failed' : 'complete'
+                progress.proof = testWriterCrash ? undefined : beforeValidation
+                progress.testEvidence = testWriterCrash ? undefined : testEvidence
+                markActiveWorkStateChanged()
               }
               if (testWriterCrash) break
             }
+            if (!testWriterCrash && groupProgress?.unresolved) testWriterCrash = 'A previously required test group no longer resolves; it remains pending.'
             if (testWriterCrash) {
-              activeWorkState.testWriterGateDone = true
-              activeWorkState.validationAssurance = 'reduced'
-              activeWorkState.latestWorkSummary = `Test-writer failed: ${testWriterCrash}; continuing with reduced assurance.`
-              markActiveWorkStateChanged()
+              yield reportAuxiliaryWriterFailure('test-writer', testWriterCrash) as any
+              break
             } else {
               activeWorkState.testWriterGateDone = true
               markActiveWorkStateChanged()
@@ -2725,11 +2830,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 currentPhase: 'awaiting_validation',
                 pendingFileCount: currentPendingGateFiles.length,
                 pendingFiles: currentPendingGateFiles,
-                validationStatus: 'passed',
-                reviewerStatus: 'passed',
+                validationStatus: 'skipped',
+                reviewerStatus: 'skipped',
+                writerStatus: 'completed',
                 reuseReason: 'aux-gate:test-writer',
               })
             }
+          } else if (requestRequiresTests) {
+            yield reportAuxiliaryWriterFailure('test-writer', 'No eligible test workspace could be resolved for the requested deliverable.') as any
+            break
           } else {
             activeWorkState.testWriterGateDone = true
             markActiveWorkStateChanged()
@@ -2744,6 +2853,13 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         ) {
           const docTargets = selectDocWriterTargets(currentPendingGateFiles)
           if (requestRequiresDocs && docTargets.length > 0) {
+            const docsProgress = prepareWriterGroups('docs', [{ files: docTargets, basis: [] }])
+            if (docsProgress?.unresolved) {
+              yield reportAuxiliaryWriterFailure('doc-writer', 'A previously required documentation scope no longer resolves; it remains pending.') as any
+              break
+            }
+            const progress = docsProgress?.rows[0]
+            const docsPreimage = captureWriterProof(docTargets)
             auxGateFiredThisIteration = true
             const docWriterResult = yield {
               toolName: 'spawn_agent_inline',
@@ -2751,7 +2867,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 agent_type: 'doc-writer',
                 prompt: [
                   'Document the verified public contract affected by the current change.',
-                  `User request: ${prompt ?? ''}`,
+                  `User request: ${docWriterRequest ?? prompt ?? ''}`,
                   `Source files: ${docTargets.join(', ')}`,
                   `Workspace snapshot: ${mutableAgentState.workspaceState?.snapshotId ?? 'unknown'}`,
                   `Project environment: ${writerEnvironmentSummary || 'not reported'}`,
@@ -2769,7 +2885,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   requirements: [
                     {
                       id: 'docs-required',
-                      text: prompt ?? 'Update the requested documentation.',
+                      text: docWriterRequest ?? prompt ?? 'Update the requested documentation.',
                       required: true,
                     },
                   ],
@@ -2779,7 +2895,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       behavior:
                         'Documentation accurately reflects the live public contract.',
                       verification:
-                        'Final code review checks documentation accuracy against the source snapshot.',
+                        'Confirm that the writer retained an authorized documentation change; code review alone does not verify documentation accuracy.',
                     },
                   ],
                   context: docTargets.map((path: string) => ({
@@ -2804,15 +2920,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     // terminal/network/spawn tool, so repo-wide read grants no exfiltration path.
                     readablePaths: ['**/*'],
                     writablePaths: docWriterScopePatterns(docTargets),
-                    allowedTools: [
-                      'read_files',
-                      'read_outline',
-                      'read_subtree',
-                      'edit_transaction',
-                      'str_replace',
-                      'write_file',
-                      'set_output',
-                    ],
+                    allowedTools: writerHandoffTools('doc-writer'),
                   },
                   workspaceRevision: mutableAgentState.workspaceState?.revision,
                   workspaceSnapshotId:
@@ -2832,29 +2940,39 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             const docWriterReceipt = extractAgentReceipt(
               (docWriterResult as any)?.toolResult ?? docWriterResult,
             )
+            recordWriterMutations(docWriterReceipt)
             const docWriterOutcome = extractWriterOutcome(
-              (docWriterResult as any)?.toolResult ?? docWriterResult,
+              docWriterReceipt?.output ?? (gateWorkspace === undefined ? docWriterResult : undefined),
             )
-            const docWriterFailure =
+            const docWriterNoop = verifyWriterNoop(
+              'doc-writer', docWriterReceipt, docWriterOutcome,
+              [...new Set(docTargets.map(inferWorkspaceRootFromPath))],
+            )
+            let docWriterFailure =
               docWriterCrash ??
               (!docWriterReceipt ||
               docWriterReceipt.status !== 'completed' ||
               (!(
                 docWriterOutcome?.completionKind === 'changed' &&
-                docWriterReceipt.changedFiles.length > 0
+                docWriterReceipt.changedFiles.length > 0 &&
+                docWriterReceipt.changedFiles.every((file) => file.mutationReceiptId)
               ) &&
-                !(
-                  docWriterOutcome?.completionKind === 'noop' &&
-                  docWriterReceipt.changedFiles.length === 0 &&
-                  docWriterOutcome.evidence.length > 0
-                ))
+                !docWriterNoop)
                 ? 'Doc-writer did not return a completed changed-files receipt or an evidence-backed no-op receipt.'
                 : null)
-            if (docWriterFailure) {
-              activeWorkState.docWriterGateDone = true
-              activeWorkState.validationAssurance = 'reduced'
-              activeWorkState.latestWorkSummary = `Doc-writer failed: ${docWriterFailure}; continuing with reduced assurance.`
+            if (progress) {
+              const artifacts = docWriterNoop ?? docWriterReceipt?.changedFiles.map((file) => file.path) ?? []
+              const proof = captureWriterProof([...docTargets, ...artifacts])
+              if (!docWriterFailure && (!writerProofFresh(docsPreimage) || !proof)) {
+                docWriterFailure = 'Documentation source or artifact bytes could not be confirmed.'
+              }
+              progress.status = docWriterFailure ? 'failed' : 'complete'
+              progress.proof = docWriterFailure ? undefined : proof
               markActiveWorkStateChanged()
+            }
+            if (docWriterFailure) {
+              yield reportAuxiliaryWriterFailure('doc-writer', docWriterFailure) as any
+              break
             } else {
               activeWorkState.docWriterGateDone = true
               markActiveWorkStateChanged()
@@ -2862,11 +2980,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 currentPhase: 'awaiting_validation',
                 pendingFileCount: currentPendingGateFiles.length,
                 pendingFiles: currentPendingGateFiles,
-                validationStatus: 'passed',
-                reviewerStatus: 'passed',
+                validationStatus: 'skipped',
+                reviewerStatus: 'skipped',
+                writerStatus: 'completed',
                 reuseReason: 'aux-gate:doc-writer',
               })
             }
+          } else if (requestRequiresDocs) {
+            yield reportAuxiliaryWriterFailure('doc-writer', 'No eligible source target could be resolved for the requested documentation.') as any
+            break
           } else {
             activeWorkState.docWriterGateDone = true
             markActiveWorkStateChanged()
@@ -2880,12 +3002,35 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // Spawn/attestation/credit fingerprint use only the security-sensitive
         // reviewable subset so co-pending non-sensitive files (tool diets,
         // base2.ts, tests, etc.) are not forced into security attestation.
-        const securityReviewableFiles = selectReviewableGateFiles(
-          currentPendingGateFiles,
-        )
-        const securitySensitiveReviewableFiles = securityReviewableFiles.filter(
-          (file) => matchesSecuritySensitiveGlob([file]),
-        )
+        // A relevant readable configuration file gets the same review
+        // requirement as security-sensitive code. Protected configuration has
+        // a typed evidence gap; don't hash or expose its contents to a reviewer.
+        const blockedSecurityFiles = currentPendingGateFiles.filter(isProtectedSecurityConfig)
+        if (runValidationGate && editsHappened && blockedSecurityFiles.length) {
+          const reason = 'security-review-evidence-unavailable'
+          const summary = `Protected configuration requires independently reviewed redacted evidence: ${blockedSecurityFiles.join(', ')}`
+          activeWorkState.currentPhase = 'blocked'
+          activeWorkState.lastReviewerGateSkipReason = reason
+          activeWorkState.nextRequiredAction = 'Provide a redacted reviewable evidence artifact or handle this protected change outside the agent gate.'
+          activeWorkState.latestWorkSummary = summary
+          mutableAgentState.canSuggestFollowups = false
+          finalResponseGateOpen = false
+          markActiveWorkStateChanged()
+          emitGateTelemetry({ currentPhase: 'blocked', reviewerStatus: 'failed', validationStatus: 'skipped', skipReason: reason, pendingFileCount: blockedSecurityFiles.length })
+          yield {
+            toolName: 'add_message',
+            input: { role: 'user', content: [summary, formatGateStateBlock(
+              'reviewer', 'failed', summary, undefined, undefined, undefined, ['security-reviewer'], reason,
+            )].join('\n') },
+            includeToolCall: false,
+          } as any
+          break
+        }
+        for (const file of currentPendingGateFiles) {
+          if (isSecurityConfig(file) || isGateManifestOrCiFile(file)) impactReviewableFiles.add(file)
+        }
+        const securitySensitiveReviewableFiles = selectReviewableGateFiles(currentPendingGateFiles, impactReviewableFiles)
+          .filter((file) => matchesSecuritySensitiveGlob([file]))
         const securityChangedFiles = securitySensitiveReviewableFiles
         const securitySnapshotDetails = buildGateSnapshotDetails(
           securityChangedFiles,
@@ -3077,12 +3222,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const securityBlockers = rawSecurityBlockers.filter(
             (blocker: string) => !parentOwnedSecurityBlockers.has(blocker),
           )
-          const securityAttestationIssues = collectReviewerAttestationIssues(
-            derivedSecurityToolResult,
-            securitySpawnFingerprint,
-            securitySpawnFiles,
-            securitySpawnDeletedFiles,
-          )
+          const securityReadIssues = collectJoinedReviewReadIssues(securityToolResult, 'security-reviewer', securitySpawnDetails, securitySpawnFiles)
+          const securityAttestationIssues = [
+            ...collectReviewerAttestationIssues(
+              derivedSecurityToolResult, securitySpawnFingerprint,
+              securitySpawnFiles, securitySpawnDeletedFiles,
+            ),
+            ...securityReadIssues,
+          ]
           // Attestation-loop fix: a security review's clean verdict is
           // NON_BLOCKING (its findings are elevated as repair fuel by the
           // securityBlockers branch below BEFORE this protocol check), so the
@@ -3097,7 +3244,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             securityCrash ||
             securityAttestationIssues.length > 0 ||
             !securityVerdict
-          if (securityBlockers.length > 0) {
+          if (securityBlockers.length > 0 && securityReadIssues.length === 0) {
             const records = collectReviewerFindingRecords(
               derivedSecurityToolResult,
             )
@@ -3308,12 +3455,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 )
                 .map((finding) => finding.id),
             )
-            const securityRepairHasProgress =
-              !!securityRepairReceipt &&
-              securityRepairReceipt.changedFiles.some(
-                (file: { path: string }) =>
-                  typeof file.path === 'string' && file.path.trim().length > 0,
-              )
+            const securityRepairHasProgress = recordWriterMutations(securityRepairReceipt, { fromRepair: true }).length > 0
             // M1-T4c (fail closed): byte progress alone must not satisfy the
             // gate — the receipt must report at least one open finding id
             // (same intersection rule as the reviewer repair path).
@@ -3554,19 +3696,6 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // These are NON-reviewable, so they widen the router input and the
           // specialist's scoped spawn set WITHOUT entering the code-reviewer
           // attestation set (specialistPendingFiles stays reviewable-only).
-          function isGateManifestOrCiFile(file: string): boolean {
-            if (!file) return false
-            if (
-              /(?:^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|pyproject\.toml|uv\.lock|poetry\.lock|cargo\.toml|cargo\.lock|go\.mod|go\.sum|gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|build\.gradle(?:\.kts)?|package\.swift)$/.test(
-                file,
-              )
-            ) {
-              return true
-            }
-            // CI workflow definitions (non-reviewable .yml/.yaml under the
-            // conventional CI directories) route dependency-reviewer too.
-            return /(?:^|\/)\.github\/workflows\/.+\.ya?ml$/.test(file)
-          }
           const specialistManifestFiles = currentPendingGateFiles.filter(
             (file) => isGateManifestOrCiFile(normalizeGateFilePath(file)),
           )
@@ -3635,6 +3764,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             ...legacyRouting,
             ...(impact?.result.routes.map(route => route.agent) ?? []),
           ]))
+          const activeSpecialistWaiver = turnSpecialistWaiver && turnSpecialistWaiver.fingerprint === reviewChallengeFingerprint(currentPendingGateFiles)
+            ? turnSpecialistWaiver : undefined
           const routedSpecialists = (
             owedSpecialists.length > 0
               ? Array.from(
@@ -3642,6 +3773,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 )
               : baseRoutedSpecialists
           ).filter((agentType) => {
+            if (activeSpecialistWaiver?.agents.has(agentType)) return false
             const impactPaths = impact?.result.routes.filter(route => route.agent === agentType).map(route => route.path) ?? []
             // Evidence can address tracked text with an unfamiliar extension.
             // Fold it into freshness checks instead of crediting only legacy paths.
@@ -3660,6 +3792,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // computed over EXACTLY that spawned list so the prompt file list
           // and the echo-attestation contract stay coherent.
           const specialistScopedFileSets = new Map<string, string[]>()
+          const specialistScopedDetails = new Map<string, string>()
           const specialistScopedFingerprints = new Map<string, string>()
           const specialistScopedDeletedFiles = new Map<string, string[]>()
           for (const agentType of routedSpecialists) {
@@ -3693,6 +3826,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 : scopedRoutingFiles
             specialistScopedFileSets.set(agentType, scopedFiles)
             const scopedDetails = buildGateSnapshotDetails(scopedFiles, '')
+            specialistScopedDetails.set(agentType, scopedDetails)
             specialistScopedFingerprints.set(
               agentType,
               hashGateSnapshotDetails(scopedDetails),
@@ -3750,8 +3884,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             // 'committed-surface-no-specialists-routed' pattern above.
             activeWorkState.lastReviewerGateSkipReason = 'no-specialists-routed'
             markActiveWorkStateChanged()
+            // This is a specialist observation, not a transition permitting a
+            // final response. Configured hooks and the code review still run.
             emitGateTelemetry({
-              currentPhase: 'final_response_allowed',
               pendingFileCount: currentPendingGateFiles.length,
               pendingFiles: currentPendingGateFiles,
               reviewerStatus: 'skipped',
@@ -3935,6 +4070,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               // for loop.
               let specialistRepairExit = false
               const specialistResults = new Map<string, unknown>()
+              const specialistJoinedBatches = new Map<string, unknown>()
+              const specialistReadIssues = (agentType: string) => collectJoinedReviewReadIssues(
+                specialistJoinedBatches.get(agentType), agentType,
+                specialistScopedDetails.get(agentType) ?? '', specialistScopedFileSets.get(agentType) ?? [],
+              )
               const specialistSnapshots = new Map<string, string>()
               for (const agentType of spawnableSpecialists) {
                 specialistSnapshots.set(
@@ -3957,6 +4097,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         specialistCreditFingerprint,
                       userPrompt: prompt ?? '',
                       extraLines: [
+                        ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
                         ...specialistBundleEvidence(bundle, specialistScopedFileSets.get(agentType) ?? []),
                         ...(impact?.result.routes.some(route => route.agent === agentType)
                           ? [`Evidence-based routing leads (verify, not findings): ${JSON.stringify(impact.result.routes.filter(route => route.agent === agentType))}`]
@@ -3983,6 +4124,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 (firstSpecialistBatch as any)?.toolResult ??
                 firstSpecialistBatch
               for (const agentType of spawnableSpecialists) {
+                specialistJoinedBatches.set(agentType, firstBatchToolResult)
                 specialistResults.set(
                   agentType,
                   extractSpawnedAgentResult(firstBatchToolResult, agentType),
@@ -4011,7 +4153,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     specialistScopedDeletedFiles.get(agentType) ?? [],
                   )
                   return (
-                    attestationIssues.length > 0 ||
+                    attestationIssues.length > 0 || specialistReadIssues(agentType).length > 0 ||
                     hashGateSnapshotDetails(
                       buildGateSnapshotDetails(scopedFiles, ''),
                     ) !== expectedSnapshotId
@@ -4036,6 +4178,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     specialistScopedFileSets.get(agentType) ?? [],
                     '',
                   )
+                  specialistScopedDetails.set(agentType, details)
                   retryScopedFingerprints.set(
                     agentType,
                     hashGateSnapshotDetails(details),
@@ -4097,6 +4240,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             specialistCreditFingerprint,
                           userPrompt: prompt ?? '',
                           extraLines: [
+                            ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
                             ...specialistBundleEvidence(retryBundle, specialistScopedFileSets.get(agentType) ?? []),
                             'Correct the structured output directly; do not request source edits for this protocol error.',
                           ],
@@ -4118,6 +4262,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       agentType,
                       retryScopedFingerprints.get(agentType)!,
                     )
+                    specialistJoinedBatches.set(agentType, retryToolResult)
                     specialistResults.set(
                       agentType,
                       extractSpawnedAgentResult(retryToolResult, agentType),
@@ -4145,14 +4290,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       specialistScopedFileSets.get(agentType) ?? [],
                     )
                   const crash = detectReviewerCrash(derivedSpecialistToolResult)
-                  const specialistAttestationIssues = crash
-                    ? []
-                    : collectReviewerAttestationIssues(
-                        derivedSpecialistToolResult,
-                        expectedSnapshotId,
-                        specialistScopedFileSets.get(agentType) ?? [],
-                        specialistScopedDeletedFiles.get(agentType) ?? [],
-                      )
+                  const specialistAttestationIssues = crash ? [] : [
+                    ...collectReviewerAttestationIssues(
+                      derivedSpecialistToolResult, expectedSnapshotId,
+                      specialistScopedFileSets.get(agentType) ?? [],
+                      specialistScopedDeletedFiles.get(agentType) ?? [],
+                    ),
+                    ...specialistReadIssues(agentType),
+                  ]
                   if (
                     !crash &&
                     hashGateSnapshotDetails(
@@ -4390,7 +4535,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         specialistScopedFileSets.get(reviewer) ?? [],
                       )
                       if (
-                        detectReviewerCrash(reviewerResult) ||
+                        detectReviewerCrash(reviewerResult) || specialistReadIssues(reviewer).length > 0 ||
                         collectReviewerAttestationIssues(
                           reviewerResult,
                           reviewerSnapshot,
@@ -4704,13 +4849,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     const specialistOpenFindingIds = new Set(
                       specialistOpenFindings.map((finding) => finding.id),
                     )
-                    const specialistRepairHasProgress =
-                      !!specialistRepairReceipt &&
-                      specialistRepairReceipt.changedFiles.some(
-                        (file: { path: string }) =>
-                          typeof file.path === 'string' &&
-                          file.path.trim().length > 0,
-                      )
+                    const specialistRepairHasProgress = recordWriterMutations(specialistRepairReceipt, { fromRepair: true }).length > 0
                     // M1-T4c (fail closed): byte progress alone must not
                     // satisfy the gate — the receipt must report at least one
                     // open finding id (same intersection rule as the reviewer
@@ -4744,14 +4883,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       toolName: 'git_status',
                       input: {},
                     } as any
-                    const specialistRepairFiles = extractGitStatusFiles(
-                      (specialistRepairStatus as any)?.toolResult,
-                    ).filter((file: string) => pendingGateFiles.has(file))
-                    if (specialistRepairFiles.length > 0) {
-                      recordChangedFiles(specialistRepairFiles, {
-                        fromRepair: true,
-                      })
-                    }
+                    extractGitStatusFiles((specialistRepairStatus as any)?.toolResult)
                     const postRepairFingerprint = hashGateSnapshotDetails(
                       buildGateSnapshotDetails(
                         Array.from(pendingGateFiles),
@@ -5358,36 +5490,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         continue
                       }
                     }
-                    // The terminal-failure handler runs AFTER the routed-agent
-                    // for loop, so the failing agentType is no longer bound.
-                    // Credit every specialist that was actually spawned for
-                    // this snapshot exactly like the success path. Routed
-                    // specialists with an empty scope have no result and must
-                    // remain uncredited for a later reviewable scope.
+                    // A waiver relaxes finalization for this turn only. It must
+                    // never write a specialist verdict/marker into saved state.
+                    const reason = `User authorized bypass of the specialist review gate after ${rateLimited ? 'a specialist rate-limit' : 'a specialist terminal (protocol/attestation) failure'}.`
+                    turnSpecialistWaiver = {
+                      fingerprint: reviewChallengeFingerprint(currentPendingGateFiles),
+                      agents: new Set(),
+                      reason,
+                    }
                     for (const routedAgent of spawnableSpecialists) {
-                      activeWorkState.specialistReviewGatesDone = Array.from(
-                        new Set([
-                          ...(activeWorkState.specialistReviewGatesDone ?? []),
-                          routedAgent,
-                        ]),
-                      )
-                      ;(activeWorkState.specialistReviewGateFingerprints ??=
-                        {})[routedAgent] = specialistCreditFingerprint
-                      const markerMap =
-                        ((activeWorkState.specialistReviewFileMarkers ??= {})[
-                          routedAgent
-                        ] ??= {})
-                      for (const scopedFile of specialistScopedFileSets.get(
-                        routedAgent,
-                      ) ?? []) {
-                        markerMap[scopedFile] =
-                          readGateFileContentMarker(scopedFile)
-                      }
-                      clearOwedReviewer(routedAgent)
+                      turnSpecialistWaiver.agents.add(routedAgent)
                     }
                     activeWorkState.lastReviewerGateSkipReason = ''
                     activeWorkState.validationAssurance = 'reduced'
-                    activeWorkState.reviewerGateBypassReason = `User authorized bypass of the specialist review gate after ${rateLimited ? 'a specialist rate-limit' : 'a specialist terminal (protocol/attestation) failure'}.`
+                    activeWorkState.reviewerGateBypassReason = reason
                     activeWorkState.reviewerGateBypassRecord = {
                       reason: activeWorkState.reviewerGateBypassReason,
                       authorizedAt: new Date().toISOString(),
@@ -5406,8 +5522,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       currentPhase: activeWorkState.currentPhase,
                       pendingFileCount: pendingGateFiles.size,
                       pendingFiles: Array.from(pendingGateFiles),
-                      reviewerStatus: 'skipped',
-                      validationStatus: 'passed',
+                      reviewerStatus: 'waived',
+                      validationStatus: 'skipped',
                       skipReason: rateLimited
                         ? 'user-authorized-specialist-rate-limit-bypass'
                         : 'user-authorized-specialist-terminal-bypass',
@@ -5552,10 +5668,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           ...dirtyGateScopeFiles,
           ...currentPendingGateFiles,
         ])
-        const conversationGatePass = getConversationGatePassForPendingFiles(
-          currentPendingGateFiles,
-          currentConversationMessages,
-        )
+        // Conversation text and an old scalar pass cannot authorize native
+        // reuse. The later structured, family-and-snapshot receipt can.
+        const conversationGatePass = gateWorkspace === undefined
+          ? getConversationGatePassForPendingFiles(currentPendingGateFiles, currentConversationMessages)
+          : undefined
         const conversationValidationSummary =
           activeWorkState.lastValidationSummary ||
           activeWorkState.gatePassedValidationSummary ||
@@ -5634,6 +5751,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           gateFileSetsEqual(gateScopeFiles, currentPendingGateFiles) &&
           collectUnreviewedDirtyReviewableFiles(latestDirtyFiles).length ===
             0 &&
+          gateWorkspace === undefined &&
           hasDurableGatePassForPendingFiles(currentPendingGateFiles)
         ) {
           const durableReviewerVerdict =
@@ -5786,8 +5904,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           dirtyGateScopeFiles,
           '',
         )
+        const preValidationScopeFingerprint = buildGateFingerprint(gateScopeFiles, '')
         let validationSummary =
           'No file changes were detected, so no validation hooks ran.'
+        let validationCheckStatus: 'passed' | 'skipped' | 'unavailable' = 'skipped'
+        let validationHooksRan = false
+        let validationFromCurrentRun = false
         const validationInfrastructureBypassed =
           activeWorkState.validationInfrastructureBypassFingerprint ===
           reviewSnapshotFingerprint
@@ -5830,6 +5952,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             | NonNullable<Base2ActiveWorkState['validationEvidence']>[number]
             | null =
             evidenceCoversExactScope &&
+            (gateWorkspace === undefined || (!!mutableAgentState.runId &&
+              newestEvidenceEntry.runId === mutableAgentState.runId &&
+              newestEvidenceEntry.snapshotFingerprint === buildGateFingerprint(gateScopeFiles, newestEvidenceEntry.summary))) &&
             newestEvidenceEntry.assurance === 'full' &&
             !newestEvidenceEntry.summary.startsWith('REDUCED_ASSURANCE:') &&
             evidenceFileMarkers !== undefined &&
@@ -5852,57 +5977,37 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 toolName: 'run_file_change_hooks',
                 input: { files: gateScopeFiles },
               } as any
-          let failures = reusedEvidence
-            ? []
-            : collectHookFailures((verify as any) && (verify as any).toolResult)
+          const hookEvidence = inspectHookEvidence((verify as any)?.toolResult)
+          const failures = reusedEvidence ? [] : hookEvidence.failures
           if (failures.length === 0) {
-            if (!reusedEvidence) {
-              validationSummary = summarizeHookResults(
-                (verify as any) && (verify as any).toolResult,
-              )
-              activeWorkState.lastValidationSummary = validationSummary
-              activeWorkState.validationAssurance =
-                validationSummary.startsWith('REDUCED_ASSURANCE:')
-                  ? 'reduced'
-                  : 'full'
+            validationSummary = reusedEvidence?.summary ?? hookEvidence.summary
+            validationCheckStatus = reusedEvidence ? 'passed' : hookEvidence.status
+            validationHooksRan = !reusedEvidence && hookEvidence.hooksRan
+            validationFromCurrentRun = validationHooksRan || (
+              !!mutableAgentState.runId && reusedEvidence?.runId === mutableAgentState.runId
+            )
+            if (reusedEvidence) {
+              activeWorkState.lastValidationSummary = reusedEvidence.summary
+              activeWorkState.validationAssurance = 'full'
+            } else {
+              rememberGateValidation(gateScopeFiles, reviewSnapshotFingerprint, hookEvidence)
             }
-            activeWorkState.validationEvidence = reusedEvidence
-              ? // Reuse keeps the entry verbatim (summary, assurance,
-                // recordedAt, markers); only the mirrors above advance.
-                activeWorkState.validationEvidence
-              : [
-                  {
-                    gateId: reviewSnapshotFingerprint,
-                    files: gateScopeFiles,
-                    snapshotFingerprint: buildGateFingerprint(
-                      gateScopeFiles,
-                      validationSummary,
-                    ),
-                    summary: validationSummary,
-                    assurance: activeWorkState.validationAssurance,
-                    recordedAt: new Date().toISOString(),
-                    // Phase 4: per-file content markers captured at this
-                    // pass so a later cycle with unchanged covered bytes can
-                    // reuse this receipt instead of re-running hooks.
-                    fileMarkers: Object.fromEntries(
-                      gateScopeFiles.map((file) => [
-                        file,
-                        readGateFileContentMarker(file),
-                      ]),
-                    ),
-                  },
-                ]
             activeWorkState.currentPhase = 'awaiting_review'
             markActiveWorkStateChanged()
           } else {
             const repairRound = activeWorkState.repairRoundCount ?? 0
-            const parsed = parseValidationFailures(failures)
-            const hasParseableFailures = parsed.some((p) => p.file.length > 0)
-            const hasInfrastructureFailures = failures.every((failure) =>
-              /(?:command denied|permission denied|not found|enoent|could not find|failed to spawn|spawn .* failed|timed out|timeout|missing executable|is not recognized as an internal or external command)/i.test(
-                failure,
-              ),
-            )
+            const parsed = parseValidationFailures(failures).flatMap((failure) => {
+              const file = normalizeGateFilePath(failure.file)
+              return file && file.split('/').every((part) => part && part !== '.' && part !== '..') &&
+                !/[\u0000-\u001f:\\]/.test(file) ? [{ ...failure, file }] : []
+            })
+            const diagnosticFindings = parsed.map((item, index) => ({
+              id: `VF-${index + 1}`,
+              text: `${item.file}:${item.line}${item.column === undefined ? '' : `:${item.column}`}: ${item.message}`,
+              file: item.file,
+            }))
+            const hasParseableFailures = diagnosticFindings.length > 0
+            const hasInfrastructureFailures = hookEvidence.infrastructureOnly
             // Default unlimited: repair whenever failures are parseable.
             // Optional finite MAX_REPAIR_ROUNDS (createBase2/env) still caps.
             // Incomplete receipts / remaining failures / infrastructure path
@@ -5973,13 +6078,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         role: 'repair-editor',
                         objective:
                           'Resolve the current validation failures without unrelated changes.',
-                        requirements: failures.map(
-                          (text: string, index: number) => ({
-                            id: `VF-${index + 1}`,
-                            text,
-                            required: true,
-                          }),
-                        ),
+                        requirements: diagnosticFindings.map(({ id, text }) => ({ id, text, required: true })),
                         acceptanceCriteria: [
                           {
                             id: 'validation-passes',
@@ -5992,24 +6091,16 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         context: [],
                         invariants: [
                           'Read each live target before editing.',
-                          'Do not modify files outside the pending gate file set.',
+                          'Write only the concrete diagnostic paths supplied in the handoff.',
                         ],
                         nonGoals: ['Unrelated refactors or cleanup.'],
                         risks: [
                           'Stale validation diagnostics or overlapping user edits.',
                         ],
                         unknowns: [],
-                        findings: failures.map(
-                          (text: string, index: number) => ({
-                            id: `VF-${index + 1}`,
-                            text,
-                            files: Array.from(pendingGateFiles),
-                            snapshotFingerprint: buildGateFingerprint(
-                              Array.from(pendingGateFiles),
-                              validationSummary,
-                            ),
-                          }),
-                        ),
+                        findings: diagnosticFindings.map(({ id, text, file }) => ({
+                          id, text, files: [file], snapshotFingerprint: reviewSnapshotFingerprint,
+                        })),
                         permissions: {
                           readablePaths: repairEditorReadablePaths(
                             [
@@ -6018,12 +6109,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             ],
                             failures,
                           ),
-                          writablePaths: Array.from(
-                            new Set([
-                              ...pendingGateFiles,
-                              ...parsed.map((p: { file: string }) => p.file),
-                            ]),
-                          ),
+                          writablePaths: normalizeGateFileList(parsed.map((failure) => failure.file)),
                           allowedTools: [
                             'read_files',
                             'read_outline',
@@ -6053,87 +6139,62 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   ],
                 },
               } as any
-              const validationFindingIds = failures.map(
-                (_text: string, index: number) => `VF-${index + 1}`,
+              const validationRepairReceipt = extractAgentReceipt((repair as any)?.toolResult ?? repair, 'repair-editor')
+              const repairChangedFiles = recordWriterMutations(validationRepairReceipt, { fromRepair: true })
+              const addressesDiagnostic = diagnosticFindings.some(({ id, file }) =>
+                repairChangedFiles.includes(file) && validationRepairReceipt?.findingsAddressed.includes(id),
               )
-              const validationRepairReceipt = extractAgentReceipt(
-                (repair as any)?.toolResult ?? repair,
-              )
-              const validationRepairHasProgress =
-                !!validationRepairReceipt &&
-                validationRepairReceipt.changedFiles.some(
-                  (file: { path: string }) =>
-                    typeof file.path === 'string' &&
-                    file.path.trim().length > 0,
-                )
-              // M1-T4c (fail closed): byte progress alone must not satisfy
-              // the gate — the receipt must report at least one validation
-              // failure id (same intersection rule as the reviewer repair
-              // path).
-              const validationRepairAddressesFinding =
-                validationFindingIds.length === 0 ||
-                (!!validationRepairReceipt &&
-                  validationRepairReceipt.findingsAddressed.some((id: string) =>
-                    validationFindingIds.includes(id),
-                  ))
-              if (
-                !validationRepairReceipt ||
-                !validationRepairAddressesFinding ||
-                (!validationRepairHasProgress &&
-                  (validationRepairReceipt.status !== 'completed' ||
-                    validationFindingIds.some(
-                      (id: string) =>
-                        !validationRepairReceipt.findingsAddressed.includes(id),
-                    )))
-              ) {
+              if (!addressesDiagnostic) {
                 activeWorkState.currentPhase = 'blocked'
-                activeWorkState.nextRequiredAction =
-                  'Repair-editor did not return a completed receipt addressing every validation failure.'
-                activeWorkState.latestWorkSummary =
-                  'Validation repair receipt was incomplete or missing.'
+                activeWorkState.nextRequiredAction = 'Obtain a confirmed mutation on a diagnosed path before rerunning validation.'
+                activeWorkState.latestWorkSummary = 'Validation repair did not return a correlated mutation for an addressed diagnostic.'
                 markActiveWorkStateChanged()
                 break
               }
-              const repairGitStatus = yield {
-                toolName: 'git_status',
-                input: {},
-              } as any
-              const repairChangedFiles = extractGitStatusFiles(
-                (repairGitStatus as any)?.toolResult,
-              ).filter(
-                (file: string) =>
-                  !initialGitStatusFiles.includes(file) &&
-                  !gatePassedFiles.has(file),
-              )
-              if (repairChangedFiles.length > 0) {
-                recordChangedFiles(repairChangedFiles, { fromRepair: true })
-                activeWorkState.latestWorkSummary = `Repair editor (round ${repairRoundLabel}) fixed: ${repairChangedFiles.join(', ')}`
-                markActiveWorkStateChanged()
-              }
+              const repairGitStatus = yield { toolName: 'git_status', input: {} } as any
+              // Git only supplies the current scope and comparison basis; a
+              // pre-dirty diagnostic enters the gate because its repair really
+              // committed, never because it appeared in a status listing.
+              const repairDirtyFiles = extractGitStatusFiles((repairGitStatus as any)?.toolResult)
+              const recheckedFiles = normalizeGateFileList([...deriveGateScopeFiles(repairDirtyFiles), ...pendingGateFiles])
+              const repairedGateId = buildGateFingerprint(recheckedFiles, '')
+              activeWorkState.latestWorkSummary = `Repair editor (round ${repairRoundLabel}) changed: ${repairChangedFiles.join(', ')}`
+              markActiveWorkStateChanged()
               const reVerify = yield {
                 toolName: 'run_file_change_hooks',
-                input: { files: Array.from(pendingGateFiles) },
+                input: { files: recheckedFiles },
               } as any
-              const reFailures = collectHookFailures(
-                (reVerify as any) && (reVerify as any).toolResult,
-              )
-              if (reFailures.length === 0) {
-                validationSummary = summarizeHookResults(
-                  (reVerify as any) && (reVerify as any).toolResult,
-                )
-                activeWorkState.lastValidationSummary = validationSummary
+              const rechecked = inspectHookEvidence((reVerify as any)?.toolResult)
+              const reFailures = rechecked.failures
+              if (reFailures.length === 0 && rechecked.status === 'passed') {
+                if (buildGateFingerprint(recheckedFiles, '') !== repairedGateId) {
+                  if (!requestStableValidationSnapshot('A repair recheck changed the repaired snapshot.')) {
+                    yield hookDriftBlockedMessage() as any
+                    break
+                  }
+                  continue
+                }
+                rememberGateValidation(recheckedFiles, repairedGateId, rechecked)
+                continueGateWithoutInference = true
                 activeWorkState.currentPhase = 'awaiting_review'
                 activeWorkState.nextRequiredAction = ''
                 markActiveWorkStateChanged()
                 emitGateTelemetry({
                   currentPhase: 'awaiting_review',
                   pendingFileCount: pendingGateFiles.size,
-                  pendingFiles: Array.from(pendingGateFiles),
+                  pendingFiles: recheckedFiles,
                   validationStatus: 'passed',
                   repairRound: repairRound + 1,
                   reuseReason: 'repair-succeeded',
                 })
                 continue
+              } else if (reFailures.length === 0) {
+                activeWorkState.currentPhase = 'blocked'
+                activeWorkState.latestWorkSummary = rechecked.summary
+                activeWorkState.nextRequiredAction = 'Obtain a confirmed validation result for the repaired snapshot.'
+                activeWorkState.lastReviewerGateSkipReason = 'repair-validation-unconfirmed'
+                markActiveWorkStateChanged()
+                break
               } else {
                 activeWorkState.nextRequiredAction =
                   'Fix the remaining validation hook failures before doing anything else.'
@@ -6179,6 +6240,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               // infrastructure; otherwise block. No budget-only escalation.
               if (!hasParseableFailures && hasInfrastructureFailures) {
                 validationSummary = `REDUCED_ASSURANCE: Validation infrastructure could not produce source diagnostics: ${failures.join(' | ')}`
+                validationCheckStatus = 'unavailable'
                 activeWorkState.validationInfrastructureBypassFingerprint =
                   reviewSnapshotFingerprint
                 activeWorkState.lastValidationSummary = validationSummary
@@ -6241,6 +6303,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             }
           }
         } else if (validationInfrastructureBypassed) {
+          validationCheckStatus = 'unavailable'
           validationSummary =
             activeWorkState.lastValidationSummary ||
             'REDUCED_ASSURANCE: Validation infrastructure was unavailable for this snapshot.'
@@ -6260,17 +6323,48 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           postValidationScopeFiles = deriveGateScopeFiles(
             extractGitStatusFiles((postValidationGitStatus as any)?.toolResult),
           )
-          if (
-            !gateFileSetsEqual(dirtyGateScopeFiles, postValidationScopeFiles)
-          ) {
-            activeWorkState.currentPhase = 'awaiting_validation'
-            activeWorkState.latestWorkSummary =
-              'The task-related dirty scope changed during validation; validation and review were reopened.'
-            activeWorkState.nextRequiredAction =
-              'Re-run validation and review against the current dirty scope.'
-            markActiveWorkStateChanged()
+          const dirtyMembershipChanged = !gateFileSetsEqual(dirtyGateScopeFiles, postValidationScopeFiles)
+          const hooksChangedBytes = validationHooksRan &&
+            preValidationScopeFingerprint !== buildGateFingerprint(gateScopeFiles, '')
+          if (dirtyMembershipChanged || hooksChangedBytes) {
+            const cause = dirtyMembershipChanged
+              ? 'The task-related dirty scope changed during validation.'
+              : 'Validation changed the scoped postimage; required risk reviews were reopened.'
+            // A green check on the old image is not evidence that the tests
+            // ran on what a later formatter or generator left behind.
+            if (!requestStableValidationSnapshot(cause)) {
+              yield hookDriftBlockedMessage() as any
+              break
+            }
             continue
           }
+          // A formatter or generator can change bytes without changing dirty
+          // membership. Earlier security/specialist credits must not survive
+          // the new snapshot just because the final code reviewer sees it.
+          const riskMarkers = [
+            activeWorkState.securityReviewFileMarkers ?? {},
+            ...Object.values(activeWorkState.specialistReviewFileMarkers ?? {}),
+          ]
+          const riskReviewDrifted = validationHooksRan && gateScopeFiles.some((file) => {
+            const priorMarkers = riskMarkers.map((markers) => markers[file]).filter(Boolean)
+            if (priorMarkers.length === 0) return false
+            const current = readGateFileContentMarker(file)
+            return priorMarkers.some((marker) => marker !== current)
+          })
+          const specialistWaiverDrifted = turnSpecialistWaiver !== undefined &&
+            turnSpecialistWaiver.fingerprint !== reviewChallengeFingerprint(currentPendingGateFiles)
+          if (riskReviewDrifted || specialistWaiverDrifted) {
+            if (specialistWaiverDrifted) turnSpecialistWaiver = undefined
+            activeWorkState.currentPhase = 'awaiting_review'
+            activeWorkState.latestWorkSummary = 'Validation changed reviewed bytes; required risk reviews were reopened.'
+            activeWorkState.nextRequiredAction = 'Refresh the affected security and specialist reviews before final review.'
+            markActiveWorkStateChanged()
+            // The next iteration may reuse the stable validation observation
+            // but the affected risk reviewers must refresh their own evidence.
+            continueGateWithoutInference = true
+            continue
+          }
+          hookDriftRefreshes = 0
           reviewableGateScopeFiles = selectReviewableGateFiles(gateScopeFiles, impactReviewableFiles)
           reviewSnapshotDetails = buildGateSnapshotDetails(
             reviewableGateScopeFiles,
@@ -6289,11 +6383,13 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           )
         }
 
+        let joinedReviewForCredit: unknown
         let reviewerFinalizationVerdict: 'LOOKS_GOOD' | '' =
           reviewerProtocolBypassAuthorized ? 'LOOKS_GOOD' : ''
+        let finalReviewerWaiverReason = ''
         if (reviewerProtocolBypassAuthorized) {
-          activeWorkState.reviewerGateBypassReason =
-            'User authorized bypass after repeated reviewer protocol attestation failures.'
+          finalReviewerWaiverReason = 'User authorized bypass after repeated reviewer protocol attestation failures.'
+          activeWorkState.reviewerGateBypassReason = finalReviewerWaiverReason
           activeWorkState.reviewerGateBypassRecord = {
             reason: activeWorkState.reviewerGateBypassReason,
             authorizedAt: new Date().toISOString(),
@@ -6324,6 +6420,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           (receipt) =>
             receipt.reviewer === requiredReviewerAgentType &&
             receipt.verdict === 'LOOKS_GOOD' &&
+            (gateWorkspace === undefined || receipt.readEvidence === 'native-v1') &&
             receipt.gateId === expectedReceiptGateId &&
             receipt.reviewedFileCount === reviewableGateScopeFiles.length &&
             gateFileSetsEqual(receipt.reviewedFiles, reviewableGateScopeFiles),
@@ -6477,7 +6574,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         currentFingerprint: reviewSnapshotFingerprint,
                       },
                     ),
-                    'Read large files via read_files windows (bounded block reads) instead of whole-file reads so your accumulated read context stays bounded; still attest to every pending file in reviewedFiles.',
+                    'Read large files via read_files windows (bounded block reads), paging through the whole file. Read every pending path with native read_files and cover all bytes. For a deletion, attempt one read of that exact path. A quoted hash, outline, or name does not substitute for the native read.',
                     '',
                     'Return the required structured review object. Echo snapshotFingerprint exactly, list every pending changed file in reviewedFiles (including tests), evaluate all review dimensions, and map every user requirement to evidence. Changed tests are first-class review targets and may also be cited as coverage evidence. Use coverage: missing only when no covering test exists in the changed files or elsewhere in the repo.',
                   ].join('\n'),
@@ -6489,18 +6586,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             (review as any) && (review as any).toolResult
           const reviewerCrashedBeforeAttestation =
             detectReviewerCrash(reviewerToolResult)
-          let attestationIssues = reviewerCrashedBeforeAttestation
-            ? []
-            : collectReviewerAttestationIssues(
-                reviewerToolResult,
-                reviewSnapshotFingerprint,
-                reviewableGateScopeFiles,
-                reviewDeletedFiles,
-                {
-                  requireFullEvidence:
-                    requiredReviewerAgentType === reviewerAgentType,
-                },
-              )
+          const attestationForJoinedReview = (output: unknown): string[] => [
+            ...collectReviewerAttestationIssues(
+              output, reviewSnapshotFingerprint, reviewableGateScopeFiles, reviewDeletedFiles,
+              { requireFullEvidence: requiredReviewerAgentType === reviewerAgentType },
+            ),
+            ...collectJoinedReviewReadIssues(output, requiredReviewerAgentType, reviewSnapshotDetails, reviewableGateScopeFiles),
+          ]
+          let attestationIssues = reviewerCrashedBeforeAttestation ? [] : attestationForJoinedReview(reviewerToolResult)
           if (
             attestationIssues.length > 0 &&
             (activeWorkState.reviewerProtocolRetryCount ?? 0) < 1
@@ -6545,16 +6638,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             } as any
             reviewerToolResult =
               (retryReview as any) && (retryReview as any).toolResult
-            attestationIssues = collectReviewerAttestationIssues(
-              reviewerToolResult,
-              reviewSnapshotFingerprint,
-              reviewableGateScopeFiles,
-              reviewDeletedFiles,
-              {
-                requireFullEvidence:
-                  requiredReviewerAgentType === reviewerAgentType,
-              },
-            )
+            attestationIssues = attestationForJoinedReview(reviewerToolResult)
           }
           if (attestationIssues.length > 0) {
             activeWorkState.openReviewerBlockers = [
@@ -6633,162 +6717,23 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const collectedBlockers = rawCollectedBlockers.filter(
             (blocker: string) => !parentOwnedRequirementBlockers.has(blocker),
           )
-          // Stale-finding suppression: filter out any blocker whose text
-          // matches a previously-condoned finding text (a finding the
-          // repair-editor already reported as addressed in a prior round).
-          // The reviewer re-derives findings from scratch and may return the
-          // same NON_BLOCKING architectural commentary; without this filter
-          // the loop never converges. Condoned texts are cleared on gate pass.
-          // T1.3/T1.5: reviewer-supplied finding records, collected ONCE for
-          // the whole round. The condone filter below needs them to key on the
-          // reviewer's stable finding id, and the record builds further down
-          // reuse the same list so a re-raised finding keeps its reviewer id
-          // instead of being re-minted as a content-hash `RF-...` id.
+          // A repair claim may stop a stalled loop, never override a fresh reviewer.
           const reviewerFindingRecords =
             collectReviewerFindingRecords(reviewerToolResult)
-          // T1.5: (verdict class, identity) keys are authoritative. The legacy
-          // text list is consulted ONLY while no keys exist (state serialized
-          // before this field), because a legacy entry carries no class and
-          // trusting it alongside keys would restore the escalation swallow.
-          const condonedKeys: Set<string> = new Set<string>(
-            activeWorkState.condonedFindingKeys ?? [],
+          const condonedKeys = new Set(activeWorkState.condonedFindingKeys ?? [])
+          const hardBlockers = new Set(
+            rawHardBlockers.filter((blocker) => !parentOwnedRequirementBlockers.has(blocker)),
           )
-          const condonedTexts: Set<string> = new Set<string>(
-            activeWorkState.condonedFindingTexts ?? [],
-          )
-          // Gate-derived hard rules (coverage missing, failed dimension, in-scope
-          // requirement missing/uncertain) are NOT condonable: they are derived by the
-          // gate from the reviewer's structured fields, not reviewer prose a repair
-          // round can "address". Letting the condone filter suppress them empties the
-          // blocker list and reaches the condoned-pass branch below, which sets the
-          // verdict directly and so bypasses getReviewerFinalizationVerdict — the only
-          // enforcement of coverage: 'missing' and in-scope requirement gaps.
-          // Parent-owned requirement gaps are filtered out the same way they are for
-          // collectedBlockers, so a process-only gap never becomes permanent.
-          const hardBlockers: Set<string> = new Set<string>(
-            rawHardBlockers.filter(
-              (blocker: string) => !parentOwnedRequirementBlockers.has(blocker),
+          const blockers = collectedBlockers
+          const repeatedAfterRepair = blockers.length > 0 && blockers.every(
+            (blocker) => !hardBlockers.has(blocker) && condonedKeyMatches(
+              condonedKeys,
+              reviewerVerdictClass(blocker),
+              stripReviewerVerdictPrefix(blocker),
+              correlateReviewerFindingRecord(blocker, reviewerFindingRecords)?.id,
+              requiredReviewerAgentType,
             ),
           )
-          const blockers: string[] = collectedBlockers.filter(
-            (blocker: string) => {
-              // Hard rules are exempt from condoning. The strings are
-              // byte-identical across the two collectors, so exact membership
-              // works with no prefix parsing.
-              if (hardBlockers.has(blocker)) return true
-              const verdictClass = reviewerVerdictClass(blocker)
-              // Strip the NON_BLOCKING/BLOCKING prefix for text comparison since
-              // the condoned text is the raw finding text without the prefix.
-              const rawText = stripReviewerVerdictPrefix(blocker)
-              if (condonedKeys.size > 0) {
-                return !condonedKeyMatches(
-                  condonedKeys,
-                  verdictClass,
-                  rawText,
-                  correlateReviewerFindingRecord(
-                    blocker,
-                    reviewerFindingRecords,
-                  )?.id,
-                  // Q4-2: match against THIS reviewer family's condone
-                  // records only.
-                  requiredReviewerAgentType,
-                )
-              }
-              return !legacyCondonedTextMatches(condonedTexts, blocker)
-            },
-          )
-          // Record any newly-condoned texts (collected but filtered out) so
-          // they persist across rounds and in the pinned state display.
-          if (blockers.length < collectedBlockers.length) {
-            const suppressed: string[] = collectedBlockers.filter(
-              (b: string) => !blockers.includes(b),
-            )
-            const newlyCondoned: string[] = suppressed.map((b: string) =>
-              stripReviewerVerdictPrefix(b),
-            )
-            activeWorkState.condonedFindingTexts = boundCondonedEntries([
-              ...(activeWorkState.condonedFindingTexts ?? []),
-              ...newlyCondoned,
-            ])
-            // Mirror the same suppressions into the class-keyed list so a
-            // suppression recorded on this path cannot later be re-read as
-            // class-agnostic.
-            activeWorkState.condonedFindingKeys = boundCondonedEntries([
-              ...(activeWorkState.condonedFindingKeys ?? []),
-              ...suppressed.flatMap((b: string) =>
-                condonedFindingKeysFor(
-                  reviewerVerdictClass(b),
-                  stripReviewerVerdictPrefix(b),
-                  correlateReviewerFindingRecord(b, reviewerFindingRecords)?.id,
-                  // Q4-2: record under THIS reviewer family's namespace.
-                  requiredReviewerAgentType,
-                ),
-              ),
-            ])
-            markActiveWorkStateChanged()
-          }
-          // Condoned pass: the condoned filter suppressed every collected
-          // blocker, so the reviewer only re-returned findings a prior repair
-          // round already reported as addressed. Credit the review as
-          // LOOKS_GOOD and skip the repair-editor spawn entirely so the
-          // reviewer -> repair -> re-review loop converges. The existing
-          // finalization branch below still fires on this verdict.
-          if (collectedBlockers.length > 0 && blockers.length === 0) {
-            // The filter above exempts hard rules, so an empty surviving set means no
-            // hard rule fired. Re-assert it here from the receipt's own hard-rule set
-            // so a future filter change cannot silently restore the bypass: the
-            // condone path may suppress blockers but must never be verdict authority
-            // over coverage/requirement rules. When the receipt produced a hard rule
-            // it stays in `blockers` and drives the normal repair path, so nothing is
-            // credited and openReviewerBlockers is not cleared.
-            const receiptHasHardRule = hardBlockers.size > 0
-            if (!receiptHasHardRule) {
-              reviewerFinalizationVerdict = 'LOOKS_GOOD'
-              recordSuccessfulReviewReceipt(
-                reviewerToolResult,
-                requiredReviewerAgentType,
-                reviewSnapshotFingerprint,
-              )
-              // Clear the now-condoned blocker strings so the pinned state and
-              // finalization no longer surface them as open. mergeReviewerFindings
-              // is not invoked on this path (no surviving blockers), so without
-              // this the first review's blocker strings would persist and the
-              // gate would look like it still has open feedback even though the
-              // findings were condoned. Keyed on (verdict class, identity) like
-              // the condone filter above — NOT stripped text alone: this list
-              // retains other families' blockers (mergeReviewerFindings keeps
-              // them), so a text-only match could drop a security-reviewer
-              // `BLOCKING: <same text>` blocker that was never condoned. The
-              // sets are rebuilt here because the suppression recording above
-              // just appended to both lists. Legacy text fallback only while no
-              // keys exist, exactly as above.
-              const cleanupCondonedKeys: Set<string> = new Set<string>(
-                activeWorkState.condonedFindingKeys ?? [],
-              )
-              const cleanupCondonedTexts: Set<string> = new Set<string>(
-                activeWorkState.condonedFindingTexts ?? [],
-              )
-              activeWorkState.openReviewerBlockers = (
-                activeWorkState.openReviewerBlockers ?? []
-              ).filter((blocker: string) => {
-                if (cleanupCondonedKeys.size > 0) {
-                  return !condonedKeyMatches(
-                    cleanupCondonedKeys,
-                    reviewerVerdictClass(blocker),
-                    stripReviewerVerdictPrefix(blocker),
-                    correlateReviewerFindingRecord(
-                      blocker,
-                      reviewerFindingRecords,
-                    )?.id,
-                    // Q4-2: family-scoped cleanup, mirroring the filter.
-                    requiredReviewerAgentType,
-                  )
-                }
-                return !legacyCondonedTextMatches(cleanupCondonedTexts, blocker)
-              })
-              markActiveWorkStateChanged()
-            }
-          }
           if (blockers.length > 0) {
             // Coverage-style findings (a missing/uncertain test-coverage gap)
             // are not code-diagnostic repairs: repair-editor cannot author the
@@ -6970,6 +6915,33 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               codeReviewerFindingRecords,
               blockers,
             )
+            if (repeatedAfterRepair) {
+              const reason = 'reviewer-findings-persist-after-repair'
+              const summary = 'The independent reviewer raised the same findings after repair; they are still open.'
+              activeWorkState.currentPhase = 'blocked'
+              activeWorkState.lastReviewerGateSkipReason = reason
+              activeWorkState.latestWorkSummary = summary
+              activeWorkState.nextRequiredAction = 'Address the unresolved findings before requesting a fresh review.'
+              mutableAgentState.canSuggestFollowups = false
+              finalResponseGateOpen = false
+              markActiveWorkStateChanged()
+              emitGateTelemetry({
+                currentPhase: 'blocked', reviewerStatus: 'failed',
+                pendingFileCount: pendingGateFiles.size, skipReason: reason,
+              })
+              yield {
+                toolName: 'add_message',
+                input: {
+                  role: 'user',
+                  content: [summary, ...blockers, formatGateStateBlock(
+                    'reviewer', 'failed', summary,
+                    undefined, undefined, undefined, [requiredReviewerAgentType], reason,
+                  )].join('\n'),
+                },
+                includeToolCall: false,
+              } as any
+              break
+            }
             activeWorkState.nextRequiredAction =
               'Resolve the reviewer feedback below before any unrelated work, final response, or another review.'
             activeWorkState.currentPhase = 'blocked'
@@ -7043,7 +7015,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           taskId: reviewerRepairSessionId,
                           role: 'test-writer',
                           objective:
-                            'Author or extend tests that assert the changed behavior so the reviewer test-coverage dimension is satisfied. For each finding, add or extend a case in the relevant *.test.* file exercising the behavior-changing logic in the gate changed files. Do not modify production source unless strictly required to make a test observable.',
+                            'Author or extend tests that assert the changed behavior so the reviewer test-coverage dimension is satisfied. For each finding, add or extend a case in the relevant *.test.* file exercising the behavior-changing logic in the gate changed files. Do not modify production source; report any needed source change for the parent to delegate separately.',
                           requirements:
                             activeWorkState.openReviewerFindings.map(
                               ({ id, text }) => ({ id, text, required: true }),
@@ -7111,23 +7083,13 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                                   finding.text ?? '',
                               ),
                             ),
-                            writablePaths: Array.from(
-                              new Set([
-                                ...pendingGateFiles,
-                                ...activeWorkState.openReviewerFindings.flatMap(
-                                  (finding: { files?: string[] }) =>
-                                    finding.files ?? [],
-                                ),
-                              ]),
-                            ),
-                            allowedTools: [
-                              'read_files',
-                              'read_outline',
-                              'read_subtree',
-                              'write_file',
-                              'str_replace',
-                              'set_output',
-                            ],
+                            writablePaths: coverageWriterScopePaths([
+                              ...pendingGateFiles,
+                              ...activeWorkState.openReviewerFindings.flatMap(
+                                (finding: { files?: string[] }) => finding.files ?? [],
+                              ),
+                            ]),
+                            allowedTools: writerHandoffTools('test-writer'),
                           },
                           workspaceRevision:
                             mutableAgentState.workspaceState?.revision,
@@ -7138,7 +7100,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             'Writer receipt reports changed test files covering the findings.',
                           ],
                           constraints: [
-                            'Keep every edit within the pending gate file set.',
+                            'Keep edits in the scoped test paths; do not change production source.',
                           ],
                         },
                         prompt: [
@@ -7279,9 +7241,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               markActiveWorkStateChanged()
               break
             }
-            const reviewerRepairReceipt = extractAgentReceipt(
-              (reviewerRepairResult as any)?.toolResult ?? reviewerRepairResult,
-            )
+            const reviewerRepairToolResult = (reviewerRepairResult as any)?.toolResult ?? reviewerRepairResult
+            const reviewerRepairReceipt = extractAgentReceipt(reviewerRepairToolResult)
+            const repairedFiles = recordWriterMutations(reviewerRepairReceipt, { fromRepair: true })
+            const coverageWriterProgress = allCoverageFindings &&
+              reviewerRepairReceipt?.status === 'completed' &&
+              extractWriterOutcome(reviewerRepairToolResult)?.completionKind === 'changed' && repairedFiles.length > 0
+            // Coverage findings often cite source, while a scoped writer may
+            // only edit tests. The exact new test enters the same gate; read
+            // and validation evidence, not a repair claim, clear the finding.
             // Q4-3 (gate-robustness fix): scope the open-id set to the
             // OWNING family (requiredReviewerAgentType) so another family's
             // open finding id can neither satisfy this repair-progress check
@@ -7295,24 +7263,22 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 )
                 .map((finding) => finding.id),
             )
-            const reviewerRepairHasProgress =
-              !!reviewerRepairReceipt &&
-              reviewerRepairReceipt.changedFiles.some(
-                (file: { path: string }) =>
-                  typeof file.path === 'string' && file.path.trim().length > 0,
-              )
+            const reviewerRepairHasProgress = allCoverageFindings
+              ? coverageWriterProgress
+              : repairedFiles.length > 0
             // M1-T4c (fail closed): when open finding IDs exist, byte progress
             // alone must not satisfy the gate — the receipt must report at
             // least one open finding id, so an unrelated edit (or a repeat of
             // an already-applied fix) cannot clear the round with zero
             // findings addressed. With no structured open findings the
             // progress path is unchanged.
-            const reviewerRepairAddressesOpenFinding =
-              openFindingIds.size === 0 ||
-              (!!reviewerRepairReceipt &&
-                reviewerRepairReceipt.findingsAddressed.some((id: string) =>
-                  openFindingIds.has(id),
-                ))
+            const reviewerRepairAddressesOpenFinding = allCoverageFindings
+              ? coverageWriterProgress
+              : openFindingIds.size === 0 ||
+                (!!reviewerRepairReceipt &&
+                  reviewerRepairReceipt.findingsAddressed.some((id: string) =>
+                    openFindingIds.has(id),
+                  ))
             if (
               !reviewerRepairReceipt ||
               !reviewerRepairAddressesOpenFinding ||
@@ -7395,12 +7361,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               toolName: 'git_status',
               input: {},
             } as any
-            const reviewerRepairFiles = extractGitStatusFiles(
-              (reviewerRepairStatus as any)?.toolResult,
-            ).filter((file: string) => pendingGateFiles.has(file))
-            if (reviewerRepairFiles.length > 0) {
-              recordChangedFiles(reviewerRepairFiles, { fromRepair: true })
-            }
+            extractGitStatusFiles((reviewerRepairStatus as any)?.toolResult)
             const repairedSnapshotFingerprint = hashGateSnapshotDetails(
               buildGateSnapshotDetails(
                 Array.from(pendingGateFiles),
@@ -7461,13 +7422,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               break
             }
             seenReviewerRepairFingerprints.add(repairedSnapshotFingerprint)
+            const recheckedFiles = Array.from(pendingGateFiles)
+            const recheckBasis = buildGateFingerprint(recheckedFiles, '')
             const reVerify = yield {
               toolName: 'run_file_change_hooks',
-              input: { files: Array.from(pendingGateFiles) },
+              input: { files: recheckedFiles },
             } as any
-            const reFailures = collectHookFailures(
-              (reVerify as any) && (reVerify as any).toolResult,
-            )
+            const rechecked = inspectHookEvidence((reVerify as any)?.toolResult)
+            const reFailures = rechecked.failures
             if (reFailures.length === 0) {
               // Same no-drift rule: only seed the owed family when nothing is
               // owed yet, and do it through the mutator. Q4-1: seed EVERY
@@ -7486,19 +7448,25 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   addOwedReviewer(family)
                 }
               }
-              validationSummary = summarizeHookResults(
-                (reVerify as any) && (reVerify as any).toolResult,
-              )
-              activeWorkState.lastValidationSummary = validationSummary
+              if (rechecked.hooksRan && buildGateFingerprint(recheckedFiles, '') !== recheckBasis) {
+                if (!requestStableValidationSnapshot('A reviewer repair recheck changed the scoped postimage.')) {
+                  yield hookDriftBlockedMessage() as any
+                  break
+                }
+                continue
+              }
+              rememberGateValidation(recheckedFiles, recheckBasis, rechecked)
               activeWorkState.currentPhase = 'awaiting_review'
               activeWorkState.nextRequiredAction = ''
-              activeWorkState.latestWorkSummary = `${repairAgentLabel} addressed reviewer findings; validation re-ran inline and a fresh reviewer pass is required.`
+              activeWorkState.latestWorkSummary = rechecked.status === 'passed'
+                ? `${repairAgentLabel} addressed reviewer findings; validation re-ran inline and a fresh reviewer pass is required.`
+                : `${repairAgentLabel} addressed reviewer findings; validation was not confirmed and a fresh reviewer pass is required.`
               markActiveWorkStateChanged()
               emitGateTelemetry({
                 currentPhase: 'awaiting_review',
                 pendingFileCount: pendingGateFiles.size,
-                pendingFiles: Array.from(pendingGateFiles),
-                validationStatus: 'passed',
+                pendingFiles: recheckedFiles,
+                validationStatus: rechecked.status === 'passed' ? 'passed' : 'skipped',
                 reuseReason: 'reviewer-repair-succeeded',
               })
               continue
@@ -7569,22 +7537,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             reviewSnapshotFingerprint,
             reviewableGateScopeFiles,
           )
-          // Keep the verdict already set by the condoned pass above;
-          // otherwise derive it from the reviewer output as before.
-          if (!reviewerFinalizationVerdict) {
-            reviewerFinalizationVerdict = getReviewerFinalizationVerdict(
-              derivedReviewerToolResult,
-            )
-          }
+          reviewerFinalizationVerdict = getReviewerFinalizationVerdict(
+            derivedReviewerToolResult,
+          )
           if (reviewerFinalizationVerdict) {
             setGateProgress(
               `gate: reviewer verdict ${reviewerFinalizationVerdict}; finalizing`,
             )
-            recordSuccessfulReviewReceipt(
-              derivedReviewerToolResult,
-              requiredReviewerAgentType,
-              reviewSnapshotFingerprint,
-            )
+            joinedReviewForCredit = derivedReviewerToolResult
           }
           if (!reviewerFinalizationVerdict) {
             // Distinguish a reviewer CRASH (agent itself errored / produced no
@@ -7609,7 +7569,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   reviewSnapshotFingerprint,
                 )
               if (bypassAuthorized) {
-                activeWorkState.reviewerGateBypassReason = `User authorized bypass after ${activeWorkState.reviewerCrashCount} reviewer crashes: ${reviewerCrash}`
+                finalReviewerWaiverReason = `User authorized bypass after ${activeWorkState.reviewerCrashCount} reviewer crashes: ${reviewerCrash}`
+                activeWorkState.reviewerGateBypassReason = finalReviewerWaiverReason
                 activeWorkState.reviewerGateBypassRecord = {
                   reason: activeWorkState.reviewerGateBypassReason,
                   authorizedAt: new Date().toISOString(),
@@ -7628,8 +7589,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   currentPhase: 'awaiting_review',
                   pendingFileCount: pendingGateFiles.size,
                   pendingFiles: Array.from(pendingGateFiles),
-                  reviewerStatus: 'skipped',
-                  validationStatus: 'passed',
+                  reviewerStatus: 'waived',
+                  validationStatus: validationCheckStatus === 'passed' ? 'passed' : 'skipped',
                   skipReason: 'user-authorized-reviewer-crash-bypass',
                 })
               } else {
@@ -7735,7 +7696,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   reviewSnapshotFingerprint,
                 )
               if (noVerdictBypassAuthorized) {
-                activeWorkState.reviewerGateBypassReason = `User authorized bypass after ${activeWorkState.reviewerNoVerdictCount} reviewer no-verdict (structured-output) violations.`
+                finalReviewerWaiverReason = `User authorized bypass after ${activeWorkState.reviewerNoVerdictCount} reviewer no-verdict (structured-output) violations.`
+                activeWorkState.reviewerGateBypassReason = finalReviewerWaiverReason
                 activeWorkState.reviewerGateBypassRecord = {
                   reason: activeWorkState.reviewerGateBypassReason,
                   authorizedAt: new Date().toISOString(),
@@ -7757,8 +7719,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   currentPhase: 'awaiting_review',
                   pendingFileCount: pendingGateFiles.size,
                   pendingFiles: Array.from(pendingGateFiles),
-                  reviewerStatus: 'skipped',
-                  validationStatus: 'passed',
+                  reviewerStatus: 'waived',
+                  validationStatus: validationCheckStatus === 'passed' ? 'passed' : 'skipped',
                   skipReason: 'user-authorized-reviewer-no-verdict-bypass',
                 })
                 // No break/continue: fall through to shared finalization,
@@ -7896,7 +7858,17 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               markActiveWorkStateChanged()
               continue
             }
+            if (joinedReviewForCredit !== undefined) {
+              recordSuccessfulReviewReceipt(
+                joinedReviewForCredit, requiredReviewerAgentType,
+                reviewSnapshotFingerprint, gateWorkspace ? 'native-v1' : undefined,
+              )
+            }
           }
+          const matchingSpecialistWaiver = turnSpecialistWaiver && turnSpecialistWaiver.fingerprint === reviewChallengeFingerprint(passedPendingFiles)
+            ? turnSpecialistWaiver : undefined
+          const waiverReason = finalReviewerWaiverReason || matchingSpecialistWaiver?.reason || ''
+          const reviewerWasWaived = waiverReason.length > 0
           let activeWorkStateChanged = false
           // The live gate-issued plan-task receipt named in the gate-pass
           // message below. Assigned only when the FRESH mint site further down
@@ -7930,13 +7902,22 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             activeWorkState.pendingGateFiles = []
             activeWorkState.latestWorkSummary = ''
             editsHappened = false
-            creditGatePassedFiles(gateScopeFiles)
+            if (reviewerWasWaived) {
+              // Let this turn finish without reusable gate credit. The commit
+              // guard still sees these paths as unvalidated.
+              for (const file of gateScopeFiles) {
+                const marker = readGateFileContentMarker(file)
+                if (!marker.startsWith('unreadable:')) turnWaivedFileMarkers.set(file, marker)
+              }
+              turnSpecialistWaiver = undefined
+            } else {
+              creditGatePassedFiles(gateScopeFiles)
+            }
             activeWorkState.gatePassedFiles = Array.from(gatePassedFiles)
-            activeWorkState.gatePassedPendingFiles = passedPendingFiles
-            activeWorkState.gatePassedReviewerVerdict =
-              reviewerFinalizationVerdict
-            activeWorkState.gatePassedValidationSummary = validationSummary
-            activeWorkState.gatePassedFingerprint = buildGateFingerprint(
+            activeWorkState.gatePassedPendingFiles = reviewerWasWaived ? [] : passedPendingFiles
+            activeWorkState.gatePassedReviewerVerdict = reviewerWasWaived || reviewableGateScopeFiles.length === 0 ? '' : reviewerFinalizationVerdict
+            activeWorkState.gatePassedValidationSummary = reviewerWasWaived ? '' : validationSummary
+            activeWorkState.gatePassedFingerprint = reviewerWasWaived ? '' : buildGateFingerprint(
               passedPendingFiles,
               validationSummary,
             )
@@ -7979,6 +7960,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             activeWorkState.reviewerGateBypassReason = ''
             activeWorkState.testWriterGateDone = false
             activeWorkState.docWriterGateDone = false
+            activeWorkState.auxWriterRequests = undefined
+            activeWorkState.auxWriterRequestFingerprints = undefined
+            activeWorkState.auxWriterGroupProgress = undefined
             activeWorkState.auxGatesLastPendingFiles = []
             activeWorkStateChanged = true
           }
@@ -7996,10 +7980,31 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           gatePassedForCurrentEdits = passedPendingFiles.length > 0
           finalResponseGateOpen = true
           mutableAgentState.canSuggestFollowups = true
-          const validationHooksSkipped =
-            validationSummary === 'No configured file-change hooks ran.' ||
-            validationSummary ===
-              'Configured file-change hooks were skipped because none matched the changed files.'
+          const validationWasConfirmed = validationCheckStatus === 'passed'
+          const reviewWasConfirmed = !reviewerWasWaived && reviewableGateScopeFiles.length > 0 && reviewerFinalizationVerdict === 'LOOKS_GOOD'
+          const finalGateSkipReason = reviewerWasWaived ? 'reviewer-waived'
+            : !reviewWasConfirmed && passedPendingFiles.length > 0 ? 'review-not-applicable'
+            : !validationWasConfirmed ? `validation-${validationCheckStatus}` : undefined
+          const verificationFingerprint = buildGateFingerprint(gateScopeFiles, '')
+          if (mutableAgentState.runId && passedPendingFiles.length > 0 &&
+              isAttestableSnapshotFingerprint(verificationFingerprint)) {
+            const todos = activeWorkState.workflowTodoProgress
+            mutableAgentState.base2GateVerification = {
+              version: 1,
+              runId: mutableAgentState.runId,
+              snapshotFingerprint: verificationFingerprint,
+              validation: validationWasConfirmed
+                ? validationFromCurrentRun ? 'passed' : 'reused'
+                : validationCheckStatus === 'unavailable' ? 'unavailable' : 'skipped',
+              review: reviewerWasWaived ? 'waived' :
+                reviewableGateScopeFiles.length === 0 || !reviewerFinalizationVerdict ? 'skipped' :
+                reviewableSetAlreadyReviewed ? 'reused' : 'passed',
+              workRemaining: !!todos && todos.completedCount < todos.totalCount,
+            }
+          }
+          const validationDetail = validationWasConfirmed
+            ? validationHooksRan ? 'validation hooks ran' : 'confirmed validation evidence reused'
+            : validationSummary
           const passVerdict = reviewerFinalizationVerdict || 'LOOKS_GOOD'
           // Content verification immediately before the mint, so the ledger this
           // pass republishes (and the ID it prints) cannot carry a receipt whose
@@ -8036,9 +8041,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // A non-attestable fingerprint mints NOTHING for any kind: a stable
           // `unreadable:*` marker is an error string, not content evidence, so two
           // unrelated snapshots would compare equal under it.
-          const claimedPlanTaskId = activeWorkState.activePlanTaskId
+          const strictPlanReceipt = configuredExecutePlan && !reviewerWasWaived
+            ? mintCurrentPlanExecutionProof(gateScopeFiles)
+            : undefined
+          const claimedPlanTaskId = configuredExecutePlan
+            ? mutableAgentState.planExecutionClaim?.taskId ?? activeWorkState.activePlanTaskId
+            : activeWorkState.activePlanTaskId
+          if (reviewerWasWaived && claimedPlanTaskId) {
+            activeWorkState.planTaskGateReceipts = readPlanTaskGateReceipts(
+              activeWorkState.planTaskGateReceipts,
+            ).filter((receipt) => receipt.taskId !== claimedPlanTaskId)
+            markActiveWorkStateChanged()
+          }
           if (
-            typeof claimedPlanTaskId === 'string' &&
+            !reviewerWasWaived && !configuredExecutePlan && typeof claimedPlanTaskId === 'string' &&
             claimedPlanTaskId.length > 0
           ) {
             const receiptEvidence =
@@ -8108,7 +8124,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // because supersession changes the id and the model must always be able
           // to read the CURRENT one. Fully omitted with no claim or no live
           // receipt, so non-plan gate-pass content stays byte-identical.
-          const livePlanTaskReceipt =
+          const livePlanTaskReceipt = reviewerWasWaived || configuredExecutePlan ? undefined :
             mintedPlanTaskReceipt ??
             (typeof claimedPlanTaskId === 'string' &&
             claimedPlanTaskId.length > 0
@@ -8126,10 +8142,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     : 'Evidence: no file changes in this gate cycle. This receipt is superseded as soon as any further change is recorded.',
               ]
             : []
-          const passDetails =
-            passedPendingFiles.length > 0
-              ? `reviewer verdict ${passVerdict}; ${validationHooksSkipped ? validationSummary : 'validation hooks ran'}; pending files: ${passedPendingFiles.join(', ')}`
-              : `no edited files were detected; reviewer verdict ${passVerdict || 'n/a'}; hooks ran=${!validationHooksSkipped}`
+          const passDetails = reviewerWasWaived
+            ? `review waived by the operator; ${validationDetail}; pending files: ${passedPendingFiles.join(', ')}`
+            : passedPendingFiles.length > 0
+              ? `${reviewWasConfirmed ? `reviewer verdict ${passVerdict}` : 'no reviewable source files; review not run'}; ${validationDetail}; pending files: ${passedPendingFiles.join(', ')}`
+              : `no edited files were detected; review not run; ${validationDetail}`
           // Advisories recorded on the receipt for this gate. They never
           // entered openReviewerBlockers (no collector reads them), so the
           // pass block is the only surface that shows them to the user. Read
@@ -8152,11 +8169,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             currentPhase: 'final_response_allowed',
             pendingFileCount: passedPendingFiles.length,
             pendingFiles: passedPendingFiles,
-            reviewerStatus:
-              passedPendingFiles.length > 0 ? 'passed' : 'skipped',
-            validationStatus: validationHooksSkipped ? 'skipped' : 'passed',
-            reviewerVerdict: passVerdict,
-            hooksRan: !validationHooksSkipped,
+            reviewerStatus: reviewerWasWaived ? 'waived' : reviewWasConfirmed ? 'passed' : 'skipped',
+            validationStatus: validationWasConfirmed ? 'passed' : 'skipped',
+            ...(finalGateSkipReason && { skipReason: finalGateSkipReason }),
+            ...(reviewWasConfirmed && { reviewerVerdict: passVerdict }),
+            hooksRan: validationHooksRan,
             advisoryCount: passAdvisories.length,
           })
           yield {
@@ -8164,10 +8181,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             input: {
               role: 'user',
               content: [
-                passedPendingFiles.length > 0
-                  ? validationHooksSkipped
-                    ? `Reviewer gate passed with ${passVerdict} for pending files: ${passedPendingFiles.join(', ')}. ${validationSummary}`
-                    : `Automated validation and reviewer gate passed with ${passVerdict} for pending files: ${passedPendingFiles.join(', ')}.`
+                reviewerWasWaived
+                  ? `Review was waived by the operator for this snapshot. ${waiverReason} ${validationDetail}.`
+                  : passedPendingFiles.length > 0
+                  ? !reviewWasConfirmed
+                    ? `No source files were eligible for independent review. ${validationDetail}.`
+                    : !validationWasConfirmed
+                      ? `Reviewer gate passed with ${passVerdict} for pending files: ${passedPendingFiles.join(', ')}. ${validationSummary}`
+                      : `Automated validation and reviewer gate passed with ${passVerdict} for pending files: ${passedPendingFiles.join(', ')}.`
                   : 'No edited files were detected.',
                 passedPendingFiles.length > 0
                   ? 'The preceding Change review diff is the user-visible filesystem evidence for this gate. Use /diff for the full current working-tree diff, /changes for the file list, or /diff -- <path> to inspect one file.'
@@ -8177,14 +8198,23 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 // snapshots and the gate e2e tests pin it). Placed BEFORE the
                 // finalization notice so that instruction stays last.
                 ...planTaskReceiptLines,
-                buildGatePassFinalizationNotice(),
+                strictPlanReceipt
+                  ? `Plan task ${strictPlanReceipt.claim.taskId} checkpoint receipt: ${strictPlanReceipt.receiptId}. Cite this exact ID in update_plan_status checkpoint.receiptIds to request task completion; the host rechecks live bytes, Git basis and claim.`
+                  : configuredExecutePlan && claimedPlanTaskId
+                    ? `Report the evidence for ${claimedPlanTaskId}. No live verified completion receipt is available; keep the task in progress.`
+                    : '',
+                reviewerWasWaived
+                  ? 'The operator waived review for this snapshot only. Summarize without claiming review passed or emitting a verified checkpoint.'
+                  : buildGatePassFinalizationNotice(),
                 formatGateStateBlock(
                   'validation/reviewer',
-                  'passed',
+                  reviewWasConfirmed && validationWasConfirmed ? 'passed' : 'skipped',
                   passDetails,
                   undefined,
                   passAdvisories,
                   activeWorkState.workflowTodoProgress,
+                  undefined,
+                  finalGateSkipReason,
                 ),
               ].join('\n'),
             },
@@ -9068,23 +9098,6 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         return false
       }
 
-      // Single owner of the pre-T1.5 legacy text fallback, consulted only while
-      // no (verdict class, identity) keys exist. The gate blocker filter, the
-      // condoned-pass cleanup, and mergeReviewerFindings.isCondoned all route
-      // through this helper so state serialized before `condonedFindingKeys`
-      // existed behaves IDENTICALLY at all three sites: a legacy entry may have
-      // been recorded either stripped or as the raw prefixed blocker, so both
-      // shapes match.
-      function legacyCondonedTextMatches(
-        condonedTexts: Set<string>,
-        text: string,
-      ): boolean {
-        return (
-          condonedTexts.has(stripReviewerVerdictPrefix(text)) ||
-          condonedTexts.has(text)
-        )
-      }
-
       // Bound the durable condone lists the way `reviewReceipts` is bounded.
       // Each round can append up to 2 keys per suppressed finding plus one entry
       // per repair-addressed finding, and both lists reset only on gate pass, so
@@ -9380,44 +9393,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         records: NonNullable<Base2ActiveWorkState['openReviewerFindings']>,
         blockers: string[],
       ): void {
-        // Condoned-status override: an incoming record whose finding identity
-        // was already reported as addressed by a prior repair round is recorded
-        // as 'condoned' instead of 'open' so it neither blocks finalization nor
-        // re-triggers a repair spawn. Applies uniformly to every caller. Keyed
-        // on (verdict class, identity) like the gate's own condone filter, so a
-        // re-raised-at-HIGHER-class finding stays 'open' while a de-escalated
-        // re-raise stays 'condoned'; the legacy text list is consulted only
-        // while no keys exist (pre-T1.5 serialized state), through the shared
-        // `legacyCondonedTextMatches` helper so all three call sites agree.
-        const condonedKeys: Set<string> = new Set<string>(
-          activeWorkState.condonedFindingKeys ?? [],
-        )
-        const condonedTexts: Set<string> = new Set<string>(
-          activeWorkState.condonedFindingTexts ?? [],
-        )
-        const isCondoned = (record: {
-          text: string
-          id: string
-          reviewer?: string
-        }): boolean => {
-          if (condonedKeys.size > 0) {
-            return condonedKeyMatches(
-              condonedKeys,
-              reviewerVerdictClass(record.text),
-              stripReviewerVerdictPrefix(record.text),
-              record.id,
-              // Q4-2: the incoming record's own family, so a family's condone
-              // record only condones that family's re-raise.
-              record.reviewer,
-            )
-          }
-          return legacyCondonedTextMatches(condonedTexts, record.text)
-        }
-        const mergedRecords = records.map((record) =>
-          isCondoned(record)
-            ? { ...record, status: 'condoned' as const }
-            : record,
-        )
+        // Current reviewer records are independent evidence. Prior repair claims
+        // may bound retry, but must not mark a new finding as resolved or condoned.
         const existingFindings = activeWorkState.openReviewerFindings ?? []
         const previousOwnFindings = existingFindings.filter(
           (finding) => finding.reviewer === reviewer,
@@ -9435,7 +9412,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         )
         activeWorkState.openReviewerFindings = [
           ...retainedFindings,
-          ...mergedRecords,
+          ...records,
         ]
         activeWorkState.openReviewerBlockers = Array.from(
           new Set([...retainedBlockers, ...blockers]),
@@ -11823,6 +11800,10 @@ function isAttestableSnapshotFingerprint(value: string): boolean {
 }
 
 function hashGateSnapshotDetails(details: string): string {
+    // The digest of an error marker is not evidence of the underlying bytes.
+    if (details.startsWith('files-v4\n') && /\tunreadable:[^\n]*\n/.test(details)) {
+        return 'unreadable:snapshot-file';
+    }
     const getBuiltinModule = typeof process === 'object' &&
         process !== null &&
         'getBuiltinModule' in process &&
@@ -11965,6 +11946,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         const normalizedFiles = normalizeGateFileList(files)
         let discoveredNewPendingFile = false
         for (const file of normalizedFiles) {
+          turnWaivedFileMarkers.delete(file)
           if (!pendingGateFiles.has(file)) discoveredNewPendingFile = true
           changedFiles.add(file)
           pendingGateFiles.add(file)
@@ -12010,7 +11992,9 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
               ]
             if (
               evidenceEntry.fileMarkers &&
-              file in evidenceEntry.fileMarkers
+              Object.hasOwn(evidenceEntry.fileMarkers, file) &&
+              (!opts?.fromStatusObservation ||
+                evidenceEntry.fileMarkers[file] !== readGateFileContentMarker(file))
             ) {
               delete evidenceEntry.fileMarkers[file]
             }
@@ -12042,6 +12026,11 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         // stop authorizing completion. Guarded on normalizedFiles so a call that
         // recorded nothing can never drop a live receipt.
         if (normalizedFiles.length > 0) {
+          // An actual mutation invalidates any settled proof from earlier in this turn.
+          if (!opts?.fromStatusObservation || discoveredNewPendingFile) {
+            mutableAgentState.base2GateVerification = undefined
+            mutableAgentState.planExecutionProof = undefined
+          }
           supersedePlanTaskGateReceiptsForChangedFiles(normalizedFiles)
         }
         if (
@@ -12233,6 +12222,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           !Array.isArray(messages) ||
           !challenge ||
           challenge.consumed ||
+          !isAttestableSnapshotFingerprint(currentFingerprint) ||
           challenge.fingerprint !== currentFingerprint
         ) {
           return false
@@ -12297,6 +12287,22 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return false
       }
 
+      function isProtectedSecurityConfig(file: string): boolean {
+        return /(?:^|\/)\.env(?:\.[^/]+)?$/i.test(file) && !/\.(?:example|sample|template)$/i.test(file)
+      }
+
+      function isSecurityConfig(file: string): boolean {
+        return isProtectedSecurityConfig(file) || (
+          /\.(?:jsonc?|ya?ml|toml|ini|conf|cfg|env|xml|properties)$/i.test(file) &&
+          matchesSecuritySensitiveGlob([file])
+        )
+      }
+
+      function isGateManifestOrCiFile(file: string): boolean {
+        return /(?:^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|pyproject\.toml|uv\.lock|poetry\.lock|cargo\.toml|cargo\.lock|go\.mod|go\.sum|gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|build\.gradle(?:\.kts)?|package\.swift)$/i.test(file) ||
+          /(?:^|\/)\.github\/workflows\/.+\.ya?ml$/i.test(file)
+      }
+
       function matchesSecuritySensitiveGlob(files: string[]): boolean {
         if (!files.length) return false
         for (const file of files) {
@@ -12326,25 +12332,11 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       }
 
       function inferPackageTestCommand(filePath: string): string | null {
-        // Prefer known monorepo-local commands, then fall back by ecosystem so
-        // ordinary user projects are not silently skipped.
-        const pkgMatch = filePath.match(
-          /^packages\/([^/]+)\/(?:src|__tests__)\//,
-        )
-        if (pkgMatch) {
-          return `cd packages/${pkgMatch[1]} && bun run typecheck && bun test`
-        }
-        if (
-          filePath.startsWith('agents/') &&
-          !filePath.startsWith('agents/__tests__/')
-        ) {
-          return 'cd agents && bun run typecheck && bun test'
-        }
-        if (filePath.startsWith('common/src/')) {
-          return 'cd common && bun run typecheck && bun test'
-        }
-        if (filePath.startsWith('cli/src/')) {
-          return 'cd cli && bun run typecheck && bun test'
+        // The group supplies the working directory separately. Even paths
+        // with spaces never become shell text. These shipped workspace scripts
+        // include their intended test discovery and renderer preloads.
+        if (filePath.startsWith('agents/') || filePath.startsWith('common/src/') || filePath.startsWith('cli/src/')) {
+          return 'bun run test'
         }
         if (/\.pyi?$/.test(filePath)) return 'pytest'
         if (/\.go$/.test(filePath)) return 'go test ./...'
@@ -12384,24 +12376,22 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         if (!targetFiles.length) {
           return { groups: [] }
         }
-        const filesByCommand = new Map<string, string[]>()
+        const groups = new Map<string, {
+          targetFiles: string[]
+          testCommand: string
+          candidateTests: string[]
+          packageRoot: string
+        }>()
         for (const file of targetFiles) {
           const testCommand = inferPackageTestCommand(file)
           if (!testCommand) continue
-          const group = filesByCommand.get(testCommand) ?? []
-          group.push(file)
-          filesByCommand.set(testCommand, group)
+          const packageRoot = inferWorkspaceRootFromPath(file)
+          const key = JSON.stringify([packageRoot, testCommand])
+          const group = groups.get(key) ?? { targetFiles: [], testCommand, candidateTests: [], packageRoot }
+          group.targetFiles.push(file)
+          groups.set(key, group)
         }
-        return {
-          groups: [...filesByCommand.entries()].map(
-            ([testCommand, groupedFiles]) => ({
-              targetFiles: groupedFiles,
-              testCommand,
-              candidateTests: [],
-              packageRoot: inferWorkspaceRootFromPath(groupedFiles[0]),
-            }),
-          ),
-        }
+        return { groups: [...groups.values()] }
       }
 
       function findJsonRecordWithArray(
@@ -12510,33 +12500,37 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           }
           byRoot.set(root, group)
         }
-        const groups = [...byRoot.entries()].flatMap(([root, group]) => {
+        const groups = [...byRoot.entries()].map(([root, group]) => {
           const build = buildTargets.find((item) => item.packageRoot === root)
-          const commands = Array.isArray(build?.commands)
-            ? build.commands.filter(
-                (item): item is string => typeof item === 'string',
-              )
-            : []
-          const selectedCommand = commands.find((command) =>
-            /(?:^|\s)(?:test|pytest)(?:\s|$)/i.test(command),
-          )
-          const fallbackCommand = inferPackageTestCommand(group.targetFiles[0])
-          const command = selectedCommand
-            ? root === '.'
-              ? selectedCommand
-              : `cd ${root} && ${selectedCommand}`
-            : fallbackCommand
-          if (!command) return []
-          return [
-            {
-              ...group,
-              testCommand: command,
-              packageRoot: root,
-              ...(typeof build?.manifest === 'string'
-                ? { manifest: build.manifest }
-                : {}),
-            },
-          ]
+          const workspace = build?.workspace && typeof build.workspace === 'object' && !Array.isArray(build.workspace)
+            ? build.workspace as Record<string, unknown> : undefined
+          const verifiedChecks = Array.isArray(build?.checks) ? build.checks : undefined
+          const invocation = workspace?.root === root && workspace.confidence !== 'unknown' &&
+            typeof workspace.cwd === 'string' && typeof build?.manifest === 'string' && workspace.manifest === build.manifest
+            ? verifiedChecks?.find((raw: unknown) => {
+                if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+                const item = raw as Record<string, unknown>
+                return item.kind === 'test' && item.basis === 'package-script' && item.cwd === workspace.cwd &&
+                  item.manifest === build.manifest && Array.isArray(item.evidencePaths) && item.evidencePaths[0] === build.manifest &&
+                  Array.isArray(item.argv) && item.argv.length <= 2 &&
+                  ((item.executable === 'bun' || item.executable === 'npm' || item.executable === 'pnpm' || item.executable === 'yarn') &&
+                    item.argv.length === 2 && item.argv[0] === 'run' && item.argv[1] === 'test' ||
+                    (item.executable === 'npm' || item.executable === 'pnpm' || item.executable === 'yarn') &&
+                      item.argv.length === 1 && item.argv[0] === 'test')
+              })
+            : undefined
+          // Basher currently accepts shell text. The only translated invocations
+          // are fixed manager/test literals; selector paths and other arguments
+          // never get joined into a shell command. The cwd is passed separately.
+          const admitted = invocation ? invocation.executable === 'bun' ? 'bun run test'
+            : invocation.executable === 'npm' ? 'npm test' : invocation.executable === 'pnpm' ? 'pnpm test' : 'yarn test' : undefined
+          const discovered = buildRecord?.evidence === 'discovery-only' || verifiedChecks !== undefined
+          return {
+            ...group,
+            testCommand: admitted ?? (discovered ? '' : inferPackageTestCommand(group.targetFiles[0]) ?? ''),
+            packageRoot: root,
+            ...(typeof build?.manifest === 'string' ? { manifest: build.manifest } : {}),
+          }
         })
         return groups.length > 0 ? { groups } : selectTestWriterTargets(files)
       }
@@ -12550,7 +12544,156 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         ) {
           return `${segments[0]}/${segments[1]}`
         }
-        return segments.length > 1 ? segments[0] : '.'
+        // Conventional root source trees are not separate package roots.
+        return segments.length > 1 && !['src', 'lib', 'app'].includes(segments[0]) ? segments[0] : '.'
+      }
+
+      type WriterSlot = 'tests' | 'docs'
+      type WriterProgress = NonNullable<NonNullable<Base2ActiveWorkState['auxWriterGroupProgress']>[WriterSlot]>
+      type WriterRow = WriterProgress['groups'][string]
+
+      function rememberWriterRequest(slot: WriterSlot, request: string): void {
+        const requests = activeWorkState.auxWriterRequests ??= {}
+        const fingerprints = activeWorkState.auxWriterRequestFingerprints ??= {}
+        const fingerprint = gateWorkspace?.requestFingerprint
+        if (requests[slot] === request && fingerprints[slot] === fingerprint) return
+        requests[slot] = request
+        fingerprints[slot] = fingerprint
+        if (activeWorkState.auxWriterGroupProgress) delete activeWorkState.auxWriterGroupProgress[slot]
+        if (slot === 'tests') activeWorkState.testWriterGateDone = false
+        else activeWorkState.docWriterGateDone = false
+        markActiveWorkStateChanged()
+      }
+
+      function writerRequestKey(slot: WriterSlot): string {
+        return hashGateSnapshotDetails(JSON.stringify([
+          'aux-writer-request-v2', slot, gateWorkspace?.identity,
+          activeWorkState.auxWriterRequests?.[slot], activeWorkState.auxWriterRequestFingerprints?.[slot],
+        ]))
+      }
+
+      function captureWriterProof(files: string[]): WriterRow['proof'] {
+        if (!gateWorkspace || files.length === 0 || files.length > 512 ||
+            files.some((file) => typeof file !== 'string' || normalizeGateFilePath(file) !== file || !file)) return undefined
+        const normalized = normalizeGateFileList(files)
+        const markers = normalized.map((file) => readGateFileContentMarker(file))
+        if (markers.some((marker) => !/^sha256:[a-f0-9]{64}:\d+$/.test(marker))) return undefined
+        const fingerprint = hashGateSnapshotDetails(JSON.stringify([gateWorkspace.identity, normalized, markers]))
+        return fingerprint ? { files: normalized, fingerprint } : undefined
+      }
+
+      function writerProofFresh(proof: WriterRow['proof']): boolean {
+        return !!proof && Array.isArray(proof.files) && !!proof.fingerprint &&
+          captureWriterProof(proof.files)?.fingerprint === proof.fingerprint
+      }
+
+      function writerTestEvidenceFresh(row: WriterRow): boolean {
+        if (!gateWorkspace?.hasChildRead) return true
+        const evidence = row.testEvidence
+        return evidence?.status === 'passed' && evidence.runner === 'bun-junit' &&
+          gateWorkspace.hasSelectedTestsReceipt?.(evidence) === true &&
+          typeof evidence.receiptId === 'string' && evidence.receiptId.startsWith('selected-tests:') &&
+          evidence.executed > 0 && Array.isArray(evidence.cases) && evidence.cases.length > 0 &&
+          Array.isArray(evidence.routingBasis) && evidence.routingBasis.length > 0 && evidence.routingBasis.length <= 16 &&
+          evidence.routingBasis.every((entry) => {
+            if (!entry || typeof entry.path !== 'string') return false
+            const marker = gateWorkspace.observe(entry.path)
+            return entry.marker === (marker.kind === 'file' ? `sha256:${marker.digest}:${marker.byteLength}` : marker.kind === 'absent' ? 'absent' : undefined)
+          })
+      }
+
+      function writerGroupsStillComplete(slot: WriterSlot): boolean {
+        const state = activeWorkState.auxWriterGroupProgress?.[slot]
+        if (state?.version !== 1 || state.requestKey !== writerRequestKey(slot) ||
+            !state.groups || typeof state.groups !== 'object' || Array.isArray(state.groups)) return false
+        const rows = Object.values(state.groups)
+        return rows.length > 0 && rows.length <= 128 && rows.every((row) =>
+          row?.status === 'complete' && writerProofFresh(row.proof) &&
+            (slot !== 'tests' || writerTestEvidenceFresh(row)),
+        )
+      }
+
+      function prepareWriterGroups(
+        slot: WriterSlot,
+        targets: Array<{ files: string[]; basis: unknown[] }>,
+      ): { rows: WriterRow[]; unresolved: boolean } | undefined {
+        if (!gateWorkspace || targets.length === 0 || targets.length > 128) return undefined
+        const key = writerRequestKey(slot)
+        const previous = activeWorkState.auxWriterGroupProgress?.[slot]
+        const state: WriterProgress = { version: 1, requestKey: key, groups: {} }
+        const prior = previous?.version === 1 && previous.requestKey === key && previous.groups &&
+          Object.keys(previous.groups).length <= 128 ? previous.groups : {}
+        const accountedFor = new Set(targets.flatMap(({ files }) => files))
+        const rows = targets.map(({ files, basis }) => {
+          const sourcePaths = normalizeGateFileList(files)
+          const id = hashGateSnapshotDetails(JSON.stringify([key, sourcePaths, basis]))
+          const earlier = prior[id]
+          const row: WriterRow = {
+            sourcePaths,
+            status: earlier?.status === 'complete' && writerProofFresh(earlier.proof) &&
+              (slot !== 'tests' || writerTestEvidenceFresh(earlier)) &&
+              sourcePaths.every((file) => earlier.proof?.files.includes(file)) ? 'complete' : 'pending',
+          }
+          if (row.status === 'complete') {
+            row.proof = earlier?.proof
+            row.testEvidence = earlier?.testEvidence
+          }
+          state.groups[id] = row
+          return row
+        })
+        let unresolved = false
+        for (const [id, row] of Object.entries(prior)) {
+          if (state.groups[id] || !row || !Array.isArray(row.sourcePaths) || row.sourcePaths.length > 512 ||
+              row.sourcePaths.every((file) => accountedFor.has(file))) continue
+          if (!/^v3:[a-f0-9]{64}$/.test(id) || Object.keys(state.groups).length >= 128) {
+            unresolved = true
+            continue
+          }
+          state.groups[id] = { sourcePaths: row.sourcePaths, status: 'pending' }
+          unresolved = true
+        }
+        ;(activeWorkState.auxWriterGroupProgress ??= {})[slot] = state
+        markActiveWorkStateChanged()
+        return { rows, unresolved }
+      }
+
+      function reportAuxiliaryWriterFailure(role: 'test-writer' | 'doc-writer', failure: string) {
+        const reason = `${role}-incomplete`
+        const summary = `The requested ${role === 'test-writer' ? 'tests are' : 'documentation is'} still pending: ${failure.slice(0, 800)}`
+        activeWorkState.currentPhase = 'blocked'
+        activeWorkState.validationAssurance = 'reduced'
+        activeWorkState.latestWorkSummary = summary
+        activeWorkState.lastReviewerGateSkipReason = reason
+        activeWorkState.nextRequiredAction = 'Finish the requested deliverable and verify its result before finalizing.'
+        mutableAgentState.canSuggestFollowups = false
+        finalResponseGateOpen = false
+        markActiveWorkStateChanged()
+        emitGateTelemetry({
+          currentPhase: 'blocked', writerStatus: 'failed',
+          pendingFileCount: pendingGateFiles.size, skipReason: reason,
+          validationStatus: 'skipped', reviewerStatus: 'skipped',
+        })
+        return {
+          toolName: 'add_message',
+          input: {
+            role: 'user',
+            content: [summary, formatGateStateBlock(
+              'validation/reviewer', 'failed', summary,
+              undefined, undefined, undefined, undefined, reason,
+            )].join('\n'),
+          },
+          includeToolCall: false,
+        }
+      }
+
+      function writerHandoffTools(role: 'test-writer' | 'doc-writer'): string[] {
+        const tools = (config?.writerHandoffToolNames as Record<string, unknown> | undefined)?.[role]
+        return Array.isArray(tools) ? tools.filter((item): item is string => typeof item === 'string') : []
+      }
+
+      function coverageWriterScopePaths(files: string[]): string[] {
+        const roots = new Set(files.map(inferWorkspaceRootFromPath))
+        return [...roots].flatMap(testWriterScopePatterns)
       }
 
       function testWriterScopePatterns(packageRoot: string): string[] {
@@ -13112,6 +13255,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         toolResult: unknown,
         reviewer: string,
         expectedFingerprint: string,
+        readEvidence?: Base2ReviewReceipt['readEvidence'],
       ): void {
         const structured = collectStructuredReviewerOutputs(toolResult)
         const result = structured[structured.length - 1]
@@ -13276,6 +13420,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         const receipt: Base2ReviewReceipt = {
           gateId,
           reviewer,
+          ...(readEvidence ? { readEvidence } : {}),
           verdict: result.verdict,
           snapshotFingerprint:
             result.snapshotFingerprint ?? expectedFingerprint,
@@ -13650,7 +13795,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         // matching receipt.
         const pinnedPlanTaskId = state.activePlanTaskId
         const pinnedPlanTaskReceipt =
-          typeof pinnedPlanTaskId === 'string' && pinnedPlanTaskId.length > 0
+          !configuredExecutePlan && typeof pinnedPlanTaskId === 'string' && pinnedPlanTaskId.length > 0
             ? readPlanTaskGateReceipts(state.planTaskGateReceipts).find(
                 (receipt) => receipt.taskId === pinnedPlanTaskId,
               )
@@ -14364,6 +14509,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       function extractChangedFilesFromMessages(
         messages: unknown,
         startIndex: number,
+        evidence: 'confirmed' | 'attempted' = 'confirmed',
       ): string[] {
         if (!Array.isArray(messages)) return []
         const out = new Set<string>()
@@ -14372,7 +14518,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           const record = message as Record<string, unknown>
           if (!Array.isArray(record.content)) continue
 
-          if (record.role === 'assistant') {
+          if (evidence === 'attempted' && record.role === 'assistant') {
             for (const part of record.content) {
               if (!part || typeof part !== 'object') continue
               const toolCall = part as Record<string, unknown>
@@ -14385,7 +14531,9 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
               }
             }
           }
-          if (record.role === 'tool') {
+          if (evidence === 'confirmed' && record.role === 'tool' && typeof record.toolCallId === 'string' &&
+              typeof record.toolName === 'string' && (isFileChangingTool(record.toolName) ||
+                record.toolName === 'spawn_agents' || record.toolName === 'spawn_agent_inline')) {
             visitToolValue(record.content, out)
           }
         }
@@ -14403,69 +14551,53 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         const record = value as Record<string, unknown>
         if (record.type === 'json' && 'value' in record) {
           visitToolValue(record.value, out)
+          return
         }
-        if (hasEditArtifact(record)) {
-          for (const action of record.actions as Array<
-            Record<string, unknown>
-          >) {
-            if (action.outcome !== 'applied') continue
-            if (typeof action.path === 'string') out.add(action.path)
-            if (
-              action.action === 'move' &&
-              typeof action.destinationPath === 'string'
-            ) {
-              out.add(action.destinationPath)
-            }
+        if (record.kind === 'file_mutation_result') {
+          if (!hasEditArtifact(record)) return
+          const receipt = record.authorityReceipt as Record<string, unknown>
+          if (!Array.isArray(receipt.actions) || typeof receipt.receiptId !== 'string' || !receipt.receiptId) return
+          const pendingAcknowledgement = receipt.status === 'acknowledgement_pending'
+          const hashes = receipt.finalHashes as Record<string, unknown> | undefined
+          for (const action of record.actions as Array<Record<string, unknown>>) {
+            if (!action || action.outcome !== 'applied' || typeof action.path !== 'string' || typeof action.actionId !== 'string') continue
+            const authority = receipt.actions.find((candidate: any) => candidate?.actionId === action.actionId)
+            if (!authority) continue
+            const moves = action.action === 'move' && typeof action.destinationPath === 'string' && action.path !== action.destinationPath
+            if (pendingAcknowledgement && (authority.status !== 'forward_verified' || !hashes ||
+                (moves ? hashes[action.path] !== null || hashes[action.destinationPath as string] !== action.afterHash
+                  : hashes[action.path] !== action.afterHash))) continue
+            if (moves) {
+              out.add(action.path)
+              out.add(action.destinationPath as string)
+            } else if (action.beforeHash !== action.afterHash) out.add(action.path)
           }
+          return
         }
-        // P1: adopt agent receipt changedFiles (multi-file editor spawn batches
-        // that only surface agentReceipt.changedFiles, without a file_mutation_result).
-        collectAgentReceiptChangedFiles(record, out)
-        for (const nested of Object.values(record)) {
-          visitToolValue(nested, out)
+        if (record.agentReceipt) {
+          collectAgentReceiptChangedFiles(record, out)
+          return
         }
+        if (record.role === 'tool' && typeof record.toolName === 'string' &&
+            (isFileChangingTool(record.toolName) || record.toolName === 'spawn_agents' || record.toolName === 'spawn_agent_inline')) {
+          visitToolValue(record.content, out)
+          return
+        }
+        // Do not recursively adopt mutations or agent receipts from a child's
+        // model-authored output, arbitrary tool metadata, or cached history.
+        if (record.toolResult) visitToolValue(record.toolResult, out)
+        else if (record.result) visitToolValue(record.result, out)
       }
 
-      // Collect paths from a schemaVersion=1 agent receipt or a runtime
-      // envelope with agentReceipt. Paths may be strings or { path: string }.
-      // Self-contained inline helper (handleSteps is serialized).
-      function collectAgentReceiptChangedFiles(
-        record: Record<string, unknown>,
-        out: Set<string>,
-      ): void {
-        const collectFromChangedFiles = (changedFiles: unknown): void => {
-          if (!Array.isArray(changedFiles)) return
-          for (const item of changedFiles) {
-            if (typeof item === 'string' && item.trim()) {
-              out.add(item)
-              continue
-            }
-            if (item && typeof item === 'object') {
-              const path = (item as Record<string, unknown>).path
-              if (typeof path === 'string' && path.trim()) out.add(path)
-            }
-          }
-        }
-        const isAgentReceipt = (candidate: Record<string, unknown>): boolean =>
-          candidate.schemaVersion === 1 &&
-          typeof candidate.receiptId === 'string' &&
-          Array.isArray(candidate.changedFiles)
-        if (isAgentReceipt(record)) {
-          collectFromChangedFiles(record.changedFiles)
-        }
-        if (
-          record.agentReceipt &&
-          typeof record.agentReceipt === 'object' &&
-          !Array.isArray(record.agentReceipt)
-        ) {
-          const receipt = record.agentReceipt as Record<string, unknown>
-          if (isAgentReceipt(receipt)) {
-            collectFromChangedFiles(receipt.changedFiles)
-          } else if (Array.isArray(receipt.changedFiles)) {
-            // Runtime envelopes may omit schemaVersion on a nested receipt;
-            // still adopt changedFiles when present.
-            collectFromChangedFiles(receipt.changedFiles)
-          }
+      function collectAgentReceiptChangedFiles(record: Record<string, unknown>, out: Set<string>): void {
+        if (!record.agentReceipt || typeof record.agentReceipt !== 'object' || Array.isArray(record.agentReceipt)) return
+        if (!Object.prototype.hasOwnProperty.call(record, 'result') && !(typeof record.agentId === 'string' && typeof record.agentName === 'string' &&
+            typeof record.agentType === 'string' && Object.prototype.hasOwnProperty.call(record, 'value'))) return
+        const receipt = record.agentReceipt as Record<string, unknown>
+        if (receipt.schemaVersion !== 1 || typeof receipt.receiptId !== 'string' || !receipt.receiptId || !Array.isArray(receipt.changedFiles)) return
+        for (const entry of receipt.changedFiles) {
+          if (entry && typeof entry === 'object' && typeof entry.path === 'string' && entry.path.trim() &&
+              typeof entry.mutationReceiptId === 'string' && entry.mutationReceiptId.trim()) out.add(entry.path)
         }
       }
 
@@ -14565,8 +14697,66 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         )
       }
 
+      function bindGateWorkspaceBasis(comparisonBasis: string | undefined): void {
+        gateComparisonBasis = comparisonBasis
+        const basis = gateWorkspace?.requestFingerprint && comparisonBasis
+          ? hashGateSnapshotDetails(`gate-workspace-v4\n${gateWorkspace.identity}\n${comparisonBasis}\n${gateWorkspace.requestFingerprint}`)
+          : undefined
+        gateWorkspaceBasis = basis
+        if (basis && basis === activeWorkState.gateWorkspaceBasis) return
+
+        // A different worktree, HEAD or requirement set invalidates reusable
+        // credit, not the historical review receipts stored for inspection.
+        activeWorkState.gateWorkspaceBasis = basis
+        mutableAgentState.planExecutionProof = undefined
+        liveGatePassedFiles?.clear()
+        activeWorkState.gatePassedFiles = []
+        activeWorkState.gatePassedPendingFiles = []
+        activeWorkState.gatePassedFileMarkers = {}
+        activeWorkState.gatePassedFingerprint = ''
+        activeWorkState.gatePassedReviewerVerdict = ''
+        activeWorkState.gatePassedValidationSummary = ''
+        activeWorkState.validationEvidence = []
+        activeWorkState.securityReviewGateDone = false
+        activeWorkState.securityReviewFileMarkers = {}
+        activeWorkState.specialistReviewGatesDone = []
+        activeWorkState.specialistReviewGateFingerprints = {}
+        activeWorkState.specialistReviewFileMarkers = {}
+        activeWorkState.specialistWaveCreditMarkers = {}
+        activeWorkState.waveCompletions = {}
+      }
+
       function extractGitStatusFiles(toolResult: unknown): string[] {
         const files = new Set<string>()
+        if (gateWorkspace) {
+          const part = Array.isArray(toolResult) ? toolResult.find(item => item?.type === 'json') : undefined
+          const value = part && typeof part.value === 'object' ? part.value : undefined
+          const checkout = value?.workspaceBasis
+          const changes = value?.changes
+          trustedGateDeletions = new Set()
+          const typedBasis = checkout?.kind === 'observed' ? checkout.headCommit
+            : checkout?.kind === 'missing' && checkout.reason === 'unborn-head' ? 'unborn' : undefined
+          const matchedBasis = typeof typedBasis === 'string' &&
+            typeof checkout.checkoutRoot === 'string' &&
+            gateWorkspace.matchesCheckout(checkout.checkoutRoot) &&
+            typedBasis === gateWorkspace.observeComparisonBasis?.()
+            ? typedBasis : undefined
+          if (!matchedBasis ||
+              !Array.isArray(changes) || changes.some(row => !row || typeof row.path !== 'string' ||
+                !row.path || normalizeGateFilePath(row.path) !== row.path ||
+                typeof row.xy !== 'string' || !/^[ MADRCUT?!]{2}$/.test(row.xy))) {
+            bindGateWorkspaceBasis(undefined)
+          } else {
+            bindGateWorkspaceBasis(matchedBasis)
+            const deletions = new Set<string>(checkout.kind === 'observed' && Array.isArray(checkout.confirmedDeletions)
+              ? checkout.confirmedDeletions : [])
+            for (const row of changes) {
+              files.add(row.path)
+              if (row.xy.includes('D') && deletions.has(row.path)) trustedGateDeletions.add(row.path)
+            }
+            return [...files]
+          }
+        }
         if (!Array.isArray(toolResult)) return []
         for (const part of toolResult) {
           const value =
@@ -14637,11 +14827,16 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       // Subset of unvalidated dirty that is not already pending — only these
       // represent "false PASSED" lag that must re-arm (P0). Already-pending
       // files are mid-gate and must not re-touch/clear durable fingerprints.
+      function coveredByTurnWaiver(file: string): boolean {
+        const marker = turnWaivedFileMarkers.get(file)
+        return marker !== undefined && marker === readGateFileContentMarker(file)
+      }
+
       function collectUnreviewedDirtyReviewableFiles(
         dirtyFiles: string[],
       ): string[] {
         return collectUnvalidatedDirtyReviewableFiles(dirtyFiles).filter(
-          (file) => !pendingGateFiles.has(file),
+          (file) => !pendingGateFiles.has(file) && !coveredByTurnWaiver(file),
         )
       }
 
@@ -14716,7 +14911,9 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           const contentMarker = readGateFileContentMarker(file)
           return `${file}\t${contentMarker}`
         })
-        return `files-v4\n${parts.join('\n')}\n--\n${validationSummary}`
+        const basis = gateWorkspaceBasis ? `workspace-basis:${gateWorkspaceBasis}\n`
+          : gateWorkspace !== undefined ? 'workspace-basis:\tunreadable:no-comparison-basis\n' : ''
+        return `files-v4\n${basis}${parts.join('\n')}\n--\n${validationSummary}`
       }
 
       // Deleted-file extraction from files-v4 snapshot details. A pending file
@@ -14770,6 +14967,17 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       // are NOT cached: they are cheap to recompute and a transient failure
       // state must not pin stale credit.
       function readGateFileContentMarker(normalizedPath: string): string {
+        if (gateWorkspace !== undefined) {
+          if (!gateWorkspace) return 'unreadable:no-admitted-workspace'
+          const observation = gateWorkspace.observe(normalizedPath)
+          if (observation.kind === 'file') return `sha256:${observation.digest}:${observation.byteLength}`
+          if (observation.kind === 'absent') {
+            return trustedGateDeletions.has(normalizedPath) ? GATE_FILE_MISSING_CONTENT_MARKER : 'unreadable:unconfirmed-absence'
+          }
+          return `unreadable:${observation.reason}`
+        }
+        // Direct legacy generator fixtures do not install a host capability.
+        if (gateProjectRoot === null) return 'unreadable:no-project-root'
         if (!normalizedPath) return 'unreadable:empty-path'
         const cached = gateMarkerCache.get(normalizedPath)
         if (cached !== undefined) {
@@ -14778,12 +14986,14 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           const cacheFs = readGateMarkerBuiltinFs()
           if (cacheFs) {
             try {
-              const cwd = process.cwd()
-              const stat = cacheFs.statSync(
-                cacheFs.realpathSync(
-                  requirePath().resolve(cwd, normalizedPath),
-                ),
-              )
+              const cwd = gateProjectRoot ?? process.cwd()
+              const path = requirePath()
+              const resolvedPath = cacheFs.realpathSync(path.resolve(cwd, normalizedPath))
+              const relative = path.relative(cacheFs.realpathSync(cwd), resolvedPath)
+              if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+                return 'unreadable:outside-project-symlink'
+              }
+              const stat = cacheFs.statSync(resolvedPath)
               const withinGraceWindow =
                 Date.now() - cached.stampedAt < GATE_MARKER_CACHE_GRACE_MS
               if (
@@ -14812,7 +15022,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             gateMarkerCache.delete(normalizedPath)
           }
         }
-        const marker = readGateFileContentMarkerUncached(normalizedPath)
+        const marker = readGateFileContentMarkerUncached(normalizedPath, gateProjectRoot ?? undefined)
         // Cache only present-file sha256 markers, keyed with the stat the
         // uncached body read (its openedStat/fstat values). Simplest scheme
         // that preserves bytes-unchanged liveness: stamp with the marker's own
@@ -14857,6 +15067,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       // produced the marker (in-process fast path only).
       function readGateFileContentMarkerUncached(
         normalizedPath: string,
+        projectRoot?: string,
       ): string {
         if (!normalizedPath) return 'unreadable:empty-path'
         // Resolve built-ins at call time so this stays compatible with
@@ -14887,12 +15098,9 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         } else {
           return 'unreadable:no-module-loader'
         }
-        const cwd =
-          typeof process === 'object' &&
-          process !== null &&
-          typeof process.cwd === 'function'
-            ? process.cwd()
-            : ''
+        const cwd = projectRoot ?? (
+          typeof process === 'object' && process !== null && typeof process.cwd === 'function' ? process.cwd() : ''
+        )
         if (!cwd) return 'unreadable:no-cwd'
         const absolutePath = path.resolve(cwd, normalizedPath)
         const projectRelativePath = path.relative(cwd, absolutePath)
@@ -15097,10 +15305,30 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return resolved
       }
 
-      function extractAgentReceipt(toolResult: unknown):
+      function confirmedAgentMutationPaths(receipt: ReturnType<typeof extractAgentReceipt>): string[] {
+        return normalizeGateFileList(receipt?.changedFiles.filter(
+          (file) => !!file.mutationReceiptId?.trim(),
+        ).map((file) => file.path) ?? [])
+      }
+
+      function recordWriterMutations(
+        receipt: ReturnType<typeof extractAgentReceipt>,
+        options?: { fromRepair?: boolean },
+      ): string[] {
+        const applied = confirmedAgentMutationPaths(receipt)
+        if (applied.length > 0) {
+          recordChangedFiles(applied, options)
+          markActiveWorkStateChanged()
+        }
+        return applied
+      }
+
+      function extractAgentReceipt(toolResult: unknown, expectedAgentType?: string):
         | {
             status: string
-            changedFiles: Array<{ path: string }>
+            agentId?: string
+            output?: unknown
+            changedFiles: Array<{ path: string; mutationReceiptId?: string }>
             findingsAddressed: string[]
             requestedValidation: string[]
           }
@@ -15126,11 +15354,14 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           }
           return {
             status: record.status,
-            changedFiles: record.changedFiles.flatMap((item) => {
+            agentId: typeof record.agentId === 'string' ? record.agentId : undefined,
+            output: record.output,
+            changedFiles: record.changedFiles.flatMap((item): { path: string; mutationReceiptId?: string }[] => {
               if (typeof item === 'string') return [{ path: item }]
               if (item && typeof item === 'object') {
-                const path = (item as Record<string, unknown>).path
-                return typeof path === 'string' ? [{ path }] : []
+                const { path, mutationReceiptId } = item as Record<string, unknown>
+                if (typeof path !== 'string') return []
+                return [{ path, ...(typeof mutationReceiptId === 'string' && mutationReceiptId ? { mutationReceiptId } : {}) }]
               }
               return []
             }),
@@ -15169,6 +15400,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           if (typeof value !== 'object') return undefined
           const record = value as Record<string, unknown>
           if (isRuntimeReceiptEnvelope(record)) {
+            if (expectedAgentType && typeof record.agentType === 'string' && record.agentType !== expectedAgentType) return undefined
             return parseReceipt(record.agentReceipt)
           }
           if (hasOwn(record, 'toolResult')) {
@@ -15188,10 +15420,65 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return visit(toolResult)
       }
 
+      function collectJoinedReviewReadIssues(
+        output: unknown, reviewer: string, snapshotDetails: string, files: string[],
+      ): string[] {
+        if (gateWorkspace === undefined || files.length === 0) return []
+        const hasRead = gateWorkspace?.hasChildRead
+        const joined = extractAgentReceipt(output, reviewer)
+        if (!hasRead || !joined?.agentId || joined.status !== 'completed') {
+          return ['BLOCKING: the joined reviewer has no native read evidence for this snapshot.']
+        }
+        const markers = new Map<string, string>()
+        for (const line of snapshotDetails.split('\n')) {
+          if (line === '--') break
+          const tab = line.indexOf('\t')
+          if (tab > 0) markers.set(line.slice(0, tab), line.slice(tab + 1))
+        }
+        const unobserved = files.filter((path) => {
+          const marker = markers.get(path)
+          return !marker || !isCreditableContentMarker(marker) ||
+            !hasRead({ agentId: joined.agentId!, agentType: reviewer, path, marker })
+        })
+        return unobserved.length === 0 ? [] : [
+          `BLOCKING: the reviewer did not read the exact snapshot bytes for ${formatPinnedFileList(unobserved, 8)}. Read all required paths using native read_files, including an absence check for each deletion.`,
+        ]
+      }
+
+      function verifyWriterNoop(
+        role: 'test-writer' | 'doc-writer',
+        receipt: ReturnType<typeof extractAgentReceipt>,
+        outcome: ReturnType<typeof extractWriterOutcome>,
+        roots: string[],
+      ): string[] | undefined {
+        const hasRead = gateWorkspace?.hasChildRead
+        if (!hasRead || receipt?.status !== 'completed' || !receipt.agentId ||
+            receipt.changedFiles.length > 0 || outcome?.completionKind !== 'noop' ||
+            outcome.evidence.length === 0 || outcome.evidence.length > 64) return undefined
+        const paths = new Set<string>()
+        for (const entry of outcome.evidence) {
+          // Evidence is deliberately structured as an exact workspace path
+          // and a nonempty rationale, not as an arbitrary filename mention.
+          const colon = entry.indexOf(':')
+          if (colon < 1 || !entry.slice(colon + 1).trim()) return undefined
+          const path = entry.slice(0, colon)
+          if (normalizeGateFilePath(path) !== path ||
+              !roots.some((root) => root === '.' || path.startsWith(`${root}/`))) return undefined
+          const isArtifact = role === 'test-writer'
+            ? /(?:^|\/)(?:__tests__|tests?)\//.test(path) || /\.(?:test|spec)\.[^/]+$/.test(path)
+            : /(?:^|\/)docs\//.test(path) || /(?:^|\/)README[^/]*$|\.mdx?$/.test(path)
+          const marker = readGateFileContentMarker(path)
+          if (!isArtifact || !/^sha256:[a-f0-9]{64}:\d+$/.test(marker) ||
+              !hasRead({ agentId: receipt.agentId, agentType: role, path, marker })) return undefined
+          paths.add(path)
+        }
+        return [...paths]
+      }
+
       function extractWriterOutcome(
         toolResult: unknown,
       ):
-        | { completionKind: 'changed' | 'noop'; evidence: string[] }
+        | { completionKind: 'changed' | 'noop'; evidence: string[]; testCases?: unknown }
         | undefined {
         const visit = (value: unknown, depth = 0): any => {
           if (!value || depth > 10) return undefined
@@ -15211,6 +15498,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           ) {
             return {
               completionKind: record.completionKind,
+              testCases: record.testCases,
               evidence: record.evidence.filter(
                 (item): item is string => typeof item === 'string',
               ),
@@ -15276,6 +15564,10 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         if (typeof record.exitCode === 'number' && record.exitCode !== 0) {
           return `Validation command failed with exit code ${record.exitCode}: ${typeof record.stderr === 'string' ? record.stderr.slice(0, 2_000) : ''}`
         }
+        const execution = record.executionStatus
+        if (execution !== undefined && !isSuccessfulExecutionStatus(execution)) {
+          return 'Validation command did not provide a confirmed successful terminal exit.'
+        }
         if (record.success === false || record.status === 'failed') {
           return typeof record.message === 'string'
             ? record.message
@@ -15288,48 +15580,212 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return null
       }
 
-      function collectHookFailures(toolResult: unknown): string[] {
-        const failures: string[] = []
-        for (const hook of extractHookResults(toolResult)) {
-          if (typeof (hook as any).errorMessage === 'string') {
-            failures.push((hook as any).errorMessage)
-            continue
-          }
-          const exitCode = (hook as any).exitCode
-          if (typeof exitCode === 'number' && exitCode !== 0) {
-            const name = (hook as any).hookName ?? 'hook'
-            const detail = [(hook as any).stdout, (hook as any).stderr]
-              .filter(Boolean)
-              .join('\n')
-              .slice(0, 2000)
-            failures.push(`- ${name} failed (exit ${exitCode}):\n${detail}`)
-          }
-        }
-        return failures
+      function isSuccessfulExecutionStatus(value: unknown): boolean {
+        if (!value || typeof value !== 'object') return false
+        const status = value as Record<string, unknown>
+        return status.version === 1 && status.kind === 'exited' && status.exitCode === 0
       }
 
-      function summarizeHookResults(toolResult: unknown): string {
-        const hooks = extractHookResults(toolResult)
-        if (hooks.length === 0) return 'No configured file-change hooks ran.'
-        const statusHook = hooks.find(
-          (hook) => typeof (hook as any).validationStatus === 'string',
-        )
-        if (statusHook) {
-          if (typeof (statusHook as any).message === 'string') {
-            return `REDUCED_ASSURANCE: ${(statusHook as any).message}`
-          }
-          return (statusHook as any).validationStatus === 'hooks_skipped'
-            ? 'Configured file-change hooks were skipped because none matched the changed files.'
-            : 'No configured file-change hooks ran.'
+      function selectedWriterCases(value: unknown, artifacts: string[]): GateSelectedTestCase[] | undefined {
+        if (!Array.isArray(value) || !value.length || value.length > 32) return undefined
+        const files = new Set(artifacts.filter((file) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file)))
+        const observed = new Set<string>()
+        const names = new Set<string>()
+        const result: GateSelectedTestCase[] = []
+        for (const item of value) {
+          if (typeof item !== 'object' || !item || item.criterionId !== 'tests-written' || !files.has(item.path) ||
+              typeof item.name !== 'string' || item.name.trim() !== item.name || !item.name || item.name.length > 256) return undefined
+          const key = JSON.stringify([item.path, item.name])
+          if (names.has(key)) return undefined
+          names.add(key)
+          observed.add(item.path)
+          result.push({ criterionId: item.criterionId, path: item.path, name: item.name })
         }
-        const names = hooks
-          .map((hook) =>
-            typeof (hook as any).hookName === 'string'
-              ? (hook as any).hookName
-              : 'hook',
-          )
-          .join(', ')
-        return `Configured file-change hooks passed: ${names}.`
+        return observed.size === files.size ? result : undefined
+      }
+
+      function hasSuccessfulCommandExit(value: unknown, depth = 0): boolean {
+        if (!value || typeof value !== 'object' || depth > 10) return false
+        if (Array.isArray(value)) {
+          return value.some((part) => hasSuccessfulCommandExit(part, depth + 1))
+        }
+        const record = value as Record<string, unknown>
+        if (record.executionStatus !== undefined) {
+          return isSuccessfulExecutionStatus(record.executionStatus)
+        }
+        return record.exitCode === 0 || Object.values(record).some(
+          (part) => hasSuccessfulCommandExit(part, depth + 1),
+        )
+      }
+
+      function mintCurrentPlanExecutionProof(files: string[]): PlanExecutionProof | undefined {
+        const claim = mutableAgentState.planExecutionClaim
+        const gate = mutableAgentState.base2GateVerification
+        const validation = activeWorkState.validationEvidence?.at(-1)
+        if (!claim || !gateWorkspace || !gateComparisonBasis || !gate || !validation ||
+            claim.runId !== mutableAgentState.runId || gate.runId !== claim.runId ||
+            gate.validation !== 'passed' || gate.review !== 'passed' || gate.workRemaining ||
+            validation.runId !== claim.runId || !gateFileSetsEqual(validation.files, files) ||
+            files.length === 0 || files.length > 512 || !validation.fileMarkers) return undefined
+        const scope: PlanExecutionProof['files'] = []
+        for (const file of files) {
+          const marker = validation.fileMarkers[file]
+          if (!marker || !/^sha256:[a-f0-9]{64}:\d+$/.test(marker) ||
+              marker !== readGateFileContentMarker(file)) return undefined
+          scope.push({ path: file, marker })
+        }
+        const proof: PlanExecutionProof = {
+          version: 1,
+          claim: { ...claim },
+          receiptId: `plan-gate:${claim.taskId}:${hashGateSnapshotDetails(JSON.stringify([claim, gate.snapshotFingerprint])).slice(3, 27)}`,
+          workspaceIdentity: gateWorkspace.identity,
+          comparisonBasis: gateComparisonBasis,
+          fingerprint: gate.snapshotFingerprint,
+          files: scope,
+        }
+        mutableAgentState.planExecutionProof = proof
+        return proof
+      }
+
+      function requestStableValidationSnapshot(cause: string): boolean {
+        activeWorkState.validationEvidence = []
+        activeWorkState.validationAssurance = 'reduced'
+        mutableAgentState.base2GateVerification = undefined
+        mutableAgentState.planExecutionProof = undefined
+        mutableAgentState.canSuggestFollowups = false
+        finalResponseGateOpen = false
+        if (++hookDriftRefreshes > 2) {
+          activeWorkState.currentPhase = 'blocked'
+          activeWorkState.lastReviewerGateSkipReason = 'validation-hooks-nonconvergent'
+          activeWorkState.latestWorkSummary = 'Validation hooks repeatedly changed the scoped postimage; no stable validation snapshot was confirmed.'
+          activeWorkState.nextRequiredAction = 'Separate deterministic formatting or generation from validation, then resume against stable bytes.'
+          markActiveWorkStateChanged()
+          emitGateTelemetry({ currentPhase: 'blocked', reviewerStatus: 'skipped', validationStatus: 'failed', skipReason: 'validation-hooks-nonconvergent', pendingFileCount: pendingGateFiles.size })
+          return false
+        }
+        activeWorkState.currentPhase = 'awaiting_validation'
+        activeWorkState.latestWorkSummary = cause
+        activeWorkState.nextRequiredAction = 'Refresh routing and required reviews, then run checks on the new snapshot.'
+        continueGateWithoutInference = true
+        markActiveWorkStateChanged()
+        return true
+      }
+
+      function hookDriftBlockedMessage() {
+        const summary = activeWorkState.latestWorkSummary
+        return { toolName: 'add_message', input: { role: 'user', content: [
+          summary,
+          formatGateStateBlock('validation', 'failed', summary, undefined, undefined, undefined, undefined, 'validation-hooks-nonconvergent'),
+        ].join('\n') }, includeToolCall: false }
+      }
+
+      // Store the real hook observation at its dispatch scope. A repair's
+      // successful inline checks are reusable only if the next gate selects
+      // exactly these files and verifies each recorded post-hook marker.
+      function rememberGateValidation(
+        files: string[],
+        gateId: string,
+        observation: ReturnType<typeof inspectHookEvidence>,
+      ): void {
+        activeWorkState.lastValidationSummary = observation.summary
+        activeWorkState.validationAssurance = observation.status === 'passed' ? 'full' : 'reduced'
+        activeWorkState.validationEvidence = [{
+          gateId,
+          files: [...files],
+          snapshotFingerprint: buildGateFingerprint(files, observation.summary),
+          summary: observation.summary,
+          assurance: activeWorkState.validationAssurance,
+          ...(mutableAgentState.runId && { runId: mutableAgentState.runId }),
+          recordedAt: new Date().toISOString(),
+          fileMarkers: Object.fromEntries(files.map(file => [file, readGateFileContentMarker(file)])),
+        }]
+      }
+
+      function inspectHookEvidence(toolResult: unknown): {
+        status: 'passed' | 'skipped' | 'unavailable'
+        summary: string
+        hooksRan: boolean
+        failures: string[]
+        infrastructureOnly: boolean
+      } {
+        const hooks = extractHookResults(toolResult)
+        const failures: string[] = []
+        const passed: string[] = []
+        let infrastructureFailures = 0
+        let hooksRan = false
+        let skipMessage = ''
+        for (const hook of hooks) {
+          const name = typeof hook.hookName === 'string' ? hook.hookName : 'hook'
+          const status = hook.validationStatus
+          const failureText = typeof hook.errorMessage === 'string' ? hook.errorMessage : ''
+          // Test or compiler stderr is not evidence of an infrastructure failure.
+          const executionRefused = hook.executionRefusal != null ||
+            hook.permissionDenied === true || hook.spawnFailed === true ||
+            hook.timedOut === true || status === 'hooks_unavailable'
+          if (executionRefused) {
+            infrastructureFailures++
+            failures.push(failureText || `Validation hook "${name}" did not finish: execution unavailable.`)
+            continue
+          }
+          const execution = hook.executionStatus
+          let exitCode = hook.exitCode
+          if (execution !== undefined) {
+            const state = typeof execution === 'object' && execution !== null
+              ? execution as Record<string, unknown> : {}
+            const kind = state.version === 1 ? state.kind : undefined
+            if (kind !== 'exited') {
+              if (kind === 'refused' || kind === 'failed-to-start' || kind === 'timed-out') {
+                infrastructureFailures++
+              }
+              failures.push(failureText || `Validation hook "${name}" did not confirm exit (${typeof kind === 'string' ? kind : 'malformed'}).`)
+              continue
+            }
+            if (exitCode !== undefined && exitCode !== state.exitCode) {
+              failures.push(`Validation hook "${name}" returned conflicting exit evidence.`)
+              continue
+            }
+            exitCode = state.exitCode
+          }
+          if (typeof exitCode === 'number' && Number.isSafeInteger(exitCode) && exitCode >= 0) {
+            hooksRan = true
+            if (exitCode !== 0) {
+              const detail = [hook.stdout, hook.stderr]
+                .filter((text): text is string => typeof text === 'string' && text !== '')
+                .join('\n')
+                .slice(0, 2_000)
+              failures.push(`- ${name} failed (exit ${exitCode}):\n${detail}`)
+              continue
+            }
+          }
+          if (failureText) {
+            failures.push(failureText)
+          } else if (status === 'no_hooks_configured' || status === 'hooks_skipped') {
+            skipMessage = typeof hook.message === 'string' ? hook.message : status === 'hooks_skipped'
+              ? 'Configured file-change hooks were skipped because none matched the changed files.'
+              : 'No configured file-change hooks ran.'
+          } else if (status === 'diagnostic_delta_passed' && hook.diagnosticStatus === 'passed') {
+            // Additional diagnostic evidence does not imply that a hook ran.
+            continue
+          } else if (typeof status === 'string') {
+            failures.push(`Validation hook "${name}" did not report a passing result (${status}).`)
+          } else if (exitCode === 0) {
+            passed.push(name)
+          } else {
+            failures.push(`Validation hook "${name}" did not return a confirmed result.`)
+          }
+        }
+        const status = failures.length > 0
+          ? 'unavailable'
+          : passed.length > 0 && !skipMessage ? 'passed' : 'skipped'
+        const summary = failures.length > 0
+          ? `REDUCED_ASSURANCE: ${failures.join(' | ')}`
+          : status === 'passed'
+            ? `Configured file-change hooks passed: ${passed.join(', ')}.`
+            : skipMessage ? `REDUCED_ASSURANCE: ${skipMessage}` : 'No configured file-change hooks ran.'
+        return {
+          status, summary, hooksRan, failures,
+          infrastructureOnly: failures.length > 0 && infrastructureFailures === failures.length,
+        }
       }
 
       function extractHookResults(
@@ -15486,6 +15942,12 @@ ${buildArray(
 ).join('\n')}`
 }
 
+const EXECUTE_PLAN_BOOKKEEPING_GUIDANCE = [
+  'Read the deterministic plan preflight before editing. If it reports errors, stop and report them. Respect dependencies and keep one in_progress at a time, never claiming several at once.',
+  'Use update_plan_status with expectedRevision from STATE.json (0 if absent) in the host-selected session. To claim, pass one exact pending task ID with status in_progress against PLAN.md. Companion STATUS.md and LESSONS.md notes may record progress, blockers, and observed validation/review evidence.',
+  'A completion checkpoint is allowed only with an exact live gate-issued receipt for this claim. Rebind the same in-progress claim after restart before editing. Do not mark it done when proof is skipped, waived, stale, unsupported or absent, and never invent receipt IDs. Do not rewrite artifacts or bypass the guard with edits, shell, or other agents. Report the evidence, naming the task ID you reached and what remains.',
+].join('\n')
+
 function buildExecutePlanInstructionsPrompt(params: {
   isFast: boolean
   isDefault: boolean
@@ -15499,9 +15961,7 @@ function buildExecutePlanInstructionsPrompt(params: {
     '## Durable plan execution mode',
     '',
     'You are in EXECUTE_PLAN mode. Your job is to execute or resume durable plan artifacts, not merely revise them. Treat durable artifact contents already provided in the conversation as the initial authoritative context; read artifacts directly only when their contents are missing, truncated, stale, or have changed. Continue from the next actionable milestone, and use normal project source editing tools when implementation work is required.',
-    "Run the plan preflight before editing. Tasks should have stable IDs, dependencies, Acceptance criteria, and Validate gates. Claim exactly one actionable task by moving it to in_progress and recording its stable ID as currentTask. A task may move to done only after its validation gate passes; record validation/review evidence as a checkpoint. That checkpoint must cite the gate-issued receipt ID printed in the gate-pass message (shaped `plan-gate:<taskId>:<fingerprintPrefix>`, or `plan-gate:<taskId>:unreviewed-scope:<fingerprintPrefix>` / `plan-gate:<taskId>:no-diff:<fingerprintPrefix>` when the cycle had no reviewable diff) in checkpoint.receiptIds; never invent a receipt ID, because the runtime verifies it against gate state and rejects an ID that matches no gate-issued receipt for that task. A receipt is SUPERSEDED when the task's files change again, so after further edits you must let the gate close again and copy the NEW ID from the newest gate-pass message (or the pinned harness state); never reuse an ID from an earlier gate-pass message. If preflight fails, repair the durable plan before implementation. Use STATE.json revisions to avoid overwriting newer execution state.",
-    '',
-    'Keep STATUS.md and LESSONS.md current throughout execution. Prefer update_plan_status for incremental STATUS.md / LESSONS.md updates; use create_plan for SPEC.md / PLAN.md revisions, substantial rewrites, or creating missing artifacts. PLAN mode remains plan-only, but EXECUTE_PLAN is allowed to edit project source to complete the plan. Do not let plan artifacts drift behind actual implementation state.',
+    EXECUTE_PLAN_BOOKKEEPING_GUIDANCE,
   ].join('\n')
 }
 
@@ -15549,9 +16009,7 @@ function buildExecutePlanStepPrompt({}: {}) {
     }),
     'You are in EXECUTE_PLAN mode. Execute or resume durable plan artifacts, using the project source editing tools when implementation work is required. Unlike PLAN mode, you may edit project source files to complete planned tasks.',
     'Treat SPEC.md, PLAN.md, STATUS.md, and LESSONS.md under the durable plan session as authoritative. Use any artifact contents already present in the conversation as the initial source of truth, confirm the next incomplete or blocked item from that context, and read artifacts directly only when contents are missing, truncated, stale, or have changed. Do not repeatedly re-read unchanged artifacts or source files after confirming the next item; continue from it unless the artifacts say completed work must be revisited.',
-    'Honor the deterministic preflight included with resumed artifacts. Do not edit source when preflight reports errors. Use stable task IDs for updates, keep at most one task in_progress, respect dependencies, and do not mark a task done until its Validate gate passes and the checkpoint is recorded.',
-    'Completing one plan task and passing its validation gate is not the end of the turn: claim the next actionable task and keep executing in this same turn. This does not relax the at-most-one-task-in_progress rule above — advance through the tasks sequentially, one in_progress at a time, never claiming several at once. After a claimed task passes its validation/reviewer gate, copy the gate-issued receipt ID from the gate-pass message into update_plan_status checkpoint.receiptIds, mark that task done, then claim the next one. Receipt IDs must never be invented: the runtime verifies them against gate state and rejects an unmatched one, so a fabricated ID fails the transition instead of completing the task. A receipt is also superseded once the files it covers change again (and a `plan-gate:<taskId>:unreviewed-scope:...` / `plan-gate:<taskId>:no-diff:...` receipt as soon as any further change is recorded), so if you edit more after a gate pass you must let the gate close again and copy the NEW ID; never reuse an ID from an earlier gate-pass message. The live ID is also repeated in the pinned harness state. If you stop before the plan is complete, say so explicitly and state the reason, naming the task ID you reached and what remains.',
-    'Keep STATUS.md current as you progress: update completed/pending/blocked items, current state, validation results, and the next checkpoint. Keep LESSONS.md current with gotchas, decisions, reusable findings, and follow-up notes discovered during execution. Prefer update_plan_status for incremental STATUS.md / LESSONS.md updates; use create_plan for SPEC.md / PLAN.md revisions, substantial rewrites, or creating missing artifacts.',
+    EXECUTE_PLAN_BOOKKEEPING_GUIDANCE,
     'Use normal implementation behavior for source changes: gather context before editing, follow project conventions, validate meaningful changes when appropriate, and summarize the completed work concisely. Do not let plan artifacts drift behind actual implementation state.',
   ).join('\n')
 }

@@ -24,6 +24,8 @@ export type Base2WorkflowTodoProgress = {
 export type Base2ReviewReceipt = {
   gateId: string
   reviewer: string
+  /** Joined native byte coverage, rechecked before committing this receipt. */
+  readEvidence?: 'native-v1'
   verdict: 'LOOKS_GOOD' | 'NON_BLOCKING'
   snapshotFingerprint: string
   reviewedFiles: string[]
@@ -250,6 +252,8 @@ export type Base2GateState = {
 }
 
 export type Base2ActiveWorkState = Base2GateState & {
+  /** Worktree/requirements that gave the live per-file credit its authority. */
+  gateWorkspaceBasis?: string
   touchedFiles: string[]
   changedFiles: string[]
   currentPhase: Base2ActiveWorkPhase
@@ -317,6 +321,8 @@ export type Base2ActiveWorkState = Base2GateState & {
     | 'security-reviewer'
     | SpecialistReviewerAgent
   validationEvidence?: Array<{
+    /** Run that actually executed these checks, distinct from later reuse. */
+    runId?: string
     gateId: string
     files: string[]
     snapshotFingerprint: string
@@ -548,6 +554,21 @@ export type Base2ActiveWorkState = Base2GateState & {
    * Backward-compatible.
    */
   docWriterGateDone?: boolean
+  /** Explicit deliverables retained across turns until the edit gate settles. */
+  auxWriterRequests?: { tests?: string; docs?: string }
+  auxWriterRequestFingerprints?: Partial<Record<'tests' | 'docs', string>>
+  /** Writer obligations outlive a failed auxiliary batch. Only a complete,
+   * current byte basis can skip an already-fulfilled group on continuation. */
+  auxWriterGroupProgress?: Partial<Record<'tests' | 'docs', {
+    version: 1
+    requestKey: string
+    groups: Record<string, {
+      status: 'pending' | 'failed' | 'complete'
+      sourcePaths: string[]
+      proof?: { files: string[]; fingerprint: string }
+      testEvidence?: Extract<import('@codebuff/common/util/gate-workspace').GateSelectedTestsResult, { status: 'passed' }>
+    }>
+  }>>
   /** Reviewer-family specialist gates completed for the current pending set. */
   specialistReviewGatesDone?: string[]
   /**

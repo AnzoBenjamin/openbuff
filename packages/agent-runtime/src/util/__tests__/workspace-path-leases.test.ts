@@ -7,6 +7,7 @@ import { getInitialAgentState } from '@codebuff/common/types/session-state'
 import {
   acquireWorkspacePathLease,
   afterSubagentCleanup,
+  captureWriterPathLeaseCheck,
   extendWorkspacePathLease,
   holdForSubagentCleanup,
   reconcileInterruptedPathLeases,
@@ -14,6 +15,39 @@ import {
 } from '../workspace-path-leases'
 
 describe('workspace path leases', () => {
+  test('a writer needs the captured live generation, exact parent run, and path', () => {
+    const state = { ...getInitialAgentState(), agentId: 'parent', runId: 'parent-run' }
+    const owner = { agentId: 'writer', runId: 'writer-run' }
+    const nested = { agentId: 'nested', runId: 'nested-run' }
+    const projectRoot = '/tmp/lease-writer-generation'
+    const params = { state, projectRoot, ownerAgentId: owner.agentId, paths: ['pkg/**/*.test.ts'] }
+    const capture = (lineage: (typeof owner)[], requiredOwnerDepths: number[]) =>
+      captureWriterPathLeaseCheck({ projectRoot, lineage, requiredOwnerDepths })
+    const target = 'pkg/tests/example.test.ts'
+    const lease = acquireWorkspacePathLease(params)
+    let successor: string | undefined
+    try {
+      const owns = capture([owner, state], [0])
+      const inherits = capture([nested, owner, state], [1])
+      const notOwned = capture([owner, { ...state, runId: 'other-run' }], [0])
+      const advisory = capture([owner, state], [])
+      expect(owns(target)).toBe(true)
+      expect(inherits(target)).toBe(true)
+      expect(owns('other/example.test.ts')).toBe(false)
+      expect(notOwned(target)).toBe(false)
+      expect(advisory(target)).toBe(false)
+      expect(advisory('other/example.test.ts')).toBe(true)
+      releaseWorkspacePathLease(state, lease)
+      successor = acquireWorkspacePathLease(params)
+      expect(owns(target)).toBe(false)
+      expect(inherits(target)).toBe(false)
+      expect(capture([owner, state], [0])(target)).toBe(true)
+    } finally {
+      releaseWorkspacePathLease(state, lease)
+      releaseWorkspacePathLease(state, successor)
+    }
+  })
+
   test('rejects overlapping paths held by a different child', () => {
     const state = getInitialAgentState()
     const projectRoot = path.join('/tmp', 'lease-overlap-test')

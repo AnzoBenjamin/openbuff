@@ -130,7 +130,11 @@ export function createTerminalBranchFixtureR3(testCase: TerminalBranchCaseR3, st
   const hook = { name: 'r3-configured-hook', command: 'printf r3-configured-hook',
     runPerFile: testCase.branchId.endsWith('per-file'),
     ...(testCase.hookTimeout !== undefined ? { timeoutSeconds: testCase.hookTimeout } : {}) }
-  const fileChangeHooks = inferred ? [] : diagnostic || testCase.branchId.startsWith('hook.') ? [hook] : []
+  // The post-check identity phase is reachable only after an actual check.
+  // A no-hooks result is deliberately reduced evidence without a second Git probe.
+  const afterTargetedBundle = testCase.producerId === 'sdk.targeted-validation' &&
+    testCase.phase === 'after' && testCase.branchId.startsWith('bundle.')
+  const fileChangeHooks = inferred ? [] : diagnostic || testCase.branchId.startsWith('hook.') || afterTargetedBundle ? [hook] : []
   const configFile = path.join(scratch, 'captured-host.json')
   fs.writeFileSync(configFile, JSON.stringify({ autoFileChangeHooks: inferred, fileChangeHooks, providers: {
     fixture: { type: 'openai-compatible', baseURL: 'https://r3-fixture.invalid/v1', models: ['r3-fixture-model'], apiKeyEnv: 'R3_PROVIDER_KEY' },
@@ -475,8 +479,13 @@ export function createTerminalBranchFixtureR3(testCase: TerminalBranchCaseR3, st
     const options: OpenbuffClientOptions = {
       cwd: root, hostConfiguration,
       configReadFs: { ...nodeConfigReadFs, readFile(file) { configReads.push(file); return nodeConfigReadFs.readFile(file) } },
-      projectFiles: {}, knowledgeFiles: {}, harnessStateDir: stateDir,
-      ...(testCase.producerId === 'sdk.broker-bootstrap' ? {} : { fsSource: createNodeFileSystem() }),
+      knowledgeFiles: {}, harnessStateDir: stateDir,
+      // Snapshot-bound targeted validation needs the real admitted checkout.
+      // Other branch rows retain their intentionally virtual/project-file fixtures.
+      ...(testCase.producerId === 'sdk.targeted-validation' ? {} : {
+        projectFiles: {},
+        ...(testCase.producerId === 'sdk.broker-bootstrap' ? {} : { fsSource: createNodeFileSystem() }),
+      }),
       spawnSource: processRecorder.spawn, env: childOverrides, inheritEnv: inherited,
       executionProfile: profile, approvalMode: 'allow-all', logger,
       runTimeoutMs: state === 'deadline-zero' ? 0 : testCase.rootUnbounded ? undefined : 60_000,

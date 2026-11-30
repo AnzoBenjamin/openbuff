@@ -80,10 +80,7 @@ describe('Base Deep Agent Integration', () => {
       if (!isAuthenticationError(error)) {
         throw error
       }
-      console.warn(
-        `${label}: BYOK provider authentication failed; skipping base-deep integration test.`,
-      )
-      return null
+      throw new Error(`${label}: the explicitly selected Base Deep live lane failed provider authentication.`)
     }
   }
 
@@ -202,12 +199,17 @@ describe('Base Deep Agent Integration', () => {
   }
 
   beforeAll(async () => {
+    if (!runSlow) return
     await loadEnvFile(path.resolve(process.cwd(), '.env.local'))
     await loadEnvFile(path.resolve(process.cwd(), '../.env.local'))
+    if (!getApiKeyOrSkip()) {
+      throw new Error('RUN_BASE_DEEP_SLOW_E2E selected an unavailable live lane: configure a BYOK credential to run it.')
+    }
     await fs.promises.mkdir(traceDir, { recursive: true })
   })
 
   afterAll(async () => {
+    if (!runSlow) return
     // Teardown any tmp dirs created via mkdtemp/clone (including shallow
     // clones and per-test edit dirs) and remove trace output to avoid disk
     // leaks on CI. Uses force:true so missing dirs from prior cleanup do not

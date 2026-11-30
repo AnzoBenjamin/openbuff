@@ -938,7 +938,10 @@ async function runChildWithDeps(
     const journal = request.rpcJournal === true
       ? createSupervisedJournalWriter(append => client.call('appendRunJournal', append))
       : undefined
-    const loopParams = {
+    const configuredSupervision = request.processSupervision
+  const descendantSupervision = configuredSupervision === 'require' || configuredSupervision === 'prefer'
+    ? configuredSupervision : undefined
+  const loopParams = {
       ...bridgedDeps,
       ...buildLocalChildDeps(),
       ...(journal ? { journalWriter: journal } : {}),
@@ -958,6 +961,10 @@ async function runChildWithDeps(
         ? { receiveRunSteering: (message: Parameters<import('@codebuff/common/types/contracts/agent-runtime').ReceiveRunSteering>[0]) => client.call('receiveRunSteering', message) }
         : {}),
       detachedAgentUnavailable: true as const,
+    ...(descendantSupervision ? {
+      processSupervision: descendantSupervision,
+      supervisionUnavailableReason: 'nested-launcher-unavailable' as const,
+    } : {}),
       agentState: childState,
       agentType: request.agentType,
       prompt: request.prompt,

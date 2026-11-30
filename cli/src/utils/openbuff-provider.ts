@@ -1,12 +1,22 @@
 import path from 'path'
 import {
+  isChatGptOAuthModelAllowed,
+  isOpenAIProviderModel,
+} from '@codebuff/common/constants/chatgpt-oauth'
+import {
   OPENBUFF_PROVIDER_PRESETS,
+  captureAmbientHostInputs,
+  getCapturedProviderConfig,
+  getChatGptOAuthCredentials,
+  loadHostConfigSnapshot,
+  nodeConfigReadFs,
   discoverProviderModels,
   formatDiscoveredModels,
   formatModelCapabilitiesSummary,
   getCachedProviderModels,
   getMissingProviderEnvVars,
   getProviderDiscoveryConfig,
+  isLegacyOpenCodeGoResponsesRoute,
   loadProviderConfigSync,
   readModelDiscoveryCache,
   recommendConfiguredModel,
@@ -39,6 +49,7 @@ export type ProviderPresetId = keyof typeof OPENBUFF_PROVIDER_PRESETS
 
 import type {
   AgentDefinition,
+  LoadedProviderConfig,
   OpenbuffReasoningEffort,
   ProviderConfigEditScope,
   ProviderConfigFileInput,
@@ -1057,15 +1068,146 @@ export async function handleOpenbuffProviderCommand(args: string): Promise<{
   }
 }
 
+type RouteReadinessDeps = {
+  env?: NodeJS.ProcessEnv
+  oauthConnected?: () => boolean
+  credentialStoreDir?: string | null
+}
+
+export type AgentRouteReadiness =
+  | { status: 'ready'; reason: 'configured-primary' | 'configured-fallback' }
+  | { status: 'unavailable'; reason: 'no-model' | 'unmapped-or-denied' | 'credential-unavailable' }
+  | { status: 'unknown'; reason: 'definition-unavailable' | 'configuration-unavailable' | 'compatibility-route' }
+
+function mayUseCompatibilityRoute(model: string, loadedConfig: LoadedProviderConfig): boolean {
+  if (isOpenAIProviderModel(model) && isChatGptOAuthModelAllowed(model)) return true
+  const separator = model.indexOf('/')
+  if (separator < 1) return false
+  const providerId = model.slice(0, separator)
+  return Object.hasOwn(loadedConfig.config.providers, providerId) &&
+    isLegacyOpenCodeGoResponsesRoute(loadedConfig.config.providers[providerId], model.slice(separator + 1))
+}
+
+type RouteActor = Pick<AgentDefinition, 'id' | 'model'>
+
+/** A configuration-only projection: never return identifiers, source paths,
+ * account/credential fields, thrown messages, or observed provider health. */
+export function inspectAgentRouteReadiness(
+  agent: RouteActor,
+  loadedConfig: LoadedProviderConfig,
+  dependencies: RouteReadinessDeps = {},
+): AgentRouteReadiness {
+  return bindAgentRouteInspector(loadedConfig, dependencies)(agent)
+}
+
+function bindAgentRouteInspector(loadedConfig: LoadedProviderConfig, dependencies: RouteReadinessDeps) {
+  const statuses = new Map<string, AgentRouteReadiness>()
+  return (agent: RouteActor | undefined): AgentRouteReadiness => {
+    if (!agent) return { status: 'unknown', reason: 'definition-unavailable' }
+    if (loadedConfig.diagnostics?.length) return { status: 'unknown', reason: 'configuration-unavailable' }
+    let model: string
+    try {
+      model = resolveConfiguredAgentModel({ agentId: agent.id, model: agent.model, loadedConfig })
+    } catch {
+      return { status: 'unavailable', reason: 'no-model' }
+    }
+    // Several roles may choose the exact same route. Don't reread the same
+    // credential store entry per row, or cache results past this snapshot.
+    const status = statuses.get(model) ?? inspectSelectedAgentRoute(model, loadedConfig, dependencies)
+    statuses.set(model, status)
+    return status
+  }
+}
+
+function inspectSelectedAgentRoute(
+  model: string,
+  loadedConfig: LoadedProviderConfig,
+  dependencies: RouteReadinessDeps,
+): AgentRouteReadiness {
+  const { kind, candidates } = inspectOpenbuffRouteReadiness(model, loadedConfig, dependencies)
+  const [primary] = candidates
+  if (!primary?.providerId) {
+    // The SDK can resolve a small compatibility set at attempt time. We
+    // have no positive evidence of that transport here; don't guess either
+    // an authorization or a definitive refusal from the absence of a map.
+    return mayUseCompatibilityRoute(model, loadedConfig)
+      ? { status: 'unknown', reason: 'compatibility-route' }
+      : { status: 'unavailable', reason: 'unmapped-or-denied' }
+  }
+  if (primary.ready) return { status: 'ready', reason: 'configured-primary' }
+  // A missing local credential can advance a *named* chain when its SDK
+  // resolution yields provider_candidate_unavailable. A legacy primary's
+  // missing key is not evidence that a listed backup will be reached.
+  if (kind === 'named') {
+    for (const candidate of candidates) {
+      if (candidate.ready) return { status: 'ready', reason: 'configured-fallback' }
+      if (!candidate.skipUnavailable) break
+    }
+  }
+  return { status: 'unavailable', reason: 'credential-unavailable' }
+}
+
+/** Share one local, SDK-style configuration snapshot across a menu opening. */
+export function createLocalAgentRouteInspector(cwd: string):
+  (agent: RouteActor | undefined) => AgentRouteReadiness {
+  try {
+    const capture = loadHostConfigSnapshot({
+      inputs: captureAmbientHostInputs({ cwd, projectRoot: cwd }),
+      fs: nodeConfigReadFs,
+    })
+    if (capture.status === 'complete') {
+      const { snapshot } = capture
+      let oauthConnected: boolean | undefined
+      const hasLocalOAuthCredential = () => {
+        const credential = getChatGptOAuthCredentials({
+          ...snapshot.inputs.environment,
+          OPENBUFF_CONFIG_DIR: snapshot.configDir,
+        })
+        // Local credentials only. Never attempt token refresh from a menu.
+        return !!credential && (credential.expiresAt > Date.now() || !!credential.refreshToken)
+      }
+      return bindAgentRouteInspector(getCapturedProviderConfig(snapshot), {
+        env: snapshot.inputs.environment,
+        credentialStoreDir: snapshot.configDir ?? null,
+        oauthConnected: () => oauthConnected ??= hasLocalOAuthCredential(),
+      })
+    }
+  } catch { /* Read-only help cannot turn a capture error into a route claim. */ }
+  return (agent) => ({ status: 'unknown', reason: agent ? 'configuration-unavailable' : 'definition-unavailable' })
+}
+
+export function formatAgentRouteReadiness(readiness: AgentRouteReadiness): string {
+  switch (readiness.reason) {
+    case 'configured-primary': return 'Route configured (local check)'
+    case 'configured-fallback': return 'Configured backup (local check)'
+    case 'no-model': return 'Route unavailable: no model selected'
+    case 'unmapped-or-denied': return 'Route unavailable: model unmapped or denied'
+    case 'credential-unavailable': return 'Route unavailable: credentials unavailable'
+    case 'definition-unavailable': return 'Route unknown: definition unavailable'
+    case 'configuration-unavailable': return 'Route unknown: configuration unavailable'
+    case 'compatibility-route': return 'Route unknown: compatibility route'
+  }
+}
+
+type RouteCandidateReadiness = {
+  ready: boolean
+  label: string
+  account?: string
+  providerId?: string
+  providerModel?: string
+  skipUnavailable?: boolean
+}
+
 export function inspectOpenbuffRouteReadiness(
   model: string,
   loadedConfig = loadProviderConfigSync(),
-  dependencies: { env?: NodeJS.ProcessEnv; oauthConnected?: () => boolean } = {},
-): { candidates: Array<{ ready: boolean; label: string; account?: string; providerId?: string; providerModel?: string }> } {
+  dependencies: RouteReadinessDeps = {},
+): { kind?: 'named' | 'legacy'; candidates: RouteCandidateReadiness[] } {
   try {
     const plan = resolveProviderRoutePlan({ model, loadedConfig })
     const env = dependencies.env ?? getSystemProcessEnv()
     return {
+      kind: plan.kind,
       candidates: plan.candidates.map((candidate, index) => {
         const args = { model: candidate.model, target: candidate.target, loadedConfig }
         const metadata = resolveConfiguredProviderModelMetadata(args)
@@ -1075,15 +1217,16 @@ export function inspectOpenbuffRouteReadiness(
         const info = { account, providerId: metadata.providerId, providerModel: metadata.providerModel }
         if (metadata.provider.type === 'chatgpt-oauth') {
           const ready = (dependencies.oauthConnected ?? (() => getChatGptOAuthStatus().connected))()
-          return { ...info, ready, label: `${label}: Codex/ChatGPT ${ready ? 'connected' : 'not connected'}` }
+          return { ...info, ready, skipUnavailable: !ready, label: `${label}: Codex/ChatGPT ${ready ? 'connected' : 'not connected'}` }
         }
         try {
-          const ready = Boolean(resolveConfiguredProviderModel({ ...args, env }))
+          const ready = Boolean(resolveConfiguredProviderModel({ ...args, env, credentialStoreDir: dependencies.credentialStoreDir }))
           return { ...info, ready, label: `${label}: ${ready ? 'locally ready' : 'unavailable'}` }
-        } catch {
+        } catch (error) {
+          const skipUnavailable = error instanceof Error && 'code' in error && error.code === 'provider_candidate_unavailable'
           const configured = account && 'accounts' in metadata.provider ? metadata.provider.accounts?.[account] : undefined
           const key = configured ? configured.apiKeyEnv : metadata.provider.apiKeyEnv
-          return { ...info, ready: false, label: `${label}: ${key ? `${key} missing` : 'credential unavailable'}` }
+          return { ...info, ready: false, skipUnavailable, label: `${label}: ${key ? `${key} missing` : 'credential unavailable'}` }
         }
       }),
     }
@@ -1122,7 +1265,12 @@ export function getOpenbuffProviderReadiness(params: {
   const agentId = asAgentId(params.agent, params.agentMode)
   const fallbackModel = asAgentModel(params.agent)
 
-  const requestedModel = params.model ?? resolveConfiguredAgentModel({ agentId, model: fallbackModel, loadedConfig })
+  let requestedModel: string
+  try {
+    requestedModel = params.model ?? resolveConfiguredAgentModel({ agentId, model: fallbackModel, loadedConfig })
+  } catch {
+    return { ok: false, message: `No model configured for ${agentId}. Open /models to choose an eligible route.` }
+  }
   const { candidates } = inspectOpenbuffRouteReadiness(requestedModel, loadedConfig, dependencies)
   // A credential failure on a mapped primary can fall back. A route that
   // was never mapped or was withheld by configuration is not an eligible

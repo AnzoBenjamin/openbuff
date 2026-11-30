@@ -199,7 +199,7 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
   {
     id: 'review',
     label: 'review',
-    description: 'Static review of scoped code changes (no runtime checks)',
+    description: 'Read-only static review of a Git comparison (/review --base <ref>)',
   },
   {
     id: 'new',

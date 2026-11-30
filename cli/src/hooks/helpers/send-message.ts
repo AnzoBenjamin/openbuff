@@ -238,6 +238,7 @@ export const prepareUserMessage = async (params: {
   postUserMessage?: (prev: ChatMessage[]) => ChatMessage[]
   attachments?: PendingAttachment[]
   consumeComposerAttachments?: boolean
+  reviewOnly?: true
   isCurrent?: () => boolean
   beforeCommit?: () => void
   deps: PrepareUserMessageDeps
@@ -332,14 +333,13 @@ export const prepareUserMessage = async (params: {
   }
   // Running commands still own their pending rows; only harvest completed
   // output that is actually delivered with this prompt.
-  const pendingBashMessages = context.pendingBashMessages.filter(
+  // Advisory review does not receive this context or change the editing mode.
+  const pendingBashMessages = params.reviewOnly ? [] : context.pendingBashMessages.filter(
     ({ isRunning }) => !isRunning,
   )
-  const { bashMessages, bashContextForPrompt } =
-    processBashContext(pendingBashMessages)
+  const { bashMessages, bashContextForPrompt } = processBashContext(pendingBashMessages)
 
-  const shouldInsertDivider =
-    lastMessageMode === null || lastMessageMode !== agentMode
+  const shouldInsertDivider = !params.reviewOnly && (lastMessageMode === null || lastMessageMode !== agentMode)
 
   // Convert pending text attachments to stored text attachments for display
   const textAttachmentsForMessage = pendingTextAttachments.map((att) => ({
@@ -404,7 +404,7 @@ export const prepareUserMessage = async (params: {
         : {}),
     })
   }
-  setLastMessageMode(agentMode)
+  if (!params.reviewOnly) setLastMessageMode(agentMode)
   setTimeout(() => {
     if (params.isCurrent?.() !== false) scrollToLatest()
   }, 0)

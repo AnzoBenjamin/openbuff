@@ -56,6 +56,10 @@ renderTest('Workspace opens exact saved rows and drills to existing jobs, inbox 
 renderTest('explicit reattachment only targets the selected current attachment', async () => {
   const screen = await render('explicit-recovery', undefined, true)
   try {
+    const attached = await screen.press('m')
+    expect(attached).toContain('Attached worktree allocation is unavailable.')
+    expect(attached).toContain('prepared local worktree.')
+    expect(screen.actions).toEqual([])
     expect(await screen.press('r')).toContain('R Reattach')
     await screen.press('down', 'r')
     expect(screen.actions).toEqual(['reattach:local'])

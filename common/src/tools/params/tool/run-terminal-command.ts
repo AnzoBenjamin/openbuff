@@ -10,7 +10,27 @@ import { gitCommitGuidePrompt } from '../../../constants/git-discipline'
 
 import type { $ToolParams } from '../../constants'
 
+export const terminalExecutionStatusSchema = z.discriminatedUnion('kind', [
+  z.object({
+    version: z.literal(1),
+    kind: z.literal('exited'),
+    exitCode: z.number().int().nonnegative(),
+    source: z.enum(['host', 'legacy-exit-code']),
+  }),
+  z.object({
+    version: z.literal(1),
+    kind: z.enum([
+      'refused', 'failed-to-start', 'timed-out', 'cancelled', 'background-started',
+      'cleanup-uncertain', 'output-limit', 'log-failed', 'signalled', 'missing',
+      'malformed', 'legacy-unclassified',
+    ]),
+  }),
+])
+export type TerminalExecutionStatus = z.infer<typeof terminalExecutionStatusSchema>
+
 const executionMetadata = {
+  // Optional on the wire for older hosts and third-party adapters.
+  executionStatus: terminalExecutionStatusSchema.optional(),
   ...nativeWaitStatusFields,
   executionSignal: z.number().int().positive().max(64).optional(),
   executionUsage: executionUsageSchema.optional(),
@@ -160,6 +180,9 @@ const inputSchema = z
       .describe(
         `The working directory to run the command in. Default is the project root.`,
       ),
+    save_full_log: z.boolean().optional().describe(
+      'For SYNC commands, request a host-owned output log even when the inline output fits. Logging does not change the command or its exit code. Use only a returned, verified path.',
+    ),
     timeout_seconds: z
       .number()
       .optional()

@@ -31,7 +31,7 @@ export const handleReadDocs = (async (
     context7ApiKey?: string
   } & ParamsExcluding<
     typeof fetchContext7LibraryDocumentation,
-    'query' | 'topic' | 'tokens' | 'signal' | 'context7ApiKey'
+    'query' | 'topic' | 'tokens' | 'signal' | 'context7ApiKey' | 'libraryId' | 'ref'
   >,
 ): Promise<{
   output: CodebuffToolOutput<'read_docs'>
@@ -52,7 +52,7 @@ export const handleReadDocs = (async (
     fetch,
     signal,
   } = params
-  const { libraryTitle, topic, max_tokens } = toolCall.input
+  const { libraryTitle, topic, max_tokens, libraryId, ref } = toolCall.input
 
   const docsStartTime = Date.now()
   const docsContext = {
@@ -77,6 +77,8 @@ export const handleReadDocs = (async (
       query: libraryTitle,
       topic,
       tokens: max_tokens,
+      libraryId,
+      ref,
       logger,
       fetch,
       signal,
@@ -89,7 +91,7 @@ export const handleReadDocs = (async (
       // N04: keep each failure distinct. Only `not_found` means Context7 has
       // no documentation; auth, rate limit, timeout and network failures say
       // so and give a next step.
-      const { status, reason, nextStep, httpStatus, retryAfterSeconds } =
+      const { status, reason, nextStep, httpStatus, retryAfterSeconds, selection } =
         documentationResult
       const docMsg =
         status === 'not_found'
@@ -111,6 +113,7 @@ export const handleReadDocs = (async (
           status,
           reason,
           nextStep,
+          ...(selection ? { selection } : {}),
           ...(httpStatus !== undefined ? { httpStatus } : {}),
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         }),
@@ -118,7 +121,7 @@ export const handleReadDocs = (async (
       }
     }
 
-    const { documentation, selectedLibrary, alternatives } = documentationResult
+    const { documentation, selectedLibrary, alternatives, selection } = documentationResult
 
     const docsDuration = Date.now() - docsStartTime
     const resultLength = documentation.length
@@ -142,6 +145,7 @@ export const handleReadDocs = (async (
           type: 'json' as const,
           value: {
             documentation,
+            ...(selection ? { selection } : {}),
             library: {
               id: selectedLibrary.id,
               title: selectedLibrary.title,

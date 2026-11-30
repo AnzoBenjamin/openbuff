@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir as osTmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 import { agentReceiptSchema } from '@codebuff/common/types/agent-handoff'
 import { getInitialAgentState } from '@codebuff/common/types/session-state'
@@ -29,6 +29,7 @@ import {
   PARENT_AGENT_OUTPUT_STRING_CHARS,
 } from '../spawn-agent-utils'
 
+import { bindLibrarianCloneAdapter } from '../spawn-agent-librarian-custody'
 import { flushOversizeArtifactSweeps } from '../oversize-artifact'
 
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
@@ -1337,6 +1338,37 @@ describe('buildRuntimeAgentReceipt typed handoff outcome', async () => {
     ])
   })
 
+  test('a scoped writer keeps confirmed edits without promoting an unfinished deliverable', () => {
+    for (const agentType of ['test-writer', 'doc-writer']) {
+      for (const [status, unresolved, expected] of [
+        ['partial', ['Second target is still open.'], 'partial'],
+        ['blocked', ['Source contract is ambiguous.'], 'blocked'],
+        ['completed', ['Required case is still absent.'], 'partial'],
+        ['completed', [], 'completed'],
+        [undefined, [], 'partial'],
+      ] as const) {
+        const file = agentType === 'test-writer' ? 'src/new.test.ts' : 'docs/new.md'
+        const state = getInitialAgentState()
+        state.runOutcome = { termination: 'completed' }
+        state.messageHistory = [{
+          role: 'tool',
+          toolName: 'edit_transaction',
+          toolCallId: 'call-applied',
+          content: [{ type: 'json', value: appliedMutationResult(file, 'call-applied') }],
+        }]
+        const output = status === undefined ? undefined : {
+          type: 'structuredOutput',
+          value: { status, completionKind: 'changed', changedFiles: [file], unresolved },
+        }
+        const receipt = buildRuntimeAgentReceipt({ agentType, agentId: 'fixture-writer', output, agentState: state })
+        expect(receipt.status).toBe(expected)
+        expect(receipt.changedFiles).toMatchObject([{ path: file, mutationReceiptId: expect.any(String) }])
+        if (output) expect(receipt.output).toMatchObject(output)
+        else expect(receipt.outcome).toBe('missing_output')
+      }
+    }
+  })
+
   test('B02 confirmed prior mutation evidence cannot promote a failed or cancelled run', () => {
     for (const termination of [
       'failed',
@@ -2331,11 +2363,21 @@ describe('executeSubagent cancellation cleanup', async () => {
   } as unknown as AgentTemplate
 
   test('finalizes the owned librarian clone and registers the abandoned runId before rethrowing', async () => {
-    // Clone path must satisfy finalizeOwnedLibrarianClone's ownership check:
-    // `/tmp/librarian-<repoName>-<digits>` with a github repoUrl of the same
-    // repoName.
-    const owned = `/tmp/librarian-repo-${Date.now()}1`
-    mkdirSync(owned, { recursive: true, mode: 0o700 })
+    let owned: string | undefined
+    const controller = new AbortController()
+    const abortError = new Error('parent aborted during step')
+    const startAgentRun = async () => {
+      controller.abort(abortError)
+      throw abortError
+    }
+    bindLibrarianCloneAdapter(startAgentRun, async (request) => {
+      owned = dirname(request.cloneDir)
+      mkdirSync(join(request.cloneDir, '.git'))
+      fs.writeFileSync(join(request.cloneDir, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+      return { ...request, checkout: 'confirmed', settlement: 'confirmed',
+        executionStatus: { version: 1, kind: 'exited', source: 'host', exitCode: 0 },
+      }
+    })
 
     const finishEvents: Array<Record<string, unknown>> = []
     const parentAgentState = {
@@ -2347,27 +2389,13 @@ describe('executeSubagent cancellation cleanup', async () => {
       ...getInitialAgentState(),
       agentId: 'librarian-1',
       runId: 'child-run-abandoned-1',
-      messageHistory: [
-        {
-          role: 'user' as const,
-          content: [
-            {
-              type: 'text' as const,
-              text: `The repository has been cloned to \`${owned}\`. Use it.`,
-            },
-          ],
-        },
-      ] as any,
     }
 
     try {
-      const abortError = new Error('parent aborted during step')
       await expect(
         executeSubagent({
           ...createTestAgentRuntimeParams(),
-          startAgentRun: async () => {
-            throw abortError
-          },
+          startAgentRun,
           agentTemplate: librarianTemplate,
           parentAgentState,
           agentState: childAgentState,
@@ -2397,7 +2425,7 @@ describe('executeSubagent cancellation cleanup', async () => {
             files: {},
             systemPromptAdditionalInfo: undefined,
           } as any,
-          signal: AbortSignal.abort(new Error('abort reason')),
+          signal: controller.signal,
           system: '',
           tools: {},
         } as any),
@@ -2409,7 +2437,8 @@ describe('executeSubagent cancellation cleanup', async () => {
       expect(parentAgentState.childRunIds).toContain('child-run-abandoned-1')
 
       // The clone must be cleaned up (not leaked) by the catch path.
-      expect(fs.existsSync(owned)).toBe(false)
+      expect(owned).toBeString()
+      expect(fs.existsSync(owned!)).toBe(false)
 
       // The finish event must be emitted before the rethrow (subagent_start
       // plus a subagent_finish carrying the error).
@@ -2423,7 +2452,7 @@ describe('executeSubagent cancellation cleanup', async () => {
       ).toBe(true)
     } finally {
       try {
-        fs.rmSync(owned, { recursive: true, force: true })
+        if (owned) fs.rmSync(owned, { recursive: true, force: true })
       } catch {
         // Best-effort cleanup only.
       }

@@ -25,8 +25,9 @@ import { TEST_USER_ID } from '@codebuff/common/old-constants'
 import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 import { MemoryPlaybookSchema } from '@codebuff/common/types/memory-playbook'
+import { promptSuccess, success } from '@codebuff/common/util/error'
 
-import { afterEach, describe, expect, it, spyOn } from 'bun:test'
+import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname } from 'node:path'
@@ -38,7 +39,8 @@ import {
   extractSubagentContextParams,
 } from '../tools/handlers/tool/spawn-agent-utils'
 import { handleSpawnAgents } from '../tools/handlers/tool/spawn-agents'
-import { mockFileContext } from './test-utils'
+import { buildWholeFileReadResultV1 } from './read-files-edit-state-fixtures'
+import { createToolCallChunk, mockFileContext } from './test-utils'
 
 import type { SettledSubagentResult } from '@codebuff/common/types/contracts/agent-runtime'
 import type { SupervisedSpawnRequest } from '@codebuff/common/types/contracts/agent-runtime'
@@ -46,6 +48,8 @@ import type { AgentReceipt } from '@codebuff/common/types/agent-handoff'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import type { MemoryPlaybook } from '@codebuff/common/types/memory-playbook'
+import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
+import type { RequestFilesFn } from '@codebuff/common/types/contracts/client'
 import type {
   SessionEvidenceEntry,
   SessionEvidenceLog,
@@ -341,7 +345,7 @@ describe('processSupervision flag routing (P2-T8)', () => {
     // a temp file): round-trip it.
     expect(() => JSON.stringify(seenRequests[0])).not.toThrow()
     expect(seenRequests[0].ancestorRunIds).toContain('sup-parent-run')
-    expect(result.supervisedReceipt).toEqual(OK_RECEIPT)
+    expect(result.supervisedReceipt).toEqual({ ...OK_RECEIPT, supervision: { mode: 'prefer', backend: 'supervised-adapter' } })
     expect(result.output).toEqual({
       type: 'structuredOutput',
       value: { message: 'Supervised subagent thinker completed.' },
@@ -742,6 +746,90 @@ describe('processSupervision flag routing (P2-T8)', () => {
   })
 })
 
+describe('P3.3 supervision at the real spawn handler', () => {
+  it.each([
+    ['require', false, { mode: 'require', backend: 'refused', reason: 'launcher-unavailable' }],
+    ['require', true, { mode: 'require', backend: 'refused', reason: 'adapter-unverified' }],
+    ['prefer', false, { mode: 'prefer', backend: 'in-process', reason: 'launcher-unavailable' }],
+    ['prefer', true, { mode: 'prefer', backend: 'supervised-adapter' }],
+  ] as const)('policy %s (injected adapter: %s) reports the backend actually chosen', async (policy, hasAdapter, supervision) => {
+    const parent = getInitialSessionState(mockFileContext).mainAgentState
+    parent.runId = 'p33-dispatch-parent'
+    const child = {
+      ...makeTemplate('thinker'),
+      model: 'claude-3-5-sonnet-20241022',
+      toolNames: ['read_files', 'end_turn'] as AgentTemplate['toolNames'],
+    }
+    const startAgentRun = mock(async () => 'p33-in-process-child')
+    const read = mock<RequestFilesFn>(async ({ filePaths, capabilityIssuer }) =>
+      buildWholeFileReadResultV1(filePaths, () => 'inert fixture contents', capabilityIssuer),
+    )
+    const provider = mock(async function* () {
+      yield createToolCallChunk('read_files', { paths: ['fixture.txt'] })
+      yield createToolCallChunk('end_turn', {})
+      return promptSuccess('p33-in-process-response')
+    })
+    const adapter = mock(async () => settledOk({
+      ...OK_RECEIPT,
+      // Wire data cannot promote an injected adapter to the process backend.
+      supervision: { mode: 'require', backend: 'supervised-process' },
+    }))
+    const events: PrintModeEvent[] = []
+    const { output } = await handleSpawnAgents({
+      ...TEST_AGENT_RUNTIME_IMPL,
+      agentState: parent,
+      agentTemplate: makeTemplate('parent', [child.id]),
+      localAgentTemplates: { [child.id]: child },
+      ancestorRunIds: [],
+      clientSessionId: 'p33-session',
+      fingerprintId: 'p33-fingerprint',
+      fileContext: mockFileContext,
+      repoId: undefined,
+      repoUrl: undefined,
+      previousToolCallFinished: Promise.resolve(),
+      signal: new AbortController().signal,
+      system: 'Test system prompt',
+      tools: {},
+      userId: TEST_USER_ID,
+      userInputId: 'p33-input',
+      sendAction: () => {},
+      sendSubagentChunk: () => {},
+      writeToClient: (chunk) => { if (typeof chunk !== 'string') events.push(chunk) },
+      processSupervision: policy,
+      ...(hasAdapter ? { spawnSupervised: adapter } : {}),
+      startAgentRun,
+      promptAiSdkStream: provider,
+      requestFiles: read,
+      requestOptionalFile: async () => null,
+      consumeCreditsWithFallback: async () => success({ chargedToOrganization: false }),
+      toolCall: {
+        toolName: 'spawn_agents',
+        toolCallId: 'p33-dispatch',
+        input: { agents: [{ agent_type: child.id, prompt: 'Read one inert fixture' }] },
+      },
+    })
+
+    const inProcess = supervision.backend === 'in-process'
+    const refused = supervision.backend === 'refused'
+    expect(startAgentRun).toHaveBeenCalledTimes(inProcess ? 1 : 0)
+    expect(provider).toHaveBeenCalledTimes(inProcess ? 1 : 0)
+    expect(read).toHaveBeenCalledTimes(inProcess ? 1 : 0)
+    expect(adapter).toHaveBeenCalledTimes(supervision.backend === 'supervised-adapter' ? 1 : 0)
+    if (inProcess) expect(read.mock.calls[0]?.[0].filePaths).toEqual(['fixture.txt'])
+    expect(parent.childRunIds).toEqual(inProcess ? ['p33-in-process-child'] : [])
+    expect(output).toMatchObject([{ type: 'json', value: [{
+      spawnIndex: 0, agentType: child.id,
+      agentReceipt: { supervision, status: refused ? 'failed' : 'completed',
+        ...(refused ? { runOutcome: { termination: 'failed', cause: { code: 'supervision_required' } } } : {}),
+      },
+    }] }])
+    expect(events.filter((event) => event.type === 'subagent_start' || event.type === 'subagent_finish')).toMatchObject([
+      { type: 'subagent_start', supervision, spawnToolCallId: 'p33-dispatch', spawnIndex: 0 },
+      { type: 'subagent_finish', supervision, spawnToolCallId: 'p33-dispatch', spawnIndex: 0 },
+    ])
+  })
+})
+
 describe('extractSubagentContextParams supervision propagation (P2-T8)', () => {
   it('forwards processSupervision + spawnSupervised with the journal deps', () => {
     const spawnSupervised = async () => settledOk(OK_RECEIPT)
@@ -996,7 +1084,7 @@ describe('context-pruner supervision carve-out routing (P2-T8)', () => {
       )
       expect(loopSpy).not.toHaveBeenCalled()
       expect('supervisedReceipt' in result).toBe(true)
-      expect(result.supervisedReceipt).toEqual(OK_RECEIPT)
+      expect(result.supervisedReceipt).toEqual({ ...OK_RECEIPT, supervision: { mode: 'prefer', backend: 'supervised-adapter' } })
     } finally {
       loopSpy.mockRestore()
     }

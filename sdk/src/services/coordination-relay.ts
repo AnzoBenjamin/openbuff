@@ -11,6 +11,7 @@ import {
   type CoordinationControl,
   type CoordinationControlReply,
 } from '@codebuff/common/types/agent-coordination'
+import { backgroundSettlementPersistenceSchema } from '@codebuff/common/types/background-settlement'
 import { z } from 'zod'
 
 import {
@@ -120,6 +121,7 @@ const envelope = z.strictObject({
         'cleanup-unconfirmed',
       ]),
       termination: runOutcomeSchema.shape.termination.optional(),
+      settlementPersistence: backgroundSettlementPersistenceSchema.optional(),
       childRunId: id.optional(),
       truncated: z.literal(true).optional(),
     })

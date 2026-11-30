@@ -26,6 +26,7 @@ import {
 import plan from '../../../agents/base2/base2-plan'
 import executePlan from '../../../agents/base2/base2-execute-plan'
 import { createBase2 } from '../../../agents/base2/base2'
+import { bundledAgents } from '../../../cli/src/agents/bundled-agents.generated'
 import { OpenbuffClient } from '../client'
 import * as llm from '../impl/llm'
 import { withToolsCacheBreakpoint } from '../impl/llm'
@@ -523,6 +524,9 @@ describe('N01: streaming request carries prompt-cache markers', () => {
     const client = new OpenbuffClient({
       apiKey: 'fixture-key',
       cwd: inputs.projectRoot,
+      // The effective catalog only publishes resolved child routes. Use the
+      // actual installed roster instead of relying on unresolved aliases.
+      agentDefinitions: Object.values(bundledAgents),
       projectFiles: {},
       knowledgeFiles: {},
       userKnowledgeFiles: {},

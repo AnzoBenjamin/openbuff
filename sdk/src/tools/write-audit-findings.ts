@@ -1,10 +1,29 @@
-import { toolParams } from '@codebuff/common/tools/list'
-import { auditIdentifierSchema } from '@codebuff/common/tools/params/tool/write-audit-findings'
-import { isFileMutationResultV1 } from '@codebuff/common/tools/results/filesystem'
-import { getContentHash } from '@codebuff/common/util/content-hash'
+import path from 'node:path'
+import z from 'zod/v4'
 
+import { toolParams } from '@codebuff/common/tools/list'
+import { auditArtifactCustodySchema } from '@codebuff/common/tools/params/tool/audit-intelligence'
+import { auditIdentifierSchema } from '@codebuff/common/tools/params/tool/write-audit-findings'
+import {
+  getConfirmedAppliedActionsV1,
+  isFileMutationResultV1,
+} from '@codebuff/common/tools/results/filesystem'
+import { getExactContentHash } from '@codebuff/common/util/content-hash'
+import {
+  createHostReadPolicy,
+  deriveProjectOnlyReadPolicy,
+} from '@codebuff/common/util/project-path-containment'
+
+import {
+  bindHostFileSystem,
+  hasGuardedProjectReads,
+} from '../services/host-filesystem'
 import { changeFile, UNREPORTABLE_ECHO } from './change-file'
-import { resolveFilePathForFileSystemReadOperation } from './path-utils'
+import {
+  getDefaultFilesystemAuthority,
+  hashFileContent,
+} from './filesystem-authority'
+import { openGuardedProjectTarget } from './guarded-project-read'
 
 import type { CodebuffToolOutput } from '@codebuff/common/tools/list'
 import type { FileMutationResultV1 } from '@codebuff/common/tools/results/filesystem'
@@ -28,7 +47,7 @@ export function auditFindingsArtifactPath(params: {
  * too, so lone CRs are collapsed alongside LF and CRLF.
  */
 function singleLine(value: string): string {
-  return value.replace(/\r\n?|\n/g, ' ')
+  return value.replace(/\r\n?|\n/g, ' ').replace(/[\uD800-\uDFFF]/gu, '\uFFFD')
 }
 
 /**
@@ -48,25 +67,13 @@ function rawArtifactIdentifier(parameters: unknown, key: string): string {
   return parsed.success ? parsed.data : UNREPORTABLE_ECHO
 }
 
-/**
- * The artifact's own snapshot attestation line. Rendered into the artifact
- * header for every snapshot-bound call, so the persisted file itself records
- * which snapshot its findings were evaluated against. That persisted line is
- * what {@link persistedSnapshotAttestation} reads back, so an already-exists
- * collision can only ever claim the snapshot the file on disk actually names.
- */
+// This visible header is for people and collision diagnostics only. Recovery
+// never grants custody from a Markdown snapshot line alone.
 function snapshotAttestationLine(snapshotId: string): string {
   return `- Snapshot: ${singleLine(snapshotId)}`
 }
 
-/**
- * The snapshot id the PERSISTED artifact attests to, or undefined when it
- * attests to none — a legacy artifact written before snapshot binding, or one
- * written by a call that supplied no snapshotId. Parsed from the artifact's own
- * {@link snapshotAttestationLine}, so binding a collision marker to the
- * caller's snapshotId can never be satisfied by a stale or unattested file.
- */
-function persistedSnapshotAttestation(persisted: string): string | undefined {
+function diagnosticSnapshotId(persisted: string): string | undefined {
   const prefix = '- Snapshot: '
   for (const line of persisted.split('\n')) {
     if (line.startsWith(prefix)) {
@@ -76,41 +83,93 @@ function persistedSnapshotAttestation(persisted: string): string | undefined {
   return undefined
 }
 
-/**
- * The exact bytes of the artifact ALREADY ON DISK, or null when they cannot be
- * read.
- *
- * Read once per collision because both decisions depend on the same bytes:
- * whether the persisted artifact holds THIS call's findings (byte identity),
- * and which snapshot that artifact attests to. Denies by default — an
- * unreadable file (it may vanish between the rejected create and this read) or
- * a path that does not resolve inside the project returns null, which keeps the
- * collision a genuine conflict and the coverage gate closed.
- */
-async function readPersistedArtifact(params: {
-  artifactPath: string
+const retainedPrefix = '<!-- openbuff-audit-findings-v1 '
+const retainedSuffix = ' -->\n'
+// Allows the worst-case UTF-8 expansion of the bounded writer input, plus
+// its encoded record and Markdown. Always bound descriptor I/O independently.
+const maxArtifactBytes = 14 * 1024 * 1024
+const artifactReadChunkBytes = 65_536
+
+type ArtifactAccess = {
   cwd: string
   fs: CodebuffFileSystem
-}): Promise<string | null> {
-  const resolved = await resolveFilePathForFileSystemReadOperation(
-    params.cwd,
-    params.artifactPath,
-    params.fs,
-  )
-  if (!resolved) return null
+  signal?: AbortSignal
+  fileFilter?: FileFilter
+  filesystemPolicy?: FilesystemAuthorityPolicy
+}
+
+async function readPersistedArtifact(
+  params: ArtifactAccess,
+  artifactPath: string,
+  guardedOnly: boolean,
+): Promise<Buffer | null> {
+  const { cwd, fs, signal, fileFilter, filesystemPolicy } = params
+  signal?.throwIfAborted()
   try {
-    const raw = await params.fs.readFile(resolved.operationPath)
-    return typeof raw === 'string'
-      ? raw
-      : new TextDecoder('utf-8').decode(
-          new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength),
-        )
+    const root = path.resolve(cwd)
+    const authorized = await getDefaultFilesystemAuthority(
+      cwd,
+      fs,
+      fileFilter,
+      filesystemPolicy,
+    ).authorizePath(artifactPath, 'read')
+    const absolute = path.join(root, artifactPath)
+    if (
+      !authorized.allowed ||
+      authorized.path.scope !== 'project' ||
+      authorized.path.operationPath !== absolute
+    )
+      return null
+    signal?.throwIfAborted()
+    if (guardedOnly || fs.hostProcessView || hasGuardedProjectReads(fs)) {
+      // Derive a narrower view of the registered Node adapter, never a raw
+      // filesystem fallback for injected, filtered or decorated views.
+      const policy = deriveProjectOnlyReadPolicy(
+        fs.hostReadPolicy ?? createHostReadPolicy(root, [], (value) => value),
+      )
+      const guarded = bindHostFileSystem(fs, policy)
+      if (!hasGuardedProjectReads(guarded)) return null
+      const target = await openGuardedProjectTarget(policy, absolute)
+      try {
+        if (target.path !== absolute) return null
+        const size = (await target.handle.stat()).size
+        if (size > maxArtifactBytes) return null
+        const bytes = Buffer.allocUnsafe(size + 1)
+        let offset = 0
+        while (offset <= size) {
+          signal?.throwIfAborted()
+          const { bytesRead } = await target.handle.read(
+            bytes,
+            offset,
+            Math.min(artifactReadChunkBytes, bytes.length - offset),
+            offset,
+          )
+          if (!bytesRead) break
+          offset += bytesRead
+        }
+        return offset === size ? bytes.subarray(0, size) : null
+      } finally {
+        await target.close()
+      }
+    }
+    // Existing collision path for an injected filesystem: use only its
+    // declared view. Never use it for durable native recovery.
+    const stat = await fs.stat(absolute)
+    if (!stat.isFile() || stat.size > maxArtifactBytes) return null
+    signal?.throwIfAborted()
+    const raw = await fs.readFile(absolute)
+    const bytes = Buffer.from(raw)
+    return bytes.length <= maxArtifactBytes ? bytes : null
   } catch {
+    signal?.throwIfAborted()
     return null
   }
 }
 
-export function renderAuditFindingsMarkdown(input: AuditFindingsInput): string {
+export function renderAuditFindingsMarkdown(
+  input: AuditFindingsInput,
+  cwd?: string,
+): string {
   const subsystemIds = input.coverage.subsystemIds.map(singleLine)
   const featureIds = input.coverage.featureIds.map(singleLine)
   const files = input.coverage.files.map(singleLine)
@@ -161,6 +220,17 @@ export function renderAuditFindingsMarkdown(input: AuditFindingsInput): string {
       '',
     )
   }
+  if (cwd && input.snapshotId && input.coverage.domains) {
+    // Store the typed input in a versioned trailer so recovery can validate
+    // and re-render the complete artifact instead of trusting Markdown claims.
+    const record = Buffer.from(
+      JSON.stringify({
+        workspace: getExactContentHash(path.resolve(cwd)),
+        input,
+      }),
+    ).toString('base64url')
+    lines.push(`${retainedPrefix}${record}${retainedSuffix}`)
+  }
   return lines.join('\n')
 }
 
@@ -195,6 +265,7 @@ function auditFindingsReceipt(params: {
   content: string
 }) {
   const { input, artifactPath, content } = params
+  const contentHash = getExactContentHash(content)
   const severityCounts = {
     CRITICAL: 0,
     HIGH: 0,
@@ -221,10 +292,95 @@ function auditFindingsReceipt(params: {
             subsystem_ids: input.coverage.subsystemIds,
             files: input.coverage.files,
             domains: input.coverage.domains,
+            artifact: {
+              session_slug: input.sessionSlug,
+              content_hash: contentHash,
+            },
           },
         }
       : {}),
-    contentHash: getContentHash(content),
+    contentHash,
+  }
+}
+
+const recoveryReferenceSchema = z
+  .object({
+    schema_version: z.literal(1),
+    snapshot_id: auditIdentifierSchema,
+    shard_id: auditIdentifierSchema,
+    artifact: auditArtifactCustodySchema,
+  })
+  .strict()
+
+export type AuditFindingsRecoveryReference = z.input<
+  typeof recoveryReferenceSchema
+>
+export type AuditFindingsRecoveryResult =
+  | { status: 'recovered'; receipt: ReturnType<typeof auditFindingsReceipt> }
+  | {
+      status:
+        'cancelled' | 'invalid_reference' | 'invalid_artifact' | 'unavailable'
+    }
+
+/** Recover custody for the specified historical snapshot; never create or
+ * repair an artifact. The coverage evaluator separately attests freshness. */
+export async function recoverAuditFindings(
+  params: ArtifactAccess & { reference: AuditFindingsRecoveryReference },
+): Promise<AuditFindingsRecoveryResult> {
+  if (params.signal?.aborted) return { status: 'cancelled' }
+  const parsed = recoveryReferenceSchema.safeParse(params.reference)
+  if (!parsed.success) return { status: 'invalid_reference' }
+  const { snapshot_id, shard_id, artifact } = parsed.data
+  const artifactPath = auditFindingsArtifactPath({
+    sessionSlug: artifact.session_slug,
+    shardId: shard_id,
+  })
+  try {
+    const bytes = await readPersistedArtifact(params, artifactPath, true)
+    params.signal?.throwIfAborted()
+    if (!bytes) return { status: 'unavailable' }
+    if (hashFileContent(bytes) !== artifact.content_hash)
+      return { status: 'invalid_artifact' }
+    const content = new TextDecoder('utf-8', {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(bytes)
+    const offset = content.lastIndexOf(`\n${retainedPrefix}`)
+    if (offset < 0 || !content.endsWith(retainedSuffix))
+      return { status: 'invalid_artifact' }
+    const encoded = content.slice(
+      offset + 1 + retainedPrefix.length,
+      -retainedSuffix.length,
+    )
+    const record = JSON.parse(
+      Buffer.from(encoded, 'base64url').toString('utf8'),
+    )
+    if (record?.workspace !== getExactContentHash(path.resolve(params.cwd)))
+      return { status: 'invalid_artifact' }
+    const input = toolParams.write_audit_findings.inputSchema.safeParse(
+      record?.input,
+    )
+    if (
+      !input.success ||
+      input.data.snapshotId !== snapshot_id ||
+      input.data.shardId !== shard_id ||
+      input.data.sessionSlug !== artifact.session_slug ||
+      !input.data.coverage.domains ||
+      !bytes.equals(
+        Buffer.from(renderAuditFindingsMarkdown(input.data, params.cwd)),
+      )
+    )
+      return { status: 'invalid_artifact' }
+    return {
+      status: 'recovered',
+      receipt: auditFindingsReceipt({
+        input: input.data,
+        artifactPath,
+        content,
+      }),
+    }
+  } catch {
+    return { status: params.signal?.aborted ? 'cancelled' : 'invalid_artifact' }
   }
 }
 
@@ -281,7 +437,19 @@ export async function writeAuditFindings(params: {
   }
   const input = parsed.data
   const artifactPath = auditFindingsArtifactPath(input)
-  const content = renderAuditFindingsMarkdown(input)
+  const content = renderAuditFindingsMarkdown(input, params.cwd)
+  if (Buffer.byteLength(content) > maxArtifactBytes)
+    return {
+      output: [
+        {
+          type: 'json',
+          value: {
+            artifactPath,
+            errorMessage: 'Audit artifact exceeds the recovery size bound.',
+          },
+        },
+      ],
+    }
   // `changeFile` only throws on a rejected change shape or an outside-project
   // path, neither of which is reachable for this derived path (the slugs are
   // validated and cannot contain a separator or a dot segment), so every
@@ -302,7 +470,16 @@ export async function writeAuditFindings(params: {
     logger: params.logger,
   })
   const mutation = findFileMutationResult(mutationOutput)
-  if (!mutation || mutation.outcome !== 'applied') {
+  const confirmed =
+    mutation?.outcome === 'applied' &&
+    getConfirmedAppliedActionsV1(mutation).some(
+      (action) =>
+        action.action === 'create' &&
+        action.path === artifactPath &&
+        action.beforeHash === null &&
+        action.afterHash === getExactContentHash(content),
+    )
+  if (!confirmed) {
     const reported = mutation
       ? mutation.errors.map((error) => error.message).join('; ')
       : ''
@@ -313,45 +490,38 @@ export async function writeAuditFindings(params: {
     // artifact for this shard id is already persisted at the derived path — but
     // only BYTE-IDENTICAL content proves that artifact holds THIS call's
     // findings, which is the one case that may be reported as already done.
-    const alreadyExists = /already exists/i.test(reported)
-    // Read the persisted artifact ONCE: the content-identity decision and the
-    // snapshot the marker may bind to both come from those exact bytes.
-    const persisted = alreadyExists
-      ? await readPersistedArtifact({
-          artifactPath,
-          cwd: params.cwd,
-          fs: params.fs,
-        })
-      : null
-    // Content identity is the only proof that the persisted artifact holds THIS
-    // call's findings. Without it, a retry with different or expanded findings
-    // would be reported as already done while those findings are persisted
-    // nowhere. A file of a different length cannot be identical, so length
-    // rejects early; an unreadable file denies by default.
+    const alreadyExists =
+      mutation?.outcome === 'not_applied' &&
+      mutation.errors.some((error) => error.code === 'already_exists')
+    // The equality check is byte-exact, not a possibly lossy text decode.
+    const persisted =
+      alreadyExists && !params.signal?.aborted
+        ? await readPersistedArtifact(params, artifactPath, false).catch(
+            () => null,
+          )
+        : null
     const persistedIsThisCall =
-      persisted !== null &&
-      persisted.length === content.length &&
-      persisted === content
-    // Bind the marker only to a snapshot the artifact ON DISK attests to, so
-    // neither a stale artifact from another snapshot nor a legacy artifact with
-    // no attestation can satisfy a snapshot-bound coverage gate.
-    const persistedSnapshotId =
-      persisted === null ? undefined : persistedSnapshotAttestation(persisted)
-    const boundSnapshotId =
-      persistedIsThisCall &&
-      input.snapshotId &&
-      persistedSnapshotId === input.snapshotId
-        ? input.snapshotId
-        : undefined
+      !params.signal?.aborted &&
+      persisted?.equals(Buffer.from(content)) === true
+    const persistedSnapshotId = diagnosticSnapshotId(
+      persisted?.toString('utf8') ?? '',
+    )
+    if (persistedIsThisCall && input.snapshotId && input.coverage.domains) {
+      // Replay evidence about the persisted artifact, not a successful second
+      // mutation. The exact snapshot/shard bytes were independently verified.
+      return {
+        output: [
+          {
+            type: 'json',
+            value: auditFindingsReceipt({ input, artifactPath, content }),
+          },
+        ],
+        ...(mutation ? { mutation } : {}),
+      }
+    }
     if (alreadyExists) {
-      // Still a rejection: this call wrote nothing, so it never synthesizes the
-      // compact success receipt (no structuralReceipt, no contentHash). What it
-      // adds is the explicit already-persisted marker, and that marker credits
-      // the shared coverage gate ONLY when the persisted bytes are this call's
-      // findings AND attest to this call's snapshot — which is what keeps a
-      // retried shard from being permanently uncoverable without letting a
-      // stale artifact stand in for findings stored nowhere. Only the
-      // schema-validated shard id and the runtime-derived path are echoed.
+      // Legacy/unbound retries still use the original collision diagnostics;
+      // a different artifact never receives a composable structural receipt.
       const recovery = persistedIsThisCall
         ? ` Shard id "${input.shardId}": this shard's findings are already persisted at ${artifactPath} and the artifact on disk is byte-identical to this call, so treat this as already written and do not write a duplicate. Use a distinct shard id only when intentionally writing an additional, different artifact.`
         : ` Shard id "${input.shardId}": an artifact already exists at ${artifactPath}, but its contents are not this call's findings${
@@ -370,7 +540,6 @@ export async function writeAuditFindings(params: {
                 schema_version: 1 as const,
                 shardId: input.shardId,
                 artifactPath,
-                ...(boundSnapshotId ? { snapshot_id: boundSnapshotId } : {}),
               },
             },
           },

@@ -450,6 +450,21 @@ jobs:
             bun "$SMOKE_SCRIPT" "$BIN"
           fi
 
+      - name: Verify Linux x64 archive lifecycle without egress
+        if: matrix.target == 'linux-x64'
+        shell: bash
+        env:
+          BINARY_NAME: ${{ inputs.binary-name }}
+          CLI_VERSION: ${{ inputs.new-version }}
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bun --no-env-file --no-install test/fixtures/body/cli-release-candidate.ts \
+            "$BINARY_NAME-linux-x64.tar.gz" "$CLI_VERSION"
+
       - name: Set up QEMU for Linux ARM64 smoke
         if: matrix.smoke_test == 'emulated'
         uses: docker/setup-qemu-action@v3

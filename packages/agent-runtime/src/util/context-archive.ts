@@ -1,5 +1,9 @@
 import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
-import { contextArchiveLocator, isReservedConversationArchiveKey } from '@codebuff/common/util/context-archive-message'
+import {
+  archivedVisibleMessageText,
+  contextArchiveLocator,
+  isReservedConversationArchiveKey,
+} from '@codebuff/common/util/context-archive-message'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import type {
   Message,
@@ -502,34 +506,6 @@ export const getArchiveRecallEntry = (
 }
 
 /**
- * The VERBATIM stored body for by-ID recall — the recovery payload the
- * eviction tombstone promises. `getArchiveRecallEntry.text` is the FTS/index
- * PROJECTION: it `JSON.stringify`s every json part, but
- * `archiveMessageWithCap` already normalizes non-string json values to their
- * serialized string at ARCHIVE WRITE time, so real-path tool bodies (already
- * strings) would come back from `entry.text` DOUBLE-encoded — quote-escaped,
- * not the "full original output" the tombstone names recall_context for. The
- * stored string is therefore returned as-is; object values that predate the
- * write-time normalization (hand-built/legacy snapshots) are serialized
- * exactly once. Conversation entries keep the projected entry text.
- */
-const rawToolBodyOrEntryText = (
-  message: Message,
-  entry: ArchiveRecallEntry,
-): string =>
-  message.role === 'tool'
-    ? message.content
-        .map((part) =>
-          part.type === 'json'
-            ? typeof part.value === 'string'
-              ? part.value
-              : JSON.stringify(part.value)
-            : '[media]',
-        )
-        .join(' ')
-    : entry.text
-
-/**
  * Original-transcript step number for an archived tool message. D26
  * `tool_result_eviction` snapshots carry a parallel `steps` array holding the
  * ORIGINAL-transcript step of each archived tool message — reporting the
@@ -549,6 +525,73 @@ export const stepProvenance = (
     return snapshot.steps[index]
   }
   return index + (snapshot.stepBase ?? 0)
+}
+
+type RecallContextMatch = RecallContextResult['matches'][number]
+
+export type ArchiveRecallRow = Omit<RecallContextMatch, 'snippet' | 'page'> & {
+  archivedAt: number
+  text: string
+}
+
+/** Both search backends use the same retained source identity, not the owner of the snapshot. */
+export function getArchiveRecallRow(
+  snapshot: ContextArchiveSnapshot,
+  index: number,
+): ArchiveRecallRow | undefined {
+  const message = snapshot.messages[index]
+  if (
+    message.role === 'tool' &&
+    (isReservedConversationArchiveKey(message.toolCallId) ||
+      message.toolName.startsWith('@openbuff/transcript:'))
+  ) {
+    return undefined
+  }
+
+  const metadata = snapshot.provenance?.[index]
+  const locator = contextArchiveLocator(message, metadata)
+  const sourceRunId = metadata?.sourceRunId ?? snapshot.runId
+  const step = metadata?.step ?? stepProvenance(snapshot, index)
+  const { text, toolCallId, toolName } = locator?.message
+    ? { text: archivedVisibleMessageText(message), toolCallId: locator.id, toolName: locator.name }
+    : getArchiveRecallEntry(message, step)
+  if (!text) return undefined
+
+  const body = locator && sourceRunId && !metadata?.conflict
+    ? metadata?.body
+    : undefined
+  return {
+    archivedAt: snapshot.archivedAt,
+    step,
+    toolName,
+    toolCallId,
+    text,
+    ...(sourceRunId ? { runId: sourceRunId } : {}),
+    ...(body ? { body } : {}),
+    ...(metadata || sourceRunId
+      ? {
+          provenance: {
+            // A keyword hit is not a byte page or proof that a full original survives.
+            kind: 'excerpt',
+            sourceRunId,
+            step,
+            toolCallId,
+            ...(locator?.message ? { message: locator.message } : {}),
+            ...(body ? { body } : {}),
+            capturedAt: metadata?.capturedAt,
+            conflict: metadata?.conflict,
+          },
+        }
+      : {}),
+  }
+}
+
+export function archiveRecallMatch(
+  { text, archivedAt: _archivedAt, ...match }: ArchiveRecallRow,
+  first: number,
+): RecallContextMatch {
+  const start = Math.max(0, first - 120)
+  return { ...match, snippet: text.slice(start, start + RECALL_SNIPPET_CHARS) }
 }
 
 /**
@@ -592,26 +635,12 @@ export function recallFromArchive(
           archivedAt: [...archive].reverse().map((s) => s.archivedAt),
         }
       }
-      const message = snapshot.messages[i]
-      const step = stepProvenance(snapshot, i)
-      const entry = getArchiveRecallEntry(message, step)
-      const text = entry.text
-      if (!text) continue
-      const lowered = text.toLowerCase()
+      const row = getArchiveRecallRow(snapshot, i)
+      if (!row) continue
+      const lowered = row.text.toLowerCase()
       if (!terms.every((term) => lowered.includes(term))) continue
       const first = Math.min(...terms.map((term) => lowered.indexOf(term)))
-      const start = Math.max(0, first - 120)
-      matches.push({
-        // Original-transcript step number, not the index within the archived
-        // slice (they differ once the snapshot cap trims the oldest messages).
-        // D26 `tool_result_eviction` snapshots carry the per-message original
-        // step in their parallel `steps` array — slice-local indices there
-        // would misreport provenance.
-        step,
-        toolName: entry.toolName,
-        toolCallId: entry.toolCallId,
-        snippet: text.slice(start, start + RECALL_SNIPPET_CHARS),
-      })
+      matches.push(archiveRecallMatch(row, first))
     }
   }
   const archivedAt = [...archive].reverse().map((s) => s.archivedAt)
@@ -641,8 +670,16 @@ export function recallFromArchiveByToolCallId(
     now?: number
   } = {},
 ): RecallContextResult {
+  const conversation = isReservedConversationArchiveKey(toolCallId)
+  const missingConversation = {
+    status: 'missing' as const,
+    reason: 'No exact retained conversation original exists for this reference.',
+  }
   if (!archive || archive.length === 0) {
-    return { matches: [], snapshotsSearched: 0, archivedAt: [] }
+    return {
+      matches: [], snapshotsSearched: 0, archivedAt: [],
+      ...(conversation ? missingConversation : {}),
+    }
   }
   const selected = selectArchiveOriginal(archive, toolCallId, options)
   if (selected) {
@@ -683,8 +720,8 @@ export function recallFromArchiveByToolCallId(
       ],
     }
   }
-  if (isReservedConversationArchiveKey(toolCallId)) return {
-    status: 'missing', reason: 'No exact retained conversation original exists for this reference.', matches: [],
+  if (conversation) return {
+    ...missingConversation, matches: [],
     snapshotsSearched: archive.length, archivedAt: [...archive].reverse().map((snapshot) => snapshot.archivedAt),
   }
   // Newest-first provenance, the same ordering `recallFromArchive` reports.
@@ -692,16 +729,19 @@ export function recallFromArchiveByToolCallId(
   let snapshotsSearched = 0
   for (const snapshot of [...archive].reverse()) {
     snapshotsSearched += 1
-    if (
-      options.sourceRunId !== undefined &&
-      snapshot.runId !== options.sourceRunId
-    )
-      continue
     for (let i = snapshot.messages.length - 1; i >= 0; i--) {
-      const step = stepProvenance(snapshot, i)
-      const entry = getArchiveRecallEntry(snapshot.messages[i], step)
-      if (entry.toolCallId === toolCallId && entry.text) {
-        const metadata = snapshot.provenance?.[i]
+      const message = snapshot.messages[i]
+      // Legacy synthetic conversation IDs are not tool call selectors.
+      if (
+        message.role !== 'tool' || message.toolCallId !== toolCallId ||
+        message.toolName.startsWith('@openbuff/transcript:')
+      ) continue
+      const metadata = snapshot.provenance?.[i]
+      const sourceRunId = metadata?.sourceRunId ?? snapshot.runId
+      if (options.sourceRunId !== undefined && sourceRunId !== options.sourceRunId) continue
+      const step = metadata?.step ?? stepProvenance(snapshot, i)
+      const entry = getArchiveRecallEntry(message, step)
+      if (entry.text) {
         if (metadata && metadata.kind !== 'unknown')
           return {
             matches: [],
@@ -722,7 +762,8 @@ export function recallFromArchiveByToolCallId(
           }
         const page = pageContextArchiveBody(
           createContextArchiveBody(
-            rawToolBodyOrEntryText(snapshot.messages[i], entry),
+            // Do not re-encode strings already normalized at archive write time.
+            archiveToolText(message),
           ),
           {
             offsetBytes: options.offsetBytes,
@@ -740,11 +781,11 @@ export function recallFromArchiveByToolCallId(
               step,
               toolName: entry.toolName,
               toolCallId,
-              runId: snapshot.runId,
+              runId: sourceRunId,
               snippet: page.text,
               provenance: {
                 kind: 'unknown',
-                sourceRunId: snapshot.runId,
+                sourceRunId,
                 step,
                 toolCallId,
               },

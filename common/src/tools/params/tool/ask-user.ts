@@ -88,6 +88,9 @@ const inputSchema = z
   )
 
 const outputSchema = z.object({
+  status: z.literal('unavailable').optional()
+    .describe('The host cannot currently elicit user input; no question was answered.'),
+  errorCode: z.literal('ask_user_unavailable').optional(),
   answers: z
     .array(
       z.object({

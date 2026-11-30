@@ -526,6 +526,12 @@ describe('attach flag parsing (P1-T3)', () => {
     ).toEqual({ socketPath: '/tmp/x.sock', token: 'abc' })
   })
 
+  test.each([['--plan'], ['--agent', 'base2-plan'], ['--agent', 'editor']].map(
+    (flags): [string[]] => [flags],
+  ))('rejects client-side mode and agent selection in attach mode: %j', (flags) => {
+    expect(() => parse(['--attach', '--serve-socket', '/tmp/x.sock', ...flags])).toThrow(/controlled by openbuff serve/)
+  })
+
   test('attached continuation requires an exact client chat ID', () => {
     const flags = ['--attach', '--serve-socket', '/tmp/x.sock', '--continue']
     expect(parse([...flags, 'fixture-chat'])).toMatchObject({ continue: true, continueId: 'fixture-chat' })

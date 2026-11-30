@@ -141,7 +141,7 @@ const inputSchema = rawInputSchema.transform((input) => {
   }
 })
 
-const providerInputSchema = rawInputSchema
+export const replaceRangeProviderInputSchema = rawInputSchema
 
 /** Internal application payload, prepared only after runtime raw authorization. */
 export const preparedRangeMutationSchema = FileContentChangeSchema.extend({
@@ -205,6 +205,6 @@ export const replaceRangeParams = {
   endsAgentStep,
   description,
   inputSchema,
-  providerInputSchema,
+  providerInputSchema: replaceRangeProviderInputSchema,
   outputSchema: editToolResultSchema(updateFileResultSchema),
 } satisfies $ToolParams

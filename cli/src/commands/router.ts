@@ -14,7 +14,7 @@ import {
 } from './command-registry'
 import { isSlashCommand, parseCommandInput } from './router-utils'
 import { handleChatGptAuthCode } from '../components/chatgpt-connect-banner'
-import { buildInterviewPrompt, buildReviewPrompt } from './prompt-builders'
+import { buildInterviewPrompt } from './prompt-builders'
 import { getProjectRoot } from '../project-files'
 import { useChatStore } from '../state/chat-store'
 import { createRevisionBoundInputWriter } from '../utils/draft-writer'
@@ -491,24 +491,19 @@ export async function routeUserPrompt(
     return sendPromptCommand(params, buildInterviewPrompt(trimmed))
   }
 
-  // Handle review mode input
+  // Review never borrows the composer attachments, even if one is pending.
   if (inputMode === 'review') {
     if (!trimmed) return
-    const attachmentBlock = getPromptAttachmentBlockReason(pendingAttachments)
-    if (attachmentBlock) {
-      showClipboardMessage(attachmentBlock, { durationMs: 3000 })
-      return { status: 'not-started', reason: attachmentBlock }
-    }
     if (turnSnapshots.isTurnBisectionRunning()) {
       return { status: 'not-started', reason: 'bisection-active' }
     }
-    saveToHistory(trimmed)
+    saveToHistory(`/review ${trimmed}`)
     setInputValue({ text: '', cursorPosition: 0, lastEditDueToNav: false })
     setInputMode('default')
     setInputFocused(true)
     inputRef.current?.focus()
 
-    return sendPromptCommand(params, buildReviewPrompt('custom', trimmed))
+    return sendPromptCommand(params, `/review ${trimmed}`, params.agentMode, { reviewOnly: true })
   }
 
   // Handle bash commands from queue (starts with '!')
@@ -575,7 +570,7 @@ export async function routeUserPrompt(
     const commandDef = findCommand(parsedCommand.command)
     if (commandDef) {
       if (commandDef.producesPrompt(parsedCommand.args)) {
-        const attachmentBlock = getPromptAttachmentBlockReason(pendingAttachments)
+        const attachmentBlock = commandDef.name === 'review' ? undefined : getPromptAttachmentBlockReason(pendingAttachments)
         if (attachmentBlock) {
           showClipboardMessage(attachmentBlock, { durationMs: 3000 })
           return { status: 'not-started', reason: attachmentBlock }

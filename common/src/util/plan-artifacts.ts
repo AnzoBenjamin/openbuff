@@ -154,7 +154,8 @@ export function validatePlanArtifactPath(path: string): string | null {
   if (hasTraversalSegment(normalized)) {
     return `create_plan: path traversal ("..") is not allowed (got "${path}").`
   }
-  if (!ALLOWED_SESSION_ARTIFACT_RE.test(normalized)) {
+  const slug = normalized.match(ALLOWED_SESSION_ARTIFACT_RE)?.[1]
+  if (!slug || !isValidPlanSlug(slug)) {
     return `create_plan: only .agents/sessions/<slug>/(${PLAN_ARTIFACT_NAMES.join('|')}) paths are allowed (got "${path}").`
   }
   return null
@@ -176,7 +177,8 @@ export function validatePlanStatusPath(input: string): string | null {
   if (hasTraversalSegment(normalized)) {
     return `update_plan_status: path traversal ("..") is not allowed (got "${input}").`
   }
-  if (!ALLOWED_UPDATE_ARTIFACT_RE.test(normalized)) {
+  const slug = normalized.match(ALLOWED_UPDATE_ARTIFACT_RE)?.[1]
+  if (!slug || !isValidPlanSlug(slug)) {
     return `update_plan_status: only .agents/sessions/<slug>/(${UPDATABLE_PLAN_ARTIFACT_NAMES.join('|')}) paths are allowed (got "${input}").`
   }
   return null
@@ -268,9 +270,27 @@ export function writePlanState(
   if (!sessionDir) return null
   if (!isValidPlanSlug(slug)) return null
 
-  const now = new Date().toISOString()
   const existing = readPlanState(slug, projectRoot)
-  const next: PlanSessionState = {
+  const next = nextPlanState(slug, existing, patch)
+  fs.mkdirSync(sessionDir, { recursive: true })
+  const statePath = path.join(sessionDir, STATE_FILENAME)
+  const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`
+  fs.writeFileSync(tempPath, JSON.stringify(next, null, 2) + '\n', 'utf8')
+  fs.renameSync(tempPath, statePath)
+  return next
+}
+
+/** Build the next revision from the state observed by the caller under its lock. */
+export function nextPlanState(
+  slug: string,
+  existing: PlanSessionState | null,
+  patch: Partial<Pick<PlanSessionState, 'status' | 'currentTask' | 'checkpoint'>>,
+): PlanSessionState {
+  const now = new Date().toISOString()
+  if ((existing?.revision ?? 0) >= Number.MAX_SAFE_INTEGER) {
+    throw new Error('Plan state revision is exhausted')
+  }
+  return {
     schemaVersion: 2,
     slug,
     status: patch.status ?? existing?.status ?? 'active',
@@ -286,12 +306,6 @@ export function writePlanState(
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   }
-  fs.mkdirSync(sessionDir, { recursive: true })
-  const statePath = path.join(sessionDir, STATE_FILENAME)
-  const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tempPath, JSON.stringify(next, null, 2) + '\n', 'utf8')
-  fs.renameSync(tempPath, statePath)
-  return next
 }
 
 /** Delete STATE.json (used when archiving a session). */

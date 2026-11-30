@@ -5,10 +5,36 @@ import { executionRefusalSchema } from '../execution-refusal'
 
 import type { $ToolParams } from '../../constants'
 
+const gitOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+const workspaceBasisSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('observed'),
+    checkoutRoot: z.string().min(1),
+    headCommit: z.string().regex(gitOid),
+    confirmedDeletions: z.array(z.string().min(1)),
+  }),
+  z.object({
+    kind: z.literal('missing'),
+    reason: z.literal('unborn-head'),
+    checkoutRoot: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal('unavailable'),
+    reason: z.enum([
+      'checkout-unavailable', 'checkout-root-mismatch', 'checkout-changed',
+      'head-unavailable', 'head-changed', 'status-unavailable',
+    ]),
+  }),
+])
+
+/** Native evidence for `capture_basis`; legacy status text is not an attestation. */
+export type GitStatusWorkspaceBasis = z.infer<typeof workspaceBasisSchema>
+
 const toolName = 'git_status'
 const endsAgentStep = true
 const inputSchema = z
   .object({
+    capture_basis: z.boolean().optional().describe('Return the exact commit basis and machine-readable full worktree path membership.'),
     include_diff: z
       .boolean()
       .default(false)
@@ -67,6 +93,9 @@ export const gitStatusParams = {
     z.union([
       z.object({
         branch: z.string().optional(),
+        comparisonBasis: z.string().regex(/^(?:unborn|[a-f0-9]{40}|[a-f0-9]{64})$/).optional(),
+        changes: z.array(z.object({ path: z.string().min(1), xy: z.string().length(2) })).optional(),
+        workspaceBasis: workspaceBasisSchema.optional(),
         status: z.string(),
         diff: z.string().optional(),
         truncated: z.boolean().optional(),
@@ -74,6 +103,7 @@ export const gitStatusParams = {
       z.object({
         errorMessage: z.string(),
         executionRefusal: executionRefusalSchema.optional(),
+        workspaceBasis: workspaceBasisSchema.optional(),
       }),
       // Suppressed variant: the per-turn change-gate (applyGitStatusGate)
       // swaps the full observation for this payload when the worktree is

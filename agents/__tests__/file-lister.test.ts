@@ -2,258 +2,198 @@ import { describe, expect, test } from 'bun:test'
 
 import { createFileLister } from '../file-explorer/file-lister'
 
-import type { AgentState, StepText, ToolCall } from '../types/agent-definition'
-import type { ToolResultOutput } from '../types/util-types'
-
-const createMockAgentState = (): AgentState => ({
-  agentId: 'file-lister-test',
-  runId: 'test-run',
-  parentId: undefined,
-  messageHistory: [],
-  output: undefined,
-  systemPrompt: '',
-  toolDefinitions: {},
-  contextTokenCount: 0,
+const inventory = (rootPath: string, filePaths: string[], options = {}) => ({
+  path: rootPath,
+  type: 'directory',
+  inventory: {
+    kind: 'read_subtree_inventory',
+    version: 1,
+    mode: 'paths',
+    pathBasis: 'project-relative',
+    rootPath,
+    filePaths,
+    provenance: 'live',
+    status: 'complete',
+    omissions: [],
+    ...options,
+  },
 })
-
-const nextResult = (toolResult?: ToolResultOutput[]) => ({
-  agentState: createMockAgentState(),
-  toolResult,
-  stepsComplete: true,
-})
-
-const logger = {
-  debug: () => {},
-  info: () => {},
-  warn: () => {},
-  error: () => {},
+const result = (value: unknown) =>
+  ({ toolResult: [{ type: 'json', value }] }) as any
+function lister(
+  directories?: string[],
+  prompt: string | undefined = 'Find router',
+) {
+  return createFileLister().handleSteps!({
+    prompt,
+    params: directories ? { directories } : {},
+  } as any)
 }
 
-describe('file-lister agent', () => {
-  test('returns deterministic paths only from requested directories', () => {
-    const definition = createFileLister()
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find React component files',
-      params: { directories: ['frontend'] },
+describe('file-lister local retrieval contract', () => {
+  test('uses project-relative entries without parsing rendered trees, dedupes, ranks and reports caps', () => {
+    const generator = lister(['packages/backend', 'packages/peer'])
+    expect(generator.next().value).toMatchObject({
+      toolName: 'query_index',
+      input: { pathPrefixes: ['packages/backend', 'packages/peer'] },
     })
-
-    const queryCall = generator.next().value as ToolCall
-    expect(queryCall.toolName).toBe('query_index')
-    expect(queryCall.input).toMatchObject({
-      pathPrefixes: ['frontend'],
-    })
-    expect((generator.next(nextResult([])).value as ToolCall).toolName).toBe(
-      'read_subtree',
-    )
-
-    const result = generator.next(
-      nextResult([
-        {
-          type: 'json',
-          value: [
-            {
-              path: 'frontend',
-              type: 'directory',
-              printedTree:
-                'frontend/\n src/\n  App.tsx\n   App render\n  components/\n   Button.tsx\n    Button\nbackend/\n src/\n  server.ts\n',
-            },
-          ],
-        },
-      ]),
-    )
-    const output = result.value as StepText
-
-    expect(output.type).toBe('STEP_TEXT')
-    expect(output.text).toContain('frontend/src/App.tsx')
-    expect(output.text).toContain('frontend/src/components/Button.tsx')
-    expect(output.text).not.toContain('backend')
-  })
-
-  test('ranks project files from the subtree when directories are omitted', () => {
-    const definition = createFileLister()
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find files related to user authentication and user management',
-    })
-
-    expect((generator.next().value as ToolCall).toolName).toBe('query_index')
-    expect((generator.next(nextResult([])).value as ToolCall).toolName).toBe(
-      'read_subtree',
-    )
-
-    const result = generator.next(
-      nextResult([
-        {
-          type: 'json',
-          value: [
-            {
-              path: '.',
-              type: 'directory',
-              printedTree:
-                'src/\n services/\n  user-service.ts\n   getUser\n  auth-service.ts\n   login\n  billing-service.ts\n types/\n  user.ts\n  invoice.ts\n utils/\n  logger.ts\nindex.ts\npackage.json\nREADME.md\ndocs/\n guide.md\n',
-            },
-          ],
-        },
-      ]),
-    )
-    const output = result.value as StepText
-    const rankedPaths = output.text.split('\n')
-
-    expect(output.type).toBe('STEP_TEXT')
-    expect(rankedPaths).toContain('src/services/user-service.ts')
-    expect(rankedPaths).toContain('src/services/auth-service.ts')
-    expect(rankedPaths).toContain('src/types/user.ts')
-    expect(rankedPaths.indexOf('src/services/user-service.ts')).toBeLessThan(
-      rankedPaths.indexOf('src/services/billing-service.ts'),
-    )
-    expect(rankedPaths.indexOf('src/types/user.ts')).toBeLessThan(
-      rankedPaths.indexOf('src/services/billing-service.ts'),
-    )
-  })
-
-  test('uses query_index results as candidates when the subtree is unusable', () => {
-    const definition = createFileLister()
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find files related to user authentication and user management',
-    })
-
-    expect((generator.next().value as ToolCall).toolName).toBe('query_index')
     expect(
-      (
-        generator.next(
-          nextResult([
+      generator.next(
+        result({
+          kind: 'query_index_result',
+          schemaVersion: 1,
+          status: { state: 'disabled' },
+          results: [],
+        }),
+      ).value,
+    ).toMatchObject({
+      toolName: 'read_subtree',
+      input: { mode: 'paths', paths: ['packages/backend', 'packages/peer'] },
+    })
+    const primary = [
+      'packages/backend/assets/  contrôle  ',
+      'packages/backend/files/router.ts',
+      'packages/backend/notes 2026',
+    ]
+    const output = generator.next(
+      result([
+        inventory('packages/backend', [
+          ...primary,
+          primary[0],
+          ...Array.from({ length: 7 }, (_, i) => `packages/backend/${i}.ts`),
+        ]),
+        inventory('packages/peer', [], {
+          status: 'partial',
+          omissions: ['node_limit'],
+        }),
+      ]),
+    ).value
+    expect(output).toMatchObject({
+      toolName: 'set_output',
+      input: {
+        files: [
+          expect.objectContaining({ path: primary[1] }),
+          ...Array.from({ length: 7 }, () => expect.any(Object)),
+        ],
+        retrieval: {
+          status: 'partial',
+          candidateCount: 10,
+          omittedCount: 2,
+          observations: expect.arrayContaining([
+            { source: 'index', status: 'unavailable' },
             {
-              type: 'json',
-              value: {
-                kind: 'query_index_result',
-                results: [
-                  {
-                    path: 'src/services/user-service.ts',
-                    relatedFiles: [
-                      { path: 'src/services/auth-service.ts' },
-                      { path: 'src/types/user.ts' },
-                    ],
-                  },
-                ],
-              },
+              source: 'live',
+              scope: 'packages/peer',
+              status: 'partial',
+              reasons: ['node_limit'],
             },
           ]),
-        ).value as ToolCall
-      ).toolName,
-    ).toBe('read_subtree')
-
-    const result = generator.next(
-      nextResult([{ type: 'json', value: { errorMessage: 'read failed' } }]),
-    )
-    const output = result.value as StepText
-
-    expect(output.type).toBe('STEP_TEXT')
-    expect(output.text).toContain('src/services/user-service.ts')
-    expect(output.text).toContain('src/services/auth-service.ts')
-    expect(output.text).toContain('src/types/user.ts')
-  })
-
-  test('falls back to model ranking when index and subtree output are malformed', () => {
-    const definition = createFileLister()
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find React component files',
-      params: { directories: ['frontend'] },
-    })
-
-    generator.next()
-    generator.next(nextResult([]))
-    const result = generator.next(
-      nextResult([{ type: 'json', value: { errorMessage: 'read failed' } }]),
-    )
-
-    expect(result.value).toBe('STEP')
-  })
-
-  test('parses a 2-space-indented printedTree when directories are omitted', () => {
-    const definition = createFileLister()
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find user service files',
-    })
-
-    expect((generator.next().value as ToolCall).toolName).toBe('query_index')
-    expect((generator.next(nextResult([])).value as ToolCall).toolName).toBe(
-      'read_subtree',
-    )
-
-    const result = generator.next(
-      nextResult([
-        {
-          type: 'json',
-          value: [
-            {
-              path: '.',
-              type: 'directory',
-              printedTree:
-                'src/\n  services/\n    user-service.ts\n      getUser\n    auth-service.ts\n',
-            },
-          ],
         },
-      ]),
-    )
-    const output = result.value as StepText
-
-    expect(output.type).toBe('STEP_TEXT')
-    expect(output.text).toContain('src/services/user-service.ts')
-  })
-
-  test('rejects invalid directories without calling query_index or read_subtree', () => {
-    const definition = createFileLister()
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find React component files',
-      params: {
-        directories: ['/abs/path', '../escape', 'src/**', 'foo*'],
       },
     })
-
-    const result = generator.next()
-    const output = result.value as StepText
-
-    expect(output.type).toBe('STEP_TEXT')
-    expect(output.text).toBe(
-      'No valid project-relative directory scope was provided.',
-    )
-    expect((result.value as { toolName?: string }).toolName).toBeUndefined()
-    expect(result.done).toBe(false)
-    expect(generator.next().done).toBe(true)
   })
 
-  test('uses at most 8 valid directories and ignores extras', () => {
-    const definition = createFileLister()
-    const directories = ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9']
-    const generator = definition.handleSteps!({
-      agentState: createMockAgentState(),
-      logger,
-      prompt: 'Find files',
-      params: { directories },
+  test('verifies stale and related index paths with bounded stat, not a tree scan', () => {
+    const generator = lister(['lib'])
+    generator.next()
+    expect(
+      generator.next(
+        result({
+          kind: 'query_index_result',
+          schemaVersion: 1,
+          status: { state: 'stale', stale: true },
+          snapshot: { snapshotId: 'snap' },
+          results: [
+            {
+              path: 'lib/deleted',
+              relatedFiles: [
+                { path: 'lib/live' },
+                { path: 'elsewhere/hidden' },
+              ],
+            },
+          ],
+        }),
+      ).value,
+    ).toMatchObject({
+      toolName: 'read_subtree',
+      input: { mode: 'stat', paths: ['lib/deleted', 'lib/live'] },
     })
+    const output = generator.next(
+      result([
+        { path: 'lib/deleted', error: { code: 'not_found' } },
+        {
+          ...inventory('lib/live', ['lib/live'], { mode: 'stat' }),
+          type: 'file',
+        },
+      ]),
+    ).value
+    expect(output).toMatchObject({
+      toolName: 'set_output',
+      input: {
+        files: [{ path: 'lib/live', basis: 'index_verified', summary: 'live' }],
+        retrieval: {
+          status: 'partial',
+          observations: expect.arrayContaining([
+            { source: 'index', status: 'stale', snapshotId: 'snap' },
+            {
+              source: 'verification',
+              status: 'partial',
+              reasons: ['not_found'],
+            },
+          ]),
+        },
+      },
+    })
+  })
 
-    const queryCall = generator.next().value as ToolCall
-    expect(queryCall.toolName).toBe('query_index')
-    expect(queryCall.input).toMatchObject({
-      pathPrefixes: ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8'],
+  test('never treats malformed, downlevel or omitted subtree inventory as confirmed empty', () => {
+    for (const value of [
+      null,
+      [{ path: '.', type: 'directory', printedTree: '' }],
+      [inventory('.', [], { status: 'complete', omissions: ['entry_limit'] })],
+    ]) {
+      const generator = lister(undefined, '')
+      expect(generator.next().value).toMatchObject({ toolName: 'read_subtree' })
+      expect(generator.next(result(value)).value).toMatchObject({
+        toolName: 'set_output',
+        input: {
+          files: [],
+          retrieval: {
+            status: expect.stringMatching(/^(partial|failed|unavailable)$/),
+          },
+        },
+      })
+    }
+  })
+
+  test('does not broaden invalid scope and reports the directory cap', () => {
+    expect(lister(['/abs', '../escape', 'src/**']).next().value).toMatchObject({
+      toolName: 'set_output',
+      input: { files: [], retrieval: { status: 'failed' } },
+    })
+    const requested = Array.from({ length: 9 }, (_, i) => `d${i}`)
+    const generator = lister(requested, '')
+    expect(generator.next().value).toMatchObject({
+      toolName: 'read_subtree',
+      input: { paths: requested.slice(0, 8) },
     })
     expect(
-      (
-        definition.inputSchema?.params?.properties?.directories as {
-          description?: string
-        }
-      )?.description,
-    ).toContain('extra entries are ignored')
+      generator.next(
+        result(requested.slice(0, 8).map((path) => inventory(path, []))),
+      ).value,
+    ).toMatchObject({
+      input: {
+        retrieval: {
+          status: 'partial',
+          observations: expect.arrayContaining([
+            {
+              source: 'scope',
+              status: 'partial',
+              reasons: ['directory_limit'],
+            },
+          ]),
+        },
+      },
+    })
   })
 })

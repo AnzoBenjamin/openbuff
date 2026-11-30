@@ -12,13 +12,15 @@
  *     [--report <out.md>] [--score-band 0.5] [--error-band 1]
  *     [--edit-commit-band 0.1] [--tool-error-band 0.1] [--prompt-token-band 0.1]
  *
- * Exit codes: 0 pass (or no baseline yet), 1 regression, 2 bad input.
+ * Exit codes: 0 compared without regression, or an explicitly unverified
+ * missing/incomparable baseline; 1 failed run or regression; 2 bad input.
  */
 import fs from 'fs'
 import path from 'path'
 
 import { compareRuns, formatComparisonReport } from './compare-runs'
 import { formatQualityMetricsTable } from './quality-metrics'
+import { isEvaluationExecutionEligible, isMeasuredScoreEligible } from './statistics'
 
 import type { ComparisonResult } from './compare-runs'
 import type { AgentEvalResults } from './types'
@@ -50,11 +52,27 @@ export const DEFAULT_NOISE_BAND: NoiseBand = {
 }
 
 export interface ResultsFile {
-  metadata?: { workloadHash?: string; timestamp?: string; runId?: string }
+  metadata?: {
+    workloadHash?: string
+    measurementConfigHash?: string
+    providerConfigHash?: string
+    executionScope?: string
+    timestamp?: string
+    runId?: string
+    commitsEvaluated?: number
+  }
   agents: Record<string, AgentEvalResults>
 }
 
+export type GateStatus =
+  | 'LIVE_COMPARISON'
+  | 'LIVE_NO_BASELINE'
+  | 'LIVE_INCOMPARABLE_BASELINE'
+  | 'REGRESSION'
+  | 'FAILED'
+
 export interface GateResult {
+  status: GateStatus
   regressed: boolean
   reasons: string[]
   warnings: string[]
@@ -63,30 +81,32 @@ export interface GateResult {
 
 /** Accept the current `{ agents }` shape and the legacy top-level shape. */
 export function parseResultsFile(raw: unknown): ResultsFile {
-  if (!raw || typeof raw !== 'object') {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new Error('results file is not a JSON object')
   }
   const record = raw as Record<string, unknown>
-  const candidate =
-    record.agents && typeof record.agents === 'object'
-      ? (record.agents as Record<string, unknown>)
-      : Object.fromEntries(
-          Object.entries(record).filter(
-            ([key]) => key !== 'metadata' && key !== 'metaAnalysis',
-          ),
-        )
-  const agents: Record<string, AgentEvalResults> = {}
-  for (const [agentId, value] of Object.entries(candidate)) {
+  if ('agents' in record && (!record.agents || typeof record.agents !== 'object' || Array.isArray(record.agents))) {
+    throw new Error('Invalid agents: expected an object keyed by agent ID')
+  }
+  const candidate = (record.agents as Record<string, unknown> | undefined) ??
+    Object.fromEntries(
+      Object.entries(record).filter(
+        ([key]) => key !== 'metadata' && key !== 'metaAnalysis',
+      ),
+    )
+  const agents = Object.fromEntries(Object.entries(candidate).map(([agentId, value]) => {
     const result = value as Partial<AgentEvalResults> | null
     if (
       result &&
       typeof result === 'object' &&
       Array.isArray(result.runs) &&
-      typeof result.averageScore === 'number'
+      Number.isFinite(result.averageScore) &&
+      result.runs.every((run) => run && typeof run === 'object' && !Array.isArray(run))
     ) {
-      agents[agentId] = { ...(result as AgentEvalResults), agentId }
+      return [agentId, { ...(result as AgentEvalResults), agentId }]
     }
-  }
+    throw new Error(`Invalid agent results for ${agentId}`)
+  }))
   return {
     metadata: record.metadata as ResultsFile['metadata'],
     agents,
@@ -94,7 +114,68 @@ export function parseResultsFile(raw: unknown): ResultsFile {
 }
 
 function errorCount(result: AgentEvalResults): number {
-  return result.runs.filter((run) => run.error).length
+  return result.runs.filter((run) => !isEvaluationExecutionEligible(run)).length
+}
+
+function runProblems(results: ResultsFile): string[] {
+  if (Object.values(results.agents).every((a) => a.runs.length === 0)) {
+    return ['current run has no agent runs']
+  }
+  if (results.metadata?.executionScope === 'key_free_environment') {
+    return ['key-free execution is not eligible as live regression evidence']
+  }
+  const expected = results.metadata?.commitsEvaluated
+  return Object.entries(results.agents).flatMap(([agentId, data]) => {
+    const measured = data.runs.filter(isMeasuredScoreEligible).length
+    const problems: string[] = []
+    if (measured === 0) problems.push(`${agentId}: no measured runs`)
+    else if (data.measuredRunCount !== undefined && measured !== data.measuredRunCount) {
+      problems.push(`${agentId}: measured-run count does not match the recorded runs`)
+    }
+    if (expected !== undefined && (!Number.isSafeInteger(expected) || expected <= 0 || data.runs.length !== expected)) {
+      problems.push(`${agentId}: expected ${expected} terminal task records, got ${data.runs.length}`)
+    }
+    const keys = taskKeys(data)
+    if (data.runs.some((run) => !nonemptyString(run.taskId ?? run.commitSha) ||
+      !Number.isSafeInteger(run.repeat ?? 0) || (run.repeat ?? 0) < 0) ||
+      new Set(keys).size !== keys.length) {
+      problems.push(`${agentId}: missing, invalid or duplicate task/repeat identity`)
+    }
+    return problems
+  })
+}
+
+const taskKeys = (data: AgentEvalResults, measuredOnly = false) => data.runs
+  .filter((run) => !measuredOnly || isMeasuredScoreEligible(run))
+  .map((run) => JSON.stringify([run.taskId ?? run.commitSha, run.repeat ?? 0]))
+  .sort()
+
+const nonemptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim().length > 0
+
+function hasMeasurementIdentity(results: ResultsFile): boolean {
+  const metadata = results.metadata
+  const count = metadata?.commitsEvaluated
+  return metadata?.executionScope === 'trusted_task' &&
+    nonemptyString(metadata.workloadHash) &&
+    nonemptyString(metadata.measurementConfigHash) &&
+    count !== undefined && Number.isSafeInteger(count) && count > 0
+}
+
+function liveRunProblems(current: ResultsFile): string[] {
+  const problems = runProblems(current)
+  if (!problems.length && !hasMeasurementIdentity(current)) {
+    problems.push('Current results lack live execution scope, workload/config identity or terminal task count')
+  }
+  return problems
+}
+
+function comparisonLimit(baseline: ResultsFile, current: ResultsFile): string | undefined {
+  if (!hasMeasurementIdentity(baseline)) return 'baseline lacks live measurement identity'
+  if (baseline.metadata?.workloadHash !== current.metadata?.workloadHash) return 'workloadHash differs'
+  if (baseline.metadata?.measurementConfigHash !== current.metadata?.measurementConfigHash) return 'measurementConfigHash differs'
+  if (baseline.metadata?.providerConfigHash !== current.metadata?.providerConfigHash) return 'providerConfigHash differs'
+  return undefined
 }
 
 function fmt(value: number, digits = 2): string {
@@ -106,27 +187,17 @@ export function evaluateRegressionGate(
   current: ResultsFile,
   band: NoiseBand = DEFAULT_NOISE_BAND,
 ): GateResult {
-  const reasons: string[] = []
+  const reasons = liveRunProblems(current)
   const warnings: string[] = []
   const currentAgents = Object.values(current.agents)
-  if (
-    currentAgents.length === 0 ||
-    currentAgents.every((a) => a.runs.length === 0)
-  ) {
-    return {
-      regressed: true,
-      reasons: ['current run has no agent runs'],
-      warnings,
-    }
+  if (reasons.length) return { status: 'FAILED', regressed: true, reasons, warnings }
+  const invalidBaseline = runProblems(baseline)
+  if (invalidBaseline.length) {
+    return { status: 'FAILED', regressed: true, reasons: invalidBaseline.map((problem) => `Invalid baseline: ${problem}`), warnings }
   }
-  if (
-    baseline.metadata?.workloadHash &&
-    current.metadata?.workloadHash &&
-    baseline.metadata.workloadHash !== current.metadata.workloadHash
-  ) {
-    warnings.push(
-      'baseline and current ran different task sets (workloadHash differs); deltas mix workload and agent changes',
-    )
+  const limit = comparisonLimit(baseline, current)
+  if (limit) {
+    return { status: 'LIVE_INCOMPARABLE_BASELINE', regressed: false, reasons, warnings: [`Comparison not verified: ${limit}`] }
   }
 
   const comparison = compareRuns(
@@ -136,18 +207,15 @@ export function evaluateRegressionGate(
   )
 
   for (const [agentId, before] of Object.entries(baseline.agents)) {
-    const after = current.agents[agentId]
+    const after = Object.hasOwn(current.agents, agentId) ? current.agents[agentId] : undefined
     if (!after) {
       reasons.push(`${agentId}: missing from the current run`)
       continue
     }
-    const measured =
-      after.measuredRunCount ?? after.runs.length - errorCount(after)
-    if (after.runs.length > 0 && measured === 0) {
-      reasons.push(
-        `${agentId}: no measured runs (${after.runs.length} errored)`,
-      )
-      continue
+    if (JSON.stringify(taskKeys(before)) !== JSON.stringify(taskKeys(after))) {
+      reasons.push(`${agentId}: task/repeat census does not match the baseline`)
+    } else if (JSON.stringify(taskKeys(before, true)) !== JSON.stringify(taskKeys(after, true))) {
+      reasons.push(`${agentId}: measured task/repeat coverage differs from the baseline`)
     }
     const scoreDelta = after.averageScore - before.averageScore
     if (scoreDelta < -band.scoreDrop) {
@@ -193,7 +261,11 @@ export function evaluateRegressionGate(
     }
   }
 
-  return { regressed: reasons.length > 0, reasons, warnings, comparison }
+  for (const agentId of Object.keys(current.agents)) {
+    if (!Object.hasOwn(baseline.agents, agentId)) reasons.push(`${agentId}: missing from the baseline`)
+  }
+  const regressed = reasons.length > 0
+  return { status: regressed ? 'REGRESSION' : 'LIVE_COMPARISON', regressed, reasons, warnings, comparison }
 }
 
 export function formatGateReport(
@@ -202,13 +274,22 @@ export function formatGateReport(
   baselineLabel: string,
 ): string {
   const lines = [
-    `# Eval regression gate: ${gate.regressed ? 'REGRESSION' : 'pass'}`,
+    `# Eval regression gate: ${gate.status}`,
     '',
+    `Regression verified: ${gate.status === 'LIVE_COMPARISON' && gate.comparison ? 'yes' : 'no'}`,
     `Baseline: ${baselineLabel}`,
     '',
   ]
+  for (const [agentId, data] of Object.entries(current.agents)) {
+    const measured = data.runs.filter(isMeasuredScoreEligible).length
+    const failed = errorCount(data)
+    const missing = current.metadata?.commitsEvaluated === undefined
+      ? 'unknown' : Math.max(0, current.metadata.commitsEvaluated - data.runs.length)
+    lines.push(`- ${agentId}: ${data.runs.length} executed, ${measured} measured, ${failed} failed, ${data.runs.length - measured - failed} unscored, ${missing} missing; retries not attested.`)
+  }
+  lines.push('')
   if (gate.reasons.length > 0) {
-    lines.push('## Regressions', '', ...gate.reasons.map((r) => `- ${r}`), '')
+    lines.push(gate.status === 'FAILED' ? '## Invalid or failed evidence' : '## Regressions', '', ...gate.reasons.map((r) => `- ${r}`), '')
   }
   if (gate.warnings.length > 0) {
     lines.push('## Warnings', '', ...gate.warnings.map((w) => `- ${w}`), '')
@@ -228,24 +309,47 @@ export function formatGateReport(
 
 /** Resolve a FINAL_RESULTS.json from a file path or a directory tree. */
 export function resolveResultsPath(target: string): string | undefined {
-  if (!fs.existsSync(target)) return undefined
-  if (fs.statSync(target).isFile()) return target
+  try {
+    const stat = fs.statSync(target)
+    if (stat.isFile()) return target
+    if (!stat.isDirectory()) throw new Error(`Expected a results file or directory at ${target}`)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
   const matches = (
     fs.readdirSync(target, { recursive: true, encoding: 'utf8' }) as string[]
   )
     .filter((entry) => path.basename(entry) === 'FINAL_RESULTS.json')
     .map((entry) => path.join(target, entry))
     .sort()
-  return matches.at(-1)
+  if (matches.length > 1) throw new Error(`Multiple FINAL_RESULTS.json files under ${target}`)
+  return matches[0]
 }
 
 function readResults(filePath: string): ResultsFile {
-  return parseResultsFile(JSON.parse(fs.readFileSync(filePath, 'utf8')))
+  const contents = fs.readFileSync(filePath, 'utf8')
+  let raw: unknown
+  try {
+    raw = JSON.parse(contents)
+  } catch {
+    throw new Error(`Invalid results JSON at ${filePath}`)
+  }
+  return parseResultsFile(raw)
 }
 
 export interface GateCliResult {
   exitCode: 0 | 1 | 2
+  status: GateStatus
   report: string
+}
+
+function argValue(argv: string[], flag: string): string | undefined {
+  const index = argv.indexOf(flag)
+  if (index < 0) return undefined
+  const value = argv[index + 1]
+  if (!value || value.startsWith('--')) throw new Error(`${flag} requires a value`)
+  return value
 }
 
 export function parseGateArgs(argv: string[]): {
@@ -254,10 +358,7 @@ export function parseGateArgs(argv: string[]): {
   report?: string
   band: NoiseBand
 } {
-  const get = (flag: string) => {
-    const index = argv.indexOf(flag)
-    return index >= 0 ? argv[index + 1] : undefined
-  }
+  const get = (flag: string) => argValue(argv, flag)
   const num = (flag: string, fallback: number) => {
     const value = get(flag)
     if (value === undefined) return fallback
@@ -294,54 +395,39 @@ export function parseGateArgs(argv: string[]): {
 }
 
 export function runRegressionGateCli(argv: string[]): GateCliResult {
-  let args: ReturnType<typeof parseGateArgs>
   try {
-    args = parseGateArgs(argv)
-  } catch (error) {
-    return { exitCode: 2, report: `${(error as Error).message}\n` }
-  }
-  const currentPath = args.current && resolveResultsPath(args.current)
-  if (!currentPath) {
-    return {
-      exitCode: 2,
-      report: `No current FINAL_RESULTS.json found at ${args.current ?? '(missing --current)'}\n`,
+    const args = parseGateArgs(argv)
+    const currentPath = args.current && resolveResultsPath(args.current)
+    if (!currentPath) throw new Error(`No current FINAL_RESULTS.json found at ${args.current ?? '(missing --current)'}`)
+    const current = readResults(currentPath)
+    const problems = liveRunProblems(current)
+    if (problems.length) {
+      const status = 'FAILED'
+      return {
+        exitCode: 1,
+        status,
+        report: formatGateReport({ status, regressed: true, reasons: problems, warnings: [] }, current, 'not compared'),
+      }
     }
-  }
-  let current: ResultsFile
-  try {
-    current = readResults(currentPath)
-  } catch (error) {
-    return {
-      exitCode: 2,
-      report: `Invalid current results ${currentPath}: ${(error as Error).message}\n`,
+    const baselinePath = args.baseline && resolveResultsPath(args.baseline)
+    if (!baselinePath) {
+      const status = 'LIVE_NO_BASELINE'
+      return {
+        exitCode: 0,
+        status,
+        report: formatGateReport({ status, regressed: false, reasons: [], warnings: [] }, current, 'none found (this live run can seed a baseline)'),
+      }
     }
-  }
-  const baselinePath = args.baseline && resolveResultsPath(args.baseline)
-  if (!baselinePath) {
-    // First run (or the baseline artifact expired): nothing to compare.
-    // Still fail an empty run so a broken pipeline never reads as green.
-    const empty = evaluateRegressionGate({ agents: {} }, current, args.band)
-    const report = formatGateReport(
-      empty,
-      current,
-      'none found (this run can become the baseline)',
-    )
-    return { exitCode: empty.regressed ? 1 : 0, report }
-  }
-  let baseline: ResultsFile
-  try {
-    baseline = readResults(baselinePath)
-  } catch (error) {
+    const baseline = readResults(baselinePath)
+    const gate = evaluateRegressionGate(baseline, current, args.band)
+    const label = `${baselinePath}${baseline.metadata?.timestamp ? ` (${baseline.metadata.timestamp})` : ''}`
     return {
-      exitCode: 2,
-      report: `Invalid baseline results ${baselinePath}: ${(error as Error).message}\n`,
+      exitCode: gate.status === 'FAILED' ? 2 : gate.regressed ? 1 : 0,
+      status: gate.status,
+      report: formatGateReport(gate, current, label),
     }
-  }
-  const gate = evaluateRegressionGate(baseline, current, args.band)
-  const label = `${baselinePath}${baseline.metadata?.timestamp ? ` (${baseline.metadata.timestamp})` : ''}`
-  return {
-    exitCode: gate.regressed ? 1 : 0,
-    report: formatGateReport(gate, current, label),
+  } catch (error) {
+    return { exitCode: 2, status: 'FAILED', report: `# Eval regression gate: FAILED\n\nRegression verified: no\n\n${(error as Error).message}\n` }
   }
 }
 
@@ -349,11 +435,10 @@ if (import.meta.main) {
   const argv = process.argv.slice(2)
   const result = runRegressionGateCli(argv)
   const reportIndex = argv.indexOf('--report')
-  if (reportIndex >= 0 && argv[reportIndex + 1]) {
-    fs.mkdirSync(path.dirname(path.resolve(argv[reportIndex + 1])), {
-      recursive: true,
-    })
-    fs.writeFileSync(argv[reportIndex + 1], result.report)
+  const reportPath = reportIndex >= 0 ? argv[reportIndex + 1] : undefined
+  if (reportPath && !reportPath.startsWith('--')) {
+    fs.mkdirSync(path.dirname(path.resolve(reportPath)), { recursive: true })
+    fs.writeFileSync(reportPath, result.report)
   }
   ;(result.exitCode === 0 ? console.log : console.error)(result.report)
   process.exit(result.exitCode)

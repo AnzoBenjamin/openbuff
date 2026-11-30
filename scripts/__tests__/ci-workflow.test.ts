@@ -1,81 +1,118 @@
-import { describe, expect, test, afterEach } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { agentPrE2e, discoverTestFiles, integrationWorkspaces, runSuites, selectSuites, unitWorkspaces } from '../run-workspace-tests'
+
 const repoRoot = join(import.meta.dir, '..', '..')
-
-const CI_WORKFLOW = readFileSync(
-  join(repoRoot, '.github', 'workflows', 'ci.yml'),
-  'utf8',
-)
-
-/** The exact per-package test discovery command from the CI workflow. */
-const CI_FIND_COMMAND =
-  "find . \\( -path ./node_modules -o -path ./.git -o -path ./dist \\) -prune -o -type f \\( -name '*.test.ts' -o -name '*.test.tsx' \\) ! -name '*.integration.test.ts' -print"
-
+const CI_WORKFLOW = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8')
 let tmpRoot: string
 
 afterEach(() => {
-  if (tmpRoot && existsSync(tmpRoot)) {
-    rmSync(tmpRoot, { recursive: true, force: true })
-  }
+  if (tmpRoot && existsSync(tmpRoot)) rmSync(tmpRoot, { recursive: true, force: true })
 })
 
-describe('CI test-job truth (M4-T3)', () => {
-  test('test discovery scans the whole package, not just src/ (M1-T6 holds)', () => {
-    // Regression guard for the audit's vacuous-green finding: the command must
-    // not regress to `find src`, which found zero files in scripts/.
-    expect(CI_WORKFLOW).not.toContain('find src')
-    expect(CI_WORKFLOW).toContain(CI_FIND_COMMAND)
+describe('CI suite inventory', () => {
+  test('unit/integration matrices and package scripts converge on the inventory', () => {
+    const { jobs } = Bun.YAML.parse(CI_WORKFLOW) as {
+      jobs: Record<string, { strategy: { matrix: { package: string[] } } }>
+    }
+    expect(jobs.test?.strategy.matrix.package).toEqual([...unitWorkspaces])
+    expect(jobs['test-integration']?.strategy.matrix.package).toEqual([...integrationWorkspaces])
+    expect(CI_WORKFLOW).toContain('bun --no-env-file --no-install run test\n')
+    expect(CI_WORKFLOW).toContain('bun --no-env-file --no-install run test:integration')
+    for (const workspace of unitWorkspaces) {
+      const manifest = JSON.parse(readFileSync(join(repoRoot, workspace, 'package.json'), 'utf8'))
+      expect(manifest.scripts.test).toMatch(/run-(workspace|cli)-tests\.ts .*unit$/)
+      expect(selectSuites(workspace, 'unit').selected.length).toBeGreaterThan(0)
+    }
+    const nightly = readFileSync(join(repoRoot, '.github/workflows/nightly-e2e.yml'), 'utf8')
+    expect(nightly).toContain('bun --no-env-file --no-install run test:e2e')
+    expect(selectSuites('agents', 'unit').selected.filter((file) => file.startsWith('e2e/'))).toEqual([...agentPrE2e])
+    expect(selectSuites('agents', 'e2e').omitted.map(({ file }) => file)).toContain('e2e/base-deep.e2e.test.ts')
   })
 
-  test('CI find glob positively enumerates the scripts suites', () => {
-    // Prove the glob actually collects scripts/__tests__/*.test.ts — the
-    // acceptance criterion for the M1-T6 fix.
-    const result = spawnSync('bash', ['-c', CI_FIND_COMMAND], {
-      cwd: join(repoRoot, 'scripts'),
-      encoding: 'utf8',
-    })
-    expect(result.status).toBe(0)
-    const files = result.stdout.split('\n').filter(Boolean)
-    expect(files.length).toBeGreaterThan(0)
-    expect(
-      files.some(
-        (file) => file.startsWith('./__tests__/') && file.endsWith('.test.ts'),
-      ),
-    ).toBe(true)
-  })
+  test('every CI package entry point lists the exact local workspace/lane census', () => {
+    const env = { ...process.env, OPENBUFF_TEST_RECEIPT: '' }
+    const selections = [
+      ...unitWorkspaces.map((workspace) => ({ workspace, lane: 'unit' as const, script: 'test' })),
+      ...integrationWorkspaces.map((workspace) => ({ workspace, lane: 'integration' as const, script: 'test:integration' })),
+      { workspace: 'agents', lane: 'e2e' as const, script: 'test:e2e' },
+    ]
+    for (const { workspace, lane, script } of selections) {
+      const local = spawnSync(process.execPath, ['--no-env-file', '--no-install', 'run', script, '--list'], {
+        cwd: join(repoRoot, workspace), env, encoding: 'utf8',
+      })
+      expect({ workspace, lane, code: local.status }).toEqual({ workspace, lane, code: 0 })
+      expect(JSON.parse(local.stdout.trim().split('\n').at(-1)!)).toEqual({
+        workspace, lane, status: 'inventory-only', ...selectSuites(workspace, lane),
+      })
+    }
+  }, 15_000)
 
-  test('a deliberately broken scripts test fails bun test (CI would go red)', () => {
-    // With the glob fixed, an empty/disabled suite can no longer pass; this
-    // proves a real failing test in scripts/ propagates a non-zero exit —
-    // i.e. the CI job runs the files it discovers rather than skipping them.
+  test('an empty tree, failed partial read or missing explicit suite fails discovery', () => {
     tmpRoot = mkdtempSync(join(tmpdir(), 'ci-truth-'))
-    const brokenTest = join(tmpRoot, 'deliberately-broken.test.ts')
-    writeFileSync(
-      brokenTest,
-      "import { expect, test } from 'bun:test'\n\ntest('deliberately broken', () => {\n  expect(1).toBe(2)\n})\n",
-      'utf8',
-    )
-    const result = spawnSync('bun', ['test', '--isolate', brokenTest], {
-      cwd: join(repoRoot, 'scripts'),
-      encoding: 'utf8',
-    })
-    expect(result.status).not.toBe(0)
+    expect(() => selectSuites('scripts', 'unit', tmpRoot)).toThrow('No test files found')
+    mkdirSync(join(tmpRoot, 'existing'))
+    writeFileSync(join(tmpRoot, 'existing/first.test.ts'), '')
+    expect(() => discoverTestFiles(tmpRoot, ['existing', 'missing'])).toThrow('missing')
+    expect(() => selectSuites('agents', 'unit', tmpRoot)).toThrow('e2e/gate-lifecycle.e2e.test.ts')
   })
 
-  test('empty test-discovery result fails the job instead of passing', () => {
-    // The old empty branch echoed "No tests found" and exited 0 (vacuous
-    // green). It must exit 1 now.
-    expect(CI_WORKFLOW).toMatch(/No tests found in .+\n[^`]*exit 1/s)
+  test('executes exact files and rejects failed or fully skipped cases', async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'ci-truth-'))
+    const file = join(tmpRoot, 'fixture with spaces.test.ts')
+    writeFileSync(file, "import { expect, test } from 'bun:test'; test('case', () => expect(1).toBe(2))")
+    expect(await runSuites('scripts', 'unit', [], { root: tmpRoot })).toBe(1)
+    writeFileSync(file, "import { test } from 'bun:test'; test.skip('skipped', () => {})")
+    expect(await runSuites('scripts', 'unit', [], { root: tmpRoot })).toBe(1)
+    writeFileSync(file, "import { expect, test } from 'bun:test'; test('case', () => expect(1).toBe(1))")
+    expect(await runSuites('scripts', 'unit', [], { root: tmpRoot })).toBe(0)
+  })
+
+  test('selects only exact inventory paths for case evidence and rejects aliases before dispatch', async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'ci-selected-tests-'))
+    const report = join(tmpRoot, 'cases.xml')
+    const chosen = './selected case.test.ts'
+    writeFileSync(join(tmpRoot, chosen), "import { expect, test } from 'bun:test'; test('selected criterion', () => expect(3).toBe(3))")
+    writeFileSync(join(tmpRoot, 'unrelated.test.ts'), 'throw new Error("Unexpected unrelated test execution")')
+    const command = (files: string[]) => runSuites('scripts', 'unit', ['--selected-cases-junit', report, ...files], { root: tmpRoot })
+    expect(await command(['selected case'])).toBe(1)
+    expect(await command([chosen, chosen])).toBe(1)
+    expect(existsSync(report)).toBe(false)
+    expect(await command([chosen])).toBe(0)
+    const xml = readFileSync(report, 'utf8')
+    expect(xml).toContain('name="selected criterion"')
+    expect(xml).toContain('file="selected case.test.ts"')
+    expect(xml).not.toContain('unrelated.test.ts')
+  })
+
+  test('Bun children cannot replace the parent test evidence path by inheritance', async () => {
+    tmpRoot = mkdtempSync(join(tmpdir(), 'ci-truth-'))
+    const receipt = join(tmpRoot, 'parent-receipt.json')
+    writeFileSync(join(tmpRoot, 'receipt.test.ts'), "import { expect, test } from 'bun:test'; test('parent-only receipt', () => expect(process.env.OPENBUFF_TEST_RECEIPT).toBeUndefined())")
+    expect(await runSuites('scripts', 'unit', [], {
+      root: tmpRoot, env: { ...process.env, OPENBUFF_TEST_RECEIPT: receipt },
+    })).toBe(0)
+    expect(existsSync(receipt)).toBe(false)
+  })
+})
+
+describe('Offline lifecycle workflow guards', () => {
+  test('source and release lanes test the relevant artifact before delivery', () => {
+    expect(CI_WORKFLOW).toContain('bash scripts/run-offline-base2.sh')
+    const sdk = readFileSync(join(repoRoot, '.github/workflows/sdk-release.yml'), 'utf8')
+    expect(sdk).toContain('scripts/verify.ts --require-packed-lifecycle --candidate-dir')
+    expect(sdk).toContain('steps.candidate.outputs.sha256')
+    expect(sdk.indexOf('scripts/verify.ts --require-packed-lifecycle')).toBeLessThan(sdk.indexOf('scripts/verify-installed.ts'))
+    expect(sdk).toContain('--require-pinned-node --fetch-locked-cache')
+    expect(sdk.indexOf('scripts/verify-installed.ts')).toBeLessThan(sdk.indexOf('scripts/publish.ts --publish'))
+    const cli = readFileSync(join(repoRoot, '.github/workflows/cli-release-build.yml'), 'utf8')
+    const gate = cli.indexOf('test/fixtures/body/cli-release-candidate.ts')
+    expect(gate).toBeGreaterThan(cli.indexOf('Create tarball'))
+    expect(gate).toBeLessThan(cli.indexOf('Upload binary artifact'))
   })
 })
 
@@ -282,12 +319,12 @@ describe('CI sdk dist build gating', () => {
     expect(buildIndexes.length).toBe(2)
     const expectedSteps = [
       {
-        name: 'Build SDK dist for CLI imports and code-map grammar coverage',
+        name: 'Build SDK dist for CLI, agents and packaged code-map grammars',
         condition:
-          "matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'packages/code-map'",
+          "matrix.package == 'cli' || matrix.package == 'sdk' || matrix.package == 'agents' || matrix.package == 'packages/code-map'",
       },
       {
-        name: 'Build sdk dist (cli tests import @openbuff/sdk through the ESM import condition)',
+        name: 'Build SDK dist for CLI integration tests',
         condition: "matrix.package == 'cli'",
       },
     ]

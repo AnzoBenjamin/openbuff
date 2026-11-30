@@ -1,5 +1,5 @@
 import { preflightDiagnosticDelta } from '../services/diagnostic-delta'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'fs'
 import { tmpdir } from 'os'
 import path from 'path'
 
@@ -23,7 +23,7 @@ import {
   type FileChangeHook,
 } from '../tools/file-change-hooks'
 import { createNodeFileSystem } from '../tools/node-filesystem'
-import { mergeFileChangeHooks } from '../provider-config'
+import { mergeFileChangeHooks, providerConfigFileSchema } from '../provider-config'
 import {
   createControlledExecutionClock,
   createExecutionProcessRecorder,
@@ -117,6 +117,33 @@ function fakeRunner(
   return { run, calls, paramsList }
 }
 
+function gatedRunner(commands: readonly string[]) {
+  const gates = new Map(commands.map(command => [command, {
+    entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(),
+  }]))
+  const started: string[] = []
+  const running = new Set<string>()
+  let maxRunning = 0
+  const run: NonNullable<Parameters<typeof runFileChangeHooks>[0]['runCommand']> = async ({ command }) => {
+    const gate = gates.get(command)
+    if (!gate) throw new Error(`Unexpected hook: ${command}`)
+    started.push(command)
+    running.add(command)
+    maxRunning = Math.max(maxRunning, running.size)
+    gate.entered.resolve()
+    await gate.release.promise
+    running.delete(command)
+    return [{ type: 'json', value: { command, exitCode: 0 } }]
+  }
+  return {
+    run, started,
+    get maxRunning() { return maxRunning },
+    entered: (command: string) => gates.get(command)!.entered.promise,
+    release: (command: string) => gates.get(command)!.release.resolve(),
+    releaseAll() { for (const gate of gates.values()) gate.release.resolve() },
+  }
+}
+
 const hooks: FileChangeHook[] = [
   { name: 'typecheck', command: 'tsc --noEmit' },
   { name: 'test-ts', command: 'bun test', filePattern: '**/*.ts' },
@@ -163,6 +190,276 @@ describe('B19 captured hook execution', () => {
     expect(jsonValue(output)?.[0].validationStatus).toBe('no_hooks_configured')
     expect(probes).toBe(0)
     expect(captured.policyInputs).toHaveLength(0)
+  })
+
+  test('bounds active hooks across calls and returns each batch in selection order', async () => {
+    const runner = gatedRunner(['a', 'b', 'c', 'd', 'e', 'f'])
+    const run = (cwd: string, commands: string[]) => runFileChangeHooks({
+      cwd, files: ['a.ts'], executionContext: host({ projectRoot: cwd }).context,
+      hooks: commands.map(command => ({ command })), runCommand: runner.run,
+    })
+    const first = run('/repo', ['a', 'b', 'c'])
+    const second = run('/other', ['d', 'e', 'f'])
+    try {
+      await runner.entered('d')
+      expect(runner.started).toEqual(['a', 'b', 'c', 'd'])
+      runner.release('c')
+      runner.release('d')
+      await runner.entered('f')
+      expect(runner.started).toEqual(['a', 'b', 'c', 'd', 'e', 'f'])
+      expect(runner.maxRunning).toBe(4)
+    } finally {
+      runner.releaseAll()
+      const [one, two] = await Promise.all([first, second])
+      expect(one[0].value).toMatchObject([{ hookName: 'a' }, { hookName: 'b' }, { hookName: 'c' }])
+      expect(two[0].value).toMatchObject([{ hookName: 'd' }, { hookName: 'e' }, { hookName: 'f' }])
+    }
+  })
+
+  test('keeps FIFO through overlapping output sets without blocking disjoint outputs', async () => {
+    const runner = gatedRunner(['a', 'b', 'c', 'd', 'e'])
+    const start = (cwd: string, hooks: FileChangeHook[]) => runFileChangeHooks({
+      cwd, files: ['a.ts'], executionContext: host({ projectRoot: cwd }).context, hooks, runCommand: runner.run,
+    })
+    const first = start('/repo', [{ command: 'a', sharedOutputs: ['build/cache/'] }])
+    const next = start('/repo', [
+      { command: 'b', sharedOutputs: ['./build//cache/index', 'coverage'] },
+      { command: 'c', sharedOutputs: ['coverage/report'] },
+      { command: 'd', sharedOutputs: ['build/cache-other'] },
+    ])
+    const separate = start('/other', [{ command: 'e', sharedOutputs: ['build/cache'] }])
+    try {
+      await runner.entered('e')
+      expect(runner.started).toEqual(['a', 'd', 'e'])
+      runner.release('a')
+      await runner.entered('b')
+      expect(runner.started).toEqual(['a', 'd', 'e', 'b'])
+      runner.release('b')
+      await runner.entered('c')
+      expect(runner.started).toEqual(['a', 'd', 'e', 'b', 'c'])
+    } finally {
+      runner.releaseAll()
+      await Promise.all([first, next, separate])
+    }
+  })
+
+  test('checkout path aliases share output reservations', async () => {
+    await withTempDirAsync(async root => {
+      const cwd = path.join(root, 'checkout')
+      const alias = path.join(root, 'alias')
+      mkdirSync(cwd)
+      symlinkSync(cwd, alias, 'junction')
+      const runner = gatedRunner(['holder', 'follower', 'independent'])
+      const start = (root: string, hooks: FileChangeHook[]) => runFileChangeHooks({
+        cwd: root, files: ['a.ts'], executionContext: host({ projectRoot: root }).context, hooks, runCommand: runner.run,
+      })
+      const holder = start(cwd, [{ command: 'holder', sharedOutputs: ['dist'] }])
+      const next = start(alias, [
+        { command: 'follower', sharedOutputs: ['dist/output.json'] },
+        { command: 'independent', sharedOutputs: ['other'] },
+      ])
+      try {
+        await runner.entered('independent')
+        expect(runner.started).toEqual(['holder', 'independent'])
+        runner.release('holder')
+        await runner.entered('follower')
+      } finally {
+        runner.releaseAll()
+        await Promise.all([holder, next])
+      }
+    })
+  })
+
+  test.each(['before start', 'after start'])('queued hook cancellation joins only started work (%s)', async when => {
+    const runner = gatedRunner(['holder', 'cancelled', 'follower', 'eligible'])
+    const caller = new AbortController()
+    const reason = new Error('queued hook cancelled')
+    const start = (command: string, sharedOutputs: readonly string[], signal?: AbortSignal) => runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: host({ projectRoot: '/repo' }).context,
+      hooks: [{ command, sharedOutputs }], runCommand: runner.run, signal,
+    })
+    const holder = start('holder', ['out'])
+    let settled = false
+    const cancelled = start('cancelled', ['out', 'secondary'], caller.signal)
+      .then(() => undefined, error => error as unknown).finally(() => { settled = true })
+    const follower = start('follower', ['out'])
+    const eligible = start('eligible', ['secondary'])
+    try {
+      await runner.entered('holder')
+      expect(runner.started).toEqual(['holder'])
+      if (when === 'after start') {
+        runner.release('holder')
+        await runner.entered('cancelled')
+        expect(runner.started).toEqual(['holder', 'cancelled'])
+      }
+      caller.abort(reason)
+      await Promise.resolve()
+      if (when === 'after start') {
+        expect(settled).toBe(false)
+        expect(runner.started).toEqual(['holder', 'cancelled'])
+        runner.release('cancelled')
+        expect(await cancelled).toBe(reason)
+        expect(runner.started).toEqual(['holder', 'cancelled', 'follower', 'eligible'])
+      } else {
+        expect(await cancelled).toBe(reason)
+        expect(runner.started).toEqual(['holder', 'eligible'])
+        runner.release('holder')
+        await runner.entered('follower')
+        expect(runner.started).toEqual(['holder', 'eligible', 'follower'])
+      }
+    } finally {
+      runner.releaseAll()
+      await Promise.all([holder, cancelled, follower, eligible])
+    }
+  })
+
+  test('a queued hook expires under its original local cap without taking a slot', async () => {
+    const runner = gatedRunner(['holder', 'expires', 'eligible'])
+    const manual = createControlledExecutionClock()
+    const start = (hook: FileChangeHook) => runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: host({ projectRoot: '/repo', ...manual }).context,
+      hooks: [hook], runCommand: runner.run,
+    })
+    const holder = start({ command: 'holder', sharedOutputs: ['out'] })
+    const expires = start({ command: 'expires', sharedOutputs: ['out', 'secondary'], timeoutSeconds: 1 })
+    const eligible = start({ command: 'eligible', sharedOutputs: ['secondary'] })
+    try {
+      await runner.entered('holder')
+      expect(runner.started).toEqual(['holder'])
+      manual.advance(1_000)
+      expect((await expires)[0].value).toMatchObject([{
+        hookName: 'expires', executionStatus: { version: 1, kind: 'timed-out' },
+        executionRefusal: { reason: 'deadline-exhausted' },
+      }])
+      expect(runner.started).toEqual(['holder', 'eligible'])
+    } finally {
+      runner.releaseAll()
+      await Promise.all([holder, expires, eligible])
+    }
+  })
+
+  test('dispatching a queued hook before expiry does not renew its deadline', async () => {
+    const runner = gatedRunner(['holder'])
+    const manual = createControlledExecutionClock()
+    const recorder = createExecutionProcessRecorder()
+    const first = runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: host({ projectRoot: '/repo', ...manual }).context,
+      hooks: [{ command: 'holder', sharedOutputs: ['out'] }], runCommand: runner.run,
+    })
+    const captured = host({ projectRoot: '/repo', ...manual, spawn: recorder.spawn })
+    const pending = runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: captured.context,
+      hooks: [{ command: 'printf queued', sharedOutputs: ['out'], timeoutSeconds: 10 }],
+      terminalShell: { executable: '/bin/bash', args: ['-c'] },
+    })
+    try {
+      await runner.entered('holder')
+      expect(captured.policyInputs).toHaveLength(0)
+      manual.advance(2_500)
+    } finally {
+      runner.releaseAll()
+      await first
+    }
+    expect((await pending)[0].value).toMatchObject([{ hookName: 'printf queued', exitCode: 0 }])
+    const admission = captured.policyInputs.find(input => input.facts.branchId === 'hook.configured.project')
+    expect(admission && executionDeadlineMs(admission.facts.deadlines.resourceLifetime)).toBe(10_100)
+  })
+
+  test('bounded pending reservations refuse excess work without running it', async () => {
+    const waiting = Array.from({ length: 64 }, (_, index) => `waiting-${index}`)
+    const runner = gatedRunner(['holder', ...waiting, 'overflow', 'spare', 'recovered'])
+    const manual = createControlledExecutionClock()
+    const caller = new AbortController()
+    const reason = new Error('release pending reservations')
+    const start = (commands: string[], signal?: AbortSignal) => runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: host({ projectRoot: '/repo', ...manual }).context,
+      hooks: commands.map(command => ({ command, sharedOutputs: [command === 'spare' ? 'other' : 'same-output'], timeoutSeconds: command === 'overflow' ? 1 : undefined })),
+      runCommand: runner.run, signal,
+    })
+    const holder = start(['holder'])
+    await runner.entered('holder')
+    const queued = start(waiting, caller.signal).catch(error => error as unknown)
+    const overflow = start(['overflow'])
+    try {
+      // A regression that queues overflow instead of refusing it will settle
+      // with deadline-exhausted, not wait for the test runner's wall timer.
+      manual.advance(1_000)
+      expect(await overflow).toMatchObject([{ value: [{ hookName: 'overflow', executionRefusal: { reason: 'unavailable' } }] }])
+      runner.release('spare')
+      expect((await start(['spare']))[0].value).toMatchObject([{ hookName: 'spare', exitCode: 0 }])
+      expect(runner.started).toEqual(['holder', 'spare'])
+      caller.abort(reason)
+      expect(await queued).toBe(reason)
+      const recovered = start(['recovered'])
+      runner.release('holder')
+      await runner.entered('recovered')
+      runner.release('recovered')
+      expect((await recovered)[0].value).toMatchObject([{ hookName: 'recovered', exitCode: 0 }])
+    } finally {
+      caller.abort(reason)
+      runner.releaseAll()
+      await Promise.all([holder, queued, overflow])
+    }
+  })
+
+  test('an active hook sees its original local deadline and holds its output until cleanup', async () => {
+    const manual = createControlledExecutionClock()
+    const caller = new AbortController()
+    const entered = Promise.withResolvers<void>()
+    const cleanup = Promise.withResolvers<void>()
+    const captured = host({ projectRoot: '/repo', ...manual })
+    let runnerSignal: AbortSignal | undefined
+    const pending = runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: captured.context, signal: caller.signal,
+      hooks: [{ command: 'expires', timeoutSeconds: 1, sharedOutputs: ['out'] }],
+      runCommand: async ({ signal }) => {
+        runnerSignal = signal
+        entered.resolve()
+        await cleanup.promise
+        return [{ type: 'json', value: { command: 'expires', exitCode: 0 } }]
+      },
+    })
+    await entered.promise
+    const runner = gatedRunner(['follower'])
+    const following = runFileChangeHooks({
+      cwd: '/repo', files: ['a.ts'], executionContext: host({ projectRoot: '/repo', ...manual }).context,
+      hooks: [{ command: 'follower', sharedOutputs: ['out'] }], runCommand: runner.run,
+    })
+    try {
+      manual.advance(1_000)
+      expect(runnerSignal?.aborted).toBe(true)
+      expect(caller.signal.aborted).toBe(false)
+      expect(runner.started).toEqual([])
+      cleanup.resolve()
+      expect((await pending)[0].value).toMatchObject([{
+        hookName: 'expires', executionStatus: { kind: 'timed-out' }, executionRefusal: { reason: 'deadline-exhausted' },
+      }])
+      await runner.entered('follower')
+    } finally {
+      cleanup.resolve()
+      runner.releaseAll()
+      await Promise.all([pending, following])
+    }
+  })
+
+  test('a malformed injected declaration refuses the hook before it can execute', async () => {
+    const { run, calls } = fakeRunner({})
+    const result = await runCapturedHooks({
+      cwd: '/repo', files: ['a.ts'], hooks: [{ command: 'check', sharedOutputs: ['../out'] }], runCommand: run,
+    })
+    expect(result[0].value).toMatchObject([{ hookName: 'check', executionRefusal: { reason: 'invalid-context' } }])
+    expect(calls).toEqual([])
+  })
+
+  test('shared output declarations are literal project paths preserved by configuration parsing', () => {
+    const parse = (sharedOutputs: unknown) => providerConfigFileSchema.safeParse({
+      fileChangeHooks: [{ command: 'check', sharedOutputs }],
+    })
+    const parsed = parse(['build/cache', './out/report 1'])
+    expect(parsed.success && parsed.data.fileChangeHooks[0].sharedOutputs).toEqual(['build/cache', './out/report 1'])
+    for (const invalid of [['../out'], ['/tmp/out'], ['C:out'], ['build/**'], [''], 'out']) {
+      expect(parse(invalid).success).toBe(false)
+    }
   })
 
   test('missing captured configuration is unavailable and creates no launch', async () => {
@@ -236,7 +533,8 @@ describe('B19 captured hook execution', () => {
     expect(settled).toBe(false)
     release()
     await expect(pending).rejects.toBe(reason)
-    expect(observedSignal).toBe(caller.signal)
+    expect(observedSignal?.aborted).toBe(true)
+    expect(observedSignal?.reason).toBe(reason)
     expect(captured.context.signal?.aborted).toBe(false)
   })
 
@@ -270,7 +568,8 @@ describe('B19 captured hook execution', () => {
     expect(settled).toBe(false)
     release()
     await expect(pending).rejects.toBe(reason)
-    expect(observedSignal).toBe(caller.signal)
+    expect(observedSignal?.aborted).toBe(true)
+    expect(observedSignal?.reason).toBe(reason)
     expect(observedContext).toBe(captured.context)
     expect(captured.context.signal?.aborted).toBe(false)
   })
@@ -507,7 +806,7 @@ describe('runFileChangeHooks', () => {
   test('runs matching hooks and reports per-hook exit codes', async () => {
     const { run, calls } = fakeRunner({
       'tsc --noEmit': { exitCode: 0 },
-      'bun test': { exitCode: 1, stderr: '1 test failed' },
+      'bun test': { exitCode: 1, stderr: 'timeout: item not found' },
     })
     const out = await runCapturedHooks({
       files: ['src/a.ts'],
@@ -520,9 +819,37 @@ describe('runFileChangeHooks', () => {
     expect(results).toBeDefined()
     expect(results).toHaveLength(2)
     expect(results![0]).toMatchObject({ hookName: 'typecheck', exitCode: 0 })
-    expect(results![1]).toMatchObject({ hookName: 'test-ts', exitCode: 1 })
+    expect(results![1]).toMatchObject({ hookName: 'test-ts', exitCode: 1,
+      executionStatus: { version: 1, kind: 'exited', exitCode: 1, source: 'legacy-exit-code' },
+    })
     // A consumer (the gate) can detect failure via exitCode !== 0.
     expect(results!.some((r) => r.exitCode !== 0)).toBe(true)
+  })
+
+  test('keeps versioned execution evidence through the hook output wire and fails closed on an empty result', async () => {
+    const fixtures = [
+      { exitCode: 0, executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' } },
+      { exitCode: 7, stderr: 'timeout: item not found', executionStatus: { version: 1, kind: 'exited', exitCode: 7, source: 'host' } },
+      { exitCode: 0, logPersisted: false, logError: 'disk full', executionStatus: { version: 1, kind: 'log-failed' } },
+      { timedOut: true, executionStatus: { version: 1, kind: 'timed-out' } },
+      { permissionDenied: true, executionStatus: { version: 1, kind: 'refused' } },
+      {},
+      { exitCode: 0, executionStatus: { version: 9, kind: 'exited', exitCode: 0, source: 'host' } },
+    ]
+    const run = (async ({ command }: { command: string }) => [
+      { type: 'json', value: { command, ...fixtures[Number(command.slice(-1))] } },
+    ]) as Parameters<typeof runFileChangeHooks>[0]['runCommand']
+    const out = await runCapturedHooks({
+      files: ['src/a.ts'], cwd: '/repo',
+      hooks: fixtures.map((_, i) => ({ command: `fixture-${i}` })), runCommand: run,
+    })
+    const parsed = runFileChangeHooksParams.outputSchema.parse(out)
+    expect(parsed[0].value.map((row) => 'executionStatus' in row ? row.executionStatus?.kind : undefined)).toEqual([
+      'exited', 'exited', 'log-failed', 'timed-out', 'refused', 'legacy-unclassified', 'malformed',
+    ])
+    expect(parsed[0].value[1]).toMatchObject({ exitCode: 7, stderr: 'timeout: item not found' })
+    expect(parsed[0].value[2]).toMatchObject({ exitCode: 0, logPersisted: false, logError: 'disk full' })
+    expect(parsed[0].value[5]).toHaveProperty('errorMessage')
   })
 
   test('reports successful matching hooks', async () => {
@@ -538,7 +865,8 @@ describe('runFileChangeHooks', () => {
 
     expect(calls).toEqual(['tsc --noEmit'])
     expect(jsonValue(out)).toEqual([
-      { hookName: 'typecheck', exitCode: 0, stdout: 'ok', stderr: '' },
+      { command: 'tsc --noEmit', hookName: 'typecheck', exitCode: 0, stdout: 'ok', stderr: '',
+        executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' } },
     ])
   })
 
@@ -558,7 +886,8 @@ describe('runFileChangeHooks', () => {
     })
 
     expect(jsonValue(out)).toEqual([
-      { hookName: 'typecheck', exitCode: 0, stdout: '', stderr: '' },
+      { command: 'tsc --noEmit', hookName: 'typecheck', exitCode: 0, stdout: '', stderr: '',
+        executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' } },
     ])
   })
 
@@ -583,38 +912,29 @@ describe('runFileChangeHooks', () => {
   })
 
   test('runs matching hooks in parallel and preserves result order', async () => {
-    // The first matching hook (typecheck) is intentionally slower so it
-    // completes after the second (test-ts). This exercises out-of-order
-    // completion while asserting results stay in `matching` order.
-    const completionOrder: string[] = []
-    const run = (async (params: { command: string }) => {
-      if (params.command === 'tsc --noEmit') {
-        await new Promise((resolve) => setTimeout(resolve, 50))
-        completionOrder.push('typecheck')
-      } else {
-        completionOrder.push('test-ts')
-      }
-      return [
-        {
-          type: 'json' as const,
-          value: { exitCode: 0, stdout: '', stderr: '' },
-        },
-      ] as CodebuffToolOutput<'run_terminal_command'>
-    }) as any
-    const out = await runCapturedHooks({
+    const runner = gatedRunner(['tsc --noEmit', 'bun test'])
+    const finishedTest = Promise.withResolvers<void>()
+    const pending = runCapturedHooks({
       files: ['src/a.ts'],
       cwd: '/repo',
       hooks,
-      runCommand: run,
+      runCommand: async input => {
+        const output = await runner.run(input)
+        if (input.command === 'bun test') finishedTest.resolve()
+        return output
+      },
     })
-    const results = jsonValue(out)
-    expect(results).toBeDefined()
-    expect(results).toHaveLength(2)
-    // Completion happened out of order: test-ts finished before typecheck.
-    expect(completionOrder).toEqual(['test-ts', 'typecheck'])
-    // ...but results are in `matching` order regardless of completion order.
-    expect(results![0]).toMatchObject({ hookName: 'typecheck', exitCode: 0 })
-    expect(results![1]).toMatchObject({ hookName: 'test-ts', exitCode: 0 })
+    try {
+      // test-ts may finish while the first hook is still held at the barrier.
+      await runner.entered('bun test')
+      runner.release('bun test')
+      await finishedTest.promise
+    } finally {
+      runner.releaseAll()
+    }
+    expect(jsonValue(await pending)).toMatchObject([
+      { hookName: 'typecheck', exitCode: 0 }, { hookName: 'test-ts', exitCode: 0 },
+    ])
   })
 
   test('forwards per-hook timeoutSeconds to runCommand', async () => {
@@ -718,7 +1038,8 @@ describe('runFileChangeHooks', () => {
     })
 
     expect(jsonValue(out)).toEqual([
-      { errorMessage: 'Hook "typecheck" failed to run: hook blew up' },
+      { command: 'tsc --noEmit', hookName: 'typecheck', errorMessage: 'Hook "typecheck" failed to run: hook blew up',
+        executionStatus: { version: 1, kind: 'missing' } },
     ])
   })
 
@@ -788,8 +1109,10 @@ describe('runFileChangeHooks', () => {
 
     expect(jsonValue(out)).toEqual([
       {
+        command: 'tsc --noEmit',
         hookName: 'typecheck',
         exitCode: 0,
+        executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' },
         stdout: 'x'.repeat(6000) + '\n…[truncated]',
         stderr: '',
       },

@@ -107,6 +107,32 @@ function fixture(existingRoot?: string, environment: Record<string, string | und
 }
 
 describe('B19 run-owned MCP execution', () => {
+  test('shares discovery only for one actor, exact grant and live peer generation', async () => {
+    const f = fixture(), scope = f.scope(), config = f.config()
+    const ownerSignal = f.stop.signal
+    const discover = (tools: string[], actor = scope) => f.mcp.discover({
+      config, scope: actor, context: value(actor.operation()), ownerSignal,
+      serverName: 'fixture', reference: 'fixture-reference', toolNames: tools,
+    })
+    const listCount = () => f.events().filter(({ method }) => method === 'tools/list').length
+    try {
+      const [first, concurrent] = await Promise.all([discover(['record']), discover(['record'])])
+      expect(concurrent).toEqual(first)
+      expect((await discover(['record'])).tools.map(({ name }) => name)).toEqual(['record'])
+      expect(listCount()).toBe(1)
+      expect((await discover(['change'])).tools.map(({ name }) => name)).toEqual(['change'])
+      expect((await discover(['record'])).tools.map(({ name }) => name)).toEqual(['record'])
+      expect(listCount()).toBe(3)
+      expect((await discover(['record'], f.scope('other'))).generation).not.toBe(first.generation)
+      expect(listCount()).toBe(4)
+      const access = await f.mcp.request(config, scope, value(scope.operation()))
+      try { await access.callTool({ name: 'change' }) }
+      finally { access.release() }
+      expect((await discover(['record'])).generation).not.toBe(first.generation)
+      expect(listCount()).toBe(5)
+    } finally { await f.mcp.dispose() }
+  })
+
   test('remote capture retains original headers, URL and loopback without opening a connection', () => {
     const f = fixture()
     const config: MCPConfig = { type: 'http', url: 'http://127.0.0.1:4567/mcp', params: { source: 'captured' },

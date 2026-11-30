@@ -93,9 +93,13 @@ for (const failure of ['precommit', 'lost-ack'] as const)
           {
             type: 'json',
             value: {
+              message: 'Decision recorded in the active session',
               text,
               kind: 'decision',
+              evidenceCount: 1,
               evidenceSelectors: ['src/ledger.ts'],
+              session: { status: 'recorded', revision: 1, evidenceStatus: 'unverified_citations' },
+              durability: { status: 'unavailable' },
               ...(supersedes ? { supersedes } : {}),
             },
           },

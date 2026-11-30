@@ -1,0 +1,17 @@
+{
+  "name": "openbuff-sdk-clean-install",
+  "version": "1.0.0",
+  "dependencies": {
+    "@openbuff/sdk": "file:candidate.tgz"
+  },
+  "devDependencies": {
+    "@types/cross-spawn": "6.0.6",
+    "@types/diff": "8.0.0",
+    "@types/lodash": "4.17.28",
+    "@types/micromatch": "4.0.10",
+    "@types/node": "22.20.7",
+    "@types/pngjs": "6.0.5",
+    "@types/ws": "8.18.2"
+  },
+  "private": true
+}

@@ -46,16 +46,25 @@ import {
   writePngChunk,
 } from '../tools/browser-logs'
 import type { CdpPipeMessage } from '../tools/cdp-pipe-transport'
+import { captureBrowserHostPolicy } from '../tools/browser-logs-policy'
 
 describe('diagnostic observations', () => {
   test('reports observed conditions rather than echoing them as success', () => {
     const step = { action: { type: 'snapshot' as const }, expectedLogs: ['ready'], noJsErrors: true, noNetworkErrors: true }
     const observed = {
       success: true,
+      observation: {
+        sessionId: 'session', stepId: 'step', targetId: 'target',
+        console: { id: 'console', count: 1, dropped: 0 },
+        network: { id: 'network', count: 0, dropped: 0, pending: 0 },
+        status: 'complete' as const,
+      },
       logs: [{ type: 'info' as const, message: 'page ready', source: 'browser' as const, timestamp: 0 }],
       networkEvents: [],
     }
     expect(summarizeDiagnosticStep(step, observed).passed).toBe(true)
+    expect(summarizeDiagnosticStep(step, { ...observed, observation: undefined }).passed).toBe(false)
+    expect(summarizeDiagnosticStep(step, { ...observed, observation: { ...observed.observation, status: 'partial' } }).passed).toBe(false)
     expect(summarizeDiagnosticStep(step, { ...observed, networkEvents: [{ url: 'https://example.com', method: 'GET', timestamp: 0, status: 404 }] }).passed).toBe(false)
     expect(summarizeDiagnosticStep({ ...step, customCondition: 'return true' }, observed).passed).toBe(false)
     expect(summarizeDiagnosticStep(step, { ...observed, networkEvents: undefined }).passed).toBe(false)
@@ -1202,7 +1211,7 @@ describe('detectPipeSupport concurrent probe dedup', () => {
       userDataDir: mkdtempSync(path.join(tmpdir(), 'probe-dedup-')),
     }
     return {
-      execution: { ...fixture.context(), resources: fixture.resources, executablePath: '/usr/bin/fake-chrome', sandboxArgs: [] },
+      execution: { ...fixture.context(), resources: fixture.resources, executablePath: '/usr/bin/fake-chrome' },
       overrides: {
         executablePath: () => '/usr/bin/fake-chrome',
         spawn: () => {
@@ -1241,7 +1250,8 @@ describe('detectPipeSupport concurrent probe dedup', () => {
 })
 
 describe('legacy CDP navigation', () => {
-  const url = 'https://fixture.invalid/next'
+  const url = 'http://127.0.0.1:18181/next'
+  const hostPolicy = captureBrowserHostPolicy({ OPENBUFF_BROWSER_SANDBOX: 'degraded', OPENBUFF_BROWSER_INTERACTION_ORIGINS: new URL(url).origin })
   const frameId = 'main-frame'
   const loaderId = 'next-loader'
   const sessionId = 'navigation-session'
@@ -1261,7 +1271,8 @@ describe('legacy CDP navigation', () => {
     const replies: Record<string, unknown> = {
       'Target.getTargets': { targetInfos: [{ type: 'page', targetId: 'page-target' }] },
       'Target.attachToTarget': { sessionId },
-      'Page.getFrameTree': { frameTree: { frame: { id: frameId, loaderId: 'old-loader' } } },
+      'Page.getFrameTree': { frameTree: { frame: { id: frameId, loaderId: 'old-loader', url } } },
+      'Browser.getBrowserCommandLine': { arguments: ['--no-sandbox'] },
       'Runtime.evaluate': { result: { value: pageInfo } },
     }
     let send: (message: CdpPipeMessage) => void
@@ -1305,7 +1316,7 @@ describe('legacy CDP navigation', () => {
         ...fixture.context(signal),
         resources: fixture.resources,
         executablePath: '/usr/bin/fake-chrome',
-        sandboxArgs: [],
+        policy: hostPolicy,
         spawn,
       })
       return output.find((item) => item.type === 'json')?.value
