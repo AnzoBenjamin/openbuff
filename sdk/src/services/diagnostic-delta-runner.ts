@@ -172,6 +172,7 @@ export function createDiagnosticCommandRunner(params: {
       let settled = false
       let stopRefusal: Refusal | undefined
       let cancelTimer: (() => void) | undefined
+      let cleanupRetry: Promise<CleanupResult> | undefined
       let observedStart = false
       void node.started.then(start => { observedStart = start.ok })
       const finish = (result: DiagnosticRunResult, cleanup?: CleanupResult, joinedStop = false) => {
@@ -195,13 +196,33 @@ export function createDiagnosticCommandRunner(params: {
             ((observedStart || node.observation().ok) && !cleanup?.output.complete),
         })
       }
+      const finishAfterCleanup = async (
+        result: DiagnosticRunResult,
+        cleanup?: CleanupResult,
+        joinedStop = false,
+      ) => {
+        if (settled || (stopRefusal && !joinedStop)) return
+        if (
+          params.selection &&
+          (!cleanup || cleanup.status !== 'complete' || !cleanup.satisfiesSelectedTier)
+        ) {
+          try {
+            cleanupRetry ??= node.scope.retryCleanup(true)
+            cleanup = await cleanupRetry
+          } catch {
+            // Preserve the first inconclusive observation; retry failure is not
+            // evidence that the process scope has settled.
+          }
+        }
+        finish(result, cleanup, joinedStop)
+      }
       const stop = (refusal: Refusal) => {
         if (settled || stopRefusal) return
         stopRefusal = refusal
         const deadline = refusal.reason === 'deadline-exhausted'
         void node.scope.requestStop(deadline ? 'deadline' : 'owner-cancel', deadline).then(
-          cleanup => finish(refused(refusal), cleanup, true),
-          () => finish(refused(refusal), undefined, true),
+          cleanup => finishAfterCleanup(refused(refusal), cleanup, true),
+          () => finishAfterCleanup(refused(refusal), undefined, true),
         )
       }
       const onAbort = () => stop(node.resourceRefusal() ?? refusalForSignal(resourceSignal))
@@ -227,7 +248,7 @@ export function createDiagnosticCommandRunner(params: {
           ...(error.code ? { errorCode: error.code } : {}),
         }
         void node.scope.requestStop('adapter-error').then(
-          cleanup => finish(result, cleanup), () => finish(result),
+          cleanup => finishAfterCleanup(result, cleanup), () => finishAfterCleanup(result),
         )
       })
       child.on('close', async (code: number | null, terminationSignal?: string) => {
@@ -235,7 +256,7 @@ export function createDiagnosticCommandRunner(params: {
         const cleanupPromise = node.scope.requestStop('normal-leader-exit').catch(() => undefined)
         const observation = node.observation()
         if (!observation.ok) {
-          finish(refused(observation), await cleanupPromise)
+          await finishAfterCleanup(refused(observation), await cleanupPromise)
           return
         }
         let native: Awaited<typeof node.nativeResult>
@@ -244,11 +265,11 @@ export function createDiagnosticCommandRunner(params: {
         } catch (error) {
           const result = refused(executionRefusal('unavailable',
             error instanceof Error ? error.message : 'Native diagnostic result unavailable'))
-          finish(result, await cleanupPromise)
+          await finishAfterCleanup(result, await cleanupPromise)
           return
         }
         if (native && !native.ok) {
-          finish(refused(native), await cleanupPromise)
+          await finishAfterCleanup(refused(native), await cleanupPromise)
           return
         }
         const exitCode = native?.ok ? native.value.exitCode : code
@@ -258,7 +279,7 @@ export function createDiagnosticCommandRunner(params: {
           ...(native?.ok && !native.value.cleanup?.complete ? { errorMessage: 'Native diagnostic cleanup was not completed' }
             : exitSignal ? { errorMessage: `diagnostic command terminated by ${exitSignal}` } : {}),
         }
-        finish(result, await cleanupPromise)
+        await finishAfterCleanup(result, await cleanupPromise)
       })
       resourceSignal.addEventListener('abort', onAbort, { once: true })
       signal?.addEventListener('abort', onCallerAbort, { once: true })

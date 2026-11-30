@@ -489,8 +489,8 @@ function scoreFile(
       }
     }
 
-    for (const h of file.headings) {
-      if (h.toLowerCase().includes(token)) {
+    for (const heading of file.headings) {
+      if (heading.toLowerCase().includes(token)) {
         score += lexicalWeights.heading * weight
         matchedOn.add('heading')
         break
@@ -540,6 +540,47 @@ function scoreFile(
             score: chunkScore,
           })
         }
+      }
+    }
+  }
+
+  let bestHeadingCount = 1
+  let bestHeadingWeight = 0
+  let bestHeadingText = ''
+  if (tokens.length > 1 && lexicalWeights.heading > 0) {
+    for (const heading of file.headings) {
+      const headingText = heading.toLowerCase()
+      let count = 0
+      let weight = 0
+      for (const token of tokens) {
+        if (!headingText.includes(token)) continue
+        count++
+        weight += idf?.get(token) ?? 1
+      }
+      if (
+        count > 1 &&
+        (count > bestHeadingCount ||
+          (count === bestHeadingCount && weight > bestHeadingWeight))
+      ) {
+        bestHeadingCount = count
+        bestHeadingWeight = weight
+        bestHeadingText = heading
+      }
+    }
+  }
+  if (bestHeadingText) {
+    const headingTokens = tokenizeQuery(bestHeadingText)
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const first = tokens[i]!
+      const second = tokens[i + 1]!
+      const nearby = headingTokens.some((token, j) => {
+        const next = token === first ? second : token === second ? first : null
+        return next !== null &&
+          (headingTokens[j + 1] === next || headingTokens[j + 2] === next)
+      })
+      if (nearby) {
+        score +=
+          lexicalWeights.heading * ((idf?.get(first) ?? 1) + (idf?.get(second) ?? 1))
       }
     }
   }

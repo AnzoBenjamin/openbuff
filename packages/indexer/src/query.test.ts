@@ -171,6 +171,36 @@ describe('queryIndex', () => {
     )
   })
 
+  test('prefers query terms co-occurring in one focused heading', () => {
+    const focusedHeading = {
+      ...index.files['docs/authentication.md']!,
+      path: 'docs/z-focused.md',
+      headings: ['Audit codebase scope'],
+      concepts: [],
+    }
+    const scatteredHeadings = {
+      ...index.files['docs/authentication.md']!,
+      path: 'docs/a-scattered.md',
+      headings: ['Audit', 'Codebase', 'Scope'],
+      concepts: [],
+    }
+    const headingIndex: MetadataIndex = {
+      ...index,
+      fileCount: 2,
+      files: {
+        [focusedHeading.path]: focusedHeading,
+        [scatteredHeadings.path]: scatteredHeadings,
+      },
+      graph: { nodes: {}, edges: [] },
+    }
+
+    const results = queryIndex(headingIndex, 'audit codebase scope', {
+      limit: 2,
+    })
+
+    expect(results[0]?.path).toBe(focusedHeading.path)
+  })
+
   test('applies directory prefixes before ranking and related-file output', () => {
     const results = queryIndex(index, 'authentication AuthProvider', {
       limit: 5,

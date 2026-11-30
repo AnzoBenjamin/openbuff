@@ -177,12 +177,14 @@ export async function checkSelectedTests({ root, workspace, input, executionCont
   const receiptId = `selected-tests:${randomUUID()}`
   let result: GateSelectedTestsResult = unknown('No usable Bun case observations were retained.')
   let cleanupMayRace = false
+  let processCleanupDetail: string | undefined
   try {
     if (!owned || (owned.mode & 0o077n) !== 0n || !await attached() || !basisFresh()) return refuse('Selected test launch basis changed.')
     const run = createDiagnosticCommandRunner({ spawn: trustedNodeSpawn(executionContext), selection: { argv: ['bun', ...args], id: 'selected-bun-tests' } })
     const settled = await run({ command: 'Selected Bun test files', cwd: workingDirectory, timeoutSeconds: 120, signal, executionContext,
       env: { OPENBUFF_TEST_RECEIPT: undefined } })
     cleanupMayRace = settled.cleanupUnconfirmed === true
+    processCleanupDetail = settled.errorMessage?.replace(/\s+/g, ' ').slice(0, 512)
     if (settled.executionRefusal || settled.errorMessage || settled.outputTruncated || settled.exitCode === undefined) {
       result = unknown('The selected test process or its cleanup was not confirmed.')
     } else if (settled.exitCode !== 0) {
@@ -205,11 +207,17 @@ export async function checkSelectedTests({ root, workspace, input, executionCont
   } catch {
     result = unknown('Could not read complete selected test execution evidence.')
   } finally {
-    try {
-      if (cleanupMayRace || !await attached()) throw new Error('Scratch ownership unconfirmed')
-      await unlink(report).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
-      await rmdir(scratch)
-    } catch { result = unknown('Selected test reporter cleanup was not confirmed.') }
+    if (cleanupMayRace) {
+      result = unknown(processCleanupDetail
+        ? `Selected test process cleanup was not confirmed: ${processCleanupDetail}`
+        : 'Selected test process cleanup was not confirmed.')
+    } else {
+      try {
+        if (!await attached()) throw new Error('Scratch ownership unconfirmed')
+        await unlink(report).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error })
+        await rmdir(scratch)
+      } catch { result = unknown('Selected test reporter ownership or removal was not confirmed.') }
+    }
   }
   return result
 }
