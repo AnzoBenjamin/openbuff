@@ -36,8 +36,18 @@ bwrap --unshare-user --unshare-net --unshare-pid --die-with-parent --new-session
       echo "Network namespace does not have exactly one active interface (lo)" >&2; exit 2;
     }
     bun --no-env-file --no-install test --isolate ./sdk/src/__tests__/shipped-base2-contract.test.ts 2>&1 | tee /tmp/lifecycle-test.log
-    passed=$(awk '\''$2 == "pass" && $1 ~ /^[0-9]+$/ { n = $1 } END { print n + 0 }'\'' /tmp/lifecycle-test.log)
-    [[ $passed -eq 15 ]] && ! grep -Eq "^[[:space:]]*[1-9][0-9]* (skip|todo|fail)[[:space:]]*$" /tmp/lifecycle-test.log || {
+    passed= pass_summaries=0 invalid_counts=0
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^[[:space:]]*([0-9]+)[[:space:]]+(pass|skip|todo|fail)[[:space:]]*$ ]]; then
+        count=${BASH_REMATCH[1]}
+        kind=${BASH_REMATCH[2]}
+        case $kind in
+          pass) pass_summaries=$((pass_summaries + 1)); passed=$count ;;
+          skip|todo|fail) [[ $count =~ [1-9] ]] && invalid_counts=1 ;;
+        esac
+      fi
+    done < /tmp/lifecycle-test.log
+    [[ $pass_summaries -eq 1 && $passed == 15 && $invalid_counts -eq 0 ]] || {
       echo "Lifecycle did not execute all 15 required cases without skips" >&2; exit 1;
     }
   ' openbuff-lifecycle "$net"
