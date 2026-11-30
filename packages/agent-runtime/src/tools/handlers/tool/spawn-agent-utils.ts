@@ -4372,6 +4372,7 @@ export async function executeSubagent(
   const isLibrarian = normalizeAgentIdForLookup(agentTemplate.id).split('@')[0]?.split('/').at(-1) === 'librarian'
   const librarianCustody = isLibrarian ? await prepareOwnedLibrarianClone({
     startAgentRun: withDefaults.startAgentRun,
+    idGen: withDefaults.idGen,
     agentId: withDefaults.agentState.agentId,
     ...(parentAgentState.runId && { parentActor: {
       agentId: parentAgentState.agentId,

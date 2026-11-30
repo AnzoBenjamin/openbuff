@@ -139,5 +139,7 @@ priorities and limits instead; do not create a replacement through another
 agent or terminal command.
 
 The old human-readable structural map is an optional, separately authorized
-renderer, not part of audit admission or coverage. Never require or run it as a
-fallback for PLAN, read-only or unwritable scratch.
+renderer (`bun run scripts/build-structural-map.ts --out <approved-path>`), not
+part of audit admission or coverage. Its `--check-stale` mode examines the
+retained map without replacing it. Never require or run it as a fallback for
+PLAN, read-only or unwritable scratch.

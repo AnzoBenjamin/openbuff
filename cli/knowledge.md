@@ -1,5 +1,11 @@
 # CLI Package Knowledge
 
+## Agent and tool reliability
+
+- PLAN is selected at host admission; the TUI displays admitted rather than requested authority. The local `@` menu uses the admitted roster and redacted readiness. A refused or unconfigured child does not inherit the root's model route.
+- Headless `run --require-gate` requires fresh configured validation and independent review; command exit, ordinary run completion and waivers are not gate success. `/review` remains a separate static advisory lane.
+- The Managed Workers Worktrees panel binds detached allocations to the approved local commit and keeps aggregation manual. `/memory operator` supports exact approved local changes and restart verification without replaying consent. See the [remediation evidence](../.agents/sessions/agent-tool-reliability-remediation/PLAN.md).
+
 ## Static review and operator-run checks
 
 - `/review` sends a static advisory request with the selected scope to the code reviewer and relevant specialists. It is separate from the enforced post-edit gate and does not itself start runtime checks.

@@ -1,5 +1,11 @@
 # SDK Package Knowledge
 
+## Owned operator actions and verified package candidates
+
+- `OpenbuffClient.runScopedAudit` is an explicit artifact-only host lane; ordinary model results do not grant it. Scoped data-only workers, native artifact receipts, and bound source snapshots precede synthesis. The staged dependency runner can restore attributable broker postimages, not arbitrary shell effects.
+- Selected Bun case evidence binds the case and assertion to exact workspace input and runner configuration. An unrelated suite exit cannot clear requested test work, and stored evidence is not current host authorization.
+- SDK release checks tie the exact archive to a clean lockfile-backed `npm ci --offline --ignore-scripts` on pinned Node before publication. See the [offline test recipes](../docs/testing.md#offline-shipped-lifecycle).
+
 ## Static and dynamic review evidence
 
 - `get-change-review-bundle.ts` presents the tracked worktree diff against `HEAD`, including staged-only edits. It labels the last-commit fallback and retains truncation and untracked-file metadata. Git-only callers can skip the optional static scanner. The presentation uses the bundle's own bounded full diff, not a second unstaged diff from `git_status`; the SDK terminal fixtures exercise authorizer dispatch and refusal on that actual branch.

@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, readdir, rm, rmdir } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
+import { realIdGen } from '@codebuff/common/deps/real-runtime-deps'
 import { terminalExecutionStatusSchema } from '@codebuff/common/tools/params/tool/run-terminal-command'
 
 import type { FileHandle } from 'node:fs/promises'
+import type { IdGen } from '@codebuff/common/types/contracts/agent-runtime'
 import type { ExecutionActor, ToolExecutionIdentity } from '@codebuff/common/types/contracts/client'
 import type { StartAgentRunFn } from '@codebuff/common/types/contracts/database'
 
@@ -201,6 +202,7 @@ function settleCheckout(owned: OwnedCheckout, retain: boolean, signal?: AbortSig
 export async function prepareOwnedLibrarianClone(input: {
   startAgentRun: StartAgentRunFn
   agentId: string
+  idGen?: Pick<IdGen, 'uuid'>
   parentActor?: ExecutionActor
   executionIdentity?: ToolExecutionIdentity
   repoUrl: unknown
@@ -223,6 +225,10 @@ export async function prepareOwnedLibrarianClone(input: {
   let adapter: LibrarianCloneAdapter | undefined
   try { adapter = preflight(source, signal, origin) } catch { /* No authority to allocate. */ }
   if (!adapter) return fail('unavailable', `Librarian has no authorized checkout scope for this spawn. ${safeDocs}`)
+
+  let custodyId: string
+  try { custodyId = (input.idGen ?? realIdGen).uuid() }
+  catch { return fail('unavailable', 'Librarian could not allocate a custody identity.') }
 
   let root: FileHandle | undefined
   let owner: FileHandle | undefined
@@ -257,7 +263,7 @@ export async function prepareOwnedLibrarianClone(input: {
   const settle = (retain: boolean, signal?: AbortSignal) => settleCheckout(owned, retain, signal)
   if (signal.aborted) return fail('cancelled', 'Librarian checkout was cancelled before dispatch.', await settle(false))
   const request: LibrarianCloneRequest = Object.freeze({
-    schemaVersion: 1, custodyId: randomUUID(), agentId: input.agentId, repoUrl, cloneDir: owned.cloneDir,
+    schemaVersion: 1, custodyId, agentId: input.agentId, repoUrl, cloneDir: owned.cloneDir,
   })
   const deadline = AbortSignal.timeout(CLONE_TIMEOUT_MS)
   const cloneSignal = AbortSignal.any([signal, deadline])

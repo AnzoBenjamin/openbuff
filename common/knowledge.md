@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Admitted tools, gates and execution receipts
+
+- Provider schemas, authorizations and tool outcomes are separate contracts. The canonical tool mirrors and CLI starter types come from `scripts/generate-tool-definitions.ts`; do not invent authority from a generator-only name, compatibility alias, or bare SDK result.
+- A completed run is not an accepted task. Confirmed terminal execution, refusal, timeout and cleanup uncertainty remain distinct. Only live host-bound validation, exact review and admitted plan checkpoint proofs can carry gate credit; waived or stale evidence cannot.
+
 ## Static review evidence contracts
 
 - `common/src/agents/review-impact.ts` bounds and scopes retained text hunks independently of language. The host accepts structured recommendations only when they cite assessed hunk IDs, including when returned in the runtime's `structuredOutput` envelope; missing or clipped evidence remains partial, and routing cannot attest review or authorize execution.
