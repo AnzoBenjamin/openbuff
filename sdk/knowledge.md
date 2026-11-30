@@ -6,6 +6,7 @@
 - Selected Bun case evidence binds the case and assertion to exact workspace input and runner configuration. An unrelated suite exit cannot clear requested test work, and stored evidence is not current host authorization.
 - Selected test runs retry an inconclusive process-scope cleanup once without rerunning the tests. If cleanup remains unconfirmed, the evidence stays inconclusive and the reporter is left in place to avoid racing a writer; reporter ownership or removal failures are reported separately.
 - SDK release checks tie the exact archive to a clean lockfile-backed `npm ci --offline --ignore-scripts` on pinned Node before publication. See the [offline test recipes](../docs/testing.md#offline-shipped-lifecycle).
+- The offline Base2 lifecycle fixture keeps environment inheritance disabled and explicitly passes its restricted `PATH` so selected-test subprocesses can resolve Bun on CI. The fixture checks that path at the spawn boundary.
 
 ## Static and dynamic review evidence
 

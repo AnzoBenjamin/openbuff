@@ -543,6 +543,7 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       cwd,
       agentDefinitions: Object.values(bundledAgents),
       repositoryIntelligence: false,
+      env: { PATH: environment.PATH },
       inheritEnv: false,
       // This is a scripted review, not a host-dependent optional scanner run.
       spawnSource(executable, argv, options) {
@@ -550,6 +551,7 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
           expect(path.basename(executable)).toBe('bun')
           expect(options?.cwd).toBe(cwd)
           expect(options?.shell).toBe(false)
+          expect(options?.env?.PATH).toBe(environment.PATH)
           expect(argv.at(-1)).toBe(`./${testFile}`)
         }
         if (path.basename(executable) === 'semgrep') {
