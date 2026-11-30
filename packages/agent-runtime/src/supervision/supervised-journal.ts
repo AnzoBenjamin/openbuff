@@ -1,3 +1,6 @@
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
+
 import type {
   JournalEvent,
   JournalWriter,
@@ -13,7 +16,11 @@ const retainedEvents = new Set<JournalEvent['eventType']>([
   'step_boundary',
   'error',
 ])
-const maxRecordBytes = 2 * 1024 * 1024
+export const SUPERVISED_JOURNAL_MAX_RECORD_BYTES = 64 * 1024 * 1024
+export const SUPERVISED_JOURNAL_MAX_APPEND_BYTES =
+  SUPERVISED_JOURNAL_MAX_RECORD_BYTES + 1024
+export const SUPERVISED_JOURNAL_CHUNK_BYTES = 8 * 1024 * 1024
+const inlineAppendBytes = SUPERVISED_JOURNAL_CHUNK_BYTES
 const maxPendingWrites = 64
 
 /** Generic child observations only. The bridge cannot grant an immutable replay claim. */
@@ -45,11 +52,182 @@ export function readSupervisedJournalAppend(raw: unknown): {
     Object.keys(item).some(
       (key) =>
         !['eventType', 'stepNumber', 'correlation', 'payload'].includes(key),
-    ) ||
-    Buffer.byteLength(JSON.stringify(item)) > maxRecordBytes
+    )
   )
-    throw new Error('Invalid or oversized supervised journal event')
+    throw new Error('Invalid supervised journal event')
+  if (
+    Buffer.byteLength(JSON.stringify(item)) > SUPERVISED_JOURNAL_MAX_RECORD_BYTES
+  )
+    throw new Error(
+      `Supervised journal event exceeds the ${SUPERVISED_JOURNAL_MAX_RECORD_BYTES}-byte limit`,
+    )
   return { runId, event: item }
+}
+
+type SupervisedJournalChunk = {
+  transferId: string
+  index: number
+  chunkCount: number
+  totalBytes: number
+  sha256: string
+  data: string
+}
+
+function readSupervisedJournalChunk(raw: unknown): SupervisedJournalChunk & {
+  bytes: Buffer
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new Error('Invalid supervised journal chunk')
+  const chunk = raw as Partial<SupervisedJournalChunk>
+  const maxChunks = Math.ceil(
+    SUPERVISED_JOURNAL_MAX_APPEND_BYTES / SUPERVISED_JOURNAL_CHUNK_BYTES,
+  )
+  if (
+    typeof chunk.transferId !== 'string' ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(chunk.transferId) ||
+    !Number.isSafeInteger(chunk.index) ||
+    !Number.isSafeInteger(chunk.chunkCount) ||
+    !Number.isSafeInteger(chunk.totalBytes) ||
+    (chunk.index as number) < 0 ||
+    (chunk.chunkCount as number) < 1 ||
+    (chunk.chunkCount as number) > maxChunks ||
+    (chunk.totalBytes as number) < 1 ||
+    (chunk.totalBytes as number) > SUPERVISED_JOURNAL_MAX_APPEND_BYTES ||
+    chunk.chunkCount !==
+      Math.ceil((chunk.totalBytes as number) / SUPERVISED_JOURNAL_CHUNK_BYTES) ||
+    (chunk.index as number) >= (chunk.chunkCount as number) ||
+    typeof chunk.sha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(chunk.sha256) ||
+    typeof chunk.data !== 'string'
+  )
+    throw new Error('Invalid supervised journal chunk')
+
+  const expectedBytes = Math.min(
+    SUPERVISED_JOURNAL_CHUNK_BYTES,
+    (chunk.totalBytes as number) -
+      (chunk.index as number) * SUPERVISED_JOURNAL_CHUNK_BYTES,
+  )
+  const bytes = Buffer.from(chunk.data, 'base64')
+  if (
+    bytes.byteLength !== expectedBytes ||
+    bytes.toString('base64') !== chunk.data
+  )
+    throw new Error('Invalid supervised journal chunk data')
+  return { ...chunk, bytes } as SupervisedJournalChunk & { bytes: Buffer }
+}
+
+/** Publishes a bounded inline record or a checksummed sequence of bridge chunks. */
+export function createSupervisedJournalPublisher(
+  call: (
+    method: 'appendRunJournal' | 'appendRunJournalChunk',
+    params: unknown,
+  ) => Promise<unknown>,
+): (append: { runId: string; event: JournalEvent }) => Promise<unknown> {
+  let nextTransferId = 0
+  return async (append) => {
+    const serialized = JSON.stringify(append)
+    const bytes = Buffer.from(serialized, 'utf8')
+    if (bytes.byteLength > SUPERVISED_JOURNAL_MAX_APPEND_BYTES) {
+      throw new Error(
+        `Supervised journal append exceeds the ${SUPERVISED_JOURNAL_MAX_APPEND_BYTES}-byte transport limit`,
+      )
+    }
+    if (bytes.byteLength <= inlineAppendBytes)
+      return call('appendRunJournal', append)
+
+    nextTransferId += 1
+    const transferId = `journal-${nextTransferId}`
+    const chunkCount = Math.ceil(bytes.byteLength / SUPERVISED_JOURNAL_CHUNK_BYTES)
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    for (let index = 0; index < chunkCount; index += 1) {
+      const start = index * SUPERVISED_JOURNAL_CHUNK_BYTES
+      const data = bytes
+        .subarray(start, start + SUPERVISED_JOURNAL_CHUNK_BYTES)
+        .toString('base64')
+      await call('appendRunJournalChunk', {
+        transferId,
+        index,
+        chunkCount,
+        totalBytes: bytes.byteLength,
+        sha256,
+        data,
+      })
+    }
+    return null
+  }
+}
+
+/** Reassembles one ordered transfer and persists only its verified final record. */
+export function createSupervisedJournalChunkReceiver(
+  persist: (append: { runId: string; event: JournalEvent }) => Promise<unknown>,
+): { append(raw: unknown): Promise<unknown>; reset(): void } {
+  let transfer:
+    | (Pick<SupervisedJournalChunk, 'transferId' | 'chunkCount' | 'totalBytes' | 'sha256'> & {
+        nextIndex: number
+        chunks: Buffer[]
+      })
+    | undefined
+  let tail = Promise.resolve()
+
+  const appendNext = async (raw: unknown): Promise<unknown> => {
+    try {
+      const chunk = readSupervisedJournalChunk(raw)
+      if (!transfer) {
+        if (chunk.index !== 0)
+          throw new Error('Supervised journal chunk transfer must start at index 0')
+        transfer = {
+          transferId: chunk.transferId,
+          chunkCount: chunk.chunkCount,
+          totalBytes: chunk.totalBytes,
+          sha256: chunk.sha256,
+          nextIndex: 0,
+          chunks: [],
+        }
+      }
+      if (
+        transfer.transferId !== chunk.transferId ||
+        transfer.chunkCount !== chunk.chunkCount ||
+        transfer.totalBytes !== chunk.totalBytes ||
+        transfer.sha256 !== chunk.sha256 ||
+        transfer.nextIndex !== chunk.index
+      )
+        throw new Error('Supervised journal chunk sequence is invalid')
+
+      transfer.chunks.push(chunk.bytes)
+      transfer.nextIndex += 1
+      if (transfer.nextIndex < transfer.chunkCount) return { accepted: true }
+
+      const completed = transfer
+      transfer = undefined
+      const bytes = Buffer.concat(completed.chunks, completed.totalBytes)
+      if (
+        bytes.byteLength !== completed.totalBytes ||
+        createHash('sha256').update(bytes).digest('hex') !== completed.sha256
+      )
+        throw new Error('Supervised journal chunk checksum mismatch')
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+      const append = readSupervisedJournalAppend(JSON.parse(text))
+      await persist(append)
+      return null
+    } catch (error) {
+      transfer = undefined
+      throw error
+    }
+  }
+
+  return {
+    append(raw) {
+      const result = tail.then(() => appendNext(raw))
+      tail = result.then(
+        () => undefined,
+        () => undefined,
+      )
+      return result
+    },
+    reset() {
+      transfer = undefined
+    },
+  }
 }
 
 /** Keep enqueue-time bytes and ordered durable acknowledgements; a gap poisons the tape. */

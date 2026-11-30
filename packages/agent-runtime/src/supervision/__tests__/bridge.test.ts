@@ -39,11 +39,17 @@ import {
 import {
   buildBridgedChildDeps,
   connectChildBridge,
+  BridgeRequestTimeoutError,
   toBridgeJsonSchema,
   sanitizeBridgeParams,
   type ChildBridgeClient,
 } from '../child-bridge-client'
 import { missingChildCallbackDeps } from '../child-entry'
+import {
+  createSupervisedJournalChunkReceiver,
+  createSupervisedJournalPublisher,
+  readSupervisedJournalAppend,
+} from '../supervised-journal'
 
 import * as validationModule from '@codebuff/common/templates/agent-validation'
 import { describe, expect, it, spyOn } from 'bun:test'
@@ -52,6 +58,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as net from 'node:net'
 import type { SupervisedSpawnRequest } from '@codebuff/common/types/contracts/agent-runtime'
+import type { JournalEvent } from '@codebuff/common/types/contracts/agent-runtime'
 import { jsonSchema } from 'ai'
 import z from 'zod/v4'
 import { toolParams } from '@codebuff/common/tools/list'
@@ -150,6 +157,113 @@ describe('parent↔child bridge round-trip (P2-T8b)', () => {
         'trackEvent fire-and-forget',
       )
     } finally {
+      await bridge.teardown()
+    }
+  })
+
+  it('transports a large journal event over bounded frames and acknowledges only after durable append', async () => {
+    const persisted: JournalEvent[] = []
+    const receiver = createSupervisedJournalChunkReceiver(async ({ event }) => {
+      persisted.push(event)
+    })
+    const bridge = await startBridge({
+      appendRunJournal: async (raw) => {
+        const append = readSupervisedJournalAppend(raw)
+        persisted.push(append.event)
+        return null
+      },
+      appendRunJournalChunk: (raw) => receiver.append(raw),
+    })
+    try {
+      const chunkReplies: unknown[] = []
+      const publish = createSupervisedJournalPublisher(async (method, params) => {
+        const reply = await bridge.client.call(method, params)
+        chunkReplies.push(reply)
+        return reply
+      })
+      const contextEvent: JournalEvent = {
+        eventType: 'llm_request',
+        stepNumber: 1,
+        payload: { messages: [{ content: 'context'.repeat(1_200_000) }] },
+      }
+
+      await publish({ runId: 'owned', event: contextEvent })
+      expect(chunkReplies).toEqual([{ accepted: true }, null])
+      expect(persisted).toEqual([contextEvent])
+
+      const toolEvent: JournalEvent = {
+        eventType: 'tool_call',
+        stepNumber: 2,
+        payload: { tool: 'read_files' },
+      }
+      await publish({ runId: 'owned', event: toolEvent })
+      expect(persisted).toEqual([contextEvent, toolEvent])
+    } finally {
+      await bridge.teardown()
+    }
+  })
+
+  it('keeps the chunked journal append scoped to a run issued by the parent bridge', async () => {
+    const persisted: string[] = []
+    const table = buildSupervisedBridgeHandlers({
+      startAgentRun: async () => 'child-owned-run',
+      journalWriter: {
+        appendDurable: async (runId: string) => {
+          persisted.push(runId)
+        },
+      } as never,
+      journalOwner: { id: 'child-owner', parentRunId: 'parent-run' },
+      apiKey: 'test-key',
+    } as unknown as SupervisedBridgeHandlerDeps)
+    await (table.startAgentRun as (params: never) => Promise<unknown>)({} as never)
+    const publish = createSupervisedJournalPublisher(async (method, params) => {
+      const handler = table[method]
+      if (!handler) throw new Error(`Missing bridge handler: ${method}`)
+      return handler(params as never)
+    })
+    const event: JournalEvent = {
+      eventType: 'llm_request',
+      stepNumber: 1,
+      payload: { content: 'context'.repeat(1_200_000) },
+    }
+
+    await expect(
+      publish({ runId: 'unowned-run', event }),
+    ).rejects.toThrow('not owned by this bridge')
+    expect(persisted).toEqual([])
+
+    await publish({ runId: 'child-owned-run', event })
+    expect(persisted).toEqual(['child-owned-run'])
+  })
+
+  it('times out a silent bridge RPC, reports its unconfirmed outcome, and ignores its late reply', async () => {
+    const delayed = Promise.withResolvers<string>()
+    const bridge = await startBridge({
+      promptAiSdkStructured: () => delayed.promise,
+      trackEvent: async () => 'still-usable',
+    })
+    try {
+      const timeoutOutcome = await settleWithin(
+        bridge.client.call(
+          'promptAiSdkStructured',
+          {},
+          { timeoutMs: 20 },
+        ),
+        CALL_BUDGET_MS,
+      )
+      expect(timeoutOutcome.kind).toBe('rejected')
+      if (timeoutOutcome.kind !== 'rejected') return
+      expect(timeoutOutcome.error).toBeInstanceOf(BridgeRequestTimeoutError)
+      expect((timeoutOutcome.error as Error).message).toContain(
+        'remote outcome is unconfirmed',
+      )
+      await expect(bridge.client.call('trackEvent', {})).rejects.toBeInstanceOf(
+        BridgeClosedError,
+      )
+      delayed.resolve('late-result')
+      await Bun.sleep(20)
+    } finally {
+      delayed.resolve('late-result')
       await bridge.teardown()
     }
   })

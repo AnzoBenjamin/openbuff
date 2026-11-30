@@ -250,13 +250,56 @@ function restoreBridgedReadFiles(
 
 export type ChildBridgeClient = {
   /** Request/response RPC: awaits the parent's reply. */
-  call: (method: BridgeMethod, params: unknown) => Promise<unknown>
+  call: (
+    method: BridgeMethod,
+    params: unknown,
+    options?: { timeoutMs?: number },
+  ) => Promise<unknown>
   /** Fire-and-forget: resolves once the write is accepted by the socket. */
   notify: (method: BridgeMethod, params: unknown) => void
   /** Idempotent; closes the socket and rejects pending calls. */
   close: () => void
   /** Invoked once when the socket closes/errors (fail-closed signal). */
   onClose: (callback: () => void) => void
+}
+
+const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = 2 * 60 * 1000
+const LONG_BRIDGE_REQUEST_TIMEOUT_MS = 30 * 60 * 1000
+const PROVIDER_BRIDGE_REQUEST_TIMEOUT_MS = 10 * 60 * 1000
+
+/** A timed-out RPC may still complete parent-side; callers must not retry it. */
+export class BridgeRequestTimeoutError extends Error {
+  readonly code = 'bridge_request_timeout'
+
+  constructor(
+    readonly method: BridgeMethod,
+    readonly requestId: string,
+    readonly timeoutMs: number,
+  ) {
+    super(
+      `bridge request ${method} (${requestId}) timed out after ${timeoutMs}ms; the remote outcome is unconfirmed`,
+    )
+    this.name = 'BridgeRequestTimeoutError'
+  }
+}
+
+function bridgeRequestTimeoutMs(method: BridgeMethod): number {
+  if (
+    method === 'agentMailbox' ||
+    method === 'receiveRunSteering' ||
+    method === 'requestToolCall'
+  )
+    return LONG_BRIDGE_REQUEST_TIMEOUT_MS
+  if (
+    method === 'fetch' ||
+    method === 'promptAiSdk' ||
+    method === 'promptAiSdkStructured' ||
+    method === 'promptAiSdkStream' ||
+    method === 'promptAiSdkStreamStart' ||
+    method === 'promptAiSdkStreamNext'
+  )
+    return PROVIDER_BRIDGE_REQUEST_TIMEOUT_MS
+  return DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS
 }
 
 /**
@@ -302,8 +345,13 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
   const logger = createBridgeStderrLogger('child-bridge')
   const pending = new Map<
     string,
-    { resolve: (value: unknown) => void; reject: (error: unknown) => void }
+    {
+      resolve: (value: unknown) => void
+      reject: (error: unknown) => void
+      timeout: ReturnType<typeof setTimeout>
+    }
   >()
+  const timedOutRequests = new Set<string>()
   const closeCallbacks = new Set<() => void>()
   let nextRequestId = 0
   let nextNotifyId = 0
@@ -316,10 +364,13 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
     // Keep closure typed while retaining the original transport error as cause;
     // malformed/oversized protocol failures keep their distinct classification.
     const rejection =
-      error instanceof BridgeClosedError || error instanceof BridgeProtocolError
+      error instanceof BridgeClosedError ||
+      error instanceof BridgeProtocolError ||
+      error instanceof BridgeRequestTimeoutError
         ? error
         : new BridgeClosedError('bridge socket closed', { cause: error })
     for (const entry of pending.values()) {
+      clearTimeout(entry.timeout)
       entry.reject(rejection)
     }
     pending.clear()
@@ -366,12 +417,19 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
       }
       const entry = pending.get(parsed.id)
       if (!entry) {
+        if (timedOutRequests.delete(parsed.id)) {
+          logger.warn(
+            { id: parsed.id },
+            'late bridge reply for timed-out request ignored; remote outcome was unconfirmed',
+          )
+          return
+        }
         // Replies to fire-and-forget notifications have no pending entry by
         // design — but a FAILURE reply (e.g. 'bridge_notify_overflow' at the
         // parent's bounded notify budget) must be LOUD, never silently
         // swallowed: a dropped display-stream chunk is a data-loss divergence
         // from the in-process path, where every chunk is delivered.
-        if (!parsed.ok) {
+        if (parsed.id.startsWith('notify-') && !parsed.ok) {
           logger.warn(
             { id: parsed.id, error: parsed.error.message },
             'bridge notify failure: the parent refused/dropped a fire-and-forget notification',
@@ -380,6 +438,7 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
         return
       }
       pending.delete(parsed.id)
+      clearTimeout(entry.timeout)
       if (parsed.ok) {
         entry.resolve(parsed.result)
       } else {
@@ -430,7 +489,7 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
   }
 
   return {
-    call: (method, params) => {
+    call: (method, params, options) => {
       // Liveness check: after the parent server closed, Bun's node:net
       // emulation may not propagate the idle socket's 'close' event promptly,
       // so the `closed` flag alone is not enough — a destroyed socket must
@@ -438,12 +497,36 @@ function createChildBridgeClient(socket: net.Socket): ChildBridgeClient {
       if (closed || socket.destroyed) {
         return Promise.reject(new BridgeClosedError('bridge socket closed'))
       }
+      const timeoutMs = options?.timeoutMs ?? bridgeRequestTimeoutMs(method)
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return Promise.reject(
+          new RangeError('bridge request timeout must be a positive finite number'),
+        )
+      }
       nextRequestId += 1
       const id = `rpc-${nextRequestId}`
       return new Promise<unknown>((resolve, reject) => {
-        pending.set(id, { resolve, reject })
+        const timeout = setTimeout(() => {
+          if (!pending.delete(id)) return
+          if (timedOutRequests.size >= 128) {
+            const oldest = timedOutRequests.values().next().value
+            if (oldest) timedOutRequests.delete(oldest)
+          }
+          timedOutRequests.add(id)
+          const error = new BridgeRequestTimeoutError(method, id, timeoutMs)
+          logger.warn({ id, method, timeoutMs }, error.message)
+          // A timed-out operation may still finish parent-side. Fail this
+          // child closed so it cannot continue after an uncertain RPC or
+          // accidentally retry the same side effect under a fresh request id.
+          failClosed(error)
+          socket.destroy()
+          reject(error)
+        }, timeoutMs)
+        timeout.unref?.()
+        pending.set(id, { resolve, reject, timeout })
         if (!writeMessage(method, id, params)) {
           pending.delete(id)
+          clearTimeout(timeout)
           reject(new BridgeClosedError('bridge socket closed before write'))
         }
       })

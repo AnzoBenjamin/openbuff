@@ -160,6 +160,7 @@ export const BRIDGE_METHODS = [
   'fetch',
   'startAgentRun',
   'appendRunJournal',
+  'appendRunJournalChunk',
   'resolveRunOutcome',
   'finishAgentRun',
   'addAgentStep',
