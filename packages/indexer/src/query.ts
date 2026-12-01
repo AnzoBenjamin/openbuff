@@ -8,7 +8,7 @@ import type {
   RelatedFile,
 } from './types'
 
-import { MAX_INDEX_AGE_MS } from './index-store'
+import { MAX_INDEX_AGE_MS, getIndexReconciledAt } from './index-store'
 import { getPageRankAdjacency, personalizedPageRank } from './pagerank'
 import {
   createPostingQueryContext,
@@ -274,7 +274,14 @@ function querySearch(
   const idf = computeIdfForTokens(index, tokens, postingContext)
   const candidates = commandIntent
     ? null
-    : getPostingCandidates(index, tokens, postingContext)
+    : getPostingCandidates(
+        index,
+        tokens,
+        postingContext,
+        (filePath) =>
+          pathMatchesPrefixes(filePath, pathPrefixes) &&
+          matchesFileType(index.files[filePath], fileTypes),
+      )
   const filesToScore = candidates
     ? Array.from(candidates, (filePath) => index.files[filePath]).filter(
         (file): file is IndexedFile => Boolean(file),
@@ -325,7 +332,7 @@ function querySearch(
     }
   }
 
-  const indexAgeMs = Date.now() - index.builtAt
+  const indexAgeMs = Date.now() - getIndexReconciledAt(index)
   const stale = indexAgeMs > MAX_INDEX_AGE_MS
 
   // Top-level results are already prefix-filtered during scoring; only
@@ -943,7 +950,12 @@ function findSeedPaths(
   if (fallbackPath && index.files[fallbackPath]) return [fallbackPath]
   const postingContext = createPostingQueryContext(index)
   const idf = computeIdfForTokens(index, tokens, postingContext)
-  const candidates = getPostingCandidates(index, tokens, postingContext)
+  const candidates = getPostingCandidates(
+    index,
+    tokens,
+    postingContext,
+    (filePath) => matchesFileType(index.files[filePath], fileTypes),
+  )
   const files = candidates
     ? Array.from(candidates, (filePath) => index.files[filePath]).filter(
         (file): file is IndexedFile => Boolean(file),

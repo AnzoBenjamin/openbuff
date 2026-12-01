@@ -347,20 +347,45 @@ export async function walkProjectDetailed(
   const candidatesByPrefix = new Map<string, WalkedFile[]>()
   const eligibleCountsByPrefix = new Map<string, number>()
 
-  // Per-prefix candidate cap (reliability finding
-  // per-prefix-cap-equals-max-files): each top-level prefix bucket is capped
-  // at a fair share of maxFiles instead of maxFiles itself, so a wide
-  // monorepo cannot accumulate O(prefixes x maxFiles) candidate entries per
-  // refresh. Discovering a new prefix tightens the shared cap and trims
-  // existing buckets from the tail; bucket heads are always retained so the
-  // round-robin trim below keeps its truncation-fairness semantics.
-  const sharedPrefixCap = (): number =>
-    Math.max(1, Math.ceil(maxFiles / Math.max(1, candidatesByPrefix.size)))
-  const trimPrefixBuckets = (cap: number): void => {
-    for (const [prefix, bucket] of candidatesByPrefix) {
-      if (bucket.length > cap) {
-        candidatesByPrefix.set(prefix, bucket.slice(0, cap))
+  // Fair selection with spillover. Files are ranked by (position within their
+  // top-level prefix bucket, prefix name): the first file of every prefix,
+  // then the second of every prefix, and so on. The first `maxFiles` items of
+  // that total order are the result, so unused quota from small buckets
+  // naturally spills to larger ones. The order of two items never depends on
+  // other prefixes, so an item with at least `maxFiles` better-ranked items
+  // can never be selected and may be dropped at any time. To keep candidate
+  // memory O(maxFiles) the buckets are compacted to the best `maxFiles` items
+  // whenever retained candidates reach twice the budget (amortised O(1)).
+  let retainedCandidates = 0
+  const selectFair = (): {
+    selected: WalkedFile[]
+    counts: Map<string, number>
+  } => {
+    const prefixes = [...candidatesByPrefix.keys()].sort()
+    const counts = new Map(prefixes.map((prefix) => [prefix, 0]))
+    const selected: WalkedFile[] = []
+    while (selected.length < maxFiles) {
+      let added = false
+      for (const prefix of prefixes) {
+        if (selected.length >= maxFiles) break
+        const offset = counts.get(prefix) ?? 0
+        const candidate = candidatesByPrefix.get(prefix)?.[offset]
+        if (!candidate) continue
+        selected.push(candidate)
+        counts.set(prefix, offset + 1)
+        added = true
       }
+      if (!added) break
+    }
+    return { selected, counts }
+  }
+  const compactCandidates = (): void => {
+    const { counts } = selectFair()
+    retainedCandidates = 0
+    for (const [prefix, bucket] of candidatesByPrefix) {
+      const keep = counts.get(prefix) ?? 0
+      if (bucket.length > keep) candidatesByPrefix.set(prefix, bucket.slice(0, keep))
+      retainedCandidates += Math.min(bucket.length, keep)
     }
   }
 
@@ -454,14 +479,16 @@ export async function walkProjectDetailed(
           (eligibleCountsByPrefix.get(prefix) ?? 0) + 1,
         )
         let prefixCandidates = candidatesByPrefix.get(prefix)
-        if (!prefixCandidates) {
-          // A newly discovered prefix tightens everyone's fair share.
-          trimPrefixBuckets(
-            Math.max(1, Math.ceil(maxFiles / (candidatesByPrefix.size + 1))),
-          )
-          prefixCandidates = []
+        if (!prefixCandidates) prefixCandidates = []
+        // A bucket compacted earlier already dropped a better-ranked item of
+        // this prefix, so this later item cannot be selected either.
+        if (
+          prefixCandidates.length <
+          (eligibleCountsByPrefix.get(prefix) ?? 1) - 1
+        ) {
+          continue
         }
-        if (prefixCandidates.length >= sharedPrefixCap()) continue
+        retainedCandidates++
         prefixCandidates.push({
           absolutePath: abs,
           relativePath: normalizeRelativePath(rel),
@@ -473,27 +500,14 @@ export async function walkProjectDetailed(
             : {}),
         })
         candidatesByPrefix.set(prefix, prefixCandidates)
+        if (retainedCandidates >= Math.max(2, maxFiles * 2)) compactCandidates()
       }
     }
   }
 
   await walk(projectRoot, [])
   const prefixes = [...candidatesByPrefix.keys()].sort()
-  const offsets = new Map(prefixes.map((prefix) => [prefix, 0]))
-  const results: WalkedFile[] = []
-  while (results.length < maxFiles) {
-    let added = false
-    for (const prefix of prefixes) {
-      if (results.length >= maxFiles) break
-      const offset = offsets.get(prefix) ?? 0
-      const candidate = candidatesByPrefix.get(prefix)?.[offset]
-      if (!candidate) continue
-      results.push(candidate)
-      offsets.set(prefix, offset + 1)
-      added = true
-    }
-    if (!added) break
-  }
+  const { selected: results, counts: offsets } = selectFair()
   const eligibleFiles = [...eligibleCountsByPrefix.values()].reduce(
     (sum, count) => sum + count,
     0,

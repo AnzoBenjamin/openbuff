@@ -1,6 +1,7 @@
 import { buildMetadataIndex, updateMetadataIndex } from './metadata-indexer'
 import {
   computeIndexSnapshotId,
+  computeRetrievalGenerationId,
   isIndexReady,
   isIndexStale,
   getIndexDir,
@@ -82,6 +83,12 @@ export class IndexManager {
   private snapshotCache:
     | { index: MetadataIndex; identity: IndexSnapshotIdentity }
     | undefined
+  /**
+   * Content snapshot ids over which a graph-only publication (adopted merge or
+   * SCIP ingest) has landed. A caller holding only the content-only id for
+   * one of these can no longer prove its base is current, so it is refused.
+   */
+  private readonly graphPublishedOver = new Set<string>()
   private readonly MIN_RETRY_INTERVAL_MS = 30_000
   /** Registry key this instance was created under (see {@link getInstanceKey}). */
   private readonly instanceKey: string
@@ -711,6 +718,15 @@ export class IndexManager {
         // Age-based safety reconciliation attests content, including offline
         // touch-less changes that a timestamp-only sweep cannot detect.
         mutationDelta = { complete: false, verifyContent: true }
+      } else if (existing && isIndexStale(existing)) {
+        // The declared reconciliation deadline is independent of builtAt:
+        // continuous precise refreshes keep advancing builtAt, so a due sweep
+        // is promoted here and keeps the delta's paths and revision.
+        mutationDelta = {
+          ...mutationDelta,
+          complete: false,
+          verifyContent: true,
+        }
       }
       const buildEpoch = this.mutationEpoch
       let index: MetadataIndex
@@ -842,6 +858,11 @@ export class IndexManager {
       }
       this.snapshotCache = undefined
       this.lastBuildError = undefined
+      // Publish metadata and vectors as one coherent generation: vectors that
+      // belong to a replaced/deleted source are dropped before anything can
+      // serve them against the new snapshot, whether the replacement embedding
+      // batch is still in flight, held, or fails.
+      this.retainVectorsFor(this.index)
       await this._buildVectors(this.index, cacheDir)
     } catch (err) {
       // Index build failures are never fatal
@@ -870,6 +891,7 @@ export class IndexManager {
     const identity: IndexSnapshotIdentity = {
       schemaVersion: 1,
       snapshotId: computeIndexSnapshotId(index),
+      retrievalGenerationId: computeRetrievalGenerationId(index),
       indexVersion: index.version,
       builtAt: index.builtAt,
       ...(index.workspaceRevision !== undefined
@@ -883,6 +905,26 @@ export class IndexManager {
     }
     this.snapshotCache = { index, identity }
     return identity
+  }
+
+  /**
+   * Keep only vectors whose path still exists in `index` and whose embedding
+   * input hash exactly matches that file's current embedding input. Anything
+   * else (deleted, renamed or edited sources) would be ranked by old text while
+   * carrying the new snapshot's metadata. Missing vectors are disclosed
+   * through the skipped-file count and lexical retrieval covers them.
+   */
+  private retainVectorsFor(index: MetadataIndex): void {
+    if (!this.config.semantic?.enabled || !this.embed) return
+    const kept = this.fileVectors.filter((entry) => {
+      const file = index.files[entry.path]
+      return file !== undefined && fileEmbeddingHash(file) === entry.embeddingHash
+    })
+    if (kept.length !== this.fileVectors.length) this.fileVectors = kept
+    this.semanticSkippedCount = Math.max(
+      0,
+      Object.keys(index.files).length - kept.length,
+    )
   }
 
   /**
@@ -1035,14 +1077,25 @@ export class IndexManager {
     }
     const current = this.index
     if (!current) return false
-    if (this.getSnapshotIdentity(current).snapshotId !== expectedSnapshotId) {
+    const currentIdentity = this.getSnapshotIdentity(current)
+    const currentSnapshotId = currentIdentity.snapshotId
+    // Generation fence: a caller may present the retrieval generation id
+    // (content + graph layers) it captured. The content-only id is honored
+    // only while no graph-only publication has landed over that content, so a
+    // stale graph merge can never overwrite a newer graph/enrichment.
+    const generationMatches =
+      expectedSnapshotId === currentIdentity.retrievalGenerationId
+    const contentMatches =
+      expectedSnapshotId === currentSnapshotId &&
+      !this.graphPublishedOver.has(currentSnapshotId)
+    if (!generationMatches && !contentMatches) {
       return false
     }
     try {
       const cacheDir = this.config.cacheDir ?? '.codebuff-index'
       const persisted = await saveIndex(merged, this.projectRoot, cacheDir, {
         expectedBuiltAt: current.builtAt,
-        expectedSnapshotId,
+        expectedSnapshotId: currentSnapshotId,
         expectedPublicationToken: getIndexPublicationToken(current),
       })
       if (persisted) {
@@ -1095,6 +1148,7 @@ export class IndexManager {
     // Mirror _build's snapshot swap: assign, then drop the identity cache so
     // the adopted snapshot's identity is derived fresh on next use.
     this.snapshotCache = undefined
+    this.graphPublishedOver.add(currentSnapshotId)
     return true
   }
 
@@ -1141,6 +1195,7 @@ export class IndexManager {
     this.index = merged.index
     this.snapshotCache = undefined
     if (merged.edgesMerged > 0) {
+      this.graphPublishedOver.add(computeIndexSnapshotId(merged.index))
       const liveMerged = merged.index
       const sourceId = computeIndexSnapshotId(liveMerged)
       this.persistencePromise = this.persistencePromise

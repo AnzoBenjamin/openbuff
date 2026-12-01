@@ -333,6 +333,30 @@ describe('normalized immutable index generations', () => {
     ])
   })
 
+  test('the full-reconciliation anchor persists and only a verifying sweep advances it', async () => {
+    const root = await fixture()
+    const initial = await buildMetadataIndex(root)
+    const anchor = Date.now() - 60_000
+    initial.lastFullReconciliationAt = anchor
+    expect(await saveIndex(initial, root)).toBe(true)
+    await closeIndexStorage(root)
+    const loaded = await loadIndex(root)
+    expect(loaded?.lastFullReconciliationAt).toBe(anchor)
+
+    const precise = await updateMetadataIndex(loaded!, root, {}, {
+      changedPaths: ['src/a.ts'],
+      complete: true,
+    })
+    expect(precise.lastFullReconciliationAt).toBe(anchor)
+    expect(precise.builtAt).toBeGreaterThan(anchor)
+
+    const swept = await updateMetadataIndex(loaded!, root, {}, {
+      complete: false,
+      verifyContent: true,
+    })
+    expect(swept.lastFullReconciliationAt).toBeGreaterThan(anchor)
+  })
+
   test('precise producer edges survive no-change refresh and a new manager', async () => {
     const root = await fixture()
     const initial = precise(await buildMetadataIndex(root))

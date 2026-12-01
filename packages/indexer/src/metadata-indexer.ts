@@ -934,6 +934,14 @@ export async function updateMetadataIndex(
   return {
     ...existing,
     builtAt: Date.now(),
+    // Only a content-verifying sweep that left nothing unverified resets the
+    // reconciliation deadline; precise refreshes carry the prior anchor.
+    lastFullReconciliationAt:
+      !preciseDelta &&
+      mutationDelta?.verifyContent === true &&
+      unverifiedPaths.length === 0
+        ? Date.now()
+        : (existing.lastFullReconciliationAt ?? existing.builtAt),
     parserDegraded: undefined,
     files: updatedFiles,
     fileCount: Object.keys(updatedFiles).length,
@@ -1546,6 +1554,7 @@ async function createMetadataIndex(
     version: '2',
     projectRoot,
     builtAt: Date.now(),
+    lastFullReconciliationAt: Date.now(),
     fileCount: Object.keys(files).length,
     files,
     graph,

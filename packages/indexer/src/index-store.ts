@@ -470,7 +470,9 @@ function reduceIndexForByteCapWithPayload(
 } {
   let doc = index
   let compact = JSON.stringify(doc)
-  let size = compact.length
+  // UTF-8 bytes, not UTF-16 code units: the loader's stat-first cap counts
+  // bytes, so CJK/emoji-heavy documents must be measured the same way.
+  let size = Buffer.byteLength(compact)
   const tiers: string[] = []
   if (
     size > maxBytes &&
@@ -478,7 +480,7 @@ function reduceIndexForByteCapWithPayload(
   ) {
     doc = { ...doc, queryData: undefined, parseData: undefined }
     compact = JSON.stringify(doc)
-    size = compact.length
+    size = Buffer.byteLength(compact)
     tiers.push('queryData/parseData')
   }
   if (size > maxBytes) {
@@ -486,7 +488,7 @@ function reduceIndexForByteCapWithPayload(
     if (files !== doc.files) {
       doc = { ...doc, files }
       compact = JSON.stringify(doc)
-      size = compact.length
+      size = Buffer.byteLength(compact)
       tiers.push('contentSample')
     }
   }
@@ -495,7 +497,7 @@ function reduceIndexForByteCapWithPayload(
     if (files !== doc.files) {
       doc = { ...doc, files }
       compact = JSON.stringify(doc)
-      size = compact.length
+      size = Buffer.byteLength(compact)
       tiers.push('chunks')
     }
   }
@@ -616,8 +618,79 @@ export async function saveSemanticVectors(
       .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
       .slice(0, MAX_SEMANTIC_FINGERPRINTS)
     existing.fingerprints = Object.fromEntries(retained)
+    if (
+      !fitSemanticCacheToBytes(
+        existing,
+        fingerprint,
+        savedHashes,
+        MAX_SEMANTIC_VECTOR_CACHE_BYTES,
+      )
+    ) {
+      // Even the current write alone exceeds the load cap: persisting it
+      // would only produce a cache the loader rejects. Keep the previous
+      // file; callers keep serving the in-memory vectors.
+      console.warn(
+        `[index-store] semantic vector cache exceeds the ${MAX_SEMANTIC_VECTOR_CACHE_BYTES} byte cap for fingerprint ${fingerprint}; not persisting`,
+      )
+      return
+    }
     await atomicWriteJson(cachePath, existing)
   })
+}
+
+/**
+ * Shrink `cache` in place until its compact UTF-8 size fits `maxBytes`,
+ * dropping the least valuable data first: other fingerprints (oldest first),
+ * then vectors carried over from earlier writes (oldest first). Vectors of the
+ * current write are never dropped; returns false when they alone do not fit.
+ */
+export function fitSemanticCacheToBytes(
+  cache: SemanticVectorCacheV3,
+  fingerprint: string,
+  currentHashes: ReadonlySet<string>,
+  maxBytes: number,
+): boolean {
+  if (Buffer.byteLength(JSON.stringify(cache)) <= maxBytes) return true
+  const others = Object.entries(cache.fingerprints)
+    .filter(([key]) => key !== fingerprint)
+    .sort(([, a], [, b]) => a.updatedAt - b.updatedAt)
+  for (const [key] of others) {
+    delete cache.fingerprints[key]
+    if (Buffer.byteLength(JSON.stringify(cache)) <= maxBytes) return true
+  }
+  const entry = cache.fingerprints[fingerprint]
+  if (!entry) return true
+  const carriedHashes = Object.keys(entry.vectors).filter(
+    (hash) => !currentHashes.has(hash),
+  )
+  // Bisect the number of oldest carried vectors to drop; each probe is one
+  // serialization, so the cost stays O(log n) passes instead of O(n).
+  const withDropped = (count: number): Record<string, number[]> => {
+    const dropped = new Set(carriedHashes.slice(0, count))
+    return Object.fromEntries(
+      Object.entries(entry.vectors).filter(([hash]) => !dropped.has(hash)),
+    )
+  }
+  const sizeWith = (count: number): number =>
+    Buffer.byteLength(
+      JSON.stringify({
+        ...cache,
+        fingerprints: {
+          ...cache.fingerprints,
+          [fingerprint]: { ...entry, vectors: withDropped(count) },
+        },
+      }),
+    )
+  if (sizeWith(carriedHashes.length) > maxBytes) return false
+  let low = 0
+  let high = carriedHashes.length
+  while (low < high) {
+    const mid = (low + high) >> 1
+    if (sizeWith(mid) <= maxBytes) high = mid
+    else low = mid + 1
+  }
+  entry.vectors = withDropped(low)
+  return true
 }
 
 export async function assertCacheOwnership(dir: string): Promise<void> {
@@ -694,9 +767,9 @@ async function readSemanticVectorCache(
     // Same stat-first byte cap as loadIndex/loadChunkSidecar: refuse to
     // read+parse an oversized vector cache and treat it as a safe miss.
     const stat = await fs.promises.stat(cachePath)
-    if (stat.size > MAX_CHUNK_SIDECAR_BYTES) {
+    if (stat.size > MAX_SEMANTIC_VECTOR_CACHE_BYTES) {
       console.warn(
-        `[index-store] skipping oversized vector cache ${cachePath} (${stat.size} bytes > ${MAX_CHUNK_SIDECAR_BYTES} byte load cap)`,
+        `[index-store] skipping oversized vector cache ${cachePath} (${stat.size} bytes > ${MAX_SEMANTIC_VECTOR_CACHE_BYTES} byte load cap)`,
       )
       return null
     }
@@ -781,6 +854,32 @@ export function computeIndexSnapshotId(index: MetadataIndex): string {
   return hash.digest('hex')
 }
 
+/**
+ * Retrieval generation: the content snapshot identity extended with the
+ * graph layers and configuration fingerprints served alongside it. Two
+ * publications over identical sources but different graphs (heuristic vs
+ * precise edges) get distinct generation ids, which is what adoption fences
+ * compare so a stale graph merge cannot overwrite a newer one.
+ */
+export function computeRetrievalGenerationId(index: MetadataIndex): string {
+  const hash = createHash('sha256')
+    .update(computeIndexSnapshotId(index))
+    .update('\0')
+    .update(index.graphConfigFingerprint ?? '')
+    .update('\0')
+    .update(index.sourceConfigFingerprint ?? '')
+    .update('\0')
+  // Order-independent so a durable reload of the same graph keeps its id.
+  const lines = (index.graph?.edges ?? []).map(
+    (edge) =>
+      `${edge.from}\0${edge.to}\0${edge.type}\0${edge.confidence ?? ''}\0${edge.weight ?? ''}`,
+  )
+  lines.sort()
+  hash.update(String(lines.length)).update('\0')
+  for (const line of lines) hash.update(line).update('\n')
+  return hash.digest('hex')
+}
+
 const MAX_CHUNK_SIDECAR_ENTRIES = 200_000
 /**
  * Byte caps for JSON artifacts read back from the cache directory
@@ -798,6 +897,14 @@ const MAX_CHUNK_SIDECAR_ENTRIES = 200_000
  */
 export const MAX_METADATA_INDEX_BYTES = 64_000_000
 export const MAX_CHUNK_SIDECAR_BYTES = 8_000_000
+/**
+ * The vector cache gets its own byte budget: realistic 1536-dimensional
+ * embeddings serialize to ~30 KB each, so the 8 MB sidecar bound would reject
+ * a few hundred vectors. The same constant gates the stat-first load and the
+ * write-side fit so a cache the writer persists is always one the loader
+ * accepts (symmetric actual-byte limits, UTF-8 bytes not UTF-16 length).
+ */
+export const MAX_SEMANTIC_VECTOR_CACHE_BYTES = 64_000_000
 
 /**
  * Pure derived sidecar document builder. Deterministic (sorted keys via
@@ -980,9 +1087,18 @@ export async function saveChunkSidecar(
   await assertCacheOwnership(dir)
   await fs.promises.mkdir(dir, { recursive: true })
   const sidecarPath = path.join(dir, CHUNKS_FILE)
+  // Write-side mirror of the loader's stat-first cap, in UTF-8 bytes: never
+  // persist a sidecar the loader would refuse (the prior sidecar stays).
+  const compact = JSON.stringify(normalized)
+  if (Buffer.byteLength(compact) > MAX_CHUNK_SIDECAR_BYTES) {
+    console.warn(
+      `[index-store] chunk sidecar exceeds the ${MAX_CHUNK_SIDECAR_BYTES} byte cap; not persisting`,
+    )
+    return false
+  }
   await withCacheLock(dir, async () => {
     await writeOwnerFile(dir)
-    await atomicWriteJson(sidecarPath, normalized)
+    await atomicWriteJson(sidecarPath, normalized, compact)
   })
   return true
 }
@@ -1313,11 +1429,20 @@ async function ensureGitInfoExcludes(
   }
 }
 
+/**
+ * Age anchor for the declared reconciliation deadline. Precise refreshes
+ * advance builtAt but attest only their delta, so the deadline follows the
+ * last content-verifying full reconciliation when one is recorded.
+ */
+export function getIndexReconciledAt(index: MetadataIndex): number {
+  return Math.min(index.builtAt, index.lastFullReconciliationAt ?? index.builtAt)
+}
+
 export function isIndexStale(
   index: MetadataIndex,
   maxAgeMs = MAX_INDEX_AGE_MS,
 ): boolean {
-  return Date.now() - index.builtAt > maxAgeMs
+  return Date.now() - getIndexReconciledAt(index) > maxAgeMs
 }
 
 export function isIndexReady(

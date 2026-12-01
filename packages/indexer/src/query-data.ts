@@ -168,11 +168,17 @@ export function getPostingCandidates(
   index: MetadataIndex,
   queryTokens: string[],
   context?: PostingQueryContext,
+  inScope?: (filePath: string) => boolean,
 ): Set<string> | null {
   const postings = index.queryData?.postings
   if (!postings || queryTokens.length === 0) return null
 
+  // Scope is applied while the union is built so the cap counts only in-scope
+  // paths: a sole scoped match can never be crowded out by out-of-scope paths.
   const candidates = new Set<string>()
+  const addCandidate = (filePath: string): void => {
+    if (!inScope || inScope(filePath)) candidates.add(filePath)
+  }
   // Reuse only within a single query and only for the same postings object.
   // This avoids stale accelerators when callers modify an index in place.
   const scratch = context?.postings === postings ? context : undefined
@@ -183,7 +189,7 @@ export function getPostingCandidates(
     const exact = postings[token]
     // Exact postings are always added, cap or not: the result must stay a
     // superset of the exact-match results.
-    if (exact) for (const filePath of exact) candidates.add(filePath)
+    if (exact) for (const filePath of exact) addCandidate(filePath)
     if (
       exact &&
       token.length >= MIN_EXACT_TOKEN_LENGTH_TO_SKIP_SUBSTRING_SCAN
@@ -207,6 +213,7 @@ export function getPostingCandidates(
     // retaining unusually large expansions so scratch memory stays bounded.
     let expansion: string[] | undefined =
       !cached && scratch && queryTokens.length === 1 ? [] : undefined
+    let capped = false
     for (const indexedToken of postingTokens) {
       if (
         indexedToken === token ||
@@ -220,10 +227,15 @@ export function getPostingCandidates(
         if (expansion.length < 8192) expansion.push(indexedToken)
         else expansion = undefined
       }
-      for (const filePath of postings[indexedToken]) candidates.add(filePath)
-      if (candidates.size >= MAX_POSTING_CANDIDATE_PATHS) break
+      for (const filePath of postings[indexedToken]) addCandidate(filePath)
+      if (candidates.size >= MAX_POSTING_CANDIDATE_PATHS) {
+        capped = true
+        break
+      }
     }
-    if (expansion) scratch?.expansions.set(token, expansion)
+    // A capped scan is a truncated replay; never cache it for a differently
+    // scoped pass in the same query.
+    if (expansion && !capped) scratch?.expansions.set(token, expansion)
   }
   return candidates
 }

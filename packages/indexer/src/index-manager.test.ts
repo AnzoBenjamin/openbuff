@@ -225,6 +225,50 @@ describe('IndexManager.markStale', () => {
     ).toBe(true)
   })
 
+  test('continuous precise refreshes cannot starve the declared full reconciliation', async () => {
+    const root = makeProject()
+    const mgr = IndexManager.getInstance(root, {})
+    await mgr.waitUntilReady(10_000)
+    const realNow = Date.now
+    let offset = 0
+    Date.now = () => realNow() + offset
+    try {
+      // An external, unannounced sibling change that only a full sweep finds.
+      writeFileSync(
+        join(root, 'src', 'sibling.ts'),
+        'export function externalSibling() {}\n',
+      )
+      const found = () =>
+        mgr
+          .query('externalSibling')
+          .results.some((result) => result.path === 'src/sibling.ts')
+      const preciseEdit = async (step: number) => {
+        offset += 4 * 60_000
+        writeFileSync(
+          join(root, 'src', 'auth.ts'),
+          `export function loginUser${step}() {}\n`,
+        )
+        mgr.markPathsChanged({
+          changedPaths: ['src/auth.ts'],
+          complete: true,
+          revision: step + 1,
+        })
+        mgr.query('loginUser')
+        await mgr.waitUntilReady(10_000)
+      }
+
+      // 4 minutes: inside the declared interval, so the refresh stays precise.
+      await preciseEdit(0)
+      expect(found()).toBe(false)
+      // 8 minutes since the last full reconciliation: the sweep is due even
+      // though every refresh in between reset builtAt.
+      await preciseEdit(1)
+      expect(found()).toBe(true)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
   test('accepts precise path deltas for incremental refreshes', async () => {
     const root = makeProject()
     const mgr = IndexManager.getInstance(root, {})
@@ -722,6 +766,112 @@ describe('IndexManager.adoptMergedIndex', () => {
     )
     expect(persistedEdges).toHaveLength(1)
     expect(persistedEdges[0]?.confidence).toBe('precise')
+  })
+
+  const preciseProject = () => {
+    const root = makeProject()
+    writeFileSync(join(root, 'src', 'util.ts'), 'export function helper() {}\n')
+    writeFileSync(
+      join(root, 'src', 'app.ts'),
+      "import { helper } from './util'\n\nexport function run() { return helper() }\n",
+    )
+    const symbol = 'scip-typescript npm pkg 1.0.0 src/util.ts/helper().'
+    const dump = {
+      documents: [
+        {
+          relative_path: 'src/util.ts',
+          language: 'typescript',
+          occurrences: [{ range: [0, 0, 0, 8], symbol, symbol_roles: 1 }],
+        },
+        {
+          relative_path: 'src/app.ts',
+          occurrences: [{ range: [2, 0, 2, 8], symbol }],
+        },
+      ],
+    }
+    return { root, dump }
+  }
+  const preciseEdges = (index: MetadataIndex | null | undefined) =>
+    (index?.graph.edges ?? []).filter(
+      (edge) =>
+        edge.type === 'references' &&
+        edge.from === 'file:src/app.ts' &&
+        edge.to === 'file:src/util.ts' &&
+        edge.confidence === 'precise',
+    )
+
+  test('adopted precise edges survive an unchanged refresh and a new manager, and drop when the source changes', async () => {
+    const { root, dump } = preciseProject()
+    const mgr = IndexManager.getInstance(root, {})
+    await mgr.waitUntilReady(10_000)
+    const base = mgr.getSnapshot()!
+    const merged = mergeScipEdgesIntoIndex(
+      base,
+      scipPreciseEdges(parseScipJson(dump)),
+    ).index
+    const expected = mgr.query('helper').snapshot!
+    await expect(
+      mgr.adoptMergedIndex(
+        merged,
+        expected.retrievalGenerationId ?? expected.snapshotId,
+      ),
+    ).resolves.toBe(true)
+    expect(preciseEdges(mgr.getSnapshot())).toHaveLength(1)
+
+    mgr.markStale()
+    await mgr.waitUntilReady(10_000)
+    expect(preciseEdges(mgr.getSnapshot())).toHaveLength(1)
+    expect(preciseEdges(await loadIndex(root, '.codebuff-index'))).toHaveLength(
+      1,
+    )
+
+    // Changing an endpoint invalidates the precise edge instead of serving it.
+    writeFileSync(
+      join(root, 'src', 'util.ts'),
+      'export function helper() { return 2 }\n',
+    )
+    mgr.markPathsChanged({
+      changedPaths: ['src/util.ts'],
+      deletedPaths: [],
+      complete: true,
+      revision: 'precise-edge-change',
+      verifyContent: true,
+    })
+    await mgr.waitUntilReady(10_000)
+    expect(preciseEdges(mgr.getSnapshot())).toHaveLength(0)
+  })
+
+  test('a stale graph adoption cannot overwrite a newer graph generation', async () => {
+    const { root, dump } = preciseProject()
+    const mgr = IndexManager.getInstance(root, {})
+    await mgr.waitUntilReady(10_000)
+    const base = mgr.getSnapshot()!
+    const captured = mgr.query('helper').snapshot!
+    const expected = captured.retrievalGenerationId ?? captured.snapshotId
+    const winner = mergeScipEdgesIntoIndex(
+      base,
+      scipPreciseEdges(parseScipJson(dump)),
+    ).index
+    const loser: MetadataIndex = {
+      ...base,
+      graph: { ...base.graph, edges: [] },
+    }
+
+    await expect(mgr.adoptMergedIndex(winner, expected)).resolves.toBe(true)
+    // The second caller captured the same pre-adoption identity; both the
+    // generation id and the legacy content-only id must now be refused.
+    await expect(mgr.adoptMergedIndex(loser, expected)).resolves.toBe(false)
+    await expect(
+      mgr.adoptMergedIndex(loser, computeIndexSnapshotId(base)),
+    ).resolves.toBe(false)
+    expect(preciseEdges(mgr.getSnapshot())).toHaveLength(1)
+    expect(preciseEdges(await loadIndex(root, '.codebuff-index'))).toHaveLength(
+      1,
+    )
+    expect(mgr.query('helper').snapshot!.retrievalGenerationId).not.toBe(
+      captured.retrievalGenerationId,
+    )
+    expect(mgr.query('helper').snapshot!.snapshotId).toBe(captured.snapshotId)
   })
 })
 

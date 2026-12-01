@@ -243,6 +243,38 @@ describe('file-walker walkProject', () => {
     expect(result.skippedPrefixes).toEqual(['a'])
   })
 
+  test('keeps every eligible file when uneven buckets fit within maxFiles', async () => {
+    const files: Record<string, string> = { 'b/only.ts': '1' }
+    for (let i = 0; i < 90; i++) files[`a/file-${i}.ts`] = '1'
+    const root = await makeTempProject(files)
+
+    const result = await walkProjectDetailed(root, [], 100)
+    expect(result.files).toHaveLength(91)
+    expect(result.truncated).toBe(false)
+    expect(result.skippedFiles).toBe(0)
+    expect(result.skippedPrefixes).toEqual([])
+  })
+
+  test('spills unused quota to larger buckets deterministically under oversubscription', async () => {
+    const files: Record<string, string> = { 'b/only.ts': '1', 'c/only.ts': '1' }
+    for (let i = 0; i < 30; i++) files[`a/file-${String(i).padStart(2, '0')}.ts`] = '1'
+    for (let i = 0; i < 30; i++) files[`d/file-${String(i).padStart(2, '0')}.ts`] = '1'
+    const root = await makeTempProject(files)
+
+    const result = await walkProjectDetailed(root, [], 20)
+    const perPrefix = new Map<string, number>()
+    for (const file of result.files) {
+      const prefix = file.relativePath.split('/')[0]!
+      perPrefix.set(prefix, (perPrefix.get(prefix) ?? 0) + 1)
+    }
+    expect(result.files).toHaveLength(20)
+    expect(perPrefix.get('b')).toBe(1)
+    expect(perPrefix.get('c')).toBe(1)
+    expect(perPrefix.get('a')).toBe(9)
+    expect(perPrefix.get('d')).toBe(9)
+    expect(result.skippedFiles).toBe(42)
+  })
+
   test('caps per-prefix candidates below maxFiles so memory stays O(maxFiles)', async () => {
     // Regression for the M4-S6 per-prefix cap finding: a wide monorepo with
     // many top-level prefixes must not accumulate O(prefixes x maxFiles)

@@ -780,6 +780,84 @@ describe('metadata indexer', () => {
     }
   })
 
+  test('an explicit changed-path hint rehashes a same-size, same-mtime rewrite', async () => {
+    const root = await makeTempProject({
+      'docs/a.md': '# Alpha\n\nalpha topic\n',
+      'docs/b.md': '# Other\n\nother topic\n',
+    })
+    const built = await buildMetadataIndex(root)
+    const target = path.join(root, 'docs/a.md')
+    const before = await fs.promises.stat(target)
+    await fs.promises.writeFile(target, '# Bravo\n\nbravo topic\n')
+    const after = await fs.promises.stat(target)
+    expect(after.size).toBe(before.size)
+    // Reproduce a timestamp-preserving rewrite deterministically: the indexed
+    // stat identity equals the on-disk identity although the bytes differ.
+    const first = {
+      ...built,
+      files: {
+        ...built.files,
+        'docs/a.md': {
+          ...built.files['docs/a.md']!,
+          mtime: after.mtimeMs,
+          size: after.size,
+        },
+      },
+    }
+
+    const hinted = await updateMetadataIndex(first, root, {}, {
+      complete: true,
+      changedPaths: ['docs/a.md'],
+      revision: 1,
+    })
+    expect(hinted.files['docs/a.md']!.hash).not.toBe(
+      built.files['docs/a.md']!.hash,
+    )
+    expect(hinted.files['docs/a.md']!.headings).toContain('Bravo')
+    expect(hinted.files['docs/b.md']!.hash).toBe(built.files['docs/b.md']!.hash)
+  })
+
+  test('a verifyContent sweep converges on an unhinted same-stat rewrite while a hinted delta leaves it', async () => {
+    const root = await makeTempProject({
+      'docs/a.md': '# Alpha\n\nalpha topic\n',
+      'docs/b.md': '# Other\n\nother topic\n',
+    })
+    const built = await buildMetadataIndex(root)
+    const bPath = path.join(root, 'docs/b.md')
+    const before = await fs.promises.stat(bPath)
+    await fs.promises.writeFile(bPath, '# Bravo\n\nbravo topic\n')
+    const after = await fs.promises.stat(bPath)
+    expect(after.size).toBe(before.size)
+    const stale = {
+      ...built,
+      files: {
+        ...built.files,
+        'docs/b.md': {
+          ...built.files['docs/b.md']!,
+          mtime: after.mtimeMs,
+          size: after.size,
+        },
+      },
+    }
+    // A precise delta for another path is declared complete, so the
+    // unobserved sibling is intentionally not re-read.
+    const hinted = await updateMetadataIndex(stale, root, {}, {
+      complete: true,
+      changedPaths: ['docs/a.md'],
+      revision: 1,
+    })
+    expect(hinted.files['docs/b.md']!.hash).toBe(built.files['docs/b.md']!.hash)
+    // The declared safety sweep attests content and converges.
+    const swept = await updateMetadataIndex(stale, root, {}, {
+      complete: false,
+      verifyContent: true,
+    })
+    expect(swept.files['docs/b.md']!.hash).not.toBe(
+      built.files['docs/b.md']!.hash,
+    )
+    expect(swept.files['docs/b.md']!.headings).toContain('Bravo')
+  })
+
   test('warns at most once per path for repeated hash-read failures', async () => {
     const root = await makeTempProject({
       'docs/a.md': '# Alpha\n\nalpha topic\n',
