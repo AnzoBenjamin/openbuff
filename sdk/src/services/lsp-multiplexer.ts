@@ -2135,10 +2135,11 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
     async dispose() {
       disposed = true
       for (const [, entry] of servers) {
-        await entry.connection.stop()
-        // A restart still in its backoff/initialize window owns a generation
-        // that must be gone before dispose resolves.
-        if (entry.restarting) await entry.restarting
+        // Stopping the connection is sufficient for a restart still in
+        // flight: `entry.connection` is the pending generation, whose start
+        // refuses to spawn after admission once stopRequested is set, and the
+        // backoff path checks `disposed`. Awaiting `entry.restarting` here
+        // would instead block dispose on an admission it is meant to cancel.
         await entry.connection.stop()
       }
       servers.clear()
