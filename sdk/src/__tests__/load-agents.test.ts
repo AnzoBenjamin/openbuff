@@ -427,6 +427,96 @@ describe('loadLocalAgents', () => {
       expect(result['throwing-agent']).toBeUndefined()
     })
 
+    test('returns a structured diagnostic for a throwing code entrypoint', async () => {
+      mkdirSync(agentsDir, { recursive: true })
+      writeAgentFile(
+        agentsDir,
+        'throwing.ts',
+        `throw new Error('intentional import failure')\nexport default { id: 'x' }\n`,
+      )
+      writeAgentFile(
+        agentsDir,
+        'valid.ts',
+        `export default { id: 'valid-agent', displayName: 'Valid', model: '${MODEL_NAME}' }\n`,
+      )
+
+      const { agents, validationErrors } = await loadLocalAgents({
+        agentsPath: agentsDir,
+        validate: true,
+      })
+
+      expect(agents['valid-agent']).toBeDefined()
+      expect(validationErrors).toHaveLength(1)
+      expect(validationErrors[0]).toMatchObject({
+        agentId: 'throwing',
+        filePath: path.join(agentsDir, 'throwing.ts'),
+      })
+      expect(validationErrors[0]!.message).toContain('intentional import failure')
+    })
+
+    test('keeps imported helpers and module constants working through the trusted reference', async () => {
+      mkdirSync(agentsDir, { recursive: true })
+      writeAgentFile(
+        agentsDir,
+        'helper-lib.ts',
+        `export const helper = (x: string) => x.toUpperCase()\n`,
+      )
+      writeAgentFile(
+        agentsDir,
+        'captured.ts',
+        `import { helper } from './helper-lib'
+const MARKER = 'captured-constant'
+export default {
+  id: 'captured-agent',
+  displayName: 'Captured',
+  model: '${MODEL_NAME}',
+  handleSteps: function* () {
+    yield { toolName: 'end_turn', input: { text: helper(MARKER) } }
+  },
+}
+`,
+      )
+
+      const { agents } = await loadLocalAgents({ agentsPath: agentsDir, validate: true })
+      const loaded = agents['captured-agent']!
+      expect(typeof loaded.handleSteps).toBe('string')
+      expect(loaded.trustedHandleStepsRef).toBeDefined()
+
+      const { validateSingleAgent } = await import(
+        '@codebuff/common/templates/agent-validation'
+      )
+      const result = validateSingleAgent({ template: loaded })
+      expect(result.success).toBe(true)
+      const live = result.agentTemplate!.handleSteps as unknown as () => Generator
+      expect(typeof live).toBe('function')
+      expect(live().next().value).toEqual({
+        toolName: 'end_turn',
+        input: { text: 'CAPTURED-CONSTANT' },
+      })
+
+      // Source-only transport still has no closure; it must fail loudly rather
+      // than being mistaken for the live function.
+      const { trustedHandleStepsRef: _ref, ...sourceOnly } = loaded
+      const stripped = validateSingleAgent({ template: sourceOnly })
+      expect(typeof stripped.agentTemplate!.handleSteps).toBe('string')
+      const rebuilt = new Function(
+        `return (${stripped.agentTemplate!.handleSteps as string})`,
+      )()
+      expect(() => rebuilt().next()).toThrow(ReferenceError)
+
+      // A reference cannot be re-pointed at different declared source.
+      const tampered = validateSingleAgent({
+        template: { ...loaded, handleSteps: 'function* () { yield "other" }' },
+      })
+      expect(typeof tampered.agentTemplate!.handleSteps).toBe('string')
+
+      // Database-sourced templates never resolve a process-local reference.
+      const database = validateSingleAgent({
+        template: { ...loaded, executionSource: 'database' },
+      })
+      expect(typeof database.agentTemplate!.handleSteps).toBe('string')
+    })
+
     test('logs errors when verbose is true', async () => {
       mkdirSync(agentsDir, { recursive: true })
       writeAgentFile(

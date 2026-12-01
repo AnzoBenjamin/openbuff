@@ -10,6 +10,7 @@ import { loadMarkdownAgent } from './load-markdown-agent'
 
 import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
 import { markAllMCPConfigOrigins } from '@codebuff/common/mcp/client'
+import { registerTrustedHandleSteps } from '@codebuff/common/templates/trusted-handle-steps'
 
 /**
  * Agent definition with source file path metadata.
@@ -25,6 +26,12 @@ export type LoadedAgentDefinition = AgentDefinition & {
    * instead of invoking `handleSteps`.
    */
   _serializedHandleSteps?: string
+  /**
+   * Process-local reference to the live generator the string above was taken
+   * from. Lets the in-process runtime keep imports and captured constants that
+   * source text cannot carry. Never valid in another process.
+   */
+  trustedHandleStepsRef?: string
   /**
    * Runtime provenance for executable-template trust boundaries (mirrors
    * common/src/types/agent-template.ts). Locally loaded definitions are
@@ -385,6 +392,8 @@ export async function loadLocalAgents({
         // read it without reaching into the function-typed handleSteps field.
         processedAgentDefinition._serializedHandleSteps =
           agentDefinition.handleSteps.toString()
+        const ref = registerTrustedHandleSteps(agentDefinition.handleSteps)
+        if (ref) processedAgentDefinition.trustedHandleStepsRef = ref
       }
 
       // Locally loaded templates are trusted local code: stamp the execution
@@ -413,15 +422,18 @@ export async function loadLocalAgents({
         )
         continue
       }
-      if (markdown)
-        loadErrors.push({
-          agentId: path.basename(fullPath, path.extname(fullPath)),
-          filePath: fullPath,
-          message:
-            error instanceof Error
-              ? error.message
-              : 'Invalid declarative Markdown agent',
-        })
+      // Import failures of executable entrypoints are structured diagnostics
+      // too; otherwise a throwing module vanishes with validationErrors: [].
+      loadErrors.push({
+        agentId: path.basename(fullPath, path.extname(fullPath)),
+        filePath: fullPath,
+        message:
+          error instanceof Error
+            ? error.message
+            : markdown
+              ? 'Invalid declarative Markdown agent'
+              : 'Agent module failed to import',
+      })
       if (verbose) {
         console.error(
           `Error loading agent from file ${fullPath}:`,

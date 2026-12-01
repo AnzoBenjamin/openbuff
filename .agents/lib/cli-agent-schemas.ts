@@ -1,3 +1,8 @@
+// The terminal permission profile every CLI wrapper declares on its template.
+// The runtime binds terminal calls to the template's declaration, so the
+// declaration, this schema and the prompt all derive from this one constant.
+export const CLI_AGENT_TERMINAL_PROFILE = 'tmux-test' as const
+
 // Shared output schema for CLI agents. results for work mode, reviewFindings for review mode.
 export const outputSchema = {
   type: 'object' as const,
@@ -9,7 +14,7 @@ export const outputSchema = {
     },
     permissionProfile: {
       type: 'string' as const,
-      enum: ['tmux-test'],
+      enum: [CLI_AGENT_TERMINAL_PROFILE],
       description:
         'Runtime-enforced terminal permission profile used for this agent run',
     },

@@ -1,3 +1,4 @@
+import { CLI_AGENT_TERMINAL_PROFILE } from './cli-agent-schemas'
 import { CLI_AGENT_MODES } from './cli-agent-types'
 
 import type { CliAgentConfig } from './cli-agent-types'
@@ -357,7 +358,7 @@ ${supportedModes.includes('review') ? reviewModeInstructions : ''}
 
 **Report results using set_output** - You MUST call set_output with structured results:
 - \`outputKind\`: "external-cli"
-- \`permissionProfile\`: "tmux-test" (the runtime-enforced profile; never claim broader access)
+- \`permissionProfile\`: "${CLI_AGENT_TERMINAL_PROFILE}" (the profile this agent template declares and the runtime binds terminal calls to; never claim broader access)
 - \`overallStatus\`: "success", "failure", or "partial"
 - \`summary\`: Brief description of what was done
 - \`sessionName\`: The tmux session name (REQUIRED - from the session started for you)

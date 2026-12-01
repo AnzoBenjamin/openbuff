@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 
 import { isPatchCompatibilityAlias } from '@codebuff/agent-runtime/templates/prompts'
 import { getFileTokenScores } from '@codebuff/code-map/parse'
+import { registerTrustedHandleSteps } from '@codebuff/common/templates/trusted-handle-steps'
 import { getSystemInfo } from '@codebuff/common/util/system-info'
 import {
   KNOWLEDGE_FILE_NAMES_LOWERCASE,
@@ -249,7 +250,11 @@ function processAgentDefinitions(
       processedConfig.handleSteps &&
       typeof processedConfig.handleSteps === 'function'
     ) {
+      const ref = registerTrustedHandleSteps(processedConfig.handleSteps)
       processedConfig.handleSteps = processedConfig.handleSteps.toString()
+      // In-process runs keep the live function (imports, captured constants);
+      // the string remains the declared, transportable source.
+      if (ref) processedConfig.trustedHandleStepsRef = ref
     }
     if (processedConfig.id) {
       processedAgentTemplates[processedConfig.id] = processedConfig

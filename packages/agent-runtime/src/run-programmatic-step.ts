@@ -541,6 +541,9 @@ export async function runProgrammaticStep(
           templateId: template.id,
           stepNumber,
           program,
+          trustedReference:
+            typeof program === 'function' &&
+            typeof template.trustedHandleStepsRef === 'string',
           runtimeSource: Function.prototype.toString.call(runProgrammaticStep),
           configuration: template.programmaticConfig ?? null,
           input: { prompt: prompt ?? null, params: generatorParams ?? null },

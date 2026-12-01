@@ -40,6 +40,46 @@ describe('bounded production replay observations', () => {
     expect(events).toEqual([])
   })
 
+  test('declares reconstruction inputs and never claims replay eligibility', async () => {
+    const run = async (extra: Partial<Options>) => {
+      const events: JournalEvent[] = []
+      await beginProgrammaticReplayObservation({
+        ...facts({
+          captureProgrammaticReplay: true,
+          append() {},
+          appendDurable: (_run, event) => {
+            events.push(event)
+          },
+        }),
+        ...extra,
+      })
+      return events[0]!.payload as Record<string, any>
+    }
+    const text = await run({})
+    expect(text.artifact.kind).toBe('serialized_handle_steps')
+    expect(text.reconstruction).toMatchObject({
+      mode: 'source_text_global_scope',
+      eligibility: 'unavailable',
+    })
+    const live = function* () {
+      yield 'STEP'
+    }
+    const reference = await run({ program: live, trustedReference: true })
+    expect(reference.artifact).toMatchObject({
+      kind: 'trusted_function_reference',
+      byteLength: Buffer.byteLength(live.toString()),
+    })
+    expect(reference.reconstruction).toMatchObject({
+      mode: 'in_process_reference',
+      eligibility: 'unavailable',
+    })
+    expect(reference.reconstruction.requires).toContain('recorded_input_prefix')
+    expect((await run({ program: live })).artifact.kind).toBe('opaque_callable')
+    for (const payload of [text, reference]) {
+      expect(payload.replayPermitted).toBe(false)
+    }
+  })
+
   test('an unrecordable value stops the tape rather than claiming a later return', async () => {
     const events: JournalEvent[] = []
     const recorder = await beginProgrammaticReplayObservation({

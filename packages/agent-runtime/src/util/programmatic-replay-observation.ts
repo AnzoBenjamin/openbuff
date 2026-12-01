@@ -50,6 +50,8 @@ export async function beginProgrammaticReplayObservation(params: {
   templateId: string
   stepNumber: number
   program: unknown
+  /** The callable is a live in-process reference the loader registered. */
+  trustedReference?: boolean
   runtimeSource: string
   configuration: unknown
   input: unknown
@@ -122,7 +124,30 @@ export async function beginProgrammaticReplayObservation(params: {
             sourceSha256: hashSource(params.program),
             byteLength: Buffer.byteLength(params.program),
           }
-        : { kind: 'opaque_callable' },
+        : params.trustedReference && typeof params.program === 'function'
+          ? {
+              kind: 'trusted_function_reference',
+              sourceSha256: hashSource(params.program.toString()),
+              byteLength: Buffer.byteLength(params.program.toString()),
+            }
+          : { kind: 'opaque_callable' },
+    // Declares what would be needed to rebuild this generator. Nothing here
+    // is a bundle closure, so no automatic continuation is eligible.
+    reconstruction: {
+      mode:
+        typeof params.program === 'string'
+          ? 'source_text_global_scope'
+          : params.trustedReference
+            ? 'in_process_reference'
+            : 'opaque',
+      eligibility: 'unavailable',
+      requires: [
+        'identical_bundle_and_dependencies',
+        'identical_runtime_component',
+        'recorded_input_prefix',
+        'no_unrecorded_mutable_state_or_io',
+      ],
+    },
     runtime: {
       componentSha256: hashSource(params.runtimeSource),
       engine: process.versions.bun

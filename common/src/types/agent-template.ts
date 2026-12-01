@@ -112,6 +112,12 @@ export type AgentTemplate<
 > = {
   /** Runtime provenance used to enforce executable-template trust boundaries. */
   executionSource?: 'bundled' | 'local' | 'database'
+  /**
+   * Opaque process-local reference to the live generator behind a string
+   * `handleSteps` (see templates/trusted-handle-steps). Resolves only in the
+   * process that registered it and only while the source still matches.
+   */
+  trustedHandleStepsRef?: string
   id: AgentTemplateType
   displayName: string
   /**

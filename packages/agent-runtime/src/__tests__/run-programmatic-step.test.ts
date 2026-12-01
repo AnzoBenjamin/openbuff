@@ -1,6 +1,8 @@
 import * as analytics from '@codebuff/common/analytics'
 import { TEST_USER_ID } from '@codebuff/common/old-constants'
 import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
+import { validateSingleAgent } from '@codebuff/common/templates/agent-validation'
+import { registerTrustedHandleSteps } from '@codebuff/common/templates/trusted-handle-steps'
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 import { jsonSchemaToZod } from '@codebuff/common/util/json-schema'
 import {
@@ -393,6 +395,64 @@ describe('runProgrammaticStep', () => {
 
       expect(result.endTurn).toBe(true)
       expect(result.agentState.output?.error).toBeUndefined()
+    })
+
+    describe('trusted in-process handleSteps reference', () => {
+      const CAPTURED = 'captured-module-constant'
+      const capturedHelper = (value: string) => `helped:${value}`
+      const live = function* () {
+        yield {
+          toolName: 'end_turn',
+          input: { text: capturedHelper(CAPTURED) },
+        }
+      }
+      const declared = {
+        id: 'test-agent',
+        displayName: 'Test Agent',
+        model: 'claude-3-5-sonnet-20241022',
+        handleSteps: live.toString(),
+      }
+
+      const runValidated = async (template: Record<string, unknown>) => {
+        const validated = validateSingleAgent({ template })
+        expect(validated.success).toBe(true)
+        return runProgrammaticStep({
+          ...mockParams,
+          template: {
+            ...mockTemplate,
+            handleSteps: validated.agentTemplate!.handleSteps,
+            trustedHandleStepsRef: validated.agentTemplate!.trustedHandleStepsRef,
+            executionSource: template.executionSource as string | undefined,
+          } as unknown as AgentTemplate,
+        })
+      }
+
+      it('runs a registered closure with its captured constant and helper', async () => {
+        const ref = registerTrustedHandleSteps(live)
+        expect(ref).toBeDefined()
+        const result = await runValidated({
+          ...declared,
+          trustedHandleStepsRef: ref,
+        })
+        expect(result.endTurn).toBe(true)
+        expect(result.agentState.output?.error).toBeUndefined()
+        expect(executeToolCallSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            toolName: 'end_turn',
+            input: { text: 'helped:captured-module-constant' },
+          }),
+        )
+      })
+
+      it('still loses the closure when only source text survives', async () => {
+        const result = await runValidated(declared)
+        expect(result.agentState.output?.error).toBeDefined()
+        expect(executeToolCallSpy).not.toHaveBeenCalledWith(
+          expect.objectContaining({
+            input: { text: 'helped:captured-module-constant' },
+          }),
+        )
+      })
     })
   })
 
