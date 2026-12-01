@@ -890,10 +890,15 @@ describe('language-intelligence syncMutatedFiles', () => {
     fs.writeFileSync(path.join(root, 'a.ts'), 'x')
     fs.writeFileSync(path.join(root, 'b.ts'), 'y')
     const versions: number[] = []
+    const invalidated: string[] = []
     const service = createLanguageIntelligence({
       cwd: root,
       multiplexer: makeMultiplexer({
         syncFile: async (params) => {
+          if (params.close) {
+            invalidated.push(path.relative(root, params.filePath))
+            return
+          }
           versions.push(params.version)
           if (params.filePath.endsWith('b.ts')) {
             throw new Error('server hiccup')
@@ -909,8 +914,28 @@ describe('language-intelligence syncMutatedFiles', () => {
     await expect(
       service.syncMutatedFiles(manyPaths),
     ).resolves.toBeUndefined()
-    // 40 supplied paths are capped at 32 sync attempts.
+    // 40 supplied paths are capped at 32 sync attempts. Paths beyond the cap
+    // are not silently dropped: a warm server may hold their pre-edit bytes,
+    // so each distinct one not already pushed fresh is invalidated (closed)
+    // and the next query rereads disk. a.ts/b.ts were pushed in the head.
     expect(versions.length).toBe(32)
+    expect(invalidated).toEqual(['missing.ts'])
+  })
+
+  test('invalidates a path whose bytes cannot be pushed because it vanished before the read', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-li-sync-'))
+    tempRoots.push(root)
+    const calls: Array<{ file: string; close?: boolean }> = []
+    const service = createLanguageIntelligence({
+      cwd: root,
+      multiplexer: makeMultiplexer({
+        syncFile: async (params) => {
+          calls.push({ file: path.basename(params.filePath), close: params.close })
+        },
+      }),
+    })
+    await service.syncMutatedFiles(['gone.ts'])
+    expect(calls).toEqual([{ file: 'gone.ts', close: true }])
   })
 
   test('syncs distinct paths with bounded parallelism, preserving per-path versions', async () => {
@@ -968,11 +993,13 @@ describe('language-intelligence syncMutatedFiles', () => {
       'x'.repeat(MAX_SYNC_FILE_BYTES + 1),
     )
     const syncedPaths: string[] = []
+    const closedPaths: string[] = []
     const service = createLanguageIntelligence({
       cwd: root,
       multiplexer: makeMultiplexer({
         syncFile: async (params) => {
-          syncedPaths.push(params.filePath)
+          if (params.close) closedPaths.push(params.filePath)
+          else syncedPaths.push(params.filePath)
         },
       }),
     })
@@ -980,6 +1007,9 @@ describe('language-intelligence syncMutatedFiles', () => {
       service.syncMutatedFiles(['small.ts', 'huge.ts']),
     ).resolves.toBeUndefined()
     expect(syncedPaths).toEqual([path.join(root, 'small.ts')])
+    // The oversized bytes are never framed, but a warm server may still hold
+    // the pre-edit document: it is invalidated so the next query rereads disk.
+    expect(closedPaths).toEqual([path.join(root, 'huge.ts')])
   })
 
   test('forwards deleted paths as a didClose (close semantics, no disk read)', async () => {
@@ -1102,11 +1132,14 @@ describe('language-intelligence syncMutatedFiles', () => {
     await service.syncMutatedFiles(makePaths(2))
     // Batch 3 overflowed the bound: every batch-1 entry was evicted. Refresh
     // batch 1 first (still cached -> monotonic version 2), then batch 0
-    // (evicted -> re-opened at version 1).
+    // (evicted -> proposed again at version 1).
     await service.syncMutatedFiles(makePaths(1))
     await service.syncMutatedFiles(makePaths(0))
     for (let index = 0; index < BATCH; index++) {
       const b0 = versionsByPath.get(path.resolve(root, makePaths(0)[index]))
+      // The service only proposes versions; the multiplexer owns the
+      // per-document authority and raises a repeated proposal (see the
+      // multiplexer tests), so this reset is never forwarded to a peer as-is.
       expect(b0).toEqual([1, 1])
       const b1 = versionsByPath.get(path.resolve(root, makePaths(1)[index]))
       expect(b1).toEqual([1, 2])

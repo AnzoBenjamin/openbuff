@@ -477,6 +477,9 @@ function applyCreatedFileEdits(
 /** Bounded work: cap files synced per syncMutatedFiles call. */
 const MAX_SYNC_FILES_PER_CALL = 32
 
+/** Bound on close-only invalidations beyond the sync cap (no file is read). */
+const MAX_INVALIDATE_PATHS_PER_CALL = 256
+
 /**
  * Per-file read cap (perf: sync-mutated-files-unbounded-file-read): a single
  * large generated file committed in a mutation batch must not turn the
@@ -949,14 +952,39 @@ export function createLanguageIntelligence(
       // mutation batch that commits source files. The bounded window keeps
       // language-server load capped; per-path versions stay monotonic because
       // each path is assigned exactly once.
+      // Invalidate = didClose. A warm server may hold pre-edit bytes for a
+      // document we cannot (or will not) push: the next query then re-opens it
+      // from disk through the multiplexer's auto-open instead of answering from
+      // stale state. Fail-open per path; a path the server never opened
+      // degrades to a no-op close, and no file is ever read here.
+      const invalidate = async (projectPath: string): Promise<void> => {
+        try {
+          const languageId = languageIdForPath(projectPath)
+          if (!languageId || !hasLanguageServerSpec(languageId)) return
+          const filePath = path.resolve(options.cwd, projectPath)
+          // The multiplexer's close branch ignores text/version.
+          await activeMultiplexer.syncFile({
+            filePath,
+            version: (syncVersions.get(filePath) ?? 0) + 1,
+            text: '',
+            close: true,
+          }, executionContext)
+        } catch {
+          // Fail-open per path: a missing document or an unavailable server
+          // must never fail the run that just committed the change.
+        }
+      }
+      const headPaths = paths.slice(0, MAX_SYNC_FILES_PER_CALL)
       await mapWithConcurrency(
-        paths.slice(0, MAX_SYNC_FILES_PER_CALL),
+        headPaths,
         SYNC_CONCURRENCY,
         async (projectPath) => {
+          let filePath: string
+          let text: string
           try {
             const languageId = languageIdForPath(projectPath)
             if (!languageId || !hasLanguageServerSpec(languageId)) return
-            const filePath = path.resolve(options.cwd, projectPath)
+            filePath = path.resolve(options.cwd, projectPath)
             // Bound the per-file read BEFORE framing the text into
             // didOpen/didChange over stdio (perf:
             // sync-mutated-files-unbounded-file-read): the per-call file
@@ -972,50 +1000,50 @@ export function createLanguageIntelligence(
             )
             if (!containedPath) return
             const info = await readContext.fs.stat(containedPath)
-            if (info.size > MAX_SYNC_FILE_BYTES) return
+            if (info.size > MAX_SYNC_FILE_BYTES) {
+              // Too large to push: drop the server's stale copy instead.
+              await invalidate(projectPath)
+              return
+            }
             // Read current bytes through the run's filesystem — never a
             // cached copy — so the server sees exactly what the mutation
             // committed.
-            const text = captureTextDocument(
+            text = captureTextDocument(
               await readContext.fs.readFile(containedPath),
             ).rawText
+          } catch {
+            // Vanished or unreadable before the read: the bytes cannot be
+            // pushed, so a stale open document must not survive.
+            await invalidate(projectPath)
+            return
+          }
+          try {
+            // The multiplexer owns the version sequence; this is a proposal.
             const version = (syncVersions.get(filePath) ?? 0) + 1
             syncVersions.set(filePath, version)
             await activeMultiplexer.syncFile({ filePath, version, text }, executionContext)
           } catch {
-            // Fail-open per path: a missing file or an unavailable server must
-            // never fail the run that just committed the write.
+            // Fail-open per path: an unavailable server must never fail the
+            // run that just committed the write.
           }
         },
       )
+      // Paths beyond the per-call cap are not silently dropped: their pre-edit
+      // bytes may still sit in a warm server, so they are invalidated (paths
+      // already synced above were just refreshed and are skipped). Closing
+      // reads nothing, so a larger bound than the sync cap is safe.
+      const synced = new Set(headPaths)
+      const overflow = [...new Set(paths.slice(MAX_SYNC_FILES_PER_CALL))].filter(
+        (projectPath) => !synced.has(projectPath),
+      )
       // P3 audit fix: deleted paths are forwarded as a didClose so a warm
       // language server drops its stale open-document state for files that no
-      // longer exist. Same bounds (per-call cap + concurrency window) and the
-      // same fail-open-per-path contract as the sync loop above; a deleted
-      // path is never read from disk, and a path the server never opened
-      // degrades to a no-op close rather than an error.
-      const closedPaths = opts?.closedPaths ?? []
+      // longer exist. A deleted path is never read from disk.
+      const closedPaths = (opts?.closedPaths ?? []).slice(0, MAX_SYNC_FILES_PER_CALL)
       await mapWithConcurrency(
-        closedPaths.slice(0, MAX_SYNC_FILES_PER_CALL),
+        [...overflow.slice(0, MAX_INVALIDATE_PATHS_PER_CALL), ...closedPaths],
         SYNC_CONCURRENCY,
-        async (projectPath) => {
-          try {
-            const languageId = languageIdForPath(projectPath)
-            if (!languageId || !hasLanguageServerSpec(languageId)) return
-            const filePath = path.resolve(options.cwd, projectPath)
-            // The multiplexer's close branch ignores text/version; bumping
-            // keeps a later re-created file's didOpen version monotonic.
-            await activeMultiplexer.syncFile({
-              filePath,
-              version: (syncVersions.get(filePath) ?? 0) + 1,
-              text: '',
-              close: true,
-            }, executionContext)
-          } catch {
-            // Fail-open per path: a missing document or an unavailable server
-            // must never fail the run that just committed the delete.
-          }
-        },
+        invalidate,
       )
     },
 
