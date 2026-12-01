@@ -305,6 +305,18 @@ describe('CI bun toolchain alignment', () => {
 })
 
 describe('CI sdk dist build gating', () => {
+  test('runs the isolated startup gate and retains its CLI measurement samples', () => {
+    const gate = CI_WORKFLOW.indexOf('id: cli-baseline')
+    const upload = CI_WORKFLOW.indexOf('name: Upload CLI baseline samples')
+    expect(gate).toBeGreaterThan(-1)
+    expect(upload).toBeGreaterThan(gate)
+    const steps = CI_WORKFLOW.slice(gate)
+    expect(steps).toContain("if: matrix.package == 'cli'")
+    expect(steps).toContain('bash scripts/run-cli-baseline.sh --gate --output .tmp/cli-baseline.json')
+    expect(steps).toContain("steps.cli-baseline.outcome == 'failure'")
+    expect(steps).toContain('if-no-files-found: error')
+    expect(steps).not.toContain('continue-on-error')
+  })
   test('sdk dist builds are limited to CLI imports and code-map grammar coverage', () => {
     // CLI tests import @openbuff/sdk through the ESM import condition, which
     // resolves the dist bundle. SDK tests also launch the CLI source entry;

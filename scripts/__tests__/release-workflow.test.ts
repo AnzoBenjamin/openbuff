@@ -49,6 +49,16 @@ describe('production release workflow', () => {
 })
 
 describe('CLI release build workflow', () => {
+  test('retains observations from every release smoke mode and requires code-map evidence under QEMU', () => {
+    expect(buildWorkflow).toContain('MODE=probe-only')
+    expect(buildWorkflow).toContain('"${{ matrix.target }}" emulated | tee "$REPORT"')
+    expect(buildWorkflow).toContain('win32-x64 full | tee "$REPORT"')
+    expect(buildWorkflow).toContain('grep -E "^code-map smoke ok \\(" /tmp/smoke.log')
+    expect(buildWorkflow).toContain('timeout --kill-after=2s 30s "$@"')
+    expect(buildWorkflow).toContain('name: release-smoke-${{ matrix.target }}')
+    expect(buildWorkflow).toContain('name: release-smoke-win32-x64')
+    expect(buildWorkflow.match(/if-no-files-found: error/g)?.length).toBeGreaterThanOrEqual(2)
+  })
   test('selects a usable Xcode before macOS cargo builds that need a C linker', () => {
     const legacyStep = 'Prepare macOS 11 legacy toolchain'
     const intelRipgrepStep = 'Rebuild Intel ripgrep for macOS 13'

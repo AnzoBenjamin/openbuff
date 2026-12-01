@@ -60,13 +60,9 @@
  *   X-2a hot paths (D13): assignDepths sweep + getPostingCandidates ... CASE 8a/8b
  *   tool-call stream parse (parseStreamChunk, 100KB in 1KB chunks) ..... CASE 9
  *
- * Manual-only X-2 rows (deliberately NOT measured here: they need a real
- * TUI/process and cannot run deterministically in CI — listed so the X-2
- * gate stays honest instead of shipping fake numbers):
- *   TUI keystroke latency — p50/p99 keystroke-to-render in the real Ink TUI
- *     via a scripted keystroke harness against a live terminal.
- *   cold-start — CLI process spawn → first interactive prompt, warm vs cold
- *     cache; process spawn timing is machine-dependent.
+ * Startup, TUI rendering and keystroke latency are measured separately by
+ * scripts/run-cli-baseline.sh against the real OpenTUI CLI in tmux. The
+ * process-level observations remain machine-dependent.
  *
  * Each row reports the median of RUNS timed runs per op together with its
  * min/max range and MAD dispersion (RF-13), and every printed speedup ratio

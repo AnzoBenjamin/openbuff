@@ -1,5 +1,26 @@
 # Current execution checkpoint
 
+**B32 Linux implementation checkpoint (2026-11-30; not formally accepted).** The [release smoke harness](../../../cli/scripts/smoke-binary.ts) scans stdout and stderr separately and waits for both to close, with a bounded drain window. The compiled fixture reproduced seven false passes before the fix. Negative controls cover success followed by fatal output, split markers, a fatal after process exit, missing markers, nonzero exits, and hangs. Release jobs now retain the archive digest, asset inventory, smoke mode and observed checks; legacy Intel macOS is probe-only and Linux ARM64 runs a bounded emulated subset. Neither is credited as a full TUI run.
+
+The fresh Linux x64 `1.0.0` archive shipped 15 grammars and 14 queries. It passed the three packaged probes and the full boot check without egress, and the checkout-free release fixture executed all three headless lifecycle cases with no skips. The provenance, test-inventory, smoke and performance suites passed **223 tests**. The pinned Bun 1.4.4 [microbenchmarks](../../../scripts/measure-perf-guards-baseline.ts) passed parity/contract checks; their logs keep structural and timing outcomes separate.
+
+The [CLI baseline](../../../scripts/run-cli-baseline.sh) ran five samples in each mode on Linux x64 (AMD Ryzen 5 5500U, Bun 1.4.4, tmux 3.8, 100×30), with no failed samples. Each cold sample used a fresh workspace/profile, not a flushed OS cache. Both modes started with the relay ready and used the same loopback stream/failure fixture. The CI source lane checks the [interim regression ceilings](../../design/cli-overhaul/PERFORMANCE.json) and retains its report even when a check fails.
+
+| p95 (nearest rank; five samples per mode) | Source | Extracted archive |
+| --- | ---: | ---: |
+| Archive extraction | — | 821 ms |
+| `--version` | 17 ms | 279 ms |
+| Cold ready-to-type | 2,990 ms | 1,947 ms |
+| Warm ready-to-type | 3,069 ms | 2,025 ms |
+| Keystroke to frame | 19 ms | 23 ms |
+| Resume 500-message transcript / Page Up | 2,734 / 57 ms | 2,387 / 54 ms |
+| Stream cancel to editable composer / visible HTTP failure | 186 / 1,824 ms | 165 / 1,808 ms |
+| Idle CLI RSS / static prompt tokens | 294 MiB / 16,761 | 248 MiB / 16,761 |
+
+The [local evidence snapshot](B32-LOCAL-20261130.json) preserves the raw final samples, smoke inventory and lifecycle receipt. The archive and complete logs are in `.tmp/b32-local-package/`. The archive SHA-256 is `03658ca83deb49d72f00bbe4d764da175205ebf850eb9e6358be5d62c3204569`. Reproduce the timing cells with `bash scripts/run-cli-baseline.sh --gate --output .tmp/source.json` and `bash scripts/run-cli-baseline.sh --binary openbuff --archive .tmp/b32-local-package/openbuff-linux-x64.tar.gz --output .tmp/installed.json`.
+
+B32 remains pending: collect the hosted release-matrix reports and complete independent verification and ledger renewal against one frozen source snapshot. The unchanged validator reports **20,497 errors**, starting with existing B01 source hash mismatches. No ledger or registry status changed. The 800 ms cold-start target and the installed 100 ms version target remain unmet; the interim source guard is not an N15 acceptance or a speedup claim.
+
 **B24 installed consumer checkpoint (2026-11-29; not formally accepted).** A fresh Linux x64 build, offline SDK pack/install and extracted CLI archive passed the 15-variant symbol/import/call matrix in source, Node CJS/ESM and the CLI with the checkout and external network unavailable. The packaged consumers report unavailable semantics for a missing runtime, missing/corrupt/incompatible language WASM, and missing/invalid tag queries. The SDK typed and environment grammar overrides and the CLI environment override were exercised. The two release recipes share the checked query inventory; no Windows execution or hosted release is claimed.
 
 The reproducible fixture is [packed-language-assets.ts](../../../test/fixtures/body/packed-language-assets.ts). The local result, inventories, raw observations and checksums are retained at `.tmp/b24-installed-proof.DT1C09/packed/`. The ledger still records B24 as pending: its B23 dependency and the N09 receipt are bound to earlier source, and the unchanged validator reports source drift before a new seal can be issued.

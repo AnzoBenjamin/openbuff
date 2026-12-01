@@ -361,4 +361,24 @@ jobs:
           path: ${{ runner.temp }}/test-*.json
           if-no-files-found: error
 
+      - name: Measure offline CLI startup and input
+        id: cli-baseline
+        if: matrix.package == 'cli'
+        timeout-minutes: 5
+        run: |
+          if ! command -v bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bash scripts/run-cli-baseline.sh --gate --output .tmp/cli-baseline.json
+
+      - name: Upload CLI baseline samples
+        if: always() && (steps.cli-baseline.outcome == 'success' || steps.cli-baseline.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-baseline
+          path: .tmp/cli-baseline.json
+          include-hidden-files: true
+          if-no-files-found: error
+
   # E2E tests for web intentionally omitted for now.

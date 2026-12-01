@@ -420,6 +420,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          REPORT="$PWD/release-smoke.txt"
+          MODE=full
+          if [[ "${{ matrix.legacy_macos == true }}" == "true" ]]; then MODE=probe-only; fi
+          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz" \
+            "${{ matrix.target }}" "$MODE" | tee "$REPORT"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           if [[ "${{ runner.os }}" == "Windows" ]]; then
@@ -437,6 +442,8 @@ jobs:
           # only catches early sync failures. Run it for parity with old CI.
           VERSION_OUTPUT=$("$BIN" --version | tail -n 1)
           test "$VERSION_OUTPUT" = "${{ inputs.new-version }}"
+          printf 'version passed: %s\n' "$VERSION_OUTPUT" | tee -a "$REPORT"
+          export SMOKE_VERBOSE=1
 
           # Slow path: keep the binary alive long enough for *async* startup
           # failures (e.g. the Parser.init rejection that crashed the
@@ -445,9 +452,9 @@ jobs:
             # Piped full-screen output is not deterministic on legacy Intel
             # macOS. The explicit probes still load and invoke both packaged
             # tree-sitter and OpenTUI native dependencies.
-            bun "$SMOKE_SCRIPT" "$BIN" --probe-only
+            bun "$SMOKE_SCRIPT" "$BIN" --probe-only 2>&1 | tee -a "$REPORT"
           else
-            bun "$SMOKE_SCRIPT" "$BIN"
+            bun "$SMOKE_SCRIPT" "$BIN" 2>&1 | tee -a "$REPORT"
           fi
 
       - name: Verify Linux x64 archive lifecycle without egress
@@ -463,7 +470,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
           bun --no-env-file --no-install test/fixtures/body/cli-release-candidate.ts \
-            "$BINARY_NAME-linux-x64.tar.gz" "$CLI_VERSION"
+            "$BINARY_NAME-linux-x64.tar.gz" "$CLI_VERSION" 2>&1 | tee release-lifecycle.txt
 
       - name: Set up QEMU for Linux ARM64 smoke
         if: matrix.smoke_test == 'emulated'
@@ -476,6 +483,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          REPORT="$PWD/release-smoke.txt"
+          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz" \
+            "${{ matrix.target }}" emulated | tee "$REPORT"
           # Smoke the installed layout: extract the release tarball itself.
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
@@ -483,7 +493,28 @@ jobs:
           docker run --rm --platform linux/arm64 \
             -v "$SMOKE_DIR:/app:ro" \
             ubuntu:24.04 \
-            bash -lc '/app/${{ inputs.binary-name }} --version | tail -n 1 | grep -Fx "${{ inputs.new-version }}" && /app/${{ inputs.binary-name }} --help >/dev/null && /app/${{ inputs.binary-name }} --smoke-code-map'
+            bash -euo pipefail -c '
+              run_check() {
+                timeout --kill-after=2s 30s "$@" 2>&1 | tee /tmp/smoke.log
+                if grep -Ei "fatal error during startup|unhandled rejection:|uncaught exception:" /tmp/smoke.log; then exit 1; fi
+              }
+              run_check "$1" --version
+              tail -n 1 /tmp/smoke.log | grep -Fx "$2"
+              run_check "$1" --help
+              grep "^Usage:" /tmp/smoke.log
+              run_check "$1" --smoke-code-map
+              grep -E "^code-map smoke ok \(" /tmp/smoke.log
+            ' release-smoke '/app/${{ inputs.binary-name }}' '${{ inputs.new-version }}' 2>&1 | tee -a "$REPORT"
+
+      - name: Upload release smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-smoke-${{ matrix.target }}
+          path: |
+            release-smoke.txt
+            release-lifecycle.txt
+          if-no-files-found: error
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
@@ -630,6 +661,8 @@ jobs:
           SMOKE_VERBOSE: '1'
         run: |
           set -euo pipefail
+          REPORT="$PWD/release-smoke.txt"
+          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-win32-x64.tar.gz" win32-x64 full | tee "$REPORT"
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           BINARY_FILE="${{ inputs.binary-name }}.exe"
@@ -651,6 +684,7 @@ jobs:
           # Sync check — exits via commander before async tasks fire.
           VERSION_OUTPUT=$("$BIN" --version | tail -n 1)
           test "$VERSION_OUTPUT" = "${{ inputs.new-version }}"
+          printf 'version passed: %s\n' "$VERSION_OUTPUT" | tee -a "$REPORT"
 
           # Long-running check — gives async startup failures time to surface.
           # This is the step that would have caught the post-OpenTUI-upgrade
@@ -664,7 +698,15 @@ jobs:
           # SYSTEMROOT etc.) via buildSmokeEnv while overriding NO_COLOR/TERM
           # deterministically — previous allowlist dropped critical Windows vars
           # and caused 0-byte SIGKILL hangs with stdio pipe.
-          bun "$SMOKE_SCRIPT" "$BIN"
+          bun "$SMOKE_SCRIPT" "$BIN" 2>&1 | tee -a "$REPORT"
+
+      - name: Upload release smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-smoke-win32-x64
+          path: release-smoke.txt
+          if-no-files-found: error
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
