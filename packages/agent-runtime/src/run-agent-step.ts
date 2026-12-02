@@ -3800,7 +3800,11 @@ export async function loopAgentSteps(
         if (reviewAssignment && !hitStepCap) {
           let evidence: Awaited<ReturnType<NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']>>>
           try {
-            evidence = await params.checkSpecialistReadGaps?.({ actor: steeringActor, files: reviewAssignment.files })
+            evidence = await params.checkSpecialistReadGaps?.({
+              actor: steeringActor,
+              files: reviewAssignment.files,
+              ...(reviewAssignment.lines ? { lines: reviewAssignment.lines } : {}),
+            })
           } catch {
             // This preflight cannot grant a pass; the parent still verifies the join.
             logger.debug('Live specialist read check unavailable; the parent will verify the joined receipt')
@@ -3818,7 +3822,9 @@ export async function loopAgentSteps(
             if (unlisted.length > 0) attestationIssues.push(`Include these assigned files in reviewedFiles after reading them: ${JSON.stringify(unlisted.slice(0, 40))}`)
           }
           if (reviewerReadGaps.length > 0) {
-            attestationIssues.push('The host has not verified complete native reads for every assigned path.')
+            attestationIssues.push(reviewAssignment.lines
+              ? `The host has not verified the required native reads: read every assigned path completely, except delta-scoped files, where every assigned changed region must be read (whole-file reads also count). Unverified: ${JSON.stringify(reviewerReadGaps.slice(0, 40))}`
+              : 'The host has not verified complete native reads for every assigned path.')
           }
           if (attestationIssues.length > 0) reviewerOutputIssue ??= attestationIssues[0]
         }

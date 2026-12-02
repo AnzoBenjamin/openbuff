@@ -461,8 +461,16 @@ export type AgentRuntimeDeps = {
     actor: ExecutionActor
     userInputId: string
   }) => import('../../util/gate-workspace').GateWorkspace | null
-  /** Diagnostic only: never grants specialist credit or replaces the joined read verifier. */
-  checkSpecialistReadGaps?: (input: { actor: ExecutionActor; files: readonly string[] }) =>
+  /**
+   * Diagnostic only: never grants specialist credit or replaces the joined read verifier.
+   * `lines` lists, per delta-scoped file, the changed regions (with context) the
+   * specialist must read; other files still require a complete read.
+   */
+  checkSpecialistReadGaps?: (input: {
+    actor: ExecutionActor
+    files: readonly string[]
+    lines?: Readonly<Record<string, readonly import('../../util/gate-line-spans').GateLineRange[]>>
+  }) =>
     SpecialistReviewReadEvidence | undefined | Promise<SpecialistReviewReadEvidence | undefined>
   /** Before native/cache/process dispatch, consult the captured actor read boundary. */
   authorizeToolRead?: import('./client').AuthorizeToolRead

@@ -1,6 +1,7 @@
 import { readFilesResultV1Schema } from '@codebuff/common/tools/results/filesystem'
 
 import type { ReadFilesItemV1 } from '@codebuff/common/tools/results/filesystem'
+import type { GateByteSpan } from '@codebuff/common/util/gate-line-spans'
 
 type Interval = [start: number, end: number]
 type Observation = { marker: string; intervals: Interval[]; bytes: number }
@@ -77,6 +78,17 @@ export function createGateReadEvidence() {
       const observed = byActor.get(actor)?.get(path)
       const first = observed?.intervals[0]
       return observed?.marker === marker && first?.[0] === 0 && first[1] === observed.bytes
+    },
+    /**
+     * True when completed reads of exactly `marker` contain every span. Each
+     * span (one line's content bytes) must sit inside a single recorded
+     * interval, so a gap between separate reads is never treated as read.
+     */
+    coversSpans(actor: string, path: string, marker: string, spans: readonly GateByteSpan[]): boolean {
+      const observed = byActor.get(actor)?.get(path)
+      if (!observed || observed.marker !== marker || spans.length === 0) return false
+      return spans.every(([start, end]) =>
+        observed.intervals.some(([from, to]) => from <= start && end <= to))
     },
   }
 }

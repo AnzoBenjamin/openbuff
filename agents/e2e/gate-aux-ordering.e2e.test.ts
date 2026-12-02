@@ -1,9 +1,11 @@
-import { mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
 
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnAgentsParams } from '@codebuff/common/tools/params/tool/spawn-agents'
 
 import { createBase2 } from '../base2/base2'
+import { hashGateSnapshotDetails } from '../base2/gate-fingerprint'
 
 function parseGateStateBlock(text: string): {
   gate: string
@@ -3911,3 +3913,211 @@ describe('base2 specialist reviewer-gate state machine e2e', () => {
     expect((agentState as any).canSuggestFollowups).toBe(false)
   })
 })
+
+describe('base2 specialist delta re-review after a repair', () => {
+  afterEach(() => {
+    rmSync(SPECIALIST_SCRATCH_ROOT, { recursive: true, force: true })
+  })
+
+  const fileLines = (changedLine?: number) =>
+    Array.from({ length: 200 }, (_unused, index) =>
+      index + 1 === changedLine ? `  value${index + 1} = ${(index + 1) * 10}` : `  value${index + 1} = ${index + 1}`,
+    ).join('\n') + '\n'
+  const markerOf = (text: string) =>
+    `sha256:${createHash('sha256').update(text).digest('hex')}:${Buffer.byteLength(text)}`
+  const approvedText = fileLines()
+  const currentText = fileLines(80)
+
+  type DeltaHost = {
+    linesRead: boolean
+    describe?: false
+    delta?: Record<string, unknown>
+  }
+
+  function startDeltaReview(host: DeltaHost) {
+    mkdirSync(`${SPECIALIST_SCRATCH_ROOT}/state`, { recursive: true })
+    writeFileSync(SPECIALIST_FILE, currentText)
+    const calls = {
+      describe: [] as Array<Record<string, unknown>>,
+      linesRead: [] as Array<Record<string, unknown>>,
+      retained: [] as Array<[string, string]>,
+    }
+    const workspace: Record<string, unknown> = {
+      identity: 'fixture-workspace',
+      requestFingerprint: 'request:fixture',
+      specialistContinuationContext: 'same-policy',
+      observeComparisonBasis: () => 'fixture-head',
+      matchesCheckout: () => true,
+      observe: (path: string) => {
+        if (!existsSync(path)) return { kind: 'absent' }
+        const bytes = readFileSync(path)
+        return { kind: 'file', digest: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length }
+      },
+      // No whole-file read: only region reads can satisfy a delta-scoped file.
+      hasChildRead: () => false,
+      hasChildReadLines: (input: Record<string, unknown>) => {
+        calls.linesRead.push(input)
+        return host.linesRead && input.agentId === 'delta-reader'
+      },
+      retainReviewedContent: (path: string, marker: string) => {
+        calls.retained.push([path, marker])
+        return true
+      },
+    }
+    if (host.describe !== false) {
+      workspace.describeChangesSince = (input: Record<string, unknown>) => {
+        calls.describe.push(input)
+        return {
+          status: 'changed',
+          marker: markerOf(currentText),
+          totalLines: 200,
+          changedLines: 2,
+          declarationChanged: false,
+          regions: [[40, 120]],
+          patch: '@@ -80,1 +80,1 @@\n-  value80 = 80\n+  value80 = 800',
+          patchTruncated: false,
+          ...host.delta,
+        }
+      }
+    }
+    const statusResult = {
+      status: ` M ${SPECIALIST_FILE}`,
+      changes: [{ path: SPECIALIST_FILE, xy: ' M' }],
+      workspaceBasis: { kind: 'observed', checkoutRoot: process.cwd(), headCommit: 'fixture-head', confirmedDeletions: [] },
+    }
+    const agentState = {
+      agentId: 'base2-custom',
+      base2ActiveWork: specialistSeed({
+        // The same worktree, HEAD and request as the earlier approval: a
+        // different basis would rightly invalidate all reusable credit.
+        gateWorkspaceBasis: hashGateSnapshotDetails(
+          'gate-workspace-v4\nfixture-workspace\nfixture-head\nrequest:fixture',
+        ),
+        // reliability-reviewer approved the file at earlier bytes; a repair
+        // has changed one line since.
+        specialistReviewGatesDone: ['reliability-reviewer'],
+        specialistReviewGateFingerprints: { 'reliability-reviewer': `v3:${'0'.repeat(64)}` },
+        specialistReviewFileMarkers: {
+          'reliability-reviewer': { [SPECIALIST_FILE]: markerOf(approvedText) },
+        },
+      }),
+    }
+    const gen = createBase2('default').handleSteps!({
+      agentState,
+      prompt: 'Please finish the pending work.',
+      params: { orchestrationControlPlane: { gateWorkspace: workspace } },
+    } as any)
+    let next = gen.next().value as any
+    expect(next).toMatchObject({ toolName: 'git_status' })
+    next = gen.next(feedJson(statusResult)).value
+    expect(next).toMatchObject({ toolName: 'spawn_agent_inline' })
+    next = gen.next().value
+    if (next !== 'STEP') {
+      expect(next).toMatchObject({ toolName: 'add_message' })
+      next = gen.next().value
+    }
+    expect(next).toBe('STEP')
+    expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({ toolName: 'git_status' })
+    let spawn = gen.next(feedJson(statusResult)).value as any
+    if (spawn?.toolName === 'get_change_review_bundle') {
+      spawn = gen.next(feedJson({ snapshotId: 'delta-snap', files: [SPECIALIST_FILE] })).value
+    }
+    expect(spawn).toMatchObject({
+      toolName: 'spawn_agents',
+      input: { agents: [{ agent_type: 'reliability-reviewer' }] },
+    })
+    return { gen, agentState, spawn, calls, statusResult }
+  }
+
+  const joinedResult = (agentId: string, snapshotFingerprint: string) =>
+    feedJson([
+      {
+        agentType: 'reliability-reviewer',
+        agentId,
+        agentName: 'Reliability Reviewer',
+        agentReceipt: { schemaVersion: 1, receiptId: `${agentId}-receipt`, agentId, status: 'completed', changedFiles: [] },
+        value: reviewerValue(snapshotFingerprint, [SPECIALIST_FILE]),
+      },
+    ])
+
+  test('re-reviews only the changed regions and credits region reads of the exact current bytes', () => {
+    const { gen, agentState, spawn, calls } = startDeltaReview({ linesRead: true })
+    const agent = spawn.input.agents[0]
+    expect(calls.describe[0]).toMatchObject({
+      path: SPECIALIST_FILE,
+      priorMarker: markerOf(approvedText),
+      contextLines: 40,
+    })
+    expect(agent.params.files).toEqual([SPECIALIST_FILE])
+    expect(agent.params.changed_regions).toEqual([
+      { path: SPECIALIST_FILE, lines: [[40, 120]] },
+    ])
+    expect(agent.prompt).toContain('except the delta-scoped files listed below')
+    expect(agent.prompt).toContain(
+      `- ${SPECIALIST_FILE}: read lines 40-120 (2 changed line(s) of 200). Change since your approval:`,
+    )
+    expect(agent.prompt).toContain('+  value80 = 800')
+
+    gen.next(joinedResult('delta-reader', agent.params.snapshot_id))
+    expect(calls.linesRead).toContainEqual({
+      agentId: 'delta-reader',
+      agentType: 'reliability-reviewer',
+      path: SPECIALIST_FILE,
+      marker: markerOf(currentText),
+      lines: [[40, 120]],
+    })
+    const active = (agentState as any).base2ActiveWork
+    expect(active.specialistReviewGatesDone).toContain('reliability-reviewer')
+    // Credit moves to the new bytes, which are retained for the next delta.
+    expect(active.specialistReviewFileMarkers['reliability-reviewer'][SPECIALIST_FILE]).toBe(
+      markerOf(currentText),
+    )
+    expect(calls.retained).toContainEqual([SPECIALIST_FILE, markerOf(currentText)])
+  })
+
+  test('refuses credit when the assigned regions were not read, and re-plans the retry against current bytes', () => {
+    const host: DeltaHost = { linesRead: false }
+    const { gen, agentState, spawn, calls } = startDeltaReview(host)
+    const agent = spawn.input.agents[0]
+    const describedForInitialSpawn = calls.describe.length
+    const retryBundle = gen.next(joinedResult('delta-reader', agent.params.snapshot_id)).value as any
+    expect(retryBundle).toMatchObject({ toolName: 'get_change_review_bundle' })
+    expect(
+      (agentState as any).base2ActiveWork.specialistReviewFileMarkers['reliability-reviewer'][SPECIALIST_FILE],
+    ).toBe(markerOf(approvedText))
+    const retry = gen.next(feedJson({ snapshotId: 'delta-retry', files: [SPECIALIST_FILE] })).value as any
+    expect(retry).toMatchObject({
+      toolName: 'spawn_agents',
+      input: { agents: [{ agent_type: 'reliability-reviewer' }] },
+    })
+    // The retry re-plans from the current bytes rather than reusing the
+    // initial region list.
+    expect(calls.describe.length).toBeGreaterThan(describedForInitialSpawn)
+    expect(retry.input.agents[0].params.changed_regions).toEqual([
+      { path: SPECIALIST_FILE, lines: [[40, 120]] },
+    ])
+    host.linesRead = true
+    gen.next(joinedResult('delta-reader', retry.input.agents[0].params.snapshot_id))
+    expect(
+      (agentState as any).base2ActiveWork.specialistReviewFileMarkers['reliability-reviewer'][SPECIALIST_FILE],
+    ).toBe(markerOf(currentText))
+  })
+
+  test.each([
+    ['a changed declaration, export or import line', { delta: { declarationChanged: true } }],
+    ['a small file', { delta: { totalLines: 80 } }],
+    ['too many changed lines', { delta: { changedLines: 250 } }],
+    ['regions covering most of the file', { delta: { regions: [[1, 150]] } }],
+    ['a host that cannot describe the change', { delta: { status: 'unavailable', reason: 'not-retained' } }],
+    ['a host without the capability', { describe: false as const }],
+  ])('falls back to a full-file re-review for %s', (_label, overrides) => {
+    const { spawn } = startDeltaReview({ linesRead: true, ...overrides })
+    const agent = spawn.input.agents[0]
+    expect(agent.params.changed_regions).toBeUndefined()
+    expect(agent.prompt).toContain(
+      'Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.',
+    )
+    expect(agent.prompt).not.toContain('Delta-scoped files')
+  })
+})
+

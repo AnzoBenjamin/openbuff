@@ -123,6 +123,10 @@ import {
 } from './services/host-filesystem'
 import { captureGateWorkspace, type GateWorkspace } from '@codebuff/common/util/gate-workspace'
 import { createGateReadEvidence } from './services/gate-read-evidence'
+import { createGateReviewedContent } from './services/gate-reviewed-content'
+import { spansForLineRanges } from '@codebuff/common/util/gate-line-spans'
+import type { GateLineRange } from '@codebuff/common/util/gate-line-spans'
+import type { GateReviewedText } from '@codebuff/common/util/gate-workspace'
 import { checkSelectedTests } from './services/selected-tests'
 import {
   deriveProjectOnlyReadPolicy,
@@ -2678,6 +2682,23 @@ async function runOnce(
   let capturedGateWorkspace: GateWorkspace | null | undefined
   const selectedTestReceipts = new Map<string, string>()
   const gateReadEvidence = createGateReadEvidence()
+  // Approved specialist content, retained in memory for this run only so a
+  // re-review after a repair can be limited to what changed. The reader is
+  // host-side: it is stripped from the workspace handed to agent code.
+  const gateReviewedContent = createGateReviewedContent()
+  let readReviewedGateText: ((file: string) => GateReviewedText) | undefined
+  const childReadCoversLines = (
+    readerKey: string,
+    file: string,
+    marker: string,
+    lines: readonly GateLineRange[],
+  ): boolean => {
+    const current = readReviewedGateText?.(file)
+    if (!current || current.kind !== 'file' || !('text' in current) ||
+        `sha256:${current.digest}:${current.byteLength}` !== marker) return false
+    const spans = spansForLineRanges(current.text, lines)
+    return !!spans && gateReadEvidence.coversSpans(readerKey, file, marker, spans)
+  }
   const servedGateReadActions = new WeakSet<ToolExecutionIdentity>()
   const gateReadAction = (identity: ActionKeyScope | undefined) => {
     if (!capturedGateWorkspace || !identity || runSignal.aborted) return undefined
@@ -2697,7 +2718,13 @@ async function runOnce(
     const admitted = getHostReadProjectRoot(registered.readPolicy)
     if (path.resolve(cwd) !== admitted.projectRoot) return null
     if (capturedGateWorkspace === undefined) {
-      const workspace = captureGateWorkspace(admitted.realProjectRoot, runSignal)
+      const captured = captureGateWorkspace(admitted.realProjectRoot, runSignal)
+      let workspace: Omit<NonNullable<typeof captured>, 'readReviewedText'> | undefined
+      if (captured) {
+        const { readReviewedText, ...exposed } = captured
+        readReviewedGateText = readReviewedText
+        workspace = exposed
+      }
       capturedGateWorkspace = workspace ? Object.freeze({
         ...workspace,
         ...(!registered.planOnly && !mainPlanOnly && !managedWorker && !reviewBinding && !host.readPlan &&
@@ -2733,11 +2760,31 @@ async function runOnce(
             !!reader.agentType && readerFamily(reader.agentType) === readerFamily(agentType) &&
             gateReadEvidence.covers(actorKey(child), file, marker)
         },
+        retainReviewedContent(file: string, marker: string) {
+          const read = readReviewedGateText
+          return !runSignal.aborted && !!read &&
+            gateReviewedContent.retain(file, marker, () => read(file))
+        },
+        describeChangesSince(input: { path: string; priorMarker: string; contextLines: number; maxPatchChars: number }) {
+          const read = readReviewedGateText
+          if (runSignal.aborted || !read) return { status: 'unavailable' as const, reason: 'no-reader' }
+          return gateReviewedContent.describe(input, () => read(input.path))
+        },
+        hasChildReadLines({ agentId: childId, agentType, path: file, marker, lines }: {
+          agentId: string; agentType: string; path: string; marker: string; lines: readonly GateLineRange[]
+        }) {
+          const child = actorsByInstanceId.get(childId)
+          const reader = child && registeredActors.get(actorKey(child))
+          return !runSignal.aborted && !!child && !!reader?.parentActor &&
+            actorKey(reader.parentActor) === actorKey(actor) &&
+            !!reader.agentType && readerFamily(reader.agentType) === readerFamily(agentType) &&
+            childReadCoversLines(actorKey(child), file, marker, lines)
+        },
       }) : null
     }
     return capturedGateWorkspace
   }
-  const checkSpecialistReadGaps: NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']> = ({ actor, files }) => {
+  const checkSpecialistReadGaps: NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']> = ({ actor, files, lines }) => {
     const reader = registeredActors.get(actorKey(actor))
     const workspace = capturedGateWorkspace
     if (!workspace || !reader || reader.ancestors.length !== 1 || runSignal.aborted) return undefined
@@ -2753,7 +2800,13 @@ async function runOnce(
       if (observed.kind === 'absent') absentFiles.push(file)
       const marker = observed.kind === 'file'
         ? `sha256:${observed.digest}:${observed.byteLength}` : 'missing'
-      if (!gateReadEvidence.covers(actorKey(actor), file, marker)) missingFiles.push(file)
+      // A delta-scoped file needs only its assigned changed regions read; a
+      // whole-file read still satisfies it.
+      const assignedLines = observed.kind === 'file' && lines ? lines[file] : undefined
+      const covered = assignedLines
+        ? childReadCoversLines(actorKey(actor), file, marker, assignedLines)
+        : gateReadEvidence.covers(actorKey(actor), file, marker)
+      if (!covered) missingFiles.push(file)
     }
     return { missingFiles, absentFiles, unavailableFiles }
   }
