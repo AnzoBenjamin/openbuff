@@ -529,11 +529,11 @@ const inputSchema = z
 // Per-selector defaults live in the field descriptions, which read_files keeps
 // in its provider schema; this text covers only the cross-field contract.
 const description = `
-Read files from disk. Whole file: \`read_files({"paths":["src/app.ts"]})\`. Slice: \`read_files({"ranges":[{"path":"src/app.ts","startLine":20,"endLine":45}]})\`. Supply at least one selector and omit unused selectors instead of sending \`[]\`. Selectors combine: \`paths\`, \`ranges\`, \`windows\`, \`around\`, \`symbol\`, \`symbols\` (pair symbols with read_outline; prefer batch \`symbols\`).
+Read exact files from disk. Whole file: \`read_files({"paths":["src/app.ts"]})\` with the actual file path. Slice: \`read_files({"ranges":[{"path":"src/app.ts","startLine":20,"endLine":45}]})\`, with the file path in each slice. Supply at least one non-empty selector array and omit unused selectors instead of sending \`[]\`. Selectors combine: \`paths\`, \`ranges\`, \`windows\`, \`around\`, \`symbol\`, \`symbols\` (pair symbols with read_outline; prefer batch \`symbols\`).
 
-- Edit authority: a complete read returns one editAnchor; copy its readCapability verbatim into an edit's basedOnRead/readCapability (its other fields are diagnostics). A complete, verified \`paths\` read authorizes edits anywhere in the file. Ranges, windows, around, and symbols authorize only their own lines, even when they cover the whole file. Partial, truncated, or unverified reads authorize nothing.
-- Range results include sourceContent for exact oldString text. For medium/large blocks prefer replace_range with readCapability.
-- Size caps: each window/around/symbol block, and a whole \`symbols\` batch, is capped at ${MAX_READ_BLOCK_BYTES} bytes. Oversize blocks return \`too_large\` (shrink windowSize/contextLines); a partial \`symbols\` result lists omittedSymbols to request separately.
+- Edit authority: a complete read returns one editAnchor; copy its readCapability verbatim into an edit's basedOnRead/readCapability (its other fields are diagnostics). Only an authenticated, complete \`paths\` read with a whole raw basis authorizes edits anywhere in the file. Ranges, windows, around, and symbols authorize only their own lines, even when they cover the whole file. Partial, truncated, or unverified reads authorize nothing.
+- Range results include sourceContent for exact oldString text. For medium/large blocks prefer replace_range with readCapability; for large-file str_replace copy readCapability into basedOnRead.
+- Size caps: each window/around/symbol block (decorated content and sourceContent independently), and a whole \`symbols\` batch, is capped at ${MAX_READ_BLOCK_BYTES} bytes. Oversize blocks return \`too_large\` (shrink windowSize/contextLines); a partial \`symbols\` result lists omittedSymbols to request separately.
 `.trim()
 export const readFilesParams = {
   toolName,

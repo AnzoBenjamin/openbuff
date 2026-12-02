@@ -99,6 +99,12 @@ The guard asserts, for each reconciled release, that the release has a record en
 
 **Provenance review.** The offline gate proves that the record agrees with the lockfile. Upstream authenticity requires independently reviewing the registry metadata and tarball. CI's `scripts/provenance-change-guard.ts` checks the complete immutable PR base/head or push before/head range, including intermediate commits and merge introductions. Existing release entries and record identity fields are immutable; new releases must be introduced in a dedicated commit changing only `scripts/dependency-provenance.json`, with the canonical registry URL, allowed license and matching lockfile integrity. The verification timestamp may advance with an addition. For a new branch with a zero before SHA, CI explicitly fetches the default branch and uses its merge-base; the first default-branch push explicitly selects empty history. A shallow checkout or a final record matching its base cannot hide an intervening rewrite. Review and commit the provenance addition first, then commit the dependency/source changes; the range guard enforces that separation but cannot certify a human review or upstream authenticity.
 
+For a PR that changes `scripts/dependency-provenance.json`, choose **Create a
+merge commit** on GitHub. Squashing can pass on the PR but fail on `main`: it
+combines the record and source changes and discards the historical lockfiles
+needed to verify superseded releases. CI flags this merge requirement in the
+PR's workflow summary.
+
 Releases superseded during the range remain in the append-only record. The
 history guard validates against the final lockfile when that release is present;
 otherwise its checksum must match the immutable lockfile at its introduction.

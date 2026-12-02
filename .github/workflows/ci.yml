@@ -96,6 +96,12 @@ jobs:
           if [ "$PROVENANCE_EVENT" = "pull_request" ]; then
             git fetch --no-tags origin "$PROVENANCE_BASE_SHA" "$PROVENANCE_HEAD_SHA"
             bun scripts/provenance-change-guard.ts --event pull_request --base "$PROVENANCE_BASE_SHA" --head "$PROVENANCE_HEAD_SHA"
+            changed_provenance=$(git --no-replace-objects diff --name-only "$PROVENANCE_BASE_SHA...$PROVENANCE_HEAD_SHA" -- scripts/dependency-provenance.json)
+            if [ -n "$changed_provenance" ]; then
+              message='Use "Create a merge commit" for this PR. Squashing can discard the dedicated provenance commits and their historical lockfiles, causing CI on main to fail.'
+              printf '::warning title=Dependency provenance merge method::%s\n' "$message"
+              printf '### Dependency provenance\n\n%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"
+            fi
           elif [ "$PROVENANCE_EVENT" = "push" ]; then
             if [ "$PROVENANCE_BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
               git fetch --no-tags origin "$PROVENANCE_HEAD_SHA"

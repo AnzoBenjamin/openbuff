@@ -251,6 +251,69 @@ test('a superseded release remains verified against its introduction lock', () =
     ])
   }))
 
+test('a history-only merge recovers the reviewed lockfiles lost by a squash', () =>
+  withRepo((root, base) => {
+    git(root, 'checkout', '-qb', 'feature')
+    record(root, addition())
+    const introduction = commit(root, 'record the currently locked release')
+    write(root, 'bun.lock', lock(baseline().packages))
+    write(root, 'source.ts', 'export const value = 2\n')
+    const feature = commit(root, 'source update retires the recorded release')
+    expect(
+      checkProvenanceChanges(root, {
+        eventName: 'pull_request',
+        base,
+        head: feature,
+      }).findings,
+    ).toEqual([])
+
+    git(root, 'checkout', '-q', 'main')
+    git(root, 'merge', '--squash', feature)
+    const squash = commit(root, 'squash feature onto main')
+    expect(git(root, 'rev-parse', `${squash}^{tree}`)).toBe(
+      git(root, 'rev-parse', `${feature}^{tree}`),
+    )
+    const failedPush = checkProvenanceChanges(root, {
+      eventName: 'push',
+      before: base,
+      head: squash,
+    })
+    expect(failedPush.findings).toEqual([
+      {
+        commit: squash,
+        message: expect.stringContaining('dedicated record-only commit'),
+      },
+      {
+        commit: squash,
+        message: expect.stringContaining('introduction lockfile'),
+      },
+    ])
+
+    git(
+      root,
+      '-c',
+      'commit.gpgsign=false',
+      'merge',
+      '--no-ff',
+      '-qm',
+      'restore reviewed feature history',
+      feature,
+    )
+    const repaired = git(root, 'rev-parse', 'HEAD')
+    expect(git(root, 'rev-parse', `${repaired}^{tree}`)).toBe(
+      git(root, 'rev-parse', `${squash}^{tree}`),
+    )
+    const repairedPush = checkProvenanceChanges(root, {
+      eventName: 'push',
+      before: squash,
+      head: repaired,
+    })
+    expect(repairedPush.findings).toEqual([])
+    expect(repairedPush.checkedCommits.map((item) => item.commit)).toEqual([
+      introduction,
+    ])
+  }))
+
 test('a retired release with an unverified introduction still fails', () =>
   withRepo((root, base) => {
     record(root, {

@@ -12,6 +12,7 @@ import {
   decodeReadCapabilityToken,
   getExactContentHash,
 } from '@codebuff/common/util/content-hash'
+import { createHash } from 'node:crypto'
 
 import contextPruner from '../../../agents/context-pruner'
 import { WorkspaceMutationBroker } from '../services/workspace-mutation-broker'
@@ -44,6 +45,10 @@ const root: AgentDefinition = {
   spawnableAgents: ['context-pruner'],
 }
 
+function projectedReadReference(token: string): string {
+  return `read:${createHash('sha256').update(token).digest('hex').slice(0, 12)}`
+}
+
 function wholeRead(value: unknown, raw: string) {
   const read = readFilesResultV1Schema.parse(value)
   expect(read).toMatchObject({
@@ -63,15 +68,27 @@ function wholeRead(value: unknown, raw: string) {
     throw new Error('Expected an authenticated complete file-read anchor')
   }
   const { readCapability, contentHash } = item.editAnchor
-  expect(decodeReadCapabilityToken(readCapability)).toMatchObject({
-    tokenVersion: 'v4',
-    rawBasis: {
-      scope: 'whole',
-      rawHash: getExactContentHash(raw),
-      documentBytes: Buffer.byteLength(raw),
-    },
-  })
-  return { readCapability, contentHash }
+  const wholeBasis = {
+    scope: 'whole',
+    rawHash: getExactContentHash(raw),
+    documentBytes: Buffer.byteLength(raw),
+  }
+  // A live read_files receipt reaches the provider with a projected `read:`
+  // reference, which the runtime only issues for an authenticated in-scope
+  // cap.v4 token and expands back on the way in
+  // (packages/agent-runtime/src/tools/model-read-references.ts). An archived
+  // original returned by recall_context keeps the raw token. Both name the same
+  // capability: the reference is derived from the token.
+  if (readCapability.startsWith('cap.v4.')) {
+    expect(decodeReadCapabilityToken(readCapability)).toMatchObject({
+      tokenVersion: 'v4',
+      rawBasis: wholeBasis,
+    })
+    return { readCapability, contentHash, reference: projectedReadReference(readCapability) }
+  }
+  expect(readCapability).toMatch(/^read:[0-9a-f]{12}$/)
+  expect((item.editAnchor as { rawBasis?: unknown }).rawBasis).toMatchObject(wholeBasis)
+  return { readCapability, contentHash, reference: readCapability }
 }
 
 const rangeEdit = (readCapability: string) =>
@@ -138,6 +155,7 @@ test.each(['unchanged bytes', 'same-length external rewrite'] as const)(
         const originalInode = statSync(file).ino
         let original: ReturnType<typeof wholeRead> | undefined
         let recalledToken: string | undefined
+        let recalledReference: string | undefined
         let rewriteStat: ReturnType<typeof statSync> | undefined
         const toolResults = () =>
           events.filter((event) => event.type === 'tool_result')
@@ -173,8 +191,15 @@ test.each(['unchanged bytes', 'same-length external rewrite'] as const)(
             if (step === finalStep) {
               // A successful mutation can also carry a separate post-edit cap part.
               const [mutation] = previousParts()
-              const applied = fileMutationResultV1Schema.parse(mutation)
-              expect(applied.authorityReceipt?.status).toBe('committed')
+              // This is the provider view: capability tokens are projected to
+              // `read:` references or hidden (freshCapabilities rows carry no
+              // `path`, so their tokens are dropped), so assert the committed
+              // facts rather than parsing it as the full native result.
+              expect(mutation).toMatchObject({
+                kind: 'file_mutation_result',
+                outcome: 'applied',
+                authorityReceipt: { status: 'committed' },
+              })
               expect(readFileSync(file)).toEqual(Buffer.from(expectedPostimage))
               return { text: finalReply }
             }
@@ -228,8 +253,10 @@ test.each(['unchanged bytes', 'same-length external rewrite'] as const)(
                   before,
                 )
                 if (!original) throw new Error('Original read was not observed')
-                expect(recalled).toEqual(original)
+                expect(recalled.reference).toBe(original.reference)
+                expect(recalled.contentHash).toBe(original.contentHash)
                 recalledToken = recalled.readCapability
+                recalledReference = recalled.reference
                 // With bytes STILL unchanged, compaction itself must prevent a
                 // blind whole overwrite using only the old implicit read authority.
                 return fixtureTool('edit_transaction', {
@@ -270,7 +297,7 @@ test.each(['unchanged bytes', 'same-length external rewrite'] as const)(
               case 6: {
                 const fresh = wholeRead(previous(), rewritten)
                 expect(fresh.contentHash).toBe(original!.contentHash)
-                expect(fresh.readCapability).not.toBe(recalledToken)
+                expect(fresh.reference).not.toBe(recalledReference)
                 return rangeEdit(fresh.readCapability)
               }
               default:

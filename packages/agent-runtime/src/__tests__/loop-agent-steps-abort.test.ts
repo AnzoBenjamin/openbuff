@@ -1,5 +1,6 @@
 import { TEST_USER_ID } from '@codebuff/common/old-constants'
 import { createTestAgentRuntimeParams } from '@codebuff/common/testing/fixtures/agent-runtime'
+import { userRunAbortReason } from '@codebuff/common/types/run-outcome'
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 import { promptAborted, promptSuccess } from '@codebuff/common/util/error'
 import { assistantMessage, userMessage } from '@codebuff/common/util/messages'
@@ -153,10 +154,13 @@ describe('loopAgentSteps abort signal handling', () => {
     ])
   })
 
-  for (const [label, reason] of [
-    ['default abort', undefined],
-    ['Error reason', new Error('cancel during discovery')],
-    ['string reason', 'cancel during discovery'],
+  // A plain abort is a caller cancellation; only userRunAbortReason() marks
+  // the user as the origin (runCancellationOrigin in common/types/run-outcome).
+  for (const [label, reason, expected] of [
+    ['default abort', undefined, { code: 'run_cancelled', origin: 'caller', message: 'Run cancelled.' }],
+    ['Error reason', new Error('cancel during discovery'), { code: 'run_cancelled', origin: 'caller', message: 'Run cancelled.' }],
+    ['string reason', 'cancel during discovery', { code: 'run_cancelled', origin: 'caller', message: 'Run cancelled.' }],
+    ['user abort', userRunAbortReason(), { code: 'user_cancelled', origin: 'user', message: 'Run cancelled by user.' }],
   ] as const) {
     it(`settles cancellation during MCP setup once with ${label}`, async () => {
       setup()
@@ -201,10 +205,13 @@ describe('loopAgentSteps abort signal handling', () => {
       }))
       expect(generatorCalls).toBe(0)
       expect(runtimeParams.promptAiSdkStream).not.toHaveBeenCalled()
-      expect(result.agentState.runOutcome?.termination).toBe('cancelled')
+      expect(result.agentState.runOutcome).toMatchObject({
+        termination: 'cancelled',
+        cause: expected,
+      })
       expect(result.output).toMatchObject({
         type: 'error',
-        message: 'Run cancelled by user',
+        message: expected.message,
       })
       expect(finish).toHaveBeenCalledTimes(1)
       expect(finish.mock.calls[0]?.[0]).toMatchObject({
