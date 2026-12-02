@@ -32,3 +32,4 @@ test-fireworks.ts
 test-openai-token-count.ts
 test-siliconflow.ts
 unban-user.ts
+measure-cli-baseline.ts
