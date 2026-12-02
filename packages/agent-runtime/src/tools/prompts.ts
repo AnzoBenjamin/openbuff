@@ -170,6 +170,8 @@ export function compactToolInputSchemaForProvider(
   options?: {
     preserveDescriptions?: boolean
     toolName?: string
+    /** Drop the root `description`; set when the tool carries its own. */
+    dropRootDescription?: boolean
   },
 ): ReturnType<typeof jsonSchema> {
   // Opt-in: a caller that forgets the option gets the compacted schema, not
@@ -181,6 +183,9 @@ export function compactToolInputSchemaForProvider(
     toJsonSchemaSafe(safeSchema),
     preserveDescriptions,
   ) as JSONSchema7
+  if (options?.dropRootDescription) {
+    delete compactedSchema.description
+  }
 
   applyToolSchemaConstraints(compactedSchema, options?.toolName)
   return jsonSchema(compactedSchema)
@@ -209,7 +214,15 @@ function compactToolDefinitionForProvider(
     ...toolDefinition,
     inputSchema: compactToolInputSchemaForProvider(
       ensureZodSchema(inputSchema as z.ZodType | Record<string, unknown>),
-      options,
+      {
+        ...options,
+        // A root-level schema description (zod `.describe()` on the object)
+        // repeats the tool's own description. It only survives for
+        // description-preserving tools, and there it is pure duplication.
+        dropRootDescription:
+          typeof toolDefinition.description === 'string' &&
+          toolDefinition.description.trim().length > 0,
+      },
     ),
   } as ToolSet[string]
 }
@@ -603,14 +616,14 @@ export async function getToolSet(params: {
               : params.reviewerOutputSchema,
           description: 'Publish a compact reviewer receipt using native top-level tool arguments. Include the verdict, assigned snapshot fingerprint, exact reviewed files, findings, and requirement coverage. Do not wrap the receipt in data or a JSON string. Omit schemaVersion or provide the number 1.',
         }
-      } else if (
-        toolName === 'spawn_agents' &&
-        Array.isArray(spawnableAgentTypes) &&
-        spawnableAgentTypes.length > 0
-      ) {
+      } else if (toolName === 'spawn_agents') {
+        // Always the provider projection (compact handoff/params). With no
+        // visible catalog it falls back to a free-form agent_type string.
         resolvedToolDef = {
           ...providerToolDef,
-          inputSchema: buildSpawnAgentsProviderInputSchema(spawnableAgentTypes),
+          inputSchema: buildSpawnAgentsProviderInputSchema(
+            spawnableAgentTypes ?? [],
+          ),
         }
       }
       toolSet[toolName] = compactToolDefinitionForProvider(resolvedToolDef, {

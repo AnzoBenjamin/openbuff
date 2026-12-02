@@ -90,7 +90,12 @@ export async function processStream(
     /** Expand projected references before native parsing, journaling and dispatch. */
     resolveModelReadReferences?: ResolveModelReadReferences
     /** Monotonic attempt barrier; called before publication or dispatch. */
-    commitStreamAttempt?: (reason: 'visible-output' | 'tool-dispatch') => void
+    /**
+     * `reasoning-output`: only reasoning has streamed so far. It commits like
+     * visible output, but the caller may still replay the generation after a
+     * transport failure, because no answer text or tool dispatch exists yet.
+     */
+    commitStreamAttempt?: (reason: 'visible-output' | 'reasoning-output' | 'tool-dispatch') => void
     /** Settled provider text and paired tool results, independent of replay/request history. */
     onSettledTranscript?: (delta: Message[]) => void
   } & Omit<
@@ -131,7 +136,11 @@ export async function processStream(
     // finalizes. Non-text events here are reasoning and tool/parser results.
   if (typeof chunk === 'string' || chunk.type === 'text' || chunk.type === 'reasoning_delta') {
       if ((typeof chunk === 'string' ? chunk : chunk.text).length > 0) {
-        params.commitStreamAttempt?.('visible-output')
+        params.commitStreamAttempt?.(
+          typeof chunk !== 'string' && chunk.type === 'reasoning_delta'
+            ? 'reasoning-output'
+            : 'visible-output',
+        )
       }
     } else {
       params.commitStreamAttempt?.('visible-output')

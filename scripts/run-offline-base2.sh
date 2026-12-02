@@ -47,8 +47,8 @@ bwrap --unshare-user --unshare-net --unshare-pid --die-with-parent --new-session
         esac
       fi
     done < /tmp/lifecycle-test.log
-    [[ $pass_summaries -eq 1 && $passed == 15 && $invalid_counts -eq 0 ]] || {
-      echo "Lifecycle did not execute all 15 required cases without skips" >&2; exit 1;
+    [[ $pass_summaries -eq 1 && $passed == 18 && $invalid_counts -eq 0 ]] || {
+      echo "Lifecycle did not execute all 18 required cases without skips" >&2; exit 1;
     }
   ' openbuff-lifecycle "$net"
 printf 'P74_LIFECYCLE scope=%s platform=%s agent_bundle_sha256=%s sdk_entry_sha256=%s network=isolated-loopback\n' \

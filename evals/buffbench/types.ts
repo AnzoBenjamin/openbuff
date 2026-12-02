@@ -164,6 +164,14 @@ export interface FinalCheckOutput {
   durationMs?: number
   stdout: string
   stderr: string
+  /**
+   * True when this check failed AND the same check also failed on the
+   * untouched parent commit (see baseline-final-checks.ts). Such a failure is
+   * pre-existing, so it does not clamp the judge's scores.
+   */
+  baselineFailed?: boolean
+  /** Exit code of the same check on the untouched parent commit. */
+  baselineExitCode?: number
   /** Command exit and physical cleanup are independent observations. */
   commandExitCode?: number | null
   processCleanup?: CleanupResult

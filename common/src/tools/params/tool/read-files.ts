@@ -330,6 +330,68 @@ const repairSelectorEntryShapes = (input: unknown): unknown => {
     }
   }
 
+  // Singular/plural symbol selector mix-ups: a `symbol` entry carrying the
+  // batch `names` array belongs in `symbols`, and a `symbols` entry carrying a
+  // singular `name` string is a one-name batch. Only entries that have exactly
+  // the other selector's shape (and no `occurrence`, which only `symbol`
+  // supports) are moved; anything else stays for schema validation.
+  const isStringArray = (value: unknown): value is string[] =>
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((name) => typeof name === 'string')
+  const asEntryList = (value: unknown): unknown[] | undefined =>
+    Array.isArray(value)
+      ? value
+      : value && typeof value === 'object'
+        ? [value]
+        : undefined
+  const symbolEntries = asEntryList(repaired.symbol)
+  const symbolsEntries = asEntryList(repaired.symbols)
+  if (symbolEntries || symbolsEntries) {
+    const keptSymbol: unknown[] = []
+    const keptSymbols: unknown[] = []
+    let movedAny = false
+    for (const entry of symbolEntries ?? []) {
+      const entryRecord = entry as Record<string, unknown>
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        entryRecord.name === undefined &&
+        entryRecord.occurrence === undefined &&
+        isStringArray(entryRecord.names)
+      ) {
+        keptSymbols.push(entry)
+        recordSelectorRepair('symbol_with_names')
+        movedAny = true
+      } else {
+        keptSymbol.push(entry)
+      }
+    }
+    for (const entry of symbolsEntries ?? []) {
+      const entryRecord = entry as Record<string, unknown>
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        entryRecord.names === undefined &&
+        entryRecord.occurrence === undefined &&
+        typeof entryRecord.name === 'string'
+      ) {
+        const { name, ...rest } = entryRecord
+        keptSymbols.push({ ...rest, names: [name] })
+        recordSelectorRepair('symbols_with_name')
+        movedAny = true
+      } else {
+        keptSymbols.push(entry)
+      }
+    }
+    if (movedAny) {
+      if (keptSymbol.length > 0) repaired.symbol = keptSymbol
+      else delete repaired.symbol
+      repaired.symbols = keptSymbols
+      repairedAny = true
+    }
+  }
+
   for (const [field, key] of [
     ['windows', 'window'],
     ['around', 'occurrence'],
@@ -464,19 +526,14 @@ const inputSchema = z
   .describe(
     `Read multiple files from disk and return their contents. Use this tool to read as many files as would be helpful to answer the user's request.`,
   )
+// Per-selector defaults live in the field descriptions, which read_files keeps
+// in its provider schema; this text covers only the cross-field contract.
 const description = `
-Read exact files from disk. For a whole file, use \`read_files({"paths":["src/app.ts"]})\` with the actual file path. Supply at least one non-empty selector array and omit unused selectors instead of sending \`[]\`.
+Read exact files from disk. Whole file: \`read_files({"paths":["src/app.ts"]})\` with the actual file path. Slice: \`read_files({"ranges":[{"path":"src/app.ts","startLine":20,"endLine":45}]})\`, with the file path in each slice. Supply at least one non-empty selector array and omit unused selectors instead of sending \`[]\`. Selectors combine: \`paths\`, \`ranges\`, \`windows\`, \`around\`, \`symbol\`, \`symbols\` (pair symbols with read_outline; prefer batch \`symbols\`).
 
-- For a slice, use \`read_files({"ranges":[{"path":"src/app.ts","startLine":20,"endLine":45}]})\`. Include the file path in each slice request. Prefer slices for large files.
-- Selectors (combinable): \`paths\`, \`ranges\`, \`windows\`, \`around\`, \`symbol\`, \`symbols\`.
-- Complete reads return one editAnchor (startLine, endLine, contentHash, cap.v4 readCapability). Copy editAnchor.readCapability verbatim to basedOnRead/readCapability; other fields are diagnostics only.
-- Authority: authenticated complete paths reads with a whole raw basis grant whole-file auth. Ranges/windows/around/symbols retain a lines basis even when their slice covers the visible file. Partial/truncated or unverified reads mint no edit authority.
-- \`windows\`: contiguous line windows (default size 400); omit \`window\` for manifest + first window.
-- \`around\`: Nth literal \`match\` + contextLines (default 40).
-- \`symbol\` / \`symbols\`: named top-level slices (pair with read_outline). Prefer batch \`symbols\`; use \`symbol\` for a specific occurrence.
-- Batch \`symbols\` returns complete slices up to ${MAX_READ_BLOCK_BYTES} bytes in total. A partial result lists omittedSymbols; request those separately or use smaller windows for an oversized symbol.
-- Block budget: each window/around/symbol payload (decorated content and sourceContent independently) is capped at ${MAX_READ_BLOCK_BYTES} bytes; oversize blocks return \`too_large\` (shrink windowSize/contextLines).
-- Prefer replace_range with readCapability for medium/large blocks; for large-file str_replace copy readCapability into basedOnRead. Range results include sourceContent for exact oldString text.
+- Edit authority: a complete read returns one editAnchor; copy its readCapability verbatim into an edit's basedOnRead/readCapability (its other fields are diagnostics). Only an authenticated, complete \`paths\` read with a whole raw basis authorizes edits anywhere in the file. Ranges, windows, around, and symbols authorize only their own lines, even when they cover the whole file. Partial, truncated, or unverified reads authorize nothing.
+- Range results include sourceContent for exact oldString text. For medium/large blocks prefer replace_range with readCapability; for large-file str_replace copy readCapability into basedOnRead.
+- Size caps: each window/around/symbol block (decorated content and sourceContent independently), and a whole \`symbols\` batch, is capped at ${MAX_READ_BLOCK_BYTES} bytes. Oversize blocks return \`too_large\` (shrink windowSize/contextLines); a partial \`symbols\` result lists omittedSymbols to request separately.
 `.trim()
 export const readFilesParams = {
   toolName,

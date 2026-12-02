@@ -325,59 +325,36 @@ describe('shared craftsmanship prompt sections', () => {
     expect(JSON.stringify(empty.content)).not.toContain('Rust')
   })
 
-  test('base2 inline Code Editing Mandates keeps topic parity with qualitySection', () => {
-    // base2 keeps an always-inline '# Code Editing Mandates' block that
-    // restates the canonical craftsmanship rules in its own wording, so the
-    // default disclosure-ON surface (where qualitySection becomes a guide
-    // pointer) still carries them inline. That duplication is intentional and
-    // documented at the qualitySectionPointer declaration in base2.ts; this
-    // guard pins the shared topic labels on both copies so dropping a rule from
-    // either side fails here instead of letting the two silently diverge.
+  test('base2 always-on surface still covers every craftsmanship topic', () => {
+    // The full craftsmanship rules live in qualitySection (the
+    // code-craftsmanship guide). base2 no longer restates them as a second
+    // inline copy; the always-on minimum is the short inline Code Editing
+    // Mandates plus the guide pointer's one-line summary, which also survives a
+    // workspace without agents/guides/. Pin each topic's short form on that
+    // surface so dropping one fails here, without pinning a duplicate body.
     const system = createBase2('default').systemPrompt as string
     const heading = '# Code Editing Mandates'
     const start = system.indexOf(heading)
     expect(
       start >= 0 ? 'present' : 'base2 system prompt lost its inline mandates',
     ).toBe('present')
-    const afterHeading = system.slice(start + heading.length)
-    const end = afterHeading.indexOf('\n# ')
-    expect(
-      end > 0
-        ? 'bounded'
-        : 'inline Code Editing Mandates block is no longer followed by a heading',
-    ).toBe('bounded')
-    const inlineMandates = afterHeading.slice(0, end)
 
-    // Bullet labels only (no leading dash): the inline copy uses slightly
-    // different indentation for some bullets, but a missing topic must fail.
-    const sharedTopicLabels = [
-      '**Conventions:**',
-      '**Libraries/Frameworks:**',
-      '**Style & Structure:**',
-      '**Idiomatic Changes:**',
-      '**Simplicity & Minimalism:**',
-      '**Code Reuse:**',
-      '**Refactoring Awareness:**',
-      '**Testing:**',
-      '**Package Management:**',
-      '**Code Hygiene:**',
+    const topics: Array<[topic: string, phrase: string]> = [
+      ['conventions', 'follow existing project conventions'],
+      ['libraries', 'verify a library is already used before adopting it'],
+      ['minimal change', 'make the minimal change'],
+      ['reuse', 'reuse existing helpers'],
+      ['no-any', 'avoid `any` casts'],
+      ['hygiene', 'leave no dead code or missing imports'],
+      ['refactoring', '**Refactoring awareness:**'],
+      ['testing', '**Tests you write:**'],
     ]
-    for (const label of sharedTopicLabels) {
+    for (const [topic, phrase] of topics) {
       expect(
-        inlineMandates.includes(label)
-          ? 'inline'
-          : `inline Code Editing Mandates lost ${label}`,
-      ).toBe('inline')
-      expect(
-        qualitySection.includes(label)
-          ? 'canonical'
-          : `qualitySection lost ${label}`,
-      ).toBe('canonical')
+        system.includes(phrase) ? 'covered' : `always-on surface lost ${topic}`,
+      ).toBe('covered')
     }
-    // The no-any rule is labelled slightly differently on each side, so pin the
-    // shared prose instead of the bullet label.
-    expect(inlineMandates).toContain('Don\'t type cast as "any"')
-    expect(qualitySection).toContain('Don\'t type cast as "any"')
+    expect(system).toContain('agents/guides/code-craftsmanship.md')
   })
 
   test('base2 system prompt routes content search to the code_search tool', () => {

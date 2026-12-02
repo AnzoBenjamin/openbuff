@@ -5562,6 +5562,40 @@ describe('custom tool declared paths through the host dispatcher', () => {
 })
 
 describe('buildUnavailableToolMessage', () => {
+  it('shows the spawn_agents call when a spawnable agent is called as a tool', () => {
+    const message = buildUnavailableToolMessage({
+      toolName: 'basher',
+      agentId: 'base2',
+      availableTools: ['spawn_agents', 'read_files'],
+      spawnableAgents: ['codebuff/basher@0.0.1', 'file-picker'],
+    })
+    expect(message).toContain('`basher` is an agent, not a tool')
+    expect(message).toContain('"agent_type": "basher"')
+    expect(message).toContain('"params": { "command"')
+
+    const aliased = buildUnavailableToolMessage({
+      toolName: 'file_picker',
+      agentId: 'base2',
+      availableTools: ['spawn_agents'],
+      spawnableAgents: ['file-picker'],
+    })
+    expect(aliased).toContain('"agent_type": "file-picker"')
+  })
+
+  it('does not suggest spawning when spawn_agents is unavailable or the agent is not spawnable', () => {
+    for (const params of [
+      { availableTools: ['read_files'], spawnableAgents: ['basher'] },
+      { availableTools: ['spawn_agents'], spawnableAgents: ['file-picker'] },
+    ]) {
+      const message = buildUnavailableToolMessage({
+        toolName: 'basher',
+        agentId: 'base2',
+        ...params,
+      })
+      expect(message).not.toContain('is an agent, not a tool')
+    }
+  })
+
   it('explains a known-but-ungranted tool without suggesting a near match', () => {
     const message = buildUnavailableToolMessage({
       toolName: 'run_terminal_command',

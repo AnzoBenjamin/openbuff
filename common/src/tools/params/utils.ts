@@ -887,6 +887,56 @@ function canonicalizeTransactionEditType(rawType: unknown): string | undefined {
  * identifies exactly one operation. Ambiguous content-only edits remain
  * untouched because they could be create or write_file operations.
  */
+const FLAT_REPLACEMENT_KEYS = [
+  'oldString',
+  'newString',
+  'allowMultiple',
+  'occurrenceIndex',
+  'basedOnRead',
+  'skipIfMissing',
+] as const
+// Fields that belong to another edit type; their presence makes the shape
+// ambiguous, so the flat lift does not apply.
+const NON_STR_REPLACE_EDIT_KEYS = [
+  'operation',
+  'destinationPath',
+  'diff',
+  'content',
+  'newContent',
+  'symbol',
+  'readCapability',
+  'startLine',
+  'endLine',
+] as const
+
+/**
+ * Lift a single replacement written flat on a str_replace edit
+ * (`{ path, type?: "str_replace", oldString, newString, basedOnRead? }`)
+ * into `replacements: [{ ... }]`. Applies only when the type is absent or
+ * str_replace, no `replacements` exist, and no other edit type's fields are
+ * present; anything else is left for schema validation to reject.
+ */
+function liftFlatStrReplaceEdit(
+  edit: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  if (typeof edit.oldString !== 'string' || typeof edit.newString !== 'string') return undefined
+  if (edit.replacements !== undefined) return undefined
+  if (
+    edit.type !== undefined &&
+    edit.type !== 'str_replace' &&
+    canonicalizeTransactionEditType(edit.type) !== 'str_replace'
+  )
+    return undefined
+  if (NON_STR_REPLACE_EDIT_KEYS.some((key) => edit[key] !== undefined)) return undefined
+  const replacement: Record<string, unknown> = {}
+  const rest: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(edit)) {
+    if ((FLAT_REPLACEMENT_KEYS as readonly string[]).includes(key)) replacement[key] = value
+    else rest[key] = value
+  }
+  return { ...rest, type: 'str_replace', replacements: [replacement] }
+}
+
 export function normalizeTransactionEditList(val: unknown): unknown {
   // PR-T4 wave 1: plain-text SEARCH/REPLACE edit blocks behind the
   // default-off OPENBUFF_EDIT_BLOCKS flag. The cheap marker guard keeps
@@ -936,6 +986,8 @@ export function normalizeTransactionEditList(val: unknown): unknown {
     }
 
     const edit = parsedEntry as Record<string, unknown>
+    const lifted = liftFlatStrReplaceEdit(edit)
+    if (lifted) return lifted
     if (
       typeof edit.type === 'string' &&
       TRANSACTION_EDIT_TYPE_SET.has(edit.type)

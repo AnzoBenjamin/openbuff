@@ -19,6 +19,15 @@ function wireResult(request: CapturedRequest, toolCallId: string) {
     .map(message => message.content)
 }
 
+/** Mirrors packages/agent-runtime/src/util/context-archive-bodies.ts archiveToolText. */
+function nativeToolText(event: PrintModeToolResult): string {
+  return event.output
+    .map((part) => part.type === 'json'
+      ? typeof part.value === 'string' ? part.value : JSON.stringify(part.value)
+      : '[media]')
+    .join(' ')
+}
+
 export function observePlanCompaction(events: PrintModeEvent[], source: string, before: string) {
   const result = (toolName: string) => {
     const evidence = events.findLast((event): event is PrintModeToolResult =>
@@ -75,7 +84,12 @@ export function observePlanCompaction(events: PrintModeEvent[], source: string, 
             content: expect.stringContaining(before.trim()),
             editAnchor: { rawBasis: { scope: 'whole', rawHash: getExactContentHash(before) } },
           }] })
-          original = { toolCallId, text, sha256: createHash('sha256').update(text).digest('hex') }
+          // The archive keeps the NATIVE original (raw cap.v4 tokens); the
+          // provider wire copy above has its capabilities projected to `read:`
+          // references, so identity comes from the native tool_result event,
+          // serialized exactly as the archive does (archiveToolText).
+          const nativeText = nativeToolText(result('read_files'))
+          original = { toolCallId, text: nativeText, sha256: createHash('sha256').update(nativeText).digest('hex') }
           return { tool: 'read_files', input: { paths: [pressureFile] } }
         }
         case 4: {

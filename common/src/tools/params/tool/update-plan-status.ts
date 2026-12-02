@@ -170,25 +170,12 @@ const inputSchema = z
         'Provide at least one `updates` entry, an `append` entry, a `sessionStatus`, a `currentTask`, a `checkpoint`, or `requestCommittedSurfaceReview: true`.',
     },
   )
+// update_plan_status is a mutation tool, so its field descriptions reach the
+// provider schema; this text keeps only the cross-field rules and paths.
 const description = `
-Use this tool to record durable progress in a plan session without rewriting the whole artifact.
+Record durable progress in a plan session without rewriting the whole artifact. Provide at least one of: \`updates\`, \`append\`, \`sessionStatus\`, \`currentTask\`, \`checkpoint\`, or \`requestCommittedSurfaceReview: true\`.
 
-Allowed paths (strict):
-- \`.agents/sessions/<slug>/PLAN.md\` (P0.18–19; tri-state task toggles and current-task pointer only)
-- \`.agents/sessions/<slug>/STATUS.md\`
-- \`.agents/sessions/<slug>/LESSONS.md\`
-
-Absolute paths and any \`..\` segment are rejected. The tool will not create the session directory itself; use \`create_plan\` to bootstrap a new session, then use \`update_plan_status\` for incremental edits.
-
-Two operations, both optional but at least one required:
-- \`updates\`: Each entry finds the first checklist line whose text contains \`task\` (case-insensitive) and rewrites just that line, preserving any leading indentation and trailing prose. \`completed\` toggles the checkbox (binary); \`status\` accepts the tri-state value (\`pending\` / \`in_progress\` / \`done\` / \`cancelled\` / \`blocked\`) and overrides \`completed\`. \`note\` appends \` (<note>)\` after the line's main text.
-- \`append\`: When no targeted line matches (or for free-form lessons), the entry is written at the end of the file under \`## <heading> — <ISO timestamp>\` so it is clearly delimited and easy to scan.
-
-Session-level controls (also optional):
-- \`sessionStatus\`: When provided, \`.agents/sessions/<slug>/STATE.json\` is created or updated with the new lifecycle status (draft / ready / active / executing / validating / reviewing / blocked / paused / completed / archived). Useful for marking a plan finished without editing individual checklist lines.
-- \`currentTask\`: When provided, the \`<!-- current-task: <task> -->\` annotation in PLAN.md is rewritten. Empty string clears the pointer. The executor reads this annotation to know what to work on next.
-- \`checkpoint\`: Optional validation/review evidence bound to a stable task ID. Provide \`taskId\`, \`phase\` (\`validation\` or \`review\`), \`passed\`, an optional \`summary\`, and \`receiptIds\`. Completing a PLAN task requires a passed validation checkpoint with receiptIds.
-- \`requestCommittedSurfaceReview\`: Set to \`true\` to request a committed-surface specialist review of the claimed current task's runtime-observed files once the worktree is fully committed and clean. Requires a claimed current task. The gate derives a bounded fileset from the task's files, routes reviewer-family specialists over the committed bytes, and mints a durable plan-task gate receipt the next time the gate runs; the request is consumed on that first attempt.
+Allowed paths (strict): \`.agents/sessions/<slug>/PLAN.md\` (P0.18–19; task status toggles and the current-task pointer only), \`.agents/sessions/<slug>/STATUS.md\`, \`.agents/sessions/<slug>/LESSONS.md\`. Absolute paths and \`..\` segments are rejected. This tool does not create the session directory: bootstrap with \`create_plan\`, then use this tool for incremental edits.
 
 This tool preserves user prose: it never rewrites unmatched lines, never reorders content, and only appends when explicitly requested.
 

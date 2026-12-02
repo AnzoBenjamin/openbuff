@@ -20,6 +20,7 @@ import {
   getSecurityReviewerFinalizationVerdict,
   isLightweightReceiptEligible,
   isParentOwnedOrOutOfScopeRequirement,
+  isAllTestCoverageBlockerSet,
   isTestCoverageReviewerFinding,
   isTransientReviewerCrash,
   planGateReviewWaves,
@@ -3340,6 +3341,62 @@ describe('gate-reviewer helpers', () => {
         'Preamble. {"verdict":"MAYBE","findings":[],"coverage":"covered"}',
       ),
     ).toBe('')
+  })
+
+  test('a failed tests/coverage dimension counts as a coverage finding', () => {
+    expect(
+      isTestCoverageReviewerFinding('BLOCKING: tests review dimension failed'),
+    ).toBe(true)
+    expect(
+      isTestCoverageReviewerFinding('BLOCKING: coverage review dimension failed'),
+    ).toBe(true)
+    expect(
+      isTestCoverageReviewerFinding('BLOCKING: correctness review dimension failed'),
+    ).toBe(false)
+  })
+
+  test('isAllTestCoverageBlockerSet ignores the empty-findings placeholder', () => {
+    // Observed in buffbench: a BLOCKING verdict with empty findings plus the
+    // coverage and tests-dimension hard rules was routed to repair-editor,
+    // whose write scope cannot admit the missing test file.
+    expect(
+      isAllTestCoverageBlockerSet([
+        'BLOCKING: [code-reviewer:sdk/src/run-state.ts:untested] New behavior has no test coverage anywhere in the repo',
+        'BLOCKING: test coverage missing for changed behavior (add a case to the relevant *.test.ts)',
+        'BLOCKING: tests review dimension failed',
+        'BLOCKING: (no findings provided)',
+      ]),
+    ).toBe(true)
+    expect(isAllTestCoverageBlockerSet(['BLOCKING: (no findings provided)'])).toBe(
+      false,
+    )
+    expect(isAllTestCoverageBlockerSet([])).toBe(false)
+    expect(
+      isAllTestCoverageBlockerSet([
+        'BLOCKING: tests review dimension failed',
+        'BLOCKING: fix the null dereference in parse()',
+      ]),
+    ).toBe(false)
+  })
+
+  test('missing-test phrasings without the word coverage still route to test-writer', () => {
+    // Observed in the repeat run: this exact set went to repair-editor, which
+    // was scope-denied creating the test file the finding asked for.
+    expect(
+      isAllTestCoverageBlockerSet([
+        'BLOCKING: [code-reviewer:scripts/generate-tool-definitions.ts:missing-drift-test] No test covers the new generator or the generated file: compileToolDefinitions() output is not asserted against the committed template.',
+        'BLOCKING: test coverage missing for changed behavior (add a case to the relevant *.test.ts)',
+        'BLOCKING: tests review dimension failed',
+        'BLOCKING: requirement missing: Changed behavior has test coverage (generator output / generated-file sync)',
+        'BLOCKING: (no findings provided)',
+      ]),
+    ).toBe(true)
+    expect(isTestCoverageReviewerFinding('The new branch is untested.')).toBe(true)
+    expect(isTestCoverageReviewerFinding('No unit test exercises the retry path')).toBe(true)
+    // Not coverage: a missing test-only dependency, or a defect that merely
+    // mentions tests.
+    expect(isTestCoverageReviewerFinding('missing test-only dependency in package.json')).toBe(false)
+    expect(isTestCoverageReviewerFinding('parse() crashes on empty input; tests pass by accident')).toBe(false)
   })
 
   test('isTestCoverageReviewerFinding keys on the test-coverage bigram or coverage plus a .test.* token', () => {

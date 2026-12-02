@@ -7,6 +7,7 @@ import {
 import { convertJsonSchemaToZod } from 'zod-from-json-schema'
 import z from 'zod/v4'
 import { hasDecisionRationale } from '@codebuff/common/util/decision-rationale'
+import { stripSafeIntegerBounds } from '@codebuff/common/tools/provider-schema'
 import { compactToolInputSchemaForProvider, getToolSet } from '../tools/prompts'
 
 describe('provider tool input contracts', () => {
@@ -39,10 +40,27 @@ describe('provider tool input contracts', () => {
           .map(([key, entry]) => [key, clean(entry)]),
       )
     }
+    // spawn_agents is the one deliberate divergence: providers see a
+    // projection whose `handoff` and `params` are open objects (the handoff
+    // shape is documented in the tool description, per-agent params in the
+    // spawnable-agent catalog), while the generated artifact keeps the strict
+    // canonical schema that programmatic spawns and runtime validation use.
+    const openObject = {
+      type: 'object',
+      propertyNames: { type: 'string' },
+      additionalProperties: {},
+    }
     for (const [name, artifact] of Object.entries(artifacts)) {
       const schema = (tools[name].inputSchema as { jsonSchema: unknown })
         .jsonSchema
-      expect(clean(schema), name).toEqual(clean(artifact))
+      let expected = clean(artifact) as Record<string, any>
+      if (name === 'spawn_agents') {
+        expected = structuredClone(expected)
+        const entry = expected.properties.agents.items.properties
+        entry.handoff = openObject
+        entry.params = openObject
+      }
+      expect(clean(schema), name).toEqual(expected)
     }
   })
   it('advertises non-empty read_files selectors with directly usable examples', async () => {
@@ -148,6 +166,9 @@ describe('provider tool input contracts', () => {
           io: 'input',
           target: 'draft-7',
         })
+        // ±Number.MAX_SAFE_INTEGER bounds from zod's .int() are deliberately
+        // not published (they constrain nothing); every real bound must be.
+        stripSafeIntegerBounds(original)
       } catch {
         skipped.push(name)
         continue

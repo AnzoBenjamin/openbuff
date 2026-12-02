@@ -130,6 +130,66 @@ describe('commander agent', () => {
   })
 
   describe('handleSteps', () => {
+    const refusal = (cause: string, reason = 'stale-authority') => ({
+      agentState: createMockAgentState(),
+      toolResult: [{
+        type: 'json' as const,
+        value: {
+          command: 'bun test',
+          errorMessage: cause,
+          executionRefusal: { ok: false, reason, cause },
+          executionStatus: { version: 1, kind: 'refused' },
+        },
+      }],
+      stepsComplete: true,
+    })
+    const start = () => {
+      const generator = commander.handleSteps!({
+        agentState: createMockAgentState(),
+        logger,
+        params: { command: 'bun test' },
+      })
+      return { generator, first: generator.next().value }
+    }
+
+    test('retries once when the launch was refused for a stale workspace basis', () => {
+      // Observed in buffbench: two parallel bashers started at revision 1; the
+      // first one's run advanced the workspace, so the second was refused at
+      // launch and never ran.
+      const { generator, first } = start()
+      expect(first).toMatchObject({ toolName: 'run_terminal_command' })
+      const retry = generator.next(
+        refusal('Action basis changed: expected workspace.v1.1.a (revision 1), actual workspace.v1.2.b (revision 2); attempted workspace.v1.1.a (revision 1).'),
+      ).value
+      expect(retry).toEqual(first)
+      const report = generator.next({
+        agentState: createMockAgentState(),
+        toolResult: [{ type: 'json' as const, value: { stdout: 'ok' } }],
+        stepsComplete: true,
+      }).value as { toolName: string; input: { data: { stdout: string } } }
+      expect(report.toolName).toBe('set_output')
+      expect(report.input.data.stdout).toBe('ok')
+    })
+
+    test('does not retry other refusals, or a second basis refusal', () => {
+      for (const [cause, reason] of [
+        ['Request lease is released or stale', 'stale-authority'],
+        ['Permission denied', 'denied'],
+      ]) {
+        const { generator } = start()
+        const next = generator.next(refusal(cause, reason)).value as { toolName: string }
+        expect(next.toolName).toBe('set_output')
+      }
+      const { generator } = start()
+      generator.next(refusal('Action basis changed: again'))
+      const reported = generator.next(refusal('Action basis changed: again')).value as {
+        toolName: string
+        input: { data: { executionStatus: { kind: string } } }
+      }
+      expect(reported.toolName).toBe('set_output')
+      expect(reported.input.data.executionStatus.kind).toBe('refused')
+    })
+
     test('returns error when no command provided', () => {
       const mockAgentState = createMockAgentState()
       const mockLogger = {

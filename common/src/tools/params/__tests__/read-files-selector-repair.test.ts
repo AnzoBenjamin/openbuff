@@ -238,4 +238,49 @@ describe('read_files selector shape repair', () => {
       occurrence_zero_index: 1,
     })
   })
+
+  it('moves a symbol entry that carries a names array into symbols', () => {
+    // Observed in buffbench: the singular key with the batch entry shape.
+    const parsed = parse({
+      symbol: [
+        { path: 'common/src/types/session-state.ts', names: ['getInitialSessionState'] },
+        { path: 'b.ts', name: 'keep', occurrence: 2 },
+      ],
+    })
+
+    expect(parsed.success).toBe(true)
+    if (parsed.success) {
+      expect(parsed.data.symbol).toEqual([
+        { path: 'b.ts', name: 'keep', occurrence: 2 },
+      ])
+      expect(parsed.data.symbols).toEqual([
+        { path: 'common/src/types/session-state.ts', names: ['getInitialSessionState'] },
+      ])
+    }
+    expect(getReadFilesSelectorRepairStats().byKind).toEqual({
+      symbol_with_names: 1,
+    })
+  })
+
+  it('turns a symbols entry with a singular name into a one-name batch', () => {
+    const parsed = parse({ symbols: { path: 'a.ts', name: 'foo' } })
+
+    expect(parsed.success).toBe(true)
+    if (parsed.success) {
+      expect(parsed.data.symbol).toBeUndefined()
+      expect(parsed.data.symbols).toEqual([{ path: 'a.ts', names: ['foo'] }])
+    }
+    expect(getReadFilesSelectorRepairStats().byKind).toEqual({
+      symbols_with_name: 1,
+    })
+  })
+
+  it('leaves ambiguous symbol shapes for validation to reject', () => {
+    // occurrence only applies to singular symbol, so this is not a batch.
+    expect(
+      parse({ symbol: [{ path: 'a.ts', names: ['x', 'y'], occurrence: 2 }] })
+        .success,
+    ).toBe(false)
+    expect(getReadFilesSelectorRepairStats().total).toBe(0)
+  })
 })

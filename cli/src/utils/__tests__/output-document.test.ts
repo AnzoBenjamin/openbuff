@@ -97,7 +97,8 @@ test('catalog includes collapsed nested and offscreen retained output without ex
   ])
   expect(entries).toHaveLength(2)
   expect(new Set(entries.map(({ id }) => id)).size).toBe(2)
-  expect(entries.some(({ title }) => title === 'Reviewer')).toBe(true)
+  // Agent entries are titled `<agent name> · captured output` (output-catalog.ts).
+  expect(entries.some(({ title }) => title === 'Reviewer · captured output')).toBe(true)
   expect(entries.find(({ toolCallId }) => toolCallId === 't1')?.read().text).toContain('historical data')
 })
 

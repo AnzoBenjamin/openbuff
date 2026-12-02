@@ -441,3 +441,54 @@ describe('provider ↔ runtime edit-schema delta contract (M2-T3)', () => {
     )
   })
 })
+
+describe('editTransactionParams inputSchema — flat str_replace lift', () => {
+  // Observed in buffbench (glm-5.3-flash): the replacement was written flat
+  // on the edit, failing with "Missing required: edits[0].replacements".
+  it('lifts a flat oldString/newString pair into replacements', () => {
+    const parsed = editTransactionParams.inputSchema.safeParse({
+      edits: [
+        {
+          id: 'sdk-tsconfig-bun-types',
+          path: 'sdk/tsconfig.json',
+          type: 'str_replace',
+          oldString: '"types": ["node"]',
+          newString: '"types": ["bun", "node"]',
+          allowMultiple: false,
+        },
+        { path: 'b.ts', oldString: 'a', newString: 'b' },
+      ],
+    })
+    expect(parsed.success).toBe(true)
+    if (!parsed.success) return
+    expect(parsed.data.edits[0]).toMatchObject({
+      id: 'sdk-tsconfig-bun-types',
+      path: 'sdk/tsconfig.json',
+      type: 'str_replace',
+      replacements: [{ oldString: '"types": ["node"]', newString: '"types": ["bun", "node"]', allowMultiple: false }],
+    })
+    expect(parsed.data.edits[1]).toMatchObject({ type: 'str_replace', replacements: [{ oldString: 'a', newString: 'b' }] })
+  })
+
+  it('does not lift when the shape names another edit type or already has replacements', () => {
+    expect(
+      editTransactionParams.inputSchema.safeParse({
+        edits: [{ path: 'a.ts', type: 'replace_range', oldString: 'a', newString: 'b' }],
+      }).success,
+    ).toBe(false)
+    expect(
+      editTransactionParams.inputSchema.safeParse({
+        edits: [{ path: 'a.ts', oldString: 'a', newString: 'b', content: 'x' }],
+      }).success,
+    ).toBe(false)
+    // Explicit replacements win; the stray flat pair is not merged in.
+    const explicit = editTransactionParams.inputSchema.safeParse({
+      edits: [{ path: 'a.ts', type: 'str_replace', oldString: 'x', newString: 'y', replacements: [{ oldString: 'a', newString: 'b' }] }],
+    })
+    expect(explicit.success).toBe(true)
+    if (explicit.success) {
+      expect(explicit.data.edits[0]).toMatchObject({ replacements: [{ oldString: 'a', newString: 'b' }] })
+      expect((explicit.data.edits[0] as { replacements: unknown[] }).replacements).toHaveLength(1)
+    }
+  })
+})

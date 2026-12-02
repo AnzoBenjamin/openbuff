@@ -72,6 +72,11 @@ describe('gate-reviewer helpers — inline copies match canonical exports', () =
       'TEST COVERAGE missing',
       'BLOCKING: coverage gap: add a case to src/foo.test.ts for the new behavior',
       'coverage missing; extend widget.test.tsx',
+      'BLOCKING: tests review dimension failed',
+      'BLOCKING: correctness review dimension failed',
+      'BLOCKING: [code-reviewer:a.ts:missing-drift-test] No test covers the generator',
+      'missing test-only dependency',
+      'the retry branch is untested',
       // generic test/coverage mentions that keep the repair-editor path (false)
       'BLOCKING: add tests for the parser',
       'BLOCKING: this path is not tested',

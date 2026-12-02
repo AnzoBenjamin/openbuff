@@ -21,6 +21,12 @@ import {
   computeCacheUsageMetrics,
   evaluateCacheRecall,
 } from './cache-recall-eval'
+import {
+  annotateBaselineFailures,
+  diffPorcelainStatus,
+  getBaselineFinalCheckOutputs,
+  parsePorcelainStatus,
+} from './baseline-final-checks'
 import { computeRetrievalFlowMetrics } from './retrieval-flow-metrics'
 import { ClaudeRunner } from './runners/claude'
 import { CodebuffRunner } from './runners/codebuff'
@@ -95,6 +101,7 @@ async function runAgentOnCommitWithEnv({
   artifactSink,
   execution,
   executionScope = 'trusted_task',
+  baselineFinalChecks = true,
 }: {
   client: OpenbuffClient
   agentId: string
@@ -110,6 +117,12 @@ async function runAgentOnCommitWithEnv({
   artifactSink?: EvaluationArtifactSink
   executionScope?: EvaluationExecutionScope
   execution?: ExecutionAdapterContext
+  /**
+   * Run the final checks once on the untouched parent commit and stop
+   * already-failing checks from clamping (see baseline-final-checks.ts).
+   * Disable for evals whose checks are meant to fail before the change.
+   */
+  baselineFinalChecks?: boolean
 }): Promise<{
   diff: string
   contextFiles: Record<string, string>
@@ -162,6 +175,37 @@ async function runAgentOnCommitWithEnv({
             execution,
           },
           async (repoDir) => {
+            const resolvedFinalCheckCommands =
+              commit.finalCheckCommands ?? finalCheckCommands
+            const baselineCheckOutputs =
+              baselineFinalChecks &&
+              resolvedFinalCheckCommands &&
+              resolvedFinalCheckCommands.length > 0
+                ? await getBaselineFinalCheckOutputs(
+                    JSON.stringify([
+                      repoUrl,
+                      commit.parentSha,
+                      initCommand ?? null,
+                      resolvedFinalCheckCommands,
+                      env ?? {},
+                    ]),
+                    () =>
+                      runBaselineFinalChecks({
+                        commands: resolvedFinalCheckCommands,
+                        repoDir,
+                        env,
+                        signal: timeoutSignal,
+                        executionScope,
+                        execution,
+                        commitId: commit.id,
+                      }),
+                    (error) =>
+                      console.warn(
+                        `[${commit.id}] Baseline final checks unavailable; failures will clamp as before: ${error instanceof Error ? error.message : String(error)}`,
+                      ),
+                  )
+                : undefined
+
             // Select the appropriate runner
             let runner: Runner
             if (externalAgentType === 'claude') {
@@ -235,8 +279,6 @@ async function runAgentOnCommitWithEnv({
             )
 
             // Run final check commands if specified
-            const resolvedFinalCheckCommands =
-              commit.finalCheckCommands ?? finalCheckCommands
             if (
               resolvedFinalCheckCommands &&
               resolvedFinalCheckCommands.length > 0
@@ -244,12 +286,15 @@ async function runAgentOnCommitWithEnv({
               console.log(
                 `[${commit.id}] Running ${resolvedFinalCheckCommands.length} final check commands...`,
               )
-              finalCheckOutputs = await runFinalCheckCommands(
-                resolvedFinalCheckCommands,
-                repoDir,
-                env,
-                timeoutSignal,
-                { executionScope, execution },
+              finalCheckOutputs = annotateBaselineFailures(
+                await runFinalCheckCommands(
+                  resolvedFinalCheckCommands,
+                  repoDir,
+                  env,
+                  timeoutSignal,
+                  { executionScope, execution },
+                ),
+                baselineCheckOutputs,
               )
             }
 
@@ -343,6 +388,70 @@ export async function readContextFiles(
     })
   }
   return result
+}
+
+async function readPorcelainStatus(
+  repoDir: string,
+  env: Record<string, string> | undefined,
+  signal: AbortSignal | undefined,
+  execution: ExecutionAdapterContext | undefined,
+) {
+  const { stdout } = await captureCommand(
+    'git',
+    ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+    { cwd: repoDir, env, signal, execution, branchId: 'supplemental.evaluator.baseline-status' },
+  )
+  return parsePorcelainStatus(stdout)
+}
+
+/**
+ * Run the final checks on the untouched parent checkout, then put the
+ * checkout back exactly as it was so check by-products (build output,
+ * caches, snapshots) never reach the agent or its diff. Throws when the
+ * checkout cannot be restored: an agent must not start on a polluted tree.
+ */
+export async function runBaselineFinalChecks(params: {
+  commands: readonly FinalCheckCommand[]
+  repoDir: string
+  env?: Record<string, string>
+  signal?: AbortSignal
+  executionScope: EvaluationExecutionScope
+  execution?: ExecutionAdapterContext
+  commitId: string
+}): Promise<FinalCheckOutput[]> {
+  const { repoDir, env, signal, execution } = params
+  console.log(
+    `[${params.commitId}] Running ${params.commands.length} baseline final check commands on the parent commit...`,
+  )
+  const before = await readPorcelainStatus(repoDir, env, signal, execution)
+  const outputs = await runFinalCheckCommands(params.commands, repoDir, env, signal, {
+    executionScope: params.executionScope,
+    execution,
+  })
+  const { untracked, tracked } = diffPorcelainStatus(
+    before,
+    await readPorcelainStatus(repoDir, env, signal, execution),
+  )
+  const git = (args: string[]) =>
+    captureCommand('git', args, {
+      cwd: repoDir, env, signal, execution, branchId: 'supplemental.evaluator.baseline-restore',
+    })
+  if (untracked.length > 0) await git(['clean', '-f', '-q', '--', ...untracked])
+  if (tracked.length > 0) await git(['checkout', '--', ...tracked])
+  const leftover = diffPorcelainStatus(
+    before,
+    await readPorcelainStatus(repoDir, env, signal, execution),
+  )
+  if (leftover.untracked.length > 0 || leftover.tracked.length > 0)
+    throw new Error(
+      `Baseline final checks left changes that could not be restored: ${[...leftover.untracked, ...leftover.tracked].slice(0, 10).join(', ')}`,
+    )
+  const failed = outputs.filter((output) => output.exitCode !== 0).map((output) => output.command)
+  if (failed.length > 0)
+    console.log(
+      `[${params.commitId}] Baseline: already failing on the parent commit (will not clamp): ${failed.join(', ')}`,
+    )
+  return outputs
 }
 
 export function cacheRecallEvalToFinalCheckOutput(
