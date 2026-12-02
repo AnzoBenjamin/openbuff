@@ -1278,6 +1278,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         specialistRepairRoundCount: 0,
         specialistNoVerdictCounts: {},
         reviewReceipts: [],
+        repairAttempts: [],
         auxGatesLastPendingFiles: [],
       }
       activeWorkState.touchedFiles ??= []
@@ -1357,6 +1358,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // empty wave ledger.
       activeWorkState.specialistWaveCreditMarkers ??= {}
       activeWorkState.reviewReceipts ??= []
+      if (!Array.isArray(activeWorkState.repairAttempts)) {
+        activeWorkState.repairAttempts = []
+      }
       activeWorkState.auxGatesLastPendingFiles ??= []
       // Gate-issued per-task plan validation receipts, published ONLY when the
       // validation/reviewer gate actually runs. The PRESENCE of this key is
@@ -3153,6 +3157,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 'Perform the required snapshot-bound security review.',
                 `Pending changed files: ${securitySpawnFiles.join(', ')}`,
                 `Snapshot fingerprint: ${securitySpawnFingerprint}`,
+                ...buildReviewerRoundLedgerLines('security-reviewer', {
+                  scopeFiles: securitySpawnFiles,
+                  currentFingerprint: securitySpawnFingerprint,
+                }),
                 'Return only the declared structured output.',
               ].join('\n'),
               params: {
@@ -3290,6 +3298,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               },
               includeToolCall: false,
             } as any
+            const securityRepairSessionId = `security-review-repair-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
             const securityRepairResult = yield {
               toolName: 'spawn_agents',
               input: {
@@ -3298,7 +3307,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     agent_type: 'repair-editor',
                     handoff: {
                       schemaVersion: 1,
-                      taskId: `security-review-repair-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                      taskId: securityRepairSessionId,
                       role: 'repair-editor',
                       objective:
                         'Resolve every open security-review finding without unrelated changes.',
@@ -3423,7 +3432,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 )
                 .map((finding) => finding.id),
             )
-            const securityRepairHasProgress = recordWriterMutations(securityRepairReceipt, { fromRepair: true }).length > 0
+            const securityRepairedFiles = recordWriterMutations(securityRepairReceipt, { fromRepair: true })
+            recordReviewerRepairAttempt({
+              reviewer: 'security-reviewer',
+              agentType: 'repair-editor',
+              sessionId: securityRepairSessionId,
+              receipt: securityRepairReceipt,
+              confirmedChangedFiles: securityRepairedFiles,
+            })
+            const securityRepairHasProgress = securityRepairedFiles.length > 0
             // M1-T4c (fail closed): byte progress alone must not satisfy the
             // gate — the receipt must report at least one open finding id
             // (same intersection rule as the reviewer repair path).
@@ -4125,6 +4142,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           currentFingerprint:
                             specialistScopedFingerprints.get(agentType) ??
                             specialistCreditFingerprint,
+                          repairRound: Number(
+                            activeWorkState.specialistRepairRoundCount ?? 0,
+                          ),
                         }),
                       ],
                     }),
@@ -4273,6 +4293,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           userPrompt: reviewRequirements,
                           extraLines: [
                             ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
+                            ...buildReviewerRoundLedgerLines(agentType, {
+                              scopeFiles: specialistScopedFileSets.get(agentType) ?? [],
+                              currentFingerprint:
+                                retryScopedFingerprints.get(agentType) ??
+                                specialistCreditFingerprint,
+                              repairRound: Number(
+                                activeWorkState.specialistRepairRoundCount ?? 0,
+                              ),
+                            }),
                             ...(retryDiagnostics.get(agentType) ?? []).slice(0, 12).map(issue => `Prior attempt: ${issue}`),
                             ...specialistBundleEvidence(retryBundle, specialistScopedFileSets.get(agentType) ?? []),
                             'Correct the structured output directly; do not request source edits for this protocol error.',
@@ -4739,9 +4768,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         finding.reviewer as string,
                       ),
                     )
-                    activeWorkState.repairSessionId =
+                    const specialistRepairSessionId =
                       activeWorkState.repairSessionId ??
                       `specialist-review-repair-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+                    activeWorkState.repairSessionId = specialistRepairSessionId
                     const specialistRepairResult = yield {
                       toolName: 'spawn_agents',
                       input: {
@@ -4750,7 +4780,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             agent_type: 'repair-editor',
                             handoff: {
                               schemaVersion: 1,
-                              taskId: activeWorkState.repairSessionId,
+                              taskId: specialistRepairSessionId,
                               role: 'repair-editor',
                               objective: `Resolve every open ${batchBlockingReviewers.join(', ')} finding without unrelated changes.`,
                               requirements: specialistOpenFindings.map(
@@ -4881,7 +4911,18 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     const specialistOpenFindingIds = new Set(
                       specialistOpenFindings.map((finding) => finding.id),
                     )
-                    const specialistRepairHasProgress = recordWriterMutations(specialistRepairReceipt, { fromRepair: true }).length > 0
+                    const specialistRepairedFiles = recordWriterMutations(specialistRepairReceipt, { fromRepair: true })
+                    for (const repairReviewer of batchBlockingReviewers) {
+                      recordReviewerRepairAttempt({
+                        reviewer: repairReviewer,
+                        agentType: 'repair-editor',
+                        sessionId: specialistRepairSessionId,
+                        receipt: specialistRepairReceipt,
+                        confirmedChangedFiles: specialistRepairedFiles,
+                        round: specialistRepairRound,
+                      })
+                    }
+                    const specialistRepairHasProgress = specialistRepairedFiles.length > 0
                     // M1-T4c (fail closed): byte progress alone must not
                     // satisfy the gate — the receipt must report at least one
                     // open finding id (same intersection rule as the reviewer
@@ -5735,6 +5776,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           activeWorkState.nextRequiredAction = ''
           activeWorkState.currentPhase = 'final_response_allowed'
           activeWorkState.lastReviewerGateSkipReason = ''
+          activeWorkState.repairAttempts = []
           activeWorkState.lastValidationSummary = conversationValidationSummary
           creditGatePassedFiles(gateScopeFiles)
           activeWorkState.gatePassedFiles = Array.from(gatePassedFiles)
@@ -5806,6 +5848,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           activeWorkState.lastReviewerGateSkipReason = ''
           activeWorkState.repairRoundCount = 0
           activeWorkState.repairSessionId = undefined
+          activeWorkState.repairAttempts = []
           activeWorkState.repairEscalationDone = undefined
           activeWorkState.lastValidationSummary = durableValidationSummary
           pendingGateFiles.clear()
@@ -6610,6 +6653,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       {
                         scopeFiles: reviewableGateScopeFiles,
                         currentFingerprint: reviewSnapshotFingerprint,
+                        repairRound: Number(
+                          activeWorkState.reviewerRepairRoundCount ?? 0,
+                        ),
                       },
                     ),
                     'Read large files via read_files windows (bounded block reads), paging through the whole file. Read every pending path with native read_files and cover all bytes. For a deletion, attempt one read of that exact path. A quoted hash, outline, or name does not substitute for the native read.',
@@ -6662,6 +6708,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         {
                           scopeFiles: reviewableGateScopeFiles,
                           currentFingerprint: reviewSnapshotFingerprint,
+                          repairRound: Number(
+                            activeWorkState.reviewerRepairRoundCount ?? 0,
+                          ),
                         },
                       ),
                       '',
@@ -7280,6 +7329,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             const reviewerRepairToolResult = (reviewerRepairResult as any)?.toolResult ?? reviewerRepairResult
             const reviewerRepairReceipt = extractAgentReceipt(reviewerRepairToolResult)
             const repairedFiles = recordWriterMutations(reviewerRepairReceipt, { fromRepair: true })
+            recordReviewerRepairAttempt({
+              reviewer: requiredReviewerAgentType,
+              agentType: allCoverageFindings ? 'test-writer' : 'repair-editor',
+              sessionId: reviewerRepairSessionId,
+              receipt: reviewerRepairReceipt,
+              confirmedChangedFiles: repairedFiles,
+              round: Number(activeWorkState.reviewerRepairRoundCount ?? 0),
+            })
             const coverageWriterProgress = allCoverageFindings &&
               reviewerRepairReceipt?.status === 'completed' &&
               extractWriterOutcome(reviewerRepairToolResult)?.completionKind === 'changed' && repairedFiles.length > 0
@@ -7960,6 +8017,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             activeWorkState.lastReviewerGateSkipReason = ''
             activeWorkState.repairRoundCount = 0
             activeWorkState.repairSessionId = undefined
+            activeWorkState.repairAttempts = []
             activeWorkState.repairEscalationDone = undefined
             activeWorkState.validationInfrastructureBypassFingerprint =
               undefined
@@ -8378,121 +8436,207 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         markActiveWorkStateChanged()
       }
 
-      // T1.2(c) re-review ledger for the reviewer spawn packet. The reviewer is
-      // stateless across repair rounds, so without this it re-derives every
-      // finding from scratch instead of verifying the ones a repair round
-      // already reported as addressed. The repair-round header/findings block
-      // is emitted only when reviewerRepairRoundCount > 0, and the function
-      // reads ONLY already-persisted state (openReviewerFindings /
-      // reviewReceipts / reviewerRepairRoundCount) — no new gate state.
-      //
-      // Findings are filtered to the spawned reviewer's own family:
-      // openReviewerFindings can hold security-reviewer and specialist records,
-      // and asking the code-reviewer to verify those would take it outside its
-      // scope. `finding.text` is rendered VERBATIM (keeping the
-      // NON_BLOCKING:/BLOCKING: prefix and any `[id] ` segment) because that is
-      // exactly the string the condone matcher compares a re-raise against.
-      //
-      // Phase 4 already-attested ledger: options.scopeFiles bounds the block
-      // to the spawn's review scope (the reviewable gate-scope files for the
-      // final reviewer, the scoped spawn subset for specialists). LOOKS_GOOD
-      // receipts from the SAME reviewer family whose reviewedFiles intersect
-      // that scope are summarized in a handful of bounded lines: files whose
-      // receipt fingerprint still equals options.currentFingerprint are
-      // attested with unchanged bytes; the rest were attested in a prior round
-      // and their bytes may have changed. The reviewer is told to focus review
-      // depth on unattested/drifted files while still reporting any issue
-      // found anywhere. Scope and fingerprint arrive as explicit options (not
-      // closure reads) so the function stays callable from the specialist
-      // block before the reviewer-block `let` bindings initialize. Inline
+      // Re-review ledger for a fresh reviewer execution. Active findings are
+      // rendered COMPLETE and VERBATIM because their original text/stable IDs
+      // are convergence obligations. Repair attempts and prior receipts are
+      // bounded, explicitly non-authoritative context: repair claims never
+      // clear findings, requested validation is not executed evidence, and
+      // receipt gateIds (not reviewer-reported fingerprints) identify exact
+      // gate snapshots. Scope/round arrive as explicit options so this helper
+      // stays callable before later gate-block bindings initialize. Inline
       // because handleSteps is serialized via .toString() + new Function(...),
       // so it must not reference module-scope imports.
       function buildReviewerRoundLedgerLines(
         reviewer: string,
-        options?: { scopeFiles?: string[]; currentFingerprint?: string },
+        options?: {
+          scopeFiles?: string[]
+          currentFingerprint?: string
+          repairRound?: number
+        },
       ): string[] {
         const lines: string[] = []
-        const repairRound = Number(
-          activeWorkState.reviewerRepairRoundCount ?? 0,
+        const repairRound = Number(options?.repairRound ?? 0)
+        const ownFindings = (activeWorkState.openReviewerFindings ?? []).filter(
+          (finding) =>
+            finding.status === 'open' &&
+            reviewerFamilyFromFinding(finding) === reviewer,
+        )
+        const familyAttempts = (activeWorkState.repairAttempts ?? []).filter(
+          (attempt) => attempt.reviewer === reviewer,
         )
         if (repairRound > 0) {
           lines.push(`Repair round: ${repairRound}. This is a re-review.`)
-          const ownFindings = (
-            activeWorkState.openReviewerFindings ?? []
-          ).filter((finding) => finding.reviewer === reviewer)
-          if (ownFindings.length > 0) {
-            lines.push(
-              'Findings raised earlier and reported addressed are listed below. Verify each is genuinely fixed and cite the line that fixes it. If a fix is wrong or incomplete, re-raise the finding with its ORIGINAL text repeated VERBATIM and put your reason on a separate line: the gate matches re-raises by exact text (and by stable finding id when you supplied one), so a reworded re-raise is treated as a brand-new finding and the repair loop cannot converge.',
-            )
-            const shown = ownFindings.slice(0, 12)
-            for (const finding of shown) {
-              lines.push(`  - ${finding.text}`)
-            }
-            if (ownFindings.length > shown.length) {
-              lines.push(
-                `  - (+${ownFindings.length - shown.length} more earlier findings omitted)`,
-              )
-            }
+        } else if (ownFindings.length > 0 || familyAttempts.length > 0) {
+          lines.push(
+            'Repair re-review. This reviewer execution is fresh; verify the repair independently against current bytes.',
+          )
+        }
+        if (ownFindings.length > 0) {
+          lines.push(
+            'Findings raised earlier are listed below. Repair receipts are claims, not clearance: independently verify each finding against exact current file reads. If a finding is genuinely fixed, omit it. If a fix is wrong or incomplete, re-raise the finding with its ORIGINAL text repeated VERBATIM and put your reason on a separate line: the gate matches re-raises by exact text (and by stable finding id when you supplied one), so a reworded re-raise is treated as a brand-new finding and the repair loop cannot converge. You may also raise any new issue you independently find.',
+          )
+          // Active findings are convergence obligations, not historical
+          // transcript. Never silently drop one from a fresh reviewer's
+          // packet; every open finding must remain available for verification
+          // or an identity-preserving re-raise.
+          for (const finding of ownFindings) {
+            lines.push(`  - ${finding.text}`)
           }
         }
-        // Phase 4 already-attested block. Bounded: at most 12 files per list
-        // plus one count line, so the prompt cannot grow without bound across
-        // a long plan run.
+
+        if (familyAttempts.length > 0) {
+          const formatAttemptSummary = (
+            attempt: NonNullable<Base2ActiveWorkState['repairAttempts']>[number],
+          ): string =>
+            `${attempt.agentType}${attempt.round !== undefined ? ` round ${attempt.round}` : ''}: status=${attempt.status}; addressed ${attempt.findingCount} finding(s); runtime-confirmed ${attempt.changedFileCount} changed file(s)`
+          const earlierAttempts = familyAttempts.slice(0, -1)
+          if (earlierAttempts.length > 0) {
+            lines.push(
+              `Earlier repair attempts (${earlierAttempts.length} retained; claims and mutation receipts only, not clearance):`,
+            )
+            const shownAttempts = earlierAttempts.slice(-3)
+            if (earlierAttempts.length > shownAttempts.length) {
+              lines.push(
+                `  - (${earlierAttempts.length - shownAttempts.length} earlier attempt(s) omitted from this prompt)`,
+              )
+            }
+            for (const attempt of shownAttempts) {
+              lines.push(`  - ${formatAttemptSummary(attempt)}`)
+            }
+          }
+
+          const currentAttempt = familyAttempts[familyAttempts.length - 1]
+          lines.push(
+            'Current repair delta (newest attempt; navigational claims only, independently verify exact current bytes):',
+          )
+          lines.push(`  - ${formatAttemptSummary(currentAttempt)}`)
+          const appendDeltaList = (
+            label: string,
+            values: string[],
+            totalCount: number,
+          ): void => {
+            const shown = values.slice(0, 8)
+            const omitted = Math.max(0, totalCount - shown.length)
+            lines.push(
+              `  - ${label} (${totalCount}): ${shown.join(', ') || '(none)'}${omitted > 0 ? `; +${omitted} more retained by count only` : ''}`,
+            )
+          }
+          appendDeltaList(
+            'Addressed finding IDs',
+            currentAttempt.findingIds,
+            currentAttempt.findingCount,
+          )
+          appendDeltaList(
+            'Runtime-confirmed changed files',
+            currentAttempt.changedFiles,
+            currentAttempt.changedFileCount,
+          )
+          appendDeltaList(
+            'Requested validation (requested, NOT executed evidence)',
+            currentAttempt.requestedValidation,
+            Number(
+              currentAttempt.requestedValidationCount ??
+                currentAttempt.requestedValidation.length,
+            ),
+          )
+          if (currentAttempt.truncated) {
+            lines.push(
+              '  - This repair handoff was compacted; retained lists are examples and the totals above are the authoritative counts.',
+            )
+          }
+        }
+
+        // Prior receipts are informational history, never current gate credit.
+        // Use the gate-computed gateId for exact-snapshot identity: the
+        // reviewer-reported snapshotFingerprint is deliberately not content
+        // evidence. Receipt file arrays may be storage-compacted, so render
+        // examples/counts rather than an exhaustive-looking file partition.
         const scopeSet = new Set(
           selectReviewableGateFiles(options?.scopeFiles ?? []),
         )
         if (scopeSet.size > 0) {
+          const expectedCurrentGateId = options?.currentFingerprint
+            ? `${reviewer}:${options.currentFingerprint}`
+            : ''
           const familyReceipts = (activeWorkState.reviewReceipts ?? []).filter(
             (receipt) =>
               receipt &&
               receipt.reviewer === reviewer &&
               receipt.verdict === 'LOOKS_GOOD' &&
-              Array.isArray(receipt.reviewedFiles) &&
-              receipt.reviewedFiles.some((file) => scopeSet.has(file)),
+              ((expectedCurrentGateId.length > 0 &&
+                receipt.gateId === expectedCurrentGateId) ||
+                (Array.isArray(receipt.reviewedFiles) &&
+                  receipt.reviewedFiles.some((file) => scopeSet.has(file)))),
           )
+          const exactCurrentReceipts = familyReceipts.filter(
+            (receipt) =>
+              expectedCurrentGateId.length > 0 &&
+              receipt.gateId === expectedCurrentGateId,
+          )
+          const olderReceipts = familyReceipts.filter(
+            (receipt) => receipt.gateId !== expectedCurrentGateId,
+          )
+          const receiptFileExamples = (
+            receipts: NonNullable<Base2ActiveWorkState['reviewReceipts']>,
+          ): string[] =>
+            Array.from(
+              new Set(
+                receipts.flatMap((receipt) =>
+                  (receipt.reviewedFiles ?? []).filter((file) =>
+                    scopeSet.has(file),
+                  ),
+                ),
+              ),
+            ).slice(0, 6)
+
+          if (exactCurrentReceipts.length > 0) {
+            const reviewedFileCount = exactCurrentReceipts.reduce(
+              (maximum, receipt) =>
+                Math.max(
+                  maximum,
+                  Number(
+                    receipt.reviewedFileCount ??
+                      receipt.reviewedFiles?.length ??
+                      0,
+                  ),
+                ),
+              0,
+            )
+            lines.push(
+              `Earlier ${reviewer} LOOKS_GOOD receipt(s) were minted for this exact gate-computed snapshot; largest reported review scope: ${reviewedFileCount} file(s). They are historical context only and do not replace this fresh review.`,
+            )
+            const examples = receiptFileExamples(exactCurrentReceipts)
+            if (examples.length > 0) {
+              lines.push(
+                `  - Exact-snapshot receipt file examples (not exhaustive): ${examples.join(', ')}`,
+              )
+            }
+            if (exactCurrentReceipts.some((receipt) => receipt.receiptTruncated)) {
+              lines.push(
+                '  - Some exact-snapshot receipts were storage-compacted; their retained file lists are examples, not complete coverage ledgers.',
+              )
+            }
+          }
+          if (olderReceipts.length > 0) {
+            lines.push(
+              `Older ${reviewer} LOOKS_GOOD receipt(s) from prior/different gate snapshots: ${olderReceipts.length}. Their reviewed bytes may have changed and they do not attest the current snapshot.`,
+            )
+            const examples = receiptFileExamples(olderReceipts)
+            if (examples.length > 0) {
+              lines.push(
+                `  - Prior-receipt file examples (not exhaustive; absence here does NOT mean unattested or drifted): ${examples.join(', ')}`,
+              )
+            }
+            if (olderReceipts.some((receipt) => receipt.receiptTruncated)) {
+              lines.push(
+                '  - Some older receipts were storage-compacted; their retained file lists are examples, not complete coverage ledgers.',
+              )
+            }
+          }
           if (familyReceipts.length > 0) {
-            const unchangedFiles = new Set<string>()
-            const priorFiles = new Set<string>()
-            for (const receipt of familyReceipts) {
-              const matchesCurrentBytes =
-                typeof options?.currentFingerprint === 'string' &&
-                options.currentFingerprint === receipt.snapshotFingerprint
-              for (const file of receipt.reviewedFiles) {
-                if (!scopeSet.has(file)) continue
-                if (matchesCurrentBytes) unchangedFiles.add(file)
-                else priorFiles.add(file)
-              }
-            }
-            const unchangedList = Array.from(unchangedFiles).slice(0, 12)
-            const priorList = Array.from(priorFiles)
-              .filter((file) => !unchangedFiles.has(file))
-              .slice(0, 12)
-            if (unchangedList.length > 0 || priorList.length > 0) {
-              lines.push(
-                'Already attested LOOKS_GOOD by an earlier round of this reviewer family:',
-              )
-              if (unchangedList.length > 0) {
-                lines.push(
-                  `  - attested with unchanged bytes (fingerprint still matches): ${unchangedList.join(', ')}`,
-                )
-              }
-              if (priorList.length > 0) {
-                lines.push(
-                  `  - attested in a prior round; bytes may have changed since: ${priorList.join(', ')}`,
-                )
-              }
-              if (
-                unchangedFiles.size > unchangedList.length ||
-                priorFiles.size > priorList.length
-              ) {
-                lines.push(
-                  `  - (+${unchangedFiles.size - unchangedList.length + priorFiles.size - priorList.length} more already-attested files omitted)`,
-                )
-              }
-              lines.push(
-                'These files were already attested LOOKS_GOOD; focus your review depth on files NOT listed above (unattested or drifted). Still report any issue you find anywhere, including in the listed files.',
-              )
-            }
+            lines.push(
+              'Prioritize the current repair delta, but still inspect every pending path in the exact current snapshot. Prior receipts never reduce required coverage.',
+            )
           }
         }
         return lines
@@ -13308,6 +13452,147 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           waveCompletions,
           fingerprint,
         )
+      }
+
+      function recordReviewerRepairAttempt(options: {
+        reviewer: string
+        agentType: 'repair-editor' | 'test-writer'
+        sessionId: string
+        receipt: ReturnType<typeof extractAgentReceipt>
+        confirmedChangedFiles: string[]
+        round?: number
+      }): void {
+        const MAX_RETAINED_LIST_ITEMS = 16
+        const MAX_RETAINED_VALIDATION_ITEMS = 6
+        const MAX_RETAINED_TEXT_LENGTH = 200
+        const compactText = (value: string): { text: string; truncated: boolean } => {
+          const text = value.trim()
+          return text.length > MAX_RETAINED_TEXT_LENGTH
+            ? {
+                text: `${text.slice(0, MAX_RETAINED_TEXT_LENGTH - 3).trimEnd()}...`,
+                truncated: true,
+              }
+            : { text, truncated: false }
+        }
+        const compactList = (
+          values: string[],
+          maxItems: number,
+        ): { values: string[]; count: number; truncated: boolean } => {
+          const nonempty = values.filter((value) => value.trim().length > 0)
+          let truncated = nonempty.length !== values.length
+          const retained = nonempty.slice(0, maxItems).map((value) => {
+            const compact = compactText(value)
+            truncated ||= compact.truncated
+            return compact.text
+          })
+          return {
+            values: retained,
+            count: nonempty.length,
+            truncated: truncated || nonempty.length > retained.length,
+          }
+        }
+
+        const allOpenFindings = activeWorkState.openReviewerFindings ?? []
+        const ownOpenFindingIds = new Set(
+          allOpenFindings
+            .filter(
+              (finding) =>
+                reviewerFamilyFromFinding(finding) === options.reviewer,
+            )
+            .map((finding) => finding.id),
+        )
+        const claimedFindingIds = options.receipt?.findingsAddressed ?? []
+        const relevantFindingIds = allOpenFindings.length > 0
+          ? claimedFindingIds.filter((id) => ownOpenFindingIds.has(id))
+          : claimedFindingIds
+        const findings = compactList(
+          relevantFindingIds,
+          MAX_RETAINED_LIST_ITEMS,
+        )
+        const changedFiles = compactList(
+          normalizeGateFileList(options.confirmedChangedFiles),
+          MAX_RETAINED_LIST_ITEMS,
+        )
+        const requestedValidation = compactList(
+          options.receipt?.requestedValidation ?? [],
+          MAX_RETAINED_VALIDATION_ITEMS,
+        )
+        const sessionId = compactText(options.sessionId || 'unknown')
+        const truncated =
+          sessionId.truncated ||
+          findings.truncated ||
+          changedFiles.truncated ||
+          requestedValidation.truncated
+        const attempt: NonNullable<
+          Base2ActiveWorkState['repairAttempts']
+        >[number] = {
+          sessionId: sessionId.text,
+          reviewer: options.reviewer,
+          agentType: options.agentType,
+          ...(options.round !== undefined ? { round: options.round } : {}),
+          status: options.receipt?.status ?? 'missing',
+          findingIds: findings.values,
+          findingCount: findings.count,
+          changedFiles: changedFiles.values,
+          changedFileCount: changedFiles.count,
+          requestedValidation: requestedValidation.values,
+          requestedValidationCount: requestedValidation.count,
+          recordedAt: new Date().toISOString(),
+          ...(truncated ? { truncated: true } : {}),
+        }
+
+        const attempts = [
+          ...(activeWorkState.repairAttempts ?? []),
+          attempt,
+        ]
+        const perReviewerCounts: Record<string, number> = {}
+        const newestFirst: typeof attempts = []
+        for (let index = attempts.length - 1; index >= 0; index--) {
+          const candidate = attempts[index]
+          const count = perReviewerCounts[candidate.reviewer] ?? 0
+          if (count >= 8) continue
+          perReviewerCounts[candidate.reviewer] = count + 1
+          newestFirst.push(candidate)
+        }
+
+        // Retain the newest eight attempts per family. When the combined
+        // history exceeds 24, protect the newest attempt for every reviewer
+        // with open/owed work BEFORE filling remaining slots by recency. The
+        // current family is selected first, so the attempt just recorded is
+        // retained even for pathological serialized state with >24 families.
+        const chronological = newestFirst.reverse()
+        const activeReviewers = new Set<string>([options.reviewer])
+        for (const finding of allOpenFindings) {
+          if (finding.status === 'open') {
+            activeReviewers.add(reviewerFamilyFromFinding(finding))
+          }
+        }
+        for (const reviewer of activeWorkState.owedReviewerRevalidations ?? []) {
+          activeReviewers.add(reviewer)
+        }
+        if (activeWorkState.requiredReviewerRevalidation) {
+          activeReviewers.add(activeWorkState.requiredReviewerRevalidation)
+        }
+        const selectedIndexes = new Set<number>()
+        const selectLatestFor = (reviewer: string): void => {
+          if (selectedIndexes.size >= 24) return
+          for (let index = chronological.length - 1; index >= 0; index--) {
+            if (chronological[index].reviewer === reviewer) {
+              selectedIndexes.add(index)
+              return
+            }
+          }
+        }
+        selectLatestFor(options.reviewer)
+        for (const reviewer of activeReviewers) selectLatestFor(reviewer)
+        for (let index = chronological.length - 1; index >= 0; index--) {
+          if (selectedIndexes.size >= 24) break
+          selectedIndexes.add(index)
+        }
+        activeWorkState.repairAttempts = chronological.filter(
+          (_attempt, index) => selectedIndexes.has(index),
+        )
+        markActiveWorkStateChanged()
       }
 
       function recordSuccessfulReviewReceipt(

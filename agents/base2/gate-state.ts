@@ -21,6 +21,30 @@ export type Base2WorkflowTodoProgress = {
   nextWorkflowAction: string
 }
 
+export type Base2RepairAttempt = {
+  /** Repair handoff/session identity, retained across fresh reviewer spawns. */
+  sessionId: string
+  /** Reviewer family whose findings this attempt addressed. */
+  reviewer: string
+  agentType: 'repair-editor' | 'test-writer'
+  /** Reviewer-specific repair round when the owning loop maintains one. */
+  round?: number
+  /** Agent-receipt status, or `missing` when no receipt could be extracted. */
+  status: string
+  /** Addressed IDs relevant to this reviewer family; bounded, with the total retained. */
+  findingIds: string[]
+  findingCount: number
+  /** Runtime-confirmed mutation paths, never merely editor-claimed paths. */
+  changedFiles: string[]
+  changedFileCount: number
+  /** Requested checks are claims for the next reviewer, not executed evidence. */
+  requestedValidation: string[]
+  requestedValidationCount: number
+  recordedAt: string
+  /** True when any retained list or string was compacted. */
+  truncated?: boolean
+}
+
 export type Base2ReviewReceipt = {
   gateId: string
   reviewer: string
@@ -367,6 +391,15 @@ export type Base2ActiveWorkState = Base2GateState & {
    * active session).
    */
   repairSessionId?: string
+  /**
+   * Bounded, reviewer-family-scoped repair handoffs for fresh re-reviews.
+   * These records preserve what a repair claimed, which paths the runtime
+   * confirmed it changed, and which validation it requested. They are
+   * navigational context only: they never clear findings or mint gate credit.
+   * Reset when the gate passes. Older serialized state lacks this field and
+   * is treated as an empty history.
+   */
+  repairAttempts?: Base2RepairAttempt[]
   /**
    * Legacy flag from the removed post-budget escalation editor path. Kept for
    * serialized-state compatibility; the default unlimited repair loop no

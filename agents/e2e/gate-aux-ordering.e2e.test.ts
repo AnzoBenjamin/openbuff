@@ -2593,11 +2593,64 @@ describe('base2 specialist reviewer-gate state machine e2e', () => {
       includeToolCall: false,
     })
     const snap2 = specialistFingerprintFromSpawn(respawn.value)
+    const respawnPrompt = String(
+      (respawn.value as any).input.agents[0].prompt,
+    )
+    expect(respawnPrompt).toContain('Repair round: 1. This is a re-review.')
+    expect(respawnPrompt).toContain(
+      'The session refresh retry races the in-flight token write.',
+    )
+    expect(respawnPrompt).toContain('Current repair delta')
+    expect(respawnPrompt).toContain(
+      `Runtime-confirmed changed files (1): ${SPECIALIST_FILE}`,
+    )
+    expect(
+      (agentState as any).base2ActiveWork.repairAttempts[0],
+    ).toMatchObject({
+      reviewer: 'reliability-reviewer',
+      agentType: 'repair-editor',
+      round: 1,
+      status: 'completed',
+      findingIds: [finding.id],
+      changedFiles: [SPECIALIST_FILE],
+    })
 
-    // The re-attestation passes: the owed marker clears and the specialist is
+    // Force one post-repair protocol retry. The retry execution—not just the
+    // initial respawn—must retain the original finding and repair handoff.
+    const retryBundle = gen.next(
+      staleSpawnedReviewerResult('reliability-reviewer', snap2, [
+        SPECIALIST_FILE,
+      ]),
+    )
+    expect(retryBundle.value).toMatchObject({
+      toolName: 'get_change_review_bundle',
+      includeToolCall: false,
+    })
+    const retrySpawn = gen.next(
+      feedJson({ snapshotId: 'spec-snap-retry', files: [SPECIALIST_FILE] }),
+    )
+    expect(retrySpawn.value).toMatchObject({
+      toolName: 'spawn_agents',
+      input: { agents: [{ agent_type: 'reliability-reviewer' }] },
+      includeToolCall: false,
+    })
+    const retryPrompt = String(
+      (retrySpawn.value as any).input.agents[0].prompt,
+    )
+    expect(retryPrompt).toContain('Repair round: 1. This is a re-review.')
+    expect(retryPrompt).toContain(
+      'The session refresh retry races the in-flight token write.',
+    )
+    expect(retryPrompt).toContain('Current repair delta')
+    expect(retryPrompt).toContain(
+      `Runtime-confirmed changed files (1): ${SPECIALIST_FILE}`,
+    )
+    const retrySnap = specialistFingerprintFromSpawn(retrySpawn.value)
+
+    // The corrected re-attestation passes: the owed marker clears and the specialist is
     // credited done. The aux block re-enters the loop.
     const reLoopPruner2 = gen.next(
-      spawnedReviewerResult('reliability-reviewer', snap2, [SPECIALIST_FILE]),
+      spawnedReviewerResult('reliability-reviewer', retrySnap, [SPECIALIST_FILE]),
     )
     expect(reLoopPruner2.value).toMatchObject({
       toolName: 'spawn_agent_inline',
