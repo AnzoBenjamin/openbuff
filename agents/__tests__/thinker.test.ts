@@ -113,11 +113,11 @@ describe('thinker agent', () => {
       expect(base2.systemPrompt).toContain('params.depth')
       expect(base2.systemPrompt).toContain('params.outputSchemaHint')
       expect(base2.instructionsPrompt).toContain('includeMessageHistory:false')
+      // The optional params are documented once, in the system prompt's
+      // Thinker delegation bullet; the instructions only restate the packet.
       expect(base2.instructionsPrompt).toContain(
         'self-contained decision packet',
       )
-      expect(base2.instructionsPrompt).toContain('params.depth')
-      expect(base2.instructionsPrompt).toContain('params.outputSchemaHint')
     })
   })
 

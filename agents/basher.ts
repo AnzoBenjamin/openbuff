@@ -126,7 +126,7 @@ Do not use any tools! Only report the output of the command.`,
     const shouldSaveFullLog =
       process_type !== 'BACKGROUND' &&
       (params?.save_full_log === true || params?.retain_full_log === true)
-    const resumed = yield {
+    const terminalCall = {
       toolName: 'run_terminal_command',
       input: {
         command,
@@ -138,11 +138,29 @@ Do not use any tools! Only report the output of the command.`,
       },
       ...(summary && { includeToolCall: false }),
     } as ToolCall<'run_terminal_command'>
+    let resumed = yield terminalCall
 
     const asRecord = (value: unknown): Record<string, unknown> | undefined =>
       value && typeof value === 'object' && !Array.isArray(value)
         ? (value as Record<string, unknown>)
         : undefined
+    // A command launched from a workspace revision that another agent's work
+    // advanced while it queued (parallel bashers) is refused at launch with a
+    // stale-authority "Action basis changed". It never started, and the
+    // runtime refreshed this agent's workspace state, so one retry re-issues
+    // it against the current revision. Other refusals are reported as-is.
+    const firstPart = resumed?.toolResult?.length === 1 ? resumed.toolResult[0] : undefined
+    const firstRefusal = asRecord(
+      asRecord(firstPart?.type === 'json' ? firstPart.value : undefined)?.executionRefusal,
+    )
+    if (
+      firstRefusal?.ok === false &&
+      firstRefusal.reason === 'stale-authority' &&
+      typeof firstRefusal.cause === 'string' &&
+      firstRefusal.cause.startsWith('Action basis changed')
+    ) {
+      resumed = yield terminalCall
+    }
     const parts = resumed?.toolResult
     const part = parts?.[0]
     const value = part?.type === 'json' ? part.value : undefined

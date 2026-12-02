@@ -726,12 +726,12 @@ describe('base2 validation/reviewer coordination prompts', () => {
   test('requires joining parallel validation and review before finalizing', () => {
     const base2 = createBase2('default')
 
-    expect(base2.systemPrompt).toContain('Validation/review join discipline')
+    expect(base2.systemPrompt).toContain('**Validation/review join:**')
     expect(base2.systemPrompt).toContain(
-      'Do not treat parallel reviewer approval as final approval until validation has completed',
+      'A reviewer running in parallel with validation can only do static review',
     )
     expect(base2.systemPrompt).toContain(
-      'validation failure/timeout blocks completion even if review looks good',
+      'Validation failure or timeout blocks completion even if review passed',
     )
     expect(base2.systemPrompt).not.toContain('timeout_seconds` for editor')
     // specialistRoutingSection is relocated to a guide under default-on
@@ -964,7 +964,7 @@ describe('base2 validation/reviewer coordination prompts', () => {
     const planBase2 = createBase2('default', { planOnly: true })
 
     expect(planBase2.systemPrompt).toContain('at most **12** agents')
-    expect(planBase2.systemPrompt).toContain('split into bounded waves')
+    expect(planBase2.systemPrompt).toContain('split larger sets into waves')
     expect(planBase2.instructionsPrompt).toContain(
       'as many analysis subagents as the work requires',
     )
@@ -973,7 +973,7 @@ describe('base2 validation/reviewer coordination prompts', () => {
     )
     expect(planBase2.systemPrompt).not.toContain('at most one bounded batch')
     expect(planBase2.systemPrompt).toContain('Dependency planning')
-    expect(planBase2.systemPrompt).toContain('Live visual analysis')
+    expect(planBase2.systemPrompt).toContain('Images and visual analysis')
     expect(planBase2.systemPrompt).not.toContain(
       'start any long-running dev server',
     )
@@ -1319,6 +1319,40 @@ describe('base2 progressive grants are scoped to a turn', () => {
       Object.prototype.hasOwnProperty.call(absentState, 'unlockedToolTiers'),
     ).toBe(false)
   })
+})
+
+describe('base2 post-followups housekeeping', () => {
+  // The executor sets suggestFollowupsEmitted when suggest_followups runs and
+  // then rejects every non-terminal call, so any harness yield after that step
+  // (context-pruner, pinned state, git_status, gate steps) would surface a
+  // spurious ordering error. handleSteps must end the turn instead.
+  for (const stepsComplete of [true, false]) {
+    test(`ends the turn with no further yields after suggest_followups (stepsComplete=${stepsComplete})`, () => {
+      const base2 = createBase2('default')
+      const agentState: Record<string, unknown> = { agentId: 'base2' }
+      const generator = base2.handleSteps!({
+        agentState,
+        prompt: 'Make the requested change now please',
+        params: {},
+        config: base2.programmaticConfig,
+      } as any)
+
+      expect(generator.next().value).toMatchObject({ toolName: 'git_status' })
+      expect(
+        generator.next({
+          toolResult: [{ type: 'json', value: { status: '' } }],
+        } as any).value,
+      ).toMatchObject({
+        toolName: 'spawn_agent_inline',
+        input: { agent_type: 'context-pruner' },
+      })
+      expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
+
+      agentState.suggestFollowupsEmitted = true
+      const next = generator.next({ stepsComplete, toolResult: [] } as any)
+      expect(next.done).toBe(true)
+    })
+  }
 })
 
 describe('base2 conversational fast path', () => {

@@ -424,7 +424,30 @@ export function isTestCoverageReviewerFinding(text: string): boolean {
   const t = text.toLowerCase()
   if (t.includes('test coverage')) return true
   if (t.includes('coverage') && /\.test\.[a-z0-9]+/.test(t)) return true
+  // The gate-derived hard rule for a failed tests/coverage reviewer dimension.
+  if (/\b(?:tests?|coverage) review dimension failed\b/.test(t)) return true
+  // Missing-test phrasings reviewers use without the word "coverage":
+  // "No test covers the new generator", "[...:missing-drift-test]",
+  // "the branch is untested".
+  if (/\bno (?:[a-z]+ )?tests? (?:covers?|exercises?|asserts?|verifies)\b/.test(t)) return true
+  if (/\bmissing[- ](?:[a-z]+[- ])?tests?(?![\w-])/.test(t)) return true
+  if (/\buntested\b/.test(t)) return true
   return false
+}
+
+/**
+ * True when a reviewer blocker set should route to test-writer: every
+ * substantive blocker is a coverage gap. The synthetic empty-findings
+ * placeholder carries no repair target of its own (the hard-rule blockers
+ * beside it do), so it neither qualifies nor disqualifies the set.
+ */
+export function isAllTestCoverageBlockerSet(blockers: string[]): boolean {
+  const substantive = blockers.filter(
+    (blocker) => blocker !== 'BLOCKING: (no findings provided)',
+  )
+  return (
+    substantive.length > 0 && substantive.every(isTestCoverageReviewerFinding)
+  )
 }
 
 /**

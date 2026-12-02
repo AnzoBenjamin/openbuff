@@ -108,7 +108,10 @@ describe('computeStaticPromptTokens (N10)', () => {
     expect(tokens.promptTokens).toBeGreaterThan(1000)
     expect(tokens.toolTokens).toBeGreaterThan(1000)
     expect(tokens.total).toBe(tokens.promptTokens + tokens.toolTokens)
-    expect(tokens.total).toBeLessThan(25_000)
+    // Budget after the 2026-12 prompt and tool-schema slimming (measured
+    // 18,846). Raise it only with a measured reason; prompt growth is a cost on
+    // every model call.
+    expect(tokens.total).toBeLessThan(20_000)
   })
 
   test('a longer system prompt raises the count', async () => {
