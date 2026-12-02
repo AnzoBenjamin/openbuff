@@ -1351,6 +1351,7 @@ export async function runTerminalCommand({
   timeoutPolicy,
   idleOutputHintMs = IDLE_OUTPUT_HINT_MS,
   onIdleOutput,
+  onOutputResumed,
 }: {
   command: string
   process_type: 'SYNC' | 'BACKGROUND'
@@ -1402,6 +1403,8 @@ export async function runTerminalCommand({
   idleOutputHintMs?: number
   /** Called once per silent period of at least `idleOutputHintMs`; the command is not stopped. */
   onIdleOutput?: (hint: TerminalIdleOutputHint) => void
+  /** Called on the first output after an idle notification, not on every chunk. */
+  onOutputResumed?: () => void
 }): Promise<CodebuffToolOutput<'run_terminal_command'>> {
   const mode = executionContext?.mode ?? requestedMode
   const permission_profile = requestedPermissionProfile ?? (executionContext?.profile.policy as TerminalPermissionProfile | undefined) ?? 'workspace-write'
@@ -1713,15 +1716,17 @@ export async function runTerminalCommand({
         // Idle-output watchdog: a hint only, never a kill.
         let lastOutputAt = performance.now()
         let maxIdleMs = 0
+        let idleNotified = false
         let idleTimer: ReturnType<typeof setTimeout> | undefined
         const armIdle = () => {
-          if (idleTimer !== undefined || !(idleOutputHintMs > 0)) return
+          if (idleTimer !== undefined || completing || terminationReason || !(idleOutputHintMs > 0)) return
           idleTimer = setTimeout(() => {
             idleTimer = undefined
-            if (settled || completing) return
+            if (settled || completing || terminationReason) return
             const idleMs = performance.now() - lastOutputAt
             if (idleMs < idleOutputHintMs) { armIdle(); return }
             maxIdleMs = Math.max(maxIdleMs, idleMs)
+            idleNotified = true
             try { onIdleOutput?.({ idleMs, stdoutBytes: stdoutSeenBytes, stderrBytes: stderrSeenBytes }) } catch { /* observer only */ }
             // Re-armed by the next output chunk, so one hint per silent period.
           }, Math.max(1, idleOutputHintMs - (performance.now() - lastOutputAt)))
@@ -1731,6 +1736,10 @@ export async function runTerminalCommand({
           const now = performance.now()
           maxIdleMs = Math.max(maxIdleMs, now - lastOutputAt)
           lastOutputAt = now
+          if (idleNotified && !completing && !terminationReason) {
+            idleNotified = false
+            try { onOutputResumed?.() } catch { /* observer only */ }
+          }
           armIdle()
         }
         const stopWatchdogs = () => {

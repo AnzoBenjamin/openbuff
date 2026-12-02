@@ -6,16 +6,21 @@ import type {
   JournalWriter,
 } from '@codebuff/common/types/contracts/agent-runtime'
 
-const retainedEvents = new Set<JournalEvent['eventType']>([
-  'llm_request',
-  'llm_response',
-  'llm_replay_boundary',
-  'tool_call',
-  'tool_result',
-  'spawn',
-  'step_boundary',
-  'error',
-])
+// Each event kind needs an explicit bridge policy. Expanding JournalEvent
+// without classifying the new kind should fail typechecking, not a child run.
+const retainedEvents = {
+  llm_request: true,
+  llm_response: true,
+  provider_route: true, // Selection metadata, not a model response or replay authority.
+  llm_replay_boundary: true,
+  tool_call: true,
+  tool_result: true,
+  programmatic_observation: false,
+  read_plan_basis: false,
+  spawn: true,
+  step_boundary: true,
+  error: true,
+} satisfies Record<JournalEvent['eventType'], boolean>
 export const SUPERVISED_JOURNAL_MAX_RECORD_BYTES = 64 * 1024 * 1024
 export const SUPERVISED_JOURNAL_MAX_APPEND_BYTES =
   SUPERVISED_JOURNAL_MAX_RECORD_BYTES + 1024
@@ -42,7 +47,8 @@ export function readSupervisedJournalAppend(raw: unknown): {
     throw new Error('Invalid supervised journal append')
   const item = event as JournalEvent
   if (
-    !retainedEvents.has(item.eventType) ||
+    !Object.hasOwn(retainedEvents, item.eventType) ||
+    !retainedEvents[item.eventType] ||
     !Number.isSafeInteger(item.stepNumber) ||
     item.stepNumber < 0 ||
     !Object.hasOwn(item, 'payload') ||

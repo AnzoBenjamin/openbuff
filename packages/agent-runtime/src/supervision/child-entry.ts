@@ -959,6 +959,12 @@ async function runChildWithDeps(
               client.call('resolveRunOutcome', input),
           }
         : {}),
+      ...(request.rpcSpecialistReadEvidence === true ? {
+        checkSpecialistReadGaps: async () => {
+          const evidence = await client.call('checkSpecialistReadGaps', null)
+          return evidence == null ? undefined : evidence as import('@codebuff/common/types/contracts/agent-runtime').SpecialistReviewReadEvidence
+        },
+      } : {}),
       ...(request.rpcAgentMailbox === true
         ? { agentMailbox: (mail: import('@codebuff/common/types/agent-coordination').AgentMailboxRequest) => {
             // The parent bridge supplies the authenticated actor lifetime.

@@ -6,17 +6,18 @@ import { z } from 'zod/v4'
 import { captureAmbientHostInputs } from '../host-config'
 import { run } from '../run'
 import { createRunSteering, sendGuardedRunSteering } from '../run-steering'
-import { redactWireErrorText } from '../serve/event-bridge'
+import { captureWorkspaceWorkerWorktree, workspaceWorkerWorktreeMatches } from './workspace-worker-authority'
+import { safeWorkspaceWorkerReservation, scopeWorkspaceWorkerAuthority, workerLeadSourceSchema, workspaceWorkerPublisher } from './workspace-worker-observation'
+import { createWorkspaceWorkerProgress, safeWorkspaceWorkerLabel, workerReadTools, workerRunReceipt, workerTerminationSchema, workerWriteTools, workspaceWorkerRootActorId } from './workspace-worker-progress'
 import { managedWorkspaceWorker } from './workspace-worker-run-policy'
 
 import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
 import type { HostConfigurationInputs } from '../host-config'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { RunState } from '../run-state'
-import type { WorkspaceWorkerAuthority, WorkspaceWorkerRequest, WorkspaceWorkerReservation, WorkspaceWorkerTerminal } from './workspace-worker-authority'
-import type { WorkspaceWorkerEditReview } from './workspace-worker-run-policy'
-
-const MAX_OUTPUT = 16 * 1024
+import type { WorkspaceWorkerAuthority, WorkspaceWorkerGrant, WorkspaceWorkerRequest, WorkspaceWorkerReservation, WorkspaceWorkerLaunchResult } from './workspace-worker-authority'
+import type { WorkspaceWorkerView } from './workspace-worker-observation'
+import type { WorkspaceWorkerEditReview, WorkspaceWorkerLeadSource } from './workspace-worker-run-policy'
 const text = z.string().min(1).max(4096).refine((value) => !!value.trim())
 const hash = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex')
 const relativeWithin = (root: string, target: string) => {
@@ -33,12 +34,6 @@ function isolatedEntryAllowed(cwd: string, path: string, allowMissing: boolean) 
   // Canonical containment alone does not detect a cross-worktree hard link.
   return entry ? entry.isDirectory() || (entry.isFile() && entry.nlink === 1) : allowMissing
 }
-const readTools = ['read_files', 'list_directory', 'glob', 'end_turn', 'task_completed']
-export type WorkspaceWorkerView = WorkspaceWorkerReservation & {
-  live: boolean
-  stopping: boolean
-  output?: string
-}
 export type WorkspaceWorkerHostOptions = {
   authority: WorkspaceWorkerAuthority
   cwd: string
@@ -49,23 +44,23 @@ export type WorkspaceWorkerHostOptions = {
   reviewEdit?: (request: WorkspaceWorkerEditReview) => Promise<boolean>
   runTimeoutMs?: number
 }
-type WorkerRequest = Omit<WorkspaceWorkerRequest, 'taskBasis'> & { prompt: string }
+export type WorkspaceWorkerDelegation = Omit<WorkspaceWorkerRequest, 'taskBasis'> & {
+  prompt: string
+  /** Display-only metadata. Never inferred from the prompt or used as request identity. */
+  label?: string
+  source?: WorkspaceWorkerLeadSource
+}
 type WorkerEntry = {
   reservation: WorkspaceWorkerReservation
   controller: AbortController
   steering: ReturnType<typeof createRunSteering>
   owns(): boolean
-  output: string
+  progress: ReturnType<typeof createWorkspaceWorkerProgress>
   completion: Promise<void>
+  waiters: Set<() => void>
 }
-function terminal(state: RunState, output: string, credentials: string[]): WorkspaceWorkerTerminal {
-  const status = state.runOutcome?.termination
-  const outcome = status === 'completed' ? 'completed' : status === 'cancelled' ? 'cancelled'
-    : status === 'budget_exhausted' || status === 'step_exhausted' || status === 'deadline_exhausted' ? 'partial' : 'failed'
-  const message = outcome === 'completed' && output.trim()
-    ? output : state.runOutcome?.cause?.message ?? `Worker ${outcome}${status ? ` (${status})` : ''}.`
-  return { outcome, summary: redactWireErrorText(message, credentials).trim().slice(0, 1024) }
-}
+type WaitStatus = 'joined' | 'timeout' | 'aborted' | 'retained' | 'not-owned'
+export type WorkspaceWorkerWait = WorkspaceWorkerView & { waitStatus: WaitStatus }
 
 /** Owns local execution. Neither a relay message nor a linked Assign reaches this host. */
 export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
@@ -80,9 +75,12 @@ export function createWorktreeBoundWorkerHost(options: WorkspaceWorkerHostOption
 }
 
 function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run, binding?: WorktreeBinding) {
-  const cwd = realpathSync(options.cwd)
-  const authority = options.authority
-  const ownsWorktree = () => !binding || binding.ownsWorktree()
+  const worktree = captureWorkspaceWorkerWorktree(options.cwd)
+  const { cwd } = worktree
+  const { authority } = options
+  const publisher = workspaceWorkerPublisher(authority)
+  const hostOwner = {}
+  const ownsWorktree = () => workspaceWorkerWorktreeMatches(worktree) && (!binding || binding.ownsWorktree())
   const roster = new Map(options.agentDefinitions.map(({ id, displayName, model }) => [id, { id, displayName, model }]))
   const host = structuredClone(options.hostConfiguration ?? captureAmbientHostInputs({ cwd, projectRoot: cwd, projectTrust: 'untrusted' as const }))
   const hostConfiguration: HostConfigurationInputs = {
@@ -92,53 +90,69 @@ function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run,
   const credentials = Object.entries(hostConfiguration.environment).flatMap(([key, value]) =>
     value && /(?:^|_)(?:KEY|SECRET|TOKEN|PASSWORD)(?:$|_)/i.test(key) ? [value] : [])
   const live = new Map<string, WorkerEntry>()
-  const observers = new Set<() => void>()
   let closed = false
-  const notify = () => { for (const observer of observers) { try { observer() } catch { /* An observer is not an owner. */ } } }
-  const inScope = (grant: { id: string; worktree: { cwd: string } }) =>
-    grant.worktree.cwd === cwd && (!binding || grant.id === binding.grantId)
   const snapshots = (leadSessionId: string) => {
-    const state = authority.snapshot()
-    const grants = state.grants.filter((grant) => inScope(grant) && grant.leadSessionId === leadSessionId)
-    return { grants, reservations: state.reservations.filter((row) => grants.some(({ id }) => id === row.grantId)) }
+    if (!workspaceWorkerWorktreeMatches(worktree)) return { grants: [], reservations: [] }
+    const { grants, reservations } = scopeWorkspaceWorkerAuthority(authority.snapshot(), worktree, leadSessionId, binding?.grantId)
+    return { grants, reservations: reservations.map(safeWorkspaceWorkerReservation) }
   }
-  const inspect = (leadSessionId: string, sessionId: string): WorkspaceWorkerView | undefined => {
-    const row = snapshots(leadSessionId).reservations.find((item) => item.sessionId === sessionId)
-    if (!row) return undefined
+  const observe = (leadSessionId: string) => publisher.observe(worktree, leadSessionId, binding?.grantId, hostOwner)
+  const inspect = (leadSessionId: string, sessionId: string) => observe(leadSessionId).workers.find((row) => row.sessionId === sessionId)
+  const liveOwner = (leadSessionId: string, sessionId: string) => {
     const owner = live.get(sessionId)
-    return { ...row, live: !!owner, stopping: owner?.controller.signal.aborted === true, ...(owner?.output ? { output: redactWireErrorText(owner.output, credentials) } : {}) }
+    return owner?.reservation.leadSessionId === leadSessionId && owner.owns() ? owner : undefined
   }
-  const delegate = (input: WorkerRequest) => {
+  const delegate = (input: WorkspaceWorkerDelegation) => {
     if (closed || !ownsWorktree() || !text.safeParse(input.prompt).success || !roster.has(input.agentId)) return { status: 'denied' as const }
     const grant = snapshots(input.leadSessionId).grants.find(({ id }) => id === input.grantId)
     if (!grant || (grant.mode === 'write' && !options.reviewEdit)) return { status: 'denied' as const }
-    const { prompt, ...rest } = input
+    const { prompt, label: inputLabel, source: inputSource, ...rest } = input
+    const label = safeWorkspaceWorkerLabel(inputLabel, credentials)
+    const source = workerLeadSourceSchema.safeParse(inputSource)
     const result = authority.reserve({ ...rest, taskBasis: hash(prompt) })
+    if (result.status === 'existing') return { ...result, reservation: safeWorkspaceWorkerReservation(result.reservation) }
     if (result.status !== 'reserved') return result
-    const reservation = result.reservation
-    const admitted = authority.admitLaunch({ reservationId: reservation.sessionId, leadSessionId: reservation.leadSessionId })
-    if (admitted.status !== 'admitted') return { status: 'denied' as const }
+    const target = { reservationId: result.reservation.sessionId, leadSessionId: result.reservation.leadSessionId }
+    let admitted: WorkspaceWorkerLaunchResult | undefined
+    try { admitted = authority.admitLaunch(target) } catch { /* Prove the reservation is still unused before releasing it. */ }
+    if (admitted?.status !== 'admitted') {
+      try { if (authority.releaseReservation(target)) return { status: 'denied' as const } } catch { /* Hold the slot. */ }
+      return { status: 'unconfirmed' as const }
+    }
+    const reservation = admitted.reservation
     const { sessionId, runId, agentId } = reservation
     const claim = { reservationId: sessionId, runId, proof: admitted.proof }
     const controller = new AbortController()
     const steering = createRunSteering()
     const owns = () => { try { return !controller.signal.aborted && ownsWorktree() && authority.ownsLaunch(claim) } catch { return false } }
     const canWrite = admitted.grant.mode === 'write'
-    const tools = canWrite ? ['read_files', 'end_turn', 'task_completed', 'edit_transaction'] : readTools
+    const tools = [...canWrite ? workerWriteTools : workerReadTools]
+    const allowedTools = new Set<string>(tools)
+    const progress = createWorkspaceWorkerProgress(runId, allowedTools, publisher.schedule)
     const worker: AgentDefinition = {
       ...roster.get(agentId)!, spawnableAgents: [], toolNames: tools,
       systemPrompt: 'Carry out the supplied workspace task. You cannot spawn other agents, use a shell, or change run authority.',
       ...(!canWrite && { programmaticConfig: { strictProjectReads: true } }),
     }
-    const entry: WorkerEntry = { reservation, controller, steering, owns, output: '', completion: Promise.resolve() }
+    const entry: WorkerEntry = { reservation, controller, steering, owns, progress, completion: Promise.resolve(), waiters: new Set() }
+    publisher.register(hostOwner, {
+      grantId: reservation.grantId, leadSessionId: reservation.leadSessionId, taskId: reservation.taskId, requestId: reservation.requestId,
+      sessionId, runId, agentId, worktree: admitted.grant.worktree,
+      ...(label && { label }), ...(source.success && { source: source.data }),
+    }, progress, admitted.grant, reservation)
     const execute = async () => {
+      let dispatched = false
+      let confirmed = false
+      let termination: z.infer<typeof workerTerminationSchema> | undefined
+      let taskAcceptance: 'accepted' | 'rejected' | 'unknown' | undefined
       try {
-        if (controller.signal.aborted) {
-          authority.recordCleanup({ ...claim, cleanup: 'confirmed', terminal: { outcome: 'cancelled', summary: 'Cancelled before dispatch.' } })
+        if (!owns()) {
+          confirmed = authority.releaseUndispatchedLaunch(claim)
           return
         }
-        if (!owns()) throw new Error('Workspace reservation is no longer owned.')
-        const result = await executeRun({
+        dispatched = true
+        progress.start()
+        const result: RunState = await executeRun({
           apiKey: '', fingerprintId: `workspace-worker-${sessionId}`,
           agent: worker, agentDefinitions: [worker], prompt, cwd, hostConfiguration,
           projectContextMode: 'paths', projectFiles: {}, repositoryIntelligence: false,
@@ -171,71 +185,122 @@ function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run,
               return { allowed, code: 'worker_filesystem_denied', redactPath: !allowed }
             },
           },
-          handleStreamChunk(chunk) {
-            if (typeof chunk !== 'string' || !owns()) return
-            entry.output = (entry.output + chunk).slice(-MAX_OUTPUT)
-            notify()
+          // This callback belongs to exactly one pinned root. No raw stream is
+          // captured, so split provider chunks cannot leak via the projection.
+          handleEvent(event) {
+            if (live.get(sessionId) === entry && !controller.signal.aborted) progress.event(event)
           },
           [managedWorkspaceWorker]: {
-            runId, owns, allowedTools: new Set(tools),
-            ...(canWrite && options.reviewEdit && { reviewEdit: (actionId: string, changes: unknown, signal: AbortSignal) =>
-              options.reviewEdit!({ sessionId, runId, actionId, cwd, changes, signal }) }),
+            runId, owns, allowedTools,
+            ...(canWrite && options.reviewEdit && { async reviewEdit(actionId: string, changes: unknown, signal: AbortSignal) {
+              if (live.get(sessionId) !== entry || signal.aborted || !owns()) return false
+              const activity = progress.openApproval()
+              try {
+                const allowed = await options.reviewEdit!({ sessionId, leadSessionId: reservation.leadSessionId, runId, actionId, cwd, changes, signal })
+                const exact = live.get(sessionId) === entry && !signal.aborted && owns()
+                if (activity !== undefined) progress.answerApproval(activity, exact ? (allowed === true ? 'allowed' : 'denied') : 'interrupted')
+                return exact && allowed === true
+              } catch {
+                if (activity !== undefined) progress.answerApproval(activity, 'interrupted')
+                return false
+              }
+            } }),
           },
         })
-        const settled = result.runOutcome?.termination !== 'cleanup_failure'
-        authority.recordCleanup({ ...claim, cleanup: settled ? 'confirmed' : 'unconfirmed',
-          ...(settled && { terminal: terminal(result, entry.output, credentials) }) })
+        const outcome = workerTerminationSchema.safeParse(result.runOutcome?.termination)
+        termination = outcome.success ? outcome.data : undefined
+        const acceptance = result.taskAcceptance?.status
+        taskAcceptance = acceptance === 'accepted' || acceptance === 'rejected' ? acceptance : 'unknown'
+        const joined = termination !== undefined && termination !== 'cleanup_failure' &&
+          !result.executionCleanup?.some(({ status, satisfiesSelectedTier }) => status !== 'complete' || !satisfiesSelectedTier)
+        if (joined && termination) confirmed = authority.recordCleanup({ ...claim, cleanup: 'confirmed', terminal: workerRunReceipt(termination) })
       } catch {
-        try { authority.recordCleanup({ ...claim, cleanup: 'unconfirmed' }) } catch { /* The durable slot stays occupied. */ }
+        // An exception after dispatch is not independently verified cleanup.
       } finally {
+        if (!confirmed) {
+          try { authority.recordCleanup({ ...claim, cleanup: 'unconfirmed' }) } catch { /* The occupied slot stays fenced. */ }
+        }
+        progress.settle({ dispatched, confirmed, termination, taskAcceptance })
         live.delete(sessionId)
-        notify()
+        for (const waiter of entry.waiters) waiter()
+        entry.waiters.clear()
       }
     }
     live.set(sessionId, entry)
     entry.completion = Promise.resolve().then(execute)
-    notify()
-    return { status: 'started' as const, reservation: admitted.reservation }
+    return { status: 'started' as const, dispatch: 'scheduled' as const, reservation: safeWorkspaceWorkerReservation(reservation) }
   }
   return {
     agentIds: Object.freeze([...roster.keys()]),
     delegate,
     list: snapshots,
+    observe,
     inspect,
+    /** Internal CLI: reuse the exact, freshly verified read-side allocation row. Never used for dispatch. */
+    projectObservedAllocation(grant: WorkspaceWorkerGrant, row: WorkspaceWorkerReservation) {
+      return binding?.grantId === grant.id ? publisher.projectAllocation(worktree, grant, row, hostOwner) : undefined
+    },
+    canControl(leadSessionId: string, sessionId: string, runId?: string) {
+      const owner = liveOwner(leadSessionId, sessionId)
+      return !!owner && (runId === undefined || runId === owner.reservation.runId)
+    },
     cancel(leadSessionId: string, sessionId: string) {
-      const owner = live.get(sessionId)
-      if (!owner || owner.reservation.leadSessionId !== leadSessionId || !owner.owns()) return false
+      const owner = liveOwner(leadSessionId, sessionId)
+      if (!owner) return false
+      owner.progress.stop()
       owner.controller.abort()
-      notify()
       return true
     },
     steer(leadSessionId: string, sessionId: string, message: string) {
-      const owner = live.get(sessionId)
-      if (!owner || owner.reservation.leadSessionId !== leadSessionId || !owner.owns())
-        return { status: 'rejected' as const, reason: 'unavailable' as const }
-      return sendGuardedRunSteering(owner.steering, message, undefined, owner.owns)
+      const owner = liveOwner(leadSessionId, sessionId)
+      if (!owner) return { status: 'rejected' as const, reason: 'unavailable' as const }
+      const receipt = sendGuardedRunSteering(owner.steering, message, workspaceWorkerRootActorId, owner.owns)
+      if (receipt.status === 'queued') {
+        const id = owner.progress.queueGuidance()
+        void receipt.settled.then((result) => owner.progress.answerGuidance(id, result === 'applied'))
+      }
+      return receipt
     },
-    /** Park only on this exact admitted worker. No polling or delivery on ordinary mail. */
-    async wait(leadSessionId: string, sessionId: string, waitMs: number, signal?: AbortSignal) {
+    /** A park result is not itself a terminal receipt, and never creates an owner. */
+    async wait(leadSessionId: string, sessionId: string, waitMs: number, signal?: AbortSignal): Promise<WorkspaceWorkerWait | undefined> {
       const owner = live.get(sessionId)
-      if (!owner || owner.reservation.leadSessionId !== leadSessionId || signal?.aborted)
-        return inspect(leadSessionId, sessionId)
-      await new Promise<void>((resolve) => {
-        const done = () => { clearTimeout(timeout); signal?.removeEventListener('abort', done); resolve() }
-        const timeout = setTimeout(done, Math.max(1, Math.min(30_000, Number.isFinite(waitMs) ? waitMs : 1)))
-        signal?.addEventListener('abort', done, { once: true })
-        void owner.completion.then(done, done)
-      })
-      return inspect(leadSessionId, sessionId)
+      const exact = owner?.reservation.leadSessionId === leadSessionId && workspaceWorkerWorktreeMatches(worktree)
+      let waitStatus: WaitStatus | undefined
+      if (signal?.aborted) waitStatus = 'aborted'
+      else if (exact && owner) {
+        if (owner.waiters.size >= 64) waitStatus = 'not-owned'
+        else waitStatus = await new Promise<WaitStatus>((resolve) => {
+          const finish = (status: WaitStatus) => {
+            clearTimeout(timeout)
+            owner.waiters.delete(onJoin)
+            signal?.removeEventListener('abort', onAbort)
+            resolve(status)
+          }
+          const onJoin = () => finish('joined')
+          const onAbort = () => finish('aborted')
+          const timeout = setTimeout(() => finish('timeout'), Math.max(1, Math.min(30_000, Number.isFinite(waitMs) ? waitMs : 1)))
+          owner.waiters.add(onJoin)
+          signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      const row = inspect(leadSessionId, sessionId)
+      if (!row) return undefined
+      const joined = (row.execution === 'joined' || row.execution === 'never-dispatched') && publisher.ownsRecord(hostOwner, sessionId)
+      return { ...row, waitStatus: waitStatus ?? (joined ? 'joined' : row.freshness ? 'retained' : 'not-owned') }
     },
-    subscribe(observer: () => void) { observers.add(observer); return () => { observers.delete(observer) } },
+    subscribe: publisher.subscribe,
     async close() {
       closed = true
-      for (const owner of live.values()) owner.controller.abort()
+      for (const owner of live.values()) {
+        if (!owner.controller.signal.aborted) owner.progress.stop()
+        owner.controller.abort()
+      }
       await Promise.allSettled([...live.values()].map(({ completion }) => completion))
+      publisher.flush()
     },
   }
 }
 
 export type WorkspaceWorkerHost = ReturnType<typeof createWorkspaceWorkerHost>
+export type { WorkspaceWorkerView } from './workspace-worker-observation'
 export type { WorkspaceWorkerEditReview } from './workspace-worker-run-policy'

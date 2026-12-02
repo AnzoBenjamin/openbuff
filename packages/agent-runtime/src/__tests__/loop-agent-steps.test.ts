@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
 import { TEST_USER_ID } from '@codebuff/common/old-constants'
 import { createTestAgentRuntimeParams } from '@codebuff/common/testing/fixtures/agent-runtime'
+import { buildReadFilesResultV1 } from '@codebuff/common/tools/results/filesystem'
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 import { MemoryTurnContextV2Schema } from '@codebuff/common/types/memory-v2'
 import { MemoryPlaybookSchema } from '@codebuff/common/types/memory-playbook'
+import { hashActionInput } from '@codebuff/common/util/action-outcomes'
 import { promptSuccess } from '@codebuff/common/util/error'
 import { assistantMessage, userMessage } from '@codebuff/common/util/messages'
 import { afterEach, describe, expect, it, mock } from 'bun:test'
@@ -25,6 +27,7 @@ import { buildRuntimeAgentReceipt } from '../tools/handlers/tool/spawn-agent-uti
 import { commitTaskMemory } from '../util/task-memory'
 import { createRunJournal } from '../util/run-journal'
 import { captureValueSha256 } from '../util/recorded-replay-prefix'
+import { buildRangeReadItemV1 } from './read-files-edit-state-fixtures'
 import { createToolCallChunk, mockFileContext } from './test-utils'
 
 import type { AgentTemplate } from '../templates/types'
@@ -436,6 +439,33 @@ describe('loopAgentSteps', () => {
     expect(calls).toBe(automatic ? 2 : 3)
   })
 
+  it.each([true, false])('distinguishes an unloaded edit tier from denial (granted: %s)', async (granted) => {
+    setup()
+    const template: AgentTemplate = {
+      ...agentTemplate,
+      toolNames: [...BASE2_CORE_TOOL_NAMES, 'end_turn'],
+      programmaticConfig: {
+        progressiveToolDisclosure: true,
+        fullToolSurface: [...BASE2_CORE_TOOL_NAMES, ...(granted ? ['edit_transaction'] : []), 'end_turn'],
+      },
+    }
+    const requestToolCall = mock(baseParams.requestToolCall)
+    let attempts = 0
+    const result = await loopAgentSteps({
+      ...baseParams, agentTemplate: template, requestToolCall,
+      localAgentTemplates: { [template.id]: template },
+      promptAiSdkStream: mock(async function* () {
+        if (++attempts === 1) yield createToolCallChunk('edit_transaction', { edits: [] })
+        else yield createToolCallChunk('end_turn', {})
+        return promptSuccess('tool-disclosure-fixture')
+      }),
+    })
+    expect(requestToolCall).not.toHaveBeenCalled()
+    const history = JSON.stringify(result.agentState.messageHistory)
+    expect(history).toContain(granted ? 'is allowed but not loaded' : 'is not granted to this agent')
+    if (granted) expect(history).toContain('on the next model step')
+  })
+
   it('routes spawned subagent model requests by stable agent type', async () => {
     setup()
     let routedAgentId: string | undefined
@@ -765,12 +795,13 @@ describe('loopAgentSteps', () => {
     )
   })
 
-  it('stops an infinite sequence of identical invalid tool calls', async () => {
+  it.each([3, -1])('stops an infinite sequence of identical invalid tool calls (step budget %s)', async (steps) => {
     setup()
-    agentState.stepsRemaining = -1
+    agentState.stepsRemaining = steps
     let attempts = 0
-    const stream = mock(async function* () {
+    const stream = mock(async function* ({ tools }) {
       attempts++
+      if (attempts === 4) expect(Object.keys(tools ?? {})).toEqual([])
       yield createToolCallChunk('read_files', {})
       return promptSuccess(`attempt-${attempts}`)
     })
@@ -778,7 +809,12 @@ describe('loopAgentSteps', () => {
       ...baseParams,
       promptAiSdkStream: stream,
     })
-    expect(attempts).toBe(3)
+    expect(attempts).toBe(steps === 3 ? 3 : 4)
+    expect(result.agentState.runOutcome).toMatchObject({
+      termination: 'paused',
+      cause: { code: 'invalid_tool_calls_repeated' },
+    })
+    expect(result.agentState.taskAcceptance).toEqual({ status: 'unknown' })
     expect(result.output.type).toBe('error')
     if (result.output.type !== 'error') throw new Error('Expected an error')
     expect(result.output.message).toContain(
@@ -790,6 +826,270 @@ describe('loopAgentSteps', () => {
         'three consecutive identical invalid tool calls',
       ),
     })
+  })
+
+  it('retains a confirmed action when a later invalid-call loop pauses', async () => {
+    setup()
+    agentState.stepsRemaining = -1
+    let attempts = 0
+    const requestToolCall = mock(async () => ({
+      output: [{ type: 'json' as const, value: { command: 'fixture', exitCode: 0, stdout: 'already done', stderr: '' } }],
+    }))
+    const result = await loopAgentSteps({
+      ...baseParams,
+      requestToolCall,
+      agentTemplate: { ...agentTemplate, toolNames: [...agentTemplate.toolNames, 'run_terminal_command'] },
+      promptAiSdkStream: mock(async function* ({ tools }) {
+        attempts++
+        if (attempts === 1) {
+          yield createToolCallChunk('run_terminal_command', { command: 'fixture', mode: 'SYNC' })
+        } else if (attempts === 5) {
+          expect(Object.keys(tools ?? {})).toEqual([])
+          yield createToolCallChunk('run_terminal_command', { command: 'must-not-run', mode: 'SYNC' })
+          yield { type: 'text' as const, text: '{"paths":["safe.ts"]}' }
+        } else {
+          yield createToolCallChunk('read_files', { paths: [] })
+        }
+        return promptSuccess(`attempt-${attempts}`)
+      }),
+    })
+    expect(attempts).toBe(5)
+    expect(requestToolCall).toHaveBeenCalledTimes(1)
+    expect(result.agentState.actionOutcomes?.some(action => action.toolName === 'read_files' && action.outcome === 'succeeded')).toBe(false)
+    expect(result.agentState.actionOutcomes?.[0]).toMatchObject({ toolName: 'run_terminal_command', outcome: 'succeeded' })
+    expect(result.agentState.runOutcome).toMatchObject({ termination: 'paused', cause: {
+      code: 'invalid_tool_calls_repeated',
+      message: expect.stringContaining('provider sent a tool call when recovery required text only'),
+    } })
+  })
+
+  it.each([false, true])('recovers explicit multi-file reads after empty calls without replaying a settled action (programmatic: %s)', async (programmatic) => {
+    setup()
+    agentState.stepsRemaining = -1
+    const pathA = 'app/how-to-apply.tsx'
+    const pathB = 'test/seo.test.ts'
+    const requestFiles = mock(async ({ ranges = [] }: Parameters<typeof baseParams.requestFiles>[0]) => buildReadFilesResultV1(
+      ranges.map(({ path, startLine = 1, endLine = startLine }, requestIndex) => ({
+        selector: 'range', requestIndex, path, status: 'ok', complete: true,
+        content: `fresh read for ${path}`, startLine, endLine, totalLines: endLine,
+      })),
+    ))
+    const requestToolCall = mock(async () => ({
+      output: [{ type: 'json' as const, value: { command: 'fixture', exitCode: 0, stdout: 'already settled', stderr: '' } }],
+    }))
+    let attempts = 0
+    const journaled: unknown[] = []
+    const result = await loopAgentSteps({
+      ...baseParams,
+      requestFiles,
+      requestToolCall,
+      agentTemplate: {
+        ...agentTemplate,
+        toolNames: [...agentTemplate.toolNames, 'run_terminal_command'],
+        ...(programmatic && { handleSteps: function* () {
+          for (let step = 0; step < 6; step++) yield 'STEP'
+        } }),
+      },
+      journalWriter: { append: (_, event) => {
+        if (event.eventType === 'tool_call') journaled.push(event.payload)
+      } },
+      promptAiSdkStream: mock(async function* ({ tools, messages }) {
+        attempts++
+        if (attempts === 1) {
+          yield createToolCallChunk('run_terminal_command', { command: 'fixture', mode: 'SYNC' })
+        } else if (attempts <= 4) {
+          yield createToolCallChunk('read_files', { paths: [] })
+        } else if (attempts === 5) {
+          expect(Object.keys(tools ?? {})).toEqual([])
+          expect(JSON.stringify(messages)).toContain('READ_PLAN_RECOVERY')
+          yield { type: 'text' as const, text: JSON.stringify({ ranges: [
+            { path: pathA, startLine: 2, endLine: 2 }, { path: pathB, startLine: 9, endLine: 9 },
+          ] }) }
+        } else {
+          expect(JSON.stringify(messages)).toContain(`fresh read for ${pathA}`)
+          expect(JSON.stringify(messages)).toContain(`fresh read for ${pathB}`)
+          yield createToolCallChunk('end_turn', {})
+        }
+        return promptSuccess(`read-plan-attempt-${attempts}`)
+      }),
+    })
+    expect(result.agentState.runOutcome?.termination).toBe('completed')
+    expect(attempts).toBe(6)
+    expect(requestToolCall).toHaveBeenCalledTimes(1)
+    expect(journaled).toContainEqual(expect.objectContaining({ toolName: 'read_files', input: { ranges: [
+      { path: pathA, startLine: 2, endLine: 2 }, { path: pathB, startLine: 9, endLine: 9 },
+    ] } }))
+  })
+
+  it('passes the short provider-visible reference through native authorization for multiple scoped edits', async () => {
+    setup()
+    const path = 'src/defaults.ts'
+    const initial = 'primary: first\nsecondary: second\n'
+    const expectedPatch = '@@ -1,2 +1,2 @@\n-primary: first\n-secondary: second\n+primary: changed\n+secondary: updated\n'
+    let capability: string | undefined
+    let turns = 0
+    const requestFiles = mock(async ({ ranges = [], capabilityIssuer }: Parameters<typeof baseParams.requestFiles>[0]) => {
+      const items = ranges.map(({ path, startLine = 1, endLine = startLine }, requestIndex) =>
+        buildRangeReadItemV1({ path, rawContent: initial, startLine, endLine, requestIndex, scope: capabilityIssuer }))
+      capability ??= items[0]?.editAnchor?.readCapability
+      return buildReadFilesResultV1(items)
+    })
+    const requestToolCall = mock(async (_request: Parameters<typeof baseParams.requestToolCall>[0]) => {
+      // Stop exactly at the disk boundary. This test exercises the provider
+      // view plus native auth/preflight, not a synthetic commit receipt.
+      throw new Error('fixture: disk writes disabled')
+    })
+    const journaled: unknown[] = []
+    const result = await loopAgentSteps({
+      ...baseParams,
+      requestFiles,
+      requestOptionalFile: async () => initial,
+      requestToolCall,
+      agentTemplate: { ...agentTemplate, toolNames: [...agentTemplate.toolNames, 'edit_transaction'] },
+      journalWriter: { append: (_, event) => {
+        if (event.eventType === 'tool_call') journaled.push(event.payload)
+      } },
+      promptAiSdkStream: mock(async function* ({ messages }) {
+        turns++
+        if (turns === 1) {
+          yield createToolCallChunk('read_files', { ranges: [{ path, startLine: 1, endLine: 2 }] })
+        } else if (turns === 2) {
+          const rendered = JSON.stringify(messages)
+          expect(capability).toMatch(/^cap\.v4\./)
+          expect(rendered).not.toContain(capability!)
+          const ref = rendered.match(/read:[a-f0-9]{12}/)?.[0]
+          expect(ref).toBeDefined()
+          yield createToolCallChunk('edit_transaction', { edits: [
+            { type: 'str_replace', path, replacements: [{ oldString: 'primary: first', newString: 'primary: changed', basedOnRead: ref }] },
+            { type: 'str_replace', path, replacements: [{ oldString: 'secondary: second', newString: 'secondary: updated', basedOnRead: ref }] },
+          ] })
+        } else {
+          yield createToolCallChunk('end_turn', {})
+        }
+        return promptSuccess(`ref-step-${turns}`)
+      }),
+    })
+    expect(result.agentState.runOutcome?.termination).toBe('completed')
+    expect(requestToolCall).toHaveBeenCalledTimes(1)
+    // Both authorized exact replacements reached one host mutation request.
+    expect(requestToolCall.mock.calls[0]?.[0].input).toContainEqual(expect.objectContaining({
+      type: 'patch', path, content: expectedPatch,
+      expectedRawHash: `sha256:${createHash('sha256').update(initial).digest('hex')}`,
+    }))
+    expect(journaled).toContainEqual(expect.objectContaining({ toolName: 'edit_transaction', input: { edits: [
+      expect.objectContaining({ replacements: [expect.objectContaining({ basedOnRead: capability })] }),
+      expect.objectContaining({ replacements: [expect.objectContaining({ basedOnRead: capability })] }),
+    ] } }))
+  })
+
+  it('refreshes exact journaled regions on Continue after a paused read loop, without another planning generation', async () => {
+    setup()
+    agentState.stepsRemaining = -1
+    const evidenceRun = 'read-evidence-run'
+    const previous = 'paused-recovery-run'
+    const paths = ['app/how-to-apply.tsx', 'tests/seo.test.ts']
+    const input = { around: paths.map(path => ({ path, match: 'exact literal', contextLines: 4 })) }
+    const basis = { inputHash: hashActionInput('read_files', input), workspaceRevision: 240 }
+    const toolCallId = 'owned-literal-read'
+    const meta = { toolName: 'read_files', attemptId: 'owned-attempt', basis }
+    const oldResult = buildReadFilesResultV1(paths.map((path, requestIndex) => ({
+      path, requestIndex, selector: 'around', status: 'ok', complete: true,
+      content: 'stale bytes', sourceContent: 'stale bytes', startLine: 2, endLine: 2, totalLines: 9,
+      match: 'exact literal', occurrence: 1, totalOccurrences: 1,
+    })))
+    const journal = createRunJournal({ path: ':memory:' })
+    try {
+      journal.append(evidenceRun, { eventType: 'tool_call', stepNumber: 1, correlation: toolCallId, payload: { ...meta, input } })
+      journal.append(evidenceRun, { eventType: 'tool_result', stepNumber: 1, correlation: toolCallId, payload: {
+        ...meta, outcome: 'succeeded', result: [{ type: 'json', value: oldResult }],
+      } })
+      for (const id of [evidenceRun, previous]) journal.append(id, { eventType: 'step_boundary', stepNumber: 3, payload: {
+        status: 'paused', terminal: true, runOutcome: { termination: 'paused', cause: { code: 'invalid_tool_calls_repeated', message: 'fixture' } },
+      } })
+      agentState.runId = previous
+      agentState.retainedTranscriptRuns = [evidenceRun, previous]
+      agentState.base2ActiveWork = { currentPhase: 'awaiting_validation', pendingGateFiles: paths }
+      agentState.actionOutcomes = [{
+        ...meta, actionId: toolCallId, runId: evidenceRun, outcome: 'succeeded',
+        effect: { status: 'unobserved', confirmedPaths: [], receiptIds: [] },
+      }]
+      const requestFiles = mock(async ({ ranges = [] }: Parameters<typeof baseParams.requestFiles>[0]) => buildReadFilesResultV1(
+        ranges.map(({ path, startLine = 1, endLine = startLine }, requestIndex) => ({
+          path, requestIndex, selector: 'range', status: 'ok', complete: true,
+          content: `fresh bytes for ${path}`, startLine, endLine, totalLines: 9,
+        })),
+      ))
+      let turns = 0
+      const result = await loopAgentSteps({
+        ...baseParams, prompt: 'Continue', journalReader: journal, journalWriter: journal, requestFiles,
+        agentTemplate: { ...agentTemplate, programmaticConfig: { base2TurnContext: true } },
+        promptAiSdkStream: mock(async function* ({ tools, messages }) {
+          turns++
+          expect(Object.hasOwn(tools ?? {}, 'read_files')).toBe(true)
+          expect(JSON.stringify(messages)).not.toContain('READ_PLAN_RECOVERY')
+          if (turns === 1) yield createToolCallChunk('read_files', { paths: [] })
+          else {
+            for (const path of paths) expect(JSON.stringify(messages)).toContain(`fresh bytes for ${path}`)
+            yield createToolCallChunk('end_turn', {})
+          }
+          return promptSuccess(`turn-${turns}`)
+        }),
+      })
+      expect(result.agentState.runOutcome).toMatchObject({ termination: 'completed' })
+      expect(turns).toBe(2)
+      expect(requestFiles).toHaveBeenCalledTimes(1)
+      const fresh = journal.events(result.agentState.runId!).filter(event => event.eventType === 'llm_request')
+      expect(fresh).toHaveLength(2)
+    } finally {
+      await journal.close()
+    }
+  })
+
+  it('recovers an empty read after one explicit missing literal match without replaying the turn', async () => {
+    setup()
+    agentState.stepsRemaining = -1
+    const defaults = 'lib/cms/defaults/how-to-apply.ts'
+    const tests = 'tests/seo.test.ts'
+    const ref = 'const finalCta = { href: "/apply" }'
+    let attempts = 0
+    let recoveredText = ''
+    const requestFiles = mock(async ({ filePaths }: { filePaths: string[] }) => buildReadFilesResultV1(
+      filePaths.map((path, requestIndex) => ({
+        selector: 'file', requestIndex, path, status: 'ok', complete: true, template: false,
+        content: path === defaults
+          ? `const content = { primary: 'first', alternate: { primary: 'second' } }\n${ref}`
+          : 'const test = true',
+      })),
+    ))
+    const entered: unknown[] = []
+    const result = await loopAgentSteps({
+      ...baseParams,
+      requestFiles,
+      journalWriter: { append: (_, event) => {
+        if (event.eventType === 'tool_call') entered.push(event.payload)
+      } },
+      promptAiSdkStream: mock(async function* ({ messages }) {
+        attempts++
+        if (attempts === 1) {
+          yield createToolCallChunk('read_files', { around: [
+            { path: tests, match: 'test', occurrence: 1 },
+            { path: defaults, match: 'primary:', occurrence: 3 },
+          ] })
+        } else if (requestFiles.mock.calls.filter(([{ filePaths }]) => filePaths.includes(defaults)).length === 2) {
+          recoveredText = JSON.stringify(messages)
+          yield createToolCallChunk('end_turn', {})
+        } else {
+          yield createToolCallChunk('read_files', { paths: [] })
+        }
+        return promptSuccess(`recovery-attempt-${attempts}`)
+      }),
+    })
+    expect(result.agentState.runOutcome?.termination).toBe('completed')
+    expect(attempts).toBe(3)
+    expect(requestFiles.mock.calls.flatMap(([{ filePaths }]) => filePaths)).toEqual([tests, defaults, defaults])
+    expect(entered[1]).toMatchObject({ toolName: 'read_files', input: { windows: [{ path: defaults }] } })
+    expect(recoveredText).toContain('finalCta')
+    expect(recoveredText).toContain('previous explicit read')
   })
 
   it('allows correction after invalid tool calls', async () => {
@@ -826,6 +1126,25 @@ describe('loopAgentSteps', () => {
     })
     expect(attempts).toBe(5)
     expect(result.output.type).not.toBe('error')
+  })
+
+  it('journals the effective route without treating an upstream abort as user cancellation', async () => {
+    setup()
+    const events: Array<{ eventType: string; payload: unknown }> = []
+    const result = await loopAgentSteps({
+      ...baseParams,
+      journalWriter: { append: (_runId, event) => events.push(event) },
+      promptAiSdkStream: mock(async function* ({ onModelRouteResolved }) {
+        onModelRouteResolved?.({ model: 'selected-model', providerId: 'selected-provider' })
+        throw Object.assign(new Error('The provider ended its response stream early.'), { code: 'provider_stream_aborted' })
+      }),
+    })
+    expect(events.find(event => event.eventType === 'provider_route')?.payload).toEqual({
+      model: 'selected-model', providerId: 'selected-provider',
+    })
+    expect(result.agentState.runOutcome).toMatchObject({
+      termination: 'failed', cause: { code: 'provider_stream_aborted', origin: 'provider' },
+    })
   })
 
   it('does not treat repeated provider errors as identical invalid tool calls', async () => {
@@ -3919,6 +4238,45 @@ describe('loopAgentSteps', () => {
       .join('\n')
     expect(history).toContain('Your set_output call was rejected')
     expect(history).toContain('Output validation error')
+  })
+
+  it('asks the same specialist to finish exact reads before joining its receipt', async () => {
+    setup()
+    agentTemplate = {
+      ...agentTemplate,
+      id: 'accessibility-reviewer',
+      toolNames: ['read_files', 'set_output'],
+      programmaticConfig: { nativeReviewerOutput: true },
+      outputSchema: z.object({
+        schemaVersion: z.literal(1), family: z.literal('reviewer'),
+        verdict: z.literal('LOOKS_GOOD'), snapshotFingerprint: z.string(),
+        reviewedFiles: z.array(z.string()),
+      }),
+    }
+    const snapshot_id = `v3:${'a'.repeat(64)}`
+    let coverageChecks = 0
+    const checkSpecialistReadGaps = mock(() => ({
+      missingFiles: ++coverageChecks === 1 ? ['src/dialog.tsx'] : [], absentFiles: [], unavailableFiles: [],
+    }))
+    const stream = mock(async function* () {
+      yield createToolCallChunk('set_output', {
+        family: 'reviewer', verdict: 'LOOKS_GOOD', snapshotFingerprint: snapshot_id,
+        reviewedFiles: ['src/dialog.tsx'],
+      })
+      return promptSuccess('verified-specialist-receipt')
+    })
+    const result = await loopAgentSteps({
+      ...baseParams, agentTemplate, agentType: agentTemplate.id,
+      agentState: { ...agentState, agentType: agentTemplate.id, ancestorRunIds: ['root-run'] },
+      ancestorRunIds: ['root-run'], spawnParams: { snapshot_id, files: ['src/dialog.tsx'] },
+      localAgentTemplates: { [agentTemplate.id]: agentTemplate },
+      checkSpecialistReadGaps, promptAiSdkStream: stream,
+    })
+    expect(stream).toHaveBeenCalledTimes(2)
+    expect(checkSpecialistReadGaps).toHaveBeenCalledTimes(2)
+    expect(JSON.stringify(result.agentState.messageHistory)).toContain('Missing paths:')
+    expect(result.agentState.output).toMatchObject({ schemaVersion: 1, snapshotFingerprint: snapshot_id })
+    expect(result.agentState.lastSetOutputError).toBeUndefined()
   })
 
   it('corrects a verdict-less stored reviewer receipt in the same child', async () => {

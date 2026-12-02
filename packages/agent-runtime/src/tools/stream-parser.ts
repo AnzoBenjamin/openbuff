@@ -21,13 +21,16 @@ import {
   wrapDirectAgentToolInput,
 } from './tool-executor'
 import { getAdvertisedExternalToolDefinitions } from './prompts'
+import { getUnresolvedLiteralReadPath, isSelectorlessRead, takeReadFilesRecoveryWindow, type ReadFilesRecoveryState } from './read-files-recovery'
 import { remintConfirmedPostEditAnchors } from '../util/read-authorization'
 import { withSystemTags } from '../util/messages'
+import { WRITER_SCOPE_ERROR } from '../util/writer-scope'
 import { resolveProjectPath } from '@codebuff/common/util/project-path-containment'
 import { normalizeToolPath } from './handlers/tool/write-file'
 import { createHash } from 'node:crypto'
 
 import type { CustomToolCall, ExecuteToolCallParams } from './tool-executor'
+import type { ResolveModelReadReferences } from './model-read-references'
 import type { AgentTemplate } from '../templates/types'
 import type { FileProcessingState } from './handlers/tool/write-file'
 import type { ToolName } from '@codebuff/common/tools/constants'
@@ -82,6 +85,10 @@ export async function processStream(
 
     onCostCalculated: (providerCostCents: number) => Promise<void>
     onResponseChunk: (chunk: string | PrintModeEvent) => void
+    /** Per-run read follow-up state for live inference only. */
+    readFilesRecovery?: ReadFilesRecoveryState
+    /** Expand projected references before native parsing, journaling and dispatch. */
+    resolveModelReadReferences?: ResolveModelReadReferences
     /** Monotonic attempt barrier; called before publication or dispatch. */
     commitStreamAttempt?: (reason: 'visible-output' | 'tool-dispatch') => void
     /** Settled provider text and paired tool results, independent of replay/request history. */
@@ -156,6 +163,7 @@ export async function processStream(
   // Only verified argument-validation failures may arm the repeated-call
   // guard. Provider/transport/policy errors are also emitted as `error`
   // events, but are not evidence that an identical invalid call was made.
+  let selectorlessReadErrors = 0
   const invalidCallSignatures: string[] = []
   const invalidCallToolNames = new Set<string>()
   const errorMessages: Message[] = []
@@ -365,6 +373,7 @@ export async function processStream(
               invalidCallSignatures.push(
                 createHash('sha256').update(serialized).digest('hex'),
               )
+              if (toolName === 'read_files' && isSelectorlessRead(input)) selectorlessReadErrors++
             } catch {
               // Unserializable inputs cannot be compared safely. Preserve the
               // feedback, but do not claim that repeated calls were identical.
@@ -373,7 +382,9 @@ export async function processStream(
           errorMessages.push(
             userMessage({
               content: withSystemTags(
-                `Error during tool call: ${chunk.message}. Please check the tool name and arguments and try again.`,
+                'errorCode' in chunk && chunk.errorCode === WRITER_SCOPE_ERROR
+                  ? `Error during tool call: ${chunk.message} Do not repeat the same call. If the denied target is required, report the block to the caller.`
+                  : `Error during tool call: ${chunk.message}. Please check the tool name and arguments and try again.`,
               ),
               tags: ['TOOL_CALL_ERROR'],
             }),
@@ -414,6 +425,20 @@ export async function processStream(
           string,
           unknown
         >
+        const readFollowUp = toolName === 'read_files' && Object.hasOwn(params.tools, 'read_files')
+          ? takeReadFilesRecoveryWindow(params.readFilesRecovery, input)
+          : undefined
+        if (readFollowUp) {
+          // Retry the previous explicitly named, unresolved file, not a target
+          // inferred from an empty request or model prose. A window preserves
+          // scoped read authority; the native executor still checks policy.
+          effectiveInput = readFollowUp
+          errorMessages.push(userMessage({
+            content: withSystemTags('The empty read named no file. The runtime made one bounded window read for the previous explicit read whose literal selector did not match. Use that result; do not repeat an empty read.'),
+            keepDuringTruncation: true,
+          }))
+          logger.debug({ path: readFollowUp.windows[0].path, toolCallId }, 'Retrying previous explicit read as a bounded window')
+        }
         if (isApplyPatchAlias) {
           logger.warn(
             '`apply_patch` is deprecated and will be removed in a future major version. Use `write_file` (full content) or `edit_transaction` (`str_replace`/`replace_range`/`patch`) instead. `apply_patch({ path, diff })` or `apply_patch({ operation: { path, diff } })` is being handled via `edit_transaction` patch for compatibility.',
@@ -630,6 +655,9 @@ export async function processStream(
         }
         const isNativeTool =
           toolNames.includes(effectiveToolName as ToolName) || isApplyPatchAlias
+        if (isNativeTool && params.resolveModelReadReferences) {
+          effectiveInput = params.resolveModelReadReferences(effectiveToolName, effectiveInput)
+        }
 
         // Both native and legacy XML calls use the exact published alias.
         // An unknown name is never interpreted as a generic spawn selector.
@@ -1084,6 +1112,11 @@ export async function processStream(
     throw new AbortError()
   }
 
+  const recovery = params.readFilesRecovery
+  if (recovery && !recovery.attempted) {
+    // Replace, never accumulate: unrelated subsequent work expires the cue.
+    recovery.pendingPath = getUnresolvedLiteralReadPath(toolCalls, toolResults)
+  }
   return {
     fullResponse: fullResponseChunks.join(''),
     fullResponseChunks,
@@ -1094,6 +1127,8 @@ export async function processStream(
       invalidCallSignatures.length > 0 && toolCalls.length === 0
         ? JSON.stringify([...new Set(invalidCallSignatures)].sort())
         : undefined,
+    selectorlessReadOnlyErrors: toolCalls.length === 0 && selectorlessReadErrors > 0 &&
+      selectorlessReadErrors === invalidCallSignatures.length,
     toolCallErrorTools:
       invalidCallSignatures.length > 0 && toolCalls.length === 0
         ? [...invalidCallToolNames].sort()

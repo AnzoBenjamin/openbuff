@@ -105,6 +105,7 @@ const scenarios = [
   'test-writer', 'test-writer-unexecuted', 'test-writer-wrong-case', 'test-writer-no-assertions',
   'coverage-repair', 'doc-writer', 'partial-doc-writer',
   'doc-noop', 'unread-doc-noop', 'blind-review', 'wrong-byte-review', 'paged-review', 'execute-plan', 'execute-plan-with-tests',
+  'review-triage-native', 'review-triage-recovery', 'product-reviewer-recovery',
 ] as const
 
 type FetchHandler = (input: RequestInfo | URL, init: RequestInit | undefined, native: typeof fetch) => Promise<Response>
@@ -136,6 +137,11 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
   const blindReview = scenario === 'blind-review'
   const wrongByteReview = scenario === 'wrong-byte-review'
   const pagedReview = scenario === 'paged-review'
+  const triageRecovery = scenario === 'review-triage-recovery'
+  const productRecovery = scenario === 'product-reviewer-recovery'
+  const triageRouting = triageRecovery || productRecovery || scenario === 'review-triage-native'
+  const specialistRisk = productRecovery ? 'product' : 'compatibility'
+  const specialistRole = productRecovery ? 'product-reviewer' : 'compatibility-reviewer'
   const planWithTests = scenario === 'execute-plan-with-tests'
   const planExecution = scenario === 'execute-plan' || planWithTests
   const planSlug = 'proof-fixture'
@@ -321,7 +327,71 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
           })
         }
         if (model === 'review-triage' && step < 4) {
+          const outputTool = (body.tools as Array<{ function: { name: string; parameters: unknown } }>).find(
+            ({ function: fn }) => fn.name === 'set_output',
+          )
+          expect(outputTool?.function.parameters).toMatchObject({
+            required: ['data'],
+            properties: { data: {
+              required: ['assessed', 'recommendations'],
+              properties: { recommendations: { items: {
+                required: ['risk', 'evidenceId', 'reason'],
+                properties: { risk: { enum: expect.arrayContaining(['compatibility', 'accessibility']) } },
+              } } },
+            } },
+          })
+          if (triageRouting) {
+            const reason = 'The exported value changes. ' + 'Downstream consumers observe the new value. '.repeat(9)
+            const data = {
+              assessed: ['C1'],
+              recommendations: [{ risk: specialistRisk, evidenceId: 'C1', reason }],
+            }
+            expect(userContext).toContain('+export const fixture = 2')
+            if (triageRecovery && step === 0) return tool('set_output', {
+              data: { ...data, recommendations: Array.from({ length: 11 }, () => ({ evidenceId: 'C1', reason })) },
+            })
+            if (triageRecovery && step === 1) {
+              expect(userContext).toContain('The triage receipt was not stored')
+              expect(toolEvidence).toContain("/recommendations/0 should have required property 'risk'")
+            }
+            return tool('set_output', triageRecovery ? { output: data } : { data })
+          }
           return tool('set_output', { schemaVersion: 1, family: 'review-impact', assessed: [], recommendations: [] })
+        }
+        if (model === specialistRole && triageRouting) {
+          const outputTool = (body.tools as Array<{ function: { name: string; parameters: { required?: string[]; properties?: object } } }>).find(
+            ({ function: fn }) => fn.name === 'set_output',
+          )?.function.parameters
+          expect(outputTool?.required).toEqual(expect.arrayContaining(['verdict', 'snapshotFingerprint', 'reviewedFiles', 'requirementCoverage']))
+          expect(outputTool?.properties).not.toHaveProperty('data')
+          if (step === 0) return tool('read_files', { paths: [source] })
+          if (productRecovery && step === 1) return tool('set_output', {
+            data: '{"advisories":["Legacy note"],"family":"reviewer","findings":[],"requirementCoverage":[{"requirement":"Incomplete',
+          })
+          expect(step).toBe(productRecovery ? 2 : 1)
+          expect(toolEvidence).toContain(after.trim())
+          if (productRecovery) {
+            expect(toolEvidence).toContain('data contained malformed or incomplete JSON text')
+            expect(userContext).toContain('Keep your completed review and existing file reads')
+            expect(userContext).toContain('Use top-level tool arguments')
+          }
+          const fingerprint = userContext.match(/Snapshot fingerprint \(echo exactly\): (v3:[a-f0-9]{64})/)?.[1]
+          expect(fingerprint).toBeString()
+          return tool('set_output', {
+            schemaVersion: 1, family: 'reviewer', verdict: 'LOOKS_GOOD', snapshotFingerprint: fingerprint,
+            reviewedFiles: [source], coverage: 'n/a', findings: [], requirementCoverage: [],
+            dimensions: productRecovery ? {
+              requirement_completeness: 'pass',
+              end_to_end_feature_reachability: 'pass',
+              user_visible_behavior_and_failure_states: 'not_applicable',
+              acceptance_criteria_and_backward_compatibility: 'pass',
+            } : {
+              exported_api_and_type_compatibility: 'pass',
+              serialization_and_persisted_formats: 'not_applicable',
+              cli_config_and_environment_contracts: 'not_applicable',
+              deprecation_and_consumer_migration: 'not_applicable',
+            },
+          })
         }
         const initialCoverageReview = coverageRepair && step < 2
         const thisReviewFiles = initialCoverageReview ? [source] : reviewFiles
@@ -507,6 +577,8 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       'doc-writer': 'doc-writer',
       'code-reviewer': 'code-reviewer',
       'review-triage': 'review-triage',
+      'compatibility-reviewer': 'compatibility-reviewer',
+      'product-reviewer': 'product-reviewer',
     }
     const config = path.join(temp, 'config.json')
     writeFileSync(
@@ -865,6 +937,38 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       },
     ])
     const reviewer = completedChild('code-reviewer', true)
+    if (triageRouting) {
+      const triage = completedChild('review-triage')
+      const specialist = completedChild(specialistRole)
+      if (productRecovery) {
+        expect(events.filter(event => event.type === 'subagent_start' && event.agentType === specialistRole)).toHaveLength(1)
+        const specialistTools = toolResults.filter(event => event.agentId === specialist.agentId)
+        expect(specialistTools.filter(event => event.toolName === 'read_files')).toHaveLength(1)
+        expect(specialistTools.filter(event => event.toolName === 'set_output').map(value)).toEqual([
+          expect.objectContaining({ errorMessage: expect.stringContaining('malformed or incomplete JSON text') }),
+          expect.objectContaining({ message: 'Output set' }),
+        ])
+        expect(value(resultForCall(specialist.spawnToolCallId))).toMatchObject([{
+          agentReceipt: { outcome: 'ok', review: { verdict: 'LOOKS_GOOD', reviewedFiles: [source] } },
+        }])
+      }
+      const triageOutputs = toolResults.filter(event => event.agentId === triage.agentId && event.toolName === 'set_output')
+      expect(triageOutputs.map(value), transcript).toEqual([
+        ...(triageRecovery ? [expect.objectContaining({ errorMessage: expect.stringContaining("/recommendations/0 should have required property 'risk'") })] : []),
+        expect.objectContaining({ message: 'Output set' }),
+      ])
+      expect(value(resultForCall(triage.spawnToolCallId))).toMatchObject([{
+        agentType: 'review-triage',
+        value: { type: 'structuredOutput', value: {
+          schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
+          recommendations: [{ risk: specialistRisk, evidenceId: 'C1', reason: expect.stringMatching(/^.{1,319}…$/u) }],
+        } },
+        agentReceipt: { outcome: 'ok' },
+      }])
+      expect(specialist.params).toMatchObject({ files: [source], snapshot_id: expect.stringMatching(/^v3:[a-f0-9]{64}$/) })
+      expect(events.indexOf(specialist)).toBeGreaterThan(events.indexOf(triageOutputs.at(-1)!))
+      expect(events.indexOf(reviewer)).toBeGreaterThan(events.indexOf(specialist))
+    }
     if (pagedReview) expect(counts.get('code-reviewer')).toBe(3)
     if (coverageRepair) {
       expect(counts.get('code-reviewer')).toBe(4)

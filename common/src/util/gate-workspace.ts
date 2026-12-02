@@ -44,6 +44,8 @@ export type GateWorkspace = Readonly<{
   hasSelectedTestsReceipt?(evidence: GateSelectedTestsResult): boolean
   /** Digest of the input admitted by the host, including a supplied content override. */
   requestFingerprint?: string
+  /** Input authority other than the prompt; a bare Continue may keep specialist review work. */
+  specialistContinuationContext?: string
   /** Verify a direct child's completed native read against the gate's snapshot marker. */
   hasChildRead?(input: {
     agentId: string

@@ -98,6 +98,30 @@ async function withRelay(
   }
 }
 
+posixTest('an exact mailbox observer never takes or creates a seat and cannot mutate it', async () => {
+  await withRelay(async ({ directory, options, connect }) => {
+    const owner = await connect('owned-observation')
+    await owner.control({ op: 'role', role: 'lead' })
+    const file = join(directory, 'store.json')
+    const before = readFileSync(file, 'utf8')
+    await expect(connect('not-an-owner', { observeOnly: true })).rejects.toThrow()
+    await expect(connect(owner.id, { observeOnly: true, proof: proof('wrong-owner') })).rejects.toThrow()
+    const viewer = await connect(owner.id, { observeOnly: true, label: 'observer' })
+    const first = (await viewer.control({ op: 'snapshot' })).snapshot!
+    expect(first.role).toBe('lead')
+    expect(first.label).toBe(owner.id)
+    expect(await viewer.control({ op: 'role', role: 'orchestrator' })).toEqual({ status: 'denied' })
+    expect(options.host.has('not-an-owner')).toBe(false)
+    expect(readFileSync(file, 'utf8')).toBe(before)
+    const waiting = viewer.control({ op: 'wait', revision: first.revision })
+    expect(await owner.control({ op: 'role', role: 'orchestrator' })).toMatchObject({ status: 'ok' })
+    expect((await waiting).snapshot?.role).toBe('orchestrator')
+    await viewer.close()
+    expect(owner.superseded).toBe(false)
+    expect((await owner.control({ op: 'snapshot' })).snapshot?.id).toBe(owner.id)
+  })
+})
+
 posixTest('stages a mailbox without spending durable capacity until its first admitted operation', async () => {
   await withRelay(async ({ options, connect }) => {
     const abandoned = await connect('abandoned-stage', { staged: true })

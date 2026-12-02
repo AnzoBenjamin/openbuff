@@ -110,6 +110,13 @@ export const printModeToolStartSchema = z.object({
 })
 export type PrintModeToolStart = z.infer<typeof printModeToolStartSchema>
 
+/** Live SYNC command silence; null means stdout or stderr resumed. */
+export const printModeTerminalOutputStatusSchema = z.object({
+  type: z.literal('terminal_output_status'),
+  toolCallId: z.string(),
+  idleMs: z.number().int().positive().nullable(),
+})
+
 export const printModeToolResultSchema = z.object({
   type: z.literal('tool_result'),
   toolCallId: z.string(),
@@ -720,6 +727,7 @@ export const printModeEventSchema = z.discriminatedUnion('type', [
   printModeToolCallSchema,
   printModeToolResultSchema,
   printModeToolStartSchema,
+  printModeTerminalOutputStatusSchema,
   printModeUsageSchema,
 
   printModeContextCompactionSchema,

@@ -1,6 +1,7 @@
 import { sanitizeMediaForUiState } from './payload-sanitizer'
 import { formatStructuredPreview } from './structured-preview'
 import { isMcpToolResultEnvelope } from '@codebuff/common/mcp/result'
+import { MAX_REVIEW_IMPACT_CHANGES, REVIEW_IMPACT_AGENTS } from '@codebuff/common/agents/review-impact'
 
 import type {
   ContentBlock,
@@ -11,7 +12,7 @@ import type {
   ToolContentBlock,
   PlanArtifactMetadata,
 } from '../types/chat'
-import { LIVE_RENDER_UI_COMMIT } from '../types/chat'
+import { LIVE_RENDER_UI_COMMIT, LIVE_TERMINAL_IDLE_MS } from '../types/chat'
 
 /**
  * Extracts the base agent name from a potentially scoped/versioned agent type string.
@@ -876,6 +877,22 @@ const getTextOnlyMessageContent = (content: unknown): string | undefined => {
   return parts.join('')
 }
 
+function formatReviewTriageOutput(value: UnknownRecord): string | undefined {
+  if (value.family !== 'review-impact' || !Array.isArray(value.assessed) ||
+      !Array.isArray(value.recommendations)) return undefined
+  const hunks = value.assessed.length
+  const lines = [`Assessed ${hunks} ${hunks === 1 ? 'hunk' : 'hunks'}`]
+  for (const item of value.recommendations.slice(0, MAX_REVIEW_IMPACT_CHANGES)) {
+    if (!isRecordValue(item) || typeof item.risk !== 'string' ||
+        !Object.hasOwn(REVIEW_IMPACT_AGENTS, item.risk) || typeof item.evidenceId !== 'string' ||
+        !/^C\d{1,2}$/.test(item.evidenceId) || typeof item.reason !== 'string') continue
+    const reason = sanitizeGateStateText(item.reason.slice(0, 320))
+    lines.push(`- ${item.risk} (${item.evidenceId}): ${reason}`)
+  }
+  if (value.recommendations.length === 0) lines.push('No specialist recommendations from the assessed hunks.')
+  return lines.join('\n')
+}
+
 // Display bounds for the reviewer structured-output formatter, mirroring the
 // siblings in the same dispatch chain (formatEditorNestedOutput's DISPLAY_CAP
 // and cappedJsonStringify's STRINGIFY_CAP, both 4000): a spawn result with
@@ -1565,7 +1582,7 @@ export const extractSpawnAgentResultContent = (
       if (docsResearchSummary) {
         return { content: docsResearchSummary, hasError: false }
       }
-      const reviewerSummary = formatReviewerStructuredOutput(value)
+      const reviewerSummary = formatReviewTriageOutput(value) ?? formatReviewerStructuredOutput(value)
       if (reviewerSummary) {
         return { content: reviewerSummary, hasError: false }
       }
@@ -1750,6 +1767,55 @@ export const hasAgentBlock = (
     }
   }
   return false
+}
+
+/** Resolve source identity, never a similarly named agent or ambiguous alias. */
+export function findUniqueAgentBlock(
+  blocks: ContentBlock[], predicate: (agent: AgentContentBlock) => boolean,
+): AgentContentBlock | undefined {
+  let found: AgentContentBlock | undefined
+  let ambiguous = false
+  const visit = (entries: ContentBlock[], depth: number) => {
+    if (depth > MAX_BLOCK_UPDATE_DEPTH || ambiguous) return
+    for (const block of entries) {
+      if (block.type !== 'agent') continue
+      if (predicate(block)) {
+        if (found) { ambiguous = true; return }
+        found = block
+      }
+      if (block.blocks?.length) visit(block.blocks, depth + 1)
+      if (ambiguous) return
+    }
+  }
+  visit(blocks, 0)
+  return ambiguous ? undefined : found
+}
+
+export const spawnSlotId = (toolCallId: string, index: number): string => `${toolCallId}-${index}`
+
+export const findSpawnSlot = (
+  blocks: ContentBlock[], toolCallId: string, index: number, callerId?: string,
+): AgentContentBlock | undefined => findUniqueAgentBlock(blocks, (block) =>
+  block.spawnToolCallId === toolCallId && block.spawnIndex === index &&
+  (callerId === undefined || block.parentAgentId === undefined || block.parentAgentId === callerId),
+)
+
+export function appendBlocksToCaller(
+  blocks: ContentBlock[], callerId: string | undefined, additions: ContentBlock[],
+): ContentBlock[] {
+  if (!additions.length) return blocks
+  if (!callerId || !findUniqueAgentBlock(blocks, (agent) => agent.agentId === callerId)) return [...blocks, ...additions]
+  return updateBlocksRecursively(blocks, callerId, (agent) => agent.type === 'agent'
+    ? { ...agent, blocks: [...(agent.blocks ?? []), ...additions] }
+    : agent)
+}
+
+/** Any root fallback must travel into its exact owner as soon as it arrives. */
+export function adoptRootAgentBlocks(blocks: ContentBlock[], agentId: string): ContentBlock[] {
+  const owns = (block: ContentBlock) => block.type === 'tool' ? block.agentId === agentId
+    : block.type === 'agent' && block.parentAgentId === agentId && block.agentId !== agentId
+  const adopted = blocks.filter(owns)
+  return adopted.length ? appendBlocksToCaller(blocks.filter((block) => !owns(block)), agentId, adopted) : blocks
 }
 
 /**
@@ -2283,6 +2349,7 @@ export const updateToolBlockWithOutput = (
         outputRaw: displayToolOutput,
         ...(options.browserEvidence ? { browserEvidence: options.browserEvidence } : {}),
         ...(block[LIVE_RENDER_UI_COMMIT] && { [LIVE_RENDER_UI_COMMIT]: undefined }),
+        ...(block[LIVE_TERMINAL_IDLE_MS] && { [LIVE_TERMINAL_IDLE_MS]: undefined }),
         // Wire BACKGROUND shell jobId so live job_update events can correlate.
         // Only set when the result is a successful BACKGROUND launch; do not
         // clear an existing backgroundJobId from spawn_agents agent wiring.

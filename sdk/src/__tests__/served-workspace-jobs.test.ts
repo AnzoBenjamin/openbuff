@@ -3,12 +3,13 @@ import { createHash } from 'node:crypto'
 import {
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { connect } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { Readable, Writable } from 'node:stream'
 import {
   ClientSideConnection,
@@ -31,10 +32,7 @@ import { openWorkspaceJobStopStore } from '../serve/workspace-job-stop-store'
 import { ServedWorkspaceJobs } from '../serve/workspace-jobs'
 import { CoordinationHost } from '../services/coordination-session'
 import { AcpSessionData } from '../services/acp/session-data'
-import {
-  killBackgroundJob,
-  localBackgroundWorktreeKey,
-} from '../tools/background-jobs'
+import { getBackgroundJobAdapter, killBackgroundJob, localBackgroundWorktreeKey } from '../tools/background-jobs'
 import { runTerminalCommand } from '../tools/run-terminal-command'
 import {
   createRealExecutionProcessRecorder,
@@ -146,10 +144,11 @@ supported(
         waitId: 'initial-watch',
       })
       const program = join(cwd, 'tool.cjs')
+      const portFile = join(cwd, 'owned-port')
       // The configured secret straddles the first backward page boundary.
       writeFileSync(
         program,
-        `process.stdout.write('older:' + 'a'.repeat(25000) + ${JSON.stringify(privateMarker)} + 'b'.repeat(23983) + '\\nlatest-canary\\n'); setInterval(() => {}, 1000)`,
+        `const server = require('node:http').createServer((_, res) => res.end('owned job')); server.listen(0, '127.0.0.1', () => { require('node:fs').writeFileSync(${JSON.stringify(portFile)}, String(server.address().port)); process.stdout.write('older:' + 'a'.repeat(25000) + ${JSON.stringify(privateMarker)} + 'b'.repeat(23983) + '\\nlatest-canary\\n'); })`,
       )
       const result = await runTerminalCommand({
         command: `exec ${JSON.stringify(Bun.which('node'))} ${JSON.stringify(program)}`,
@@ -236,6 +235,12 @@ supported(
           }),
         'output',
       )
+      expect(earlier.output.text).not.toBe(output.output.text)
+      expect(getBackgroundJobAdapter(id)?.lastCheckCursor).toBeUndefined()
+      const port = Number(readFileSync(portFile, 'utf8'))
+      expect(port).toBeGreaterThan(0)
+      const response = await fetch(`http://127.0.0.1:${port}`, { signal: AbortSignal.timeout(1_000) })
+      expect(await response.text()).toBe('owned job')
       const combined = `${earlier.output.text}${output.output.text}`
       expect(combined).not.toContain(privateMarker)
       expect(combined).not.toContain('configured_job_secret')
@@ -307,6 +312,15 @@ supported(
         (reply) => reply.receipt.status === 'confirmed',
       )
       expect(settled.receipt.state).toBe('stopped')
+      const rebound = createServer()
+      try {
+        await new Promise<void>((resolve, reject) => {
+          rebound.once('error', reject)
+          rebound.listen(port, '127.0.0.1', resolve)
+        })
+      } finally {
+        if (rebound.listening) await new Promise<void>((resolve) => rebound.close(() => resolve()))
+      }
       expect(await request(stop)).toEqual(settled)
       const sessionId = operator.currentSessionId!
       await operator.detach()

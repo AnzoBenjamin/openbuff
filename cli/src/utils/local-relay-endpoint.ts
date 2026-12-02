@@ -31,11 +31,11 @@ function checkPrivateDirectory(directory: string) {
     throw new Error('Local coordination needs a private, unaliased directory.')
 }
 
-export function localRelayPaths(config: string) {
-  mkdirSync(config, { recursive: true, mode: 0o700 })
+export function localRelayPaths(config: string, create = true) {
+  if (create) mkdirSync(config, { recursive: true, mode: 0o700 })
   const profile = realpathSync(config)
   const directory = path.join(profile, 'state', 'coordination', 'standalone')
-  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  if (create) mkdirSync(directory, { recursive: true, mode: 0o700 })
   checkPrivateDirectory(directory)
   const namespace =
     'obc-' + createHash('sha256').update(profile).digest('hex').slice(0, 20)

@@ -11,6 +11,9 @@ const MIN_INNER_WIDTH = 10
 
 /** Labels for implementor cards when no file changes exist. */
 const EMPTY_STATE_LABELS = {
+  unknown: 'outcome not captured',
+  queued: 'queued',
+  stopping: 'stopping',
   running: 'generating...',
   complete: 'no changes',
   partial: 'partial',

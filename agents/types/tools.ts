@@ -864,9 +864,9 @@ export interface ReadDocsParams {
  * Read multiple files from disk and return their contents. Use this tool to read as many files as would be helpful to answer the user's request.
  */
 export interface ReadFilesParams {
-  /** Whole-file paths to read. Complete results include editAnchor.readCapability for follow-up edits. */
+  /** Non-empty list of whole-file paths to read (for example, ["src/app.ts"]). Omit paths when using only another selector. Complete reads can return an edit capability. */
   paths?: string[]
-  /** 1-indexed inclusive line ranges. Sole `paths` entry infers missing path. */
+  /** 1-indexed inclusive line ranges. Put the exact file path in each range. */
   ranges?: {
     /** File path, absolute or relative to the project root; access follows the configured sandbox policy. */
     path: string

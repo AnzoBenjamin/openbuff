@@ -153,7 +153,7 @@ export const saveSettings = (newSettings: Partial<Settings>): void => {
   }
 }
 
-const DEFAULT_LANDING_VIEW: LandingView = 'workspace'
+const DEFAULT_LANDING_VIEW: LandingView = 'chat'
 
 /** A landing preference is profile-local and never creates or repairs a file on launch. */
 export const loadLandingViewPreference = (): LandingView => {

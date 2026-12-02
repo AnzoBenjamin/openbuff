@@ -54,6 +54,7 @@ export interface JournalEvent {
   eventType:
     | 'llm_request'
     | 'llm_response'
+    | 'provider_route'
     | 'llm_replay_boundary'
     | 'tool_call'
     | 'tool_result'
@@ -285,6 +286,8 @@ export type SupervisedSpawnRequest = {
   rpcAgentMailbox?: true
   /** Parent can settle this authenticated actor's host-owned resources. */
   rpcResolveRunOutcome?: true
+  /** Parent can check this assigned specialist's native read evidence while it is still running. */
+  rpcSpecialistReadEvidence?: true
 }
 
 /**
@@ -398,6 +401,12 @@ export type RenderUIDelivery = Readonly<{
 export type PresentRenderUI = (delivery: RenderUIDelivery) => void | Promise<void>
 
 /** Shared dependencies */
+export type SpecialistReviewReadEvidence = {
+  missingFiles: readonly string[]
+  absentFiles: readonly string[]
+  unavailableFiles: readonly string[]
+}
+
 export type AgentRuntimeDeps = {
   /** Opt in to attaching one-shot delivery to live in-process render_ui calls. */
   awaitRenderUIDelivery?: true
@@ -452,6 +461,9 @@ export type AgentRuntimeDeps = {
     actor: ExecutionActor
     userInputId: string
   }) => import('../../util/gate-workspace').GateWorkspace | null
+  /** Diagnostic only: never grants specialist credit or replaces the joined read verifier. */
+  checkSpecialistReadGaps?: (input: { actor: ExecutionActor; files: readonly string[] }) =>
+    SpecialistReviewReadEvidence | undefined | Promise<SpecialistReviewReadEvidence | undefined>
   /** Before native/cache/process dispatch, consult the captured actor read boundary. */
   authorizeToolRead?: import('./client').AuthorizeToolRead
   /** Host-captured procedural mode, preserved across process boundaries. */

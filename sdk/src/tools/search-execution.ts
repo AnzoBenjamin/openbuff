@@ -113,7 +113,9 @@ export function searchExitError(
     status.exitCode !== 0 &&
     status.exitCode !== 1
   )
-    return `ripgrep exited with code ${status.exitCode}${diagnostic}`
+    return `ripgrep exited with code ${status.exitCode}${diagnostic}${/unrecognized file type/i.test(stderr)
+      ? '. Use a supported ripgrep type or filter the desired extension with -g (for example, -g *.tsx).'
+      : ''}`
   if (status.exitCode === null)
     return `ripgrep exit status was not observed${diagnostic}`
   return undefined

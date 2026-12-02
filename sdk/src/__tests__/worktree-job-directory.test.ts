@@ -133,6 +133,20 @@ posix(
       })
       expect(calls).toBe(1)
       returning.close()
+      const page = Promise.withResolvers<import('@codebuff/common/types/served-jobs').ServedJobsReply>()
+      const firstReader = restarted.attachOwner(scope, ownerId, proof, async (req) => {
+        expect(req).toMatchObject({ op: 'output', generation: ownerId, jobId: job.jobId })
+        return page.promise
+      })
+      firstReader.publish({ jobs: [job], omitted: 0 })
+      const reading = restored({ op: 'output', generation: restarted.generation, jobId: id })
+      firstReader.close()
+      const newReader = restarted.attachOwner(scope, ownerId, proof, async () => ({ status: 'unavailable' }))
+      newReader.publish({ jobs: [job], omitted: 0 })
+      page.resolve({ status: 'output', output: { text: 'previous owner capture', truncated: false } })
+      expect(await reading).toEqual({ status: 'unavailable' })
+      expect(await restarted.control(scope, 'foreign operator', { op: 'receipt', requestId: 'first' }, signal)).toEqual({ status: 'unavailable' })
+      newReader.close()
     } finally {
       rmSync(temp, { force: true, recursive: true })
     }

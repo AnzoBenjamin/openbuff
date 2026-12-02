@@ -604,6 +604,7 @@ export function buildDefaultSpawnSupervised(
     let runSteeringEnabled: true | undefined
     let agentMailboxEnabled: true | undefined
     let outcomeResolverEnabled = false
+    let specialistReadEvidenceEnabled = false
     let settled: SettledSubagentResult | undefined
     try {
       if (handlers) {
@@ -625,6 +626,7 @@ export function buildDefaultSpawnSupervised(
         runSteeringEnabled = (table as Partial<SupervisedBridgeHandlerTable>).runSteeringEnabled
         agentMailboxEnabled = (table as Partial<SupervisedBridgeHandlerTable>).agentMailboxEnabled
         outcomeResolverEnabled = typeof table.resolveRunOutcome === 'function'
+        specialistReadEvidenceEnabled = typeof table.checkSpecialistReadGaps === 'function'
         const tableNonce = (table as Partial<SupervisedBridgeHandlerTable>)
           .bridgeNonce
         if (typeof tableNonce === 'string' && tableNonce.length > 0) {
@@ -644,6 +646,7 @@ export function buildDefaultSpawnSupervised(
               ...(runSteeringEnabled ? { rpcRunSteering: true as const } : {}),
               ...(agentMailboxEnabled ? { rpcAgentMailbox: true as const } : {}),
               ...(outcomeResolverEnabled ? { rpcResolveRunOutcome: true as const } : {}),
+              ...(specialistReadEvidenceEnabled ? { rpcSpecialistReadEvidence: true as const } : {}),
             }
           : request
       // The request file carries the user prompt, the child systemPrompt, and

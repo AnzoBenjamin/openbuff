@@ -8,6 +8,7 @@ import { MAX_COLLAPSED_LINES, truncateToLines } from '../../utils/strings'
 import { wrapTextPreservingNewlines } from '../../utils/text-layout'
 import { BORDER_CHARS } from '../../utils/ui-constants'
 import { Button } from '../button'
+import { InspectAction } from '../inspect-action'
 import { ContentWithMarkdown } from './content-with-markdown'
 import { createMarkdownPalette } from '../../utils/theme-system'
 import { hasMarkdown } from '../../utils/markdown-renderer'
@@ -18,6 +19,8 @@ interface AgentBranchItemProps {
   name: string
   children?: ReactNode
   prompt?: string
+  onInspectPrompt?: () => void
+  onInspectAgent?: () => void
   agentId?: string
   isCollapsed: boolean
   isStreaming: boolean
@@ -41,6 +44,8 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
     name,
     children,
     prompt,
+    onInspectPrompt,
+    onInspectAgent,
     agentId,
     isCollapsed,
     isStreaming,
@@ -273,6 +278,7 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
           </text>
         </Button>
 
+        {onInspectAgent && <InspectAction label="Inspect agent" onClick={onInspectAgent} />}
         {isCollapsed ? (
           showCollapsedPreview ? (
             <Button
@@ -352,6 +358,11 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
                       <text fg={theme.foreground} wrapMode="word">
                         {wrappedPrompt}
                       </text>
+                    )}
+                    {onInspectPrompt && (
+                      <Button onClick={onInspectPrompt}>
+                        <text fg={theme.muted}>Inspect task evidence</text>
+                      </Button>
                     )}
                   </box>
                 </box>

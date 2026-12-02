@@ -14,6 +14,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { getCurrentChatId, getProjectRoot, setCurrentChatId } from '../project-files'
 import { createStreamController } from './stream-state'
 import { useChatStore } from '../state/chat-store'
+import { getConfigDir } from '../utils/auth'
+import { reconcileDetachedWorkerMessages } from '../utils/background-agent-observation'
 import { stampRunPromptBoundary } from '../utils/conversation-fork'
 import { getCodebuffClient, getAttachTarget } from '../utils/codebuff-client'
 import { getLocalCoordination } from '../utils/coordination'
@@ -146,6 +148,25 @@ type TrackedSteering = {
 
 type ArchivedActivityTurn = LocalActivityTurn & { chatId: string }
 
+function captureRestoreScope() {
+  return {
+    cwd: getProjectRoot(),
+    profile: getConfigDir(),
+    chatId: getCurrentChatId(),
+    chatSessionId: useChatStore.getState().chatSessionId,
+    attachment: getAttachTarget(),
+  }
+}
+
+type RestoreScope = ReturnType<typeof captureRestoreScope>
+
+function restoreScopeIsCurrent(scope: RestoreScope): boolean {
+  return scope.cwd === getProjectRoot() && scope.profile === getConfigDir() &&
+    scope.chatId === getCurrentChatId() &&
+    scope.chatSessionId === useChatStore.getState().chatSessionId &&
+    scope.attachment === getAttachTarget()
+}
+
 interface UseSendMessageOptions {
   inputRef: React.MutableRefObject<any>
   activeSubagentsRef: React.MutableRefObject<Set<string>>
@@ -257,6 +278,8 @@ export const useSendMessage = ({
   clearMessages: (runState?: RunState | null) => void
   retryRestore: () => void
   cancelRestore: () => void
+  /** Probe at launch dispatch, including the gap before the restore UI commits. */
+  isInitialPromptReady: () => boolean
   getSteeringTurnId: () => string | null
   getDetachedTurns: () => LocalActivityTurn[]
   activityRevision: number
@@ -321,6 +344,11 @@ export const useSendMessage = ({
     if (turns.get(turnId) !== turn) return
     const currentChat = turn.chatId === getCurrentChatId()
     const workers = readDetachedWorkers(turn.handle)
+    if (currentChat && workers.some((worker) => !worker.active && worker.outcome)) {
+      const state = useChatStore.getState()
+      const messages = reconcileDetachedWorkerMessages(state.messages, turnId, workers)
+      if (messages !== state.messages) state.setMessages(messages)
+    }
     if (!currentChat || (!turn.running && !workers.some((worker) => worker.active))) {
       turns.delete(turnId)
       turn.stopWatching()
@@ -385,6 +413,14 @@ export const useSendMessage = ({
   const restoreBlockedRef = useRef((continueChat || Boolean(claimRecentChat)) && !previousRunStateRef.current)
   const restoreRetryRef = useRef<(() => void) | null>(null)
   const restoreOwnerRef = useRef(Symbol('selected-session-restore'))
+  // Undefined before mount; null once the launch owner has been invalidated.
+  const launchScopeRef = useRef<RestoreScope | null | undefined>(undefined)
+  const restoreEffectLiveRef = useRef(false)
+  const isInitialPromptReady = useCallback(() => {
+    const scope = launchScopeRef.current
+    return !!scope && restoreEffectLiveRef.current && !restoreBlockedRef.current &&
+      useChatStore.getState().sessionRestore === null && restoreScopeIsCurrent(scope)
+  }, [])
 
   // Keep the latest scrollToLatest reachable without putting it in the restore
   // effect's dependency array: scrollToLatest's useCallback (useChatScrollbox)
@@ -400,15 +436,30 @@ export const useSendMessage = ({
   })
 
   useEffect(() => {
-    const startup = !continueChat && (recentClaim.current ??= claimRecentChat?.() === true)
-    if ((!continueChat && !startup) || previousRunStateRef.current) {
+    const scope = captureRestoreScope()
+    if (launchScopeRef.current === undefined) launchScopeRef.current = scope
+    restoreEffectLiveRef.current = true
+    const cleanupScope = () => { restoreEffectLiveRef.current = false }
+    // An attached seat is resolved by its remote owner, never by local captures.
+    const startup = !scope.attachment && !continueChat &&
+      (recentClaim.current ??= claimRecentChat?.() === true)
+    if (scope.attachment || (!continueChat && !startup) || previousRunStateRef.current) {
       restoreBlockedRef.current = false
-      return
+      return cleanupScope
     }
-    const startupScope = startup ? { cwd: getProjectRoot(), chatId: getCurrentChatId() } : undefined
     let cancelled = false
     let scrollTimer: ReturnType<typeof setTimeout> | undefined
     let activeRestoreController: AbortController | null = null
+    const ownsRestoreState = () =>
+      useChatStore.getState().sessionRestore?.owner === restoreOwnerRef.current
+    const abandonReplacedScope = () => {
+      if (restoreScopeIsCurrent(scope)) return false
+      activeRestoreController?.abort()
+      launchScopeRef.current = null
+      restoreBlockedRef.current = false
+      if (ownsRestoreState()) useChatStore.getState().setSessionRestore(null)
+      return true
+    }
     const restore = async () => {
       activeRestoreController?.abort()
       const controller = new AbortController()
@@ -420,17 +471,11 @@ export const useSendMessage = ({
         chatId: continueChatId,
         owner: restoreOwnerRef.current,
       })
-      const loadedState = startup
+      const loadedState = continueChatId === undefined
         ? await loadMostRecentChatStateAsync(undefined, controller.signal, 'startup')
         : await loadMostRecentChatStateAsync(continueChatId, controller.signal)
-      if (
-        cancelled ||
-        controller.signal.aborted ||
-        useChatStore.getState().sessionRestore?.owner !==
-          restoreOwnerRef.current
-      )
-        return
-      if (!loadedState || (startupScope && (startupScope.cwd !== getProjectRoot() || startupScope.chatId !== getCurrentChatId()))) {
+      if (cancelled || controller.signal.aborted || abandonReplacedScope() || !ownsRestoreState()) return
+      if (!loadedState) {
         if (startup) {
           restoreBlockedRef.current = false
           useChatStore.getState().setSessionRestore(null)
@@ -440,31 +485,33 @@ export const useSendMessage = ({
           status: 'error',
           chatId: continueChatId,
           owner: restoreOwnerRef.current,
-          message:
-            'The selected saved session is missing, corrupt, or unreadable. Retry restoration or cancel to start a new session; your draft is preserved.',
+          message: continueChatId === undefined
+            ? 'No usable local saved session was found. Retry or cancel to start a new session; your draft is preserved.'
+            : 'The selected saved session is missing, corrupt, or unreadable. Retry restoration or cancel to start a new session; your draft is preserved.',
         })
         return
       }
-      // The effect's own one-shot cancellation token: effect cleanup sets
-      // `cancelled` (a replaced run) and clearMessages aborts `controller`.
-      // Every late store write below is gated on it so a completed send or a
-      // replaced effect run can never have its messages overwritten by this
-      // load.
-      const restoreIsLive = () => !cancelled && !controller.signal.aborted
+      // Only this successful handoff can move the pending launch from the
+      // boot-time chat ID to the restored chat. Advancing the scope keeps
+      // delayed scroll/archive work bound to the restored owner, too.
       const { setRunState, setMessages } = useChatStore.getState()
-      if (!restoreIsLive()) return
-      if (loadedState.chatId) setCurrentChatId(loadedState.chatId)
+      if (loadedState.chatId) {
+        if (launchScopeRef.current && restoreScopeIsCurrent(launchScopeRef.current)) {
+          launchScopeRef.current = { ...scope, chatId: loadedState.chatId }
+        }
+        scope.chatId = loadedState.chatId
+        setCurrentChatId(loadedState.chatId)
+      }
+      const restoreIsLive = () => !cancelled && !controller.signal.aborted && restoreScopeIsCurrent(scope)
       previousRunStateRef.current = loadedState.runState
       setRunState(loadedState.runState)
       setMessages(loadedState.messages)
-      restoreBlockedRef.current = false
-      useChatStore.getState().setSessionRestore(null)
       // Wait for React to commit the restored messages before targeting the
       // bottom. scrollToLatestRef reads the latest scrollToLatest without
       // making it a dependency of this effect. scrollToLatest also verifies
       // against the settled layout.
       scrollTimer = setTimeout(() => {
-        if (!cancelled && !controller.signal.aborted) {
+        if (restoreIsLive()) {
           scrollToLatestRef.current({ immediate: true })
         }
       }, 0)
@@ -507,6 +554,7 @@ export const useSendMessage = ({
           },
         )
           .then((mergedArchive) => {
+            if (!restoreIsLive()) return
             const { runState: latestRunState, setRunState: setLatestRunState } =
               useChatStore.getState()
             const latestSessionState = latestRunState?.sessionState
@@ -545,13 +593,10 @@ export const useSendMessage = ({
             )
           })
       }
-      // Idle launch can hydrate a saved conversation, not resume an
-      // interrupted turn. Its checkpoint remains available to explicit restore.
-      if (startup) return
-      // P2-3: Check for a mid-turn checkpoint from an interrupted (crashed)
-      // turn. Validate that checkpointTurnId matches a message id in the
-      // restored messages — if not, the checkpoint is stale and discarded.
-      const checkpoint = loadCheckpoint()
+      // Only an explicit continuation considers an interrupted checkpoint;
+      // idle startup never prepares replay. Make the composer ready only once
+      // the restore has decided which checkpoint belongs to this conversation.
+      const checkpoint = startup ? null : loadCheckpoint()
       if (checkpoint) {
         const matchesMessage = loadedState.messages.some(
           (msg) => msg.id === checkpoint.checkpointTurnId,
@@ -572,16 +617,18 @@ export const useSendMessage = ({
           void clearCheckpoint()
         }
       }
+      restoreBlockedRef.current = false
+      useChatStore.getState().setSessionRestore(null)
     }
     let latestRestorePromise: Promise<void> | null = null
     const launchRestore = () => {
-      if (cancelled) return
+      if (cancelled || abandonReplacedScope()) return
       const pending = restore().catch(() => {
         if (
           cancelled ||
           restorePromiseRef.current !== pending ||
-          useChatStore.getState().sessionRestore?.owner !==
-            restoreOwnerRef.current
+          abandonReplacedScope() ||
+          !ownsRestoreState()
         )
           return
         restoreBlockedRef.current = true
@@ -599,6 +646,7 @@ export const useSendMessage = ({
     restoreRetryRef.current = launchRestore
     launchRestore()
     return () => {
+      cleanupScope()
       cancelled = true
       activeRestoreController?.abort()
       if (restoreRetryRef.current === launchRestore)
@@ -607,11 +655,7 @@ export const useSendMessage = ({
         restoreAbortRef.current = null
       if (restorePromiseRef.current === latestRestorePromise)
         restorePromiseRef.current = null
-      if (
-        useChatStore.getState().sessionRestore?.owner ===
-        restoreOwnerRef.current
-      )
-        useChatStore.getState().setSessionRestore(null)
+      if (ownsRestoreState()) useChatStore.getState().setSessionRestore(null)
       if (scrollTimer !== undefined) clearTimeout(scrollTimer)
     }
     // Deps intentionally exclude scrollToLatest (reached through
@@ -677,6 +721,10 @@ export const useSendMessage = ({
     setCanProcessQueue(!stillCancelling && !isQueuePausedRef?.current)
     updateChainInProgress(stillCancelling)
     restoreAbortRef.current?.abort()
+    // Do not make a fresh conversation await the discarded read; late
+    // results are independently rejected by the restore controller.
+    restoreAbortRef.current = null
+    restorePromiseRef.current = null
     restoreBlockedRef.current = false
     if (
       useChatStore.getState().sessionRestore?.owner === restoreOwnerRef.current
@@ -692,6 +740,8 @@ export const useSendMessage = ({
       restoreRetryRef.current?.()
   }, [])
   const cancelRestore = useCallback(() => {
+    if (useChatStore.getState().sessionRestore?.owner !== restoreOwnerRef.current) return
+    launchScopeRef.current = null
     restoreRetryRef.current = null
     clearMessages()
     setCurrentChatId(crypto.randomUUID())
@@ -829,6 +879,7 @@ export const useSendMessage = ({
         return { status: 'rejected', reason, retryable: true }
       }
 
+      const restoring = restoreBlockedRef.current ? restoreAbortRef.current : null
       try {
         await restorePromiseRef.current
       } catch (error) {
@@ -845,7 +896,7 @@ export const useSendMessage = ({
       }
       let blocked = checkPendingAdmission()
       if (blocked) return blocked
-      if (restoreBlockedRef.current) {
+      if (restoreBlockedRef.current || restoring?.signal.aborted) {
         releaseUnstartedAdmission(false)
         return { status: 'not-started', reason: 'restore-blocked' }
       }
@@ -1325,14 +1376,6 @@ export const useSendMessage = ({
             runState = stampRunPromptBoundary(runState, userMessageId)
             previousRunStateRef.current = runState
             setRunState(runState)
-            setMessages((currentMessages) => {
-              saveChatState(runState, currentMessages)
-              return currentMessages
-            })
-            // Serialize the clear with any in-flight checkpoint write.
-            await clearCheckpoint()
-            if (!isCurrentRunOwner()) return
-            resumableCheckpointRef.current = null
           }
           // A replay refusal is visible to the user, but it isn't a new
           // completed turn and must not overwrite the saved checkpoint.
@@ -1352,6 +1395,17 @@ export const useSendMessage = ({
             isProcessingQueueRef,
             isQueuePausedRef,
             isCurrentRunOwner,
+            onMessageSettled: replayRefused ? undefined : async () => {
+              if (!isCurrentRunOwner()) return
+              // Save the terminal message alongside its RunState before clearing
+              // the interrupted checkpoint or releasing the follow-up queue.
+              setMessages((currentMessages) => {
+                saveChatState(runState, currentMessages)
+                return currentMessages
+              })
+              await clearCheckpoint()
+              if (isCurrentRunOwner()) resumableCheckpointRef.current = null
+            },
             onSnapshotStarted: (completion) => {
               snapshotCompletionRef.current = completion
               void completion.then(() => {
@@ -1464,6 +1518,7 @@ export const useSendMessage = ({
     clearMessages,
     retryRestore,
     cancelRestore,
+    isInitialPromptReady,
     getSteeringTurnId,
     getDetachedTurns,
     activityRevision,

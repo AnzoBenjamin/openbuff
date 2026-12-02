@@ -1,5 +1,6 @@
 import { resolvePlaybookGateMode } from '@codebuff/agent-runtime/memory/playbook-gate'
 import { nativeToolObservationInputHash } from '@codebuff/agent-runtime/tools/tool-executor'
+import { getSpecialistReviewAssignment } from '@codebuff/agent-runtime/util/reviewer-output'
 import { registerJoinedSupervisedSpawn } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-utils'
 import { bindLibrarianClonePreflight } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-librarian-custody'
 import { toolParams } from '@codebuff/common/tools/list'
@@ -211,6 +212,7 @@ export function createSupervisedExecutionScope(p: {
   onExecutionActionStart: OnExecutionActionStart
   onNativeToolObservation?: AgentRuntimeDeps['onNativeToolObservation']
   resolveRunOutcome?: AgentRuntimeDeps['resolveRunOutcome']
+  checkSpecialistReadGaps?: AgentRuntimeDeps['checkSpecialistReadGaps']
   synchronizeWorkspace?: AgentRuntimeDeps['synchronizeWorkspace']
   receiveRunSteering?: AgentRuntimeDeps['receiveRunSteering']
   agentMailbox?: AgentRuntimeDeps['agentMailbox']
@@ -258,6 +260,10 @@ export function createSupervisedExecutionScope(p: {
     agentId: parentOrigin.agentId,
   })
   const rootAncestors = Object.freeze([...ancestors])
+  const reviewAssignment = parentIdentity && rootAncestors.length === 1
+    ? getSpecialistReviewAssignment(p.request.spawnParams)
+    : undefined
+  let initialActor: ExecutionActor | undefined
   const actors = new Map<
     string,
     {
@@ -418,6 +424,7 @@ export function createSupervisedExecutionScope(p: {
       ancestors: Object.freeze([...expected]),
       context: executionContext,
     })
+    if (isInitial) initialActor = actor
     return runId
   }
   const onExecutionActionStart: OnExecutionActionStart = async (start) => {
@@ -732,9 +739,15 @@ export function createSupervisedExecutionScope(p: {
           return p.resolveRunOutcome!({ ...input, ancestorRunIds: owned.ancestors })
         }
       : undefined
+  // The socket peer can request a check but cannot supply a path, actor,
+  // snapshot or alternate owner. The original registered child is required.
+  const checkSpecialistReadGaps = reviewAssignment && p.checkSpecialistReadGaps
+    ? () => p.checkSpecialistReadGaps!({ actor: requireActor(initialActor), files: reviewAssignment.files })
+    : undefined
   return {
     startAgentRun,
     resolveRunOutcome,
+    checkSpecialistReadGaps,
     onExecutionActionStart,
     synchronizeWorkspace,
     receiveRunSteering,
@@ -801,6 +814,7 @@ export function getAgentRuntimeImpl(
     | 'backgroundAgentLifecycle'
     | 'authorizeToolRead'
     | 'resolveGateWorkspace'
+    | 'checkSpecialistReadGaps'
     | 'playbookGateMode'
     | 'prepareRepositoryContext'
     | 'getCompactionRecoveryPlan'
@@ -1201,6 +1215,7 @@ export function getAgentRuntimeImpl(
                       registerExecutionActor: params.registerExecutionActor!,
                       onNativeToolObservation: params.onNativeToolObservation,
                       resolveRunOutcome: params.resolveRunOutcome,
+                      checkSpecialistReadGaps: params.checkSpecialistReadGaps,
                       synchronizeWorkspace: params.synchronizeWorkspace,
                       receiveRunSteering: params.receiveRunSteering,
                       agentMailbox: params.agentMailbox,
@@ -1282,6 +1297,7 @@ export function getAgentRuntimeImpl(
                     } : {}),
                     finishAgentRun: localFinishAgentRun,
                     resolveRunOutcome: executionScope?.resolveRunOutcome,
+                    checkSpecialistReadGaps: executionScope?.checkSpecialistReadGaps,
                     addAgentStep: localAddAgentStep,
                     fetchAgentFromDatabase: localFetchAgentFromDatabase,
                     consumeCreditsWithFallback: localConsumeCreditsWithFallback,
@@ -1332,6 +1348,7 @@ export function getAgentRuntimeImpl(
         params.hostServices?.provider.snapshot.inputs.environment ?? clientEnv,
       ),
     resolveGateWorkspace: params.resolveGateWorkspace,
+    checkSpecialistReadGaps: params.checkSpecialistReadGaps,
     prepareRepositoryContext: params.prepareRepositoryContext,
     getCompactionRecoveryPlan: params.getCompactionRecoveryPlan,
     receiveRunSteering: params.receiveRunSteering,

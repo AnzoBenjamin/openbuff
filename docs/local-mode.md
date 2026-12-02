@@ -138,14 +138,18 @@ turn just because ordinary mail arrived.
 ### Workspace navigation
 
 A plain interactive local launch restores the most recent usable conversation
-for this worktree, then opens the **Workspace** panel. Press **Esc** to return
-to the restored conversation (or an empty chat if none was available). Neither
-step sends a prompt or replays an interrupted turn. Explicit prompts,
-`--continue`, and `--attach` keep their own launch behavior.
+for this worktree and focuses its composer (or opens a blank composer if there
+is no saved chat). No prompt is sent and no interrupted turn is replayed. Set
+`"landingView": "workspace"` in your profile's `settings.json` to open
+Workspace first instead. Explicit prompts, mode/agent selection, `--continue`,
+and `--attach` keep their distinct launch behavior.
 
-To land directly in chat instead, set `"landingView": "chat"` in your profile's
-`settings.json` (the Openbuff config directory). Use **F7** or `/workspace` at
-any time to browse saved chats and linked presence without sending a prompt.
+Use **F7** or `/workspace` for current work, recent sessions, and linked
+presence. **Continue** or **Start a task** returns to the composer; **N** opens
+a new chat and **H** opens local history where supported. **Enter** acts on the
+selected row. **A** opens current-chat Activity, **J** opens worktree Jobs, and
+**C** opens Sessions & inbox. Back returns to the originating view. A question
+or approval temporarily takes focus; it does not retarget an unsent draft.
 
 For an authenticated attachment with durable session support, Workspace shows
 whether the current seat has an active turn or a saved checkpoint. It labels
@@ -163,30 +167,34 @@ keeps unsent drafts in place and does not send a prompt.
 
 ### Local Lead and managed workers
 
-Managed workers are opt-in on Linux with `/usr/bin/flock`. Open **F8 → C**,
-select **Own**, and press **L** to designate this exact chat as Lead. Open
-**M** there or **F7 → M** in Workspace. Direct chat remains direct until you
-explicitly choose a Lead. Merely opening a view, changing roles, accepting
-mail, and issuing a grant do not start a model turn.
+Managed workers are opt-in on Linux with `/usr/bin/flock`. In Workspace,
+choose **Set up Lead (L)** to designate this exact conversation, then **M**
+for its workers and grants. The same setup action is in the command palette.
+You can also reach workers through **F8 → M** or the Lead's Sessions & inbox.
+Direct chat remains direct until you explicitly choose a Lead. Browsing does
+not start a model turn or take over a mailbox or worker writer.
 
-In the Managed panel, **G** grants a named local worker a mode, budget,
-concurrency limit and expiry. Enter `agent read-only|write USD-micros
-concurrency minutes` and confirm. For example, `base2 read-only 1000000 2 15`
-allows two simultaneous read-only workers with a total allocation of USD 1
-for fifteen minutes. Strict provider admission requires a priced, bounded
-route; the worker fails closed if the route cannot fit its slice. A grant
-is separate from linked **Assign**, which still requires the peer operator's
-acceptance and start.
+In the Managed panel, **G** opens a grant form for a roster agent, access mode,
+USD budget, concurrency, and expiry. **Tab** changes fields, arrow keys choose
+options, and **Enter** reviews the exact target before **Y** confirms. Strict
+provider admission requires a priced, bounded route; the worker fails closed
+if the route cannot fit its slice. A grant is separate from linked **Assign**,
+which still requires the peer operator's acceptance and start.
 
-Use **D** to delegate under the selected active grant. Prefix the task with
-`<USD-micros>:` to choose a slice; the panel otherwise uses at most 100,000
-micros per delegation. **I** inspects the exact worker, **S** directs guidance
-to that live run, **X** requests cancellation, and **R** creates a fresh
-attempt only after the selected predecessor has a confirmed terminal receipt
-or was released before launch. On the Grants tab, **P/U/V** pause, resume or
-revoke admission. Pause and revoke do not silently cancel admitted work.
-An authorized Lead can use `agent_inbox`'s `managed-task` operation and
-wait for the exact receipt without inferring completion from a message.
+Use **D** to choose an active grant and name a task, enter its instructions,
+and set a USD budget. **Enter** opens the selected worker; **O** opens its
+reported progress and evidence, and **I** shows exact identities in Details.
+**S** guides that live run, **X** requests cancellation, and **R** creates a
+new attempt only after confirmed settlement or a proven non-launch. **P/U/V**
+on the Grants tab review pause, resume, and revoke; admission changes do not
+silently cancel admitted work. An authorized Lead can use `agent_inbox`'s
+`managed-task` operation. A completed run is not proof that an edit applied or
+a task passed validation.
+
+**W** opens Worktrees for detached, explicitly approved allocations. Review
+the exact ref and commit before creating a checkout. Use the allocation's
+detail for receipts, manual integration review, or exact clean-only removal.
+Openbuff does not merge or force-remove checkouts from this view.
 
 Managed workers currently run only on the owning local host; attached
 ACP/stdio clients, older clients, and unsupported platforms do not acquire
@@ -197,6 +205,11 @@ dev services remains on the separate, explicitly approved Jobs/Services path.
 
 The private profile records grants and worker receipts under
 `state/workspace-workers/`. One owning host may write that ledger at a time.
+The observer reports bounded tool names, outcomes, approval and guidance
+states, not raw model text or tool payloads. Another instance that can prove
+its existing Lead binding can inspect authorized last-seen evidence without
+taking control. Without that binding, the view is unavailable rather than a
+fallback to another session.
 The ledger conservatively retains allocations once a worker is admitted;
 normal usage telemetry is not a refund. Its bounded capacity is 64 grants
 and 256 reservations; it refuses new entries rather than deleting receipts
@@ -212,10 +225,11 @@ no old chat or approval is migrated into a managed grant.
 Press **F10** or enter `/jobs` to see background jobs for this worktree. On
 Unix, the shared view includes participating Openbuff processes in the same
 private config profile; press **L** to switch explicitly to the current
-process's inventory. Jobs started by a chat or served turn display its stable
-session ID when available. Use **Enter** to inspect captured logs, **F9** to
-load an older shared or attached page when available, or **X** to confirm a
-stop. Only the original live process owner can perform the stop, and only
+process's inventory. **Enter** opens the selected job, where logs and the
+owning conversation are offered only when available. Logs are retained captures,
+not a live stream: local output is a tail, and shared/attached captures can
+page **F9** to older output when the owner supports it. **X** reviews a stop
+for the exact selected job. Only the original live process owner can perform the stop, and only
 verified process-scope cleanup is reported as confirmed. If that owner goes
 away, its last observed running jobs are marked lost, not stopped.
 

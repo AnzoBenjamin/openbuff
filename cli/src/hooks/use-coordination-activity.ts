@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { getCurrentChatId, getProjectRoot } from '../project-files'
 import { getAttachTarget, getCodebuffClient } from '../utils/codebuff-client'
-import { getLocalCoordination, hasStandaloneCoordination } from '../utils/coordination'
+import { getLocalCoordination, hasStandaloneCoordination, observeLocalCoordination } from '../utils/coordination'
 
 import type { ActivityCoordination } from '../components/coordination-panel'
 import type {
@@ -17,7 +17,7 @@ export function useCoordinationActivity(options: {
   restoring: boolean
   attached: boolean
   existingOnly?: boolean
-}): ActivityCoordination {
+}): ActivityCoordination & { canObserve: boolean; readOnly: boolean } {
   const { attached, restoring, interested, existingOnly = false } = options
   const chatId = getCurrentChatId()
   const cwd = getProjectRoot()
@@ -30,6 +30,7 @@ export function useCoordinationActivity(options: {
     error?: string
   }>()
   const live = useRef<{ owner: typeof owner; mailboxId: string } | null>(null)
+  const localReadOnly = useRef(true)
   const request = useMemo(() => {
     const isCurrent = () => getCurrentChatId() === owner.chatId && getProjectRoot() === owner.cwd && getAttachTarget() === owner.attachTarget
     return async (control: CoordinationControl, signal?: AbortSignal, bound = existingOnly): Promise<CoordinationControlReply> => {
@@ -41,10 +42,13 @@ export function useCoordinationActivity(options: {
         if (!isCurrent()) return { status: 'unavailable' }
         return (await backend.coordinate?.(control, { cwd: owner.cwd, signal, ...(bound ? { existingOnly: true } : {}) })) ?? { status: 'unavailable' }
       }
-      const session = await getLocalCoordination(owner.chatId)
+      const observation = bound ? await observeLocalCoordination(owner.chatId)
+        : { port: await getLocalCoordination(owner.chatId), readOnly: false }
       signal?.throwIfAborted()
-      if (!isCurrent()) return { status: 'unavailable' }
-      return session.control(control, signal)
+      if (!isCurrent() || !observation) return { status: 'unavailable' }
+      localReadOnly.current = observation.readOnly
+      if (observation.readOnly && control.op !== 'snapshot' && control.op !== 'wait') return { status: 'unavailable' }
+      return observation.port.control(control, signal)
     }
   }, [owner, existingOnly])
 
@@ -97,8 +101,11 @@ export function useCoordinationActivity(options: {
   const current = !restoring && view?.owner === owner ? view : undefined
   const snapshot = current?.snapshot
   const isLive = () => !restoring && live.current?.owner === owner && live.current.mailboxId === snapshot?.id
+  const readOnly = !attached && localReadOnly.current
   return {
-    canLink: isLive() && (attached || hasStandaloneCoordination()),
+    canObserve: isLive(),
+    readOnly,
+    canLink: isLive() && !readOnly && (attached || hasStandaloneCoordination()),
     snapshot,
     error: current?.error ?? (snapshot && !isLive() ? 'The inbox is reconnecting.' : undefined),
     async control(control) {

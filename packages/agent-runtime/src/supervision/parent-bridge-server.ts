@@ -503,6 +503,8 @@ export type SupervisedBridgeHandlerDeps = {
   journalOwner?: { id: string; parentRunId: string }
   finishAgentRun: FinishAgentRunFn
   resolveRunOutcome?: import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['resolveRunOutcome']
+  /** No caller input: the host has captured the child and its assigned scope. */
+  checkSpecialistReadGaps?: () => ReturnType<NonNullable<import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['checkSpecialistReadGaps']>>
   addAgentStep: AddAgentStepFn
   fetchAgentFromDatabase: FetchAgentFromDatabaseFn
   consumeCreditsWithFallback: ConsumeCreditsWithFallbackFn
@@ -1517,6 +1519,12 @@ export function buildSupervisedBridgeHandlers(
           },
         }
       : {}),
+    ...(deps.checkSpecialistReadGaps ? {
+      checkSpecialistReadGaps: async (params: unknown) => {
+        if (params !== null) throw new Error('Specialist read check takes no actor or file parameters')
+        return (await deps.checkSpecialistReadGaps!()) ?? null
+      },
+    } : {}),
     onExecutionActionStart: async (params) => {
       await deps.onExecutionActionStart?.(
         rehydrateParams(params, logger, bridgeNonce) as Parameters<

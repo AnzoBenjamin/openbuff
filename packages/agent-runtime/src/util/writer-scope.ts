@@ -61,7 +61,7 @@ const forPatterns = (patterns: readonly string[]): Ceiling =>
 const stockCeilings = {
   'test-writer': forPatterns(staticPatterns['test-writer']),
   'doc-writer': forPatterns(staticPatterns['doc-writer']),
-  // A directly selected or restored repair template has no admitted findings.
+  // Direct selection or restoration alone provides no admitted handoff.
   'repair-editor': denyAll,
 }
 
@@ -135,29 +135,18 @@ export function deriveWriterCeiling(params: {
     (limit): limit is Ceiling => limit !== undefined,
   )
   if (role === 'repair-editor') {
-    const requested = new Set(
-      scopePatterns(
-        projectRoot,
-        handoff?.permissions.writablePaths ?? [],
-        true,
-      ),
-    )
-    const findings = scopePatterns(
-      projectRoot,
-      handoff?.findings.flatMap((finding) => finding.files) ?? [],
-      true,
-    )
+    // A finding describes what to fix; the parent's exact writable list is
+    // the authority for where. A repair can also need a companion file or a
+    // move destination that the reviewer did not (or could not) cite.
     const allowed = new Set(
-      findings.filter(
-        (entry) =>
-          requested.has(entry) &&
-          ordinaryMutationPath(entry) &&
-          limits.every((limit) => limit.allows(entry)),
-      ),
+      scopePatterns(projectRoot, handoff?.permissions.writablePaths ?? [], true)
+        .filter((entry) =>
+          ordinaryMutationPath(entry) && limits.every((limit) => limit.allows(entry)),
+        ),
     )
-    if (allowed.size === 0)
+    if (!handoff?.findings.length || allowed.size === 0)
       throw new Error(
-        'repair-editor requires a nonempty intersection of exact finding files and permissions.writablePaths.',
+        'repair-editor requires a handoff with findings and at least one admitted exact project file in permissions.writablePaths.',
       )
     limits.push(
       Object.freeze({
@@ -259,22 +248,27 @@ export async function verifyWriterMutationPath(
  * nodes must have a proven canonical spelling with no alias; a future file
  * can be checked relative to its nearest existing, verified directory.
  */
+type WriterMutationBinding =
+  | { allowed: true; constraint: WriterMutationConstraint }
+  | { allowed: false; reason: 'workspace_verifier_unavailable' | 'no_write_targets' }
+  | { allowed: false; reason: 'outside_admitted_scope' | 'project_path_unverified'; targetIndex: number }
+
 export async function bindWriterMutation(params: {
   ceiling: Ceiling
   projectRoot: string
   fileSystem: CodebuffFileSystem | undefined
   paths: readonly string[]
-}): Promise<WriterMutationConstraint | undefined> {
+}): Promise<WriterMutationBinding> {
   const { ceiling, projectRoot, fileSystem, paths } = params
   const hostRoot = getSandboxProjectRoot()
+  if (paths.length === 0) return { allowed: false, reason: 'no_write_targets' }
   if (
     !hostRoot ||
     !projectRoot ||
     path.resolve(hostRoot) !== path.resolve(projectRoot) ||
-    !fileSystem?.lstat ||
-    paths.length === 0
+    !fileSystem?.lstat
   )
-    return
+    return { allowed: false, reason: 'workspace_verifier_unavailable' }
   const root = path.resolve(hostRoot)
   try {
     const canonicalRoot = String(await fileSystem.realpath(root))
@@ -286,21 +280,18 @@ export async function bindWriterMutation(params: {
       (capturedRoot && (capturedRoot.projectRoot !== root || capturedRoot.realProjectRoot !== canonicalRoot)) ||
       !(await fileSystem.stat(canonicalRoot)).isDirectory()
     )
-      return
+      return { allowed: false, reason: 'workspace_verifier_unavailable' }
     const admitted = new Set<string>()
-    for (const raw of paths) {
+    for (const [targetIndex, raw] of paths.entries()) {
       const relative = writerProjectRelative(root, raw)
-      if (
-        !relative ||
-        !ordinaryMutationPath(relative) ||
-        !ceiling.allows(relative)
-      )
-        return
+      if (!relative || !ordinaryMutationPath(relative) || !ceiling.allows(relative))
+        return { allowed: false, reason: 'outside_admitted_scope', targetIndex }
       if (admitted.has(relative)) continue
-      if (!(await verifyWriterMutationPath(fileSystem, canonicalRoot, relative))) return
+      if (!(await verifyWriterMutationPath(fileSystem, canonicalRoot, relative)))
+        return { allowed: false, reason: 'project_path_unverified', targetIndex }
       admitted.add(relative)
     }
-    return Object.freeze({
+    const constraint: WriterMutationConstraint = Object.freeze({
       leaseOwnerDepths: ceiling.leaseOwnerDepths ?? [],
       allows(target: Parameters<WriterMutationConstraint['allows']>[0]) {
         const relative = target.portablePath
@@ -315,7 +306,8 @@ export async function bindWriterMutation(params: {
         )
       },
     })
+    return { allowed: true, constraint }
   } catch {
-    return undefined
+    return { allowed: false, reason: 'workspace_verifier_unavailable' }
   }
 }

@@ -1,4 +1,7 @@
-import type { ChatMessage, ContentBlock, ToolContentBlock } from '../types/chat'
+import { createHash } from 'node:crypto'
+import type { AgentContentBlock, ChatMessage, ContentBlock, ToolContentBlock } from '../types/chat'
+import { getAgentStateLabel, getRetainedAgentBlocks } from './agent-display'
+import { legacyAgentStateLabel } from './legacy-agent-document'
 import {
   createJsonDocument,
   createTableDocument,
@@ -325,10 +328,11 @@ function hoverText(result: ToolResultRecord | undefined): string | undefined {
   return string(record(contents)?.value)
 }
 
-export function documentForTool(block: ToolContentBlock): OutputDocument {
+export function documentForTool(block: ToolContentBlock, id = `tool:${block.toolCallId}`): OutputDocument {
   const primary = getToolOutputRecords(block.outputRaw)[0]
   const status = record(primary?.status)
   const lifecycle = [
+    id,
     block.lifecycle,
     block.interrupted,
     block.backgroundJobId,
@@ -352,7 +356,6 @@ export function documentForTool(block: ToolContentBlock): OutputDocument {
     Array.isArray(primary?.results) ? primary.results.length : undefined,
   ]
   return cachedDocument(block, block.outputRaw, block.output, lifecycle, () => {
-    const id = `tool:${block.toolCallId}`
     const title = block.toolName.replaceAll('_', ' ')
     const records = getToolOutputRecords(block.outputRaw)
     const result = records[0]
@@ -520,14 +523,98 @@ export function documentForTool(block: ToolContentBlock): OutputDocument {
   })
 }
 
+export type OutputScope = { messageId: string; path: readonly string[] }
+
+export const outputScopeId = (scope: OutputScope) => `block:${JSON.stringify([scope.messageId, ...scope.path])}`
+
+const siblingKeys = new WeakMap<readonly ContentBlock[], string[]>()
+function blockKeys(blocks: readonly ContentBlock[]): string[] {
+  const cached = siblingKeys.get(blocks)
+  if (cached) return cached
+  const occurrences = new Map<string, number>()
+  const keys = blocks.map((block, index) => {
+    const key = JSON.stringify(block.type === 'agent'
+      ? block.spawnToolCallId !== undefined && block.spawnIndex !== undefined
+        ? ['spawn', block.spawnToolCallId, block.spawnIndex] : ['agent', block.agentId]
+      : block.type === 'tool' ? ['tool', block.toolCallId]
+        : block.type === 'text' && (block.thinkingId || block.agentEvidence)
+          ? ['text', block.thinkingId ?? block.agentEvidence] : ['legacy', block.type, index])
+    const count = occurrences.get(key) ?? 0
+    occurrences.set(key, count + 1)
+    return count === 0 ? key : `${key}:${count}`
+  })
+  siblingKeys.set(blocks, keys)
+  return keys
+}
+
+export function outputBlockScope(parent: OutputScope, siblings: readonly ContentBlock[], block: ContentBlock): OutputScope {
+  const index = siblings.indexOf(block)
+  return appendOutputScope(parent, index < 0 ? blockKeys([block])[0] : blockKeys(siblings)[index])
+}
+
+const appendOutputScope = (parent: OutputScope, key: string): OutputScope =>
+  ({ messageId: parent.messageId, path: [...parent.path, key] })
+
+/** Read the same parent on click; caller names and local block indices are not targets. */
+export function blocksAtOutputScope(message: ChatMessage, scope: OutputScope): ContentBlock[] | undefined {
+  if (message.id !== scope.messageId) return undefined
+  let blocks = message.blocks
+  for (const key of scope.path) {
+    if (!blocks) return undefined
+    const block: ContentBlock | undefined = blocks[blockKeys(blocks).indexOf(key)]
+    if (block?.type !== 'agent') return undefined
+    blocks = block.blocks
+  }
+  return blocks
+}
+
+const capturedText = (blocks: readonly ContentBlock[]): string => blocks.flatMap((block) =>
+  block.type === 'text' && block.textType !== 'reasoning' && block.textType !== 'status' && block.content.trim()
+    ? [block.content] : [],
+).join('\n\n')
+
+function retainedMarkdown(params: Parameters<typeof createTextDocument>[0]): OutputDocument {
+  const document = createTextDocument(params)
+  // Reader anchors can also match a newly loaded copy of the same retained bytes.
+  document.revision = `${params.id}:${createHash('sha256').update(params.text).digest('hex')}`
+  return document
+}
+
+export function documentForAgent(block: AgentContentBlock, scope: OutputScope): OutputDocument {
+  const id = outputScopeId(scope)
+  return cachedDocument(block, block.blocks, block.content, [id, block.status, block.backgroundJobCapture], () => {
+    const text = capturedText(getRetainedAgentBlocks(block))
+    const clipped = block.backgroundJobCapture?.truncated === true
+    return retainedMarkdown({
+      id, title: `${block.agentName || 'Agent'} · captured output`, kind: 'markdown', text,
+      availability: !text ? 'unavailable' : clipped ? 'limited' : 'retained',
+      notice: [getAgentStateLabel(block), clipped ? 'Event capture limited' : '', !text
+        ? (block.blocks?.length ? 'No captured answer text; browse retained blocks' : 'No captured output') : ''].filter(Boolean).join(' · '),
+      provenance: { source: 'capture', identity: block.backgroundJobId ?? block.agentId, freshness: 'captured', exact: true },
+    })
+  })
+}
+
+export function documentForLegacyAgent(message: ChatMessage): OutputDocument {
+  const id = `legacy-agent:${JSON.stringify([message.parentId, message.id])}`
+  return cachedDocument(message, message.blocks, message.content, message.userError, () => {
+    const text = capturedText(message.blocks ?? []) || message.content
+    return retainedMarkdown({
+      id, title: `${message.agent?.agentName ?? 'Agent'} · captured output`, kind: 'markdown', text,
+      availability: text ? 'retained' : 'unavailable',
+      notice: `${legacyAgentStateLabel(message, false)}${text ? '' : ' · No captured answer text'}`,
+      provenance: { source: 'capture', freshness: 'captured', exact: true },
+    })
+  })
+}
+
 /** Index identities first; selected documents and row details materialize lazily. */
 export function collectOutputEntries(
   messages: readonly ChatMessage[],
 ): OutputEntry[] {
   const entries: OutputEntry[] = []
-  const seen = new WeakSet<object>()
   const addBlocks = (blocks: readonly ContentBlock[], messageId: string) => {
-    const stack = [{ blocks, index: 0 }]
+    const stack = [{ blocks, index: 0, parent: { messageId, path: [] } as OutputScope }]
     let visited = 0
     while (stack.length && visited++ < 100_000) {
       const frame = stack[stack.length - 1]
@@ -537,15 +624,14 @@ export function collectOutputEntries(
       }
       const index = frame.index++
       const block = frame.blocks[index]
-      if (seen.has(block)) continue
-      seen.add(block)
+      const scope = appendOutputScope(frame.parent, blockKeys(frame.blocks)[index])
+      const id = outputScopeId(scope)
       if (block.type === 'tool') {
         if (['end_turn', 'ask_user'].includes(block.toolName)) continue
-        const id = `tool:${block.toolCallId}`
         const retained = (key: string, build: () => OutputDocument) => () =>
           secondaryDocument(
             block,
-            `${key}:${documentForTool(block).revision}`,
+            `${key}:${documentForTool(block, id).revision}`,
             build,
           )
         entries.push({
@@ -557,7 +643,7 @@ export function collectOutputEntries(
             block.toolName === 'set_output'
               ? ['receipt', 'text']
               : NON_CHANGE_KINDS,
-          read: () => documentForTool(block),
+          read: () => documentForTool(block, id),
         })
         if (
           block.input &&
@@ -603,7 +689,7 @@ export function collectOutputEntries(
             read: () =>
               secondaryDocument(
                 block,
-                `${id}:result:${documentForTool(block).revision}`,
+                `${id}:result:${documentForTool(block, id).revision}`,
                 () => {
                   const values = getToolOutputValues(block.outputRaw)
                   return metadataForTool(
@@ -748,55 +834,26 @@ export function collectOutputEntries(
               ),
             })
           }
-      } else if (
-        block.type === 'text' ||
-        block.type === 'plan' ||
-        block.type === 'agent'
-      ) {
-        const id =
-          block.type === 'agent'
-            ? `agent:${block.agentId}`
-            : block.type === 'text' && block.thinkingId
-              ? `text:${block.thinkingId}`
-              : `${messageId}:${block.type}:${index}`
-        const title =
-          block.type === 'agent'
-            ? block.agentName
-            : block.type === 'plan'
-              ? 'Plan'
-              : block.type === 'text' && block.textType === 'reasoning'
-                ? 'Reasoning'
-                : 'Message'
-        if (block.content)
-          entries.push({
-            id,
-            title,
-            messageId,
-            possibleKinds: ['markdown'],
-            read: () =>
-              cachedDocument(
-                block,
-                undefined,
-                block.content,
-                block.type === 'agent' ? block.status : undefined,
-                () =>
-                  createTextDocument({
-                    id,
-                    title,
-                    kind: 'markdown',
-                    text: block.content,
-                    provenance: {
-                      source: 'capture',
-                      freshness: 'captured',
-                      exact: true,
-                    },
-                  }),
-              ),
-          })
-        if (block.type === 'agent' && block.blocks)
-          stack.push({ blocks: block.blocks, index: 0 })
+      } else if (block.type === 'agent') {
+        entries.push({ id, title: `${block.agentName || 'Agent'} · captured output`, messageId,
+          possibleKinds: ['markdown'], read: () => documentForAgent(block, scope) })
+        if (block.blocks?.length && scope.path.length < 64)
+          stack.push({ blocks: block.blocks, index: 0, parent: scope })
+      } else if (block.type === 'text' || block.type === 'plan') {
+        const title = block.type === 'plan' ? 'Plan'
+          : block.textType === 'reasoning' ? 'Reasoning'
+            : block.agentEvidence === 'final-result' ? 'Final agent result'
+              : block.agentEvidence === 'job-error' ? 'Retained job error'
+                : block.agentEvidence === 'job-events' || block.agentEvidence === 'legacy-job-events' ? 'Retained job events' : 'Message'
+        if (block.content) entries.push({
+          id, title, messageId,
+          possibleKinds: ['markdown'],
+          read: () => cachedDocument(block, undefined, block.content, id, () => retainedMarkdown({
+            id, title, kind: 'markdown', text: block.content,
+            provenance: { source: 'capture', freshness: 'captured', exact: true },
+          })),
+        })
       } else {
-        const id = `${messageId}:${block.type}:${index}`
         const title = block.type.replaceAll('-', ' ')
         const value = block as unknown as ToolResultRecord
         entries.push({
@@ -911,8 +968,14 @@ export function collectOutputEntries(
             message.userError,
           ),
       })
+    if (message.variant === 'agent')
+      entries.push({
+        id: `legacy-agent:${JSON.stringify([message.parentId, message.id])}`,
+        title: `${message.agent?.agentName ?? 'Agent'} · captured output`, messageId: message.id,
+        possibleKinds: ['markdown'], read: () => documentForLegacyAgent(message),
+      })
     if (message.blocks?.length) addBlocks(message.blocks, message.id)
-    else if (message.content)
+    else if (message.content && message.variant !== 'agent')
       entries.push({
         id: `message:${message.id}`,
         title: message.variant === 'user' ? 'Prompt' : 'Response',

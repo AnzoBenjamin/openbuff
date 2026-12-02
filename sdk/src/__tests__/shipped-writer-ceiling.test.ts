@@ -312,7 +312,14 @@ describe('shipped writer ceilings at SDK dispatch', () => {
     expect(exists(test2)).toBe(false)
     expect(exists(otherTest)).toBe(false)
     expect(exists(`${pkg}/src/copied.ts`)).toBe(false)
-    expect(JSON.stringify(events)).toContain('filesystem_write_scope_denied')
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error', errorCode: 'filesystem_write_scope_denied',
+      message: expect.stringContaining('edits[1].destinationPath is outside the admitted write scope'),
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error', errorCode: 'filesystem_write_scope_denied',
+      message: expect.stringContaining('edits[0].path is outside the admitted write scope'),
+    }))
   })
 
   test('doc writer can create package docs but cannot edit source comments or follow a document alias', async () => {
@@ -401,14 +408,15 @@ describe('shipped writer ceilings at SDK dispatch', () => {
     await withFilesystemSandbox(
       { mode: 'project', allowPaths: [] },
       async () => {
-        const limit = await bindWriterMutation({
+        const binding = await bindWriterMutation({
           ceiling: { allows: (candidate) => candidate === docPath },
           projectRoot: project,
           fileSystem: adapter,
           paths: [docPath],
         })
-        if (!limit)
+        if (!binding.allowed)
           throw new Error('the ordinary doc path should pass runtime preflight')
+        const limit = binding.constraint
         const authority = getDefaultFilesystemAuthority(project, adapter)
         expect(await withWriterMutationConstraint(limit, () =>
           authority.authorizePath(docPath, 'overwrite'),
@@ -565,7 +573,10 @@ describe('shipped writer ceilings at SDK dispatch', () => {
     ])
     expect(exists(newDirectory)).toBe(false)
     expect(read(testPath)).toBe(testText)
-    expect(JSON.stringify(events)).toContain('filesystem_write_scope_denied')
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'error', errorCode: 'filesystem_write_scope_denied',
+      message: expect.stringContaining('edits[0].path is not a verified project path'),
+    }))
   })
 
   test('an unverified adapter cannot claim the native writer mutation boundary', async () => {
@@ -585,26 +596,47 @@ describe('shipped writer ceilings at SDK dispatch', () => {
     expect(JSON.stringify(events)).toContain('filesystem_write_scope_denied')
   })
 
-  test('repair editor requires an actionable nonempty intersection of finding paths and permissions', async () => {
-    const second = `${pkg}/src/second.ts`
-    fs.writeFileSync(path.join(project, second), original)
+  test('repair editor still requires findings and exact writable paths', async () => {
     for (const permissions of [
       undefined,
-      handoff('repair-editor', [source], []),
+      handoff('repair-editor', [source]),
       handoff('repair-editor', [], [source]),
-      handoff('repair-editor', [second], [source]),
+      handoff('repair-editor', [`${pkg}/**`], [source]),
     ]) {
-      await launch(repairEditor, [[update(source)], [update(second)]], {
-        handoff: permissions,
-      })
+      await launch(repairEditor, [[update(source)]], { handoff: permissions })
       expect(read(source)).toBe(original)
-      expect(read(second)).toBe(original)
     }
-    await launch(repairEditor, [[update(source)], [update(second)]], {
-      handoff: handoff('repair-editor', [source, second], [source]),
+  })
+
+  test('repair writes an explicitly granted companion file but a finding citation does not grant writes', async () => {
+    const companion = `${pkg}/src/companion.ts`
+    fs.writeFileSync(path.join(project, companion), original)
+    const admitted = handoff('repair-editor', [companion], [source])
+    admitted.permissions.readablePaths.push(companion)
+    const denied = await launch(repairEditor, [[update(companion), update(source)]], {
+      handoff: admitted,
+      read: [source, companion],
     })
-    expect(read(source)).toContain('widget = false')
-    expect(read(second)).toBe(original)
+    expect(denied.events).toContainEqual(expect.objectContaining({
+      type: 'error', errorCode: 'filesystem_write_scope_denied',
+      message: expect.stringContaining('No edits applied. edits[1].path is outside the admitted write scope'),
+    }))
+    expect(read(source)).toBe(original)
+    expect(read(companion)).toBe(original)
+
+    await launch(repairEditor, [[update(companion)]], { handoff: admitted, read: [companion] })
+    expect(read(source)).toBe(original)
+    expect(read(companion)).toContain('widget = false')
+  })
+
+  test('repair can move a finding file to an explicitly granted, uncited destination', async () => {
+    const destination = `${pkg}/src/renamed.ts`
+    const { events } = await launch(repairEditor, [
+      [{ type: 'move', path: source, destinationPath: destination }],
+    ], { read: [source], handoff: handoff('repair-editor', [source, destination], [source]) })
+    expect(exists(source)).toBe(false)
+    expect(read(destination)).toBe(original)
+    expect(JSON.stringify(events)).toContain('"action":"move"')
   })
 
   test('restored advisory template JSON cannot remove the stock writer role ceiling', async () => {

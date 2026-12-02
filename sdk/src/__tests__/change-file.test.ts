@@ -1539,6 +1539,114 @@ describe('changeFile', () => {
     }
   })
 
+  test('a durable multi-file create establishes missing parent directories', async () => {
+    const { cwd, fs, intentLog, close } = await createBrokeredTransactionFixture({
+      'existing.ts': 'export {}\n',
+    })
+    try {
+      const paths = [
+        'lib/cms-pages/home.ts',
+        'lib/cms-pages/about.ts',
+        'models/deep/nested/SiteContent.ts',
+      ]
+      const result = await changeFiles({
+        parameters: paths.map((path) => ({
+          type: 'file',
+          path,
+          content: `export const id = '${path}'\n`,
+          expectedHash: null,
+        })),
+        cwd,
+        fs,
+        intentLog,
+      })
+      const mutation = fileMutationResultV1Schema.parse(
+        result[0]?.type === 'json' ? result[0].value : null,
+      )
+      expect(mutation.outcome).toBe('applied')
+      for (const path of paths) {
+        expect(readFileSync(join(cwd, path), 'utf8')).toBe(
+          `export const id = '${path}'\n`,
+        )
+      }
+    } finally {
+      close()
+    }
+  })
+
+  test('a durable multi-file move establishes a missing destination directory', async () => {
+    const { cwd, fs, intentLog, close } = await createBrokeredTransactionFixture({
+      'src/a.ts': 'a\n',
+      'src/b.ts': 'b\n',
+    })
+    try {
+      const result = await changeFiles({
+        parameters: [
+          {
+            type: 'move',
+            path: 'src/a.ts',
+            destinationPath: 'moved/new/a.ts',
+            expectedHash: getContentHash('a\n'),
+            destinationExpectedHash: null,
+          },
+          {
+            type: 'delete',
+            path: 'src/b.ts',
+            expectedHash: getContentHash('b\n'),
+          },
+        ],
+        cwd,
+        fs,
+        intentLog,
+      })
+      const mutation = fileMutationResultV1Schema.parse(
+        result[0]?.type === 'json' ? result[0].value : null,
+      )
+      expect(mutation.outcome).toBe('applied')
+      expect(readFileSync(join(cwd, 'moved/new/a.ts'), 'utf8')).toBe('a\n')
+      expect(existsSync(join(cwd, 'src/a.ts'))).toBe(false)
+    } finally {
+      close()
+    }
+  })
+
+  test('a create whose parent path is occupied by a file fails non-retryably so the agent cannot loop', async () => {
+    const { cwd, fs, intentLog, close } = await createBrokeredTransactionFixture({
+      'lib/cms-pages': 'i am a file, not a directory\n',
+    })
+    try {
+      const result = await changeFiles({
+        parameters: [
+          {
+            type: 'file',
+            path: 'lib/cms-pages/home.ts',
+            content: 'a\n',
+            expectedHash: null,
+          },
+          {
+            type: 'file',
+            path: 'lib/other.ts',
+            content: 'b\n',
+            expectedHash: null,
+          },
+        ],
+        cwd,
+        fs,
+        intentLog,
+      })
+      const mutation = fileMutationResultV1Schema.parse(
+        result[0]?.type === 'json' ? result[0].value : null,
+      )
+      expect(mutation.outcome).toBe('not_applied')
+      expect(mutation.errors).toEqual([
+        expect.objectContaining({ retryable: false }),
+      ])
+      expect(existsSync(join(cwd, 'lib/other.ts'))).toBe(false)
+    } finally {
+      close()
+    }
+  })
+
   test.each(['log', 'directory'] as const)(
     'refuses before file effects when the intent %s fsync fails',
     async (syncTarget) => {

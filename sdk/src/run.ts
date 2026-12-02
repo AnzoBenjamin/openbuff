@@ -283,7 +283,7 @@ import type {
 } from './custom-tool'
 import type { RunState } from './run-state'
 import { projectRunOutcomes } from './run-state'
-import type { RunOutcome } from '@codebuff/common/types/run-outcome'
+import { runCancellationOrigin, type RunOutcome } from '@codebuff/common/types/run-outcome'
 import type { FileFilter } from './tools/read-files'
 import type { FileLineRange } from '@codebuff/common/types/contracts/client'
 import type { ReadFilesResultV1 } from '@codebuff/common/tools/results/filesystem'
@@ -1476,6 +1476,7 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
         cause: {
           code: exhausted ? 'run_deadline_exhausted' : 'run_cancelled',
           message,
+          origin: exhausted ? 'deadline' : runCancellationOrigin(options.signal),
         },
       }
     }
@@ -2721,6 +2722,9 @@ async function runOnce(
         requestFingerprint: hashActionInput('openbuff.gate-request.v1', {
           prompt, content, runAuthority, compactionPlanSession,
         }),
+        specialistContinuationContext: hashActionInput('openbuff.specialist-continuation.v1', {
+          content, runAuthority, compactionPlanSession,
+        }),
         hasChildRead({ agentId: childId, agentType, path: file, marker }) {
           const child = actorsByInstanceId.get(childId)
           const reader = child && registeredActors.get(actorKey(child))
@@ -2732,6 +2736,26 @@ async function runOnce(
       }) : null
     }
     return capturedGateWorkspace
+  }
+  const checkSpecialistReadGaps: NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']> = ({ actor, files }) => {
+    const reader = registeredActors.get(actorKey(actor))
+    const workspace = capturedGateWorkspace
+    if (!workspace || !reader || reader.ancestors.length !== 1 || runSignal.aborted) return undefined
+    const missingFiles: string[] = []
+    const absentFiles: string[] = []
+    const unavailableFiles: string[] = []
+    for (const file of files) {
+      const observed = workspace.observe(file)
+      if (observed.kind === 'unavailable') {
+        unavailableFiles.push(file)
+        continue
+      }
+      if (observed.kind === 'absent') absentFiles.push(file)
+      const marker = observed.kind === 'file'
+        ? `sha256:${observed.digest}:${observed.byteLength}` : 'missing'
+      if (!gateReadEvidence.covers(actorKey(actor), file, marker)) missingFiles.push(file)
+    }
+    return { missingFiles, absentFiles, unavailableFiles }
   }
   const authorizeToolRead: NonNullable<
     AgentRuntimeDeps['authorizeToolRead']
@@ -3796,6 +3820,7 @@ async function runOnce(
           }
         : undefined,
       resolveGateWorkspace,
+      checkSpecialistReadGaps,
       classifyPlaybookTerminalActions: async (command) =>
         classifyTerminalProcedureActions(command),
       logger,
@@ -4324,6 +4349,14 @@ async function runOnce(
             capturedHookConfiguration,
             diagnosticPreflightEnabled,
             terminalShell: hostServices.terminalShell,
+            onTerminalOutputStatus: (idleMs) => {
+              if (processSignal.aborted || !handleEvent) return
+              void onResponseChunk({
+                type: 'response-chunk',
+                userInputId: promptId,
+                chunk: { type: 'terminal_output_status', toolCallId: trustedCallId, idleMs },
+              }).catch((error) => logger?.debug({ error }, 'Terminal output status observer failed'))
+            },
             getTerminalLaunchMetadata: hostServices.getTerminalLaunchMetadata,
             prepareTransferredLaunch: (target) =>
               backgroundReceiver.value.prepareLaunch(executionContext, target),
@@ -5530,6 +5563,7 @@ export async function handleToolCall({
   capturedHookConfiguration,
   diagnosticPreflightEnabled,
   terminalShell,
+  onTerminalOutputStatus,
   getTerminalLaunchMetadata,
   prepareTransferredLaunch,
   resolveMcpRequest,
@@ -5611,6 +5645,7 @@ export async function handleToolCall({
   capturedHookConfiguration?: CapturedHookConfiguration
   diagnosticPreflightEnabled?: boolean
   terminalShell?: Parameters<typeof runTerminalCommand>[0]['terminalShell']
+  onTerminalOutputStatus?: (idleMs: number | null) => void
   targetedValidationHostReadPolicy?: Parameters<typeof runTargetedValidation>[0]['hostReadPolicy']
   getTerminalLaunchMetadata?: Parameters<
     typeof runTerminalCommand
@@ -6297,6 +6332,10 @@ export async function handleToolCall({
           signal,
           executionContext,
           terminalShell,
+          ...(onTerminalOutputStatus && {
+            onIdleOutput: ({ idleMs }) => onTerminalOutputStatus(Math.round(idleMs)),
+            onOutputResumed: () => onTerminalOutputStatus(null),
+          }),
           getTerminalLaunchMetadata,
           prepareTransferredLaunch,
         }))

@@ -4,6 +4,7 @@ import {
   parseTerminalOutput,
   RunTerminalCommandComponent,
 } from '../run-terminal-command'
+import { LIVE_TERMINAL_IDLE_MS } from '../../../types/chat'
 
 import type { ChatTheme } from '../../../types/theme-system'
 import type { ToolBlock } from '../types'
@@ -18,6 +19,7 @@ interface RenderContentElement extends ReactElement {
     isRunning?: boolean
     status?: string
     jobId?: string
+    outputLabel?: string
   }
 }
 
@@ -56,6 +58,31 @@ const createJsonOutput = (stdout: string, stderr = ''): string => {
 
 describe('RunTerminalCommandComponent', () => {
   describe('render', () => {
+    test('shows live silence in both running previews without marking a timeout', () => {
+      const render = (extras: Partial<ToolBlock>) => RunTerminalCommandComponent.render(
+        createToolBlock('sleep 31', undefined, undefined, extras),
+        {} as ChatTheme,
+        { availableWidth: 80, indentationOffset: 0, labelWidth: 0 },
+      )
+      const idle = { lifecycle: 'running' as const, [LIVE_TERMINAL_IDLE_MS]: 30_125 }
+      const result = render(idle)
+      expect(result.streamingPreview).toBe('No output for 30s · still running (stdin closed)')
+      expect(result.collapsedPreview).toBe(result.streamingPreview)
+      expect((result.content as RenderContentElement).props).toMatchObject({
+        isRunning: true,
+        outputLabel: result.streamingPreview,
+      })
+      for (const extras of [
+        { lifecycle: 'running' as const },
+        { ...idle, interrupted: true },
+        { ...idle, lifecycle: 'cancelled' as const },
+        { ...idle, backgroundJobId: 'job-1' },
+      ]) {
+        expect(render(extras).streamingPreview).toBeUndefined()
+        expect((render(extras).content as RenderContentElement).props.outputLabel).toBeUndefined()
+      }
+    })
+
     test('returns content and collapsedPreview', () => {
       const toolBlock = createToolBlock(
         'ls -la',

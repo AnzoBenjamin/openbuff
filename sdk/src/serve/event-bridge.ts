@@ -1333,6 +1333,7 @@ export function printModeToSessionUpdates(
       // may carry these, even when the generic events extension is enabled.
       return []
     case 'job_update':
+    case 'terminal_output_status':
     case 'phase':
     case 'context_compaction':
     case 'context_compaction_status':

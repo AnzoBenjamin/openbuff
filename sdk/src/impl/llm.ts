@@ -1666,7 +1666,8 @@ export async function* promptAiSdkStream(
             const selected = routes.metadata(candidate)
             const providerId = modelResult.providerId ?? selected?.providerId
             const capabilities = providerId && resolveModelCapabilities({ providerId, model: effectiveModel, loadedConfig, target: candidate.target })
-            params.onModelRouteResolved({ contextWindowTokens: safeContextWindowTokens,
+            params.onModelRouteResolved({ model: effectiveModel.slice(0, 256), providerId: providerId?.slice(0, 128),
+              contextWindowTokens: safeContextWindowTokens,
               maxOutputTokens: effectiveMaxOutputTokens, supportsTools: compatibility.supportsTools !== false,
               supportsVision: capabilities ? capabilities.input?.image : undefined,
               supportsStructuredOutput: capabilities ? capabilities.tools?.structuredOutputs : undefined,
@@ -1886,7 +1887,10 @@ export async function* promptAiSdkStream(
 
           for await (const chunkValue of readProviderStream(response.fullStream, scope.signal)) {
             scope.signal.throwIfAborted()
-            if (chunkValue.type === 'abort') throw new DOMException('Provider stream aborted', 'AbortError')
+            if (chunkValue.type === 'abort') throw Object.assign(
+              new Error('The provider ended its response stream early.'),
+              { code: 'provider_stream_aborted' },
+            )
             if (chunkValue.type !== 'text-delta') {
               const flushed = stopSequenceHandler.flush()
               if (flushed) {

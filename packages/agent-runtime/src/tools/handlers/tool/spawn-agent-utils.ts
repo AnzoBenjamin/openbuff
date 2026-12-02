@@ -2844,15 +2844,11 @@ function buildRuntimeAgentReceiptOrThrow(params: {
   const reviewerMissingVerdict =
     isReviewerFamilyOutput === true &&
     typeof reviewerOutputRecord?.verdict !== 'string'
-  // schema_invalid diagnostic detail: the set_output rejection when one was
-  // recorded, else the supervised crash-envelope message that carries the
-  // schema_invalid settle detail. A degenerate reviewer-family payload names
-  // the real problem (missing verdict) instead of the generic fallback.
-  const schemaInvalidDetail = reviewerMissingVerdict
+  // A rejected tool call never installed a receipt. Prefer the concrete
+  // rejection over a missing-verdict symptom from the null/placeholder output.
+  const schemaInvalidDetail = lastSetOutputErrorText ?? (reviewerMissingVerdict
     ? `${params.agentType} returned a reviewer-family receipt without a verdict field; the review cannot be accepted.`
-    : (lastSetOutputErrorText ??
-      crashEnvelopeMessage ??
-      'set_output failed schema validation')
+    : crashEnvelopeMessage ?? 'set_output failed schema validation')
   const outcome:
     | 'ok'
     | 'missing_output'

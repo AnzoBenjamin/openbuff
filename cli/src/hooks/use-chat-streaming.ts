@@ -2,6 +2,7 @@
  * Chat streaming hook - connection status, timer, queue management, and exit handling.
  */
 
+import { userRunAbortReason } from '@codebuff/common/types/run-outcome'
 import { RECONNECTION_MESSAGE_DURATION_MS } from '@openbuff/sdk'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, useTransition } from 'react'
@@ -245,7 +246,7 @@ export function useChatStreaming({
       // its queue gate. Do not rely on the last render's queue length: an enqueue
       // may already have updated the queue ref in this same input batch.
       pauseQueue()
-      controller?.abort()
+      controller?.abort(userRunAbortReason())
     },
     [pauseQueue],
   )

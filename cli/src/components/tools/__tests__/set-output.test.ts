@@ -316,6 +316,11 @@ describe('set_output rendering registration', () => {
     expect(render(false, true)).toContain('output failed')
     expect(render(false, true)).toContain('Result rejected by validation')
     expect(render(false, true)).not.toContain('Result saved')
+    const payload = '{"advisories":["FAILED_DRAFT_BODY"], "requirementCoverage":['
+    const failedMarkup = render(payload, true)
+    expect(failedMarkup).toContain('Result rejected by validation')
+    expect(failedMarkup).not.toContain('FAILED_DRAFT_BODY')
+    expect(failedMarkup).not.toContain('Preview limited')
   })
 
   test('uses plain verdicts and keeps schema fingerprints in the inspection view', () => {

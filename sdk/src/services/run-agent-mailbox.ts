@@ -14,7 +14,7 @@ import type {
 } from '@codebuff/common/types/agent-coordination'
 import type { ExecutionActor } from '@codebuff/common/types/contracts/client'
 import type { CoordinationPort } from './coordination-session'
-import type { ManagedWorkerLeadPort } from '@codebuff/common/types/managed-workspace-workers'
+import type { WorkspaceWorkerLeadDispatchPort } from './workspace-worker-run-policy'
 import type { AgentWorkspaceJobsController } from './agent-workspace-jobs'
 
 type Actor = {
@@ -61,7 +61,7 @@ export function createRunAgentMailbox(options: {
   /** Managed assignment turns cannot report completion while descendants are detached. */
   retainRootJobs?: boolean
   workspaceJobs?: AgentWorkspaceJobsController
-  managedWorkers?: ManagedWorkerLeadPort
+  managedWorkers?: WorkspaceWorkerLeadDispatchPort
   authorizeTool(
     actor: ExecutionActor,
     actionId: string,
@@ -313,7 +313,9 @@ export function createRunAgentMailbox(options: {
       try {
         const owned = await session.control({ op: 'snapshot' }, scope)
         if (!actor.active || scope.aborted || owned.status !== 'ok' || owned.snapshot?.id !== port.leadSessionId || owned.snapshot.role !== 'lead') return unavailable()
-        return { status: 'ok', managedTask: await port.execute(input.managedTask, scope) }
+        return { status: 'ok', managedTask: await port.execute(input.managedTask, scope, {
+          turnId: actor.identity.runId, actorId: actor.identity.agentId, actionId,
+        }) }
       } catch { return unavailable('Managed workers are not available for this Lead.') }
     }
     if (input.op === 'task') {

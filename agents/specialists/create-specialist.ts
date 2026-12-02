@@ -151,6 +151,7 @@ export function createSpecialist(
       },
     },
     outputMode: 'structured_output',
+    ...(config.advisory ? {} : { programmaticConfig: { nativeReviewerOutput: true } }),
     outputSchema: config.advisory
       ? {
           type: 'object',
@@ -280,6 +281,9 @@ export function createSpecialist(
       config.advisory
         ? 'Return family=advisory. Your output is design/coordination evidence; do not invent a blocking gate verdict and do not mutate files or external systems.'
         : 'Return family=reviewer. Any material issue requiring a code or contract change is BLOCKING. Only enumerate requirementCoverage for in-scope review requirements this specialist can judge from source/diff evidence; omit parent/orchestrator workflow (git rewrite, validation runs, commit/push, CI green). Never mark those missing/uncertain.',
+      ...(!config.advisory ? [
+        'Publish one compact set_output call with native top-level tool arguments (no data wrapper, no embedded JSON string). Put verdict, snapshotFingerprint and reviewedFiles first. Retain the exact scope, material findings, and every relevant requirement judgment. Use short dimension clauses and the minimum decisive source citations; omit optional advisories when space is limited.',
+      ] : []),
       STATIC_REVIEW_METHOD,
       'Focus areas:',
       ...config.focus.map((item) => `- ${item}`),

@@ -35,10 +35,11 @@ import {
 function storagePath(
   kind: 'chat' | 'socket' | 'owner',
   identity: string,
+  create = true,
 ): string {
   const key = createHash('sha256').update(identity).digest('hex')
   const directory = path.resolve(getConfigDir(), 'state', 'coordination', kind)
-  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  if (create) mkdirSync(directory, { recursive: true, mode: 0o700 })
   return path.join(directory, `${key}.json`)
 }
 
@@ -231,6 +232,7 @@ export function openServeConversation(socket: string, projectRoot: string) {
 }
 
 const sessions = new Map<string, Promise<CoordinationPort>>()
+const observers = new Map<string, ReturnType<typeof connectLocalCoordination>>()
 
 type Owner = { sessionId: string; proof: string }
 
@@ -245,8 +247,8 @@ export function coordinationOwnerStore(
     path.resolve(cwd),
     chatId,
   ])
-  const filename = () => {
-    const file = storagePath('owner', identity)
+  const filename = (create = true) => {
+    const file = storagePath('owner', identity, create)
     const directory = path.dirname(file)
     const stat = lstatSync(directory)
     if (
@@ -263,11 +265,10 @@ export function coordinationOwnerStore(
   return {
     key: identity,
     read(): Owner | undefined {
-      const file = filename()
       let fd: number
       try {
         fd = openSync(
-          file,
+          filename(false),
           constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
         )
       } catch (error) {
@@ -323,6 +324,31 @@ export function coordinationOwnerStore(
       }
     },
   }
+}
+
+/** Read an existing local mailbox without provisioning or taking the active seat. */
+export async function observeLocalCoordination(chatId: string): Promise<{ port: CoordinationPort; readOnly: boolean } | undefined> {
+  const workspace = realpathSync(getProjectRoot())
+  const file = storagePath('chat', JSON.stringify([workspace, chatId]), false)
+  const owned = sessions.get(file)
+  if (owned) return { port: await owned, readOnly: false }
+  if (!hasStandaloneCoordination()) return undefined
+  const identity = coordinationOwnerStore(path.resolve(getConfigDir(), 'local-relay-identity'), workspace, chatId).read()
+  if (!identity) return undefined
+  const key = JSON.stringify([file, identity.sessionId])
+  const cached = observers.get(key)
+  if (cached) return { port: await cached, readOnly: true }
+  const opening = connectLocalCoordination({ ...identity, workspace, label: (path.basename(workspace) || 'Local chat').slice(0, 128), observeOnly: true })
+  observers.set(key, opening)
+  if (observers.size > 16) {
+    const oldest = observers.keys().next().value!
+    const previous = observers.get(oldest)!
+    observers.delete(oldest)
+    void previous.then((port) => port.close(), () => {})
+  }
+  const release = () => { if (observers.get(key) === opening) observers.delete(key) }
+  void opening.then((port) => port.closed.then(release), release)
+  return { port: await opening, readOnly: true }
 }
 
 /** Separate private inboxes per actual chat; a fork never inherits peer mail. */

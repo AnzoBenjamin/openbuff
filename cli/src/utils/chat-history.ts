@@ -220,8 +220,10 @@ export async function getAllChatsAsync(
     if (!signal?.aborted)
       onState?.({ state: omitted ? 'partial' : 'loaded', omitted })
     return [...initial, ...remaining].filter(valid)
-  } catch {
-    if (!signal?.aborted) onState?.({ state: 'unavailable' })
+  } catch (error) {
+    // A new profile need not have a chats directory until its first saved turn.
+    const missing = (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+    if (!signal?.aborted) onState?.({ state: missing ? 'loaded' : 'unavailable' })
     return []
   }
 }

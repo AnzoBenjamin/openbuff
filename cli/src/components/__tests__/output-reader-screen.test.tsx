@@ -2,12 +2,47 @@ import { expect, test } from 'bun:test'
 import React from 'react'
 import { OutputReaderScreen } from '../output-reader-screen'
 import { createTextDocument } from '../../utils/output-document'
+import { collectOutputEntries } from '../../utils/output-catalog'
+import type { ChatMessage } from '../../types/chat'
 import { useChatStore } from '../../state/chat-store'
 import { initializeThemeStore } from '../../hooks/use-theme'
 
 initializeThemeStore()
 
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
+
+renderTest('Browse/Inspect of reloaded sibling text keeps separate ids and exact copy sources', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const capture = (id: string, text: string): ChatMessage => ({
+    id, variant: 'ai', content: '', timestamp: '',
+    blocks: ['left', 'right'].map((name) => ({
+      type: 'agent', agentId: name, agentName: name, agentType: 'reader', content: '', status: 'complete',
+      blocks: [{ type: 'text', content: `${text}_${name.toUpperCase()}` }],
+    })),
+  })
+  const first = [capture('turn-a', 'FORMER'), capture('turn-b', 'RETAINED')]
+  const reload: ChatMessage[] = JSON.parse(JSON.stringify(first))
+  const entries = collectOutputEntries(reload)
+  expect(new Set(entries.map(({ id }) => id)).size).toBe(entries.length)
+  expect(collectOutputEntries(first).map(({ id }) => id)).toEqual(entries.map(({ id }) => id))
+  const exact = entries.find((entry) => entry.title === 'Message' && entry.read().text === 'RETAINED_RIGHT')!
+  expect(exact.read().copyLine(0)).toBe('RETAINED_RIGHT')
+  expect(exact.read().text).toBe('RETAINED_RIGHT')
+  const setup = await testRender(<OutputReaderScreen messages={reload} onClose={() => {}} />, { width: 80, height: 24 })
+  try {
+    await React.act(async () => { await setup.mockInput.typeText('RETAINED_RIGHT'); await Bun.sleep(180) })
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain('Browse captured output')
+    await React.act(async () => { setup.mockInput.pressEnter(); await Bun.sleep(60) })
+    await setup.renderOnce()
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain('RETAINED_RIGHT')
+    expect(frame).not.toContain('RETAINED_LEFT')
+    expect(frame).not.toContain('FORMER_RIGHT')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
 
 renderTest(
   'find line 9800, resize and return leave the exact draft and cursor untouched',

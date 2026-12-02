@@ -51,6 +51,15 @@ export interface OutputReaderScreenProps {
   initialDocument?: OutputDocument
   findConversation?: boolean
   kindFilter?: readonly OutputKind[]
+  suspended?: boolean
+  /** Optional controls for a standalone, bounded capture, not a live stream. */
+  captureControls?: {
+    context: string
+    status?: string
+    older?: () => void
+    newer?: () => void
+    refreshTail?: () => void
+  }
   onClose: () => void
   onReturnToMessage?: (messageId: string, toolCallId?: string) => void
 }
@@ -61,6 +70,8 @@ export function OutputReaderScreen({
   initialDocument,
   findConversation,
   kindFilter,
+  suspended,
+  captureControls,
   onClose,
   onReturnToMessage,
 }: OutputReaderScreenProps) {
@@ -157,7 +168,8 @@ export function OutputReaderScreen({
         : capturedDocument,
     [capturedDocument?.revision, rawView],
   )
-  const bodyHeight = Math.max(1, terminalHeight - 6)
+  const standalone = !!captureControls && catalog.length === 0
+  const bodyHeight = Math.max(1, terminalHeight - (captureControls ? 9 : 6))
   const firstLine = sourceStartLine(document)
   const lastLine = (firstLine ?? 1) + (document?.lineCount ?? 1) - 1
   const lineNumberWidth = document ? String(lastLine).length + 2 : 0
@@ -548,6 +560,7 @@ export function OutputReaderScreen({
     ],
   )
   const closeScope = useCallback(() => {
+    if (suspended) return
     if (mode === 'find' || mode === 'goto' || mode === 'outline') {
       setMode('read')
       return
@@ -566,10 +579,25 @@ export function OutputReaderScreen({
       return
     }
     onClose()
-  }, [mode, onClose, detailParents])
+  }, [mode, onClose, detailParents, suspended])
   const inputOwnsKeys = mode === 'find' || mode === 'goto' || mode === 'browse'
+  const pageActions = mode === 'read' && detailParents.length === 0 ? captureControls : undefined
   useKeyboard((key) => {
-    if (inputOwnsKeys) return
+    if (suspended || inputOwnsKeys || (captureControls && key.defaultPrevented)) return
+    if (pageActions && !key.ctrl && !key.meta && !key.option) {
+      const action = (key.name === 'f9' && !key.shift) || key.name === '['
+        ? pageActions.older
+        : (key.name === 'f9' && key.shift) || key.name === ']'
+          ? pageActions.newer
+          : key.name === 'r'
+            ? pageActions.refreshTail
+            : undefined
+      if (action) {
+        key.preventDefault()
+        action()
+        return
+      }
+    }
     if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
       key.preventDefault()
       closeScope()
@@ -686,7 +714,7 @@ export function OutputReaderScreen({
         createTextDocument({
           id: `${document?.id}:keys`,
           title: 'Reader keyboard commands',
-          text: 'MOVE\n↑ ↓ / J K     Previous / next visual row\nPgUp PgDn    Previous / next page\nHome End     First / last page\n← →          Move across columns\n\nFIND & OPEN\n/ or Ctrl+F  Find exact captured text\nN / Shift+N  Next / previous match\nG            Go to line; row <number> opens a row\nEnter        Open the selected complete value\nO            Open outline\nB            Browse captured outputs\nEsc          Back; close find before leaving reader\n\nVIEW & COPY\nW            Toggle wrapping\nV            Toggle readable fields / raw paths\nC            Copy selected exact line or value\nS            Copy section\nE            Export captured document\nX            Copy exported path\nF            Follow live log output\nD            Source and availability details\nL            Load saved artifact, when available\nT            Return to source message, when available',
+          text: `MOVE\n↑ ↓ / J K     Previous / next visual row\nPgUp PgDn    Previous / next page\nHome End     First / last page\n← →          Move across columns\n\nFIND & OPEN\n/ or Ctrl+F  Find exact captured text\nN / Shift+N  Next / previous match\nG            Go to line; row <number> opens a row\nEnter        Open the selected complete value\nO            Open outline${standalone ? '' : '\nB            Browse captured outputs'}\nEsc          Back; close find before leaving reader\n\nVIEW & COPY\nW            Toggle wrapping\nV            Toggle readable fields / raw paths\nC            Copy selected exact line or value\nS            Copy section\nE            Export captured document\nX            Copy exported path${standalone ? '' : '\nF            Follow live log output'}\nD            Source and availability details\nL            Load saved artifact, when available${standalone ? '' : '\nT            Return to source message, when available'}`,
         }),
       )
     } else if (key.name === 'd' && document) {
@@ -715,7 +743,7 @@ export function OutputReaderScreen({
           landmarks.findLastIndex((item) => item.line <= location.line),
         ),
       )
-    } else if (key.name === 'b') {
+    } else if (key.name === 'b' && !standalone) {
       setMode('browse')
       setInput('')
       setCursor(0)
@@ -804,7 +832,7 @@ export function OutputReaderScreen({
           backgroundColor: theme.surface,
         }}
       >
-        <Button onClick={closeScope}>
+        <Button onClick={suspended ? undefined : closeScope}>
           <text fg={theme.primary}>Back (Esc)</text>
         </Button>
         <text fg={theme.foreground} attributes={TextAttributes.BOLD}>
@@ -844,11 +872,18 @@ export function OutputReaderScreen({
           terminalWidth - 2,
         )}
       </text>
+      {captureControls && (
+        <>
+          <ShortcutLine width={terminalWidth - 2} text={captureControls.context} />
+          <ShortcutLine width={terminalWidth - 2} text={captureControls.status ?? ''} />
+        </>
+      )}
       {inputOwnsKeys ? (
         <MultilineInput
           value={input}
           cursorPosition={cursor}
-          focused={true}
+          focused={!suspended}
+          pasteEnabled={!suspended}
           minHeight={1}
           maxHeight={1}
           onPaste={createTextPasteHandler(
@@ -990,7 +1025,7 @@ export function OutputReaderScreen({
               .map((item, index) => (
                 <Button
                   key={item.id}
-                  onClick={() => {
+                  onClick={suspended ? undefined : () => {
                     setLocation({ line: item.line, character: 0 })
                     setFollowing(false)
                   }}
@@ -1014,6 +1049,25 @@ export function OutputReaderScreen({
           </box>
         )}
       </box>
+      {captureControls && (
+        <box style={{ height: 1, flexDirection: 'row', flexShrink: 0, gap: 2 }}>
+          {pageActions?.older && (
+            <Button onClick={suspended ? undefined : pageActions.older} focusable={false}>
+              <text fg={theme.primary}>F9 older output</text>
+            </Button>
+          )}
+          {pageActions?.newer && (
+            <Button onClick={suspended ? undefined : pageActions.newer} focusable={false}>
+              <text fg={theme.primary}>] Newer</text>
+            </Button>
+          )}
+          {pageActions?.refreshTail && (
+            <Button onClick={suspended ? undefined : pageActions.refreshTail} focusable={false}>
+              <text fg={theme.primary}>R Refresh tail</text>
+            </Button>
+          )}
+        </box>
+      )}
       <ShortcutLine
         width={terminalWidth - 2}
         text={
@@ -1030,7 +1084,7 @@ export function OutputReaderScreen({
         text={
           mode === 'browse'
             ? 'Search loaded content · at most 200 matching outputs'
-            : '/ Find · C Copy · E Export · B Browse · ? Keys'
+            : `/ Find · C Copy · E Export${standalone ? '' : ' · B Browse'} · ? Keys`
         }
       />
       <ShortcutLine

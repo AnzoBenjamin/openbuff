@@ -35,11 +35,17 @@ export { openWorktreeJobDirectory, worktreeScope } from './services/worktree-job
 export { connectWorktreeJobsViewer, connectWorktreeJobsOwner } from './services/worktree-jobs-relay'
 export { publishWorkspaceJobs } from './services/worktree-jobs-publisher'
 export { ensureWorkspaceService } from './services/ensure-workspace-service'
-export { openWorkspaceWorkerAuthority } from './services/workspace-worker-authority'
+export { openWorkspaceWorkerAuthority, captureWorkspaceWorkerWorktree, workspaceWorkerWorktreeMatches, exactWorkspaceWorkerWorktree } from './services/workspace-worker-authority'
 export { createWorkspaceWorkerHost } from './services/workspace-worker-host'
+export { readWorkspaceWorkerObservation } from './services/workspace-worker-observation'
+export { readWorkspaceWorkerAllocations, readWorkspaceWorkerAllocationReceipt } from './services/workspace-worker-allocation-observation'
+export type { WorkspaceWorkerAllocationIntent } from './services/workspace-worker-allocation-observation'
+export type { WorkspaceWorkerObservation, WorkspaceWorkerReadScope } from './services/workspace-worker-observation'
+export type { WorkspaceWorkerProgressEvent } from './services/workspace-worker-progress'
+export type { WorkspaceWorkerLeadDispatchPort, WorkspaceWorkerLeadSource } from './services/workspace-worker-run-policy'
 /** @internal Local interactive operator host only; never part of model or relay dispatch. */
 export { openWorktreeAllocationAuthority } from './services/worktree-allocation-authority'
-export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview } from './services/workspace-worker-host'
+export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview, WorkspaceWorkerDelegation, WorkspaceWorkerWait } from './services/workspace-worker-host'
 export type {
   WorkspaceWorkerAuthority,
   WorkspaceWorkerApproval,
@@ -49,6 +55,7 @@ export type {
   WorkspaceWorkerReservation,
   WorkspaceWorkerReserveResult,
   WorkspaceWorkerLaunchResult,
+  WorkspaceWorkerWorktree,
 } from './services/workspace-worker-authority'
 export type { ApprovedWorkspaceService, WorkspaceServiceLease, EnsureWorkspaceServiceResult } from './services/ensure-workspace-service'
 export type { WorktreeJobsOwnerIdentity } from './services/worktree-jobs-publisher'

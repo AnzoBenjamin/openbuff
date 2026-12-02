@@ -3,11 +3,13 @@ import React, { memo, type ReactNode } from 'react'
 import { ToolBranch } from './tool-branch'
 
 import type { ContentBlock } from '../../types/chat'
+import type { OutputScope } from '../../utils/output-catalog'
 import type { MarkdownPalette } from '../../utils/markdown-renderer'
 
 interface ToolBlockGroupProps {
   toolBlocks: Extract<ContentBlock, { type: 'tool' }>[]
   keyPrefix: string
+  outputScope?: OutputScope
   startIndex: number
   /** @deprecated No longer used for margin calculation */
   nextIndex: number
@@ -22,6 +24,8 @@ export const ToolBlockGroup = memo(
   ({
     toolBlocks,
     keyPrefix,
+    outputScope,
+    siblingBlocks,
     startIndex,
     availableWidth,
     onToggleCollapsed,
@@ -32,7 +36,9 @@ export const ToolBlockGroup = memo(
         <ToolBranch
           key={`${keyPrefix}-tool-${toolBlock.toolCallId}`}
           toolBlock={toolBlock}
-          messageId={keyPrefix}
+          messageId={outputScope?.messageId ?? keyPrefix}
+          outputScope={outputScope ?? { messageId: keyPrefix, path: [] }}
+          siblingBlocks={siblingBlocks}
           keyPrefix={`${keyPrefix}-tool-${toolBlock.toolCallId}`}
           availableWidth={availableWidth}
           onToggleCollapsed={onToggleCollapsed}

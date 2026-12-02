@@ -1835,6 +1835,22 @@ describe('buildRuntimeAgentReceipt reviewer-family verdict guard', async () => {
     ])
   })
 
+  test('reports the rejected publication rather than missing verdict on a null reviewer receipt', () => {
+    const rejection = 'Output was not set because data contained malformed or incomplete JSON text.'
+    const receipt = buildRuntimeAgentReceipt({
+      agentType: 'product-reviewer',
+      agentId: 'product-bad-output',
+      output: { type: 'structuredOutput', value: null },
+      agentState: { messageHistory: [], lastSetOutputError: rejection } as any,
+    })
+    expect(receipt.outcome).toBe('schema_invalid')
+    expect(receipt.status).toBe('partial')
+    expect(receipt.errors).toEqual([{
+      message: `product-reviewer receipt outcome 'schema_invalid': ${rejection}`,
+      retryable: true,
+    }])
+  })
+
   test('falls back to the agentType reviewer match when the payload omits family', async () => {
     const receipt = buildRuntimeAgentReceipt({
       agentType: 'code-reviewer',

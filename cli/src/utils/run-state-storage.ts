@@ -572,61 +572,56 @@ export async function loadChatStateFromDirectoryAsync(
   }
 }
 
+const LATEST_USABLE_CAPTURE_LIMIT = 16
+
+/** No-ID 'startup' reads select the newest usable capture without quarantining
+ * files. Use that mode for idle startup and bare local --continue. A supplied
+ * ID always resolves exactly; other callers retain the raw recency behavior. */
 export async function loadMostRecentChatStateAsync(
   chatId?: string,
   signal?: AbortSignal,
   mode: 'explicit' | 'startup' = 'explicit',
 ): Promise<SavedChatState | null> {
   try {
-    let chatDir: string | null = null
-    if (chatId && chatId.trim().length > 0) {
+    if (signal?.aborted) return null
+    const chatsDir = path.join(getProjectDataDir(), 'chats')
+    if (chatId !== undefined) {
       if (!isValidChatId(chatId)) return null
-      const candidate = path.join(getProjectDataDir(), 'chats', chatId.trim())
-      if (!(await fs.promises.stat(candidate)).isDirectory()) return null
-      chatDir = candidate
-    } else {
-      const chatsDir = path.join(getProjectDataDir(), 'chats')
-      const names = await fs.promises.readdir(chatsDir)
-      const candidates: Array<{ fullPath: string; mtime: number } | null> = []
-      for (
-        let start = 0;
-        start < names.length && !signal?.aborted;
-        start += 32
-      ) {
-        candidates.push(
-          ...(await Promise.all(
-            names.slice(start, start + 32).map(async (name) => {
-              if (mode === 'startup' && (!isValidChatId(name) || name.trim() !== name)) return null
-              const fullPath = path.join(chatsDir, name)
-              try {
-                const stat = await (mode === 'startup' ? fs.promises.lstat(fullPath) : fs.promises.stat(fullPath))
-                return stat.isDirectory()
-                  ? { fullPath, mtime: stat.mtimeMs }
-                  : null
-              } catch {
-                return null
-              }
-            }),
-          )),
-        )
-      }
-      const dirs = candidates.filter(
-        (item): item is { fullPath: string; mtime: number } => item !== null,
-      )
-      dirs.sort((a, b) => b.mtime - a.mtime || a.fullPath.localeCompare(b.fullPath))
-      if (mode === 'startup') {
-        // Implicit resume is read-only and bounded; skip empty or broken captures.
-        for (const { fullPath } of dirs.slice(0, 16)) {
-          if (signal?.aborted) return null
-          const saved = await loadChatStateFromDirectoryAsync(fullPath, signal, mode)
-          if (saved?.messages.length && typeof saved.runState === 'object' && !Array.isArray(saved.runState)) return saved
-        }
-        return null
-      }
-      chatDir = dirs[0]?.fullPath ?? null
+      const candidate = path.join(chatsDir, chatId.trim())
+      if (!(await fs.promises.stat(candidate)).isDirectory() || signal?.aborted) return null
+      return await loadChatStateFromDirectoryAsync(candidate, signal, mode)
     }
-    if (!chatDir || signal?.aborted) return null
-    return await loadChatStateFromDirectoryAsync(chatDir, signal, mode)
+
+    const names = await fs.promises.readdir(chatsDir)
+    const candidates: Array<{ fullPath: string; mtime: number }> = []
+    for (let start = 0; start < names.length; start += 32) {
+      if (signal?.aborted) return null
+      const batch = await Promise.all(names.slice(start, start + 32).map(async (name) => {
+        if (mode === 'startup' && (!isValidChatId(name) || name.trim() !== name)) return null
+        const fullPath = path.join(chatsDir, name)
+        try {
+          // Do not follow a directory link out of the worktree's saved chats
+          // when automatically choosing a capture.
+          const stat = await (mode === 'startup' ? fs.promises.lstat(fullPath) : fs.promises.stat(fullPath))
+          return stat.isDirectory() ? { fullPath, mtime: stat.mtimeMs } : null
+        } catch {
+          return null
+        }
+      }))
+      for (const candidate of batch) if (candidate) candidates.push(candidate)
+    }
+    candidates.sort((a, b) => b.mtime - a.mtime || a.fullPath.localeCompare(b.fullPath))
+    if (mode === 'startup') {
+      for (const { fullPath } of candidates.slice(0, LATEST_USABLE_CAPTURE_LIMIT)) {
+        if (signal?.aborted) return null
+        const saved = await loadChatStateFromDirectoryAsync(fullPath, signal, mode)
+        if (saved?.messages.length && typeof saved.runState === 'object' && !Array.isArray(saved.runState)) return saved
+      }
+      return null
+    }
+    const newest = candidates[0]?.fullPath
+    if (!newest || signal?.aborted) return null
+    return await loadChatStateFromDirectoryAsync(newest, signal, mode)
   } catch {
     return null
   }

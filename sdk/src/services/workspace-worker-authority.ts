@@ -1,11 +1,14 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { realpathSync, statSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { z } from 'zod/v4'
 
 import { holdPrivateStateWriter, openPrivateStateFile } from './private-state-file'
+import { readWorkerPrivateDirectory } from './workspace-worker-private-read'
 
+const MAX_LEDGER_BYTES = 1024 * 1024
+const ledgerName = 'workspace-workers.json'
 const MAX_GRANTS = 64
 const MAX_RESERVATIONS = 256
 const id = z.string().min(1).max(160).regex(/^[A-Za-z0-9_.:-]+$/)
@@ -14,7 +17,7 @@ const money = z.number().int().positive().max(1_000_000_000_000)
 const proofSchema = z.string().regex(/^[a-f0-9]{64}$/)
 const cwdSchema = z.string().min(1).max(4096).refine((cwd) => isAbsolute(cwd) && !cwd.includes('\0'))
 const inodeSchema = z.string().regex(/^\d{1,32}$/)
-const worktreeSchema = z.strictObject({ cwd: cwdSchema, dev: inodeSchema, ino: inodeSchema })
+export const workspaceWorkerWorktreeSchema = z.strictObject({ cwd: cwdSchema, dev: inodeSchema, ino: inodeSchema })
 
 export const workspaceWorkerApprovalSchema = z.strictObject({
   cwd: cwdSchema,
@@ -28,7 +31,7 @@ export const workspaceWorkerApprovalSchema = z.strictObject({
 })
 const grantSchema = workspaceWorkerApprovalSchema.omit({ cwd: true }).extend({
   id: z.uuid(),
-  worktree: worktreeSchema,
+  worktree: workspaceWorkerWorktreeSchema,
   approvedAt: time,
   revokedAt: time.optional(),
   paused: z.literal(true).optional(),
@@ -75,7 +78,8 @@ export type WorkspaceWorkerLaunchResult =
   | { status: 'admitted'; grant: WorkspaceWorkerGrant; reservation: WorkspaceWorkerReservation; proof: string }
   | { status: 'denied' }
 
-type Worktree = z.infer<typeof worktreeSchema>
+export type WorkspaceWorkerWorktree = z.infer<typeof workspaceWorkerWorktreeSchema>
+type Worktree = WorkspaceWorkerWorktree
 const isActive = ({ phase }: Reservation) => phase !== 'released' && phase !== 'settled'
 const contains = (parent: string, child: string) => {
   const path = relative(parent, child)
@@ -83,7 +87,7 @@ const contains = (parent: string, child: string) => {
 }
 const overlappingWorktrees = (a: Worktree, b: Worktree) =>
   (a.dev === b.dev && a.ino === b.ino) || contains(a.cwd, b.cwd) || contains(b.cwd, a.cwd)
-const exactWorktree = (a: Worktree, b: Worktree) => a.cwd === b.cwd && a.dev === b.dev && a.ino === b.ino
+export const exactWorkspaceWorkerWorktree = (a: Worktree, b: Worktree) => a.cwd === b.cwd && a.dev === b.dev && a.ino === b.ino
 const openGrant = (grant: WorkspaceWorkerGrant, now: number) => !grant.paused && grant.revokedAt === undefined && now < grant.expiresAt
 const digest = (proof: string) => createHash('sha256').update(proof).digest('hex')
 function matchingProof(row: Reservation | undefined, proof: string): row is Reservation {
@@ -93,14 +97,14 @@ function matchingProof(row: Reservation | undefined, proof: string): row is Rese
 function visible({ proofDigest: _proofDigest, ...reservation }: Reservation): WorkspaceWorkerReservation {
   return reservation
 }
-function captureWorktree(cwd: string): Worktree {
+export function captureWorkspaceWorkerWorktree(cwd: string): Worktree {
   const canonical = realpathSync(cwd)
-  const stat = statSync(canonical, { bigint: true })
-  if (!stat.isDirectory()) throw new Error('Worker approval requires a worktree directory.')
-  return worktreeSchema.parse({ cwd: canonical, dev: String(stat.dev), ino: String(stat.ino) })
+  const stat = lstatSync(canonical, { bigint: true })
+  if (!stat.isDirectory() || realpathSync(canonical) !== canonical) throw new Error('Worker approval requires a canonical worktree directory.')
+  return workspaceWorkerWorktreeSchema.parse({ cwd: canonical, dev: String(stat.dev), ino: String(stat.ino) })
 }
-function available(worktree: Worktree) {
-  try { return exactWorktree(worktree, captureWorktree(worktree.cwd)) } catch { return false }
+export function workspaceWorkerWorktreeMatches(worktree: Worktree) {
+  try { return exactWorkspaceWorkerWorktree(worktree, captureWorkspaceWorkerWorktree(worktree.cwd)) } catch { return false }
 }
 
 const ledgerSchema = z.strictObject({
@@ -131,6 +135,25 @@ const ledgerSchema = z.strictObject({
   })
 })
 type Ledger = z.infer<typeof ledgerSchema>
+const publicSnapshot = (state: Ledger) => ({ grants: state.grants, reservations: state.reservations.map(visible) })
+export type WorkspaceWorkerAuthoritySnapshot = ReturnType<typeof publicSnapshot>
+
+export function parseWorkspaceWorkerLedger(text: string): WorkspaceWorkerAuthoritySnapshot {
+  const state = ledgerSchema.parse(JSON.parse(text))
+  if (JSON.stringify(state) !== text) throw new Error('Worker ledger is not a canonical document.')
+  return publicSnapshot(state)
+}
+
+/** Internal observation adapter, never an execution/steering capability. */
+export function readWorkspaceWorkerLedger(document: Parameters<Parameters<typeof readWorkerPrivateDirectory>[1]>[0]['document']) {
+  const text = document(ledgerName, MAX_LEDGER_BYTES)
+  return text === undefined ? undefined : parseWorkspaceWorkerLedger(text)
+}
+
+// The publisher can only use the original authority's private directory under
+// its lifetime writer fence. A caller's run-state path is not that boundary.
+const writerBoundaries = new WeakMap<object, { directory: string; assertHeld(): void }>()
+export const workspaceWorkerWriterBoundary = (authority: WorkspaceWorkerAuthority) => writerBoundaries.get(authority)
 
 /** Operator-only control plane. It never runs a model, starts a process, or grants approval to a Lead. */
 export function openWorkspaceWorkerAuthority(directory: string, options?: { now?: () => number }) {
@@ -138,10 +161,10 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
     throw new Error('Workspace worker state requires a private absolute directory.')
   const lease = holdPrivateStateWriter(join(directory, 'workspace-workers.lock'), 'Workspace worker state')
   try {
-    const file = openPrivateStateFile(join(directory, 'workspace-workers.json'), {
+    const file = openPrivateStateFile(join(directory, ledgerName), {
       parse: (input) => ledgerSchema.parse(input),
       initial: { version: 1, observedThrough: 0, grants: [], reservations: [] } as Ledger,
-      maxBytes: 1024 * 1024,
+      maxBytes: MAX_LEDGER_BYTES,
       unavailable: 'Workspace worker state is unavailable.',
     })
     const read = () => { lease.assertHeld(); return file.read() }
@@ -170,12 +193,12 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
     if (before.reservations.some(({ phase }) => phase === 'admitted'))
       write({ ...before, reservations: before.reservations.map((row) => row.phase === 'admitted' ? { ...row, phase: 'cleanup-unconfirmed' } : row) })
 
-    return {
+    const authority = {
       approveGrant(input: WorkspaceWorkerApproval): WorkspaceWorkerGrant {
         const { cwd, ...approval } = workspaceWorkerApprovalSchema.parse(input)
         const { state, now } = current()
         if (state.grants.length >= MAX_GRANTS) throw new Error('Workspace worker grant storage is full.')
-        const grant = grantSchema.parse({ ...approval, id: randomUUID(), worktree: captureWorktree(cwd), approvedAt: now })
+        const grant = grantSchema.parse({ ...approval, id: randomUUID(), worktree: captureWorkspaceWorkerWorktree(cwd), approvedAt: now })
         write({ ...state, observedThrough: now, grants: [...state.grants, grant] })
         return grant
       },
@@ -215,7 +238,7 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
           if (!predecessor || predecessor.grantId !== grant.id || (predecessor.phase !== 'settled' && predecessor.phase !== 'released')) return { status: 'denied' }
           if (state.reservations.some((row) => row.replacesSessionId === predecessor.sessionId)) return { status: 'conflict' }
         }
-        if (!available(grant.worktree)) return { status: 'denied' }
+        if (!workspaceWorkerWorktreeMatches(grant.worktree)) return { status: 'denied' }
         if (state.reservations.length >= MAX_RESERVATIONS) return { status: 'full' }
         const related = state.reservations.filter((row) => row.grantId === grant.id)
         if (related.filter(isActive).length >= grant.maxConcurrent) return { status: 'capacity' }
@@ -233,7 +256,7 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
         const { state, now } = current()
         const row = state.reservations.find((entry) => entry.sessionId === target.data.reservationId && entry.leadSessionId === target.data.leadSessionId)
         const grant = state.grants.find(({ id }) => id === row?.grantId)
-        if (!row || !grant || row.phase !== 'reserved' || !openGrant(grant, now) || !available(grant.worktree)) return { status: 'denied' }
+        if (!row || !grant || row.phase !== 'reserved' || !openGrant(grant, now) || !workspaceWorkerWorktreeMatches(grant.worktree)) return { status: 'denied' }
         const proof = randomBytes(32).toString('hex')
         const reservation: Reservation = { ...row, phase: 'admitted', proofDigest: digest(proof) }
         write({ ...state, observedThrough: now, reservations: state.reservations.map((entry) => entry === row ? reservation : entry) })
@@ -254,7 +277,18 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
         const state = read()
         const row = state.reservations.find((entry) => entry.sessionId === input.reservationId && entry.runId === input.runId)
         const grant = state.grants.find(({ id }) => id === row?.grantId)
-        return row?.phase === 'admitted' && matchingProof(row, input.proof) && !!grant && available(grant.worktree)
+        return row?.phase === 'admitted' && matchingProof(row, input.proof) && !!grant && workspaceWorkerWorktreeMatches(grant.worktree)
+      },
+      /** Called only before crossing the run-dispatch boundary, by the holder of this launch proof. */
+      releaseUndispatchedLaunch(input: { reservationId: string; runId: string; proof: string }): boolean {
+        const state = read()
+        const row = state.reservations.find((entry) => entry.sessionId === input.reservationId && entry.runId === input.runId)
+        if (row?.phase !== 'admitted' || !matchingProof(row, input.proof)) return false
+        const { proofDigest: _removed, ...reservation } = row
+        write({ ...state, reservations: state.reservations.map((entry) => entry === row ? { ...reservation, phase: 'released' } : entry) })
+        // A repeat cannot authenticate after proof destruction. The request itself
+        // still resolves to the same released row and cannot launch again.
+        return true
       },
       /** The caller must independently verify process/worker cleanup; the proof identifies that exact launch. */
       recordCleanup(input: z.input<typeof cleanupSchema>): boolean {
@@ -269,9 +303,11 @@ export function openWorkspaceWorkerAuthority(directory: string, options?: { now?
         write({ ...state, reservations: state.reservations.map((entry) => entry === row ? { ...row, phase, ...(terminal && { terminal }) } : entry) })
         return true
       },
-      snapshot() { const state = read(); return { grants: state.grants, reservations: state.reservations.map(visible) } },
+      snapshot() { return publicSnapshot(read()) },
       close: lease.close,
     }
+    writerBoundaries.set(authority, { directory, assertHeld: lease.assertHeld })
+    return authority
   } catch (error) {
     lease.close()
     throw error

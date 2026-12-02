@@ -22,7 +22,7 @@ type IndexQueryResult = {
   indexAge: number
   status: IndexStatusView
   /** Content-addressed snapshot identity (P3-T4 /index scip adopt guard). */
-  snapshot?: { snapshotId: string }
+  snapshot?: { snapshotId: string; retrievalGenerationId?: string }
 }
 
 type IndexStatusView = {
@@ -359,9 +359,9 @@ export async function handleIndexCommand(
     }
     // Capture the pre-scan snapshot identity so adoptMergedIndex can refuse a
     // merge whose base snapshot was replaced by a concurrent rebuild.
-    const expectedSnapshotId = setup.manager.query('', {
-      limit: 1,
-    }).snapshot?.snapshotId
+    const capturedSnapshot = setup.manager.query('', { limit: 1 }).snapshot
+    const expectedSnapshotId =
+      capturedSnapshot?.retrievalGenerationId ?? capturedSnapshot?.snapshotId
     if (!expectedSnapshotId) {
       return 'Index not ready; run /index rebuild first.'
     }

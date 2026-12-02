@@ -16,6 +16,34 @@ export const REVIEW_IMPACT_AGENTS = {
 } as const satisfies Record<string, SpecialistReviewerAgent>
 
 export const MAX_REVIEW_IMPACT_CHANGES = 24
+export const MAX_REVIEW_IMPACT_REASON_LENGTH = 320
+
+/** Shared by the native tool's input and the triage receipt validator. */
+export const reviewImpactAssessmentSchema = {
+  type: 'object' as const,
+  properties: {
+    assessed: {
+      type: 'array' as const,
+      maxItems: MAX_REVIEW_IMPACT_CHANGES,
+      items: { type: 'string' as const },
+    },
+    recommendations: {
+      type: 'array' as const,
+      maxItems: MAX_REVIEW_IMPACT_CHANGES,
+      items: {
+        type: 'object' as const,
+        additionalProperties: false,
+        properties: {
+          risk: { type: 'string' as const, enum: Object.keys(REVIEW_IMPACT_AGENTS) },
+          evidenceId: { type: 'string' as const },
+          reason: { type: 'string' as const, minLength: 1, maxLength: MAX_REVIEW_IMPACT_REASON_LENGTH },
+        },
+        required: ['risk', 'evidenceId', 'reason'],
+      },
+    },
+  },
+  required: ['assessed', 'recommendations'],
+}
 const MAX_HUNK_TEXT = 1_600
 const MAX_DIFF_TEXT = 200_000
 
@@ -251,7 +279,7 @@ export function resolveReviewImpact(
       !seen.has(evidenceId) ||
       typeof reason !== 'string' ||
       !reason.trim() ||
-      reason.length > 320
+      reason.length > MAX_REVIEW_IMPACT_REASON_LENGTH
     )
       return invalid
     const path = changes.get(evidenceId)!.path

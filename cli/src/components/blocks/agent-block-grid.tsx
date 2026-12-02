@@ -41,7 +41,9 @@ export const AgentBlockGrid = memo(
     renderAgentBranch,
   }: AgentBlockGridProps) => {
     const getItemKey = useCallback(
-      (agentBlock: AgentContentBlock) => agentBlock.agentId,
+      (agentBlock: AgentContentBlock) => agentBlock.spawnToolCallId !== undefined && agentBlock.spawnIndex !== undefined
+        ? JSON.stringify([agentBlock.parentAgentId, agentBlock.spawnToolCallId, agentBlock.spawnIndex])
+        : agentBlock.agentId,
       [],
     )
 
@@ -70,13 +72,13 @@ export const AgentBlockGrid = memo(
         >
           <AgentView
             block={agentBlock}
-            prefix={`${keyPrefix}-agent-${agentBlock.agentId}`}
+            prefix={`${keyPrefix}-agent-${getItemKey(agentBlock)}`}
             width={columnWidth}
             render={renderAgentBranch}
           />
         </ErrorBoundary>
       ),
-      [keyPrefix, renderAgentBranch],
+      [keyPrefix, renderAgentBranch, getItemKey],
     )
 
     const subGroups = useMemo(

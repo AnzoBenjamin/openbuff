@@ -1,5 +1,7 @@
 import type { JSONSchema7 } from 'ai'
 
+const readFilesSelectors = ['paths', 'ranges', 'windows', 'around', 'symbol', 'symbols'] as const
+
 /** Add constraints that Zod refinements cannot express in JSON Schema.
  * Call this for every published representation of a built-in input schema.
  */
@@ -11,14 +13,7 @@ export function applyToolSchemaConstraints(
   // cross-field requirements explicitly so an empty object is not advertised
   // as a valid call to providers with native schema enforcement.
   const alternatives: Record<string, JSONSchema7[]> = {
-    read_files: [
-      'paths',
-      'ranges',
-      'windows',
-      'around',
-      'symbol',
-      'symbols',
-    ].map((name) => ({
+    read_files: readFilesSelectors.map((name) => ({
       required: [name],
       properties: { [name]: { minItems: 1 } },
     })),
@@ -100,6 +95,17 @@ export function applyToolSchemaConstraints(
   }
   if (toolName && alternatives[toolName]) {
     schema.anyOf = alternatives[toolName]
+  }
+  if (toolName === 'read_files') {
+    // Publish the rule on each selector too. Some provider tool generators do
+    // not enforce combinations at the object level. The runtime still accepts
+    // older clients' empty placeholders when another selector is valid.
+    for (const name of readFilesSelectors) {
+      const selector = schema.properties?.[name]
+      if (selector && typeof selector === 'object' && selector.type === 'array') {
+        selector.minItems = Math.max(selector.minItems ?? 0, 1)
+      }
+    }
   }
   if (toolName === 'update_plan_status') {
     const updates = schema.properties?.updates as JSONSchema7 | undefined

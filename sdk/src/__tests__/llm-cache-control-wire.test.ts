@@ -156,6 +156,27 @@ function openRouterDeps(
   }) }
 }
 
+describe('N01 wire contracts', () => {
+  test('OpenAI-compatible: sends explicit non-empty read_files selectors', async () => {
+    server = startFakeLlmServer()
+    const providerContext = contextFor({
+      defaultModel: 'fakeoai/model',
+      providers: { fakeoai: { type: 'openai-compatible', baseURL: `${server.baseURL}/v1`, models: ['model'] } },
+    })
+    const nativeTools = await getToolSet({
+      toolNames: ['read_files'], additionalToolDefinitions: async () => ({}), agentTools: {}, skills: {},
+    })
+    await runStream({ deps: { providerContext }, tools: nativeTools, messages: agentHistory('Read a file.', 0) })
+    const sent = (server.requests[0]!.body.tools as Array<{ function: { name: string; description: string; parameters: unknown } }>)[0]!.function
+    expect(sent.name).toBe('read_files')
+    expect(sent.description).toContain('read_files({"paths":["src/app.ts"]})')
+    expect(sent.parameters).toMatchObject({ type: 'object', properties: {
+      paths: { minItems: 1 }, ranges: { minItems: 1 }, windows: { minItems: 1 },
+      around: { minItems: 1 }, symbol: { minItems: 1 }, symbols: { minItems: 1 },
+    }, anyOf: expect.arrayContaining([{ required: ['paths'], properties: { paths: { minItems: 1 } } }]) })
+  })
+})
+
 describe('N01: streaming request carries prompt-cache markers', () => {
   test('anthropic-compatible: system, tools and last-user breakpoints', async () => {
     server = startFakeLlmServer()

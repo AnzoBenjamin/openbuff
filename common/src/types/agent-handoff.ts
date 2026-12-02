@@ -82,7 +82,8 @@ export const agentCapabilityRequestSchema = z
     readablePaths: z.array(z.string().min(1)),
     // Legacy handoffs treat an empty writable list as advisory/unchanged.
     // For a shipped scoped writer, a supplied list is a hard additional
-    // ceiling; [] denies all writes. Repair requires exact finding paths.
+    // ceiling; [] denies all writes. Repair requires exact project file paths
+    // here; a finding citation is evidence, not an independent write grant.
     writablePaths: z.array(z.string().min(1)),
     allowedTools: z.array(z.string().min(1)),
   })

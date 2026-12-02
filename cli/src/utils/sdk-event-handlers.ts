@@ -1,5 +1,13 @@
 import { useChatStore } from '../state/chat-store'
 import { recordUsageObservation } from './usage-observations'
+import {
+  applyBackgroundAgentObservation,
+  backgroundAgentPoll,
+  backgroundAgentUpdate,
+  isTerminal as isTerminalAgentStatus,
+  setAgentEvidence,
+  updateBackgroundAgentTranscript,
+} from './background-agent-observation'
 import { match } from 'ts-pattern'
 import {
   runFailureMessage,
@@ -28,15 +36,19 @@ import {
 } from './tool-result-normalizer'
 import { shouldHideAgent } from './constants'
 import {
+  adoptRootAgentBlocks,
+  appendBlocksToCaller,
   createAgentBlock,
   dropTransientCompactionBlocks,
   extractPlanFromBuffer,
   extractSpawnAgentResultContent,
-  findAgentTypeById,
+  findSpawnSlot,
+  findUniqueAgentBlock,
+  getAgentBaseName,
   getBackgroundShellJobIdFromToolOutput,
   insertPlanBlock,
   markPendingCompactionInterrupted,
-  nestBlockUnderParent,
+  spawnSlotId,
   transformAskUserBlocks,
   updateBlocksRecursively,
   updateToolBlockWithOutput,
@@ -49,15 +61,11 @@ import {
   isImplementorAgent,
 } from './implementor-helpers'
 import {
-  findMatchingSpawnAgent,
-  resolveSpawnAgentToReal,
-} from './spawn-agent-matcher'
-import {
   destinationFromChunkEvent,
   processTextChunk,
 } from './stream-chunk-processor'
 import { computeCompletionSummary } from './completion-summary'
-import { CLI_LIVE_SESSION_ID, LIVE_RENDER_UI_COMMIT } from '../types/chat'
+import { CLI_LIVE_SESSION_ID, LIVE_RENDER_UI_COMMIT, LIVE_TERMINAL_IDLE_MS } from '../types/chat'
 import type { RenderUIDelivery } from '@codebuff/common/types/contracts/agent-runtime'
 
 import type { AgentMode } from './constants'
@@ -71,7 +79,6 @@ import type {
   CompactionContentBlock,
   CompactionNotice,
   ContentBlock,
-  TextContentBlock,
   ToolContentBlock,
 } from '../types/chat'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
@@ -193,7 +200,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const hiddenToolNames = new Set<ToolName | 'spawn_agent_inline'>([
   'spawn_agent_inline',
   'end_turn',
-  'spawn_agents',
 ])
 
 const isHiddenToolName = (
@@ -251,193 +257,107 @@ const updateStreamingAgents = (
   })
 }
 
+type SpawnObservations = {
+  called: Map<string, number>
+  settled: Set<string>
+  started: Set<string>
+  reported: Set<string>
+  finished: Map<string, PrintModeSubagentFinish>
+}
+
+const spawnCallKey = (event: { toolCallId: string; agentId?: string }) =>
+  JSON.stringify([event.agentId, event.toolCallId])
+
 const handleSubagentStart = (
   state: EventHandlerState,
   event: PrintModeSubagentStart,
+  spawns: SpawnObservations,
 ) => {
-  if (shouldHideAgent(event.agentType)) {
-    return
-  }
-
-  state.subagents.addActiveSubagent(event.agentId, event.agentType)
-
-  const spawnAgentMatch = findMatchingSpawnAgent(
-    state.streaming.streamRefs.state.spawnAgentsMap,
-    event.agentType || '',
-    event.spawnToolCallId,
-    event.spawnIndex,
-  )
-
-  if (spawnAgentMatch) {
-    state.message.updater.updateAiMessageBlocks((blocks) => {
-      const resolvedBlocks = resolveSpawnAgentToReal({
-        blocks,
-        match: spawnAgentMatch,
-        realAgentId: event.agentId,
-        realAgentType: event.agentType,
-        parentAgentId: event.parentAgentId,
-        params: event.params,
-        prompt: event.prompt,
-      })
-      // A tool_call can carry the real child id before subagent_start, so its
-      // card may already have fallen back to ROOT. The spawn-match path returns
-      // before the organic-agent insertion/adoption path below; adopt that
-      // card into the newly resolved agent block in this same updater.
-      const orphanedToolIds = new Set(
-        resolvedBlocks
-          .filter(
-            (block): block is ToolContentBlock =>
-              block.type === 'tool' && block.agentId === event.agentId,
-          )
-          .map((block) => block.toolCallId),
-      )
-      return adoptOrphanedToolBlock(
-        resolvedBlocks,
-        event.agentId,
-        orphanedToolIds,
-      )
-    })
-
-    // Show a prompt activity hint for spawn_agents children while they run.
-    // Use textType 'reasoning' so applySpawnAgentResultToBlock's
-    // hasStreamedTextContent guard (which checks textType === 'text') still
-    // allows final structured content to be injected on completion.
-    const spawnPromptText = event.prompt?.trim()
-    if (spawnPromptText) {
-      const snippet =
-        spawnPromptText.length > 200
-          ? spawnPromptText.slice(0, 200) + '\u2026'
-          : spawnPromptText
-      state.message.updater.updateAiMessageBlocks((blocks) =>
-        appendTextToAgentBlock(blocks, event.agentId, snippet, 'reasoning'),
-      )
-    }
-
-    updateStreamingAgents(state, {
-      remove: spawnAgentMatch.tempId,
-      add: event.agentId,
-    })
-    state.streaming.streamRefs.setters.removeSpawnAgentInfo(
-      spawnAgentMatch.tempId,
-    )
-    return
-  }
-
-  state.logger.info(
-    {
-      agentId: event.agentId,
-      agentType: event.agentType,
-      parentAgentId: event.parentAgentId || 'ROOT',
-    },
-    'Creating new agent block (no spawn_agents match)',
-  )
+  const { agentId, agentType, parentAgentId, spawnToolCallId, spawnIndex } = event
+  if (shouldHideAgent(agentType) || spawns.started.has(agentId)) return
+  spawns.started.add(agentId)
+  const correlated = spawnToolCallId !== undefined && spawnIndex !== undefined
+  const tempId = correlated ? spawnSlotId(spawnToolCallId, spawnIndex) : undefined
+  const finished = spawns.finished.get(agentId)
+  const alreadyReported = spawns.reported.has(agentId)
+  if (!finished && !alreadyReported) state.subagents.addActiveSubagent(agentId, agentType)
 
   state.message.updater.updateAiMessageBlocks((blocks) => {
-    // Look up the parent agent's type if there's a parent agent ID
-    const parentAgentType = event.parentAgentId
-      ? findAgentTypeById(blocks, event.parentAgentId)
-      : undefined
+    const slot = correlated ? findSpawnSlot(blocks, spawnToolCallId, spawnIndex, parentAgentId) : undefined
+    const actual = findUniqueAgentBlock(blocks, (block) => block.agentId === agentId)
+    if (slot && slot.agentId !== tempId && slot.agentId !== agentId) return blocks
+    if (slot && actual && slot !== actual) return blocks
+    const existing = slot ?? actual
+    const caller = parentAgentId ?? existing?.parentAgentId
+    const agent: AgentContentBlock = {
+      ...(existing ?? createAgentBlock({ agentId, agentType })),
+      agentId, agentType,
+      agentName: event.displayName || existing?.agentName || agentType,
+      parentAgentId: caller,
+      ...(correlated && { spawnToolCallId, spawnIndex }),
+      ...(event.params && { params: event.params }),
+      ...(event.prompt && !existing?.initialPrompt && { initialPrompt: event.prompt }),
+      ...(existing?.status === 'queued' && { status: 'running' as const }),
+    }
+    let next = existing
+      ? updateBlocksRecursively(blocks, existing.agentId, (block) => block === existing ? agent : block)
+      : appendBlocksToCaller(blocks, caller, [agent])
+    next = adoptRootAgentBlocks(next, agentId)
 
-    const newAgentBlock = createAgentBlock({
-      agentId: event.agentId,
-      agentType: event.agentType || '',
-      prompt: event.prompt,
-      params: event.params,
-      parentAgentType,
-    })
-
-    // A tool card for this agent may already be rendered at ROOT: under the
-    // batched message updater its `tool_call` updater can flush BEFORE this
-    // agent-block updater, and with no agent block present yet it fell back to
-    // a root append. Re-parent those orphaned cards into the new agent block in
-    // this SAME updater, so the transcript never shows a duplicate/orphan.
-    const orphanedToolIds = new Set(
-      blocks
-        .filter(
-          (block): block is ToolContentBlock =>
-            block.type === 'tool' && block.agentId === event.agentId,
-        )
-        .map((block) => block.toolCallId),
-    )
-    const withAgentBlock = ((): ContentBlock[] => {
-      if (event.parentAgentId) {
-        const { blocks: nestedBlocks, parentFound } = nestBlockUnderParent(
-          blocks,
-          event.parentAgentId,
-          newAgentBlock,
-        )
-        if (parentFound) {
-          return adoptOrphanedToolBlock(
-            nestedBlocks,
-            event.agentId,
-            orphanedToolIds,
-          )
-        }
-      }
-      return adoptOrphanedToolBlock(
-        [...blocks, newAgentBlock],
-        event.agentId,
-        orphanedToolIds,
-      )
-    })()
-    return withAgentBlock
+    // Triage's prompt is Git evidence, not a captured thought. Its task card
+    // has a separate scope preview and an exact evidence inspector.
+    const spawnPromptText = getAgentBaseName(event.agentType) === 'review-triage'
+      ? undefined
+      : event.prompt?.trim()
+    if (!finished && !alreadyReported && spawnPromptText) {
+      const snippet = spawnPromptText.length > 200
+        ? spawnPromptText.slice(0, 200) + '\u2026' : spawnPromptText
+      next = appendTextToAgentBlock(next, agentId, snippet, correlated ? 'reasoning' : 'text')
+    }
+    return finished ? applySubagentFinish(next, finished, new Set()) : next
   })
 
-  // Show the agent prompt as a live activity hint while it runs. Only for
-  // organic subagents (no spawn_agents match): spawn_agents children get
-  // their final formatted content via handleSpawnAgentsResult, and
-  // applySpawnAgentResultToBlock checks hasStreamedTextContent before
-  // appending — adding a prompt block here would suppress that final output.
-  const promptText = event.prompt?.trim()
-  if (promptText) {
-    const snippet =
-      promptText.length > 200 ? promptText.slice(0, 200) + '…' : promptText
-    state.message.updater.updateAiMessageBlocks((blocks) =>
-      appendTextToAgentBlock(blocks, event.agentId, snippet),
-    )
-  }
-
-  updateStreamingAgents(state, { add: event.agentId })
+  if (tempId) state.streaming.streamRefs.setters.removeSpawnAgentInfo(tempId)
+  updateStreamingAgents(state, { remove: tempId, add: finished || alreadyReported ? undefined : agentId })
 }
 
 const handleSubagentFinish = (
   state: EventHandlerState,
   event: PrintModeSubagentFinish,
+  spawns: SpawnObservations,
 ) => {
-  if (shouldHideAgent(event.agentType)) {
-    return
-  }
+  if (shouldHideAgent(event.agentType) || spawns.finished.has(event.agentId)) return
+  spawns.finished.set(event.agentId, event)
 
   state.streaming.streamRefs.setters.removeAgentAccumulator(event.agentId)
   state.subagents.removeActiveSubagent(event.agentId)
 
   const unresolvedToolIds = new Set<string>()
-  state.message.updater.updateAiMessageBlocks((blocks) => {
-    const failure = runFailureMessage(event) ?? event.error
-    const cancelled = event.runOutcome?.termination === 'cancelled'
-    let updated: ContentBlock[]
-    if (failure) {
-      collectUnresolvedToolIdsForAgent(blocks, event.agentId, unresolvedToolIds)
-      updated = markAgentFailed(blocks, event.agentId, failure)
-    } else {
-      updated = markAgentComplete(blocks, event.agentId)
-    }
-    return updateBlocksRecursively(updated, event.agentId, (block) =>
-      block.type === 'agent'
-        ? {
-            ...block,
-            ...(cancelled ? { status: 'cancelled' as const } : {}),
-            runOutcome: event.runOutcome,
-            taskAcceptance: event.taskAcceptance,
-          }
-        : block,
-    )
-  })
+  state.message.updater.updateAiMessageBlocks((blocks) => applySubagentFinish(blocks, event, unresolvedToolIds))
 
   updateStreamingAgents(state, { remove: event.agentId })
   for (const toolCallId of unresolvedToolIds) {
     updateStreamingAgents(state, { remove: toolCallId })
   }
+}
+
+const applySubagentFinish = (
+  blocks: ContentBlock[], event: PrintModeSubagentFinish, unresolvedToolIds: Set<string>,
+): ContentBlock[] => {
+  const agent = findUniqueAgentBlock(blocks, (block) => block.agentId === event.agentId)
+  if (!agent || agent.backgroundJobId || isTerminalAgentStatus(agent.status)) return blocks
+  const failure = runFailureMessage(event) ?? event.error
+  const cancelled = event.runOutcome?.termination === 'cancelled'
+  if (failure) collectUnresolvedToolIdsForAgent(blocks, event.agentId, unresolvedToolIds)
+  const updated = failure ? markAgentFailed(blocks, event.agentId, failure) : markAgentComplete(blocks, event.agentId)
+  return updateBlocksRecursively(updated, event.agentId, (block) => block.type === 'agent'
+    ? {
+        ...block,
+        ...(cancelled ? { status: 'cancelled' as const } : {}),
+        runOutcome: event.runOutcome,
+        taskAcceptance: event.taskAcceptance,
+      }
+    : block)
 }
 
 const collectUnresolvedToolIds = (
@@ -475,75 +395,42 @@ const collectUnresolvedToolIdsForAgent = (
 const handleSpawnAgentsToolCall = (
   state: EventHandlerState,
   event: PrintModeToolCall,
+  spawns: SpawnObservations,
 ) => {
-  const agents: unknown[] = Array.isArray(
-    (event.input as { agents?: unknown })?.agents,
-  )
-    ? (event.input as { agents: unknown[] }).agents
-    : []
-
-  agents.forEach((agent: unknown, index: number) => {
-    const tempAgentId = `${event.toolCallId}-${index}`
-    const agentType =
-      isRecord(agent) && typeof agent.agent_type === 'string'
-        ? agent.agent_type
-        : 'unknown'
-    state.streaming.streamRefs.setters.setSpawnAgentInfo(tempAgentId, {
-      index,
-      agentType,
-    })
+  const key = spawnCallKey(event)
+  if (spawns.called.has(key) || spawns.settled.has(key)) return
+  const { agentId, toolCallId } = event
+  const requests: unknown[] = Array.isArray(event.input.agents) ? event.input.agents : []
+  spawns.called.set(key, requests.length)
+  const placeholders = requests.flatMap((request, spawnIndex) => {
+    const entry = isRecord(request) ? request : {}
+    const agentType = typeof entry.agent_type === 'string' ? entry.agent_type : 'unknown'
+    if (shouldHideAgent(agentType)) return []
+    return [{
+      ...createAgentBlock({
+        agentId: spawnSlotId(toolCallId, spawnIndex), agentType,
+        prompt: typeof entry.prompt === 'string' ? entry.prompt : undefined,
+        params: isRecord(entry.params) ? entry.params : undefined,
+        spawnToolCallId: toolCallId, spawnIndex,
+      }),
+      parentAgentId: agentId,
+      status: 'queued' as const,
+    }]
   })
-
-  state.message.updater.updateAiMessageBlocks((blocks) => {
-    // Look up the parent agent's type if there's a parent agent ID
-    const parentAgentType = event.agentId
-      ? findAgentTypeById(blocks, event.agentId)
-      : undefined
-
-    const newAgentBlocks: ContentBlock[] = agents
-      .map((agent: unknown, originalIndex: number) => ({
-        agent,
-        originalIndex,
-      }))
-      .filter(({ agent }) => {
-        const agentType =
-          isRecord(agent) && typeof agent.agent_type === 'string'
-            ? agent.agent_type
-            : ''
-        return !shouldHideAgent(agentType)
-      })
-      .map(({ agent, originalIndex }) => {
-        const record = isRecord(agent) ? agent : {}
-        const agentType =
-          typeof record.agent_type === 'string' ? record.agent_type : ''
-        const prompt =
-          typeof record.prompt === 'string' ? record.prompt : undefined
-        const params = isRecord(record.params)
-          ? (record.params as Record<string, unknown>)
-          : undefined
-        return createAgentBlock({
-          agentId: `${event.toolCallId}-${originalIndex}`,
-          agentType,
-          prompt,
-          params,
-          spawnToolCallId: event.toolCallId,
-          spawnIndex: originalIndex,
-          parentAgentType,
-        })
-      })
-
-    return [...blocks, ...newAgentBlocks]
-  })
-
-  if (agents.length > 0) {
-    state.streaming.setStreamingAgents((prev) => {
-      const next = new Set(prev)
-      for (let index = 0; index < agents.length; index++) {
-        next.add(`${event.toolCallId}-${index}`)
-      }
-      return next
-    })
+  const batch: ToolContentBlock = {
+    type: 'tool', toolName: 'spawn_agents', toolCallId, agentId,
+    input: { agents: requests.map((request) => ({
+      agent_type: isRecord(request) && typeof request.agent_type === 'string' ? request.agent_type : 'unknown',
+    })) },
+    lifecycle: 'running',
   }
+  state.message.updater.updateAiMessageBlocks((blocks) => {
+    const additions = placeholders.filter((placeholder) => !findSpawnSlot(blocks, toolCallId, placeholder.spawnIndex!, agentId))
+    return appendBlocksToCaller(blocks, agentId, [...additions, batch])
+  })
+  if (placeholders.length) state.streaming.setStreamingAgents((prev) =>
+    new Set([...prev, ...placeholders.map((block) => block.agentId)]),
+  )
 }
 
 const handleRegularToolCall = (
@@ -675,6 +562,7 @@ const adoptOrphanedToolBlock = (
 const handleToolCall = (
   state: EventHandlerState,
   event: PrintModeToolCall,
+  spawns: SpawnObservations,
   onCommitted?: () => void,
 ) => {
   // Close any open native reasoning blocks when a tool call happens
@@ -693,8 +581,8 @@ const handleToolCall = (
     state.message.updater.updateAiMessageBlocks(closeNativeReasoningBlock)
   }
 
-  if (event.toolName === 'spawn_agents' && event.input?.agents) {
-    handleSpawnAgentsToolCall(state, event)
+  if (event.toolName === 'spawn_agents') {
+    handleSpawnAgentsToolCall(state, event, spawns)
     return
   }
 
@@ -753,6 +641,32 @@ const handleToolStart = (
   state.message.updater.updateAiMessageBlocks((blocks) => flipQueued(blocks))
 }
 
+const handleTerminalOutputStatus = (
+  state: EventHandlerState,
+  { toolCallId, idleMs }: Extract<SDKEvent, { type: 'terminal_output_status' }>,
+) => {
+  const update = (blocks: ContentBlock[], depth = 0): ContentBlock[] => {
+    const next = blocks.map((block) => {
+      if (block.type === 'agent' && block.blocks && depth < MAX_TOOL_BLOCK_WALK_DEPTH) {
+        const children = update(block.blocks, depth + 1)
+        return children === block.blocks ? block : { ...block, blocks: children }
+      }
+      if (
+        block.type !== 'tool' || block.toolName !== 'run_terminal_command' ||
+        block.toolCallId !== toolCallId || block.lifecycle !== 'running' ||
+        block.interrupted || block.backgroundJobId || block.outputRaw !== undefined ||
+        block[LIVE_TERMINAL_IDLE_MS] === (idleMs ?? undefined)
+      ) return block
+
+      if (idleMs !== null) return { ...block, [LIVE_TERMINAL_IDLE_MS]: idleMs }
+      const { [LIVE_TERMINAL_IDLE_MS]: _idle, ...resumed } = block
+      return resumed
+    })
+    return next.every((block, index) => block === blocks[index]) ? blocks : next
+  }
+  state.message.updater.updateAiMessageBlocks(update)
+}
+
 /**
  * Extracts the exact runtime child agent id from a spawn_agents report when
  * available. Older reports only had spawn index metadata; current reports carry
@@ -765,18 +679,48 @@ const getSpawnResultAgentId = (result: unknown): string | undefined =>
     ? result.agentId
     : undefined
 
-const getSpawnResultForBlock = (
-  block: AgentContentBlock,
-  toolCallId: string,
-  results: unknown[],
-): unknown | undefined => {
-  if (block.spawnToolCallId === toolCallId && block.spawnIndex !== undefined) {
-    return results[block.spawnIndex]
-  }
+function spawnReportSlots(value: unknown): Map<number, Record<string, unknown>> {
+  const slots = new Map<number, Record<string, unknown>>()
+  const ambiguous = new Set<number>()
+  if (!Array.isArray(value)) return slots
+  value.slice(0, 128).forEach((row, position) => {
+    if (!isRecord(row) || (typeof row.agentType !== 'string' && typeof row.agentName !== 'string')) return
+    const slot = row.spawnIndex ?? position
+    if (typeof slot !== 'number' || !Number.isSafeInteger(slot) || slot < 0 || slot >= 128 || ambiguous.has(slot)) return
+    if (slots.has(slot)) { slots.delete(slot); ambiguous.add(slot) }
+    else slots.set(slot, row)
+  })
+  return slots
+}
 
-  return results.find(
-    (result) => getSpawnResultAgentId(result) === block.agentId,
-  )
+const compactText = (value: unknown, limit = 600) =>
+  typeof value === 'string' ? value.slice(0, limit) : undefined
+
+function compactSpawnReport(row: Record<string, unknown>, spawnIndex: number, agentId?: string) {
+  const receipt = readSpawnAgentReceipt(row)
+  const raw = isRecord(row.value) && row.value.type === 'structuredOutput' ? row.value.value : row.value
+  const value = isRecord(raw) ? Object.fromEntries(
+    ['verdict', 'status', 'outcome', 'summary', 'message', 'reason', 'errorMessage', 'error', 'errorCode', 'jobId', 'delivery']
+      .flatMap((key) => typeof raw[key] === 'string' ? [[key, compactText(raw[key], key === 'jobId' ? 1024 : 600)]] : []),
+  ) : undefined
+  const detached = isRecord(raw) && raw.background === true
+  return {
+    agentId,
+    spawnIndex,
+    agentName: compactText(row.agentName, 160),
+    agentType: compactText(row.agentType, 160),
+    ...(detached ? { value: { ...value, background: true } } : value ? { value } : typeof raw === 'string' ? { value: compactText(raw) } : {}),
+    ...(isRecord(row.agentReceipt) ? { agentReceipt: {
+      status: compactText(receipt.status, 80),
+      outcome: receipt.outcome,
+      ...(receipt.errorMessage ? { errors: [{ message: compactText(receipt.errorMessage) }] } : {}),
+      ...(receipt.runOutcome ? { termination: receipt.runOutcome.termination } : {}),
+      ...(receipt.taskAcceptance ? { taskAcceptance: receipt.taskAcceptance.status } : {}),
+    } } : {}),
+    ...(Array.isArray(row.schedulingReasons) ? {
+      schedulingReasons: row.schedulingReasons.filter((reason) => typeof reason === 'string').slice(0, 8).map((reason) => reason.slice(0, 240)),
+    } : {}),
+  }
 }
 
 /** Narrow spawn_agents result.agentReceipt without using any. */
@@ -784,6 +728,7 @@ const readSpawnAgentReceipt = (
   result: unknown,
 ): {
   status?: string
+  outcome?: 'schema_invalid' | 'missing_output'
   errorMessage?: string
   runOutcome?: RunOutcome
   taskAcceptance?: TaskAcceptance
@@ -796,6 +741,7 @@ const readSpawnAgentReceipt = (
       ? (receipt as { status: string }).status
       : undefined
   const errors = (receipt as { errors?: unknown }).errors
+  const receiptOutcome = (receipt as { outcome?: unknown }).outcome
   let errorMessage: string | undefined
   if (Array.isArray(errors) && errors.length > 0) {
     const first = errors[0]
@@ -815,6 +761,8 @@ const readSpawnAgentReceipt = (
   )
   return {
     status,
+    outcome: receiptOutcome === 'schema_invalid' || receiptOutcome === 'missing_output'
+      ? receiptOutcome : undefined,
     errorMessage,
     ...(outcome.success ? { runOutcome: outcome.data } : {}),
     ...(acceptance.success ? { taskAcceptance: acceptance.data } : {}),
@@ -842,15 +790,20 @@ const mapReceiptStatusToAgentStatus = (
     case undefined:
       return 'complete'
     default:
-      // Unknown receipt statuses fall through to complete (existing path).
-      return 'complete'
+      return 'unknown'
   }
 }
+
+type EarlyBackgroundUpdates = Map<string, NonNullable<ReturnType<typeof backgroundAgentUpdate>>[]>
+
+const getDetachedJobId = (value: unknown): string | undefined =>
+  isRecord(value) && value.background === true && typeof value.jobId === 'string' && value.jobId
+    ? value.jobId : undefined
 
 const applySpawnAgentResultToBlock = (
   block: AgentContentBlock,
   result: unknown,
-): ContentBlock => {
+): AgentContentBlock => {
   const receipt = readSpawnAgentReceipt(result)
   const record = isRecord(result) ? result : null
   const hasValue = record?.value != null
@@ -862,28 +815,16 @@ const applySpawnAgentResultToBlock = (
     return block
   }
 
-  const valueRecord = record && isRecord(record.value) ? record.value : null
-  const backgroundJobId =
-    hasValue &&
-    valueRecord?.background === true &&
-    typeof valueRecord.jobId === 'string'
-      ? (valueRecord.jobId as string)
-      : undefined
+  const backgroundJobId = getDetachedJobId(record?.value)
 
   const existingBlocks = block.blocks ?? []
-  const { content, hasError } = hasValue
+  const triageRejected = getAgentBaseName(block.agentType) === 'review-triage' && receipt.outcome
+  const { content, hasError } = hasValue && !triageRejected && !backgroundJobId
     ? extractSpawnAgentResultContent(record.value)
     : { content: '', hasError: false }
-  // Check if the agent already streamed text content (e.g., basher).
-  // Agents like thinker return all output at the end via lastMessage,
-  // so we should add final content even if they have tool blocks.
-  const hasStreamedTextContent = existingBlocks.some(
-    (b) => b.type === 'text' && b.textType === 'text',
-  )
-  let finalBlocks =
-    content && !hasStreamedTextContent
-      ? [...existingBlocks, { type: 'text', content } as ContentBlock]
-      : existingBlocks
+  let finalBlocks = content
+    ? setAgentEvidence(existingBlocks, 'final-result', content)
+    : existingBlocks
 
   const nextStatus =
     receipt.runOutcome?.termination === 'cancelled'
@@ -896,8 +837,18 @@ const applySpawnAgentResultToBlock = (
             backgroundJobId,
           )
 
-  // Append a brief receipt error when partial if that message is not already present.
-  if (nextStatus === 'partial' && receipt.errorMessage) {
+  // Keep the complete validation diagnostic in the set_output tool inspector.
+  // The child body should not show a null answer or the beginning of an AJV dump.
+  if (triageRejected) {
+    const field = receipt.errorMessage?.slice(0, 2_000)
+      .match(/should have required property '([a-zA-Z][a-zA-Z0-9_]{0,40})'/)?.[1]
+    const summary = triageRejected === 'missing_output'
+      ? 'Triage returned no structured result. Fallback routing applies.'
+      : `Triage output rejected${field ? ` — missing required field: ${field}` : ' by schema validation'}. Fallback routing applies.`
+    if (!finalBlocks.some((entry) => entry.type === 'text' && entry.content === summary)) {
+      finalBlocks = setAgentEvidence(finalBlocks, 'final-result', summary)
+    }
+  } else if (nextStatus === 'partial' && receipt.errorMessage) {
     const truncated = receipt.errorMessage.split('\n').slice(0, 6).join('\n')
     const firstLine = truncated.split('\n')[0] ?? truncated
     const alreadyHasErrorText = finalBlocks.some(
@@ -926,7 +877,9 @@ const applySpawnAgentResultToBlock = (
       ...block,
       blocks: finalBlocks,
       ...(backgroundJobId ? { backgroundJobId } : {}),
-      status: nextStatus,
+      status: block.backgroundJobId ? block.status
+        : block.status === 'cancelled' || (block.status === 'failed' && nextStatus === 'complete') ? block.status
+          : nextStatus,
       ...(receipt.runOutcome ? { runOutcome: receipt.runOutcome } : {}),
       ...(receipt.taskAcceptance
         ? { taskAcceptance: receipt.taskAcceptance }
@@ -937,135 +890,97 @@ const applySpawnAgentResultToBlock = (
   return block
 }
 
-/**
- * Recursively finds and updates agent blocks that match a spawn_agents result.
- */
-const updateSpawnAgentBlocks = (
-  blocks: ContentBlock[],
-  toolCallId: string,
-  results: unknown[],
-): ContentBlock[] => {
-  return blocks.map((block) => {
-    if (block.type !== 'agent') {
-      return block
-    }
-
-    const result = getSpawnResultForBlock(block, toolCallId, results)
-    if (result) {
-      return applySpawnAgentResultToBlock(block, result)
-    }
-
-    // Recursively process nested agent blocks
-    if (block.blocks?.length) {
-      const updatedNestedBlocks = updateSpawnAgentBlocks(
-        block.blocks,
-        toolCallId,
-        results,
-      )
-      if (updatedNestedBlocks !== block.blocks) {
-        return { ...block, blocks: updatedNestedBlocks }
-      }
-    }
-
-    return block
-  })
-}
-
 const handleSpawnAgentsResult = (
   state: EventHandlerState,
-  toolCallId: string,
-  results: unknown[],
+  event: PrintModeToolResult,
+  value: unknown,
+  earlyUpdates: EarlyBackgroundUpdates,
+  spawns: SpawnObservations,
 ) => {
-  // Replace placeholder spawn agent blocks with their final text/status output.
-  state.message.updater.updateAiMessageBlocks((blocks) =>
-    updateSpawnAgentBlocks(blocks, toolCallId, results),
-  )
-
-  results.forEach((result: unknown, index: number) => {
-    if (
-      isRecord(result) &&
-      isRecord(result.value) &&
-      result.value.background === true
-    )
-      return
-    const agentId = `${toolCallId}-${index}`
-    updateStreamingAgents(state, { remove: agentId })
-  })
-}
-
-const updateBackgroundAgentCard = (
-  blocks: ContentBlock[],
-  value: Record<string, unknown>,
-): ContentBlock[] => {
-  const jobId = typeof value.jobId === 'string' ? value.jobId : undefined
-  if (!jobId) return blocks
-  return blocks.map((block) => {
-    if (block.type !== 'agent') return block
-    if (block.backgroundJobId === jobId) {
-      const status = String(value.status ?? 'running')
-      const resultSummary = extractSpawnAgentResultContent(value.result)
-      const chunks = Array.isArray(value.newChunks) ? value.newChunks : []
-      const chunkText = chunks
-        .map((chunk) => {
-          if (!chunk || typeof chunk !== 'object') return ''
-          const payload = (chunk as Record<string, unknown>).payload
-          if (typeof payload === 'string') return payload
-          if (
-            payload &&
-            typeof payload === 'object' &&
-            typeof (payload as Record<string, unknown>).text === 'string'
-          ) {
-            return String((payload as Record<string, unknown>).text)
-          }
-          return ''
-        })
-        .filter(Boolean)
-        .join('')
-      const appended = [chunkText, resultSummary.content]
-        .filter(Boolean)
-        .join('\n')
-      const existingBlocks = block.blocks ?? []
-      const resultReceipt = readSpawnAgentReceipt(value.result)
-      const receiptStatus = resultReceipt.status
-      // Defensive: value.status or nested agentReceipt can surface partial.
-      const mappedStatus: AgentContentBlock['status'] =
-        resultReceipt.runOutcome?.termination === 'cancelled'
-          ? 'cancelled'
-          : runFailureMessage(resultReceipt) ||
-              receiptStatus === 'failed' ||
-              status === 'failed'
-            ? 'failed'
-            : status === 'partial' ||
-                receiptStatus === 'partial' ||
-                receiptStatus === 'blocked'
-              ? 'partial'
-              : status === 'completed'
-                ? 'complete'
-                : status === 'error'
-                  ? 'failed'
-                  : status === 'cancelled'
-                    ? 'cancelled'
-                    : 'running'
-      return {
-        ...block,
-        blocks: appended
-          ? [
-              ...existingBlocks,
-              { type: 'text', content: appended } as ContentBlock,
-            ]
-          : existingBlocks,
-        status: mappedStatus,
-        ...(resultReceipt.runOutcome
-          ? { runOutcome: resultReceipt.runOutcome }
-          : {}),
-        ...(resultReceipt.taskAcceptance
-          ? { taskAcceptance: resultReceipt.taskAcceptance }
-          : {}),
-      }
+  const { toolCallId, agentId: caller } = event
+  const key = spawnCallKey(event)
+  if (spawns.settled.has(key)) return
+  spawns.settled.add(key)
+  const reports = spawnReportSlots(value)
+  const early: EarlyBackgroundUpdates = new Map()
+  const done = new Set<string>()
+  for (let index = 0; index < (spawns.called.get(key) ?? 0); index++) done.add(spawnSlotId(toolCallId, index))
+  for (const [index, row] of reports) {
+    done.add(spawnSlotId(toolCallId, index))
+    const realId = getSpawnResultAgentId(row)
+    if (realId) {
+      spawns.reported.add(realId)
+      done.add(realId)
+      if (spawns.started.has(realId)) state.subagents.removeActiveSubagent(realId)
     }
-    return block.blocks
-      ? { ...block, blocks: updateBackgroundAgentCard(block.blocks, value) }
-      : block
+    const jobId = getDetachedJobId(row.value)
+    if (!jobId) continue
+    const samples = earlyUpdates.get(jobId)
+    if (samples) early.set(jobId, samples)
+    earlyUpdates.delete(jobId)
+  }
+  state.streaming.setStreamingAgents((prev) => new Set([...prev].filter((id) => !done.has(id))))
+
+  state.message.updater.updateAiMessageBlocks((blocks) => {
+    let next = blocks
+    const rows: ReturnType<typeof compactSpawnReport>[] = []
+    for (const [index, report] of [...reports].sort(([a], [b]) => a - b)) {
+      const reportId = getSpawnResultAgentId(report)
+      const slot = findSpawnSlot(next, toolCallId, index, caller)
+      const optimisticId = spawnSlotId(toolCallId, index)
+      const actual = reportId ? findUniqueAgentBlock(next, (block) => block.agentId === reportId) : undefined
+      if (slot && reportId && slot.agentId !== optimisticId && slot.agentId !== reportId) continue
+      if (slot && actual && slot !== actual) continue
+      if (actual?.spawnToolCallId && (actual.spawnToolCallId !== toolCallId || actual.spawnIndex !== index)) continue
+      if (caller && actual?.parentAgentId && caller !== actual.parentAgentId) continue
+      const existing = slot ?? actual
+      const realId = reportId ?? (existing && existing.agentId !== optimisticId ? existing.agentId : undefined)
+      const agentType = typeof report.agentType === 'string' ? report.agentType : existing?.agentType ?? 'unknown'
+      if (shouldHideAgent(agentType)) continue
+      rows.push(compactSpawnReport(report, index, realId))
+      const parentAgentId = caller ?? existing?.parentAgentId
+      const agentId = realId ?? optimisticId
+      const target = applySpawnAgentResultToBlock({
+        ...(existing ?? createAgentBlock({ agentId, agentType })),
+        agentId, agentType, parentAgentId, spawnToolCallId: toolCallId, spawnIndex: index,
+        agentName: typeof report.agentName === 'string' ? report.agentName : existing?.agentName ?? agentType,
+      }, report)
+      const samples = target.backgroundJobId ? early.get(target.backgroundJobId) : undefined
+      const observed = samples?.reduce((card, sample) =>
+        applyBackgroundAgentObservation(card, sample, state.message.aiMessageId), target) ?? target
+      next = existing
+        ? updateBlocksRecursively(next, existing.agentId, (block) => block === existing ? observed : block)
+        : appendBlocksToCaller(next, parentAgentId, [observed])
+      if (realId) next = adoptRootAgentBlocks(next, realId)
+    }
+    const failure = hasMultipartError(event.output) || rows.length === 0
+    const checked: Partial<ToolContentBlock> = {
+      lifecycle: event.actionOutcome?.outcome === 'cancelled' ? 'cancelled'
+        : failure || (event.actionOutcome && event.actionOutcome.outcome !== 'succeeded') ? 'failed' : 'succeeded',
+      outputRaw: [{ type: 'json', value: rows.length ? rows : {
+        errorMessage: compactText(isRecord(value) ? value.errorMessage : undefined) ?? 'No child receipts were reported.',
+      } }],
+      ...(event.actionOutcome && { actionOutcome: event.actionOutcome }),
+    }
+    let patched = false
+    const settle = (entries: ContentBlock[], depth = 0): ContentBlock[] => entries.map((block) => {
+      if (block.type === 'tool' && block.toolName === 'spawn_agents' &&
+          block.toolCallId === toolCallId && block.agentId === caller) {
+        patched = true
+        return { ...block, ...checked, type: 'tool' }
+      }
+      if (block.type !== 'agent') return block
+      const branch = depth < MAX_TOOL_BLOCK_WALK_DEPTH && block.blocks ? settle(block.blocks, depth + 1) : block.blocks
+      const unreported = block.spawnToolCallId === toolCallId && block.parentAgentId === caller && block.status === 'queued'
+      return unreported || (branch && branch.some((entry, index) => entry !== block.blocks?.[index]))
+        ? { ...block, blocks: branch, ...(unreported && { status: 'unknown' as const }) } : block
+    })
+    next = settle(next)
+    if (patched) return next
+    return appendBlocksToCaller(next, caller, [{
+      ...checked, type: 'tool', toolName: 'spawn_agents', toolCallId, agentId: caller,
+      input: { agents: [] },
+    }])
   })
 }
 
@@ -1133,6 +1048,8 @@ const appendResultOnlyToolBlockToAgent = (
 const handleToolResult = (
   state: EventHandlerState,
   event: PrintModeToolResult,
+  earlyUpdates: EarlyBackgroundUpdates,
+  spawns: SpawnObservations,
 ) => {
   if (event.actionOutcome) {
     state.message.updater.updateAiMessage((message) => ({
@@ -1159,30 +1076,15 @@ const handleToolResult = (
   const firstOutput = event.output?.[0]
   const firstOutputValue =
     firstOutput?.type === 'json' ? firstOutput.value : undefined
-  const isSpawnAgentsResult =
-    Array.isArray(firstOutputValue) &&
-    firstOutputValue.some(
-      (v: unknown) =>
-        isRecord(v) &&
-        (typeof v.agentName === 'string' || typeof v.agentType === 'string'),
-    )
-
-  if (isSpawnAgentsResult && Array.isArray(firstOutputValue)) {
-    handleSpawnAgentsResult(state, event.toolCallId, firstOutputValue)
+  if (event.toolName === 'spawn_agents') {
+    handleSpawnAgentsResult(state, event, firstOutputValue, earlyUpdates, spawns)
     return
   }
 
-  if (
-    event.toolName === 'check_background_agent' &&
-    firstOutputValue &&
-    typeof firstOutputValue === 'object' &&
-    !Array.isArray(firstOutputValue)
-  ) {
-    state.message.updater.updateAiMessageBlocks((blocks) =>
-      updateBackgroundAgentCard(
-        blocks,
-        firstOutputValue as Record<string, unknown>,
-      ),
+  if (event.toolName === 'check_background_agent') {
+    const observation = backgroundAgentPoll(firstOutputValue, readSpawnAgentReceipt)
+    if (observation) state.message.updater.updateTranscript((messages) =>
+      updateBackgroundAgentTranscript(messages, observation, state.message.aiMessageId),
     )
   }
 
@@ -1278,41 +1180,6 @@ const safeTailSlice = (str: string, cap: number): string => {
   return str.slice(start)
 }
 
-const trimTextBlocksToCap = (
-  blocks: ContentBlock[],
-  cap = JOB_OUTPUT_CHAR_CAP,
-): ContentBlock[] => {
-  const totalTextLen = blocks
-    .filter((b) => b.type === 'text')
-    .reduce((sum, b) => sum + ((b as TextContentBlock).content?.length ?? 0), 0)
-  if (totalTextLen <= cap) return blocks
-  let remaining = cap
-  const trimmed: ContentBlock[] = []
-  for (let i = blocks.length - 1; i >= 0; i--) {
-    const b = blocks[i]
-    if (b.type !== 'text') {
-      trimmed.unshift(b)
-      continue
-    }
-    const content = (b as TextContentBlock).content ?? ''
-    if (content.length <= remaining) {
-      trimmed.unshift(b)
-      remaining -= content.length
-    } else {
-      trimmed.unshift({
-        ...b,
-        content: safeTailSlice(content, remaining),
-      } as ContentBlock)
-      remaining = 0
-      for (let j = i - 1; j >= 0; j--) {
-        if (blocks[j].type !== 'text') trimmed.unshift(blocks[j])
-      }
-      break
-    }
-  }
-  return trimmed
-}
-
 /**
  * Maps a job-registry lifecycle state to the tool block's lifecycle vocabulary
  * (`'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'`).
@@ -1356,47 +1223,24 @@ const jobStateToToolLifecycle = (
   }
 }
 
-/**
- * Maps a job-registry lifecycle state to the agent block's status vocabulary
- * (`'running' | 'complete' | 'failed' | 'cancelled'`).
- *
- * Forward-compat: see {@link jobStateToToolLifecycle}. The `default` branch
- * fails safe by mapping unknown states to `'running'` and logging a warning,
- * instead of throwing on the streaming render path.
- */
-const jobStateToAgentStatus = (
-  state: PrintModeJobUpdate['state'],
-  logger: Logger,
-): AgentContentBlock['status'] => {
-  switch (state) {
-    case 'queued':
-    case 'running':
-    case 'stopping':
-      return 'running'
-    case 'completed':
-      return 'complete'
-    case 'error':
-    case 'lost':
-      return 'failed'
-    case 'stopped':
-    case 'cancelled':
-      return 'cancelled'
-    // Exhaustiveness guard: see {@link jobStateToToolLifecycle}.
-    default: {
-      const exhaustive: never = state
-      logger.warn(
-        { jobState: String(exhaustive) },
-        'Unknown job state for agent status; mapping to running (fail-safe)',
-      )
-      return 'running'
-    }
-  }
-}
-
 const handleJobUpdate = (
   state: EventHandlerState,
   event: Extract<SDKEvent, { type: 'job_update' }>,
+  earlyUpdates: EarlyBackgroundUpdates,
 ) => {
+  if (event.kind === 'agent') {
+    const observation = backgroundAgentUpdate(event)
+    if (!observation) return
+    // Bounded bridge for a job whose spawn result has yet to name its card.
+    const samples = earlyUpdates.get(event.jobId) ?? []
+    earlyUpdates.delete(event.jobId)
+    earlyUpdates.set(event.jobId, [...samples.slice(-127), observation])
+    if (earlyUpdates.size > 32) earlyUpdates.delete(earlyUpdates.keys().next().value!)
+    state.message.updater.updateTranscript((messages) =>
+      updateBackgroundAgentTranscript(messages, observation, state.message.aiMessageId),
+    )
+    return
+  }
   // A failed background job carries a human-readable `error` (mirrors
   // markAgentFailed). Surface it on the correlated card; lifecycle error/lost
   // transitions fire once, so appending is idempotent-friendly.
@@ -1451,84 +1295,8 @@ const handleJobUpdate = (
             : {}),
       }
     }
-    if (block.type === 'agent') {
-      if (block.backgroundJobId === event.jobId) {
-        const status = jobStateToAgentStatus(event.state, state.logger)
-        const hasDelta = event.outputDelta !== undefined
-        let nextBlocks = block.blocks ?? []
-        if (hasDelta) {
-          const deltaText = event.outputDelta as string
-          const last = nextBlocks[nextBlocks.length - 1]
-          if (last && last.type === 'text' && last.textType === 'text') {
-            const combined = (last.content ?? '') + deltaText
-            const cappedCombined =
-              combined.length > JOB_OUTPUT_CHAR_CAP
-                ? safeTailSlice(combined, JOB_OUTPUT_CHAR_CAP)
-                : combined
-            nextBlocks = [
-              ...nextBlocks.slice(0, -1),
-              { ...last, content: cappedCombined } as ContentBlock,
-            ]
-          } else {
-            const cappedDelta =
-              deltaText.length > JOB_OUTPUT_CHAR_CAP
-                ? safeTailSlice(deltaText, JOB_OUTPUT_CHAR_CAP)
-                : deltaText
-            nextBlocks = [
-              ...nextBlocks,
-              {
-                type: 'text',
-                textType: 'text',
-                content: cappedDelta,
-              } as ContentBlock,
-            ]
-          }
-          nextBlocks = trimTextBlocksToCap(nextBlocks)
-        }
-        if (errorText !== undefined) {
-          const truncatedError = errorText.split('\n').slice(0, 6).join('\n')
-          // Mirror the tool-block flag-based dedup: track whether the error has
-          // already been appended via an explicit flag rather than comparing the
-          // last text block's content, so a genuinely new identical error is not
-          // suppressed when the prior block coincidentally matches.
-          const alreadyAppended = block.jobErrorAppended === true
-          if (!alreadyAppended) {
-            nextBlocks = [
-              ...nextBlocks,
-              {
-                type: 'text',
-                textType: 'text',
-                content: truncatedError,
-              } as ContentBlock,
-            ]
-            nextBlocks = trimTextBlocksToCap(nextBlocks)
-            return {
-              ...block,
-              status,
-              blocks: nextBlocks,
-              jobErrorAppended: true,
-            }
-          }
-          return {
-            ...block,
-            status,
-            blocks: hasDelta ? nextBlocks : block.blocks,
-          }
-        }
-        return {
-          ...block,
-          status,
-          blocks: hasDelta ? nextBlocks : block.blocks,
-          // Mirror the tool-block recovery reset: a non-terminal transition
-          // (recovery back to running) clears the append flag so a genuinely
-          // new error reported after recovery is still surfaced. The terminal
-          // error/lost branch above keeps the flag set once it appends.
-          ...(status === 'running' ? { jobErrorAppended: false } : {}),
-        }
-      }
-      if (block.blocks) {
-        return { ...block, blocks: block.blocks.map(updateBlock) }
-      }
+    if (block.type === 'agent' && block.blocks) {
+      return { ...block, blocks: block.blocks.map(updateBlock) }
     }
     return block
   }
@@ -2300,13 +2068,16 @@ const settleOrphanedForegroundAgents = (
       return { ...block, queued: false, lifecycle: 'failed' as const }
     }
     if (block.type !== 'agent') return block
-    // Detached background agents remain live after the root turn finishes and
-    // are reconciled only by check_background_agent.
-    if (block.backgroundJobId && block.status === 'running') return block
+    // A turn ending is not an observation of a detached job's lifecycle.
+    if (block.backgroundJobId) return block
     const nestedBlocks = block.blocks
       ? settleOrphanedForegroundAgents(block.blocks, settledIds)
       : block.blocks
-    if (block.status === 'running' && !block.backgroundJobId) {
+    if (block.status === 'queued') {
+      settledIds.add(block.agentId)
+      return { ...block, blocks: nestedBlocks, status: 'unknown' as const }
+    }
+    if (block.status === 'running') {
       settledIds.add(block.agentId)
       return { ...block, blocks: nestedBlocks, status: 'failed' as const }
     }
@@ -2329,9 +2100,16 @@ const handleRuntimeError = (
     return
   }
   state.logger.error({ event }, 'SDK runtime error event')
+  const showNotice = (userError: string) => {
+    // A stream notice is not a terminal outcome. The SDK may still recover
+    // or publish a different terminal cause after this step.
+    state.message.updater.updateAiMessage(message =>
+      message.isComplete ? message : { ...message, userError },
+    )
+  }
   const concise = event.userMessage?.trim()
   if (concise) {
-    state.message.updater.setError(concise)
+    showNotice(concise)
     return
   }
   const message = event.message
@@ -2339,9 +2117,7 @@ const handleRuntimeError = (
     .filter((line, index) => index === 0 || !/^\s*at\s/.test(line))
     .join('\n')
     .trim()
-  state.message.updater.setError(
-    message || 'The agent runtime reported an error.',
-  )
+  showNotice(message || 'The agent runtime reported an error.')
 }
 
 const PROVIDER_FAILOVER_COLOR = 'yellow'
@@ -2450,17 +2226,22 @@ export const createEventHandler = (
   renderUICommits?: WeakMap<Readonly<PrintModeToolCall>, () => void>,
 ) => {
     const usageSessionId = useChatStore.getState().chatSessionId
+    const earlyUpdates: EarlyBackgroundUpdates = new Map()
+    const spawns: SpawnObservations = {
+      called: new Map(), settled: new Set(), started: new Set(), reported: new Set(), finished: new Map(),
+    }
     return (event: SDKEvent) => match(event)
       .with({ type: 'usage' }, event => recordUsageObservation(usageSessionId, state.message.aiMessageId, event))
-      .with({ type: 'subagent_start' }, (e) => handleSubagentStart(state, e))
-      .with({ type: 'subagent_finish' }, (e) => handleSubagentFinish(state, e))
+      .with({ type: 'subagent_start' }, (e) => handleSubagentStart(state, e, spawns))
+      .with({ type: 'subagent_finish' }, (e) => handleSubagentFinish(state, e, spawns))
       .with({ type: 'tool_call' }, (e) => {
         const onCommitted = renderUICommits?.get(e)
         renderUICommits?.delete(e)
-        return handleToolCall(state, e, onCommitted)
+        return handleToolCall(state, e, spawns, onCommitted)
       })
       .with({ type: 'tool_start' }, (e) => handleToolStart(state, e))
-      .with({ type: 'tool_result' }, (e) => handleToolResult(state, e))
+      .with({ type: 'terminal_output_status' }, (e) => handleTerminalOutputStatus(state, e))
+      .with({ type: 'tool_result' }, (e) => handleToolResult(state, e, earlyUpdates, spawns))
       .with({ type: 'finish' }, (e) => handleFinish(state, e))
       .with({ type: 'error' }, (e) => handleRuntimeError(state, e))
       .with({ type: 'provider_status' }, (e) => handleProviderStatus(state, e))
@@ -2478,7 +2259,7 @@ export const createEventHandler = (
       .with({ type: 'context_request_trim' }, (e) =>
         handleContextRequestTrim(state, e),
       )
-      .with({ type: 'job_update' }, (e) => handleJobUpdate(state, e))
+      .with({ type: 'job_update' }, (e) => handleJobUpdate(state, e, earlyUpdates))
       .with({ type: 'memory_reuse' }, (e) => handleMemoryReuse(state, e))
       .otherwise(() => undefined)
 }

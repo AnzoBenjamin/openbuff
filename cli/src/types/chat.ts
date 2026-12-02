@@ -27,6 +27,8 @@ export type TextContentBlock = {
   marginBottom?: number
   status?: 'running' | 'complete'
   textType?: 'reasoning' | 'text' | 'status'
+  /** Stable evidence role within an agent; separate from streamed prose. */
+  agentEvidence?: 'final-result' | 'job-events' | 'legacy-job-events' | 'job-error'
   isCollapsed?: boolean
   thinkingId?: string
   userOpened?: boolean
@@ -46,11 +48,15 @@ export type HtmlContentBlock = {
   render: (context: { textColor: string; theme: ChatTheme }) => ReactNode
 }
 export const LIVE_RENDER_UI_COMMIT = Symbol('liveRenderUICommit')
+export const LIVE_TERMINAL_IDLE_MS = Symbol('liveTerminalIdleMs')
+export const LIVE_BACKGROUND_AGENT_TURN = Symbol('liveBackgroundAgentTurn')
 
 export type ToolContentBlock = {
   type: 'tool'
   /** Local commit callback from the exact live SDK delivery; never serialized. */
   [LIVE_RENDER_UI_COMMIT]?: () => void
+  /** Live terminal card status, not persisted in the transcript. */
+  [LIVE_TERMINAL_IDLE_MS]?: number
   toolCallId: string
   toolName: ToolName
   input: any
@@ -99,7 +105,7 @@ export type AgentContentBlock = {
   agentName: string
   agentType: string
   content: string
-  status: 'running' | 'complete' | 'partial' | 'failed' | 'cancelled'
+  status: 'unknown' | 'queued' | 'running' | 'stopping' | 'complete' | 'partial' | 'failed' | 'cancelled'
   runOutcome?: RunOutcome
   taskAcceptance?: TaskAcceptance
   blocks?: ContentBlock[]
@@ -107,12 +113,25 @@ export type AgentContentBlock = {
   params?: Record<string, any>
   isCollapsed?: boolean
   userOpened?: boolean
+  /** Exact caller, used to adopt placeholders that arrived before the caller. */
+  parentAgentId?: string
   /** The spawn_agents tool call ID that created this block, used to match results */
   spawnToolCallId?: string
   /** The index within the spawn_agents call, used to match the correct result */
   spawnIndex?: number
   /** Detached background-agent job associated with this card. */
   backgroundJobId?: string
+  /** The turn that delivered the last authorized observation; never serialized. */
+  [LIVE_BACKGROUND_AGENT_TURN]?: string
+  /** Bounded, persisted cursor and offsets into the retained event text. */
+  backgroundJobCapture?: {
+    cursor?: number
+    eventOffsets?: Array<[sequence: number, end: number]>
+    discardedThrough?: number
+    legacyCursor?: number
+    legacyPages?: string[]
+    truncated?: true
+  }
   /**
    * True once a background job error has been appended to this agent card's
    * blocks. Prevents duplicate error text if an error/lost job_update is

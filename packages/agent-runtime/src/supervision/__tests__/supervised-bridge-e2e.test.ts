@@ -188,6 +188,129 @@ describe('supervised bridge e2e (P2-T8b, real child, linux-only)', () => {
     )
   }
   it.skipIf(process.platform !== 'linux')(
+    'repairs incomplete specialist attestation in the same real child',
+    async () => {
+      const role = 'accessibility-reviewer'
+      const snapshot = `v3:${'a'.repeat(64)}`
+      const present = 'app/header.tsx'
+      const missing = 'app/dialog.tsx'
+      const deps = buildMinimalBridgeDeps()
+      const reads: string[] = []
+      const messages: string[] = []
+      let starts = 0
+      let checks = 0
+      deps.startAgentRun = async () => {
+        starts++
+        return 'owned-review-run'
+      }
+      deps.checkSpecialistReadGaps = async () => {
+        checks++
+        return { missingFiles: reads.includes(missing) ? [] : [missing], absentFiles: [], unavailableFiles: [] }
+      }
+      deps.requestFiles = async ({ filePaths }) => {
+        reads.push(...filePaths)
+        return buildReadFilesResultV1(filePaths.map((path, requestIndex) => ({
+          selector: 'file', path, requestIndex, status: 'ok', complete: true, template: false,
+          content: 'Dialog marker: the Close button restores focus.',
+        })))
+      }
+      deps.promptAiSdkStream = async function* (input) {
+        messages.push(JSON.stringify(input.messages))
+        const turn = messages.length
+        if (turn === 2) {
+          yield { type: 'tool-call', toolCallId: 'read-missing', toolName: 'read_files', input: { paths: [missing] } }
+        } else {
+          yield {
+            type: 'tool-call', toolCallId: `receipt-${turn}`, toolName: 'set_output',
+            input: { family: 'reviewer', schemaVersion: 1, verdict: 'LOOKS_GOOD', snapshotFingerprint: snapshot,
+              reviewedFiles: turn === 1 ? [present] : [present, missing] },
+          }
+        }
+        return { aborted: false, value: `message-${turn}` }
+      }
+      const template = {
+        ...buildMinimalTemplate(role),
+        toolNames: ['read_files', 'set_output'],
+        outputMode: 'structured_output',
+        programmaticConfig: { nativeReviewerOutput: true },
+        outputSchema: {
+          type: 'object',
+          properties: {
+            family: { const: 'reviewer' }, schemaVersion: { const: 1 }, verdict: { type: 'string' },
+            snapshotFingerprint: { type: 'string' }, reviewedFiles: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['family', 'schemaVersion', 'verdict', 'snapshotFingerprint', 'reviewedFiles'],
+        },
+      }
+      const seam = buildDefaultSpawnSupervised({}, buildSupervisedBridgeHandlers(deps))
+      const result = await settleBounded(seam, makeBridgeRequest({
+        agentType: role, spawnParams: { files: [present, missing], snapshot_id: snapshot },
+        localAgentTemplates: { [role]: template }, ancestorRunIds: ['root-review-run'],
+      }))
+      expect(starts).toBe(1)
+      expect(checks).toBe(2)
+      expect(reads).toEqual([missing])
+      expect(messages[1]).toContain('Missing paths:')
+      expect(messages[1]).toContain(missing)
+      expect(messages[2]).toContain('Dialog marker:')
+      expect(result.outcome).toBe('ok')
+      expect(result.receipt).toMatchObject({ status: 'completed', output: { type: 'structuredOutput', value: {
+        snapshotFingerprint: snapshot, reviewedFiles: [present, missing],
+      } } })
+    },
+    E2E_TIMEOUT_MS + 5_000,
+  )
+
+  it.skipIf(process.platform !== 'linux')(
+    'recovers an empty native read through a tool-free request on the supervised bridge',
+    async () => {
+      const deps = buildMinimalBridgeDeps()
+      const paths = ['app/page.ts', 'test/seo.test.ts']
+      const observedReads: string[] = []
+      let attempts = 0
+      let starts = 0
+      deps.startAgentRun = async () => {
+        starts++
+        return 'owned-read-recovery'
+      }
+      deps.requestFiles = async ({ filePaths }) => {
+        observedReads.push(...filePaths)
+        return buildReadFilesResultV1(filePaths.map((path, requestIndex) => ({
+          selector: 'file', path, requestIndex, status: 'ok', complete: true, template: false,
+          content: `fresh native evidence ${path}`,
+        })))
+      }
+      deps.promptAiSdkStream = async function* ({ tools, messages }) {
+        attempts++
+        if (attempts <= 3) {
+          yield { type: 'tool-call', toolCallId: `empty-${attempts}`, toolName: 'read_files', input: { paths: [] } }
+        } else if (attempts === 4) {
+          expect(Object.keys(tools ?? {})).toEqual([])
+          expect(JSON.stringify(messages)).toContain('READ_PLAN_RECOVERY')
+          yield { type: 'text', text: '{"paths":' }
+          yield { type: 'text', text: `${JSON.stringify(paths)}}` }
+          yield { type: 'finish', finishReason: 'stop' }
+        } else {
+          for (const path of paths) expect(JSON.stringify(messages)).toContain(`fresh native evidence ${path}`)
+          yield { type: 'tool-call', toolCallId: 'finish-recovery', toolName: 'end_turn', input: {} }
+        }
+        return { aborted: false, value: `read-recovery-step-${attempts}` }
+      }
+      const seam = buildDefaultSpawnSupervised({}, buildSupervisedBridgeHandlers(deps))
+      const result = await settleBounded(seam, makeBridgeRequest({
+        localAgentTemplates: {
+          'test-bridge-echo': { ...buildMinimalTemplate('test-bridge-echo'), toolNames: ['read_files', 'end_turn'] },
+        },
+      }))
+      expect(starts).toBe(1)
+      expect(attempts).toBe(5)
+      expect(observedReads).toEqual(paths)
+      expect(result.receipt).toMatchObject({ status: 'completed', runOutcome: { termination: 'completed' } })
+    },
+    E2E_TIMEOUT_MS + 5_000,
+  )
+
+  it.skipIf(process.platform !== 'linux')(
     'a real bun child completes the REAL agent loop over the bridge (outcome ok, receipt completed)',
     async () => {
       const seam = buildDefaultSpawnSupervised(

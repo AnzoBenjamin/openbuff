@@ -1,14 +1,40 @@
 import type { ServedConversationStatus } from '@codebuff/common/types/served-conversation'
-import type { CoordinationPeer } from '@openbuff/sdk'
+import type { CoordinationPeer, WorkspaceWorkerView } from '@openbuff/sdk'
 
 import type { ActivityDrafts } from './agent-activity'
 import type { ChatHistoryEntry } from './chat-history'
 import type { InputValue, PendingAttachment } from '../types/store'
 
+export type WorkspaceRoute =
+  | { readonly kind: 'workspace' | 'activity' | 'jobs' }
+  | { readonly kind: 'history'; readonly chatId?: string }
+  | { readonly kind: 'coordination'; readonly peerId?: string }
+  | { readonly kind: 'managed'; readonly workerId?: string; readonly runId?: string }
+
+export function workspaceRouteKey(route: WorkspaceRoute) {
+  switch (route.kind) {
+    case 'history': return JSON.stringify([route.kind, route.chatId])
+    case 'coordination': return JSON.stringify([route.kind, route.peerId])
+    case 'managed': return JSON.stringify([route.kind, route.workerId, route.runId])
+    default: return route.kind
+  }
+}
+
+export function pushWorkspaceRoute(stack: readonly WorkspaceRoute[], next: WorkspaceRoute): readonly WorkspaceRoute[] {
+  const key = workspaceRouteKey(next)
+  const previous = stack.findIndex((route) => workspaceRouteKey(route) === key)
+  if (previous < 0) return stack.length < 8 ? [...stack, next] : stack
+  return previous === stack.length - 1 ? stack : stack.slice(0, previous + 1)
+}
+
+export function popWorkspaceRoute(stack: readonly WorkspaceRoute[]): readonly WorkspaceRoute[] {
+  return stack.length ? stack.slice(0, -1) : stack
+}
+
 export type WorkspaceStatus =
   | 'Ready' | 'Active' | 'Waiting for input' | 'Blocked' | 'Stopping' | 'Finished'
   | 'Saved' | 'Unavailable' | 'Idle' | 'Presence not shared' | 'Last seen active' | 'Last seen idle'
-  | 'Interrupted' | 'Last seen'
+  | 'Interrupted' | 'Last seen' | 'Admitted' | 'Reserved' | 'Cancelled' | 'Partial' | 'Failed' | 'Never launched' | 'Cleanup unconfirmed'
 
 export type WorkspaceCheckpointObservation = {
   freshness: 'live' | 'last-seen'
@@ -18,7 +44,8 @@ export type WorkspaceCheckpointObservation = {
 export type WorkspaceSessionRow = Readonly<{
   key: string
   id: string
-  kind: 'current' | 'saved' | 'linked'
+  kind: 'current' | 'saved' | 'linked' | 'managed'
+  runId?: string
   title: string
   status: WorkspaceStatus
   available: boolean
@@ -51,13 +78,18 @@ export function currentWorkspaceStatus(session: CurrentWorkspaceSession): Worksp
     if (status.phase === 'completed') return 'Finished'
     return 'Ready'
   }
-  if (session.termination === 'completed' || session.termination === 'cancelled') return 'Finished'
+  if (session.termination === 'completed') return 'Finished'
+  if (session.termination === 'cancelled') return 'Cancelled'
+  if (session.termination === 'cleanup_failure') return 'Cleanup unconfirmed'
+  if (session.termination && ['budget_exhausted', 'step_exhausted', 'deadline_exhausted'].includes(session.termination)) return 'Partial'
   if (session.termination) return 'Blocked'
   return 'Ready'
 }
 
 function currentSessionDetail(session: CurrentWorkspaceSession) {
-  if (!session.attached) return 'Local · current session'
+  if (!session.attached) return session.active || session.waitingForInput || session.stopping
+    ? 'Local · current session'
+    : 'Local · ready to type; no live work verified in this session'
   if (!session.checkpoint) return 'Attached · no authenticated checkpoint status'
   const { status, freshness } = session.checkpoint
   const phase = status.liveTurn ? 'turn active' : status.phase === 'running' ? 'interrupted turn' : status.phase === 'completed' ? 'settled' : 'empty session'
@@ -85,7 +117,7 @@ export function projectWorkspaceSessions(input: {
     seen.add(key)
     rows.push({
       key, id: item.chatId, kind: 'saved', title: item.lastPrompt,
-      status: item.captureUnavailable ? 'Unavailable' : item.terminalOutcome === 'completed' || item.terminalOutcome === 'cancelled' ? 'Finished' : item.terminalOutcome ? 'Blocked' : 'Saved',
+      status: item.captureUnavailable ? 'Unavailable' : item.terminalOutcome === 'completed' ? 'Finished' : item.terminalOutcome === 'cancelled' ? 'Cancelled' : item.terminalOutcome ? 'Blocked' : 'Saved',
       available: !item.captureUnavailable,
       detail: 'Local history · not a live connection',
     })
@@ -103,6 +135,29 @@ export function projectWorkspaceSessions(input: {
     })
   }
   return rows
+}
+
+export function projectWorkspaceWorkers(workers: readonly WorkspaceWorkerView[]): WorkspaceSessionRow[] {
+  return workers.map((worker) => {
+    const stale = worker.freshness === 'last-seen' || (worker.phase === 'admitted' && !worker.live)
+    const terminal = worker.terminal?.outcome
+    const status: WorkspaceStatus = worker.cleanup === 'unconfirmed' || worker.phase === 'cleanup-unconfirmed' ? 'Cleanup unconfirmed'
+      : worker.phase === 'released' ? 'Never launched'
+      : worker.phase === 'settled' ? terminal === 'completed' ? 'Finished' : terminal === 'cancelled' ? 'Cancelled'
+        : terminal === 'partial' ? 'Partial' : terminal === 'failed' ? 'Failed' : 'Last seen'
+      : stale ? 'Last seen'
+      : worker.phase === 'reserved' ? 'Reserved'
+      : worker.stopping ? 'Stopping'
+      : worker.blockedOnApproval ? 'Waiting for input'
+      : worker.execution === 'running' ? 'Active' : 'Admitted'
+    const lastEvent = worker.events?.at(-1)?.label
+    return {
+      key: JSON.stringify(['worker', worker.sessionId, worker.runId]),
+      kind: 'managed', id: worker.sessionId, runId: worker.runId,
+      title: worker.label ?? `Assignment · ${worker.agentId}`, available: true, status,
+      detail: [stale ? 'Last seen · no controls' : worker.live ? 'Live worker' : 'Retained assignment', lastEvent].filter(Boolean).join(' · '),
+    }
+  })
 }
 
 export type WorkspaceDraft = { input: InputValue; attachments: PendingAttachment[] }

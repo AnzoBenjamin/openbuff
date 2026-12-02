@@ -26,6 +26,7 @@ import {
 } from 'bun:test'
 
 import { createToolCallChunk, mockFileContext } from './test-utils'
+import { captureBackgroundAgentPoll } from './fixtures/background-agent-poll'
 import { buildWholeFileReadResultV1 } from './read-files-edit-state-fixtures'
 import type { RequestFilesFn } from '@codebuff/common/types/contracts/client'
 import * as runAgentStep from '../run-agent-step'
@@ -936,6 +937,23 @@ describe('background-agent-jobs registry', () => {
 })
 
 describe('check_background_agent join semantics', () => {
+  test('emits the same paged lifecycle and result shape the transcript consumes', async () => {
+    for (const [end, state] of [
+      ['partial', 'completed'], ['failed', 'error'], ['cancelled', 'cancelled'],
+    ] as const) {
+      const { jobId, running, settled } = await captureBackgroundAgentPoll(end)
+      const early = readJsonToolValue(running)
+      const terminal = readJsonToolValue(settled)
+      expect(early).toMatchObject({ jobId, state: 'running' })
+      expect(terminal).toMatchObject({ jobId, state })
+      expect(terminal.nextCursor as number).toBeGreaterThan(early.nextCursor as number)
+      expect(terminal.events).toContainEqual(expect.objectContaining({
+        payload: { type: 'agent_chunk', chunkType: 'text', data: 'late output' },
+      }))
+      if (end === 'partial') expect(terminal.result).toMatchObject({ agentReceipt: { status: 'partial' } })
+      else expect(terminal.error).toEqual(expect.any(String))
+    }
+  })
   const POLL_OWNER: BackgroundAgentJobOwner = {
     clientSessionId: 'session-poll',
     // handleCheckBackgroundAgent derives rootRunId from the agent state, whose

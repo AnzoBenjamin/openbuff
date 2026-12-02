@@ -4,6 +4,7 @@ export const outcomeCauseSchema = z
   .object({
     code: z.string().min(1),
     message: z.string(),
+    origin: z.enum(['user', 'caller', 'deadline', 'provider', 'runtime']).optional(),
   })
   .strict()
 
@@ -11,6 +12,7 @@ export const runOutcomeSchema = z
   .object({
     termination: z.enum([
       'completed',
+      'paused',
       'failed',
       'cancelled',
       'budget_exhausted',
@@ -88,6 +90,15 @@ export const actionOutcomeSchema = z
   .strict()
 
 export type RunOutcome = z.infer<typeof runOutcomeSchema>
+
+export function userRunAbortReason(): DOMException & { origin: 'user' } {
+  return Object.assign(new DOMException('Run cancelled by user.', 'AbortError'), { origin: 'user' as const })
+}
+
+export function runCancellationOrigin(signal?: AbortSignal): 'user' | 'caller' | 'runtime' {
+  if (!signal?.aborted) return 'runtime'
+  return signal.reason?.name === 'AbortError' && signal.reason.origin === 'user' ? 'user' : 'caller'
+}
 export type TaskAcceptance = z.infer<typeof taskAcceptanceSchema>
 export type ActionOutcome = z.infer<typeof actionOutcomeSchema>
 

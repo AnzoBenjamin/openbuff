@@ -317,7 +317,7 @@ describe('base2 wave credit accumulation across specialists', () => {
     // the actual spawned set, or a missing result can be mistaken for a
     // no-verdict review and credited with reduced assurance.
     expect(base2Source).toContain(
-      'const retrySpecialists = spawnableSpecialists.filter(\n                (agentType) => {',
+      'return spawnableSpecialists.filter((agentType) => {',
     )
     expect(base2Source).toContain(
       'if (!specialistTerminalFailure) {\n                for (const agentType of spawnableSpecialists) {',

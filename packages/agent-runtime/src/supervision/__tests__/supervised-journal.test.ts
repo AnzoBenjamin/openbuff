@@ -1,6 +1,10 @@
 import { expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
+import { classifyRunResume, createRunJournal } from '../../util/run-journal'
 import {
   createSupervisedJournalChunkReceiver,
   createSupervisedJournalPublisher,
@@ -43,6 +47,51 @@ test('supervised journal snapshots enqueue-time bytes and acknowledges in order'
   ])
 })
 
+test('supervised provider-route metadata survives SQLite reopen without settling a model request', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'openbuff-supervised-route-'))
+  const path = join(temp, 'journal.db')
+  const journal = createRunJournal({ path })
+  const writer = createSupervisedJournalWriter(createSupervisedJournalPublisher(async (method, params) => {
+    expect(method).toBe('appendRunJournal')
+    const { runId, event } = readSupervisedJournalAppend(params)
+    journal.append(runId, event)
+  }))
+  const runId = 'owned'
+  const request: JournalEvent = {
+    eventType: 'llm_request', stepNumber: 1, correlation: 'generation', payload: {},
+  }
+  const route: JournalEvent = {
+    ...request,
+    eventType: 'provider_route',
+    payload: { model: 'selected-model', providerId: 'selected-provider' },
+  }
+  try {
+    writer.append(runId, request)
+    await writer.appendDurable!(runId, route)
+    expect(classifyRunResume(journal, runId)).toEqual({ kind: 'in_flight_llm' })
+    writer.append(runId, { ...request, eventType: 'llm_response' })
+    await writer.appendDurable!(runId, step)
+    await writer.flush()
+    await journal.close()
+
+    const reopened = createRunJournal({ path })
+    try {
+      const events = reopened.events(runId)
+      expect(events.map(({ eventType }) => eventType)).toEqual([
+        'llm_request', 'provider_route', 'llm_response', 'step_boundary',
+      ])
+      expect(events[1]).toMatchObject(route)
+      expect(classifyRunResume(reopened, runId)).toEqual({ kind: 'clean' })
+    } finally {
+      await reopened.close()
+    }
+  } finally {
+    await writer.flush().catch(() => {})
+    await journal.close()
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('supervised journal rejection poisons later operations and refuses a clean flush', async () => {
   const calls: string[] = []
   const writer = createSupervisedJournalWriter(async ({ event }) => {
@@ -65,6 +114,7 @@ test('supervised generic bridge rejects replay authority and invalid event input
   for (const event of [
     { ...step, eventType: 'read_plan_basis' },
     { ...step, eventType: 'programmatic_observation' },
+    { ...step, eventType: 'unknown_event' },
     { ...step, stepNumber: Infinity },
     { ...step, foreignIdentity: 'root' },
   ])

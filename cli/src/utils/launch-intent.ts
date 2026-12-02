@@ -6,10 +6,16 @@ export function resolveInteractiveLaunchDefaults(options: {
   continueChat: boolean
   attached: boolean
   customMode: boolean
-  landingView: LandingView
+  landingView?: LandingView
 }) {
-  const idleLocal = options.initialPrompt === null && !options.continueChat && !options.attached && !options.customMode
-  return { resumeRecent: idleLocal, workspaceLanding: idleLocal && options.landingView === 'workspace' }
+  const idleLocal =
+    options.initialPrompt === null && !options.continueChat &&
+    !options.attached && !options.customMode
+  return {
+    resumeRecent: idleLocal,
+    // Chat is the fallback, including when no profile preference was loaded.
+    workspaceLanding: idleLocal && options.landingView === 'workspace',
+  }
 }
 
 export function createLaunchIntent(

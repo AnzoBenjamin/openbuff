@@ -56,6 +56,7 @@ const deriveTone = (summary: CompletionSummary): Tone => {
   }
   if (
     hasRolledBack ||
+    summary.gateIncomplete ||
     isWarningVerdict ||
     summary.hooksUnknown ||
     (!summary.reviewVerdict && summary.reviewHistory?.length)
@@ -208,6 +209,9 @@ export const CompletionSummaryBox = memo(
             value={buildHooksText()}
             tone={hooksTone}
           />
+        ) : null}
+        {summary.gateIncomplete ? (
+          <SummaryRow label={ROW_LABELS.review} value={summary.gateIncomplete} tone="warning" />
         ) : null}
         {summary.reviewVerdict ? (
           <SummaryRow

@@ -569,6 +569,21 @@ export type Base2ActiveWorkState = Base2GateState & {
       testEvidence?: Extract<import('@codebuff/common/util/gate-workspace').GateSelectedTestsResult, { status: 'passed' }>
     }>
   }>>
+  /** Bounded checkpoint of one joined specialist cohort. Triage is routing only.
+   * A cached result was checked (including native reads when managed) before
+   * storage; it is not validation or final gate credit and still needs live
+   * scope checks on continuation. */
+  specialistContinuation?: {
+    version: 1
+    workspace: string
+    requirements: string
+    snapshot: string
+    routing?: {
+      reviewableFiles: string[]
+      result: import('@codebuff/common/agents/review-impact').ReviewImpact
+    }
+    results: Record<string, { fingerprint: string; output: unknown }>
+  }
   /** Reviewer-family specialist gates completed for the current pending set. */
   specialistReviewGatesDone?: string[]
   /**

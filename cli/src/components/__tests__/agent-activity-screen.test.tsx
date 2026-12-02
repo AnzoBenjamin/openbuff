@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { useKeyboard } from '@opentui/react'
 import React, { useState } from 'react'
 
 import {
@@ -407,6 +408,7 @@ renderTest(
       const attention = await key('t')
       expect(attention).not.toContain('Ordinary update')
       expect(attention).toContain('Waiting on a decision')
+      await key('down') // The selected nudge was filtered out; reselect explicitly.
       expect(await key('return')).toContain('Waiting on a decision')
       expect(requests.filter(({ op }) => op === 'read')).toEqual([
         { op: 'read', ids: ['blocker'] },
@@ -488,9 +490,10 @@ renderTest('navigates retained turns and exact parents and browses private attac
     await press('down')
     await press('escape')
     await React.act(async () => toggle())
-    expect(await press('i')).toContain('Nested worker')
+    expect(await press('i')).toContain('Turn 1 · Nested worker')
     expect(await press('b')).toContain('read files')
     const call = await press('return')
+    expect(call).toContain('Turn 1 · Nested worker #child · Last seen')
     expect(call).toContain('identical-call')
     expect(call).toContain('Older worker result')
     expect(call).not.toContain('Current worker result')
@@ -499,26 +502,164 @@ renderTest('navigates retained turns and exact parents and browses private attac
   }
 })
 
-renderTest('a worker previews the full assignment before an explicit start', async () => {
+renderTest('uses the current actor for rapid Enter and holds the exact reader and guidance through suspension', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const rows = projectAgentActivity({ ...message, blocks: [
+    worker('worker-one', 'First worker output\nSecond line of evidence'),
+    worker('worker-two', 'Second worker output'),
+  ] }, true)
+  let suspend!: (value: boolean) => void
+  const sends: unknown[][] = []
+  const routes: string[] = []
+  const activeKeys: string[] = []
+  function ActiveKeys() {
+    useKeyboard((key) => {
+      if (!key.defaultPrevented && ['up', 'escape', 'return'].includes(key.name)) activeKeys.push(key.name)
+    })
+    return <text>Active approval</text>
+  }
+  function Harness() {
+    const [suspended, setSuspended] = useState(false)
+    const [drafts, setDrafts] = useState<ActivityDrafts>({})
+    suspend = setSuspended
+    return <><AgentActivityScreen rows={rows} suspended={suspended}
+      drafts={drafts} setDrafts={setDrafts} canSteer={() => true}
+      onClose={() => routes.push('close')} onOpenCoordination={() => routes.push('coordination')}
+      onOpenManagedWorkers={() => routes.push('managed')}
+      onSteer={(...target) => {
+        sends.push(target)
+        return { status: 'queued', id: 'test-receipt', settled: Promise.resolve('applied') }
+      }} />{suspended && <ActiveKeys />}</>
+  }
+  const setup = await testRender(<Harness />, { width: 60, height: 18 })
+  const frame = async () => {
+    await setup.renderOnce()
+    return setup.captureCharFrame()
+  }
+  const escape = () => React.act(async () => { setup.mockInput.pressEscape(); await Bun.sleep(70) })
+  try {
+    await React.act(async () => {
+      setup.mockInput.pressArrow('down')
+      setup.mockInput.pressEnter()
+    })
+    expect(await frame()).toContain('First worker output')
+    expect(await frame()).toContain('Line 1/2')
+    expect(await frame()).toContain('Live at open')
+    await React.act(async () => setup.mockInput.pressArrow('down'))
+    expect(await frame()).toContain('Line 2/2')
+    await React.act(async () => suspend(true))
+    await React.act(async () => setup.mockInput.pressArrow('up'))
+    await escape()
+    await React.act(async () => suspend(false))
+    expect(await frame()).toContain('Line 2/2')
+    await React.act(async () => setup.mockInput.pressKey('/'))
+    await React.act(async () => setup.mockInput.typeText('evid'))
+    await React.act(async () => suspend(true))
+    await React.act(async () => setup.mockInput.typeText('approval text'))
+    await React.act(async () => suspend(false))
+    expect(await frame()).toContain('evid▍')
+    await React.act(async () => setup.mockInput.typeText('ence'))
+    expect(await frame()).toContain('evidence▍')
+    await escape() // search → reader
+    await escape() // reader → roster
+    await React.act(async () => setup.mockInput.pressKey('s'))
+    expect(await frame()).toContain('Guidance → Worker #er-one')
+    expect(await frame()).toContain('Turn')
+    await React.act(async () => setup.mockInput.typeText('Guide the selected actor'))
+    await React.act(async () => suspend(true))
+    await React.act(async () => {
+      await setup.mockInput.typeText('approval input')
+      setup.mockInput.pressEnter()
+      setup.mockInput.pressKey('c')
+    })
+    await escape()
+    expect(sends).toEqual([])
+    expect(routes).toEqual([])
+    expect(activeKeys).toEqual(['up', 'escape', 'return', 'escape'])
+    await React.act(async () => suspend(false))
+    expect(await frame()).toContain('Guide the selected actor')
+    expect(await frame()).not.toContain('approval input')
+    await React.act(async () => setup.mockInput.pressEnter())
+    expect(sends).toEqual([[message.id, 'worker-one', 'Guide the selected actor']])
+    expect(await frame()).toContain('M This Lead')
+    await React.act(async () => setup.mockInput.pressKey('m'))
+    await React.act(async () => setup.mockInput.pressKey('c'))
+    expect(routes).toEqual(['managed', 'coordination'])
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+renderTest('distinguishes no snapshot, live empty, and retained empty; counts workers across turns', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const placeholder = projectAgentActivity(undefined, false)
+  const rows = [
+    ...projectAgentActivity({ ...message, blocks: [worker('worker-one', '')] }, true),
+    ...projectAgentActivity({ ...message, id: 'prior-turn',
+      blocks: [{ ...worker('worker-one', ''), status: 'complete' }] }, false).map((row) => ({ ...row, status: 'Complete' as const })),
+  ]
+  const snapshot: CoordinationSnapshot = { id: 'mine', label: 'Own', role: 'orchestrator', revision: 1, peers: [], inbox: [] }
+  const props = { rows: placeholder, drafts: {}, setDrafts: () => {}, onClose: () => {}, canSteer: () => false,
+    onSteer: () => ({ status: 'rejected', reason: 'unavailable' } as const) }
+  const panel = { rows, onClose: () => {}, coordination: { snapshot, canLink: true, control: async () => ({ status: 'ok' } as const) } }
+  let change!: (view: React.ReactNode) => void
+  function Harness() {
+    const [view, setView] = useState<React.ReactNode>(<AgentActivityScreen {...props} activityAvailable={false} />)
+    change = setView
+    return view
+  }
+  const setup = await testRender(<Harness />, { width: 66, height: 20 })
+  const frame = async (view?: React.ReactNode) => {
+    if (view) await React.act(async () => change(view))
+    await setup.renderOnce()
+    return setup.captureCharFrame()
+  }
+  try {
+    expect(await frame()).toContain('No snapshot')
+    expect(await frame()).not.toContain('Idle')
+    const live = await frame(<AgentActivityScreen {...props} rows={[]} connection={{ status: 'live', lastSeen: 1 }} />)
+    expect(live).toContain('Idle')
+    const retained = await frame(<AgentActivityScreen {...props} rows={[]} connection={{ status: 'disconnected', lastSeen: 1, retrying: false }} />)
+    expect(retained).toContain('Last seen')
+    expect(retained).not.toContain('Idle')
+    const counted = await frame(<CoordinationPanel {...panel} />)
+    expect(counted).toContain('1 running · 1 complete')
+    expect(counted).not.toContain('2 complete')
+    const missing = await frame(<CoordinationPanel {...panel} rows={placeholder} connection={{ status: 'disconnected', retrying: false }} />)
+    expect(missing).toContain('No snapshot')
+    expect(missing).not.toContain('Idle')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+renderTest('a worker scrolls the full assignment before a separate Start confirmation', async () => {
   const { testRender } = await import('@opentui/react/test-utils')
   const task = { id: 'assignment', lead: 'lead', worker: 'mine', title: 'Short title', status: 'accepted', createdAt: 1, updatedAt: 2 } as const
   const snapshot: CoordinationSnapshot = { id: 'mine', label: 'Worker', role: 'orchestrator', revision: 3, peers: [], inbox: [], tasks: [task] }
   const detail = Promise.withResolvers<CoordinationControlReply>()
   const starts: string[] = []
   const requests: CoordinationControl[] = []
-  const setup = await testRender(<CoordinationPanel rows={[]} onClose={() => {}} coordination={{
-    snapshot, canLink: true,
-    startTask: async (about) => { starts.push(about.id); return true },
-    control: async (request) => {
-      requests.push(request)
-      return request.op === 'task' && request.command.action === 'detail'
-        ? detail.promise : { status: 'ok', snapshot }
-    },
-  }} />, { width: 80, height: 24 })
-  async function press(key: 'tab' | 'enter' | 's') {
+  let suspend!: (value: boolean) => void
+  function Harness() {
+    const [suspended, setSuspended] = useState(false)
+    suspend = setSuspended
+    return <CoordinationPanel rows={[]} suspended={suspended} onClose={() => {}} coordination={{
+      snapshot, canLink: true,
+      startTask: async (about) => { starts.push(about.id); return true },
+      control: async (request) => {
+        requests.push(request)
+        return request.op === 'task' && request.command.action === 'detail'
+          ? detail.promise : { status: 'ok', snapshot }
+      },
+    }} />
+  }
+  const setup = await testRender(<Harness />, { width: 60, height: 18 })
+  async function press(key: 'tab' | 'enter' | 's' | 'pagedown') {
     await React.act(async () => {
       if (key === 'tab') setup.mockInput.pressTab()
       else if (key === 'enter') setup.mockInput.pressEnter()
+      else if (key === 'pagedown') setup.mockInput.pressKey('\x1b[6~')
       else setup.mockInput.pressKey(key)
     })
     await setup.renderOnce()
@@ -531,9 +672,28 @@ renderTest('a worker previews the full assignment before an explicit start', asy
     await press('enter')
     expect(starts).toEqual([])
     expect(requests).toEqual([{ op: 'task', command: { action: 'detail', id: task.id } }])
-    await React.act(async () => detail.resolve({ status: 'ok', task, taskPrompt: 'Full instructions visible before confirmation.' }))
+    await React.act(async () => detail.resolve({
+      status: 'ok', task,
+      taskPrompt: ['Full instructions visible before confirmation.', ...Array.from({ length: 40 }, (_, i) => `Instruction ${i + 1}`), 'Final instruction at bottom.'].join('\n'),
+    }))
     await setup.renderOnce()
     expect(setup.captureCharFrame()).toContain('Full instructions visible before confirmation.')
+    expect(setup.captureCharFrame()).not.toContain('Final instruction at bottom.')
+    for (let i = 0; i < 4; i++) await press('pagedown')
+    expect(setup.captureCharFrame()).toContain('Final instruction at bottom.')
+    await press('enter')
+    expect(starts).toEqual([])
+    await press('s')
+    expect(setup.captureCharFrame()).toContain('Enter start')
+    expect(setup.captureCharFrame()).toContain('Final instruction at bottom.')
+
+    await React.act(async () => suspend(true))
+    await press('enter')
+    await React.act(async () => suspend(false))
+    await press('enter')
+    expect(starts).toEqual([])
+    expect(setup.captureCharFrame()).toContain('Final instruction at bottom.')
+    await press('s')
     await press('enter')
     expect(starts).toEqual([task.id])
   } finally {

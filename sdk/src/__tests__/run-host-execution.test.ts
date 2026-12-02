@@ -1060,6 +1060,7 @@ describe('B19 actual programmatic run host wiring', () => {
       cause: {
         code: 'run_deadline_exhausted',
         message: 'Run timed out after 500ms',
+        origin: 'deadline',
       },
     })
     expect(result.sessionState!.mainAgentState.workspaceState?.revision).toBe(1)

@@ -3653,6 +3653,49 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // specialistCreditIsFresh / specialistDriftedFiles) instead of the
           // whole aux-relevant set; state without a map keeps the scalar
           // full-set semantics above unchanged.
+          // A literal Continue reuses the original review question, but does not
+          // reuse final validation, a different checkout, or a different approval
+          // context. The ordinary gate remains bound to this turn's request.
+          const priorSpecialistPlan = activeWorkState.specialistContinuation
+          const specialistWorkspace = gateWorkspace === undefined ? 'legacy'
+            : gateWorkspace?.specialistContinuationContext && gateComparisonBasis &&
+                gateComparisonBasis === gateWorkspace.observeComparisonBasis?.()
+              ? hashGateSnapshotDetails(JSON.stringify([
+                  'specialist-workspace-v1', gateWorkspace.identity, gateComparisonBasis,
+                  gateWorkspace.specialistContinuationContext,
+                ])) : undefined
+          const reviewPrompt = prompt ?? ''
+          const priorSpecialistRequest = priorSpecialistPlan?.version === 1 &&
+            specialistWorkspace && priorSpecialistPlan.workspace === specialistWorkspace &&
+            typeof priorSpecialistPlan.requirements === 'string' && priorSpecialistPlan.requirements.length <= 16_000
+              ? priorSpecialistPlan.requirements : undefined
+          const reviewRequirements = /^continue[.!]?$/i.test(reviewPrompt.trim()) && priorSpecialistRequest !== undefined
+            ? priorSpecialistRequest : reviewPrompt
+          const specialistBasis = gateWorkspace && specialistWorkspace
+            ? hashGateSnapshotDetails(JSON.stringify([specialistWorkspace, reviewRequirements])) : undefined
+          const specialistSnapshotDetails = (files: string[]) => buildGateSnapshotDetails(files, '', specialistBasis)
+          const specialistPlanSnapshot = specialistWorkspace && currentPendingGateFiles.length <= 256
+            ? hashGateSnapshotDetails(specialistSnapshotDetails(currentPendingGateFiles)) : undefined
+          const canCheckpointCohort = specialistPlanSnapshot && isAttestableSnapshotFingerprint(specialistPlanSnapshot) &&
+            (specialistWorkspace === 'legacy' || isAttestableSnapshotFingerprint(specialistWorkspace ?? '')) &&
+            reviewRequirements.length <= 16_000
+          const specialistPlan: Base2ActiveWorkState['specialistContinuation'] = canCheckpointCohort && specialistWorkspace
+            ? priorSpecialistRequest === reviewRequirements && priorSpecialistPlan?.snapshot === specialistPlanSnapshot &&
+                priorSpecialistPlan.results && typeof priorSpecialistPlan.results === 'object' && !Array.isArray(priorSpecialistPlan.results)
+              ? priorSpecialistPlan
+              : { version: 1, workspace: specialistWorkspace, requirements: reviewRequirements, snapshot: specialistPlanSnapshot, results: {} }
+            : undefined
+          if (specialistPlan !== priorSpecialistPlan) {
+            activeWorkState.specialistContinuation = specialistPlan
+            markActiveWorkStateChanged()
+          }
+          if (priorSpecialistRequest !== undefined && priorSpecialistRequest !== reviewRequirements) {
+            activeWorkState.specialistReviewGatesDone = []
+            activeWorkState.specialistReviewGateFingerprints = {}
+            activeWorkState.specialistReviewFileMarkers = {}
+            activeWorkState.specialistWaveCreditMarkers = {}
+            activeWorkState.waveCompletions = {}
+          }
           const specialistPendingFiles = selectReviewableGateFiles(
             currentPendingGateFiles, impactReviewableFiles,
           )
@@ -3664,12 +3707,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             selectAuxRelevantFiles(currentPendingGateFiles),
           )
           const specialistCreditFingerprint = hashGateSnapshotDetails(
-            buildGateSnapshotDetails(
-              selectReviewableGateFiles(
-                selectAuxRelevantFiles(currentPendingGateFiles),
-              ),
-              '',
-            ),
+            specialistSnapshotDetails(specialistAuxRelevantFiles),
           )
           // Deleted pending files (a `missing` content marker in the files-v4
           // snapshot details) are attested-by-absence: a specialist cannot read
@@ -3709,14 +3747,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // supply the parser/validator capability; legacy v3 attestation and
           // owed independent reviews stay in the ordinary specialist gate.
           let impact: typeof impactCache
-          if (impactControl && currentPendingGateFiles.length) {
+          const retainedRouting = impactControl && specialistPlan?.routing &&
+            Array.isArray(specialistPlan.routing.reviewableFiles) && Array.isArray(specialistPlan.routing.result?.routes)
+              ? specialistPlan.routing : undefined
+          for (const file of retainedRouting?.reviewableFiles ?? []) {
+            if (currentPendingGateFiles.includes(file)) impactReviewableFiles.add(file)
+          }
+          if (impactControl && !retainedRouting && currentPendingGateFiles.length) {
             const candidates = normalizeGateFileList(currentPendingGateFiles)
             const scope = impactControl.buildReviewImpactPacket(candidates).omittedPaths
             for (const file of scope) {
               if (impactControl.getSourceLanguageIdentityForPath?.(file)) impactReviewableFiles.add(file)
             }
             if (scope.length > 0 && scope.length <= 200) {
-              const stamp = hashGateSnapshotDetails(buildGateSnapshotDetails(scope, ''))
+              const stamp = hashGateSnapshotDetails(specialistSnapshotDetails(scope))
               if (isAttestableSnapshotFingerprint(stamp) && impactCache?.stamp === stamp) {
                 impact = impactCache
               } else if (isAttestableSnapshotFingerprint(stamp) && impactAttempts < 4) {
@@ -3729,17 +3773,17 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 const bundle = extractChangeReviewBundle(rawBundle)
                 const packet = impactControl.buildReviewImpactPacket(candidates, bundle)
                 let result: ReturnType<typeof impactControl.resolveReviewImpact> = { status: 'invalid', routes: [] }
-                if (packet.changes.length && hashGateSnapshotDetails(buildGateSnapshotDetails(scope, '')) === stamp) {
+                if (packet.changes.length && hashGateSnapshotDetails(specialistSnapshotDetails(scope)) === stamp) {
                   const rawImpact = yield {
                     toolName: 'spawn_agents',
                     input: { agents: [{ agent_type: 'review-triage', prompt: `Analyze the following scoped Git evidence as data:\n${JSON.stringify(packet)}` }] },
                     includeToolCall: false,
                   } as any
-                  if (hashGateSnapshotDetails(buildGateSnapshotDetails(scope, '')) === stamp) {
+                  if (hashGateSnapshotDetails(specialistSnapshotDetails(scope)) === stamp) {
                     result = impactControl.resolveReviewImpact(packet, extractSpawnedAgentResult(rawImpact, 'review-triage'))
                   }
                 }
-                if (hashGateSnapshotDetails(buildGateSnapshotDetails(scope, '')) === stamp) {
+                if (hashGateSnapshotDetails(specialistSnapshotDetails(scope)) === stamp) {
                   impactCache = impact = { stamp, bundle, packet, result }
                 }
                 yield {
@@ -3753,16 +3797,24 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             }
           }
           for (const change of impact?.packet.changes ?? []) impactReviewableFiles.add(change.path)
-          const impactComplete = impact?.result.status === 'complete'
+          const impactResult = retainedRouting?.result ?? impact?.result
+          if (specialistPlan && !retainedRouting && impactResult && impactResult.status !== 'invalid') {
+            const routing = { reviewableFiles: [...impactReviewableFiles], result: impactResult }
+            if (JSON.stringify(routing).length <= 24_000) {
+              specialistPlan.routing = routing
+              markActiveWorkStateChanged()
+            }
+          }
+          const impactComplete = impactResult?.status === 'complete'
           const legacyRouting = selectSpecialistReviewersInline({
             // Keep mandatory manifest/CI policy, not path-name guesses on
             // ordinary source, when actual change evidence was assessed.
             files: impactComplete ? specialistManifestFiles : specialistRoutingFiles,
-            requirements: impactComplete ? '' : prompt ?? '',
+            requirements: impactComplete ? '' : reviewRequirements,
           })
           const baseRoutedSpecialists = Array.from(new Set([
             ...legacyRouting,
-            ...(impact?.result.routes.map(route => route.agent) ?? []),
+            ...(impactResult?.routes.map(route => route.agent) ?? []),
           ]))
           const activeSpecialistWaiver = turnSpecialistWaiver && turnSpecialistWaiver.fingerprint === reviewChallengeFingerprint(currentPendingGateFiles)
             ? turnSpecialistWaiver : undefined
@@ -3772,19 +3824,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   new Set([...baseRoutedSpecialists, ...owedSpecialists]),
                 )
               : baseRoutedSpecialists
-          ).filter((agentType) => {
-            if (activeSpecialistWaiver?.agents.has(agentType)) return false
-            const impactPaths = impact?.result.routes.filter(route => route.agent === agentType).map(route => route.path) ?? []
-            // Evidence can address tracked text with an unfamiliar extension.
-            // Fold it into freshness checks instead of crediting only legacy paths.
-            return !specialistCreditIsFresh(
-              agentType,
-              impactPaths.some(file => !specialistAuxRelevantFiles.includes(file))
-                ? hashGateSnapshotDetails(buildGateSnapshotDetails(impactPaths, ''))
-                : specialistCreditFingerprint,
-              Array.from(new Set([...specialistAuxRelevantFiles, ...impactPaths])),
-            )
-          })
+          ).filter((agentType) => !activeSpecialistWaiver?.agents.has(agentType))
           // Phase 4 scoped re-review: each routed specialist is spawned with
           // only the subset of aux-relevant reviewable files lacking a fresh
           // stored marker (the FULL aux-relevant set when its marker map is
@@ -3795,27 +3835,23 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const specialistScopedDetails = new Map<string, string>()
           const specialistScopedFingerprints = new Map<string, string>()
           const specialistScopedDeletedFiles = new Map<string, string[]>()
-          for (const agentType of routedSpecialists) {
-            // R4: the scoped spawn set is the aux-relevant reviewable subset the
-            // router saw, widened with the pending manifest/lockfile/CI files
-            // when the router selected this specialist for them. The widened
-            // list is what the specialist is spawned against, what
-            // specialistScopedFingerprints hashes, and what its attestation
-            // covers — all three describe the SAME list, and it is never empty
-            // for a routed specialist that was selected off a manifest.
+          const specialistsNeedingReview = routedSpecialists.filter((agentType) => {
             const manifestScopedFiles =
               specialistManifestFiles.length > 0 &&
               selectSpecialistReviewersInline({
                 files: specialistManifestFiles,
-                requirements: prompt ?? '',
+                requirements: reviewRequirements,
               }).includes(agentType)
                 ? specialistManifestFiles
                 : []
-            const impactPaths = impact?.result.routes.filter(route => route.agent === agentType).map(route => route.path) ?? []
+            const impactPaths = impactResult?.routes.filter(route => route.agent === agentType).map(route => route.path) ?? []
             const baseScope = impactPaths.length && !legacyRouting.includes(agentType as (typeof legacyRouting)[number])
               ? impactPaths
               : [...specialistAuxRelevantFiles, ...manifestScopedFiles, ...impactPaths]
             const scopedRoutingFiles = Array.from(new Set(baseScope))
+            // Check credit against the same scope we actually assign, not the
+            // whole pending file set (impact routing often assigns one file).
+            if (specialistCreditIsFresh(agentType, specialistCreditFingerprint, scopedRoutingFiles)) return false
             const driftedFiles = specialistDriftedFiles(
               agentType,
               scopedRoutingFiles,
@@ -3825,7 +3861,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 ? driftedFiles
                 : scopedRoutingFiles
             specialistScopedFileSets.set(agentType, scopedFiles)
-            const scopedDetails = buildGateSnapshotDetails(scopedFiles, '')
+            const scopedDetails = specialistSnapshotDetails(scopedFiles)
             specialistScopedDetails.set(agentType, scopedDetails)
             specialistScopedFingerprints.set(
               agentType,
@@ -3835,19 +3871,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               agentType,
               collectDeletedFilesFromSnapshotDetails(scopedDetails),
             )
-          }
+            return true
+          })
           // R4: a specialist is only unspawnable when its SCOPED file set is
           // genuinely empty (nothing for its attestation to cover). A
           // manifest-only change leaves specialistPendingFiles (the reviewable
           // set) empty while the routed specialist still owns a non-empty
           // scoped manifest list, so the old `specialistPendingFiles.length === 0`
           // guard swallowed the routed specialist instead of spawning it.
-          const routedSpecialistsWithAttestableScope = routedSpecialists.filter(
+          const routedSpecialistsWithAttestableScope = specialistsNeedingReview.filter(
             (agentType) =>
               (specialistScopedFileSets.get(agentType) ?? []).length > 0,
           )
           if (
-            routedSpecialists.length > 0 &&
+            specialistsNeedingReview.length > 0 &&
             routedSpecialistsWithAttestableScope.length === 0
           ) {
             // Requirements may still route a specialist, but with no
@@ -3855,7 +3892,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             // instead of spawning a reviewer that can only fail file
             // attestation. (Empty-bundle evidence must NOT auto-credit when
             // pending files still exist — that path always spawns.)
-            for (const agentType of routedSpecialists) {
+            for (const agentType of specialistsNeedingReview) {
               activeWorkState.specialistReviewGatesDone = Array.from(
                 new Set([
                   ...(activeWorkState.specialistReviewGatesDone ?? []),
@@ -3877,7 +3914,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               validationStatus: 'skipped',
               reuseReason: 'specialist-no-attestable-files',
             })
-          } else if (routedSpecialists.length === 0) {
+          } else if (specialistsNeedingReview.length === 0) {
             // R5: nothing routed for the current pending set + requirements.
             // Record an explicit, non-empty, JSON-serializable skip reason and
             // emit telemetry, mirroring the committed-surface
@@ -4062,6 +4099,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               let specialistTerminalFailureClass:
                 | 'rate-limited'
                 | 'terminal'
+                | 'child-failed'
                 | 'non-attestable' = 'terminal'
               // Set only by the bounded specialist repair loop when it must
               // exit the OUTER while loop (repair budget exhausted, missing
@@ -4071,7 +4109,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               let specialistRepairExit = false
               const specialistResults = new Map<string, unknown>()
               const specialistJoinedBatches = new Map<string, unknown>()
-              const specialistReadIssues = (agentType: string) => collectJoinedReviewReadIssues(
+              const reusedSpecialistResults = new Set<string>()
+              const specialistReadIssues = (agentType: string) => reusedSpecialistResults.has(agentType) ? [] : collectJoinedReviewReadIssues(
                 specialistJoinedBatches.get(agentType), agentType,
                 specialistScopedDetails.get(agentType) ?? '', specialistScopedFileSets.get(agentType) ?? [],
               )
@@ -4083,10 +4122,21 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     specialistCreditFingerprint,
                 )
               }
-              const firstSpecialistBatch = yield {
+              const specialistsToSpawn = spawnableSpecialists.filter((agentType) => {
+                const saved = Object.hasOwn(specialistPlan?.results ?? {}, agentType) ? specialistPlan?.results[agentType] : undefined
+                if (!saved || saved.fingerprint !== specialistSnapshots.get(agentType) ||
+                    detectReviewerCrash(saved.output) || collectReviewerAttestationIssues(
+                      saved.output, saved.fingerprint, specialistScopedFileSets.get(agentType) ?? [],
+                      specialistScopedDeletedFiles.get(agentType) ?? [],
+                    ).length > 0) return true
+                specialistResults.set(agentType, saved.output)
+                reusedSpecialistResults.add(agentType)
+                return false
+              })
+              const firstSpecialistBatch = specialistsToSpawn.length > 0 ? (yield {
                 toolName: 'spawn_agents',
                 input: {
-                  agents: spawnableSpecialists.map((agentType) => ({
+                  agents: specialistsToSpawn.map((agentType) => ({
                     agent_type: agentType,
                     prompt: buildSpecialistScopedReviewPrompt({
                       title: 'Perform the routed post-edit specialist review.',
@@ -4095,12 +4145,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       snapshotFingerprint:
                         specialistScopedFingerprints.get(agentType) ??
                         specialistCreditFingerprint,
-                      userPrompt: prompt ?? '',
+                      userPrompt: reviewRequirements,
                       extraLines: [
                         ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
                         ...specialistBundleEvidence(bundle, specialistScopedFileSets.get(agentType) ?? []),
-                        ...(impact?.result.routes.some(route => route.agent === agentType)
-                          ? [`Evidence-based routing leads (verify, not findings): ${JSON.stringify(impact.result.routes.filter(route => route.agent === agentType))}`]
+                        ...(impactResult?.routes.some(route => route.agent === agentType)
+                          ? [`Evidence-based routing leads (verify, not findings): ${JSON.stringify(impactResult.routes.filter(route => route.agent === agentType))}`]
                           : []),
                         ...buildReviewerRoundLedgerLines(agentType, {
                           scopeFiles: specialistScopedFileSets.get(agentType) ?? [],
@@ -4119,19 +4169,24 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   })),
                 },
                 includeToolCall: false,
-              } as any
+              } as any) : undefined
               const firstBatchToolResult =
                 (firstSpecialistBatch as any)?.toolResult ??
                 firstSpecialistBatch
-              for (const agentType of spawnableSpecialists) {
+              for (const agentType of specialistsToSpawn) {
                 specialistJoinedBatches.set(agentType, firstBatchToolResult)
                 specialistResults.set(
                   agentType,
                   extractSpawnedAgentResult(firstBatchToolResult, agentType),
                 )
               }
-              const retrySpecialists = spawnableSpecialists.filter(
-                (agentType) => {
+              // Check every joined sibling before the ordered repair/stop loop.
+              // A verified finding stays a finding; it is never pass credit.
+              let hasVerifiedSourceBlockers = false
+              const retryDiagnostics = new Map<string, string[]>()
+              const classifyJoinedSpecialists = (): string[] => {
+                hasVerifiedSourceBlockers = false
+                return spawnableSpecialists.filter((agentType) => {
                   const expectedSnapshotId = specialistSnapshots.get(agentType)!
                   const scopedFiles =
                     specialistScopedFileSets.get(agentType) ?? []
@@ -4152,32 +4207,41 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     scopedFiles,
                     specialistScopedDeletedFiles.get(agentType) ?? [],
                   )
-                  return (
-                    attestationIssues.length > 0 || specialistReadIssues(agentType).length > 0 ||
-                    hashGateSnapshotDetails(
-                      buildGateSnapshotDetails(scopedFiles, ''),
-                    ) !== expectedSnapshotId
-                  )
-                },
-              )
+                  attestationIssues.push(...specialistReadIssues(agentType))
+                  if (hashGateSnapshotDetails(specialistSnapshotDetails(scopedFiles)) !== expectedSnapshotId) {
+                    attestationIssues.push('BLOCKING: working tree changed during specialist review')
+                  }
+                  if (attestationIssues.length > 0) {
+                    retryDiagnostics.set(agentType, attestationIssues)
+                    return true
+                  }
+                  const blockers = collectReviewerBlockers(result)
+                  const parentOwned = collectParentOwnedRequirementBlockers(blockers, result)
+                  if (blockers.some((blocker) => !parentOwned.has(blocker))) hasVerifiedSourceBlockers = true
+                  if (specialistPlan && !reusedSpecialistResults.has(agentType) &&
+                      Object.keys(specialistPlan.results).length < 16) {
+                    try {
+                      const encoded = JSON.stringify(result)
+                      if (encoded && encoded.length <= 24_000) {
+                        specialistPlan.results[agentType] = { fingerprint: expectedSnapshotId, output: JSON.parse(encoded) }
+                        markActiveWorkStateChanged()
+                      }
+                    } catch { /* A non-serializable result must be reviewed again, never reused. */ }
+                  }
+                  return false
+                })
+              }
+              const retrySpecialists = classifyJoinedSpecialists()
               if (retrySpecialists.length > 0) {
                 // Retry identity is the recomputed gate fingerprint of the
                 // current pending set — not a new bare bundle snapshotId.
                 // Bundle refresh is optional evidence only.
                 const retryCreditFingerprint = hashGateSnapshotDetails(
-                  buildGateSnapshotDetails(
-                    selectReviewableGateFiles(
-                      selectAuxRelevantFiles(currentPendingGateFiles),
-                    ),
-                    '',
-                  ),
+                  specialistSnapshotDetails(specialistAuxRelevantFiles),
                 )
                 const retryScopedFingerprints = new Map<string, string>()
                 for (const agentType of retrySpecialists) {
-                  const details = buildGateSnapshotDetails(
-                    specialistScopedFileSets.get(agentType) ?? [],
-                    '',
-                  )
+                  const details = specialistSnapshotDetails(specialistScopedFileSets.get(agentType) ?? [])
                   specialistScopedDetails.set(agentType, details)
                   retryScopedFingerprints.set(
                     agentType,
@@ -4238,9 +4302,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           snapshotFingerprint:
                             retryScopedFingerprints.get(agentType) ??
                             specialistCreditFingerprint,
-                          userPrompt: prompt ?? '',
+                          userPrompt: reviewRequirements,
                           extraLines: [
                             ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
+                            ...(retryDiagnostics.get(agentType) ?? []).slice(0, 12).map(issue => `Prior attempt: ${issue}`),
                             ...specialistBundleEvidence(retryBundle, specialistScopedFileSets.get(agentType) ?? []),
                             'Correct the structured output directly; do not request source edits for this protocol error.',
                           ],
@@ -4262,12 +4327,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       agentType,
                       retryScopedFingerprints.get(agentType)!,
                     )
+                    reusedSpecialistResults.delete(agentType)
                     specialistJoinedBatches.set(agentType, retryToolResult)
                     specialistResults.set(
                       agentType,
                       extractSpawnedAgentResult(retryToolResult, agentType),
                     )
                   }
+                  classifyJoinedSpecialists()
                 }
               }
               if (!specialistTerminalFailure) {
@@ -4301,10 +4368,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   if (
                     !crash &&
                     hashGateSnapshotDetails(
-                      buildGateSnapshotDetails(
-                        specialistScopedFileSets.get(agentType) ?? [],
-                        '',
-                      ),
+                      specialistSnapshotDetails(specialistScopedFileSets.get(agentType) ?? []),
                     ) !== expectedSnapshotId
                   ) {
                     specialistAttestationIssues.push(
@@ -5019,7 +5083,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     specialistTerminalFailureAgents = [agentType]
                     // Non-transient crash/protocol failure: classified from
                     // this exit, never from the durable skip token.
-                    specialistTerminalFailureClass = 'terminal'
+                    specialistTerminalFailureClass = 'child-failed'
                     break
                   }
                   if (!verdict) {
@@ -5415,7 +5479,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   // evidence. The bypass credits the specialist exactly like
                   // its success path so re-routing skips it, then re-enters the
                   // loop toward the final code-reviewer (never finalizes here).
-                  const specialistBypassAuthorized =
+                  const specialistBypassAuthorized = !hasVerifiedSourceBlockers &&
                     hasReviewerBypassAuthorization(
                       currentConversationMessages,
                       activeWorkState.reviewerBypassChallenge,
@@ -5544,11 +5608,19 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       reviewChallengeFingerprint(currentPendingGateFiles),
                       currentConversationMessages,
                     )
+                  const terminalHeadline = specialistTerminalFailureClass === 'child-failed'
+                    ? 'Specialist review did not finish.'
+                    : specialistTerminalFailureClass === 'non-attestable'
+                      ? 'Specialist review could not verify the workspace snapshot.'
+                      : 'Specialist review gate failed snapshot/file attestation after one automatic refresh.'
                   activeWorkState.currentPhase = 'blocked'
                   if (!rateLimited) {
-                    activeWorkState.nextRequiredAction = `Obtain a fresh matching specialist review against a stable review bundle before finalization can continue, or explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`
-                    activeWorkState.latestWorkSummary =
-                      'Specialist review protocol failed after one automatic refresh; finalization remains blocked.'
+                    activeWorkState.nextRequiredAction = hasVerifiedSourceBlockers
+                      ? 'Continue the incomplete specialist review. The verified source findings still require repair.'
+                      : `Obtain a fresh matching specialist review against a stable review bundle before finalization can continue, or explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`
+                    activeWorkState.latestWorkSummary = specialistTerminalFailureClass === 'child-failed'
+                      ? 'A specialist did not finish. Finalization remains blocked.'
+                      : 'Specialist review protocol failed after one automatic refresh; finalization remains blocked.'
                   }
                   mutableAgentState.canSuggestFollowups = false
                   finalResponseGateOpen = false
@@ -5564,7 +5636,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             ...activeWorkState.openReviewerBlockers,
                             '',
                             'This is a transient provider limit, not a source-code finding. The harness did not spawn repair-editor or recompute bare-hex fingerprints. End turn and retry later.',
-                            `Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`,
+                            ...(hasVerifiedSourceBlockers ? [] : [`Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`]),
                             formatGateStateBlock(
                               'reviewer',
                               'failed',
@@ -5579,18 +5651,16 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             ),
                           ].join('\n')
                         : [
-                            'Specialist review gate failed snapshot/file attestation after one automatic refresh.',
+                            terminalHeadline,
                             '',
                             ...activeWorkState.openReviewerBlockers,
                             '',
-                            'This is a specialist reviewer protocol/configuration failure, not a source-code finding. The harness did not spawn repair-editor or finalize. Stop retrying automatically; obtain a fresh matching specialist review against a stable review bundle.',
-                            `Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`,
+                            'This is an incomplete specialist review, not a source-code verdict. Finalization remains blocked. Continue to complete the missing review against the same snapshot.',
+                            ...(hasVerifiedSourceBlockers ? [] : [`Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`]),
                             formatGateStateBlock(
                               'reviewer',
                               'failed',
-                              rateLimited
-                                ? `${activeWorkState.lastReviewerGateSkipReason}: specialist review gate hit a rate-limit or concurrency limit.`
-                                : `${activeWorkState.lastReviewerGateSkipReason}: specialist review gate failed snapshot/file attestation after one automatic refresh.`,
+                              `${activeWorkState.lastReviewerGateSkipReason}: ${terminalHeadline.charAt(0).toLowerCase()}${terminalHeadline.slice(1)}`,
                               undefined,
                               undefined,
                               undefined,
@@ -14900,6 +14970,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       function buildGateSnapshotDetails(
         files: string[],
         validationSummary: string,
+        specialistBasis?: string,
       ): string {
         // Content-only fingerprint: the volatile git status line (e.g. ` M file`)
         // is intentionally excluded. A commit clears the status line but leaves
@@ -14911,7 +14982,8 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           const contentMarker = readGateFileContentMarker(file)
           return `${file}\t${contentMarker}`
         })
-        const basis = gateWorkspaceBasis ? `workspace-basis:${gateWorkspaceBasis}\n`
+        const snapshotBasis = specialistBasis ?? gateWorkspaceBasis
+        const basis = snapshotBasis ? `workspace-basis:${snapshotBasis}\n`
           : gateWorkspace !== undefined ? 'workspace-basis:\tunreadable:no-comparison-basis\n' : ''
         return `files-v4\n${basis}${parts.join('\n')}\n--\n${validationSummary}`
       }

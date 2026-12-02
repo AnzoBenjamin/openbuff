@@ -139,6 +139,7 @@ const hello = z.strictObject({
   workspace: z.string().min(1).max(4096),
   label: id,
   staged: z.literal(true).optional(),
+  observeOnly: z.literal(true).optional(),
 })
 const importHello = z.strictObject({
   op: z.literal('import-mailboxes'),
@@ -226,6 +227,7 @@ function acceptClient(
 ): CoordinationRelayWire {
   let jobsConnection: ReturnType<typeof bindWorktreeJobsWire> | undefined
   let session: CoordinationSession | undefined
+  let observerProof: string | undefined
   let staged: ReturnType<CoordinationHost['reserveOwned']> | undefined
   let transfer:
     | {
@@ -357,7 +359,16 @@ function acceptClient(
             !timingSafeEqual(Buffer.from(stored, 'hex'), proofDigest)
           )
             throw new Error('Coordination authentication failed')
-          attachSeat(host.open(sessionId, label))
+          if (request.observeOnly) {
+            // No registration, relabel, seat replacement or live binding from a reader.
+            session = host.open(sessionId)
+            observerProof = stored
+            clearTimeout(handshake)
+          } else {
+            attachSeat(host.open(sessionId, label))
+          }
+        } else if (request.observeOnly) {
+          throw new Error('Coordination authentication failed')
         } else if (request.staged) {
           staged = host.reserveOwned(sessionId, label, proofDigest.toString('hex'))
           // Keep the handshake deadline as an upper bound on an unused stage.
@@ -365,6 +376,13 @@ function acceptClient(
           attachSeat(host.openOwned(sessionId, label, proofDigest.toString('hex')))
         }
         return true
+      }
+      if (observerProof) {
+        if (wire.disconnected || host.ownerProof(session.id) !== observerProof) throw relayDisconnected()
+        const request = operations.parse(data)
+        if (request.op === 'control' && (request.request.op === 'snapshot' || request.request.op === 'wait'))
+          return session.control(request.request, signal)
+        return { status: 'denied' }
       }
       if (!owns()) throw relayDisconnected()
       const request = operations.parse(data)
@@ -605,6 +623,8 @@ export async function connectCoordinationRelay({
   label: string
   /** Reserve a new identity until this port is used; closing releases it. */
   staged?: true
+  /** Existing authenticated mailbox reads without displacing the controlling seat. */
+  observeOnly?: true
 }): Promise<RelayCoordinationSession> {
   const introduction = hello.parse({ op: 'hello', version: 1, ...identity })
   const path = new CoordinationRelayEndpoint(socketPath)

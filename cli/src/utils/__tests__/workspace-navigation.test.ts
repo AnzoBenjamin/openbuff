@@ -5,11 +5,27 @@ import {
   createWorkspaceNavigationMemory,
   currentWorkspaceStatus,
   projectWorkspaceSessions,
+  pushWorkspaceRoute,
+  popWorkspaceRoute,
+  workspaceRouteKey,
   workspaceActivityScope,
   workspaceSelectionScope,
 } from '../workspace-navigation'
 
 const current = { id: 'one', attached: false, active: false, stopping: false, waitingForInput: false, blocked: false }
+
+test('drills through Activity and Coordination and unwinds to the exact parent', () => {
+  const workspace = pushWorkspaceRoute([], { kind: 'workspace' })
+  const activity = pushWorkspaceRoute(workspace, { kind: 'activity' })
+  const peer = pushWorkspaceRoute(activity, { kind: 'coordination', peerId: 'peer-1' })
+  const worker = pushWorkspaceRoute(peer, { kind: 'managed', workerId: 'worker-1', runId: 'run-1' })
+  expect(popWorkspaceRoute(worker)).toEqual(peer)
+  expect(popWorkspaceRoute(popWorkspaceRoute(worker))).toEqual(activity)
+  expect(pushWorkspaceRoute(worker, { kind: 'workspace' })).toEqual(workspace)
+  expect(pushWorkspaceRoute(peer, { kind: 'coordination', peerId: 'peer-1' })).toBe(peer)
+  expect(workspaceRouteKey({ kind: 'managed', workerId: 'worker-1', runId: 'run-1' }))
+    .not.toBe(workspaceRouteKey({ kind: 'managed', workerId: 'worker-1', runId: 'run-2' }))
+})
 
 test('prioritizes authoritative current lifecycle without inferring it from history', () => {
   expect(currentWorkspaceStatus({ ...current, active: true })).toBe('Active')

@@ -252,7 +252,10 @@ required artifact, lock, runtime or sandbox is unavailable.
 ## Workspace orchestration acceptance
 
 Run the owned Linux tmux/Unix socket fixtures after building the SDK. The
-fixtures use private temporary profiles and loopback-only providers:
+fixtures use private temporary profiles and loopback-only providers. Exercise
+chat-first startup, draft-preserving session navigation, linked read-only
+recovery, two named workers and live tool progress, exact approval return,
+and separate Worktree and process cleanup. Navigation must not send a prompt:
 
 ```bash
 (cd sdk && bun run build)

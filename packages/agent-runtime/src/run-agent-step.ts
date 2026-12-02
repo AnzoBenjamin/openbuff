@@ -8,7 +8,7 @@ import {
   MemoryAuthorityModeSchema,
   MemoryTurnContextV2Schema,
 } from '@codebuff/common/types/memory-v2'
-import { runStatusFromOutcome } from '@codebuff/common/types/run-outcome'
+import { runCancellationOrigin, runStatusFromOutcome } from '@codebuff/common/types/run-outcome'
 import {
   AbortError,
   extractApiErrorDetails,
@@ -73,6 +73,16 @@ import { getAgentPrompt } from './templates/strings'
 import { getAdvertisedExternalToolDefinitions, getToolSet } from './tools/prompts'
 import { formatEffectiveToolHelp, projectEffectiveToolCatalog } from './tools/effective-tool-catalog'
 import { processStream } from './tools/stream-parser'
+import { MODEL_READ_REFERENCE_INSTRUCTION, projectModelReadReferences } from './tools/model-read-references'
+import {
+  getRetainedReadRefresh,
+  MAX_RETAINED_READ_RUNS,
+  READ_PLAN_RECOVERY_INSTRUCTION,
+  readFilesRecoveryStream,
+  retainedReadRefreshStream,
+  type ReadFilesRecoveryState,
+  type ReadPlan,
+} from './tools/read-files-recovery'
 import {
   BASE2_INSTRUCTIONS_TEMPLATE_PREFIX,
   INSTRUCTIONS_PROMPT_TAG,
@@ -81,7 +91,7 @@ import {
 } from './util/base2-turn-prompt'
 import { getAgentOutput } from './util/agent-output'
 import { formatAgentInbox } from './util/agent-coordination'
-import { reviewerVerdictIssue } from './util/reviewer-output'
+import { getSpecialistReviewAssignment, reviewerVerdictIssue } from './util/reviewer-output'
 import {
   initBudgetFromTemplate,
   checkBudgetExceeded,
@@ -583,6 +593,8 @@ export const runAgentStep = async (
     // totalSteps). Optional and additive: omitted → journal stepNumber 0 exactly
     // as pre-P2-T2, so other callers are unchanged.
     stepNumber?: number
+    /** Internal recovery: one tool-free inference or a verified native refresh. */
+    readPlanRecovery?: true | ReadPlan
 
     trackEvent: TrackEventFn
     promptAiSdk: PromptAiSdkFn
@@ -596,6 +608,7 @@ export const runAgentStep = async (
     | 'messages'
     | 'onCostCalculated'
     | 'repoId'
+    | 'resolveModelReadReferences'
     | 'stream'
   > &
     ParamsExcluding<
@@ -633,6 +646,8 @@ export const runAgentStep = async (
   hitStepCap?: boolean
   toolCallErrorSignature?: string
   toolCallErrorTools?: string[]
+  selectorlessReadOnlyErrors?: boolean
+  readPlanRecoveryFailed?: string
   messageId: string | null
   nResponses?: string[]
 }> => {
@@ -1248,12 +1263,26 @@ export const runAgentStep = async (
   let fullResponse = ''
   const toolResults: ToolMessage[] = []
 
+  const retainedRead = params.readPlanRecovery !== true ? params.readPlanRecovery : undefined
+  const modelReadView = !retainedRead && params.readPlanRecovery !== true
+    ? projectModelReadReferences(requestHistory, { projectId: fileContext.projectRoot ?? '', runId: params.runId })
+    : undefined
+  const providerRequestHistory = params.readPlanRecovery === true
+    ? [...requestHistory, userMessage({
+        content: withSystemTags(READ_PLAN_RECOVERY_INSTRUCTION), keepDuringTruncation: true,
+      })]
+    : modelReadView?.hasReferences
+      ? [...modelReadView.messages, userMessage({
+          content: withSystemTags(MODEL_READ_REFERENCE_INSTRUCTION), keepDuringTruncation: true,
+        })]
+      : modelReadView?.messages ?? requestHistory
+
   // P2-T2: journal the LLM request BEFORE the stream so a crash mid-stream is
   // classifiable as an in-flight LLM call on resume (P2-T2-DESIGN §2/§4a).
   // Slice 1 kept the payload bounded; the journal now stores the FULL request
   // payload per §8 ('the journal stores FULL payloads ... bound via retention,
   // not truncation') since replay re-issues recorded requests.
-  if (agentState.runId && params.journalWriter) {
+  if (!retainedRead && agentState.runId && params.journalWriter) {
     // Fail-open like every other journal write point (the step_boundary and
     // spawn appends are guarded the same way): a journaling outage — e.g. a
     // closed connection raced by a detached background child that outlived
@@ -1268,7 +1297,8 @@ export const runAgentStep = async (
           model: agentTemplate?.model,
           system,
           n: params.n ?? null,
-          messages: requestHistory,
+          messages: providerRequestHistory,
+          ...(params.readPlanRecovery && { readPlanRecovery: true }),
         },
       })
     } catch (journalError) {
@@ -1282,8 +1312,11 @@ export const runAgentStep = async (
   // Raw stream from AI SDK
   const cacheControlToolBreakpoint =
     agentTemplate.programmaticConfig?.cacheControlToolBreakpoint
-  const stream = getAgentStreamFromTemplate({
+  const providerStream = retainedRead
+    ? retainedReadRefreshStream(retainedRead, idGen.uuid())
+    : getAgentStreamFromTemplate({
     ...params,
+    ...(params.readPlanRecovery === true && { tools: {} }),
     // Use the stable agent type for model routing. Spawned subagents have a
     // generated runtime instance id in agentState.agentId; using that here
     // prevents openbuff.json overrides for generated runtime instance ids from matching.
@@ -1299,24 +1332,44 @@ export const runAgentStep = async (
     // (deferred to openbuff.json) is safe for the same reason.
     includeCacheControl: supportsCacheControl(agentTemplate.model ?? ''),
     cacheControlToolBreakpoint:
-      typeof cacheControlToolBreakpoint === 'string'
+      !params.readPlanRecovery && typeof cacheControlToolBreakpoint === 'string'
         ? cacheControlToolBreakpoint
         : undefined,
-    messages: messagesWithSystem({
-      system,
-      messages: requestHistory,
-    }),
+    messages: messagesWithSystem({ system, messages: providerRequestHistory }),
     onCacheDebugProviderRequestBuilt,
     onCacheDebugUsageReceived,
     onModelContextResolved,
     onModelRouteResolved: (route) => {
       onModelContextResolved(route.contextWindowTokens)
+      if (agentState.runId && params.journalWriter && route.model) {
+        try {
+          params.journalWriter.append(agentState.runId, {
+            eventType: 'provider_route',
+            stepNumber: params.stepNumber ?? 0,
+            correlation: agentStepId,
+            payload: { model: route.model.slice(0, 256), providerId: route.providerId?.slice(0, 128) },
+          })
+        } catch { /* Diagnostic storage cannot block the provider request. */ }
+      }
       params.onModelRouteResolved?.(route)
     },
     onRequestContextTrimmed,
-    template: agentTemplate,
+    template: params.readPlanRecovery === true
+      ? { ...agentTemplate, maxOutputTokens: Math.min(agentTemplate.maxOutputTokens ?? 1024, 1024) }
+      : agentTemplate,
     onCostCalculated,
   })
+  let recoveryRejection: string | undefined
+  const stream = params.readPlanRecovery === true
+    ? readFilesRecoveryStream(providerStream, idGen.uuid(), reason => { recoveryRejection = reason })
+    : providerStream
+
+  if (retainedRead) {
+    agentState.messageHistory = [...agentState.messageHistory, userMessage({
+      content: withSystemTags('Refreshing the exact regions previously read in this pending repair. This is a fresh native read, not a replay of old contents or edit capabilities.'),
+      timeToLive: 'userPrompt', keepDuringTruncation: true,
+    })]
+  }
 
   const usageCallbacksBeforeRequest = cacheUsageCallbackCount
   const {
@@ -1325,6 +1378,7 @@ export const runAgentStep = async (
     hadToolCallError,
     toolCallErrorSignature,
     toolCallErrorTools,
+    selectorlessReadOnlyErrors,
     messageId,
     toolCalls,
     toolResults: newToolResults,
@@ -1336,6 +1390,7 @@ export const runAgentStep = async (
     agentTemplate,
     fullResponse,
     messages: requestHistory,
+    resolveModelReadReferences: modelReadView?.resolve,
     commitStreamAttempt: (reason) => {
       params.commitStreamAttempt?.(reason)
       retainAdmittedSteering()
@@ -1344,7 +1399,7 @@ export const runAgentStep = async (
     stream,
     onCostCalculated,
   })
-  if (cacheUsageCallbackCount === usageCallbacksBeforeRequest) {
+  if (!retainedRead && cacheUsageCallbackCount === usageCallbacksBeforeRequest) {
     stepCacheUsageComplete = false
   }
 
@@ -1356,7 +1411,7 @@ export const runAgentStep = async (
   // journaled request/response pair defaults to re-issuing the recorded
   // request from the prior agentState checkpoint — messageId is for telemetry
   // correlation for body-bearing providers.
-  if (agentState.runId && params.journalWriter) {
+  if (!retainedRead && agentState.runId && params.journalWriter) {
     // Fail-open like every other journal write point: a journaling outage
     // (e.g. the closed-connection race with a detached background child)
     // must never fail the agent step itself.
@@ -1585,7 +1640,7 @@ export const runAgentStep = async (
   agentState = {
     ...agentState,
     stepsRemaining:
-      agentState.stepsRemaining > 0
+      agentState.stepsRemaining > 0 && !retainedRead
         ? agentState.stepsRemaining - 1
         : agentState.stepsRemaining,
     agentContext,
@@ -1672,6 +1727,10 @@ export const runAgentStep = async (
     shouldEndTurn,
     toolCallErrorSignature,
     toolCallErrorTools,
+    selectorlessReadOnlyErrors,
+    ...(params.readPlanRecovery && !toolCalls.some(call => call.toolName === 'read_files') && {
+      readPlanRecoveryFailed: recoveryRejection ?? 'the recovery read was not admitted',
+    }),
     messageId,
     nResponses: undefined,
   }
@@ -1748,6 +1807,7 @@ export async function loopAgentSteps(
     // get two retries and other agents remain bounded by the configured step
     // cap or cancellation. A positive integer overrides that default.
     maxMissingOutputRetries?: number
+    checkSpecialistReadGaps?: AgentRuntimeDeps['checkSpecialistReadGaps']
     resolveModelContextWindow?: (params: {
       agentId?: string
       model?: string
@@ -1804,6 +1864,8 @@ export async function loopAgentSteps(
       | 'agentTemplate'
       | 'memoryContextMessages'
       | 'prompt'
+      | 'readFilesRecovery'
+      | 'readPlanRecovery'
       | 'runId'
       | 'spawnParams'
       | 'system'
@@ -1991,6 +2053,8 @@ export async function loopAgentSteps(
   initialAgentState.executionRecovery = { staleRefusals: 0 }
   initialAgentState.taskAcceptance = { status: 'unknown' }
   const previousContextRunId = initialAgentState.runId
+  const retainedReadRunIds = Array.isArray(initialAgentState.retainedTranscriptRuns)
+    ? initialAgentState.retainedTranscriptRuns.slice(-MAX_RETAINED_READ_RUNS) : []
   const runId = await startAgentRun({
     ...params,
     agentId: agentTemplate.id,
@@ -2545,8 +2609,16 @@ export async function loopAgentSteps(
         toolNames: effectiveToolNames,
       }
     }
+    const reviewerOutputSchema = agentTemplate.programmaticConfig?.nativeReviewerOutput === true
+      ? agentTemplate.outputSchema
+      : undefined
+    const reviewAssignment = reviewerOutputSchema && initialAgentState.ancestorRunIds.length === 1
+      ? getSpecialistReviewAssignment(params.spawnParams)
+      : undefined
     const buildTools = async (state: AgentState): Promise<ToolSet> => {
       const nextTools = await getToolSet({
+        agentId: agentTemplate.id,
+        reviewerOutputSchema,
         toolNames: modelToolNamesWithSpawnCatalog(getEffectiveAgentToolNames(agentTemplate, state), modelSpawnCatalog),
         additionalToolDefinitions: createAdditionalToolDefinitionsWithCache(() => state),
         agentTools,
@@ -2723,6 +2795,10 @@ export async function loopAgentSteps(
     let shouldEndTurn = false
     let outputSchemaRetryCount = 0
     let lastToolCallErrorSignature: string | undefined
+    const readFilesRecovery: ReadFilesRecoveryState = { attempted: false }
+    let readPlanRecoveryPending: true | ReadPlan | undefined
+    let readPlanRecoveryUsed = false
+    let retainedReadRecoveryChecked = false
     let repeatedToolCallErrors = 0
     let currentPrompt = prompt
     let currentParams = spawnParams
@@ -3690,6 +3766,8 @@ export async function loopAgentSteps(
           'family' in outputSchemaShape &&
           'verdict' in outputSchemaShape)
       let reviewerOutputIssue: string | undefined
+      let reviewerReadGaps: readonly string[] = []
+      const attestationIssues: string[] = []
       if (
         shouldEndTurn &&
         !agentTemplate.handleSteps &&
@@ -3718,6 +3796,31 @@ export async function loopAgentSteps(
         reviewerOutputIssue ??= currentAgentState.lastSetOutputError
         if (reviewerOutputIssue) {
           currentAgentState.lastSetOutputError ??= reviewerOutputIssue
+        }
+        if (reviewAssignment && !hitStepCap) {
+          let evidence: Awaited<ReturnType<NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']>>>
+          try {
+            evidence = await params.checkSpecialistReadGaps?.({ actor: steeringActor, files: reviewAssignment.files })
+          } catch {
+            // This preflight cannot grant a pass; the parent still verifies the join.
+            logger.debug('Live specialist read check unavailable; the parent will verify the joined receipt')
+          }
+          signal.throwIfAborted()
+          reviewerReadGaps = evidence?.missingFiles ?? []
+          if (outputRecord?.snapshotFingerprint !== reviewAssignment.snapshotId) {
+            attestationIssues.push(`Echo the assigned snapshotFingerprint exactly: ${reviewAssignment.snapshotId}.`)
+          }
+          if (evidence) {
+            const absent = new Set(evidence.absentFiles)
+            const unavailable = new Set(evidence.unavailableFiles)
+            const reviewed = new Set(Array.isArray(outputRecord?.reviewedFiles) ? outputRecord.reviewedFiles : [])
+            const unlisted = reviewAssignment.files.filter(file => !absent.has(file) && !unavailable.has(file) && !reviewed.has(file))
+            if (unlisted.length > 0) attestationIssues.push(`Include these assigned files in reviewedFiles after reading them: ${JSON.stringify(unlisted.slice(0, 40))}`)
+          }
+          if (reviewerReadGaps.length > 0) {
+            attestationIssues.push('The host has not verified complete native reads for every assigned path.')
+          }
+          if (attestationIssues.length > 0) reviewerOutputIssue ??= attestationIssues[0]
         }
       }
 
@@ -3768,12 +3871,29 @@ export async function loopAgentSteps(
 
         // Add system message instructing to use set_output
         const attemptSuffix = `(attempt ${outputSchemaRetryCount})`
+        // The tool result already contains the full diagnostic and rejected
+        // input. Do not copy a potentially large receipt into the retry nudge.
+        const conciseRejection = rejection?.split('\n\nOriginal output value:', 1)[0]?.slice(0, 1_000)
         const outputSchemaMessage = withSystemTags(
-          rejection
-            ? `${currentAgentState.output === undefined ? 'Your set_output call was rejected and your output is still unset' : 'Your structured output needs correction'} ${attemptSuffix}. Fix exactly the reported fields and call set_output again with native object/array values. Keep your completed review and existing file reads; do not repeat the review. Rejection: ${rejection}`
+          attestationIssues.length > 0
+            ? [
+                `Correct this specialist receipt in the same review ${attemptSuffix}. Keep existing findings and verified reads. Do not start over.`,
+                ...attestationIssues,
+                ...(reviewerReadGaps.length > 0 ? [
+                  `Missing paths: ${JSON.stringify(reviewerReadGaps.slice(0, 40))}`,
+                  `Start with this native tool call: read_files(${JSON.stringify({ paths: reviewerReadGaps.slice(0, 8) })}). Read the remaining paths in batches; page large files via windows and attempt an exact read for deletions.`,
+                ] : []),
+                ...(conciseRejection ? [`Also correct the output schema: ${conciseRejection}`] : []),
+                'After reading the results, submit a fresh native set_output receipt. Do not claim evidence you did not read.',
+              ].join('\n')
+            : conciseRejection
+            ? `${currentAgentState.output === undefined ? 'Your set_output call was rejected and your output is still unset' : 'Your structured output needs correction'} ${attemptSuffix}. Fix exactly the reported fields and call set_output again with native object/array values. Keep your completed review and existing file reads; do not repeat the review.${reviewerOutputSchema ? ' Use top-level tool arguments (no data wrapper or JSON string). Put verdict, snapshotFingerprint and reviewedFiles first. Keep all material findings and requirement judgments, but shorten explanations and omit optional advisories if necessary.' : ''} Rejection: ${conciseRejection}`
             : `You must use the "set_output" tool to provide a result that matches the output schema before ending your turn ${attemptSuffix}. A prose answer or a Markdown JSON block does not populate structured output; the parent receives null.`,
         )
 
+        // A receipt produced before the missing bytes were visible is not the
+        // corrected report. Require a new set_output in this same child.
+        if (attestationIssues.length > 0) currentAgentState.output = undefined
         currentAgentState.messageHistory = [
           ...currentAgentState.messageHistory,
           userMessage({
@@ -3835,6 +3955,19 @@ export async function loopAgentSteps(
       // All repairs of this logical step share the SDK's request ledger.
       // Runtime may repair context; it does not select providers.
       const requestRepairId = `${runId}:${totalSteps}`
+      let performingReadPlanRecovery = readPlanRecoveryPending
+      readPlanRecoveryPending = undefined
+      if (performingReadPlanRecovery && performingReadPlanRecovery !== true) {
+        const latestScope = currentAgentState.base2ActiveWork?.pendingGateFiles
+        const paths = 'ranges' in performingReadPlanRecovery
+          ? performingReadPlanRecovery.ranges.map(range => range.path) : performingReadPlanRecovery.paths
+        if (steeringBatch?.length || agentMail?.length || !Array.isArray(latestScope) ||
+            !paths.every(path => latestScope.includes(path))) {
+          // New instructions or a changed gate can supersede the selected work.
+          performingReadPlanRecovery = undefined
+          readPlanRecoveryUsed = false
+        }
+      }
       const runLlmStep = async (
         commitStreamAttempt: NonNullable<Parameters<typeof processStream>[0]['commitStreamAttempt']>,
       ) => {
@@ -3877,9 +4010,12 @@ export async function loopAgentSteps(
           }
         }
         const baselineBands = buildRequestContextMessages(currentAgentState)
+        if (steeringBatch?.length || agentMail?.length) readFilesRecovery.pendingPath = undefined
         signal.throwIfAborted()
         const result = await runAgentStep({
           ...params,
+          readFilesRecovery,
+          readPlanRecovery: performingReadPlanRecovery,
           requestRepairId,
           commitStreamAttempt: (reason) => {
             if (recovery) deliveredRecovery = epoch
@@ -4200,6 +4336,8 @@ export async function loopAgentSteps(
         hitStepCap: llmHitStepCap,
         toolCallErrorSignature,
         toolCallErrorTools,
+        selectorlessReadOnlyErrors,
+        readPlanRecoveryFailed,
         messageId,
         nResponses: generatedResponses,
       } = llmStep
@@ -4229,25 +4367,76 @@ export async function loopAgentSteps(
       Object.assign(initialAgentState, newAgentState)
       currentAgentState = initialAgentState
       if (currentAgentState.runOutcome) break
+      if (readPlanRecoveryFailed) {
+        currentAgentState.runOutcome = {
+          termination: 'paused',
+          cause: {
+            code: 'invalid_tool_calls_repeated',
+            message: `${performingReadPlanRecovery === true
+              ? 'Paused after three consecutive identical invalid tool calls.'
+              : 'Paused after the previously read regions could not be refreshed.'} Tool arguments failed validation for: read_files. Recovery stopped because ${readPlanRecoveryFailed}. No file or edit was guessed.`,
+          },
+        }
+        currentAgentState.taskAcceptance = { status: 'unknown' }
+        break
+      }
       if (toolCallErrorSignature) {
         repeatedToolCallErrors =
           toolCallErrorSignature === lastToolCallErrorSignature
             ? repeatedToolCallErrors + 1
             : 1
         lastToolCallErrorSignature = toolCallErrorSignature
-        if (repeatedToolCallErrors >= 3) {
-          const toolDetails = toolCallErrorTools?.length
-            ? ` Tool arguments failed validation for: ${toolCallErrorTools.join(', ')}. See the preceding tool validation feedback for details.`
-            : ''
-          throw new Error(
-            `Stopped after three consecutive identical invalid tool calls.${toolDetails} Check the tool arguments or provider configuration and retry.`,
-          )
+        const canRecover = selectorlessReadOnlyErrors && !readPlanRecoveryUsed && !n &&
+          currentAgentState.stepsRemaining !== 0 && Object.hasOwn(tools, 'read_files')
+        let exactRefresh: ReadPlan | undefined
+        if (canRecover && !retainedReadRecoveryChecked) {
+          retainedReadRecoveryChecked = true
+          const pendingFiles = currentAgentState.base2ActiveWork?.pendingGateFiles
+          const actions = currentAgentState.actionOutcomes ?? []
+          if (agentTemplate.programmaticConfig?.base2TurnContext === true &&
+              currentAgentState.ancestorRunIds.length === 0 && /^continue[.!]?$/i.test((prompt ?? '').trim()) &&
+              !params.content?.length && !steeringBatch?.length && !agentMail?.length && Array.isArray(pendingFiles) &&
+              !actions.some(action => action.runId === runId && action.outcome === 'succeeded' &&
+                (action.toolName === 'read_files' || action.effect.status === 'confirmed'))) {
+            try {
+              exactRefresh = getRetainedReadRefresh({
+                reader: params.journalReader, previousRunId: previousContextRunId,
+                retainedRunIds: retainedReadRunIds, actions, pendingFiles,
+              })
+            } catch {
+              logger.debug('Retained read evidence could not be verified; only model-supplied explicit targets may be used')
+            }
+          }
+        }
+        if (exactRefresh || repeatedToolCallErrors >= 3) {
+          if (canRecover) {
+            // On a paused continuation, a journal-confirmed native read can
+            // recover the first empty request. Otherwise try one budgeted
+            // tool-free inference after the normal identical-call threshold.
+            readPlanRecoveryPending = exactRefresh ?? true
+            readPlanRecoveryUsed = true
+            lastToolCallErrorSignature = undefined
+            repeatedToolCallErrors = 0
+          } else {
+            const toolDetails = toolCallErrorTools?.length
+              ? ` Tool arguments failed validation for: ${toolCallErrorTools.join(', ')}. See the preceding tool validation feedback for details.`
+              : ''
+            const recoveryDetail = readPlanRecoveryUsed ? ' The one automatic read-only recovery has already been used.' : ''
+            const message = `Paused after three consecutive identical invalid tool calls.${toolDetails}${recoveryDetail} Send Continue to resume from completed work, or change the model or request if it repeats.`
+            currentAgentState.runOutcome = {
+              termination: 'paused',
+              cause: { code: 'invalid_tool_calls_repeated', message },
+            }
+            currentAgentState.taskAcceptance = { status: 'unknown' }
+            // Finish normally so previousRun retains the checkpoint.
+            break
+          }
         }
       } else {
         lastToolCallErrorSignature = undefined
         repeatedToolCallErrors = 0
       }
-      shouldEndTurn = llmShouldEndTurn
+      shouldEndTurn = !readPlanRecoveryPending && llmShouldEndTurn
       // Preserve the step-cap flag so the next programmatic-step invocation
       // can forward it to the generator (orchestrators like base2 use it to
       // break out instead of falling through to the gate, which would loop).
@@ -4307,6 +4496,7 @@ export async function loopAgentSteps(
       output:
         runOutcome &&
         (runOutcome.termination === 'failed' ||
+          runOutcome.termination === 'paused' ||
           runOutcome.termination === 'cancelled' ||
           runOutcome.termination === 'deadline_exhausted')
           ? {
@@ -4318,8 +4508,10 @@ export async function loopAgentSteps(
           : getAgentOutput(currentAgentState, agentTemplate),
     }
   } catch (error) {
-    // Handle user-initiated aborts separately - don't log as errors
-    if (signal.aborted || isAbortError(error)) {
+    // Only the owning signal proves cancellation; a provider or internal
+    // operation can also throw an AbortError while the run is still live.
+    if (signal.aborted) {
+      const origin = runCancellationOrigin(signal)
       if (clearUserPromptMessagesAfterResponse) {
         currentAgentState.messageHistory = expireMessages(
           currentAgentState.messageHistory,
@@ -4331,7 +4523,7 @@ export async function loopAgentSteps(
         ...currentAgentState.messageHistory,
         userMessage(
           withSystemTags(
-            "User interrupted the response. The assistant's previous work has been preserved.",
+            'The run was interrupted. Confirmed work has been preserved.',
           ),
         ),
       ]
@@ -4347,12 +4539,12 @@ export async function loopAgentSteps(
           messageHistory:
             currentAgentState.messageHistory.map(redactMessageForLog),
         },
-        'Agent run cancelled by user (abort error)',
+        'Agent run cancelled by the owning signal',
       )
 
       currentAgentState.runOutcome = {
         termination: 'cancelled',
-        cause: { code: 'user_cancelled', message: 'Run cancelled by user' },
+        cause: { code: origin === 'user' ? 'user_cancelled' : 'run_cancelled', message: origin === 'user' ? 'Run cancelled by user.' : 'Run cancelled.', origin },
       }
       await finalizeRun()
 
@@ -4391,19 +4583,18 @@ export async function loopAgentSteps(
       error instanceof Error ? error.message : getErrorObject(error).message
     const errorMessage = apiErrorDetails.message ?? fallbackMessage
     const statusCode = apiErrorDetails.statusCode
-    const failureCode =
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'request_spend_refused'
-        ? 'request_spend_refused'
-        : 'agent_execution_error'
+    const typedCode = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+    const providerFailure = typedCode === 'provider_stream_aborted' || typedCode === 'provider_finish_error'
+    const failureCode = providerFailure || typedCode === 'request_spend_refused'
+      ? typedCode
+      : isAbortError(error) ? 'operation_aborted' : 'agent_execution_error'
 
     currentAgentState.runOutcome ??= {
       termination: signal.aborted ? 'cancelled' : 'failed',
       cause: {
         code: signal.aborted ? 'user_cancelled' : failureCode,
         message: errorMessage,
+        ...(providerFailure && { origin: 'provider' as const }),
       },
     }
     await finalizeRun()

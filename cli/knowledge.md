@@ -13,9 +13,9 @@
 
 ## Worktree navigation and managed Lead sessions
 
-- Idle local launches restore a usable conversation, then open Workspace without sending a prompt or replaying work. **Esc** returns to the chat; set `"landingView": "chat"` in the profile's `settings.json` to land there directly. Explicit prompts, `--continue`, and `--attach` bypass the default landing. **F7** or `/workspace` still opens Workspace; **F8** opens Activity and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.
+- Idle local launches restore a usable conversation and focus the composer, without sending a prompt or replaying work. Set `"landingView": "workspace"` in profile `settings.json` to prefer Workspace on launch. Explicit prompts, `--continue`, and `--attach` retain their own behavior. **F7** or `/workspace` opens Workspace; **F8** opens Activity and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.
 - In an attached Workspace, **R** reloads only the exact privately saved owner. `--attach --continue <client-chat-id>` never falls back to local history or provisions a substitute if the saved owner is unavailable.
-- **F8 → C → L** makes the current local chat a Lead explicitly. **F7 → M** opens managed worker controls; `managed-workspace-workers.ts` binds them to the current Lead and worktree and presents one-shot edit reviews. Seeing a grant, navigating, or receiving mail alone cannot start work. The managed-worker tmux test waits for Workspace's `Current · Ready`, returns to the chat composer, and opens Activity from there so closing it returns to the Lead conversation. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
+- **F7 → Set up Lead (L)** or the command-palette action designates the current local chat explicitly. **F7 → M** opens its named assignments, grants, and Worktrees. `managed-workspace-workers.ts` separates retained observations from live control and binds approvals to the exact Lead and worktree. Navigation cannot start work, take over a writer, or replay an approval. The tmux fixtures exercise live tool evidence, exact Back and approval return, and separate worktree receipts. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
 
 ## Provider authentication warnings and compaction outcomes
 

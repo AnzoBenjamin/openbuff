@@ -8,6 +8,7 @@ import { Button } from './button'
 import { ErrorBoundary } from './error-boundary'
 import { GridLayout } from './grid-layout'
 import { MessageBlock } from './message-block'
+import { BlocksRenderer } from './blocks/blocks-renderer'
 import { ModeDivider } from './mode-divider'
 import { useChatStore } from '../state/chat-store'
 import { useMessageBlockStore } from '../state/message-block-store'
@@ -26,8 +27,9 @@ import {
   legacyAgentDescendantDocument,
   legacyAgentStateLabel,
 } from '../utils/legacy-agent-document'
-import { createJsonDocument } from '../utils/output-document'
+import { documentForLegacyAgent } from '../utils/output-catalog'
 import { clipEvidenceLine } from '../utils/bounded-evidence'
+import { chatThemes, createMarkdownPalette } from '../utils/theme-system'
 import { useOutputReaderStore } from '../state/output-reader-store'
 
 interface AgentChildrenGridProps {
@@ -37,6 +39,7 @@ interface AgentChildrenGridProps {
 }
 
 const EMPTY_AGENT_CHILDREN: ChatMessage[] = []
+const FALLBACK_AGENT_PALETTE = createMarkdownPalette(chatThemes.dark)
 
 const AgentChildrenGrid = memo(
   ({ agentChildren, depth, availableWidth }: AgentChildrenGridProps) => {
@@ -475,11 +478,13 @@ const AgentNativeMarkdown = ({
 const AgentMessage = memo(
   ({ message, depth, availableWidth }: AgentMessageProps): ReactNode => {
     // Use useShallow for grouped selectors to prevent unnecessary re-renders
-    const { theme, markdownPalette, onToggleCollapsed } = useMessageBlockStore(
+    const { theme, markdownPalette, onToggleCollapsed, onBuildFast, onInsertCommand } = useMessageBlockStore(
       useShallow((state) => ({
         theme: state.context.theme,
         markdownPalette: state.context.markdownPalette,
         onToggleCollapsed: state.callbacks.onToggleCollapsed,
+        onBuildFast: state.callbacks.onBuildFast,
+        onInsertCommand: state.callbacks.onInsertCommand,
       })),
     )
 
@@ -514,7 +519,11 @@ const AgentMessage = memo(
     const fullPrefix = bulletChar
     const agentContentWidth = Math.max(10, availableWidth - fullPrefix.length)
 
-    const lines = message.content
+    const retainedBlocks = message.blocks ?? []
+    const capturedText = message.content || retainedBlocks.flatMap((block) =>
+      block.type === 'text' && block.textType !== 'reasoning' ? [block.content] : [],
+    ).join('\n\n')
+    const lines = capturedText
       .split('\n')
       .filter((line) => line.trim() && !/^\s*(?:`{3,}|~{3,})/.test(line))
     const firstLine = lines[0] || ''
@@ -539,7 +548,7 @@ const AgentMessage = memo(
       !isStreaming && isCollapsed
         ? wrapTextPreservingNewlines(
             lastLine.replace(/[#*_`~\[\]()]/g, '').trim() ||
-              'No captured output',
+              (retainedBlocks.length ? 'Retained blocks available' : 'No captured output'),
             agentContentWidth,
           )
         : ''
@@ -635,17 +644,7 @@ const AgentMessage = memo(
             <Button
               onClick={() =>
                 useOutputReaderStore.getState().open({
-                  document: createJsonDocument(
-                    `legacy-agent:${message.id}`,
-                    `Captured ${agentInfo.agentName}`,
-                    {
-                      agent: agentInfo,
-                      content: message.content,
-                      error: message.userError,
-                      availability:
-                        'Captured legacy fields; absent lifecycle remains unknown',
-                    },
-                  ),
+                  document: documentForLegacyAgent(message),
                 })
               }
             >
@@ -671,7 +670,7 @@ const AgentMessage = memo(
                   {finishedPreview}
                 </text>
               )}
-              {!isCollapsed &&
+              {!isCollapsed && !retainedBlocks.some((block) => block.type === 'text' && block.textType !== 'reasoning') &&
                 (isMarkdownContent ? (
                   <AgentNativeMarkdown
                     key={`agent-content-${message.id}`}
@@ -689,6 +688,21 @@ const AgentMessage = memo(
                   </text>
                 ))}
             </Button>
+            {!isCollapsed && retainedBlocks.length > 0 && (
+              <BlocksRenderer
+                sourceBlocks={retainedBlocks}
+                messageId={message.id}
+                isLoading={isStreaming}
+                isComplete={!isStreaming}
+                isUser={false}
+                textColor={theme?.foreground ?? 'white'}
+                availableWidth={agentContentWidth}
+                markdownPalette={agentPalette ?? FALLBACK_AGENT_PALETTE}
+                onToggleCollapsed={onToggleCollapsed}
+                onBuildFast={onBuildFast}
+                onInsertCommand={onInsertCommand}
+              />
+            )}
           </box>
         </box>
         {agentChildren.length > 0 && (

@@ -96,16 +96,19 @@ describe.skipIf(!posix)('SYNC defaults with real processes', () => {
 
   it('reports an idle-output hint after silence without killing the command', async () => {
     const hints: number[] = []
+    const activity: string[] = []
     const { value } = await runSync({
-      command: 'printf a; sleep 0.6; printf b',
+      command: 'printf a; sleep 0.6; printf b >&2; sleep 0.6; printf c; printf d',
       idleOutputHintMs: 200,
-      onIdleOutput: hint => hints.push(hint.idleMs),
+      onIdleOutput: hint => { hints.push(hint.idleMs); activity.push('idle') },
+      onOutputResumed: () => activity.push('resumed'),
     })
-    expect(value.stdout).toBe('ab')
+    expect(value.stdout).toBe('acd')
+    expect(value.stderr).toBe('b')
     expect(value.exitCode).toBe(0)
     expect(value.timedOut).toBeUndefined()
-    expect(hints).toHaveLength(1)
-    expect(hints[0]).toBeGreaterThanOrEqual(200)
+    expect(activity).toEqual(['idle', 'resumed', 'idle', 'resumed'])
+    expect(hints.every(ms => ms >= 200)).toBe(true)
     expect(value.idleOutputMs).toBeGreaterThanOrEqual(500)
     expect(value.idleOutputHint).toContain('stdin is closed')
   })

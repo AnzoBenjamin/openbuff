@@ -4,6 +4,8 @@ import { buildFileMutationResultFromReceiptV1 } from '@codebuff/common/tools/res
 import {
   computeCompletionSummary,
   formatCompletionSummary,
+  incompleteGateReason,
+  markIncompleteGate,
   type CompletionSummary,
 } from '../completion-summary'
 import type { ContentBlock, ToolContentBlock } from '../../types/chat'
@@ -24,6 +26,20 @@ function makeEditBlock(
 }
 
 describe('computeCompletionSummary', () => {
+  test('does not promote a child verdict to a pass while Base2 is blocked', () => {
+    const reason = incompleteGateReason({ base2ActiveWork: {
+      currentPhase: 'blocked', pendingGateFiles: ['src/app.ts'], latestWorkSummary: 'Repair did not submit an edit.',
+    } })!
+    const blocks = markIncompleteGate([{
+      type: 'completion-summary', summary: {
+        ...computeCompletionSummary([]), reviewVerdict: 'LOOKS_GOOD',
+      } as CompletionSummary,
+    }], reason)
+    expect(blocks[0]).toMatchObject({ type: 'completion-summary', summary: {
+      reviewVerdict: null, gateIncomplete: 'Work remains blocked: Repair did not submit an edit.',
+    } })
+    expect(incompleteGateReason({ base2ActiveWork: { currentPhase: 'final_response_allowed' } })).toBeUndefined()
+  })
   test('[MUT-M05] unconfirmed canonical mutations are called out in summaries', () => {
     const summary = computeCompletionSummary([
       makeEditBlock({

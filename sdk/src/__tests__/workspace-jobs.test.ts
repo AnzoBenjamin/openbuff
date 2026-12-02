@@ -102,6 +102,9 @@ test.skipIf(process.platform !== 'linux')(
       fs.renameSync(cwd, join(temp, 'former-project'))
       fs.mkdirSync(cwd)
       expect(openLocalWorkspaceJobs(cwd).snapshot().jobs).toEqual([])
+      expect(jobs.outputPage(jobId!)).toBeUndefined()
+      expect(jobs.job(jobId!)).toBeUndefined()
+      expect(jobs.snapshot().jobs).toEqual([])
       expect(jobs.stop(jobId!)).toBe('unavailable')
     } finally {
       unsubscribe()

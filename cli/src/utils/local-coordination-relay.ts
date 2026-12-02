@@ -228,14 +228,16 @@ export function connectLocalCoordination(identity: {
   workspace: string
   label: string
   staged?: true
+  observeOnly?: true
 }) {
-  return withLocalRelay((endpoint) =>
-    connectCoordinationRelay({ ...endpoint, ...identity }),
+  return withLocalRelay(
+    (endpoint) => connectCoordinationRelay({ ...endpoint, ...identity }),
+    identity.observeOnly === true,
   )
 }
 
-export function connectLocalWorktreeJobs(cwd: string, operator?: string) {
-  return withLocalRelay((endpoint) => connectWorktreeJobsViewer({ ...endpoint, cwd, operator }))
+export function connectLocalWorktreeJobs(cwd: string, operator?: string, existingOnly = false) {
+  return withLocalRelay((endpoint) => connectWorktreeJobsViewer({ ...endpoint, cwd, operator }), existingOnly)
 }
 
 const MIN_LIVE_RECOVERY_DELAY = 50
@@ -441,8 +443,9 @@ export function installLocalCoordinationMailboxes(
 
 async function withLocalRelay<T>(
   use: (endpoint: { socketPath: string; token: string }) => Promise<T>,
+  existingOnly = false,
 ): Promise<T> {
-  const paths = localRelayPaths(path.resolve(getConfigDir()))
+  const paths = localRelayPaths(path.resolve(getConfigDir()), !existingOnly)
   const connect = () =>
     use({
       socketPath: readLocalRelaySocket(paths),
@@ -453,7 +456,7 @@ async function withLocalRelay<T>(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code !== 'ENOENT' && code !== 'ECONNREFUSED') throw error
-    if (!launch) throw error
+    if (existingOnly || !launch) throw error
     launch(paths.profile)
   }
   // Only rendezvous startup retries; normal coordination is push-driven.

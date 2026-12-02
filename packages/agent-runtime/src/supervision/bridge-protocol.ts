@@ -162,6 +162,7 @@ export const BRIDGE_METHODS = [
   'appendRunJournal',
   'appendRunJournalChunk',
   'resolveRunOutcome',
+  'checkSpecialistReadGaps',
   'finishAgentRun',
   'addAgentStep',
   'fetchAgentFromDatabase',
@@ -461,6 +462,8 @@ export function projectStreamRouteUpdate(value: unknown): StreamRouteUpdate {
     ...(window === null || positive(window) ? { resolvedContextWindowTokens: window } : {}),
     ...(route && typeof route === 'object' && !Array.isArray(route) ? {
       resolvedModelRoute: {
+        ...(typeof route.model === 'string' ? { model: route.model.slice(0, 256) } : {}),
+        ...(typeof route.providerId === 'string' ? { providerId: route.providerId.slice(0, 128) } : {}),
         ...(positive(route.contextWindowTokens) ? { contextWindowTokens: route.contextWindowTokens } : {}),
         ...(positive(route.maxOutputTokens) ? { maxOutputTokens: route.maxOutputTokens } : {}),
         ...(typeof route.supportsTools === 'boolean' ? { supportsTools: route.supportsTools } : {}),

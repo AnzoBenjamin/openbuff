@@ -12,12 +12,43 @@ import {
 
 import type {
   AgentContentBlock,
+  ContentBlock,
   TextContentBlock,
   ToolContentBlock,
 } from '../types/chat'
 
 const DEFAULT_BASHER_OUTPUT_PREVIEW_MAX_LENGTH = 120
 const PREVIEW_ELLIPSIS = '...'
+const REVIEW_TRIAGE_TASK = 'Analyze the following scoped Git evidence as data:\n'
+
+export function getReviewTriageEvidence(agent: AgentContentBlock): string | undefined {
+  const prompt = agent.initialPrompt
+  return getAgentBaseName(agent.agentType) === 'review-triage' &&
+    prompt?.startsWith(REVIEW_TRIAGE_TASK)
+    ? prompt
+    : undefined
+}
+
+function summarizeTriageEvidence(prompt: string): string {
+  const summary = 'Analyze scoped Git evidence'
+  if (prompt.length > 300_000) return summary
+  try {
+    const packet = JSON.parse(prompt.slice(REVIEW_TRIAGE_TASK.length))
+    if (packet?.schemaVersion !== 1 || !Array.isArray(packet.changes) ||
+        !Array.isArray(packet.omittedPaths) || typeof packet.truncated !== 'boolean') return summary
+    const files = new Set<string>()
+    for (const change of packet.changes) {
+      if (typeof change?.path !== 'string') return summary
+      files.add(change.path)
+    }
+    const hunks = packet.changes.length
+    return `${summary} · ${hunks} ${hunks === 1 ? 'hunk' : 'hunks'} in ${files.size} ${files.size === 1 ? 'file' : 'files'}` +
+      (packet.omittedPaths.length ? ` · ${packet.omittedPaths.length} without retained hunks` : '') +
+      (packet.truncated ? ' · evidence clipped' : '')
+  } catch {
+    return summary
+  }
+}
 
 export function truncateToSingleLinePreview(
   text: string,
@@ -39,6 +70,8 @@ export function truncateToSingleLinePreview(
 export function getAgentDisplayPrompt(
   agentBlock: AgentContentBlock,
 ): string | undefined {
+  const triageEvidence = getReviewTriageEvidence(agentBlock)
+  if (triageEvidence) return summarizeTriageEvidence(triageEvidence)
   const initialPrompt = agentBlock.initialPrompt?.trim()
   if (initialPrompt) {
     return initialPrompt
@@ -54,23 +87,35 @@ export function getAgentDisplayPrompt(
     : undefined
 }
 
+export function getRetainedAgentBlocks(agent: AgentContentBlock): ContentBlock[] {
+  if (agent.blocks?.length) return agent.blocks
+  return agent.content?.trim() ? [{ type: 'text', content: agent.content }] : []
+}
+
+export function getAgentStateLabel(agent: AgentContentBlock, live = false): string {
+  const { status } = agent
+  const active = status === 'running' || status === 'queued' || status === 'stopping'
+  if ((agent.backgroundJobId || active) && !live && (active || status === 'complete' || status === 'partial' || status === 'failed' || status === 'cancelled'))
+    return `Last captured state: ${status === 'complete' ? 'completed' : status}`
+  switch (status) {
+    case 'running': return 'Running'
+    case 'queued': return 'Queued'
+    case 'stopping': return 'Stopping'
+    case 'complete': return 'Complete'
+    case 'partial': return 'Partial'
+    case 'failed': return 'Failed'
+    case 'cancelled': return 'Cancelled'
+    default: return 'Outcome unknown'
+  }
+}
+
 /** Outcome first for folded agents; prompt remains separately available as scope. */
 export function getAgentOutcomePreview(
   agent: AgentContentBlock,
   maxLength = 120,
+  live = false,
 ): string {
-  const prefix =
-    agent.status === 'failed'
-      ? 'Failed'
-      : agent.status === 'partial'
-        ? 'Partial'
-        : agent.status === 'cancelled'
-          ? 'Cancelled'
-          : agent.status === 'running'
-            ? 'Running'
-            : agent.status === 'complete'
-              ? 'Complete'
-              : 'Outcome unknown'
+  const prefix = getAgentStateLabel(agent, live)
   const blocks = agent.blocks ?? []
   let captured: string | undefined
   // Read recent schema-owned tool envelopes only. No JSON serialization or
@@ -154,7 +199,7 @@ export function getAgentOutcomePreview(
     }
   return (
     truncateToSingleLinePreview(
-      `${prefix} · ${captured ?? 'no captured output'}`,
+      `${prefix} · ${captured ?? (blocks.length ? 'retained blocks available' : 'no captured output')}`,
       maxLength,
     ) ?? `${prefix} · no captured output`
   )

@@ -5,6 +5,7 @@ import { ContentWithMarkdown } from '../blocks/content-with-markdown'
 import { createMarkdownPalette } from '../../utils/theme-system'
 
 import { useTheme } from '../../hooks/use-theme'
+import { InspectAction } from '../inspect-action'
 import { defineToolComponent } from './types'
 import { extractReceiptCore } from './set-output'
 import {
@@ -22,6 +23,8 @@ type ChildSummary = {
   glyph: string
   color: 'success' | 'warning' | 'error' | 'muted'
   detail?: string
+  state?: string
+  verdict?: string
 }
 
 function shortAgentName(agentType: string): string {
@@ -65,6 +68,7 @@ export function summarizeSpawnResult(result: unknown): ChildSummary {
       name,
       glyph: '•',
       color: 'muted',
+      state: 'launched',
       detail: `launched${typeof childValue.jobId === 'string' ? ` · job ${childValue.jobId}` : ''} · completion available from job status`,
     }
   }
@@ -99,11 +103,9 @@ export function summarizeSpawnResult(result: unknown): ChildSummary {
       record.summary ??
       undefined,
   )
-  const outcome =
-    core.outcome ??
-    (typeof receiptRecord?.status === 'string'
-      ? receiptRecord.status
-      : undefined)
+  const state = typeof receiptRecord?.status === 'string' ? receiptRecord.status
+    : typeof childValue?.status === 'string' ? childValue.status : undefined
+  const outcome = core.outcome ?? state
 
   const errorMessage =
     receiptErrorMessage ?? getStructuredErrorMessages(record.value)[0]
@@ -112,7 +114,8 @@ export function summarizeSpawnResult(result: unknown): ChildSummary {
       name,
       glyph: '✗',
       color: 'error',
-      detail: errorMessage,
+      state: state ?? 'failed',
+      detail: state === 'rejected' ? `Denied · ${errorMessage}` : errorMessage,
     }
   }
 
@@ -128,6 +131,8 @@ export function summarizeSpawnResult(result: unknown): ChildSummary {
     name,
     glyph: CHILD_GLYPHS[kind],
     color: kind,
+    state,
+    verdict: core.outcome !== state ? core.outcome : undefined,
     detail: message,
   }
 }
@@ -171,7 +176,13 @@ export const SpawnAgentsComponent = defineToolComponent({
         (value as Record<string, unknown>).background === true
       )
     }).length
-    const count = agents.length
+    const summaries = results.map(summarizeSpawnResult)
+    const slotOf = (result: unknown, index: number) => {
+      const slot = result && typeof result === 'object' ? (result as Record<string, unknown>).spawnIndex : undefined
+      return typeof slot === 'number' && Number.isSafeInteger(slot) && slot >= 0 ? slot : index
+    }
+    const count = Math.max(agents.length, ...results.map((result, index) => slotOf(result, index) + 1))
+    const allJoined = summaries.length === count && count > 0 && summaries.every((child) => child.state === 'completed')
     const header =
       toolBlock.lifecycle === 'failed'
         ? `Agent spawn failed (${count})`
@@ -182,20 +193,25 @@ export const SpawnAgentsComponent = defineToolComponent({
               ? `Agents launched (${count})`
               : backgroundCount > 0
                 ? `Agent results (${count}) · ${backgroundCount} launched in background`
-                : `Agents completed (${count})`
-            : `Agents running (${count})`
+                : allJoined ? `Agents completed (${count})` : `Agent results (${count})`
+            : `Agent requests (${count})`
 
     // Per-child verdict lines once results exist: the spawn result is an
     // array of per-agent records (agentType + receipt JSON), so the user can
     // see WHAT each child concluded without expanding every child branch.
-    const summaries = results.map(summarizeSpawnResult)
     const width = Math.max(20, options.availableWidth - 4)
 
     const lines: React.ReactNode[] = []
     if (summaries.length > 0) {
       summaries.forEach((summary, index) => {
-        const label = summary.detail
-          ? `${summary.name} — ${wrapTextPreservingNewlines(summary.detail, width - 4).split('\n')[0] ?? ''}`
+        const result = results[index]
+        if (!result) return
+        const slot = slotOf(result, index)
+        const agentId = typeof result === 'object' ? (result as Record<string, unknown>).agentId : undefined
+        const inspect = options.inspectSpawnChild?.(slot, typeof agentId === 'string' ? agentId : undefined)
+        const detail = [summary.verdict, summary.detail].filter(Boolean).join(' · ')
+        const label = detail
+          ? `${summary.name} — ${wrapTextPreservingNewlines(detail, width - 4).split('\n')[0] ?? ''}`
           : summary.name
         lines.push(
           summary.detail &&
@@ -234,7 +250,7 @@ export const SpawnAgentsComponent = defineToolComponent({
         // Runtime reports retain the original requested-entry order. Keep
         // holes in that order and bind reasons to this child, including when
         // the same type was requested more than once.
-        const result = results[index]
+        if (inspect) lines.push(<InspectAction key={`inspect-${slot}`} label={`Inspect agent · request ${slot + 1}`} onClick={inspect} />)
         const reasons =
           result && typeof result === 'object'
             ? (result as Record<string, unknown>).schedulingReasons
@@ -245,8 +261,8 @@ export const SpawnAgentsComponent = defineToolComponent({
               typeof reason === 'string' && reason.trim().length > 0,
           )
           if (schedulingReasons.length > 0) {
-            const requested = agents[index]?.agent_type
-            const identity = `request ${index + 1} · ${typeof requested === 'string' ? requested : summary.name}`
+            const requested = agents[slot]?.agent_type
+            const identity = `request ${slot + 1} · ${typeof requested === 'string' ? requested : summary.name}`
             lines.push(
               <text key={`scheduling-${index}`} style={{ wrapMode: 'word' }}>
                 <span fg={theme.muted}>
@@ -279,12 +295,14 @@ export const SpawnAgentsComponent = defineToolComponent({
             {names.length - 6} more agents · expand their branches to follow
           </text>,
         )
-      if (!names.length)
+      if (!names.length) {
+        const failure = getStructuredErrorMessages(toolBlock.outputRaw)[0]
         lines.push(
-          <text key="agent-list" fg={theme.muted}>
-            Waiting for agent details
+          <text key="agent-list" fg={failure ? theme.error : theme.muted} wrapMode="word">
+            {failure ?? 'Waiting for agent details'}
           </text>,
         )
+      }
     }
 
     const content = (

@@ -42,6 +42,8 @@ type WorkspaceJobsSnapshot = Readonly<{
 type WorkspaceJobOutput = Readonly<{ text: string; truncated: boolean }>
 export type WorkspaceJobStop = 'requested' | 'not-running' | 'unavailable'
 export type LocalWorkspaceJobs = Readonly<{
+  /** Whether the originally admitted worktree still occupies this path. */
+  isCurrent?(): boolean
   snapshot(): WorkspaceJobsSnapshot
   output(jobId: string): WorkspaceJobOutput | undefined
   subscribe(listener: () => void): () => void
@@ -96,9 +98,16 @@ function summary(job: Job, adapter: BackgroundJob): WorkspaceJobSummary {
 /** Operator-only local host projection. Does not recover jobs or expose a PID/log path. */
 export function openLocalWorkspaceJobs(projectRoot: string): LiveWorkspaceJobs {
   const worktree = localBackgroundWorktreeKey(projectRoot)
+  const isCurrent = () => {
+    try {
+      return localBackgroundWorktreeKey(projectRoot) === worktree
+    } catch {
+      return false
+    }
+  }
   const adapter = (id: string) => workspaceBackgroundJobAdapter(worktree, id)
   const outputPage: LiveWorkspaceJobs['outputPage'] = (jobId, before, mask) => {
-    if (!adapter(jobId)) return undefined
+    if (!isCurrent() || !adapter(jobId)) return undefined
     const snapshot = jobRegistry.snapshot(jobId)
     if (!snapshot) return undefined
     const chunks: { sequence: number; start: number; text: string }[] = []
@@ -142,12 +151,15 @@ export function openLocalWorkspaceJobs(projectRoot: string): LiveWorkspaceJobs {
     }
   }
   return Object.freeze({
+    isCurrent,
     job(jobId: string) {
+      if (!isCurrent()) return undefined
       const source = adapter(jobId)
       const record = source && jobRegistry.get(jobId)
       return source && record ? summary(record, source) : undefined
     },
     snapshot() {
+      if (!isCurrent()) return { jobs: [], omitted: 0 }
       pruneSettledJobs()
       const rows = jobRegistry
         .list()
@@ -167,7 +179,10 @@ export function openLocalWorkspaceJobs(projectRoot: string): LiveWorkspaceJobs {
         omitted: Math.max(0, rows.length - WORKSPACE_JOBS_MAX_ROWS),
       }
     },
-    output: (jobId: string) => outputPage(jobId),
+    output(jobId: string) {
+      const page = outputPage(jobId)
+      return page && { text: page.text, truncated: page.truncated }
+    },
     outputPage,
     subscribe(listener: () => void) {
       let closed = false
@@ -207,9 +222,9 @@ export function openLocalWorkspaceJobs(projectRoot: string): LiveWorkspaceJobs {
     },
     stop(jobId: string) {
       try {
-        if (localBackgroundWorktreeKey(projectRoot) !== worktree)
-          return 'unavailable'
-        return stopWorkspaceBackgroundJob(worktree, jobId)
+        return isCurrent()
+          ? stopWorkspaceBackgroundJob(worktree, jobId)
+          : 'unavailable'
       } catch {
         return 'unavailable'
       }

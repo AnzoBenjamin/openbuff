@@ -1,3 +1,7 @@
+import {
+  MAX_REVIEW_IMPACT_CHANGES,
+  MAX_REVIEW_IMPACT_REASON_LENGTH,
+} from '@codebuff/common/agents/review-impact'
 import { realClock } from '@codebuff/common/deps/real-runtime-deps'
 import {
   decodeJsonObjectString,
@@ -885,11 +889,15 @@ export const handleSetOutput = (async (params: {
     }
   }
 
+  const isReviewTriage = agentTemplate?.id === 'review-triage'
+  const decodedNestedOutput = isReviewTriage
+    ? decodeJsonObjectString(decodedOutput.output)
+    : decodedOutput.output
   const decodedNestedOutputRecord =
-    decodedOutput.output &&
-    typeof decodedOutput.output === 'object' &&
-    !Array.isArray(decodedOutput.output)
-      ? (decodedOutput.output as Record<string, unknown>)
+    decodedNestedOutput &&
+    typeof decodedNestedOutput === 'object' &&
+    !Array.isArray(decodedNestedOutput)
+      ? (decodedNestedOutput as Record<string, unknown>)
       : undefined
   const agentLooksLikeEditor =
     agentState.agentType?.toLowerCase().includes('editor') === true
@@ -900,7 +908,8 @@ export const handleSetOutput = (async (params: {
       decodedNestedOutputRecord.status === 'blocked')
   const shouldTryNestedOutput =
     !!decodedNestedOutputRecord &&
-    (agentLooksLikeEditor || nestedOutputHasEditorStatus)
+    (agentLooksLikeEditor || nestedOutputHasEditorStatus ||
+      (isReviewTriage && Object.keys(decodedOutput).length === 1))
 
   let finalOutput: unknown
   if (agentTemplate?.outputSchema) {
@@ -946,7 +955,8 @@ export const handleSetOutput = (async (params: {
       }
     }
     // Editor/repair-editor often wrap the receipt as `{ output: { status, ... } }`.
-    // Prefer that nested object after top-level/data candidates fail schema parse.
+    // Review triage also accepts the single-field `output` envelope.
+    // Prefer a validated direct/data candidate over a nested one.
     if (shouldTryNestedOutput && decodedNestedOutputRecord) {
       candidates.push({
         source: 'nested-output',
@@ -959,13 +969,25 @@ export const handleSetOutput = (async (params: {
         })
       }
     }
+    // For triage's explicit one-field envelope, validate its contents only.
+    // Otherwise counting issues can select the unrelated wrapper's two missing
+    // arrays over any number of real recommendation errors inside the envelope.
+    const triageEnvelopeSource = isReviewTriage && Object.keys(decodedOutput).length === 1
+      ? decodedDataRecord ? 'data' : shouldTryNestedOutput ? 'nested-output' : undefined
+      : undefined
     const failures: Array<{
       source: (typeof candidates)[number]['source']
       error: unknown
     }> = []
     for (const candidate of candidates) {
+      if (triageEnvelopeSource && candidate.source !== triageEnvelopeSource) continue
       try {
-        const parsedOutput = agentTemplate.outputSchema.parse(candidate.value)
+        const parsedOutput = agentTemplate.outputSchema.parse(
+          isReviewTriage ? completeReviewTriageOutput(candidate.value)
+            : agentTemplate.programmaticConfig?.nativeReviewerOutput === true
+              ? completeNativeReviewerVersion(candidate.value)
+              : candidate.value,
+        )
         // With an all-optional object schema, parsing { data: receipt } at
         // the top level can succeed as {} after unknown-key stripping. That
         // silently discards the entire receipt. Try the data candidate unless
@@ -993,7 +1015,7 @@ export const handleSetOutput = (async (params: {
         // wants as the BARE value. Repaired candidates that still fail fall
         // back to the ORIGINAL failure, so the error the model sees describes
         // its own output, not the repair's.
-        const repaired = repairEnumProseValues(candidate.value, error)
+        const repaired = isReviewTriage ? undefined : repairEnumProseValues(candidate.value, error)
         if (repaired) {
           try {
             finalOutput = agentTemplate.outputSchema.parse(repaired.value)
@@ -1033,7 +1055,11 @@ export const handleSetOutput = (async (params: {
       const enumHint = hasEnumValueIssue(bestFailure.error)
         ? '\nEnum fields take the BARE value only (e.g. "pass", not "pass: <justification>"); put justifications in the schema\'s evidence/notes fields, never inside the enum value.'
         : ''
-      const errorMessage = `${prefix}${bestFailure.error}${enumHint}\n\nOriginal output value:\n${formatValueForError(decodedOutput)}`
+      const triageIssue = isReviewTriage
+        ? (bestFailure.error as { issues?: Array<{ message?: string }> })?.issues?.[0]?.message
+        : undefined
+      const summary = triageIssue ? `Invalid triage output: ${triageIssue}. ` : ''
+      const errorMessage = `${summary}${prefix}${bestFailure.error}${enumHint}\n\nOriginal output value:\n${formatValueForError(decodedOutput)}`
       logger.error(
         {
           outputShape: {
@@ -1128,6 +1154,42 @@ export const handleSetOutput = (async (params: {
 
   return { output: jsonToolResult({ message: 'Output set' }) }
 }) satisfies CodebuffToolHandlerFunction<ToolName>
+
+// The model provides the analysis, not the protocol header. Complete omitted
+// constants without overwriting explicitly wrong values or inventing coverage.
+function completeReviewTriageOutput(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const record = value as Record<string, unknown>
+  return {
+    ...record,
+    ...(!Object.hasOwn(record, 'schemaVersion') && { schemaVersion: 1 }),
+    ...(!Object.hasOwn(record, 'family') && { family: 'review-impact' }),
+    ...(Array.isArray(record.recommendations) &&
+      record.recommendations.length <= MAX_REVIEW_IMPACT_CHANGES && {
+        recommendations: record.recommendations.map((item: unknown) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+          const entry = item as Record<string, unknown>
+          if (typeof entry.reason !== 'string' ||
+              entry.reason.length <= MAX_REVIEW_IMPACT_REASON_LENGTH ||
+              !entry.reason.trim()) return item
+          // Preserve the risk and evidence ID. Only shorten explanatory text.
+          const prefix = entry.reason.trim().slice(0, MAX_REVIEW_IMPACT_REASON_LENGTH - 1)
+            .replace(/[\uD800-\uDBFF]$/, '').trimEnd()
+          return { ...entry, reason: `${prefix}…` }
+        }),
+      }),
+  }
+}
+
+// A missing protocol constant is not missing evidence. An explicitly
+// supplied version (including a wrong one) still reaches normal validation.
+function completeNativeReviewerVersion(value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+  const record = value as Record<string, unknown>
+  return record.family === 'reviewer' && !Object.hasOwn(record, 'schemaVersion')
+    ? { ...record, schemaVersion: 1 }
+    : value
+}
 
 function getZodIssueCount(error: unknown): number {
   if (

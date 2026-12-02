@@ -10272,6 +10272,98 @@ describe('base2 specialist parent-owned LOOKS_GOOD credit', () => {
 })
 
 describe('base2 evidence-led specialist routing', () => {
+  test.each(['same scope', 'native same scope', 'changed bytes', 'changed request'] as const)('continues a joined batch after a reviewer crash (%s)', (scenario) => {
+    const dir = makeProjectTempDir('impact-continuation-')
+    try {
+      const file = normalizeGateFilePath(join(dir, 'contact.tsx'))
+      writeFileSync(file, 'close = noop\n')
+      const status = ` M ${file}`
+      const nativeWorkspace = scenario === 'native same scope'
+      const statusResult = nativeWorkspace ? {
+        status,
+        changes: [{ path: file, xy: ' M' }],
+        workspaceBasis: { kind: 'observed', checkoutRoot: dir, headCommit: 'fixture-head', confirmedDeletions: [] },
+      } : { status }
+      const state = {
+        agentId: 'base2-custom',
+        base2ActiveWork: {
+          changedFiles: [file], touchedFiles: [file], pendingGateFiles: [file],
+          currentPhase: 'awaiting_validation', openReviewerBlockers: [], openReviewerFindings: [],
+          reviewReceipts: [], testWriterGateDone: true, docWriterGateDone: true,
+          securityReviewGateDone: true, preEditSecurityReviewDone: true, auxGatesLastPendingFiles: [file],
+        },
+      }
+      const bundle = {
+        files: [file], snapshotId: 'b'.repeat(64), diffBasis: 'worktree-vs-head', truncated: false,
+        diff: `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-close = restoreFocus\n+close = noop\n`,
+      }
+      const start = (agentState: typeof state, prompt: string) => {
+        const gen = createBase2('default').handleSteps!({
+          agentState, prompt,
+          params: { orchestrationControlPlane: {
+            reviewImpact: { buildReviewImpactPacket, resolveReviewImpact },
+            ...(nativeWorkspace && { gateWorkspace: {
+              identity: 'fixture-workspace', requestFingerprint: `request:${prompt}`,
+              specialistContinuationContext: 'same-policy',
+              observeComparisonBasis: () => 'fixture-head',
+              matchesCheckout: (root: string) => root === dir,
+              observe: () => {
+                const bytes = readFileSync(file)
+                return { kind: 'file', digest: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length }
+              },
+              hasChildRead: ({ agentId }: { agentId: string }) => agentId === 'checked-sibling',
+            } }),
+          } },
+        } as any)
+        expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+        expect(gen.next(feedJson(statusResult)).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+        expect(gen.next().value).toMatchObject({ toolName: 'add_message' })
+        expect(gen.next().value).toBe('STEP')
+        expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({ toolName: 'git_status' })
+        return { gen, next: gen.next(feedJson(statusResult)).value as any }
+      }
+      const first = start(state, 'Preserve focus restoration and avoid remote work on close.')
+      expect(first.next).toMatchObject({ toolName: 'get_change_review_bundle', input: { skip_security_scan: true } })
+      expect(first.gen.next(feedJson(bundle)).value).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: 'review-triage' }] } })
+      expect(first.gen.next(feedJson({ agentType: 'review-triage', value: { type: 'structuredOutput', value: {
+        schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
+        recommendations: [
+          { risk: 'accessibility', evidenceId: 'C1', reason: 'Check focus restoration.' },
+          { risk: 'performance', evidenceId: 'C1', reason: 'Check work on close.' },
+        ],
+      } } })).value).toMatchObject({ toolName: 'add_message' })
+      const spawn = first.gen.next().value as any
+      expect(spawn.input.agents.map((agent: any) => agent.agent_type)).toEqual(['accessibility-reviewer', 'performance-specialist'])
+      const [failed, completed] = spawn.input.agents
+      expect(first.gen.next(feedJson([
+        { agentType: failed.agent_type, value: { type: 'error', message: 'Repeated invalid read_files arguments' } },
+        { agentType: completed.agent_type, agentId: 'checked-sibling', agentName: 'Peer reviewer',
+          agentReceipt: { schemaVersion: 1, receiptId: 'joined-sibling', agentId: 'checked-sibling', status: 'completed', changedFiles: [] },
+          value: {
+          schemaVersion: 1, family: 'reviewer', verdict: 'LOOKS_GOOD',
+          snapshotFingerprint: completed.params.snapshot_id, reviewedFiles: [file],
+          coverage: 'covered', findings: [], dimensions: {}, requirementCoverage: [],
+        } },
+      ])).value).toMatchObject({ toolName: 'add_message', input: { role: 'user' } })
+      expect(first.gen.next().done).toBe(true)
+
+      const restored = JSON.parse(JSON.stringify(state))
+      if (scenario === 'changed bytes') writeFileSync(file, 'close = hide\n')
+      const continued = start(restored, scenario === 'changed request' ? 'Review the changed contract under a new requirement.' : 'Continue')
+      if (scenario === 'same scope' || nativeWorkspace) {
+        const next = continued.next?.toolName === 'get_change_review_bundle'
+          ? continued.gen.next(feedJson(bundle)).value as any : continued.next
+        expect(next).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: failed.agent_type, params: failed.params }] } })
+        expect(next.input.agents[0].prompt).toContain('Preserve focus restoration')
+      } else {
+        expect(continued.next).toMatchObject({ toolName: 'get_change_review_bundle', input: { skip_security_scan: true } })
+        expect(continued.gen.next(feedJson(bundle)).value).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: 'review-triage' }] } })
+      }
+      continued.gen.return()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
   test.each(['valid', 'foreign-citation', 'drift'] as const)('uses only valid current hunk evidence (%s)', (scenario) => {
     const dir = makeProjectTempDir('impact-')
     try {

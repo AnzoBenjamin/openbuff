@@ -96,6 +96,7 @@ import {
 import { formatValueForError } from '../util/format-value'
 import { lifecycleTagsForToolResult } from '../util/tool-result-lifecycle'
 import { codebuffToolHandlers } from './handlers/list'
+import { getAvailableToolTiers } from './handlers/tool/base2-tool-disclosure'
 import {
   beginRenderUIDelivery,
   pendingRenderUIDelivery,
@@ -2336,10 +2337,12 @@ export function sanitizePathSegment(segment: string): string {
   return segment.replace(/[\\/\u0000]/g, '').replace(/\.\./g, '')
 }
 
+type TransactionEndpoint = { editIndex: number; field: 'path' | 'destinationPath'; path: string }
+
 export function getFilesystemToolPaths(
   toolName: string,
   input: Record<string, unknown>,
-): { access: 'read' | 'write'; paths: string[] } | undefined {
+): { access: 'read' | 'write'; paths: string[]; editTargets?: TransactionEndpoint[] } | undefined {
   const strings = (value: unknown): string[] =>
     Array.isArray(value)
       ? value.filter((item): item is string => typeof item === 'string')
@@ -2401,17 +2404,13 @@ export function getFilesystemToolPaths(
   }
   if (toolName === 'edit_transaction') {
     const edits = Array.isArray(input.edits) ? input.edits : []
-    return {
-      access: 'write',
-      paths: edits.flatMap((edit) =>
-        edit && typeof edit === 'object'
-          ? [
-              ...strings((edit as Record<string, unknown>).path),
-              ...strings((edit as Record<string, unknown>).destinationPath),
-            ]
-          : [],
-      ),
-    }
+    const editTargets: TransactionEndpoint[] = edits.flatMap((edit, editIndex) => {
+      if (!edit || typeof edit !== 'object') return []
+      return (['path', 'destinationPath'] as const).flatMap(field =>
+        strings((edit as Record<string, unknown>)[field]).map(path => ({ editIndex, field, path })),
+      )
+    })
+    return { access: 'write', paths: editTargets.map(target => target.path), editTargets }
   }
   if (toolName === 'write_audit_findings') {
     const sessionSlug = sanitizePathSegment(
@@ -3328,6 +3327,18 @@ async function executeNativeToolCall<T extends ToolName>(
   // Refused model calls stay out of the provider transcript; the stream
   // parser supplies its existing recovery message from the error event.
   if (!fromHandleSteps && !toolGranted) {
+    const lockedTier = availableTools.includes('tool_load') && toolName !== 'spawn_agents' &&
+      getAvailableToolTiers(agentTemplate)?.find(({ tier, tools }) =>
+        !agentState.unlockedToolTiers?.includes(tier) && tools.some(name => name === toolName),
+      )
+    if (lockedTier) {
+      const message = `Tool \`${toolName}\` is allowed but not loaded for agent \`${agentTemplate.id}\`. Call tool_load({"tier":"${lockedTier.tier}"}) on its own, then use \`${toolName}\` on the next model step. The current call was not executed.`
+      onResponseChunk({ type: 'error', message, autoRecovering: true })
+      recordPreDispatchResult(jsonToolResult({
+        errorCode: 'tool_tier_required', errorMessage: message, tier: lockedTier.tier,
+      }))
+      return abortablePreviousToolCallFinished
+    }
     const message = buildUnavailableToolMessage({
       toolName: directSpawnToolName ?? toolName,
       agentId: agentTemplate.id,
@@ -3368,7 +3379,7 @@ async function executeNativeToolCall<T extends ToolName>(
     )
     if (spawnPreflightRejections.size > 0) {
       recordSpawnRejections()
-    } else if (fromHandleSteps || toolName === 'spawn_agents') {
+    } else {
       recordPreDispatchResult(jsonToolResult({
         errorCode: 'invalid_tool_arguments',
         errorMessage: malformedToolCallUserMessage(toolName),
@@ -3397,7 +3408,11 @@ async function executeNativeToolCall<T extends ToolName>(
   // handlers remain the authoritative containment layer either way.
   const scopeProjectRoot = resolveProjectRootOrEmpty(params.fileContext)
   const writerCeiling = getWriterCeiling(agentTemplate)
-  const refuseScopedWriter = (detail: string) => {
+  const refuseScopedWriter = (detail: string, denial?: {
+    reason: string
+    editIndex?: number
+    field?: TransactionEndpoint['field']
+  }) => {
     const message = `${WRITER_SCOPE_ERROR}: ${detail}`
     onResponseChunk({
       type: 'error',
@@ -3411,6 +3426,7 @@ async function executeNativeToolCall<T extends ToolName>(
         errorCode: WRITER_SCOPE_ERROR,
         errorMessage: message,
         permissionDenied: true,
+        ...(denial && { writeScopeDenial: denial }),
       }))
     }
   }
@@ -3418,7 +3434,7 @@ async function executeNativeToolCall<T extends ToolName>(
     refuseScopedWriter(`\`${toolName}\` is unavailable to this scoped writer.`)
     return abortablePreviousToolCallFinished
   }
-  const writerMutation =
+  const writerBinding =
     writerCeiling && filesystemAccess?.access === 'write'
       ? await bindWriterMutation({
           ceiling: writerCeiling,
@@ -3427,8 +3443,30 @@ async function executeNativeToolCall<T extends ToolName>(
           paths: filesystemAccess.paths,
         })
       : undefined
+  const writerMutation = writerBinding?.allowed ? writerBinding.constraint : undefined
   if (writerCeiling && isFileChangingTool(toolName) && !writerMutation) {
-    refuseScopedWriter(`\`${toolName}\` requires every target (including both ends of a move) to be in the admitted write scope and have a verified project path.`)
+    if (toolName === 'edit_transaction' && writerBinding && !writerBinding.allowed) {
+      const { reason } = writerBinding
+      const target = 'targetIndex' in writerBinding
+        ? filesystemAccess?.editTargets?.[writerBinding.targetIndex]
+        : undefined
+      // Identify the model's argument without echoing protected, absolute or
+      // otherwise unverified filesystem paths in the UI or recovery prompt.
+      const endpoint = target ? `edits[${target.editIndex}].${target.field}` : 'The edit target'
+      const detail = reason === 'outside_admitted_scope'
+        ? `${endpoint} is outside the admitted write scope. Use only approved targets. If this endpoint is required, report it to the caller for a corrected handoff; both ends of a move must be admitted.`
+        : reason === 'project_path_unverified'
+          ? `${endpoint} is not a verified project path. Check for a missing parent directory or a filesystem alias before retrying.`
+          : reason === 'no_write_targets'
+            ? 'No write targets were supplied.'
+            : 'The runtime could not verify the project workspace for this writer.'
+      refuseScopedWriter(`No edits applied. ${detail}`, {
+        reason,
+        ...(target && { editIndex: target.editIndex, field: target.field }),
+      })
+    } else {
+      refuseScopedWriter(`\`${toolName}\` requires every target (including both ends of a move) to be in the admitted write scope and have a verified project path.`)
+    }
     return abortablePreviousToolCallFinished
   }
   if (filesystemAccess && scopeProjectRoot === '') {

@@ -1,5 +1,5 @@
 import { getErrorObject } from '@codebuff/common/util/error'
-import { runFailureMessage } from '@codebuff/common/types/run-outcome'
+import { runCancellationOrigin, runFailureMessage } from '@codebuff/common/types/run-outcome'
 import { projectRunOutcomes } from '@openbuff/sdk'
 
 import { getProjectRoot } from '../../project-files'
@@ -9,6 +9,7 @@ import {
   markRunningAgentsAsCancelled,
   markRunningToolsAsCancelled,
 } from '../../utils/block-operations'
+import { incompleteGateReason, markIncompleteGate } from '../../utils/completion-summary'
 import { formatElapsedTime } from '../../utils/format-elapsed-time'
 import { processImagesForMessage } from '../../utils/image-processor'
 import { logger } from '../../utils/logger'
@@ -489,7 +490,14 @@ export const setupStreamingContext = (params: {
         ),
       )
     })
-    updater.markComplete()
+    const origin = runCancellationOrigin(abortController.signal)
+    updater.markComplete({
+      userError: undefined,
+      runOutcome: { termination: 'cancelled', cause: {
+        code: 'run_cancelled', message: origin === 'user' ? 'Run cancelled by user.' : 'Turn cancelled.', origin,
+      } },
+      taskAcceptance: { status: 'unknown' },
+    })
   })
 
   return { updater, hasReceivedContentRef, abortController }
@@ -512,6 +520,7 @@ export const handleRunCompletion = async (params: {
   isQueuePausedRef?: MutableRefObject<boolean>
   isCurrentRunOwner?: () => boolean
   onSnapshotStarted?: (completion: Promise<void>) => void
+  onMessageSettled?: () => void | Promise<void>
 }) => {
   const {
     runState,
@@ -529,6 +538,7 @@ export const handleRunCompletion = async (params: {
     isQueuePausedRef,
     isCurrentRunOwner,
     onSnapshotStarted,
+    onMessageSettled,
   } = params
 
   const projected = projectRunOutcomes(
@@ -543,19 +553,24 @@ export const handleRunCompletion = async (params: {
                   cause: {
                     code: 'run_cancelled',
                     message: 'Run cancelled by user.',
+                    origin: 'user',
                   },
                 },
         }
       : undefined,
   )
-  updater.updateAiMessage((message) => ({
-    ...message,
+  const terminalMetadata = {
     runOutcome: projected.runOutcome,
     taskAcceptance: projected.taskAcceptance,
     actionOutcomes: projected.actionOutcomes,
-  }))
-  if (wasAbortedByUser) {
-    updater.flush()
+  }
+  const incompleteGate = incompleteGateReason(runState.sessionState?.mainAgentState)
+  if (incompleteGate) updater.updateAiMessageBlocks(blocks => markIncompleteGate(blocks, incompleteGate))
+  if (wasAbortedByUser || projected.runOutcome?.termination === 'cancelled') {
+    updater.markComplete({ ...terminalMetadata, userError: wasAbortedByUser ? undefined : projected.runOutcome?.cause?.message })
+    if (onMessageSettled) await onMessageSettled()
+    if (isCurrentRunOwner && !isCurrentRunOwner()) return
+    if (!wasAbortedByUser) timerController.stop('aborted')
     finalizeQueueState({
       setStreamStatus,
       setCanProcessQueue,
@@ -569,8 +584,9 @@ export const handleRunCompletion = async (params: {
 
   const output = projected.output
   const finalizeAfterError = () => {
-    // The caller has already applied the terminal error write (setError) right
-    // before this helper runs; the timer stop must also settle BEFORE the
+    if (isCurrentRunOwner && !isCurrentRunOwner()) return
+    // The caller has already applied the terminal message write;
+    // the timer stop must also settle BEFORE the
     // queue gate reopens (reliability finding
     // queue-gate-reopens-before-batched-updater-settles):
     // finalizeQueueState releases setStreamStatus('idle') / the chain lock,
@@ -588,17 +604,18 @@ export const handleRunCompletion = async (params: {
   }
 
   if (!output) {
-    if (!wasAbortedByUser) {
-      updater.setError(DEFAULT_RUN_OUTPUT_ERROR_MESSAGE)
-      finalizeAfterError()
-    }
+    updater.markComplete({ ...terminalMetadata, userError: DEFAULT_RUN_OUTPUT_ERROR_MESSAGE })
+    if (onMessageSettled) await onMessageSettled()
+    finalizeAfterError()
     return
   }
 
   const failureMessage = runFailureMessage(projected)
   if (failureMessage) {
-    updater.setError(failureMessage)
-
+    // Authoritative terminal metadata replaces any earlier tool-error banner,
+    // even if that runtime notice already marked the visual message complete.
+    updater.markComplete({ ...terminalMetadata, userError: failureMessage })
+    if (onMessageSettled) await onMessageSettled()
     finalizeAfterError()
     return
   }
@@ -607,7 +624,7 @@ export const handleRunCompletion = async (params: {
   // user knows the run finished. Aborts and errors return above, so this
   // fires exactly once per successful turn.
   notifyTerminal(
-    { body: 'Turn complete' },
+    { body: incompleteGate ? 'Turn ended — work remains' : 'Turn complete' },
     {
       write: (sequence) => {
         writeToTty(sequence)
@@ -656,6 +673,8 @@ export const handleRunCompletion = async (params: {
       : undefined
 
   updater.markComplete({
+    ...terminalMetadata,
+    userError: undefined,
     ...(completionTime && { completionTime }),
     ...(actualCredits !== undefined && { credits: actualCredits }),
     ...(cacheHitRate !== undefined && { cacheHitRate }),
@@ -664,6 +683,7 @@ export const handleRunCompletion = async (params: {
   // Stop the timer and settle UI writes immediately, then wait for capture
   // before admitting another turn. Settled snapshot failures also release
   // the queue. A replaced conversation must not release a newer send's gate.
+  if (onMessageSettled) await onMessageSettled()
   await snapshotCompletion
   if (isCurrentRunOwner && !isCurrentRunOwner()) return
   finalizeQueueState({

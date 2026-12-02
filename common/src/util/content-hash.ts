@@ -221,6 +221,9 @@ export function decodeReadCapabilityToken(
 ): ReplacementReadCapability | string {
   token = normalizeCopiedReadCapabilityToken(token)
   if (token.startsWith('cap.v4.')) return decodeRawReadCapabilityToken(token)
+  if (token.startsWith('read:')) {
+    return 'Invalid basedOnRead: unknown, expired, or wrong-file read reference. Copy the exact readCapability shown for the matching file and block in the current read_files result. Re-read only if there is no current matching reference.'
+  }
   if (token.startsWith('whole.')) {
     return `Invalid basedOnRead: ${JSON.stringify(token)} is a legacy mutation capability. Re-read the target with read_files and copy its fresh cap.v4 readCapability from the editAnchor.`
   }

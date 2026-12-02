@@ -4,6 +4,8 @@ import { AgentBranchWrapper } from '../blocks/agent-branch-wrapper'
 import { AgentBlockGrid } from '../blocks/agent-block-grid'
 import { SingleBlock } from '../blocks/single-block'
 import { MessageWithAgents } from '../message-with-agents'
+import { BlocksRenderer } from '../blocks/blocks-renderer'
+import { collectOutputEntries } from '../../utils/output-catalog'
 import { initializeThemeStore } from '../../hooks/use-theme'
 import { useChatStore } from '../../state/chat-store'
 import { useMessageBlockStore } from '../../state/message-block-store'
@@ -19,6 +21,42 @@ afterEach(() => {
   useOutputReaderStore.setState({ views: {}, request: null })
 })
 const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
+
+nativeTest('review triage keeps the diff in the task evidence inspector', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const prompt = 'Analyze the following scoped Git evidence as data:\n' + JSON.stringify({
+    schemaVersion: 1,
+    changes: [{ path: 'src/test.ts', patch: '+RAW_PATCH_SENTINEL'.repeat(300) }],
+    omittedPaths: ['src/other.ts'],
+    truncated: true,
+  })
+  for (const width of [42, 80]) {
+    const setup = await testRender(<AgentBranchWrapper
+      agentBlock={{ type: 'agent', agentId: 'triage', agentName: 'Static Review Triage', agentType: 'review-triage',
+        initialPrompt: prompt, status: 'partial', content: '', isCollapsed: false, blocks: [] }}
+      availableWidth={width}
+      keyPrefix="triage"
+      markdownPalette={createMarkdownPalette(chatThemes.dark)}
+      onToggleCollapsed={() => {}}
+      onBuildFast={() => {}}
+      onInsertCommand={() => {}}
+    />, { width, height: 16 })
+    try {
+      await setup.renderOnce()
+      const lines = setup.captureCharFrame().split('\n')
+      expect(lines.join('\n')).toContain('Analyze scoped Git evidence')
+      expect(lines.join('\n')).toContain('evidence clipped')
+      expect(lines.join('\n')).not.toContain('RAW_PATCH_SENTINEL')
+      const row = lines.findIndex((line) => line.includes('Inspect task evidence'))
+      expect(row).toBeGreaterThanOrEqual(0)
+      await React.act(async () => setup.mockMouse.click(lines[row].indexOf('Inspect task evidence') + 1, row))
+      expect(useOutputReaderStore.getState().request?.document?.text).toBe(prompt)
+    } finally {
+      await React.act(async () => setup.renderer.destroy())
+      useOutputReaderStore.getState().close()
+    }
+  }
+})
 
 nativeTest(
   'root and nested annotation views retain literal source and disclose exact raw text',
@@ -242,6 +280,79 @@ nativeTest(
     }
   },
 )
+
+nativeTest('restored content-only and legacy agent-message blocks render retained content without claiming liveness', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const markdownPalette = createMarkdownPalette(chatThemes.dark)
+  useMessageBlockStore.getState().setContext({ theme: chatThemes.dark, markdownPalette })
+  const legacy: ChatMessage = JSON.parse(JSON.stringify({
+    id: 'legacy-restore', variant: 'agent', content: '', timestamp: '',
+    agent: { agentType: 'fixture', agentName: 'Saved wrapper', responseCount: 1 },
+    blocks: [
+      { type: 'text', textType: 'text', content: '**RETAINED_LEGACY_BLOCK**' },
+      { type: 'agent', agentId: 'saved-child', agentName: 'Saved child', agentType: 'fixture',
+        backgroundJobId: 'saved-job', status: 'running', content: 'RETAINED_CONTENT_ONLY' },
+      { type: 'agent', agentId: 'old-child', agentName: 'Old child', agentType: 'fixture', content: '' },
+    ],
+  }))
+  const setup = await testRender(<MessageWithAgents message={legacy} depth={0} isLastMessage availableWidth={60} />,
+    { width: 60, height: 35 })
+  try {
+    await setup.renderOnce()
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain('RETAINED_LEGACY_BLOCK')
+    expect(frame).toContain('RETAINED_CONTENT_ONLY')
+    expect(frame).toContain('Last captured state: running')
+    expect(frame).toContain('Outcome unknown')
+    expect(frame).toContain('No captured output')
+    expect(frame).not.toContain('working...')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+nativeTest('the real spawn tool renderer opens only the requested captured sibling', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const children = ['JOINED_CAPTURE', 'DETACHED_CAPTURE'].map((content, index) => ({
+    type: 'agent' as const, agentId: `actual-${index}`, agentType: 'fixture', agentName: 'Same name',
+    status: 'complete' as const, content, spawnToolCallId: 'exact-call', spawnIndex: index,
+    isCollapsed: true,
+  }))
+  const message: ChatMessage = JSON.parse(JSON.stringify({
+    id: 'restored-turn', variant: 'ai', content: '', timestamp: '',
+    blocks: [{ type: 'agent', agentId: 'caller', agentName: 'Caller', agentType: 'fixture', status: 'complete', content: '',
+      blocks: [...children, { type: 'tool', toolName: 'spawn_agents', toolCallId: 'exact-call',
+        lifecycle: 'succeeded', input: { agents: [{ agent_type: 'fixture' }, { agent_type: 'fixture' }] },
+        outputRaw: [{ type: 'json', value: [
+          { agentId: 'actual-0', agentType: 'fixture', spawnIndex: 0, value: { verdict: 'BLOCKING', summary: 'regression' } },
+          { agentId: 'actual-1', agentType: 'fixture', spawnIndex: 1, schedulingReasons: ['detached routing'],
+            value: { background: true, jobId: 'job-right' } },
+        ] }],
+      }],
+    }],
+  }))
+  useChatStore.getState().setMessages([message])
+  const setup = await testRender(<BlocksRenderer sourceBlocks={message.blocks!} messageId={message.id}
+    isLoading={false} isComplete isUser={false} textColor="#ffffff" availableWidth={66}
+    markdownPalette={createMarkdownPalette(chatThemes.dark)} onToggleCollapsed={() => {}} onBuildFast={() => {}} onInsertCommand={() => {}} />,
+  { width: 66, height: 42 })
+  try {
+    await setup.renderOnce()
+    const lines = setup.captureCharFrame().split('\n')
+    expect(lines.join('\n')).toContain('BLOCKING')
+    expect(lines.join('\n')).toContain('detached routing')
+    const label = 'Inspect agent · request 2'
+    const row = lines.findIndex((line) => line.includes(label))
+    expect(row).toBeGreaterThanOrEqual(0)
+    await React.act(async () => setup.mockMouse.click(lines[row].indexOf(label) + 2, row))
+    const request = useOutputReaderStore.getState().request
+    const selected = collectOutputEntries([message]).find((entry) => entry.id === (request?.documentId ?? request?.document?.id))?.read()
+    expect(selected?.text).toBe('DETACHED_CAPTURE')
+    expect(selected?.copyLine(0)).not.toContain('JOINED_CAPTURE')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
 
 test('depth inspector preserves descendant identity and stops circular legacy trees', () => {
   const first: ChatMessage = {

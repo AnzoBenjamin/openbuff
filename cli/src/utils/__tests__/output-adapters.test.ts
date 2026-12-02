@@ -430,7 +430,7 @@ test('message validation/error and pending input documents retain raw source wit
     entries.find((entry) => entry.id === 'message:errors:error')!.read().text,
   ).toContain('Captured run failure')
   expect(
-    entries.find((entry) => entry.id === 'tool:input:input')!.read().text,
+    entries.find((entry) => entry.toolCallId === 'input' && entry.id.endsWith(':input'))!.read().text,
   ).toContain('full-destination')
   expect(entries.every((entry) => entry.messageId === 'errors')).toBe(true)
 })

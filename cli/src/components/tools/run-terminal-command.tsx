@@ -1,5 +1,6 @@
 import { defineToolComponent } from './types'
 import { TerminalCommandDisplay } from '../terminal-command-display'
+import { LIVE_TERMINAL_IDLE_MS } from '../../types/chat'
 import {
   getToolOutputRecords,
   getToolOutputValues,
@@ -208,10 +209,19 @@ export const RunTerminalCommandComponent = defineToolComponent({
     const jobId = toolBlock.backgroundJobId ?? parsedJobId
     const isBackgroundJob = Boolean(jobId)
     const lifecycleStatus = lifecycleToDisplayStatus(toolBlock.lifecycle)
-    const status =
+    const baseStatus =
       parsedStatus === 'error' || parsedStatus === 'timed out'
         ? parsedStatus
         : (lifecycleStatus ?? parsedStatus)
+    const idleMs = toolBlock[LIVE_TERMINAL_IDLE_MS]
+    const idleHint =
+      idleMs !== undefined &&
+      toolBlock.lifecycle === 'running' &&
+      !toolBlock.interrupted &&
+      !isBackgroundJob &&
+      toolBlock.outputRaw === undefined
+        ? `No output for ${Math.floor(idleMs / 1000)}s · still running (stdin closed)`
+        : undefined
     const isRunning =
       toolBlock.lifecycle === 'running' ||
       toolBlock.lifecycle === 'queued' ||
@@ -229,7 +239,8 @@ export const RunTerminalCommandComponent = defineToolComponent({
         maxVisibleLines={5}
         cwd={startingCwd}
         jobId={jobId}
-        status={status}
+        status={idleHint ? undefined : baseStatus}
+        outputLabel={idleHint}
         exitCode={exitCode}
         isRunning={isRunning}
         detached={detached}
@@ -241,7 +252,8 @@ export const RunTerminalCommandComponent = defineToolComponent({
 
     return {
       content,
-      collapsedPreview: `$ ${command}${status ? ` · ${status}` : ''}${exitCode !== undefined ? ` · exit ${exitCode}` : ''}`,
+      collapsedPreview: idleHint ?? `$ ${command}${baseStatus ? ` · ${baseStatus}` : ''}${exitCode !== undefined ? ` · exit ${exitCode}` : ''}`,
+      streamingPreview: idleHint,
     }
   },
 })
