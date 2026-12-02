@@ -4697,6 +4697,77 @@ describe('loopAgentSteps', () => {
     expect(result.output).toMatchObject({ type: 'error' })
   })
 
+  // Observed in buffbench: the AI SDK wrapped an ECONNRESET that hit a
+  // high-reasoning stream as "Failed to process successful response"
+  // (status 200, isRetryable: true), and the whole run ended at step 3.
+  const transportDrop = () =>
+    Object.assign(new Error('Failed to process successful response'), {
+      name: 'AI_APICallError',
+      statusCode: 200,
+      isRetryable: true,
+      cause: Object.assign(new TypeError('ECONNRESET: The socket connection was closed unexpectedly'), {
+        code: 'ECONNRESET',
+      }),
+    })
+
+  it('replays the step once when the connection drops after reasoning only', async () => {
+    setup()
+    let llmCalls = 0
+    const events: any[] = []
+    const stream = mock(async function* () {
+      llmCalls++
+      if (llmCalls === 1) {
+        yield { type: 'reasoning' as const, text: 'Partial reasoning before the drop' }
+        throw transportDrop()
+      }
+      yield { type: 'text' as const, text: 'LLM response\n\n' }
+      yield createToolCallChunk('end_turn', {})
+      return promptSuccess('mock-message-after-transport-replay')
+    })
+    const result = await loopAgentSteps({
+      ...baseParams,
+      promptAiSdkStream: stream,
+      localAgentTemplates: { 'test-agent': agentTemplate },
+      onResponseChunk: (event) => events.push(event),
+    })
+    expect(llmCalls).toBe(2)
+    expect(events).toContainEqual(expect.objectContaining({ type: 'provider_status', status: 'retrying', attempt: 2 }))
+    expect(JSON.stringify(result.agentState.messageHistory)).not.toContain('Partial reasoning before the drop')
+    expect(result.output?.type).not.toBe('error')
+  })
+
+  it('does not replay a transport drop after answer text, or a second drop', async () => {
+    setup()
+    let textCalls = 0
+    const afterText = mock(async function* () {
+      textCalls++
+      yield { type: 'text' as const, text: 'Visible answer text' }
+      throw transportDrop()
+    })
+    const textResult = await loopAgentSteps({
+      ...baseParams,
+      promptAiSdkStream: afterText,
+      localAgentTemplates: { 'test-agent': agentTemplate },
+    })
+    expect(textCalls).toBe(1)
+    expect(textResult.output).toMatchObject({ type: 'error' })
+
+    setup()
+    let dropCalls = 0
+    const alwaysDrops = mock(async function* () {
+      dropCalls++
+      yield { type: 'reasoning' as const, text: 'thinking' }
+      throw transportDrop()
+    })
+    const dropResult = await loopAgentSteps({
+      ...baseParams,
+      promptAiSdkStream: alwaysDrops,
+      localAgentTemplates: { 'test-agent': agentTemplate },
+    })
+    expect(dropCalls).toBe(2)
+    expect(dropResult.output).toMatchObject({ type: 'error' })
+  })
+
   it('does not retry when a tool call executed before the empty end', async () => {
     setup()
     let llmCalls = 0

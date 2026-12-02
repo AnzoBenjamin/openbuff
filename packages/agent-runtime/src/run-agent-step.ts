@@ -4186,6 +4186,7 @@ export async function loopAgentSteps(
 
       let emptyStreamRetryCount = 0
       let contextOverflowRetried = false
+      let reasoningOnlyTransportReplayed = false
       // Definite-assignment assertion: the only exits from the retry loop
       // below are the try-block's break (after llmStep is assigned) and the
       // guarded throw, so the post-loop destructure always sees an assigned
@@ -4195,9 +4196,14 @@ export async function loopAgentSteps(
       while (true) {
         let stepAttemptError: unknown
         let committed = false
+        let committedBeyondReasoning = false
+        // Restore points for a reasoning-only transport replay (below).
+        const historyBeforeAttempt = [...currentAgentState.messageHistory]
+        const deliveredRecoveryBeforeAttempt = deliveredRecovery
         try {
-          llmStep = await runLlmStep(() => {
+          llmStep = await runLlmStep((reason) => {
             committed = true
+            if (reason !== 'reasoning-output') committedBeyondReasoning = true
           })
           break
         } catch (error) {
@@ -4209,6 +4215,49 @@ export async function loopAgentSteps(
             preparedSteeringIds = []
             invalidateHistoryAggregate()
           }
+        }
+
+        // A connection that drops while only reasoning has streamed (observed:
+        // ECONNRESET mid-stream on a high-reasoning request, which ended the
+        // whole run) left no answer text and dispatched no tool, so the step
+        // can be replayed once from its pre-attempt history. Shown reasoning
+        // is superseded by the replay; the provider_status event says so.
+        if (
+          committed &&
+          !committedBeyondReasoning &&
+          !signal.aborted &&
+          !reasoningOnlyTransportReplayed &&
+          isTransientTransportError(stepAttemptError)
+        ) {
+          reasoningOnlyTransportReplayed = true
+          currentAgentState.messageHistory = historyBeforeAttempt
+          invalidateHistoryAggregate()
+          deliveredRecovery = deliveredRecoveryBeforeAttempt
+          logger.warn(
+            { error: getErrorObject(stepAttemptError, { includeRequestBody: false }), agentId: currentAgentState.agentId },
+            'Provider connection dropped after reasoning only; replaying the step once',
+          )
+          onResponseChunk({
+            type: 'provider_status',
+            status: 'retrying',
+            model: effectiveAgentTemplate.model,
+            attempt: 2,
+            maxAttempts: 2,
+            delayMs: EMPTY_STREAM_RETRY_BACKOFF_MS,
+          })
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              clearTimeout(timer)
+              resolve()
+            }
+            const timer = setTimeout(() => {
+              signal.removeEventListener('abort', onAbort)
+              resolve()
+            }, EMPTY_STREAM_RETRY_BACKOFF_MS)
+            signal.addEventListener('abort', onAbort, { once: true })
+          })
+          signal.throwIfAborted()
+          continue
         }
 
         // Never replay a generation after output or dispatch, including
@@ -4581,7 +4630,10 @@ export async function loopAgentSteps(
     const hasServerMessage = apiErrorDetails.message !== undefined
     const fallbackMessage =
       error instanceof Error ? error.message : getErrorObject(error).message
-    const errorMessage = apiErrorDetails.message ?? fallbackMessage
+    // Wrapper errors such as the AI SDK's "Failed to process successful
+    // response" hide the real failure (e.g. ECONNRESET) in `cause`, which was
+    // only visible in debug logs; carry it into the recorded outcome.
+    const errorMessage = appendErrorCauses(apiErrorDetails.message ?? fallbackMessage, error)
     const statusCode = apiErrorDetails.statusCode
     const typedCode = error && typeof error === 'object' && 'code' in error ? error.code : undefined
     const providerFailure = typedCode === 'provider_stream_aborted' || typedCode === 'provider_finish_error'
@@ -4702,6 +4754,48 @@ const EMPTY_STREAM_RETRY_ATTEMPTS = 1
  * forbidden, so the trial-bound constant is re-owned here rather than shared.
  */
 const EMPTY_STREAM_RETRY_BACKOFF_MS = 1_000
+
+/** `message (cause: CODE: cause message; ...)`, bounded; unchanged when there is no cause. */
+export function appendErrorCauses(message: string, error: unknown): string {
+  const causes: string[] = []
+  let current = error && typeof error === 'object' ? (error as { cause?: unknown }).cause : undefined
+  for (let depth = 0; depth < 3 && current && typeof current === 'object'; depth += 1) {
+    const value = current as { code?: unknown; message?: unknown; cause?: unknown }
+    const text = typeof value.message === 'string' ? value.message : ''
+    const code = typeof value.code === 'string' && !text.startsWith(value.code) ? `${value.code}: ` : ''
+    if (code || text) causes.push(`${code}${text}`.slice(0, 200))
+    current = value.cause
+  }
+  return causes.length > 0 ? `${message} (cause: ${causes.join('; ')})` : message
+}
+
+const TRANSIENT_TRANSPORT_CODES = new Set([
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'UND_ERR_SOCKET',
+  'UND_ERR_BODY_TIMEOUT',
+])
+
+/**
+ * A provider stream that died in transport after the request succeeded: the
+ * AI SDK marks such failures `isRetryable` (e.g. "Failed to process
+ * successful response" with a 200 status and an ECONNRESET cause), or a
+ * connection-level error code appears in the cause chain. Owned here because
+ * agent-runtime must not import the sdk's retry classifier.
+ */
+export function isTransientTransportError(error: unknown): boolean {
+  let current: unknown = error
+  for (let depth = 0; depth < 6 && current && typeof current === 'object'; depth += 1) {
+    const value = current as { isRetryable?: unknown; code?: unknown; cause?: unknown }
+    if (value.isRetryable === true) return true
+    if (typeof value.code === 'string' && TRANSIENT_TRANSPORT_CODES.has(value.code.toUpperCase()))
+      return true
+    current = value.cause
+  }
+  return false
+}
 
 const NEAR_STEP_CAP_WARNING_MESSAGE = [
   'Heads up: this turn is approaching its maximum number of agent steps.',
