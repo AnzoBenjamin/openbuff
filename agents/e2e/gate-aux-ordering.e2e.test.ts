@@ -668,7 +668,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       includeToolCall: false,
     })
     expect((blocked.value as any).input.content).toContain(
-      'did not spawn repair-editor or finalize',
+      'Finalization remains blocked',
     )
     expect(gen.next().done).toBe(true)
     expect((agentState as any).base2ActiveWork).toMatchObject({
@@ -900,7 +900,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       includeToolCall: false,
     })
     expect((blocked.value as any).input.content).toContain(
-      'did not spawn repair-editor or finalize',
+      'Finalization remains blocked',
     )
     expect(gen.next().done).toBe(true)
     expect((agentState as any).base2ActiveWork).toMatchObject({
@@ -1885,7 +1885,7 @@ describe('base2 specialist terminal-failure user bypass e2e', () => {
       includeToolCall: false,
     })
     const content = (blocked.value as any).input.content as string
-    expect(content).toContain('did not spawn repair-editor or finalize')
+    expect(content).toContain('Finalization remains blocked')
     expect(content).toMatch(/BYPASS REVIEWER \S+/)
     expect(gen.next().done).toBe(true)
 
