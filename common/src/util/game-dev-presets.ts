@@ -50,6 +50,10 @@ export interface GameDevJobGuidance {
  * processes. The agent uses these patterns with check_job (wait_for),
  * read_logs (log tail), and kill_job (stop instructions) to manage
  * game engine processes without blocking the turn.
+ *
+ * The patterns are unverified recipes (log paths, readiness strings, stop
+ * signals) written from each engine's documentation; no consumer checks them
+ * against a running engine.
  */
 const ENGINE_JOB_GUIDANCE: Record<SupportedEngineId, GameDevJobGuidance> = {
   unity: {
@@ -154,6 +158,10 @@ const ENGINE_JOB_GUIDANCE: Record<SupportedEngineId, GameDevJobGuidance> = {
  * Task presets per engine. Each engine has build, run, test, and watch
  * presets that generate prompts the agent can act on using the existing
  * run_terminal_command / check_job / kill_job tools.
+ *
+ * These are advisory recipes: nothing in this module launches, observes or
+ * verifies an engine, and a recipe is not evidence that its command works on a
+ * given project until a consumer runs it and records the result.
  *
  * Presets are prompts, NOT direct commands — the agent receives the prompt,
  * inspects the project to find the correct build system and commands, and

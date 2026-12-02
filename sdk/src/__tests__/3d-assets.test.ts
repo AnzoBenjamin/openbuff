@@ -926,6 +926,19 @@ describe('inspect3dAsset', () => {
       ).toBe(true)
       expect(assetMutationValue.assetMutation.preview).toBeDefined()
       expect(assetMutationValue.assetMutation.previewRendered).toBe(true)
+      // Expiry is inspectable: the receipt states how many attempts are kept
+      // and when this artifact becomes reclaimable.
+      expect(assetMutationValue.assetMutation.artifactRetention).toMatchObject({
+        keepLatestAttempts: MUTATION_RETAINED_ATTEMPT_ARTIFACTS,
+        maxAgeMs: MUTATION_ARTIFACT_RETENTION_MS,
+      })
+      expect(
+        Number.isNaN(
+          Date.parse(
+            assetMutationValue.assetMutation.artifactRetention.reclaimedAfter,
+          ),
+        ),
+      ).toBe(false)
 
       const after = valueOf(
         await inspect3dAsset({
@@ -944,4 +957,409 @@ describe('inspect3dAsset', () => {
     },
     180_000,
   )
+})
+
+const HAS_BLENDER = fs.existsSync('/usr/bin/blender')
+
+function makeTriangleGlb(): { glb: Buffer; gltf: string; bin: Buffer } {
+  const bin = Buffer.alloc(36)
+  ;[0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((value, index) =>
+    bin.writeFloatLE(value, index * 4),
+  )
+  const document = (uri?: string) => ({
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0, name: 'Triangle' }],
+    meshes: [{ primitives: [{ attributes: { POSITION: 0 } }] }],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 3,
+        type: 'VEC3',
+        min: [0, 0, 0],
+        max: [1, 1, 0],
+      },
+    ],
+    bufferViews: [{ buffer: 0, byteLength: 36 }],
+    buffers: [{ byteLength: 36, ...(uri ? { uri } : {}) }],
+  })
+  const json = Buffer.from(JSON.stringify(document()), 'utf8')
+  const jsonLength = Math.ceil(json.length / 4) * 4
+  const glb = Buffer.alloc(12 + 8 + jsonLength + 8 + 36, 0x20)
+  glb.write('glTF', 0, 'ascii')
+  glb.writeUInt32LE(2, 4)
+  glb.writeUInt32LE(glb.length, 8)
+  glb.writeUInt32LE(jsonLength, 12)
+  glb.writeUInt32LE(0x4e4f534a, 16)
+  json.copy(glb, 20)
+  glb.writeUInt32LE(36, 20 + jsonLength)
+  glb.writeUInt32LE(0x004e4942, 24 + jsonLength)
+  bin.copy(glb, 28 + jsonLength)
+  return { glb, gltf: JSON.stringify(document('triangle.bin')), bin }
+}
+
+const CUBE_OBJ = [
+  'o Cube',
+  'v -1 -1 -1', 'v 1 -1 -1', 'v 1 1 -1', 'v -1 1 -1',
+  'v -1 -1 1', 'v 1 -1 1', 'v 1 1 1', 'v -1 1 1',
+  'f 1 2 3 4', 'f 5 8 7 6', 'f 1 5 6 2', 'f 2 6 7 3', 'f 3 7 8 4', 'f 5 1 4 8',
+  '',
+].join('\n')
+
+const TRIANGLE_STL = [
+  'solid tri',
+  'facet normal 0 0 1',
+  'outer loop',
+  'vertex 0 0 0',
+  'vertex 1 0 0',
+  'vertex 0 1 0',
+  'endloop',
+  'endfacet',
+  'endsolid tri',
+  '',
+].join('\n')
+
+const TRIANGLE_PLY = [
+  'ply',
+  'format ascii 1.0',
+  'element vertex 3',
+  'property float x',
+  'property float y',
+  'property float z',
+  'element face 1',
+  'property list uchar int vertex_indices',
+  'end_header',
+  '0 0 0',
+  '1 0 0',
+  '0 1 0',
+  '3 0 1 2',
+  '',
+].join('\n')
+
+function pngSize(file: string) {
+  const data = fs.readFileSync(file)
+  return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) }
+}
+
+function previewBody(result: Awaited<ReturnType<typeof render3dPreview>>) {
+  const part = result.find((entry) => entry.type === 'json')
+  if (!part || part.type !== 'json') throw new Error('Expected JSON output')
+  return part.value as Record<string, any>
+}
+
+/** A filesystem that runs `afterWrite` once a file whose name matches is written. */
+function hookedFileSystem(
+  match: RegExp,
+  afterWrite: () => void,
+  extra: Record<string, unknown> = {},
+) {
+  const base = createNodeFileSystem()
+  let fired = false
+  return Object.assign(Object.create(base), extra, {
+    writeFile: async (file: fs.PathLike, ...rest: unknown[]) => {
+      await (base.writeFile as (...args: unknown[]) => Promise<void>)(
+        file,
+        ...rest,
+      )
+      if (!fired && match.test(String(file))) {
+        fired = true
+        afterWrite()
+      }
+    },
+  })
+}
+
+describe.skipIf(!HAS_BLENDER)('render3dPreview render basis (real Blender)', () => {
+  function project(name: string) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `openbuff-3d-${name}-`))
+    roots.push(root)
+    return root
+  }
+
+  const formats: Array<[string, (root: string) => string]> = [
+    ['obj', (root) => (fs.writeFileSync(path.join(root, 'a.obj'), CUBE_OBJ), 'a.obj')],
+    [
+      'glb',
+      (root) => (fs.writeFileSync(path.join(root, 'a.glb'), makeTriangleGlb().glb), 'a.glb'),
+    ],
+    [
+      'gltf',
+      (root) => {
+        const { gltf, bin } = makeTriangleGlb()
+        fs.writeFileSync(path.join(root, 'a.gltf'), gltf)
+        fs.writeFileSync(path.join(root, 'triangle.bin'), bin)
+        return 'a.gltf'
+      },
+    ],
+    ['stl', (root) => (fs.writeFileSync(path.join(root, 'a.stl'), TRIANGLE_STL), 'a.stl')],
+    ['ply', (root) => (fs.writeFileSync(path.join(root, 'a.ply'), TRIANGLE_PLY), 'a.ply')],
+  ]
+
+  for (const [format, seed] of formats) {
+    test(`renders an imported .${format} asset with decoded PNG dimensions`, async () => {
+      const root = project(format)
+      const relative = seed(root)
+      const sourceHash = hashFileContent(
+        fs.readFileSync(path.join(root, relative)),
+      ).replace(/^sha256:/, '')
+      const result = await render3dPreview({
+        path: relative,
+        views: ['perspective'],
+        mode: 'clay',
+        width: 96,
+        height: 64,
+        cwd: root,
+        fs: createNodeFileSystem(),
+        execution: capturedBlenderExecution(root),
+      })
+      const body = previewBody(result)
+      expect(body.error).toBeUndefined()
+      expect(result.some((part) => part.type === 'media')).toBe(true)
+      expect(body.receipts).toHaveLength(1)
+      const receipt = body.receipts[0]
+      expect(receipt.sourceHash).toBe(sourceHash)
+      // The receipt carries what Blender wrote, which is not necessarily what
+      // was requested: read it back from the file independently.
+      const written = pngSize(path.join(root, receipt.path))
+      expect(receipt.dimensions).toEqual(written)
+      expect(written).toEqual({ width: 96, height: 64 })
+    }, 120_000)
+  }
+
+  // Fixtures for the remaining advertised formats are produced by this
+  // Blender's own exporters, so each cell proves the matching importer branch.
+  const exported: Array<[string, string]> = [
+    ['fbx', "bpy.ops.export_scene.fbx(filepath=OUT)"],
+    ['usda', "bpy.ops.wm.usd_export(filepath=OUT)"],
+  ]
+  for (const [format, exportCall] of exported) {
+    test(`inspects and renders an exported .${format} asset`, async () => {
+      const root = project(`export-${format}`)
+      const target = path.join(root, `a.${format}`)
+      const created = spawnSync(
+        'blender',
+        [
+          '--background',
+          '--python-expr',
+          `import bpy\nOUT=${JSON.stringify(target)}\nbpy.ops.mesh.primitive_cube_add()\n${exportCall}`,
+        ],
+        { encoding: 'utf8', timeout: 60_000 },
+      )
+      expect(created.status).toBe(0)
+      expect(fs.existsSync(target)).toBe(true)
+      const inspected = valueOf(
+        await inspect3dAsset({
+          path: `a.${format}`,
+          cwd: root,
+          fs: createNodeFileSystem(),
+          execution: capturedBlenderExecution(root),
+        }),
+      )
+      expect(inspected.error).toBeUndefined()
+      expect(inspected.summary.objects.length).toBeGreaterThan(0)
+      const result = await render3dPreview({
+        path: `a.${format}`,
+        views: ['perspective'],
+        mode: 'clay',
+        width: 64,
+        height: 64,
+        cwd: root,
+        fs: createNodeFileSystem(),
+        execution: capturedBlenderExecution(root),
+      })
+      const body = previewBody(result)
+      expect(body.error).toBeUndefined()
+      expect(body.receipts[0].dimensions).toEqual({ width: 64, height: 64 })
+      expect(body.receipts[0].sourceHash).toBe(inspected.sourceHash)
+    }, 180_000)
+  }
+
+  // Blender 5.x ships no COLLADA or 3DS importer. A format Blender cannot
+  // import must be reported before the preview creates any artifact.
+  for (const [format, operator] of [
+    ['dae', 'wm.collada_import'],
+    ['3ds', 'import_scene.autodesk_3ds'],
+  ] as const) {
+    const [moduleName, operatorName] = operator.split('.')
+    const probed = spawnSync(
+      'blender',
+      [
+        '--background',
+        '--factory-startup',
+        '--python-expr',
+        `import bpy\ntry:\n    bpy.ops.${moduleName}.${operatorName}.get_rna_type()\n    print('IMPORTER_PRESENT')\nexcept Exception:\n    print('IMPORTER_ABSENT')`,
+      ],
+      { encoding: 'utf8', timeout: 60_000 },
+    )
+    const absent = (probed.stdout ?? '').includes('IMPORTER_ABSENT')
+    test.skipIf(!absent)(
+      `reports a missing .${format} importer before any artifact exists`,
+      async () => {
+        const root = project(`missing-${format}`)
+        fs.writeFileSync(path.join(root, `a.${format}`), 'not a real asset')
+        const result = await render3dPreview({
+          path: `a.${format}`,
+          views: ['perspective'],
+          mode: 'clay',
+          width: 64,
+          height: 64,
+          cwd: root,
+          fs: createNodeFileSystem(),
+          execution: capturedBlenderExecution(root),
+        })
+        const body = previewBody(result)
+        expect(body.error).toContain(`importer unavailable for .${format}`)
+        expect(body.receipts).toBeUndefined()
+        expect(fs.existsSync(path.join(root, '.openbuff'))).toBe(false)
+      },
+      120_000,
+    )
+  }
+
+  test('renders the staged bytes when the source is replaced after hashing (GLB)', async () => {
+    const root = project('staged-replace')
+    const original = makeTriangleGlb().glb
+    fs.writeFileSync(path.join(root, 'a.glb'), original)
+    const originalHash = hashFileContent(original).replace(/^sha256:/, '')
+    // The editor replaces the live file as soon as the verified copy exists
+    // and before Blender is launched.
+    const fileSystem = hookedFileSystem(/source-[0-9a-f]{12}\.glb$/, () =>
+      fs.writeFileSync(path.join(root, 'a.glb'), Buffer.from('replaced by an editor')),
+    )
+    const result = await render3dPreview({
+      path: 'a.glb',
+      views: ['perspective'],
+      mode: 'clay',
+      width: 64,
+      height: 64,
+      cwd: root,
+      fs: fileSystem,
+      execution: capturedBlenderExecution(root),
+    })
+    const body = previewBody(result)
+    expect(body.error).toBeUndefined()
+    expect(body.receipts[0].sourceHash).toBe(originalHash)
+    // The live file really did change, and the render still came from the
+    // verified bytes: the staged copy hashes to the receipt's basis.
+    expect(fs.readFileSync(path.join(root, 'a.glb')).toString()).toBe(
+      'replaced by an editor',
+    )
+    const stagedDir = path.dirname(path.join(root, body.receipts[0].path))
+    const staged = fs
+      .readdirSync(stagedDir)
+      .filter((entry) => /^source-.*\.glb$/.test(entry))
+    expect(staged).toHaveLength(1)
+    expect(
+      hashFileContent(fs.readFileSync(path.join(stagedDir, staged[0]!))),
+    ).toBe(`sha256:${originalHash}`)
+  }, 120_000)
+
+  test('reports a stale basis, with no receipt or media, when an in-place source is replaced (OBJ)', async () => {
+    const root = project('inplace-replace')
+    fs.writeFileSync(path.join(root, 'a.obj'), CUBE_OBJ)
+    const fileSystem = hookedFileSystem(/render-preview\.py$/, () =>
+      fs.writeFileSync(path.join(root, 'a.obj'), 'o Other\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n'),
+    )
+    const result = await render3dPreview({
+      path: 'a.obj',
+      views: ['perspective'],
+      mode: 'clay',
+      width: 64,
+      height: 64,
+      cwd: root,
+      fs: fileSystem,
+      execution: capturedBlenderExecution(root),
+    })
+    const body = previewBody(result)
+    expect(body.receipts).toBeUndefined()
+    expect(body.error).toContain('changed while Blender was reading it')
+    expect(result.some((part) => part.type === 'media')).toBe(false)
+  }, 120_000)
+
+  test('refuses a preview whose expected basis no longer matches, before any effect', async () => {
+    const root = project('expected-basis')
+    fs.writeFileSync(path.join(root, 'a.obj'), CUBE_OBJ)
+    const result = await render3dPreview({
+      path: 'a.obj',
+      views: ['perspective'],
+      mode: 'clay',
+      width: 64,
+      height: 64,
+      expectedSourceHash: '0'.repeat(64),
+      cwd: root,
+      fs: createNodeFileSystem(),
+      execution: capturedBlenderExecution(root),
+    })
+    expect(previewBody(result).error).toContain('Stale preview basis')
+    expect(fs.existsSync(path.join(root, '.openbuff'))).toBe(false)
+  }, 60_000)
+
+  test('a commit followed by a failed preview keeps the applied edit and reports previewRendered:false', async () => {
+    const root = project('commit-preview-fail')
+    const blendPath = path.join(root, 'scene.blend')
+    const created = spawnSync(
+      'blender',
+      [
+        '--background',
+        '--python-expr',
+        `import bpy; bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name='Cube'; bpy.ops.wm.save_as_mainfile(filepath=${JSON.stringify(blendPath)})`,
+      ],
+      { encoding: 'utf8', timeout: 60_000 },
+    )
+    expect(created.status).toBe(0)
+    const sourceHash = hashFileContent(fs.readFileSync(blendPath)).replace(
+      /^sha256:/,
+      '',
+    )
+    const base = createNodeFileSystem()
+    let committedBytes: Buffer | undefined
+    const fileSystem = Object.assign(Object.create(base), {
+      mutationAuthority: 'cooperative_cas' as const,
+      conditionalCommit: async (
+        filePath: fs.PathLike,
+        data: string | NodeJS.ArrayBufferView,
+        options: { expectedHash: string | null },
+      ) => {
+        const before = Buffer.from(await fs.promises.readFile(filePath))
+        if (hashFileContent(before) !== options.expectedHash) {
+          return { applied: false as const, actualHash: hashFileContent(before) }
+        }
+        await fs.promises.writeFile(filePath, data)
+        committedBytes = Buffer.from(await fs.promises.readFile(filePath))
+        // An editor saves over the file between the commit and the preview.
+        fs.appendFileSync(filePath, Buffer.from('editor save'))
+        return { applied: true as const }
+      },
+    })
+    const result = await edit3dAsset({
+      path: 'scene.blend',
+      sourceHash,
+      operations: [{ type: 'rename_object', object: 'Cube', new_name: 'Renamed' }],
+      cwd: root,
+      fs: fileSystem,
+      operationId: 'preview-fails',
+      execution: capturedBlenderExecution(root),
+    })
+    expect(result[0]).toMatchObject({
+      type: 'json',
+      value: { outcome: 'applied' },
+    })
+    const mutation = (result[1] as { value: Record<string, any> }).value
+      .assetMutation
+    expect(mutation.previewRendered).toBe(false)
+    expect(mutation.preview.error).toContain('Stale preview basis')
+    expect(result.some((part) => part.type === 'media')).toBe(false)
+    // The applied artifact survives and is the committed result.
+    const artifact = path.join(root, mutation.artifactPath)
+    expect(fs.existsSync(artifact)).toBe(true)
+    expect(hashFileContent(fs.readFileSync(artifact))).toBe(
+      `sha256:${mutation.resultHash}`,
+    )
+    expect(hashFileContent(committedBytes!)).toBe(`sha256:${mutation.resultHash}`)
+    expect(mutation.artifactRetention.keepLatestAttempts).toBe(
+      MUTATION_RETAINED_ATTEMPT_ARTIFACTS,
+    )
+  }, 180_000)
 })

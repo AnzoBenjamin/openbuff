@@ -7,7 +7,11 @@ import { get3dAssetFormat } from '@codebuff/common/util/file'
 import { executionRefusal, ExecutionRefusalError, isExecutionRefusalError } from '../services/execution-launch'
 import { resolveFilePathForFileSystemOperation } from './path-utils'
 import { readImages } from './read-image'
-import { prune3dMutationArtifacts } from './3d-artifact-retention'
+import {
+  MUTATION_ARTIFACT_RETENTION_MS,
+  MUTATION_RETAINED_ATTEMPT_ARTIFACTS,
+  prune3dMutationArtifacts,
+} from './3d-artifact-retention'
 export {
   MUTATION_RETAINED_ATTEMPT_ARTIFACTS,
   MUTATION_ARTIFACT_PRUNE_MAX_STATS,
@@ -153,36 +157,56 @@ result = {
 print("${BLENDER_JSON_MARKER}" + json.dumps(result, separators=(',', ':')))
 `
 
-const BLENDER_IMPORT_SCRIPT = String.raw`
-import bpy, os
+// bpy.ops attribute access is lazy, so hasattr() is True for operators that do
+// not exist; get_rna_type() raises KeyError for the missing ones.
+const BLENDER_IMPORTER_RESOLVER = String.raw`
+import bpy
+
+_IMPORTERS = {
+    'fbx': [('wm', 'fbx_import'), ('import_scene', 'fbx')],
+    'dae': [('wm', 'collada_import')],
+    'stl': [('wm', 'stl_import'), ('import_mesh', 'stl')],
+    'ply': [('wm', 'ply_import'), ('import_mesh', 'ply')],
+    'usd': [('wm', 'usd_import')],
+    'usda': [('wm', 'usd_import')],
+    'usdc': [('wm', 'usd_import')],
+    'usdz': [('wm', 'usd_import')],
+    'obj': [('wm', 'obj_import'), ('import_scene', 'obj')],
+    'gltf': [('import_scene', 'gltf')],
+    'glb': [('import_scene', 'gltf')],
+    '3ds': [('import_scene', 'autodesk_3ds'), ('import_scene', 'max3ds')],
+}
+
+def resolve_importer(source_format):
+    for module_name, operator_name in _IMPORTERS.get(source_format, []):
+        try:
+            operator = getattr(getattr(bpy.ops, module_name), operator_name)
+            operator.get_rna_type()
+            return operator
+        except Exception:
+            continue
+    return None
+`
+
+const BLENDER_IMPORT_SCRIPT =
+  BLENDER_IMPORTER_RESOLVER +
+  String.raw`
+import os
 
 source_path = os.environ['OPENBUFF_3D_SOURCE_PATH']
 source_format = os.environ['OPENBUFF_3D_SOURCE_FORMAT']
 bpy.ops.wm.read_factory_settings(use_empty=True)
-if source_format == 'fbx':
-    if hasattr(bpy.ops.wm, 'fbx_import'):
-        bpy.ops.wm.fbx_import(filepath=source_path)
-    else:
-        bpy.ops.import_scene.fbx(filepath=source_path)
-elif source_format == 'dae':
-    if hasattr(bpy.ops.wm, 'collada_import'):
-        bpy.ops.wm.collada_import(filepath=source_path)
-    else:
-        bpy.ops.wm.collada_import(filepath=source_path)
-elif source_format == 'stl':
-    if hasattr(bpy.ops.wm, 'stl_import'):
-        bpy.ops.wm.stl_import(filepath=source_path)
-    else:
-        bpy.ops.import_mesh.stl(filepath=source_path)
-elif source_format == 'ply':
-    if hasattr(bpy.ops.wm, 'ply_import'):
-        bpy.ops.wm.ply_import(filepath=source_path)
-    else:
-        bpy.ops.import_mesh.ply(filepath=source_path)
-elif source_format in ('usd', 'usda', 'usdc', 'usdz'):
-    bpy.ops.wm.usd_import(filepath=source_path)
-else:
-    raise ValueError('Blender importer unavailable for .' + source_format)
+_importer = resolve_importer(source_format)
+if _importer is None:
+    raise ValueError('Blender importer unavailable for .' + source_format + ': this Blender build (' + bpy.app.version_string + ') has no importer for it')
+_importer(filepath=source_path)
+`
+
+const BLENDER_IMPORTER_PROBE_SCRIPT =
+  BLENDER_IMPORTER_RESOLVER +
+  String.raw`
+import json, os
+print("${BLENDER_JSON_MARKER}" + json.dumps({'available': resolve_importer(os.environ['OPENBUFF_3D_SOURCE_FORMAT']) is not None, 'version': bpy.app.version_string}, separators=(',', ':')))
 `
 
 const BLENDER_IMPORT_AND_INSPECT_SCRIPT =
@@ -204,6 +228,9 @@ scene.render.resolution_x = int(width)
 scene.render.resolution_y = int(height)
 scene.render.resolution_percentage = 100
 scene.render.film_transparent = False
+if scene.world is None:
+    # Imported scenes start from an empty factory file, which has no world.
+    scene.world = bpy.data.worlds.new('OpenbuffPreviewWorld')
 scene.world.color = (0.055, 0.055, 0.055)
 
 mesh_objects = [obj for obj in scene.objects if obj.type == 'MESH']
@@ -349,6 +376,50 @@ function blenderExecution(
     ...context,
     execution: derived.value,
     signal: derived.value.signal ?? context.signal,
+  }
+}
+
+const importerAvailability = new Map<string, Promise<{ available: boolean; version?: string }>>()
+
+/** Ask Blender whether it can import `format`, before any artifact is created. */
+async function assertBlenderImporterAvailable(params: {
+  format: string
+  cwd: string
+  signal?: AbortSignal
+  execution?: ExecutionAdapterContext
+}): Promise<void> {
+  let probe = importerAvailability.get(params.format)
+  if (!probe) {
+    probe = (async () => {
+      const blender = await runBlender(
+        ['--background', '--factory-startup', '--python-expr', BLENDER_IMPORTER_PROBE_SCRIPT],
+        BLENDER_TIMEOUT_MS,
+        { OPENBUFF_3D_SOURCE_FORMAT: params.format },
+        params.signal,
+        params.execution,
+        'blender.preview',
+        params.cwd,
+      )
+      if (!blender.ok) {
+        throw blender.executionRefusal
+          ? new ExecutionRefusalError(blender.executionRefusal)
+          : new Error(blender.error)
+      }
+      const markerIndex = blender.stdout.lastIndexOf(BLENDER_JSON_MARKER)
+      if (markerIndex < 0) throw new Error('Blender did not report importer availability.')
+      return JSON.parse(
+        blender.stdout.slice(markerIndex + BLENDER_JSON_MARKER.length).split(/\r?\n/, 1)[0],
+      ) as { available: boolean; version?: string }
+    })()
+    importerAvailability.set(params.format, probe)
+    // A refused or cancelled probe says nothing about the build: do not cache it.
+    probe.catch(() => importerAvailability.delete(params.format))
+  }
+  const result = await probe
+  if (!result.available) {
+    throw new Error(
+      `Blender importer unavailable for .${params.format}: this Blender build${result.version ? ` (${result.version})` : ''} has no importer for it. No artifact was created.`,
+    )
   }
 }
 
@@ -722,6 +793,74 @@ async function readContainedAsset(params: {
   return { resolved, format, stats, data, sourceHash: sha256(data) }
 }
 
+/**
+ * Formats whose bytes fully describe the asset, so the verified bytes can be
+ * copied into a private artifact directory and Blender can be pointed at the
+ * copy. Every other format (blend, gltf, obj, dae, fbx, usd/usda/usdc, 3ds)
+ * may reference sibling files (textures, .bin, .mtl, linked libraries) by a
+ * path relative to the source, so a lone copy would not be the same asset;
+ * those are opened in place and the source is re-hashed after Blender exits.
+ */
+const SELF_CONTAINED_STAGED_FORMATS = new Set(['glb', 'stl', 'ply', 'usdz'])
+
+type ContainedAsset = Awaited<ReturnType<typeof readContainedAsset>>
+
+/**
+ * Give Blender a source that provably has the hashed bytes, or tell the caller
+ * the source must be re-verified after the run.
+ */
+async function stageBlenderSource(params: {
+  asset: ContainedAsset
+  directory: string
+  fs: CodebuffFileSystem
+}): Promise<{ path: string; staged: boolean }> {
+  if (!SELF_CONTAINED_STAGED_FORMATS.has(params.asset.format)) {
+    return { path: params.asset.resolved.operationPath, staged: false }
+  }
+  const stagedPath = path.join(
+    params.directory,
+    `source-${params.asset.sourceHash.slice(0, 12)}.${params.asset.format}`,
+  )
+  await params.fs.writeFile(stagedPath, params.asset.data, { flag: 'wx' })
+  return { path: stagedPath, staged: true }
+}
+
+/**
+ * An in-place source can be replaced between the hash and Blender opening it.
+ * Re-reading it after the run turns that race into a reported stale basis
+ * instead of a receipt that names bytes Blender never saw.
+ */
+async function assertSourceUnchanged(params: {
+  asset: ContainedAsset
+  fs: CodebuffFileSystem
+}): Promise<void> {
+  const current = sha256(
+    Buffer.from(await params.fs.readFile(params.asset.resolved.operationPath)),
+  )
+  if (current !== params.asset.sourceHash) {
+    throw new Error(
+      `The source ${params.asset.resolved.relativePath} changed while Blender was reading it (basis sha256:${params.asset.sourceHash}, now sha256:${current}). The output was discarded; re-inspect the asset and retry.`,
+    )
+  }
+}
+
+/** Read the dimensions Blender actually wrote from the PNG header. */
+function readPngDimensions(
+  image: Buffer,
+): { width: number; height: number } | undefined {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  if (
+    image.length < 24 ||
+    !image.subarray(0, 8).equals(signature) ||
+    image.subarray(12, 16).toString('latin1') !== 'IHDR'
+  ) {
+    return undefined
+  }
+  const width = image.readUInt32BE(16)
+  const height = image.readUInt32BE(20)
+  return width > 0 && height > 0 ? { width, height } : undefined
+}
+
 export async function inspect3dAsset(params: {
   path: string
   cwd: string
@@ -789,6 +928,7 @@ export async function inspect3dAsset(params: {
         params.cwd,
       )
       if (!blender.ok) throw blender.executionRefusal ? new ExecutionRefusalError(blender.executionRefusal) : new Error(blender.error)
+      await assertSourceUnchanged({ asset, fs: params.fs })
       const markerIndex = blender.stdout.lastIndexOf(BLENDER_JSON_MARKER)
       if (markerIndex < 0)
         throw new Error('Blender did not return a scene summary.')
@@ -810,6 +950,7 @@ export async function inspect3dAsset(params: {
         params.cwd,
       )
       if (!blender.ok) throw blender.executionRefusal ? new ExecutionRefusalError(blender.executionRefusal) : new Error(blender.error)
+      await assertSourceUnchanged({ asset, fs: params.fs })
       const markerIndex = blender.stdout.lastIndexOf(BLENDER_JSON_MARKER)
       if (markerIndex < 0)
         throw new Error('Blender did not return a scene summary.')
@@ -901,6 +1042,12 @@ export async function render3dPreview(params: {
   mode: 'material' | 'clay' | 'wireframe'
   width: number
   height: number
+  /**
+   * When set, the source on disk must hash to this value or the preview is
+   * refused: the caller is asking for a render of specific bytes (for example
+   * the bytes it just committed), not of whatever is at the path now.
+   */
+  expectedSourceHash?: string
   cwd: string
   fs: CodebuffFileSystem
   signal?: AbortSignal
@@ -919,6 +1066,22 @@ export async function render3dPreview(params: {
       fs: params.fs,
       fileFilter: params.fileFilter,
     })
+    if (
+      params.expectedSourceHash !== undefined &&
+      asset.sourceHash !== params.expectedSourceHash
+    ) {
+      throw new Error(
+        `Stale preview basis: ${asset.resolved.relativePath} is sha256:${asset.sourceHash} but the preview was requested for sha256:${params.expectedSourceHash}. No render was started.`,
+      )
+    }
+    if (asset.format !== 'blend') {
+      await assertBlenderImporterAvailable({
+        format: asset.format,
+        cwd: params.cwd,
+        signal: params.signal,
+        execution,
+      })
+    }
     const runId = `${asset.sourceHash.slice(0, 12)}-${randomUUID().slice(0, 8)}`
     const relativeOutputDir = path.posix.join(
       '.openbuff',
@@ -928,6 +1091,11 @@ export async function render3dPreview(params: {
     )
     const outputDir = path.join(params.cwd, ...relativeOutputDir.split('/'))
     await params.fs.mkdir(outputDir, { recursive: true })
+    const source = await stageBlenderSource({
+      asset,
+      directory: outputDir,
+      fs: params.fs,
+    })
     const previewScriptPath = path.join(outputDir, 'render-preview.py')
     await params.fs.writeFile(
       previewScriptPath,
@@ -940,7 +1108,7 @@ export async function render3dPreview(params: {
       asset.format === 'blend'
         ? [
             '--background',
-            asset.resolved.operationPath,
+            source.path,
             '--python',
             previewScriptPath,
           ]
@@ -952,7 +1120,7 @@ export async function render3dPreview(params: {
         OPENBUFF_3D_MODE: params.mode,
         OPENBUFF_3D_WIDTH: String(params.width),
         OPENBUFF_3D_HEIGHT: String(params.height),
-        OPENBUFF_3D_SOURCE_PATH: asset.resolved.operationPath,
+        OPENBUFF_3D_SOURCE_PATH: source.path,
         OPENBUFF_3D_SOURCE_FORMAT: asset.format,
       },
       params.signal,
@@ -961,6 +1129,10 @@ export async function render3dPreview(params: {
       params.cwd,
     )
     if (!blender.ok) throw blender.executionRefusal ? new ExecutionRefusalError(blender.executionRefusal) : new Error(blender.error)
+    // A staged copy cannot drift; an in-place source is re-verified so a
+    // replacement between the hash and Blender's open is reported, not hidden
+    // behind a receipt that names bytes Blender never rendered.
+    if (!source.staged) await assertSourceUnchanged({ asset, fs: params.fs })
 
     const createdAt = new Date().toISOString()
     const receipts: AssetReceipt[] = []
@@ -979,6 +1151,17 @@ export async function render3dPreview(params: {
           `Blender completed without producing ${relativePath}. Output: ${blender.stdout.slice(-2_000)}`,
         )
       }
+      const decoded = readPngDimensions(image)
+      if (!decoded) {
+        throw new Error(
+          `Blender wrote ${relativePath} but it is not a readable PNG (${image.length} bytes).`,
+        )
+      }
+      if (decoded.width !== params.width || decoded.height !== params.height) {
+        throw new Error(
+          `Blender rendered ${relativePath} at ${decoded.width}x${decoded.height}, not the requested ${params.width}x${params.height}.`,
+        )
+      }
       imagePaths.push(relativePath)
       receipts.push({
         path: relativePath,
@@ -986,7 +1169,7 @@ export async function render3dPreview(params: {
         sourceHash: asset.sourceHash,
         artifactHash: sha256(image),
         mediaType: 'image/png',
-        dimensions: { width: params.width, height: params.height },
+        dimensions: decoded,
         producer: 'blender',
         createdAt,
         view,
@@ -1444,6 +1627,7 @@ export async function edit3dAsset(params: {
         mode: 'clay',
         width: 512,
         height: 512,
+        expectedSourceHash: editedHash,
         cwd: params.cwd,
         fs: params.fs,
         signal: params.signal,
@@ -1453,6 +1637,17 @@ export async function edit3dAsset(params: {
       const previewJsonPart = preview.find((part) => part.type === 'json')
       const previewBody =
         previewJsonPart?.type === 'json' ? previewJsonPart.value : undefined
+      const previewMedia = preview.filter((part) => part.type === 'media')
+      // `render3dPreview` reports failure and cancellation as an `{ error }`
+      // json part, so the part's mere presence says nothing about success: a
+      // preview was rendered only when it carries receipts AND media.
+      const previewRendered =
+        previewBody !== undefined &&
+        !('error' in previewBody) &&
+        'receipts' in previewBody &&
+        Array.isArray(previewBody.receipts) &&
+        previewBody.receipts.length > 0 &&
+        previewMedia.length > 0
       // The committed edit and its `artifactPath` are retained from here on, so
       // the receipt must always SELF-DESCRIBE the preview: when
       // `render3dPreview` fails or is cancelled it returns an `{ error }` json
@@ -1516,11 +1711,18 @@ export async function edit3dAsset(params: {
               operations: changedOperations,
               validation: 'reopened_and_inspected',
               preview: previewSummary,
-              previewRendered: previewJsonPart !== undefined,
+              previewRendered,
+              artifactRetention: {
+                keepLatestAttempts: MUTATION_RETAINED_ATTEMPT_ARTIFACTS,
+                maxAgeMs: MUTATION_ARTIFACT_RETENTION_MS,
+                reclaimedAfter: new Date(
+                  Date.now() + MUTATION_ARTIFACT_RETENTION_MS,
+                ).toISOString(),
+              },
             },
           },
         },
-        ...preview.filter((part) => part.type === 'media'),
+        ...previewMedia,
       ]
     } finally {
       // Structural release: every non-`applied` exit above — structured

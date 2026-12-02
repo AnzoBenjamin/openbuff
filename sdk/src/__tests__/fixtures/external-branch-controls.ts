@@ -109,6 +109,14 @@ export function controlFixture(targetBranch: string, control: Control, laterBran
 export type BranchFixture = ReturnType<typeof controlFixture>
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4e0AAAAASUVORK5CYII=', 'base64')
+
+/** The synthetic Blender "renders" the requested size; the SDK now decodes it. */
+function pngAtRequestedSize(env: NodeJS.ProcessEnv | undefined): Buffer {
+  const png = Buffer.from(PNG)
+  png.writeUInt32BE(Number(env?.OPENBUFF_3D_WIDTH ?? 1), 16)
+  png.writeUInt32BE(Number(env?.OPENBUFF_3D_HEIGHT ?? 1), 20)
+  return png
+}
 function nodeChild() {
   const child = new EventEmitter() as ChildProcess
   Object.assign(child, { pid: 31919, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), stdio: [], exitCode: null, signalCode: null,
@@ -125,7 +133,7 @@ export async function runBlenderBranch(f: BranchFixture, branch: typeof BLENDER_
       child.emit('spawn')
       if (options?.env?.OPENBUFF_3D_OUTPUT_DIR) {
         for (const view of String(options.env.OPENBUFF_3D_VIEWS).split(','))
-          writeFileSync(path.join(options.env.OPENBUFF_3D_OUTPUT_DIR, `${view}-${options.env.OPENBUFF_3D_MODE}.png`), PNG)
+          writeFileSync(path.join(options.env.OPENBUFF_3D_OUTPUT_DIR, `${view}-${options.env.OPENBUFF_3D_MODE}.png`), pngAtRequestedSize(options.env))
       }
       child.stdout?.emit('data', Buffer.from('OPENBUFF_3D_JSON:{"changed":[],"objects":[]}\n'))
       if (branch === 'blender.validate' && actualBranch === 'blender.edit') f.afterEarlierBoundary()

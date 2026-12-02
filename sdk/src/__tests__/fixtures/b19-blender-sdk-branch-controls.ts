@@ -112,6 +112,14 @@ const PNG = Buffer.from(
   'base64',
 )
 
+/** The synthetic Blender "renders" the requested size; the SDK now decodes it. */
+function pngAtRequestedSize(env: NodeJS.ProcessEnv | undefined): Buffer {
+  const png = Buffer.from(PNG)
+  png.writeUInt32BE(Number(env?.OPENBUFF_3D_WIDTH ?? 1), 16)
+  png.writeUInt32BE(Number(env?.OPENBUFF_3D_HEIGHT ?? 1), 20)
+  return png
+}
+
 /** Real serialized public SDK strategy and callbacks; only Blender children are synthetic. */
 export async function runSdkBlenderControl(
   branch: SdkBlenderBranch,
@@ -263,7 +271,7 @@ export async function runSdkBlenderControl(
               options.env.OPENBUFF_3D_OUTPUT_DIR,
               `${view}-${options.env.OPENBUFF_3D_MODE}.png`,
             ),
-            PNG,
+            pngAtRequestedSize(options.env),
           )
       }
       child.stdout?.emit(
