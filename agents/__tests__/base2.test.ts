@@ -342,12 +342,17 @@ function repairSpawnReport(params: {
   }
 }
 
-function completedRepairReceipt(findingIds: string[], files: string[]) {
+function completedRepairReceipt(
+  findingIds: string[],
+  files: string[],
+  requestedValidation: string[] = [],
+) {
   return repairSpawnReport({
     receiptId: 'repair-receipt',
     status: 'completed',
     changedFiles: files.map((path) => ({ path, mutationReceiptId: `fixture-mutation:${path}` })),
     findingsAddressed: findingIds,
+    requestedValidation,
     value: {
       status: 'completed',
       changedFiles: files.map((path) => ({ path })),
@@ -369,6 +374,50 @@ function progressOnlyRepairReceipt(files: string[]) {
       findingsAddressed: [],
     },
   })
+}
+
+function repairAttemptFixture(
+  reviewer: string,
+  round: number,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    sessionId: `${reviewer}-session-${round}`,
+    reviewer,
+    agentType: 'repair-editor',
+    round,
+    status: 'completed',
+    findingIds: [`finding-${round}`],
+    findingCount: 1,
+    changedFiles: [`src/${reviewer}-${round}.ts`],
+    changedFileCount: 1,
+    requestedValidation: [],
+    requestedValidationCount: 0,
+    recordedAt: '2025-01-01T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+function lookGoodReceiptFixture(
+  reviewer: string,
+  gateId: string,
+  reviewedFiles: string[],
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    gateId,
+    reviewer,
+    verdict: 'LOOKS_GOOD',
+    snapshotFingerprint: gateId.slice(reviewer.length + 1),
+    reviewedFiles,
+    reviewedFileCount: reviewedFiles.length,
+    coverage: 'covered',
+    dimensions: { correctness: 'pass' },
+    findings: [],
+    requirementCoverage: [],
+    recordedAt: '2025-01-01T00:00:00.000Z',
+    ...overrides,
+  }
 }
 
 function buildDurablePassAgentState(tmpFile: string, fingerprint: string) {
@@ -463,6 +512,107 @@ function loadInlineCondoneHelpers(): InlineCondoneHelpers {
 
   return buildHelpers()
 }
+
+type InlineRepairAttemptRecorder = (options: {
+  reviewer: string
+  agentType: 'repair-editor' | 'test-writer'
+  sessionId: string
+  receipt: any
+  confirmedChangedFiles: string[]
+  round?: number
+}) => void
+
+// Exercise the actual inline retention implementation with controlled durable
+// state; a full multi-family repair lifecycle would make the eviction boundary
+// unnecessarily expensive and brittle to reach.
+function loadInlineRepairAttemptRecorder(
+  activeWorkState: Record<string, any>,
+): InlineRepairAttemptRecorder {
+  const base2Source = readFileSync(
+    new URL('../base2/base2.ts', import.meta.url),
+    'utf8',
+  )
+  const transpiler = new Bun.Transpiler({ loader: 'ts', target: 'bun' })
+  const helperJs = transpiler.transformSync(
+    extractInlineFunctionSource(base2Source, 'recordReviewerRepairAttempt'),
+  )
+  const buildHelper = new Function(
+    'activeWorkState',
+    'reviewerFamilyFromFinding',
+    'normalizeGateFileList',
+    'markActiveWorkStateChanged',
+    `"use strict";\n${helperJs}\nreturn recordReviewerRepairAttempt`,
+  ) as (
+    state: Record<string, any>,
+    family: (finding: any) => string,
+    normalize: (files: string[]) => string[],
+    mark: () => void,
+  ) => InlineRepairAttemptRecorder
+  return buildHelper(
+    activeWorkState,
+    (finding) => finding.reviewer ?? 'code-reviewer',
+    (files) => files,
+    () => undefined,
+  )
+}
+
+describe('base2 inline repair-attempt retention', () => {
+  test('preserves the newest attempt for every active family across global eviction', () => {
+    const newerFamilies = [
+      'reliability-reviewer',
+      'compatibility-reviewer',
+      'performance-specialist',
+    ]
+    const activeWorkState: Record<string, any> = {
+      openReviewerFindings: [
+        { id: 'code-open', reviewer: 'code-reviewer', status: 'open' },
+        {
+          id: 'security-open',
+          reviewer: 'security-reviewer',
+          status: 'open',
+        },
+      ],
+      owedReviewerRevalidations: ['code-reviewer', 'security-reviewer'],
+      repairAttempts: [
+        repairAttemptFixture('security-reviewer', 0, {
+          sessionId: 'security-latest',
+        }),
+        ...newerFamilies.flatMap((reviewer) =>
+          Array.from({ length: 8 }, (_unused, index) =>
+            repairAttemptFixture(reviewer, index),
+          ),
+        ),
+      ],
+    }
+    const record = loadInlineRepairAttemptRecorder(activeWorkState)
+    record({
+      reviewer: 'code-reviewer',
+      agentType: 'repair-editor',
+      sessionId: 'current-code',
+      receipt: {
+        status: 'completed',
+        findingsAddressed: ['code-open'],
+        requestedValidation: [],
+      },
+      confirmedChangedFiles: ['src/current.ts'],
+      round: 1,
+    })
+
+    const attempts = activeWorkState.repairAttempts
+    expect(attempts).toHaveLength(24)
+    expect(attempts.at(-1).sessionId).toBe('current-code')
+    expect(
+      attempts.some((attempt: any) => attempt.sessionId === 'security-latest'),
+    ).toBe(true)
+    // Two slots are reserved for active security + the newly recorded code
+    // attempt; the oldest auxiliary family yields those slots to the cap.
+    expect(
+      attempts.filter(
+        (attempt: any) => attempt.reviewer === 'reliability-reviewer',
+      ),
+    ).toHaveLength(6)
+  })
+})
 
 // repairEditorReadablePaths lives inside the serialized handleSteps generator.
 // Reconstruct it with the normalizeGateFilePath + inferWorkspaceRootFromPath
@@ -2076,6 +2226,7 @@ describe('base2 verification and reviewer gates', () => {
           currentPhase: 'awaiting_validation',
           latestWorkSummary: 'Pending gate already passed manually.',
           openReviewerBlockers: [],
+          repairAttempts: [repairAttemptFixture('code-reviewer', 1)],
           lastValidationSummary: validationSummary,
           nextRequiredAction: '',
           lastPinnedStateMessage: '',
@@ -2144,6 +2295,7 @@ describe('base2 verification and reviewer gates', () => {
         gatePassedFiles: [gateFileA, gateFileB],
         gatePassedPendingFiles: [gateFileA, gateFileB],
         gatePassedReviewerVerdict: 'LOOKS_GOOD',
+        repairAttempts: [],
       })
       expect((agentState as any).canSuggestFollowups).toBe(true)
     } finally {
@@ -5129,6 +5281,16 @@ describe('base2 verification and reviewer gates', () => {
       writeFileSync(tmpFile, 'export const value = 2 // unrelated edit\n')
       gen.next(progressOnlyRepairReceipt([gateFile]) as any)
       expect((agentState as any).base2ActiveWork.currentPhase).toBe('blocked')
+      expect(
+        (agentState as any).base2ActiveWork.repairAttempts[0],
+      ).toMatchObject({
+        reviewer: 'code-reviewer',
+        status: 'blocked',
+        findingIds: [],
+        findingCount: 0,
+        changedFiles: [gateFile],
+        changedFileCount: 1,
+      })
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -6083,6 +6245,33 @@ describe('base2 verification and reviewer gates', () => {
     })
     const revalidationPrompt = (revalidationReview.value as any).input
       .prompt as string
+    expect(revalidationPrompt).toContain(
+      'Repair re-review. This reviewer execution is fresh; verify the repair independently against current bytes.',
+    )
+    expect(revalidationPrompt).toContain('Reject nested fixture paths.')
+    expect(revalidationPrompt).toContain('Current repair delta')
+    expect(revalidationPrompt).toContain(
+      `Findings this repair claims to address (${findingIds.length}): ${findingIds.length} marked inline above`,
+    )
+    expect(revalidationPrompt).toContain(
+      '  - BLOCKING: [security-reviewer:containment:fixture-path] Reject nested fixture paths.\n    (gate note: the latest repair claims it addressed this finding; verify against current bytes.)',
+    )
+    // The security review runs before this snapshot's validation, so the
+    // packet must say no executed result is included rather than imply the
+    // requested checks ran.
+    expect(revalidationPrompt).toContain(
+      '  - Executed validation: no gate-run validation result for this exact snapshot is included in this packet; treat the requested checks above as not run.',
+    )
+    expect(revalidationPrompt).toContain(
+      'Runtime-confirmed changed files (1): sdk/src/policy/terminal-command-policy.ts',
+    )
+    expect((agentState as any).base2ActiveWork.repairAttempts[0]).toMatchObject({
+      reviewer: 'security-reviewer',
+      agentType: 'repair-editor',
+      status: 'completed',
+      findingIds,
+      changedFiles: ['sdk/src/policy/terminal-command-policy.ts'],
+    })
     const revalidationFingerprint = revalidationPrompt
       .split('Snapshot fingerprint: ')[1]
       .split('\n')[0]
@@ -6162,6 +6351,9 @@ describe('base2 verification and reviewer gates', () => {
       toolName: 'spawn_agents',
       input: { agents: [{ agent_type: 'code-reviewer' }] },
     })
+    expect(
+      String((finalReview.value as any).input.agents[0].prompt),
+    ).not.toContain('Reject nested fixture paths.')
     const finalPreCreditStatus = gen.next(
       attestedReviewerResult(finalReview.value) as any,
     )
@@ -7076,6 +7268,8 @@ describe('base2 verification and reviewer gates', () => {
       | Record<string, unknown>
       | Array<string | Record<string, unknown>>,
     firstVerdict: 'NON_BLOCKING' | 'BLOCKING' = 'NON_BLOCKING',
+    requestedValidation: string[] = [],
+    priorRepairAttempts?: Array<Record<string, unknown>>,
   ) {
     const firstReview = attestedReviewerResult(
       reviewCall,
@@ -7098,9 +7292,19 @@ describe('base2 verification and reviewer gates', () => {
     const findingIds = (
       agentState as any
     ).base2ActiveWork.openReviewerFindings.map((finding: any) => finding.id)
+    if (priorRepairAttempts !== undefined) {
+      ;(agentState as any).base2ActiveWork.repairAttempts =
+        priorRepairAttempts
+    }
     writeFileSync(tmpFile, 'export const value = 2 // repaired\n')
     expect(
-      gen.next(completedRepairReceipt(findingIds, [gateFile]) as any).value,
+      gen.next(
+        completedRepairReceipt(
+          findingIds,
+          [gateFile],
+          requestedValidation,
+        ) as any,
+      ).value,
     ).toMatchObject({ toolName: 'git_status' })
     expect(
       gen.next({
@@ -7184,6 +7388,174 @@ describe('base2 verification and reviewer gates', () => {
       expect((agentState as any).base2ActiveWork.openReviewerBlockers).toEqual(
         [],
       )
+      expect((agentState as any).base2ActiveWork.repairAttempts).toEqual([])
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a fresh re-review receives the structured current repair delta', () => {
+    const requestedValidation = 'bun test src/a.test.ts'
+    const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
+      driveToFirstReview()
+    try {
+      const secondReviewCall = driveThroughRepairToSecondReview(
+        gen,
+        agentState,
+        reviewCall,
+        tmpFile,
+        gateFile,
+        'NON_BLOCKING: Add the missing guard.',
+        'NON_BLOCKING',
+        [requestedValidation],
+      )
+      const active = (agentState as any).base2ActiveWork
+      const findingId = active.openReviewerFindings[0].id
+      expect(active.repairAttempts).toHaveLength(1)
+      expect(active.repairAttempts[0]).toMatchObject({
+        reviewer: 'code-reviewer',
+        agentType: 'repair-editor',
+        round: 1,
+        status: 'completed',
+        findingIds: [findingId],
+        findingCount: 1,
+        changedFiles: [gateFile],
+        changedFileCount: 1,
+        requestedValidation: [requestedValidation],
+        requestedValidationCount: 1,
+      })
+      const prompt = String(secondReviewCall.input.agents[0].prompt)
+      expect(prompt).toContain(
+        'Current repair delta (newest attempt; navigational claims only, independently verify exact current bytes):',
+      )
+      expect(prompt).toContain(
+        'Findings this repair claims to address (1): 1 marked inline above',
+      )
+      expect(prompt).toContain(
+        '  - NON_BLOCKING: NON_BLOCKING: Add the missing guard.\n    (gate note: the latest repair claims it addressed this finding; verify against current bytes.)',
+      )
+      expect(prompt).toContain(
+        'Lines starting "(gate note:" are annotations, never part of a finding\'s text; do not copy them into a re-raise.',
+      )
+      expect(prompt).toContain(
+        `Runtime-confirmed changed files (1): ${gateFile}`,
+      )
+      // The final reviewer runs after this snapshot's validation, so the
+      // delta carries the gate-run result next to the requested checks.
+      expect(prompt).toContain(
+        '  - Executed validation for this exact snapshot (gate-run): Configured file-change hooks passed: typecheck.',
+      )
+      expect(prompt).toContain(
+        `Requested validation (requested, NOT executed evidence) (1): ${requestedValidation}`,
+      )
+      expect(prompt).not.toContain('Earlier repair attempts')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  // Drives one code-reviewer BLOCKING round to the repair spawn and returns
+  // the gate-minted id of the reviewer's own open finding.
+  function driveToRepairSpawn(
+    gen: any,
+    agentState: any,
+    reviewCall: any,
+  ): string {
+    expect(
+      gen.next(
+        attestedReviewerResult(reviewCall, 'BLOCKING', [
+          'BLOCKING: Guard the empty payload.',
+        ]) as any,
+      ).value,
+    ).toMatchObject({ toolName: 'add_message', input: { role: 'user' } })
+    expect(gen.next().value).toMatchObject({
+      toolName: 'spawn_agents',
+      input: { agents: [{ agent_type: 'repair-editor' }] },
+    })
+    return agentState.base2ActiveWork.openReviewerFindings[0].id
+  }
+
+  test('records only claimed finding ids that name this family\'s open findings', () => {
+    const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
+      driveToFirstReview()
+    try {
+      const ownId = driveToRepairSpawn(gen, agentState, reviewCall)
+      writeFileSync(tmpFile, 'export const value = 2 // repaired\n')
+      expect(
+        gen.next(
+          completedRepairReceipt(
+            [ownId, 'security-reviewer:containment:fixture-path', 'RF-9-unknown'],
+            [gateFile],
+          ) as any,
+        ).value,
+      ).toMatchObject({ toolName: 'git_status' })
+      expect((agentState as any).base2ActiveWork.repairAttempts[0]).toMatchObject({
+        reviewer: 'code-reviewer',
+        findingIds: [ownId],
+        findingCount: 1,
+      })
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('records no claimed finding ids when no open finding exists to check them against', () => {
+    const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
+      driveToFirstReview()
+    try {
+      const ownId = driveToRepairSpawn(gen, agentState, reviewCall)
+      // With nothing open, a claim cannot be verified (and may name another
+      // family's finding), so none is recorded as addressed.
+      ;(agentState as any).base2ActiveWork.openReviewerFindings = []
+      writeFileSync(tmpFile, 'export const value = 2 // repaired\n')
+      expect(
+        gen.next(
+          completedRepairReceipt(
+            [ownId, 'security-reviewer:containment:fixture-path'],
+            [gateFile],
+          ) as any,
+        ).value,
+      ).toMatchObject({ toolName: 'git_status' })
+      expect((agentState as any).base2ActiveWork.repairAttempts[0]).toMatchObject({
+        reviewer: 'code-reviewer',
+        findingIds: [],
+        findingCount: 0,
+        changedFiles: [gateFile],
+      })
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('repair history retains the newest per-family attempts and bounds the prompt', () => {
+    const priorAttempts = Array.from({ length: 24 }, (_unused, index) =>
+      repairAttemptFixture('code-reviewer', index, {
+        sessionId: `prior-${index}`,
+      }),
+    )
+    const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
+      driveToFirstReview()
+    try {
+      const secondReviewCall = driveThroughRepairToSecondReview(
+        gen,
+        agentState,
+        reviewCall,
+        tmpFile,
+        gateFile,
+        'NON_BLOCKING: Bound the repair history.',
+        'NON_BLOCKING',
+        [],
+        priorAttempts,
+      )
+      const attempts = (agentState as any).base2ActiveWork.repairAttempts
+      expect(attempts).toHaveLength(8)
+      expect(attempts[0].sessionId).toBe('prior-17')
+      expect(attempts.at(-1).changedFiles).toEqual([gateFile])
+      expect(attempts.at(-1).status).toBe('completed')
+      const prompt = String(secondReviewCall.input.agents[0].prompt)
+      expect(prompt).toContain('Earlier repair attempts (7 retained')
+      expect(prompt).toContain('4 earlier attempt(s) omitted from this prompt')
+      expect(prompt).toContain('Current repair delta')
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -11117,7 +11489,7 @@ describe('base2 reviewer re-review round ledger', () => {
 
       expect(prompt).toContain('Repair round: 2. This is a re-review.')
       expect(prompt).toContain(
-        'Findings raised earlier and reported addressed are listed below. Verify each is genuinely fixed and cite the line that fixes it. If a fix is wrong or incomplete, re-raise the finding with its ORIGINAL text repeated VERBATIM and put your reason on a separate line: the gate matches re-raises by exact text (and by stable finding id when you supplied one), so a reworded re-raise is treated as a brand-new finding and the repair loop cannot converge.',
+        'Findings raised earlier are listed below. Repair receipts are claims, not clearance: independently verify each finding against exact current file reads. If a finding is genuinely fixed, omit it from findings and add a requirementCoverage entry for it with status \"satisfied\", the finding\'s original text or id as the requirement, and the exact file:line that fixes it as evidence. If a fix is wrong or incomplete, re-raise the finding with its ORIGINAL text repeated VERBATIM and put your reason on a separate line: the gate matches re-raises by exact text (and by stable finding id when you supplied one), so a reworded re-raise is treated as a brand-new finding and the repair loop cannot converge. You may also raise any new issue you independently find.',
       )
       // Verbatim rendering: the NON_BLOCKING:/BLOCKING: prefix and the `[id] `
       // segment are exactly what the condone matcher compares against.
@@ -11143,13 +11515,13 @@ describe('base2 reviewer re-review round ledger', () => {
     }
   })
 
-  test('caps the ledger at 12 entries and reports how many were omitted', () => {
-    const tmpDir = makeProjectTempDir('base2-ledger-cap-')
+  test('preserves every active finding verbatim without silent omission', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-complete-')
     try {
       const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
       writeFileSync(join(tmpDir, 'a.ts'), 'export const value = 1\n')
       const openReviewerFindings = Array.from(
-        { length: 14 },
+        { length: 25 },
         (_unused, index) =>
           codeReviewerFinding(`NON_BLOCKING: Finding number ${index}.`, index, [
             gateFile,
@@ -11166,19 +11538,186 @@ describe('base2 reviewer re-review round ledger', () => {
       const bullets = prompt
         .split('\n')
         .filter((line) => line.startsWith('  - '))
-      // 12 findings plus the single omitted-count bullet.
-      expect(bullets).toHaveLength(13)
-      expect(bullets[0]).toBe('  - NON_BLOCKING: Finding number 0.')
-      expect(bullets[11]).toBe('  - NON_BLOCKING: Finding number 11.')
-      expect(bullets[12]).toBe('  - (+2 more earlier findings omitted)')
-      expect(prompt).not.toContain('Finding number 12.')
-      expect(prompt).not.toContain('Finding number 13.')
+      expect(bullets).toHaveLength(25)
+      for (let index = 0; index < 25; index++) {
+        expect(bullets[index]).toBe(
+          `  - NON_BLOCKING: Finding number ${index}.`,
+        )
+      }
+      expect(prompt).not.toContain('more earlier findings omitted')
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 
-  test('emits only the round line when no finding belongs to this reviewer', () => {
+  test('uses gate-computed receipt identity and labels compacted exact-snapshot history', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-exact-receipt-')
+    try {
+      const tmpFile = join(tmpDir, 'a.ts')
+      const gateFile = normalizeGateFilePath(tmpFile)
+      writeFileSync(tmpFile, 'export const value = 1\n')
+      const currentFingerprint = buildFingerprint(
+        [{ file: gateFile, contentMarker: buildContentMarker(tmpFile) }],
+        '',
+      )
+      const prompt = driveSeededStateToReviewPrompt(
+        gateFile,
+        seededReviewState(gateFile, {
+          reviewReceipts: [
+            lookGoodReceiptFixture(
+              'code-reviewer',
+              `code-reviewer:${currentFingerprint}`,
+              [],
+              {
+                reviewedFileCount: 20,
+                snapshotFingerprint: `v3:${'0'.repeat(64)}`,
+                receiptTruncated: true,
+              },
+            ),
+          ],
+        }),
+      )
+
+      expect(prompt).toContain(
+        'Earlier code-reviewer LOOKS_GOOD receipt(s) were minted for this exact gate-computed snapshot; largest reported review scope: 20 file(s).',
+      )
+      expect(prompt).toContain(
+        'Some exact-snapshot receipts were storage-compacted; their retained file lists are examples, not complete coverage ledgers.',
+      )
+      expect(prompt).not.toContain(
+        'Older code-reviewer LOOKS_GOOD receipt(s) from prior/different gate snapshots',
+      )
+      expect(prompt).not.toContain('attested with unchanged bytes')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('treats gate-id drift as old history even when the reviewer-reported fingerprint matches', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-drifted-receipt-')
+    try {
+      const tmpFile = join(tmpDir, 'a.ts')
+      const gateFile = normalizeGateFilePath(tmpFile)
+      writeFileSync(tmpFile, 'export const value = 1\n')
+      const currentFingerprint = buildFingerprint(
+        [{ file: gateFile, contentMarker: buildContentMarker(tmpFile) }],
+        '',
+      )
+      const prompt = driveSeededStateToReviewPrompt(
+        gateFile,
+        seededReviewState(gateFile, {
+          reviewReceipts: [
+            lookGoodReceiptFixture(
+              'code-reviewer',
+              `code-reviewer:v3:${'1'.repeat(64)}`,
+              [gateFile],
+              { snapshotFingerprint: currentFingerprint },
+            ),
+          ],
+        }),
+      )
+
+      expect(prompt).toContain(
+        'Older code-reviewer LOOKS_GOOD receipt(s) from prior/different gate snapshots: 1.',
+      )
+      expect(prompt).toContain(
+        'Prior-receipt file examples (not exhaustive; absence here does NOT mean unattested or drifted):',
+      )
+      expect(prompt).not.toContain(
+        'were minted for this exact gate-computed snapshot',
+      )
+      expect(prompt).toContain(
+        'Prior receipts never reduce required coverage.',
+      )
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('keeps multi-round history chronological and filters other reviewer families', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-repair-history-')
+    try {
+      const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
+      writeFileSync(join(tmpDir, 'a.ts'), 'export const value = 1\n')
+      const prompt = driveSeededStateToReviewPrompt(
+        gateFile,
+        seededReviewState(gateFile, {
+          reviewerRepairRoundCount: 3,
+          openReviewerFindings: [
+            codeReviewerFinding('NON_BLOCKING: Verify the repair.', 0, [
+              gateFile,
+            ]),
+          ],
+          repairAttempts: [
+            repairAttemptFixture('code-reviewer', 1),
+            repairAttemptFixture('security-reviewer', 99),
+            repairAttemptFixture('code-reviewer', 2),
+            repairAttemptFixture('code-reviewer', 3),
+          ],
+        }),
+      )
+
+      expect(prompt).toContain('Earlier repair attempts (2 retained')
+      expect(prompt).toContain('repair-editor round 1: status=completed')
+      expect(prompt).toContain('repair-editor round 2: status=completed')
+      const deltaIndex = prompt.indexOf('Current repair delta')
+      expect(deltaIndex).toBeGreaterThanOrEqual(0)
+      expect(
+        prompt.indexOf('repair-editor round 3: status=completed', deltaIndex),
+      ).toBeGreaterThan(deltaIndex)
+      expect(prompt).not.toContain('repair-editor round 99')
+      expect(prompt).not.toContain('src/security-reviewer-99.ts')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('preserves totals and explicit compaction markers for a truncated current delta', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-truncated-delta-')
+    try {
+      const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
+      writeFileSync(join(tmpDir, 'a.ts'), 'export const value = 1\n')
+      const prompt = driveSeededStateToReviewPrompt(
+        gateFile,
+        seededReviewState(gateFile, {
+          reviewerRepairRoundCount: 4,
+          repairAttempts: [
+            repairAttemptFixture('code-reviewer', 4, {
+              status: 'partial',
+              findingIds: ['id-a', 'id-b'],
+              findingCount: 20,
+              changedFiles: ['src/a.ts', 'src/b.ts'],
+              changedFileCount: 18,
+              requestedValidation: ['bun test src/a.test.ts'],
+              requestedValidationCount: 7,
+              truncated: true,
+            }),
+          ],
+        }),
+      )
+
+      expect(prompt).toContain(
+        'Findings this repair claims to address (20): 0 marked inline above; not among the findings listed above: id-a, id-b; +18 more retained by count only (not marked)',
+      )
+      expect(prompt).toContain(
+        'Runtime-confirmed changed files (18): src/a.ts, src/b.ts; +16 more retained by count only',
+      )
+      expect(prompt).toContain(
+        'Requested validation (requested, NOT executed evidence) (7): bun test src/a.test.ts; +6 more retained by count only',
+      )
+      expect(prompt).toContain(
+        'This repair handoff was compacted; retained lists are examples and the totals above are the authoritative counts.',
+      )
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a reviewer with no findings or repairs of its own gets no re-review ledger, even in a later round', () => {
+    // The caller's round counter can be shared across families
+    // (specialistRepairRoundCount counts every specialist's repairs). A family
+    // with no open findings and no repair attempts is on its first review, so
+    // it must not be told it is re-reviewing.
     const tmpDir = makeProjectTempDir('base2-ledger-empty-')
     try {
       const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
@@ -11199,15 +11738,143 @@ describe('base2 reviewer re-review round ledger', () => {
               createdAt: '2025-01-01T00:00:00.000Z',
             },
           ],
+          repairAttempts: [repairAttemptFixture('security-reviewer', 1)],
         }),
       )
 
-      expect(prompt).toContain('Repair round: 1. This is a re-review.')
+      expect(prompt).not.toContain('Repair round:')
+      expect(prompt).not.toContain('Repair re-review.')
+      expect(prompt).not.toContain('Current repair delta')
       expect(prompt).not.toContain('repeated VERBATIM')
       expect(prompt.split('\n').some((line) => line.startsWith('  - '))).toBe(
         false,
       )
       expect(prompt).not.toContain('Reject nested fixture paths.')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('the family\'s own latest repair round wins over a shared round counter', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-family-round-')
+    try {
+      const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
+      writeFileSync(join(tmpDir, 'a.ts'), 'export const value = 1\n')
+      const finding = codeReviewerFinding(
+        'BLOCKING: Guard the empty payload.',
+        0,
+        [gateFile],
+      )
+      const prompt = driveSeededStateToReviewPrompt(
+        gateFile,
+        seededReviewState(gateFile, {
+          reviewerRepairRoundCount: 3,
+          openReviewerFindings: [finding],
+          repairAttempts: [
+            repairAttemptFixture('code-reviewer', 1, {
+              findingIds: [finding.id],
+            }),
+          ],
+        }),
+      )
+
+      expect(prompt).toContain('Repair round: 1. This is a re-review.')
+      expect(prompt).not.toContain('Repair round: 3.')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('marks the latest repair\'s claims under the exact findings they name, keeping finding text verbatim', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-claims-')
+    try {
+      const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
+      writeFileSync(join(tmpDir, 'a.ts'), 'export const value = 1\n')
+      const claimed = codeReviewerFinding(
+        'BLOCKING: Guard the empty payload.',
+        0,
+        [gateFile],
+      )
+      const unclaimed = codeReviewerFinding(
+        'BLOCKING: Close the file handle on error.',
+        1,
+        [gateFile],
+      )
+      const prompt = driveSeededStateToReviewPrompt(
+        gateFile,
+        seededReviewState(gateFile, {
+          reviewerRepairRoundCount: 1,
+          openReviewerFindings: [claimed, unclaimed],
+          repairAttempts: [
+            repairAttemptFixture('code-reviewer', 1, {
+              findingIds: [claimed.id, 'code-reviewer:already-cleared'],
+              findingCount: 2,
+            }),
+          ],
+        }),
+      )
+      const lines = prompt.split('\n')
+      const claimedLine = lines.indexOf(`  - ${claimed.text}`)
+      const unclaimedLine = lines.indexOf(`  - ${unclaimed.text}`)
+      expect(claimedLine).toBeGreaterThan(-1)
+      expect(unclaimedLine).toBeGreaterThan(-1)
+      expect(lines[claimedLine + 1]).toBe(
+        '    (gate note: the latest repair claims it addressed this finding; verify against current bytes.)',
+      )
+      expect(lines[unclaimedLine + 1]).not.toContain('gate note')
+      // The synthetic RF id never leaks into the verbatim finding line.
+      expect(lines[claimedLine]).not.toContain(claimed.id)
+      expect(prompt).toContain(
+        'Lines starting "(gate note:" are annotations, never part of a finding\'s text; do not copy them into a re-raise.',
+      )
+      expect(prompt).toContain(
+        'Findings this repair claims to address (2): 1 marked inline above; not among the findings listed above: code-reviewer:already-cleared',
+      )
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('drops malformed serialized repair attempts instead of failing the review packet', () => {
+    const tmpDir = makeProjectTempDir('base2-ledger-malformed-')
+    try {
+      const gateFile = normalizeGateFilePath(join(tmpDir, 'a.ts'))
+      writeFileSync(join(tmpDir, 'a.ts'), 'export const value = 1\n')
+      const finding = codeReviewerFinding(
+        'BLOCKING: Guard the empty payload.',
+        0,
+        [gateFile],
+      )
+      const legacy = repairAttemptFixture('code-reviewer', 2, {
+        findingIds: [finding.id],
+        requestedValidation: ['bun test src/a.test.ts'],
+      }) as Record<string, unknown>
+      delete legacy.requestedValidationCount
+      const activeWork = seededReviewState(gateFile, {
+        reviewerRepairRoundCount: 2,
+        openReviewerFindings: [finding],
+        repairAttempts: [
+          null,
+          'not an attempt',
+          repairAttemptFixture('code-reviewer', 1, { findingIds: undefined }),
+          repairAttemptFixture('code-reviewer', 1, { agentType: 'editor' }),
+          repairAttemptFixture('code-reviewer', 1, { findingCount: '3' }),
+          repairAttemptFixture('code-reviewer', 1, { changedFiles: [42] }),
+          legacy,
+        ],
+      })
+      const prompt = driveSeededStateToReviewPrompt(gateFile, activeWork)
+
+      expect(prompt).toContain('Repair round: 2. This is a re-review.')
+      expect(prompt).not.toContain('Earlier repair attempts')
+      expect(prompt).toContain(
+        'repair-editor round 2: status=completed; addressed 1 finding(s)',
+      )
+      // A record written before requestedValidationCount existed is kept and
+      // its count normalized to the retained list.
+      expect(prompt).toContain(
+        'Requested validation (requested, NOT executed evidence) (1): bun test src/a.test.ts',
+      )
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
