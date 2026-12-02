@@ -416,7 +416,6 @@ export const SetOutputComponent = defineToolComponent({
   ): ToolRenderConfig {
     const liveTheme = useTheme()
     const width = Math.max(20, options.availableWidth - 4)
-    const core = extractReceiptCore(toolBlock.input)
     const errors = getStructuredErrorMessages(toolBlock.outputRaw)
     const ignored = getToolOutputRecords(toolBlock.outputRaw).find(
       (record) => record.status === 'ignored',
@@ -433,7 +432,11 @@ export const SetOutputComponent = defineToolComponent({
       toolBlock.lifecycle === 'cancelled' ||
       errors.length > 0
     const failureMessage =
-      errors.join('\n') || (failed ? toolBlock.output : undefined)
+      (errors.join('\n') || (failed ? toolBlock.output : undefined))
+        ?.split('\n\nOriginal output value:', 1)[0]
+    // Failed attempts are not receipts. Keep their raw input/output in the
+    // normal inspector rather than rendering the rejected payload inline.
+    const core = extractReceiptCore(failed ? undefined : toolBlock.input)
     const outcomeKind = failed
       ? 'bad'
       : ignored || salvage
@@ -483,7 +486,7 @@ export const SetOutputComponent = defineToolComponent({
             key={`salvage-open-${index}`}
             onClick={() =>
               useOutputReaderStore.getState().open({
-                documentId: `tool:${toolBlock.toolCallId}:artifact:${index}`,
+                documentId: `${options.outputId ?? `tool:${toolBlock.toolCallId}`}:artifact:${index}`,
               })
             }
           >

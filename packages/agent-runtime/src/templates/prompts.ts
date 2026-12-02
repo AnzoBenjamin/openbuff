@@ -1,11 +1,19 @@
+import { toolNames } from '@codebuff/common/tools/constants'
+import { removedToolNames } from '@codebuff/common/tools/metadata'
 import { coerceToObject } from '@codebuff/common/tools/params/utils'
-import { agentHandoffSchema } from '@codebuff/common/tools/params/tool/spawn-agents'
+import {
+  agentHandoffSchema,
+  spawnAgentTypeSelectors,
+} from '@codebuff/common/tools/params/tool/spawn-agents'
 import { buildArray } from '@codebuff/common/util/array'
 import { schemaToJsonStr } from '@codebuff/common/util/zod-schema'
 import { coerceJsonSchemaMember } from '@codebuff/common/templates/agent-validation'
+import { asSchema } from 'ai'
 import { z } from 'zod/v4'
 
 import { getAgentTemplate } from './agent-registry'
+import { isContextPrunerAgentId } from '../util/context-pruner-identity'
+import { getWriterCeiling } from '../util/writer-scope'
 
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { AgentRuntimeDeps } from '@codebuff/common/types/contracts/agent-runtime'
@@ -236,9 +244,167 @@ export function getAgentToolName(agentType: AgentTemplateType): string {
 export function getModelVisibleSpawnableAgents(
   spawnableAgents: AgentTemplateType[],
 ): AgentTemplateType[] {
-  return spawnableAgents.filter(
-    (agentType) => getAgentShortName(agentType) !== 'context-pruner',
-  )
+  return spawnableAgents.filter((agentType) => !isContextPrunerAgentId(agentType))
+}
+
+const PATCH_COMPAT_ALIASES = new Set(['apply_patch', 'apply_smart_patch'])
+export function isPatchCompatibilityAlias(toolName: string): boolean {
+  return PATCH_COMPAT_ALIASES.has(toolName)
+}
+
+const reservedSpawnAliases = new Set<string>([...toolNames, ...removedToolNames])
+
+const spawnSelectorOmissionMessages = {
+  ambiguous_alias: 'More than one declared agent has this normalized alias.',
+  reserved_alias: 'The alias is reserved for a built-in or compatibility tool.',
+  invalid_alias: 'The alias is not a valid provider tool name.',
+  unresolved_target: 'The declared agent does not exist or could not be loaded.',
+  internal_only: 'The agent is available only to the runtime with a compaction permit.',
+} as const
+
+export type SpawnSelectorOmission = keyof typeof spawnSelectorOmissionMessages
+
+export function spawnSelectorOmissionDiagnostic(reason: SpawnSelectorOmission) {
+  return {
+    reason,
+    errorCode: reason === 'unresolved_target' ? 'spawn_unavailable' : 'spawn_not_allowed',
+    errorMessage: spawnSelectorOmissionMessages[reason],
+  }
+}
+
+export type ModelSpawnTarget = {
+  agentType: AgentTemplateType
+  agentTemplate: AgentTemplate
+  toolName: string
+}
+
+export type ModelSpawnCatalog = {
+  targets: readonly ModelSpawnTarget[]
+  bySelector: ReadonlyMap<string, ModelSpawnTarget>
+  directAliases: ReadonlyMap<string, ModelSpawnTarget>
+  omittedSelectors: ReadonlyMap<string, SpawnSelectorOmission>
+}
+
+// Bound to the exact provider ToolSet, not serialized or borrowed from a parent.
+const modelSpawnCatalogs = new WeakMap<ToolSet, ModelSpawnCatalog>()
+export function bindModelSpawnCatalog(tools: ToolSet, catalog: ModelSpawnCatalog): void {
+  modelSpawnCatalogs.set(tools, catalog)
+}
+export function getModelSpawnCatalog(tools: ToolSet): ModelSpawnCatalog | undefined {
+  return modelSpawnCatalogs.get(tools)
+}
+
+export function getPublishedDirectSpawnTarget(
+  tools: ToolSet,
+  catalog: ModelSpawnCatalog | undefined,
+  name: string,
+): ModelSpawnTarget | undefined {
+  return tools && Object.hasOwn(tools, name) ? catalog?.directAliases.get(name) : undefined
+}
+
+/** An unbound legacy ToolSet may still publish a narrowed selector enum. */
+export function getPublishedGenericSpawnSelectors(tools: ToolSet): ReadonlySet<string> | undefined {
+  if (!Object.hasOwn(tools, 'spawn_agents')) return
+  try {
+    const schema = asSchema(tools.spawn_agents.inputSchema).jsonSchema as {
+      properties?: { agents?: { items?: { properties?: { agent_type?: { enum?: unknown; const?: unknown } } } } }
+    }
+    const selector = schema.properties?.agents?.items?.properties?.agent_type
+    if (Array.isArray(selector?.enum)) {
+      return new Set(selector.enum.filter((name): name is string => typeof name === 'string'))
+    }
+    if (typeof selector?.const === 'string') return new Set([selector.const])
+    // Older generic schemas use an unconstrained string; the declared map
+    // still provides the ceiling in that case.
+  } catch {
+    return new Set()
+  }
+  return undefined
+}
+
+export function modelToolNamesWithSpawnCatalog(
+  names: readonly string[],
+  catalog: ModelSpawnCatalog,
+): string[] {
+  return names.filter((name) => name !== 'spawn_agent_inline' &&
+    (name !== 'spawn_agents' || catalog.targets.length > 0))
+}
+
+type ResolveModelSpawnCatalogParams = {
+  spawnableAgents: readonly AgentTemplateType[]
+  spawnableAgentToolMode?: AgentTemplate['spawnableAgentToolMode']
+  agentTemplates: Record<string, AgentTemplate>
+  agentTemplate?: AgentTemplate
+} & ParamsExcluding<typeof getAgentTemplate, 'agentId' | 'localAgentTemplates'>
+
+export async function resolveModelSpawnCatalog(
+  params: ResolveModelSpawnCatalogParams,
+): Promise<ModelSpawnCatalog> {
+  const { agentTemplates, logger } = params
+  const declared = new Map<string, string[]>()
+  const omittedSelectors = new Map<string, SpawnSelectorOmission>()
+  const targets: ModelSpawnTarget[] = []
+  const omit = (reason: SpawnSelectorOmission, toolName: string, agentTypes: string[]) => {
+    for (const selector of spawnAgentTypeSelectors(agentTypes)) {
+      omittedSelectors.set(selector, reason)
+    }
+    logger.warn({ reason, toolName, agentTypes }, 'Omitted spawn selector from the model catalog')
+  }
+  // Model admission is declared-only, even for legacy programmatic roots.
+  // Scoped writers cannot publish a direct delegation alias in place of a
+  // withheld spawn_agents tool.
+  for (const agentType of new Set(params.agentTemplate && getWriterCeiling(params.agentTemplate)
+    ? [] : params.spawnableAgents)) {
+    const toolName = getAgentToolName(agentType)
+    const group = declared.get(toolName) ?? []
+    group.push(agentType)
+    declared.set(toolName, group)
+  }
+  for (const [toolName, agentTypes] of declared) {
+    if (agentTypes.every(isContextPrunerAgentId)) {
+      omit('internal_only', toolName, agentTypes)
+      continue
+    }
+    if (reservedSpawnAliases.has(toolName) || Object.hasOwn(Object.prototype, toolName)) {
+      omit('reserved_alias', toolName, agentTypes)
+      continue
+    }
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(toolName)) {
+      omit('invalid_alias', toolName, agentTypes)
+      continue
+    }
+    if (agentTypes.length !== 1) {
+      omit('ambiguous_alias', toolName, agentTypes)
+      continue
+    }
+    const [agentType] = agentTypes
+    let agentTemplate: AgentTemplate | null = null
+    try {
+      agentTemplate = await getAgentTemplate({
+        ...params,
+        agentId: agentType,
+        localAgentTemplates: agentTemplates,
+      })
+    } catch {
+      // A failed resolution is unavailable, not a promise to attempt a spawn.
+    }
+    if (!agentTemplate) {
+      omit('unresolved_target', toolName, agentTypes)
+      continue
+    }
+    if (isContextPrunerAgentId(agentTemplate.id)) {
+      omit('internal_only', toolName, agentTypes)
+      continue
+    }
+    targets.push({ agentType, agentTemplate, toolName })
+  }
+  const bySelector = new Map<string, ModelSpawnTarget>()
+  const directAliases = new Map<string, ModelSpawnTarget>()
+  for (const target of targets) {
+    for (const selector of spawnAgentTypeSelectors([target.agentType])) bySelector.set(selector, target)
+    if (params.spawnableAgentToolMode !== 'generic') directAliases.set(target.toolName, target)
+  }
+  return { targets, bySelector, directAliases, omittedSelectors }
 }
 
 export function buildAgentToolInputSchema(
@@ -315,41 +481,11 @@ export function formatGenericAgentInputContract(
  * These tools allow the model to call agents directly as tool calls.
  */
 export async function buildAgentToolSet(
-  params: {
-    spawnableAgents: AgentTemplateType[]
-    spawnableAgentToolMode?: AgentTemplate['spawnableAgentToolMode']
-    agentTemplates: Record<string, AgentTemplate>
-    logger: Logger
-  } & ParamsExcluding<
-    typeof getAgentTemplate,
-    'agentId' | 'localAgentTemplates'
-  >,
+  params: ResolveModelSpawnCatalogParams & { modelSpawnCatalog?: ModelSpawnCatalog },
 ): Promise<ToolSet> {
-  const {
-    spawnableAgents: declaredSpawnableAgents,
-    spawnableAgentToolMode = 'direct',
-    agentTemplates,
-  } = params
-  const spawnableAgents = getModelVisibleSpawnableAgents(
-    declaredSpawnableAgents,
-  )
-
-  if (spawnableAgentToolMode === 'generic') {
-    return {}
-  }
-
-  const toolSet: ToolSet = {}
-
-  for (const agentType of spawnableAgents) {
-    const agentTemplate = await getAgentTemplate({
-      ...params,
-      agentId: agentType,
-      localAgentTemplates: agentTemplates,
-    })
-
-    if (!agentTemplate) continue
-
-    const toolName = getAgentToolName(agentType)
+  const catalog = params.modelSpawnCatalog ?? await resolveModelSpawnCatalog(params)
+  const toolSet: ToolSet = Object.create(null)
+  for (const [toolName, { agentType, agentTemplate }] of catalog.directAliases) {
     const inputSchema = ensureJsonSchemaCompatible(
       buildAgentToolInputSchema(agentTemplate),
       agentType,
@@ -364,6 +500,7 @@ export async function buildAgentToolSet(
     }
   }
 
+  bindModelSpawnCatalog(toolSet, catalog)
   return toolSet
 }
 
@@ -372,16 +509,10 @@ export async function buildAgentToolSet(
  */
 function buildSingleAgentDescription(
   agentType: AgentTemplateType,
-  agentTemplate: AgentTemplate | null,
-  contextWindowTokens?: number,
+  agentTemplate: AgentTemplate,
+  contextWindowTokens: number | undefined,
+  directToolName: string | undefined,
 ): string {
-  if (!agentTemplate) {
-    // Fallback for unknown agents
-    return `- ${agentType}: Dynamic agent (description not available)
-prompt: {"description": "A coding task to complete", "type": "string"}
-params: None`
-  }
-
   const { inputSchema } = agentTemplate
   const inputSchemaStr = inputSchema
     ? [
@@ -401,7 +532,7 @@ params: None`
     agentTemplate.inheritParentSystemPrompt &&
       "This agent inherits the parent's system prompt for prompt caching.",
     inputSchemaStr,
-    formatGenericAgentInputContract(agentType, agentTemplate),
+    directToolName ? `Direct tool: \`${directToolName}\`.` : formatGenericAgentInputContract(agentType, agentTemplate),
   ).join('\n')
 }
 
@@ -409,56 +540,17 @@ params: None`
  * Builds the full spawnable agents specification for subagent instructions.
  * This is used when inheritSystemPrompt is true to tell subagents which agents they can spawn.
  */
-export async function buildFullSpawnableAgentsSpec(
-  params: {
-    spawnableAgents: AgentTemplateType[]
-    agentTemplates: Record<string, AgentTemplate>
-    logger: Logger
-    /** Optional; when absent the spec is byte-identical to the pre-window output. */
-    resolveModelContextWindow?: ResolveModelContextWindow
-  } & ParamsExcluding<
-    typeof getAgentTemplate,
-    'agentId' | 'localAgentTemplates'
-  >,
-): Promise<string> {
-  const { spawnableAgents: declaredSpawnableAgents, agentTemplates } = params
-  const spawnableAgents = getModelVisibleSpawnableAgents(
-    declaredSpawnableAgents,
-  )
-  if (spawnableAgents.length === 0) {
-    return ''
-  }
-
-  const subAgentTypesAndTemplates = await Promise.all(
-    spawnableAgents.map(async (agentType) => {
-      const agentTemplate = await getAgentTemplate({
-        ...params,
-        agentId: agentType,
-        localAgentTemplates: agentTemplates,
-      })
-      return [
-        agentType,
-        agentTemplate,
-        params.resolveModelContextWindow?.({
-          agentId: agentTemplate?.id ?? agentType,
-          model: agentTemplate?.model,
-        }),
-      ] as const
-    }),
-  )
-
-  const agentsDescription = subAgentTypesAndTemplates
-    .map(([agentType, agentTemplate, contextWindowTokens]) =>
-      buildSingleAgentDescription(
-        agentType,
-        agentTemplate,
-        contextWindowTokens,
-      ),
-    )
-    .filter(Boolean)
-    .join('\n\n')
-
-  return `You are a subagent that can only spawn the following agents using the spawn_agents tool:
-
-${agentsDescription}`
+export function buildFullSpawnableAgentsSpec(params: {
+  targets: readonly ModelSpawnTarget[]
+  useGenericTool: boolean
+  resolveModelContextWindow?: ResolveModelContextWindow
+}): string {
+  const agentsDescription = params.targets.map(({ agentType, agentTemplate, toolName }) =>
+    buildSingleAgentDescription(agentType, agentTemplate, params.resolveModelContextWindow?.({
+      agentId: agentTemplate.id,
+      model: agentTemplate.model,
+    }), params.useGenericTool ? undefined : toolName),
+  ).join('\n\n')
+  const route = params.useGenericTool ? ' using the spawn_agents tool' : ' using the listed direct tools'
+  return `You are a subagent that can only spawn the following agents${route}:\n\n${agentsDescription}`
 }

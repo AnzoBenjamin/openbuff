@@ -115,7 +115,7 @@ function sdkProgram(): AgentDefinition {
       input = statusInput(selected.branchId)
     } else if (selected.producerId === 'sdk.bundle') {
       targetTool = 'get_change_review_bundle'
-      input = {}
+      input = selected.skipSecurityScan ? { skip_security_scan: true } : {}
     } else if (selected.producerId === 'sdk.hooks' || selected.producerId === 'sdk.diagnostic') {
       targetTool = 'run_file_change_hooks'
       input = { files: [sourceFile] }
@@ -333,6 +333,19 @@ function assertHappyCapture(fixture: TerminalBranchFixtureR3, result: unknown, i
       expect(input.binding.detachTransferId).toBe(transfer.transferId)
     }
   }
+  if (fixture.testCase.skipSecurityScan) {
+    expect((result as RunState).output).toMatchObject({
+      type: 'structuredOutput',
+      value: { results: [{
+        tool: 'get_change_review_bundle',
+        result: [{ type: 'json', value: {
+          diffBasis: 'worktree-vs-head',
+          diff: expect.stringContaining('+fixture source'),
+          securityScan: { status: 'skipped' },
+        } }],
+      }] },
+    })
+  }
   expect(JSON.stringify(fixture.events)).not.toContain('r3-canonical-sentinel')
   expect(JSON.stringify(fixture.events)).not.toContain('r3-configured-sentinel')
   expect(JSON.stringify(fixture.events)).not.toContain('r3-canonical-reinjection')
@@ -428,6 +441,10 @@ async function exercise(testCase: TerminalBranchCaseR3, state: BranchControlStat
     if (testCase.route === 'sdk-run' && state !== 'pre-aborted' && state !== 'deadline-zero') {
       expect(fixture.hosts).toHaveLength(1)
       expect(fixture.configReads.every(file => file === (fixture.hostConfiguration.selection.kind === 'explicit' ? fixture.hostConfiguration.selection.path : undefined))).toBe(true)
+    }
+    if (testCase.producerId === 'sdk.bundle') {
+      // Presentation comes from the snapshot diff, not a second unstaged probe.
+      expect(fixture.policyInputs.some(input => input.facts.branchId === 'git-status.bounded.diff-unstaged.all')).toBe(false)
     }
     expect(fixture.networkAttempts()).toBe(0)
     outcome = 'passed'

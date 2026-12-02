@@ -52,6 +52,7 @@ type InlineFunctionName =
   | 'inferWorkspaceRootFromPath'
   | 'isAlnumChar'
   | 'basenameContainsSensitiveName'
+  | 'isReviewableGateFile'
 
 // Minimal structural stand-in for Base2ActiveWorkState fields the inline
 // functions touch. Constructed in tests via a local factory; never imported
@@ -90,6 +91,7 @@ const INLINE_FUNCTION_NAMES: InlineFunctionName[] = [
   'selectProjectAwareTestWriterTargets',
   'isPublicApiSourceFile',
   'selectDocWriterTargets',
+  'isReviewableGateFile',
   'selectAuxRelevantFiles',
   'detectPendingGateFileSetChange',
   'resetAuxGateFlags',
@@ -301,7 +303,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['packages/sdk/src/run.ts'],
-          testCommand: 'cd packages/sdk && bun run typecheck && bun test',
+          testCommand: 'bun test',
           candidateTests: [],
           packageRoot: 'packages/sdk',
         },
@@ -315,7 +317,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['agents/git-committer/git-committer.ts'],
-          testCommand: 'cd agents && bun run typecheck && bun test',
+          testCommand: 'bun run test',
           candidateTests: [],
           packageRoot: 'agents',
         },
@@ -329,7 +331,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['common/src/tools/list.ts'],
-          testCommand: 'cd common && bun run typecheck && bun test',
+          testCommand: 'bun run test',
           candidateTests: [],
           packageRoot: 'common',
         },
@@ -343,7 +345,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['cli/src/components/foo.tsx'],
-          testCommand: 'cd cli && bun run typecheck && bun test',
+          testCommand: 'bun run test',
           candidateTests: [],
           packageRoot: 'cli',
         },
@@ -380,7 +382,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['packages/sdk/src/run.ts'],
-          testCommand: 'cd packages/sdk && bun run typecheck && bun test',
+          testCommand: 'bun test',
           candidateTests: [],
           packageRoot: 'packages/sdk',
         },
@@ -394,7 +396,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([])
     })
 
-    test('groups mixed packages by their own validation command', () => {
+    test('groups mixed packages by workspace and validation command', () => {
       const result = helpers.selectTestWriterTargets([
         'packages/sdk/src/run.ts',
         'cli/src/chat.tsx',
@@ -402,13 +404,13 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['packages/sdk/src/run.ts'],
-          testCommand: 'cd packages/sdk && bun run typecheck && bun test',
+          testCommand: 'bun test',
           candidateTests: [],
           packageRoot: 'packages/sdk',
         },
         {
           targetFiles: ['cli/src/chat.tsx'],
-          testCommand: 'cd cli && bun run typecheck && bun test',
+          testCommand: 'bun run test',
           candidateTests: [],
           packageRoot: 'cli',
         },
@@ -430,7 +432,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['packages/sdk/src/run.ts'],
-          testCommand: 'cd packages/sdk && bun run typecheck && bun test',
+          testCommand: 'bun test',
           candidateTests: [],
           packageRoot: 'packages/sdk',
         },
@@ -463,7 +465,7 @@ describe('gate-aux-triggers', () => {
       expect(result.groups).toEqual([
         {
           targetFiles: ['packages/sdk/src/run.ts'],
-          testCommand: 'cd packages/sdk && bun run typecheck && bun test',
+          testCommand: 'bun test',
           candidateTests: ['packages/sdk/src/__tests__/run.test.ts'],
           manifest: 'packages/sdk/package.json',
           packageRoot: 'packages/sdk',

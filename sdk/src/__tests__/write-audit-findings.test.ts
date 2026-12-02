@@ -1,4 +1,8 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { createMockFs } from '@codebuff/common/testing/mocks/filesystem'
 import {
@@ -17,8 +21,13 @@ import {
 import { containsStructuralAuditReceipt } from '@codebuff/common/util/audit-receipt'
 import { getContentHash } from '@codebuff/common/util/content-hash'
 
+import { createNodeFileSystem } from '../tools/node-filesystem'
+import { dispatchNativeAuditTool } from '../tools/audit-intelligence'
+import { getFilesStructured } from '../tools/read-files'
+
 import {
   auditFindingsArtifactPath,
+  recoverAuditFindings,
   renderAuditFindingsMarkdown,
   writeAuditFindings,
 } from '../tools/write-audit-findings'
@@ -173,7 +182,7 @@ describe('writeAuditFindings', () => {
   test('creates once and returns a compact receipt', async () => {
     const fs = createMockFs()
     const artifactPath = auditFindingsArtifactPath(input)
-    const markdown = renderAuditFindingsMarkdown(input)
+    const markdown = renderAuditFindingsMarkdown(input, '/repo')
 
     const firstCall = await writeAuditFindings({
       parameters: input,
@@ -198,6 +207,10 @@ describe('writeAuditFindings', () => {
         schema_version: 1,
         snapshot_id: 'snapshot-1',
         shard_id: 'runtime-1',
+        artifact: {
+          session_slug: input.sessionSlug,
+          content_hash: getContentHash(markdown),
+        },
         subsystem_ids: ['agent-runtime'],
         files: ['packages/agent-runtime/src/tools/tool-executor.ts'],
         domains: [
@@ -221,36 +234,10 @@ describe('writeAuditFindings', () => {
       cwd: '/repo',
       fs,
     })
-    // Returned for a rejected write too, so a host must gate on the outcome
-    // rather than on the mutation being present at all.
-    expect(secondCall.mutation).toBeDefined()
+    // Exclusive creation still rejected the duplicate mutation; the tool can
+    // reissue the canonical receipt from the exact persisted bytes.
     expect(secondCall.mutation?.outcome).not.toBe('applied')
-    const second = secondCall.output
-    const collision = second[0]?.type === 'json' ? second[0].value : undefined
-    expect(collision).toMatchObject({ artifactPath })
-    const collisionMessage =
-      collision && typeof collision === 'object' && 'errorMessage' in collision
-        ? collision.errorMessage
-        : undefined
-    expect(typeof collisionMessage).toBe('string')
-    expect(collisionMessage).not.toBe('')
-    expect(collisionMessage).toContain('the file already exists')
-    // Exclusive-create keeps one shard from clobbering another's findings, so a
-    // collision means THIS shard's findings are already persisted: the message
-    // must name the existing artifact path and must not direct a duplicate
-    // write under a suffixed shard id.
-    expect(collisionMessage).toContain(artifactPath)
-    expect(collisionMessage).toContain(
-      "this shard's findings are already persisted",
-    )
-    expect(collisionMessage).toContain('do not write a duplicate')
-    expect(collisionMessage).not.toContain(`"${input.shardId}-2"`)
-    expect(collisionMessage).not.toContain('retry with a distinct shard id')
-    // A distinct shard id stays available, but only for a deliberately
-    // different artifact.
-    expect(collisionMessage).toContain(
-      'Use a distinct shard id only when intentionally writing an additional, different artifact.',
-    )
+    expect(secondCall.output).toEqual(first)
     expect(await fs.readFile(`/repo/${artifactPath}`, 'utf8')).toBe(markdown)
   })
 
@@ -1137,7 +1124,7 @@ describe('writeAuditFindings', () => {
     const shardId = 'runtime-collision'
     const params = { ...input, shardId }
     const artifactPath = auditFindingsArtifactPath(params)
-    const markdown = renderAuditFindingsMarkdown(params)
+    const markdown = renderAuditFindingsMarkdown(params, '/repo')
 
     const first = await writeAuditFindings({
       parameters: params,
@@ -1154,37 +1141,19 @@ describe('writeAuditFindings', () => {
     const collision =
       second.output[0]?.type === 'json' ? second.output[0].value : undefined
 
-    // Still a rejection: nothing is applied a second time and the compact
-    // success receipt is not synthesized for a write that did not happen.
-    expect(second.mutation).toBeDefined()
     expect(second.mutation?.outcome).not.toBe('applied')
-    expect(collision).not.toHaveProperty('structuralReceipt')
-    expect(collision).not.toHaveProperty('contentHash')
+    expect(collision).toMatchObject({
+      artifactPath,
+      contentHash: getContentHash(markdown),
+    })
+    expect(second.output).toEqual(first.output)
     expect(await fs.readFile(`/repo/${artifactPath}`, 'utf8')).toBe(markdown)
 
-    // The rejection now carries an explicit snapshot-bound durable-persistence
-    // marker, echoing only the schema-validated shard id and the derived path.
-    // Asserted with toEqual so a marker that also forged the
-    // subsystem/file/domain coverage this rejected call never persisted fails.
-    const marker =
-      collision &&
-      typeof collision === 'object' &&
-      'alreadyPersisted' in collision
-        ? collision.alreadyPersisted
-        : undefined
-    expect(marker).toEqual({
-      schema_version: 1,
-      shardId,
-      artifactPath,
-      snapshot_id: input.snapshotId,
-    })
-    expect(collision).toMatchObject({ artifactPath })
-
-    // The one shared gate the generator and buildRuntimeAgentReceipt consume
-    // accepts it, and only for this snapshot.
-    expect(containsStructuralAuditReceipt(second.output, input.snapshotId)).toBe(
-      true,
-    )
+    // The returned structural receipt composes with the same snapshot gate
+    // after a restart or tool retry, without reconstructing it from a marker.
+    expect(
+      containsStructuralAuditReceipt(second.output, input.snapshotId),
+    ).toBe(true)
     expect(
       containsStructuralAuditReceipt(second.output, 'snapshot-other'),
     ).toBe(false)
@@ -1193,18 +1162,275 @@ describe('writeAuditFindings', () => {
     expect(
       writeAuditFindingsParams.outputSchema.safeParse(second.output).success,
     ).toBe(true)
-
-    // The no-duplicate recovery stays on the message.
-    const collisionMessage =
-      collision && typeof collision === 'object' && 'errorMessage' in collision
-        ? collision.errorMessage
-        : undefined
-    expect(collisionMessage).toContain('the file already exists')
-    expect(collisionMessage).toContain(
-      "this shard's findings are already persisted",
-    )
-    expect(collisionMessage).toContain('do not write a duplicate')
   })
+
+  test.skipIf(process.platform !== 'linux')(
+    'recovers a canonical receipt in a fresh process without replaying a write',
+    async () => {
+      const root = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'openbuff-audit-recovery-'),
+      )
+      const foreign = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'openbuff-audit-foreign-'),
+      )
+      try {
+        const adapter = createNodeFileSystem()
+        const file = 'sdk.ts'
+        const request = { feature: 'audit', scope: [file] }
+        fs.writeFileSync(path.join(root, file), 'export const audit = "retry"')
+        fs.copyFileSync(path.join(root, file), path.join(foreign, file))
+        const [{ value: inventory }] = await dispatchNativeAuditTool({
+          tool: 'inspect_codebase_structure',
+          input: { scope: request.scope },
+          workspace: { root },
+        })
+        const snapshotId = String(inventory.snapshotId)
+        const params = {
+          ...input,
+          snapshotId,
+          findings: [
+            {
+              ...input.findings[0],
+              path: file,
+              evidence: 'wrapped\nUnicode: café \uD800',
+            },
+          ],
+          coverage: { ...input.coverage, subsystemIds: ['.'], files: [file] },
+        }
+        const { output, mutation } = await writeAuditFindings({
+          parameters: params,
+          cwd: root,
+          fs: adapter,
+        })
+        expect(mutation?.outcome).toBe('applied')
+        const receipt = output[0]?.type === 'json' ? output[0].value : undefined
+        if (!receipt || !('structuralReceipt' in receipt))
+          throw new Error('Missing receipt')
+        const ref = receipt.structuralReceipt
+        if (!ref?.artifact) throw new Error('Missing custody reference')
+        const reference = {
+          schema_version: ref.schema_version,
+          snapshot_id: ref.snapshot_id,
+          shard_id: ref.shard_id,
+          artifact: ref.artifact,
+        }
+        const artifact = path.join(root, receipt.artifactPath)
+        const bytes = fs.readFileSync(artifact)
+        const before = fs.statSync(artifact, { bigint: true })
+        const child = Bun.spawn(
+          [
+            process.execPath,
+            '--no-env-file',
+            '--no-install',
+            '-e',
+            `
+        import { recoverAuditFindings } from ${JSON.stringify(fileURLToPath(new URL('../tools/write-audit-findings.ts', import.meta.url)))}
+        import { createNodeFileSystem } from ${JSON.stringify(fileURLToPath(new URL('../tools/node-filesystem.ts', import.meta.url)))}
+        console.log(JSON.stringify(await recoverAuditFindings({ cwd: process.argv[1], reference: JSON.parse(process.argv[2]), fs: createNodeFileSystem() })))
+      `,
+            root,
+            JSON.stringify(reference),
+          ],
+          {
+            stdout: 'pipe',
+            stderr: 'pipe',
+            env: { PATH: process.env.PATH, TMPDIR: os.tmpdir() },
+          },
+        )
+        const [exit, stdout, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stdout).text(),
+          new Response(child.stderr).text(),
+        ])
+        expect(exit, stderr).toBe(0)
+        const recovered = JSON.parse(stdout)
+        expect(recovered).toEqual({ status: 'recovered', receipt })
+        const after = fs.statSync(artifact, { bigint: true })
+        expect([after.ino, after.mtimeNs, after.ctimeNs]).toEqual([
+          before.ino,
+          before.mtimeNs,
+          before.ctimeNs,
+        ])
+        expect(fs.readFileSync(artifact)).toEqual(bytes)
+
+        const read = await getFilesStructured({
+          cwd: root,
+          fs: adapter,
+          filePaths: [file],
+          capabilityIssuer: { projectId: root, runId: 'new-run' },
+        })
+        const item = read.results[0]
+        if (
+          item?.selector !== 'file' ||
+          item.status !== 'ok' ||
+          !item.editAnchor
+        )
+          throw new Error('Missing fresh whole read')
+        const issuer = { projectId: root, runId: 'new-run' }
+        const probes = await Promise.all(
+          ['audit', 'retry'].map((feature) =>
+            dispatchNativeAuditTool({
+              tool: 'inspect_feature_completeness',
+              workspace: { root, issuer },
+              input: { ...request, feature, snapshot_id: snapshotId },
+            }),
+          ),
+        )
+        const evaluate = (structuralReceipt: unknown) =>
+          dispatchNativeAuditTool({
+            tool: 'evaluate_audit_coverage',
+            workspace: { root, issuer },
+            input: {
+              scope: request.scope,
+              snapshot_id: snapshotId,
+              structural_receipts: [structuralReceipt],
+              features: probes.map(([part]) => part.value.coverageReceipt),
+              read_proofs: [
+                {
+                  path: file,
+                  read_capability: item.editAnchor!.readCapability,
+                },
+              ],
+            },
+          })
+        const bodyReads = spyOn(fs, 'read')
+        const started = performance.now()
+        try {
+          expect(
+            (await evaluate(recovered.receipt.structuralReceipt))[0].value,
+          ).toMatchObject({
+            inspectionComplete: true,
+            readinessComplete: false,
+            featureAssessments: [
+              { feature: 'audit', assurance: 'source_inspection' },
+              { feature: 'retry', assurance: 'source_inspection' },
+            ],
+          })
+          expect(bodyReads).toHaveBeenCalledTimes(2) // shared body and EOF, not one per feature
+          console.info(
+            `audit coverage batch: ${bodyReads.mock.calls.length} source reads in ${(performance.now() - started).toFixed(1)} ms`,
+          )
+        } finally {
+          bodyReads.mockRestore()
+        }
+        expect(
+          (await evaluate({ ...ref, schema_version: undefined }))[0].value,
+        ).not.toHaveProperty('complete')
+        expect(
+          (await evaluate({ ...ref, domains: ref.domains.slice(1) }))[0].value,
+        ).toMatchObject({
+          inspectionComplete: false,
+          invalidReceipts: [ref.shard_id],
+        })
+        expect(
+          (
+            await evaluate({
+              ...ref,
+              artifact: { ...ref.artifact, content_hash: 'malformed' },
+            })
+          )[0].value,
+        ).not.toHaveProperty('complete')
+        const recover = (candidate = reference, cwd = root) =>
+          recoverAuditFindings({ cwd, fs: adapter, reference: candidate })
+        expect(
+          await recover({ ...reference, snapshot_id: 'stale' }),
+        ).not.toHaveProperty('receipt')
+        expect(await recover({ ...reference, shard_id: '../other' })).toEqual({
+          status: 'invalid_reference',
+        })
+        const conflicting = await writeAuditFindings({
+          parameters: {
+            ...params,
+            coverage: { ...params.coverage, featureIds: ['another'] },
+          },
+          cwd: root,
+          fs: adapter,
+        })
+        expect(conflicting.mutation?.outcome).toBe('not_applied')
+        expect(conflicting.output[0]).not.toHaveProperty(
+          'value.structuralReceipt',
+        )
+        expect(fs.readFileSync(artifact)).toEqual(bytes)
+        const cancel = new AbortController()
+        cancel.abort()
+        expect(
+          await recoverAuditFindings({
+            cwd: root,
+            fs: adapter,
+            reference,
+            signal: cancel.signal,
+          }),
+        ).toEqual({ status: 'cancelled' })
+        expect(
+          await recoverAuditFindings({
+            cwd: root,
+            fs: adapter,
+            reference,
+            fileFilter: () => ({ status: 'blocked' }),
+          }),
+        ).toEqual({ status: 'unavailable' })
+
+        const foreignArtifact = path.join(foreign, receipt.artifactPath)
+        fs.mkdirSync(path.dirname(foreignArtifact), { recursive: true })
+        fs.copyFileSync(artifact, foreignArtifact)
+        expect(await recover(reference, foreign)).toEqual({
+          status: 'invalid_artifact',
+        })
+        const otherSession = path.join(
+          root,
+          auditFindingsArtifactPath({
+            ...params,
+            sessionSlug: 'another-session',
+          }),
+        )
+        fs.mkdirSync(path.dirname(otherSession), { recursive: true })
+        fs.copyFileSync(artifact, otherSession)
+        expect(
+          await recover({
+            ...reference,
+            artifact: { ...ref.artifact, session_slug: 'another-session' },
+          }),
+        ).toEqual({ status: 'invalid_artifact' })
+        fs.unlinkSync(artifact)
+        fs.symlinkSync(foreignArtifact, artifact)
+        expect(await recover()).toEqual({ status: 'unavailable' })
+        fs.unlinkSync(artifact)
+        const malformed = bytes
+          .toString('utf8')
+          .replace('# Audit findings: ', '# Unchecked findings: ')
+        fs.writeFileSync(artifact, malformed)
+        expect(
+          await recover({
+            ...reference,
+            artifact: {
+              ...ref.artifact,
+              content_hash: getContentHash(malformed),
+            },
+          }),
+        ).toEqual({ status: 'invalid_artifact' })
+        const nonIdentical = Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          bytes,
+        ])
+        fs.writeFileSync(artifact, nonIdentical)
+        const bomRetry = await writeAuditFindings({
+          parameters: params,
+          cwd: root,
+          fs: adapter,
+        })
+        expect(bomRetry.output[0]).not.toHaveProperty('value.structuralReceipt')
+        expect(fs.readFileSync(artifact)).toEqual(nonIdentical)
+        fs.writeFileSync(artifact, bytes)
+        fs.writeFileSync(path.join(root, file), 'export const audit = "error"')
+        expect((await evaluate(ref))[0].value).toMatchObject({
+          sourceBinding: { status: 'stale' },
+        })
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true })
+        fs.rmSync(foreign, { recursive: true, force: true })
+      }
+    },
+  )
 
   test('omits the snapshot binding from the marker when the caller sent no snapshotId', async () => {
     const fs = createMockFs()
@@ -1268,7 +1494,7 @@ describe('writeAuditFindings', () => {
     const shardId = 'runtime-stale-snapshot'
     const firstParams = { ...input, shardId }
     const artifactPath = auditFindingsArtifactPath(firstParams)
-    const firstMarkdown = renderAuditFindingsMarkdown(firstParams)
+    const firstMarkdown = renderAuditFindingsMarkdown(firstParams, '/repo')
 
     const first = await writeAuditFindings({
       parameters: firstParams,

@@ -30,6 +30,7 @@ import {
   DEFAULT_PROVIDER_COMPATIBILITY,
   OPENCODE_GO_RESPONSES_MODELS,
   isLegacyOpenCodeGoResponsesRoute,
+  isOpenRouterAnthropicRoute,
   loadProviderConfigSync,
   resolveConfiguredAgentModelConfig,
   resolveConfiguredProviderModel,
@@ -52,6 +53,9 @@ import {
 import { shouldDefaultIncludeUsage } from '../model-capability-catalog'
 import type { ProviderHostContext } from '../host-config'
 import { resolveModelsToTry } from './failover'
+import { createAnthropicCacheAttempt } from './anthropic-cache-checkpoints'
+
+type AnthropicCacheAttempt = ReturnType<typeof createAnthropicCacheAttempt>
 
 import type {
   OpenAIApi,
@@ -236,6 +240,8 @@ export interface ModelRequestParams {
   sessionId?: string
   /** Stable conversation identity used only to derive an opaque, route-scoped prompt cache key. */
   promptCacheSessionId?: string
+  /** Isolate the conversation's main transcript from independent child runs. */
+  promptCacheHistoryScope?: string
   /** When true, an explicit `model` wins over mode/agent/defaultModel routing
    *  in openbuff.json. Used by the provider-failover loop so each configured
    *  failover model is actually attempted instead of being re-resolved to the
@@ -255,6 +261,10 @@ export interface ModelResult {
   providerId?: string
   /** Protocol actually used on the wire rather than the SDK facade's protocol. */
   apiProtocol?: OpenAIApi | 'anthropic-messages' | 'codex-responses'
+  /** Only content-part text is cacheable on the Anthropic-backed Chat route. */
+  cacheControlTextOnly?: boolean
+  /** Publish the prepared checkpoint only after the attempt finishes successfully. */
+  commitAnthropicCheckpoints?: () => void
   /** Whether this model uses ChatGPT OAuth direct (affects cost tracking) */
   isChatGptOAuth: boolean
   /** Compatibility behavior requested by the provider config. */
@@ -527,25 +537,33 @@ export async function getModelForRequest(
     }
 
     if (configuredProviderModel.provider.type === 'anthropic-compatible') {
+      const cacheAttempt = compatibility.stripCacheControl === false
+        ? createAnthropicCacheAttempt('anthropic-messages', historyCachePartition(configuredProviderModel, params))
+        : undefined
       return {
         ...routeDetails,
-        model: createConfiguredAnthropicModel(
-          configuredProviderModel,
-          sessionId,
-        ),
+        model: createConfiguredAnthropicModel(configuredProviderModel, sessionId, cacheAttempt),
+        ...(cacheAttempt ? { commitAnthropicCheckpoints: cacheAttempt.commit } : {}),
         apiProtocol: 'anthropic-messages',
         usageFormat: 'anthropic',
         isChatGptOAuth: false,
       }
     }
 
+    const cacheControlTextOnly = isOpenRouterAnthropicRoute(configuredProviderModel.provider, configuredProviderModel.providerModel)
+    const cacheAttempt = cacheControlTextOnly && compatibility.stripCacheControl === false
+      ? createAnthropicCacheAttempt('openrouter-chat', historyCachePartition(configuredProviderModel, params))
+      : undefined
     return {
       ...routeDetails,
       model: createConfiguredOpenAICompatibleModel(
         configuredProviderModel,
         sessionId,
         params.promptCacheSessionId,
+        cacheAttempt,
       ),
+      ...(cacheControlTextOnly ? { cacheControlTextOnly: true } : {}),
+      ...(cacheAttempt ? { commitAnthropicCheckpoints: cacheAttempt.commit } : {}),
       apiProtocol: 'chat-completions',
       isChatGptOAuth: false,
     }
@@ -912,10 +930,22 @@ function derivePromptCacheKey(
     .digest('hex')
 }
 
+function historyCachePartition(resolved: ResolvedProviderModel, params: ModelRequestParams): string | undefined {
+  if (!params.promptCacheSessionId || !params.promptCacheHistoryScope) return undefined
+  // Credentials bind affinity without entering state, diagnostics, or the
+  // HTTP body. The transport adds the actual endpoint/version to this scope.
+  const digest = resolved.apiKey ? createHmac('sha256', resolved.apiKey) : createHash('sha256')
+  return digest.update(JSON.stringify([
+    'openbuff.anthropic-history.v1', params.promptCacheSessionId, params.promptCacheHistoryScope,
+    resolved.providerId, resolved.providerModel, resolved.account ?? null, resolved.credentialEnv ?? null,
+  ])).digest('hex')
+}
+
 function createConfiguredOpenAICompatibleModel(
   resolvedModel: ResolvedProviderModel,
   sessionId?: string,
   promptCacheSessionId?: string,
+  cacheAttempt?: AnthropicCacheAttempt,
 ): LanguageModel {
   const { providerId, provider, providerModel, apiKey } = resolvedModel
   if (provider.type !== 'openai-compatible') {
@@ -939,7 +969,7 @@ function createConfiguredOpenAICompatibleModel(
         'chat-completions',
         promptCacheSessionId,
       ),
-    }),
+    }, cacheAttempt),
     includeUsage:
       ('includeUsage' in resolvedModel.compatibility
         ? resolvedModel.compatibility.includeUsage
@@ -950,6 +980,7 @@ function createConfiguredOpenAICompatibleModel(
       }),
     supportsStructuredOutputs: provider.supportsStructuredOutputs,
     stringifyTextContent: resolvedModel.compatibility.stringifyTextContent,
+    anthropicContentBlocks: isOpenRouterAnthropicRoute(provider, providerModel),
     reasoningReplay: resolvedModel.compatibility.reasoningReplay === 'required',
   })
 }
@@ -1069,6 +1100,7 @@ export function normalizeAnthropicBaseURL(baseURL: string): string {
 function createConfiguredAnthropicModel(
   resolvedModel: ResolvedProviderModel,
   sessionId?: string,
+  cacheAttempt?: AnthropicCacheAttempt,
 ): LanguageModel {
   const { providerId, provider, providerModel, apiKey } = resolvedModel
   if (provider.type !== 'anthropic-compatible') {
@@ -1099,7 +1131,7 @@ function createConfiguredAnthropicModel(
     // The scoped transport sets the correct auth header for the route.
     apiKey: '',
     headers,
-    fetch: createConfiguredProviderFetch(resolvedModel, endpoint, headers),
+    fetch: createConfiguredProviderFetch(resolvedModel, endpoint, headers, undefined, cacheAttempt),
     name: providerId,
   })
 
@@ -1193,6 +1225,7 @@ function createConfiguredProviderFetch(
   endpoint: URL,
   protectedHeaders: Record<string, string>,
   chatPromptCache?: { key: string | undefined },
+  cacheAttempt?: AnthropicCacheAttempt,
 ): FetchFunction {
   const transformCompatibility =
     shouldTransformRequestForProviderModel(resolvedModel)
@@ -1240,6 +1273,9 @@ function createConfiguredProviderFetch(
         if (chatPromptCache.key)
           transformed.prompt_cache_key = chatPromptCache.key
       }
+      cacheAttempt?.prepare(transformed, JSON.stringify([
+        url.href, headers.get('anthropic-version'), headers.get('anthropic-beta'), headers.get(OPENCODE_GO_SESSION_HEADER),
+      ]))
       transformedInit = {
         ...transformedInit,
         body: JSON.stringify(transformed),

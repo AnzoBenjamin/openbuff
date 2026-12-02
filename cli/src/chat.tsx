@@ -1,4 +1,5 @@
 import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
+import { useKeyboard } from '@opentui/react'
 import type { FeedbackCategory } from '@codebuff/common/constants/feedback'
 import {
   useCallback,
@@ -13,18 +14,25 @@ import { useShallow } from 'zustand/react/shallow'
 
 import { routeUserPrompt, addBashMessageToHistory } from './commands/router'
 import { AgentActivityScreen } from './components/agent-activity-screen'
+import { ChatHistoryScreen } from './components/chat-history-screen'
 import { WorkspaceJobsScreen } from './components/workspace-jobs-screen'
 import { WorkspaceScreen } from './components/workspace-screen'
 import { ManagedWorkersScreen, type ManagedWorkersScreenProps } from './components/managed-workers-screen'
 import { useManagedWorkspaceWorkers } from './hooks/use-managed-workspace-workers'
+import type { ManagedWorkerControlTarget } from './utils/managed-workspace-workers'
 import { CoordinationPanel } from './components/coordination-panel'
 import { getAllChatsAsync, type ChatHistoryEntry } from './utils/chat-history'
 import {
+  popWorkspaceRoute,
   projectWorkspaceSessions,
+  projectWorkspaceWorkers,
+  pushWorkspaceRoute,
   workspaceActivityScope,
   workspaceNavigation,
+  workspaceRouteKey,
   workspaceSelectionScope,
   type WorkspaceDraftTarget,
+  type WorkspaceRoute,
 } from './utils/workspace-navigation'
 import { ChatInputBar } from './components/chat-input-bar'
 import { ComposerContext } from './components/composer-context'
@@ -78,7 +86,6 @@ import {
   useSuggestionEngine,
 } from './hooks/use-suggestion-engine'
 import { getCurrentChatId, getProjectRoot, setCurrentChatId } from './project-files'
-import { useChatHistoryStore } from './state/chat-history-store'
 import { useChatStore } from './state/chat-store'
 import { useReviewStore } from './state/review-store'
 import { usePermissionsStore } from './state/permissions-store'
@@ -86,7 +93,7 @@ import { useFeedbackStore } from './state/feedback-store'
 import { useMessageBlockStore } from './state/message-block-store'
 import { usePublishStore } from './state/publish-store'
 import { getActiveTodoList } from './utils/active-todos'
-import { projectAgentActivity, projectLocalActivity, type ActivityDrafts } from './utils/agent-activity'
+import { projectLocalActivity, type ActivityDrafts } from './utils/agent-activity'
 import { trackEvent } from './utils/analytics'
 import { showClipboardMessage } from './utils/clipboard'
 import { readClipboardImage } from './utils/clipboard-image'
@@ -101,9 +108,12 @@ import { getAttachTarget } from './utils/codebuff-client'
 import {
   buildCustomProviderSetupDraft,
   buildPresetSetupDraft,
+  createLocalAgentRouteInspector,
   displayModelId,
-  getOpenbuffProviderReadiness,
+  formatAgentRouteReadiness,
+  getModelRoutingRevision,
   loadProviderConfigSync,
+  subscribeToModelRouting,
   type ProviderSetupDraft,
 } from './utils/openbuff-provider'
 import { describeProviderEditOutcome } from './utils/provider-setup'
@@ -119,7 +129,7 @@ import {
   type ChatKeyboardState,
   createDefaultChatKeyboardState,
 } from './utils/keyboard-actions'
-import { loadLocalAgents } from './utils/local-agent-registry'
+import { loadAdmittedMentionAgents, loadAgentDefinitions, resolveLocalRunAdmission } from './utils/local-agent-registry'
 import { logger } from './utils/logger'
 import {
   addClipboardPlaceholder,
@@ -145,8 +155,9 @@ import {
 } from './utils/text-layout'
 
 import type { CommandResult } from './commands/command-registry'
-import { openLocalWorkspaceJobs, worktreeScope } from '@openbuff/sdk'
+import { openLocalWorkspaceJobs, worktreeScope, type WorkspaceJobSummary } from '@openbuff/sdk'
 import { getCodebuffClient } from './utils/codebuff-client'
+import { getLocalCoordination } from './utils/coordination'
 import { hasStandaloneCoordination } from './utils/local-coordination-relay'
 import { sharedWorktreeJobsClient } from './utils/worktree-jobs'
 import type { ProviderConfigEditScope } from '@openbuff/sdk'
@@ -154,7 +165,7 @@ import type { ProviderEditIntent } from './utils/provider-setup'
 import type { InputValue, PendingAttachment } from './types/store'
 import type { MultilineInputHandle } from './components/multiline-input'
 import type { MatchedSlashCommand } from './hooks/use-suggestion-engine'
-import { AGENT_MODE_TO_ID, type AgentMode } from './utils/constants'
+import { AGENT_MODE_TO_ID, ATTACHED_MODE_NOTICE, type AgentMode } from './utils/constants'
 import {
   useComposerGitContext,
   useComposerModel,
@@ -202,9 +213,18 @@ export function shouldSpawnDiffStatsForStreamingTransition(
   return wasStreaming && !isStreaming
 }
 
+type ActivityNavigation = {
+  chatId: string
+  cwd: string
+  attachment: ReturnType<typeof getAttachTarget>
+  routes: readonly WorkspaceRoute[]
+}
+const NO_WORKSPACE_ROUTES: readonly WorkspaceRoute[] = []
+
 export const Chat = ({
   headerContent,
   initialPrompt,
+  peekInitialPrompt,
   claimInitialPrompt,
   startupIntent,
   agentId,
@@ -219,10 +239,12 @@ export const Chat = ({
   gitRoot,
   onSwitchToGitRoot,
   onWorkspaceResume,
+  onWorkspaceNewChat,
   workspaceRestore,
 }: {
   headerContent: React.ReactNode
   initialPrompt: string | null
+  peekInitialPrompt?: () => string | null
   claimInitialPrompt?: (prompt: string) => boolean
   startupIntent?: Pick<LaunchIntent, 'claimRecentChat' | 'claimWorkspaceLanding'>
   agentId?: string
@@ -237,19 +259,24 @@ export const Chat = ({
   gitRoot?: string | null
   onSwitchToGitRoot?: () => void
   onWorkspaceResume?: (target: WorkspaceDraftTarget) => boolean
+  onWorkspaceNewChat?: (scope: string) => boolean
   workspaceRestore?: WorkspaceDraftTarget
 }) => {
   const [forceFileOnlyMentions, setForceFileOnlyMentions] = useState(false)
   const [modelRoutePickerOpen, setModelRoutePickerOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
-  const [activityOwner, setAgentActivity] = useState<string | null>(null)
-  const [activityDestination, setActivityDestination] = useState<'activity' | 'jobs' | 'workspace' | 'coordination' | 'managed'>('activity')
-  const workspaceReturn = useRef(false)
+  const [activityNavigation, setActivityNavigation] = useState<ActivityNavigation | null>(null)
+  const activityNavigationRef = useRef<ActivityNavigation | null>(null)
   const workspaceSwitching = useRef(false)
-  const [workspacePeer, setWorkspacePeer] = useState<string>()
   const activityChatId = getCurrentChatId()
-  const agentActivity = activityOwner === activityChatId ? activityOwner : null
+  const activityRoot = getProjectRoot()
+  const agentActivity = activityNavigation?.chatId === activityChatId &&
+    activityNavigation.cwd === activityRoot && activityNavigation.attachment === getAttachTarget()
+    ? activityChatId : null
+  const activityRoutes = agentActivity ? activityNavigation!.routes : NO_WORKSPACE_ROUTES
+  const activityDestination = activityRoutes.at(-1)?.kind ?? 'activity'
   const agentActivityOpenRef = useRef(false)
+  const [workspaceLeadNotice, setWorkspaceLeadNotice] = useState<string>()
   const [promptHistoryOpen, setPromptHistoryOpen] = useState(false)
   const [queueScreenOpen, setQueueScreenOpen] = useState(false)
   const [attachmentManagerOpen, setAttachmentManagerOpen] = useState(false)
@@ -345,7 +372,7 @@ export const Chat = ({
     setFocusedAgentId,
     messages,
     setMessages,
-    agentMode,
+    agentMode: selectedAgentMode,
     setAgentMode,
     toggleAgentMode,
     isRetrying,
@@ -359,15 +386,21 @@ export const Chat = ({
     },
   } = useChatState()
 
+  const attachTarget = getAttachTarget()
+  const attachedBackend = attachTarget !== undefined
+  // DEFAULT is only the unqualified client request on ACP. It is never
+  // displayed as the remote run's authority or taken from saved mode state.
+  const agentMode = attachedBackend ? 'DEFAULT' : selectedAgentMode
+  const lastMessageMode = useChatStore((state) => state.lastMessageMode)
   const { statusMessage } = useClipboard()
   const activeTodoList = useMemo(() => getActiveTodoList(messages), [messages])
 
-  // Set initial mode from CLI flag on mount
-  useEffect(() => {
-    if (initialMode) {
+  // A launcher-requested PLAN must be visible before the composer can submit.
+  useLayoutEffect(() => {
+    if (!attachedBackend && initialMode) {
       setAgentMode(initialMode)
     }
-  }, [initialMode, setAgentMode])
+  }, [attachedBackend, initialMode, setAgentMode])
 
   // Boot-window keystroke replay: main() captures stdin bytes typed before the
   // renderer existed (see utils/early-input-capture.ts) and stops the capture
@@ -485,10 +518,35 @@ export const Chat = ({
     }
   }, [])
 
-  const localAgents = useMemo(
-    () => loadLocalAgents(agentMode),
-    [agentMode, registriesLoaded],
+  const localDefinitions = useMemo(
+    () => attachedBackend ? [] : loadAgentDefinitions(),
+    [attachedBackend, registriesLoaded],
   )
+  const localAdmission = useMemo(
+    () => attachedBackend ? undefined : resolveLocalRunAdmission(agentMode, agentId, localDefinitions),
+    [attachedBackend, agentId, agentMode, localDefinitions],
+  )
+  const modeNotice = attachedBackend ? ATTACHED_MODE_NOTICE
+    : (agentMode === 'PLAN' || agentId === AGENT_MODE_TO_ID.PLAN) && !registriesLoaded
+      ? 'PLAN pending · Checking the root definition'
+      : localAdmission?.ok === false ? localAdmission.reason
+      : localAdmission?.mode === 'PLAN' && agentMode !== 'PLAN'
+        ? 'Selected root runs in PLAN · Read-only'
+        : undefined
+  const localAgents = useMemo(
+    () => loadAdmittedMentionAgents(localAdmission, localDefinitions),
+    [localAdmission, localDefinitions],
+  )
+  const menuProjectRoot = attachedBackend ? undefined : (getProjectRoot() || process.cwd())
+  const routingRevision = useSyncExternalStore(subscribeToModelRouting, getModelRoutingRevision)
+  const getAgentMentionDescriptions = useCallback(() => {
+    // ACP owns its own roster and routes. Without host evidence, only file
+    // mentions are available; local configuration cannot speak for the host.
+    if (!menuProjectRoot) return new Map<string, string>()
+    const inspect = createLocalAgentRouteInspector(menuProjectRoot)
+    const byId = new Map(localDefinitions.map((definition) => [definition.id, definition]))
+    return new Map(localAgents.map(({ id }) => [id, formatAgentRouteReadiness(inspect(byId.get(id)))]))
+  }, [menuProjectRoot, localDefinitions, localAgents, routingRevision])
   const askUserState = useChatStore((state) => state.askUserState)
 
   // Get loaded skills for slash commands (re-read once the deferred
@@ -518,6 +576,7 @@ export const Chat = ({
     cursorPosition,
     slashCommands: filteredSlashCommands,
     localAgents,
+    getAgentDescriptions: getAgentMentionDescriptions,
     fileTree,
     currentAgentMode: agentMode,
   })
@@ -724,12 +783,14 @@ export const Chat = ({
     agentId,
   )
   const modelName = displayModelId(composerModel?.route) ?? null
-  const attachTarget = getAttachTarget()
-  const attachedBackend = attachTarget !== undefined
   const setupNeeded = useMemo(() => {
-    if (attachedBackend || providerFlowOpen || setupNoticeDismissed) return false
-    return !getOpenbuffProviderReadiness({ agent: agentId ?? AGENT_MODE_TO_ID[agentMode], agentMode }).ok
-  }, [attachedBackend, providerFlowOpen, setupNoticeDismissed, agentId, agentMode, composerModel])
+    if (!menuProjectRoot || !localAdmission?.ok || providerFlowOpen || setupNoticeDismissed) return false
+    const { agent } = localAdmission
+    const definition = typeof agent === 'string' ? localDefinitions.findLast(({ id }) => id === agent) : agent
+    if (!definition) return false
+    const readiness = createLocalAgentRouteInspector(menuProjectRoot)(definition)
+    return readiness.status === 'unavailable' || readiness.reason === 'configuration-unavailable'
+  }, [menuProjectRoot, localAdmission, localDefinitions, providerFlowOpen, setupNoticeDismissed, routingRevision, modelRoutePickerOpen])
   const composerGit = useComposerGitContext(
     attachedBackend ? null : (getProjectRoot() ?? process.cwd()),
     isStreaming,
@@ -859,6 +920,7 @@ export const Chat = ({
     clearMessages,
     retryRestore,
     cancelRestore,
+    isInitialPromptReady,
     getSteeringTurnId,
     getDetachedTurns,
     activityRevision,
@@ -890,10 +952,10 @@ export const Chat = ({
   })
 
   const sessionRestore = useChatStore((state) => state.sessionRestore)
-  const workspaceRoot = getProjectRoot()
+  const workspaceRoot = activityRoot
   const workspaceScope = useMemo(() => {
     try { return worktreeScope(workspaceRoot) } catch { return undefined }
-  }, [workspaceRoot, activityOwner, workspaceRestore])
+  }, [workspaceRoot, activityChatId, workspaceRestore])
   const workspaceViewScope = workspaceSelectionScope(workspaceScope ?? workspaceRoot, attachTarget?.socketPath)
   const activityScope = workspaceActivityScope(workspaceViewScope, activityChatId)
   const [activitySelection, setActivitySelection] = useState<{ scope: string; key: string | null }>()
@@ -904,7 +966,7 @@ export const Chat = ({
   }, [activityScope])
   const [workspaceSaved, setWorkspaceSaved] = useState<{ scope: string; rows: ChatHistoryEntry[]; notice?: string }>()
   useEffect(() => {
-    if (activityDestination !== 'workspace' || !agentActivity || !workspaceScope || attachedBackend) return
+    if (!['workspace', 'history', 'jobs'].includes(activityDestination) || !agentActivity || !workspaceScope || attachedBackend) return
     const abort = new AbortController()
     const { signal } = abort
     const scope = workspaceScope
@@ -913,7 +975,7 @@ export const Chat = ({
     void getAllChatsAsync(64, signal, undefined, undefined, ({ state, omitted }) => {
       notice = state === 'unavailable' ? 'Saved session index is unavailable.' : state === 'partial' ? `Saved sessions: ${omitted ?? 0} omitted.` : undefined
     }).then((rows) => {
-      if (!signal.aborted && getProjectRoot() === workspaceRoot) setWorkspaceSaved({ scope, rows, notice })
+      if (!signal.aborted && getProjectRoot() === workspaceRoot) setWorkspaceSaved({ scope, rows, notice: notice ?? (!rows.length ? 'No saved sessions yet.' : undefined) })
     })
     return () => abort.abort()
   }, [activityDestination, agentActivity, workspaceScope, workspaceRoot, attachedBackend])
@@ -926,10 +988,10 @@ export const Chat = ({
   }, [workspaceRestore, attachedBackend, sessionRestore, activityChatId, workspaceScope])
   const workspaceRunOutcome = useChatStore((state) => state.runState?.runOutcome?.termination)
   const workspaceAcceptance = useChatStore((state) => state.runState?.taskAcceptance?.status)
-  const browsingWorkspace = activityDestination === 'workspace' || workspaceReturn.current
+  const browsingWorkspace = activityRoutes.some(({ kind }) => kind === 'workspace')
   const servedActivity = useServedActivity(
-    attachedBackend && agentActivity !== null && activityDestination === 'activity' && sessionRestore === null,
-    browsingWorkspace,
+    attachedBackend && agentActivity !== null && (activityDestination === 'activity' || activityDestination === 'coordination') && sessionRestore === null,
+    true,
   )
   const [checkpointRefresh, refreshCheckpoint] = useState(0)
   const [workspaceRecoveryNotice, setWorkspaceRecoveryNotice] = useState<string>()
@@ -943,7 +1005,7 @@ export const Chat = ({
       recoveryRequest.current = undefined
     }
   }, [checkpointOpen, attachTarget, workspaceRoot, activityChatId])
-  const jobsRoot = agentActivity && activityDestination === 'jobs' ? getProjectRoot() : null
+  const jobsRoot = agentActivity && activityRoutes.some(({ kind }) => kind === 'jobs') ? workspaceRoot : null
   const workspaceJobs = useMemo(() => {
     if (!jobsRoot) return {}
     if (attachTarget) {
@@ -957,7 +1019,7 @@ export const Chat = ({
     try {
       const jobs = openLocalWorkspaceJobs(jobsRoot)
       if (!hasStandaloneCoordination()) return { jobs }
-      const client = sharedWorktreeJobsClient(jobsRoot)
+      const client = sharedWorktreeJobsClient(jobsRoot, undefined, true)
       return { jobs, shared: true, release: () => client.close(), served: {
         cwd: jobsRoot,
         isCurrent: () => getCurrentChatId() === activityChatId && getProjectRoot() === jobsRoot && !getAttachTarget(),
@@ -978,19 +1040,40 @@ export const Chat = ({
     interested: isStreaming || (agentActivity !== null && (!attachedBackend ||
       activityDestination !== 'workspace' || workspaceCheckpoint?.freshness === 'live')),
     restoring: sessionRestore !== null,
-    existingOnly: browsingWorkspace,
+    existingOnly: true,
   })
-  const managedLead = !attachedBackend && coordination.canLink && !coordination.error && coordination.snapshot?.role === 'lead'
+  const managedLead = !attachedBackend && coordination.canObserve && !coordination.error && coordination.snapshot?.role === 'lead'
     ? coordination.snapshot.id : undefined
-  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, agentActivity !== null && activityDestination === 'managed')
-  const withManaged = useEvent((perform: (scope: NonNullable<typeof managed>['scope'], lead: string) => string) => {
+  const isManagedOperator = useEvent((cwd: string, lead: string) => {
     const state = useChatStore.getState()
-    if (!managed || !managedLead || !agentActivityOpenRef.current || activityDestination !== 'managed' ||
-        getCurrentChatId() !== activityChatId || getProjectRoot() !== workspaceRoot || getAttachTarget() ||
-        state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen)
+    return cwd === workspaceRoot && lead === managedLead && coordination.canLink &&
+      readActivityNavigation()?.routes.at(-1)?.kind === 'managed' &&
+      getCurrentChatId() === activityChatId && getProjectRoot() === cwd && !getAttachTarget() &&
+      !state.askUserState && !state.sessionRestore && !usePermissionsStore.getState().isOpen
+  })
+  const managed = useManagedWorkspaceWorkers(workspaceRoot, managedLead, activityRoutes.length > 0, isManagedOperator)
+  const managedWorkerControls = !!managed && managed.freshness !== 'unsupported' && coordination.canLink && !coordination.error
+  const managedNotice = attachedBackend ? 'Managed controls are not available in an attachment.'
+    : process.platform !== 'linux' || managed?.freshness === 'unsupported' ? 'Managed workers need a supported local Linux host.'
+    : !managedLead ? 'Set up Lead in Workspace to start an authorized assignment.'
+    : !managed ? 'Loading authorized worker observations…'
+    : !coordination.canLink ? 'Last seen observations only. The controlling Lead is in another instance.'
+    : undefined
+  type ManagedControlScope = NonNullable<ReturnType<NonNullable<typeof managed>['controlScope']>>
+  const withManaged = useEvent((perform: (scope: ManagedControlScope, lead: string) => string, target?: ManagedWorkerControlTarget) => {
+    if (!managed || !managedLead || !isManagedOperator(workspaceRoot, managedLead))
       return 'The local Lead or worker host is no longer available.'
-    try { const notice = perform(managed.scope, managedLead); managed.refresh(); return notice }
-    catch { return 'The worker action could not be authorized.' }
+    try {
+      const scope = managed.controlScope(target)
+      if (!scope) return 'The exact authorized worker host or target is unavailable.'
+      const notice = perform(scope, managedLead)
+      managed.refresh()
+      return notice
+    } catch { return 'The worker action could not be authorized.' }
+  })
+  const withExactLiveWorker = useEvent((id: string, perform: (scope: ManagedControlScope, lead: string) => string) => {
+    const worker = managed?.workers.find((entry) => entry.sessionId === id && entry.live)
+    return worker ? withManaged(perform, { sessionId: worker.sessionId, runId: worker.runId }) : 'The exact live worker is unavailable.'
   })
   const workerGrant = (input: Parameters<ManagedWorkersScreenProps['onGrant']>[0]) => withManaged(({ host, authority }, leadSessionId) => {
     if (!host.agentIds.includes(input.agentId)) return 'That worker is not in the local roster.'
@@ -1002,15 +1085,15 @@ export const Chat = ({
   const workerDelegate = (input: Parameters<ManagedWorkersScreenProps['onDelegate']>[0]) => withManaged(({ host }, leadSessionId) => {
     const requestId = crypto.randomUUID()
     const decision = host.delegate({ leadSessionId, requestId, taskId: `managed:${requestId}`,
-      grantId: input.grantId, agentId: input.agentId, budgetUsdMicros: input.budgetUsdMicros, prompt: input.prompt,
+      grantId: input.grantId, agentId: input.agentId, budgetUsdMicros: input.budgetUsdMicros, prompt: input.prompt, label: input.label,
       ...(input.retrySessionId && { replacesSessionId: input.retrySessionId }) })
-    return decision.status === 'started' ? 'Worker started.' : `Worker not started (${decision.status}).`
-  })
+    return decision.status === 'started' ? 'Worker scheduled.' : `Worker not started (${decision.status}).`
+  }, { grantId: input.grantId })
   const workerGrantControl = (grantId: string, action: 'pause' | 'resume' | 'revoke') => withManaged(({ host, authority }, leadSessionId) => {
     if (!host.list(leadSessionId).grants.some(({ id }) => id === grantId)) return 'The exact grant is not available.'
     const updated = action === 'revoke' ? authority.revokeGrant(grantId) : authority.setGrantPaused(grantId, action === 'pause')
     return updated ? 'Grant updated. Existing work remains owned.' : 'The grant is no longer available.'
-  })
+  }, { grantId })
   const startCoordinationTask = useEvent(async (task: import('@codebuff/common/types/coordination-tasks').CoordinationTaskView) => {
     const admission = await sendMessage({
       content: `Assignment: ${task.title}`,
@@ -1024,7 +1107,8 @@ export const Chat = ({
   })
   const openNewWorker = useEvent(() => {
     const state = useChatStore.getState()
-    if (isChainInProgressRef.current || state.sessionRestore || state.askUserState || usePermissionsStore.getState().isOpen)
+    if (isChainInProgressRef.current || state.sessionRestore || state.askUserState || usePermissionsStore.getState().isOpen ||
+        state.inputValue || state.pendingAttachments.length || state.pendingBashMessages.length || queuedMessages.length || editingMessageId !== null)
       return false
     // A distinct chat owns a fresh mailbox identity and its own run state.
     // Provisioning the local/served mailbox is lazy and never calls a model.
@@ -1038,28 +1122,29 @@ export const Chat = ({
   const hasUnreadCoordination = coordination.snapshot?.inbox.some((item) => !item.read) === true
   sendMessageRef.current = sendMessage
 
-  const openActivityOverlay = useEvent((destination: 'activity' | 'jobs' | 'workspace') => {
-    const state = useChatStore.getState()
-    if (
-      state.askUserState ||
-      state.sessionRestore ||
-      useOutputReaderStore.getState().request ||
-      usePermissionsStore.getState().isOpen ||
-      modeMenuOpenRef.current ||
-      attachmentManagerOpenRef.current ||
-      queueScreenOpen ||
-      feedbackMode
-    ) return
-    agentActivityOpenRef.current = true
-    workspaceReturn.current = false
-    setWorkspacePeer(undefined)
-    setWorkspaceRecoveryNotice(undefined)
-    setActivityDestination(destination)
-    setAgentActivity(getCurrentChatId())
+  const readActivityNavigation = useEvent(() => {
+    const nav = activityNavigationRef.current
+    return nav?.chatId === getCurrentChatId() && nav.cwd === getProjectRoot() && nav.attachment === getAttachTarget() ? nav : null
   })
-  const openAgentActivity = useEvent(() => openActivityOverlay('activity'))
-  const openWorkspaceJobs = useEvent(() => openActivityOverlay('jobs'))
-  const openWorkspace = useEvent(() => openActivityOverlay('workspace'))
+  const updateActivityNavigation = useEvent((next: ActivityNavigation | null) => {
+    activityNavigationRef.current = next
+    agentActivityOpenRef.current = next !== null
+    setActivityNavigation(next)
+  })
+  const blockedOverlay = useEvent(() => {
+    const state = useChatStore.getState()
+    return Boolean(state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen)
+  })
+  const openActivityOverlay = useEvent((route: WorkspaceRoute) => {
+    if (blockedOverlay() || useOutputReaderStore.getState().request || modeMenuOpenRef.current ||
+        attachmentManagerOpenRef.current || queueScreenOpen || feedbackMode) return
+    setWorkspaceRecoveryNotice(undefined)
+    setWorkspaceLeadNotice(undefined)
+    updateActivityNavigation({ chatId: getCurrentChatId(), cwd: getProjectRoot(), attachment: getAttachTarget(), routes: [route] })
+  })
+  const openAgentActivity = useEvent(() => openActivityOverlay({ kind: 'activity' }))
+  const openWorkspaceJobs = useEvent(() => openActivityOverlay({ kind: 'jobs' }))
+  const openWorkspace = useEvent(() => openActivityOverlay({ kind: 'workspace' }))
   useEffect(() => {
     // The restore effect starts first. Check the live store on the initial commit.
     if (!sessionRestore && !useChatStore.getState().sessionRestore && startupIntent?.claimWorkspaceLanding())
@@ -1067,36 +1152,40 @@ export const Chat = ({
   }, [openWorkspace, sessionRestore, startupIntent])
   const closeAgentActivity = useEvent(() => {
     recoveryRequest.current?.abort()
-    workspaceReturn.current = false
-    agentActivityOpenRef.current = false
-    setAgentActivity(null)
+    updateActivityNavigation(null)
   })
-  const drillFromWorkspace = useEvent((destination: 'activity' | 'jobs' | 'coordination' | 'managed', peerId?: string) => {
-    if (!agentActivityOpenRef.current || getCurrentChatId() !== agentActivity || activityDestination !== 'workspace' || !workspaceScope || workspaceReturn.current || useChatStore.getState().askUserState || usePermissionsStore.getState().isOpen) return
-    try { if (worktreeScope(getProjectRoot()) !== workspaceScope) return } catch { return }
-    if (peerId && (coordination.error || !coordination.snapshot?.peers.some((peer) => peer.id === peerId))) return
+  const pushActivityRoute = useEvent((route: WorkspaceRoute) => {
+    const nav = readActivityNavigation()
+    if (!nav || blockedOverlay() || !workspaceScope) return
+    try { if (worktreeScope(nav.cwd) !== workspaceScope) return } catch { return }
+    if (route.kind === 'coordination' && route.peerId && (coordination.error || !coordination.snapshot?.peers.some(({ id }) => id === route.peerId))) return
     recoveryRequest.current?.abort()
     setWorkspaceRecoveryNotice(undefined)
-    workspaceReturn.current = true
-    setWorkspacePeer(peerId)
-    setActivityDestination(destination)
+    updateActivityNavigation({ ...nav, routes: pushWorkspaceRoute(nav.routes, route) })
   })
   const openManagedWorkers = useEvent(() => {
-    if (!agentActivityOpenRef.current || getCurrentChatId() !== agentActivity || getAttachTarget() ||
-        useChatStore.getState().askUserState || usePermissionsStore.getState().isOpen) return
-    if (activityDestination === 'workspace') drillFromWorkspace('managed')
-    else setActivityDestination('managed')
+    if (!getAttachTarget()) pushActivityRoute({ kind: 'managed' })
   })
-  const closeWorkspaceDestination = useEvent(() => {
-    if (workspaceReturn.current && agentActivity) {
-      workspaceReturn.current = false
-      setWorkspacePeer(undefined)
-      setActivityDestination('workspace')
-    } else closeAgentActivity()
+  const openHistory = useEvent((chatId?: string) => {
+    if (getAttachTarget()) {
+      showClipboardMessage('Attached sessions do not open local history. Use Workspace to reattach.')
+      return
+    }
+    const route: WorkspaceRoute = { kind: 'history', ...(chatId && { chatId }) }
+    if (readActivityNavigation()) pushActivityRoute(route)
+    else openActivityOverlay(route)
+  })
+  const closeWorkspaceDestination = useEvent((expected: WorkspaceRoute) => {
+    const nav = readActivityNavigation()
+    const top = nav?.routes.at(-1)
+    if (!nav || !top || workspaceRouteKey(top) !== workspaceRouteKey(expected) || blockedOverlay()) return
+    recoveryRequest.current?.abort()
+    const routes = popWorkspaceRoute(nav.routes)
+    updateActivityNavigation(routes.length ? { ...nav, routes } : null)
   })
   const recoverFromWorkspace = useEvent(async (chatId: string) => {
     if (!attachTarget || !checkpointOpen || !workspaceScope || chatId !== agentActivity || recoveryRequest.current) return
-    const ownerIsCurrent = () => agentActivityOpenRef.current && !workspaceReturn.current &&
+    const ownerIsCurrent = () => readActivityNavigation()?.routes.at(-1)?.kind === 'workspace' &&
       getCurrentChatId() === chatId && getProjectRoot() === workspaceRoot && getAttachTarget() === attachTarget
     const canRecover = () => {
       const state = useChatStore.getState()
@@ -1139,12 +1228,13 @@ export const Chat = ({
       return 'This draft has no saved session to return to. Copy or clear it before switching.'
     return undefined
   })
-  const resumeFromWorkspace = useEvent((chatId: string) => {
-    if (!workspaceScope || !agentActivityOpenRef.current || activityDestination !== 'workspace' ||
-        getCurrentChatId() !== agentActivity || !onWorkspaceResume || workspaceSwitchBlocked()) return false
+  const resumeFromWorkspace = useEvent((chatId: string, from: 'workspace' | 'history' | 'jobs' = 'workspace') => {
+    if (!workspaceScope || readActivityNavigation()?.routes.at(-1)?.kind !== from || blockedOverlay() || !onWorkspaceResume) return false
     try { if (worktreeScope(getProjectRoot()) !== workspaceScope) return false } catch { return false }
-    if (workspaceSaved?.scope !== workspaceScope || !workspaceSaved.rows.some((row) => row.chatId === chatId && !row.captureUnavailable)) return false
-    // The old renderer may receive another Enter before the session remounts.
+    if (chatId === getCurrentChatId()) { closeAgentActivity(); return true }
+    if (workspaceSwitchBlocked()) return false
+    // History has its own scoped capture list and can open older conversations.
+    if (from !== 'history' && (workspaceSaved?.scope !== workspaceScope || !workspaceSaved.rows.some((row) => row.chatId === chatId && !row.captureUnavailable))) return false
     workspaceSwitching.current = true
     let switched = false
     try {
@@ -1154,12 +1244,60 @@ export const Chat = ({
       if (!switched) workspaceSwitching.current = false
     }
   })
-  useLayoutEffect(() => {
-    // A new question/approval takes precedence. Keep the separate guidance draft.
-    if (agentActivityOpenRef.current && (askUserState || permissionsOpen || activityOwner !== agentActivity)) {
-      closeAgentActivity()
+  const newWorkspaceChat = useEvent(() => {
+    const kind = readActivityNavigation()?.routes.at(-1)?.kind
+    if (!workspaceScope || !onWorkspaceNewChat || (kind !== 'workspace' && kind !== 'history') || workspaceSwitchBlocked()) return false
+    workspaceSwitching.current = true
+    const switched = onWorkspaceNewChat(workspaceScope)
+    if (!switched) workspaceSwitching.current = false
+    return switched
+  })
+  const openWorkspaceMailbox = useEvent(async (asLead: boolean) => {
+    const owner = readActivityNavigation()
+    const kind = owner?.routes.at(-1)?.kind
+    if (!owner || (kind !== 'workspace' && kind !== 'coordination') || owner.attachment || blockedOverlay()) return
+    if (asLead && !hasStandaloneCoordination()) {
+      setWorkspaceLeadNotice('Lead setup needs local coordination on a supported host.')
+      return
     }
-  }, [askUserState, permissionsOpen, activityOwner, agentActivity, closeAgentActivity])
+    setWorkspaceLeadNotice(asLead ? 'Setting up Lead for the current conversation…' : 'Opening the current conversation’s private inbox…')
+    try {
+      const port = await getLocalCoordination(owner.chatId)
+      if (readActivityNavigation() !== owner || blockedOverlay()) return
+      const result = await port.control(asLead ? { op: 'role', role: 'lead' } : { op: 'snapshot' })
+      if (readActivityNavigation() !== owner) return
+      setWorkspaceLeadNotice(result.status === 'ok'
+        ? asLead ? 'This conversation is now the Lead. Press M for workers and grants.' : 'Private inbox opened.'
+        : 'The private inbox is unavailable; retry from this conversation.')
+    } catch {
+      if (readActivityNavigation() === owner) setWorkspaceLeadNotice('Could not open the private inbox. Retry setup.')
+    }
+  })
+  const setUpWorkspaceLead = useEvent(() => openWorkspaceMailbox(true))
+  useKeyboard((event) => {
+    if (event.defaultPrevented || event.ctrl || event.meta || event.option || event.name !== 'o' || attachedBackend || coordination.snapshot || blockedOverlay()) return
+    if (readActivityNavigation()?.routes.at(-1)?.kind !== 'coordination') return
+    event.preventDefault()
+    void openWorkspaceMailbox(false)
+  })
+  const openWorkspaceWorker = useEvent((sessionId: string, runId: string) => {
+    if (managed?.workers.some((worker) => worker.sessionId === sessionId && worker.runId === runId))
+      pushActivityRoute({ kind: 'managed', workerId: sessionId, runId })
+  })
+  const canOpenJobSession = useEvent((job: WorkspaceJobSummary) => {
+    const id = job.sessionId
+    if (!id || !workspaceScope || getAttachTarget()) return false
+    if (id === activityChatId) return true
+    return workspaceSaved?.scope === workspaceScope && workspaceSaved.rows.some((row) => row.chatId === id && !row.captureUnavailable)
+  })
+  const openJobSession = useEvent((job: WorkspaceJobSummary) => {
+    if (readActivityNavigation()?.routes.at(-1)?.kind !== 'jobs' || blockedOverlay() || !job.sessionId || !canOpenJobSession(job)) return false
+    return resumeFromWorkspace(job.sessionId, 'jobs')
+  })
+  useLayoutEffect(() => {
+    if (activityNavigation && !agentActivity) closeAgentActivity()
+    if (askUserState || permissionsOpen) recoveryRequest.current?.abort()
+  }, [activityNavigation, agentActivity, askUserState, permissionsOpen, closeAgentActivity])
 
   const onSubmitPrompt = useEvent(
     async (
@@ -1401,12 +1539,43 @@ export const Chat = ({
     ],
   )
 
-  const { inputWidth, handleBuildFast } = useChatInput({
+  const [launchPromptWaiting, setLaunchPromptWaiting] = useState(false)
+  const launchConsumed = useRef(false)
+  const launchPending = useEvent((prompt: string) => !launchConsumed.current &&
+    (!peekInitialPrompt || peekInitialPrompt() === prompt))
+  const consumeLaunchPrompt = useEvent((prompt: string) => {
+    launchConsumed.current = true
+    claimInitialPrompt?.(prompt)
+    setLaunchPromptWaiting(false)
+  })
+  const submitInitialPrompt = useEvent(async (prompt: string, mode: AgentMode) => {
+    if (!launchPending(prompt) || !isInitialPromptReady() || blockedOverlay()) return
+    // Local slash/shell intents have no prompt admission callback. Attempt
+    // those explicitly supplied commands once, only after restore is ready.
+    if (/^\s*[!/]/.test(prompt)) {
+      consumeLaunchPrompt(prompt)
+      handleCommandResult(await onSubmitPrompt(prompt, mode, { preserveInputValue: true }))
+      return
+    }
+    if (getPromptTurnState() !== 'idle') {
+      setLaunchPromptWaiting(true)
+      return
+    }
+    await onSubmitPrompt(prompt, mode, {
+      preserveInputValue: true,
+      onAccepted: () => consumeLaunchPrompt(prompt),
+    })
+    if (launchPending(prompt) && isInitialPromptReady()) setLaunchPromptWaiting(true)
+  })
+  const { inputWidth, handleBuildFast, retryInitialPrompt } = useChatInput({
     agentMode,
-    setAgentMode,
+    setAgentMode: attachedBackend ? () => {} : setAgentMode,
+    hideAgentModeToggle: attachedBackend,
     separatorWidth,
     initialPrompt,
-    claimInitialPrompt,
+    initialPromptReady: !providerFlowOpen && inputMode === 'default' &&
+      (attachedBackend || !initialMode || agentMode === initialMode),
+    submitInitialPrompt,
     onSubmitPrompt,
     isCompactHeight,
     isNarrowWidth,
@@ -1490,10 +1659,7 @@ export const Chat = ({
         }
       }
 
-      if (result.openChatHistory) {
-        if (getAttachTarget()) showClipboardMessage('Attached sessions do not open local history. Use Workspace to reattach.')
-        else useChatHistoryStore.getState().openChatHistory()
-      }
+      if (result.openChatHistory) openHistory()
 
       if (result.openPromptHistorySearch) {
         setPromptHistoryOpen(true)
@@ -1529,6 +1695,7 @@ export const Chat = ({
       preSelectAgents,
       setPromptHistoryOpen,
       beginPresetSetup,
+      openHistory,
       openWorkspaceJobs,
       openWorkspace,
       setMessages,
@@ -2045,7 +2212,7 @@ export const Chat = ({
       },
       onHistoryUp: navigateUp,
       onHistoryDown: navigateDown,
-      onToggleAgentMode: toggleAgentMode,
+      onToggleAgentMode: () => { if (!attachedBackend) toggleAgentMode() },
       onUnfocusAgent: () => {
         setFocusedAgentId(null)
         setInputFocused(true)
@@ -2453,23 +2620,26 @@ export const Chat = ({
       <SessionRestoreScreen
         state={sessionRestore}
         onRetry={retryRestore}
-        onCancel={cancelRestore}
+        onCancel={() => {
+          if (initialPrompt && launchPending(initialPrompt)) consumeLaunchPrompt(initialPrompt)
+          cancelRestore()
+        }}
       />
     )
   }
 
-  if (permissionsOpen) {
-    return (
+  const permissionsScreen = permissionsOpen ? (
+    <box style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', zIndex: 200, backgroundColor: theme.surface }}>
       <PermissionsScreen
         onClose={() => usePermissionsStore.getState().close()}
         onApplied={(message) => {
           setMessages((previous) => [...previous, getSystemMessage(message)])
           usePermissionsStore.getState().close()
-          setTimeout(() => scrollToLatest(), 0)
+          if (!agentActivityOpenRef.current) setTimeout(() => scrollToLatest(), 0)
         }}
       />
-    )
-  }
+    </box>
+  ) : null
 
   if (inputMode === 'connect:chatgpt' && !attachedBackend) {
     return <ChatGptConnectBanner
@@ -2544,6 +2714,16 @@ export const Chat = ({
               openAgentActivity()
             },
           },
+          ...(!attachedBackend && !managedLead ? [{
+            id: 'setup-workspace-lead',
+            label: 'Set up Lead',
+            description: 'Designate this conversation as the Lead for managed workers',
+            onSelect: () => {
+              setCommandPaletteOpen(false)
+              openWorkspace()
+              void setUpWorkspaceLead()
+            },
+          }] : []),
           {
             id: 'changes',
             label: 'Changes',
@@ -2569,8 +2749,12 @@ export const Chat = ({
                   {
                     capturedAt: new Date().toISOString(),
                     workspace: getProjectRoot(),
-                    selectedMode: agentMode,
-                    configuredModelForSelectedMode: modelName ?? 'Not resolved',
+                    authority: attachedBackend ? ATTACHED_MODE_NOTICE
+                      : localAdmission?.ok ? localAdmission.mode : localAdmission?.reason,
+                    ...(!attachedBackend && {
+                      selectedMode: agentMode,
+                      configuredModelForSelectedMode: modelName ?? 'Not resolved',
+                    }),
                     run: statusIndicatorState.kind,
                     context: contextWindowUsage ?? 'Not reported',
                     compaction: compactionNotice ?? 'Not reported',
@@ -2626,7 +2810,7 @@ export const Chat = ({
         }}
         onExecuteCommand={async (commandString) => {
           setCommandPaletteOpen(false)
-          const preserveInputValue = /^\/(setup|provider|models)(?:\s|$)/i.test(commandString)
+          const preserveInputValue = /^\/(setup|provider|models|workspace|jobs|history)(?:\s|$)/i.test(commandString)
           const result = await onSubmitPrompt(commandString, agentMode, { preserveInputValue })
           handleCommandResult(result)
         }}
@@ -2827,7 +3011,7 @@ export const Chat = ({
             contextWindowUsage={contextWindowUsage}
             compactionNotice={compactionNotice}
             sessionCostCents={sessionCostCents}
-            modelName={showComposerContext ? null : modelName}
+            modelName={attachedBackend || showComposerContext ? null : modelName}
             diffStats={diffStats}
             indexStatus={indexStatus}
             onStop={chatKeyboardHandlers.onInterruptStream}
@@ -2846,6 +3030,17 @@ export const Chat = ({
             }
           />
         )}
+        {launchPromptWaiting && initialPrompt && launchPending(initialPrompt) && (
+          <box flexDirection="row" gap={1}>
+            <text fg={theme.warning}>Launch prompt not sent.</text>
+            <Button onClick={retryInitialPrompt}><text fg={theme.link}>Retry prompt</text></Button>
+            <Button onClick={() => consumeLaunchPrompt(initialPrompt)}><text fg={theme.muted}>Discard</text></Button>
+          </box>
+        )}
+        {modeNotice && <text fg={theme.secondary}>{modeNotice}</text>}
+        {!attachedBackend && isStreaming && lastMessageMode && lastMessageMode !== (localAdmission?.ok ? localAdmission.mode : agentMode) && (
+          <text fg={theme.secondary}>Running {lastMessageMode} · Selector applies to the next prompt</text>
+        )}
         {reviewMode ? (
           <ReviewScreen
             onSelectOption={handleReviewOptionSelect}
@@ -2857,11 +3052,12 @@ export const Chat = ({
             inputValue={inputValue}
             cursorPosition={cursorPosition}
             setInputValue={setInputValue}
-            inputFocused={inputFocused}
+            inputFocused={inputFocused && !agentActivity && !permissionsOpen}
             inputRef={inputRef}
             inputPlaceholder={inputPlaceholder}
             lastEditDueToNav={lastEditDueToNav}
             agentMode={agentMode}
+            hideAgentModeToggle={attachedBackend}
             toggleAgentMode={toggleAgentMode}
             setAgentMode={setAgentMode}
             onAgentModeMenuOpenChange={(open) => {
@@ -2889,7 +3085,7 @@ export const Chat = ({
             terminalHeight={terminalHeight}
             separatorWidth={separatorWidth}
             shouldCenterInputVertically={shouldCenterInputVertically}
-            inputBoxTitle={managedLead ? 'Lead conversation' : inputBoxTitle}
+            inputBoxTitle={managedLead ? 'Send to Lead conversation' : (inputBoxTitle ?? 'Session')}
             isCompactHeight={isCompactHeight}
             isNarrowWidth={isNarrowWidth}
             inputWidth={inputWidth}
@@ -2909,6 +3105,7 @@ export const Chat = ({
               setAttachmentManagerOpen(true)
             }}
             pasteEnabled={
+              !permissionsOpen &&
               !agentActivity &&
               !readerRequest &&
               !queueScreenOpen &&
@@ -2917,6 +3114,7 @@ export const Chat = ({
             }
             isInputActive={() =>
               !agentActivityOpenRef.current &&
+              !usePermissionsStore.getState().isOpen &&
               !modeMenuOpenRef.current &&
               !attachmentManagerOpenRef.current &&
               !conversationControls.activeRef.current &&
@@ -2953,87 +3151,122 @@ export const Chat = ({
           />
         )}
       </box>
-      {agentActivity && !askUserState && !permissionsOpen && (
-        <box
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            width: '100%',
-            height: '100%',
-            zIndex: 100,
-            backgroundColor: theme.surface,
-          }}
-        >
-          {activityDestination === 'workspace' ? (
-            <WorkspaceScreen
-              key={workspaceViewScope}
-              scope={workspaceViewScope}
-              projectLabel={workspaceRoot}
-              rows={projectWorkspaceSessions({
-                current: { id: activityChatId, attached: attachedBackend, ...(managedLead && { title: 'Lead conversation' }),
-                  active: isStreaming || isChainInProgressRef.current || activityRows.some((row) => row.status === 'Running' || row.status === 'Starting'),
-                  stopping: streamStatus === 'cancelling', waitingForInput: !!askUserState || permissionsOpen,
-                  blocked: !isStreaming && !isChainInProgressRef.current && workspaceAcceptance === 'rejected', termination: workspaceRunOutcome,
-                  checkpoint: workspaceCheckpoint,
-                },
-                saved: workspaceScope && workspaceSaved?.scope === workspaceScope ? workspaceSaved.rows : undefined,
-                peers: workspaceScope ? coordination.snapshot?.peers : undefined,
-                peerPresenceStale: !!coordination.error,
-              })}
-              historyNotice={!workspaceScope ? 'Worktree identity is unavailable.' : attachedBackend ? 'Attached history is not opened from the local index.' : workspaceSaved?.notice}
-              inboxNotice={coordination.error && coordination.snapshot ? (attachedBackend ? 'Linked presence is last seen; reattach to refresh.' : 'Linked presence is last seen; inbox is reconnecting.') : undefined}
-              unread={coordination.snapshot?.inbox.filter((item) => !item.read).length ?? 0}
-              sessionSwitchBlocked={workspaceSwitchBlocked()}
-              recoveryNotice={workspaceRecoveryNotice}
-              onRecoverSession={attachedBackend ? recoverFromWorkspace : undefined}
-              onClose={closeAgentActivity}
-              onActivity={() => drillFromWorkspace('activity')}
-              onJobs={() => drillFromWorkspace('jobs')}
-              onCoordination={(id) => drillFromWorkspace('coordination', id)}
-              onSelectSession={resumeFromWorkspace}
-              onManagedWorkers={!attachedBackend ? openManagedWorkers : undefined}
-            />
-          ) : activityDestination === 'managed' ? (
-            <ManagedWorkersScreen
-              key={activityScope}
-              available={!!managed}
-              agentIds={managed?.scope.host.agentIds ?? []}
-              grants={managed?.grants ?? []}
-              workers={managed?.workers ?? []}
-              onClose={closeWorkspaceDestination}
-              onGrant={workerGrant}
-              onDelegate={workerDelegate}
-              onGrantControl={workerGrantControl}
-              onCancel={(id) => withManaged(({ host }, lead) => host.cancel(lead, id) ? 'Cancellation requested.' : 'The exact live worker is unavailable.')}
-              onSteer={(id, message) => withManaged(({ host }, lead) => host.steer(lead, id, message).status === 'queued' ? 'Guidance queued.' : 'The exact live worker is unavailable.')}
-            />
-          ) : activityDestination === 'coordination' ? (
-            <CoordinationPanel coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
-              rows={activityRows} initialPeerId={workspacePeer} onClose={closeWorkspaceDestination} />
-          ) : activityDestination === 'jobs' ? (
-            <WorkspaceJobsScreen key={jobsRoot ?? 'unavailable'} {...workspaceJobs} onClose={closeWorkspaceDestination} />
-          ) : <AgentActivityScreen
-            key={activityScope}
-            rows={activityRows.length ? activityRows : projectAgentActivity(undefined, false)}
-            omittedActors={attachedBackend && servedActivity.omittedActors}
-            selectedKey={activitySelection?.scope === activityScope ? activitySelection.key : workspaceNavigation.selection(activityScope)}
-            onSelectionChange={(key) => {
-              workspaceNavigation.select(activityScope, key)
-              setActivitySelection({ scope: activityScope, key })
-            }}
-            connection={attachedBackend ? servedActivity.connection : undefined}
-            onRetry={attachedBackend ? servedActivity.retry : undefined}
-            onClose={closeWorkspaceDestination}
-            canSteer={attachedBackend ? servedActivity.canSteer : canSteerRun}
-            onSteer={attachedBackend ? servedActivity.steer : steerRun}
-            drafts={activityDrafts}
-            setDrafts={setActivityDrafts}
-            canRetainDraft={() => workspaceNavigation.canRetainActivityDraft(activityScope)}
-            coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
-          />}
-        </box>
-      )}
+      {activityRoutes.map((frame, index) => {
+        const suspended = index !== activityRoutes.length - 1 || !!askUserState || permissionsOpen || !!readerRequest
+        const close = () => closeWorkspaceDestination(frame)
+        const showBreadcrumb = index > 0 && terminalWidth >= 100 && terminalHeight >= 26
+        const routeLabels: Record<WorkspaceRoute['kind'], string> = {
+          workspace: 'Workspace', activity: 'Activity', coordination: 'Sessions & inbox',
+          jobs: 'Jobs', history: 'History', managed: 'Managed workers',
+        }
+        return (
+          <box key={workspaceRouteKey(frame)} visible={!suspended} style={{
+            position: 'absolute', top: 0, left: 0, width: '100%', height: '100%',
+            zIndex: 100 + index, backgroundColor: theme.surface, overflow: 'hidden', flexDirection: 'column',
+          }}>
+            {showBreadcrumb && (
+              <text height={1} flexShrink={0} fg={theme.muted} wrapMode="none">
+                {` ${activityRoutes.slice(0, index + 1).map(({ kind }) => routeLabels[kind]).join(' › ')}`}
+              </text>
+            )}
+            <box width="100%" minHeight={0} flexGrow={1} overflow="hidden">
+            {frame.kind === 'workspace' ? (
+              <WorkspaceScreen
+                scope={workspaceViewScope}
+                projectLabel={workspaceRoot}
+                rows={[...projectWorkspaceSessions({
+                  current: { id: activityChatId, attached: attachedBackend, ...(managedLead && { title: 'Lead conversation' }),
+                    active: isStreaming || isChainInProgressRef.current || activityRows.some((row) => row.status === 'Running' || row.status === 'Starting'),
+                    stopping: streamStatus === 'cancelling', waitingForInput: !!askUserState || permissionsOpen,
+                    blocked: !isStreaming && !isChainInProgressRef.current && workspaceAcceptance === 'rejected', termination: workspaceRunOutcome,
+                    checkpoint: workspaceCheckpoint,
+                  },
+                  saved: workspaceScope && workspaceSaved?.scope === workspaceScope ? workspaceSaved.rows : undefined,
+                  peers: workspaceScope ? coordination.snapshot?.peers : undefined,
+                  peerPresenceStale: !!coordination.error,
+                }), ...projectWorkspaceWorkers(managed?.workers ?? [])]}
+                historyNotice={!workspaceScope ? 'Worktree identity is unavailable.' : attachedBackend ? 'Attached history is not opened from the local index.' : workspaceSaved?.notice}
+                inboxNotice={coordination.error && coordination.snapshot ? (attachedBackend ? 'Linked presence is last seen; reattach to refresh.' : 'Linked presence is last seen; inbox is reconnecting.') : undefined}
+                unread={coordination.snapshot?.inbox.filter((item) => !item.read).length ?? 0}
+                sessionSwitchBlocked={workspaceSwitchBlocked()}
+                recoveryNotice={workspaceLeadNotice ?? workspaceRecoveryNotice}
+                suspended={suspended}
+                onRecoverSession={attachedBackend ? recoverFromWorkspace : undefined}
+                onClose={close}
+                onActivity={() => pushActivityRoute({ kind: 'activity' })}
+                onJobs={() => pushActivityRoute({ kind: 'jobs' })}
+                onCoordination={(peerId) => pushActivityRoute({ kind: 'coordination', peerId })}
+                onSelectSession={resumeFromWorkspace}
+                onOpenWorker={openWorkspaceWorker}
+                onHistory={!attachedBackend ? openHistory : undefined}
+                onNewChat={!attachedBackend && onWorkspaceNewChat ? newWorkspaceChat : undefined}
+                onSetLead={!attachedBackend && !managedLead ? setUpWorkspaceLead : undefined}
+                onManagedWorkers={!attachedBackend ? openManagedWorkers : undefined}
+              />
+            ) : frame.kind === 'managed' ? (
+              <ManagedWorkersScreen
+                available={managedWorkerControls}
+                availabilityNotice={managedNotice}
+                agentIds={managed?.agentIds ?? []}
+                grants={managed?.grants ?? []}
+                workers={frame.runId ? managed?.workers.filter((worker) => worker.runId === frame.runId && worker.sessionId === frame.workerId) ?? [] : managed?.workers ?? []}
+                worktrees={managed?.worktrees}
+                initialWorkerId={frame.workerId}
+                suspended={suspended}
+                onClose={close}
+                onGrant={workerGrant}
+                onDelegate={workerDelegate}
+                onGrantControl={workerGrantControl}
+                onCancel={(id) => withExactLiveWorker(id, ({ host }, lead) => host.cancel(lead, id) ? 'Cancellation requested.' : 'The exact live worker is unavailable.')}
+                onSteer={(id, message) => withExactLiveWorker(id, ({ host }, lead) => host.steer(lead, id, message).status === 'queued' ? 'Guidance queued.' : 'The exact live worker is unavailable.')}
+              />
+            ) : frame.kind === 'coordination' ? (
+              <box width="100%" height="100%" flexDirection="column">
+                {!attachedBackend && !coordination.snapshot && (
+                  <Button onClick={() => { if (!suspended) void openWorkspaceMailbox(false) }}><text fg={theme.link}>O Open local inbox</text></Button>
+                )}
+                {!coordination.snapshot && workspaceLeadNotice && <text fg={theme.muted}>{workspaceLeadNotice}</text>}
+                <box flexGrow={1} minHeight={0}>
+                  <CoordinationPanel coordination={{ ...coordination, startTask: startCoordinationTask, newWorker: openNewWorker, openManagedWorkers: !attachedBackend ? openManagedWorkers : undefined }}
+                    rows={activityRows} activityAvailable={!attachedBackend || servedActivity.connection.status === 'live'} connection={attachedBackend ? servedActivity.connection : undefined} initialPeerId={frame.peerId} suspended={suspended} onClose={close} />
+                </box>
+              </box>
+            ) : frame.kind === 'jobs' ? (
+              <WorkspaceJobsScreen {...workspaceJobs} suspended={suspended} navigationScope={attachedBackend ? activityScope : workspaceViewScope}
+                canOpenSession={canOpenJobSession} onOpenSession={openJobSession} onClose={close} />
+            ) : frame.kind === 'history' ? (
+              <ChatHistoryScreen suspended={suspended} inspectChatId={frame.chatId} switchBlocked={workspaceSwitchBlocked()}
+                onSelectChat={(id) => { if (!resumeFromWorkspace(id, 'history')) showClipboardMessage(workspaceSwitchBlocked() ?? 'The saved conversation is no longer available.') }}
+                onNewChat={newWorkspaceChat} onCancel={close} />
+            ) : (
+              <AgentActivityScreen
+                activityAvailable={!attachedBackend || servedActivity.connection.status === 'live'}
+                rows={activityRows}
+                omittedActors={attachedBackend && servedActivity.omittedActors}
+                selectedKey={activitySelection?.scope === activityScope ? activitySelection.key : workspaceNavigation.selection(activityScope)}
+                onSelectionChange={(key) => {
+                  workspaceNavigation.select(activityScope, key)
+                  setActivitySelection({ scope: activityScope, key })
+                }}
+                connection={attachedBackend ? servedActivity.connection : undefined}
+                onRetry={attachedBackend ? servedActivity.retry : undefined}
+                suspended={suspended}
+                onClose={close}
+                onOpenCoordination={() => pushActivityRoute({ kind: 'coordination' })}
+                onOpenManagedWorkers={!attachedBackend && managedLead ? openManagedWorkers : undefined}
+                canSteer={attachedBackend ? servedActivity.canSteer : canSteerRun}
+                onSteer={attachedBackend ? servedActivity.steer : steerRun}
+                drafts={activityDrafts}
+                setDrafts={setActivityDrafts}
+                canRetainDraft={() => workspaceNavigation.canRetainActivityDraft(activityScope)}
+                coordination={coordination}
+              />
+            )}
+            </box>
+          </box>
+        )
+      })}
+      {permissionsScreen}
       {readerRequest && (
         <box
           style={{
@@ -3125,6 +3358,7 @@ export const Chat = ({
             resumeQueue={resumeQueue}
             onClose={() => setQueueScreenOpen(false)}
             onRestore={(message) => {
+              if (attachedBackend && message.agentMode !== 'DEFAULT') return false
               const store = useChatStore.getState()
               if (store.inputValue.trim() || store.pendingAttachments.length)
                 return false

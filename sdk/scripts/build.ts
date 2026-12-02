@@ -290,12 +290,15 @@ async function fixDuplicateImports() {
     // This SDK depends on Zod 4: its package root and /v4 export the same
     // namespace. dts-bundle-generator can emit both as `z` when declaration
     // types reach packages using different specifiers. Bind it exactly once.
-    const zodNamespaceImport = /^import\s+(?:z|\{\s*z\s*\})\s+from\s+(['"])zod(?:\/v4)?\1;?[ \t]*\r?\n/gm
-    let hasZodNamespace = false
-    content = content.replace(zodNamespaceImport, () => {
-      if (hasZodNamespace) return ''
-      hasZodNamespace = true
-      return "import { z } from 'zod/v4';\n"
+    const zodImports = /^import\s+(z|\{[^}\r\n]*\})\s+from\s+(['"])zod(?:\/v4)?\2;?[ \t]*\r?\n/gm
+    const zodNames = [...new Set([...content.matchAll(zodImports)].flatMap((match) =>
+      match[1]!.replace(/^\{|\}$/g, '').split(',').map((name) => name.trim()).filter(Boolean),
+    ))]
+    let firstZodImport = true
+    content = content.replace(zodImports, () => {
+      if (!firstZodImport) return ''
+      firstZodImport = false
+      return `import { ${zodNames.join(', ')} } from 'zod/v4';\n`
     })
 
     // Node's legacy and node: specifiers name the same declarations. Merge

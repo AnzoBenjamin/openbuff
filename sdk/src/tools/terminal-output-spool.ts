@@ -8,7 +8,7 @@ import type { Readable } from 'node:stream'
 
 export const MAX_TERMINAL_SPOOL_BYTES = 10 * 1024 * 1024
 
-/** Disk-backed full output, created only when the inline output overflows. */
+/** Disk-backed output in an exclusively created private directory. */
 export class TerminalOutputSpool {
   private readonly dir = fs.mkdtempSync(
     path.join(os.tmpdir(), 'openbuff-command-output-'),
@@ -68,10 +68,10 @@ export class TerminalOutputSpool {
     }
   }
 
-  async finish(metadata: Record<string, unknown>): Promise<{
+  async finish(metadata: Record<string, unknown>, streamsComplete = true): Promise<{
     fullLogPath?: string
     logBytes?: number
-    logPersisted?: false
+    logPersisted: boolean
     logError?: string
     logComplete?: boolean
   }> {
@@ -88,6 +88,9 @@ export class TerminalOutputSpool {
         () => undefined,
         (error: unknown) => error,
       )
+      await once(output, 'open')
+      const fd = (output as fs.WriteStream & { fd: number }).fd
+      const opened = fs.fstatSync(fd)
       const write = async (text: string) => {
         if (output!.destroyed)
           throw (
@@ -110,13 +113,21 @@ export class TerminalOutputSpool {
       output.end('}')
       const error = await completion
       if (error !== undefined) throw error
-      const logBytes = (await fs.promises.stat(fullLogPath)).size
+      const writtenBytes = output.bytesWritten
       await Promise.all(
         ['stdout', 'stderr'].map((name) =>
           fs.promises.unlink(path.join(this.dir, name)),
         ),
       )
-      return { fullLogPath, logBytes, logComplete: this.droppedBytes === 0 }
+      const log = await fs.promises.lstat(fullLogPath)
+      if (!log.isFile() || log.dev !== opened.dev || log.ino !== opened.ino ||
+          log.nlink !== 1 || log.size !== writtenBytes) {
+        throw new Error('Retained log identity or size could not be verified')
+      }
+      return {
+        fullLogPath, logBytes: log.size, logPersisted: true,
+        logComplete: streamsComplete && this.droppedBytes === 0,
+      }
     } catch (error) {
       for (const stream of Object.values(this.streams)) stream.destroy()
       output?.destroy()

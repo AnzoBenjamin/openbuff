@@ -10,6 +10,15 @@ import { loadMarkdownAgent } from './load-markdown-agent'
 
 import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
 import { markAllMCPConfigOrigins } from '@codebuff/common/mcp/client'
+import {
+  defaultTrustedBundleStore,
+  resolveTrustedBundleHandleSteps,
+} from '@codebuff/common/templates/trusted-bundle'
+import { registerTrustedHandleSteps } from '@codebuff/common/templates/trusted-handle-steps'
+
+import { buildTrustedBundle } from './trusted-bundle-builder'
+
+import type { TrustedBundleRef } from '@codebuff/common/templates/trusted-bundle'
 
 /**
  * Agent definition with source file path metadata.
@@ -25,6 +34,18 @@ export type LoadedAgentDefinition = AgentDefinition & {
    * instead of invoking `handleSteps`.
    */
   _serializedHandleSteps?: string
+  /**
+   * Process-local reference to the live generator the string above was taken
+   * from. Lets the in-process runtime keep imports and captured constants that
+   * source text cannot carry. Never valid in another process.
+   */
+  trustedHandleStepsRef?: string
+  /**
+   * Content address of the built bundle holding this agent's generator and its
+   * imports. Present only when the loader was asked to build trusted bundles.
+   * Plain data: it crosses process boundaries and is hash-checked on use.
+   */
+  trustedBundleRef?: TrustedBundleRef
   /**
    * Runtime provenance for executable-template trust boundaries (mirrors
    * common/src/types/agent-template.ts). Locally loaded definitions are
@@ -63,33 +84,174 @@ export type LoadLocalAgentsResult = {
 }
 
 const agentFileExtensions = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs'])
+const entrypointManifest = 'agent-entrypoints.json'
+const maxManifestBytes = 64 * 1024
+const artifactDirectories = new Set([
+  'sessions',
+  'evidence',
+  'fixture',
+  'fixtures',
+  '__fixtures__',
+  'scratch',
+  'generated',
+  '__generated__',
+  'artifacts',
+  'build',
+  'dist',
+  'out',
+  'node_modules',
+  'skills',
+  'types',
+  'test',
+  'tests',
+  '__tests__',
+  'e2e',
+])
+const artifactStem =
+  /(?:^|\.)(?:d|test|spec|fixture|fixtures|generated|scratch|evidence)(?:\.|$)/i
 
-const getAllAgentFiles = (dir: string, includeMarkdown = true): string[] => {
-  const files: string[] = []
+function isCodeEntrypointName(name: string): boolean {
+  const ext = path.extname(name)
+  return (
+    !name.startsWith('.') &&
+    agentFileExtensions.has(ext.toLowerCase()) &&
+    !artifactStem.test(name.slice(0, -ext.length))
+  )
+}
+
+function isDeclaredEntrypoint(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const parts = value.split('/')
+  if (
+    !parts.every(
+      (part) =>
+        part.length > 0 &&
+        !part.startsWith('.') &&
+        !part.endsWith('.') &&
+        !/[^\w.-]/.test(part),
+    )
+  ) {
+    return false
+  }
+  const fileName = parts.pop()
+  return (
+    fileName !== undefined &&
+    isCodeEntrypointName(fileName) &&
+    !parts.some((dir) => artifactDirectories.has(dir.toLowerCase()))
+  )
+}
+
+function readEntrypointManifest(filePath: string): unknown[] {
+  const fd = fs.openSync(
+    filePath,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+  )
   try {
-    const entries = fs.readdirSync(dir, { withFileTypes: true })
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name)
-      if (entry.isDirectory()) {
-        if (entry.name === 'skills') continue
-        files.push(...getAllAgentFiles(fullPath, false))
-        continue
-      }
-      const extension = path.extname(entry.name).toLowerCase()
-      const isAgentFile =
-        entry.isFile() &&
-        (agentFileExtensions.has(extension) ||
-          (includeMarkdown && extension === '.md')) &&
-        !entry.name.endsWith('.d.ts') &&
-        !entry.name.endsWith('.test.ts')
-      if (isAgentFile) {
-        files.push(fullPath)
+    if (!fs.fstatSync(fd).isFile()) {
+      throw new Error('Manifest must be a regular file')
+    }
+    const bytes = Buffer.alloc(maxManifestBytes + 1)
+    let count = 0
+    while (count < bytes.length) {
+      const read = fs.readSync(fd, bytes, count, bytes.length - count, count)
+      if (read === 0) break
+      count += read
+    }
+    if (count > maxManifestBytes) throw new Error('Manifest exceeds 64 KiB')
+    const parsed: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(
+        bytes.subarray(0, count),
+      ),
+    )
+    if (!Array.isArray(parsed)) {
+      throw new Error('Expected a JSON array of code paths')
+    }
+    return parsed
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+type Entrypoint = {
+  agentsDir: string
+  relativePath: string
+  manifestPath?: string
+}
+
+function discoverEntrypoints(
+  agentsDir: string,
+  onManifestError: (filePath: string, message: string) => void,
+): Entrypoint[] {
+  let entries: fs.Dirent[]
+  try {
+    // A default home root must not alias an untrusted project's .agents.
+    if (!fs.lstatSync(agentsDir).isDirectory()) return []
+    entries = fs.readdirSync(agentsDir, { withFileTypes: true })
+  } catch {
+    // Local agent directories may be absent or unreadable.
+    return []
+  }
+
+  const directFiles = entries.filter((entry) => entry.isFile())
+  const entrypoints: Entrypoint[] = directFiles
+    .filter(({ name }) => path.extname(name).toLowerCase() === '.md')
+    .map(({ name }) => ({ agentsDir, relativePath: name }))
+
+  const manifest = entries.find(({ name }) => name === entrypointManifest)
+  if (!manifest) {
+    // Only direct files are implicit legacy entrypoints. Never walk subtrees.
+    entrypoints.push(
+      ...directFiles
+        .filter(({ name }) => isCodeEntrypointName(name))
+        .map(({ name }) => ({ agentsDir, relativePath: name })),
+    )
+    return entrypoints
+  }
+
+  // An explicit manifest is authoritative for executable code; a broken
+  // manifest must not silently enable the broader direct-file convention.
+  const manifestPath = path.join(agentsDir, manifest.name)
+  try {
+    if (!manifest.isFile()) {
+      throw new Error('Manifest must be a regular file, not a link')
+    }
+    for (const value of new Set(readEntrypointManifest(manifestPath))) {
+      if (isDeclaredEntrypoint(value)) {
+        entrypoints.push({ agentsDir, relativePath: value, manifestPath })
+      } else {
+        const label =
+          typeof value === 'string'
+            ? JSON.stringify(value)
+            : '(non-string entry)'
+        onManifestError(
+          manifestPath,
+          `Refusing agent entrypoint ${label}: expected a literal relative code path outside artifact directories`,
+        )
       }
     }
-  } catch {
-    // Expected for user agent directories that may not exist
+  } catch (error) {
+    onManifestError(
+      manifestPath,
+      error instanceof Error ? error.message : String(error),
+    )
   }
-  return files
+  return entrypoints
+}
+
+function checkEntrypointPath({ agentsDir, relativePath }: Entrypoint) {
+  // Recheck just before loading: an earlier import may have changed the tree.
+  // lstat refuses symlink aliases at the root, directories and final file.
+  const segments = relativePath.split('/')
+  let current = agentsDir
+  for (const segment of segments) {
+    if (!fs.lstatSync(current).isDirectory()) {
+      throw new Error('Agent entrypoint must use real directories, not links')
+    }
+    current = path.join(current, segment)
+  }
+  if (!fs.lstatSync(current).isFile()) {
+    throw new Error('Agent entrypoint must be a regular file, not a link')
+  }
 }
 
 const getDefaultAgentDirs = (includeProjectAgents: boolean) => {
@@ -107,11 +269,21 @@ const getDefaultAgentDirs = (includeProjectAgents: boolean) => {
  * Load agent definitions from `.agents` directories.
  *
  * By default, searches only `{homedir}/.agents`. Project and parent agent
- * modules are executable code and require `includeProjectAgents: true`.
+ * definitions require `includeProjectAgents: true`. Passing `agentsPath`
+ * explicitly trusts that directory in place of the default locations.
  *
- * Agent files can be `.ts`, `.tsx`, `.js`, `.mjs`, or `.cjs`; top-level
- * `.md` files can declare prompt-only agents with plain YAML frontmatter.
- * Markdown is loaded before code within one directory so existing code wins.
+ * Direct `.ts`, `.tsx`, `.js`, `.mjs`, and `.cjs` files are legacy executable
+ * entrypoints; tests, declarations and artifact filenames are ignored. To
+ * migrate nested definitions, add `agent-entrypoints.json` in the agents root,
+ * containing an array such as `["direct.ts", "team/agents/reader.ts"]`. When
+ * present, this manifest lists **all** code entrypoints in that root. Use
+ * literal `/`-separated paths (letters, digits, `_`, `-`, `.` per component),
+ * no symlinks, hidden paths or session/evidence/fixture/scratch/generated
+ * directories. A malformed manifest does not fall back to direct code.
+ *
+ * Top-level `.md` declarative agents are not listed in the manifest. Within
+ * one root Markdown is loaded before code so existing code wins. Entrypoint
+ * selection is not a sandbox: trusted modules can import their own dependencies.
  * TypeScript files are loaded natively by Bun's runtime.
  *
  * @param options.agentsPath - Optional path to a specific agents directory
@@ -156,6 +328,7 @@ export async function loadLocalAgents(options: {
   includeProjectAgents?: boolean
   verbose?: boolean
   validate: true
+  trustedBundles?: { projectRoot: string }
 }): Promise<LoadLocalAgentsResult>
 
 // Overload: validate: false or omitted returns just agents (backward compatible)
@@ -164,6 +337,7 @@ export async function loadLocalAgents(options: {
   includeProjectAgents?: boolean
   verbose?: boolean
   validate?: false
+  trustedBundles?: { projectRoot: string }
 }): Promise<LoadedAgents>
 
 // Implementation
@@ -172,41 +346,46 @@ export async function loadLocalAgents({
   includeProjectAgents = false,
   verbose = false,
   validate = false,
+  trustedBundles,
 }: {
   agentsPath?: string
   includeProjectAgents?: boolean
   verbose?: boolean
   validate?: boolean
+  /**
+   * Opt in to content-addressed bundles for agents that declare
+   * `handleSteps`. Each such entrypoint is built together with its imports and
+   * stored under `<projectRoot>/.openbuff/trusted-bundles`, the store a run
+   * for that project root reads from. An agent whose bundle cannot be built, or
+   * whose default export has no generator `handleSteps`, is reported as a load
+   * error instead of silently running without its imports.
+   */
+  trustedBundles?: { projectRoot: string }
 }): Promise<LoadedAgents | LoadLocalAgentsResult> {
   const agents: LoadedAgents = {}
   const loadErrors: AgentValidationError[] = []
 
   const agentDirs = agentsPath
-    ? [agentsPath]
+    ? [path.resolve(agentsPath)]
     : getDefaultAgentDirs(includeProjectAgents)
-  // Pair each walked file with the trusted agents-directory root it was
-  // found under, so importAgentModule can enforce lexical containment
-  // against the same root the loader walks.
-  const allAgentFiles = agentDirs.flatMap((dir) =>
-    getAllAgentFiles(dir)
-      .sort(
-        (a, b) =>
-          Number(path.extname(b).toLowerCase() === '.md') -
-          Number(path.extname(a).toLowerCase() === '.md'),
-      )
-      .map((fullPath) => ({ fullPath, agentsDir: dir })),
+  const reportManifestError = (filePath: string, message: string) => {
+    loadErrors.push({ agentId: '(entrypoints)', filePath, message })
+    if (verbose) console.error(`Error loading ${filePath}: ${message}`)
+  }
+  const entrypoints = agentDirs.flatMap((dir) =>
+    discoverEntrypoints(dir, reportManifestError),
   )
 
-  if (allAgentFiles.length === 0) {
-    return validate ? { agents, validationErrors: [] } : agents
-  }
-
-  for (const { fullPath, agentsDir } of allAgentFiles) {
+  for (const entrypoint of entrypoints) {
+    const { agentsDir, relativePath, manifestPath } = entrypoint
+    const fullPath = path.join(agentsDir, relativePath)
+    const markdown = path.extname(fullPath).toLowerCase() === '.md'
     try {
-      const markdown = path.extname(fullPath).toLowerCase() === '.md'
+      checkEntrypointPath(entrypoint)
+      // Cache-bust to ensure fresh imports when agent files change.
       const agentModule = markdown
         ? loadMarkdownAgent(fullPath)
-        : await importAgentModule(fullPath, agentsDir)
+        : await import(`${pathToFileURL(fullPath).href}?update=${Date.now()}`)
       if (!agentModule) {
         continue
       }
@@ -239,6 +418,24 @@ export async function loadLocalAgents({
         // read it without reaching into the function-typed handleSteps field.
         processedAgentDefinition._serializedHandleSteps =
           agentDefinition.handleSteps.toString()
+        const ref = registerTrustedHandleSteps(agentDefinition.handleSteps)
+        if (ref) processedAgentDefinition.trustedHandleStepsRef = ref
+        if (trustedBundles) {
+          if (markdown || !agentModule.default?.handleSteps) {
+            throw new Error(
+              'trusted bundles require a default export that declares handleSteps',
+            )
+          }
+          const storeDir = defaultTrustedBundleStore(trustedBundles.projectRoot)
+          const built = await buildTrustedBundle({
+            entrypoint: fullPath,
+            storeDir,
+          })
+          // Prove the stored bytes load and expose a generator before the
+          // reference is handed to a run.
+          resolveTrustedBundleHandleSteps(built.ref, storeDir)
+          processedAgentDefinition.trustedBundleRef = built.ref
+        }
       }
 
       // Locally loaded templates are trusted local code: stamp the execution
@@ -260,15 +457,25 @@ export async function loadLocalAgents({
 
       agents[processedAgentDefinition.id] = processedAgentDefinition
     } catch (error) {
-      if (path.extname(fullPath).toLowerCase() === '.md')
-        loadErrors.push({
-          agentId: path.basename(fullPath, path.extname(fullPath)),
-          filePath: fullPath,
-          message:
-            error instanceof Error
-              ? error.message
-              : 'Invalid declarative Markdown agent',
-        })
+      if (manifestPath) {
+        reportManifestError(
+          manifestPath,
+          `Cannot load agent entrypoint ${JSON.stringify(relativePath)}: ${error instanceof Error ? error.message : String(error)}`,
+        )
+        continue
+      }
+      // Import failures of executable entrypoints are structured diagnostics
+      // too; otherwise a throwing module vanishes with validationErrors: [].
+      loadErrors.push({
+        agentId: path.basename(fullPath, path.extname(fullPath)),
+        filePath: fullPath,
+        message:
+          error instanceof Error
+            ? error.message
+            : markdown
+              ? 'Invalid declarative Markdown agent'
+              : 'Agent module failed to import',
+      })
       if (verbose) {
         console.error(
           `Error loading agent from file ${fullPath}:`,
@@ -326,28 +533,4 @@ export async function loadLocalAgents({
   }
 
   return agents
-}
-
-async function importAgentModule(
-  fullPath: string,
-  agentsDir: string,
-): Promise<any | null> {
-  // Lexical containment check: fullPath must resolve inside the trusted
-  // agentsDir root the loader walked. Paths here come from the loader's own
-  // directory walk, not arbitrary user strings, so a lexical check is
-  // sufficient — mirroring escapesRoot in
-  // common/src/util/project-path-containment.ts: reject when the relative
-  // path is empty, starts with '..', or is absolute. On violation, refuse to
-  // import rather than executing code from outside the trust root.
-  const resolvedDir = path.resolve(agentsDir)
-  const relative = path.relative(resolvedDir, path.resolve(fullPath))
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-    console.warn(
-      `Refusing to import agent file outside the trusted agents directory '${resolvedDir}': ${fullPath}`,
-    )
-    return null
-  }
-  // Cache-bust to ensure fresh imports when agent files change
-  const urlVersion = `?update=${Date.now()}`
-  return import(`${pathToFileURL(fullPath).href}${urlVersion}`)
 }

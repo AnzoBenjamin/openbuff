@@ -385,7 +385,7 @@ const inputSchema = z
         .optional()
         .default([])
         .describe(
-          'Whole-file paths to read. Complete results include editAnchor.readCapability for follow-up edits.',
+          'Non-empty list of whole-file paths to read (for example, ["src/app.ts"]). Omit paths when using only another selector. Complete reads can return an edit capability.',
         ),
       ranges: z
         .array(
@@ -409,7 +409,7 @@ const inputSchema = z
         )
         .optional()
         .describe(
-          '1-indexed inclusive line ranges. Sole `paths` entry infers missing path.',
+          '1-indexed inclusive line ranges. Put the exact file path in each range.',
         ),
       windows: z
         .preprocess(coerceToArray, z.array(readFilesWindowSelectorSchema))
@@ -465,8 +465,9 @@ const inputSchema = z
     `Read multiple files from disk and return their contents. Use this tool to read as many files as would be helpful to answer the user's request.`,
   )
 const description = `
-Read files from disk. Prefer ranges/windows/around/symbol slices over full reads before editing large files.
+Read exact files from disk. For a whole file, use \`read_files({"paths":["src/app.ts"]})\` with the actual file path. Supply at least one non-empty selector array and omit unused selectors instead of sending \`[]\`.
 
+- For a slice, use \`read_files({"ranges":[{"path":"src/app.ts","startLine":20,"endLine":45}]})\`. Include the file path in each slice request. Prefer slices for large files.
 - Selectors (combinable): \`paths\`, \`ranges\`, \`windows\`, \`around\`, \`symbol\`, \`symbols\`.
 - Complete reads return one editAnchor (startLine, endLine, contentHash, cap.v4 readCapability). Copy editAnchor.readCapability verbatim to basedOnRead/readCapability; other fields are diagnostics only.
 - Authority: authenticated complete paths reads with a whole raw basis grant whole-file auth. Ranges/windows/around/symbols retain a lines basis even when their slice covers the visible file. Partial/truncated or unverified reads mint no edit authority.

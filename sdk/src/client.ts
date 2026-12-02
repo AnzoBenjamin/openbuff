@@ -8,6 +8,7 @@ import {
 import type { ClientBackend } from './client/backend'
 import type { RunOptions, OpenbuffClientOptions } from './run'
 import type { RunState } from './run-state'
+import type { ScopedAuditRequest, ScopedAuditResult } from './services/scoped-audit'
 
 export class OpenbuffClient {
   public options: OpenbuffClientOptions & {
@@ -62,11 +63,21 @@ export class OpenbuffClient {
   public async run(
     options: RunOptions & OpenbuffClientOptions,
   ): Promise<RunState> {
+    // `overrideTools` intentionally replaces the client map. Per-run `{}`
+    // and `undefined` still let hosts clear callbacks; integrations adding
+    // a turn-local override must explicitly select any callbacks to retain.
     const merged = { ...this.options, ...options }
     // P1-T3 backend seam: an injected backend takes over execution entirely;
     // otherwise resolveClientBackend returns the in-process default.
     const backend = resolveClientBackend(merged)
     return projectRunOutcomes(await backend.run(merged))
+  }
+
+  /** Run a host-selected artifact-only audit. No agent or attached peer can
+   * grant this lane; model workers get only data and set_output. */
+  public async runScopedAudit(request: ScopedAuditRequest): Promise<ScopedAuditResult> {
+    const { runScopedAudit } = await import('./run')
+    return runScopedAudit(this.options, request)
   }
 
   /** Run or exactly resume an immutable, read-only plan on the local SDK. */

@@ -32,7 +32,8 @@ import {
   buildFullSpawnableAgentsSpec,
   formatCompactAgentCatalogLine,
   formatGenericAgentInputContract,
-  getModelVisibleSpawnableAgents,
+  modelToolNamesWithSpawnCatalog,
+  resolveModelSpawnCatalog,
 } from './prompts'
 import { PLACEHOLDER, placeholderValues } from './types'
 import {
@@ -44,7 +45,8 @@ import { applyMeasure } from '../util/context-budget'
 import { parseUserMessage } from '../util/messages'
 
 import type { AgentTemplate, PlaceholderValue } from './types'
-import type { ResolveModelContextWindow } from './prompts'
+import type { ModelSpawnCatalog, ResolveModelContextWindow } from './prompts'
+import { getEffectiveAgentToolNames } from '../util/agent-tool-names'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { ContextBudgetLedger } from '../util/context-budget'
 import type { ParamsExcluding } from '@codebuff/common/types/function-params'
@@ -251,6 +253,8 @@ export async function formatPrompt(
     [PLACEHOLDER.REMAINING_STEPS]: () =>
       agentState.stepsRemaining < 0 ? 'unlimited' : `${agentState.stepsRemaining}`,
     [PLACEHOLDER.PROJECT_ROOT]: () => fileContext.projectRoot,
+    [PLACEHOLDER.STABLE_SYSTEM_INFO_PROMPT]: () =>
+      getSystemInfoPrompt(fileContext, ledger, { includeRecentReads: false }),
     [PLACEHOLDER.SYSTEM_INFO_PROMPT]: () =>
       getSystemInfoPrompt(fileContext, ledger),
     [PLACEHOLDER.USER_CWD]: () => fileContext.cwd,
@@ -392,6 +396,9 @@ export async function getAgentPrompt<T extends StringField>(
     additionalToolDefinitions: () => Promise<CustomToolDefinitions>
     logger: Logger
     useParentTools?: boolean
+    modelSpawnCatalog?: ModelSpawnCatalog
+    /** Exact keys of the actor's prepared provider schemas, when available. */
+    preparedToolNames?: readonly string[]
     /** Injected by the runtime (BYOK routing). Absent for tests and non-BYOK
      * callers, in which case the catalog output stays byte-identical. */
     resolveModelContextWindow?: ResolveModelContextWindow
@@ -400,8 +407,8 @@ export async function getAgentPrompt<T extends StringField>(
     'prompt' | 'tools' | 'spawnableAgents'
   > &
     ParamsExcluding<
-      typeof buildFullSpawnableAgentsSpec,
-      'spawnableAgents' | 'agentTemplates'
+      typeof resolveModelSpawnCatalog,
+      'spawnableAgents' | 'agentTemplates' | 'spawnableAgentToolMode'
     >,
 ): Promise<string | undefined> {
   const {
@@ -413,10 +420,35 @@ export async function getAgentPrompt<T extends StringField>(
     useParentTools,
   } = params
 
-  const { toolNames, outputSchema, programmaticToolNames } = agentTemplate
-  const spawnableAgents = getModelVisibleSpawnableAgents(
-    agentTemplate.spawnableAgents,
+  // Only the instructions addendum uses an agent catalog. The live turn
+  // supplies the already-resolved targets here, even for inherited prompts.
+  const catalog = promptType.type === 'instructionsPrompt'
+    ? params.modelSpawnCatalog ?? await resolveModelSpawnCatalog({
+        ...params,
+        spawnableAgents: agentTemplate.spawnableAgents,
+        spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+        agentTemplates,
+      })
+    : params.modelSpawnCatalog
+  const { outputSchema, programmaticToolNames } = agentTemplate
+  const toolNames = params.preparedToolNames ?? (catalog
+    ? modelToolNamesWithSpawnCatalog(getEffectiveAgentToolNames(agentTemplate, agentState), catalog)
+    : agentTemplate.toolNames)
+  const useGenericTool = toolNames.includes('spawn_agents')
+  const directTools = [...catalog?.directAliases.keys() ?? []].filter((name) =>
+    params.preparedToolNames?.includes(name) ?? true,
   )
+  const targets = catalog?.targets.filter(({ toolName }) => useGenericTool || directTools.includes(toolName)) ?? []
+  const resolveContextWindow: ResolveModelContextWindow | undefined = params.resolveModelContextWindow && ((input) => {
+    try {
+      return params.resolveModelContextWindow?.(input)
+    } catch {
+      // An unroutable child's optional size hint must not break the root's help
+      // or cause a provider attempt. Actual child admission reports the failure.
+      return undefined
+    }
+  })
+  const spawnableAgents = targets.map(({ agentType }) => agentType)
   const promptValue = agentTemplate[promptType.type]
 
   let prompt = await formatPrompt({
@@ -441,41 +473,34 @@ export async function getAgentPrompt<T extends StringField>(
 
     // Add subagent tools message when using parent's tools for prompt caching
     if (isInheritedSubagentPrompt) {
-      addendum += `\n\nYou are a subagent that only has access to the following tools: ${toolNames.length > 0 ? toolNames.join(', ') : 'none'}. Previously referenced tools in the conversation may have only been available to the parent agent. Do not attempt to use any other tools besides these listed here. You will only get tool errors if you do.`
+      if (params.preparedToolNames) {
+        addendum += '\n\nUse this subagent’s prepared model tools, not tools mentioned in a parent’s earlier messages.'
+      } else {
+        const visibleTools = [...toolNames, ...directTools]
+        addendum += `\n\nYou are a subagent that only has access to the following tools: ${visibleTools.length > 0 ? visibleTools.join(', ') : 'none'}. Previously referenced tools in the conversation may have only been available to the parent agent. Do not attempt to use any other tools besides these listed here. You will only get tool errors if you do.`
+      }
 
       // For subagents with inheritSystemPrompt, include full spawnable agents spec
       // since the parent's system prompt may not have these agents listed
-      if (useParentTools && spawnableAgents.length > 0) {
-        const spawnableAgentsSpec = await buildFullSpawnableAgentsSpec({
+      if (useParentTools && targets.length > 0) {
+        const spawnableAgentsSpec = buildFullSpawnableAgentsSpec({
           ...params,
-          spawnableAgents,
-          agentTemplates,
+          targets,
+          useGenericTool,
+          resolveModelContextWindow: resolveContextWindow,
         })
         addendum += `\n\n${spawnableAgentsSpec}`
       }
-    } else if (spawnableAgents.length > 0) {
-      // Keep a compact capability catalog regardless of whether agents are
-      // exposed as direct native tools or routed through generic spawn_agents.
-      const agentDescriptions = await Promise.all(
-        spawnableAgents.map(async (agentType) => {
-          const template = await getAgentTemplate({
-            ...params,
-            agentId: agentType,
-            localAgentTemplates: agentTemplates,
-          })
-          const line = formatCompactAgentCatalogLine(
-            agentType,
-            template,
-            params.resolveModelContextWindow?.({
-              agentId: template?.id ?? agentType,
-              model: template?.model,
-            }),
-          )
-          return agentTemplate.spawnableAgentToolMode === 'generic' && template
-            ? `${line}\n${formatGenericAgentInputContract(agentType, template)}`
-            : line
-        }),
-      )
+    } else if (targets.length > 0) {
+      const agentDescriptions = targets.map(({ agentType, agentTemplate: child, toolName }) => {
+        const line = formatCompactAgentCatalogLine(agentType, child, resolveContextWindow?.({
+          agentId: child.id,
+          model: child.model,
+        }))
+        return useGenericTool && directTools.length === 0
+          ? `${line}\n${formatGenericAgentInputContract(agentType, child)}`
+          : `${line} Direct tool: \`${toolName}\`.`
+      })
       addendum += `\n\nYou can spawn the following agents:\n\n${agentDescriptions.join('\n')}`
     }
 

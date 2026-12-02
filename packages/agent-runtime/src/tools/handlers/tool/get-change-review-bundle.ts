@@ -21,7 +21,10 @@ export const handleGetChangeReviewBundle = (async ({
   const clientToolCall: ClientToolCall<ToolName> = {
     toolName: 'get_change_review_bundle',
     toolCallId: toolCall.toolCallId,
-    input: { max_chars: toolCall.input.max_chars },
+    input: {
+      max_chars: toolCall.input.max_chars,
+      skip_security_scan: toolCall.input.skip_security_scan,
+    },
   }
   await previousToolCallFinished
   return { output: await requestClientToolCall(clientToolCall) }

@@ -40,7 +40,6 @@ import {
   buildInterviewPrompt,
   buildLessonsPrompt,
   buildResumePlanPrompt,
-  buildReviewPromptFromArgs,
   buildUpdatePlanPrompt,
   splitPlanCommandArgs,
 } from './prompt-builders'
@@ -58,7 +57,7 @@ import {
   getLoadedMCPServers,
   getProjectAgentTrustStatus,
 } from '../utils/local-agent-registry'
-import { AGENT_MODES } from '../utils/constants'
+import { AGENT_MODES, ATTACHED_MODE_UNAVAILABLE } from '../utils/constants'
 import { getSystemMessage, getUserMessage } from '../utils/message-history'
 import {
   configureOpenbuffModelFromArgs,
@@ -133,6 +132,8 @@ export type RouterParams = {
     message: string,
     attachments: PendingAttachment[],
     agentMode: AgentMode,
+    compactionPlanSession?: string,
+    reviewOnly?: true,
   ) => void
   /** Submit an action without consuming the composer's draft or attachments. */
   preserveInputValue?: boolean
@@ -333,7 +334,11 @@ export const sendPromptCommand = async (
   params: RouterParams,
   prompt: string,
   mode: AgentMode = params.agentMode,
-  postUserMessage?: PostUserMessageFn,
+  { postUserMessage, compactionPlanSession, reviewOnly }: {
+    postUserMessage?: PostUserMessageFn
+    compactionPlanSession?: string
+    reviewOnly?: true
+  } = {},
 ): Promise<PromptAdmissionResult> => {
   // This defensive gate mirrors the router's pre-handler preflight. It also
   // covers picker/action and future direct callers that do not traverse the
@@ -342,7 +347,8 @@ export const sendPromptCommand = async (
     return { status: 'not-started', reason: 'bisection-active' }
   }
 
-  const composerAttachments = params.preserveInputValue
+  const preserveAttachments = params.preserveInputValue || reviewOnly
+  const composerAttachments = preserveAttachments
     ? []
     : useChatStore.getState().pendingAttachments
   const attachmentBlock = getPromptAttachmentBlockReason(composerAttachments)
@@ -354,10 +360,13 @@ export const sendPromptCommand = async (
   // submissions restore this exact set; accepted queue/run admission consumes
   // it once. preserveInputValue actions intentionally leave the draft context
   // untouched and send no composer attachments.
-  const capturedAttachments = params.preserveInputValue
+  const capturedAttachments = preserveAttachments
     ? []
     : capturePendingAttachments()
   const composerAfterCapture = useChatStore.getState().pendingAttachments
+  const queueArgs: [string?, true?] = reviewOnly
+    ? [undefined, true]
+    : compactionPlanSession === undefined ? [] : [compactionPlanSession]
   const restoreRejectedInput = (
     refusal: Exclude<PromptAdmissionResult, { status: 'accepted' }>,
     allowPark: boolean,
@@ -388,7 +397,7 @@ export const sendPromptCommand = async (
     ) {
       // Queue the complete payload, but do not accept/auto-retry it or replay
       // a command that also requires local transcript effects.
-      params.parkRejectedPrompt?.(prompt, capturedAttachments, mode)
+      params.parkRejectedPrompt?.(prompt, capturedAttachments, mode, ...queueArgs)
     }
   }
 
@@ -396,7 +405,7 @@ export const sendPromptCommand = async (
   // permission to retry refused work. Queue insertion is distinct from start.
   if (getPromptTurnState(params) !== 'idle') {
     try {
-      params.addToQueue(prompt, capturedAttachments, mode)
+      params.addToQueue(prompt, capturedAttachments, mode, ...queueArgs)
     } catch (error) {
       const refusal = {
         status: 'rejected',
@@ -427,6 +436,8 @@ export const sendPromptCommand = async (
       content: prompt,
       agentMode: mode,
       ...(postUserMessage ? { postUserMessage } : {}),
+      ...(compactionPlanSession !== undefined && { compactionPlanSession }),
+      ...(reviewOnly && { reviewOnly }),
       attachments: capturedAttachments,
       ...(params.onPromptAccepted
         ? { onAccepted: params.onPromptAccepted }
@@ -1154,12 +1165,7 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       params.saveToHistory(trimmed)
       clearInput(params)
 
-      return sendPromptCommand(
-        params,
-        trimmed,
-        params.agentMode,
-        postUserMessage,
-      )
+      return sendPromptCommand(params, trimmed, params.agentMode, { postUserMessage })
     },
   }),
   defineCommandWithArgs({
@@ -1403,13 +1409,19 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       name: `mode:${mode.toLowerCase()}`,
       producesPrompt: (args) => args.trim().length > 0,
       handler: (params, args) => {
+        if (getAttachTarget()) {
+          appendLocalMessage(params, ATTACHED_MODE_UNAVAILABLE)
+          return undefined
+        }
         const trimmedArgs = args.trim()
 
         useChatStore.getState().setAgentMode(mode)
         params.setMessages((prev) => [
           ...prev,
           getUserMessage(params.inputValue.trim()),
-          getSystemMessage(`Switched to ${mode} mode.`),
+          getSystemMessage(mode === 'PLAN'
+            ? 'Selected PLAN. The root must pass read-only admission before a prompt can run.'
+            : `Switched to ${mode} mode.`),
         ])
         params.saveToHistory(params.inputValue.trim())
         clearInput(params)
@@ -1495,6 +1507,10 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
     name: 'resume-plan',
     producesPrompt: (args) => args.trim().length > 0,
     handler: (params, args) => {
+      if (getAttachTarget()) {
+        appendLocalMessage(params, `/resume-plan: ${ATTACHED_MODE_UNAVAILABLE}`)
+        return undefined
+      }
       params.saveToHistory(params.inputValue.trim())
       const parsed = splitPlanCommandArgs(args)
       if (!parsed) {
@@ -1506,8 +1522,17 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
         clearInput(params)
         return
       }
+      const session = resolved.sessionDir.slice(PLAN_SESSIONS_DIR_PREFIX.length)
+      if (
+        !resolved.sessionDir.startsWith(PLAN_SESSIONS_DIR_PREFIX) ||
+        !isValidPlanSlug(session)
+      ) {
+        appendLocalMessage(params, '/resume-plan: expected a valid plan session slug under .agents/sessions/.')
+        clearInput(params)
+        return
+      }
       const artifacts = readPlanArtifacts(parsed.target)
-      if (!hasAnyArtifact(artifacts)) {
+      if (!artifacts || !hasAnyArtifact(artifacts)) {
         showMissingArtifactsMessage(params, 'resume-plan', resolved.sessionDir)
         clearInput(params)
         return
@@ -1519,10 +1544,11 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       return sendPromptCommand(
         params,
         buildResumePlanPrompt({
-          target: artifacts!.sessionDir,
-          artifactsText: formatArtifactsForPrompt(artifacts!),
+          target: artifacts.sessionDir,
+          artifactsText: formatArtifactsForPrompt(artifacts),
         }),
         'EXECUTE_PLAN',
+        { compactionPlanSession: session },
       )
     },
   }),
@@ -1697,7 +1723,7 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
 
       // If user provided review text directly, send it immediately without showing the screen
       if (trimmedArgs) {
-        return sendPromptCommand(params, buildReviewPromptFromArgs(trimmedArgs))
+        return sendPromptCommand(params, `/review ${trimmedArgs}`, params.agentMode, { reviewOnly: true })
       }
 
       // Otherwise open the selection UI

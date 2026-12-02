@@ -200,9 +200,11 @@ envelopes from resurrecting expired or evicted originals, and current-run record
 are not exempt. Required cutoff metadata is charged too; exhausted metadata capacity
 can require operator resolution rather than silently discarding those cutoffs.
 
-`recall_context` accepts an exact `toolCallId`, optional `sourceRunId` and
-`expectedSha256`, and UTF-8 `offsetBytes`/`maxBytes` pages (16 KiB default, 64 KiB
-maximum). Returned offsets never split a code point. A body hash covers complete
+`recall_context` accepts an exact `toolCallId`, or a typed `message: { role,
+messageId }` with its `sourceRunId`, plus an optional `expectedSha256` and
+UTF-8 `offsetBytes`/`maxBytes` pages (16 KiB default, 64 KiB maximum). User and
+assistant bodies contain visible text only, not reasoning, tool arguments or
+attachments. Returned offsets never split a code point. A body hash covers complete
 recalled UTF-8 text, not serialized message JSON. New references distinguish
 original, excerpt and pointer; legacy fullness stays unknown. Ambiguous, expired,
 missing and corrupt results are explicit. Host lookup is actor/task-bound and
@@ -211,6 +213,12 @@ Sanitized originals are committed before reference-only chat publication, with
 bounded inline fallback for unconfirmed storage and explicit cutoff disclosure.
 The CLI keeps canonical transcript messages while rendering pageable/virtualized
 windows; missing/corrupt selected sessions block sending and expose Retry/Cancel.
+In active Base2 planner mode, settled visible transcript batches append to the
+same normalized archive; they are not compaction inputs or provider-only
+scratch bands. Hot transcript batches have a separate cap and do not displace
+compaction/eviction slots. Scoped automatic recovery uses matched UTF-8 offsets
+from verified originals; a clipped excerpt never certifies a byte position.
+Archive entries and recovered spans do not authorize replay or tool effects.
 
 SQLite allocated pages, WAL/FTS overhead and logical payload are reported
 separately. Migration frees reusable SQLite pages without automatically running

@@ -22,7 +22,7 @@ const definition: SecretAgentDefinition = {
           type: 'array',
           items: { type: 'string' },
           description:
-            'Optional list of source file paths the tests should cover. The parent must summarize their verified public contract in the prompt because the test-writer is runtime-scoped to test files.',
+            'Optional list of source files to read and cover. These are not write targets.',
         },
         test_command: {
           type: 'string',
@@ -55,6 +55,11 @@ const definition: SecretAgentDefinition = {
       },
       unresolved: { type: 'array', items: { type: 'string' } },
       requestedValidation: { type: 'array', items: { type: 'string' } },
+      testCases: { type: 'array', maxItems: 32, items: {
+        type: 'object',
+        properties: { criterionId: { type: 'string' }, path: { type: 'string' }, name: { type: 'string' } },
+        required: ['criterionId', 'path', 'name'],
+      } },
       summary: { type: 'string' },
     },
     required: [
@@ -96,7 +101,7 @@ const definition: SecretAgentDefinition = {
   instructionsPrompt: `${PLACEHOLDER.LANGUAGE_PROFILE}
 
 Instructions:
-1. Write only in existing test locations (*.test.*, *.spec.*, __tests__/, test/, or tests/). You may read only the explicitly supplied target_files plus in-scope tests; do not browse unrelated source. The parent must include the relevant source contract and freshness evidence in the handoff.
+1. Create or update only test files and fixtures in conventional test locations (*.test.*, *.spec.*, __tests__/, test/, or tests/), within the supplied write scope if there is one. Read the supplied target_files and nearby tests or project conventions needed to verify the behavior; do not browse unrelated source.
 2. Read an existing in-scope test file in the same package to mimic its imports, harness, and assertion style. Do not invent a new test framework.
 3. Write focused tests covering: the happy path, key edge cases (empty/null/zero/boundary), and the specific behavior the prompt asked for. Prefer one assertion concept per test.
 3a. For bug fixes, prefer writing the reproducing failing test before implementation when the orchestrator invokes you in pre-implementation mode.
@@ -124,7 +129,8 @@ Instructions:
 }
 </codebuff_tool_call>
 5. Do not run terminal commands directly. If a test_command param is provided, include it as the validation command for the parent/basher to run after your changes.
-6. Finish with set_output using the declared schema. Use completionKind=changed when files were modified. Use completionKind=noop only when existing tests already cover every requested behavior; then changedFiles must be empty and evidence must name the exact existing tests/assertions you read. Use status=completed only when every requested test deliverable is satisfied. List exact changedFiles, requirement/acceptance IDs addressed, unresolved items, and the parent-owned requestedValidation commands.
+6. Finish with set_output using the declared schema. Use completionKind=changed when files were modified. Use completionKind=noop only when existing tests already cover every requested behavior; then changedFiles must be empty and each evidence item must use "project/relative/test.file: exact case/assertion and why it already satisfies the request". Read each cited path in full using read_files (page all bytes of large files); a path mentioned in the prompt or a file name alone does not prove a no-op. Use status=completed only when every requested test deliverable is satisfied. List exact changedFiles, requirement/acceptance IDs addressed, unresolved items, and the parent-owned requestedValidation commands.
+7. For an acceptance gate, also return testCases: for each supplied criterion and selected test file, identify the exact project-relative path, criterionId and literal test title (without a surrounding describe/title prefix). Titles must be unambiguous within the file. Each selected case must actually assert the requested behavior. The parent verifies execution separately; your claim alone is not a pass.
 Do not refactor unrelated tests. Do not modify source code under test — if the source has a bug, report it and stop.`.trim(),
 
   handleSteps: function* () {

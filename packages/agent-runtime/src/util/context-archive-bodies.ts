@@ -16,6 +16,14 @@ import {
   DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES,
   DEFAULT_CONTEXT_ARCHIVE_TTL_MS,
 } from '@codebuff/common/util/context-archive-body'
+import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
+import {
+  archivedVisibleMessageText,
+  contextArchiveLocator,
+  conversationArchiveKey,
+  identifyArchivedConversation,
+  isReservedConversationArchiveKey,
+} from '@codebuff/common/util/context-archive-message'
 import { isEvictedToolResult } from './tool-result-eviction'
 
 export type ArchiveState = Pick<
@@ -54,8 +62,37 @@ export function captureArchiveOriginals(
   const provenance = originals.map(
     (message, index): ContextArchiveMessageProvenance => {
       const step = snapshot.steps?.[index] ?? index + (snapshot.stepBase ?? 0)
-      if (message.role !== 'tool')
-        return { kind: 'unknown', step, sourceRunId: state.runId }
+      if (message.role !== 'tool') {
+        const unknown = { kind: 'unknown' as const, step, sourceRunId: state.runId }
+        if ((message.role !== 'user' && message.role !== 'assistant') || !state.runId ||
+            message.timeToLive || message.tags?.some((tag) => ['COMPACTED_CONVERSATION', 'ACTIVE_REQUEST_REFERENCE', 'INSTRUCTIONS_PROMPT', 'SUBAGENT_SPAWN'].includes(tag))) return unknown
+        const text = redactSecretValues(archivedVisibleMessageText(message))
+        if (!text.trim() || (message.role === 'user' && !message.tags?.includes('USER_PROMPT') && /^<system(?:>|_)/.test(text))) return unknown
+        const utf8Bytes = Buffer.byteLength(text, 'utf8')
+        if (utf8Bytes > DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES || (!message.tags?.includes('USER_PROMPT') && utf8Bytes > DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES / 4)) return { ...unknown, kind: 'excerpt' }
+        const body = createContextArchiveBody(text)
+        if (!isContextArchiveBody(body)) return unknown
+        const selector = identifyArchivedConversation(message.role, message.sentAt, body.sha256,
+          snapshot.action === 'transcript_retention' ? { runId: state.runId, ordinal: step } : undefined)
+        const toolCallId = conversationArchiveKey(selector)
+        const prior = (state.compactionArchive ?? []).flatMap((entry) => entry.provenance ?? []).find((entry) => entry.toolCallId === toolCallId && entry.message?.role === message.role && entry.body?.sha256 === body.sha256)
+        if (!bodies[body.bodyId]) {
+          if (addedBytes + body.utf8Bytes > (message.tags?.includes('USER_PROMPT') ? DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES : DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES / 2)) return { ...unknown, kind: 'excerpt' }
+          bodies[body.bodyId] = body
+          addedBytes += body.utf8Bytes
+        }
+        const stored = archivedVisibleMessageText(snapshot.messages[index])
+        return {
+          kind: stored === text ? 'original' : 'excerpt',
+          step: prior?.step ?? step,
+          sourceRunId: prior?.sourceRunId ?? state.runId,
+          message: selector,
+          toolCallId,
+          capturedAt: prior?.capturedAt ?? snapshot.archivedAt,
+          body: contextArchiveBodyReference(body),
+        }
+      }
+      if (isReservedConversationArchiveKey(message.toolCallId) || message.toolName.startsWith('@openbuff/transcript:')) return { kind: 'unknown', step, sourceRunId: state.runId }
       const prior = (state.compactionArchive ?? [])
         .flatMap((entry) => entry.provenance ?? [])
         .filter(
@@ -220,7 +257,7 @@ export function selectArchiveOriginal(
       const provenance = snapshot.provenance?.[index]
       if (
         !provenance ||
-        provenance.toolCallId !== toolCallId ||
+        contextArchiveLocator(message, provenance)?.id !== toolCallId ||
         !provenance.body ||
         (options.sourceRunId !== undefined &&
           (provenance.sourceRunId ?? snapshot.runId) !== options.sourceRunId)
@@ -276,14 +313,12 @@ export function selectArchiveOriginal(
   if (!body) {
     // Compatibility with callers carrying only snapshots: recover only a proven full representation, never an excerpt or pointer.
     const full = candidates.find(
-      (entry) =>
-        entry.provenance.kind === 'original' &&
-        entry.snapshot.messages[entry.index].role === 'tool',
+      (entry) => entry.provenance.kind === 'original',
     )
-    if (full)
-      body = createContextArchiveBody(
-        archiveToolText(full.snapshot.messages[full.index] as ToolMessage),
-      )
+    if (full) {
+      const message = full.snapshot.messages[full.index]
+      body = createContextArchiveBody(message.role === 'tool' ? archiveToolText(message) : archivedVisibleMessageText(message))
+    }
   }
   if (!body)
     return {

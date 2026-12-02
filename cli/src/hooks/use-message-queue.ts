@@ -19,6 +19,8 @@ export type QueuedMessage = {
   content: string
   attachments: PendingAttachment[]
   agentMode: AgentMode
+  compactionPlanSession?: string
+  reviewOnly?: true
 }
 
 export const createQueueProcessingOwnership = (
@@ -632,12 +634,16 @@ export const useMessageQueue = (
       message: string,
       attachments: PendingAttachment[],
       agentMode: AgentMode,
+      compactionPlanSession?: string,
+      reviewOnly?: true,
     ) => {
       const queuedMessage: QueuedMessage = {
         id: crypto.randomUUID(),
         content: message,
         attachments: [...attachments],
         agentMode,
+        ...(compactionPlanSession !== undefined && { compactionPlanSession }),
+        ...(reviewOnly && { reviewOnly }),
       }
       const newQueue = [...queuedMessagesRef.current, queuedMessage]
       queuedMessagesRef.current = newQueue
@@ -653,12 +659,12 @@ export const useMessageQueue = (
   }, [])
 
   const parkRejectedPrompt = useCallback(
-    (content: string, attachments: PendingAttachment[], agentMode: AgentMode) => {
+    (...args: Parameters<typeof addToQueue>) => {
       if (!mounted.current) return
       // Publish the pause before inserting the refused payload so no effect
       // can process it without an explicit Resume.
       pauseQueue()
-      addToQueue(content, attachments, agentMode)
+      addToQueue(...args)
     },
     [pauseQueue, addToQueue],
   )

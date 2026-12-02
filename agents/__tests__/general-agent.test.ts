@@ -2,6 +2,17 @@ import { describe, expect, test } from 'bun:test'
 
 import { createGeneralAgent } from '../general-agent/general-agent'
 
+function scopedAuditToolObservation(snapshotId = 'snapshot-1') {
+  const contentHash = `sha256:${'a'.repeat(64)}`
+  return { role: 'tool', toolName: 'write_audit_findings', toolCallId: 'native-audit-write', content: [{
+    type: 'json', value: { artifactPath: '.agents/sessions/readiness/findings/services.md', contentHash,
+      structuralReceipt: { schema_version: 1, snapshot_id: snapshotId, shard_id: 'services',
+        subsystem_ids: ['services'], files: ['src/services.ts'], domains: ['runtime'],
+        artifact: { session_slug: 'readiness', content_hash: contentHash } },
+    },
+  }] }
+}
+
 describe('general-agent programmatic tools', () => {
   test('declares the hidden context-pruner tool used by handleSteps', () => {
     const agent = createGeneralAgent({ model: 'opus' })
@@ -25,26 +36,184 @@ describe('general-agent programmatic tools', () => {
     expect(agent.programmaticToolNames).toContain('spawn_agent_inline')
   })
 
-  test('routes directory-like bootstrap paths through read_subtree', () => {
+  test('reads concrete paths exactly and only inventories proven legacy directories', () => {
     const agent = createGeneralAgent({ model: 'opus' })
     const generator = agent.handleSteps!({
-      prompt: 'Audit the server subsystem',
       params: {
-        filePaths: ['server/src/services', 'server/src/worker.ts'],
-        directoryPaths: ['server/src/integrations'],
+        filePaths: [
+          '.gitignore',
+          'scripts/run',
+          'server.v2',
+          'missing',
+          '../escape',
+          'large.ts',
+        ],
+        directoryPaths: ['server/integrations'],
       },
     } as any)
-
-    expect(generator.next().value).toEqual({
-      toolName: 'read_subtree',
+    const result = (value: unknown) =>
+      ({ toolResult: [{ type: 'json', value }] }) as any
+    expect(generator.next().value).toMatchObject({
+      toolName: 'read_files',
       input: {
-        paths: ['server/src/integrations', 'server/src/services'],
-        maxTokens: 10_000,
+        paths: [
+          '.gitignore',
+          'scripts/run',
+          'server.v2',
+          'missing',
+          'large.ts',
+        ],
       },
     })
-    expect(generator.next({ toolResult: [] } as any).value).toEqual({
+    expect(
+      generator.next(
+        result({
+          kind: 'read_files_result',
+          version: 1,
+          results: [
+            {
+              path: '.gitignore',
+              selector: 'file',
+              status: 'ok',
+              complete: true,
+              content: 'build/\n',
+            },
+            {
+              path: 'scripts/run',
+              selector: 'file',
+              status: 'ok',
+              complete: true,
+              content: '#!/bin/sh\n',
+            },
+            {
+              path: 'server.v2',
+              selector: 'file',
+              status: 'error',
+              error: { code: 'io_error' },
+            },
+            {
+              path: 'missing',
+              selector: 'file',
+              status: 'error',
+              error: { code: 'not_found' },
+            },
+            {
+              path: 'large.ts',
+              selector: 'file',
+              status: 'partial',
+              content: 'truncated',
+            },
+            {
+              path: 'large.ts',
+              selector: 'window',
+              status: 'ok',
+              content: 'only one window',
+            },
+          ],
+        }),
+      ).value,
+    ).toMatchObject({
+      toolName: 'read_subtree',
+      input: { mode: 'stat', paths: ['server.v2'] },
+    })
+    const directory = (path: string, mode: string, status = 'complete') => ({
+      path,
+      type: 'directory',
+      inventory: {
+        kind: 'read_subtree_inventory',
+        version: 1,
+        mode,
+        pathBasis: 'project-relative',
+        rootPath: path,
+        provenance: 'live',
+        status,
+      },
+    })
+    expect(
+      generator.next(result([directory('server.v2', 'stat')])).value,
+    ).toMatchObject({
+      toolName: 'read_subtree',
+      input: { mode: 'paths', paths: ['server/integrations', 'server.v2'] },
+    })
+    const notice = generator.next(
+      result([
+        directory('server/integrations', 'paths', 'partial'),
+        directory('server.v2', 'paths'),
+      ]),
+    ).value
+    expect(notice).toMatchObject({ toolName: 'add_message' })
+    expect(generator.next({} as any).value).toMatchObject({
+      toolName: 'spawn_agent_inline',
+    })
+    expect(generator.next({} as any).value).toBe('STEP')
+    expect(
+      generator.next({
+        stepsComplete: true,
+        agentState: { output: { summary: 'Answer' } },
+      } as any).value,
+    ).toMatchObject({
+      toolName: 'set_output',
+      input: {
+        summary: 'Answer',
+        preRead: {
+          version: 1,
+          status: 'partial',
+          entries: expect.arrayContaining([
+            { path: '.gitignore', requestedAs: 'file', status: 'read' },
+            { path: 'scripts/run', requestedAs: 'file', status: 'read' },
+            {
+              path: 'server.v2',
+              requestedAs: 'file',
+              status: 'inventoried',
+              reason: 'legacy_directory',
+            },
+            {
+              path: 'server/integrations',
+              requestedAs: 'directory',
+              status: 'partial',
+              reason: 'partial_inventory',
+            },
+            {
+              path: '../escape',
+              requestedAs: 'file',
+              status: 'omitted',
+              reason: 'outside_project',
+            },
+            {
+              path: 'missing',
+              requestedAs: 'file',
+              status: 'omitted',
+              reason: 'not_found',
+            },
+            {
+              path: 'large.ts',
+              requestedAs: 'file',
+              status: 'partial',
+              reason: 'truncated',
+            },
+          ]),
+        },
+      },
+    })
+  })
+
+  test('caps bootstrap attempts at 16 and reports each over-budget path', () => {
+    const filePaths = Array.from({ length: 17 }, (_, index) => `file-${index}`)
+    const generator = createGeneralAgent({ model: 'opus' }).handleSteps!({
+      params: { filePaths },
+    } as any)
+    expect(generator.next().value).toMatchObject({
       toolName: 'read_files',
-      input: { paths: ['server/src/worker.ts'] },
+      input: { paths: filePaths.slice(0, 16) },
+    })
+    const notice = generator.next({ toolResult: [] } as any).value
+    expect(notice).toMatchObject({
+      toolName: 'add_message',
+      input: {
+        content: expect.stringContaining(
+          '"path":"file-16","requestedAs":"file","status":"omitted","reason":"path_limit"',
+        ),
+      },
     })
   })
 
@@ -129,21 +298,17 @@ describe('general-agent programmatic tools', () => {
     })
     expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
 
+    const observed = generator.next({
+      stepsComplete: false,
+      agentState: { messageHistory: [scopedAuditToolObservation()] },
+      toolResult: [],
+    } as any)
+    expect(observed.value).toBe('STEP')
+    // The native observation remains useful even if its body was compacted
+    // out of the subsequent step's history before the final task completion.
     const completion = generator.next({
       stepsComplete: true,
-      agentState: {
-        messageHistory: [
-          {
-            role: 'tool',
-            content: [
-              {
-                type: 'json',
-                value: { structuralReceipt: { snapshot_id: 'snapshot-1' } },
-              },
-            ],
-          },
-        ],
-      },
+      agentState: { messageHistory: [] },
       toolResult: [],
     } as any)
 
@@ -159,7 +324,7 @@ describe('general-agent programmatic tools', () => {
     expect((afterHarvest.value as any)?.toolName).not.toBe('add_message')
   })
 
-  test('clears the audit gate for receipts nested deeper than the old mirror cap', () => {
+  test('rejects receipts buried in unsupported wrappers, even on the native tool', () => {
     const agent = createGeneralAgent({ model: 'opus' })
     const generator = agent.handleSteps!({
       prompt: 'Audit service completeness',
@@ -175,13 +340,8 @@ describe('general-agent programmatic tools', () => {
     })
     expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
 
-    // A receipt nested 20 wrapper objects deep exceeds the old 8-level inline
-    // mirror cap but stays within the canonical containsStructuralAuditReceipt
-    // MAX_TRAVERSAL_DEPTH (32) that backs the runtime receipt gate, so the
-    // agent-level gate must also clear it — the two gates must not drift.
-    let deeplyNested: unknown = {
-      structuralReceipt: { snapshot_id: 'snapshot-1' },
-    }
+    const native = scopedAuditToolObservation()
+    let deeplyNested: unknown = native.content[0]!.value
     for (let i = 0; i < 20; i++) {
       deeplyNested = { nested: deeplyNested }
     }
@@ -191,7 +351,7 @@ describe('general-agent programmatic tools', () => {
       agentState: {
         messageHistory: [
           {
-            role: 'tool',
+            ...native,
             content: [{ type: 'json', value: deeplyNested }],
           },
         ],
@@ -199,14 +359,10 @@ describe('general-agent programmatic tools', () => {
       toolResult: [],
     } as any)
 
-    expect(completion.done).toBe(false)
     expect(completion.value).toMatchObject({
-      toolName: 'set_output',
-      input: { harvestedFromFallback: true },
+      toolName: 'add_message',
+      input: { content: expect.stringContaining('Audit completion was rejected') },
     })
-    const afterHarvest = generator.next({ toolResult: [] } as any)
-    expect(afterHarvest.done).toBe(true)
-    expect((afterHarvest.value as any)?.toolName).not.toBe('add_message')
   })
 
   test('keeps rejecting when the present receipt is for a different snapshot', () => {
@@ -696,7 +852,7 @@ describe('general-agent programmatic tools', () => {
     expect(agent.instructionsPrompt).not.toContain('<shardId>-2')
   })
 
-  test('breaks the audit loop on an already-persisted collision result', () => {
+  test('requires a canonical structural acknowledgment rather than an already-persisted collision marker', () => {
     const agent = createGeneralAgent({ model: 'opus' })
     const artifactPath = '.agents/sessions/readiness/findings/services.md'
     const generator = agent.handleSteps!({
@@ -713,10 +869,7 @@ describe('general-agent programmatic tools', () => {
     })
     expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
 
-    // The artifact is created exclusively, so this rejection means the shard's
-    // findings are already durably on disk. There is no structuralReceipt in
-    // this history, so without the snapshot-bound already-persisted marker the
-    // gate would burn both retries and exit partial.
+    // A legacy marker signals a collision; it is not a composable scoped receipt.
     const completion = generator.next({
       stepsComplete: true,
       agentState: {
@@ -744,15 +897,10 @@ describe('general-agent programmatic tools', () => {
       toolResult: [],
     } as any)
 
-    // No add_message retry: the gate cleared, so the only remaining yield is
-    // the always-on harvest.
     expect(completion.value).toMatchObject({
-      toolName: 'set_output',
-      input: { harvestedFromFallback: true },
+      toolName: 'add_message',
+      input: { content: expect.stringContaining('Audit completion was rejected') },
     })
-    const afterHarvest = generator.next({ toolResult: [] } as any)
-    expect(afterHarvest.done).toBe(true)
-    expect((afterHarvest.value as any)?.toolName).not.toBe('add_message')
   })
 
   test('keeps rejecting an already-persisted marker for a different snapshot', () => {
@@ -1005,9 +1153,9 @@ describe('general-agent programmatic tools', () => {
     agent: ReturnType<typeof createGeneralAgent>,
   ) =>
     // eslint-disable-next-line no-new-func -- reproduces the runtime sandbox
-    new Function(
-      'return (' + String(agent.handleSteps) + ')',
-    )() as (args: unknown) => Generator<any, void, unknown>
+    new Function('return (' + String(agent.handleSteps) + ')')() as (
+      args: unknown,
+    ) => Generator<any, void, unknown>
 
   test('serialized handleSteps clears the audit gate on a snapshot-bound receipt', () => {
     const agent = createGeneralAgent({ model: 'opus' })
@@ -1025,30 +1173,11 @@ describe('general-agent programmatic tools', () => {
     })
     expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
 
-    // A write_audit_findings tool result embedding a snapshot-bound receipt:
-    // the gate must pass without any ReferenceError, so the next yield is the
-    // ordinary harvest fallback rather than an add_message nudge.
+    // A native write_audit_findings result with the exact scoped receipt
+    // remains recognized by the serialized generator.
     const completion = generator.next({
       stepsComplete: true,
-      agentState: {
-        messageHistory: [
-          {
-            role: 'tool',
-            content: [
-              {
-                type: 'json',
-                value: {
-                  structuralReceipt: {
-                    schema_version: 1,
-                    snapshot_id: 'snapshot-1',
-                    shard_id: 'services',
-                  },
-                },
-              },
-            ],
-          },
-        ],
-      },
+      agentState: { messageHistory: [scopedAuditToolObservation()] },
       toolResult: [],
     } as any)
 

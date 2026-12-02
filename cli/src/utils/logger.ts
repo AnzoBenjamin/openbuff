@@ -18,7 +18,7 @@ import {
   isFullTelemetryEnabled,
   summarizeAnalyticsValue,
 } from '@codebuff/common/util/analytics-sampling'
-import { pino } from 'pino'
+import { destination, pino, type LogFn } from 'pino'
 
 import {
   flushAnalytics,
@@ -136,7 +136,7 @@ function createPinoLoggerForPath(p: string): void {
     // ────────────────────────────────────────────────────────────
     //  pino.destination(..) → SonicBoom stream, no worker thread
     // ────────────────────────────────────────────────────────────
-    const fileStream = pino.destination({
+    const fileStream = destination({
       dest: p, // absolute or relative file path
       mkdir: true, // create parent dirs if they don’t exist
       sync: true,
@@ -421,7 +421,7 @@ function logAsErrorIfNeeded(toTrack: {
  *
  * e.g. logger.info({eventId: AnalyticsEvent.SOME_EVENT, field: value}, 'some message')
  */
-export const logger: Record<LogLevel, pino.LogFn> = Object.fromEntries(
+export const logger: Record<LogLevel, LogFn> = Object.fromEntries(
   loggingLevels.map((level) => {
     return [
       level,
@@ -429,7 +429,7 @@ export const logger: Record<LogLevel, pino.LogFn> = Object.fromEntries(
         sendAnalyticsAndLog(level, data, msg, ...args),
     ]
   }),
-) as Record<LogLevel, pino.LogFn>
+) as Record<LogLevel, LogFn>
 
 setAnalyticsErrorLogger((error, context) => {
   const err =

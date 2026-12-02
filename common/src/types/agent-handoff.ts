@@ -1,5 +1,6 @@
 import z from 'zod/v4'
 import { jsonValueSchema } from './json'
+import { subagentSupervisionSchema } from './process-supervision'
 import {
   actionOutcomeSchema,
   runOutcomeSchema,
@@ -79,6 +80,10 @@ export const agentFindingSchema = z
 export const agentCapabilityRequestSchema = z
   .object({
     readablePaths: z.array(z.string().min(1)),
+    // Legacy handoffs treat an empty writable list as advisory/unchanged.
+    // For a shipped scoped writer, a supplied list is a hard additional
+    // ceiling; [] denies all writes. Repair requires exact project file paths
+    // here; a finding citation is evidence, not an independent write grant.
     writablePaths: z.array(z.string().min(1)),
     allowedTools: z.array(z.string().min(1)),
   })
@@ -140,6 +145,7 @@ export const agentReceiptSchema = z
     role: agentRoleSchema,
     agentId: z.string().min(1),
     status: z.enum(['completed', 'partial', 'blocked', 'failed', 'cancelled']),
+    supervision: subagentSupervisionSchema.optional(),
     runOutcome: runOutcomeSchema.optional(),
     taskAcceptance: taskAcceptanceSchema.optional(),
     actionOutcomes: z.array(actionOutcomeSchema).optional(),

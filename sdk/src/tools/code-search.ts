@@ -226,6 +226,13 @@ export async function codeSearch({
     ]
   }
   const flagsArray = parsedFlags.flags
+  // rg's built-in `ts` includes both TS and TSX. Define an exact, fixed TSX
+  // type locally so positive/negative and multiple type filters keep rg's
+  // native semantics. Users still cannot supply arbitrary --type-add rules.
+  const exactTypeArgs = flagsArray.some((flag, index) =>
+    (flag === '-t' || flag === '--type' || flag === '-T' || flag === '--type-not') &&
+    flagsArray[index + 1] === 'tsx',
+  ) ? ['--type-add', 'tsx:*.tsx'] : []
   // True when the caller explicitly requested files-only output.
   const filesOnlyMode =
     flagsArray.includes('-l') || flagsArray.includes('--files-with-matches')
@@ -261,6 +268,7 @@ export async function codeSearch({
     ? [
         '--no-config',
         '-l',
+        ...exactTypeArgs,
         ...DEFAULT_EXCLUDED_GLOBS.flatMap((glob) => ['-g', glob]),
         ...filteredFlags,
         '--',
@@ -271,6 +279,7 @@ export async function codeSearch({
         '--no-config',
         '-n',
         '--json',
+        ...exactTypeArgs,
         ...DEFAULT_EXCLUDED_GLOBS.flatMap((glob) => ['-g', glob]),
         ...filteredFlags,
         '--',

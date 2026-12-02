@@ -272,7 +272,7 @@ describe('shared craftsmanship prompt sections', () => {
     const editor = createCodeEditor({ model: 'opus' })
 
     expect(base2.systemPrompt).toContain(qualitySection)
-    expect(base2.systemPrompt).toContain(PLACEHOLDER.FRONTEND_SECTION)
+    expect(base2.systemPrompt).not.toContain(PLACEHOLDER.FRONTEND_SECTION)
     expect(base2.programmaticConfig?.base2TurnContext).toBe(true)
     expect(base2.systemPrompt).not.toContain(PLACEHOLDER.LANGUAGE_PROFILE)
     expect(base2.systemPrompt).not.toContain(frontendSection)

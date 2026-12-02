@@ -749,7 +749,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
       id: 'mcp-client-id',
       generation: 1,
       listToolCatalog: async () => ({ kind: 'mcp_tool_catalog', schemaVersion: 1, generation: 1,
-        complete: true, incompleteReasons: [], tools: [] }),
+        complete: true, incompleteReasons: [], tools: [{ name: 'mcp_tool', description: 'Owned cancellation fixture', inputSchema: { type: 'object' } }] }),
       callTool: async (_params, _schema, callOptions) => {
         observedSignal = callOptions?.signal
         expect(observedSignal).toBeDefined()
@@ -768,13 +768,23 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
 
     spyOn(mainPromptModule, 'callMainPrompt').mockImplementation(
       async (params: Parameters<typeof mainPromptModule.callMainPrompt>[0]) => {
-        const { requestToolCall, sendAction, promptId } = params
+        const { requestToolCall, requestMcpToolData, sendAction, promptId } = params
         const callback = await beginSdkCallback(params)
         const sessionState = callback.sessionState
-
+        const template = sessionState.fileContext.agentTemplates?.['events-mcp-fixture']
+        const attached = template?.mcpServers.fixture
+        const reference = template?.mcpServerReferences?.fixture
+        if (!attached || !reference) throw new Error('The SDK did not bind the explicitly selected MCP peer')
+        const catalog = await requestMcpToolData({
+          mcpConfig: attached, mcpReference: reference, mcpAgentId: 'events-mcp-fixture', mcpServerName: 'fixture',
+          toolNames: ['mcp_tool'], signal: params.signal,
+          executionActor: { rootRunId: callback.runId, runId: callback.runId, agentId: callback.agentId },
+        })
+        if (Array.isArray(catalog) || catalog.generation == null) throw new Error('Missing the selected fixture catalog generation')
         await requestToolCall({
-          ...await callback.prepare({ toolName: 'mcp_tool', input: { value: 'hello' } }),
-          mcpConfig,
+          ...await callback.prepare({ toolName: 'fixture__mcp_tool', input: { value: 'hello' } }),
+          mcpConfig: attached, mcpReference: reference, mcpAgentId: 'events-mcp-fixture',
+          mcpServerName: 'fixture', mcpCatalogGeneration: catalog.generation,
         })
 
         await sendAction({
@@ -801,10 +811,12 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
 
     const client = new OpenbuffClient({
       ...fixture.options,
+      agentDefinitions: [{ id: 'events-mcp-fixture', displayName: 'MCP cancellation fixture',
+        mcpServers: { fixture: mcpConfig }, toolNames: ['fixture/mcp_tool'] }],
     })
 
     const result = await client.run({
-      agent: 'base2',
+      agent: 'events-mcp-fixture',
       prompt: 'use mcp tool',
       signal: controller.signal,
     })

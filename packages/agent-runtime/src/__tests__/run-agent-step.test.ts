@@ -446,7 +446,7 @@ describe('instruction files in the system prompt', () => {
   it('base2 carries one instruction-file placeholder', () => {
     const base2 = createBase2('default')
     const systemPrompt = String(base2.systemPrompt ?? '')
-    expect(systemPrompt).toContain(PLACEHOLDER.ROUTED_KNOWLEDGE_FILES)
-    expect(systemPrompt).not.toContain(PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS)
+    expect(systemPrompt).not.toContain(PLACEHOLDER.ROUTED_KNOWLEDGE_FILES)
+    expect(systemPrompt).toContain(PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS)
   })
 })

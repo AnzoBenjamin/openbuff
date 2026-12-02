@@ -1,8 +1,10 @@
 import z from 'zod/v4'
 
 import { browserEvidenceSchema } from './browser-evidence'
+import { ContextPlanReceiptSchema } from './context-planner'
 import { toolResultOutputSchema } from './messages/content-part'
 import { MemoryReuseReceiptV1Schema } from './memory-v2'
+import { subagentSupervisionSchema } from './process-supervision'
 import {
   actionOutcomeSchema,
   runOutcomeSchema,
@@ -108,6 +110,13 @@ export const printModeToolStartSchema = z.object({
 })
 export type PrintModeToolStart = z.infer<typeof printModeToolStartSchema>
 
+/** Live SYNC command silence; null means stdout or stderr resumed. */
+export const printModeTerminalOutputStatusSchema = z.object({
+  type: z.literal('terminal_output_status'),
+  toolCallId: z.string(),
+  idleMs: z.number().int().positive().nullable(),
+})
+
 export const printModeToolResultSchema = z.object({
   type: z.literal('tool_result'),
   toolCallId: z.string(),
@@ -186,6 +195,7 @@ export const printModeSubagentStartSchema = z.object({
   /** Correlates this real agent with its optimistic spawn tool card. */
   spawnToolCallId: z.string().optional(),
   spawnIndex: z.number().int().nonnegative().optional(),
+  supervision: subagentSupervisionSchema.optional(),
 })
 export type PrintModeSubagentStart = z.infer<
   typeof printModeSubagentStartSchema
@@ -202,6 +212,7 @@ export const printModeSubagentFinishSchema = z.object({
   prompt: z.string().optional(),
   spawnToolCallId: z.string().optional(),
   spawnIndex: z.number().int().nonnegative().optional(),
+  supervision: subagentSupervisionSchema.optional(),
   // Present when the subagent finished due to an error rather than completing
   // normally. Lets the UI distinguish a failed finish from a successful one.
   error: z.string().optional(),
@@ -286,6 +297,11 @@ export const printModeContextWindowSchema = z.object({
   // emitted before the field existed and whenever the evictor ran as a no-op.
   evictedTokens: z.number().optional(),
 })
+export const printModeContextPlanSchema = z.object({
+  type: z.literal('context_plan'),
+  receipt: ContextPlanReceiptSchema,
+})
+
 export type PrintModeContextWindow = z.infer<
   typeof printModeContextWindowSchema
 >
@@ -711,6 +727,7 @@ export const printModeEventSchema = z.discriminatedUnion('type', [
   printModeToolCallSchema,
   printModeToolResultSchema,
   printModeToolStartSchema,
+  printModeTerminalOutputStatusSchema,
   printModeUsageSchema,
 
   printModeContextCompactionSchema,
@@ -718,6 +735,7 @@ export const printModeEventSchema = z.discriminatedUnion('type', [
   printModeContextCompactionStatusSchema,
   printModeContextRequestTrimSchema,
   printModeContextWindowSchema,
+  printModeContextPlanSchema,
   printModeMemoryReuseSchema,
   printModeJobUpdateSchema,
   printModeReasoningDeltaSchema,

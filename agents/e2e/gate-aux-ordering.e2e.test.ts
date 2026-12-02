@@ -64,19 +64,22 @@ function editReceipt(path: string) {
   }
 }
 
-function writerNoopResult(
+function syntheticWriterResult(
   receiptId: string,
   agentType: 'test-writer' | 'doc-writer' = 'test-writer',
+  alreadyPendingPath = AUX_TRIPLE_FILE,
 ) {
+  // This generator-only fixture reuses a pending path so the test isolates
+  // auxiliary ordering. Actual scoped edits and no-ops run in the SDK suite.
   const agentReceipt = {
     schemaVersion: 1,
     receiptId,
     status: 'completed',
-    changedFiles: [],
+    changedFiles: [{ path: alreadyPendingPath, mutationReceiptId: `${receiptId}-effect` }],
     findingsAddressed: [],
     requestedValidation: [],
-    completionKind: 'noop',
-    evidence: ['Existing coverage already satisfies the requested behavior.'],
+    completionKind: 'changed',
+    evidence: [],
   }
   return feedJson({
     agentId: 'aux-writer-1',
@@ -205,7 +208,7 @@ function crashedSpawnedReviewerResult(
 // A pending gate file that satisfies ALL THREE pre-reviewer aux predicates in
 // a single iteration:
 //  - test-writer: non-test source under `cli/src/` -> inferPackageTestCommand
-//    returns `'cd cli && bun run typecheck && bun test'` and isNonTestSourceFile
+//    uses the CLI workspace's test script, and isNonTestSourceFile
 //    is true, so selectTestWriterTargets keeps it.
 //  - doc-writer: `cli/src/` -> isPublicApiSourceFile is true, so
 //    selectDocWriterTargets keeps it.
@@ -217,7 +220,9 @@ function crashedSpawnedReviewerResult(
 // (`session`/`ui`/`index`/`bench`/`migration`) and the compound stem
 // `token-store` never equals one.
 const AUX_TRIPLE_FILE = 'cli/src/auth/token-store.ts'
-const AUX_TEST_COMMAND = 'cd cli && bun run typecheck && bun test'
+const SYNTHETIC_AUX_FILE = AUX_TRIPLE_FILE
+const AUX_DRIFT_ROOT = 'cli/src/.base2-test-scratch/gate-aux-drift'
+const AUX_TEST_COMMAND = 'bun run test'
 
 // All aux gates use spawn_agent_inline with includeToolCall:false.
 const AUX_AGENT_TYPES = ['test-writer', 'doc-writer', 'security-reviewer']
@@ -271,6 +276,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
   // Specialist-path tests under this describe write `.e2e-scratch` files; clean
   // them even when an assertion fails mid-test (not only on the happy path).
   afterEach(() => {
+    rmSync(AUX_DRIFT_ROOT, { recursive: true, force: true })
     rmSync(SPECIALIST_SCRATCH_ROOT, { recursive: true, force: true })
     // The owed-specialist tests below create AUX_TRIPLE_FILE on disk so their
     // seeded openReviewerFindings entry survives the turn-start missing-file
@@ -286,7 +292,12 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
     }
   })
 
-  test('fires test-writer -> doc-writer -> security-reviewer before validation hooks + code-reviewer, then does not re-spawn', () => {
+  test.each([false, true])('orders auxiliary writers and risk review; post-hook byte drift=%s', (hookRewritesSource) => {
+    const AUX_TRIPLE_FILE = hookRewritesSource ? `${AUX_DRIFT_ROOT}/auth/token-store.ts` : SYNTHETIC_AUX_FILE
+    if (hookRewritesSource) {
+      mkdirSync(`${AUX_DRIFT_ROOT}/auth`, { recursive: true })
+      writeFileSync(AUX_TRIPLE_FILE, 'export const beforeHook = true\n')
+    }
     const base2 = createBase2('default')
     const agentState = { agentId: 'base2-custom' }
     const prompt =
@@ -363,7 +374,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
 
     // Invariant 2a: the test-writer yield suspends; the doc-writer if-block
     // only runs AFTER we resume the generator.
-    const testValidationYield = gen.next(writerNoopResult('test-writer-noop'))
+    const testValidationYield = gen.next(syntheticWriterResult('test-writer-change', 'test-writer', AUX_TRIPLE_FILE))
     expect(testValidationYield.value).toMatchObject({
       toolName: 'spawn_agents',
       input: {
@@ -394,7 +405,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
     // Invariant 2b: the doc-writer yield suspends; the security-reviewer
     // if-block only runs AFTER we resume the generator.
     const securityReviewerYield = gen.next(
-      writerNoopResult('doc-writer-noop', 'doc-writer'),
+      syntheticWriterResult('doc-writer-change', 'doc-writer', AUX_TRIPLE_FILE),
     )
     // Invariant 1c: security-reviewer fires THIRD.
     expect(securityReviewerYield.value).toMatchObject({
@@ -482,11 +493,8 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       preEditSecurityReviewDone: true,
     })
 
-    // 8) Passing validation hooks first trigger the post-validation dirty-
-    // scope re-derivation (base2 re-runs git_status after hooks to detect
-    // hook-driven mutation before freezing the reviewer snapshot), then
-    // advance to the code-reviewer spawn_agents gate (the FINAL reviewer
-    // gate), NOT another aux spawn.
+    // 8) Check same-membership rewrites before the final code-reviewer.
+    if (hookRewritesSource) writeFileSync(AUX_TRIPLE_FILE, 'export const hookRewrote = true\n')
     const postValidationStatus = gen.next(
       feedJson([{ hookName: 'typecheck', exitCode: 0, stdout: 'ok' }]),
     )
@@ -497,6 +505,19 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
     const reviewerSpawn = gen.next(
       feedJson({ status: ` M ${AUX_TRIPLE_FILE}` }),
     )
+    if (hookRewritesSource) {
+      expect((agentState as any).base2ActiveWork.latestWorkSummary).toContain('required risk reviews were reopened')
+      let result = reviewerSpawn
+      for (let step = 0; step < 12 && !result.done; step += 1) {
+        const call = result.value as any
+        if (call?.toolName === 'spawn_agent_inline' && call.input.agent_type === 'security-reviewer') return
+        expect(call?.input?.agents?.some((agent: { agent_type: string }) => agent.agent_type === 'code-reviewer')).not.toBe(true)
+        if (call === 'STEP') result = gen.next(finishStepWithToolResult({}))
+        else if (call?.toolName === 'git_status') result = gen.next(feedJson({ status: ` M ${AUX_TRIPLE_FILE}` }))
+        else result = gen.next()
+      }
+      throw new Error('A successful hook rewrote a security-reviewed file without a fresh security review')
+    }
     expect(isAuxSpawn(reviewerSpawn.value)).toBe(false)
     expect(reviewerSpawn.value).toMatchObject({
       toolName: 'spawn_agents',
@@ -647,7 +668,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       includeToolCall: false,
     })
     expect((blocked.value as any).input.content).toContain(
-      'did not spawn repair-editor or finalize',
+      'Finalization remains blocked',
     )
     expect(gen.next().done).toBe(true)
     expect((agentState as any).base2ActiveWork).toMatchObject({
@@ -879,7 +900,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       includeToolCall: false,
     })
     expect((blocked.value as any).input.content).toContain(
-      'did not spawn repair-editor or finalize',
+      'Finalization remains blocked',
     )
     expect(gen.next().done).toBe(true)
     expect((agentState as any).base2ActiveWork).toMatchObject({
@@ -959,7 +980,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       input: { agent_type: 'test-writer' },
     })
     expect(
-      gen.next(writerNoopResult('test-writer-noop-2')).value,
+      gen.next(syntheticWriterResult('test-writer-change-2')).value,
     ).toMatchObject({
       toolName: 'spawn_agents',
       input: { agents: [{ agent_type: 'basher' }] },
@@ -972,7 +993,7 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
       input: { agent_type: 'doc-writer' },
     })
     const securityReviewerYield = gen.next(
-      writerNoopResult('doc-writer-noop-2', 'doc-writer'),
+      syntheticWriterResult('doc-writer-change-2', 'doc-writer'),
     )
     expect(securityReviewerYield.value).toMatchObject({
       toolName: 'spawn_agent_inline',
@@ -1864,7 +1885,7 @@ describe('base2 specialist terminal-failure user bypass e2e', () => {
       includeToolCall: false,
     })
     const content = (blocked.value as any).input.content as string
-    expect(content).toContain('did not spawn repair-editor or finalize')
+    expect(content).toContain('Finalization remains blocked')
     expect(content).toMatch(/BYPASS REVIEWER \S+/)
     expect(gen.next().done).toBe(true)
 
@@ -1880,7 +1901,7 @@ describe('base2 specialist terminal-failure user bypass e2e', () => {
     expect(challenge.consumed).toBe(false)
   })
 
-  test('a matching BYPASS REVIEWER reply credits the specialist and clears the block', () => {
+  test('an authorized reviewer waiver permits a summary without reusable review or plan credit', () => {
     mkdirSync(`${SPECIALIST_SCRATCH_ROOT}/state`, { recursive: true })
     writeFileSync(SPECIALIST_FILE, 'export const session = "v1"\n')
     const base2 = createBase2('default')
@@ -2001,39 +2022,12 @@ describe('base2 specialist terminal-failure user bypass e2e', () => {
     })
     const fp2 = specialistFingerprintFromSpawn(spawn2.value)
 
-    // Feed the SAME crash: the terminal-failure branch now finds the
-    // authorization, credits the routed specialist synchronously, and
-    // `continue`s the outer loop toward the final code-reviewer.
-    gen2.next(
-      crashedSpawnedReviewerResult('reliability-reviewer', fp2, [
-        SPECIALIST_FILE,
-      ]),
-    )
-
-    // The credit is applied synchronously before the `continue`, so it is
-    // already present once the crash-feeding next() returns. Drain a bounded
-    // number of steps as a guard; break as soon as the credit is observed.
-    for (let i = 0; i < 12; i += 1) {
-      if (
-        (
-          authorizedState as any
-        ).base2ActiveWork.specialistReviewGatesDone?.includes(
-          'reliability-reviewer',
-        )
-      ) {
-        break
-      }
-      let step: IteratorResult<any, any>
-      try {
-        step = gen2.next(feedJson({ status: ` M ${SPECIALIST_FILE}` }))
-      } catch {
-        break
-      }
-      if (step.done) break
-    }
-
+    // Feed the same crash after the operator supplies the challenge response.
+    let next = gen2.next(crashedSpawnedReviewerResult('reliability-reviewer', fp2, [SPECIALIST_FILE]))
     const work = (authorizedState as any).base2ActiveWork
-    expect(work.specialistReviewGatesDone).toContain('reliability-reviewer')
+    expect(work.specialistReviewGatesDone ?? []).not.toContain('reliability-reviewer')
+    expect(work.specialistReviewGateFingerprints?.['reliability-reviewer']).toBeUndefined()
+    expect(work.specialistReviewFileMarkers?.['reliability-reviewer']).toBeUndefined()
     expect(work.lastReviewerGateSkipReason).not.toBe(
       'specialist-terminal-failure',
     )
@@ -2048,6 +2042,28 @@ describe('base2 specialist terminal-failure user bypass e2e', () => {
       SPECIALIST_FILE,
     )
     expect(work.reviewerBypassChallenge.consumed).toBe(true)
+
+    work.activePlanTaskId = 'P2.7'
+    for (let round = 0; round < 25 && !next.done; round++) {
+      const call = next.value as any
+      if (call?.toolName === 'add_message' && call.input.content.includes('Review was waived by the operator')) {
+        expect(parseGateStateBlock(call.input.content)).toMatchObject({ status: 'skipped', skipReason: 'reviewer-waived' })
+        expect(call.input.content).not.toContain('reviewer gate passed with LOOKS_GOOD')
+        expect(work.gatePassedFiles).not.toContain(SPECIALIST_FILE)
+        expect(work.gatePassedReviewerVerdict).toBe('')
+        expect(work.gatePassedFingerprint).toBe('')
+        expect(work.specialistReviewGatesDone).not.toContain('reliability-reviewer')
+        expect(work.planTaskGateReceipts ?? []).toEqual([])
+        return
+      }
+      if (call === 'STEP') next = gen2.next(finishStepWithToolResult({}))
+      else if (call?.toolName === 'git_status') next = gen2.next(feedJson({ status: ` M ${SPECIALIST_FILE}` }))
+      else if (call?.toolName === 'run_file_change_hooks') next = gen2.next(feedJson([{ hookName: 'typecheck', exitCode: 0 }]))
+      else if (call?.toolName === 'spawn_agents' && call.input.agents[0].agent_type === 'code-reviewer') {
+        next = gen2.next(reviewerResult(reviewerFingerprintFromSpawn(call), [SPECIALIST_FILE]))
+      } else next = gen2.next()
+    }
+    throw new Error('Authorized review waiver did not reach explicit finalization')
   })
 })
 
@@ -2225,7 +2241,7 @@ function repairReceipt(changedPath: string, findingIds: string[]) {
       schemaVersion: 1,
       receiptId: `specialist-repair-${changedPath}`,
       status: 'completed',
-      changedFiles: [{ path: changedPath }],
+      changedFiles: [{ path: changedPath, mutationReceiptId: `fixture-mutation:${changedPath}` }],
       findingsAddressed: findingIds,
       requestedValidation: [],
     },

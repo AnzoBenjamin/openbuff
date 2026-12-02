@@ -5,6 +5,8 @@ import * as os from 'os'
 
 import { setProjectRoot, setCurrentChatId } from '../../project-files'
 import { drainPersistenceQueue } from '../persistence-queue'
+import { LIVE_BACKGROUND_AGENT_TURN } from '../../types/chat'
+import { collectOutputEntries } from '../output-catalog'
 import {
   getAllToggleIdsFromMessages,
   getRunStatePath,
@@ -1088,6 +1090,27 @@ describe('run-state-storage', () => {
       const raw = fs.readFileSync(getChatStatePath(), 'utf8')
       expect(raw.startsWith('{"version":1,')).toBe(true)
       expect(raw).not.toContain('\n  ')
+    })
+
+    test('reload retains detached evidence and legacy agent blocks, not live verification', async () => {
+      const messages: ChatMessage[] = [{
+        id: 'legacy-turn', variant: 'agent', timestamp: 'now', content: '',
+        agent: { agentType: 'fixture', agentName: 'Legacy', responseCount: 1 },
+        blocks: [{ type: 'agent', agentId: 'child', agentType: 'fixture', agentName: 'Child',
+          status: 'running', content: 'Saved content only', backgroundJobId: 'saved-job',
+          backgroundJobCapture: { cursor: 4 }, [LIVE_BACKGROUND_AGENT_TURN]: 'verified-before-save',
+        }],
+      }]
+      saveChatState({ output: { type: 'error', message: 'fixture' } } as RunState, messages)
+      await drainPersistenceQueue()
+      const loaded = loadChatStateFromDirectory(path.dirname(getChatStatePath()))
+      const agent = loaded?.messages[0].blocks?.[0]
+      expect(agent).toMatchObject({ backgroundJobId: 'saved-job', status: 'running', backgroundJobCapture: { cursor: 4 } })
+      expect(agent?.type === 'agent' && agent[LIVE_BACKGROUND_AGENT_TURN]).toBeUndefined()
+      const retained = collectOutputEntries(loaded?.messages ?? []).find((entry) => entry.title.startsWith('Child'))?.read()
+      expect(retained?.copyLine(0)).toBe('Saved content only')
+      expect(retained?.notice).toContain('Last captured state: running')
+      expect(retained?.id).toBe(collectOutputEntries(messages).find((entry) => entry.title.startsWith('Child'))?.id)
     })
 
     test('queued worker saves the call-time snapshot despite later mutation', async () => {

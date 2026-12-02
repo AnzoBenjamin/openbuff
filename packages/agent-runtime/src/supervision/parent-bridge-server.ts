@@ -45,7 +45,10 @@ import { realIdGen } from '@codebuff/common/deps/real-runtime-deps'
 import { runOutcomeSchema } from '@codebuff/common/types/run-outcome'
 import { authenticateReadFilesItem } from '../util/authenticated-read-source'
 import { retainJournalForChild } from '../util/run-journal'
-import { readSupervisedJournalAppend } from './supervised-journal'
+import {
+  createSupervisedJournalChunkReceiver,
+  readSupervisedJournalAppend,
+} from './supervised-journal'
 import type { JournalWriter } from '@codebuff/common/types/contracts/agent-runtime'
 import type { ReadCapabilityIssuer } from '@codebuff/common/util/content-hash'
 
@@ -211,6 +214,7 @@ export type SupervisedBridgeHandlerTable = ParentBridgeHandlers & {
   readonly runSteeringEnabled?: true
   readonly agentMailboxEnabled?: true
   readonly journalOwnership?: { initialRunId(): string | undefined; release(): void }
+  readonly clearJournalTransfers?: () => void
   /**
    * Cancels every in-flight `promptAiSdkStream` iterator this table is
    * currently collecting: it aborts the rehydrated per-collection
@@ -278,6 +282,10 @@ export function startParentBridgeServer(
     })
     socket.on('close', () => {
       sockets.delete(socket)
+      const clearJournalTransfers = (
+        handlers as Partial<SupervisedBridgeHandlerTable>
+      ).clearJournalTransfers
+      clearJournalTransfers?.()
     })
   })
 
@@ -495,6 +503,8 @@ export type SupervisedBridgeHandlerDeps = {
   journalOwner?: { id: string; parentRunId: string }
   finishAgentRun: FinishAgentRunFn
   resolveRunOutcome?: import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['resolveRunOutcome']
+  /** No caller input: the host has captured the child and its assigned scope. */
+  checkSpecialistReadGaps?: () => ReturnType<NonNullable<import('@codebuff/common/types/contracts/agent-runtime').AgentRuntimeDeps['checkSpecialistReadGaps']>>
   addAgentStep: AddAgentStepFn
   fetchAgentFromDatabase: FetchAgentFromDatabaseFn
   consumeCreditsWithFallback: ConsumeCreditsWithFallbackFn
@@ -857,8 +867,16 @@ export function buildSupervisedBridgeHandlers(
   const writer = deps.journalWriter
   const journalOwner = deps.journalOwner
   const appendDurable = journalOwner && writer?.appendDurable?.bind(writer)
-  const retainedRuns: (() => void)[] = []
   let releasedJournal = false
+  const journalChunkReceiver = appendDurable
+    ? createSupervisedJournalChunkReceiver(async (append) => {
+        if (releasedJournal || !issuedReadRunIds.has(append.runId))
+          throw new Error('Supervised journal run is not owned by this bridge')
+        await appendDurable(append.runId, append.event)
+        return null
+      })
+    : undefined
+  const retainedRuns: (() => void)[] = []
   let initialRunId: string | undefined
   if (appendDurable && journalOwner) {
     const release = retainJournalForChild(writer, journalOwner.id, journalOwner.parentRunId)
@@ -1501,6 +1519,12 @@ export function buildSupervisedBridgeHandlers(
           },
         }
       : {}),
+    ...(deps.checkSpecialistReadGaps ? {
+      checkSpecialistReadGaps: async (params: unknown) => {
+        if (params !== null) throw new Error('Specialist read check takes no actor or file parameters')
+        return (await deps.checkSpecialistReadGaps!()) ?? null
+      },
+    } : {}),
     onExecutionActionStart: async (params) => {
       await deps.onExecutionActionStart?.(
         rehydrateParams(params, logger, bridgeNonce) as Parameters<
@@ -1518,7 +1542,7 @@ export function buildSupervisedBridgeHandlers(
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         // Bound only metadata/RPC occupancy; never replace the actor's signal.
-        await Promise.race([
+        return (await Promise.race([
           Promise.resolve().then(() =>
             observer(
               rehydrateParams(params, logger, bridgeNonce) as Parameters<
@@ -1538,11 +1562,10 @@ export function buildSupervisedBridgeHandlers(
             )
             timer.unref?.()
           }),
-        ])
+        ])) ?? null
       } finally {
         if (timer !== undefined) clearTimeout(timer)
       }
-      return null
     },
     resolveMemoryAuthority: async (params) =>
       (await deps.resolveMemoryAuthority?.(
@@ -1751,6 +1774,11 @@ export function buildSupervisedBridgeHandlers(
         await appendDurable(runId, event)
         return null
       },
+      appendRunJournalChunk: (raw: unknown) => {
+        if (!journalChunkReceiver)
+          throw new Error('Supervised journal chunk transfer is unavailable')
+        return journalChunkReceiver.append(raw)
+      },
     } : {}),
     finishAgentRun: (params) =>
       deps.finishAgentRun({
@@ -1826,6 +1854,9 @@ export function buildSupervisedBridgeHandlers(
     ...(deps.receiveRunSteering ? { runSteeringEnabled: true as const } : {}),
     ...(deps.agentMailbox ? { agentMailboxEnabled: true as const } : {}),
     ...(journalOwnership ? { journalOwnership } : {}),
+    ...(journalChunkReceiver
+      ? { clearJournalTransfers: () => journalChunkReceiver.reset() }
+      : {}),
     cancelInFlightStreams: () => {
       for (const cancel of activeStreamCancels) {
         try {

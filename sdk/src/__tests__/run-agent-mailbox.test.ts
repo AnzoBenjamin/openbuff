@@ -37,7 +37,7 @@ function fixture(session?: CoordinationPort) {
 
 test('only an exact authenticated Lead root can delegate or park on a managed worker', async () => {
   let role: 'orchestrator' | 'lead' = 'orchestrator'
-  const requests: string[] = []
+  const requests: unknown[] = []
   const session: CoordinationPort = {
     id: 'managed-lead', durable: true,
     async control() { return { status: 'ok', snapshot: { id: 'managed-lead', role, label: 'me', revision: 1, peers: [], inbox: [] } } },
@@ -47,7 +47,10 @@ test('only an exact authenticated Lead root can delegate or park on a managed wo
   }
   const controller = new AbortController()
   const mailbox = createRunAgentMailbox({ signal: controller.signal, session,
-    managedWorkers: { leadSessionId: session.id, async execute(request) { requests.push(request.action); return { status: 'recorded' } } },
+    managedWorkers: { leadSessionId: session.id, async execute(request, _signal, source) {
+      requests.push({ action: request.action, source })
+      return { status: request.action === 'delegate' ? 'capacity' : 'recorded' }
+    } },
     authorizeTool: (_actor, id) => id === 'registered',
   })
   mailbox.open(root, 'Lead', true)
@@ -60,7 +63,11 @@ test('only an exact authenticated Lead root can delegate or park on a managed wo
   expect(await call(one)).toMatchObject({ status: 'unavailable' })
   expect(requests).toEqual([])
   expect(await call(root)).toEqual({ status: 'ok', managedTask: { status: 'recorded' } })
-  expect(requests).toEqual(['list'])
+  const delegation = await mailbox.receive({ op: 'tool', actor: root, actionId: 'registered', input: {
+    op: 'managed-task', managedTask: { action: 'delegate', grantId: crypto.randomUUID(), requestId: 'exact', agentId: 'worker', budgetUsdMicros: 100, prompt: 'Task' },
+  } })
+  expect(delegation.toolReply).toEqual({ status: 'ok', managedTask: { status: 'capacity' } })
+  expect(requests).toEqual(['list', 'delegate'].map((action) => ({ action, source: { turnId: root.runId, actorId: root.agentId, actionId: 'registered' } })))
   controller.abort()
 })
 

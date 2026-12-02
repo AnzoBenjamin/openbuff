@@ -19,11 +19,17 @@ import { ToolBlockGroup } from './tool-block-group'
 import { SingleBlock } from './single-block'
 import { useTheme } from '../../hooks/use-theme'
 import { useChatStore } from '../../state/chat-store'
-import { isTextBlock } from '../../types/chat'
+import { useOutputReaderStore } from '../../state/output-reader-store'
+import { createTextDocument } from '../../utils/output-document'
+import { documentForAgent, outputBlockScope, outputScopeId, type OutputScope } from '../../utils/output-catalog'
+import { isTextBlock, LIVE_BACKGROUND_AGENT_TURN } from '../../types/chat'
 import {
   getAgentDisplayPrompt,
   getAgentOutcomePreview,
   getAgentOutcomeVerdict,
+  getAgentStateLabel,
+  getRetainedAgentBlocks,
+  getReviewTriageEvidence,
 } from '../../utils/agent-display'
 import { getAgentStatusInfo } from '../../utils/agent-helpers'
 import { classifyOutputOutcome } from '../../utils/output-outcome'
@@ -63,6 +69,7 @@ function getCollapsedPreview(
   isStreaming: boolean,
   isCollapsed: boolean,
   availableWidth: number,
+  displayPrompt: string | undefined,
 ): string {
   // No preview needed if expanded and not streaming
   if (!isStreaming && !isCollapsed) {
@@ -74,9 +81,8 @@ function getCollapsedPreview(
       agentBlock,
       Math.max(24, Math.min(120, availableWidth - 4)),
     )
-  const scope = getAgentDisplayPrompt(agentBlock)
-  if (scope)
-    return sanitizePreview(scope.slice(0, Math.max(24, availableWidth * 2)))
+  if (displayPrompt)
+    return sanitizePreview(displayPrompt.slice(0, Math.max(24, availableWidth * 2)))
   return getAgentOutcomePreview(
     agentBlock,
     Math.max(24, Math.min(120, availableWidth - 4)),
@@ -86,6 +92,7 @@ function getCollapsedPreview(
 interface AgentBodyProps {
   agentBlock: Extract<ContentBlock, { type: 'agent' }>
   keyPrefix: string
+  outputScope: OutputScope
   parentIsStreaming: boolean
   availableWidth: number
   markdownPalette: MarkdownPalette
@@ -99,6 +106,7 @@ interface AgentBodyProps {
 interface AgentBodyPropsRef {
   agentBlock: AgentContentBlock
   keyPrefix: string
+  outputScope: OutputScope
   nestedBlocks: ContentBlock[]
   parentIsStreaming: boolean
   availableWidth: number
@@ -118,6 +126,7 @@ const AgentBody = memo(
   ({
     agentBlock,
     keyPrefix,
+    outputScope,
     parentIsStreaming,
     availableWidth,
     markdownPalette,
@@ -127,7 +136,7 @@ const AgentBody = memo(
     isLastMessage,
   }: AgentBodyProps): ReactNode[] => {
     const theme = useTheme()
-    const nestedBlocks = agentBlock.blocks ?? []
+    const nestedBlocks = useMemo(() => getRetainedAgentBlocks(agentBlock), [agentBlock])
 
     const getAgentMarkdownOptions = useCallback(
       (indent: number) => {
@@ -153,6 +162,7 @@ const AgentBody = memo(
     propsRef.current = {
       agentBlock,
       keyPrefix,
+      outputScope,
       nestedBlocks,
       parentIsStreaming,
       availableWidth,
@@ -175,8 +185,8 @@ const AgentBody = memo(
             idx={index}
             messageId={p.keyPrefix}
             blocks={p.nestedBlocks}
-            isLoading={p.agentBlock.status === 'running'}
-            isComplete={p.agentBlock.status !== 'running'}
+            isLoading={p.parentIsStreaming}
+            isComplete={!p.parentIsStreaming}
             isUser={false}
             textColor={p.theme.foreground}
             availableWidth={p.availableWidth}
@@ -219,6 +229,7 @@ const AgentBody = memo(
               key={`${p.keyPrefix}-tool-group-${startIndex}`}
               toolBlocks={toolBlocks}
               keyPrefix={p.keyPrefix}
+              outputScope={p.outputScope}
               startIndex={startIndex}
               nextIndex={nextIndex}
               siblingBlocks={p.nestedBlocks}
@@ -252,6 +263,7 @@ const AgentBody = memo(
               renderAgentBranch={(innerAgentBlock, prefix, width) => (
                 <AgentBranchWrapper
                   agentBlock={innerAgentBlock}
+                  outputScope={p.outputScope}
                   keyPrefix={prefix}
                   availableWidth={width}
                   markdownPalette={p.markdownPalette}
@@ -360,7 +372,9 @@ const AgentBody = memo(
       [renderKnownBlock], // Stable handlers read from propsRef.current.
     )
 
-    return processBlocks(nestedBlocks, handlers) as ReactNode[]
+    return nestedBlocks.length
+      ? processBlocks(nestedBlocks, handlers) as ReactNode[]
+      : parentIsStreaming ? [] : [<text key="no-agent-output" fg={theme.muted}>No captured output</text>]
   },
 )
 
@@ -373,6 +387,8 @@ export interface AgentBranchWrapperProps {
   onBuildFast: () => void
   onInsertCommand: (command: string) => void
   siblingBlocks?: ContentBlock[]
+  /** The parent address shared by this branch, its siblings, and their tools. */
+  outputScope?: OutputScope
   isLastMessage?: boolean
 }
 
@@ -386,20 +402,23 @@ export const AgentBranchWrapper = memo(
     onBuildFast,
     onInsertCommand,
     siblingBlocks,
+    outputScope,
     isLastMessage,
   }: AgentBranchWrapperProps) => {
     const theme = useTheme()
-    // Derive streaming boolean for this specific agent to avoid re-renders when other agents change
-    const agentIsStreaming = useChatStore((state) =>
-      state.streamingAgents.has(agentBlock.agentId),
+    const liveTurn = agentBlock[LIVE_BACKGROUND_AGENT_TURN]
+    const hasLiveObservation = useChatStore((state) => agentBlock.backgroundJobId
+      ? liveTurn !== undefined && state.messages.some((message) => message.id === liveTurn && !message.isComplete)
+      : state.streamingAgents.has(agentBlock.agentId),
+    )
+    const isStreaming = hasLiveObservation && (agentBlock.status === 'running' || agentBlock.status === 'stopping')
+    const displayPrompt = useMemo(
+      () => getAgentDisplayPrompt(agentBlock),
+      [agentBlock.agentType, agentBlock.initialPrompt, agentBlock.params],
     )
 
     if (shouldRenderAsSimpleText(agentBlock.agentType)) {
-      const isStreaming =
-        agentBlock.status === 'running' ||
-        (!agentBlock.status && agentIsStreaming)
-
-      const effectiveStatus = isStreaming ? 'running' : agentBlock.status
+      const effectiveStatus = agentBlock.status
       const { indicator: statusIndicator, color: statusColor } =
         getAgentStatusInfo(effectiveStatus, theme)
 
@@ -509,20 +528,19 @@ export const AgentBranchWrapper = memo(
     }
 
     const isCollapsed = agentBlock.isCollapsed ?? false
-    const isStreaming =
-      agentBlock.status === 'running' ||
-      (!agentBlock.status && agentIsStreaming)
+    const evidenceScope = outputBlockScope(outputScope ?? { messageId: keyPrefix, path: [] }, siblingBlocks ?? [agentBlock], agentBlock)
 
-    // Compute collapsed preview text
+    const triageEvidence = getReviewTriageEvidence(agentBlock)
     const preview = getCollapsedPreview(
       agentBlock,
       isStreaming,
       isCollapsed,
       availableWidth,
+      displayPrompt,
     )
-    const displayPrompt = getAgentDisplayPrompt(agentBlock)
 
-    const effectiveStatus = isStreaming ? 'running' : agentBlock.status
+    const effectiveStatus = agentBlock.status
+    const stateLabel = getAgentStateLabel(agentBlock, hasLiveObservation)
     const {
       indicator: statusIndicator,
       label: statusLabel,
@@ -551,11 +569,22 @@ export const AgentBranchWrapper = memo(
         <AgentBranchItem
           name={agentBlock.agentName}
           prompt={displayPrompt}
+          onInspectPrompt={triageEvidence ? () => {
+            useOutputReaderStore.getState().open({
+              document: createTextDocument({
+                id: `${outputScopeId(evidenceScope)}:task-evidence`,
+                title: 'Review triage task evidence',
+                text: triageEvidence,
+              }),
+            })
+          } : undefined}
+          onInspectAgent={() => useOutputReaderStore.getState().open({ document: documentForAgent(agentBlock, evidenceScope) })}
           agentId={agentBlock.agentId}
           isCollapsed={isCollapsed}
           isStreaming={isStreaming}
           preview={preview}
-          statusLabel={verdict ?? statusLabel ?? undefined}
+          statusLabel={stateLabel.startsWith('Last captured') || stateLabel === 'Outcome unknown'
+            ? [stateLabel, verdict].filter(Boolean).join(' · ') : verdict ?? statusLabel ?? stateLabel}
           statusColor={
             verdict
               ? verdictTone === 'bad'
@@ -580,6 +609,7 @@ export const AgentBranchWrapper = memo(
           <AgentBody
             agentBlock={agentBlock}
             keyPrefix={keyPrefix}
+            outputScope={evidenceScope}
             parentIsStreaming={isStreaming}
             availableWidth={agentBodyAvailableWidth}
             markdownPalette={markdownPalette}

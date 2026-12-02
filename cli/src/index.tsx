@@ -82,6 +82,7 @@ import { runReplayCommand } from './commands/replay-command'
 import { runHeadlessCommand } from './commands/run-command'
 import { isRendererCommand, parseCliArgs } from './cli-args'
 import { setCommandApprovalMode } from './utils/command-approvals'
+import { selectInteractiveTmuxExecutable } from './utils/local-tmux-playback'
 import { runDashCommand } from './commands/dash-command'
 
 const require = createRequire(import.meta.url)
@@ -486,6 +487,7 @@ async function main(): Promise<void> {
     env: getCliEnv(),
   })
   setCommandApprovalMode(parsedArgs.approvalMode)
+  selectInteractiveTmuxExecutable(parsedArgs.tmuxPlaybackExecutable)
   const {
     initialPrompt,
     agent,
@@ -502,6 +504,7 @@ async function main(): Promise<void> {
     serve,
     mcp,
     run,
+    reviewRuntime,
     replay,
     dash,
     attach,
@@ -611,6 +614,25 @@ async function main(): Promise<void> {
       })
       if (savedAttachChatId) setCurrentChatId(savedAttachChatId)
     }
+  }
+
+  if (reviewRuntime) {
+    const { runDynamicReview } = await import('@openbuff/sdk')
+    const abort = new AbortController()
+    const cancel = () => abort.abort()
+    process.on('SIGINT', cancel)
+    process.on('SIGTERM', cancel)
+    try {
+      const receipt = await runDynamicReview({
+        ...reviewRuntime, cwd: reviewRuntime.cwd ?? process.cwd(), signal: abort.signal,
+      })
+      process.stdout.write(`${JSON.stringify(receipt)}\n`)
+      process.exitCode = receipt.status === 'passed' ? 0 : receipt.status === 'timed_out' ? 124 : receipt.status === 'cancelled' ? 130 : 1
+    } finally {
+      process.off('SIGINT', cancel)
+      process.off('SIGTERM', cancel)
+    }
+    return
   }
 
   if (service) {

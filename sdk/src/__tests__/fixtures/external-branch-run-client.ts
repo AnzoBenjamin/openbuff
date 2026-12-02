@@ -75,12 +75,21 @@ export async function runClientMcpControl(edge: RunMcpEdge, control: Control) {
   const serviceSpy = spyOn(mcpModule, 'createRunMcpExecution').mockImplementation(options => {
     serviceSnapshots.push(options.snapshot.snapshotId)
     const service = createMcp(options)
-    return Object.freeze({ ...service, request: async (...args: Parameters<typeof service.request>) => {
-      const registration = options.authority.actionRegistration(args[2].execution)
+    const observeService = (context: Parameters<typeof service.request>[2]) => {
+      const registration = options.authority.actionRegistration(context.execution)
       serviceRequests.push({ snapshotId: options.snapshot.snapshotId, correlation: registration.ok ? registration.value.correlation : registration,
-        signalAborted: args[2].signal?.aborted })
-      return service.request(...args)
-    } })
+        signalAborted: context.signal?.aborted })
+    }
+    return Object.freeze({ ...service,
+      request: async (...args: Parameters<typeof service.request>) => {
+        observeService(args[2])
+        return service.request(...args)
+      },
+      discover: async (request: Parameters<typeof service.discover>[0]) => {
+        observeService(request.context)
+        return service.discover(request)
+      },
+    })
   })
   const forbid = () => { networkAttempts++; throw new Error('Provider/network calls forbidden in actual SDK MCP branch controls') }
   const networkSpy = spyOn(globalThis, 'fetch').mockImplementation(Object.assign(async () => forbid(), { preconnect: forbid }))

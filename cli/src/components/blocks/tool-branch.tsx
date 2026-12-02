@@ -21,7 +21,14 @@ import { getStructuredErrorMessages } from '../../utils/tool-result-normalizer'
 import { ToolCallItem } from '../tools/tool-call-item'
 import { Button } from '../button'
 import { InspectAction } from '../inspect-action'
-import { documentForTool } from '../../utils/output-catalog'
+import {
+  blocksAtOutputScope,
+  documentForAgent,
+  documentForTool,
+  outputBlockScope,
+  outputScopeId,
+  type OutputScope,
+} from '../../utils/output-catalog'
 import { createJsonDocument } from '../../utils/output-document'
 import { useOutputReaderStore } from '../../state/output-reader-store'
 import { InlineResultScope } from '../tools/inline-results'
@@ -36,6 +43,8 @@ import {
 interface ToolBranchProps {
   toolBlock: Extract<ContentBlock, { type: 'tool' }>
   messageId?: string
+  outputScope?: OutputScope
+  siblingBlocks?: ContentBlock[]
   keyPrefix: string
   availableWidth: number
   onToggleCollapsed: (id: string) => void
@@ -46,6 +55,8 @@ export const ToolBranch = memo(
   ({
     toolBlock,
     messageId,
+    outputScope,
+    siblingBlocks,
     keyPrefix,
     availableWidth,
     onToggleCollapsed,
@@ -78,6 +89,30 @@ export const ToolBranch = memo(
     }
 
     const displayInfo = { name: toolBlock.toolName }
+    const outputId = outputScope && siblingBlocks
+      ? outputScopeId(outputBlockScope(outputScope, siblingBlocks, toolBlock)) : `tool:${toolBlock.toolCallId}`
+    const inspectSpawnChild = outputScope && siblingBlocks && toolBlock.toolName === 'spawn_agents'
+      ? (spawnIndex: number, agentId?: string) => {
+          const findChild = (blocks: ContentBlock[]) => {
+            const matches = blocks.filter((block) => block.type === 'agent' && block.spawnToolCallId === toolBlock.toolCallId &&
+              block.spawnIndex === spawnIndex && (agentId === undefined || agentId === block.agentId))
+            return matches.length === 1 && matches[0].type === 'agent' ? matches[0] : undefined
+          }
+          if (!findChild(siblingBlocks)) return undefined
+          const chatSessionId = useChatStore.getState().chatSessionId
+          return () => {
+            const state = useChatStore.getState()
+            if (state.chatSessionId !== chatSessionId) return
+            const source = state.messages.find((message) => message.id === outputScope.messageId)
+            const latest = source ? blocksAtOutputScope(source, outputScope) : undefined
+            if (!latest?.some((block) => block.type === 'tool' && block.toolName === 'spawn_agents' &&
+              outputScopeId(outputBlockScope(outputScope, latest, block)) === outputId)) return
+            const target = findChild(latest)
+            if (!target) return
+            const document = documentForAgent(target, outputBlockScope(outputScope, latest, target))
+            useOutputReaderStore.getState().open({ document })
+          }
+        } : undefined
 
     // Check if there's a registered custom component for this tool
     const toolRenderConfig = renderToolComponent(toolBlock, theme, {
@@ -85,6 +120,8 @@ export const ToolBranch = memo(
       indentationOffset: 0,
       previewPrefix: '',
       labelWidth: 0,
+      outputId,
+      inspectSpawnChild,
     })
 
     // Tools without a registered component (fallback rendering) should be collapsed by default
@@ -136,7 +173,8 @@ export const ToolBranch = memo(
         : null
 
     const streamingPreview = isStreaming
-      ? (commandPreview ?? (firstLine ? `${sanitizePreview(firstLine)}…` : ''))
+      ? (toolRenderConfig?.streamingPreview ??
+        commandPreview ?? (firstLine ? `${sanitizePreview(firstLine)}…` : ''))
       : ''
 
     const getToolFinishedPreview = useCallback(
@@ -213,7 +251,7 @@ export const ToolBranch = memo(
               onClick={() =>
                 useOutputReaderStore.getState().open({
                   document: createJsonDocument(
-                    `tool:${toolBlock.toolCallId}:input`,
+                    `${outputId}:input`,
                     'Submitted input · captured request',
                     inputContent,
                   ),
@@ -252,7 +290,7 @@ export const ToolBranch = memo(
           content={
             <InlineResultScope
               messageId={messageId ?? keyPrefix}
-              scope={`tool:${toolBlock.toolCallId}`}
+              scope={outputId}
             >
               {toolRenderConfig?.content ?? renderableDisplayContent}
               {toolBlock.browserEvidence
@@ -320,7 +358,7 @@ export const ToolBranch = memo(
               onClick={() =>
                 useOutputReaderStore
                   .getState()
-                  .open({ document: documentForTool(toolBlock) })
+                  .open({ document: documentForTool(toolBlock, outputId) })
               }
             />
           )}

@@ -98,6 +98,8 @@ export class BoundedStreamCapture {
  */
 export function createDiagnosticCommandRunner(params: {
   spawn: CodebuffSpawn
+  /** @internal Exact selected host check; omit for ordinary captured diagnostics. */
+  selection?: Readonly<{ argv: readonly [string, ...string[]]; id: string }>
   /** Injected for tests to shorten the SIGTERM→SIGKILL grace window. */
   sigtermGraceMs?: number
 }): DiagnosticCommandRunner {
@@ -109,7 +111,9 @@ export function createDiagnosticCommandRunner(params: {
       ...(refusal.reason === 'cancelled' ? { cancelled: true } : {}),
       ...(refusal.reason === 'deadline-exhausted' ? { timedOut: true } : {}),
     })
-    const invocation = capturedDiagnosticInvocation(command)
+    const invocation = params.selection
+      ? { executable: params.selection.argv[0], argv: params.selection.argv.slice(1), id: params.selection.id }
+      : capturedDiagnosticInvocation(command)
     if (!invocation) return {
       ...refused(executionRefusal('unavailable', 'Exact diagnostic command argv is unavailable')),
       errorCode: command.trim() ? 'UNSUPPORTED_COMMAND' : 'EMPTY_COMMAND',
@@ -125,6 +129,7 @@ export function createDiagnosticCommandRunner(params: {
     // Each invocation owns a distinct child budget, independent of its branch ID.
     const context = deriveExecutionContext(executionContext, `diagnostic:${invocation.id}:${phase}:${randomUUID()}`, limit.value)
     if (!context.ok) return refused(context)
+    const detached = params.selection !== undefined && process.platform !== 'win32'
     const launch = prepareNodeLaunch({
       executionContext: context.value,
       executable: invocation.executable, argv: invocation.argv, cwd,
@@ -132,7 +137,7 @@ export function createDiagnosticCommandRunner(params: {
       family: 'diagnostic-build-version-scip',
       environmentOverlay: capturedEnv,
       adapterOptions: {
-        stdio: 'ignore-pipe-pipe', shell: false, detached: false,
+        stdio: 'ignore-pipe-pipe', shell: false, detached,
         windowsHide: false, sigtermGraceMs, phase,
       },
     })
@@ -153,7 +158,7 @@ export function createDiagnosticCommandRunner(params: {
     if (signal?.aborted) return refused(refusalForSignal(signal))
     const dispatched = dispatchNodeLaunch(admitted.value, (input) => spawn(input.executable, input.argv, {
       cwd: input.cwd, env: input.env, signal: input.resourceSignal,
-      stdio: ['ignore', 'pipe', 'pipe'], shell: false, detached: false, windowsHide: false,
+      stdio: ['ignore', 'pipe', 'pipe'], shell: false, detached, windowsHide: false,
     }), { sigtermGraceMs })
     if (!dispatched.ok) return refused(dispatched)
     const node = dispatched.value
@@ -167,6 +172,7 @@ export function createDiagnosticCommandRunner(params: {
       let settled = false
       let stopRefusal: Refusal | undefined
       let cancelTimer: (() => void) | undefined
+      let cleanupRetry: Promise<CleanupResult> | undefined
       let observedStart = false
       void node.started.then(start => { observedStart = start.ok })
       const finish = (result: DiagnosticRunResult, cleanup?: CleanupResult, joinedStop = false) => {
@@ -177,25 +183,46 @@ export function createDiagnosticCommandRunner(params: {
         signal?.removeEventListener('abort', onCallerAbort)
         const refusal = stopRefusal ?? result.executionRefusal ?? node.resourceRefusal()
         const cleanupError = !cleanup ? 'Diagnostic cleanup could not be observed'
-          : cleanup.status !== 'complete' ? `Diagnostic cleanup ${cleanup.status}${cleanup.cause ? `: ${cleanup.cause}` : ''}` : undefined
+          : cleanup.status !== 'complete' || (params.selection && !cleanup.satisfiesSelectedTier) ? `Diagnostic cleanup ${cleanup.status}${cleanup.cause ? `: ${cleanup.cause}` : ''}` : undefined
         const errorMessage = [refusal?.cause ?? result.errorMessage, cleanupError].filter(Boolean).join('; ') || undefined
         resolve({
           ...result,
           ...(refusal ? refused(refusal) : {}),
           ...(errorMessage ? { errorMessage } : {}),
+          ...(params.selection && cleanupError ? { cleanupUnconfirmed: true } : {}),
           stdout: result.stdout ?? stdoutCapture.text(),
           stderr: result.stderr ?? stderrCapture.text(),
           outputTruncated: stdoutCapture.truncated || stderrCapture.truncated ||
             ((observedStart || node.observation().ok) && !cleanup?.output.complete),
         })
       }
+      const finishAfterCleanup = async (
+        result: DiagnosticRunResult,
+        cleanup?: CleanupResult,
+        joinedStop = false,
+      ) => {
+        if (settled || (stopRefusal && !joinedStop)) return
+        if (
+          params.selection &&
+          (!cleanup || cleanup.status !== 'complete' || !cleanup.satisfiesSelectedTier)
+        ) {
+          try {
+            cleanupRetry ??= node.scope.retryCleanup(true)
+            cleanup = await cleanupRetry
+          } catch {
+            // Preserve the first inconclusive observation; retry failure is not
+            // evidence that the process scope has settled.
+          }
+        }
+        finish(result, cleanup, joinedStop)
+      }
       const stop = (refusal: Refusal) => {
         if (settled || stopRefusal) return
         stopRefusal = refusal
         const deadline = refusal.reason === 'deadline-exhausted'
         void node.scope.requestStop(deadline ? 'deadline' : 'owner-cancel', deadline).then(
-          cleanup => finish(refused(refusal), cleanup, true),
-          () => finish(refused(refusal), undefined, true),
+          cleanup => finishAfterCleanup(refused(refusal), cleanup, true),
+          () => finishAfterCleanup(refused(refusal), undefined, true),
         )
       }
       const onAbort = () => stop(node.resourceRefusal() ?? refusalForSignal(resourceSignal))
@@ -221,7 +248,7 @@ export function createDiagnosticCommandRunner(params: {
           ...(error.code ? { errorCode: error.code } : {}),
         }
         void node.scope.requestStop('adapter-error').then(
-          cleanup => finish(result, cleanup), () => finish(result),
+          cleanup => finishAfterCleanup(result, cleanup), () => finishAfterCleanup(result),
         )
       })
       child.on('close', async (code: number | null, terminationSignal?: string) => {
@@ -229,7 +256,7 @@ export function createDiagnosticCommandRunner(params: {
         const cleanupPromise = node.scope.requestStop('normal-leader-exit').catch(() => undefined)
         const observation = node.observation()
         if (!observation.ok) {
-          finish(refused(observation), await cleanupPromise)
+          await finishAfterCleanup(refused(observation), await cleanupPromise)
           return
         }
         let native: Awaited<typeof node.nativeResult>
@@ -238,11 +265,11 @@ export function createDiagnosticCommandRunner(params: {
         } catch (error) {
           const result = refused(executionRefusal('unavailable',
             error instanceof Error ? error.message : 'Native diagnostic result unavailable'))
-          finish(result, await cleanupPromise)
+          await finishAfterCleanup(result, await cleanupPromise)
           return
         }
         if (native && !native.ok) {
-          finish(refused(native), await cleanupPromise)
+          await finishAfterCleanup(refused(native), await cleanupPromise)
           return
         }
         const exitCode = native?.ok ? native.value.exitCode : code
@@ -252,7 +279,7 @@ export function createDiagnosticCommandRunner(params: {
           ...(native?.ok && !native.value.cleanup?.complete ? { errorMessage: 'Native diagnostic cleanup was not completed' }
             : exitSignal ? { errorMessage: `diagnostic command terminated by ${exitSignal}` } : {}),
         }
-        finish(result, await cleanupPromise)
+        await finishAfterCleanup(result, await cleanupPromise)
       })
       resourceSignal.addEventListener('abort', onAbort, { once: true })
       signal?.addEventListener('abort', onCallerAbort, { once: true })

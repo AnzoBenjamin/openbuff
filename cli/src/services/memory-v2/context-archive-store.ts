@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
 import type { ContextArchiveSnapshot } from '../../../../common/src/types/context-archive'
 import type { Message } from '../../../../common/src/types/messages/codebuff-message'
+import { contextArchiveLocator } from '@codebuff/common/util/context-archive-message'
 
 export const CONTEXT_ARCHIVE_STORE_DDL = `
 CREATE TABLE IF NOT EXISTS context_archive_bodies (
@@ -171,11 +172,32 @@ function stableJson(value: unknown): string {
 }
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
-const actions = new Set([
-  'semantic_compaction',
-  'mechanical_trim',
-  'tool_result_eviction',
-])
+// Match the runtime's hot archive caps. Durable rows are bounded separately
+// by the existing archive retention policy, not by the hot or hydration caps.
+export const ARCHIVE_SNAPSHOT_KINDS = {
+  compaction: { actions: ['semantic_compaction', 'mechanical_trim'], limit: 8 },
+  eviction: { actions: ['tool_result_eviction'], limit: 16 },
+  transcript: { actions: ['transcript_retention'], limit: 24 },
+} as const
+
+const actions = new Set<string>(
+  Object.values(ARCHIVE_SNAPSHOT_KINDS).flatMap((kind) => [...kind.actions]),
+)
+
+export function archiveSnapshotKind(
+  action: ContextArchiveSnapshot['action'],
+): keyof typeof ARCHIVE_SNAPSHOT_KINDS {
+  if (action === 'transcript_retention') return 'transcript'
+  if (action === 'tool_result_eviction') return 'eviction'
+  return 'compaction'
+}
+
+export type ArchiveSnapshotLoadRequest = {
+  runId?: string
+  limit?: number
+  /** Use fixed per-kind hydration caps instead of the global limit. */
+  perKind?: boolean
+}
 
 export interface PreparedArchiveSnapshot {
   snapshot: ContextArchiveSnapshot
@@ -274,6 +296,16 @@ export function prepareArchiveSnapshot(
           typeof message.toolCallId !== 'string')
       )
         throw new Error('Invalid archived tool lineage')
+      const provenance = snapshot.provenance?.[index]
+      if (
+        provenance?.message !== undefined &&
+        (!contextArchiveLocator(message, provenance)?.message ||
+          !Array.isArray(message.content) ||
+          message.content.some(
+            (part) => !part || (part.type === 'text' && typeof part.text !== 'string'),
+          ))
+      )
+        throw new Error('Invalid archived conversation lineage')
       const { content, ...header } = message
       const body = stableJson(content),
         headerJson = stableJson(header)

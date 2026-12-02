@@ -11,6 +11,7 @@ import path from 'node:path'
 import { executionFixture } from '../../../common/src/mcp/__tests__/execution-fixture'
 import { OpenbuffClient } from '../client'
 import { browserLogs, stopBrowserSessionsByOwner } from '../tools/browser-logs'
+import { captureBrowserHostPolicy } from '../tools/browser-logs-policy'
 import * as browserResearchModule from '../tools/browser-research'
 import { createBrowserResearch } from '../tools/browser-research'
 import { startBrowserResearchEgressForTests } from '../tools/browser-research-egress'
@@ -469,7 +470,7 @@ test.skipIf(!available)(
   45_000,
 )
 
-test.skipIf(!available)(
+test.skipIf(!chrome || process.platform !== 'linux')(
   'legacy Chrome browser-use navigates, clicks and preserves diagnostic media',
   async () => {
     const fixture = createServer((req, res) => {
@@ -490,12 +491,13 @@ test.skipIf(!available)(
       projectRoot: process.cwd(),
     }
     const url = `http://127.0.0.1:${(fixture.address() as AddressInfo).port}`
+    const policy = captureBrowserHostPolicy({ OPENBUFF_BROWSER_INTERACTION_ORIGINS: url })
     const act = (action: BrowserAction) =>
       browserLogs(action, owner, {
         ...host.context(),
         resources: host.resources,
         executablePath: chrome!,
-        sandboxArgs: [],
+        policy,
       })
     let evidenceDirectory: string | undefined
     try {

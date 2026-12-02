@@ -26,6 +26,10 @@ export type SendMessageFn = (params: {
   agentMode: AgentMode
   postUserMessage?: PostUserMessageFn
   attachments?: PendingAttachment[]
+  /** Explicit /resume-plan link metadata; never inferred from the prompt. */
+  compactionPlanSession?: string
+  /** Host-admitted /review intent; survives queuing and queue edits. */
+  reviewOnly?: true
   /** An accepted assignment; this text is only the local display label. */
   coordinationTaskId?: string
   /** Compatibility projection fired exactly once for an accepted admission. */

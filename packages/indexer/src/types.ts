@@ -131,6 +131,12 @@ export interface MetadataIndex {
   repositoryId?: string
   worktreeId?: string
   indexedJournalCursor?: number
+  /**
+   * When a content-verifying full reconciliation last completed. Independent
+   * of builtAt, which every precise refresh advances; legacy snapshots fall
+   * back to builtAt.
+   */
+  lastFullReconciliationAt?: number
   /** Observable work, kept separate from query ranking and authority. */
   updateStats?: {
     hashedFiles: number
@@ -158,6 +164,13 @@ export interface MetadataIndex {
 export interface IndexSnapshotIdentity {
   schemaVersion: 1
   snapshotId: string
+  /**
+   * Source snapshotId plus the graph/config layers served with it. Distinct
+   * from `snapshotId` (content only): a graph-only adoption (SCIP/precise
+   * edges) changes this id while the content id stays put, so a caller that
+   * captured an older generation is refused instead of overwriting it.
+   */
+  retrievalGenerationId?: string
   indexVersion: MetadataIndex['version']
   builtAt: number
   workspaceRevision?: string | number

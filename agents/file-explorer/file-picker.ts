@@ -1,374 +1,418 @@
 import { publisher } from '../constants'
-import {
-  PLACEHOLDER,
-  type SecretAgentDefinition,
-} from '../types/secret-agent-definition'
+import { retrievalOutputSchema } from './retrieval-receipt'
 
-import type { StepText, ToolCall } from '../types/agent-definition'
+import type { SecretAgentDefinition } from '../types/secret-agent-definition'
+import type {
+  RetrievalFile,
+  RetrievalObservation,
+  RetrievalReceipt,
+  RetrievalStatus,
+} from './retrieval-receipt'
 
-export const createFilePicker = (): Omit<SecretAgentDefinition, 'id'> => {
-  return {
-    displayName: 'Fletcher the File Fetcher',
-    publisher,
-    reasoningOptions: {
-      enabled: false,
-      effort: 'low',
-      exclude: false,
+export const createFilePicker = (): Omit<SecretAgentDefinition, 'id'> => ({
+  displayName: 'Fletcher the File Fetcher',
+  publisher,
+  reasoningOptions: { enabled: false, effort: 'low', exclude: false },
+  spawnerPrompt:
+    'Finds up to 8 relevant project files with short labels. This is discovery, not source verification. Check retrieval status and omissions; omit directories unless you know the scope.',
+  inputSchema: {
+    prompt: {
+      type: 'string',
+      description: 'A description of the files and related context to find.',
     },
-    spawnerPrompt:
-      'Spawn to find relevant files in a codebase related to the prompt. Outputs up to 8 file paths with short summaries for each file. Cannot do string searches on the codebase, but does a fuzzy search. Unless you know which directories are relevant, omit the directories parameter.',
-    inputSchema: {
-      prompt: {
-        type: 'string',
-        description:
-          'A description of the files you need to find. Be more broad for better results: instead of "Find x file" say "Find x file and related files". This agent is designed to help you find several files that could be relevant to the prompt.',
-      },
-      params: {
-        type: 'object' as const,
-        properties: {
-          directories: {
-            type: 'array' as const,
-            items: { type: 'string' as const },
-            description:
-              'Optional list of project-relative directories to look within. Absolute paths, traversal, and glob syntax are rejected rather than rewritten. If omitted, the entire project tree is used.',
-          },
-        },
-        required: [],
-      },
-    },
-    outputMode: 'structured_output',
-    outputSchema: {
+    params: {
       type: 'object',
       properties: {
-        files: {
+        directories: {
           type: 'array',
-          items: {
-            type: 'object',
-            properties: {
-              path: { type: 'string' },
-              summary: { type: 'string' },
-            },
-            required: ['path', 'summary'],
-          },
+          items: { type: 'string' },
+          description:
+            'Optional project-relative directories (up to 8). Rejects absolute paths, traversal and globs. Omit for project-wide discovery.',
         },
       },
-      required: ['files'],
+      required: [],
     },
-    includeMessageHistory: false,
-    toolNames: ['spawn_agents', 'set_output'],
-    spawnableAgents: ['file-lister'],
-
-    systemPrompt: `You are an expert at finding relevant files in a codebase. ${PLACEHOLDER.FILE_TREE_PROMPT}`,
-    instructionsPrompt: `Instructions:
-Provide an extremely short report of the locations in the codebase that could be helpful. Focus on the files that are most relevant to the user prompt.
-Call set_output with a \`files\` array. Each entry must contain the exact full path relative to the project root in \`path\` and an extremely brief \`summary\` of why it is useful.
-
-Do not use any other tools or spawn any further agents.
-  `.trim(),
-
-    handleSteps,
-  }
-}
-
-function extractErrorMessage(agentOutput: any): string | null {
-  if (!agentOutput) return null
-  if (agentOutput.type === 'error') {
-    return agentOutput.message ?? agentOutput.value ?? null
-  }
-  return null
-}
-
-const handleSteps: SecretAgentDefinition['handleSteps'] = function* ({
-  prompt,
-  params,
-  logger,
-}) {
-  const extractSpawnResults = (results: any[] | undefined): any[] => {
-    if (!results || results.length === 0) return []
-    const jsonResult = results.find((r) => r.type === 'json')
-    if (!jsonResult?.value) return []
-    const spawnedResults = Array.isArray(jsonResult.value)
-      ? jsonResult.value
-      : [jsonResult.value]
-    return spawnedResults.map((result: any) => result?.value).filter(Boolean)
-  }
-  const isObject = (value: any): value is Record<string, unknown> =>
-    value !== null && typeof value === 'object' && !Array.isArray(value)
-  const extractAgentText = (agentOutput: any): string | null => {
-    if (!agentOutput) return null
-    if (typeof agentOutput === 'string') return agentOutput
-    if (
-      (agentOutput.type === 'lastMessage' ||
-        agentOutput.type === 'allMessages') &&
-      Array.isArray(agentOutput.value)
-    ) {
-      for (let i = agentOutput.value.length - 1; i >= 0; i--) {
-        const message = agentOutput.value[i]
-        if (message.role === 'assistant' && Array.isArray(message.content)) {
-          for (const part of message.content) {
-            if (part.type === 'text' && typeof part.text === 'string') {
-              return part.text
-            }
-          }
-        }
-      }
-    }
-    if (agentOutput.type === 'structuredOutput') {
-      if (typeof agentOutput.value === 'string') return agentOutput.value
-      if (isObject(agentOutput.value)) {
-        for (const key of [
-          'message',
-          'text',
-          'content',
-          'output',
-          'response',
-        ]) {
-          const val = agentOutput.value[key]
-          if (typeof val === 'string' && val) return val
-        }
-      }
-    }
-    return null
-  }
-  const extractErrorMessage = (agentOutput: any): string | null => {
-    if (!agentOutput) return null
-    if (agentOutput.type === 'error') {
-      return agentOutput.message ?? agentOutput.value ?? null
-    }
-    return null
-  }
-  const processSpawnResults = (
-    spawnResults: any[],
-  ): {
-    paths: string[]
-    hasResults: boolean
-    errorText: string | null
-    debugMessage: string | null
-  } => {
-    const allPaths = new Set<string>()
-    let hasResults = false
-    let debugMessage: string | null = null
-    for (const result of spawnResults) {
-      const fileListText = extractAgentText(result)
-      if (fileListText) {
-        hasResults = true
-        const paths = fileListText
-          .split('\n')
-          .map((line) => {
-            let value = line.trim()
-            if (!value) return null
-            value = value
-              .replace(/^[-*+]\s+/, '')
-              .replace(/^\d+[.)]\s+/, '')
-              .trim()
-            const quoted =
-              (/^`[^`]+`$/.test(value) || /^(['"])[\s\S]+\1$/.test(value)) &&
-              value.length >= 2
-            if (quoted) value = value.slice(1, -1).trim()
-            if (
-              !value ||
-              /^(files?|paths?|here(?:'s| are)|result|relevant)\b/i.test(
-                value,
-              ) ||
-              /^https?:\/\//i.test(value) ||
-              value.includes('\0') ||
-              (!quoted && /\s/.test(value)) ||
-              /[<>|;{}]/.test(value) ||
-              /[.!?,:]$/.test(value) ||
-              !/^(?:\.?\.?\/)?[A-Za-z0-9_@.+()\[\] -]+(?:\/[A-Za-z0-9_@.+()\[\] -]+)*$/.test(
-                value,
-              ) ||
-              !value.split('/').pop()?.includes('.')
-            ) {
-              return null
-            }
-            return value
-          })
-          .filter((path): path is string => Boolean(path))
-        for (const path of paths) {
-          allPaths.add(path)
-        }
-      }
-    }
-    if (hasResults) {
-      return {
-        paths: Array.from(allPaths),
-        hasResults: true,
-        errorText: null,
-        debugMessage: null,
-      }
-    }
-    const errorText =
-      spawnResults.map(extractErrorMessage).filter(Boolean).join('; ') || null
-    if (spawnResults.length > 0) {
-      debugMessage = `failed to extract text from spawned results (types: ${spawnResults
-        .map((r: any) => r?.type)
-        .filter(Boolean)
-        .join(', ')})`
-    }
-    return { paths: [], hasResults: false, errorText, debugMessage }
-  }
-  // C1.9: Lexical project-root containment for paths returned by spawned
-  // file-lister agents. Rejects path traversal (..) and absolute paths outside
-  // the project root before emitting structured output. Defense in depth.
-  // Uses process.cwd() since handleSteps is serialized and cannot import helpers.
-  const isSafeProjectPath = (rawPath: string): boolean => {
-    if (typeof rawPath !== 'string' || rawPath.length === 0) return false
-    const trimmed = rawPath.trim()
-    if (trimmed.length === 0) return false
-    // Reject parent-directory segments after normalize/split, not substring `..`
-    // (so names like foo..bar.ts stay valid).
-    const normalizedSegments = trimmed.replace(/\\/g, '/').split('/')
-    if (normalizedSegments.some((segment) => segment === '..')) return false
-    // Absolute paths are only allowed if they're inside the project root.
-    if (trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)) {
-      const cwd = typeof process.cwd === 'function' ? process.cwd() : ''
-      if (!cwd) return false
-      const normalized = trimmed.replace(/\\/g, '/')
-      const projectRoot = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
-      return (
-        normalized === projectRoot || normalized.startsWith(projectRoot + '/')
-      )
-    }
-    return true
-  }
-  const { toolResult: fileListerResults } = yield {
-    toolName: 'spawn_agents',
-    input: {
-      agents: [
-        {
-          agent_type: 'file-lister',
-          prompt: prompt ?? '',
-          params: params ?? {},
-        },
-      ],
-    },
-  } satisfies ToolCall
-
-  const spawnResults = extractSpawnResults(fileListerResults)
-  const {
-    paths: rawPaths,
-    hasResults,
-    errorText,
-    debugMessage,
-  } = processSpawnResults(spawnResults)
-  // Filter out unsafe paths before emitting output (C1.9).
-  const paths = rawPaths.filter(isSafeProjectPath)
-  const rawRequestedDirectories = Array.isArray(params?.directories)
-    ? params.directories
-    : []
-  // Match file-lister: reject absolute, traversal, and glob entries. Do not
-  // strip leading slashes (“/etc” must not become in-scope “etc”).
-  const requestedDirectories = Array.from(
-    new Set(
-      rawRequestedDirectories
-        .filter((value): value is string => typeof value === 'string')
-        .map((value) => value.replace(/\\/g, '/').replace(/^\.\//, ''))
-        .map((value) => value.replace(/\/+$/, ''))
-        .filter(
-          (value) =>
-            value.length > 0 &&
-            value !== '.' &&
-            !value.startsWith('/') &&
-            !/^[A-Za-z]:\//.test(value) &&
-            !value.split('/').includes('..') &&
-            !/[?*{}[\]]/.test(value),
-        ),
-    ),
-  )
-  const scopedPaths =
-    rawRequestedDirectories.length > 0 && requestedDirectories.length === 0
-      ? []
-      : paths.filter((candidate) => {
-          if (requestedDirectories.length === 0) return true
-          const normalized = candidate.replace(/\\/g, '/').replace(/^\.\//, '')
-          return requestedDirectories.some(
-            (directory) =>
-              normalized === directory ||
-              normalized.startsWith(directory + '/'),
+  },
+  outputMode: 'structured_output',
+  outputSchema: retrievalOutputSchema,
+  includeMessageHistory: false,
+  toolNames: ['spawn_agents', 'set_output'],
+  spawnableAgents: ['file-lister'],
+  handleSteps: function* ({ prompt, params }) {
+    const record = (value: unknown) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : undefined
+    const isPath = (value: unknown): value is string =>
+      typeof value === 'string' &&
+      !/[\\\0]/.test(value) &&
+      !/^[A-Za-z]:/.test(value) &&
+      value.split('/').every((part) => part && part !== '.' && part !== '..')
+    const raw = Array.isArray(params?.directories) ? params.directories : []
+    const scope = [
+      ...new Set(
+        raw
+          .map((value) =>
+            typeof value === 'string'
+              ? value
+                  .replace(/\\/g, '/')
+                  .replace(/^\.\//, '')
+                  .replace(/\/+$/, '')
+              : '',
           )
-        })
-  const droppedCount = rawPaths.length - paths.length
-  if (droppedCount > 0) {
-    logger?.debug?.(
-      `file-picker: dropped ${droppedCount} path(s) outside project root or containing traversal`,
-    )
-  }
-
-  if (!hasResults) {
-    if (debugMessage) {
-      logger?.debug?.(`file-picker: ${debugMessage}`)
+          .filter((path) => isPath(path) && !/[?*{}[\]]/.test(path)),
+      ),
+    ].slice(0, 8)
+    const inScope = (path: string) =>
+      raw.length === 0 || scope.some((dir) => path.startsWith(`${dir}/`))
+    const { toolResult } = yield {
+      toolName: 'spawn_agents',
+      input: {
+        agents: [
+          {
+            agent_type: 'file-lister',
+            prompt: prompt ?? '',
+            params: params ?? {},
+          },
+        ],
+      },
     }
-    yield {
-      type: 'STEP_TEXT',
-      text: errorText
-        ? `Error from file-lister(s): ${errorText}`
-        : 'Error: Could not extract file list from spawned agent(s)',
-    } satisfies StepText
-    return
-  }
-
-  // M2.2: relevance scoring + ordered top-N. Score each candidate path by how
-  // many prompt keywords appear in it (path-relative relevance), then cap at
-  // MAX_PICKER_FILES (8, matching the normal discovery output ceiling).
-  // Deterministic and serialization-safe (no module-level closure deps).
-  const MAX_PICKER_FILES = 8
-  const scorePathsByPromptRelevance = (
-    candidatePaths: string[],
-    query: string | undefined,
-  ): { path: string; score: number }[] => {
-    const keywords = (query ?? '').toLowerCase().match(/[a-z0-9]{3,}/g) ?? []
-    const uniqueKeywords = Array.from(new Set(keywords))
-    const scored = candidatePaths.map((p, upstreamIndex) => {
-      const lower = p.toLowerCase()
-      let score = 0
-      for (const kw of uniqueKeywords) {
-        if (lower.includes(kw)) score += 1
+    const part = toolResult?.find((part) => part.type === 'json')
+    const rawJoined = part?.type === 'json' ? part.value : undefined
+    const joined = Array.isArray(rawJoined)
+      ? rawJoined
+      : rawJoined
+        ? [rawJoined]
+        : []
+    const member = joined.length === 1 ? record(joined[0]) : undefined
+    const childReceipt = record(member?.agentReceipt)
+    const runOutcome = record(childReceipt?.runOutcome)
+    const pickString = (value: unknown) =>
+      typeof value === 'string' ? value.slice(0, 256) : undefined
+    const child: RetrievalReceipt['child'] = childReceipt
+      ? {
+          ...(pickString(childReceipt.receiptId)
+            ? { receiptId: pickString(childReceipt.receiptId) }
+            : {}),
+          ...(pickString(childReceipt.status)
+            ? { status: pickString(childReceipt.status) }
+            : {}),
+          ...(pickString(childReceipt.outcome)
+            ? { outcome: pickString(childReceipt.outcome) }
+            : {}),
+          ...(pickString(runOutcome?.termination)
+            ? { termination: pickString(runOutcome?.termination) }
+            : {}),
+          ...(pickString(record(runOutcome?.cause)?.code)
+            ? { reason: pickString(record(runOutcome?.cause)?.code) }
+            : {}),
+        }
+      : undefined
+    const value = childReceipt?.output ?? member?.value
+    const wrapper = record(value)
+    const payload = wrapper?.type === 'structuredOutput' ? wrapper.value : value
+    const typed = record(payload)
+    const receipt = record(typed?.retrieval)
+    const statuses = [
+      'complete',
+      'empty',
+      'partial',
+      'stale',
+      'unavailable',
+      'cancelled',
+      'failed',
+    ]
+    const emit = (
+      status: RetrievalStatus,
+      files: RetrievalFile[],
+      observations: RetrievalObservation[],
+      candidateCount = files.length,
+    ) => {
+      const retrieval: RetrievalReceipt = {
+        kind: 'file_retrieval_receipt',
+        version: 1,
+        pathBasis: 'project-relative',
+        scope,
+        status,
+        candidateCount,
+        omittedCount: candidateCount - files.length,
+        observations,
+        ...(child ? { child } : {}),
       }
-      return { path: p, score, upstreamIndex }
-    })
-    scored.sort(
-      (a, b) => b.score - a.score || a.upstreamIndex - b.upstreamIndex,
-    )
-    return scored
-  }
-  const scoredPaths = scorePathsByPromptRelevance(scopedPaths, prompt)
-  const orderedPaths = scoredPaths.slice(0, MAX_PICKER_FILES).map((s) => s.path)
-  if (scopedPaths.length > MAX_PICKER_FILES) {
-    logger?.debug?.(
-      `file-picker: capped ${scopedPaths.length} candidate(s) to top ${MAX_PICKER_FILES} by prompt relevance`,
-    )
-  }
+      // The current spawn runtime also searches nested status fields. Publish
+      // this explicit projection so an index failure cannot masquerade as a
+      // picker failure when the admitted live inventory is complete.
+      const joinedStatus =
+        status === 'complete' || status === 'empty'
+          ? 'completed'
+          : status === 'cancelled' || status === 'failed'
+            ? status
+            : 'partial'
+      return {
+        toolName: 'set_output' as const,
+        input: { status: joinedStatus, files, retrieval },
+      }
+    }
+    const childStatus = (status: RetrievalStatus, reason: string) =>
+      emit(status, [], [{ source: 'child', status, reasons: [reason] }])
+    if (child?.status === 'cancelled' || child?.termination === 'cancelled') {
+      yield childStatus('cancelled', 'child_cancelled')
+      return
+    }
+    if (
+      child?.status === 'failed' ||
+      child?.status === 'blocked' ||
+      child?.outcome === 'crashed' ||
+      child?.outcome === 'schema_invalid' ||
+      (child?.termination &&
+        !['completed', 'step_exhausted', 'budget_exhausted'].includes(
+          child.termination,
+        )) ||
+      wrapper?.type === 'error' ||
+      typeof record(member?.value)?.errorMessage === 'string' ||
+      typeof member?.errorMessage === 'string'
+    ) {
+      yield childStatus('failed', 'child_failed')
+      return
+    }
+    if (
+      child?.outcome === 'truncated' ||
+      child?.termination === 'step_exhausted' ||
+      child?.termination === 'budget_exhausted'
+    ) {
+      yield childStatus('partial', 'child_truncated')
+      return
+    }
+    if (child?.outcome === 'missing_output' || !member) {
+      yield childStatus('unavailable', 'missing_child_output')
+      return
+    }
 
-  if (orderedPaths.length === 0) {
-    const outOfScopeOnly =
-      paths.length > 0 && rawRequestedDirectories.length > 0
-    yield {
-      type: 'STEP_TEXT',
-      text: outOfScopeOnly
-        ? 'No file paths were found within the requested directories.'
-        : 'No safe project-relative file paths were returned by file-lister.',
-    } satisfies StepText
-    return
-  }
+    if (typed && 'retrieval' in typed) {
+      // A malformed receipt must not be silently downgraded into legacy paths.
+      const files: RetrievalFile[] = []
+      const observations: RetrievalObservation[] = []
+      const seen = new Set<string>()
+      const count = receipt?.candidateCount
+      const omitted = receipt?.omittedCount
+      let valid =
+        receipt?.kind === 'file_retrieval_receipt' &&
+        receipt.version === 1 &&
+        receipt.pathBasis === 'project-relative' &&
+        typeof receipt.status === 'string' &&
+        statuses.includes(receipt.status) &&
+        Array.isArray(receipt.scope) &&
+        receipt.scope.length === scope.length &&
+        receipt.scope.every((path, index) => path === scope[index]) &&
+        typeof count === 'number' &&
+        Number.isSafeInteger(count) &&
+        typeof omitted === 'number' &&
+        Number.isSafeInteger(omitted) &&
+        omitted >= 0 &&
+        Array.isArray(typed.files) &&
+        typed.files.length <= 8 &&
+        count === typed.files.length + omitted &&
+        Array.isArray(receipt.observations) &&
+        receipt.observations.length <= 15
+      if (valid && receipt) {
+        for (const item of typed.files as unknown[]) {
+          const file = record(item)
+          const path = file?.path
+          if (
+            !isPath(path) ||
+            !inScope(path) ||
+            seen.has(path) ||
+            typeof file?.summary !== 'string' ||
+            (file.basis !== 'live' &&
+              file.basis !== 'cached' &&
+              file.basis !== 'index_verified')
+          ) {
+            valid = false
+            break
+          }
+          seen.add(path)
+          files.push({
+            path,
+            summary: file.summary.slice(0, 256),
+            basis: file.basis,
+          })
+        }
+        for (const item of receipt.observations as unknown[]) {
+          const obs = record(item)
+          if (
+            !obs ||
+            typeof obs.source !== 'string' ||
+            !['index', 'live', 'cached', 'verification', 'scope'].includes(
+              obs.source,
+            ) ||
+            typeof obs.status !== 'string' ||
+            (!statuses.includes(obs.status) && obs.status !== 'unknown') ||
+            (obs.scope !== undefined &&
+              obs.scope !== '.' &&
+              !scope.includes(obs.scope as string)) ||
+            (obs.reasons !== undefined &&
+              (!Array.isArray(obs.reasons) ||
+                !obs.reasons.every((reason) => typeof reason === 'string')))
+          ) {
+            valid = false
+            break
+          }
+          observations.push({
+            source: obs.source as RetrievalObservation['source'],
+            status: obs.status as RetrievalObservation['status'],
+            ...(typeof obs.scope === 'string' ? { scope: obs.scope } : {}),
+            ...(typeof obs.snapshotId === 'string'
+              ? { snapshotId: obs.snapshotId.slice(0, 256) }
+              : {}),
+            ...(Array.isArray(obs.reasons)
+              ? {
+                  reasons: obs.reasons
+                    .slice(0, 24)
+                    .map((reason) => reason.slice(0, 80)),
+                }
+              : {}),
+          })
+        }
+      }
+      const status = receipt?.status as RetrievalStatus
+      if (
+        !valid ||
+        (status === 'complete' && (!files.length || omitted !== 0)) ||
+        (['empty', 'failed', 'unavailable'].includes(status) && count !== 0) ||
+        (['empty', 'complete'].includes(status) &&
+          (!(scope.length ? scope : ['.']).every((dir) =>
+            observations.some(
+              (obs) =>
+                obs.source === 'live' &&
+                obs.scope === dir &&
+                obs.status === 'complete',
+            ),
+          ) ||
+            files.some((file) => file.basis !== 'live')))
+      ) {
+        yield childStatus('failed', 'invalid_retrieval_receipt')
+        return
+      }
+      // A downlevel transport may carry typed data without a joined success
+      // receipt. Retain the hints, but do not upgrade unknown execution.
+      const confirmed =
+        child?.status === 'completed' &&
+        child?.outcome === 'ok' &&
+        (!child.termination || child.termination === 'completed')
+      if (!confirmed)
+        observations.push({
+          source: 'child',
+          status: 'unknown',
+          reasons: ['unconfirmed_child_completion'],
+        })
+      yield emit(
+        !confirmed && (status === 'complete' || status === 'empty')
+          ? 'partial'
+          : status,
+        files,
+        observations,
+        count as number,
+      )
+      return
+    }
 
-  yield {
-    toolName: 'set_output',
-    input: {
-      files: orderedPaths.map((path) => ({
+    // Compatibility for old custom workers. Text is inherently ambiguous: this
+    // only returns unverified hints and never asserts completion or clean empty.
+    let paths: unknown[] = []
+    if (Array.isArray(typed?.files))
+      paths = typed.files
+        .slice(0, 512)
+        .map((item) => record(item)?.path ?? item)
+    else {
+      let text = typeof payload === 'string' ? payload : ''
+      if (wrapper?.type === 'lastMessage' || wrapper?.type === 'allMessages') {
+        const messages = Array.isArray(wrapper.value) ? wrapper.value : []
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const message = record(messages[i])
+          if (message?.role !== 'assistant' || !Array.isArray(message.content))
+            continue
+          text = message.content
+            .filter((item) => record(item)?.type === 'text')
+            .map((item) => record(item)?.text)
+            .join('')
+          if (text) break
+        }
+      } else if (!text && typed) {
+        text =
+          ([
+            typed.message,
+            typed.text,
+            typed.content,
+            typed.output,
+            typed.response,
+          ].find((item) => typeof item === 'string') as string) ?? ''
+      }
+      // A cut line cannot become a manufactured path.
+      const prefix =
+        text.length > 32_000
+          ? text.slice(0, text.lastIndexOf('\n', 32_000) + 1)
+          : text
+      paths = prefix
+        .split(/\r?\n/)
+        .slice(0, 512)
+        .map((line) => {
+          let path = line
+            .trim()
+            .replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '')
+            .trim()
+          if (
+            path.startsWith('```') ||
+            /^(?:files?|paths?|results?|relevant files)\s*:?$/i.test(path) ||
+            /^(?:here(?:'s| are)|error)\b/i.test(path)
+          )
+            return undefined
+          const quoted = /^([`'"])([\s\S]+)\1$/.exec(path)
+          if (quoted) path = quoted[2]
+          else if (!path.includes('/') && /\s/.test(path)) return undefined
+          return path.replace(/^\.\//, '')
+        })
+    }
+    const unique = [
+      ...new Set(
+        paths.filter((path): path is string => isPath(path) && inScope(path)),
+      ),
+    ].slice(0, 512)
+    const keywords = [
+      ...new Set(
+        (prompt ?? '').toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [],
+      ),
+    ].slice(0, 64)
+    const files = unique
+      .map((path) => ({
         path,
-        summary: path.split('/').pop() || path,
-      })),
-    },
-    includeToolCall: false,
-  }
-  return
+        score: keywords.filter((kw) => path.toLowerCase().includes(kw)).length,
+      }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map(({ path }): RetrievalFile => ({
+        path,
+        summary: path.split('/').at(-1)!,
+        basis: 'legacy',
+      }))
+    yield emit(
+      files.length ? 'partial' : 'unavailable',
+      files,
+      [{ source: 'legacy', status: 'unknown', reasons: ['unverified_paths'] }],
+      unique.length,
+    )
+  },
+})
+
+// Retain the previous named helper for embedders.
+export function extractErrorMessage(agentOutput: unknown): string | null {
+  if (!agentOutput || typeof agentOutput !== 'object') return null
+  const output = agentOutput as Record<string, unknown>
+  const message = output.message ?? output.value
+  return output.type === 'error' && typeof message === 'string' ? message : null
 }
 
 const definition: SecretAgentDefinition = {
   id: 'file-picker',
   ...createFilePicker(),
 }
-
-export { extractErrorMessage }
 export default definition

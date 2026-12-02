@@ -95,8 +95,10 @@ test('catalog includes collapsed nested and offscreen retained output without ex
       ],
     },
   ])
-  expect(entries.map((entry) => entry.id)).toEqual(['tool:t1'])
-  expect(entries[0].read().text).toContain('historical data')
+  expect(entries).toHaveLength(2)
+  expect(new Set(entries.map(({ id }) => id)).size).toBe(2)
+  expect(entries.some(({ title }) => title === 'Reviewer')).toBe(true)
+  expect(entries.find(({ toolCallId }) => toolCallId === 't1')?.read().text).toContain('historical data')
 })
 
 test('limited producer logs disclose availability and preserve captured exit evidence', () => {

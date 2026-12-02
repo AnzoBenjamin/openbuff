@@ -600,6 +600,15 @@ describe('semantic compaction governor', () => {
     expect(denied.reason).toContain('cap')
   })
 
+  it('runs recallable tool eviction before the effective semantic trigger on small or capped windows', () => {
+    for (const [window, limit] of [[8_000, undefined], [32_000, undefined], [200_000, 24_000], [undefined, 16_000]] as const) {
+      const floor = getSemanticEvictionFloorTokens(window, limit)
+      const trigger = Math.min(getSemanticCompactionBudget(window).triggerBudgetTokens, limit ?? Infinity)
+      expect(floor).toBeGreaterThan(0)
+      expect(floor).toBeLessThan(trigger - 1_000)
+    }
+  })
+
   it('exposes rearm and eviction budget helpers with unknown-window fallbacks', () => {
     expect(getSemanticRearmBudgetTokens(200_000)).toBe(100_000)
     expect(getSemanticRearmBudgetTokens(undefined)).toBe(

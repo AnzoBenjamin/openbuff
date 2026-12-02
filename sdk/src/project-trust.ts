@@ -45,6 +45,7 @@ export type ProjectTrustGatedKind =
   | 'terminalTimeoutPolicy'
   | 'sandbox'
   | 'semanticIndexing'
+  | 'contextPlanner'
 
 /** One thing the project config would enable. Withheld while untrusted. */
 export type ProjectTrustGatedItem = {

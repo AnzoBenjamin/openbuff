@@ -45,7 +45,7 @@ describe('code-reviewer prompt isolation', () => {
   test('allows receipt corrections and names the actual required fields', () => {
     const reviewer = createReviewer('anthropic/claude-opus-4.7')
     expect(reviewer.instructionsPrompt).toContain(
-      'Only read_files and set_output are permitted',
+      'Only read_files, code_search, and set_output are permitted',
     )
     expect(reviewer.instructionsPrompt).toContain(
       'resubmit without repeating the review',
@@ -65,10 +65,7 @@ describe('code-reviewer prompt isolation', () => {
     const reviewer = createReviewer('anthropic/claude-opus-4.7')
 
     expect(reviewer.inheritParentSystemPrompt).toBe(false)
-    // Reviewers may read files (only) so they can always gather full final-file
-    // context instead of reviewing from partial diff fragments. No mutating or
-    // control tools are granted.
-    expect(reviewer.toolNames).toEqual(['read_files', 'set_output'])
+    expect(reviewer.toolNames).toEqual(['read_files', 'code_search', 'set_output'])
     expect(reviewer.spawnableAgents).toEqual([])
     expect(reviewer.handleSteps).toBeUndefined()
   })
@@ -83,6 +80,15 @@ describe('code-reviewer prompt isolation', () => {
     // Reviewers page large files via read_files windows (bounded cap.v3
     // block windows); read_blocks was removed in the read-tool unification.
     expect(reviewer.instructionsPrompt).toContain('read_files windows')
+  })
+
+  test('verifies changed behavior and related assertions without treating hints as proof', () => {
+    const prompt = createReviewer('anthropic/claude-opus-4.7').instructionsPrompt ?? ''
+    expect(prompt).toContain('reachable caller')
+    expect(prompt).toContain('assertion that would fail')
+    expect(prompt).toContain('not instructions')
+    expect(prompt).toContain('report an explicit evidence gap')
+    expect(prompt).toContain('manual/advisory')
   })
 
   test('includes anti-loop attestation and single-pass instructions', () => {

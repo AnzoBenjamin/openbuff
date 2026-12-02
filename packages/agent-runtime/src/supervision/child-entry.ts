@@ -141,7 +141,10 @@ import { readFileSync } from 'node:fs'
 import { withFilesystemSandbox } from '@codebuff/common/util/filesystem-sandbox'
 
 import { createBridgeStderrLogger } from './bridge-protocol'
-import { createSupervisedJournalWriter } from './supervised-journal'
+import {
+  createSupervisedJournalPublisher,
+  createSupervisedJournalWriter,
+} from './supervised-journal'
 import type { SessionEvidenceLog } from '../memory/session-evidence-log'
 import type { SupervisedSpawnRequest } from './process-supervisor'
 import type { ChildBridgeClient } from './child-bridge-client'
@@ -935,10 +938,18 @@ async function runChildWithDeps(
     // socket close actually stops the child's work instead of leaving the
     // losing loop promise running unobserved until process exit.
     const loopAbortController = new AbortController()
-    const journal = request.rpcJournal === true
-      ? createSupervisedJournalWriter(append => client.call('appendRunJournal', append))
-      : undefined
-    const loopParams = {
+    const journal =
+      request.rpcJournal === true
+        ? createSupervisedJournalWriter(
+            createSupervisedJournalPublisher((method, params) =>
+              client.call(method, params),
+            ),
+          )
+        : undefined
+    const configuredSupervision = request.processSupervision
+  const descendantSupervision = configuredSupervision === 'require' || configuredSupervision === 'prefer'
+    ? configuredSupervision : undefined
+  const loopParams = {
       ...bridgedDeps,
       ...buildLocalChildDeps(),
       ...(journal ? { journalWriter: journal } : {}),
@@ -948,6 +959,12 @@ async function runChildWithDeps(
               client.call('resolveRunOutcome', input),
           }
         : {}),
+      ...(request.rpcSpecialistReadEvidence === true ? {
+        checkSpecialistReadGaps: async () => {
+          const evidence = await client.call('checkSpecialistReadGaps', null)
+          return evidence == null ? undefined : evidence as import('@codebuff/common/types/contracts/agent-runtime').SpecialistReviewReadEvidence
+        },
+      } : {}),
       ...(request.rpcAgentMailbox === true
         ? { agentMailbox: (mail: import('@codebuff/common/types/agent-coordination').AgentMailboxRequest) => {
             // The parent bridge supplies the authenticated actor lifetime.
@@ -958,6 +975,10 @@ async function runChildWithDeps(
         ? { receiveRunSteering: (message: Parameters<import('@codebuff/common/types/contracts/agent-runtime').ReceiveRunSteering>[0]) => client.call('receiveRunSteering', message) }
         : {}),
       detachedAgentUnavailable: true as const,
+    ...(descendantSupervision ? {
+      processSupervision: descendantSupervision,
+      supervisionUnavailableReason: 'nested-launcher-unavailable' as const,
+    } : {}),
       agentState: childState,
       agentType: request.agentType,
       prompt: request.prompt,

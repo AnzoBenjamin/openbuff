@@ -56,6 +56,10 @@ renderTest('Workspace opens exact saved rows and drills to existing jobs, inbox 
 renderTest('explicit reattachment only targets the selected current attachment', async () => {
   const screen = await render('explicit-recovery', undefined, true)
   try {
+    const attached = await screen.press('m')
+    expect(attached).toContain('Attached worktree allocation is unavailable.')
+    expect(attached).toContain('prepared local worktree.')
+    expect(screen.actions).toEqual([])
     expect(await screen.press('r')).toContain('R Reattach')
     await screen.press('down', 'r')
     expect(screen.actions).toEqual(['reattach:local'])
@@ -68,6 +72,32 @@ renderTest('batched terminal keys open only the most recently selected session',
     expect(await screen.press('down', 'down', 'enter')).toContain('only a last-seen observation')
     expect(screen.actions).toEqual([])
   } finally { await screen.close() }
+})
+
+renderTest('Workspace offers direct work actions without opening another row or starting a turn', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const actions: string[] = []
+  const setup = await testRender(<WorkspaceScreen scope="fresh-actions" projectLabel="fixture" rows={[
+    { ...rows[0]!, title: 'Current conversation', status: 'Ready' },
+  ]} unread={0} onClose={() => actions.push('continue')} onJobs={() => actions.push('jobs')}
+    onActivity={() => actions.push('activity')} onCoordination={() => actions.push('inbox')}
+    onSelectSession={() => false} onNewChat={() => { actions.push('new'); return true }}
+    onHistory={() => actions.push('history')} onSetLead={() => actions.push('lead')} />,
+  { width: 60, height: 18 })
+  try {
+    await setup.renderOnce()
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain('Start a task')
+    expect(frame).toContain('N New chat')
+    expect(frame).toContain('H History')
+    expect(frame).toContain('L Set up Lead')
+    await React.act(async () => {
+      setup.mockInput.pressKey('h')
+      setup.mockInput.pressKey('l')
+      setup.mockInput.pressKey('n')
+    })
+    expect(actions).toEqual(['history', 'lead', 'new'])
+  } finally { await React.act(async () => setup.renderer.destroy()) }
 })
 
 renderTest('workspace never retargets a vanished selection or switches a busy chat', async () => {

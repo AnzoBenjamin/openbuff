@@ -327,6 +327,8 @@ export interface MemoryRepositoryV2 {
   searchContextArchive?(request: {
     query: string
     limit?: number
+    /** A supplied scope is exact and must not fall back to project-wide search. */
+    sourceRunIds?: readonly string[]
   }): Promise<ContextArchiveSearchOutcome>
   /** Alias some drivers expose for GC inspection. */
   inspectForGC?(request: {

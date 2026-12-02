@@ -1,7 +1,81 @@
 import type { RunState } from '../../../sdk/src/run-state'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import { rehashContextArchiveBodies } from '@codebuff/common/util/context-archive-body'
-import type { ContextArchiveRetentionReceipt } from '@codebuff/common/types/context-archive'
+import {
+  archivedVisibleMessageText,
+  contextArchiveLocator,
+} from '@codebuff/common/util/context-archive-message'
+import type {
+  ContextArchiveRetentionReceipt,
+  ContextArchiveSnapshot,
+} from '@codebuff/common/types/context-archive'
+import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
+import type { Message } from '@codebuff/common/types/messages/codebuff-message'
+
+const MAX_CONVERSATION_EXCERPT_CHARS = 4_000
+
+const boundedConversationExcerpt = (text: string) =>
+  redactSecretValues(text)
+    .slice(0, MAX_CONVERSATION_EXCERPT_CHARS)
+    .replace(/[\ud800-\udbff]$/, '')
+
+/** Keep the original role; no reasoning, tool inputs, media, or provider metadata. */
+function conversationTextMessage(message: Message, text: string): Message {
+  if (message.role !== 'user' && message.role !== 'assistant') return message
+  return { role: message.role, content: text ? [{ type: 'text', text }] : [] }
+}
+
+/** Both SQLite and the chat envelope publish the same reference-only projection. */
+export function projectArchiveBodyReferences(
+  snapshot: ContextArchiveSnapshot,
+  fallbackRunId = '',
+): ContextArchiveSnapshot {
+  if (!snapshot.provenance) return snapshot
+  const provenance = [...snapshot.provenance]
+  const messages = snapshot.messages.map((message, index): Message => {
+    const entry = provenance[index]
+    const locator = contextArchiveLocator(message, entry)
+    if (!locator) return message
+    if (!entry.body)
+      return locator.message && entry.kind !== 'original'
+        ? conversationTextMessage(
+            message,
+            entry.kind === 'pointer' ? '' : boundedConversationExcerpt(archivedVisibleMessageText(message)),
+          )
+        : message
+    const { bodyId, sha256, utf8Bytes } = entry.body
+    const reference = { bodyId, sha256, utf8Bytes }
+    let kind: 'pointer' | 'excerpt' = 'pointer'
+    let projected = message
+    if (locator.message) {
+      const excerpt =
+        entry.kind === 'original' || entry.kind === 'excerpt'
+          ? boundedConversationExcerpt(archivedVisibleMessageText(message))
+          : ''
+      if (excerpt) kind = 'excerpt'
+      projected = conversationTextMessage(message, excerpt)
+    } else if (message.role === 'tool') {
+      projected = {
+        ...message,
+        content: [
+          {
+            type: 'json',
+            value: {
+              kind: 'context_archive_body_reference',
+              version: 1,
+              toolCallId: locator.id,
+              sourceRunId: entry.sourceRunId ?? snapshot.runId ?? fallbackRunId,
+              ...reference,
+            },
+          },
+        ],
+      }
+    }
+    provenance[index] = { ...entry, kind, body: reference, retainedRange: undefined }
+    return projected
+  })
+  return { ...snapshot, snapshotId: undefined, messages, provenance }
+}
 
 export type ArchiveFlushOutcome = {
   persisted: number
@@ -21,7 +95,38 @@ export function normalizePersistedArchive(runState: RunState): void {
     const state = pending.pop()!
     if (!state || seen.has(state)) continue
     seen.add(state)
+    const prior = state.compactionArchive,
+      inlineBodies = state.contextArchiveBodies
     rehashContextArchiveBodies(state)
+    state.compactionArchive = state.compactionArchive?.map((snapshot, snapshotIndex) => {
+      if (!snapshot.provenance?.some((entry) => entry?.message)) return snapshot
+      const provenance = [...snapshot.provenance]
+      const messages = snapshot.messages.map((message, index) => {
+        const entry = provenance[index]
+        if (!contextArchiveLocator(message, entry)?.message || !Array.isArray(message.content)) return message
+        const previous = prior?.[snapshotIndex]?.provenance?.[index]
+        // A subsequent compaction can add inline bodies beside already committed
+        // references. Only missing inline values may continue to use that durable body.
+        if (
+          state.contextArchiveStorage === 'references' &&
+          !entry.body &&
+          previous?.body &&
+          (previous.kind === 'excerpt' || previous.kind === 'pointer') &&
+          !Object.hasOwn(inlineBodies ?? {}, previous.body.bodyId)
+        )
+          provenance[index] = previous
+        const visible = archivedVisibleMessageText(message)
+        return conversationTextMessage(
+          message,
+          provenance[index].kind === 'original'
+            ? visible
+            : provenance[index].kind === 'pointer'
+              ? ''
+              : boundedConversationExcerpt(visible),
+        )
+      })
+      return { ...snapshot, snapshotId: undefined, messages, provenance }
+    })
     if (Array.isArray(state.subagents)) pending.push(...state.subagents)
   }
 }
@@ -64,47 +169,9 @@ export function projectCommittedArchive(
     state.contextArchiveStorage = 'inline'
     return
   }
-  state.compactionArchive = state.compactionArchive.map((snapshot) => ({
-    ...snapshot,
-    snapshotId: undefined,
-    messages: snapshot.messages.map((message, index) => {
-      const provenance = snapshot.provenance?.[index]
-      if (message.role !== 'tool' || !provenance?.body) return message
-      const { bodyId, sha256, utf8Bytes } = provenance.body
-      return {
-        ...message,
-        content: [
-          {
-            type: 'json' as const,
-            value: {
-              kind: 'context_archive_body_reference',
-              version: 1,
-              toolCallId: message.toolCallId,
-              sourceRunId:
-                provenance.sourceRunId ?? snapshot.runId ?? state.runId ?? '',
-              bodyId,
-              sha256,
-              utf8Bytes,
-            },
-          },
-        ],
-      }
-    }),
-    provenance: snapshot.provenance?.map((provenance) =>
-      provenance.body
-        ? {
-            ...provenance,
-            kind: 'pointer' as const,
-            retainedRange: undefined,
-            body: {
-              bodyId: provenance.body.bodyId,
-              sha256: provenance.body.sha256,
-              utf8Bytes: provenance.body.utf8Bytes,
-            },
-          }
-        : provenance,
-    ),
-  }))
+  state.compactionArchive = state.compactionArchive.map((snapshot) =>
+    projectArchiveBodyReferences(snapshot, state.runId),
+  )
   state.contextArchiveBodies = undefined
   state.contextArchiveStorage = 'references'
 }

@@ -42,7 +42,7 @@ const updateAgentText = (
 
       for (let i = updatedBlocks.length - 1; i >= 0; i--) {
         const entry = updatedBlocks[i]
-        if (entry.type === 'text') {
+        if (entry.type === 'text' && !entry.agentEvidence) {
           replaced = true
           if (entry.content === text && block.content === text) {
             return block
@@ -150,7 +150,7 @@ const appendTextWithThinkParsingToBlocks = (
   // keeps unfinished input inspectable and avoids a process-global buffer.
   // Remove only that suffix before replaying it with the new bytes.
   if (
-    previous?.type === 'text' &&
+    previous?.type === 'text' && !previous.agentEvidence &&
     (insideThinking ||
       (previous.textType !== 'reasoning' && !previous.thinkingId))
   ) {
@@ -167,7 +167,7 @@ const appendTextWithThinkParsingToBlocks = (
     if (!content) return
     const last = nextBlocks[nextBlocks.length - 1]
     const canAppend =
-      last?.type === 'text' &&
+      last?.type === 'text' && !last.agentEvidence &&
       (insideThinking
         ? isOpenThinkingBlock(last)
         : last.textType !== 'reasoning' && !last.thinkingId)
@@ -503,7 +503,8 @@ export const markRunningAgentsAsCancelled = (
   blocks: ContentBlock[],
 ): ContentBlock[] => {
   return blocks.map((block) => {
-    if (block.type !== 'agent') {
+    if (block.type !== 'agent' || block.backgroundJobId) {
+      // Cancelling a foreground turn is not a receipt for detached custody.
       return block
     }
 
@@ -517,7 +518,7 @@ export const markRunningAgentsAsCancelled = (
       updatedBlocks = closeNativeReasoningBlock(updatedBlocks)
     }
 
-    if (block.status === 'running') {
+    if (block.status === 'running' || block.status === 'queued' || block.status === 'stopping') {
       return {
         ...block,
         status: 'cancelled' as const,

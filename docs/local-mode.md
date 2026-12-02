@@ -46,6 +46,32 @@ starter `knowledge.md` and `.agents/types/` locally without loading provider
 configuration or starting a model run. Existing files are left unchanged;
 missing project directories and symlinked agent output directories are refused.
 
+### Load local agents
+
+Top-level declarative Markdown agents still load from trusted `.agents/`
+directories. Without a manifest, executable discovery is limited to direct
+`.ts`, `.tsx`, `.js`, `.mjs`, and `.cjs` files, excluding declarations, tests,
+and artifact filenames. The loader does not scan nested directories for code.
+
+To keep an existing nested definition in place, create `.agents/agent-entrypoints.json`:
+
+```json
+["direct-agent.ts", "team/legacy/reader.ts"]
+```
+
+List **all** executable entrypoints, including direct files; omit helpers and
+Markdown. Use literal `/`-separated paths with letters, digits, `_`, `-`, or
+`.` in each segment. Artifact directories (such as `sessions`, `evidence`,
+`fixtures`, `scratch`, and `generated`), hidden paths, and symlinks are refused.
+Malformed manifests do not fall back to auto-loading direct code. This controls
+discovery, not the dependencies a trusted entrypoint can import. Home, parent,
+and project roots apply this rule independently; project and parent definitions
+still require project trust.
+
+## Operator-approved local playback
+
+On a local interactive Linux terminal, `openbuff --tmux-playback-executable <canonical-absolute-path>` lets the shipped `tmux-cli` agent request playback. Selection is not consent: each run still requires **Allow once** on the exact executable, argv, working directory, actions and timeout. The approval reader (`I`) shows the full request. PLAN, attached, headless and project-sandbox sessions cannot use this lane; there is no shell fallback. Capture or exit alone cannot pass without joined cleanup.
+
 ## Coordinate running sessions
 
 Press **F8** in chat to open Activity. Select an agent and press **S** to give
@@ -111,15 +137,19 @@ turn just because ordinary mail arrived.
 
 ### Workspace navigation
 
-A plain interactive launch opens the most recent usable saved conversation for
-this worktree, or an empty chat if none is available. It does not send a prompt
-or replay an interrupted turn. Explicit prompts, `--continue`, and `--attach`
-keep their own launch behavior.
+A plain interactive local launch restores the most recent usable conversation
+for this worktree and focuses its composer (or opens a blank composer if there
+is no saved chat). No prompt is sent and no interrupted turn is replayed. Set
+`"landingView": "workspace"` in your profile's `settings.json` to open
+Workspace first instead. Explicit prompts, mode/agent selection, `--continue`,
+and `--attach` keep their distinct launch behavior.
 
-The default landing view is chat. To open Workspace instead on an idle local
-launch, set `"landingView": "workspace"` in your profile's `settings.json`
-(the Openbuff config directory). Use **F7** or `/workspace` at any time to
-browse saved chats and linked presence without sending a prompt.
+Use **F7** or `/workspace` for current work, recent sessions, and linked
+presence. **Continue** or **Start a task** returns to the composer; **N** opens
+a new chat and **H** opens local history where supported. **Enter** acts on the
+selected row. **A** opens current-chat Activity, **J** opens worktree Jobs, and
+**C** opens Sessions & inbox. Back returns to the originating view. A question
+or approval temporarily takes focus; it does not retarget an unsent draft.
 
 For an authenticated attachment with durable session support, Workspace shows
 whether the current seat has an active turn or a saved checkpoint. It labels
@@ -137,30 +167,34 @@ keeps unsent drafts in place and does not send a prompt.
 
 ### Local Lead and managed workers
 
-Managed workers are opt-in on Linux with `/usr/bin/flock`. Open **F8 → C**,
-select **Own**, and press **L** to designate this exact chat as Lead. Open
-**M** there or **F7 → M** in Workspace. Direct chat remains direct until you
-explicitly choose a Lead. Merely opening a view, changing roles, accepting
-mail, and issuing a grant do not start a model turn.
+Managed workers are opt-in on Linux with `/usr/bin/flock`. In Workspace,
+choose **Set up Lead (L)** to designate this exact conversation, then **M**
+for its workers and grants. The same setup action is in the command palette.
+You can also reach workers through **F8 → M** or the Lead's Sessions & inbox.
+Direct chat remains direct until you explicitly choose a Lead. Browsing does
+not start a model turn or take over a mailbox or worker writer.
 
-In the Managed panel, **G** grants a named local worker a mode, budget,
-concurrency limit and expiry. Enter `agent read-only|write USD-micros
-concurrency minutes` and confirm. For example, `base2 read-only 1000000 2 15`
-allows two simultaneous read-only workers with a total allocation of USD 1
-for fifteen minutes. Strict provider admission requires a priced, bounded
-route; the worker fails closed if the route cannot fit its slice. A grant
-is separate from linked **Assign**, which still requires the peer operator's
-acceptance and start.
+In the Managed panel, **G** opens a grant form for a roster agent, access mode,
+USD budget, concurrency, and expiry. **Tab** changes fields, arrow keys choose
+options, and **Enter** reviews the exact target before **Y** confirms. Strict
+provider admission requires a priced, bounded route; the worker fails closed
+if the route cannot fit its slice. A grant is separate from linked **Assign**,
+which still requires the peer operator's acceptance and start.
 
-Use **D** to delegate under the selected active grant. Prefix the task with
-`<USD-micros>:` to choose a slice; the panel otherwise uses at most 100,000
-micros per delegation. **I** inspects the exact worker, **S** directs guidance
-to that live run, **X** requests cancellation, and **R** creates a fresh
-attempt only after the selected predecessor has a confirmed terminal receipt
-or was released before launch. On the Grants tab, **P/U/V** pause, resume or
-revoke admission. Pause and revoke do not silently cancel admitted work.
-An authorized Lead can use `agent_inbox`'s `managed-task` operation and
-wait for the exact receipt without inferring completion from a message.
+Use **D** to choose an active grant and name a task, enter its instructions,
+and set a USD budget. **Enter** opens the selected worker; **O** opens its
+reported progress and evidence, and **I** shows exact identities in Details.
+**S** guides that live run, **X** requests cancellation, and **R** creates a
+new attempt only after confirmed settlement or a proven non-launch. **P/U/V**
+on the Grants tab review pause, resume, and revoke; admission changes do not
+silently cancel admitted work. An authorized Lead can use `agent_inbox`'s
+`managed-task` operation. A completed run is not proof that an edit applied or
+a task passed validation.
+
+**W** opens Worktrees for detached, explicitly approved allocations. Review
+the exact ref and commit before creating a checkout. Use the allocation's
+detail for receipts, manual integration review, or exact clean-only removal.
+Openbuff does not merge or force-remove checkouts from this view.
 
 Managed workers currently run only on the owning local host; attached
 ACP/stdio clients, older clients, and unsupported platforms do not acquire
@@ -171,6 +205,11 @@ dev services remains on the separate, explicitly approved Jobs/Services path.
 
 The private profile records grants and worker receipts under
 `state/workspace-workers/`. One owning host may write that ledger at a time.
+The observer reports bounded tool names, outcomes, approval and guidance
+states, not raw model text or tool payloads. Another instance that can prove
+its existing Lead binding can inspect authorized last-seen evidence without
+taking control. Without that binding, the view is unavailable rather than a
+fallback to another session.
 The ledger conservatively retains allocations once a worker is admitted;
 normal usage telemetry is not a refund. Its bounded capacity is 64 grants
 and 256 reservations; it refuses new entries rather than deleting receipts
@@ -186,10 +225,11 @@ no old chat or approval is migrated into a managed grant.
 Press **F10** or enter `/jobs` to see background jobs for this worktree. On
 Unix, the shared view includes participating Openbuff processes in the same
 private config profile; press **L** to switch explicitly to the current
-process's inventory. Jobs started by a chat or served turn display its stable
-session ID when available. Use **Enter** to inspect captured logs, **F9** to
-load an older shared or attached page when available, or **X** to confirm a
-stop. Only the original live process owner can perform the stop, and only
+process's inventory. **Enter** opens the selected job, where logs and the
+owning conversation are offered only when available. Logs are retained captures,
+not a live stream: local output is a tail, and shared/attached captures can
+page **F9** to older output when the owner supports it. **X** reviews a stop
+for the exact selected job. Only the original live process owner can perform the stop, and only
 verified process-scope cleanup is reported as confirmed. If that owner goes
 away, its last observed running jobs are marked lost, not stopped.
 
@@ -328,7 +368,12 @@ Durable plan artifacts live under `.agents/sessions/<plan>/` and are
 attached to a TUI session via PlanLink. The available slash commands are:
 
 - `/resume-plan` — re-attach the current session to an existing plan
-  artifact and rehydrate its working context.
+  artifact and rehydrate its working context. Execute Plan can claim one task
+  in the selected session and append status or lesson notes with its current
+  STATE revision. Task completion requires a fresh receipt in the same
+  run; the host verifies the exact task, plan bytes, Git basis and reviewed
+  files. If receipt authority is unavailable, report the evidence without
+  marking the task done.
 - `/update-plan` — open the plan artifact for an incremental edit pass.
 - `/plan-status` — print the current task/milestone status from
   `STATUS.md`.
@@ -561,7 +606,7 @@ provider can declare compatibility behavior:
 ```
 
 - `stripCacheControl`: removes Anthropic/OpenRouter prompt-cache metadata. Defaults to `true` for OpenAI-compatible providers and `false` for `anthropic-compatible` ones. `anthropic/*` models on `openrouter.ai` always send the markers, because OpenRouter forwards them to Anthropic.
-- `stringifyTextContent`: sends text-only user messages as a plain string.
+- `stringifyTextContent`: sends text-only user messages as a plain string. The Claude routes on `openrouter.ai` keep text as ordered content blocks regardless of this setting, so moving a cache marker doesn't change the serialized history. Other compatible routes keep their configured shape.
 - `supportsTools`: set `false` for chat-only providers that reject tool schemas.
 - `supportsRequiredToolChoice`: set `false` for providers that accept tools but reject `tool_choice: "required"`.
 - `supportsStopSequences`: set `true` only for OpenAI-compatible providers that accept the `stop` request field; otherwise Openbuff enforces stop sequences locally.

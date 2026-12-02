@@ -1,316 +1,380 @@
 import { publisher } from '../constants'
-import { type SecretAgentDefinition } from '../types/secret-agent-definition'
+import { retrievalOutputSchema } from './retrieval-receipt'
 
-import type { StepText } from '../types/agent-definition'
-import type { ToolResultOutput } from '../types/util-types'
-
-const MAX_LISTED_FILES = 8
+import type { SecretAgentDefinition } from '../types/secret-agent-definition'
+import type {
+  PathBasis,
+  RetrievalObservation,
+  RetrievalReceipt,
+  RetrievalStatus,
+} from './retrieval-receipt'
 
 export const createFileLister = (): Omit<SecretAgentDefinition, 'id'> => ({
   displayName: 'Liszt the File Lister',
   publisher,
-  // file-lister is the internal worker of `file-picker` (its sole spawner via
-  // file-picker's `spawnableAgents`). It is intentionally NOT in any
-  // orchestrator's spawnable list — the orchestrator spawns `file-picker`,
-  // which fans out to file-lister internally. Keep this contract narrow.
-  spawnerPrompt: `Internal worker for the file-picker agent. Lists up to ${MAX_LISTED_FILES} files that are relevant to the prompt within the given project-relative directories. Unless you know which directories are relevant, omit the directories parameter.`,
+  spawnerPrompt:
+    'Internal file-picker worker. Finds up to 8 relevant files. Omit directories for project-wide discovery.',
   inputSchema: {
-    prompt: {
-      type: 'string',
-      description: 'A coding task to complete',
-    },
+    prompt: { type: 'string', description: 'A coding task to complete' },
     params: {
-      type: 'object' as const,
+      type: 'object',
       properties: {
         directories: {
-          type: 'array' as const,
-          items: { type: 'string' as const },
+          type: 'array',
+          items: { type: 'string' },
           description:
-            'Optional project-relative directories to search. Absolute paths, traversal, and glob syntax are rejected. At most 8 valid directories are used; extra entries are ignored.',
+            'Project-relative directories, without traversal or glob syntax. At most 8 valid directories are used; omissions are reported.',
         },
       },
       required: [],
     },
   },
-  outputMode: 'last_message',
+  outputMode: 'structured_output',
+  outputSchema: retrievalOutputSchema,
   includeMessageHistory: false,
   toolNames: ['query_index', 'read_subtree'],
+  programmaticToolNames: ['set_output'],
   spawnableAgents: [],
 
-  systemPrompt: `You are an expert at finding relevant files in a codebase and listing them out.`,
-  instructionsPrompt: `Instructions:
-- List at most ${MAX_LISTED_FILES} exact project-relative file paths that are relevant to the prompt, separated by newlines.
-- Prefer paths surfaced by the local codebase graph index when they are relevant. Treat relatedFiles as useful adjacent context, but also use the repository tree context to avoid missing obvious nearby files.
-- Do not write any introductory commentary.
-- Do not write any analysis or any English text at all.
-- Do not use any more tools. Do not call query_index or read_subtree again.
-
-Here's an example response with made up file paths (these are not real file paths, just an example):
-<example_response>
-example/src/widget.ts
-example/src/gadget.ts
-example/lib/factory.ts
-example/lib/types/widget.ts
-example/tests/widget.test.ts
-docs/example/overview.md
-docs/example/api.md
-config/example.json
-</example_response>
-
-Again: Do not call any tools or write anything else other than the chosen file paths on new lines. Go.
-`.trim(),
-
   handleSteps: function* ({ prompt, params }) {
-    // Keep helpers inside handleSteps: bundled programmatic agents serialize
-    // this generator without its module-level closures.
-    const extractFilePathsFromPrintedTree = (printedTree: string): string[] => {
-      const lines = printedTree
-        .split('\n')
-        .filter((rawLine) => rawLine.trim().length > 0)
-      const indentSizes = lines
-        .map((rawLine) => rawLine.length - rawLine.trimStart().length)
-        .filter((indent) => indent > 0)
-      const indentWidth = Math.max(
-        1,
-        indentSizes.reduce((width, indent) => {
-          let a = width
-          let b = indent
-          while (b !== 0) {
-            const next = a % b
-            a = b
-            b = next
-          }
-          return a
-        }, indentSizes[0] ?? 1),
-      )
-
-      const paths: string[] = []
-      const directoryStack: string[] = []
-      let previousFileDepth: number | undefined
-
-      for (const rawLine of lines) {
-        const leading = rawLine.length - rawLine.trimStart().length
-        const depth = Math.floor(leading / indentWidth)
-        const name = rawLine.trim().replace(/\s+\d+\s*$/, '')
-
-        // Parsed symbols are printed one indentation level below their file.
-        if (previousFileDepth !== undefined && depth > previousFileDepth) {
-          continue
-        }
-        previousFileDepth = undefined
-
-        if (name.endsWith('/')) {
-          directoryStack.length = depth
-          directoryStack[depth] = name.slice(0, -1)
-          continue
-        }
-
-        const path = [...directoryStack.slice(0, depth), name]
-          .filter(Boolean)
-          .join('/')
-        if (path.length > 0) paths.push(path)
-        previousFileDepth = depth
-      }
-
-      if (paths.length > 0) {
-        return Array.from(new Set(paths))
-      }
-
-      const fallbackPaths: string[] = []
-      const filePathPattern =
-        /(?:^|[^A-Za-z0-9_./-])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|json|md))\b/g
-      let match: RegExpExecArray | null
-      while ((match = filePathPattern.exec(printedTree)) !== null) {
-        fallbackPaths.push(match[1])
-      }
-      return Array.from(new Set(fallbackPaths))
-    }
-    const extractFilePathsFromSubtree = (
-      toolResult: ToolResultOutput[] | undefined,
-    ): string[] => {
-      const subtreeEntries = (toolResult ?? []).flatMap((part) => {
-        if (part.type !== 'json' || !Array.isArray(part.value)) return []
-        return part.value.filter(
-          (
-            value,
-          ): value is {
-            path?: string
-            type?: string
-            printedTree?: string
-          } =>
-            typeof value === 'object' &&
-            value !== null &&
-            !Array.isArray(value),
-        )
-      })
-      const paths: string[] = []
-
-      for (const entry of subtreeEntries) {
-        if (
-          entry.type === 'file' &&
-          typeof entry.path === 'string' &&
-          entry.path.length > 0
-        ) {
-          paths.push(entry.path.replace(/\\/g, '/').replace(/^\.\//, ''))
-          continue
-        }
-        if (
-          entry.type === 'directory' &&
-          typeof entry.printedTree === 'string'
-        ) {
-          paths.push(...extractFilePathsFromPrintedTree(entry.printedTree))
-        }
-      }
-
-      return Array.from(new Set(paths))
-    }
-    const extractFilePathsFromQueryIndex = (
-      toolResult: ToolResultOutput[] | undefined,
-    ): string[] => {
-      const paths: string[] = []
-
-      for (const part of toolResult ?? []) {
-        if (part.type !== 'json') continue
-        const value = part.value
-        if (
-          typeof value !== 'object' ||
-          value === null ||
-          Array.isArray(value)
-        ) {
-          continue
-        }
-        if (!('results' in value) || !Array.isArray(value.results)) {
-          continue
-        }
-
-        for (const item of value.results) {
-          if (
-            typeof item !== 'object' ||
-            item === null ||
-            Array.isArray(item)
-          ) {
-            continue
-          }
-          if (
-            'path' in item &&
-            typeof item.path === 'string' &&
-            item.path.length > 0
-          ) {
-            paths.push(item.path)
-          }
-          if (!('relatedFiles' in item) || !Array.isArray(item.relatedFiles)) {
-            continue
-          }
-          for (const related of item.relatedFiles) {
-            if (
-              typeof related === 'object' &&
-              related !== null &&
-              !Array.isArray(related) &&
-              'path' in related &&
-              typeof related.path === 'string' &&
-              related.path.length > 0
-            ) {
-              paths.push(related.path)
-            }
-          }
-        }
-      }
-
-      return paths
-    }
-    const isWithinDirectory = (path: string): boolean =>
-      directories.some(
-        (directory) => path === directory || path.startsWith(`${directory}/`),
-      )
-    const rankFilePaths = (paths: string[]): string[] => {
-      const keywords = Array.from(
-        new Set((prompt ?? '').toLowerCase().match(/[a-z0-9]{3,}/g) ?? []),
-      )
-      return paths
-        .map((path, index) => ({
-          path,
-          index,
-          score: keywords.reduce(
-            (score, keyword) =>
-              score + (path.toLowerCase().includes(keyword) ? 1 : 0),
-            0,
-          ),
-        }))
-        .sort((a, b) => b.score - a.score || a.index - b.index)
-        .slice(0, 8)
-        .map(({ path }) => path)
-    }
-    const rawDirectories = Array.isArray(params?.directories)
-      ? params.directories
-      : []
-    const directories = Array.from(
-      new Set(
-        rawDirectories
-          .filter((value): value is string => typeof value === 'string')
-          .map((value) => value.replace(/\\/g, '/').replace(/^\.\//, ''))
-          .map((value) => value.replace(/\/+$/, ''))
-          .filter(
-            (value) =>
-              value.length > 0 &&
-              value !== '.' &&
-              !value.startsWith('/') &&
-              !/^[A-Za-z]:\//.test(value) &&
-              !value.split('/').includes('..') &&
-              !/[?*{}[\]]/.test(value),
-          ),
+    // Generators are serialized; every runtime helper must live in this body.
+    const record = (value: unknown) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : undefined
+    const isPath = (value: unknown): value is string =>
+      typeof value === 'string' &&
+      !/[\\\0]/.test(value) &&
+      !/^[A-Za-z]:/.test(value) &&
+      value.split('/').every((part) => part && part !== '.' && part !== '..')
+    const within = (path: string, scope: string) =>
+      scope === '.' || path === scope || path.startsWith(`${scope}/`)
+    const raw = Array.isArray(params?.directories) ? params.directories : []
+    const requested = raw.map((value) =>
+      typeof value === 'string'
+        ? value.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+        : '',
+    )
+    const valid = [
+      ...new Set(
+        requested.filter((path) => isPath(path) && !/[?*{}[\]]/.test(path)),
       ),
-    ).slice(0, 8)
-    if (rawDirectories.length > 0 && directories.length === 0) {
-      yield {
-        type: 'STEP_TEXT',
-        text: 'No valid project-relative directory scope was provided.',
-      } satisfies StepText
+    ]
+    const scope = valid.slice(0, 8)
+    const observations: RetrievalObservation[] = []
+    const scopeReasons = [
+      ...(requested.some((path) => !isPath(path) || /[?*{}[\]]/.test(path))
+        ? ['invalid_directory']
+        : []),
+      ...(valid.length > scope.length ? ['directory_limit'] : []),
+    ]
+    if (scopeReasons.length)
+      observations.push({
+        source: 'scope',
+        status: 'partial',
+        reasons: scopeReasons,
+      })
+    const candidates = new Map<string, PathBasis>()
+    const emit = (status: RetrievalStatus) => {
+      const keywords = [
+        ...new Set(
+          (prompt ?? '').toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [],
+        ),
+      ].slice(0, 64)
+      const ranked = [...candidates]
+        .map(([path, basis]) => ({
+          path,
+          basis,
+          score: keywords.filter((keyword) =>
+            path.toLowerCase().includes(keyword),
+          ).length,
+        }))
+        .sort((a, b) => b.score - a.score)
+      const files = ranked
+        .slice(0, 8)
+        .map(({ path, basis }) => ({
+          path,
+          basis,
+          summary: path.split('/').at(-1)!,
+        }))
+      const omittedCount = candidates.size - files.length
+      const retrieval: RetrievalReceipt = {
+        kind: 'file_retrieval_receipt',
+        version: 1,
+        pathBasis: 'project-relative',
+        status:
+          (omittedCount || scopeReasons.length) &&
+          (status === 'complete' || status === 'empty')
+            ? 'partial'
+            : status,
+        scope,
+        candidateCount: candidates.size,
+        omittedCount,
+        observations,
+      }
+      // The embedding spawn runtime recursively interprets nested `status`
+      // fields. Set the worker-level completion explicitly; a reported index
+      // failure is not a worker crash, and the retrieval status remains separate.
+      return {
+        toolName: 'set_output' as const,
+        input: { status: 'completed', files, retrieval },
+      }
+    }
+    if (raw.length && !scope.length) {
+      yield emit('failed')
       return
     }
-    const scopedPrompt =
-      directories.length > 0
-        ? `${prompt ?? ''}\nOnly return files within: ${directories.join(', ')}`
-        : prompt
-    let indexResult: ToolResultOutput[] | undefined
-    if (typeof prompt === 'string' && prompt.trim().length > 0) {
+
+    const indexPaths = new Set<string>()
+    if (prompt?.trim()) {
       const { toolResult } = yield {
         toolName: 'query_index',
         input: {
-          query: scopedPrompt,
+          query: prompt,
           limit: 24,
-          ...(directories.length > 0 ? { pathPrefixes: directories } : {}),
+          ...(scope.length ? { pathPrefixes: scope } : {}),
         },
       }
-      indexResult = toolResult
-    }
-    const { toolResult: subtreeResult } = yield {
-      toolName: 'read_subtree',
-      input: {
-        paths: directories,
-        maxTokens: 8_000,
-      },
+      const part = toolResult?.find((part) => part.type === 'json')
+      const value = record(part?.type === 'json' ? part.value : undefined)
+      const indexState = record(value?.status)
+      const state = indexState?.state
+      const errorCode = record(value?.error)?.code
+      let status: RetrievalObservation['status'] = 'unavailable'
+      const reasons: string[] = []
+      if (
+        value?.kind === 'query_index_result' &&
+        value.schemaVersion === 1 &&
+        Array.isArray(value.results)
+      ) {
+        if (state === 'failed') status = 'failed'
+        else if (state === 'disabled' || state === 'building')
+          status = 'unavailable'
+        else {
+          status =
+            state === 'stale' || indexState?.stale === true
+              ? 'stale'
+              : state === 'degraded' ||
+                  record(indexState?.coverage)?.truncated === true ||
+                  record(record(indexState?.coverage)?.parser)?.truncated ===
+                    true
+                ? 'partial'
+                : !value.results.length
+                  ? 'empty'
+                  : state === 'ready'
+                    ? 'complete'
+                    : 'unknown'
+          const add = (path: unknown) => {
+            if (
+              !isPath(path) ||
+              (scope.length && !scope.some((dir) => within(path, dir))) ||
+              indexPaths.has(path)
+            )
+              return
+            if (indexPaths.size < 24) indexPaths.add(path)
+            else if (!reasons.includes('index_candidate_limit'))
+              reasons.push('index_candidate_limit')
+          }
+          for (const match of value.results.slice(0, 24)) {
+            const row = record(match)
+            add(row?.path)
+            if (Array.isArray(row?.relatedFiles)) {
+              for (const related of row.relatedFiles.slice(0, 24))
+                add(record(related)?.path)
+              if (
+                row.relatedFiles.length > 24 &&
+                !reasons.includes('index_candidate_limit')
+              )
+                reasons.push('index_candidate_limit')
+            }
+          }
+          if (
+            value.results.length >= 24 &&
+            !reasons.includes('index_candidate_limit')
+          )
+            reasons.push('index_candidate_limit')
+        }
+      } else if (errorCode === 'cancelled') status = 'cancelled'
+      else if (errorCode && errorCode !== 'unsupported') status = 'failed'
+      const snapshotId = record(value?.snapshot)?.snapshotId
+      observations.push({
+        source: 'index',
+        status,
+        ...(typeof snapshotId === 'string'
+          ? { snapshotId: snapshotId.slice(0, 256) }
+          : {}),
+        ...(reasons.length ? { reasons } : {}),
+      })
+      if (status === 'cancelled') {
+        yield emit('cancelled')
+        return
+      }
     }
 
-    const candidatePaths = Array.from(
-      new Set([
-        ...extractFilePathsFromQueryIndex(indexResult),
-        ...extractFilePathsFromSubtree(subtreeResult),
-      ]),
+    const readRows = (result: unknown) => {
+      const part = Array.isArray(result)
+        ? result.find((item) => record(item)?.type === 'json')
+        : undefined
+      const value = record(part)?.value
+      const rows = new Map<string, Record<string, unknown>>()
+      if (Array.isArray(value))
+        for (const item of value) {
+          const row = record(item)
+          if (row && typeof row.path === 'string') rows.set(row.path, row)
+        }
+      return { rows, error: record(record(value)?.error)?.code }
+    }
+    const readInventory = (
+      row: Record<string, unknown> | undefined,
+      root: string,
+      mode: 'stat' | 'paths',
+    ) => {
+      const inventory = record(row?.inventory)
+      return inventory?.kind === 'read_subtree_inventory' &&
+        inventory.version === 1 &&
+        inventory.mode === mode &&
+        inventory.pathBasis === 'project-relative' &&
+        inventory.rootPath === root &&
+        (inventory.provenance === 'live' ||
+          inventory.provenance === 'cached') &&
+        (inventory.status === 'complete' ||
+          inventory.status === 'partial' ||
+          inventory.status === 'stale') &&
+        Array.isArray(inventory.filePaths) &&
+        inventory.filePaths.length <= 5000 &&
+        Array.isArray(inventory.omissions)
+        ? inventory
+        : undefined
+    }
+    if (indexPaths.size) {
+      const { toolResult } = yield {
+        toolName: 'read_subtree',
+        input: { mode: 'stat', paths: [...indexPaths], maxTokens: 4000 },
+      }
+      const { rows, error } = readRows(toolResult)
+      const reasons = new Set<string>()
+      for (const path of indexPaths) {
+        const row = rows.get(path)
+        const inventory = readInventory(row, path, 'stat')
+        if (
+          row?.type === 'file' &&
+          inventory?.provenance === 'live' &&
+          inventory.status === 'complete' &&
+          (inventory.filePaths as unknown[]).length === 1 &&
+          (inventory.filePaths as unknown[])[0] === path &&
+          !(inventory.omissions as unknown[]).length
+        ) {
+          candidates.set(path, 'index_verified')
+        } else {
+          const code = record(row?.error)?.code ?? error
+          reasons.add(
+            typeof code === 'string'
+              ? code
+              : row?.type === 'directory'
+                ? 'not_a_file'
+                : 'unverified_path',
+          )
+        }
+      }
+      observations.push({
+        source: 'verification',
+        status: reasons.has('cancelled')
+          ? 'cancelled'
+          : reasons.size
+            ? 'partial'
+            : 'complete',
+        ...(reasons.size ? { reasons: [...reasons] } : {}),
+      })
+      if (reasons.has('cancelled')) {
+        yield emit('cancelled')
+        return
+      }
+    }
+
+    // A bounded index shortlist is not a full inventory. Avoid rewalking its
+    // covered scopes; scan only when there are no surviving paths in a scope.
+    const walkScopes = (scope.length ? scope : ['.']).filter(
+      (dir) => ![...candidates.keys()].some((path) => within(path, dir)),
     )
-    const scopedPaths =
-      directories.length > 0
-        ? candidatePaths.filter(isWithinDirectory)
-        : candidatePaths
-    const rankedPaths = rankFilePaths(scopedPaths)
-    if (rankedPaths.length > 0) {
-      yield {
-        type: 'STEP_TEXT',
-        text: rankedPaths.join('\n'),
-      } satisfies StepText
-      return
+    const usedIndexShortlist = candidates.size > 0
+    const liveStatuses: RetrievalStatus[] = []
+    if (walkScopes.length) {
+      const { toolResult } = yield {
+        toolName: 'read_subtree',
+        input: { mode: 'paths', paths: walkScopes, maxTokens: 8000 },
+      }
+      const { rows, error } = readRows(toolResult)
+      for (const dir of walkScopes) {
+        const row = rows.get(dir)
+        const inventory = readInventory(row, dir, 'paths')
+        let status: RetrievalStatus
+        let source: 'live' | 'cached' = 'live'
+        const reasons = new Set<string>()
+        if (row?.type === 'directory' && inventory) {
+          source = inventory.provenance === 'cached' ? 'cached' : 'live'
+          for (const reason of (inventory.omissions as unknown[]).slice(0, 8))
+            if (typeof reason === 'string') reasons.add(reason.slice(0, 80))
+          if (
+            Array.isArray(row.errors) &&
+            row.errors.some(
+              (err) => record(record(err)?.error)?.code === 'cancelled',
+            )
+          )
+            reasons.add('cancelled')
+          for (const path of inventory.filePaths as unknown[]) {
+            if (!isPath(path) || path === dir || !within(path, dir))
+              reasons.add('invalid_inventory_path')
+            else if (!candidates.has(path) || candidates.get(path) === 'cached')
+              candidates.set(path, source)
+          }
+          status = reasons.has('cancelled')
+            ? 'cancelled'
+            : source === 'cached' || inventory.status === 'stale'
+              ? 'stale'
+              : reasons.size || inventory.status === 'partial'
+                ? 'partial'
+                : 'complete'
+        } else {
+          const code = record(row?.error)?.code ?? error
+          status =
+            code === 'cancelled'
+              ? 'cancelled'
+              : code === 'unsupported' || (!row?.error && row?.type !== 'file')
+                ? 'unavailable'
+                : 'failed'
+          reasons.add(
+            typeof code === 'string'
+              ? code
+              : row?.type === 'file'
+                ? 'not_a_directory'
+                : 'missing_canonical_inventory',
+          )
+        }
+        liveStatuses.push(status)
+        observations.push({
+          source,
+          scope: dir,
+          status,
+          ...(reasons.size ? { reasons: [...reasons] } : {}),
+        })
+      }
     }
-
-    yield 'STEP'
+    const status = liveStatuses.includes('cancelled')
+      ? 'cancelled'
+      : usedIndexShortlist
+        ? 'partial'
+        : liveStatuses.every((status) => status === 'complete')
+          ? candidates.size
+            ? 'complete'
+            : 'empty'
+          : liveStatuses.every((status) => status === 'stale')
+            ? 'stale'
+            : liveStatuses.every((status) => status === 'unavailable')
+              ? 'unavailable'
+              : liveStatuses.every((status) => status === 'failed')
+                ? 'failed'
+                : 'partial'
+    yield emit(status)
   },
 })
 
@@ -318,5 +382,4 @@ const definition: SecretAgentDefinition = {
   id: 'file-lister',
   ...createFileLister(),
 }
-
 export default definition

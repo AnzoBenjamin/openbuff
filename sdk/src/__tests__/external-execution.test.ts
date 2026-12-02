@@ -17,6 +17,7 @@ import {
   render3dPreview,
   edit3dAsset,
 } from '../tools/3d-assets'
+import { captureBrowserHostPolicy } from '../tools/browser-logs-policy'
 import { createNodeFileSystem } from '../tools/node-filesystem'
 import { hashFileContent } from '../tools/filesystem-authority'
 import { inspect3dAssetParams, render3dPreviewParams, edit3dAssetParams } from '@codebuff/common/tools/params/tool/3d-assets'
@@ -76,7 +77,7 @@ describe('external adapter execution controls (DI)', () => {
         throw new Error('Missing authority must not invoke a custom probe either')
       } })).rejects.toThrow('unavailable')
       const missingFactory = browserLogsParams.outputSchema.parse(await browserLogs({ type: 'snapshot' }, 'missing-resource-factory', {
-        ...authority.context(), executablePath: '/fixture/chrome', sandboxArgs: [],
+        ...authority.context(), executablePath: '/fixture/chrome',
       } as unknown as Parameters<typeof browserLogs>[2]))
       expect(missingFactory[0]).toMatchObject({ type: 'json', value: { success: false, result: { executionRefusal: { reason: 'unavailable' } } } })
       expect(launches).toBe(0)
@@ -117,7 +118,6 @@ describe('external adapter execution controls (DI)', () => {
         ...fixture.context(),
         resources: fixture.resources,
         executablePath: '/fixture/chrome',
-        sandboxArgs: [],
         spawn: () => {
           launches++
           throw new Error('must not launch')
@@ -152,7 +152,6 @@ describe('external adapter execution controls (DI)', () => {
             ...fixture.context(),
             resources: fixture.resources,
             executablePath: '/fixture/chrome',
-            sandboxArgs: [],
             spawn: (_command, _args, options) => {
               launches.push(options ?? {})
               const child = new EventEmitter() as ChildProcess
@@ -184,8 +183,10 @@ describe('external adapter execution controls (DI)', () => {
               })
               Object.assign(child, {
                 pid: 12345,
+                exitCode: null,
                 stdio: [null, null, null, writable, readable],
                 kill: () => {
+                  Object.assign(child, { exitCode: 0 })
                   child.emit('exit', 0)
                   return true
                 },
@@ -225,12 +226,12 @@ describe('external adapter execution controls (DI)', () => {
               name: 'ExecutionAdmissionError',
             })
           },
-        }, { ...fixture.context(), resources: fixture.resources, executablePath: '/refusal/chrome', sandboxArgs: [] }),
+        }, { ...fixture.context(), resources: fixture.resources, executablePath: '/refusal/chrome' }),
       ).rejects.toThrow('refused probe')
     } finally { fixture.close() }
   })
 
-  test('request cancellation stops its wait while a fresh request reuses Chrome', async () => {
+  test('request cancellation closes the owned Chrome and a fresh request restarts it', async () => {
     const fixture = executionFixture()
     const controller = new AbortController()
     let launches = 0
@@ -241,7 +242,9 @@ describe('external adapter execution controls (DI)', () => {
     const base = {
       resources: fixture.resources,
       executablePath: '/fixture/reuse-chrome',
-      sandboxArgs: [],
+      // Only a synthetic Chrome adapter: exercise authenticated resource use,
+      // not renderer-sandbox verification (covered by the browser smoke cases).
+      policy: captureBrowserHostPolicy({ OPENBUFF_BROWSER_SANDBOX: 'degraded' }),
       spawn: () => {
         launches++
         const child = new EventEmitter() as ChildProcess
@@ -249,7 +252,7 @@ describe('external adapter execution controls (DI)', () => {
         const writable = new Writable({
           write(data, _encoding, done) {
             const message = JSON.parse(data.toString().replace(/\0$/, ''))
-            if (message.params?.expression === '__wait_fixture__') {
+            if (String(message.params?.expression).includes('__wait_fixture__')) {
               enteredWait?.()
               done()
               return
@@ -263,17 +266,11 @@ describe('external adapter execution controls (DI)', () => {
                   }
                 : message.method === 'Target.attachToTarget'
                   ? { sessionId: 'attached' }
-                  : message.method === 'Runtime.evaluate'
-                    ? {
-                        result: {
-                          value: {
-                            title: 'fixture',
-                            text: 'fixture',
-                            elements: [],
-                          },
-                        },
-                      }
-                    : {}
+                  : message.method === 'Browser.getBrowserCommandLine'
+                    ? { arguments: ['--no-sandbox'] }
+                    : message.method === 'Runtime.evaluate'
+                      ? { result: { value: { url: 'about:blank', title: 'fixture', text: 'fixture', elements: [] } } }
+                      : {}
             queueMicrotask(() =>
               readable.write(JSON.stringify({ id: message.id, result }) + '\0'),
             )
@@ -296,31 +293,23 @@ describe('external adapter execution controls (DI)', () => {
       },
     }
     const first = { ...fixture.context(controller.signal), ...base }
+    const fresh = { ...fixture.context(), ...base }
     try {
-      expect(
-        JSON.stringify(await browserLogs({ type: 'snapshot' }, 'reuse', first)),
-      ).toContain('fixture')
-      const pending = browserLogs(
-        { type: 'evaluate', script: '__wait_fixture__' },
-        'reuse',
-        first,
-      )
-      await waiting
+      const [snapshot] = await browserLogs({ type: 'snapshot' }, 'reuse', first)
+      expect(snapshot).toMatchObject({ type: 'json', value: { success: true, title: 'fixture' } })
+      const pending = browserLogs({ type: 'wait_for', text: '__wait_fixture__' }, 'reuse', first)
+      await Promise.race([waiting, pending.then(() => { throw new Error('The owned CDP wait was not reached') })])
       controller.abort(new Error('fixture request cancelled'))
-      expect(JSON.stringify(await pending)).toContain(
-        'fixture request cancelled',
-      )
-      const fresh = { ...fixture.context(), ...base }
-      expect(
-        JSON.stringify(await browserLogs({ type: 'snapshot' }, 'reuse', fresh)),
-      ).toContain('fixture')
-      expect(launches).toBe(2) // one bounded probe and one shared session
-      expect(
-        fixture.events.some((event) => event.phase === 'resource-reused'),
-      ).toBe(true)
-      await browserLogs({ type: 'stop' }, 'reuse', fresh)
+      expect((await pending)[0]).toMatchObject({ type: 'json', value: {
+        failure: 'cancelled', error: 'fixture request cancelled', cleanup: { status: 'confirmed' },
+      } })
+      expect((await browserLogs({ type: 'snapshot' }, 'reuse', fresh))[0]).toMatchObject({
+        type: 'json', value: { success: true, title: 'fixture' },
+      })
+      expect(launches).toBe(3) // one bounded probe, the cancelled session, and a replacement
+      expect(fixture.events.some((event) => event.phase === 'resource-reused')).toBe(true)
     } finally {
-      fixture.close()
+      try { await browserLogs({ type: 'stop' }, 'reuse', fresh) } finally { fixture.close() }
     }
   })
 

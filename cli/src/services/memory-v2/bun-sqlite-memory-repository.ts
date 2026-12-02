@@ -23,6 +23,7 @@ import {
   enforceArchiveRetention,
   readOriginalBodyPage,
   searchOriginalArchive,
+  searchScopedOriginalArchive,
   prepareOriginalArchiveSnapshot,
 } from './context-archive-original-store'
 import {
@@ -55,7 +56,10 @@ import {
   repairArchiveFts,
   disableArchiveFtsTriggers,
   archiveSnapshotId,
+  archiveSnapshotKind,
+  ARCHIVE_SNAPSHOT_KINDS,
   type ArchiveManifestRow,
+  type ArchiveSnapshotLoadRequest,
 } from './context-archive-store'
 
 import {
@@ -108,10 +112,22 @@ import type {
   ContextArchiveBody,
   ContextArchiveBodyPageRequest,
   ContextArchiveBodyPageOutcome,
+  ContextArchiveConversationSelector,
   ContextArchiveRetentionPolicy,
   ContextArchiveRetentionReceipt,
 } from '../../../../common/src/types/context-archive'
 import { sanitizeFtsQuery } from '../../../../common/src/util/fts5-query'
+import {
+  CONTEXT_ARCHIVE_MAX_SEARCH_QUERY_CHARS,
+  isContextArchiveSearchScope,
+} from '@codebuff/common/types/context-archive-search'
+import {
+  archivedVisibleMessageText,
+  contextArchiveLocator,
+  conversationArchiveName,
+  isReservedConversationArchiveKey,
+} from '@codebuff/common/util/context-archive-message'
+import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
 import type {
   ContextArchiveSearchMatch,
   ContextArchiveSearchOutcome,
@@ -186,6 +202,10 @@ const CONTEXT_ARCHIVE_PRUNE_CAP = 500
 /** Default/capped snapshot count for loadContextArchiveSnapshots. */
 const CONTEXT_ARCHIVE_LOAD_LIMIT_DEFAULT = 24
 const CONTEXT_ARCHIVE_LOAD_LIMIT_MAX = 1000
+const RECONCILABLE_ARCHIVE_ACTIONS = [
+  ...ARCHIVE_SNAPSHOT_KINDS.compaction.actions,
+  ...ARCHIVE_SNAPSHOT_KINDS.eviction.actions,
+]
 /** Default/capped match count and internal scan cap for searchContextArchive. */
 const CONTEXT_ARCHIVE_SEARCH_LIMIT_DEFAULT = 6
 const CONTEXT_ARCHIVE_SEARCH_LIMIT_MAX = 64
@@ -494,10 +514,8 @@ interface PlaybookRow {
   updated_at: number
 }
 
-interface ContextArchiveMessageRow {
-  snapshot_id?: string
-  run_id: string
-  archived_at: number
+interface ContextArchiveMessageRow extends ArchiveManifestRow {
+  msg_index: number
   tool_call_id: string | null
   tool_name: string | null
   step: number | null
@@ -1457,17 +1475,21 @@ export class BunSQLiteMemoryRepository
             )
           }
           if (accepted.length === snapshots.length && snapshots.length) {
+            // Only this run's regular snapshots represent its complete hot set.
+            // Settled transcript batches are append-only under the normal TTL/quota.
             const identities = accepted
               .filter(
-                (snapshot) => (snapshot.snapshot.runId ?? runId) === runId,
+                ({ snapshot }) =>
+                  (snapshot.runId ?? runId) === runId &&
+                  archiveSnapshotKind(snapshot.action) !== 'transcript',
               )
               .map((snapshot) => archiveSnapshotId(runId, snapshot))
             if (identities.length)
               this.database
                 .query(
-                  `DELETE FROM context_archive_snapshots WHERE run_id=? AND coalesce(pinned,0)=0 AND snapshot_id NOT IN (${identities.map(() => '?').join(',')})`,
+                  `DELETE FROM context_archive_snapshots WHERE run_id=? AND action IN (${RECONCILABLE_ARCHIVE_ACTIONS.map(() => '?').join(',')}) AND coalesce(pinned,0)=0 AND snapshot_id NOT IN (${identities.map(() => '?').join(',')})`,
                 )
-                .run(runId, ...identities)
+                .run(runId, ...RECONCILABLE_ARCHIVE_ACTIONS, ...identities)
           }
           const retention = enforceArchiveRetention(
             this.database,
@@ -1593,7 +1615,7 @@ export class BunSQLiteMemoryRepository
   }
 
   async loadContextArchiveSnapshots(
-    request: { runId?: string; limit?: number } = {},
+    request: ArchiveSnapshotLoadRequest = {},
   ): Promise<{
     snapshots: ContextArchiveSnapshot[]
     status?: 'ok' | 'degraded' | 'unavailable'
@@ -1621,11 +1643,26 @@ export class BunSQLiteMemoryRepository
           ),
         )
         .immediate()
-      const rows = this.database
-        .query(
-          `SELECT * FROM context_archive_snapshots${runId ? ' WHERE run_id=?' : ''} ORDER BY archived_at DESC,run_id,snapshot_id LIMIT ?`,
-        )
-        .all(...(runId ? [runId] : []), limit) as ArchiveManifestRow[]
+      const order = 'ORDER BY archived_at DESC,run_id,snapshot_id'
+      const rows = (request.perKind === true
+        ? (() => {
+            // Select each kind independently before applying the common time
+            // order, so newer transcript batches cannot starve either other kind.
+            const kinds = Object.values(ARCHIVE_SNAPSHOT_KINDS)
+            const selects = kinds.map(({ actions }) =>
+              `SELECT * FROM (SELECT * FROM context_archive_snapshots WHERE action IN (${actions.map(() => '?').join(',')})${runId ? ' AND run_id=?' : ''} ${order} LIMIT ?)`,
+            )
+            return this.database
+              .query(`${selects.join(' UNION ALL ')} ${order}`)
+              .all(...kinds.flatMap(({ actions, limit }) => [
+                ...actions, ...(runId ? [runId] : []), limit,
+              ]))
+          })()
+        : this.database
+            .query(
+              `SELECT * FROM context_archive_snapshots${runId ? ' WHERE run_id=?' : ''} ${order} LIMIT ?`,
+            )
+            .all(...(runId ? [runId] : []), limit)) as ArchiveManifestRow[]
       const snapshots: ContextArchiveSnapshot[] = []
       for (const row of rows) {
         const snapshot = readArchiveSnapshot(this.database, row)
@@ -1654,6 +1691,7 @@ export class BunSQLiteMemoryRepository
   async searchContextArchive(request: {
     query: string
     limit?: number
+    sourceRunIds?: readonly string[]
   }): Promise<ContextArchiveSearchOutcome> {
     const empty: ContextArchiveSearchOutcome = {
       matches: [],
@@ -1663,8 +1701,22 @@ export class BunSQLiteMemoryRepository
     if (this.requireOpen())
       return { ...empty, status: 'unavailable', reasons: ['store-closed'] }
     const query = typeof request?.query === 'string' ? request.query : ''
+    const requestedScope = request?.sourceRunIds
+    if (
+      requestedScope !== undefined &&
+      (!isContextArchiveSearchScope(requestedScope) ||
+        !query.trim() ||
+        query.length > CONTEXT_ARCHIVE_MAX_SEARCH_QUERY_CHARS)
+    )
+      return {
+        ...empty,
+        status: 'unavailable',
+        reasons: ['invalid-search-selector'],
+      }
+    const sources =
+      requestedScope === undefined ? undefined : new Set(requestedScope)
     const terms = sanitizeFtsQuery(query)
-    if (!terms) return empty
+    if (!terms && !sources) return empty
     const limit =
       typeof request.limit === 'number' &&
       Number.isFinite(request.limit) &&
@@ -1682,14 +1734,12 @@ export class BunSQLiteMemoryRepository
           ),
         )
         .immediate()
-      const literalTerms = terms.map((term) =>
+      const literalTerms = (terms ?? []).map((term) =>
         term.slice(1, -1).replaceAll('""', '"'),
       )
-      const originals = searchOriginalArchive(
-        this.database,
-        literalTerms,
-        limit,
-      )
+      const originals = sources
+        ? searchScopedOriginalArchive(this.database, [...sources], query, limit)
+        : searchOriginalArchive(this.database, literalTerms, limit)
       const mergeMatches = (legacy: ContextArchiveSearchMatch[]) => {
         const seen = new Set<string>()
         return [...originals.matches, ...legacy]
@@ -1709,25 +1759,45 @@ export class BunSQLiteMemoryRepository
         ...(invalidLegacy ? ['legacy-migration-incomplete'] : []),
         ...(originals.capped ? ['original-search-scan-cap'] : []),
       ]
+      if (!terms || (sources && originals.matches.length >= limit))
+        return {
+          matches: originals.matches,
+          snapshotsSearched: originals.snapshotIds.length,
+          retention: this.archiveStorageStats(retention),
+          status: reasons.length ? 'degraded' : 'ok',
+          ...(reasons.length ? { reasons } : {}),
+        }
+      const scopeArgs = sources ? [...sources] : []
+      // Apply exact checked lineage before SQL's hit cap, then re-check against
+      // the manifest when publishing. An inherited row need not share its snapshot owner's run ID.
+      const scopeFilter = sources
+        ? ` AND coalesce(CASE WHEN json_valid(s.provenance_json) THEN json_extract(s.provenance_json,'$[' || r.msg_index || '].sourceRunId') END,s.run_id) IN (${scopeArgs.map(() => '?').join(',')})`
+        : ''
       const from = `FROM context_archive_bodies b JOIN context_archive_messages m ON m.content_digest=b.content_digest JOIN context_archive_memberships r ON r.message_id=m.message_id JOIN context_archive_snapshots s ON s.snapshot_id=r.snapshot_id`
       const select =
-        'SELECT s.snapshot_id,s.run_id,s.archived_at,m.tool_name,m.tool_call_id,r.step,b.body'
+        'SELECT s.*,r.msg_index,m.tool_name,m.tool_call_id,r.step,b.body'
+      const roleFilter =
+        "(m.tool_name IS NOT NULL OR json_extract(m.header_json,'$.role') IN ('user','assistant'))"
       if (archiveFtsAvailable(this.database)) {
         try {
           const rows = this.database
             .query(
-              `${select} ${from} JOIN context_archive_fts ON context_archive_fts.rowid=b.rowid WHERE context_archive_fts MATCH ?1 AND m.tool_name IS NOT NULL ORDER BY rank,s.archived_at DESC,r.msg_index DESC LIMIT ?2`,
+              `${select} ${from} JOIN context_archive_fts ON context_archive_fts.rowid=b.rowid WHERE context_archive_fts MATCH ? AND ${roleFilter}${scopeFilter} ORDER BY rank,s.archived_at DESC,r.msg_index DESC LIMIT ?`,
             )
             .all(
               terms.join(' '),
+              ...scopeArgs,
               CONTEXT_ARCHIVE_SEARCH_SCAN_CAP,
             ) as ContextArchiveMessageRow[]
-          const literalTerms = terms.map((term) =>
-            term.slice(1, -1).replaceAll('""', '"'),
-          )
           return {
             matches: mergeMatches(
-              buildArchiveSearchMatches(rows, literalTerms, limit),
+              buildArchiveSearchMatches(
+                this.database,
+                rows,
+                literalTerms,
+                limit,
+                sources,
+              ),
             ),
             snapshotsSearched: new Set([
               ...originals.snapshotIds,
@@ -1742,24 +1812,30 @@ export class BunSQLiteMemoryRepository
         } catch {
           reasons.push('fts-failed')
         }
-      } else reasons.push('fts-unavailable')
-      const loweredTerms = terms.map((term) =>
-        term.slice(1, -1).replaceAll('""', '"'),
-      )
-      const clauses = loweredTerms
+      } else {
+        reasons.push('fts-unavailable')
+      }
+      const clauses = literalTerms
         .map(() => "lower(b.body) LIKE ? ESCAPE '\\'")
         .join(' AND ')
       const rows = this.database
         .query(
-          `${select} ${from} WHERE m.tool_name IS NOT NULL AND ${clauses} ORDER BY s.archived_at DESC,r.msg_index DESC LIMIT ?`,
+          `${select} ${from} WHERE ${roleFilter} AND ${clauses}${scopeFilter} ORDER BY s.archived_at DESC,r.msg_index DESC LIMIT ?`,
         )
         .all(
-          ...loweredTerms.map((term) => `%${escapeLikePattern(term)}%`),
+          ...literalTerms.map((term) => `%${escapeLikePattern(term)}%`),
+          ...scopeArgs,
           CONTEXT_ARCHIVE_SEARCH_SCAN_CAP,
         ) as ContextArchiveMessageRow[]
       return {
         matches: mergeMatches(
-          buildArchiveSearchMatches(rows, loweredTerms, limit),
+          buildArchiveSearchMatches(
+            this.database,
+            rows,
+            literalTerms,
+            limit,
+            sources,
+          ),
         ),
         snapshotsSearched: new Set([
           ...originals.snapshotIds,
@@ -4179,26 +4255,62 @@ function countDistinctArchiveSnapshots(
  * still count toward snapshotsSearched.
  */
 function buildArchiveSearchMatches(
+  database: Database,
   rows: ContextArchiveMessageRow[],
   terms: string[],
   limit: number,
+  sources?: ReadonlySet<string>,
 ): ContextArchiveSearchMatch[] {
   const matches: ContextArchiveSearchMatch[] = []
+  const manifests = new Map<string, ContextArchiveSnapshot | null>()
   for (const row of rows) {
     if (matches.length >= limit) break
-    const lowered = row.body.toLowerCase()
+    let content = row.body
+    let runId = row.run_id
+    let step = row.step ?? 0
+    let toolName = row.tool_name ?? ''
+    let toolCallId = row.tool_call_id ?? ''
+    let conversation: { role: ContextArchiveConversationSelector['role']; message?: ContextArchiveConversationSelector } | undefined
+    if ((sources || row.tool_name === null) && !manifests.has(row.snapshot_id))
+      manifests.set(row.snapshot_id, readArchiveSnapshot(database, row))
+    const snapshot = manifests.get(row.snapshot_id)
+    const provenance = snapshot?.provenance?.[row.msg_index]
+    if (sources) {
+      runId = provenance?.sourceRunId ?? row.run_id
+      if (!snapshot || !sources.has(runId)) continue
+      step = provenance?.step ?? step
+    }
+    if (row.tool_name === null) {
+      const message = snapshot?.messages[row.msg_index]
+      if (!message || (message.role !== 'user' && message.role !== 'assistant') || !Array.isArray(message.content) || message.content.some((part) => !part))
+        continue
+      content = redactSecretValues(archivedVisibleMessageText(message))
+      // FTS indexes JSON; matches in reasoning, tool inputs, or JSON keys are not visible excerpts.
+      if (!terms.every((term) => content.toLowerCase().includes(term))) continue
+      const locator = contextArchiveLocator(message, provenance)
+      runId = locator ? provenance?.sourceRunId ?? runId : runId
+      step = provenance?.step ?? row.msg_index + (snapshot?.stepBase ?? 0)
+      toolName = locator?.name ?? conversationArchiveName(message.role)
+      // Reserved, deliberately not a canonical exact message key.
+      toolCallId = locator?.id ?? `ob-transcript:legacy:${row.snapshot_id}:${row.msg_index}`
+      conversation = { role: message.role, ...(locator?.message ? { message: locator.message } : {}) }
+    } else if (isReservedConversationArchiveKey(toolCallId) || toolName.startsWith('@openbuff/transcript:')) {
+      continue
+    }
+    const lowered = content.toLowerCase()
     const offsets = terms
       .map((term) => lowered.indexOf(term))
       .filter((offset) => offset >= 0)
     const first = offsets.length > 0 ? Math.min(...offsets) : 0
     const start = Math.max(0, first - CONTEXT_ARCHIVE_SNIPPET_CONTEXT)
     matches.push({
-      runId: row.run_id,
+      runId,
       archivedAt: row.archived_at,
-      step: row.step ?? 0,
-      toolName: row.tool_name ?? '',
-      toolCallId: row.tool_call_id ?? '',
-      snippet: row.body.slice(start, start + CONTEXT_ARCHIVE_SNIPPET_CHARS),
+      step,
+      toolName,
+      toolCallId,
+      ...conversation,
+      snippet: content.slice(start, start + CONTEXT_ARCHIVE_SNIPPET_CHARS),
     })
   }
   return matches

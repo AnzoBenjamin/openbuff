@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { handleRecordDecision } from '../record-decision'
+import { recordDecisionParams } from '@codebuff/common/tools/params/tool/record-decision'
 import type { CodebuffToolCall } from '@codebuff/common/tools/list'
 import type { AgentState } from '@codebuff/common/types/session-state'
 
@@ -22,6 +23,87 @@ function buildToolCall(
 }
 
 describe('handleRecordDecision', () => {
+  test('the Base2 citation guard requires digest-bearing reads owned by this actor', async () => {
+    const agentState = buildAgentState()
+    const invoke = () => handleRecordDecision({
+      previousToolCallFinished: Promise.resolve(), agentState,
+      agentTemplate: { programmaticConfig: { requireObservedDecisionCitations: true } },
+      toolCall: buildToolCall({ kind: 'fact', text: 'SQLite is configured.', evidenceSelectors: ['src/storage.ts'] }),
+    })
+    const unseen = await invoke()
+    expect(unseen.output[0].value).toMatchObject({ errorMessage: expect.stringContaining('read every cited path') })
+    expect(agentState.taskMemory).toBeUndefined()
+    agentState.readAuthorizationsByPath = { 'src/storage.ts': true }
+    expect((await invoke()).output[0].value).toHaveProperty('errorMessage')
+    agentState.readAuthorizationHashesByPath = { 'src/storage.ts': 'host-read-digest' }
+    expect((await invoke()).output[0].value).toMatchObject({ session: { status: 'recorded', evidenceStatus: 'unverified_citations' } })
+  })
+  for (const frozen of [false, true]) {
+    test(`publishes only an actor-owned revision when the sibling seed is frozen=${frozen}`, async () => {
+      const parent = buildAgentState()
+      const seedText = 'Use SQLite because session state must survive a restart.'
+      const invoke = (agentState: AgentState, input: Record<string, unknown>) =>
+        handleRecordDecision({
+          previousToolCallFinished: Promise.resolve(),
+          toolCall: buildToolCall({
+            kind: 'decision', evidenceSelectors: ['src/ledger.ts'], ...input,
+          }),
+          agentState,
+          clock: { now: () => 100 },
+        })
+      await invoke(parent, { text: seedText })
+      const seed = parent.taskMemory!
+      const prior = structuredClone(seed)
+      if (frozen) {
+        Object.freeze(seed.evidence[0])
+        Object.freeze(seed.evidence)
+        Object.freeze(seed.decisions)
+        Object.freeze(seed)
+      }
+      const child = (id: string) => ({ ...buildAgentState(), runId: id, taskMemory: seed })
+      const writer = child('writer')
+      const duplicate = child('duplicate')
+      const superseder = child('superseder')
+      const [written, skipped, superseded] = await Promise.all([
+        invoke(writer, { text: 'Keep a ledger because recovery depends on complete history.' }),
+        invoke(duplicate, { text: seedText }),
+        invoke(superseder, { text: seedText, supersedes: [seed.evidence[0].id] }),
+      ])
+      for (const { output } of [written, skipped, superseded]) {
+        expect(recordDecisionParams.outputSchema.safeParse(output).success).toBe(true)
+        expect(output[0].value).not.toHaveProperty('errorMessage')
+        expect(output[0].value).toMatchObject({ durability: { status: 'unavailable' } })
+      }
+      expect(written.output[0].value).toMatchObject({ session: { status: 'recorded', revision: seed.revision + 1 } })
+      expect(skipped.output[0].value).toMatchObject({ session: { status: 'duplicate', revision: seed.revision } })
+      expect(superseded.output[0].value).toMatchObject({ session: { status: 'duplicate', revision: seed.revision + 1 } })
+      expect(parent.taskMemory).toBe(seed)
+      expect(duplicate.taskMemory).toBe(seed)
+      expect(seed).toEqual(prior)
+      expect(writer.taskMemory).not.toBe(seed)
+      expect(writer.taskMemory?.decisions).toHaveLength(2)
+      expect(writer.taskMemory?.evidence[0].stale).toBeUndefined()
+      expect(superseder.taskMemory).not.toBe(seed)
+      expect(superseder.taskMemory?.decisions).toEqual(seed.decisions)
+      expect(superseder.taskMemory?.evidence[0].stale).toBe(true)
+      expect(superseder.taskMemory?.evidence[1].id).not.toBe(writer.taskMemory?.evidence[1].id)
+      expect(writer.taskMemory?.checksum).not.toBe(seed.checksum)
+      expect(superseder.taskMemory?.checksum).not.toBe(seed.checksum)
+    })
+  }
+
+  test('does not accept a glob, drive-relative path, or credential path as a citation', async () => {
+    for (const path of ['src/*.ts', 'C:src/file.ts', './.env.local']) {
+      const agentState = buildAgentState()
+      const { output } = await handleRecordDecision({
+        previousToolCallFinished: Promise.resolve(),
+        toolCall: buildToolCall({ text: 'A reported fact', kind: 'fact', evidenceSelectors: [path] }),
+        agentState,
+      })
+      expect(output[0].value).toHaveProperty('errorMessage')
+      expect(agentState.taskMemory).toBeUndefined()
+    }
+  })
   test('records decision and evidence on happy path', async () => {
     const agentState = buildAgentState()
     const { output } = await handleRecordDecision({

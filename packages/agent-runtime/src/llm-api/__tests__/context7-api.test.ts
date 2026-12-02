@@ -373,6 +373,200 @@ describe('fetchContext7LibraryDocumentation', () => {
   })
 })
 
+describe('Context7 exact documentation selection (C06)', () => {
+  const project = {
+    id: '/vercel/next.js',
+    title: 'Next.js',
+    description: '',
+    branch: 'main',
+    lastUpdateDate: '2026-01-01',
+    state: 'finalized',
+    totalTokens: 100,
+    totalSnippets: 2,
+    totalPages: 1,
+  }
+  const ref = 'v13.5.11'
+  const pinnedId = `${project.id}/${ref}`
+  const pinnedPath = `/api/v1/${pinnedId}`
+  const fork = { ...project, id: '/other/next.js', stars: 10000 }
+
+  async function lookup(
+    fetchMock: (url: URL, init?: RequestInit) => Promise<Response>,
+    qualifiers: { libraryId?: string; ref?: string; signal?: AbortSignal },
+  ) {
+    return fetchContext7LibraryDocumentation({
+      query: project.title,
+      context7ApiKey: CONTEXT7_TEST_KEY,
+      logger: noopLogger,
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+      ...qualifiers,
+    })
+  }
+
+  test('requests a provider-advertised version route for the exact ID, not a higher-ranked fork', async () => {
+    const fetchMock = mock(async (url: URL, _init?: RequestInit) => {
+      if (url.pathname === '/api/v1/search') {
+        return makeResponse({
+          results: [fork, { ...project, versions: ['v15.0.0', ref] }],
+        })
+      }
+      if (url.pathname === pinnedPath) return makeResponse('# Next.js 13')
+      throw new Error(`Unexpected endpoint: ${url}`)
+    })
+
+    expect(await lookup(fetchMock, { libraryId: project.id, ref })).toMatchObject({
+      ok: true,
+      documentation: '# Next.js 13',
+      selection: { libraryId: project.id, ref, resolvedId: pinnedId, resolvedRef: ref },
+    })
+    expect(fetchMock.mock.calls.map(([url]) => url.pathname)).toEqual([
+      '/api/v1/search', pinnedPath,
+    ])
+    for (const [url, init] of fetchMock.mock.calls) {
+      expect(url.origin).toBe('https://context7.com')
+      expect(init?.redirect).toBe('error')
+      expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${CONTEXT7_TEST_KEY}`)
+    }
+  })
+
+  test('uses one targeted discovery retry without weakening the requested pin', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      if (url.pathname === '/api/v1/search') {
+        return makeResponse({
+          results: url.searchParams.get('query') === project.title
+            ? [project]
+            : [{ ...project, id: pinnedId }],
+        })
+      }
+      if (url.pathname === pinnedPath) return makeResponse('old docs')
+      throw new Error(`Unexpected endpoint: ${url}`)
+    })
+    expect(await lookup(fetchMock, { ref })).toMatchObject({
+      ok: true,
+      selection: { ref, resolvedId: pinnedId, resolvedRef: ref },
+    })
+    expect(fetchMock.mock.calls.map(([url]) => [url.pathname, url.searchParams.get('query')])).toEqual([
+      ['/api/v1/search', project.title],
+      ['/api/v1/search', `${project.title} ${ref}`],
+      [pinnedPath, null],
+    ])
+  })
+
+  test('supports an exact project ID alone and an advertised versioned ID alone', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      if (url.pathname === '/api/v1/search') {
+        return makeResponse({ results: [fork, { ...project, versions: [pinnedId] }] })
+      }
+      if (url.pathname === pinnedPath || url.pathname === `/api/v1/${project.id}`) {
+        return makeResponse('docs')
+      }
+      throw new Error(`Unexpected endpoint: ${url}`)
+    })
+    expect(await lookup(fetchMock, { libraryId: project.id })).toMatchObject({
+      ok: true,
+      selection: { libraryId: project.id, resolvedId: project.id },
+    })
+    expect(await lookup(fetchMock, { libraryId: pinnedId })).toMatchObject({
+      ok: true,
+      selection: { libraryId: pinnedId, resolvedId: pinnedId, resolvedRef: ref },
+    })
+  })
+
+  test('does not use the default endpoint even when its branch happens to match', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      expect(url.pathname).toBe('/api/v1/search')
+      return makeResponse({ results: [{ ...project, branch: ref, versions: ['v13.5.110'] }] })
+    })
+    const result = await lookup(fetchMock, { libraryId: project.id, ref })
+    expect(result).toMatchObject({
+      ok: false,
+      status: 'wrong_version',
+      selection: { libraryId: project.id, ref, candidates: [{ id: project.id, branch: ref }] },
+      nextStep: expect.stringContaining('official version-pinned URL'),
+    })
+    expect(result).not.toHaveProperty('documentation')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  test('ref-only requests fail closed on ambiguous exact titles, even if only one has the requested ref', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      expect(url.pathname).toBe('/api/v1/search')
+      return makeResponse({ results: [{ ...project, versions: [ref] }, fork] })
+    })
+    expect(await lookup(fetchMock, { ref })).toMatchObject({
+      ok: false,
+      status: 'unavailable',
+      reason: expect.stringContaining('ambiguous'),
+      selection: { ref, candidates: [{ id: project.id }, { id: fork.id }] },
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  test('does not mistake a fuzzy title for exact provider identity', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      expect(url.pathname).toBe('/api/v1/search')
+      return makeResponse({ results: [{ ...fork, title: 'Next.js Tools', versions: [ref] }] })
+    })
+    expect(await lookup(fetchMock, { ref })).toMatchObject({ ok: false, status: 'unavailable' })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  test.each([
+    { libraryId: 'https://other.example/project' },
+    { libraryId: '/vercel/../search' },
+    { libraryId: '/vercel/next.js%2fv13' },
+    { libraryId: '/vercel/next.js\n' },
+    { ref: 'v13?topic=default' },
+    { ref: '  ' },
+    { ref: 'a'.repeat(129) },
+    { libraryId: pinnedId, ref: 'v15.0.0' },
+  ])('rejects unsafe or conflicting selectors without sending a request: %j', async (qualifiers) => {
+    const fetchMock = mock(async () => makeResponse({ results: [project] }))
+    expect(await lookup(fetchMock, qualifiers)).toMatchObject({ ok: false, status: 'invalid_selector' })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('does not put an unsafe provider-supplied ID on the credentialed docs endpoint', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      expect(url.pathname).toBe('/api/v1/search')
+      return makeResponse({ results: [{ ...project, id: '/vercel/../../search' }] })
+    })
+    expect(await lookup(fetchMock, {})).toMatchObject({ ok: false, status: 'invalid_response' })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  test.each([302, 404, 429])('never falls back to default docs after pinned endpoint HTTP %i', async (httpStatus) => {
+    const fetchMock = mock(async (url: URL) => {
+      if (url.pathname === '/api/v1/search') {
+        return makeResponse({ results: [{ ...project, id: pinnedId }] })
+      }
+      expect(url.pathname).toBe(pinnedPath)
+      return new Response('not pinned', { status: httpStatus, headers: { 'retry-after': '12' } })
+    })
+    expect(await lookup(fetchMock, { libraryId: pinnedId })).toMatchObject({
+      ok: false,
+      status: httpStatus === 429 ? 'rate_limited' : 'unavailable',
+      httpStatus,
+      ...(httpStatus === 429 ? { retryAfterSeconds: 12 } : {}),
+      selection: { libraryId: pinnedId },
+      nextStep: expect.stringContaining('official version-pinned URL'),
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  test('cancellation after discovery stops retry and documentation dispatch', async () => {
+    const controller = new AbortController()
+    const fetchMock = mock(async () => {
+      controller.abort()
+      return makeResponse({ results: [{ ...project, versions: [ref] }] })
+    })
+    expect(await lookup(fetchMock, { ref, signal: controller.signal })).toMatchObject({
+      ok: false, status: 'cancelled', nextStep: 'No action needed.',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('Context7 typed failures and key handling (N04)', () => {
   const lib = {
     id: '/lib',

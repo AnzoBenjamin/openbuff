@@ -4,11 +4,14 @@ import path from 'path'
 
 import micromatch from 'micromatch'
 
-import { mergeFileChangeHooks } from '../provider-config'
+import { fileChangeHookSharedOutputsSchema, mergeFileChangeHooks } from '../provider-config'
 import {
   deriveExecutionContext,
+  ExecutionRefusalError,
   executionLimitSeconds,
+  executionRefusal,
   isExecutionRefusalError,
+  refusalForSignal,
 } from '../services/execution-launch'
 import {
   mapWithConcurrency,
@@ -17,11 +20,18 @@ import {
   withFilesystemSlot,
 } from './concurrency'
 import { parseLanguageDiagnostics } from './language-diagnostics'
-import { runTerminalCommand } from './run-terminal-command'
+import { runTerminalCommand, terminalRefusalKind } from './run-terminal-command'
+import { executionRefusalSchema } from '@codebuff/common/tools/params/execution-refusal'
+import { processCleanupSchema } from '@codebuff/common/tools/params/process-cleanup'
+import {
+  terminalCommandOutputSchema,
+  terminalExecutionStatusSchema,
+  type TerminalExecutionStatus,
+} from '@codebuff/common/tools/params/tool/run-terminal-command'
 
 import type { CodebuffToolOutput } from '@codebuff/common/tools/list'
 import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
-import type { ExecutionAdapterContext, Result } from '@codebuff/common/types/contracts/execution-context'
+import type { ExecutionAdapterContext, Refusal, Result } from '@codebuff/common/types/contracts/execution-context'
 import type {
   DiagnosticCapture,
   DiagnosticDeltaPreflightResult,
@@ -32,10 +42,19 @@ export type FileChangeHook = {
   command: string
   /** Optional glob; the hook runs only when a changed file matches it. */
   filePattern?: string
-  /** Local limit in seconds: omitted selects 300; -1 is explicitly unbounded. */
+  /** Omission adds no local limit; explicit limits and the host deadline still apply. */
   timeoutSeconds?: number
   /** Run the command once per matching changed file instead of project-wide. */
   runPerFile?: boolean
+  /** Literal workspace-relative files or directories that must not be used by overlapping hooks. */
+  sharedOutputs?: readonly string[]
+}
+
+export function captureFileChangeHook(hook: Readonly<FileChangeHook>): Readonly<FileChangeHook> {
+  return Object.freeze({
+    ...hook,
+    ...(Array.isArray(hook.sharedOutputs) ? { sharedOutputs: Object.freeze([...hook.sharedOutputs]) } : {}),
+  })
 }
 
 /** SDK-only view of the root's immutable configuration snapshot. */
@@ -52,6 +71,8 @@ const MAX_MANIFEST_BYTES = 512_000
 const MAX_PROJECT_SCAN_ENTRIES = 2_000
 const MAX_PROJECT_SCAN_DEPTH = 5
 const MAX_PER_FILE_HOOK_FILES = 50
+const MAX_ACTIVE_FILE_CHANGE_HOOKS = 4
+const MAX_PENDING_FILE_CHANGE_HOOKS = 64
 // Concurrent manifest probes, dotnet-walk directory listings, and dotnet-walk
 // entry stats. Same width the module's other async walks use, for the same
 // reason: libuv's default thread pool is four threads and it also serves the
@@ -322,9 +343,11 @@ async function inferFileChangeHooksCached(
   cwd: string,
   fileSystem?: CodebuffFileSystem,
   signal?: AbortSignal,
+  inferenceScope?: string,
 ): Promise<FileChangeHook[]> {
   const root = path.resolve(cwd)
-  const key = hookInferenceCacheKey(root, fileSystem)
+  const baseKey = hookInferenceCacheKey(root, fileSystem)
+  const key = inferenceScope === undefined ? baseKey : JSON.stringify([baseKey, inferenceScope])
   const cached = hookInferenceCache.get(key)
   if (cached) {
     // Overlapping callers share the snapshot already being taken instead of
@@ -1481,6 +1504,190 @@ function toPosixPath(value: string): string {
 }
 
 type RunCommand = typeof runTerminalCommand
+type HookRecord = CodebuffToolOutput<'run_file_change_hooks'>[number]['value'][number]
+
+type HookWork = {
+  outputs: readonly string[]
+  signal?: AbortSignal
+  getRefusal: () => Refusal | undefined
+  run: () => Promise<HookRecord>
+}
+
+type QueuedHook = HookWork & {
+  finish: (result: PromiseSettledResult<HookRecord>) => void
+  cancel: () => void
+}
+
+// One pool per SDK process. Separate calls checking the same worktree must
+// not bypass each other's reservations or multiply the execution cap.
+const pendingHooks: QueuedHook[] = []
+const activeHooks = new Set<QueuedHook>()
+
+function hookOutputsOverlap(left: readonly string[], right: readonly string[]): boolean {
+  const prefix = (key: string) => key.endsWith(path.sep) ? key : key + path.sep
+  return left.some(a => right.some(b => a === b || a.startsWith(prefix(b)) || b.startsWith(prefix(a))))
+}
+
+function hookOutputIsBlocked(hook: HookWork, blockers: Iterable<HookWork>): boolean {
+  for (const other of blockers) {
+    if (hookOutputsOverlap(hook.outputs, other.outputs)) return true
+  }
+  return false
+}
+
+function dispatchQueuedHooks(): void {
+  const earlierBlocked: QueuedHook[] = []
+  for (let i = 0; i < pendingHooks.length && activeHooks.size < MAX_ACTIVE_FILE_CHANGE_HOOKS;) {
+    const hook = pendingHooks[i]!
+    if (hookOutputIsBlocked(hook, activeHooks) || hookOutputIsBlocked(hook, earlierBlocked)) {
+      // Even a waiting hook reserves FIFO order for its outputs, but it
+      // must not consume capacity or block an unrelated hook behind it.
+      earlierBlocked.push(hook)
+      i++
+      continue
+    }
+    pendingHooks.splice(i, 1)
+    hook.signal?.removeEventListener('abort', hook.cancel)
+    activeHooks.add(hook)
+    void Promise.resolve().then(hook.run).then(
+      value => finish({ status: 'fulfilled', value }),
+      reason => finish({ status: 'rejected', reason }),
+    )
+    function finish(result: PromiseSettledResult<HookRecord>): void {
+      // A cancelled or failing runner still holds its slot until it settles.
+      activeHooks.delete(hook)
+      hook.finish(result)
+      dispatchQueuedHooks()
+    }
+  }
+}
+
+function enqueueHook(input: HookWork): Promise<PromiseSettledResult<HookRecord>> {
+  return new Promise(resolve => {
+    const entry: QueuedHook = { ...input, finish: resolve, cancel: () => {
+      const index = pendingHooks.indexOf(entry)
+      if (index === -1) return
+      pendingHooks.splice(index, 1)
+      input.signal?.removeEventListener('abort', entry.cancel)
+      resolve({ status: 'rejected', reason: new ExecutionRefusalError(input.getRefusal() ??
+        executionRefusal('cancelled', 'Queued hook was cancelled')) })
+      dispatchQueuedHooks()
+    } }
+    const refusal = input.getRefusal()
+    if (refusal) {
+      resolve({ status: 'rejected', reason: new ExecutionRefusalError(refusal) })
+      return
+    }
+    if (pendingHooks.length >= MAX_PENDING_FILE_CHANGE_HOOKS && (
+      activeHooks.size >= MAX_ACTIVE_FILE_CHANGE_HOOKS ||
+      hookOutputIsBlocked(entry, activeHooks) || hookOutputIsBlocked(entry, pendingHooks)
+    )) {
+      resolve({ status: 'rejected', reason: new ExecutionRefusalError(
+        executionRefusal('unavailable', 'The file-change hook queue is full.'),
+      ) })
+      return
+    }
+    pendingHooks.push(entry)
+    input.signal?.addEventListener('abort', entry.cancel, { once: true })
+    dispatchQueuedHooks()
+  })
+}
+
+function normalizeSharedOutputs(cwd: string, outputs: readonly string[]): string[] {
+  const foldCase = process.platform === 'win32' || process.platform === 'darwin'
+  return [...new Set(outputs.map(output => {
+    const absolute = path.resolve(cwd, output.replaceAll('\\', '/'))
+    return foldCase ? absolute.toLowerCase() : absolute
+  }))]
+}
+
+/** Shared by the raw terminal projection and targeted validation, before schema stripping. */
+export function hasHookExitEvidence(value: Record<string, unknown>, cwd: string): value is Record<string, unknown> & { exitCode: number } {
+  const code = value.exitCode
+  if (typeof code !== 'number' || !Number.isSafeInteger(code) || code < 0) return false
+  if (value.startingCwd !== undefined && (typeof value.startingCwd !== 'string' ||
+    !path.isAbsolute(value.startingCwd) || path.relative(cwd, value.startingCwd) !== '')) return false
+  if (['errorMessage', 'executionRefusal', 'executionSignal', 'backgroundProcessStatus', 'processId',
+    'jobId', 'logError', 'validationStatus', 'diagnosticStatus'].some(key => value[key] !== undefined) ||
+    ['timedOut', 'spawnFailed', 'permissionDenied', 'safetyPreflightFailed'].some(key => value[key] !== undefined && value[key] !== false) ||
+    (value.status !== undefined && value.status !== (code === 0 ? 'passed' : 'failed')) ||
+    (value.success !== undefined && value.success !== (code === 0)) ||
+    (value.executionWaitStatusSource !== undefined && !['direct-target', 'native-target-wait', 'bwrap-target-exit'].some(source => source === value.executionWaitStatusSource)) ||
+    (value.logPersisted !== undefined && value.logPersisted !== true) ||
+    (value.logComplete !== undefined && value.logComplete !== true)) return false
+  if (value.logPersisted === true && (value.logComplete !== true ||
+    typeof value.fullLogPath !== 'string' || !value.fullLogPath || typeof value.logBytes !== 'number' ||
+    !Number.isSafeInteger(value.logBytes) || value.logBytes <= 0)) return false
+  if (value.processCleanup !== undefined) {
+    const cleanup = processCleanupSchema.safeParse(value.processCleanup)
+    if (!cleanup.success || cleanup.data.status !== 'complete' || cleanup.data.trigger !== 'normal-leader-exit' ||
+      !cleanup.data.satisfiesSelectedTier || !cleanup.data.output.complete) return false
+  }
+  return true
+}
+
+function hookExecutionStatus(value: Record<string, unknown>, cwd: string): TerminalExecutionStatus {
+  const refusal = executionRefusalSchema.safeParse(value.executionRefusal)
+  const cleanup = value.processCleanup as { status?: unknown; satisfiesSelectedTier?: unknown; trigger?: unknown; output?: { complete?: unknown } } | null | undefined
+  const legacyKind = cleanup != null && (cleanup.status !== 'complete' || cleanup.satisfiesSelectedTier === false)
+    ? 'cleanup-uncertain'
+    : value.timedOut === true ? 'timed-out'
+    : refusal.success && refusal.data.reason === 'cancelled' ? 'cancelled'
+    : value.spawnFailed === true ? 'failed-to-start'
+    : value.permissionDenied === true || value.safetyPreflightFailed === true ? 'refused'
+    : refusal.success ? terminalRefusalKind(refusal.data.reason)
+    : cleanup?.trigger === 'output-limit' ? 'output-limit'
+    : value.logPersisted === false || value.logError !== undefined ? 'log-failed'
+    : cleanup?.output?.complete === false || value.logComplete === false ? 'missing'
+    : value.executionSignal !== undefined ? 'signalled'
+    : value.backgroundProcessStatus === 'running' && typeof value.jobId === 'string' ? 'background-started'
+    : 'legacy-unclassified'
+  // Do not infer exits or failure categories from free-form stdout/stderr.
+  const exitCode = legacyKind === 'legacy-unclassified' && hasHookExitEvidence(value, cwd) ? value.exitCode : undefined
+  if (value.executionStatus !== undefined) {
+    const status = terminalExecutionStatusSchema.safeParse(value.executionStatus)
+    if (!status.success || (status.data.kind === 'exited' && status.data.exitCode !== exitCode)) {
+      return { version: 1, kind: 'malformed' }
+    }
+    return status.data
+  }
+  return exitCode !== undefined
+    ? { version: 1, kind: 'exited', exitCode, source: 'legacy-exit-code' }
+    : { version: 1, kind: legacyKind }
+}
+
+function projectHookTerminalResult(
+  out: unknown,
+  command: string,
+  hookName: string,
+  cwd: string,
+): HookRecord {
+  const parts = Array.isArray(out) ? out : []
+  const part = parts[0]
+  if (!part || part.type !== 'json' || !part.value || typeof part.value !== 'object' ||
+      Array.isArray(part.value) || parts.length !== 1) {
+    return { command, hookName, errorMessage: `Hook "${hookName}" produced no valid terminal receipt.`,
+      executionStatus: { version: 1, kind: part ? 'malformed' : 'missing' } }
+  }
+  const value = part.value as Record<string, unknown>
+  const executionStatus: TerminalExecutionStatus = value.command === undefined || value.command === command
+    ? hookExecutionStatus(value, cwd) : { version: 1, kind: 'malformed' }
+  const receipt = terminalCommandOutputSchema.safeParse({
+    ...value, command, executionStatus,
+    ...(executionStatus.kind !== 'exited' && typeof value.errorMessage !== 'string'
+      ? { errorMessage: `Hook "${hookName}" has no confirmed exit (${executionStatus.kind}).` }
+      : {}),
+  })
+  if (!receipt.success) return {
+    command, hookName, errorMessage: `Hook "${hookName}" produced a malformed terminal receipt.`,
+    executionStatus: { version: 1, kind: 'malformed' },
+  }
+  const stdout = typeof value.stdout === 'string' ? value.stdout : ''
+  const stderr = typeof value.stderr === 'string' ? value.stderr : ''
+  const diagnostics = parseLanguageDiagnostics({ command, cwd, stdout, stderr })
+  return { ...receipt.data, stdout: truncateOutput(stdout), stderr: truncateOutput(stderr), hookName,
+    ...(diagnostics.length > 0 && { diagnostics }) }
+}
 
 /**
  * Opt-in diagnostic-delta preflight flag. Unset/empty/'0'/'false'/'no'/'off'
@@ -1558,6 +1765,11 @@ export async function runFileChangeHooks(params: {
   capturedConfiguration?: CapturedHookConfiguration
   /** Captured host flag; child environment cannot select diagnostic policy. */
   diagnosticPreflightEnabled?: boolean
+  /** Targeted validation's captured checkout, checked again at the execution boundary. */
+  assertCheckout?: () => Promise<void>
+  sharedOutputRoot?: string
+  /** Keep targeted inference from reusing a different checkout/snapshot's manifest cache. */
+  inferenceScope?: string
   terminalShell?: Parameters<typeof runTerminalCommand>[0]['terminalShell']
   getTerminalLaunchMetadata?: Parameters<typeof runTerminalCommand>[0]['getTerminalLaunchMetadata']
 }): Promise<CodebuffToolOutput<'run_file_change_hooks'>> {
@@ -1578,8 +1790,8 @@ export async function runFileChangeHooks(params: {
   // Copy the hook view before the first await. Root retains the frozen source
   // snapshot; no later ambient load or mutation can change this invocation.
   const captured = params.capturedConfiguration
-  const configuredHooks = captured?.fileChangeHooks.map((hook) => ({ ...hook }))
-  const explicitHooks = params.hooks?.map((hook) => ({ ...hook }))
+  const configuredHooks = captured?.fileChangeHooks.map(captureFileChangeHook)
+  const explicitHooks = params.hooks?.map(captureFileChangeHook)
   if (explicitHooks === undefined && captured === undefined) {
     return [{
       type: 'json',
@@ -1623,17 +1835,12 @@ export async function runFileChangeHooks(params: {
       // The captured host opt-in permits validation commands selected from
       // manifests, including project scripts. Terminal admission still applies.
       if (captured!.autoFileChangeHooks !== true) return configuredHooks!
+      await params.assertCheckout?.()
       // Inference threads the caller's signal: hook inference is driven by an
       // agent run that can be aborted, and a cancelled run must stop issuing
       // snapshot filesystem probes instead of holding the shared pool's slots.
       return mergeFileChangeHooks(
-        params.fileSystem
-          ? await inferFileChangeHooksFromFileSystem(
-              cwd,
-              params.fileSystem,
-              inferenceSignal,
-            )
-          : await inferFileChangeHooksAsync(cwd, inferenceSignal),
+        await inferFileChangeHooksCached(cwd, params.fileSystem, inferenceSignal, params.inferenceScope),
         configuredHooks!,
       )
     })())
@@ -1671,95 +1878,107 @@ export async function runFileChangeHooks(params: {
   }
 
   const run = params.runCommand ?? runTerminalCommand
+  let sharedOutputRoot = params.sharedOutputRoot
 
-  // Run matching hooks concurrently. `Promise.allSettled` guarantees every
-  // hook runs regardless of others' rejections; results are mapped back into
-  // `matching` order so callers see deterministic ordering.
-  const settled = await Promise.allSettled(
-    matching.map((hook, index) => {
-      const hookName = hook.name ?? hook.command
-      const configured = configuredContexts.has(hook)
-      const context = configuredContexts.get(hook) ?? deriveExecutionContext(
-        inferredContext?.ok ? inferredContext.value : params.executionContext,
-        `inferred-hook:${index}`,
-        { kind: 'unbounded' },
-      )
-      if (!context.ok) return Promise.resolve({ hookName, errorMessage: context.cause, executionRefusal: context })
-      const hookCommand = buildHookCommand(hook, files, cwd)
-      if ('errorMessage' in hookCommand) {
-        return Promise.resolve({
-          errorMessage: `Hook "${hookName}" was not run: ${hookCommand.errorMessage}`,
-          hookName,
+  // Finish preparing the entire batch before registering any queued work.
+  // Effects start under their captured contexts, and receipts stay ordered.
+  const prepared = matching.map((hook, index): PromiseSettledResult<HookRecord> | HookWork => {
+    const hookName = hook.name ?? hook.command
+    const configured = configuredContexts.has(hook)
+    const context = configuredContexts.get(hook) ?? deriveExecutionContext(
+      inferredContext?.ok ? inferredContext.value : params.executionContext,
+      `inferred-hook:${index}`,
+      { kind: 'unbounded' },
+    )
+    if (!context.ok) return { status: 'rejected', reason: new ExecutionRefusalError(context) }
+    const hookCommand = buildHookCommand(hook, files, cwd)
+    if ('errorMessage' in hookCommand) return {
+      status: 'fulfilled', value: {
+        command: hook.command, hookName,
+        errorMessage: `Hook "${hookName}" was not run: ${hookCommand.errorMessage}`,
+        executionStatus: { version: 1, kind: 'refused' },
+      },
+    }
+    const sharedOutputs = fileChangeHookSharedOutputsSchema.safeParse(hook.sharedOutputs === undefined ? [] : hook.sharedOutputs)
+    if (!sharedOutputs.success) return {
+      status: 'rejected', reason: new ExecutionRefusalError(executionRefusal('invalid-context', 'Invalid shared output declaration.')),
+    }
+    if (sharedOutputs.data.length > 0 && sharedOutputRoot === undefined) {
+      // One root lookup only for matching, valid declarations. Targeted
+      // validation already captured it. Path aliases of the same checkout
+      // must not split reservations between targeted and ordinary hook calls.
+      try { sharedOutputRoot = fs.realpathSync.native(cwd) }
+      catch { sharedOutputRoot = path.resolve(cwd) }
+    }
+    const hookSignal = context.value.signal
+    const queueSignal = signal && hookSignal && signal !== hookSignal ? AbortSignal.any([signal, hookSignal])
+      : signal ?? hookSignal
+    const getRefusal = () => hookSignal?.aborted && hookSignal.reason === queueSignal?.reason ? refusalForSignal(hookSignal)
+      : signal?.aborted ? refusalForSignal(signal) : undefined
+    return {
+      outputs: normalizeSharedOutputs(sharedOutputRoot ?? cwd, sharedOutputs.data),
+      signal: queueSignal,
+      getRefusal,
+      run: async () => {
+        // A granted slot may be cancelled before the runner starts, or while
+        // it rechecks the captured checkout. Neither can renew the deadline.
+        const assertActive = () => {
+          const refusal = getRefusal()
+          if (refusal) throw new ExecutionRefusalError(refusal)
+        }
+        assertActive()
+        if (params.assertCheckout) {
+          await params.assertCheckout()
+          assertActive()
+        }
+        const out = await run({
+          command: hookCommand.command,
+          process_type: 'SYNC',
+          cwd,
+          projectRoot: cwd,
+          timeout_seconds: hook.timeoutSeconds ?? HOOK_DEFAULT_TIMEOUT_SECONDS,
+          env,
+          // The terminal adapter joins its own host signal and caller signal
+          // separately; injected runners need the composed hook-local signal.
+          signal: run === runTerminalCommand ? params.signal : queueSignal,
+          executionContext: context.value,
+          executionFamily: 'configured-hook',
+          executionBranchId: `hook.${configured ? 'configured' : 'inferred-opt-in'}.${hook.runPerFile ? 'per-file' : 'project'}`,
+          terminalShell: params.terminalShell,
+          getTerminalLaunchMetadata: params.getTerminalLaunchMetadata,
         })
-      }
-      return run({
-        command: hookCommand.command,
-        process_type: 'SYNC',
-        cwd,
-        projectRoot: cwd,
-        timeout_seconds: hook.timeoutSeconds ?? HOOK_DEFAULT_TIMEOUT_SECONDS,
-        env,
-        signal: params.signal ?? context.value.signal,
-        executionContext: context.value,
-        executionFamily: 'configured-hook',
-        executionBranchId: `hook.${configured ? 'configured' : 'inferred-opt-in'}.${hook.runPerFile ? 'per-file' : 'project'}`,
-        terminalShell: params.terminalShell,
-        getTerminalLaunchMetadata: params.getTerminalLaunchMetadata,
-      })
-        .then((out) => {
-          const first = Array.isArray(out) ? out[0] : undefined
-          if (
-            first &&
-            first.type === 'json' &&
-            first.value &&
-            typeof first.value === 'object'
-          ) {
-            const value = first.value as Record<string, unknown>
-            const stdout = typeof value.stdout === 'string' ? value.stdout : ''
-            const stderr = typeof value.stderr === 'string' ? value.stderr : ''
-            const diagnostics = parseLanguageDiagnostics({
-              command: hookCommand.command,
-              cwd,
-              stdout,
-              stderr,
-            })
-            return {
-              ...value,
-              stdout: truncateOutput(stdout),
-              stderr: truncateOutput(stderr),
-              hookName,
-              ...(diagnostics.length > 0 && { diagnostics }),
-            }
-          }
-          return { errorMessage: `Hook "${hookName}" produced no output.` }
-        })
-        .catch((err: unknown) => ({
-          errorMessage: `Hook "${hookName}" failed to run: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-          ...(isExecutionRefusalError(err) ? { executionRefusal: err.refusal } : {}),
-        }))
-    }),
-  )
+        const result = projectHookTerminalResult(out, hookCommand.command, hookName, cwd)
+        const stopped = getRefusal()
+        // A runner returning a stale success after its deadline has settled
+        // but did not validate within that deadline. Preserve typed cleanup.
+        if (stopped && !('executionRefusal' in result && result.executionRefusal)) throw new ExecutionRefusalError(stopped)
+        return result
+      },
+    }
+  })
+  const scheduled = prepared.map(hook => 'status' in hook ? hook : enqueueHook(hook))
+  const settled = await Promise.all(scheduled)
 
-  // Cancellation is NOT a hook failure. Every hook runs with `params.signal`,
-  // so a cancelled run rejects them all, and mapping those rejections into
-  // ordinary `errorMessage` entries would report an abort as a set of failing
-  // hooks — the caller could not tell the two apart. The signal's own reason is
-  // rethrown instead, matching the contract `mapWithConcurrency` states and
-  // honours; the per-hook `errorMessage` mapping below stays for the genuine
-  // failures that happen whether or not the run was cancelled.
+  // The queue dropped unstarted work and joined every started runner. Keep
+  // run cancellation distinct from an individual hook's failure or timeout.
   throwIfAborted(signal)
 
-  const results: Array<Record<string, unknown>> = settled.map((s) =>
-    s.status === 'fulfilled'
-      ? (s.value as Record<string, unknown>)
-      : {
-          errorMessage: `Hook failed to run: ${
-            s.reason instanceof Error ? s.reason.message : String(s.reason)
-          }`,
-        },
-  )
+  const results = settled.map((s, i): HookRecord => {
+    if (s.status === 'fulfilled') return s.value
+    const command = matching[i].command
+    const hookName = matching[i].name ?? command
+    const refusal = isExecutionRefusalError(s.reason) ? s.reason.refusal : undefined
+    return {
+      command, hookName,
+      errorMessage: `Hook "${hookName}" failed to run: ${
+        refusal?.cause ?? (s.reason instanceof Error ? s.reason.message : String(s.reason))
+      }`,
+      executionStatus: { version: 1, kind: refusal ? terminalRefusalKind(refusal.reason) : 'missing' },
+      ...(refusal ? { executionRefusal: refusal } : {}),
+      ...(refusal?.reason === 'deadline-exhausted' ? { timedOut: true } : {}),
+      ...(refusal?.reason === 'denied' ? { permissionDenied: true } : {}),
+    }
+  })
 
   // Opt-in diagnostic-delta preflight. When the flag is unset/empty this block
   // is skipped entirely, and when no injector is supplied it is also a no-op,
@@ -1773,15 +1992,20 @@ export async function runFileChangeHooks(params: {
   // hook gate, not an independent check. A repository with no matching hooks
   // (or none configured) gets NO preflight result — no
   // diagnostic_delta_passed/rejected entry — even when the flag is on.
-  if (params.diagnosticPreflightEnabled === true && params.diagnosticDelta) {
+  // A selected but refused/malformed check is not permission to run a
+  // different process-backed diagnostic adapter. Keep no-check paths inert.
+  if (params.diagnosticPreflightEnabled === true && params.diagnosticDelta &&
+    results.some(row => 'executionStatus' in row && row.executionStatus?.kind === 'exited')) {
     let preflight: DiagnosticDeltaPreflightResult | undefined
     try {
+      if (params.assertCheckout) await params.assertCheckout()
+      throwIfAborted(signal)
       // Keep missing/unsupported languages visible in the capture coverage.
       preflight = await params.diagnosticDelta({
         files,
         cwd,
         env,
-        signal: params.signal ?? hostSignal,
+        signal,
         executionContext: params.executionContext,
       })
     } catch (error) {
@@ -1830,9 +2054,7 @@ export async function runFileChangeHooks(params: {
   }
 
   throwIfAborted(signal)
-  return [
-    { type: 'json', value: results },
-  ] as CodebuffToolOutput<'run_file_change_hooks'>
+  return [{ type: 'json', value: results }]
 }
 
 function buildHookCommand(

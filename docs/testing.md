@@ -42,8 +42,8 @@ CLI hook testing note: React 19 + Bun + RTL `renderHook()` is unreliable; prefer
   ```
 
 - **Pinned Bun and OpenTUI runtime.** Development and CI use Bun 1.4.4
-  with OpenTUI 0.8.3. The runtime pin lives in `.bun-version`, workspace
-  manifests and CI setup steps. OpenTUI 0.8.3 requires Bun >= 1.3.14;
+  with OpenTUI 0.9.9. The runtime pin lives in `.bun-version`, workspace
+  manifests and CI setup steps. OpenTUI 0.9.9 requires Bun >= 1.3.14;
   the old Bun 1.3.5 renderer-test workaround is no longer compatible.
   Keep the native asset preload and test isolation when running individual
   renderer suites:
@@ -206,10 +206,56 @@ Without the explicit opt-in/platform cell, the test is skipped; that is not OS
 execution credit. This fixture proves selected local behavior, not release
 provenance, cross-platform support or formal roadmap acceptance.
 
+## Offline shipped lifecycle
+
+On Linux with Bun, `ip` and working Bubblewrap namespaces, regenerate the
+bundled agents and run the scripted Base2 chain with no non-loopback egress:
+
+```sh
+bun --no-env-file --no-install run ./cli/scripts/prebuild-agents.ts
+bash scripts/run-offline-base2.sh
+```
+
+The fixture checks scoped edits and named Bun cases, independent review of
+exact file bytes, and an approved Execute Plan checkpoint on the same run.
+The Execute Plan control crosses a real semantic-compaction boundary and
+recalls the exact archived result after restart. The concurrent control holds
+two editor replies, cancels one owner, and proves the other still validates
+and finishes without carrying the cancelled run's effects.
+The SDK verifier adds the extracted ESM lane with `--require-packed-lifecycle`.
+The CLI release lane instead accepts an exact built Linux x64 tarball:
+
+```sh
+bun --no-env-file --no-install test/fixtures/body/cli-release-candidate.ts \
+  /path/to/openbuff-linux-x64.tar.gz <built-version>
+```
+
+The CLI fixture requires matching help/version/code-map assets, a validated
+scoped edit, and failures for missing hooks or an unroutable editor. It uses
+no workspace profile or installed CLI and does not publish. The SDK release
+also checks a clean, newly installed consumer on pinned Node. To verify a
+retained candidate from a prepared cache (read-only):
+
+```sh
+bun --no-env-file --no-install sdk/scripts/verify-installed.ts \
+  --candidate-dir <absolute-owned-candidate-dir> --sha256 <verified-sha256> \
+  --require-pinned-node --npm-cache <absolute-cache-dir>
+```
+
+Use `--fetch-locked-cache` instead of `--npm-cache` for explicit setup from
+the official registry's integrity-pinned tarballs. Both lanes run
+`npm ci --offline --ignore-scripts` in a private consumer with workspace links
+and ancestor search paths excluded. A build-only or workspace-linked pass
+cannot substitute for the installed receipt. The verifiers refuse if a
+required artifact, lock, runtime or sandbox is unavailable.
+
 ## Workspace orchestration acceptance
 
 Run the owned Linux tmux/Unix socket fixtures after building the SDK. The
-fixtures use private temporary profiles and loopback-only providers:
+fixtures use private temporary profiles and loopback-only providers. Exercise
+chat-first startup, draft-preserving session navigation, linked read-only
+recovery, two named workers and live tool progress, exact approval return,
+and separate Worktree and process cleanup. Navigation must not send a prompt:
 
 ```bash
 (cd sdk && bun run build)

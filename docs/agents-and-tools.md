@@ -10,6 +10,7 @@ Agents in Openbuff can be either prompt-based or programmatic (utilizing `handle
 - Project-local or custom agents live in the `.agents/` folder of your project.
 - Programmatic agent generator functions are trusted executable agent code, not a general-purpose OS sandbox. Calls yielded by `handleSteps` are restricted to declared `toolNames`, declared hidden `programmaticToolNames`, and a small runtime context-management allowlist; templates also define which subagents can be spawned. Native process enforcement is a separate, explicitly selected execution boundary.
 - `spawnableAgentToolMode` controls the provider-facing spawn surface. The compatibility default, `direct`, creates one native tool schema per spawnable agent. `generic` keeps the same spawn permissions and compact capability catalog but routes calls through the single `spawn_agents` tool, substantially reducing baseline context. The shipped base orchestrators use `generic`.
+- MCP server attachment alone adds no callable tools. List model-callable selectors in `toolNames` (for example, the `search` tool on the `docs` server) and hidden generator selectors in `programmaticToolNames`. To opt into the old all-tools surface, explicitly list server names in `mcpAllTools`; `[]` is no all-tools grant. An existing grant does not follow a replacement destination or origin. PLAN does not dispatch MCP tools.
 - Local agent precedence is project `.agents` → parent `.agents` → home `~/.agents`. The loader preserves the winning source path for UI links, supports `.ts`, `.tsx`, `.js`, `.mjs`, and `.cjs`, plus top-level declarative `.md` agents, and reports per-agent validation diagnostics instead of failing the entire registry.
 
 ### Declarative Markdown agents
@@ -90,6 +91,16 @@ proposal. Canonical retirement must preserve history through the operator's
 lifecycle machinery; generated map edges require deterministic producer
 validation/rebuild, not a model-authored rewrite. No automatic recurring sweep
 or unconditional post-turn run is installed.
+
+For supported local targets, `/memory operator` lets the operator select the
+exact target, stage a proposal, preview its bytes and apply with a fresh,
+single-use approval. This covers canonical corrections and retirement, root
+`knowledge.md`, and its deterministic `knowledge-outline-v1` footer. Manager
+outputs are still suggestions. A restarted host can check the native receipt
+against live bytes without replaying an approval; independent postimage
+review requires a separately enrolled Ed25519 reviewer key. Other map/index
+producers are unsupported, and neither a hash nor a signature clears the
+ordinary code-review gate.
 
 `programmaticConfig.strictProjectReads: true` opts these templates into an
 admission-captured, authenticated project-only read boundary, inherited
@@ -201,6 +212,17 @@ The root orchestrator has a versioned, local control-plane surface for work that
 - `write_audit_findings` returns a snapshot-bound `structuralReceipt` when the shard supplies the exact snapshot and explicit domain coverage, and `inspect_feature_completeness` returns a `coverageReceipt`; pass those receipts directly to `evaluate_audit_coverage` instead of reconstructing them from prose or count summaries. Feature receipts remain heuristic until their cited files are verified with exact reads.
 - `evaluate_audit_coverage` blocks a complete audit while structural receipts, verified feature evidence, or explicit out-of-scope decisions are missing. It accepts legacy camelCase receipt fields and the old `api-abi` domain as compatibility inputs, normalizing them to the canonical contract.
 
+Audit source attestation requires Linux `/proc/self/fd` and a stable,
+host-selected workspace root and ancestry. It traverses held directory
+descriptors and checks the opened file identity and change metadata. The
+snapshot includes symlink names and link text, but feature evidence excludes
+symlinks entirely. Regular-file content up to 256,000 bytes is classified from
+the same read used for its hash. Larger files can contribute path matches;
+their full file contents still participate in snapshot freshness. Separate calls
+re-attest membership and bytes; the scope cache grants no freshness. This is not
+an atomic multi-file snapshot or an OS sandbox; it does not infer the external
+provenance of hard links or mount points.
+
 Cross-subsystem requests automatically invoke the structural inventory before the first model step. The legacy structural-map script is only a human-readable renderer over this inventory; normal CLI correctness does not depend on running it or writing into `.agents/`.
 
 Specialists receive only the read intelligence their role requires. For example, dependency and performance review can inspect environment/build targets, while integration and release review can also inspect affected tests. Specialists cannot edit files, approve their own work, or run the validation gate. The orchestrator owns task state, mutation delegation, validation, review reconciliation, approvals, and final user-visible evidence.
@@ -227,6 +249,13 @@ original bounded stdout/stderr remains available for recovery.
 - Configured file-change hooks and terminal commands default to no local time cap. Explicit `timeoutSeconds`/`timeout_seconds`, captured `terminalTimeoutPolicy` defaults/caps and finite parent/run deadlines still apply. Manual `/bash` has no hidden ten-minute cutoff. Host/config timeout policies are validated and captured before setup, apply at admission and execution, and cannot be replaced by tool input or untrusted include replay. The remaining safeguards include user cancellation, cost/token budgets, spawn-depth limits, and context compaction; observational poll bounds (`check_job`, `check_background_agent`) and network/lock timeouts are unchanged. Gate repair and reviewer/specialist no-verdict retries are unlimited by default (finite caps only via `OPENBUFF_MAX_*` env or `createBase2` options); reviewer crashes retry once, and repeated no-verdict outputs keep re-prompting the reviewer instead of parking. Repeated reviewer crashes require the explicit user phrase `bypass reviewer gate` before finalization can continue.
 - Root-orchestrator mutating/control gate operations such as Git-status observation, file-change hooks, and structural inventory are model-hidden programmatic tools. Their results are injected when needed after edits, so the harness remains active without paying for those schemas on every provider request. The orchestrator must **not** treat basher typechecks or `run_targeted_validation` as gate substitutes — only the runtime-owned hooks→reviewer cycle clears the gate. The read-only `get_change_review_bundle` tool remains model-visible so an orchestrator can refresh a stale reviewer snapshot after compaction. Fresh greetings and simple gratitude prompts take a narrow conversational fast path only when no pending work or reviewer blocker exists.
 
+For headless automation, `openbuff run --require-gate` exits non-zero unless
+this run records fresh configured validation and an independent Base2 review
+of its changed source, without waived, skipped, previously reused, or unfinished
+work. Missing evidence does not change the underlying run's termination reason.
+This option checks the configured gate; a typecheck-only hook is not proof that
+a test suite ran. The default headless exit-code behavior is unchanged.
+
 **Pattern-specific agents** have narrow contracts and should be used only by
 their matching workflow. The `synthesizer` is included in the implementation
 roster for `base2` and `base-deep`, but withheld in plan mode because it writes
@@ -239,6 +268,12 @@ it does not read raw source and is not a general review or analysis agent. Add
 new pattern-specific agents to the relevant workflow and test their mode
 availability rather than documenting them as globally spawnable or globally
 excluded.
+
+### Operator-bound audit and dependency work
+
+An in-process Linux SDK host can explicitly call `client.runScopedAudit` with `lane: 'durable'`, `approval: 'write-audit-artifacts'`, feature names, and the operator's selected project scope. This requires a native checkout, existing writable `.agents/sessions` scratch, and private state outside that checkout. The model receives only the verified shard packets or synthesis evidence and can only return structured output. The host owns the unique session, findings and report writes. PLAN and unsupported hosts report an inline/evidence-gap status; agent input and legacy artifact receipts never grant this lane. A written report is source inspection, not release readiness.
+
+Cooperative npm-root hosts can use the internal staged-dependency runner with a trusted producer and exact per-invocation approval. It publishes only approved manifest/lock bytes and uses attributable broker receipts for conditional rollback. Ordinary package CLI commands do not gain rollback authority from a before/after diff; retain partial/unowned effects for operator inspection instead.
 
 ### Model Routing and Configuration
 
@@ -277,7 +312,7 @@ Several shipped agents share prompt text through centralized sections rather tha
 - `agents/base2/quality-prompt-section.ts` exports the shared Code Craftsmanship guidance used by `base2`, `base-deep`, and the `editor` agent. This section is byte-frozen by snapshot tests so the three consumers do not drift accidentally.
 - The same file also exports `buildBroadAuditSection(finalizeClause)`, which injects the orchestrator's scope-then-shard contract for broad, open-ended, and audit-style requests. The generated section tells `base2` / `base-deep` to measure repository breadth before synthesis, cover frontend/page/route/UI wiring when a frontend exists, spawn file-picker discovery shards by subsystem, add general-agent reasoning/audit shards that can write durable findings files for whole-codebase or production-readiness audits, use thinker for post-discovery synthesis when useful, and interpolate `finalizeClause` for the current prompt path.
 - The same file also exports orchestrator-only guidance for gate awareness, security-sensitive file review, and git discipline. `base2` and `base-deep` interpolate those sections; the `editor` intentionally does not, because validation/review, security triage, and git workflow orchestration remain parent-agent responsibilities.
-- `common/src/constants/prompt-sections.ts` owns the shared Frontend Development section. `packages/agent-runtime/src/templates/types.ts` exposes it as the `{CODEBUFF_FRONTEND_SECTION}` placeholder, and `packages/agent-runtime/src/templates/strings.ts` replaces that placeholder only when `fileTreeHasFrontendFiles` detects `.tsx` or `.jsx` files in the project tree.
+- `common/src/constants/prompt-sections.ts` owns the shared Frontend Development section. Base2 adds it to advisory turn context, together with bounded `ROUTER.md` references, rather than varying the system prefix with the file tree or current task. Other templates can use `{CODEBUFF_FRONTEND_SECTION}`, which the runtime expands only in projects containing `.tsx` or `.jsx` files.
 - `common/src/util/language-capabilities.ts` is the canonical registry for TypeScript/JavaScript, Python, Rust, Go, Java, C#/.NET, C/C++, Ruby, PHP, Swift, Kotlin, and GDScript. It owns extensions, manifests, bundled idioms, language-server/compiler/formatter/linter/test metadata, and focused/project validation stages. `common/src/util/language-profiles.ts` derives `{CODEBUFF_LANGUAGE_PROFILE}` detection from that registry.
   - Guidance is self-contained and bundled with Openbuff; agents no longer attempt to read `agents/idioms/*` from the user's repository.
   - Explicit target paths and task-language signals take precedence over repository-wide detection, limiting prompt noise in polyglot repositories. The whole file tree remains the fallback when no focused signal exists.
@@ -681,6 +716,44 @@ SYNC commands take a pre/post `git status --porcelain -uall` dirty delta and may
 ### BACKGROUND settlement `touchedPaths`
 
 BACKGROUND start is fire-and-forget: it stores `dirtyBeforePaths` + `projectRoot` on the in-memory job and does **not** emit `touchedPaths` while the job is running (start result is `jobId`-only). Live `job_update` events drive the user-facing terminal card (output + lifecycle). `check_job` is the agent-side join/follow path for readiness/exitCode; the first settled `check_job` success observation may include one-shot `touchedPaths` (settlement dirty delta); later polls omit the field. Soft-fail when the job was recovered without a snapshot, or outside git / on git failure — settlement is locked so re-polls do not re-attribute post-settle dirt. Schema: optional `touchedPaths` on `check_job` success output in `common/src/tools/params/tool/check-job.ts`.
+
+## Static and dynamic review
+
+Use `/review` in chat for a static review of conversation changes, uncommitted
+changes, a branch comparison, or a custom scope. It asks the orchestrator to
+resolve the requested diff, delegate to `code-reviewer` and relevant specialists,
+and reconcile source-backed blockers, advisories, and evidence gaps without
+running project checks. The reviewers distinguish changed behavior from
+pre-existing issues and inspect the affected callers and test assertions rather
+than treating diff fragments or scanner hits as proof. Manual reviews do not
+attest to the automatic post-edit gate.
+
+A worktree change bundle reports `diffBasis` and `untrackedFiles` alongside
+`files`, `diff`, and `truncated`. The worktree diff compares the final tracked
+contents to `HEAD` (including staged-only edits). Untracked paths need separate
+source reads. A clean worktree may yield a last-commit diff; this is not a
+substitute for a requested branch comparison or an empty uncommitted scope.
+
+Select a specific local functional test, smoke check, or benchmark for runtime
+review:
+
+```sh
+openbuff review-runtime --timeout 60 --command 'bun test ./sdk/src/__tests__/glob.test.ts'
+```
+
+Use this only in a **trusted checkout**. The selected shell command may execute
+repo-controlled code as your user; this is not a sandbox by default. No test
+command is inferred or automatically started by `/review`. Existing user-configured
+automatic hooks remain unchanged.
+
+`review-runtime` writes one JSON receipt and requires no model. It reports the
+exact command, bounded output, observed exit status, cleanup, and before/after
+Git worktree snapshot IDs. Pass `--snapshot <bare-hex-id>` to refuse a check on
+any other basis. Exit 0 covers only the selected command, not every test or a
+complete static review. Changes to observed source invalidate the receipt;
+ignored inputs and transient unrelated effects are not covered by the snapshot.
+Timeout, cancellation, refusal, and inconclusive results are not passes. The
+optional SDK equivalent is `runDynamicReview`; neither path grants gate credit.
 
 ## Reviewer verdict contract
 
@@ -1957,24 +2030,16 @@ the bare segment, so a publisher-qualified or version-pinned declaration —
 `acme/context-pruner`, `acme/context-pruner@1.2.3`, or an underscore alias — is
 treated identically to the bare `context-pruner`. Every agent that matches gets
 the whole pruner contract: the full parent transcript
-(`messageHistoryMode: 'full'`), forced `inheritParentSystemPrompt: true`, fully
-silenced child output, and write-back of the child's transcript over the
-parent's `messageHistory`. The operative pruner params the runtime injects into
-a serialized `handleSteps` are matched the same way (`isContextPrunerAgentId`
-over the template id and the resolved `agentType` in
-`packages/agent-runtime/src/run-programmatic-step.ts`): the model-aware
-`semanticBudget`, the parent's `taskMemory` and `workspaceState`, and the
-caller's `maxContextLength` clamped to the resolved model message limit. That
-injection is what lets the pruner's transactional `set_messages` publish a
-matching `expectedTaskMemoryRevision`; keying it off the bare literal instead
-would leave a pinned pruner on its embedded budget arithmetic and a `-1`
-revision, so `commitTaskMemory` would reject the transcript replacement for
-exactly the spellings documented as equivalent. The same match also governs the transient
-`suppressSemanticCompaction` anti-thrash skip, which declines a pruner spawn —
-after its input is validated — for the rest of a turn whose consecutive
-semantic passes reclaimed no context space. The skip also applies on an
-over-trigger iteration the loop's compaction governor denies, so the
-generator-driven spawn path honors the same pacing. Custom history editors must opt in
+(`messageHistoryMode: 'full'`), forced `inheritParentSystemPrompt: true`, and
+silenced child output. The parent governor admits at most one inline pass per
+iteration and supplies its own effective trigger and target, plus the parent
+memory, workspace and bounded archive pointers. This trusted input is separate
+from the spawn arguments; the pruner's own model route and caller-supplied
+budget fields cannot trigger or size a parent rewrite. Only a successful
+`set_messages` proposal from a completed child can replace the parent
+transcript and task-memory revision. A stale proposal, cancellation or a pass
+that failed to shrink history leaves the parent unchanged. Custom history
+editors must opt in
 with both `messageHistoryMode: 'full'` and
 `propagateMessageHistoryChanges: true`.
 Ordinary inline children have independent system prompts, tools, and
@@ -1987,13 +2052,28 @@ memory, while `pinned`/`full` receive an isolated clone. Children never inherit
 the parent's resolved context window because their configured model route is
 resolved independently.
 
-Automatic semantic or mechanical compaction forces a main-agent checkpoint
-before the next provider request. Manual `/compact` uses the same
+Committed compaction archives the pre-rewrite transcript subject to the
+configured retention bounds and forces a main-agent checkpoint before the next
+provider request. This applies to automatic passes, provider overflow and
+empty-stream repairs, and manual `/compact`. Manual compaction uses the same
 `<conversation_summary>/<historical_memory>` envelope and preserves the newest
-authoritative pinned blocks rather than the first block found in history.
-`set_messages` replaces the transcript and commits the next task-memory
-revision atomically, so a stale or partially completed compactor cannot erase
-newer operational memory.
+authoritative pinned blocks. Mid-turn compaction keeps the current user request
+verbatim when it fits, including after a bare “continue”. Otherwise it keeps
+bounded directive excerpts and a scoped `recall_context` reference to the
+immutable original. If the archive cannot keep a full original, the runtime
+does not discard its only durable copy. Stale tool bodies are evicted before
+semantic compaction (also on small/capped windows), and only when their originals
+remain recoverable.
+
+The first eligible model request after a rewrite or compacted continuation gets
+one bounded recovery packet. It combines active task state, an explicitly
+attached PlanLink, relevant historical archive pages, and current workspace and
+validation evidence where the registered host can recheck it. Neither archived
+text nor this packet satisfies live file reads, reviewer gates, or permissions.
+`/resume-plan` attaches the selected plan to that conversation when the turn is
+admitted; changing the project-wide plan pointer does not retarget that link.
+Served/attached checkpoints carry a separate redacted historical summary entry
+rather than treating it as a fresh user instruction.
 
 ### Tool-result message builders
 
@@ -2087,11 +2167,12 @@ Behavior:
 - Aggregates consecutive same-role messages (system/user/assistant) only
   when their `timeToLive`, `providerOptions`, and `tags` are equal, so
   tag-bearing prompt boundaries are never merged together.
-- When `includeCacheControl` is `true` (default), applies up to 3
-  Anthropic prompt-cache breakpoints on stable prefix boundaries:
-  system message, last message before the earliest live-prompt tag
-  (`USER_PROMPT` / `STEP_PROMPT`), and the tail message. Set-dedup
-  keeps the count within Anthropic's 4-breakpoint limit.
+- When `includeCacheControl` is `true` (default), marks the system prefix and
+  the last durable, provider-supported block before any temporary request
+  context. Ordinary `USER_PROMPT` messages are durable. The configured
+  Anthropic/OpenRouter transport may re-mark a matching previous checkpoint
+  after a large tool batch, within the provider's four-breakpoint limit.
+  Anthropic-backed Chat keeps text blocks stable with or without the marker.
 - Runs every aggregated message through `modelMessageSchema.safeParse`
   and throws `convertCbToModelMessages: Message at index N failed
 schema validation.` on failure, with the full message, aggregated

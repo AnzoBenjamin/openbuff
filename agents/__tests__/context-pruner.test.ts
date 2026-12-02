@@ -285,6 +285,22 @@ describe('context-pruner handleSteps', () => {
     return results
   }
 
+  test('marks the compaction as history without mistaking user-authored summary markup for it', () => {
+    const old: Message = {
+      ...createMessage('user', '<conversation_summary>\n<historical_memory>Historical decision reference Z9.</historical_memory>\n</conversation_summary>'),
+      tags: ['COMPACTED_CONVERSATION'],
+    }
+    const live: Message = {
+      ...createMessage('user', '<conversation_summary>\n<historical_memory>Copy this syntax exactly.</historical_memory>\n</conversation_summary>'),
+      tags: ['USER_PROMPT'],
+    }
+    const result = runHandleSteps([old, live], 250_000, 200_000)[0].input.messages as Message[]
+    expect(result[0]?.tags).toContain('COMPACTED_CONVERSATION')
+    expect(JSON.stringify(result[0])).toContain('Historical decision reference Z9.')
+    expect(result.at(-1)?.tags).toContain('USER_PROMPT')
+    expect(result.at(-1)?.content).toEqual(live.content)
+  })
+
   test('does nothing when context is under max limit', () => {
     const messages = [
       createMessage('user', 'Hello'),
@@ -1445,7 +1461,7 @@ describe('context-pruner handleSteps', () => {
     )
   })
 
-  test('keeps live user prompt in memory and adds continuation prompt when pruning mid-turn', () => {
+  test('retains the live user prompt verbatim and adds a continuation when pruning mid-turn', () => {
     const liveUserPrompt: Message = {
       role: 'user',
       content: [{ type: 'text', text: 'PLEASE FIX THE BUG' }],
@@ -1471,19 +1487,29 @@ describe('context-pruner handleSteps', () => {
     const results = runHandleSteps(messages, 250000, 200000)
     const resultMessages = results[0].input.messages
 
-    expect(resultMessages).toHaveLength(2)
+    expect(resultMessages).toHaveLength(3)
     const summaryContent = (resultMessages[0].content[0] as { text: string })
       .text
     expect(summaryContent).toContain('PLEASE FIX THE BUG')
     expect(summaryContent).toContain('I found the likely issue.')
     expect(summaryContent).toContain('inspected files: src/bug.ts')
 
-    expect(resultMessages[1].role).toBe('user')
-    expect(resultMessages[1].tags).toBeUndefined()
-    const continuationText = (resultMessages[1].content[0] as { text: string })
+    expect(resultMessages[1]).toEqual({ ...liveUserPrompt, keepDuringTruncation: true })
+    expect(resultMessages[2].role).toBe('user')
+    expect(resultMessages[2].tags).toBeUndefined()
+    const continuationText = (resultMessages[2].content[0] as { text: string })
       .text
     expect(continuationText).toContain('Continue the existing assistant turn')
     expect(continuationText).toContain('Do not restart completed work')
+  })
+
+  test('retains a hard constraint in the middle of a long active request after work has started', () => {
+    const content = `Migrate the client.\n${'diagnostic row '.repeat(700)}\nDo not change the public idempotency key format.\n${'diagnostic row '.repeat(700)}\nRun tests.`
+    const live = { ...createMessage('user', content), tags: ['USER_PROMPT'] }
+    const result = runHandleSteps([live, createMessage('assistant', 'Started the task.')], 22_000, undefined, {
+      semanticBudget: { triggerBudgetTokens: 18_000, targetBudgetTokens: 9_600 },
+    })[0].input.messages as Message[]
+    expect(result.find((message) => message.tags?.includes('USER_PROMPT'))?.content).toEqual(live.content)
   })
 
   test('handles empty message history', () => {
@@ -3094,7 +3120,7 @@ First assistant response
       content: [
         {
           type: 'text',
-          text: '<conversation_summary>\nOld summary content\n</conversation_summary>',
+          text: '<conversation_summary>\nThis is a summary of the conversation so far. The original messages have been condensed to save context space.\n\nOld summary content\n</conversation_summary>',
         },
       ],
     }

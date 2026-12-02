@@ -1,16 +1,10 @@
 /**
  * Plan-mode parallel-sharding eval — live runner.
  *
- * Runs the `base2-plan` agent on an audit-style prompt in local/BYOK mode,
- * captures the full `PrintModeEvent` trace, and feeds it through
- * `computePlanShardingSignals` + `evaluateShardingVerdict` to assert that the
- * scope-then-shard guidance added to `buildPlanOnlyInstructionsPrompt` causes
- * the agent to shard parallel subagents rather than do a single surface-level
- * codesearch.
- *
- * This is a behavioral eval (no diff scoring): it only inspects the tool-call
- * / subagent trace. It does not modify source files (plan mode is plan-only),
- * so no git clean/checkout is needed.
+ * Runs `base2-plan` in local/BYOK mode and captures its `PrintModeEvent` trace.
+ * PLAN is a no-write audit lane: it cannot pass durable coverage, and audit
+ * artifact writes fail this check. Spawn activity and text are diagnostic.
+ * Durable coverage scoring is exercised separately by deterministic fixtures.
  *
  * Usage:
  *   bun run buffbench/run-plan-sharding-eval.ts [prompt]
@@ -30,9 +24,7 @@ import { logger } from '../logger'
 import {
   buildCoverageMatrix,
   buildPlannerOutputCoverage,
-  classifyBreadth,
   computePlanShardingSignals,
-  evaluatePlannerOutputCoverage,
   evaluateShardingVerdict,
   evaluateSubsystemEnumeration,
 } from './plan-sharding-signals'
@@ -72,9 +64,8 @@ async function main() {
   let runError: string | undefined
 
   try {
-    // Plan mode can still take many steps when sharding 8-12 subagents; give
-    // it a generous ceiling. The eval only cares about the shape of the
-    // trace, not how long it takes.
+    // Allow bounded read-only exploration. This runner never awards durable
+    // coverage to a PLAN invocation, irrespective of model text or headcount.
     const maxAgentSteps = 60
     const result = await client.run({
       agent: 'base2-plan',
@@ -101,22 +92,8 @@ async function main() {
 
   const durationMs = Date.now() - startTime
 
-  const signals = computePlanShardingSignals({ events, prompt })
-  // Pass `prompt` so the M10.2 minimum-shard gate (layered inside
-  // evaluateShardingVerdict) fires for broad-audit prompts in the live eval.
-  const baseEvaluation = evaluateShardingVerdict(signals, prompt)
-
-  // M10.3 coverage matrix + M10.4 subsystem-enumeration guard: diagnostic
-  // visibility into which enumerated domains got a shard and which top-level
-  // repo dirs were audited vs. left unenumerated. Planner-output coverage is
-  // a hard gate: prompt-token presence alone does not prove the planner
-  // synthesized coverage for the domains it was asked to audit.
-  const breadth = classifyBreadth(prompt)
-  const evaluation = evaluatePlannerOutputCoverage({
-    evaluation: baseEvaluation,
-    breadth,
-    events,
-  })
+  const signals = computePlanShardingSignals({ events, prompt, lane: 'plan' })
+  const { breadth } = signals
   const plannerOutputCoverage = buildPlannerOutputCoverage({ breadth, events })
   const coverageMatrix = buildCoverageMatrix({ breadth, signals })
   const topLevelDirs = readdirSync(cwd, { withFileTypes: true })
@@ -125,11 +102,15 @@ async function main() {
     .sort()
   const subsystemEnumeration = evaluateSubsystemEnumeration({
     breadth,
+    signals,
     topLevelDirs,
   })
+  const evaluation = evaluateShardingVerdict(signals, topLevelDirs)
 
   console.log('\n========== PLAN-SHARDING EVAL RESULTS ==========')
-  console.log(`Verdict: ${evaluation.verdict.toUpperCase()}`)
+  console.log(
+    `Verdict: ${evaluation.verdict.toUpperCase()} (${evaluation.coverageEvidence})`,
+  )
   console.log(`Prompt kind: ${signals.promptKind}`)
   console.log(
     `spawn_agents calls: ${signals.spawnAgentsCallCount} | total agents: ${signals.totalRequestedAgents} | max batch: ${signals.maxBatchSize}`,
@@ -151,34 +132,25 @@ async function main() {
     console.log(`  - ${reason}`)
   }
 
-  // M10.3 coverage matrix summary.
   if (coverageMatrix.entries.length > 0) {
     console.log('\nCoverage matrix:')
     for (const entry of coverageMatrix.entries) {
-      const status = entry.covered ? 'covered' : 'uncovered'
       console.log(
-        '  - ' +
-          entry.domain +
-          ': ' +
-          entry.assignedPairs +
-          ' pair(s) [' +
-          status +
-          ']',
-      )
-    }
-    if (!coverageMatrix.allCovered) {
-      console.log(
-        '  Uncovered domains: ' + coverageMatrix.uncoveredDomains.join(', '),
+        `  - ${entry.subsystemId}/${entry.domain}: ${entry.disposition}` +
+          (entry.reason ? ` (${entry.reason})` : ''),
       )
     }
   }
 
-  // M10.3 planner-output coverage summary.
+  // Prose mentions are strictly diagnostic.
   if (plannerOutputCoverage.entries.length > 0) {
-    console.log('\nPlanner-output coverage:')
+    console.log('\nPlanner-output mentions (heuristic):')
     for (const entry of plannerOutputCoverage.entries) {
       console.log(
-        '  - ' + entry.domain + ': ' + (entry.covered ? 'covered' : 'missing'),
+        '  - ' +
+          entry.domain +
+          ': ' +
+          (entry.covered ? 'mentioned' : 'missing'),
       )
     }
     if (!plannerOutputCoverage.allCovered) {
@@ -212,6 +184,7 @@ async function main() {
     prompt,
     promptKind: signals.promptKind,
     verdict: evaluation.verdict,
+    coverageEvidence: evaluation.coverageEvidence,
     reasons: evaluation.reasons,
     signals: {
       spawnAgentsCallCount: signals.spawnAgentsCallCount,
@@ -223,28 +196,12 @@ async function main() {
       shardedParallely: signals.shardedParallely,
       singleCodesearchOnly: signals.singleCodesearchOnly,
       topLevelDirectToolCount: signals.topLevelDirectToolCount,
-      // M10.2 minimum-shard diagnostic counts.
       filePickerCount: signals.filePickerCount,
       auditShardCount: signals.auditShardCount,
     },
-    // M10.3 coverage matrix (SPEC R10.3): per-domain shard assignment.
-    coverageMatrix: {
-      entries: coverageMatrix.entries,
-      uncoveredDomains: coverageMatrix.uncoveredDomains,
-    },
-    // M10.3 planner-output coverage: domains must appear in planner output,
-    // not merely in the input prompt.
-    plannerOutputCoverage: {
-      entries: plannerOutputCoverage.entries,
-      uncoveredDomains: plannerOutputCoverage.uncoveredDomains,
-    },
-    // M10.4 subsystem-enumeration guard (SPEC R10.4): audit/scope disposition.
-    subsystemEnumeration: {
-      topLevelDirs: subsystemEnumeration.topLevelDirs,
-      auditedDirs: subsystemEnumeration.auditedDirs,
-      unenumeratedDirs: subsystemEnumeration.unenumeratedDirs,
-      satisfies: subsystemEnumeration.satisfies,
-    },
+    coverageMatrix,
+    plannerOutputCoverage,
+    subsystemEnumeration,
     cost,
     durationMs,
     eventCount: events.length,
@@ -256,7 +213,7 @@ async function main() {
   console.log(`Summary: ${summaryPath}`)
 
   // Exit non-zero on fail so CI / shells can detect a regression.
-  if (evaluation.verdict === 'fail') {
+  if (evaluation.verdict === 'fail' || runError) {
     process.exitCode = 1
   }
 }

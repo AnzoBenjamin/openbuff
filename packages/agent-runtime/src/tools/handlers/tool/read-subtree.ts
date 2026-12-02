@@ -1,15 +1,13 @@
 import * as nodePath from 'path'
-import { hasFilesystemSandbox, isSandboxSensitivePath } from '@codebuff/common/util/filesystem-sandbox'
+import {
+  hasFilesystemSandbox,
+  isSandboxSensitivePath,
+} from '@codebuff/common/util/filesystem-sandbox'
 import { resolveProjectPathForFileSystemRead } from '@codebuff/common/util/project-path-containment'
 
-import {
-  getAllFilePaths,
-  isFileIgnored,
-} from '@codebuff/common/project-file-tree'
+import { isFileIgnored } from '@codebuff/common/project-file-tree'
 import { jsonToolResult } from '@codebuff/common/util/messages'
-import {
-  isAgentSessionArtifactPath,
-} from '@codebuff/common/util/sensitive-paths'
+import { isAgentSessionArtifactPath } from '@codebuff/common/util/sensitive-paths'
 
 import { truncateFileTreeBasedOnTokenBudget } from '../../../system-prompt/truncate-file-tree'
 
@@ -21,6 +19,7 @@ import type {
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
 import type { FilesystemError } from '@codebuff/common/tools/results/filesystem'
+import type { ReadSubtreeInventory } from '@codebuff/common/tools/params/tool/read-subtree'
 import type {
   FileTreeNode,
   ProjectFileContext,
@@ -107,15 +106,95 @@ export const handleReadSubtree = (async (params: {
   // not_found errors.
   const fs =
     fileContext.fileTreeSource === 'virtual' ? undefined : params.fileSystem
-  const { paths, maxTokens } = toolCall.input
+  const { paths, maxTokens, mode } = toolCall.input
   const tokenBudget = maxTokens
-  const allFiles = new Set(getAllFilePaths(fileContext.fileTree))
+  const isCanonicalRelative = (path: string) =>
+    !/[\\\0]/.test(path) &&
+    !/^[A-Za-z]:/.test(path) &&
+    path.split('/').every((part) => part && part !== '.' && part !== '..')
+
+  const buildInventory = (
+    nodes: FileTreeNode[],
+    rootPath: string,
+    liveScan?: LiveScanState,
+  ): ReadSubtreeInventory | undefined => {
+    if (!mode) return undefined
+    const filePaths: string[] = []
+    const omissions = new Set<ReadSubtreeInventory['omissions'][number]>()
+    if (liveScan?.truncated) omissions.add('node_limit')
+    if (liveScan?.errors.length) omissions.add('scan_error')
+    // Keep the packet bounded independently of the legacy rendering. Charge
+    // JSON-escaped UTF-8 bytes, including whitespace/control characters.
+    const encoder = new TextEncoder()
+    const limit = Math.min(24_000, maxTokens * 3)
+    let bytes = 2
+    const collect = (items: FileTreeNode[]) => {
+      for (const item of items) {
+        if (item.type === 'directory') {
+          if (mode === 'paths') collect(item.children ?? [])
+          continue
+        }
+        const path = item.filePath
+        if (
+          !isCanonicalRelative(path) ||
+          (rootPath !== '.' &&
+            path !== rootPath &&
+            !path.startsWith(`${rootPath}/`))
+        ) {
+          omissions.add('unrepresentable_path')
+          continue
+        }
+        const cost = encoder.encode(JSON.stringify(path)).length + 1
+        if (
+          filePaths.length >= LIVE_SUBTREE_MAX_NODES ||
+          bytes + cost > limit
+        ) {
+          omissions.add('entry_limit')
+          continue
+        }
+        bytes += cost
+        filePaths.push(path)
+      }
+    }
+    collect(nodes)
+    return {
+      kind: 'read_subtree_inventory',
+      version: 1,
+      mode,
+      pathBasis: 'project-relative',
+      rootPath,
+      provenance: liveScan ? 'live' : 'cached',
+      status: !liveScan ? 'stale' : omissions.size ? 'partial' : 'complete',
+      filePaths,
+      omissions: [...omissions],
+    }
+  }
 
   const buildDirectoryResult = (
     dirNodes: FileTreeNode[],
     outPath: string,
     liveScan?: LiveScanState,
   ) => {
+    const inventory = buildInventory(dirNodes, outPath || '.', liveScan)
+    if (inventory) {
+      return {
+        path: outPath,
+        type: 'directory' as const,
+        printedTree: '',
+        tokenCount: 0,
+        truncationLevel: 'none' as const,
+        inventory,
+        provenance: inventory.provenance,
+        status:
+          inventory.status === 'complete'
+            ? ('complete' as const)
+            : ('partial' as const),
+        ...(inventory.status === 'stale' ? { stale: true } : {}),
+        ...(liveScan?.errors.length
+          ? { errors: liveScan.errors.slice(0, 16) }
+          : {}),
+      }
+    }
     const subTree = deepClone(dirNodes)
 
     // Remap token scores so keys match the paths built by printFileTreeWithTokens.
@@ -193,7 +272,31 @@ export const handleReadSubtree = (async (params: {
     }
   }
 
-  const buildFileResult = (filePath: string) => {
+  const buildFileResult = (
+    filePath: string,
+    liveNode?: FileTreeNode,
+    liveScan?: LiveScanState,
+  ) => {
+    if (mode) {
+      const inventory = buildInventory(
+        [
+          liveNode ?? {
+            type: 'file',
+            name: nodePath.basename(filePath),
+            filePath,
+          },
+        ],
+        filePath,
+        liveScan,
+      )
+      return {
+        path: filePath,
+        type: 'file' as const,
+        variables: [],
+        inventory,
+        provenance: inventory?.provenance ?? ('cached' as const),
+      }
+    }
     const tokensMap = fileContext.fileTokenScores[filePath] ?? {}
     const variables = Object.entries(tokensMap)
       .sort((a, b) => b[1] - a[1])
@@ -218,18 +321,19 @@ export const handleReadSubtree = (async (params: {
       ? nodePath.relative(projectRoot, resolvedPath)
       : '..'
     const isInsideProject =
-      Boolean(projectRoot) && (hasFilesystemSandbox(fs?.hostReadPolicy) || (
-      !nodePath.isAbsolute(p) &&
-      (relativeToRoot === '' ||
-        (relativeToRoot !== '..' &&
-          !relativeToRoot.startsWith(`..${nodePath.sep}`) &&
-          !nodePath.isAbsolute(relativeToRoot)))))
+      Boolean(projectRoot) &&
+      (hasFilesystemSandbox(fs?.hostReadPolicy) ||
+        (!nodePath.isAbsolute(p) &&
+          (relativeToRoot === '' ||
+            (relativeToRoot !== '..' &&
+              !relativeToRoot.startsWith(`..${nodePath.sep}`) &&
+              !nodePath.isAbsolute(relativeToRoot)))))
 
     return { projectRoot, resolvedPath, isInsideProject }
   }
 
   const toProjectRelativePath = (resolvedPath: string, projectRoot: string) =>
-    nodePath.relative(projectRoot, resolvedPath).replace(/\\/g, '/')
+    nodePath.relative(projectRoot, resolvedPath).split(nodePath.sep).join('/')
 
   type LiveNodeResult =
     | { ok: true; node: FileTreeNode }
@@ -251,14 +355,21 @@ export const handleReadSubtree = (async (params: {
     projectRoot: string,
     scan: LiveScanState,
     liveFs: CodebuffFileSystem,
+    logicalPath = resolvedPath,
   ): Promise<LiveNodeResult> => {
-    const relativePath = toProjectRelativePath(resolvedPath, projectRoot)
+    const relativePath = toProjectRelativePath(
+      mode ? logicalPath : resolvedPath,
+      projectRoot,
+    )
     const normalizedRelativePath = relativePath.replace(/\\/g, '/')
     try {
       throwIfAborted(signal)
       if (
         normalizedRelativePath &&
-        (isSandboxSensitivePath(normalizedRelativePath.toLowerCase(), liveFs.hostReadPolicy) ||
+        (isSandboxSensitivePath(
+          normalizedRelativePath.toLowerCase(),
+          liveFs.hostReadPolicy,
+        ) ||
           params.fileFilter?.(normalizedRelativePath).status === 'blocked')
       ) {
         return {
@@ -294,19 +405,13 @@ export const handleReadSubtree = (async (params: {
 
       const sandboxed = hasFilesystemSandbox(liveFs.hostReadPolicy)
       const authorized = sandboxed
-        ? await resolveProjectPathForFileSystemRead(projectRoot, resolvedPath, liveFs) : undefined
+        ? await resolveProjectPathForFileSystemRead(
+            projectRoot,
+            resolvedPath,
+            liveFs,
+          )
+        : undefined
       if (sandboxed && !authorized) {
-        return { ok: false, path: normalizedRelativePath, error: subtreeError('outside_project',
-          `Path not found in the authorized filesystem view: ${normalizedRelativePath || '.'}.`, false) }
-      }
-      const canonicalPath = authorized?.realFullPath ?? await liveFs.realpath(resolvedPath)
-      throwIfAborted(signal)
-      const relativeCanonical = nodePath.relative(projectRoot, canonicalPath)
-      if (!sandboxed && (
-        relativeCanonical === '..' ||
-        relativeCanonical.startsWith(`..${nodePath.sep}`) ||
-        nodePath.isAbsolute(relativeCanonical)
-      )) {
         return {
           ok: false,
           path: normalizedRelativePath,
@@ -317,14 +422,55 @@ export const handleReadSubtree = (async (params: {
           ),
         }
       }
-      if (isSandboxSensitivePath(canonicalPath, liveFs.hostReadPolicy) || params.fileFilter?.(relativeCanonical).status === 'blocked') {
-        return { ok: false, path: normalizedRelativePath, error: subtreeError('blocked',
-          `Path is blocked by the authorized filesystem policy: ${normalizedRelativePath}.`, false) }
+      const canonicalPath =
+        authorized?.realFullPath ?? (await liveFs.realpath(resolvedPath))
+      throwIfAborted(signal)
+      const relativeCanonical = nodePath.relative(projectRoot, canonicalPath)
+      if (
+        (!sandboxed || mode) &&
+        (relativeCanonical === '..' ||
+          relativeCanonical.startsWith(`..${nodePath.sep}`) ||
+          nodePath.isAbsolute(relativeCanonical))
+      ) {
+        return {
+          ok: false,
+          path: normalizedRelativePath,
+          error: subtreeError(
+            'outside_project',
+            `Path not found in the authorized filesystem view: ${normalizedRelativePath || '.'}.`,
+            false,
+          ),
+        }
+      }
+      if (
+        isSandboxSensitivePath(canonicalPath, liveFs.hostReadPolicy) ||
+        params.fileFilter?.(relativeCanonical).status === 'blocked'
+      ) {
+        return {
+          ok: false,
+          path: normalizedRelativePath,
+          error: subtreeError(
+            'blocked',
+            `Path is blocked by the authorized filesystem policy: ${normalizedRelativePath}.`,
+            false,
+          ),
+        }
       }
       if (sandboxed) resolvedPath = canonicalPath
       const stat = await liveFs.stat(resolvedPath)
       throwIfAborted(signal)
 
+      if (mode && !stat.isDirectory() && !stat.isFile()) {
+        return {
+          ok: false,
+          path: normalizedRelativePath,
+          error: subtreeError(
+            'invalid_request',
+            'The requested entry is not a directory or regular file.',
+            false,
+          ),
+        }
+      }
       if (!stat.isDirectory()) {
         return {
           ok: true,
@@ -340,7 +486,10 @@ export const handleReadSubtree = (async (params: {
       const children: FileTreeNode[] = []
       let entries: string[]
       try {
-        entries = ((await liveFs.readdir(resolvedPath)) as string[]).sort()
+        entries =
+          mode === 'stat'
+            ? []
+            : ((await liveFs.readdir(resolvedPath)) as string[]).sort()
       } catch (error) {
         scan.errors.push({
           path: normalizedRelativePath || '.',
@@ -359,6 +508,7 @@ export const handleReadSubtree = (async (params: {
           projectRoot,
           scan,
           liveFs,
+          nodePath.join(logicalPath, entry),
         )
         if (child.ok) {
           children.push(child.node)
@@ -427,7 +577,7 @@ export const handleReadSubtree = (async (params: {
     const { node, scan } = live
 
     if (node.type === 'file') {
-      return { ok: true as const, result: buildFileResult(p) }
+      return { ok: true as const, result: buildFileResult(p, node, scan) }
     }
     return {
       ok: true as const,
@@ -492,6 +642,7 @@ export const handleReadSubtree = (async (params: {
         path: string
         type: 'directory'
         printedTree: string
+        inventory?: ReadSubtreeInventory
         tokenCount: number
         truncationLevel: 'none' | 'unimportant-files' | 'tokens' | 'depth-based'
         liveNodeCount?: number
@@ -507,6 +658,7 @@ export const handleReadSubtree = (async (params: {
         path: string
         type: 'file'
         variables: string[]
+        inventory?: ReadSubtreeInventory
         variablesSource?: 'cached'
         symbolsMayBeStale?: boolean
         provenance?: 'live' | 'cached'
@@ -522,6 +674,19 @@ export const handleReadSubtree = (async (params: {
   for (const rawPath of requested) {
     // Strip trailing slashes so paths like 'src/' resolve to 'src'
     const p = rawPath.replace(/\/+$/, '')
+    if (mode && p !== '.' && (!isCanonicalRelative(p) || !rawPath)) {
+      outputs.push(
+        buildErrorResult(
+          rawPath,
+          subtreeError(
+            'outside_project',
+            'Canonical inventory requires a project-relative path or explicit dot root.',
+            false,
+          ),
+        ),
+      )
+      continue
+    }
 
     if (isRootPath(p)) {
       const result = await buildMergedDirectoryResult(fileContext.fileTree, p)
@@ -532,10 +697,6 @@ export const handleReadSubtree = (async (params: {
     }
 
     if (!fs) {
-      if (allFiles.has(p)) {
-        outputs.push(buildFileResult(p))
-        continue
-      }
       const cachedNode = findNodeByFilePath(fileContext.fileTree, p)
       if (cachedNode?.type === 'directory') {
         outputs.push(buildDirectoryResult([cachedNode], p))

@@ -2,6 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { committedMutationFixture } from '@codebuff/common/testing/fixtures/file-mutation'
+import { captureBackgroundAgentPoll } from '../../../../packages/agent-runtime/src/__tests__/fixtures/background-agent-poll'
+import { createJobUpdateForwarder } from '../../../../sdk/src/job-update-forwarder'
+import { runNestedSpawnFixture } from '../../testing/fixtures/nested-spawn-runtime'
 
 import {
   createBatchedMessageUpdater,
@@ -138,6 +141,42 @@ const dispatchValidEvent = (
   return parsed
 }
 
+test('updates only the matching running terminal card, including nested cards', () => {
+  const { ctx, getMessages } = createTestContext()
+  const handle = createEventHandler(ctx)
+  const root = { type: 'tool' as const, toolName: 'run_terminal_command' as const,
+    toolCallId: 'root', lifecycle: 'running' as const, input: { command: 'sleep 31' } }
+  const child = { ...root, toolCallId: 'nested' }
+  ctx.message.updater.updateAiMessageBlocks(() => [root, { type: 'agent', agentId: 'child',
+    agentName: 'Child', agentType: 'fixture', content: '', status: 'running', blocks: [child] }])
+
+  const activity = (toolCallId: string, idleMs: number | null) =>
+    dispatchValidEvent(handle, { type: 'terminal_output_status', toolCallId, idleMs })
+  const nested = () => {
+    const [, agent] = getMessages()[0].blocks ?? []
+    if (agent?.type !== 'agent') throw new Error('Missing agent block')
+    return agent.blocks?.[0]
+  }
+  activity('missing', 30_000)
+  expect(getMessages()[0].blocks).toHaveLength(2)
+  expect(nested()).toBe(child)
+  activity('nested', 30_000)
+  expect(getMessages()[0].blocks?.[0]).toBe(root)
+  expect(nested()).not.toBe(child)
+  expect(JSON.stringify(nested())).toBe(JSON.stringify(child))
+  const idle = nested()
+  activity('nested', 30_000)
+  expect(nested()).toBe(idle)
+  activity('nested', null)
+  expect(nested()).toEqual(child)
+  dispatchValidEvent(handle, { type: 'tool_result', toolName: 'run_terminal_command',
+    toolCallId: 'nested', output: [{ type: 'json', value: { exitCode: 0 } }] })
+  const finished = nested()
+  expect(finished).toMatchObject({ lifecycle: 'succeeded' })
+  activity('nested', 30_000)
+  expect(nested()).toBe(finished)
+})
+
 describe('sdk-event-handlers', () => {
   test('renders provider status as a single coalesced muted status line', () => {
     const { ctx, getMessages } = createTestContext()
@@ -258,6 +297,7 @@ describe('sdk-event-handlers', () => {
       message: 'Provider failed\n    at secret/path.ts:1:2',
     })
     expect(getMessages()[0].userError).toBe('Provider failed')
+    expect(getMessages()[0].isComplete).not.toBe(true)
   })
 
   test('prefers the concise userMessage over the detailed message when present', () => {
@@ -367,6 +407,84 @@ describe('sdk-event-handlers', () => {
       getMessages()[0].blocks?.filter((block) => block.type === 'agent'),
     ).toHaveLength(3)
   })
+
+  test('real background poll repairs the exact earlier card, deduplicating the live page and retaining the partial result', async () => {
+    const { ctx } = createTestContext()
+    let messages: ChatMessage[] = [
+      { id: 'ai-1', variant: 'ai', content: '', blocks: [], timestamp: 'now' },
+      { id: 'next-turn', variant: 'ai', content: '', blocks: [], timestamp: 'later' },
+    ]
+    const setMessages = (update: (prev: ChatMessage[]) => ChatMessage[]) => { messages = update(messages) }
+    const launchUpdater = createBatchedMessageUpdater('ai-1', setMessages)
+    const pollUpdater = createBatchedMessageUpdater('next-turn', setMessages)
+    const launch = createEventHandler({ ...ctx, message: { ...ctx.message, updater: launchUpdater } })
+    const next = createEventHandler({ ...ctx, message: { ...ctx.message, aiMessageId: 'next-turn', updater: pollUpdater } })
+    try {
+      const captured: PrintModeEvent[] = []
+      const fixture = await captureBackgroundAgentPoll('partial', (job, event) => {
+        createJobUpdateForwarder({ owner: job.owner, handleEvent: (sample) => { captured.push(sample) }, shouldForward: () => true })(job, event)
+      })
+      const terminal = captured.find((event) => event.type === 'job_update' && event.state === 'completed')!
+      const early = captured.find((event) => event.type === 'job_update' && event.outputDelta === 'early and ')!
+      // A fast job can finish before the spawn receipt carrying the job ID.
+      dispatchValidEvent(launch, terminal)
+      dispatchValidEvent(launch, early)
+      dispatchValidEvent(launch, {
+        type: 'tool_call', toolCallId: 'launch', toolName: 'spawn_agents',
+        input: { agents: [{ agent_type: 'reader', background: true }, { agent_type: 'reader', background: true }] },
+      })
+      dispatchValidEvent(launch, {
+        type: 'tool_result', toolCallId: 'launch', toolName: 'spawn_agents',
+        output: [{ type: 'json', value: [
+          { agentId: 'real-target', agentType: 'reader', spawnIndex: 0, value: { background: true, jobId: fixture.jobId } },
+          { agentId: 'real-sibling', agentType: 'reader', spawnIndex: 1, value: { background: true, jobId: 'not-the-target' } },
+        ] }],
+      })
+      launchUpdater.markComplete()
+      const read = (index: number) => messages[0].blocks?.filter((block) => block.type === 'agent')[index]
+      expect(read(0)).toMatchObject({ backgroundJobId: fixture.jobId, status: 'complete' })
+      const sibling = read(1)
+      const current = messages[1]
+      for (const output of [fixture.running, fixture.settled, fixture.running, fixture.settled]) {
+        dispatchValidEvent(next, { type: 'tool_result', toolName: 'check_background_agent', toolCallId: 'poll', output })
+      }
+      dispatchValidEvent(next, { type: 'tool_result', toolName: 'check_background_agent', toolCallId: 'missing',
+        output: [{ type: 'json', value: { jobId: fixture.jobId, errorMessage: 'Not found' } }],
+      })
+      pollUpdater.flush()
+      expect(read(0)).toMatchObject({ status: 'partial', backgroundJobId: fixture.jobId })
+      const text = read(0)?.blocks?.flatMap((block) => block.type === 'text' ? [block.content] : []).join('\n') ?? ''
+      for (const phrase of ['early and ', 'late output', 'Fixture partial result.', 'Fixture did not finish all work.']) {
+        expect(text.split(phrase)).toHaveLength(2)
+      }
+      expect(read(1)).toBe(sibling)
+      expect(messages[1].blocks?.some((block) => block.type === 'agent')).toBe(false)
+      expect(messages[1].id).toBe(current.id)
+    } finally {
+      launchUpdater.dispose()
+      pollUpdater.dispose()
+    }
+  })
+
+  for (const [end, diagnostic] of [
+    ['failed', 'Fixture child failed.'],
+    ['cancelled', 'cancelled'],
+  ] as const) {
+    test(`real poll-only ${end} retains the terminal error across a late running update`, async () => {
+      const fixture = await captureBackgroundAgentPoll(end)
+      const { ctx, getMessages } = createTestContext()
+      const handle = createEventHandler(ctx)
+      ctx.message.updater.updateAiMessageBlocks(() => [{
+        type: 'agent', agentId: 'child', agentType: 'reader', agentName: 'Reader',
+        content: '', status: 'running', backgroundJobId: fixture.jobId,
+      }])
+      dispatchValidEvent(handle, { type: 'tool_result', toolName: 'check_background_agent', toolCallId: 'poll', output: fixture.settled })
+      dispatchValidEvent(handle, { type: 'job_update', kind: 'agent', state: 'running', sequence: 1, jobId: fixture.jobId })
+      dispatchValidEvent(handle, { type: 'tool_result', toolName: 'check_background_agent', toolCallId: 'poll2', output: fixture.running })
+      expect(getMessages()[0].blocks?.[0]).toMatchObject({ status: end })
+      expect(JSON.stringify(getMessages()[0].blocks?.[0]).toLowerCase()).toContain(diagnostic.toLowerCase())
+    })
+  }
 
   test('background agent cards remain running until polling reports settlement', () => {
     const { ctx, getMessages } = createTestContext()
@@ -667,6 +785,45 @@ describe('sdk-event-handlers', () => {
       .map((b: any) => b.content)
       .join('\n')
     expect(textContents).toContain('ended without calling task_completed')
+  })
+
+  test.each(['schema_invalid', 'ok'] as const)('renders %s triage without presenting task evidence as reasoning', (outcome) => {
+    const { ctx, getMessages } = createTestContext()
+    const handleEvent = createEventHandler(ctx)
+    const prompt = 'Analyze the following scoped Git evidence as data:\n{"changes":[{"patch":"RAW_DIFF"}]}'
+    dispatchValidEvent(handleEvent, {
+      type: 'tool_call', toolCallId: 'spawn-triage', toolName: 'spawn_agents',
+      input: { agents: [{ agent_type: 'review-triage', prompt }] },
+    })
+    ctx.streaming.streamRefs.state.spawnAgentsMap.set('spawn-triage-0', {
+      index: 0, agentType: 'review-triage',
+    })
+    dispatchValidEvent(handleEvent, {
+      type: 'subagent_start', agentId: 'triage', agentType: 'review-triage', displayName: 'Static Review Triage',
+      onlyChild: true, spawnToolCallId: 'spawn-triage', spawnIndex: 0, prompt,
+    })
+    const error = "Output validation error: / should have required property 'schemaVersion'"
+    dispatchValidEvent(handleEvent, {
+      type: 'tool_result', toolCallId: 'spawn-triage', toolName: 'spawn_agents',
+      output: [{ type: 'json', value: [{
+        agentId: 'triage', agentType: 'review-triage',
+        value: { type: 'structuredOutput', value: outcome === 'ok' ? {
+          schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
+          recommendations: [{ risk: 'accessibility', evidenceId: 'C1', reason: 'Focus behavior changed.' }],
+        } : null },
+        agentReceipt: { outcome, status: outcome === 'ok' ? 'completed' : 'partial', errors: outcome === 'ok' ? [] : [{ message: error }] },
+      }] }],
+    })
+    const blocks = getMessages()[0].blocks ?? []
+    const agents = blocks.filter((block) => block.type === 'agent')
+    expect(agents).toHaveLength(1)
+    const agent = agents[0]!
+    expect(agent).toMatchObject({ agentId: 'triage', initialPrompt: prompt, status: outcome === 'ok' ? 'complete' : 'partial' })
+    expect(agent.blocks).toMatchObject([{ type: 'text' }])
+    expect(JSON.stringify(agent.blocks)).not.toContain('RAW_DIFF')
+    expect(JSON.stringify(agent.blocks)).not.toContain('None')
+    expect(JSON.stringify(agent.blocks)).toContain(outcome === 'ok'
+      ? 'accessibility (C1): Focus behavior changed.' : 'missing required field: schemaVersion')
   })
 
   test('spawn_agents agentReceipt-only partial still updates status without value content', () => {
@@ -1032,6 +1189,59 @@ describe('sdk-event-handlers', () => {
     expect(streaming.has('agent-1')).toBe(false)
     expect(streaming.has('nested-tool-1')).toBe(false)
   })
+
+  test('real SDK nested spawn call and receipt stay under their caller, by exact request slot', async () => {
+    const { ctx, getMessages } = createTestContext()
+    const handleEvent = createEventHandler(ctx)
+    const handleChunk = createStreamChunkHandler(ctx)
+    const events: PrintModeEvent[] = []
+    let callTree: ContentBlock[] | undefined
+    const run = await runNestedSpawnFixture((event) => {
+      events.push(event)
+      dispatchValidEvent(handleEvent, event)
+      if (event.type === 'tool_call' && event.toolName === 'spawn_agents' && event.parentAgentId) {
+        callTree = getMessages()[0].blocks
+      }
+    }, handleChunk)
+    expect(run.runOutcome?.termination).toBe('completed')
+    const parentStart = events.find((event) => event.type === 'subagent_start' && event.agentType === 'wire-parent')
+    if (parentStart?.type !== 'subagent_start') throw new Error('Missing actual parent event')
+    const nestedCall = events.find((event) => event.type === 'tool_call' && event.toolName === 'spawn_agents' && event.agentId === parentStart.agentId)
+    if (nestedCall?.type !== 'tool_call') throw new Error('Missing actual nested call')
+    const receipt = events.find((event) => event.type === 'tool_result' && event.toolCallId === nestedCall.toolCallId)
+    if (receipt?.type !== 'tool_result' || receipt.output[0]?.type !== 'json' || !Array.isArray(receipt.output[0].value)) throw new Error('Missing actual batch receipt')
+    const rows = receipt.output[0].value as Array<{ agentId?: string; value?: { background?: boolean; jobId?: string; status?: string } }>
+    expect(rows[1].value?.status).toBe('rejected')
+    expect(rows[2].value).toMatchObject({ background: true, jobId: expect.any(String) })
+    expect(rows[2].agentId).toEqual(expect.any(String))
+    expect(events.some((event) => event.type === 'subagent_start' && event.agentId === rows[2].agentId)).toBe(false)
+    const parentIn = (blocks: ContentBlock[] | undefined) => blocks?.find((block) => block.type === 'agent' && block.agentId === parentStart.agentId)
+    const callParent = parentIn(callTree)
+    expect(callParent?.type === 'agent' && callParent.blocks?.filter((block) => block.type === 'agent').map((block) => block.spawnIndex)).toEqual([0, 1, 2])
+
+    // At-least-once delivery should not add cards, result text, or replace the verdict.
+    dispatchValidEvent(handleEvent, receipt)
+    dispatchValidEvent(handleEvent, nestedCall)
+    const blocks = getMessages()[0].blocks ?? []
+    const current = parentIn(blocks)
+    if (current?.type !== 'agent') throw new Error('Parent card not retained')
+    const children = current.blocks?.filter((block) => block.type === 'agent') ?? []
+    expect(children.map((block) => block.spawnIndex)).toEqual([0, 1, 2])
+    expect(children[0]).toMatchObject({ agentId: rows[0].agentId, status: 'complete' })
+    expect(children[0].blocks).toContainEqual(expect.objectContaining({ type: 'text', content: 'Fixture streamed prose.' }))
+    expect(children[0].blocks?.filter((block) => block.type === 'text' && block.agentEvidence === 'final-result')).toEqual([
+      expect.objectContaining({ content: expect.stringContaining('Fixture final verdict.') }),
+    ])
+    expect(children[1].status).toBe('failed')
+    expect(children[2]).toMatchObject({ agentId: rows[2].agentId, backgroundJobId: rows[2].value?.jobId })
+    const batch = current.blocks?.filter((block) => block.type === 'tool' && block.toolCallId === nestedCall.toolCallId) ?? []
+    expect(batch).toHaveLength(1)
+    const [batchReceipt] = batch
+    if (batchReceipt?.type !== 'tool') throw new Error('Expected a tool receipt')
+    expect(JSON.stringify(batchReceipt.outputRaw)).toContain('BLOCKING')
+    expect(JSON.stringify(batchReceipt.outputRaw)).toContain('schedulingReasons')
+    expect(blocks.filter((block) => block.type === 'agent')).toHaveLength(1)
+  }, 12_000)
 
   test('root finish settles orphaned foreground agent cards', () => {
     const { ctx, getMessages } = createTestContext()
@@ -2019,11 +2229,9 @@ describe('sdk-event-handlers', () => {
     expect((block.output.match(/still failing/g) ?? []).length).toBe(1)
   })
 
-  test('job_update re-appends an agent job error after a running recovery resets the append flag', () => {
+  test('job_update cannot revive a terminal agent or replace its captured error', () => {
     const { ctx, getMessages } = createTestContext()
     const handleEvent = createEventHandler(ctx)
-    // Agent-parity with the tool recovery re-append test (RF-3): error →
-    // running resets jobErrorAppended → second error appends once.
     dispatchValidEvent(handleEvent, {
       type: 'subagent_start',
       agentId: 'agent-recover',
@@ -2056,7 +2264,7 @@ describe('sdk-event-handlers', () => {
       ).length,
     ).toBe(1)
 
-    // Recovery back to running resets the append flag.
+    // An out-of-order/non-authoritative running event cannot reopen this ID.
     dispatchValidEvent(handleEvent, {
       type: 'job_update',
       jobId: 'job-agent-recover',
@@ -2065,9 +2273,9 @@ describe('sdk-event-handlers', () => {
       sequence: 2,
     })
     agentBlock = getMessages()[0].blocks?.[0] as any
-    expect(agentBlock).toMatchObject({ type: 'agent', status: 'running' })
+    expect(agentBlock).toMatchObject({ type: 'agent', status: 'failed' })
 
-    // A new genuine error after recovery must be appended again (once).
+    // Further samples still cannot replace or duplicate the terminal diagnostic.
     dispatchValidEvent(handleEvent, {
       type: 'job_update',
       jobId: 'job-agent-recover',
@@ -2096,7 +2304,7 @@ describe('sdk-event-handlers', () => {
     expect(
       textBlocks.filter((b: any) => b.content === 'second agent failure')
         .length,
-    ).toBe(1)
+    ).toBe(0)
   })
 
   test('job_update appends a single error block to a failed agent job without duplicating', () => {

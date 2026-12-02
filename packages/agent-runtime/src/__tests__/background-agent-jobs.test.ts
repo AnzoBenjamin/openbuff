@@ -26,6 +26,7 @@ import {
 } from 'bun:test'
 
 import { createToolCallChunk, mockFileContext } from './test-utils'
+import { captureBackgroundAgentPoll } from './fixtures/background-agent-poll'
 import { buildWholeFileReadResultV1 } from './read-files-edit-state-fixtures'
 import type { RequestFilesFn } from '@codebuff/common/types/contracts/client'
 import * as runAgentStep from '../run-agent-step'
@@ -61,7 +62,12 @@ import {
   waitForBackgroundAgentJob,
   __clearBackgroundAgentJobsForTest,
 } from '../util/background-agent-jobs'
-import { classifyChildRun, createRunJournal } from '../util/run-journal'
+import {
+  buildRunResumeReport,
+  classifyChildRun,
+  createRunJournal,
+  planReplayActions,
+} from '../util/run-journal'
 import { __clearBackgroundReDriveReservationsForTest } from '../util/background-resume'
 import {
   buildRuntimeAgentReceipt,
@@ -73,6 +79,7 @@ import type {
   BackgroundAgentJobOwner,
 } from '../util/background-agent-jobs'
 import type { AgentEnvelope, BackgroundAgentLifecycle } from '@codebuff/common/types/agent-coordination'
+import type { AgentReceipt } from '@codebuff/common/types/agent-handoff'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { ParamsExcluding } from '@codebuff/common/types/function-params'
 
@@ -930,6 +937,23 @@ describe('background-agent-jobs registry', () => {
 })
 
 describe('check_background_agent join semantics', () => {
+  test('emits the same paged lifecycle and result shape the transcript consumes', async () => {
+    for (const [end, state] of [
+      ['partial', 'completed'], ['failed', 'error'], ['cancelled', 'cancelled'],
+    ] as const) {
+      const { jobId, running, settled } = await captureBackgroundAgentPoll(end)
+      const early = readJsonToolValue(running)
+      const terminal = readJsonToolValue(settled)
+      expect(early).toMatchObject({ jobId, state: 'running' })
+      expect(terminal).toMatchObject({ jobId, state })
+      expect(terminal.nextCursor as number).toBeGreaterThan(early.nextCursor as number)
+      expect(terminal.events).toContainEqual(expect.objectContaining({
+        payload: { type: 'agent_chunk', chunkType: 'text', data: 'late output' },
+      }))
+      if (end === 'partial') expect(terminal.result).toMatchObject({ agentReceipt: { status: 'partial' } })
+      else expect(terminal.error).toEqual(expect.any(String))
+    }
+  })
   const POLL_OWNER: BackgroundAgentJobOwner = {
     clientSessionId: 'session-poll',
     // handleCheckBackgroundAgent derives rootRunId from the agent state, whose
@@ -1545,6 +1569,8 @@ describe('spawn_agents background intent reconciliation', () => {
     const { mainAgentState } = getInitialSessionState(mockFileContext)
     const done = Promise.withResolvers<AgentEnvelope>()
     const cleanup = Promise.withResolvers<void>()
+    const journal = createRunJournal({ path: ':memory:' })
+    mainAgentState.runId = 'p33-cleanup-parent'
     let custody: Promise<unknown> | undefined
     try {
       await handleSpawnAgents({
@@ -1570,6 +1596,8 @@ describe('spawn_agents background intent reconciliation', () => {
         agentTemplate: createMockAgent('parent', ['thinker']),
         localAgentTemplates: { thinker: createMockAgent('thinker') },
         workspacePathLeaseOptions: { scheduleHeartbeat: () => () => {} },
+        journalWriter: journal,
+        journalReader: journal,
         retainDetachedAgent: (settled) => { custody = settled },
         backgroundAgentLifecycle(event) {
           if (event.state === 'launched') return false
@@ -1585,14 +1613,16 @@ describe('spawn_agents background intent reconciliation', () => {
         ] } },
       })
       const outcome = await done.promise
-      expect(outcome.completion).toMatchObject({ status: 'cleanup-unconfirmed', termination: 'cleanup_failure' })
+      expect(outcome.completion).toMatchObject({ status: 'cleanup-unconfirmed', termination: 'cleanup_failure', settlementPersistence: { status: 'confirmed' } })
       expect(outcome.text).toContain('recovery is required')
       expect(custody).toBeDefined()
+      expect(await Promise.race([custody!.then(() => 'released'), Bun.sleep(1_750).then(() => 'held')])).toBe('released')
+      expect(await Promise.race([journal.close().then(() => 'closed'), Bun.sleep(1_750).then(() => 'held')])).toBe('closed')
       expect(mainAgentState.workspacePathLeases?.[0]?.status).toBe('active')
       expect(mainAgentState.backgroundAgentJobs?.[0]?.receipt?.runOutcome).toMatchObject({ termination: 'cleanup_failure' })
     } finally {
       cleanup.resolve()
-      await custody
+      await journal.close()
     }
     expect(mainAgentState.workspacePathLeases?.[0]?.status).toBe('released')
   })
@@ -2133,6 +2163,204 @@ describe('background agent journaling (P2-T2)', () => {
       await journal.close()
     }
   })
+
+  test.each(['rejects', 'stalls', 'loses its owner'] as const)('bounds terminal journal retention when the real adapter %s', async (fault) => {
+    const journal = createRunJournal({ path: ':memory:' })
+    const { mainAgentState } = getInitialSessionState(mockFileContext)
+    mainAgentState.runId = 'p33-settlement-parent'
+    const publication = Promise.withResolvers<AgentEnvelope>()
+    const unblock = Promise.withResolvers<void>()
+    const append = journal.appendDurable!.bind(journal)
+    let writes = 0
+    let recovering = false
+    journal.appendDurable = async (runId, event) => {
+      if ((event.payload as { backgroundSettled?: boolean })?.backgroundSettled && !recovering) {
+        writes++
+        if (fault === 'stalls') await unblock.promise
+        else {
+          if (fault === 'loses its owner') __clearBackgroundAgentJobsForTest()
+          throw new Error('synthetic settlement disk outage')
+        }
+      }
+      return append(runId, event)
+    }
+    let close: Promise<void> | undefined
+    try {
+      const thinker = createMockAgent('thinker')
+      await handleSpawnAgents({
+        ...baseParams,
+        agentState: mainAgentState,
+        agentTemplate: createMockAgent('parent', ['thinker']),
+        localAgentTemplates: { thinker },
+        journalWriter: journal,
+        journalReader: journal,
+        backgroundAgentLifecycle(event: BackgroundAgentLifecycle) {
+          if (event.state === 'settled') publication.resolve(event.outcome)
+        },
+        toolCall: { toolName: 'spawn_agents', toolCallId: 'p33-outage', input: {
+          agents: [{ agent_type: 'thinker', prompt: 'finish once', background: true }],
+        } },
+      } as unknown as Parameters<typeof handleSpawnAgents>[0])
+      close = journal.close()
+      const outcome = await Promise.race([publication.promise, Bun.sleep(1_750).then(() => null)])
+      const expectedPersistence = {
+        status: 'unconfirmed',
+        reason: fault === 'stalls' ? 'deadline' : fault === 'loses its owner' ? 'owner-lost' : 'write-failed',
+      }
+      expect(outcome?.completion).toMatchObject({ status: 'completed', settlementPersistence: expectedPersistence })
+      const intent = mainAgentState.backgroundAgentJobs![0]!
+      expect(intent).toMatchObject({ status: 'completed', settlementPersistence: expectedPersistence })
+      expect(await Promise.race([close.then(() => 'closed'), Bun.sleep(1_750).then(() => 'hung')])).toBe('closed')
+      const attempts = writes
+      expect(attempts).toBe(fault === 'rejects' ? 3 : 1)
+      await Bun.sleep(200)
+      expect(writes).toBe(attempts)
+      const restored = { ...intent, status: 'running' as const, receipt: undefined, settlementPersistence: undefined }
+      __clearBackgroundAgentJobsForTest()
+      reconcileInterruptedBackgroundAgentIntents({ ...mainAgentState, backgroundAgentJobs: [restored] })
+      expect(restored).toMatchObject({ status: 'interrupted', settlementPersistence: { status: 'unconfirmed', reason: 'terminal-proof-missing' } })
+    } finally {
+      recovering = true
+      unblock.resolve()
+      await (close ?? journal.close())
+    }
+  }, 6_000)
+
+  test.each([
+    'foreign proof before write',
+    'conflicting proof during write',
+    'matching proof after rejection',
+    'late ACK without a durable row',
+    'late ACK with a durable row',
+  ] as const)('publishes honest detached settlement and never plans a relaunch: %s', async (fault) => {
+    const journal = createRunJournal({ path: ':memory:' })
+    const parent = getInitialSessionState(mockFileContext).mainAgentState
+    const parentRunId = parent.runId = 'p33-proof-parent'
+    const childRunId = 'p33-proof-child'
+    const startAgentRun = mock(async () => childRunId)
+    const published = Promise.withResolvers<AgentEnvelope | undefined>()
+    const releaseAck = Promise.withResolvers<void>()
+    const lateAck = Promise.withResolvers<void>()
+    const append = journal.appendDurable!.bind(journal)
+    const hasConflict = fault === 'foreign proof before write' || fault === 'conflicting proof during write'
+    const isLate = fault === 'late ACK without a durable row' || fault === 'late ACK with a durable row'
+    const conflicts = { status: 'unconfirmed', reason: 'terminal-proof-conflict' } as const
+    const expired = { status: 'unconfirmed', reason: 'deadline' } as const
+    const confirmed = { status: 'confirmed' } as const
+    const notices: AgentEnvelope[] = []
+    let attempts = 0
+    let custody: Promise<unknown> | undefined
+    journal.appendDurable = async (runId, event) => {
+      const payload = event.payload as { backgroundSettled?: boolean; receipt: AgentReceipt }
+      if (!payload.backgroundSettled) return append(runId, event)
+      attempts++
+      if (isLate) {
+        await releaseAck.promise
+        try {
+          if (fault === 'late ACK with a durable row') append(runId, event)
+        } finally {
+          lateAck.resolve()
+        }
+        return
+      }
+      if (fault === 'conflicting proof during write') {
+        append(runId, {
+          ...event,
+          // Even the same receiptId and childRunId cannot settle different contents.
+          payload: { ...payload, receipt: { ...payload.receipt, output: 'different terminal evidence' } },
+        })
+      }
+      append(runId, event)
+      if (fault === 'matching proof after rejection') throw new Error('Lost ACK after commit')
+    }
+    try {
+      await handleSpawnAgents({
+        ...baseParams,
+        agentState: parent,
+        agentTemplate: createMockAgent('parent', ['thinker']),
+        localAgentTemplates: { thinker: createMockAgent('thinker') },
+        startAgentRun,
+        journalWriter: journal,
+        journalReader: journal,
+        retainDetachedAgent(settled: Promise<unknown>) { custody = settled },
+        backgroundAgentLifecycle(event: BackgroundAgentLifecycle) {
+          if (event.state === 'settled') {
+            if (event.outcome) notices.push(event.outcome)
+            published.resolve(event.outcome)
+          }
+          if (event.state === 'launched' && fault === 'foreign proof before write') {
+            append(parentRunId, { eventType: 'spawn', stepNumber: 0, correlation: event.jobId,
+              payload: {
+                backgroundSettled: true, jobId: event.jobId, agentType: 'foreign', childRunId,
+                receipt: buildRuntimeAgentReceipt({
+                  agentType: 'foreign',
+                  agentId: event.agentId,
+                  status: 'completed',
+                  output: { type: 'structuredOutput', value: { summary: 'Foreign terminal proof' } },
+                }),
+              },
+            })
+          }
+        },
+        toolCall: { toolName: 'spawn_agents', toolCallId: 'p33-proof', input: {
+          agents: [{ agent_type: 'thinker', prompt: 'Complete only once', background: true }],
+        } },
+      } as unknown as Parameters<typeof handleSpawnAgents>[0])
+      const outcome = await published.promise
+      if (!outcome) throw new Error('Expected a completion envelope for the settled child')
+      const expected = hasConflict ? conflicts : isLate ? expired : confirmed
+      expect(outcome.completion).toMatchObject({ status: 'completed', settlementPersistence: expected })
+      if (expected.status === 'unconfirmed') expect(outcome.text).toContain(`Terminal journal retention unconfirmed (${expected.reason}).`)
+      expect(custody).toBeDefined()
+      await custody
+      expect(attempts).toBe(fault === 'foreign proof before write' ? 0 : 1)
+      const intent = parent.backgroundAgentJobs![0]!
+      expect(intent).toMatchObject({ status: 'completed', settlementPersistence: expected, receipt: { status: 'completed' } })
+      const terminalReceipt = intent.receipt
+      const restored = { ...parent, backgroundAgentJobs: [{ ...intent, status: 'running' as const, receipt: undefined,
+        childRunId: undefined, completedAt: undefined, settlementPersistence: undefined,
+      }] }
+      const recovered = restored.backgroundAgentJobs[0]!
+      __clearBackgroundAgentJobsForTest()
+      const recover = (state: typeof parent) => reconcileInterruptedBackgroundAgentIntents(state, 1234, journal)
+      const planned = () => planReplayActions(buildRunResumeReport({
+        reader: journal, runId: parentRunId, intents: restored.backgroundAgentJobs, isRerunnable: () => true,
+      })).actions
+      recover(restored)
+      if (expected.status === 'confirmed') {
+        expect(recovered).toMatchObject({ status: 'completed', settlementPersistence: confirmed, receipt: terminalReceipt })
+        expect(planned()).toEqual([])
+      } else {
+        expect(recovered).toMatchObject({ status: 'interrupted', settlementPersistence: hasConflict ? conflicts : {
+          status: 'unconfirmed', reason: 'terminal-proof-missing',
+        } })
+        expect(recovered.receipt).toBeUndefined()
+        expect(planned()).toEqual([expect.objectContaining({ kind: 'needs_confirmation', jobId: intent.jobId })])
+      }
+      if (isLate) {
+        releaseAck.resolve()
+        await lateAck.promise
+        await Promise.resolve()
+        expect(intent.settlementPersistence).toEqual(expired)
+        expect(outcome.completion?.settlementPersistence).toEqual(expired)
+      }
+      recover(parent)
+      recover(restored)
+      if (fault === 'late ACK with a durable row') {
+        expect(intent.settlementPersistence).toEqual(confirmed)
+        expect(recovered).toMatchObject({ status: 'completed', settlementPersistence: confirmed, receipt: terminalReceipt })
+        expect(planned()).toEqual([])
+      } else {
+        expect(intent.settlementPersistence).toEqual(expected)
+      }
+      expect(intent.receipt).toEqual(terminalReceipt)
+      expect(notices).toHaveLength(1)
+      expect(startAgentRun).toHaveBeenCalledTimes(1)
+    } finally {
+      releaseAck.resolve()
+      await journal.close()
+    }
+  }, 6_000)
 
   test.each(['completed', 'cancelled'] as const)('a detached %s child retains durable terminal evidence after the parent requests journal close', async (terminal) => {
     const root = mkdtempSync(

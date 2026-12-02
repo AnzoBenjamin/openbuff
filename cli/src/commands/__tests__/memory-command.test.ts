@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -24,7 +25,12 @@ import {
 } from '../memory-command'
 
 import type { MemoryCommandDeps } from '../memory-command'
-import { MemoryEventEnvelopeSchema } from '@openbuff/sdk'
+import {
+  MemoryEventEnvelopeSchema,
+  MemoryV2OperatorService,
+  ProjectIdSchema,
+} from '@openbuff/sdk'
+import { BunSQLiteMemoryRepository } from '../../services/memory-v2/bun-sqlite-memory-repository'
 import type { TaskMemoryPruneOutcome, WorkspaceMoveRecord } from '@openbuff/sdk'
 import type {
   TaskMemoryEvidenceV1,
@@ -364,6 +370,371 @@ describe('/memory command', () => {
 
     expect(result).toContain('Memory prune failed')
     expect(result).not.toContain('prune exploded')
+  })
+
+  test('reviewed operator accepts only exact local commands and reports an absent or legacy surface', async () => {
+    const { deps } = createDeps({})
+    const id = `memory-proposal:${'a'.repeat(64)}`
+    expect(await handleMemoryCommand('operator', deps)).toContain(
+      '/memory operator select',
+    )
+    expect(await handleMemoryCommand(`operator verify ${id}`, deps)).toContain(
+      'Reviewed memory operator unavailable',
+    )
+
+    let opened = 0
+    let dispatched = 0
+    let released = 0
+    const legacy = () => ({
+      apply: async () => {
+        dispatched++
+      },
+    })
+    deps.getMemoryV2 = async () => {
+      opened++
+      return {
+        status: 'available',
+        effectiveAuthority: 'sqlite-v2-opt-in',
+        projectId: 'project:own',
+        release: async () => {
+          released++
+        },
+        operator: { reviewedProposals: legacy },
+      } as unknown as Awaited<
+        ReturnType<NonNullable<MemoryCommandDeps['getMemoryV2']>>
+      >
+    }
+    const selection = `selection:${'c'.repeat(48)}`
+    for (const args of [
+      `operator apply ${id} --apply`,
+      `operator stage {"action":"retire","target":"find a decision"}`,
+      `operator stage ${selection} revise "new words" --apply`,
+      `operator stage ${selection} rebuild-derived {"replacement":"untrusted graph text"}`,
+      `operator select project:own knowledge.md`,
+      `operator select {"kind":"repository-file","path":"knowledge.md"}`,
+      `operator select {"kind":"derived-map","path":"map.json"}`,
+    ]) {
+      const refusal = await handleMemoryCommandBlocks(args, deps)
+      expect(refusal).toMatchObject({ state: 'report', tone: 'warning' })
+      expect(refusal).not.toHaveProperty('insertCommands')
+    }
+    expect(opened).toBe(0)
+    const approval = `approval:${'b'.repeat(48)}`
+    expect(
+      await handleMemoryCommand(`operator apply ${id} ${approval}`, deps),
+    ).toContain('Reviewed memory operator unavailable')
+    expect(opened).toBe(1)
+    expect(dispatched).toBe(0)
+    expect(released).toBe(1)
+  })
+
+  test('reviewed apply keeps uncertainty through mismatched results, dispatch throws and lease release failures', async () => {
+    const { deps } = createDeps({})
+    const id = `memory-proposal:${'a'.repeat(64)}`
+    const approval = `approval:${'b'.repeat(48)}`
+    const calls: unknown[][] = []
+    const projectId = 'project:own'
+    let response: 'partial' | 'throw' | 'mismatch' = 'partial'
+    let released = 0
+    deps.getMemoryV2 = async () =>
+      ({
+        status: 'available',
+        effectiveAuthority: 'sqlite-v2-opt-in',
+        projectId,
+        release: async () => {
+          released++
+          throw new Error('internal lease error')
+        },
+        operator: {
+          reviewedProposals: (boundProject: string) => {
+            expect(boundProject).toBe(projectId)
+            return {
+              select: async () => {
+                throw new Error('unused')
+              },
+              apply: async (...args: unknown[]) => {
+                calls.push(args)
+                if (response === 'throw')
+                  throw new Error('internal append error')
+                if (response === 'mismatch')
+                  return { outcome: 'staged', proposalId: id }
+                return {
+                  outcome: 'partial',
+                  proposalId: id,
+                  reason: 'commit-unconfirmed',
+                  recovery: 'verify',
+                }
+              },
+              verify: async () => ({
+                outcome: 'refused',
+                reason: 'receipt-not-found',
+              }),
+            }
+          },
+        },
+      }) as unknown as Awaited<
+        ReturnType<NonNullable<MemoryCommandDeps['getMemoryV2']>>
+      >
+    for (const outcome of ['partial', 'throw', 'mismatch'] as const) {
+      response = outcome
+      const result = await handleMemoryCommandBlocks(
+        `operator apply ${id} ${approval}`,
+        deps,
+      )
+      if (result.state !== 'report') throw new Error(JSON.stringify(result))
+      expect(result.tone).toBe('warning')
+      expect(result.lines.join('\n')).toContain('Outcome: partial')
+      expect(result.lines.join('\n')).not.toMatch(
+        /no.*change|internal|please retry/i,
+      )
+      expect(result.insertCommands?.map(({ command }) => command)).toEqual([
+        `/memory operator verify ${id}`,
+      ])
+    }
+    expect(calls).toEqual(Array.from({ length: 3 }, () => [id, approval]))
+    const recovery = await handleMemoryCommand(`operator verify ${id}`, deps)
+    expect(recovery).toContain('prior effect was not confirmed')
+    expect(recovery).not.toContain('No new change was made')
+    expect(calls).toHaveLength(3)
+    expect(released).toBe(4)
+  })
+
+  test('reviewed CLI apply appends only an exact approved lifecycle event and reverifies after SQLite reopen', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'reviewed-memory-'))
+    const projectId = ProjectIdSchema.parse('project:reviewed-cli')
+    let repository: BunSQLiteMemoryRepository | undefined
+    const open = async () => {
+      const opened = await BunSQLiteMemoryRepository.open({
+        repositoryRoot: root,
+      })
+      if (opened.status !== 'ok') throw new Error(opened.error.message)
+      return opened.repository
+    }
+    try {
+      const { deps } = createDeps({})
+      const installHost = (current: BunSQLiteMemoryRepository) => {
+        const operator = new MemoryV2OperatorService(current)
+        deps.getMemoryV2 = async () => ({
+          status: 'available',
+          requestedAuthority: 'sqlite-v2-opt-in',
+          effectiveAuthority: 'sqlite-v2-opt-in',
+          projectId,
+          repository: current,
+          operator,
+          release: async () => {},
+        })
+      }
+      repository = await open()
+      installHost(repository)
+      const source = MemoryEventEnvelopeSchema.parse({
+        schemaVersion: 2,
+        eventSchemaVersion: 1,
+        eventType: 'observation.recorded',
+        eventId: 'event:cli-source',
+        projectId,
+        sessionId: 'session:source',
+        occurredAt: '2026-09-10T19:41:53.753Z',
+        sequence: 1,
+        payload: {
+          payloadSchemaVersion: 1,
+          observation: {
+            observationId: 'observation:cli-source',
+            taskId: 'task:cli-source',
+            kind: 'decision',
+            summary: 'Prior guidance',
+            detail: 'Prior guidance',
+            confidence: 0.5,
+            observedAt: '2026-09-10T19:41:53.753Z',
+            tags: ['sdk-capture', 'decision'],
+            evidence: [
+              {
+                artifact: {
+                  artifactId: 'test.txt',
+                  location: 'test.txt',
+                  classification: {
+                    kind: 'source',
+                    generated: false,
+                    sensitivity: 'internal',
+                    labels: [],
+                  },
+                },
+                selector: { kind: 'file', path: 'test.txt' },
+                provenance: {
+                  origin: 'tool',
+                  recordedBy: 'sdk-memory-v2',
+                  sourceEventIds: [],
+                  metadata: {},
+                },
+                capturedAt: '2026-09-10T19:41:53.753Z',
+              },
+            ],
+            provenance: {
+              origin: 'tool',
+              recordedBy: 'sdk-memory-v2',
+              toolName: 'record_decision',
+              sourceSessionId: 'session:source',
+              sourceEventIds: [],
+              metadata: {},
+            },
+          },
+        },
+      })
+      if (source.eventType !== 'observation.recorded')
+        throw new Error('fixture')
+      const { sequence: _sequence, ...draft } = source
+      expect(
+        (
+          await repository.append({
+            schemaVersion: 2,
+            projectId,
+            events: [draft],
+          })
+        ).outcome,
+      ).toBe('appended')
+      const next = async (command: string) => {
+        const block = await handleMemoryCommandBlocks(
+          command.replace(/^\/memory /, ''),
+          deps,
+        )
+        if (block.state !== 'report' || block.insertCommands?.length !== 1)
+          throw new Error(JSON.stringify(block))
+        return {
+          command: block.insertCommands[0]!.command,
+          lines: block.lines.join('\n'),
+        }
+      }
+      const replacement = 'Reviewed words with  exact spacing'
+      const select = `operator select ${projectId} observation:cli-source event:cli-source`
+      const stageExact = async () => {
+        const selected = await handleMemoryCommand(select, deps)
+        const selectionId = selected.match(/selection:[a-f0-9]{48}/)?.[0]
+        expect(selected).toContain(
+          'Canonical source: #1 event:cli-source sha256:',
+        )
+        expect(selected).toContain('Canonical revision:')
+        if (!selectionId) throw new Error(selected)
+        const stageArgs = `operator stage ${selectionId} revise ${JSON.stringify(replacement)}`
+        const { command } = await next(stageArgs)
+        return { stageArgs, command, id: command.split(' ').at(-1)! }
+      }
+      const read = async () => {
+        const page = await repository!.export({
+          schemaVersion: 2,
+          projectId,
+          limit: 10,
+        })
+        if (page.outcome !== 'page') throw new Error(JSON.stringify(page))
+        return page.events
+      }
+      expect(
+        await handleMemoryCommand(
+          select.replace(projectId, 'project:foreign'),
+          deps,
+        ),
+      ).toContain('refused (foreign-project)')
+      const staged = await stageExact()
+      const { id } = staged
+      const preview = await next(staged.command)
+      expect(preview.lines).toContain('Before: "Prior guidance"')
+      expect(preview.lines).toContain(
+        `After: ${JSON.stringify(replacement)} (unverified`,
+      )
+      const applyWithoutApproval = `operator apply ${id} approval:${'f'.repeat(48)}`
+      expect(await handleMemoryCommand(applyWithoutApproval, deps)).toContain(
+        'refused (approval-required)',
+      )
+      const approval = await next(preview.command)
+      const oldApply = approval.command.replace(/^\/memory /, '')
+      expect(await read()).toEqual([source])
+
+      await repository.close()
+      repository = undefined
+      repository = await open()
+      installHost(repository)
+      expect(await handleMemoryCommand(staged.stageArgs, deps)).toContain(
+        'refused (selection-required)',
+      )
+      expect(await handleMemoryCommand(oldApply, deps)).toContain(
+        'refused (approval-required)',
+      )
+      expect(await read()).toEqual([source])
+      const freshStage = await stageExact()
+      expect(freshStage.id).toBe(id)
+      const freshPreview = await next(freshStage.command)
+      const freshApproval = await next(freshPreview.command)
+      const staleApply = freshApproval.command.replace(/^\/memory /, '')
+      expect(staleApply).not.toBe(oldApply)
+      expect(await handleMemoryCommand(oldApply, deps)).toContain(
+        'refused (approval-required)',
+      )
+      expect(await read()).toEqual([source])
+
+      // Another legitimate append changes the selected evidence revision.
+      const attached = MemoryEventEnvelopeSchema.parse({
+        ...source,
+        eventType: 'evidence.attached',
+        eventId: 'event:cli-additional-evidence',
+        sequence: 2,
+        payload: {
+          payloadSchemaVersion: 1,
+          observationId: source.payload.observation.observationId,
+          evidence: [
+            {
+              ...source.payload.observation.evidence[0],
+              excerpt: 'New test evidence',
+            },
+          ],
+        },
+      })
+      const { sequence: _attachedSequence, ...attachedDraft } = attached
+      expect(
+        (
+          await repository.append({
+            schemaVersion: 2,
+            projectId,
+            events: [attachedDraft],
+          })
+        ).outcome,
+      ).toBe('appended')
+      expect(await handleMemoryCommand(staleApply, deps)).toContain(
+        'refused (stale)',
+      )
+      expect(await read()).toEqual([source, attached])
+      const current = await stageExact()
+      expect(current.id).not.toBe(id)
+      const finalPreview = await next(current.command)
+      const finalApproval = await next(finalPreview.command)
+      const args = finalApproval.command.replace(/^\/memory /, '')
+      expect(await handleMemoryCommand(args, deps)).toContain(
+        'Outcome: applied',
+      )
+      const events = await read()
+      expect(events).toHaveLength(3)
+      expect(events.slice(0, 2)).toEqual([source, attached])
+      expect(events[2]).toMatchObject({
+        eventType: 'claim.corrected',
+        payload: {
+          correction: {
+            summary: 'Reviewed words with  exact spacing',
+            evidence: [],
+          },
+        },
+      })
+      await repository.close()
+      repository = undefined
+      repository = await open()
+      installHost(repository)
+      expect(await handleMemoryCommand(args, deps)).toContain(
+        'refused (replayed)',
+      )
+      expect(
+        await handleMemoryCommand(`operator verify ${current.id}`, deps),
+      ).toContain('Outcome: verified')
+      expect(await read()).toEqual(events)
+    } finally {
+      await repository?.close()
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('unknown subcommands return expanded V2 usage without touching the V1 store', async () => {

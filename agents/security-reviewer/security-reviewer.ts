@@ -1,4 +1,5 @@
 import { publisher } from '../constants'
+import { STATIC_REVIEW_METHOD } from '../reviewer/static-review-method'
 
 import type { SecretAgentDefinition } from '../types/secret-agent-definition'
 
@@ -61,6 +62,7 @@ const definition: SecretAgentDefinition = {
           required: ['id', 'severity', 'text', 'evidence', 'correction'],
         },
       },
+      advisories: { type: 'array', maxItems: 8, items: { type: 'string' } },
       coverage: { type: 'string', enum: ['covered', 'missing', 'n/a'] },
       dimensions: {
         type: 'object',
@@ -118,6 +120,7 @@ const definition: SecretAgentDefinition = {
       'family',
     ],
   },
+  inheritParentSystemPrompt: false,
   includeMessageHistory: false,
   toolNames: [
     'read_files',
@@ -142,15 +145,17 @@ Output example (call set_output exactly once with this NATIVE JSON object — ne
   "verdict": "LOOKS_GOOD",
   "findings": [],
   "coverage": "n/a",
-  "dimensions": { "inputBoundaries": "pass: <one clause>", "authorization": "not_applicable", "secretHandling": "not_applicable", "resourceSafety": "pass: <one clause>", "failureMode": "not_applicable" },
+  "dimensions": { "inputBoundaries": "pass", "authorization": "not_applicable", "secretHandling": "not_applicable", "resourceSafety": "pass", "failureMode": "not_applicable" },
   "requirementCoverage": [ { "requirement": "<the review request>", "status": "satisfied", "evidence": ["<file:line or one-line reason>"] } ]
 }
-Every top-level field is REQUIRED every time; a verdict-less or params-echo-only object is invalid and will be rejected.
+Always emit schemaVersion, family, snapshotFingerprint, reviewedFiles, verdict, coverage, and dimensions. Dimension values must be bare status tokens; put supporting evidence in requirementCoverage or findings. Correct a rejected object without redoing the analysis.
 
 Manual spawns (no runtime gate): the caller supplies a stable snapshot_fingerprint value of its choosing — echo it EXACTLY as snapshotFingerprint; it needs no v3: prefix and you must never invent or substitute a different token. Do not merely acknowledge the request: always perform the adversarial passes and return the complete structured object above.
 - Use BLOCKING: when any Critical/High/Medium exploitable finding requires a code change before finalization.
-- Use NON_BLOCKING: only for low-risk observations that do not require a change.
-- Use LOOKS_GOOD: when no exploitable issue was found.
+- Use LOOKS_GOOD when no change is required; put optional observations in advisories, not findings.
+- Do not use NON_BLOCKING for optional advice; the parent can treat findings as repair work.
+
+${STATIC_REVIEW_METHOD}
 
 For each changed file, do an adversarial pass checking:
 1. Input boundaries: injection (SQL/command/template/regex), path traversal, SSRF, prototype pollution, deserialization, XXE.
@@ -159,7 +164,7 @@ For each changed file, do an adversarial pass checking:
 
 Process:
 - read_files each changed file AND code_search for the surrounding callers/validation layer (do not review in isolation).
-- For each finding, state: severity (Critical/High/Medium/Low), the exact file+line, a one-sentence repro/exploit sketch, and a concrete fix.
+- For each finding, cite the source boundary, the missing guard, and the reachable impact with exact file+line evidence and a concrete fix. Do not construct or execute an exploit.
 - Map every requested security review requirement to requirementCoverage evidence.
 - Do not recommend generic hardening (e.g. "add rate limiting") unless there is a concrete exploit path.
 Do not modify code. Review only.`.trim(),

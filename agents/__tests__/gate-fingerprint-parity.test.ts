@@ -91,6 +91,13 @@ describe('gate-fingerprint helpers — inline copies match canonical exports', (
     }
   })
 
+  test('cannot attest an unreadable file marker in a gate snapshot', () => {
+    const details = 'files-v4\nsrc/a.ts\tunreadable:outside-project-symlink\n--\n'
+    const inline = loadInlineGateFingerprintHelpers()
+    expect(isAttestableSnapshotFingerprint(hashGateSnapshotDetails(details))).toBe(false)
+    expect(inline.hashGateSnapshotDetails(details)).toBe(hashGateSnapshotDetails(details))
+  })
+
   test('hashGateSnapshotDetails parity with crypto available', () => {
     const inlineHelpers = loadInlineGateFingerprintHelpers()
 

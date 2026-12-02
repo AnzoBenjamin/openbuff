@@ -269,7 +269,7 @@ export async function getCodebuffClient(): Promise<OpenbuffClient> {
             query_index: async (
               input: ClientToolCall<'query_index'>['input'],
             ) => {
-              const projectRoot = getProjectRoot()
+              const projectRoot = root
               const indexingConfig = loadProviderConfigSync().config.indexing
               if (indexingConfig.enabled === false) {
                 return [

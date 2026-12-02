@@ -1,0 +1,65 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { expect, test } from 'bun:test'
+
+import { captureGateWorkspace } from '../gate-workspace'
+
+const withWorktrees = (run: (left: string, right: string) => void) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-gate-workspace-'))
+  try {
+    const left = path.join(scratch, 'left')
+    const right = path.join(scratch, 'right')
+    fs.mkdirSync(left)
+    fs.mkdirSync(right)
+    run(left, right)
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+const linuxTest = process.platform === 'linux' ? test : test.skip
+
+linuxTest('same relative path and bytes in separate worktrees never share a workspace identity', () => withWorktrees((left, right) => {
+  const exact = Buffer.from('line\r\n😀\n')
+  for (const root of [left, right]) fs.writeFileSync(path.join(root, 'src.ts'), exact)
+  const a = captureGateWorkspace(left)!
+  const b = captureGateWorkspace(right)!
+  expect(a.identity).not.toBe(b.identity)
+  expect(a.matchesCheckout(left)).toBe(true)
+  expect(a.matchesCheckout(right)).toBe(false)
+  expect(a.identity).toBe(captureGateWorkspace(left)?.identity)
+  const observed = a.observe('src.ts')
+  expect(observed).toEqual({ kind: 'file', digest: createHash('sha256').update(exact).digest('hex'), byteLength: exact.length })
+  fs.writeFileSync(path.join(left, 'src.ts'), Buffer.from('LINE\r\n😀\n'))
+  expect(a.observe('src.ts')).not.toEqual(observed)
+  expect(b.observe('src.ts')).toEqual(observed)
+}))
+
+linuxTest('protected files, hard links, final links, and directory aliases are not read', () => withWorktrees((left, right) => {
+  const outside = path.join(right, 'src.ts')
+  fs.writeFileSync(outside, 'must not be read')
+  fs.writeFileSync(path.join(left, '.env'), 'PRIVATE=secret')
+  fs.symlinkSync(outside, path.join(left, 'file.ts'))
+  // A present but unreadable final entry must not become deletion evidence.
+  fs.symlinkSync(path.join(left, 'absent-target.ts'), path.join(left, 'dangling.ts'))
+  fs.symlinkSync(right, path.join(left, 'dir'))
+  fs.linkSync(outside, path.join(left, 'hard.ts'))
+  const workspace = captureGateWorkspace(left)!
+  for (const candidate of ['.env', 'file.ts', 'dangling.ts', 'dir/src.ts', 'hard.ts', '../right/src.ts']) {
+    expect(workspace.observe(candidate).kind, candidate).toBe('unavailable')
+  }
+}))
+
+linuxTest('typed absence is distinct from unavailable and a replaced root never rebinds', () => withWorktrees((left, right) => {
+  const workspace = captureGateWorkspace(left)!
+  expect(workspace.observe('missing.ts')).toEqual({ kind: 'absent' })
+  fs.renameSync(left, path.join(right, 'old-left'))
+  fs.mkdirSync(left)
+  fs.writeFileSync(path.join(left, 'missing.ts'), 'replacement')
+  expect(workspace.observe('missing.ts')).toEqual({ kind: 'unavailable', reason: 'changed' })
+  expect(workspace.matchesCheckout(left)).toBe(false)
+  expect(workspace.identity).not.toBe(captureGateWorkspace(left)?.identity)
+}))

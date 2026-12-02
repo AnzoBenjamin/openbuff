@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'bun:test'
 
 import { transitionBase2GateSafe } from '@codebuff/agent-runtime/orchestration/workflow-engine'
+import { buildReviewImpactPacket, resolveReviewImpact } from '@codebuff/common/agents/review-impact'
 import { getEffectiveAgentToolNames } from '@codebuff/agent-runtime/util/agent-tool-names'
 
 import { createBaseDeep } from '../base2/base-deep'
@@ -310,7 +311,7 @@ function attestedReviewerResult(
 function repairSpawnReport(params: {
   receiptId: string
   status: string
-  changedFiles: Array<{ path: string }>
+  changedFiles: Array<{ path: string; mutationReceiptId?: string }>
   findingsAddressed: string[]
   requestedValidation?: string[]
   value?: Record<string, unknown>
@@ -345,7 +346,7 @@ function completedRepairReceipt(findingIds: string[], files: string[]) {
   return repairSpawnReport({
     receiptId: 'repair-receipt',
     status: 'completed',
-    changedFiles: files.map((path) => ({ path })),
+    changedFiles: files.map((path) => ({ path, mutationReceiptId: `fixture-mutation:${path}` })),
     findingsAddressed: findingIds,
     value: {
       status: 'completed',
@@ -360,7 +361,7 @@ function progressOnlyRepairReceipt(files: string[]) {
   return repairSpawnReport({
     receiptId: 'repair-progress-only',
     status: 'blocked',
-    changedFiles: files.map((path) => ({ path })),
+    changedFiles: files.map((path) => ({ path, mutationReceiptId: `fixture-mutation:${path}` })),
     findingsAddressed: [],
     value: {
       status: 'blocked',
@@ -427,10 +428,6 @@ type InlineCondoneHelpers = {
     strippedText: string,
     id?: string,
   ) => boolean
-  legacyCondonedTextMatches: (
-    condonedTexts: Set<string>,
-    text: string,
-  ) => boolean
   boundCondonedEntries: (values: string[]) => string[]
   correlateReviewerFindingRecord: (
     blockerText: string,
@@ -441,9 +438,8 @@ type InlineCondoneHelpers = {
 // The condone helpers live inside the serialized handleSteps generator, so they
 // cannot be imported. Reconstruct them together with the helpers they close over
 // (stripReviewerVerdictPrefix / isMintedReviewerFindingId /
-// condonedFindingKeysFor) so the class-matching, legacy-fallback, bounding, and
-// record-correlation rules can be asserted directly instead of only through a
-// full gate lifecycle.
+// condonedFindingKeysFor) so class-matching, bounding and record-correlation
+// can be asserted directly instead of only through a full gate lifecycle.
 function loadInlineCondoneHelpers(): InlineCondoneHelpers {
   const base2Source = readFileSync(
     new URL('../base2/base2.ts', import.meta.url),
@@ -456,10 +452,9 @@ function loadInlineCondoneHelpers(): InlineCondoneHelpers {
     extractInlineFunctionSource(base2Source, 'isMintedReviewerFindingId'),
     extractInlineFunctionSource(base2Source, 'condonedFindingKeysFor'),
     extractInlineFunctionSource(base2Source, 'condonedKeyMatches'),
-    extractInlineFunctionSource(base2Source, 'legacyCondonedTextMatches'),
     extractInlineFunctionSource(base2Source, 'boundCondonedEntries'),
     extractInlineFunctionSource(base2Source, 'correlateReviewerFindingRecord'),
-    'return { condonedKeyMatches, legacyCondonedTextMatches, boundCondonedEntries, correlateReviewerFindingRecord }',
+    'return { condonedKeyMatches, boundCondonedEntries, correlateReviewerFindingRecord }',
   ].join('\n')
   const combinedJs = transpiler.transformSync(combinedTs)
   const buildHelpers = new Function(
@@ -561,7 +556,6 @@ describe('base2 inline repairEditorReadablePaths', () => {
 describe('base2 inline condone helpers', () => {
   const {
     condonedKeyMatches,
-    legacyCondonedTextMatches,
     boundCondonedEntries,
     correlateReviewerFindingRecord,
   } = loadInlineCondoneHelpers()
@@ -630,21 +624,6 @@ describe('base2 inline condone helpers', () => {
         findingText,
       ),
     ).toBe(false)
-  })
-
-  // RF-6: the pre-T1.5 legacy text fallback is one helper, so all three call
-  // sites accept both the stripped text and the raw prefixed blocker.
-  test('the legacy text fallback matches both stripped and raw prefixed blockers', () => {
-    const strippedOnly = new Set([findingText])
-    expect(
-      legacyCondonedTextMatches(strippedOnly, `NON_BLOCKING: ${findingText}`),
-    ).toBe(true)
-    expect(legacyCondonedTextMatches(strippedOnly, findingText)).toBe(true)
-    const rawOnly = new Set([`BLOCKING: ${findingText}`])
-    expect(legacyCondonedTextMatches(rawOnly, `BLOCKING: ${findingText}`)).toBe(
-      true,
-    )
-    expect(legacyCondonedTextMatches(rawOnly, 'A different nit.')).toBe(false)
   })
 
   // RF-4: the durable condone lists are bounded like reviewReceipts.
@@ -1571,7 +1550,7 @@ describe('base2 verification and reviewer gates', () => {
       toolResult: [
         {
           type: 'json',
-          value: [{ hookName: 'typecheck', exitCode: 1, stderr: 'TS2322' }],
+          value: [{ hookName: 'tests', exitCode: 1, stderr: 'AssertionError: application timeout should be configurable' }],
         },
       ],
     } as any)
@@ -1596,7 +1575,10 @@ describe('base2 verification and reviewer gates', () => {
     })
   })
 
-  test('passing verification hooks trigger code review before completion for non-allowlisted default ids', () => {
+  test.each([
+    ['no_hooks_configured', 'No configured file-change hooks ran.'],
+    ['hooks_skipped', 'Configured file-change hooks were skipped because none matched the changed files.'],
+  ])('review may finish but %s must not report passing validation', (hookStatus, hookMessage) => {
     const tmpDir = makeProjectTempDir('base2-passing-hooks-review-')
     try {
       const base2 = createBase2('default')
@@ -1638,9 +1620,8 @@ describe('base2 verification and reviewer gates', () => {
             type: 'json',
             value: [
               {
-                validationStatus: 'hooks_skipped',
-                message:
-                  'Configured file-change hooks were skipped because none matched the changed files.',
+                validationStatus: hookStatus,
+                message: hookMessage,
                 configuredHookCount: 1,
                 changedFiles: [gateFile],
               },
@@ -1657,7 +1638,7 @@ describe('base2 verification and reviewer gates', () => {
         input: { agents: [{ agent_type: 'code-reviewer' }] },
       })
       expect((agentState as any).base2ActiveWork.lastValidationSummary).toBe(
-        'REDUCED_ASSURANCE: Configured file-change hooks were skipped because none matched the changed files.',
+        `REDUCED_ASSURANCE: ${hookMessage}`,
       )
       const afterReview = gen.next(
         attestedReviewerResult(reviewCall.value) as any,
@@ -1678,9 +1659,11 @@ describe('base2 verification and reviewer gates', () => {
       )
       expect(passGate).toMatchObject({
         gate: 'validation/reviewer',
-        status: 'passed',
+        status: 'skipped',
       })
       expect(passGate!.details).toContain('LOOKS_GOOD')
+      expect(passGate!.details).toContain(hookMessage)
+      expect(passGate!.details).not.toContain('validation hooks ran;')
       expect((agentState as any).base2ActiveWork).toMatchObject({
         changedFiles: [gateFile],
         touchedFiles: [gateFile],
@@ -3233,7 +3216,11 @@ describe('base2 verification and reviewer gates', () => {
       schemaVersion: 1,
       receiptId: 'editor-batch-receipt',
       status: 'completed',
-      changedFiles: [{ path: 'src/one.ts' }, { path: 'src/two.ts' }],
+      changedFiles: [
+        { path: 'src/one.ts', mutationReceiptId: 'native-one' },
+        { path: 'src/two.ts', mutationReceiptId: 'native-two' },
+        { path: 'src/no-proof.ts' },
+      ],
       findingsAddressed: [],
       requestedValidation: [],
     }
@@ -3254,9 +3241,7 @@ describe('base2 verification and reviewer gates', () => {
         ],
       } as any).value,
     ).toMatchObject({ toolName: 'git_status' })
-    expect((agentState as any).base2ActiveWork.pendingGateFiles).toEqual(
-      expect.arrayContaining(['src/one.ts', 'src/two.ts']),
-    )
+    expect((agentState as any).base2ActiveWork.pendingGateFiles).toEqual(['src/one.ts', 'src/two.ts'])
     expect((agentState as any).base2ActiveWork.currentPhase).toBe(
       'awaiting_validation',
     )
@@ -3509,7 +3494,7 @@ describe('base2 verification and reviewer gates', () => {
     )
   })
 
-  test('direct edit tool calls in message history trigger gates when git status was already dirty', () => {
+  test('a confirmed direct edit in message history revalidates an already dirty file', () => {
     // Use a real on-disk file so creditGatePassedFiles can store an attestable
     // content marker. A virtual path cannot be credited; P0 would re-arm on the
     // next loop and the generator would not finish.
@@ -3561,10 +3546,7 @@ describe('base2 verification and reviewer gates', () => {
           content: [
             {
               type: 'json',
-              value: {
-                file: gateFile,
-                message: 'String replace applied successfully.',
-              },
+              value: editReceipt(gateFile),
             },
           ],
         },
@@ -3646,7 +3628,7 @@ describe('base2 verification and reviewer gates', () => {
     }
   })
 
-  test('apply_patch calls in message history trigger gates when git status was already dirty', () => {
+  test('a compatibility patch with a confirmed mutation receipt triggers the gate', () => {
     const base2 = createBase2('default')
     const initialMessage = {
       role: 'user',
@@ -3695,10 +3677,7 @@ describe('base2 verification and reviewer gates', () => {
         content: [
           {
             type: 'json',
-            value: {
-              message: 'Patch applied successfully.',
-              applied: [{ file: 'src/already-dirty.ts', action: 'update' }],
-            },
+            value: editReceipt('src/already-dirty.ts'),
           },
         ],
       },
@@ -3722,7 +3701,7 @@ describe('base2 verification and reviewer gates', () => {
     })
   })
 
-  test('apply_smart_patch calls in message history trigger gates when git status was already dirty', () => {
+  test('an unconfirmed patch request cannot adopt an already dirty file', () => {
     const base2 = createBase2('default')
     const initialMessage = {
       role: 'user',
@@ -3775,10 +3754,8 @@ describe('base2 verification and reviewer gates', () => {
       ],
     } as any)
 
-    expect(afterGit.value).toMatchObject({
-      toolName: 'run_file_change_hooks',
-      input: { files: ['src/already-dirty.ts'] },
-    })
+    expect(afterGit.value).toMatchObject({ toolName: 'add_message' })
+    expect((afterGit.value as any).input.content).toContain('No edited files were detected')
   })
 
   test('prior write_todos state in message history is pinned before the next step', () => {
@@ -4018,6 +3995,13 @@ describe('base2 verification and reviewer gates', () => {
                 },
               ],
             },
+            {
+              role: 'tool', toolName: 'edit_transaction', toolCallId: 'tool-call-1',
+              content: [
+                { type: 'json', value: editReceipt('src/one.ts') },
+                { type: 'json', value: editReceipt('src/two.ts') },
+              ],
+            },
           ],
         },
       } as any).value,
@@ -4110,7 +4094,7 @@ describe('base2 verification and reviewer gates', () => {
     expect(done.done).toBe(true)
   })
 
-  test('fast/no-validation mode skips file-change hooks and reviewer after edits', () => {
+  test('fast mode skips the automatic gate with its shipped serialized config', () => {
     const base2 = createBase2('fast')
     expect(base2.spawnableAgents).toContain('code-reviewer')
     const agentState = { agentId: 'base2-fast' }
@@ -4118,6 +4102,7 @@ describe('base2 verification and reviewer gates', () => {
       agentState,
       prompt: 'Make the requested change now please',
       params: {},
+      config: base2.programmaticConfig,
     } as any)
 
     expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
@@ -5036,7 +5021,7 @@ describe('base2 verification and reviewer gates', () => {
           repairSpawnReport({
             receiptId: 'repair-progress-addressing-finding',
             status: 'blocked',
-            changedFiles: [{ path: gateFile }],
+            changedFiles: [{ path: gateFile, mutationReceiptId: 'retained-progress' }],
             findingsAddressed: [findingId],
           }) as any,
         ).value,
@@ -6770,7 +6755,7 @@ describe('base2 verification and reviewer gates', () => {
       schemaVersion: 1,
       receiptId: 'tw-receipt',
       status: 'completed',
-      changedFiles: [{ path: 'agents/__tests__/base2.test.ts' }],
+      changedFiles: [{ path: 'agents/__tests__/base2.test.ts', mutationReceiptId: 'fixture-mutation' }],
       findingsAddressed: [],
       requestedValidation: [],
       completionKind: 'changed',
@@ -6796,7 +6781,7 @@ describe('base2 verification and reviewer gates', () => {
     const dirtyStatus =
       ' M agents/base2/base2.ts\n M agents/__tests__/base2.test.ts'
     let hookStep = gen.next({
-      toolResult: [{ type: 'json', value: [] }],
+      toolResult: [{ type: 'json', value: { exitCode: 0 } }],
     } as any).value as any
     let hookGuard = 0
     while (
@@ -7115,11 +7100,6 @@ describe('base2 verification and reviewer gates', () => {
       gen.next({
         toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
       } as any).value,
-    ).toMatchObject({
-      toolName: 'run_file_change_hooks',
-    })
-    expect(
-      gen.next({ toolResult: [{ type: 'json', value: [] }] } as any).value,
     ).toMatchObject({ toolName: 'git_status' })
     const secondReviewCall = gen.next({
       toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
@@ -7128,7 +7108,7 @@ describe('base2 verification and reviewer gates', () => {
     return secondReviewCall
   }
 
-  test('same NON_BLOCKING finding text after repair-editor addressed it finalizes instead of looping', () => {
+  test('a fresh clean reviewer verdict clears the prior finding after repair', () => {
     const findingText = 'Minor style suggestion.'
     const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
       driveToFirstReview()
@@ -7145,24 +7125,14 @@ describe('base2 verification and reviewer gates', () => {
       expect(
         (agentState as any).base2ActiveWork.condonedFindingTexts,
       ).toContain(findingText)
-      // Second reviewer pass returns the SAME finding text (stale re-derivation).
-      const secondReview = attestedReviewerResult(
-        secondReviewCall,
-        'NON_BLOCKING',
-        [findingText],
+      const afterSecond = gen.next(
+        attestedReviewerResult(secondReviewCall, 'LOOKS_GOOD', []) as any,
       )
-      const afterSecond = gen.next(secondReview as any)
-      // The condoned filter suppressed every blocker, so the gate must NOT
-      // re-enter the repair loop; the condoned pass credits the review as
-      // LOOKS_GOOD and finalization proceeds.
       const active = (agentState as any).base2ActiveWork
       expect(active.currentPhase).not.toBe('repair_loop')
       expect(active.currentPhase).not.toBe('blocked')
-      expect(active.openReviewerBlockers ?? []).not.toContain(
-        `NON_BLOCKING: ${findingText}`,
-      )
-      // Drive the finalization: git_status -> gate-passed add_message. No
-      // repair-editor spawn may appear.
+      // The clean verdict still needs the final snapshot check before clearing
+      // the recorded blockers; the repair claim never clears them by itself.
       expect(afterSecond.value).toMatchObject({ toolName: 'git_status' })
       const gatePassed = gen.next({
         toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
@@ -7254,7 +7224,7 @@ describe('base2 verification and reviewer gates', () => {
       )
       expect(gateState).toMatchObject({
         gate: 'validation/reviewer',
-        status: 'passed',
+        status: 'skipped',
       })
       expect(gateState!.advisories).toEqual(expectedGateStateAdvisories)
       for (const advisory of gateState!.advisories ?? []) {
@@ -7428,51 +7398,37 @@ describe('base2 verification and reviewer gates', () => {
     }
   })
 
-  // Same-class re-raise: a NON_BLOCKING finding already reported as addressed
-  // and re-raised as NON_BLOCKING carries no new information, so the loop must
-  // converge. (The de-escalation direction is the separate test below.)
-  test('a condoned finding re-raised at the same class still converges', () => {
-    const findingText = 'Minor style suggestion.'
-    const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
-      driveToFirstReview()
-    try {
-      const secondReviewCall = driveThroughRepairToSecondReview(
-        gen,
-        agentState,
-        reviewCall,
-        tmpFile,
-        gateFile,
-        findingText,
-      )
-      const secondReview = attestedReviewerResult(
-        secondReviewCall,
-        'NON_BLOCKING',
-        [findingText],
-      )
-      const afterSecond = gen.next(secondReview as any)
-      const active = (agentState as any).base2ActiveWork
-      expect(active.currentPhase).not.toBe('repair_loop')
-      expect(active.currentPhase).not.toBe('blocked')
-      // Condoned pass: finalization, not another repair spawn.
-      expect(afterSecond.value).toMatchObject({ toolName: 'git_status' })
-      const gatePassed = gen.next({
-        toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
-      } as any)
-      expect((gatePassed.value as any).input.content).toMatch(
-        /reviewer gate passed with LOOKS_GOOD/i,
-      )
-    } finally {
-      rmSync(tmpDir, { recursive: true, force: true })
-    }
-  })
+  test.each(['NON_BLOCKING', 'BLOCKING'] as const)(
+    'an independent %s re-raise stays open after a repair claim',
+    (verdict) => {
+      const findingText = 'The selected validation case still fails.'
+      const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
+        driveToFirstReview()
+      try {
+        const secondReviewCall = driveThroughRepairToSecondReview(
+          gen, agentState, reviewCall, tmpFile, gateFile, findingText, verdict,
+        )
+        const afterSecond = gen.next(
+          attestedReviewerResult(secondReviewCall, verdict, [findingText]) as any,
+        )
+        expect(afterSecond.value).toMatchObject({ toolName: 'add_message' })
+        const text = (afterSecond.value as any).input.content
+        expect(text).toContain('still open')
+        expect(parseGateStateBlock(text)).toMatchObject({
+          gate: 'reviewer', status: 'failed', skipReason: 'reviewer-findings-persist-after-repair',
+        })
+        const active = (agentState as any).base2ActiveWork
+        expect(active.currentPhase).toBe('blocked')
+        expect(active.openReviewerBlockers).toContain(`${verdict}: ${findingText}`)
+        expect(active.reviewReceipts).toEqual([])
+        expect(gen.next().done).toBe(true)
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true })
+      }
+    },
+  )
 
-  // RF-1/RF-2/RF-8: de-escalation is the mirror of the escalation case above and
-  // IS condonable, one-directionally. A finding condoned at BLOCKING and
-  // re-raised as a NON_BLOCKING nit carries no new information; if it were not
-  // condoned the blocker list would stay non-empty, another repair-editor would
-  // be spawned, and the already-applied repair would trip the no-progress guard,
-  // leaving the gate 'blocked' instead of converging.
-  test('a finding condoned at BLOCKING and re-raised as NON_BLOCKING still converges', () => {
+  test('a BLOCKING finding re-raised as NON_BLOCKING remains open', () => {
     const findingText = 'Minor style suggestion.'
     const { gen, agentState, reviewCall, tmpDir, tmpFile, gateFile } =
       driveToFirstReview()
@@ -7503,28 +7459,12 @@ describe('base2 verification and reviewer gates', () => {
         [findingText],
       )
       const afterSecond = gen.next(secondReview as any)
-      expect(active.currentPhase).not.toBe('repair_loop')
-      expect(active.currentPhase).not.toBe('blocked')
-      // Condoned pass: git_status -> gate-passed add_message, no repair spawn.
-      expect(afterSecond.value).toMatchObject({ toolName: 'git_status' })
-      const gatePassed = gen.next({
-        toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
-      } as any)
-      expect(gatePassed.value).toMatchObject({
-        toolName: 'add_message',
-        input: { role: 'user' },
-      })
-      expect((gatePassed.value as any).input.content).toMatch(
-        /reviewer gate passed with LOOKS_GOOD/i,
-      )
-      expect((agentState as any).base2ActiveWork.currentPhase).toBe(
-        'final_response_allowed',
-      )
-      // The first round's BLOCKING blocker string is cleared by the
-      // condoned-pass cleanup rather than left looking open.
-      expect((agentState as any).base2ActiveWork.openReviewerBlockers).toEqual(
-        [],
-      )
+      expect(afterSecond.value).toMatchObject({ toolName: 'add_message' })
+      expect((afterSecond.value as any).input.content).toContain('still open')
+      expect(active.currentPhase).toBe('blocked')
+      expect(active.openReviewerBlockers).toContain(`NON_BLOCKING: ${findingText}`)
+      expect(active.reviewReceipts).toEqual([])
+      expect(gen.next().done).toBe(true)
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -7614,13 +7554,7 @@ describe('base2 verification and reviewer gates', () => {
     }
   })
 
-  // RF-1: the condoned-pass cleanup used to filter openReviewerBlockers by
-  // STRIPPED TEXT only. mergeReviewerFindings retains other families' blockers,
-  // so a security-reviewer `BLOCKING: <same text>` blocker that was never
-  // condoned was silently dropped when the code-reviewer round credited a
-  // condoned pass. The cleanup must key on (verdict class, identity) like every
-  // other condone decision.
-  test('condoned pass keeps another reviewer BLOCKING blocker that shares the condoned text', () => {
+  test('the repeated finding and another reviewer’s same-text blocker both stay open', () => {
     const findingText = 'Minor style suggestion.'
     const securityBlocker = `BLOCKING: ${findingText}`
     const tmpDir = makeProjectTempDir('base2-condoned-cleanup-')
@@ -7700,17 +7634,14 @@ describe('base2 verification and reviewer gates', () => {
       const reviewCall = gen.next(feedJson({ status: ` M ${gateFile}` }))
         .value as any
       expect(reviewCall).toMatchObject({ toolName: 'spawn_agents' })
-      // Every collected blocker is condoned, so the round credits a condoned
-      // pass and runs the cleanup instead of spawning repair-editor.
       const afterReview = gen.next(
-        attestedReviewerResult(reviewCall, 'NON_BLOCKING', [
-          findingText,
-        ]) as any,
+        attestedReviewerResult(reviewCall, 'NON_BLOCKING', [findingText]) as any,
       )
-      expect(afterReview.value).toMatchObject({ toolName: 'git_status' })
+      expect(afterReview.value).toMatchObject({ toolName: 'add_message' })
       const active = (agentState as any).base2ActiveWork
-      // The never-condoned security blocker survives the cleanup.
+      expect(active.currentPhase).toBe('blocked')
       expect(active.openReviewerBlockers).toContain(securityBlocker)
+      expect(active.openReviewerBlockers).toContain(`NON_BLOCKING: ${findingText}`)
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -7983,7 +7914,7 @@ describe('base2 verification and reviewer gates', () => {
       const blockedReceipt = repairSpawnReport({
         receiptId: 'repair-blocked-claiming-findings',
         status: 'blocked',
-        changedFiles: [{ path: gateFile }],
+        changedFiles: [{ path: gateFile, mutationReceiptId: 'retained-blocked-progress' }],
         findingsAddressed: findingIds,
         value: {
           status: 'blocked',
@@ -8023,9 +7954,6 @@ describe('base2 verification and reviewer gates', () => {
         gen.next({
           toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
         } as any).value,
-      ).toMatchObject({ toolName: 'run_file_change_hooks' })
-      expect(
-        gen.next({ toolResult: [{ type: 'json', value: [] }] } as any).value,
       ).toMatchObject({ toolName: 'git_status' })
       const secondReviewCall = gen.next({
         toolResult: [{ type: 'json', value: { status: ` M ${gateFile}` } }],
@@ -8961,7 +8889,148 @@ describe('base2 validation-first reviewer snapshots', () => {
 })
 
 describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
-  test('repair-incomplete gate-state block surfaces repairRound and maxRepairRounds', () => {
+  test('checks a stable postimage but blocks hooks that rewrite the reviewed path every time', () => {
+    const temp = makeProjectTempDir('mutating-hook-')
+    try {
+      const absolute = join(temp, 'ordinary.ts')
+      writeFileSync(absolute, 'export const value = 1\n')
+      const file = normalizeGateFilePath(absolute)
+      const state = { agentId: 'base2-custom' } as any
+      const gen = createBase2('default').handleSteps!({ agentState: state, prompt: 'Make the requested change.', params: {} } as any)
+      expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+      expect(gen.next(feedJson({ status: '' })).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+      expect(gen.next().value).toBe('STEP')
+      expect(gen.next(finishStepWithToolResult(editReceipt(file))).value).toMatchObject({ toolName: 'git_status' })
+      let next = gen.next(feedJson({ status: ` M ${file}` }))
+      let executed = 0
+      for (let i = 0; i < 30 && !next.done; i++) {
+        const call = next.value as any
+        if (call?.toolName === 'run_file_change_hooks') {
+          expect(call.input.files).toEqual([file])
+          executed++
+          writeFileSync(absolute, `export const value = ${10 ** executed}\n`)
+          next = gen.next(feedJson([{ hookName: 'format-and-test', executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' }, exitCode: 0 }]))
+        } else if (call?.toolName === 'git_status') {
+          next = gen.next(feedJson({ status: ` M ${file}` }))
+        } else {
+          expect(call).not.toBe('STEP')
+          expect(call?.input?.agents?.some((agent: any) => agent.agent_type === 'code-reviewer')).not.toBe(true)
+          next = gen.next()
+        }
+      }
+      expect(next.done).toBe(true)
+      expect(executed).toBe(3)
+      expect(state.base2ActiveWork).toMatchObject({
+        currentPhase: 'blocked', lastReviewerGateSkipReason: 'validation-hooks-nonconvergent', validationEvidence: [],
+      })
+      expect(state.base2GateVerification).toBeUndefined()
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  })
+
+  test('requires a specialist for manifest-only delivery even with an empty change bundle', () => {
+    const temp = makeProjectTempDir('manifest-delivery-')
+    try {
+      const absolute = join(temp, 'package.json')
+      writeFileSync(absolute, '{"dependencies":{"fixture":"1.0.0"}}\n')
+      const file = normalizeGateFilePath(absolute)
+      const state = { agentId: 'base2-custom' } as any
+      const gen = createBase2('default').handleSteps!({ agentState: state, prompt: 'Commit these changes only.', params: {} } as any)
+      const status = feedJson({ status: ` M ${file}` })
+      expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+      let next = gen.next(status)
+      for (let i = 0; i < 24 && !next.done; i++) {
+        const call = next.value as any
+        if (call?.toolName === 'spawn_agents') {
+          expect(call.input.agents).toEqual(expect.arrayContaining([expect.objectContaining({
+            agent_type: 'dependency-reviewer', params: expect.objectContaining({ files: [file], snapshot_id: expect.stringMatching(/^v3:/) }),
+          })]))
+          expect(state.base2GateVerification).toBeUndefined()
+          return
+        }
+        expect(call?.toolName).not.toBe('run_file_change_hooks')
+        if (call === 'STEP') next = gen.next(finishStepWithToolResult({}))
+        else if (call?.toolName === 'git_status') next = gen.next(status)
+        else if (call?.toolName === 'get_change_review_bundle') next = gen.next(feedJson({ files: [], changes: [] }))
+        else next = gen.next()
+      }
+      throw new Error('Expected a manifest-only change to require a scoped specialist review')
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  })
+
+  test('explicitly adopted protected config is a review gap without reads or validation', () => {
+    const state = { agentId: 'base2-custom' } as any
+    const gen = createBase2('default').handleSteps!({ agentState: state, prompt: 'Commit these changes; do not push.', params: {} } as any)
+    const dirty = feedJson({ status: ' M config/.env' })
+    expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+    let next = gen.next(dirty)
+    for (let i = 0; i < 20 && !next.done; i++) {
+      const call = next.value as any
+      if (call === 'STEP') next = gen.next(finishStepWithToolResult({}))
+      else if (call?.toolName === 'git_status') next = gen.next(dirty)
+      else {
+        expect(['spawn_agents', 'read_files', 'run_file_change_hooks']).not.toContain(call?.toolName)
+        next = gen.next()
+      }
+    }
+    expect(next.done).toBe(true)
+    expect(state.base2ActiveWork).toMatchObject({
+      pendingGateFiles: ['config/.env'], currentPhase: 'blocked', lastReviewerGateSkipReason: 'security-review-evidence-unavailable',
+    })
+    expect(state.base2GateVerification).toBeUndefined()
+  })
+
+  test.each([true, false])('only a receipted repair adopts a pre-dirty diagnostic and rechecks once (%p)', (confirmed) => {
+    const base2 = createBase2('default')
+    const state = { agentId: 'base2-custom' } as any
+    const gen = base2.handleSteps!({ agentState: state, prompt: 'Implement the scoped change.', params: {} } as any)
+    const pending = 'src/owned.ts'
+    const diagnostic = 'src/diagnosed.ts'
+    const foreign = 'src/other-actor.ts'
+    const diff = (...files: string[]) => feedJson({ status: files.map((file) => ` M ${file}`).join('\n') })
+    expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+    expect(gen.next(diff(diagnostic, foreign)).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+    expect(gen.next().value).toBe('STEP')
+    expect(gen.next(finishStepWithToolResult(editReceipt(pending))).value).toMatchObject({ toolName: 'git_status' })
+    expect(gen.next(diff(pending, diagnostic, foreign)).value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [pending] } })
+    const repair = gen.next(feedJson([{ hookName: 'typecheck', exitCode: 1, stderr: `${diagnostic}(1,1): error TS1234: type error` }])).value as any
+    expect(repair).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{
+      agent_type: 'repair-editor', handoff: { findings: [{ id: 'VF-1', files: [diagnostic] }], permissions: { writablePaths: [diagnostic] } },
+    }] } })
+    const report = repairSpawnReport({
+      receiptId: 'repair-scope', status: 'completed',
+      changedFiles: [{ path: diagnostic, ...(confirmed && { mutationReceiptId: 'host-mutation-b' }) }],
+      findingsAddressed: ['VF-1'], value: { status: 'completed' },
+    })
+    let next = gen.next(report as any)
+    if (!confirmed) {
+      expect(state.base2ActiveWork.pendingGateFiles).toEqual([pending])
+      expect(state.base2ActiveWork.currentPhase).toBe('blocked')
+      expect(next.done).toBe(true)
+      return
+    }
+    expect(next.value).toMatchObject({ toolName: 'git_status' })
+    next = gen.next(diff(pending, diagnostic, foreign))
+    expect(next.value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [pending, diagnostic] } })
+    next = gen.next(feedJson([{ hookName: 'typecheck-after-repair', executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' }, exitCode: 0 }]))
+    for (let i = 0; i < 16 && !next.done; i++) {
+      const call = next.value as any
+      if (call?.toolName === 'spawn_agents' && call.input.agents[0]?.agent_type === 'code-reviewer') {
+        expect(call.input.agents[0].prompt).toContain('Configured file-change hooks passed: typecheck-after-repair.')
+        expect(call.input.agents[0].prompt).not.toContain(foreign)
+        return
+      }
+      expect(call?.toolName).not.toBe('run_file_change_hooks')
+      expect(call).not.toBe('STEP')
+      next = gen.next(call?.toolName === 'git_status' ? diff(pending, diagnostic, foreign) : undefined)
+    }
+    throw new Error('Expected the repaired snapshot to advance directly to code review')
+  })
+
+  test('validation repair scopes a finding to the diagnosed file and reports incomplete recheck', () => {
     const base2 = createBase2('default')
     const agentState = { agentId: 'base2-custom' }
     const gen = base2.handleSteps!({
@@ -8997,14 +9066,14 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
       toolName: 'run_file_change_hooks',
     })
 
-    // Validation fails with a parseable (tsc-shaped) failure -> repair loop.
+    // Validation fails on a different file with a parseable tsc diagnostic.
     const typecheckFailure = {
       type: 'json',
       value: [
         {
           hookName: 'typecheck',
           exitCode: 1,
-          stderr: 'src/a.ts(1,1): error TS1234: type error',
+          stderr: 'src/diagnosed.ts(1,1): error TS1234: type error',
         },
       ],
     }
@@ -9022,7 +9091,10 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
         repairSpawn.input.agents[0].handoff.permissions
           .readablePaths as string[],
       ),
-    ).toEqual(new Set(['src/a.ts', 'src/**/*']))
+    ).toEqual(new Set(['src/a.ts', 'src/diagnosed.ts', 'src/**/*']))
+    expect(repairSpawn.input.agents[0].handoff.findings).toMatchObject([
+      { id: 'VF-1', files: ['src/diagnosed.ts'] },
+    ])
     expect(
       repairSpawn.input.agents[0].handoff.permissions.readablePaths,
     ).not.toContain('.env')
@@ -9041,19 +9113,17 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
     )
     expect(
       repairSpawn.input.agents[0].handoff.permissions.writablePaths,
-    ).toEqual(['src/a.ts'])
+    ).toEqual(['src/diagnosed.ts'])
     // Repair editor ran; git_status after the repair editor.
     expect(
-      gen.next(completedRepairReceipt(['VF-1'], ['src/a.ts']) as any).value,
-    ).toMatchObject({
-      toolName: 'git_status',
-    })
-    // Re-verify hooks run after the repair editor.
+      gen.next(completedRepairReceipt(['VF-1'], ['src/diagnosed.ts']) as any).value,
+    ).toMatchObject({ toolName: 'git_status' })
+    // Re-verify both the old pending file and the diagnosed path.
     expect(
       gen.next({
-        toolResult: [{ type: 'json', value: { status: ' M src/a.ts' } }],
+        toolResult: [{ type: 'json', value: { status: ' M src/a.ts\n M src/diagnosed.ts' } }],
       } as any).value,
-    ).toMatchObject({ toolName: 'run_file_change_hooks' })
+    ).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: ['src/a.ts', 'src/diagnosed.ts'] } })
 
     // Re-verify still fails -> the repair-incomplete blocked path emits the
     // gate-state block carrying structured repair-loop progress.
@@ -9106,7 +9176,7 @@ describe('base2 repair-loop gate-state telemetry (M6.4)', () => {
 
     expect(parsed).toBeDefined()
     expect(parsed!.gate).toBe('validation/reviewer')
-    expect(parsed!.status).toBe('passed')
+    expect(parsed!.status).toBe('skipped')
     expect(parsed!.repairRound).toBeUndefined()
     expect(parsed!.maxRepairRounds).toBeUndefined()
   })
@@ -9173,7 +9243,7 @@ describe('base2 test-writer aux-gate completion path', () => {
       schemaVersion: 1,
       receiptId: 'tw-receipt',
       status: 'completed',
-      changedFiles: [{ path: 'src/a.test.ts' }],
+      changedFiles: [{ path: 'src/a.test.ts', mutationReceiptId: 'fixture-mutation' }],
       findingsAddressed: [],
       requestedValidation: [],
       completionKind: 'changed',
@@ -9194,7 +9264,7 @@ describe('base2 test-writer aux-gate completion path', () => {
     // testWriterGateDone is only set after the basher validation passes.
     const basherValidation = validReceipt.value as any
     expect(basherValidation).toMatchObject({ toolName: 'spawn_agents' })
-    gen.next({ toolResult: [{ type: 'json', value: [] }] } as any)
+    gen.next({ toolResult: [{ type: 'json', value: { exitCode: 0 } }] } as any)
     expect((agentState as any).base2ActiveWork.testWriterGateDone).toBe(true)
     // After the test-writer gate completes, the generator continues the loop
     // and reaches run_file_change_hooks (the final validation/reviewer gate).
@@ -9268,23 +9338,18 @@ describe('base2 test-writer aux-gate completion path', () => {
       toolName: 'spawn_agent_inline',
       input: { agent_type: 'test-writer' },
     })
-    // Invalid receipt: empty object with no schemaVersion/receiptId/status/
-    // changedFiles/completionKind. The gate must mark testWriterGateDone with
-    // reduced assurance and proceed, NOT re-spawn the test-writer forever.
     const afterInvalid = gen.next({
       toolResult: [{ type: 'json', value: {} }],
     } as any)
-    expect((agentState as any).base2ActiveWork.testWriterGateDone).toBe(true)
-    expect((agentState as any).base2ActiveWork.validationAssurance).toBe(
-      'reduced',
-    )
-    // The gate must not re-spawn the test-writer; it proceeds past the aux
-    // gate. The next yield may be another aux gate (e.g. doc-writer) but must
-    // not be a test-writer re-spawn.
-    const nextYield = afterInvalid.value as any
-    if (nextYield?.toolName === 'spawn_agent_inline') {
-      expect(nextYield.input.agent_type).not.toBe('test-writer')
-    }
+    expect((agentState as any).base2ActiveWork).toMatchObject({
+      testWriterGateDone: false,
+      validationAssurance: 'reduced',
+      currentPhase: 'blocked',
+      auxWriterRequests: { tests: 'Add tests for the new gate behavior' },
+    })
+    expect(afterInvalid.value).toMatchObject({ toolName: 'add_message' })
+    expect((afterInvalid.value as any).input.content).toContain('still pending')
+    expect(gen.next().done).toBe(true)
   })
 })
 
@@ -10206,6 +10271,153 @@ describe('base2 specialist parent-owned LOOKS_GOOD credit', () => {
   })
 })
 
+describe('base2 evidence-led specialist routing', () => {
+  test.each(['same scope', 'native same scope', 'changed bytes', 'changed request'] as const)('continues a joined batch after a reviewer crash (%s)', (scenario) => {
+    const dir = makeProjectTempDir('impact-continuation-')
+    try {
+      const file = normalizeGateFilePath(join(dir, 'contact.tsx'))
+      writeFileSync(file, 'close = noop\n')
+      const status = ` M ${file}`
+      const nativeWorkspace = scenario === 'native same scope'
+      const statusResult = nativeWorkspace ? {
+        status,
+        changes: [{ path: file, xy: ' M' }],
+        workspaceBasis: { kind: 'observed', checkoutRoot: dir, headCommit: 'fixture-head', confirmedDeletions: [] },
+      } : { status }
+      const state = {
+        agentId: 'base2-custom',
+        base2ActiveWork: {
+          changedFiles: [file], touchedFiles: [file], pendingGateFiles: [file],
+          currentPhase: 'awaiting_validation', openReviewerBlockers: [], openReviewerFindings: [],
+          reviewReceipts: [], testWriterGateDone: true, docWriterGateDone: true,
+          securityReviewGateDone: true, preEditSecurityReviewDone: true, auxGatesLastPendingFiles: [file],
+        },
+      }
+      const bundle = {
+        files: [file], snapshotId: 'b'.repeat(64), diffBasis: 'worktree-vs-head', truncated: false,
+        diff: `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-close = restoreFocus\n+close = noop\n`,
+      }
+      const start = (agentState: typeof state, prompt: string) => {
+        const gen = createBase2('default').handleSteps!({
+          agentState, prompt,
+          params: { orchestrationControlPlane: {
+            reviewImpact: { buildReviewImpactPacket, resolveReviewImpact },
+            ...(nativeWorkspace && { gateWorkspace: {
+              identity: 'fixture-workspace', requestFingerprint: `request:${prompt}`,
+              specialistContinuationContext: 'same-policy',
+              observeComparisonBasis: () => 'fixture-head',
+              matchesCheckout: (root: string) => root === dir,
+              observe: () => {
+                const bytes = readFileSync(file)
+                return { kind: 'file', digest: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length }
+              },
+              hasChildRead: ({ agentId }: { agentId: string }) => agentId === 'checked-sibling',
+            } }),
+          } },
+        } as any)
+        expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+        expect(gen.next(feedJson(statusResult)).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+        expect(gen.next().value).toMatchObject({ toolName: 'add_message' })
+        expect(gen.next().value).toBe('STEP')
+        expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({ toolName: 'git_status' })
+        return { gen, next: gen.next(feedJson(statusResult)).value as any }
+      }
+      const first = start(state, 'Preserve focus restoration and avoid remote work on close.')
+      expect(first.next).toMatchObject({ toolName: 'get_change_review_bundle', input: { skip_security_scan: true } })
+      expect(first.gen.next(feedJson(bundle)).value).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: 'review-triage' }] } })
+      expect(first.gen.next(feedJson({ agentType: 'review-triage', value: { type: 'structuredOutput', value: {
+        schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
+        recommendations: [
+          { risk: 'accessibility', evidenceId: 'C1', reason: 'Check focus restoration.' },
+          { risk: 'performance', evidenceId: 'C1', reason: 'Check work on close.' },
+        ],
+      } } })).value).toMatchObject({ toolName: 'add_message' })
+      const spawn = first.gen.next().value as any
+      expect(spawn.input.agents.map((agent: any) => agent.agent_type)).toEqual(['accessibility-reviewer', 'performance-specialist'])
+      const [failed, completed] = spawn.input.agents
+      expect(first.gen.next(feedJson([
+        { agentType: failed.agent_type, value: { type: 'error', message: 'Repeated invalid read_files arguments' } },
+        { agentType: completed.agent_type, agentId: 'checked-sibling', agentName: 'Peer reviewer',
+          agentReceipt: { schemaVersion: 1, receiptId: 'joined-sibling', agentId: 'checked-sibling', status: 'completed', changedFiles: [] },
+          value: {
+          schemaVersion: 1, family: 'reviewer', verdict: 'LOOKS_GOOD',
+          snapshotFingerprint: completed.params.snapshot_id, reviewedFiles: [file],
+          coverage: 'covered', findings: [], dimensions: {}, requirementCoverage: [],
+        } },
+      ])).value).toMatchObject({ toolName: 'add_message', input: { role: 'user' } })
+      expect(first.gen.next().done).toBe(true)
+
+      const restored = JSON.parse(JSON.stringify(state))
+      if (scenario === 'changed bytes') writeFileSync(file, 'close = hide\n')
+      const continued = start(restored, scenario === 'changed request' ? 'Review the changed contract under a new requirement.' : 'Continue')
+      if (scenario === 'same scope' || nativeWorkspace) {
+        const next = continued.next?.toolName === 'get_change_review_bundle'
+          ? continued.gen.next(feedJson(bundle)).value as any : continued.next
+        expect(next).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: failed.agent_type, params: failed.params }] } })
+        expect(next.input.agents[0].prompt).toContain('Preserve focus restoration')
+      } else {
+        expect(continued.next).toMatchObject({ toolName: 'get_change_review_bundle', input: { skip_security_scan: true } })
+        expect(continued.gen.next(feedJson(bundle)).value).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: 'review-triage' }] } })
+      }
+      continued.gen.return()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+  test.each(['valid', 'foreign-citation', 'drift'] as const)('uses only valid current hunk evidence (%s)', (scenario) => {
+    const dir = makeProjectTempDir('impact-')
+    try {
+      const absolute = join(dir, 'controller.unknown')
+      writeFileSync(absolute, 'close = noop\n')
+      const file = normalizeGateFilePath(absolute)
+      const status = ` M ${file}`
+      const agentState = {
+        agentId: 'base2-custom',
+        base2ActiveWork: {
+          changedFiles: [file], touchedFiles: [file], pendingGateFiles: [file],
+          currentPhase: 'awaiting_validation', openReviewerBlockers: [], openReviewerFindings: [],
+          reviewReceipts: [], testWriterGateDone: true, docWriterGateDone: true,
+          securityReviewGateDone: true, preEditSecurityReviewDone: true, auxGatesLastPendingFiles: [],
+        },
+      }
+      const gen = createBase2('default').handleSteps!({
+        agentState, prompt: 'Make the requested change.',
+        params: { orchestrationControlPlane: { reviewImpact: { buildReviewImpactPacket, resolveReviewImpact } } },
+      } as any)
+      expect(gen.next().value).toMatchObject({ toolName: 'git_status' })
+      expect(gen.next(feedJson({ status })).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+      expect(gen.next().value).toMatchObject({ toolName: 'add_message' })
+      expect(gen.next().value).toBe('STEP')
+      expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({ toolName: 'git_status' })
+      expect(gen.next(feedJson({ status })).value).toMatchObject({ toolName: 'get_change_review_bundle', input: { skip_security_scan: true } })
+      const triage = gen.next(feedJson({
+        files: [file], snapshotId: 'a'.repeat(64), diffBasis: 'worktree-vs-head', truncated: false,
+        diff: `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-close = restoreFocus\n+close = noop\n`,
+      })).value as any
+      expect(triage?.input?.agents?.[0]?.agent_type).toBe('review-triage')
+      expect(triage.input.agents[0].prompt).toContain('-close = restoreFocus')
+      if (scenario === 'drift') writeFileSync(absolute, 'close = hide\n')
+      const decision = gen.next(feedJson({ agentType: 'review-triage', value: { type: 'structuredOutput', value: {
+        schemaVersion: 1, family: 'review-impact', assessed: ['C1'],
+        recommendations: [{ risk: 'accessibility', evidenceId: scenario === 'foreign-citation' ? 'C9' : 'C1', reason: 'Closing no longer restores focus.' }],
+      } } })).value as any
+      expect(decision.toolName).toBe('add_message')
+      expect(decision.input.content).toContain(scenario === 'drift' ? 'discarded' : scenario === 'valid' ? 'complete' : 'invalid')
+      const next = gen.next().value as any
+      if (scenario === 'valid') {
+        expect(next).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{ agent_type: 'accessibility-reviewer', params: { files: [file] } }] } })
+        expect(next.input.agents[0].params.snapshot_id).toMatch(/^v3:[0-9a-f]{64}$/)
+      } else {
+        expect(next?.input?.agents?.some((agent: { agent_type: string }) => agent.agent_type === 'accessibility-reviewer') ?? false).toBe(false)
+      }
+      expect(agentState.base2ActiveWork.reviewReceipts).toEqual([])
+      gen.return()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('base2 specialist snapshot attestation', () => {
   // RF-1: a pending path that is DELETED on disk carries a `missing` content
   // marker and cannot be read by the specialist, so it must be
@@ -10642,7 +10854,7 @@ describe('base2 reviewer round-findings telemetry', () => {
           repairSpawnReport({
             receiptId: 'repair-progress-carried-finding',
             status: 'blocked',
-            changedFiles: [{ path: gateFile }],
+            changedFiles: [{ path: gateFile, mutationReceiptId: 'retained-carried-progress' }],
             findingsAddressed: [carriedFindingId],
           }) as any,
         ).value,
@@ -10662,10 +10874,7 @@ describe('base2 reviewer round-findings telemetry', () => {
       ).toMatchObject({ toolName: 'git_status' })
       expect(
         gen.next(feedJson({ status: ` M ${gateFile}` })).value,
-      ).toMatchObject({ toolName: 'run_file_change_hooks' })
-      expect(gen.next(feedJson([])).value).toMatchObject({
-        toolName: 'git_status',
-      })
+      ).toMatchObject({ toolName: 'git_status' })
       const secondReviewCall = gen.next(feedJson({ status: ` M ${gateFile}` }))
         .value as any
       expect(secondReviewCall).toMatchObject({ toolName: 'spawn_agents' })
@@ -12736,11 +12945,11 @@ describe('base2 gate-pass continuation directive', () => {
     )
   })
 
-  test('EXECUTE_PLAN step prompt continues to the next plan task without relaxing one-in_progress', () => {
+  test('EXECUTE_PLAN step prompt requires one claim and does not promise advancement', () => {
     const executePlan = createBase2('default', { executePlan: true })
 
     expect(executePlan.stepPrompt).toContain(
-      'claim the next actionable task and keep executing in this same turn',
+      'A completion checkpoint is allowed only with an exact live gate-issued receipt for this claim',
     )
     expect(executePlan.stepPrompt).toContain(
       'one in_progress at a time, never claiming several at once',
@@ -12770,7 +12979,7 @@ describe('base2 gate-pass continuation directive', () => {
     const gateState = parseGateStateBlock(content)
     expect(gateState).toMatchObject({
       gate: 'validation/reviewer',
-      status: 'passed',
+      status: 'skipped',
     })
     expect(gateState!.workflow).toEqual({
       completedCount: 1,
@@ -13132,6 +13341,7 @@ describe('base2 reviewer skip via the durable receipt ledger', () => {
     )
     try {
       const activeWork = reviewerSkipSeedState(gateFile, {
+        auxWriterRequests: { docs: 'Update the docs notes only.' },
         reviewReceipts: [
           reviewReceiptFor({
             reviewer: 'code-reviewer',
@@ -13283,10 +13493,8 @@ describe('base2 reviewer skip via the durable receipt ledger', () => {
   })
 
   test('a non-attestable reviewable fingerprint never grants a receipt-based skip (fail closed)', () => {
-    // With no collision-resistant hash available, hashGateSnapshotDetails
-    // returns the STABLE sentinel 'unreadable:no-crypto'. Every receipt
-    // predicate then matches trivially, so only the attestability guard keeps
-    // the gate from treating a stable error string as content evidence.
+    // An unreadable file marker cannot buy reuse, even if an earlier receipt
+    // happened to record the identical error sentinel as its fingerprint.
     const tmpDir = makeProjectTempDir('base2-reviewer-skip-no-crypto-')
     const originalGetBuiltinModule = (process as any).getBuiltinModule
     const originalRequire = (globalThis as any).require
@@ -13294,8 +13502,8 @@ describe('base2 reviewer skip via the durable receipt ledger', () => {
       const tmpFile = join(tmpDir, 'a.ts')
       writeFileSync(tmpFile, 'export const value = 1\n')
       const gateFile = normalizeGateFilePath(tmpFile)
-      const nonAttestableFingerprint = 'unreadable:no-crypto'
-      // Remove both module loaders the inline hasher probes.
+      const nonAttestableFingerprint = 'unreadable:snapshot-file'
+      // Remove both module loaders the inline file reader probes.
       ;(process as any).getBuiltinModule = undefined
       ;(globalThis as any).require = undefined
       const { decision } = driveToReviewerDecision(
@@ -13476,8 +13684,9 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
   function driveToPlanGatePass(params: {
     gateFile: string
     agentState: Record<string, unknown>
+    bookkeepingOnly?: boolean
   }): { content: string; reviewFingerprint: string } {
-    const base2 = createBase2('default', { executePlan: true })
+    const base2 = createBase2('default', { executePlan: params.bookkeepingOnly === true })
     const gen = base2.handleSteps!({
       agentState: params.agentState,
       prompt: 'Continue the plan.',
@@ -13537,7 +13746,7 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
     gateFile: string
     agentState: Record<string, unknown>
   }): string {
-    const base2 = createBase2('default', { executePlan: true })
+    const base2 = createBase2('default')
     const gen = base2.handleSteps!({
       agentState: params.agentState,
       prompt: 'Continue the plan.',
@@ -13640,7 +13849,7 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
     gateFile: string
     agentState: Record<string, unknown>
   }): { content: string; reviewFingerprint: string } {
-    const base2 = createBase2('default', { executePlan: true })
+    const base2 = createBase2('default')
     const gen = base2.handleSteps!({
       agentState: params.agentState,
       prompt: 'Continue the plan.',
@@ -13849,7 +14058,27 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
     ).toBeUndefined()
   })
 
-  test('a fresh gate pass mints one receipt and names it in the gate-pass message', () => {
+  test('bookkeeping-only Execute Plan reports the gate without issuing a completion receipt', () => {
+    const tmpDir = makeProjectTempDir('base2-plan-bookkeeping-only-')
+    try {
+      const tmpFile = join(tmpDir, 'a.ts')
+      writeFileSync(tmpFile, 'export const value = 1\n')
+      const agentState = {
+        agentId: 'base2-execute-plan',
+        base2ActiveWork: seedIdleGateState({ activePlanTaskId: 'P2-T3' }),
+      }
+      const { content } = driveToPlanGatePass({
+        gateFile: normalizeGateFilePath(tmpFile), agentState, bookkeepingOnly: true,
+      })
+      expect(planTaskReceiptsOf(agentState)).toEqual([])
+      expect(content).toContain('No live verified completion receipt is available')
+      expect(content).not.toContain('Plan task P2-T3 gate receipt:')
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('a fresh gate pass mints one receipt and names it in the gate-pass message for legacy consumers', () => {
     const tmpDir = makeProjectTempDir('base2-plan-gate-receipt-')
     try {
       const tmpFile = join(tmpDir, 'a.ts')
@@ -14045,6 +14274,8 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
       }
 
       const content = driveToGatePassViaReviewerSkip({ gateFile, agentState })
+      expect(parseGateStateBlock(content)).toMatchObject({ status: 'skipped', skipReason: 'review-not-applicable' })
+      expect(content).not.toContain('Reviewer gate passed with LOOKS_GOOD')
 
       const expectedFingerprint = buildFingerprint(
         [{ file: gateFile, contentMarker: buildContentMarker(docsFile) }],
@@ -14082,12 +14313,12 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
   // R1: zero pending files reaches the same gate-pass emission with
   // reviewerFinalizationVerdict EMPTY (passVerdict falls back to LOOKS_GOOD), so
   // the 'no-diff' mint must not depend on a verdict being present.
-  test('a gate pass with no pending files mints a no-diff receipt', () => {
+  test('a gate pass with no pending files mints a no-diff receipt for legacy consumers', () => {
     const agentState: Record<string, unknown> = {
       agentId: 'base2-execute-plan',
       base2ActiveWork: seedIdleGateState({ activePlanTaskId: 'P2-T3' }),
     }
-    const base2 = createBase2('default', { executePlan: true })
+    const base2 = createBase2('default')
     const gen = base2.handleSteps!({
       agentState,
       prompt: 'Continue the plan.',
@@ -14494,7 +14725,7 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
 
       /** Pinned block emitted right after the turn's context-pruner spawn. */
       function pinnedMessageFor(activeWork: Record<string, unknown>): string {
-        const base2 = createBase2('default', { executePlan: true })
+        const base2 = createBase2('default')
         const gen = base2.handleSteps!({
           agentState: {
             agentId: 'base2-execute-plan',
@@ -14651,35 +14882,17 @@ describe('base2 EXECUTE_PLAN gate-issued plan-task receipts', () => {
     }
   })
 
-  test('the EXECUTE_PLAN prompts state the gate-issued receipt contract', () => {
+  test('the EXECUTE_PLAN prompts state the host-scoped bookkeeping contract', () => {
     const executePlan = createBase2('default', { executePlan: true })
-
-    expect(executePlan.stepPrompt).toContain(
-      'copy the gate-issued receipt ID from the gate-pass message into update_plan_status checkpoint.receiptIds',
-    )
-    expect(executePlan.stepPrompt).toContain(
-      'the runtime verifies them against gate state and rejects an unmatched one',
-    )
-    expect(executePlan.instructionsPrompt).toContain(
-      'plan-gate:<taskId>:<fingerprintPrefix>',
-    )
-    expect(executePlan.instructionsPrompt).toContain(
-      'never invent a receipt ID',
-    )
-    // Supersession changes the ID, so both prompts must say the model has to
-    // re-read the NEW one instead of reusing an earlier gate-pass message.
-    expect(executePlan.instructionsPrompt).toContain(
-      "A receipt is SUPERSEDED when the task's files change again",
-    )
-    expect(executePlan.instructionsPrompt).toContain(
-      'never reuse an ID from an earlier gate-pass message',
-    )
-    expect(executePlan.stepPrompt).toContain(
-      'superseded once the files it covers change again',
-    )
-    expect(executePlan.stepPrompt).toContain(
-      'never reuse an ID from an earlier gate-pass message',
-    )
+    expect(executePlan.programmaticConfig?.executePlan).toBe(true)
+    for (const prompt of [executePlan.stepPrompt, executePlan.instructionsPrompt]) {
+      expect(prompt).toContain('expectedRevision from STATE.json')
+      expect(prompt).toContain('host-selected session')
+      expect(prompt).toContain('A completion checkpoint is allowed only with an exact live gate-issued receipt')
+      expect(prompt).toContain('never invent receipt IDs')
+      expect(prompt).not.toContain('checkpoint.receiptIds')
+      expect(prompt).not.toContain('reserve create_plan for')
+    }
   })
 })
 
@@ -15071,7 +15284,14 @@ describe('base2 deleted-before-first-snapshot gate files', () => {
   })
 })
 
+const createRootWithLegacyPlanReceipts = createBase2
+
 describe('base2 committed-surface review mode', () => {
+  // These archived-ledger compatibility cases exercise the older in-process
+  // review evidence mechanism. The shipped Execute Plan ceiling is checked
+  // separately and does not consume a restored committed-surface request.
+  const createBase2: typeof createRootWithLegacyPlanReceipts = (mode, options) =>
+    createRootWithLegacyPlanReceipts(mode, { ...options, executePlan: false })
   /** update_plan_status tool call plus its paired tool result (local copy). */
   function planStatusHistory(
     input: Record<string, unknown>,

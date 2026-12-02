@@ -32,6 +32,7 @@ import {
   type MemoryCorrectionOutcome,
   type MemoryEventDraft,
   type MemoryEventEnvelope,
+  type MemoryEventId,
   type MemoryExportManifestV2,
   type MemoryExportEventV2,
   type MemoryManifestExportOutcome,
@@ -41,8 +42,11 @@ import {
   type MemoryProjectionRepairOutcome,
   type MemoryRevalidationOutcome,
   type MemorySelector,
+  type ProjectId,
 } from '@codebuff/common/types/memory-v2'
 
+import { ReviewedMemoryProposalService } from './reviewed-proposals'
+import { type ReviewedMemoryWorkspaceOptions } from './reviewed-workspace'
 import type { MemoryRepositoryV2 } from './types'
 import {
   COMPACTION_ELIGIBILITY_MODEL_VERSION,
@@ -542,13 +546,45 @@ function compactionWarnings(
 }
 
 export class MemoryV2OperatorService {
-  constructor(private readonly repository: MemoryRepositoryV2) {}
+  private readonly reviewed = new Map<
+    ProjectId,
+    ReviewedMemoryProposalService
+  >()
+
+  private readonly reviewedWorkspace?: ReviewedMemoryWorkspaceOptions
+
+  constructor(
+    private readonly repository: MemoryRepositoryV2,
+    reviewedWorkspace?: ReviewedMemoryWorkspaceOptions,
+  ) {
+    this.reviewedWorkspace = reviewedWorkspace && Object.freeze({ ...reviewedWorkspace })
+  }
+
+  /** Explicit operator-host composition, not a run/tool capability. A bare
+   * client has no operator surface. The host must own project selection and
+   * use an append-only repository with atomic expectedTail (including a new
+   * tail for compaction); candidate data cannot opt itself into this path. */
+  reviewedProposals(projectId: ProjectId): ReviewedMemoryProposalService {
+    let service = this.reviewed.get(projectId)
+    if (!service) {
+      service = new ReviewedMemoryProposalService(
+        projectId,
+        () => this.allEvents(projectId, MAX_CANONICAL_EVENTS, true),
+        (input, bound) => this.correctWithBasis(input, bound),
+        this.reviewedWorkspace?.projectId === projectId ? this.reviewedWorkspace : undefined,
+      )
+      this.reviewed.set(projectId, service)
+    }
+    return service
+  }
 
   private async allEvents(
     projectId: MemoryEventEnvelope['projectId'],
     maxEvents = MAX_CANONICAL_EVENTS,
+    requireExact = false,
   ): Promise<MemoryEventEnvelope[]> {
     const events: MemoryEventEnvelope[] = []
+    const eventIds = new Set<MemoryEventId>()
     let afterEventId: MemoryEventEnvelope['eventId'] | undefined
     const cursors = new Set<string>()
     while (true) {
@@ -569,6 +605,27 @@ export class MemoryV2OperatorService {
             outcome.error.retryable,
           ),
         )
+      }
+      if (requireExact) {
+        const pageTail = outcome.events.at(-1)?.eventId
+        if (
+          outcome.skippedUnknownCount ||
+          outcome.rawTailEventId !== pageTail ||
+          (outcome.nextAfterEventId !== null &&
+            outcome.nextAfterEventId !== pageTail)
+        )
+          throw new Error('Incomplete canonical event page')
+        let previousSequence = events.at(-1)?.sequence ?? -1
+        for (const event of outcome.events) {
+          if (
+            event.projectId !== projectId ||
+            event.sequence <= previousSequence ||
+            eventIds.has(event.eventId)
+          )
+            throw new Error('Invalid canonical event order or identity')
+          previousSequence = event.sequence
+          eventIds.add(event.eventId)
+        }
       }
       events.push(...outcome.events)
       if (events.length > maxEvents)
@@ -774,6 +831,17 @@ export class MemoryV2OperatorService {
   }
 
   async correct(input: unknown): Promise<MemoryCorrectionOutcome> {
+    return this.correctWithBasis(input)
+  }
+
+  private async correctWithBasis(
+    input: unknown,
+    bound?: {
+      events: MemoryEventEnvelope[]
+      eventId: MemoryEventId
+      expectedTail: MemoryEventId
+    },
+  ): Promise<MemoryCorrectionOutcome> {
     const parsed = MemoryCorrectionRequestSchema.safeParse(input)
     if (!parsed.success) {
       return MemoryCorrectionOutcomeSchema.parse({
@@ -805,7 +873,9 @@ export class MemoryV2OperatorService {
           ),
         })
       }
-      const tasks = observationTaskIds(await this.allEvents(request.projectId))
+      const tasks = observationTaskIds(
+        bound?.events ?? (await this.allEvents(request.projectId)),
+      )
       const targetTasks = targetObservationIds.map((observationId) =>
         tasks.get(observationId),
       )
@@ -888,7 +958,9 @@ export class MemoryV2OperatorService {
         schemaVersion: 2,
         eventSchemaVersion: 1,
         eventType: event.eventType,
-        eventId: derivedId('event', { type: event.eventType, payload }),
+        eventId:
+          bound?.eventId ??
+          derivedId('event', { type: event.eventType, payload }),
         projectId: request.projectId,
         sessionId: request.sessionId,
         occurredAt: request.occurredAt,
@@ -906,11 +978,24 @@ export class MemoryV2OperatorService {
             schemaVersion: 2,
             projectId: request.projectId,
             events: [draft],
+            ...(bound
+              ? { expectedTail: { kind: 'event', eventId: bound.expectedTail } }
+              : {}),
           }),
         ),
       )
       if (append.outcome !== 'appended')
         return MemoryCorrectionOutcomeSchema.parse(append)
+      if (
+        bound &&
+        (append.lastEventId !== draft.eventId ||
+          append.entries.length !== 1 ||
+          append.entries[0]?.eventId !== draft.eventId)
+      ) {
+        // An inconsistent acknowledgment says nothing about whether a write
+        // landed. The reviewed service returns partial with read-only recovery.
+        throw new Error('Reviewed correction append acknowledgment mismatch')
+      }
       return MemoryCorrectionOutcomeSchema.parse({
         outcome: append.entries[0]!.duplicate ? 'no-op' : 'applied',
         ...(append.entries[0]!.duplicate

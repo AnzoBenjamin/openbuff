@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "bun x tsc --noEmit -p tsconfig.json",
-    "test": "bun test __tests__",
-    "test:e2e": "bun test e2e"
+    "test": "bun --no-env-file --no-install ../scripts/run-workspace-tests.ts agents unit",
+    "test:e2e": "bun --no-env-file --no-install ../scripts/run-workspace-tests.ts agents e2e --timeout=120000"
   }
 }

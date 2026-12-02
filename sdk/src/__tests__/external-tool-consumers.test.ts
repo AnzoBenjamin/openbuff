@@ -951,6 +951,7 @@ describe('SDK external tool registration and advertised identities', () => {
       const definitions = await getMCPToolData({
         toolNames: [],
         mcpServers,
+        mcpAllTools: Object.keys(mcpServers),
         writeCatalogTo: catalogs,
         requestMcpToolData: async ({ mcpConfig }) => {
           const request = await host.request(mcpConfig)
@@ -1200,6 +1201,7 @@ describe('SDK external tool registration and advertised identities', () => {
       const definitions = await getMCPToolData({
         toolNames: [],
         mcpServers: mcp.configs,
+        mcpAllTools: Object.keys(mcp.configs),
         requestMcpToolData: mcp.request,
       })
       expect(Object.keys(definitions)).toHaveLength(5)
@@ -1261,7 +1263,7 @@ describe('SDK external tool registration and advertised identities', () => {
     }
   })
 
-  test('encoded MCP selection restricts its server while unrelated server tools remain callable', async () => {
+  test('encoded MCP selection never publishes unrelated server tools', async () => {
     const fixture = filesystemFixture()
     const mcp = mcpFixture({
       weird__server: ['chosen', 'sibling'],
@@ -1287,8 +1289,6 @@ describe('SDK external tool registration and advertised identities', () => {
       })
       const expected = [
         { alias: chosenAlias, serverName: 'weird__server', toolName: 'chosen' },
-        { alias: 'healthy__one', serverName: 'healthy', toolName: 'one' },
-        { alias: 'healthy__two', serverName: 'healthy', toolName: 'two' },
       ]
       const expectedAliases = expected.map(({ alias }) => alias).sort()
       expect(Object.keys(definitions).sort()).toEqual(expectedAliases)

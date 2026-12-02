@@ -7,13 +7,11 @@
  * virtual table, so recall work is delegated to the index rather than repeated
  * full scans, and BM25 relevance ranking becomes available.
  *
- * WHY PER-CALL AND IN-MEMORY: the archive itself is in-memory per run on
- * `AgentState.compactionArchive`, bounded to 8 snapshots × 200 messages × 4k
- * chars (see context-archive.ts). An index over it needs no persistence: the
- * database is `:memory:` and built PER CALL — bounded, deterministic, and free
- * of cache-invalidation bugs (stale-index-vs-archive drift is impossible by
- * construction). No I/O beyond the in-memory db, no persistent on-disk store,
- * no new dependencies: FTS5 ships inside bun:sqlite.
+ * WHY PER-CALL AND IN-MEMORY: hot archive retention is byte-bounded (see
+ * context-archive-bodies.ts), and the FTS build has a separate text cap. An
+ * index over it needs no persistence: the database is `:memory:` and built
+ * PER CALL — deterministic and free of cache-invalidation bugs
+ * (stale-index-vs-archive drift is impossible by construction).
  *
  * FAIL-OPEN SEMANTICS: if bun:sqlite is unavailable, the bundled SQLite build
  * lacks FTS5, the query cannot be expressed as safe FTS5 terms, the flattened
@@ -29,8 +27,8 @@
  * 300 chars with no stack (repo error-envelope convention).
  *
  * ORDERING CONTRACT (decided): matches are ordered newest-snapshot-first,
- * exactly like the `recallFromArchive` scanner — `ORDER BY row_index DESC`
- * (rows are inserted in archive array order, so descending row_index yields
+ * exactly like the `recallFromArchive` scanner — `ORDER BY rowid DESC`
+ * (rows are inserted in archive array order, so descending rowid yields
  * the newest snapshot first and later messages within a snapshot first).
  * BM25 relevance ranking is available via the fts5 rank/bm25() column, but
  * recency-first ordering is kept to match the existing scanner contract;
@@ -41,10 +39,9 @@ import { sanitizeFtsQuery } from '@codebuff/common/util/fts5-query'
 
 import {
   RECALL_MAX_RESULTS,
-  RECALL_SNIPPET_CHARS,
-  getArchiveRecallEntry,
+  archiveRecallMatch,
+  getArchiveRecallRow,
   recallFromArchive,
-  stepProvenance,
 } from './context-archive'
 
 /**
@@ -56,33 +53,24 @@ import {
 export { sanitizeFtsQuery }
 
 import type {
+  ArchiveRecallRow,
   ContextArchiveSnapshot,
   RecallContextResult,
 } from './context-archive'
 
-/** One flattened archive message, in archive array order. */
-export type ArchiveRecallRow = {
-  archivedAt: number
-  step: number
-  toolName: string
-  toolCallId: string
-  text: string
-}
+export type { ArchiveRecallRow } from './context-archive'
 
 /**
  * Defensive build cap: refuse to construct the FTS index over a flattened row
  * set whose total text exceeds this many characters and fall back instead.
- * The persisted archive contract (8×200×4k ≈ 6.4 MB) stays well under this, so
- * it only trips when a caller bypasses the archive caps.
+ * This limits the SQLite build input; it is not an allocator/RSS bound.
  */
 const MAX_INDEX_TEXT_CHARS = 16_000_000
 
 /**
  * Flatten every snapshot's recallable messages (any `action`, eviction snapshots
- * included) to recall rows, in archive array order (this order IS the FTS
- * `row_index`). Step provenance reuses the SAME logic as `stepProvenance` in
- * context-archive.ts (D26 `steps` arrays for eviction snapshots, `stepBase`
- * slice-local numbering otherwise) — reused, not duplicated.
+ * included) to recall rows, in archive array order (the order of FTS rowids).
+ * Source provenance is projected by the same helper as the substring scanner.
  */
 export const buildArchiveRecallRows = (
   archive: ContextArchiveSnapshot[] | undefined,
@@ -91,17 +79,8 @@ export const buildArchiveRecallRows = (
   const rows: ArchiveRecallRow[] = []
   for (const snapshot of archive) {
     for (let i = 0; i < snapshot.messages.length; i++) {
-      const message = snapshot.messages[i]
-      const step = stepProvenance(snapshot, i)
-      const entry = getArchiveRecallEntry(message, step)
-      if (!entry.text) continue
-      rows.push({
-        archivedAt: snapshot.archivedAt,
-        step,
-        toolName: entry.toolName,
-        toolCallId: entry.toolCallId,
-        text: entry.text,
-      })
+      const row = getArchiveRecallRow(snapshot, i)
+      if (row) rows.push(row)
     }
   }
   return rows
@@ -142,16 +121,6 @@ type SqliteDb = {
 
 type BunSqliteModule = {
   Database: new (path: string) => SqliteDb
-}
-
-/** Row shape returned by the FTS5 SELECT (snake_case SQLite columns). */
-type RecallRow = {
-  row_index: number
-  step: number
-  tool_name: string
-  tool_call_id: string
-  archived_at: number
-  text: string
 }
 
 /**
@@ -255,29 +224,23 @@ export async function recallFromArchiveIndexed(
   try {
     const db = await openInMemoryDb(opts)
     try {
-      db.run(
-        'CREATE VIRTUAL TABLE IF NOT EXISTS recall USING fts5(text, step UNINDEXED, tool_name UNINDEXED, tool_call_id UNINDEXED, archived_at UNINDEXED, row_index UNINDEXED)',
-      )
-      const insert =
-        'INSERT INTO recall (text, step, tool_name, tool_call_id, archived_at, row_index) VALUES (?, ?, ?, ?, ?, ?)'
+      db.run('CREATE VIRTUAL TABLE recall USING fts5(text)')
+      // The rowid addresses the JS projection; SQLite need not duplicate
+      // per-message provenance or reconstruct it from the snapshot owner.
       for (let i = 0; i < rows.length; i++) {
-        const row = rows[i]
         db.run(
-          insert,
-          row.text,
-          row.step,
-          row.toolName,
-          row.toolCallId,
-          row.archivedAt,
-          i,
+          'INSERT INTO recall (rowid, text) VALUES (?, ?)',
+          i + 1,
+          rows[i].text,
         )
       }
       const found = db
         .query(
-          'SELECT row_index, step, tool_name, tool_call_id, archived_at, text FROM recall WHERE recall MATCH ? ORDER BY row_index DESC LIMIT ?',
+          'SELECT rowid FROM recall WHERE recall MATCH ? ORDER BY rowid DESC LIMIT ?',
         )
-        .all(sanitized.join(' '), RECALL_MAX_RESULTS) as RecallRow[]
-      const matches = found.map((row) => {
+        .all(sanitized.join(' '), RECALL_MAX_RESULTS) as { rowid: number }[]
+      const matches = found.map(({ rowid }) => {
+        const row = rows[rowid - 1]
         // Same snippet semantics as the scanner: slice around the first term
         // occurrence so match shapes stay byte-identical to
         // recallFromArchive. Terms dropped by sanitization (no token
@@ -287,14 +250,7 @@ export async function recallFromArchiveIndexed(
         const offsets = terms
           .map((t) => lowered.indexOf(t))
           .filter((offset) => offset >= 0)
-        const first = offsets.length > 0 ? Math.min(...offsets) : 0
-        const start = Math.max(0, first - 120)
-        return {
-          step: row.step,
-          toolName: row.tool_name,
-          toolCallId: row.tool_call_id,
-          snippet: row.text.slice(start, start + RECALL_SNIPPET_CHARS),
-        }
+        return archiveRecallMatch(row, offsets.length > 0 ? Math.min(...offsets) : 0)
       })
       return {
         matches,

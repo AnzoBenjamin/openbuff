@@ -45,6 +45,27 @@ describe('provider tool input contracts', () => {
       expect(clean(schema), name).toEqual(clean(artifact))
     }
   })
+  it('advertises non-empty read_files selectors with directly usable examples', async () => {
+    const tools = await getToolSet({
+      toolNames: ['read_files'], additionalToolDefinitions: async () => ({}), agentTools: {}, skills: {},
+    })
+    const published = tools.read_files
+    const schema = (published.inputSchema as unknown as { jsonSchema: Record<string, unknown> }).jsonSchema
+    const properties = schema.properties as Record<string, unknown>
+    for (const key of ['paths', 'ranges', 'windows', 'around', 'symbol', 'symbols']) {
+      expect(properties[key], key).toMatchObject({ type: 'array', minItems: 1 })
+    }
+    expect(published.description).toContain('read_files({"paths":["src/app.ts"]})')
+    expect(published.description).toContain('omit unused selectors')
+    const validator = convertJsonSchemaToZod(schema)
+    const paths = { paths: ['src/app.ts'] }
+    const range = { ranges: [{ path: 'src/app.ts', startLine: 20, endLine: 45 }] }
+    expect(validator.safeParse(paths).success).toBe(true)
+    expect(validator.safeParse(range).success).toBe(true)
+    expect(validator.safeParse({ paths: [] }).success).toBe(false)
+    expect(toolParams.read_files.inputSchema.safeParse({ paths: [], ...range }).success).toBe(true)
+  })
+
   it('preserves nested types and constraints across every built-in provider schema', () => {
     const skipped: string[] = []
     let checked = 0

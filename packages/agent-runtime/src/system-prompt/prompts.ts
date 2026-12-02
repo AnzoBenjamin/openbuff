@@ -220,10 +220,15 @@ For example, the mkdir command is \`mkdir\` instead of \`mkdir -p\`. Instead of 
 export const getSystemInfoPrompt = (
   fileContext: ProjectFileContext,
   ledger?: ContextBudgetLedger,
+  options: { includeRecentReads?: boolean } = {},
 ) => {
   const { fileTree, shellConfigFiles, systemInfo } = fileContext
-  const flattenedNodes = flattenTree(fileTree)
-  const lastReadFilePaths = getLastReadFilePaths(flattenedNodes, 20)
+  const recentReads = options.includeRecentReads === false ? '' : `
+
+The following are the most recently read files according to the OS atime. This is cached from the start of this conversation:
+<recently_read_file_paths_most_recent_first>
+${getLastReadFilePaths(flattenTree(fileTree), 20).join('\n')}
+${closeXml('recently_read_file_paths_most_recent_first')}`
 
   const prompt = `
 # System Info
@@ -239,12 +244,7 @@ ${redactSecretValues(
     .map(([path, content]) => redactedShellConfigBlock(path, content))
     .join('\n'),
 )}
-${closeXml('user_shell_config_files')}
-
-The following are the most recently read files according to the OS atime. This is cached from the start of this conversation:
-<recently_read_file_paths_most_recent_first>
-${lastReadFilePaths.join('\n')}
-${closeXml('recently_read_file_paths_most_recent_first')}
+${closeXml('user_shell_config_files')}${recentReads}
 `.trim()
 
   if (ledger) {

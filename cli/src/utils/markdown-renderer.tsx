@@ -19,7 +19,7 @@ export interface MarkdownPalette {
 }
 
 export function hasMarkdown(content: string): boolean {
-  return /[*_`#>\-\+]|\[[^\]]*\]\([^)]*\)|^ {0,3}~{3,}|^ {0,3}=+\s*$/m.test(
+  return /[*_`#>\-\+]|\[[^\]]*\]\([^)]*\)|^ {0,3}~{3,}|^ {0,3}=+\s*$|^ {0,3}\d{1,9}[.)][ \t]+/m.test(
     content,
   )
 }

@@ -13,8 +13,9 @@ import { additionalSystemPrompts } from '../system-prompt/prompts'
 import {
   buildAgentToolInputSchema,
   buildAgentToolSet,
+  getAgentToolName,
 } from '../templates/prompts'
-import { tryTransformAgentToolCall } from '../tools/tool-executor'
+import { wrapDirectAgentToolInput } from '../tools/tool-executor'
 import { handleLookupAgentInfo } from '../tools/handlers/tool/lookup-agent-info'
 import {
   compactToolInputSchemaForProvider,
@@ -400,10 +401,11 @@ describe('Schema handling error recovery', () => {
 
   describe('direct subagent tool names', () => {
     test('uses underscored tool aliases while preserving hyphenated agent IDs', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'file_picker',
+      const agentType = 'openbuff/file-picker@1.0.0'
+      expect(getAgentToolName(agentType)).toBe('file_picker')
+      const transformed = wrapDirectAgentToolInput({
+        agentType,
         input: { prompt: 'Find relevant files' },
-        spawnableAgents: ['openbuff/file-picker@1.0.0'],
       })
 
       expect(transformed).toEqual({
@@ -421,11 +423,10 @@ describe('Schema handling error recovery', () => {
 
     test('repairs malformed direct-agent alias input before transformation', () => {
       expect(
-        tryTransformAgentToolCall({
-          toolName: 'basher',
+        wrapDirectAgentToolInput({
+          agentType: 'basher',
           input:
             '{"prompt":"Run tests",,"params":"{\\"command\\":\\"bun test\\",,\\"timeout_seconds\\":30}"}',
-          spawnableAgents: ['basher'],
         }),
       ).toEqual({
         toolName: 'spawn_agents',
@@ -443,10 +444,9 @@ describe('Schema handling error recovery', () => {
 
     test('does not fabricate a direct-agent call from truncated input', () => {
       expect(
-        tryTransformAgentToolCall({
-          toolName: 'basher',
+        wrapDirectAgentToolInput({
+          agentType: 'basher',
           input: '{"params":{"command":"bun test"}',
-          spawnableAgents: ['basher'],
         }),
       ).toBeNull()
     })
@@ -502,8 +502,8 @@ describe('Schema handling error recovery', () => {
     })
 
     test('preserves structured handoff on direct agent tool calls', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'file_picker',
+      const transformed = wrapDirectAgentToolInput({
+        agentType: 'openbuff/file-picker@1.0.0',
         input: {
           prompt: 'Find relevant files',
           params: { directories: ['src'] },
@@ -512,7 +512,6 @@ describe('Schema handling error recovery', () => {
             successCriteria: ['Return the most relevant files'],
           },
         },
-        spawnableAgents: ['openbuff/file-picker@1.0.0'],
       })
 
       expect(transformed).toEqual({
@@ -534,13 +533,12 @@ describe('Schema handling error recovery', () => {
     })
 
     test('preserves stringified params on direct agent tool calls', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'basher',
+      const transformed = wrapDirectAgentToolInput({
+        agentType: 'openbuff/basher@1.0.0',
         input: {
           prompt: 'Run pwd',
           params: '{"command":"pwd"}',
         },
-        spawnableAgents: ['openbuff/basher@1.0.0'],
       })
 
       expect(transformed).toEqual({
@@ -558,13 +556,12 @@ describe('Schema handling error recovery', () => {
     })
 
     test('preserves explicit null params on direct agent tool calls', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'basher',
+      const transformed = wrapDirectAgentToolInput({
+        agentType: 'openbuff/basher@1.0.0',
         input: {
           prompt: 'Run pwd',
           params: null,
         },
-        spawnableAgents: ['openbuff/basher@1.0.0'],
       })
 
       expect(transformed).toEqual({
@@ -582,8 +579,8 @@ describe('Schema handling error recovery', () => {
     })
 
     test('preserves the background control on direct agent tool calls', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'editor',
+      const transformed = wrapDirectAgentToolInput({
+        agentType: 'openbuff/editor@1.0.0',
         input: {
           prompt: 'Implement the change',
           background: true,
@@ -591,7 +588,6 @@ describe('Schema handling error recovery', () => {
           // of the spawn entry contract, so it must not be forwarded.
           timeout_seconds: 90,
         },
-        spawnableAgents: ['openbuff/editor@1.0.0'],
       })
 
       expect(transformed).toEqual({
@@ -609,13 +605,12 @@ describe('Schema handling error recovery', () => {
     })
 
     test('preserves explicit zero params on direct agent tool calls', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'basher',
+      const transformed = wrapDirectAgentToolInput({
+        agentType: 'openbuff/basher@1.0.0',
         input: {
           prompt: 'Run pwd',
           params: 0,
         },
-        spawnableAgents: ['openbuff/basher@1.0.0'],
       })
 
       expect(transformed).toEqual({
@@ -633,13 +628,12 @@ describe('Schema handling error recovery', () => {
     })
 
     test('preserves invalid direct agent handoff values for schema rejection', () => {
-      const transformed = tryTransformAgentToolCall({
-        toolName: 'file_picker',
+      const transformed = wrapDirectAgentToolInput({
+        agentType: 'openbuff/file-picker@1.0.0',
         input: {
           prompt: 'Find relevant files',
           handoff: 'not structured',
         },
-        spawnableAgents: ['openbuff/file-picker@1.0.0'],
       })
 
       expect(transformed).toEqual({

@@ -60,7 +60,10 @@ export function withCacheControl<
     if (!wrapper.providerOptions[provider]) {
       wrapper.providerOptions[provider] = {}
     }
-    wrapper.providerOptions[provider].cache_control = { type: 'ephemeral' }
+    const options = wrapper.providerOptions[provider]
+    if (!(provider === 'anthropic' && options.cacheControl !== undefined)) {
+      options.cache_control ??= { type: 'ephemeral' }
+    }
   }
 
   return wrapper
@@ -467,118 +470,66 @@ function messageContentHash(message: ModelMessageWithAuxiliaryData): string {
 }
 
 /**
- * M2: Find cache-control anchor indices on the *aggregated* message array.
- *
- * Anthropic prompt caching is prefix-based — a cache hit requires the bytes
- * before the breakpoint to be byte-identical to a prior request. The previous
- * implementation anchored on the volatile tail (LAST_ASSISTANT_MESSAGE,
- * USER_PROMPT, STEP_PROMPT, last message), which moved every breakpoint each
- * turn and busted the cache.
- *
- * The new strategy places up to 3 anchors on stable prefix boundaries:
- *   1. **System** — the system message (index 0), byte-stable across the
- *      whole session.
- *   2. **Stable-history** — the last message before the earliest live-prompt
- *      tag (USER_PROMPT or STEP_PROMPT). Everything before that tag is
- *      history that won't change on subsequent turns.
- *   3. **Tail** — the last message. Pre-caches the current response so the
- *      next turn's stable-history anchor hits.
- *
- * Set-based dedup ensures we never place two breakpoints on the same message,
- * staying within Anthropic's 4-breakpoint limit.
+ * Place one system fallback and one rolling transcript checkpoint, after
+ * normalizing tool exchanges and before the first short-lived input block.
+ * USER_PROMPT is durable, including the very first user prompt in a session.
  */
 function findCacheAnchorIndices(
   aggregated: ModelMessageWithAuxiliaryData[],
-): Array<{
-  type: 'system' | 'stable-history' | 'tail'
-  index: number
-  reason: string
-}> {
-  const anchors: Array<{
-    type: 'system' | 'stable-history' | 'tail'
-    index: number
-    reason: string
-  }> = []
-  const anchoredIndices = new Set<number>()
-
-  // Anchor 1: system message (byte-stable across the whole session)
-  if (aggregated.length > 0 && aggregated[0].role === 'system') {
+  textOnly = false,
+): Array<Omit<CacheAnchorInfo, 'contentHash'> & { partIndex?: number }> {
+  const anchors: Array<Omit<CacheAnchorInfo, 'contentHash'> & { partIndex?: number }> = []
+  let historyStart = 0
+  while (aggregated[historyStart]?.role === 'system') historyStart++
+  if (historyStart > 0) {
     anchors.push({
       type: 'system',
-      index: 0,
-      reason: 'system message (session-stable prefix)',
+      index: historyStart - 1,
+      reason: 'last system block (stable tools and system policy)',
     })
-    anchoredIndices.add(0)
   }
 
-  // Anchor 2: stable-history boundary — just before the earliest live-prompt
-  // tag. The earliest tag marks the start of the current turn; everything
-  // before it is stable history that won't change on subsequent turns.
-  let firstLivePromptIndex = aggregated.length
-  for (const tag of ['USER_PROMPT', 'STEP_PROMPT'] as const) {
-    const idx = aggregated.findIndex((m) => m.tags?.includes(tag))
-    if (idx >= 0 && idx < firstLivePromptIndex) {
-      firstLivePromptIndex = idx
-    }
-  }
-  if (firstLivePromptIndex > 0 && firstLivePromptIndex < aggregated.length) {
-    const anchorIndex = firstLivePromptIndex - 1
-    if (!anchoredIndices.has(anchorIndex)) {
-      anchors.push({
-        type: 'stable-history',
-        index: anchorIndex,
-        reason: `before live prompt at index ${firstLivePromptIndex} (stable-history boundary)`,
-      })
-      anchoredIndices.add(anchorIndex)
-    }
-  }
-
-  // Anchor 3: tail (last message) — pre-caches the current response so the
-  // next turn's stable-history anchor hits.
-  const tailIndex = aggregated.length - 1
-  if (tailIndex >= 0 && !anchoredIndices.has(tailIndex)) {
+  const unstable = aggregated.findIndex((message, index) => index >= historyStart && (
+    message.timeToLive !== undefined || message.tags?.includes('STEP_PROMPT')
+  ))
+  const end = unstable === -1 ? aggregated.length : unstable
+  for (let index = end - 1; index >= historyStart; index--) {
+    const { content } = aggregated[index]
+    if (typeof content === 'string') continue
+    const partIndex = content.findLastIndex((part) => {
+      if (part.type === 'text') return part.text.trim().length > 0
+      // OpenRouter Claude supports explicit breakpoints on text parts, not on
+      // the OpenAI tool envelope. Native Messages has real tool-result blocks.
+      return !textOnly && (part.type === 'tool-result' || part.type === 'tool-call' || part.type === 'image' || part.type === 'file')
+    })
+    if (partIndex === -1) continue
     anchors.push({
-      type: 'tail',
-      index: tailIndex,
-      reason: 'last message (pre-cache current response)',
+      type: unstable === -1 && index === aggregated.length - 1 ? 'tail' : 'stable-history',
+      index,
+      partIndex,
+      reason: unstable === -1 ? 'last cacheable durable history block' : 'last cacheable history block before temporary context',
     })
-    anchoredIndices.add(tailIndex)
+    break
   }
-
   return anchors
 }
 
-/**
- * Apply cache control to the last content part of the message at the given
- * index. For system messages (string content), applies to the message itself.
- * For array content, applies to the last content part (text or non-text).
- */
-function applyCacheControlToLastContentPart(
+function applyCacheControlAtAnchor(
   aggregated: ModelMessageWithAuxiliaryData[],
   index: number,
+  partIndex: number | undefined,
 ): void {
   const message = aggregated[index]
   const contentBlock = message.content
-
   if (typeof contentBlock === 'string') {
     aggregated[index] = withCacheControl(message)
-    return
+  } else if (partIndex !== undefined && contentBlock[partIndex]) {
+    message.content = [
+      ...contentBlock.slice(0, partIndex),
+      withCacheControl(contentBlock[partIndex]),
+      ...contentBlock.slice(partIndex + 1),
+    ] as typeof contentBlock
   }
-
-  const lastContentIndex = contentBlock.length - 1
-  if (lastContentIndex < 0) return
-
-  const lastContentPart = contentBlock[lastContentIndex]
-  if (lastContentPart.type !== 'text') {
-    contentBlock[lastContentIndex] = withCacheControl(lastContentPart)
-    return
-  }
-
-  message.content = [
-    ...contentBlock.slice(0, lastContentIndex),
-    withCacheControl(lastContentPart),
-    ...contentBlock.slice(lastContentIndex + 1),
-  ] as typeof contentBlock
 }
 
 /**
@@ -648,9 +599,9 @@ export function getCacheAnchorSummary(messages: Message[]): CacheAnchorInfo[] {
     // side-effect free.
     const aggregated = stripUnansweredToolCalls(aggregateMessages(messages))
     const anchors = findCacheAnchorIndices(aggregated)
-    return anchors.map((a) => ({
-      ...a,
-      contentHash: messageContentHash(aggregated[a.index]),
+    return anchors.map(({ partIndex: _partIndex, ...anchor }) => ({
+      ...anchor,
+      contentHash: messageContentHash(aggregated[anchor.index]),
     }))
   } catch {
     return []
@@ -683,10 +634,12 @@ function validateModelMessages(
 export function convertCbToModelMessages({
   messages,
   includeCacheControl = true,
+  cacheControlTextOnly = false,
   logger,
 }: {
   messages: Message[]
   includeCacheControl?: boolean
+  cacheControlTextOnly?: boolean
   logger?: Logger
 }): ModelMessage[] {
   // Repair the assistant tool-call / tool-result pairing before anchors are
@@ -697,13 +650,8 @@ export function convertCbToModelMessages({
   )
 
   if (includeCacheControl) {
-    // M2: Place cache-control anchors on stable prefix boundaries instead of
-    // the volatile conversation tail. See `findCacheAnchorIndices` for the full
-    // rationale. We apply at most 3 anchors (system + stable-history + tail),
-    // well within Anthropic's 4-breakpoint limit.
-    const anchorIndices = findCacheAnchorIndices(aggregated)
-    for (const { index } of anchorIndices) {
-      applyCacheControlToLastContentPart(aggregated, index)
+    for (const { index, partIndex } of findCacheAnchorIndices(aggregated, cacheControlTextOnly)) {
+      applyCacheControlAtAnchor(aggregated, index, partIndex)
     }
   }
 

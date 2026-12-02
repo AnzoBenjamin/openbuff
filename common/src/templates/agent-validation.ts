@@ -13,6 +13,9 @@ import {
   DynamicAgentTemplateSchema,
 } from '../types/dynamic-agent-template'
 
+import { isTrustedBundleRef } from './trusted-bundle'
+import { resolveTrustedHandleSteps } from './trusted-handle-steps'
+
 import type { AgentTemplate } from '../types/agent-template'
 import type { DynamicAgentTemplate } from '../types/dynamic-agent-template'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
@@ -277,6 +280,38 @@ export function validateSingleAgent(params: {
       stepPrompt: validatedConfig.stepPrompt ?? '',
       outputSchema,
       inputSchema,
+    }
+
+    // Re-attach the live generator when the loader registered it in this
+    // process, so captured constants and imports survive. The reference must
+    // match the declared source; database-sourced templates never use it.
+    if (
+      validatedConfig.handleSteps &&
+      typeof template.trustedHandleStepsRef === 'string' &&
+      template.executionSource !== 'database'
+    ) {
+      const live = resolveTrustedHandleSteps(
+        template.trustedHandleStepsRef,
+        validatedConfig.handleSteps,
+      )
+      if (live) {
+        agentTemplate.handleSteps = live as unknown as AgentTemplate['handleSteps']
+        agentTemplate.trustedHandleStepsRef = template.trustedHandleStepsRef
+      }
+    }
+
+    // A bundle reference is plain data. It is carried only for templates that
+    // are not database-sourced and only when well formed; the runtime resolves
+    // and hash-checks it, and refuses rather than falling back to source text.
+    if (
+      validatedConfig.handleSteps &&
+      template.executionSource !== 'database' &&
+      isTrustedBundleRef(template.trustedBundleRef)
+    ) {
+      agentTemplate.trustedBundleRef = {
+        sha256: template.trustedBundleRef.sha256,
+        exportName: template.trustedBundleRef.exportName,
+      }
     }
 
     return {
@@ -644,7 +679,11 @@ export function serializeAgentTemplatesForTransport(
       typeof template.handleSteps === 'function'
         ? template.handleSteps.toString()
         : template.handleSteps
+    // A process-local generator reference is meaningless across the wire and
+    // must not imply the closure travelled with the source text.
+    const { trustedHandleStepsRef: _localRef, ...transportable } = template
     const changed =
+      _localRef !== undefined ||
       prompt !== inputSchema?.prompt ||
       params !== inputSchema?.params ||
       outputSchema !== template.outputSchema ||
@@ -654,7 +693,7 @@ export function serializeAgentTemplatesForTransport(
       continue
     }
     transported[id] = {
-      ...template,
+      ...transportable,
       inputSchema: {
         ...(prompt !== undefined ? { prompt } : {}),
         ...(params !== undefined ? { params } : {}),

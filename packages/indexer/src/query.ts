@@ -8,7 +8,7 @@ import type {
   RelatedFile,
 } from './types'
 
-import { MAX_INDEX_AGE_MS } from './index-store'
+import { MAX_INDEX_AGE_MS, getIndexReconciledAt } from './index-store'
 import { getPageRankAdjacency, personalizedPageRank } from './pagerank'
 import {
   createPostingQueryContext,
@@ -274,7 +274,14 @@ function querySearch(
   const idf = computeIdfForTokens(index, tokens, postingContext)
   const candidates = commandIntent
     ? null
-    : getPostingCandidates(index, tokens, postingContext)
+    : getPostingCandidates(
+        index,
+        tokens,
+        postingContext,
+        (filePath) =>
+          pathMatchesPrefixes(filePath, pathPrefixes) &&
+          matchesFileType(index.files[filePath], fileTypes),
+      )
   const filesToScore = candidates
     ? Array.from(candidates, (filePath) => index.files[filePath]).filter(
         (file): file is IndexedFile => Boolean(file),
@@ -325,7 +332,7 @@ function querySearch(
     }
   }
 
-  const indexAgeMs = Date.now() - index.builtAt
+  const indexAgeMs = Date.now() - getIndexReconciledAt(index)
   const stale = indexAgeMs > MAX_INDEX_AGE_MS
 
   // Top-level results are already prefix-filtered during scoring; only
@@ -489,8 +496,8 @@ function scoreFile(
       }
     }
 
-    for (const h of file.headings) {
-      if (h.toLowerCase().includes(token)) {
+    for (const heading of file.headings) {
+      if (heading.toLowerCase().includes(token)) {
         score += lexicalWeights.heading * weight
         matchedOn.add('heading')
         break
@@ -540,6 +547,47 @@ function scoreFile(
             score: chunkScore,
           })
         }
+      }
+    }
+  }
+
+  let bestHeadingCount = 1
+  let bestHeadingWeight = 0
+  let bestHeadingText = ''
+  if (tokens.length > 1 && lexicalWeights.heading > 0) {
+    for (const heading of file.headings) {
+      const headingText = heading.toLowerCase()
+      let count = 0
+      let weight = 0
+      for (const token of tokens) {
+        if (!headingText.includes(token)) continue
+        count++
+        weight += idf?.get(token) ?? 1
+      }
+      if (
+        count > 1 &&
+        (count > bestHeadingCount ||
+          (count === bestHeadingCount && weight > bestHeadingWeight))
+      ) {
+        bestHeadingCount = count
+        bestHeadingWeight = weight
+        bestHeadingText = heading
+      }
+    }
+  }
+  if (bestHeadingText) {
+    const headingTokens = tokenizeQuery(bestHeadingText)
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const first = tokens[i]!
+      const second = tokens[i + 1]!
+      const nearby = headingTokens.some((token, j) => {
+        const next = token === first ? second : token === second ? first : null
+        return next !== null &&
+          (headingTokens[j + 1] === next || headingTokens[j + 2] === next)
+      })
+      if (nearby) {
+        score +=
+          lexicalWeights.heading * ((idf?.get(first) ?? 1) + (idf?.get(second) ?? 1))
       }
     }
   }
@@ -902,7 +950,12 @@ function findSeedPaths(
   if (fallbackPath && index.files[fallbackPath]) return [fallbackPath]
   const postingContext = createPostingQueryContext(index)
   const idf = computeIdfForTokens(index, tokens, postingContext)
-  const candidates = getPostingCandidates(index, tokens, postingContext)
+  const candidates = getPostingCandidates(
+    index,
+    tokens,
+    postingContext,
+    (filePath) => matchesFileType(index.files[filePath], fileTypes),
+  )
   const files = candidates
     ? Array.from(candidates, (filePath) => index.files[filePath]).filter(
         (file): file is IndexedFile => Boolean(file),

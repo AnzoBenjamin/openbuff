@@ -10,6 +10,9 @@ export type ToolRenderOptions = {
   indentationOffset: number
   previewPrefix?: string
   labelWidth: number
+  /** Scoped output catalog identity; rendering without a transcript can omit it. */
+  outputId?: string
+  inspectSpawnChild?: (index: number, agentId?: string) => (() => void) | undefined
 }
 
 export type ToolRenderConfig = {
@@ -21,6 +24,8 @@ export type ToolRenderConfig = {
   content?: ReactNode
   /** Preview text to show when the tool is collapsed */
   collapsedPreview?: string
+  /** Override the collapsed preview while the tool is still running. */
+  streamingPreview?: string
 }
 
 /**

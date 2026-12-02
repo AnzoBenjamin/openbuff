@@ -1,4 +1,5 @@
 import type { ExecutionActor } from './contracts/client'
+import type { BackgroundSettlementPersistence } from './background-settlement'
 import type { AgentWorkspaceRequest, AgentWorkspaceResult } from './agent-workspace-jobs'
 import type { CoordinationTaskCommand, CoordinationTaskRun, CoordinationTaskView } from './coordination-tasks'
 import type { RunOutcome } from './run-outcome'
@@ -26,6 +27,7 @@ export type AgentEnvelope = Readonly<{
     jobId: string
     status: AgentCompletionStatus
     termination?: RunOutcome['termination']
+    settlementPersistence?: BackgroundSettlementPersistence
     childRunId?: string
     truncated?: true
   }>

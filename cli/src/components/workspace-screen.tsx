@@ -2,15 +2,23 @@ import { useKeyboard } from '@opentui/react'
 import React, { useRef, useState } from 'react'
 
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
+import { Button } from './button'
 import { useTheme } from '../hooks/use-theme'
 import { cleanActivityText } from '../utils/agent-activity'
 import { sliceTextCells } from '../utils/text-boundaries'
 import { workspaceNavigation, type WorkspaceSessionRow } from '../utils/workspace-navigation'
 
-const source = { current: 'Current', saved: 'Saved', linked: 'Linked' } as const
+const source = { current: 'Current', saved: 'Saved', linked: 'Linked', managed: 'Worker' } as const
 
-export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
-  recoveryNotice, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession, onManagedWorkers,
+function section(row: WorkspaceSessionRow) {
+  if (row.status === 'Waiting for input') return 'attention'
+  if (row.status === 'Active' || row.status === 'Stopping' || row.status === 'Admitted') return 'running'
+  return 'recent'
+}
+
+export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
+  recoveryNotice, suspended = false, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
+  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead,
 }: {
   scope: string
   projectLabel: string
@@ -20,6 +28,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
   unread: number
   sessionSwitchBlocked?: string
   recoveryNotice?: string
+  suspended?: boolean
   onClose(): void
   onActivity(): void
   onJobs(): void
@@ -27,8 +36,17 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
   onSelectSession(chatId: string): boolean
   onRecoverSession?(chatId: string): void
   onManagedWorkers?(): void
+  onOpenWorker?(sessionId: string, runId: string): void
+  onNewChat?(): boolean
+  onHistory?(chatId?: string): void
+  onSetLead?(): void
 }) {
   const theme = useTheme()
+  const attention = inputRows.filter((row) => section(row) === 'attention')
+  const running = inputRows.filter((row) => section(row) === 'running')
+  const recent = inputRows.filter((row) => section(row) === 'recent')
+  const rows = [...attention, ...running, ...recent]
+  const current = inputRows.find((row) => row.kind === 'current')
   const { terminalWidth, terminalHeight } = useTerminalLayout()
   const [selectedKey, setSelectedKey] = useState(() => workspaceNavigation.selection(scope))
   const selectionRef = useRef(selectedKey)
@@ -37,9 +55,10 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
   const indexFor = (key: string | undefined) => key === undefined ? 0 : rows.findIndex((row) => row.key === key)
   const index = indexFor(selectedKey)
   const selected = rows[index]
-  const page = Math.max(1, terminalHeight - (onRecoverSession ? 12 : 9))
+  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10))
   const offset = Math.max(0, Math.min(Math.max(0, index) - Math.floor(page / 2), rows.length - page))
   const select = (row: WorkspaceSessionRow) => {
+    if (suspended) return
     // A terminal can deliver multiple keys before React commits a frame.
     selectionRef.current = row.key
     setSelectedKey(row.key)
@@ -47,6 +66,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
     setNotice('')
   }
   const openSelected = (selected: WorkspaceSessionRow | undefined) => {
+    if (suspended) return
     if (!selected) { setNotice('Choose a session first.'); return }
     if (selected.kind === 'current') { onClose(); return }
     if (selected.kind === 'linked') {
@@ -54,12 +74,25 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
       else setNotice('The linked session is only a last-seen observation.')
       return
     }
-    if (!selected.available) { setNotice('This saved session is unavailable.'); return }
+    if (selected.kind === 'managed') {
+      if (selected.available && selected.runId && onOpenWorker) onOpenWorker(selected.id, selected.runId)
+      else setNotice('The exact worker capture is unavailable.')
+      return
+    }
+    if (!selected.available) {
+      if (onHistory) onHistory(selected.id)
+      else setNotice('This saved session is unavailable.')
+      return
+    }
     if (sessionSwitchBlocked) { setNotice(sessionSwitchBlocked); return }
     if (!onSelectSession(selected.id)) setNotice('This session can no longer be opened safely.')
   }
+  const newChat = () => {
+    if (suspended || !onNewChat) return
+    if (!onNewChat()) setNotice(sessionSwitchBlocked ?? 'This worktree cannot open a new chat right now.')
+  }
   useKeyboard((event) => {
-    if (event.defaultPrevented || event.ctrl || event.meta || event.option) return
+    if (suspended || event.defaultPrevented || event.ctrl || event.meta || event.option) return
     const key = event.name
     const index = indexFor(selectionRef.current)
     const target = rows[index]
@@ -67,6 +100,9 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
     else if (key === 'a' || key === 'f8') onActivity()
     else if (key === 'j' || key === 'f10') onJobs()
     else if (key === 'm' && onManagedWorkers) onManagedWorkers()
+    else if (key === 'n' && onNewChat) newChat()
+    else if (key === 'h' && onHistory) onHistory()
+    else if (key === 'l' && onSetLead) onSetLead()
     else if (key === 'c') onCoordination(target?.kind === 'linked' && target.available ? target.id : undefined)
     else if (key === 'r' && onRecoverSession) {
       if (target?.kind === 'current') onRecoverSession(target.id)
@@ -88,9 +124,19 @@ export function WorkspaceScreen({ scope, projectLabel, rows, historyNotice, inbo
   return (
     <box width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={theme.surface}>
       {line(`Workspace · ${projectLabel}`, true)}
-      {line(`A Activity · J Jobs · C Sessions & inbox${unread ? ` (${unread} unread)` : ''}`)}
-      {line('↑↓ Select · PgUp/PgDn Page · Enter Open · Esc Chat')}
-      {onManagedWorkers && line('M Managed workers')}
+      {line(`Needs your input ${attention.length} · Running ${running.length} · Recent ${recent.length}`)}
+      {line(`A Current chat activity · J Worktree jobs`)}
+      {line(`C Sessions & inbox${unread ? ` (${unread} unread)` : ''}${onManagedWorkers ? ' · M Managed workers' : ''}`)}
+      {onNewChat || onHistory || onSetLead ? (
+        <box flexDirection="row" gap={2}>
+          <Button onClick={() => openSelected(current)}><text fg={theme.primary}>{current?.title === 'Current conversation' && !recent.some((row) => row.kind === 'saved') ? 'Start a task' : 'Continue'}</text></Button>
+          {onNewChat && <Button onClick={newChat}><text fg={theme.link}>N New chat</text></Button>}
+          {onHistory && <Button onClick={() => { if (!suspended) onHistory() }}><text fg={theme.link}>H History</text></Button>}
+          {onSetLead && <Button onClick={() => { if (!suspended) onSetLead() }}><text fg={theme.link}>L Set up Lead</text></Button>}
+        </box>
+      ) : null}
+      {line('↑↓ Select · Enter Open · Esc Chat')}
+      {onRecoverSession && <text fg={theme.foreground} wrapMode="word">Attached worktree allocation is unavailable. Use a manually prepared local worktree.</text>}
       {rows.slice(offset, offset + page).map((row) => (
         <text key={row.key} onMouseDown={() => select(row)} wrapMode="none" fg={row.key === selected?.key ? theme.primary : theme.foreground}>
           {fit(`${row.key === selected?.key ? '›' : ' '} ${source[row.kind]} · ${row.status} · ${row.title}`)}

@@ -200,6 +200,9 @@ export type PromptAiSdkStreamFn = (
     onModelContextResolved?: (contextWindowTokens: number | undefined) => void
     /** Selected attempt capabilities, with no credentials, for the runtime or supervised child. */
     onModelRouteResolved?: (route: {
+      /** Effective model and provider IDs only; no endpoint or credential data. */
+      model?: string
+      providerId?: string
       contextWindowTokens?: number
       maxOutputTokens?: number
       supportsTools?: boolean

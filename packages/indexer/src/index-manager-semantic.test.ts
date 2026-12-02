@@ -399,4 +399,110 @@ describe('IndexManager semantic integration', () => {
     const hits = await mgr.searchSemantic('user login auth token', 5)
     expect(hits.length).toBeGreaterThan(0)
   })
+
+  describe('vector/metadata generation coherence', () => {
+    const QUERY = 'auth login token charge invoice payment'
+    const setup = async () => {
+      const root = makeProject()
+      writeFileSync(
+        join(root, 'src', 'keep.ts'),
+        'export function keepInvoice() { return "invoice" }\n',
+      )
+      let mode: 'ok' | 'fail' | 'hold' = 'ok'
+      let release: () => void = () => {}
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const embed: EmbedFn = async (texts) => {
+        // Only document (file) batches are outaged/held; query embeddings
+        // keep working so the served generation can be probed.
+        const isQuery = texts.every((text) => text === QUERY)
+        if (!isQuery && mode === 'fail') throw new Error('embedding outage')
+        if (!isQuery && mode === 'hold') await held
+        return fakeEmbed(texts)
+      }
+      const mgr = IndexManager.getInstance(
+        root,
+        { semantic: { enabled: true } },
+        embed,
+      )
+      await mgr.waitUntilReady(10_000)
+      expect(mgr.isSemanticReady()).toBe(true)
+      const mutate = () => {
+        // Change one embedded file, delete another, add a third.
+        writeFileSync(
+          join(root, 'src', 'auth.ts'),
+          'export function loginUser() { return "rewritten auth login token" }\n',
+        )
+        rmSync(join(root, 'src', 'payment.ts'))
+        writeFileSync(
+          join(root, 'src', 'new.ts'),
+          'export function brandNew() { return "payment" }\n',
+        )
+      }
+      return {
+        root,
+        mgr,
+        mutate,
+        setMode: (next: typeof mode) => {
+          mode = next
+        },
+        release,
+      }
+    }
+    const expectCoherent = async (mgr: IndexManager) => {
+      const snapshot = mgr.getSnapshot()!
+      const hits = await mgr.searchSemantic(QUERY, 10)
+      const blended = await mgr.queryBlended(QUERY, { limit: 10 })
+      for (const path of [
+        ...hits.map((hit) => hit.path),
+        ...blended.results.map((result) => result.path),
+      ]) {
+        expect(snapshot.files[path]).toBeDefined()
+      }
+      // Deleted and changed-but-not-re-embedded sources never serve a vector.
+      const paths = hits.map((hit) => hit.path)
+      expect(paths).not.toContain('src/payment.ts')
+      expect(paths).not.toContain('src/auth.ts')
+      // The unchanged valid vector stays queryable.
+      expect(paths).toContain('src/keep.ts')
+      for (const result of blended.results) {
+        expect(result.indexedHash).toBe(snapshot.files[result.path]!.hash)
+      }
+    }
+
+    test('a failed replacement batch never serves deleted or stale-text vectors', async () => {
+      const { mgr, mutate, setMode } = await setup()
+      mutate()
+      setMode('fail')
+      mgr.markStale()
+      await mgr.waitUntilReady(10_000)
+      expect(mgr.getStatus().lastBuildError?.stage).toBe('semantic')
+      await expectCoherent(mgr)
+      // The lexical fallback is truthful about the missing vectors.
+      expect(mgr.getStatus().semanticSkippedFiles).toBeGreaterThan(0)
+    })
+
+    test('a held replacement batch never serves a mismatched vector generation', async () => {
+      const { mgr, mutate, setMode, release } = await setup()
+      mutate()
+      setMode('hold')
+      mgr.markStale()
+      const settled = mgr.waitUntilReady(15_000)
+      const deadline = Date.now() + 10_000
+      while (
+        mgr.getSnapshot()?.files['src/payment.ts'] !== undefined &&
+        Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(mgr.getSnapshot()!.files['src/payment.ts']).toBeUndefined()
+      await expectCoherent(mgr)
+      setMode('ok')
+      release()
+      await settled
+      const final = await mgr.searchSemantic(QUERY, 10)
+      expect(final.map((hit) => hit.path)).toContain('src/new.ts')
+    })
+  })
 })

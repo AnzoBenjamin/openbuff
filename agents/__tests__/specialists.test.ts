@@ -70,6 +70,16 @@ describe('specialist agents', () => {
     )
   })
 
+  test('routed reviewer templates provide evidence rules and no terminal authority', () => {
+    for (const agent of specialists.filter((candidate) => candidate.outputSchema?.required?.includes('verdict'))) {
+      expect(agent.toolNames).not.toContain('run_terminal_command')
+      expect(agent.inheritParentSystemPrompt).toBe(false)
+      expect(agent.instructionsPrompt).toContain('assertion that would fail')
+    }
+    expect(architect.instructionsPrompt).toContain('Worked advisory example')
+    expect(architect.instructionsPrompt).not.toContain('"verdict": "LOOKS_GOOD"')
+  })
+
   test('remain read-only even when diagnostic terminal access is enabled', () => {
     for (const agent of specialists) {
       expect(agent.toolNames).not.toContain('write_file')

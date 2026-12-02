@@ -7,12 +7,19 @@
 //! Exit-code contract (fail-loud, never silently no-op):
 //! - `version`       -> 0, one version line on stdout.
 //! - `exec`          -> the one-shot monitor's result and exit code.
+//! - `daemon`        -> the repository authority server when given `--root`/`--state-dir`;
+//!                      with no arguments, 2 and one structured `arguments-required` line.
 //! - remaining role  -> 2, one structured `not_implemented` JSON line on stdout.
 //! - unknown/missing -> 1, usage line on stderr.
 //!
 //! The exec role runs a dedicated fd3/fd4 one-shot monitor. It retains its
 //! target scope through entry, termination and reap; target streams stay raw.
 
+/// The repository authority needs a private Unix socket, POSIX mode bits and
+/// device/inode identity, so it exists only on Unix targets. Other targets get
+/// a structured `unsupported-platform` refusal from the `daemon` role.
+#[cfg(unix)]
+pub mod authority;
 pub mod exec;
 
 /// The sidecar roles a single `openbuff-native` artifact can multiplex into
@@ -50,6 +57,8 @@ pub enum RoleOutcome {
     /// The role is recognized but not implemented yet (P5-T1+). Carries the
     /// pre-rendered JSON line for stdout.
     NotImplemented { line: String },
+    /// The role is implemented but was started without what it needs.
+    Refused { line: String },
 }
 
 /// Parse an argv role spelling into a [`Role`]. `None` = unknown/missing.
@@ -66,12 +75,17 @@ pub fn parse_role(arg: &str) -> Option<Role> {
 
 /// Dispatch a known role.
 ///
-/// `Role::Exec` delegates to [`exec::run`], which never returns. The remaining four roles are still explicit
+/// `Role::Exec` delegates to [`exec::run`], which never returns. `Role::Daemon`
+/// is served by [`authority::server::run`] (the binary routes it before this
+/// call when arguments are present). The remaining roles are still explicit
 /// `not_implemented` outcomes (exit code 2) until their slices land.
 pub fn handle_role(role: Role) -> RoleOutcome {
     match role {
         Role::Exec => exec::run(),
-        Role::Daemon | Role::Infer | Role::PluginHost | Role::A11y => RoleOutcome::NotImplemented {
+        Role::Daemon => RoleOutcome::Refused {
+            line: "{\"ok\":false,\"role\":\"daemon\",\"error\":\"arguments-required\"}".to_string(),
+        },
+        Role::Infer | Role::PluginHost | Role::A11y => RoleOutcome::NotImplemented {
             line: not_implemented_line(role.name()),
         },
     }
@@ -151,10 +165,9 @@ mod tests {
 
     #[test]
     fn remaining_role_outcomes_are_structured_not_implemented() {
-        // `Role::Exec` is deliberately excluded: it is now implemented and
-        // `handle_role(Role::Exec)` diverges into `exec::run` (it never yields a
-        // `RoleOutcome`). The four roles below are still unimplemented stubs.
-        for role in [Role::Daemon, Role::Infer, Role::PluginHost, Role::A11y] {
+        // `Role::Exec` diverges into `exec::run`; `Role::Daemon` refuses without
+        // arguments (tested below). These three are still unimplemented stubs.
+        for role in [Role::Infer, Role::PluginHost, Role::A11y] {
             match handle_role(role) {
                 RoleOutcome::NotImplemented { line } => {
                     assert_eq!(
@@ -165,7 +178,18 @@ mod tests {
                         )
                     );
                 }
+                other => panic!("expected not_implemented, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn daemon_without_arguments_is_a_structured_refusal() {
+        match handle_role(Role::Daemon) {
+            RoleOutcome::Refused { line } => {
+                assert_eq!(line, "{\"ok\":false,\"role\":\"daemon\",\"error\":\"arguments-required\"}");
+            }
+            other => panic!("expected refusal, got {other:?}"),
         }
     }
 

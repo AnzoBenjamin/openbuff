@@ -151,6 +151,7 @@ function loadInlineReviewCreditHelpers(): {
     `const GATE_FILE_MISSING_CONTENT_MARKER = 'missing';\n` +
     `const GATE_MARKER_CACHE_MAX = 250;\n` +
     `const GATE_MARKER_CACHE_GRACE_MS = 3000;\n` +
+    `const gateProjectRoot = process.cwd();\nconst gateWorkspace = undefined;\n` +
     `const gateMarkerCache = new Map();\n`
   const epilogue = `\nreturn {\n  recordWaveCompletionsForFiles,\n  findDriftedPriorWaveFiles,\n  invalidateWaveCompletionsForSpecialistBlockers,\n  seedWaveLedgers: (completions, markers) => { activeWorkState.waveCompletions = completions; activeWorkState.specialistWaveCreditMarkers = markers; },\n  isCreditEligibleSpecialistResult,\n  boundNoVerdictDiagnosticCodes,\n  boundWaveCompletions,\n  getWaveCompletions: () => activeWorkState.waveCompletions,\n  getWaveCreditMarkers: () => activeWorkState.specialistWaveCreditMarkers,\n  resetWaveCompletions: () => { activeWorkState.waveCompletions = undefined; activeWorkState.specialistWaveCreditMarkers = undefined; },\n};\n`
 
@@ -316,7 +317,7 @@ describe('base2 wave credit accumulation across specialists', () => {
     // the actual spawned set, or a missing result can be mistaken for a
     // no-verdict review and credited with reduced assurance.
     expect(base2Source).toContain(
-      'const retrySpecialists = spawnableSpecialists.filter(\n                (agentType) => {',
+      'return spawnableSpecialists.filter((agentType) => {',
     )
     expect(base2Source).toContain(
       'if (!specialistTerminalFailure) {\n                for (const agentType of spawnableSpecialists) {',

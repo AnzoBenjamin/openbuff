@@ -1,497 +1,112 @@
-/**
- * E2E test script for the librarian agent.
- *
- * Runs the agent on repo-analysis tasks one at a time, writing full event traces
- * to files for analysis. Each task produces a trace file in debug/librarian-traces/.
- *
- * Usage:
- *   OPENBUFF_RUN_LIBRARIAN_AGENT_TEST=1 bun agents/librarian/librarian.test.ts [taskIndex]
- *
- * If taskIndex is provided, runs only that task (0-based). Otherwise runs all tasks.
- * The env guard prevents `bun test` from running this expensive E2E script.
- */
-
 import { describe, expect, test } from 'bun:test'
-
-import * as fs from 'fs'
-import * as path from 'path'
-
-import { OpenbuffClient, loadLocalAgents } from '@openbuff/sdk'
 
 import librarian from './librarian'
 
-import type { AgentDefinition } from '@openbuff/sdk'
+import type { AgentStepContext } from '../types/agent-definition'
 
-const TRACE_DIR = path.join(process.cwd(), 'debug', 'librarian-traces')
+const repoUrl = 'https://github.com/ExpressJS/Express.git/'
+const cloneDir = '/tmp/openbuff-librarian-A1b2c3/checkout'
+const checkout = {
+  schemaVersion: 1,
+  custodyId: 'fixture-id',
+  agentId: 'librarian-fixture',
+  requestedRepoUrl: repoUrl,
+  repoUrl: 'https://github.com/expressjs/express',
+  cloneDir,
+}
 
-describe('librarian handleSteps guaranteed output', () => {
-  const makeLogger = () => ({ info: () => {}, error: () => {} }) as any
+type Resume = NonNullable<Parameters<ReturnType<NonNullable<typeof librarian.handleSteps>>['next']>[0]>
+const logger = { debug() {}, info() {}, warn() {}, error() {} }
 
-  /** Drive the generator through the clone -> STEP_ALL prefix. */
-  const start = (repoUrl = 'https://github.com/expressjs/express') => {
-    const generator = librarian.handleSteps!({
-      prompt: 'What is the entry point?',
-      params: { repoUrl },
-      logger: makeLogger(),
-    } as any)
-    const cloneCall = generator.next({ toolResult: [] } as any).value as any
-    expect(cloneCall).toMatchObject({ toolName: 'run_terminal_command' })
-    // Must pass the clone result to reach the instruction add_message.
-    const resumed = generator
-      .next({ toolResult: [{ type: 'json', value: { exitCode: 0 } }] } as any)
-      .value as any
-    expect(resumed).toMatchObject({ toolName: 'add_message' })
-    return generator
-  }
+function start(config: Record<string, unknown> = {}) {
+  return librarian.handleSteps!({
+    config,
+    logger,
+    agentState: { agentId: checkout.agentId } as AgentStepContext['agentState'],
+    params: { repoUrl, retainClone: true, librarianCheckout: checkout },
+    prompt: 'What is the entry point?',
+  })
+}
 
-  test('emits a set_output fallback when STEP_ALL ends without output', () => {
-    const generator = start()
+function resumed(output?: unknown, text?: string): Resume {
+  return {
+    stepsComplete: true,
+    agentState: {
+      output,
+      messageHistory: text ? [{ role: 'assistant', content: [{ type: 'text', text }] }] : [],
+    },
+  } as Resume
+}
 
-    // The instruction add_message is still suspended; resolving it yields STEP_ALL.
-    expect(generator.next({ toolResult: [] } as any).value).toBe('STEP_ALL')
-
-    // Guided retry: STEP_ALL ends with no output at all -> add_message first.
-    const guided = generator.next({ stepsComplete: true, agentState: {}, toolResult: [] } as any) as any
-    expect(guided.value).toMatchObject({ toolName: 'add_message' })
-    expect(guided.value.input.content).toContain('never succeeded')
-
-    // One STEP retry: the guided path must not loop indefinitely.
-    expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
-
-    const harvest = generator.next({
-      stepsComplete: true,
-      agentState: {
-        output: undefined,
-        messageHistory: [
-          {
-            role: 'assistant',
-            content: [
-              { type: 'text', text: 'The entry point is index.js.' },
-            ],
-          },
-        ],
-      },
-      toolResult: [],
-    } as any) as any
-
-    expect(harvest.value).toEqual({
+describe('librarian handleSteps', () => {
+  test('no host receipt means no exploration; caller parameters cannot supply one', () => {
+    expect(start().next().value).toMatchObject({
       toolName: 'set_output',
-      input: {
-        status: 'answered',
-        answer: 'The entry point is index.js.',
-        relevantFiles: [],
-        cloneDir: expect.any(String),
-        cloneRetained: false,
-        agentHarvestedFallback: true,
-      },
+      input: { status: 'failed', error: expect.stringContaining('host') },
+    })
+    expect(librarian.terminalPermissionProfile).toBe('read-only')
+    expect(librarian.programmaticToolNames ?? []).not.toContain('run_terminal_command')
+  })
+
+  test.each([
+    { ...checkout, schemaVersion: 2 },
+    { ...checkout, agentId: 'different-actor' },
+    { ...checkout, requestedRepoUrl: 'https://github.com/acme/repo' },
+    { ...checkout, cloneDir: '/tmp/someone-elses-checkout' },
+  ])('refuses unknown or mismatching handoffs (%p)', (librarianCheckout) => {
+    expect(start({ librarianCheckout }).next().value).toMatchObject({
+      toolName: 'set_output', input: { status: 'failed' },
+    })
+  })
+
+  test('PLAN refuses even with an otherwise positive handoff', () => {
+    expect(start({ planOnly: true, librarianCheckout: checkout }).next().value).toMatchObject({
+      toolName: 'set_output',
+      input: { status: 'failed', error: expect.stringContaining('researcher-web') },
+    })
+  })
+
+  test('with a matching host handoff the model explores and supplies answer fields only', () => {
+    const generator = start({ librarianCheckout: checkout })
+    expect(generator.next().value).toMatchObject({
+      toolName: 'add_message', input: { content: expect.stringContaining(cloneDir) },
+    })
+    expect(generator.next().value).toBe('STEP_ALL')
+    expect(generator.next(resumed({ status: 'answered', answer: 'index.js', relevantFiles: [] })).done).toBe(true)
+    expect(librarian.outputSchema?.properties).not.toHaveProperty('cloneRetained')
+  })
+
+  test('guides one retry, then harvests an answer without claiming custody', () => {
+    const generator = start({ librarianCheckout: checkout })
+    generator.next()
+    expect(generator.next().value).toBe('STEP_ALL')
+    expect(generator.next(resumed({ answer: 'missing status' })).value).toMatchObject({
+      toolName: 'add_message', input: { content: expect.stringContaining('relevantFiles') },
+    })
+    expect(generator.next().value).toBe('STEP')
+    expect(generator.next(resumed(undefined, 'The entry point is index.js.')).value).toEqual({
+      toolName: 'set_output',
+      input: { status: 'answered', answer: 'The entry point is index.js.', relevantFiles: [], agentHarvestedFallback: true },
       includeToolCall: false,
     })
-    expect(generator.next({ toolResult: [] } as any).done).toBe(true)
+    expect(generator.next().done).toBe(true)
   })
 
-  test('does not harvest when a valid set_output already ran', () => {
-    const generator = start()
-    generator.next({ toolResult: [] } as any)
-
-    const result = generator.next({
-      stepsComplete: true,
-      agentState: {
-        output: {
-          status: 'answered',
-          answer: 'Explicit answer.',
-          relevantFiles: ['/tmp/librarian-x/index.js'],
-          cloneDir: '/tmp/librarian-x',
-          cloneRetained: false,
-        },
-        messageHistory: [
-          {
-            role: 'assistant',
-            content: [{ type: 'text', text: 'Stale prose.' }],
-          },
-        ],
-      },
-      toolResult: [],
-    } as any)
-
-    expect(result.done).toBe(true)
-    expect((result.value as any)?.toolName).toBeUndefined()
-  })
-
-  test('gives one guided retry on schema failure, then harvests', () => {
-    const generator = start()
-    generator.next({ toolResult: [] } as any)
-
-    // Output exists but carries no status: an unusable set_output result.
-    const guided = generator.next({
-      stepsComplete: true,
-      agentState: {
-        output: { answer: 'Answer only, missing required fields' },
-        lastSetOutputError: 'Missing required fields: status, relevantFiles',
-        messageHistory: [
-          {
-            role: 'assistant',
-            content: [{ type: 'text', text: 'Recovered answer text.' }],
-          },
-        ],
-      },
-      toolResult: [],
-    } as any) as any
-
-    expect(guided.value).toMatchObject({ toolName: 'add_message' })
-    expect(guided.value.input.content).toContain('status')
-    expect(guided.value.input.content).toContain('relevantFiles')
-
-    // One STEP retry: the guided path must not loop indefinitely.
-    expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
-
-    const harvest = generator.next({
-      stepsComplete: true,
-      agentState: {
-        output: undefined,
-        messageHistory: [
-          {
-            role: 'assistant',
-            content: [{ type: 'text', text: 'Recovered answer text.' }],
-          },
-        ],
-      },
-      toolResult: [],
-    } as any) as any
-
-    expect(harvest.value).toEqual({
-      toolName: 'set_output',
-      input: {
-        status: 'answered',
-        answer: 'Recovered answer text.',
-        relevantFiles: [],
-        cloneDir: expect.any(String),
-        cloneRetained: false,
-        agentHarvestedFallback: true,
-      },
-      includeToolCall: false,
+  test('an empty answer after the retry fails explicitly', () => {
+    const generator = start({ librarianCheckout: checkout })
+    generator.next()
+    generator.next()
+    generator.next(resumed())
+    expect(generator.next().value).toBe('STEP')
+    expect(generator.next(resumed()).value).toMatchObject({
+      toolName: 'set_output', input: { status: 'failed', answer: '' },
     })
-    expect(generator.next({ toolResult: [] } as any).done).toBe(true)
-  })
-
-  test('no guided retry after failed harvest: at most one attempt', () => {
-    const generator = start()
-    generator.next({ toolResult: [] } as any)
-
-    const guided = generator.next({
-      stepsComplete: true,
-      agentState: { messageHistory: [] },
-      toolResult: [],
-    } as any) as any
-    expect(guided.value).toMatchObject({ toolName: 'add_message' })
-    expect(generator.next({ toolResult: [] } as any).value).toBe('STEP')
-
-    // Second attempt also empty -> terminal set_output with status failed.
-    const harvest = generator.next({
-      stepsComplete: true,
-      agentState: { output: undefined, messageHistory: [] },
-      toolResult: [],
-    } as any) as any
-    expect(harvest.value).toMatchObject({
-      toolName: 'set_output',
-      input: { status: 'failed', answer: '', agentHarvestedFallback: true },
-    })
-    // Terminal: nothing more is yielded.
-    expect(generator.next({ toolResult: [] } as any).done).toBe(true)
-  })
-
-  test('fields unchanged behavior for missing or bad repoUrl', () => {
-    const badGenerator = librarian.handleSteps!({
-      prompt: 'Q',
-      params: { repoUrl: 'https://evil.com/repo' },
-      logger: makeLogger(),
-    } as any)
-    const badYield = badGenerator.next() as any
-    expect(badYield.value.toolName).toBe('set_output')
-    expect(badYield.value.input.status).toBe('failed')
-    expect(badGenerator.next().done).toBe(true)
-
-    const missingGenerator = librarian.handleSteps!({
-      prompt: 'Q',
-      params: {},
-      logger: makeLogger(),
-    } as any)
-    const missingYield = missingGenerator.next() as any
-    expect(missingYield.value.toolName).toBe('set_output')
-    expect(missingYield.value.input.status).toBe('failed')
-    expect(missingGenerator.next().done).toBe(true)
+    expect(generator.next().done).toBe(true)
   })
 })
 
-interface TaskDefinition {
-  name: string
-  prompt: string
-  repoUrl: string
-}
-
-const TASKS: TaskDefinition[] = [
-  {
-    name: 'express-overview',
-    prompt:
-      'What is the main entry point of this project? What are its key dependencies and what does it do?',
-    repoUrl: 'https://github.com/expressjs/express',
-  },
-  {
-    name: 'zod-api-surface',
-    prompt:
-      'What are the main public API exports of this library? List the key functions and types a user would import.',
-    repoUrl: 'https://github.com/colinhacks/zod',
-  },
-]
-
-interface TraceEvent {
-  timestamp: string
-  type: string
-  data: Record<string, unknown>
-}
-
-interface LibrarianOutput {
-  answer: string
-  relevantFiles: string[]
-  cloneDir: string
-}
-
-async function runTask(
-  client: OpenbuffClient,
-  task: TaskDefinition,
-  agentDefinitions: AgentDefinition[],
-  taskIndex: number,
-): Promise<{
-  success: boolean
-  traceFile: string
-  output: unknown
-  validationErrors: string[]
-}> {
-  const events: TraceEvent[] = []
-  const validationErrors: string[] = []
-  const startTime = Date.now()
-
-  console.log(`\n${'='.repeat(60)}`)
-  console.log(`Task ${taskIndex}: ${task.name}`)
-  console.log(`Repo: ${task.repoUrl}`)
-  console.log(`Prompt: ${task.prompt}`)
-  console.log(`${'='.repeat(60)}\n`)
-
-  const runState = await client.run({
-    agent: 'librarian',
-    prompt: task.prompt,
-    params: { repoUrl: task.repoUrl },
-    agentDefinitions,
-    maxAgentSteps: 40,
-    handleEvent: (event) => {
-      events.push({
-        timestamp: new Date().toISOString(),
-        type: event.type,
-        data: event as Record<string, unknown>,
-      })
-
-      if (event.type === 'text') {
-        process.stdout.write(event.text ?? '')
-      } else if (event.type === 'tool_call') {
-        console.log(`\n[Tool Call] ${event.toolName}`)
-      } else if (event.type === 'tool_result') {
-        const preview = JSON.stringify(event.output)?.slice(0, 200)
-        console.log(`[Tool Result] ${preview}...`)
-      } else if (event.type === 'error') {
-        console.error(`[Error] ${event.message}`)
-      } else if (event.type === 'subagent_start') {
-        console.log(`[Subagent Start] ${event.agentType}`)
-      } else if (event.type === 'subagent_finish') {
-        console.log(`[Subagent Finish] ${event.agentType}`)
-      }
-    },
-  })
-
-  const duration = ((Date.now() - startTime) / 1000).toFixed(1)
-  const output = runState.output
-
-  // Validate structured output
-  if (output?.type === 'structuredOutput' && output.value !== null) {
-    const data = output.value as Record<string, unknown>
-
-    if (typeof data.answer !== 'string' || !data.answer) {
-      validationErrors.push('Missing or empty "answer" field in output')
-    }
-
-    if (!Array.isArray(data.relevantFiles)) {
-      validationErrors.push('Missing "relevantFiles" array in output')
-    } else {
-      if (data.relevantFiles.length === 0) {
-        validationErrors.push('"relevantFiles" array is empty')
-      }
-      for (const f of data.relevantFiles) {
-        if (typeof f !== 'string') {
-          validationErrors.push(
-            `relevantFiles contains non-string: ${JSON.stringify(f)}`,
-          )
-        }
-      }
-    }
-
-    if (typeof data.cloneDir !== 'string' || !data.cloneDir) {
-      validationErrors.push('Missing or empty "cloneDir" field in output')
-    }
-
-    // Verify cloneDir exists and files are readable
-    if (typeof data.cloneDir === 'string' && data.cloneDir) {
-      if (!fs.existsSync(data.cloneDir)) {
-        validationErrors.push(`cloneDir does not exist: ${data.cloneDir}`)
-      } else if (Array.isArray(data.relevantFiles)) {
-        for (const filePath of data.relevantFiles as string[]) {
-          if (!fs.existsSync(filePath)) {
-            validationErrors.push(`relevantFile not found: ${filePath}`)
-          }
-        }
-      }
-    }
-  } else if (output?.type === 'structuredOutput' && output.value === null) {
-    // The SDK returns `{ type: 'structuredOutput', value: null }` when a
-    // structured-output agent finishes without ever calling `set_output`.
-    // The earlier generic message here ("Expected structuredOutput, got:
-    // structuredOutput") was self-contradictory and hid the real failure mode;
-    // surface it explicitly so the trace is immediately diagnosable.
-    validationErrors.push(
-      'Agent produced no structured output: set_output was never called (output envelope had type=structuredOutput but value=null). ' +
-        'This usually means the model ended its turn before emitting a structured result — check the trace for the final assistant turn.',
-    )
-  } else if (output?.type === 'error') {
-    validationErrors.push(`Agent returned error: ${output.message}`)
-  } else {
-    validationErrors.push(
-      `Expected structuredOutput, got: ${output?.type ?? 'null'}`,
-    )
-  }
-
-  const trace = {
-    task: {
-      name: task.name,
-      prompt: task.prompt,
-      repoUrl: task.repoUrl,
-    },
-    duration: `${duration}s`,
-    output,
-    validationErrors,
-    eventCount: events.length,
-    events,
-  }
-
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const traceFile = path.join(TRACE_DIR, `${timestamp}_${task.name}.json`)
-  fs.writeFileSync(traceFile, JSON.stringify(trace, null, 2))
-
-  const success = validationErrors.length === 0
-
-  console.log(`\n${'─'.repeat(60)}`)
-  console.log(`Result: ${success ? '✅ SUCCESS' : '❌ FAILURE'}`)
-  console.log(`Duration: ${duration}s`)
-  console.log(`Events: ${events.length}`)
-  console.log(`Trace: ${traceFile}`)
-
-  if (validationErrors.length > 0) {
-    console.log(`Validation Errors:`)
-    for (const err of validationErrors) {
-      console.log(`  ❌ ${err}`)
-    }
-  }
-
-  if (output?.type === 'structuredOutput' && output.value !== null) {
-    const data = output.value as LibrarianOutput
-    console.log(`Answer length: ${data.answer?.length ?? 0} chars`)
-    console.log(`Relevant files: ${data.relevantFiles?.length ?? 0}`)
-    console.log(`Clone dir: ${data.cloneDir}`)
-  }
-  console.log(`${'─'.repeat(60)}`)
-
-  // Clean up the cloned repo after validation
-  if (output?.type === 'structuredOutput' && output.value !== null) {
-    const data = output.value as LibrarianOutput
-    if (data.cloneDir && fs.existsSync(data.cloneDir)) {
-      console.log(`Cleaning up ${data.cloneDir}...`)
-      fs.rmSync(data.cloneDir, { recursive: true, force: true })
-    }
-  }
-
-  return { success, traceFile, output, validationErrors }
-}
-
-async function main() {
-  fs.mkdirSync(TRACE_DIR, { recursive: true })
-
-  const taskIndexArg = process.argv[2]
-  const tasksToRun =
-    taskIndexArg !== undefined
-      ? [
-          {
-            task: TASKS[parseInt(taskIndexArg, 10)],
-            index: parseInt(taskIndexArg, 10),
-          },
-        ]
-      : TASKS.map((task, index) => ({ task, index }))
-
-  if (tasksToRun.some((t) => !t.task)) {
-    console.error(
-      `Invalid task index: ${taskIndexArg}. Available: 0-${TASKS.length - 1}`,
-    )
-    process.exit(1)
-  }
-
-  const agents = await loadLocalAgents({
-    agentsPath: path.join(process.cwd(), 'agents'),
-    verbose: true,
-  })
-  const agentDefinitions = Object.values(agents) as AgentDefinition[]
-
-  const librarianAgent = agentDefinitions.find((a) => a.id === 'librarian')
-  if (!librarianAgent) {
-    console.error('librarian agent not found in agents/ directory')
-    process.exit(1)
-  }
-  console.log(`Loaded librarian agent (model: ${librarianAgent.model})`)
-
-  const client = new OpenbuffClient({
-    cwd: process.cwd(),
-  })
-
-  const results: Array<{
-    name: string
-    success: boolean
-    traceFile: string
-    validationErrors: string[]
-  }> = []
-
-  for (const { task, index } of tasksToRun) {
-    const result = await runTask(client, task, agentDefinitions, index)
-    results.push({
-      name: task.name,
-      success: result.success,
-      traceFile: result.traceFile,
-      validationErrors: result.validationErrors,
-    })
-  }
-
-  console.log(`\n${'='.repeat(60)}`)
-  console.log('SUMMARY')
-  console.log(`${'='.repeat(60)}`)
-  for (const r of results) {
-    console.log(`  ${r.success ? '✅' : '❌'} ${r.name} → ${r.traceFile}`)
-    if (r.validationErrors.length > 0) {
-      for (const err of r.validationErrors) {
-        console.log(`     ❌ ${err}`)
-      }
-    }
-  }
-  const passed = results.filter((r) => r.success).length
-  console.log(`\n${passed}/${results.length} tasks passed`)
-
-  if (passed < results.length) {
-    process.exit(1)
-  }
-}
-
+// Retain the old entry guard for consumers of this test module; the public
+// clone smoke is intentionally replaced by the runtime's offline fixtures.
 export function shouldRunLibrarianAgentTest(
   env: NodeJS.ProcessEnv = process.env,
   isMain = import.meta.main,
@@ -500,8 +115,6 @@ export function shouldRunLibrarianAgentTest(
 }
 
 if (shouldRunLibrarianAgentTest()) {
-  main().catch((err) => {
-    console.error('Fatal error:', err)
-    process.exit(1)
-  })
+  console.error('Use bun test agents/librarian/librarian.test.ts packages/agent-runtime/src/__tests__/librarian-cleanup.test.ts (offline).')
+  process.exitCode = 1
 }

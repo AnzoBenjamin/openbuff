@@ -1,25 +1,22 @@
 /**
  * E2E Test: Context Pruning Threshold Verification
  *
- * This test verifies that context pruning triggers at the correct token count
- * threshold and not prematurely. It uses setupE2eMocks() for deterministic
- * token counting and a multi-turn conversation to accumulate context naturally.
+ * This test covers threshold and transcript behavior. It uses setupE2eMocks()
+ * for canned inference and seeds a synthetic multi-turn transcript. It does
+ * not prove that a retained read is still edit authority; that is covered by
+ * sdk/src/__tests__/compaction-edit-authority.test.ts with real SDK tools.
  *
- * Background: A previous bug caused the token counting API to either fail
- * (falling back to a local overcounting formula) or apply a 30% buffer
- * for non-Anthropic models, causing pruning to trigger at ~140k instead
- * of the 200k limit. This test ensures:
+ * Earlier estimation regressions triggered pruning too early. These controls
+ * exercise the runtime's context budget, not a provider token-counting API.
  *
- * 1. Pruning does NOT trigger when token count is well below the limit
- * 2. Pruning DOES trigger when token count exceeds the limit
- * 3. The token count reported by the API is accurate (no 30% buffer for Anthropic models)
- * 4. After pruning, tool-call/tool-result pairs remain intact
+ * 1. Below-limit runs do not prune prematurely.
+ * 2. Above-limit runs record a committed semantic compaction.
+ * 3. The same near-limit history stays below the smaller cap.
+ * 4. Retained tool-call/tool-result pairs and discovery provenance stay intact.
  *
- * Detection strategy: We detect pruning by checking for significant message
- * count reduction and token count reduction. The context-pruner may produce
- * a <conversation_summary> message, OR the fallback trimMessagesToFitTokenLimit
- * may produce a compacted-context pointer. Both count as successful pruning for
- * our purposes.
+ * The above-limit case requires a committed semantic rewrite and checks the
+ * retained discovery facts; mechanical trimming or a start event alone is
+ * not sufficient.
  */
 
 import {
@@ -46,12 +43,6 @@ import contextPruner from '../context-pruner'
 // ends; restore the spies so later files re-apply them cleanly (cross-file
 // bleed fix matching the sdk/e2e teardown wiring).
 afterAll(() => teardownE2eMocks())
-
-type SpawnAgentInlineToolInput = {
-  agent_type: string
-  params?: Record<string, unknown>
-  prompt?: string
-}
 
 // Typed wrapper preserves schema-drift detection via `satisfies` — avoids `as unknown` erasure (RF-3 companion).
 const prunerAgent = contextPruner satisfies AgentDefinition
@@ -95,12 +86,9 @@ const createToolResultMessage = (
 })
 
 /**
- * Test agent that auto-spawns context-pruner inline before each step,
- * exactly mirroring how base2 works in production.
- *
- * The handleSteps function uses ({ params }) to receive maxContextLength
- * from client.run({ params: { maxContextLength: ... } }), which flows through
- * as spawnParams → toolCallParams → generator params, matching base2 exactly.
+ * Test agent that requests context-pruner before each step, mirroring Base2.
+ * The parent runtime reads maxContextLength from client.run({ params }) and
+ * decides whether to authorize the pass. The inline call does not set limits.
  */
 const testAgent: AgentDefinition = {
   id: 'context-pruning-threshold-test-agent',
@@ -109,15 +97,13 @@ const testAgent: AgentDefinition = {
   includeMessageHistory: true,
   toolNames: ['spawn_agent_inline'],
   spawnableAgents: ['context-pruner'],
+  programmaticConfig: { base2TurnContext: true },
   instructionsPrompt: `You are a test agent for verifying context pruning behavior. When the user asks you to do something, do it briefly and concisely. Just say "OK" or "DONE" as requested.`,
-  handleSteps: function* ({ params }: any) {
+  handleSteps: function* () {
     while (true) {
       yield {
         toolName: 'spawn_agent_inline',
-        input: {
-          agent_type: 'context-pruner',
-          params: (params as Record<string, unknown> | undefined) ?? {},
-        } satisfies SpawnAgentInlineToolInput,
+        input: { agent_type: 'context-pruner' },
         includeToolCall: false,
       } as any
 
@@ -152,7 +138,10 @@ const TOKENS_PER_ROUND = Math.ceil(
   (2 * LARGE_CONTENT_SIZE) / CHARS_PER_TOKEN + TOOL_PAIR_TOKENS,
 )
 
-function buildMessageHistory(targetApproxTokens: number): Message[] {
+function buildMessageHistory(
+  targetApproxTokens: number,
+  toolResultChars = LARGE_CONTENT_SIZE / 2,
+): Message[] {
   const messages: Message[] = []
   const roundsNeeded = Math.max(
     1,
@@ -193,7 +182,7 @@ function buildMessageHistory(targetApproxTokens: number): Message[] {
       )
       messages.push(
         createToolResultMessage(callId, 'read_files', {
-          content: makeLargeContent('', LARGE_CONTENT_SIZE / 2),
+          content: makeLargeContent('', toolResultChars),
         }),
       )
     }
@@ -259,9 +248,8 @@ function collectText(messages: Message[]): string {
     .join('\n')
 }
 
-// Load-bearing pruning cases run unconditionally in default CI via deterministic e2e mocks.
-// RUN_CONTEXT_PRUNING_E2E was previously considered for isolated gating but is no longer
-// used; all pruning threshold cases run without env gating to ensure coverage.
+// These deterministic cases require no provider opt-in. The suite runs when
+// selected by the agents E2E schedule or focused invocation.
 
 describe('Context Pruning Threshold E2E', () => {
   beforeAll(() => {
@@ -293,14 +281,9 @@ describe('Context Pruning Threshold E2E', () => {
         handleEvent: () => {},
       })
 
-      // Should complete without error
-      if (run.output.type === 'error') {
-        console.error(
-          'Below-limit test error:',
-          JSON.stringify(run.output, null, 2),
-        )
-      }
-      expect(run.output.type).not.toEqual('error')
+      expect(run.runOutcome?.termination, JSON.stringify(run.output)).toBe(
+        'completed',
+      )
 
       // Check the final message history
       const finalMessages =
@@ -328,9 +311,9 @@ describe('Context Pruning Threshold E2E', () => {
   it(
     'should prune when token count exceeds the limit',
     async () => {
-      // Build message history targeting ~80k tokens of message content
-      // With maxContextLength=50k, this should exceed the pruning threshold
-      const messages = buildMessageHistory(80_000)
+      // History text alone exceeds 50k. Keep tool results too small for the
+      // preceding eviction pass to act, so the pruner sees the discovery body.
+      const messages = buildMessageHistory(80_000, 160)
       const requiredPath = 'packages/agent-runtime/src/run-agent-step.ts'
       const requiredConstraint =
         'CONSTRAINT_CONTEXT_RECALL: preserve semantic compaction before mechanical trimming.'
@@ -389,14 +372,9 @@ describe('Context Pruning Threshold E2E', () => {
         handleEvent: () => {},
       })
 
-      // Should complete without error
-      if (run.output.type === 'error') {
-        console.error(
-          'Above-limit test error:',
-          JSON.stringify(run.output, null, 2),
-        )
-      }
-      expect(run.output.type).not.toEqual('error')
+      expect(run.runOutcome?.termination, JSON.stringify(run.output)).toBe(
+        'completed',
+      )
 
       // Check the final message history
       const finalMessages =
@@ -406,9 +384,13 @@ describe('Context Pruning Threshold E2E', () => {
 
       // (quiet: removed console.log noise for CI diagnostics)
 
-      // Key assertion: pruning SHOULD have happened
-      // We accept any form of pruning: conversation_summary, trimMessages fallback, or significant reduction
+      // Require a committed semantic rewrite, not just mechanical trimming.
       expect(pruningResult.wasPruned).toBe(true)
+      expect(run.sessionState?.mainAgentState.compactionArchive).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ action: 'semantic_compaction' }),
+        ]),
+      )
 
       // After pruning, the message count should be significantly reduced
       expect(finalMessages.length).toBeLessThan(messages.length)
@@ -435,28 +417,11 @@ describe('Context Pruning Threshold E2E', () => {
   )
 
   it(
-    'should verify token counting accuracy: no premature 30% buffer for Anthropic models',
+    'keeps the same below-limit transcript unpruned under both caps',
     async () => {
-      // This test verifies that the token counting API returns accurate counts
-      // for Anthropic models without a 30% buffer or local fallback overcounting.
-      //
-      // Strategy: Run TWO agent calls with the same message history:
-      //   1. Calibration run with 200k limit (no pruning) → measure TRUE token count
-      //   2. Test run with 100k limit → check if pruning triggers
-      //
-      // If true tokens < 100k but pruning triggered in the 100k run, that proves
-      // the token counting API is over-reporting (30% buffer or fallback bug).
-      //
-      // We target ~95k estimated tokens of content, which should produce ~95-100k
-      // actual tokens — close to the 100k limit but safely under with accurate counting.
-      //
-      // Accurate counting:  ~90k < 100k → no pruning in either run ✓
-      // 30% buffer:         ~90k reported as ~117k → premature pruning in 100k run ✗
-      // Local fallback:     ~90k reported as ~135k+ → premature pruning in 100k run ✗
-
-      // Tightened to ~70k to keep true tokens deterministically <100k even with 1.4x variance.
-      // Previously 95k *1.4 = 133k could exceed the 100k limit due to token variance, causing
-      // the no-premature-prune assertion to be conditionally skipped and hiding the 30% buffer bug.
+      // Measure the same transcript first with a permissive 200k cap, then
+      // require that a 100k cap leaves it unpruned and below that budget.
+      // Keep the corpus below the smaller cap even with estimation variance.
       const TARGET_ESTIMATED_TOKENS = 70_000
       const messages = buildMessageHistory(TARGET_ESTIMATED_TOKENS)
 
@@ -465,7 +430,7 @@ describe('Context Pruning Threshold E2E', () => {
       })
 
       // =========================================================================
-      // Step 1: CALIBRATION RUN — measure true token count with 200k limit (no pruning)
+      // Step 1: CALIBRATION RUN — measure the runtime estimate without pruning
       // =========================================================================
       const sessionStateCal = await initialSessionState({})
       const runStateCal = withMessageHistory({
@@ -484,6 +449,9 @@ describe('Context Pruning Threshold E2E', () => {
         handleEvent: () => {},
       })
 
+      expect(calRun.runOutcome?.termination, JSON.stringify(calRun.output)).toBe(
+        'completed',
+      )
       const trueTokenCount =
         calRun.sessionState?.mainAgentState.contextTokenCount ?? 0
       const calMessages =
@@ -515,25 +483,17 @@ describe('Context Pruning Threshold E2E', () => {
         handleEvent: () => {},
       })
 
-      if (run.output.type === 'error') {
-        console.error(
-          'Accuracy test error:',
-          JSON.stringify(run.output, null, 2),
-        )
-      }
-      expect(run.output.type).not.toEqual('error')
-
+      expect(run.runOutcome?.termination, JSON.stringify(run.output)).toBe(
+        'completed',
+      )
       const reportedTokenCount =
         run.sessionState?.mainAgentState.contextTokenCount ?? 0
       const finalMessages =
         run.sessionState?.mainAgentState.messageHistory ?? []
       const pruningResult = detectPruning(finalMessages, messages.length)
 
-      // Ratio of true token count to estimated content tokens.
-      // Estimate is for message content only; actual includes system prompt + tool definitions.
-      // So ratio 1.0-1.4 is expected. A 30% buffer on the full count pushes ratio well above 1.4.
+      // Account for system prompts and tool definitions in the calibration.
       const ratio = trueTokenCount / TARGET_ESTIMATED_TOKENS
-      // Deterministic ratio bounds — fail fast if token counting is over-reporting (30% buffer or fallback)
       expect(ratio).toBeGreaterThan(0.8)
       expect(ratio).toBeLessThan(1.4)
 

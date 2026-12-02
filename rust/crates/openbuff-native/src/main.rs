@@ -5,9 +5,9 @@
 
 use std::process::ExitCode;
 
-use openbuff_native::{handle_role, parse_role, version_json, version_line, RoleOutcome};
+use openbuff_native::{handle_role, parse_role, version_json, version_line, Role, RoleOutcome};
 
-const USAGE: &str = "usage: openbuff-native <role>\n\nroles:\n  exec         job executor sandbox (P5-T1)\n  daemon       jobd supervisor (P5-T2)\n  infer        parse/inference tier (P9-T6)\n  plugin-host  plugin host (P5)\n  a11y         accessibility host (P5)\n  version      print sidecar protocol + crate version\n";
+const USAGE: &str = "usage: openbuff-native <role>\n\nroles:\n  exec         job executor sandbox (P5-T1)\n  daemon       repository authority (--root R --state-dir S [--socket P])\n  infer        parse/inference tier (P9-T6)\n  plugin-host  plugin host (P5)\n  a11y         accessibility host (P5)\n  version      print sidecar protocol + crate version\n";
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
@@ -24,8 +24,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(arg) => match parse_role(arg) {
+            #[cfg(unix)]
+            Some(Role::Daemon) if std::env::args().len() > 2 => {
+                let rest: Vec<String> = std::env::args().skip(2).collect();
+                ExitCode::from(openbuff_native::authority::server::run(&rest) as u8)
+            }
+            #[cfg(not(unix))]
+            Some(Role::Daemon) if std::env::args().len() > 2 => {
+                println!("{{\"ok\":false,\"role\":\"daemon\",\"error\":\"unsupported-platform\"}}");
+                ExitCode::from(2)
+            }
             Some(role) => match handle_role(role) {
-                RoleOutcome::NotImplemented { line } => {
+                RoleOutcome::NotImplemented { line } | RoleOutcome::Refused { line } => {
                     println!("{line}");
                     ExitCode::from(2)
                 }

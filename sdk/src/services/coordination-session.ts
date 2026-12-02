@@ -30,6 +30,7 @@ import {
   type CoordinationSnapshot,
 } from '@codebuff/common/types/agent-coordination'
 
+import { backgroundSettlementPersistenceSchema } from '@codebuff/common/types/background-settlement'
 import { runOutcomeSchema } from '@codebuff/common/types/run-outcome'
 import {
   MAX_COORDINATION_TASKS,
@@ -152,6 +153,7 @@ const envelopeSchema = z.strictObject({
         'cleanup-unconfirmed',
       ]),
       termination: runOutcomeSchema.shape.termination.optional(),
+      settlementPersistence: backgroundSettlementPersistenceSchema.optional(),
       childRunId: idSchema.optional(),
       truncated: z.literal(true).optional(),
     })

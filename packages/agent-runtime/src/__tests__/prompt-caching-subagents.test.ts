@@ -495,16 +495,18 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
       parentSystemPrompt,
     )
 
-    // Verify there's an instructions prompt message that includes subagent tools info
-    const instructionsMessage = childMessages.find(
+    // The inherited system prompt does not make parent tool names callable.
+    const preparedHelp = childMessages.find(
       (msg) =>
         msg.role === 'user' &&
         msg.content[0].type === 'text' &&
-        msg.content[0].text.includes('subagent') &&
-        msg.content[0].text.includes('read_files') &&
-        msg.content[0].text.includes('code_search'),
+        msg.content[0].text.includes('Prepared model tools:'),
     )
-    expect(instructionsMessage).toBeTruthy()
+    expect(preparedHelp?.content[0]).toMatchObject({
+      type: 'text',
+      text: expect.stringContaining('Prepared model tools: read_files, code_search\n'),
+    })
+    expect(JSON.stringify(preparedHelp)).not.toContain('write_file')
   })
 
   it.each(['matching', 'stale', 'different-schema', 'parent-plan', 'child-plan', 'parent-mcp'] as const)(
@@ -516,11 +518,19 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
       parent.toolNames = ['code_search', 'spawn_agents', 'read_files']
       child.spawnableAgentToolMode = 'generic'
       child.toolNames = ['read_files', 'spawn_agents', 'code_search']
+      if (scenario === 'different-schema') {
+        mockLocalAgentTemplates.other = {
+          ...child,
+          id: 'other',
+          spawnableAgents: [],
+        }
+      }
       child.spawnableAgents = scenario === 'different-schema' ? ['other'] : ['child']
       if (scenario === 'parent-plan') parent.programmaticConfig = { planOnly: true }
       if (scenario === 'child-plan') child.programmaticConfig = { planOnly: true }
       if (scenario === 'parent-mcp') {
         parent.mcpServers = { scoped: { type: 'stdio', command: 'not-executed', args: [], env: {} } }
+        parent.toolNames.push('scoped/lookup')
       }
       let discoveries = 0
       const parentState = getInitialSessionState(mockFileContext).mainAgentState
@@ -531,11 +541,21 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
         agentType: parent.id,
         agentState: parentState,
         agentTemplate: parent,
-        requestMcpToolData: async () => { discoveries++; return [] },
+        requestMcpToolData: async ({ toolNames }) => {
+          discoveries++
+          expect(toolNames).toEqual(['lookup'])
+          return [{ name: 'lookup', inputSchema: { type: 'object', properties: {} } }]
+        },
       })
       expect(capturedScope).toBe('root')
       expect(discoveries).toBe(scenario === 'parent-mcp' ? 1 : 0)
       const parentTools = capturedTools!
+      if (scenario === 'parent-mcp') {
+        expect(parentTools).toHaveProperty('scoped__lookup')
+        const help = JSON.stringify(capturedMessages)
+        expect(help).toContain('scoped__lookup → scoped/lookup')
+        expect(help).toContain('Requires host: scoped__lookup (external host binding)')
+      }
       const parentSystemPrompt = parentState.systemPrompt
       const childState = {
         ...getInitialSessionState(mockFileContext).mainAgentState,
@@ -556,6 +576,10 @@ describe('Prompt Caching for Subagents with inheritParentSystemPrompt', () => {
       })
       const childTools: typeof parentTools = capturedTools!
       expect(capturedScope).toBe('subagent')
+      if (scenario === 'parent-mcp') {
+        expect(JSON.stringify(capturedMessages)).not.toContain('scoped__lookup')
+        expect(discoveries).toBe(1)
+      }
       expect(childState.systemPrompt).toBe(parentSystemPrompt)
       expect(childState.messageHistory.some((message) => message.tags?.includes('SUBAGENT_CONTEXT'))).toBe(false)
       expect(Object.keys(childTools)).toEqual(

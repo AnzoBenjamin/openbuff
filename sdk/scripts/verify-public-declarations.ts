@@ -1,9 +1,12 @@
+import { dirname, join } from 'node:path'
+
 import ts from 'typescript'
 
 /** Check the published API without inheriting workspace source aliases. */
 export function verifyPublicDeclarations(
   consumerPath: string,
   declarationPath: string,
+  installedConsumer = false,
 ): void {
   const options: ts.CompilerOptions = {
     noEmit: true,
@@ -12,6 +15,7 @@ export function verifyPublicDeclarations(
     module: ts.ModuleKind.NodeNext,
     moduleResolution: ts.ModuleResolutionKind.NodeNext,
     types: ['node'],
+    ...(installedConsumer ? { typeRoots: [join(dirname(consumerPath), 'node_modules/@types')] } : {}),
     esModuleInterop: true,
   }
 

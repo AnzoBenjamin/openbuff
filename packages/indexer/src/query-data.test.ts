@@ -129,6 +129,37 @@ describe('getPostingCandidates', () => {
   })
 })
 
+describe('scoped posting candidates', () => {
+  test('a sole in-scope match beyond 4096 out-of-scope candidates survives', () => {
+    const postings: Record<string, string[]> = {}
+    for (let i = 0; i < 5000; i++) postings[`aaa${i}`] = [`other/file${i}.ts`]
+    postings.aaascoped = ['docs/only.md']
+    const index = makeIndex(postings)
+    const inScope = (filePath: string): boolean => filePath.startsWith('docs/')
+    // Unscoped the cap drops it; scoped it must survive.
+    expect(getPostingCandidates(index, ['aaa'])?.has('docs/only.md')).toBe(false)
+    expect(
+      Array.from(getPostingCandidates(index, ['aaa'], undefined, inScope)!),
+    ).toEqual(['docs/only.md'])
+  })
+
+  test('a capped frequency scan is not replayed to a scoped pass', () => {
+    const postings: Record<string, string[]> = {}
+    for (let i = 0; i < 5000; i++) postings[`aaa${i}`] = [`other/file${i}.ts`]
+    postings.aaascoped = ['docs/only.md']
+    const index = makeIndex(postings)
+    const context = createPostingQueryContext(index)
+    expect(getPostingDocumentFrequency(index, 'aaa', context)).toBeUndefined()
+    expect(
+      Array.from(
+        getPostingCandidates(index, ['aaa'], context, (filePath) =>
+          filePath.startsWith('docs/'),
+        )!,
+      ),
+    ).toEqual(['docs/only.md'])
+  })
+})
+
 describe('getPostingDocumentFrequency', () => {
   test('replays frequency expansions without changing candidate order or cap', () => {
     const postings: Record<string, string[]> = { before: ['src/file10.ts'] }

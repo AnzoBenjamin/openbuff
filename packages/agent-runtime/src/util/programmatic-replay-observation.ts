@@ -26,7 +26,7 @@ export type ProgrammaticReplayRecorder = {
   yielded(stepNumber: number, value: unknown): Promise<void>
   beforeNext(stepNumber: number, values: Record<string, unknown>): Promise<void>
   returned(stepNumber: number, value: unknown): Promise<void>
-  gap(stepNumber: number, reason: 'invalid_yield' | 'exception'): Promise<void>
+  gap(stepNumber: number, reason: 'invalid_yield' | 'exception' | 'unrecordable_data'): Promise<void>
 }
 
 function dataHash(value: unknown): string | null {
@@ -50,6 +50,13 @@ export async function beginProgrammaticReplayObservation(params: {
   templateId: string
   stepNumber: number
   program: unknown
+  /** The callable is a live in-process reference the loader registered. */
+  trustedReference?: boolean
+  /**
+   * The callable was loaded from a content-addressed bundle whose bytes the
+   * runtime re-hashed against this reference just before use.
+   */
+  trustedBundle?: { sha256: string; exportName: string }
   runtimeSource: string
   configuration: unknown
   input: unknown
@@ -116,13 +123,45 @@ export async function beginProgrammaticReplayObservation(params: {
     agentId: params.agentId,
     templateId: params.templateId,
     artifact:
-      typeof params.program === 'string'
+      params.trustedBundle && typeof params.program === 'function'
+        ? {
+            kind: 'trusted_bundle',
+            bundleSha256: params.trustedBundle.sha256,
+            exportName: params.trustedBundle.exportName,
+            sourceSha256: hashSource(params.program.toString()),
+          }
+        : typeof params.program === 'string'
         ? {
             kind: 'serialized_handle_steps',
             sourceSha256: hashSource(params.program),
             byteLength: Buffer.byteLength(params.program),
           }
-        : { kind: 'opaque_callable' },
+        : params.trustedReference && typeof params.program === 'function'
+          ? {
+              kind: 'trusted_function_reference',
+              sourceSha256: hashSource(params.program.toString()),
+              byteLength: Buffer.byteLength(params.program.toString()),
+            }
+          : { kind: 'opaque_callable' },
+    // Declares what would be needed to rebuild this generator. Nothing here
+    // is a bundle closure, so no automatic continuation is eligible.
+    reconstruction: {
+      mode:
+        params.trustedBundle && typeof params.program === 'function'
+          ? 'content_addressed_bundle'
+          : typeof params.program === 'string'
+          ? 'source_text_global_scope'
+          : params.trustedReference
+            ? 'in_process_reference'
+            : 'opaque',
+      eligibility: 'unavailable',
+      requires: [
+        'identical_bundle_and_dependencies',
+        'identical_runtime_component',
+        'recorded_input_prefix',
+        'no_unrecorded_mutable_state_or_io',
+      ],
+    },
     runtime: {
       componentSha256: hashSource(params.runtimeSource),
       engine: process.versions.bun
@@ -137,6 +176,7 @@ export async function beginProgrammaticReplayObservation(params: {
     limitations: [
       'runtime_component_not_bundle_closure',
       'live_agent_state_and_host_io_not_captured',
+      ...(params.trustedBundle ? ['bundle_fixes_code_not_state'] : []),
     ],
   })
   if (!active) return undefined

@@ -277,7 +277,7 @@ describe('Local Agent Integration', () => {
     expect(dynamicAgent?.handleSteps).toBeDefined()
   })
 
-  test('discovers nested agent directories', async () => {
+  test('discovers nested agent directories via a trusted entrypoint manifest', async () => {
     const nestedDir = path.join(agentsDir, 'level', 'deeper')
     mkdirSync(nestedDir, { recursive: true })
 
@@ -294,6 +294,7 @@ describe('Local Agent Integration', () => {
       `,
     )
 
+    writeAgentFile(agentsDir, 'agent-entrypoints.json', JSON.stringify(['level/deeper/nested.ts']))
     await initializeAgentRegistry()
     const definitions = loadAgentDefinitions()
     const nestedAgent = definitions.find((d) => d.id === 'test-nested-agent')

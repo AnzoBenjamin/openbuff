@@ -76,13 +76,15 @@ Only the gate repair budgets have optional env canaries:
 - `OPENBUFF_MAX_REVIEWER_NO_VERDICT_RETRIES` — optional positive integer string
   that caps how many times the reviewer is retried after returning no
   schema-valid verdict before the user-authorized BYPASS REVIEWER escape is
-  offered (max `10`). Unset or invalid → **`2`** (default). Explicit
+  offered (max `10`). Unset or invalid → **unlimited** by count; an identical
+  rejection for an unchanged snapshot can still stop as non-convergent. Explicit
   `createBase2({ maxReviewerNoVerdictRetries })` always wins over the env. Not
   shown in the `/context` gate-repair-budgets display.
 - `OPENBUFF_MAX_SPECIALIST_NO_VERDICT_RETRIES` — optional positive integer
   string that caps how many times the specialist is retried after returning no
   schema-valid verdict before the user-authorized BYPASS REVIEWER escape is
-  offered (max `10`). Unset or invalid → **`2`** (default). Explicit
+  offered (max `10`). Unset or invalid → **unlimited** by count; repeated
+  equivalent failures remain subject to the gate's convergence checks. Explicit
   `createBase2({ maxSpecialistNoVerdictRetries })` always wins over the env. Not
   shown in the `/context` gate-repair-budgets display.
 

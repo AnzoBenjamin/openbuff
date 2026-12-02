@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { createServer } from 'node:http'
+import { rmSync } from 'node:fs'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -35,7 +36,7 @@ test.skipIf(!executable || process.platform !== 'linux')(
       cwd, projectFiles: {}, knowledgeFiles: {}, repositoryIntelligence: false,
       harnessStateDir: path.join(cwd, 'harness'), approvalMode: 'allow-all',
       hostConfiguration: {
-        environment: { PATH: '/usr/bin:/bin', CHROME_PATH: executable, OPENBUFF_TELEMETRY: '0', DO_NOT_TRACK: '1' },
+        environment: { PATH: '/usr/bin:/bin', CHROME_PATH: executable, OPENBUFF_BROWSER_INTERACTION_ORIGINS: url, OPENBUFF_TELEMETRY: '0', DO_NOT_TRACK: '1' },
         platform: process.platform, invocationCwd: cwd, projectRoot: cwd,
         home: { kind: 'none' }, globals: { kind: 'disabled' }, selection: { kind: 'none' },
         trust: { ancestorConfig: false, projectReadableRoots: false },
@@ -62,9 +63,16 @@ test.skipIf(!executable || process.platform !== 'linux')(
         yield { toolName: 'set_output', input: { observedTitle: observed.title } }
       },
     } as unknown as AgentDefinition
-    // Simulate the actual profile-removal syscall refusing every attempt, even
-    // the SDK's backstop retry. The browser process itself is still real.
-    __setBrowserUserDataDirRemoverForTest(profile => { refused.add(profile); return false })
+    // Only fail removal of the live session profile, not the launch probe's.
+    // The actual Chrome process still exits through the normal teardown path.
+    __setBrowserUserDataDirRemoverForTest(profile => {
+      if (path.basename(profile).startsWith('openbuff-browser-probe-')) {
+        rmSync(profile, { recursive: true, force: true })
+        return true
+      }
+      refused.add(profile)
+      return false
+    })
     try {
       const run = await client.run({ agent, params: { url }, prompt: 'Read the local fixture title.',
         journalWriter: journal, handleEvent: event => { events.push(event) } })

@@ -239,6 +239,7 @@ export const BlocksRenderer = memo(
               renderAgentBranch={(agentBlock, prefix, width) => (
                 <AgentBranchWrapper
                   agentBlock={agentBlock}
+                  outputScope={{ messageId: p.messageId, path: [] }}
                   keyPrefix={prefix}
                   availableWidth={width}
                   markdownPalette={p.markdownPalette}

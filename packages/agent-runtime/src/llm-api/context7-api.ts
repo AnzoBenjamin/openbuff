@@ -1,5 +1,11 @@
+import {
+  context7LibraryIdSchema,
+  context7RefSchema,
+  context7SelectionRequestSchema,
+} from '@codebuff/common/tools/params/tool/read-docs'
 import { withTimeout } from '@codebuff/common/util/promise'
 
+import type { Context7Selection } from '@codebuff/common/tools/params/tool/read-docs'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { ParamsOf } from '@codebuff/common/types/function-params'
 import { z } from 'zod/v4'
@@ -32,45 +38,23 @@ const SearchResponseSchema = z.object({
       totalPages: z.number(),
       stars: z.number().optional(),
       trustScore: z.number().optional(),
+      // Unknown version metadata is not evidence, but should not disable
+      // existing title/topic lookups.
+      versions: z.array(z.string()).optional().catch(undefined),
     }),
   ),
 })
 
-export interface SearchResponse {
-  results: Array<{
-    id: string
-    title: string
-    description: string
-    branch: string
-    lastUpdateDate: string
-    state: DocumentState
-    totalTokens: number
-    totalSnippets: number
-    totalPages: number
-    stars?: number
-    trustScore?: number
-  }>
-}
+export type SearchResponse = z.infer<typeof SearchResponseSchema>
+export type SearchResult = SearchResponse['results'][number]
 
-type DocumentState = 'initial' | 'finalized' | 'error' | 'delete'
-export interface SearchResult {
-  id: string
-  title: string
-  description: string
-  branch: string
-  lastUpdateDate: string
-  state: DocumentState
-  totalTokens: number
-  totalSnippets: number
-  totalPages: number
-  stars?: number
-  trustScore?: number
-}
+type SelectionRequest = z.infer<typeof context7SelectionRequestSchema>
 
 export interface Context7DocumentationResult {
   documentation: string
   selectedLibrary: SearchResult
   alternatives: SearchResult[]
+  selection?: Context7Selection
 }
 
 function rankLibraryCandidate(candidate: SearchResult, query: string): number {
@@ -100,6 +84,8 @@ export type Context7FailureStatus =
   | 'network_error'
   | 'unavailable'
   | 'invalid_response'
+  | 'invalid_selector'
+  | 'wrong_version'
   | 'not_found'
 
 export interface Context7Failure {
@@ -109,6 +95,7 @@ export interface Context7Failure {
   nextStep: string
   httpStatus?: number
   retryAfterSeconds?: number
+  selection?: Context7Selection
 }
 
 export type Context7DocumentationOutcome =
@@ -268,6 +255,7 @@ export async function searchLibrariesOutcome(params: {
     const response = await withTimeout(
       fetch(url, {
         headers: buildHeaders(apiKey),
+        redirect: 'error',
         signal: requestSignal(signal),
       }),
       FETCH_TIMEOUT_MS,
@@ -354,10 +342,72 @@ export async function searchLibraries(
   return outcome.ok ? outcome.results : null
 }
 
+function splitLibraryId(id: string) {
+  const [, owner, project, ref] = id.split('/')
+  return ref === undefined ? { projectId: id } : { projectId: `/${owner}/${project}`, ref }
+}
+
+function selectExactLibrary(
+  libraries: SearchResult[],
+  title: string,
+  request: SelectionRequest,
+) {
+  const explicit = request.libraryId === undefined ? undefined : splitLibraryId(request.libraryId)
+  const ref = request.ref ?? explicit?.ref
+  const titleKey = title.trim().toLowerCase()
+  const candidates = libraries.filter((library) => {
+    if (!context7LibraryIdSchema.safeParse(library.id).success) return false
+    return explicit
+      ? splitLibraryId(library.id).projectId === explicit.projectId
+      : titleKey === library.title.trim().toLowerCase()
+  })
+  const projectIds = new Set(candidates.map(({ id }) => splitLibraryId(id).projectId))
+  const ambiguous = projectIds.size > 1
+  const projectId = explicit?.projectId ?? projectIds.values().next().value
+  const id = projectId === undefined ? undefined : ref === undefined ? projectId : `${projectId}/${ref}`
+  const ready = candidates.filter((library) => library.state === 'finalized')
+  // A branch label on an unversioned result is not a pin. Use only a versioned
+  // ID the provider returned directly or advertised in that project's versions.
+  const library = ambiguous || id === undefined || !context7LibraryIdSchema.safeParse(id).success
+    ? undefined
+    : ready.find((candidate) => candidate.id === id) ??
+      (ref !== undefined && splitLibraryId(id).ref === ref
+        ? ready.find((candidate) => candidate.id === projectId && candidate.versions?.some((version) => version === ref || version === id))
+        : undefined)
+  return { library, id, ref, candidates, ambiguous }
+}
+
+const PARENT_PINNED_FALLBACK =
+  'If the parent already knows the official version-pinned URL, it may ask researcher-web to verify that exact source. Otherwise report the gap; do not substitute current docs.'
+
+function preserveExactGap(
+  outcome: Context7Failure,
+  selection: SelectionRequest,
+  candidates: SearchResult[] = [],
+): Context7Failure {
+  const evidence = [...new Map(candidates.map(({ id, branch }) => [id, { id, branch }])).values()].slice(0, 4)
+  let nextStep = PARENT_PINNED_FALLBACK
+  if (outcome.status === 'cancelled') nextStep = outcome.nextStep
+  else if (outcome.status === 'auth_required') {
+    nextStep = `Check ${CONTEXT7_API_KEY_ENV} before retrying this exact lookup. ${nextStep}`
+  } else if (outcome.status === 'rate_limited') {
+    const seconds = outcome.retryAfterSeconds
+    nextStep = `${seconds === undefined ? 'Wait' : `Wait about ${seconds}s`} before retrying the same selection. ${nextStep}`
+  } else if (outcome.status === 'invalid_selector') {
+    nextStep = `${outcome.nextStep} ${nextStep}`
+  }
+  return {
+    ...outcome,
+    status: outcome.status === 'not_found' ? 'unavailable' : outcome.status,
+    nextStep,
+    selection: { ...selection, ...(evidence.length ? { candidates: evidence } : {}) },
+  }
+}
+
 /**
- * Fetches documentation context for the best-matching library. Requires
- * a Context7 key before searching; raw library search can remain anonymous.
- * Returns the documentation, or a typed {@link Context7Failure}.
+ * Fetches the title-ranked documentation by default, or resolves an explicit
+ * selector without rank-based substitution. Requires a Context7 key before
+ * searching; raw library search can remain anonymous.
  */
 export async function fetchContext7LibraryDocumentation(
   params: {
@@ -369,15 +419,37 @@ export async function fetchContext7LibraryDocumentation(
     fetch: typeof globalThis.fetch
     context7ApiKey?: string
     signal?: AbortSignal
-  } & ParamsOf<typeof searchLibrariesOutcome>,
+  } & ParamsOf<typeof searchLibrariesOutcome> & SelectionRequest,
 ): Promise<Context7DocumentationOutcome> {
   const { query, tokens, topic, folders, logger, fetch, signal } = params
-  if (signal?.aborted) {
+  const rawSelection = {
+    ...(params.libraryId !== undefined ? { libraryId: params.libraryId } : {}),
+    ...(params.ref !== undefined ? { ref: params.ref } : {}),
+  }
+  const checked = context7SelectionRequestSchema.safeParse(rawSelection)
+  const requested = checked.success && Object.keys(rawSelection).length ? checked.data : undefined
+  const exactGap = (outcome: Context7Failure, candidates?: SearchResult[]) =>
+    requested ? preserveExactGap(outcome, requested, candidates) : outcome
+  const cancelled = () => exactGap(failure(
+    'cancelled',
+    'Context7 documentation lookup was cancelled.',
+    'No action needed.',
+  ))
+  if (signal?.aborted) return cancelled()
+  if (!checked.success) {
     return failure(
-      'cancelled',
-      'Context7 library search was cancelled.',
-      'No action needed.',
+      'invalid_selector',
+      'Context7 requires a provider-relative libraryId and a literal one-segment ref.',
+      'Correct the selector without dropping the requested pin.',
     )
+  }
+  const idRef = requested?.libraryId && splitLibraryId(requested.libraryId).ref
+  if (idRef && requested?.ref !== undefined && idRef !== requested.ref) {
+    return exactGap(failure(
+      'invalid_selector',
+      'The Context7 ref conflicts with the versioned libraryId.',
+      'Supply the matching ref or the exact project ID without a version suffix.',
+    ))
   }
 
   const apiKey =
@@ -385,11 +457,11 @@ export async function fetchContext7LibraryDocumentation(
       ? params.context7ApiKey?.trim()
       : readContext7ApiKey()
   if (!apiKey) {
-    return failure(
+    return exactGap(failure(
       'auth_required',
       `Context7 requires an API key and ${CONTEXT7_API_KEY_ENV} is not set.`,
       `Set ${CONTEXT7_API_KEY_ENV} (free key from https://context7.com/dashboard) and retry, or use web_search to read the library's docs site.`,
-    )
+    ))
   }
 
   const apiStartTime = Date.now()
@@ -402,46 +474,69 @@ export async function fetchContext7LibraryDocumentation(
   }
 
   const searchStartTime = Date.now()
-  const search = await searchLibrariesOutcome({
-    query,
-    logger,
-    fetch,
-    signal,
-    context7ApiKey: apiKey,
+  const searchFor = (searchQuery: string) => searchLibrariesOutcome({
+    query: searchQuery, logger, fetch, signal, context7ApiKey: apiKey,
   })
+  const search = await searchFor(query)
+  if (signal?.aborted) return cancelled()
+  if (!search.ok) return exactGap(search)
+
+  let libraries = search.results
+  let selectedLibrary: SearchResult
+  let alternatives: SearchResult[]
+  let libraryId: string
+  let selection: Context7Selection | undefined
+  if (requested) {
+    let exact = selectExactLibrary(libraries, query, requested)
+    const retryQuery = requested.libraryId
+      ? idRef || !requested.ref ? requested.libraryId : `${requested.libraryId}/${requested.ref}`
+      : `${query} ${requested.ref}`
+    if (!exact.library && !exact.ambiguous && retryQuery !== query) {
+      // At most one refinement, and keep already observed identities so a
+      // narrowed search cannot hide a conflicting exact-title result.
+      const retry = await searchFor(retryQuery)
+      if (signal?.aborted) return cancelled()
+      if (!retry.ok) return exactGap(retry, exact.candidates)
+      libraries = [...libraries, ...retry.results]
+      exact = selectExactLibrary(libraries, query, requested)
+    }
+    if (!exact.library || !exact.id) {
+      const reason = exact.ambiguous
+        ? `Context7 title "${query}" is ambiguous. Retry with the known exact libraryId.`
+        : exact.ref && exact.candidates.length
+          ? `Context7 did not advertise an exact versioned documentation ID for ref "${exact.ref}".`
+          : 'Context7 could not verify the requested documentation identity and ref.'
+      return exactGap(failure(
+        !exact.ambiguous && exact.ref && exact.candidates.length ? 'wrong_version' : 'unavailable',
+        reason,
+        PARENT_PINNED_FALLBACK,
+      ), exact.candidates)
+    }
+    selectedLibrary = exact.library
+    libraryId = exact.id
+    selection = { ...requested, resolvedId: libraryId, ...(exact.ref ? { resolvedRef: exact.ref } : {}) }
+    alternatives = []
+  } else {
+    if (libraries.length === 0) {
+      logger.warn({ ...apiContext }, 'No libraries found for query')
+      return failure(
+        'not_found',
+        `Context7 has no library matching "${query}".`,
+        'Try the official library name (e.g. "Next.js"), or use web_search to read the docs site.',
+      )
+    }
+    const ranked = libraries
+      .map((library) => ({ library, score: rankLibraryCandidate(library, query) }))
+      .sort((a, b) => b.score - a.score)
+      .map(({ library }) => library)
+    selectedLibrary = ranked[0]
+    alternatives = ranked.slice(1, 5)
+    libraryId = selectedLibrary.id
+    if (!context7LibraryIdSchema.safeParse(libraryId).success) {
+      return failure('invalid_response', 'Context7 returned an invalid library ID.', 'Try again later.')
+    }
+  }
   const searchDuration = Date.now() - searchStartTime
-
-  if (!search.ok) {
-    return search
-  }
-  const libraries = search.results
-  if (libraries.length === 0) {
-    logger.warn(
-      {
-        ...apiContext,
-        searchDuration,
-        // NOTE(P2-T1): log-only duration telemetry; not persisted.
-        totalDuration: Date.now() - apiStartTime,
-        librariesFound: 0,
-      },
-      'No libraries found for query',
-    )
-    return failure(
-      'not_found',
-      `Context7 has no library matching "${query}".`,
-      'Try the official library name (e.g. "Next.js"), or use web_search to read the docs site.',
-    )
-  }
-
-  const rankedLibraries = libraries
-    .map((library, originalIndex) => ({
-      library,
-      originalIndex,
-      score: rankLibraryCandidate(library, query),
-    }))
-    .sort((a, b) => b.score - a.score || a.originalIndex - b.originalIndex)
-  const selectedLibrary = rankedLibraries[0].library
-  const libraryId = selectedLibrary.id
 
   logger.debug(
     {
@@ -469,10 +564,12 @@ export async function fetchContext7LibraryDocumentation(
     const response = await withTimeout(
       fetch(url, {
         headers: buildHeaders(apiKey, { 'X-Context7-Source': 'codebuff' }),
+        redirect: 'error',
         signal: requestSignal(signal),
       }),
       FETCH_TIMEOUT_MS,
     )
+    if (signal?.aborted) return cancelled()
     const fetchDuration = Date.now() - fetchStartTime
 
     if (!response.ok) {
@@ -488,21 +585,29 @@ export async function fetchContext7LibraryDocumentation(
         },
         `Failed to fetch documentation with status ${response.status}`,
       )
-      return failureFromResponse(
+      return exactGap(failureFromResponse(
         response,
         apiKey,
         `Context7 documentation fetch for ${libraryId}`,
-      )
+      ))
+    }
+    if (requested && (response.redirected || (response.url && response.url !== url.href))) {
+      return exactGap(failure(
+        'unavailable',
+        `Context7 did not serve the exact documentation endpoint for ${libraryId}.`,
+        PARENT_PINNED_FALLBACK,
+      ))
     }
 
     const parseStartTime = Date.now()
     // M3-T1: bounded body read (the fetch timeout only covered the headers).
     const text = await withTimeout(response.text(), BODY_READ_TIMEOUT_MS)
+    if (signal?.aborted) return cancelled()
     const parseDuration = Date.now() - parseStartTime
     const totalDuration = Date.now() - apiStartTime
 
     if (
-      !text ||
+      !text.trim() ||
       text === 'No content available' ||
       text === 'No context data available'
     ) {
@@ -519,13 +624,13 @@ export async function fetchContext7LibraryDocumentation(
         },
         'Received empty or no-content response',
       )
-      return failure(
+      return exactGap(failure(
         'not_found',
         `Context7 has no documentation content for ${libraryId}${
           topic ? ` (topic: ${topic})` : ''
         }.`,
         'Try a broader topic or another listed library, or use web_search for the docs site.',
-      )
+      ))
     }
 
     const estimatedTokens = Math.ceil(text.length / 4) // Rough token estimate
@@ -549,7 +654,8 @@ export async function fetchContext7LibraryDocumentation(
       ok: true,
       documentation: text,
       selectedLibrary,
-      alternatives: rankedLibraries.slice(1, 5).map(({ library }) => library),
+      alternatives,
+      ...(selection ? { selection } : {}),
     }
   } catch (error) {
     logger.error(
@@ -566,10 +672,10 @@ export async function fetchContext7LibraryDocumentation(
       },
       'Error fetching library documentation',
     )
-    return failureFromError(
+    return exactGap(failureFromError(
       error,
       signal,
       `Context7 documentation fetch for ${libraryId}`,
-    )
+    ))
   }
 }

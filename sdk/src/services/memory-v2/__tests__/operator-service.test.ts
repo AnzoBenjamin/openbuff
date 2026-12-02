@@ -8,6 +8,7 @@ import {
   MemoryExportManifestV2Schema,
   MemoryHealthSchema,
   ProjectIdSchema,
+  type MemoryAppendOutcome,
   type MemoryAppendRequest,
   type MemoryEventEnvelope,
   type MemoryRebuildOutcome,
@@ -208,7 +209,9 @@ class RepositoryStub implements MemoryRepositoryV2 {
     this.events = [...events]
   }
 
-  async append(request: Parameters<MemoryRepositoryV2['append']>[0]) {
+  async append(
+    request: Parameters<MemoryRepositoryV2['append']>[0],
+  ): Promise<MemoryAppendOutcome> {
     const parsed = MemoryAppendRequestSchema.parse(request)
     this.appendRequests.push(parsed)
     if (this.appendRequests.length === this.appendFailureCall) {
@@ -368,6 +371,7 @@ class RepositoryStub implements MemoryRepositoryV2 {
     return {
       outcome: 'page' as const,
       events,
+      ...(events.length ? { rawTailEventId: events.at(-1)!.eventId } : {}),
       nextAfterEventId: this.repeatExportCursor
         ? (request.afterEventId ?? events.at(-1)?.eventId ?? null)
         : hasMore
@@ -376,6 +380,456 @@ class RepositoryStub implements MemoryRepositoryV2 {
     }
   }
 }
+
+function reviewedSource() {
+  const event = observationEvent(1, 'observation:reviewed', 'Original')
+  if (event.eventType !== 'observation.recorded') throw new Error('fixture')
+  event.payload.observation.provenance = {
+    origin: 'tool',
+    recordedBy: 'sdk-memory-v2',
+    toolName: 'record_decision',
+    sourceSessionId: event.sessionId,
+    sourceEventIds: [],
+    metadata: {},
+  }
+  return event
+}
+
+const reviewedTarget = {
+  kind: 'canonical-observation',
+  projectId,
+  observationId: 'observation:reviewed',
+  sourceEventId: 'event:observation-1',
+}
+const reviewedChange = { action: 'retire' }
+
+type ReviewedOperator = ReturnType<MemoryV2OperatorService['reviewedProposals']>
+
+async function selectReviewed(operator: ReviewedOperator) {
+  const selected = await operator.select(reviewedTarget)
+  if (selected.outcome !== 'selected' || 'workspace' in selected)
+    throw new Error(JSON.stringify(selected))
+  return selected
+}
+
+async function approveReviewed(
+  operator: ReviewedOperator,
+  change: unknown = reviewedChange,
+) {
+  const { selectionId } = await selectReviewed(operator)
+  const staged = await operator.stage(selectionId, change)
+  if (staged.outcome !== 'staged') throw new Error(JSON.stringify(staged))
+  const { proposalId } = staged
+  const preview = await operator.preview(proposalId)
+  if (preview.outcome !== 'preview') throw new Error(JSON.stringify(preview))
+  const approval = await operator.approve(proposalId, preview.previewId)
+  if (approval.outcome !== 'approved') throw new Error(JSON.stringify(approval))
+  return { proposalId, preview, approvalId: approval.approvalId }
+}
+
+describe('reviewed memory proposals', () => {
+  test('another host must independently preview and approve; a durable canonical receipt survives restart', async () => {
+    const source = reviewedSource()
+    const repository = new RepositoryStub([source])
+    const originalHost = new MemoryV2OperatorService(
+      repository,
+    ).reviewedProposals(projectId)
+    const restarted = new MemoryV2OperatorService(repository).reviewedProposals(
+      projectId,
+    )
+    const { selectionId } = await selectReviewed(originalHost)
+    const { proposalId, approvalId, preview } =
+      await approveReviewed(originalHost)
+    expect(preview.proposal.basis).toMatchObject({
+      source: {
+        eventId: source.eventId,
+        sequence: 1,
+        digest: expect.stringMatching(/^sha256:/),
+      },
+      revision: {
+        eventId: source.eventId,
+        sequence: 1,
+        digest: expect.stringMatching(/^sha256:/),
+      },
+    })
+    expect(await restarted.stage(selectionId, reviewedChange)).toEqual({
+      outcome: 'refused',
+      reason: 'selection-required',
+    })
+    expect(await restarted.apply(proposalId, approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'approval-required',
+    })
+    const restartedSelection = await selectReviewed(restarted)
+    expect(
+      await restarted.stage(restartedSelection.selectionId, reviewedChange),
+    ).toEqual({
+      outcome: 'staged',
+      proposalId,
+    })
+    expect(
+      await restarted.approve(proposalId, preview.previewId),
+    ).toMatchObject({ outcome: 'refused' })
+    expect(repository.appendRequests).toHaveLength(0)
+
+    const independent = await approveReviewed(restarted)
+    expect(independent.proposalId).toBe(proposalId)
+    expect(independent.approvalId).not.toBe(approvalId)
+    expect(await restarted.apply(proposalId, approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'approval-required',
+    })
+    expect(repository.appendRequests).toHaveLength(0)
+    const [applied, duplicate] = await Promise.all([
+      restarted.apply(proposalId, independent.approvalId),
+      restarted.apply(proposalId, independent.approvalId),
+    ])
+    expect(applied).toMatchObject({ outcome: 'applied' })
+    expect(duplicate).toMatchObject({ outcome: 'refused', reason: 'replayed' })
+    expect(repository.appendRequests).toHaveLength(1)
+    expect(repository.appendRequests[0]!.expectedTail).toEqual({
+      kind: 'event',
+      eventId: source.eventId,
+    })
+    expect(repository.events[0]).toEqual(source)
+    expect(repository.events[1]).toMatchObject({
+      eventType: 'claim.forgotten',
+      payload: { evidenceDisposition: 'retain-artifacts' },
+    })
+
+    const rehydrated = new MemoryV2OperatorService(
+      repository,
+    ).reviewedProposals(projectId)
+    expect(await rehydrated.verify(proposalId)).toMatchObject({
+      outcome: 'verified',
+      receipt: { eventId: repository.events[1]!.eventId },
+    })
+    expect(
+      await rehydrated.apply(proposalId, independent.approvalId),
+    ).toMatchObject({ outcome: 'refused', reason: 'replayed' })
+    expect(await originalHost.apply(proposalId, approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'replayed',
+    })
+    expect(repository.appendRequests).toHaveLength(1)
+  })
+
+  test('only a separate operator selection can stage an exact change, not manager output, free text, or reviewer evidence', async () => {
+    const source = reviewedSource()
+    const repository = new RepositoryStub([source])
+    const host = new MemoryV2OperatorService(repository)
+    const op = host.reviewedProposals(projectId)
+    for (const [target, reason] of [
+      ['reviewed', 'invalid-request'],
+      [{ ...reviewedTarget, observationId: 'reviewed' }, 'target-not-found'],
+      [{ ...reviewedTarget, projectId: 'foreign' }, 'foreign-project'],
+      [
+        { ...reviewedTarget, sourceEventId: 'event:invented' },
+        'target-not-found',
+      ],
+      [
+        {
+          ...reviewedTarget,
+          evidence: [{ receiptRef: 'reviewer says verified' }],
+        },
+        'invalid-request',
+      ],
+    ] as const) {
+      expect(await op.select(target)).toEqual({ outcome: 'refused', reason })
+    }
+    const { selectionId } = await selectReviewed(op)
+    const advisory = { ...reviewedChange, target: reviewedTarget }
+    expect(await op.stage(advisory)).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    })
+    expect(await op.stage(selectionId, advisory)).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    })
+    expect(
+      await op.stage(selectionId, { ...reviewedChange, origin: 'operator' }),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    })
+    expect(
+      await op.stage(`selection:${'f'.repeat(48)}`, reviewedChange),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'selection-required',
+    })
+    const foreign = host.reviewedProposals(
+      ProjectIdSchema.parse('project:foreign'),
+    )
+    expect(await foreign.stage(selectionId, reviewedChange)).toEqual({
+      outcome: 'refused',
+      reason: 'selection-required',
+    })
+    const reads = repository.exportCalls
+    for (const kind of ['repository-file', 'derived-map']) {
+      expect(
+        await op.select({ kind, projectId, path: 'knowledge.md' }),
+      ).toEqual({
+        outcome: 'unavailable',
+        reason: 'unsupported-target',
+      })
+    }
+    expect(await op.stage(selectionId, { action: 'rebuild-derived' })).toEqual({
+      outcome: 'unavailable',
+      reason: 'unsupported-action',
+    })
+    expect(repository.exportCalls).toBe(reads)
+    expect(repository.appendRequests).toHaveLength(0)
+    expect(repository.rebuildCalls).toBe(0)
+    expect(repository.events).toEqual([source])
+  })
+
+  test('interior canonical evidence changes invalidate selection, preview and approval even when source and tail match', async () => {
+    const source = reviewedSource()
+    const attached = MemoryEventEnvelopeSchema.parse({
+      ...source,
+      eventType: 'evidence.attached',
+      eventId: 'event:additional-evidence',
+      sequence: 2,
+      payload: {
+        payloadSchemaVersion: 1,
+        observationId: source.payload.observation.observationId,
+        evidence: source.payload.observation.evidence,
+      },
+    })
+    if (attached.eventType !== 'evidence.attached') throw new Error('fixture')
+    const tail = observationEvent(3, 'observation:unrelated', 'Tail')
+    const repository = new RepositoryStub([source, attached, tail])
+    const op = new MemoryV2OperatorService(repository).reviewedProposals(
+      projectId,
+    )
+    const selected = await selectReviewed(op)
+    attached.payload.evidence[0]!.excerpt = 'Changed during selection'
+    expect(await op.stage(selected.selectionId, reviewedChange)).toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+    })
+    const next = await selectReviewed(op)
+    expect(next.basis.source).toEqual(selected.basis.source)
+    expect(next.basis.revision.eventId).toBe(selected.basis.revision.eventId)
+    expect(next.basis.revision.digest).not.toBe(selected.basis.revision.digest)
+    const staleStage = await op.stage(next.selectionId, reviewedChange)
+    if (staleStage.outcome !== 'staged')
+      throw new Error(JSON.stringify(staleStage))
+    const preview = await op.preview(staleStage.proposalId)
+    if (preview.outcome !== 'preview') throw new Error(JSON.stringify(preview))
+    attached.payload.evidence[0]!.excerpt = 'Changed after preview'
+    expect(await op.approve(staleStage.proposalId, preview.previewId)).toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+    })
+    const { proposalId, approvalId } = await approveReviewed(op)
+    expect(proposalId).not.toBe(staleStage.proposalId)
+    attached.payload.evidence[0]!.excerpt = 'Changed after approval'
+    expect(await op.apply(proposalId, approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+    })
+    expect(repository.appendRequests).toHaveLength(0)
+    expect(repository.events).toEqual([source, attached, tail])
+  })
+
+  test('preview cannot reset an approved proposal and concurrent approvals issue only one token', async () => {
+    const source = reviewedSource()
+    const repository = new RepositoryStub([source])
+    const op = new MemoryV2OperatorService(repository).reviewedProposals(
+      projectId,
+    )
+    const { selectionId } = await selectReviewed(op)
+    const staged = await op.stage(selectionId, reviewedChange)
+    if (staged.outcome !== 'staged') throw new Error(JSON.stringify(staged))
+    const { proposalId } = staged
+    const preview = await op.preview(proposalId)
+    if (preview.outcome !== 'preview') throw new Error(JSON.stringify(preview))
+    const foreign = new MemoryV2OperatorService(repository).reviewedProposals(
+      ProjectIdSchema.parse('project:foreign'),
+    )
+    const noApproval = `approval:${'f'.repeat(48)}`
+    expect(await op.apply(proposalId, noApproval)).toEqual({
+      outcome: 'refused',
+      reason: 'approval-required',
+    })
+    const results = await Promise.all([
+      op.approve(proposalId, preview.previewId),
+      op.approve(proposalId, preview.previewId),
+    ])
+    const approvals = results.filter((result) => result.outcome === 'approved')
+    expect(approvals).toHaveLength(1)
+    expect(await op.preview(proposalId)).toEqual({
+      outcome: 'refused',
+      reason: 'already-approved',
+    })
+    expect(await foreign.apply(proposalId, approvals[0]!.approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'approval-required',
+    })
+    const other = await op.stage(selectionId, {
+      action: 'revise',
+      replacement: 'Not approved',
+    })
+    if (other.outcome !== 'staged') throw new Error(JSON.stringify(other))
+    expect(other.proposalId).not.toBe(proposalId)
+    expect(await op.apply(other.proposalId, approvals[0]!.approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'approval-required',
+    })
+    expect(repository.appendRequests).toHaveLength(0)
+    expect(repository.events).toEqual([source])
+  })
+
+  test('refuses a stale approval before dispatch and a concurrent tail conflict atomically', async () => {
+    const source = reviewedSource()
+    const repository = new RepositoryStub([source])
+    const op = new MemoryV2OperatorService(repository).reviewedProposals(
+      projectId,
+    )
+    const first = await approveReviewed(op)
+    // Same event identity and revision ID do not excuse changed evidence.
+    source.payload.observation.evidence[0]!.excerpt =
+      'Changed canonical evidence'
+    expect(await op.apply(first.proposalId, first.approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+    })
+    expect(repository.appendRequests).toHaveLength(0)
+    const changedEvidence = await approveReviewed(op)
+    expect(changedEvidence.proposalId).not.toEqual(first.proposalId)
+    repository.events.push(observationEvent(2, 'other:2', 'Changed'))
+    expect(
+      await op.apply(changedEvidence.proposalId, changedEvidence.approvalId),
+    ).toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+    })
+    expect(repository.appendRequests).toHaveLength(0)
+    const second = await approveReviewed(op)
+    expect(second.proposalId).not.toEqual(first.proposalId)
+    repository.appendConflictMutations.set(1, [
+      observationEvent(3, 'other:3', 'Racing'),
+    ])
+    expect(await op.apply(second.proposalId, second.approvalId)).toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+    })
+    expect(repository.events.map((event) => event.eventType)).toEqual(
+      Array(3).fill('observation.recorded'),
+    )
+    expect(await op.apply(second.proposalId, second.approvalId)).toMatchObject({
+      outcome: 'refused',
+      reason: 'replayed',
+    })
+  })
+
+  test('a correction never reuses verification; lost append acknowledgment recovers by read-only verify', async () => {
+    class LostAck extends RepositoryStub {
+      override async append(request: MemoryAppendRequest): Promise<never> {
+        await super.append(request)
+        throw new Error('lost acknowledgment')
+      }
+    }
+    const repository = new LostAck([reviewedSource()])
+    const op = new MemoryV2OperatorService(repository).reviewedProposals(
+      projectId,
+    )
+    const approved = await approveReviewed(op, {
+      action: 'revise',
+      replacement: 'Exact replacement',
+    })
+    expect(
+      await op.apply(approved.proposalId, approved.approvalId),
+    ).toMatchObject({ outcome: 'partial', recovery: 'verify' })
+    expect(repository.events[1]).toMatchObject({
+      eventType: 'claim.corrected',
+      payload: {
+        correction: {
+          summary: 'Exact replacement',
+          evidence: [],
+          selectors: [],
+        },
+      },
+    })
+    const reopened = new MemoryV2OperatorService(repository).reviewedProposals(
+      projectId,
+    )
+    expect(await reopened.verify(approved.proposalId)).toMatchObject({
+      outcome: 'verified',
+    })
+    expect(repository.appendRequests).toHaveLength(1)
+    const receipt = repository.events[1]!
+    if (receipt.eventType !== 'claim.corrected') throw new Error('fixture')
+    receipt.payload.correction.detail = 'Different from what was approved'
+    expect(await reopened.verify(approved.proposalId)).toMatchObject({
+      outcome: 'unavailable',
+      reason: 'receipt-mismatch',
+    })
+  })
+
+  test.each(['wrong-sequence', 'conflict-after-commit', 'no-commit'] as const)(
+    'a %s append response cannot report applied or no effect; recovery only reads',
+    async (fault) => {
+      class UncertainAppend extends RepositoryStub {
+        override async append(
+          request: MemoryAppendRequest,
+        ): Promise<MemoryAppendOutcome> {
+          if (fault === 'no-commit') {
+            this.appendRequests.push(request)
+            const { eventId } = request.events[0]!
+            return {
+              outcome: 'appended',
+              entries: [{ eventId, sequence: 2, duplicate: false }],
+              lastEventId: eventId,
+            }
+          }
+          const result = await super.append(request)
+          if (result.outcome !== 'appended') throw new Error('fixture append')
+          if (fault === 'conflict-after-commit') {
+            return {
+              outcome: 'failed',
+              error: {
+                code: 'conflict',
+                message: 'inconsistent ACK',
+                retryable: true,
+              },
+            }
+          }
+          return {
+            ...result,
+            entries: [{ ...result.entries[0]!, sequence: 42 }],
+          }
+        }
+      }
+      const repository = new UncertainAppend([reviewedSource()])
+      const op = new MemoryV2OperatorService(repository).reviewedProposals(
+        projectId,
+      )
+      const { proposalId, approvalId } = await approveReviewed(op)
+      expect(await op.apply(proposalId, approvalId)).toMatchObject({
+        outcome: 'partial',
+        recovery: 'verify',
+        proposalId,
+      })
+      expect(await op.apply(proposalId, approvalId)).toEqual({
+        outcome: 'refused',
+        reason: 'replayed',
+      })
+      const restarted = new MemoryV2OperatorService(
+        repository,
+      ).reviewedProposals(projectId)
+      const recovered = await restarted.verify(proposalId)
+      expect(recovered.outcome).toBe(
+        fault === 'no-commit' ? 'refused' : 'verified',
+      )
+      expect(repository.appendRequests).toHaveLength(1)
+      expect(repository.events).toHaveLength(fault === 'no-commit' ? 1 : 2)
+    },
+  )
+})
 
 const consolidationRequest = {
   schemaVersion: 2 as const,

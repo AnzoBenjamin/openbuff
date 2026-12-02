@@ -3,10 +3,12 @@ import * as os from 'os'
 import * as path from 'path'
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { captureGateWorkspace } from '@codebuff/common/util/gate-workspace'
+import { getInitialAgentState } from '@codebuff/common/types/session-state'
 
 import {
   applyTaskUpdate,
-  handleUpdatePlanStatus,
+  handleUpdatePlanStatus as handleRuntimeUpdatePlanStatus,
   validatePlanStatusPath,
 } from '../update-plan-status'
 
@@ -30,6 +32,70 @@ function makeCall(
     input,
   } as unknown as CodebuffToolCall<'update_plan_status'>
 }
+
+test('Execute Plan checkpoints only the current locked claim and unchanged reviewed bytes', async () => {
+  if (process.platform !== 'linux') return
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-plan-proof-')))
+  try {
+    const slug = 'bound-plan'
+    const relative = `.agents/sessions/${slug}/PLAN.md`
+    const plan = path.join(root, relative)
+    fs.mkdirSync(path.dirname(plan), { recursive: true })
+    fs.mkdirSync(path.join(root, '.git'))
+    const head = 'a'.repeat(40)
+    fs.writeFileSync(path.join(root, '.git/HEAD'), `${head}\n`)
+    fs.writeFileSync(plan, '# Plan\n\n- [ ] P1.1 Implement the feature\n  - Acceptance: File is reviewed\n  - Validate: Run test suite\n')
+    const file = path.join(root, 'source.ts')
+    fs.writeFileSync(file, 'export const enabled = 1\n')
+    const workspace = captureGateWorkspace(root)!
+    expect(workspace.observeComparisonBasis?.()).toBe(head)
+    const state = getInitialAgentState()
+    state.runId = 'current-run'
+    const invoke = async (input: Omit<CodebuffToolCall<'update_plan_status'>['input'], 'path'>) => (
+      await handleRuntimeUpdatePlanStatus({
+        previousToolCallFinished: Promise.resolve(), toolCall: makeCall({ ...input, path: relative }),
+        fileContext: { projectRoot: root, fileTreeSource: 'live' },
+        fileSystem: { hostProcessView: true },
+        agentTemplate: { programmaticConfig: { executePlan: true } },
+        agentState: state, ancestorRunIds: [], runId: state.runId, userInputId: 'turn-1',
+        getCompactionRecoveryPlan: () => ({ session: slug }), resolveGateWorkspace: () => workspace,
+        logger: silentLogger,
+      })
+    ).output[0]!.value
+    expect(await invoke({ expectedRevision: 0, updates: [{ taskId: 'P1.1', status: 'in_progress' }] })).toMatchObject({ revision: 1 })
+    const claimed = fs.readFileSync(plan, 'utf8')
+    expect(claimed).toContain('- [~] P1.1')
+    const receiptId = 'plan-gate:P1.1:current-run'
+    const completion = {
+      expectedRevision: 1, updates: [{ taskId: 'P1.1', status: 'done' as const }],
+      checkpoint: { taskId: 'P1.1', phase: 'validation' as const, passed: true, receiptIds: [receiptId] },
+    }
+    expect(await invoke(completion)).toMatchObject({ errorCode: 'plan_checkpoint_unverified' })
+    const observed = workspace.observe('source.ts')
+    if (observed.kind !== 'file') throw new Error('Fixture source unavailable')
+    const fingerprint = `v3:${'b'.repeat(64)}`
+    state.base2GateVerification = { version: 1, runId: state.runId, validation: 'passed', review: 'passed', workRemaining: false, snapshotFingerprint: fingerprint }
+    state.planExecutionProof = {
+      version: 1, receiptId, claim: state.planExecutionClaim!,
+      workspaceIdentity: workspace.identity, comparisonBasis: head, fingerprint,
+      files: [{ path: 'source.ts', marker: `sha256:${observed.digest}:${observed.byteLength}` }],
+    }
+    fs.writeFileSync(file, 'export const enabled = 2\n')
+    expect(await invoke(completion)).toMatchObject({ errorCode: 'plan_checkpoint_unverified' })
+    expect(fs.readFileSync(plan, 'utf8')).toBe(claimed)
+    fs.writeFileSync(file, 'export const enabled = 1\n')
+    fs.writeFileSync(path.join(root, '.git/HEAD'), `${'c'.repeat(40)}\n`)
+    expect(await invoke(completion)).toMatchObject({ errorCode: 'plan_checkpoint_unverified' })
+    expect(fs.readFileSync(plan, 'utf8')).toBe(claimed)
+    fs.writeFileSync(path.join(root, '.git/HEAD'), `${head}\n`)
+    expect(await invoke(completion)).toMatchObject({ revision: 2 })
+    expect(fs.readFileSync(plan, 'utf8')).toContain('- [x] P1.1')
+    expect(state.planExecutionClaim).toBeUndefined()
+    expect(state.planExecutionProof).toBeUndefined()
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
 
 describe('validatePlanStatusPath', () => {
   test('accepts STATUS.md and LESSONS.md under .agents/sessions/<slug>/', () => {
@@ -170,22 +236,326 @@ describe('applyTaskUpdate', () => {
 })
 
 describe('handleUpdatePlanStatus', () => {
-  let prevCwd: string
   let tempDir: string
 
+  const handleUpdatePlanStatus = (
+    params: Omit<
+      Parameters<typeof handleRuntimeUpdatePlanStatus>[0],
+      'fileContext' | 'agentTemplate'
+    >,
+  ) =>
+    handleRuntimeUpdatePlanStatus({
+      ...params,
+      fileContext: { projectRoot: tempDir },
+      agentTemplate: { programmaticConfig: { planOnly: true } },
+    })
+
   beforeEach(() => {
-    prevCwd = process.cwd()
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'update-plan-status-'))
-    process.chdir(tempDir)
     fs.mkdirSync(path.join(tempDir, '.agents', 'sessions', 'demo'), {
       recursive: true,
     })
   })
 
   afterEach(() => {
-    process.chdir(prevCwd)
     fs.rmSync(tempDir, { recursive: true, force: true })
   })
+
+  const planArtifact = '.agents/sessions/demo/PLAN.md'
+  const statusArtifact = '.agents/sessions/demo/STATUS.md'
+  const stateArtifact = '.agents/sessions/demo/STATE.json'
+  const eventsArtifact = '.agents/sessions/demo/EVENTS.jsonl'
+  const pendingPlan = '# Plan\n- [ ] P1-T1 First\n- [ ] P1-T2 Second\n'
+
+  function executePlan(
+    root: string,
+    input: CodebuffToolCall<'update_plan_status'>['input'],
+    opts: Partial<Parameters<typeof handleRuntimeUpdatePlanStatus>[0]> = {},
+  ) {
+    return handleRuntimeUpdatePlanStatus({
+      previousToolCallFinished: Promise.resolve(),
+      toolCall: makeCall(input),
+      logger: silentLogger,
+      fileContext: { projectRoot: root },
+      agentTemplate: { programmaticConfig: { planOnly: false } },
+      ancestorRunIds: [],
+      agentState: { agentId: 'root-agent' } as AgentState,
+      runId: 'root-run',
+      userInputId: 'accepted-input',
+      getCompactionRecoveryPlan: ({ actor, userInputId }) => {
+        expect(actor).toEqual({
+          runId: 'root-run',
+          rootRunId: 'root-run',
+          agentId: 'root-agent',
+        })
+        expect(userInputId).toBe('accepted-input')
+        return { session: 'demo' }
+      },
+      ...opts,
+    })
+  }
+
+  test('binds independent Execute Plan writes to the two captured roots', async () => {
+    const other = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'update-plan-status-second-'),
+    )
+    try {
+      fs.mkdirSync(path.join(other, path.dirname(planArtifact)), {
+        recursive: true,
+      })
+      for (const root of [tempDir, other]) {
+        expect(root).not.toBe(process.cwd())
+        fs.writeFileSync(path.join(root, planArtifact), pendingPlan)
+      }
+      const [a, b] = await Promise.all(
+        [tempDir, other].map((root, i) =>
+          executePlan(root, {
+            path: planArtifact,
+            expectedRevision: 0,
+            sessionStatus: 'executing',
+            updates: [{ taskId: `P1-T${i + 1}`, status: 'in_progress' }],
+          }),
+        ),
+      )
+      expect(a.output[0].value).toMatchObject({
+        revision: 1,
+        message: expect.stringContaining('P1-T1'),
+      })
+      expect(b.output[0].value).toMatchObject({
+        revision: 1,
+        message: expect.stringContaining('P1-T2'),
+      })
+      for (const [i, root] of [tempDir, other].entries()) {
+        const claimed = `P1-T${i + 1}`
+        expect(
+          fs.readFileSync(path.join(root, planArtifact), 'utf8'),
+        ).toContain(`- [~] ${claimed}`)
+        expect(
+          JSON.parse(fs.readFileSync(path.join(root, stateArtifact), 'utf8')),
+        ).toMatchObject({
+          slug: 'demo',
+          currentTask: claimed,
+          status: 'executing',
+          revision: 1,
+          checkpoint: null,
+        })
+        expect(
+          fs.readFileSync(path.join(root, eventsArtifact), 'utf8'),
+        ).toContain(claimed)
+      }
+    } finally {
+      fs.rmSync(other, { recursive: true, force: true })
+    }
+  })
+
+  test('requires the exact host-named session and an explicit revision in Execute Plan', async () => {
+    fs.writeFileSync(path.join(tempDir, planArtifact), pendingPlan)
+    const input = {
+      path: planArtifact,
+      updates: [{ taskId: 'P1-T1', status: 'in_progress' as const }],
+    }
+    for (const [call, opts, errorCode] of [
+      [
+        { ...input, expectedRevision: 0 },
+        { getCompactionRecoveryPlan: undefined },
+        'plan_session_scope_required',
+      ],
+      [
+        { ...input, expectedRevision: 0 },
+        { getCompactionRecoveryPlan: () => ({ session: 'other' }) },
+        'plan_session_scope_mismatch',
+      ],
+      [
+        { ...input, expectedRevision: 0 },
+        { ancestorRunIds: ['parent'] },
+        'plan_session_scope_required',
+      ],
+      [input, {}, 'plan_revision_required'],
+    ] as const) {
+      const result = await executePlan(tempDir, call, opts)
+      expect(result.output[0].value).toMatchObject({ errorCode })
+    }
+    expect(fs.readFileSync(path.join(tempDir, planArtifact), 'utf8')).toBe(
+      pendingPlan,
+    )
+    expect(fs.existsSync(path.join(tempDir, stateArtifact))).toBe(false)
+  })
+
+  test('a companion append consumes the revision so competing writers cannot replay it', async () => {
+    fs.writeFileSync(path.join(tempDir, statusArtifact), '# Status\n')
+    const updates = await Promise.all(
+      ['First writer', 'Second writer'].map((body) =>
+        executePlan(tempDir, {
+          path: statusArtifact,
+          expectedRevision: 0,
+          append: { heading: 'Progress', body },
+        }),
+      ),
+    )
+    const results = updates.map((it) => it.output[0].value)
+    expect(
+      results.filter((value) => value && 'revision' in value),
+    ).toHaveLength(1)
+    expect(results.filter((value) => value && 'errorCode' in value)).toEqual([
+      expect.objectContaining({
+        errorCode: expect.stringMatching(
+          /^plan_(revision_conflict|session_busy)$/,
+        ),
+      }),
+    ])
+    const post = fs.readFileSync(path.join(tempDir, statusArtifact), 'utf8')
+    expect(post.match(/writer/g)).toHaveLength(1)
+    expect(
+      JSON.parse(fs.readFileSync(path.join(tempDir, stateArtifact), 'utf8'))
+        .revision,
+    ).toBe(1)
+    const stale = await executePlan(tempDir, {
+      path: statusArtifact,
+      expectedRevision: 0,
+      append: { heading: 'Stale', body: 'Do not apply' },
+    })
+    expect(stale.output[0].value).toMatchObject({
+      errorCode: 'plan_revision_conflict',
+    })
+    expect(fs.readFileSync(path.join(tempDir, statusArtifact), 'utf8')).toBe(
+      post,
+    )
+  })
+
+  test('refuses a root replaced while the mutation is queued', async () => {
+    const oldRoot = `${tempDir}-original`
+    const call = {
+      path: planArtifact,
+      expectedRevision: 0,
+      updates: [{ taskId: 'P1-T1', status: 'in_progress' as const }],
+    }
+    fs.writeFileSync(path.join(tempDir, planArtifact), pendingPlan)
+    let release!: () => void
+    const wait = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const pending = executePlan(tempDir, call, {
+      previousToolCallFinished: wait,
+    })
+    fs.renameSync(tempDir, oldRoot)
+    try {
+      fs.mkdirSync(path.join(tempDir, path.dirname(planArtifact)), {
+        recursive: true,
+      })
+      fs.writeFileSync(path.join(tempDir, planArtifact), pendingPlan)
+      release()
+      expect((await pending).output[0].value).toMatchObject({
+        errorCode: 'plan_unsafe_path',
+      })
+      for (const root of [tempDir, oldRoot]) {
+        expect(fs.readFileSync(path.join(root, planArtifact), 'utf8')).toBe(
+          pendingPlan,
+        )
+        expect(fs.existsSync(path.join(root, stateArtifact))).toBe(false)
+      }
+    } finally {
+      release()
+      await pending
+      fs.rmSync(oldRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('does not treat a corrupt STATE or an interrupted lock as revision zero', async () => {
+    fs.writeFileSync(path.join(tempDir, statusArtifact), '# Status\n')
+    const call = {
+      path: statusArtifact,
+      expectedRevision: 0,
+      append: { heading: 'Progress', body: 'Not yet' },
+    }
+    fs.writeFileSync(path.join(tempDir, stateArtifact), '{')
+    expect((await executePlan(tempDir, call)).output[0].value).toMatchObject({
+      errorCode: 'plan_state_invalid',
+    })
+    fs.unlinkSync(path.join(tempDir, stateArtifact))
+    const lock = path.join(
+      tempDir,
+      path.dirname(statusArtifact),
+      '.plan-mutation.lock',
+    )
+    fs.writeFileSync(lock, '')
+    expect((await executePlan(tempDir, call)).output[0].value).toMatchObject({
+      errorCode: 'plan_session_busy',
+    })
+    expect(fs.readFileSync(path.join(tempDir, statusArtifact), 'utf8')).toBe(
+      '# Status\n',
+    )
+    expect(fs.existsSync(lock)).toBe(true)
+    expect(fs.existsSync(path.join(tempDir, eventsArtifact))).toBe(false)
+  })
+
+  test('refuses Execute Plan completion and checkpoint inputs even with gate-looking evidence', async () => {
+    const target = path.join(tempDir, planArtifact)
+    fs.writeFileSync(target, PLAN_WITH_CLAIMED_TASK)
+    const checkpoint = {
+      taskId: 'P1-T1',
+      phase: 'validation' as const,
+      passed: true,
+      receiptIds: [GATE_RECEIPT_ID],
+    }
+    for (const input of [
+      { updates: [{ taskId: 'P1-T1', status: 'done' as const }], checkpoint },
+      { updates: [{ taskId: 'P1-T1', completed: true }] },
+      { checkpoint },
+      { sessionStatus: 'completed' as const },
+      { requestCommittedSurfaceReview: true },
+      { append: { heading: 'Fake completion', body: '- [x] P1-T2 Bypass' } },
+    ]) {
+      const result = await executePlan(
+        tempDir,
+        { path: planArtifact, expectedRevision: 0, ...input },
+        {
+          agentState: {
+            agentId: 'root-agent',
+            base2ActiveWork: {
+              planTaskGateReceipts: [
+                { receiptId: GATE_RECEIPT_ID, taskId: 'P1-T1' },
+              ],
+            },
+          } as unknown as AgentState,
+        },
+      )
+      expect(result.output[0].value).toMatchObject({
+        errorCode: expect.stringMatching(
+          /^plan_(completion_disabled|bookkeeping_only)$/,
+        ),
+      })
+      expect(fs.readFileSync(target, 'utf8')).toBe(PLAN_WITH_CLAIMED_TASK)
+      expect(fs.existsSync(path.join(tempDir, stateArtifact))).toBe(false)
+      expect(fs.existsSync(path.join(tempDir, eventsArtifact))).toBe(false)
+    }
+  })
+
+  test.each(['STATE.json', 'EVENTS.jsonl'])(
+    'rejects a sibling-session alias via %s before editing Markdown',
+    async (basename) => {
+      const other = path.join(tempDir, '.agents/sessions/other')
+      fs.mkdirSync(other)
+      const otherFile = path.join(other, basename)
+      fs.writeFileSync(otherFile, '{}\n')
+      fs.symlinkSync(
+        otherFile,
+        path.join(tempDir, '.agents/sessions/demo', basename),
+      )
+      fs.writeFileSync(path.join(tempDir, planArtifact), pendingPlan)
+      const result = await executePlan(tempDir, {
+        path: planArtifact,
+        expectedRevision: 0,
+        updates: [{ taskId: 'P1-T1', status: 'in_progress' }],
+      })
+      expect(result.output[0].value).toMatchObject({
+        errorCode: 'plan_unsafe_path',
+      })
+      expect(fs.readFileSync(otherFile, 'utf8')).toBe('{}\n')
+      expect(fs.readFileSync(path.join(tempDir, planArtifact), 'utf8')).toBe(
+        pendingPlan,
+      )
+    },
+  )
 
   test('rejects disallowed paths without touching disk', async () => {
     const result = await handleUpdatePlanStatus({
@@ -234,15 +604,16 @@ describe('handleUpdatePlanStatus', () => {
         logger: silentLogger,
       })
 
-      const value = result.output[0].value as { errorMessage?: string }
-      expect(value.errorMessage).toMatch(/resolves outside the project root/)
+      expect(result.output[0].value).toMatchObject({
+        errorCode: 'plan_unsafe_path',
+      })
       expect(fs.readFileSync(outsideFile, 'utf8')).toBe('- [ ] Task A\n')
     } finally {
       fs.rmSync(outsideDir, { recursive: true, force: true })
     }
   })
 
-  test('updates an inside-root symlink target without replacing the symlink', async () => {
+  test('rejects artifacts aliased outside the exact session even inside the project', async () => {
     const target = path.join(tempDir, 'linked-STATUS.md')
     const symlinkPath = path.join(tempDir, '.agents/sessions/demo/STATUS.md')
     fs.writeFileSync(target, '- [ ] Task A\n')
@@ -257,10 +628,11 @@ describe('handleUpdatePlanStatus', () => {
       logger: silentLogger,
     })
 
-    const value = result.output[0].value as { message?: string }
-    expect(value.message).toMatch(/Updated 1 task line/)
+    expect(result.output[0].value).toMatchObject({
+      errorCode: 'plan_unsafe_path',
+    })
     expect(fs.lstatSync(symlinkPath).isSymbolicLink()).toBe(true)
-    expect(fs.readFileSync(target, 'utf8')).toBe('- [x] Task A\n')
+    expect(fs.readFileSync(target, 'utf8')).toBe('- [ ] Task A\n')
   })
 
   test('updates a matching checklist line in place', async () => {

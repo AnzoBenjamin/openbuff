@@ -21,6 +21,7 @@ import {
   createInitialWorkspaceState,
 } from '@codebuff/common/types/workspace-state'
 import { getChangeReviewBundleParams } from '@codebuff/common/tools/params/tool/get-change-review-bundle'
+import { buildReviewImpactPacket } from '@codebuff/common/agents/review-impact'
 
 import type { SemgrepRunner } from '../services/semgrep-baseline'
 
@@ -94,6 +95,36 @@ describe('getChangeReviewBundle', () => {
     )
     expect(Array.isArray((firstValue as { files: unknown }).files)).toBe(true)
     expect(typeof (firstValue as { diff: unknown }).diff).toBe('string')
+  })
+
+  test('shows staged changes in the diff and identifies untracked files separately', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-review-staged-'))
+    temporaryRoots.push(cwd)
+    const git = (...args: string[]) => spawnSync('git', args, { cwd })
+    expect(git('init', '-q').status).toBe(0)
+    fs.writeFileSync(path.join(cwd, 'tracked.txt'), 'before\n')
+    expect(git('add', 'tracked.txt').status).toBe(0)
+    expect(git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'base').status).toBe(0)
+    fs.writeFileSync(path.join(cwd, 'tracked.txt'), 'staged\n')
+    expect(git('add', 'tracked.txt').status).toBe(0)
+    fs.writeFileSync(path.join(cwd, 'new.txt'), 'untracked\n')
+    const [{ value }] = await getMediatedBundle({ cwd, skipSecurityScan: true })
+    expect(value).toMatchObject({ diffBasis: 'worktree-vs-head', untrackedFiles: ['new.txt'] })
+    expect('diff' in value && value.diff).toContain('+staged')
+    if (!('diff' in value)) throw new Error('Expected Git diff evidence')
+    expect(buildReviewImpactPacket(['tracked.txt', 'new.txt'], value)).toMatchObject({
+      changes: [{ path: 'tracked.txt', oldLine: 1, newLine: 1, patch: '-before\n+staged' }],
+      omittedPaths: ['new.txt'],
+    })
+
+    expect(git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'large').status).toBe(0)
+    fs.rmSync(path.join(cwd, 'new.txt'))
+    fs.writeFileSync(path.join(cwd, 'tracked.txt'), 'X'.repeat(1500))
+    expect(git('add', 'tracked.txt').status).toBe(0)
+    expect(git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'larger').status).toBe(0)
+    const [clean] = await getMediatedBundle({ cwd, max_chars: 500, skipSecurityScan: true })
+    expect(clean.value).toMatchObject({ diffBasis: 'last-commit', truncated: true })
+    expect('diff' in clean.value && clean.value.diff.length).toBeLessThan(700)
   })
 
   test('carries the evidence-only snapshotIdUsage warning in the success payload', async () => {

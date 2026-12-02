@@ -9,6 +9,7 @@ import { z } from 'zod/v4'
 
 import type { MCPConfig } from './mcp'
 import type { Model } from '../old-constants'
+import type { TrustedBundleRef } from '../templates/trusted-bundle'
 import type { ToolResultOutput } from './messages/content-part'
 import type { AgentState, AgentTemplateType } from './session-state'
 import type {
@@ -112,6 +113,20 @@ export type AgentTemplate<
 > = {
   /** Runtime provenance used to enforce executable-template trust boundaries. */
   executionSource?: 'bundled' | 'local' | 'database'
+  /**
+   * Opaque process-local reference to the live generator behind a string
+   * `handleSteps` (see templates/trusted-handle-steps). Resolves only in the
+   * process that registered it and only while the source still matches.
+   */
+  trustedHandleStepsRef?: string
+  /**
+   * Content address of a built bundle holding this agent's generator together
+   * with its imports (see templates/trusted-bundle). Unlike
+   * `trustedHandleStepsRef` it is plain data and crosses process boundaries;
+   * the consumer resolves it from its own bundle store and refuses a hash
+   * mismatch. Never honoured for database-sourced templates.
+   */
+  trustedBundleRef?: TrustedBundleRef
   id: AgentTemplateType
   displayName: string
   /**
@@ -161,6 +176,8 @@ export type AgentTemplate<
   maxSpawnDepth?: number
 
   mcpServers: Record<string, MCPConfig>
+  /** Attached servers granted model-facing all-tools compatibility. [] is selected-only. */
+  mcpAllTools?: string[]
   /** Opaque per-server references verified by the originating host. */
   mcpServerReferences?: Record<string, string>
   toolNames: (ToolName | (string & {}))[]
@@ -181,7 +198,7 @@ export type AgentTemplate<
     | 'tmux-test'
     | 'workspace-write'
     | 'full-access'
-  /** Runtime-enforced project-relative glob allowlists for filesystem tools. */
+  /** Advisory project-relative glob hints, not a mutation or read authorization boundary. */
   filesystemScope?: {
     read?: string[]
     write?: string[]

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { runToolchainNode, ToolchainExecutionError } from './toolchain-execution'
 import type { ToolchainExecutionContext } from './toolchain-execution'
@@ -9,6 +9,7 @@ import {
   resolveProjectPath,
   resolveProjectPathForFileSystem,
 } from '@codebuff/common/util/project-path-containment'
+import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
 import {
   abortReason,
@@ -20,6 +21,7 @@ import {
 import { createNodeFileSystem } from '../tools/node-filesystem'
 import { LocalHarnessStore } from './local-harness-store'
 
+import type { RoutingInvocationEvidence } from '@codebuff/common/tools/params/tool/get-affected-tests'
 import type { LocalHarnessRecord } from './local-harness-store'
 
 export type EnvironmentInspection = {
@@ -51,7 +53,8 @@ const manifestNames = [
   'setup.py',
   'setup.cfg',
 ]
-const discoveryMarkerNames = ['gradlew', 'mvnw']
+const gradleSettingsNames = ['settings.gradle', 'settings.gradle.kts']
+const discoveryMarkerNames = ['gradlew', 'mvnw', 'pytest.ini', 'CMakeLists.txt', ...gradleSettingsNames]
 const lockfileNames = [
   'bun.lock',
   'bun.lockb',
@@ -83,7 +86,46 @@ const ignoredDiscoveryDirectories = new Set([
   '__pycache__',
 ])
 
-function discoverNamedFiles(root: string): string[] {
+export type RoutingGap =
+  | 'directory-limit' | 'depth-limit' | 'unreadable-directory' | 'inventory-limit'
+  | 'file-limit' | 'candidate-limit' | 'ownership-limit' | 'unverified-input' | 'unverified-candidate'
+  | 'workspace-unavailable' | 'relationship-unavailable' | 'build-graph-unavailable'
+
+type RoutingInventory = {
+  named: string[]
+  testIndex: Map<string, string[]>
+  gaps: Set<RoutingGap>
+  visitedDirectories: number
+  testCount: number
+}
+
+function newRoutingInventory(): RoutingInventory {
+  return { named: [], testIndex: new Map(), gaps: new Set(), visitedDirectories: 0, testCount: 0 }
+}
+
+const workspaceInventoryLimit = 20_000
+
+function collectInventoryFile(inventory: RoutingInventory, root: string, absolute: string, isNamed: boolean) {
+  const file = path.relative(root, absolute).split(path.sep).join('/')
+  const key = isNamed ? undefined : routingTestKey(file)
+  if ((!isNamed && !key) || !isRoutingPath(file)) return
+  if (isNamed) {
+    if (inventory.named.length < workspaceInventoryLimit) inventory.named.push(file)
+    else inventory.gaps.add('inventory-limit')
+    return
+  }
+  if (!key) return
+  const bucket = inventory.testIndex.get(key) ?? []
+  if (inventory.testCount >= workspaceInventoryLimit || bucket.length >= 128) {
+    inventory.gaps.add('inventory-limit')
+    return
+  }
+  bucket.push(file)
+  inventory.testCount++
+  inventory.testIndex.set(key, bucket)
+}
+
+function discoverNamedFiles(root: string): RoutingInventory {
   // Iterative walk with hard caps on depth and visited directories, ported
   // from build-graph's discoverBuildGraphFiles (security review F3): the old
   // unbounded recursion could stack-overflow or stall the main thread on a
@@ -100,7 +142,7 @@ function discoverNamedFiles(root: string): string[] {
     ...lockfileNames,
     ...discoveryMarkerNames,
   ])
-  const found: string[] = []
+  const inventory = newRoutingInventory()
   const stack: Array<{ directory: string; depth: number }> = [
     { directory: root, depth: 0 },
   ]
@@ -108,12 +150,14 @@ function discoverNamedFiles(root: string): string[] {
   while (stack.length > 0) {
     const current = stack.pop()
     if (!current) break
-    if (visited++ >= MAX_VISITED_DIRS) break
-    if (current.depth > MAX_WALK_DEPTH) continue
+    if (visited >= MAX_VISITED_DIRS) { inventory.gaps.add('directory-limit'); break }
+    if (current.depth > MAX_WALK_DEPTH) { inventory.gaps.add('depth-limit'); continue }
+    visited++
     let entries: fs.Dirent[]
     try {
       entries = fs.readdirSync(current.directory, { withFileTypes: true })
     } catch {
+      inventory.gaps.add('unreadable-directory')
       continue
     }
     for (const entry of entries) {
@@ -123,16 +167,15 @@ function discoverNamedFiles(root: string): string[] {
         if (!ignoredDiscoveryDirectories.has(entry.name)) {
           stack.push({ directory: absolute, depth: current.depth + 1 })
         }
-      } else if (
-        wanted.has(entry.name) ||
-        entry.name.endsWith('.csproj') ||
-        entry.name.endsWith('.sln')
-      ) {
-        found.push(path.relative(root, absolute).replace(/\\/g, '/'))
+      } else if (entry.isFile()) {
+        collectInventoryFile(inventory, root, absolute,
+          wanted.has(entry.name) || /\.(csproj|sln)$/.test(entry.name))
       }
     }
   }
-  return found.sort()
+  inventory.visitedDirectories = visited
+  inventory.named.sort()
+  return inventory
 }
 
 /**
@@ -164,7 +207,7 @@ const MANIFEST_PRE_READ_FS_PHASE = 'manifestPreRead'
 async function discoverNamedFilesAsync(
   root: string,
   signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<RoutingInventory> {
   const MAX_WALK_DEPTH = 12
   // Canonical visit order: below this cap both walks visit the identical set
   // (output is sorted), but above it the level batching here and the sync
@@ -177,7 +220,7 @@ async function discoverNamedFilesAsync(
     ...lockfileNames,
     ...discoveryMarkerNames,
   ])
-  const found: string[] = []
+  const inventory = newRoutingInventory()
   let visited = 0
   let level: Array<{ directory: string; depth: number }> = [
     { directory: root, depth: 0 },
@@ -188,6 +231,7 @@ async function discoverNamedFilesAsync(
     // whole level past the cap would still be read. The old manual batches
     // short-circuited the same way by stopping once the cap was reached.
     const batch = level.slice(0, MAX_VISITED_DIRS - visited)
+    if (batch.length < level.length) inventory.gaps.add('directory-limit')
     const listings = await mapWithConcurrency(
       batch,
       discoveryWalkReadDirConcurrency,
@@ -204,29 +248,28 @@ async function discoverNamedFilesAsync(
     for (const [index, { directory, depth }] of batch.entries()) {
       visited += 1
       const entries = listings[index]
-      if (!entries) continue
-      for (const entry of entries) {
+      if (!entries) { inventory.gaps.add('unreadable-directory'); continue }
+      for (const entry of entries.sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1)) {
         if (entry.isSymbolicLink()) continue
         const absolute = path.join(directory, entry.name)
         if (entry.isDirectory()) {
-          if (
-            !ignoredDiscoveryDirectories.has(entry.name) &&
-            depth < MAX_WALK_DEPTH
-          ) {
-            next.push({ directory: absolute, depth: depth + 1 })
+          if (!ignoredDiscoveryDirectories.has(entry.name)) {
+            if (depth >= MAX_WALK_DEPTH) inventory.gaps.add('depth-limit')
+            else if (next.length >= MAX_VISITED_DIRS) inventory.gaps.add('directory-limit')
+            else next.push({ directory: absolute, depth: depth + 1 })
           }
-        } else if (
-          wanted.has(entry.name) ||
-          entry.name.endsWith('.csproj') ||
-          entry.name.endsWith('.sln')
-        ) {
-          found.push(path.relative(root, absolute).replace(/\\/g, '/'))
+        } else if (entry.isFile()) {
+          collectInventoryFile(inventory, root, absolute,
+            wanted.has(entry.name) || /\.(csproj|sln)$/.test(entry.name))
         }
       }
     }
     level = next
   }
-  return found.sort()
+  if (level.length) inventory.gaps.add('directory-limit')
+  inventory.visitedDirectories = visited
+  inventory.named.sort()
+  return inventory
 }
 
 /**
@@ -428,9 +471,9 @@ async function inferWorkspacesAsync(
   root: string,
   manifests: string[],
   allFiles: Set<string>,
+  gaps: Set<RoutingGap>,
   signal?: AbortSignal,
 ): Promise<ReturnType<typeof inferWorkspace>[]> {
-  const contents = new Map<number, string>()
   const pendingReads: Array<{ manifest: string; index: number }> = []
   for (const [index, manifest] of manifests.entries()) {
     if (path.posix.basename(manifest) !== 'package.json') continue
@@ -445,40 +488,29 @@ async function inferWorkspacesAsync(
     ) {
       continue
     }
+    if (pendingReads.length >= maxRoutingFiles) {
+      gaps.add('inventory-limit')
+      break
+    }
     pendingReads.push({ manifest, index })
   }
+  const canonicalRoot = pendingReads.length ? await realpath(root).catch(() => undefined) : undefined
+  const infer = (manifest: string, content?: string) =>
+    inferWorkspace(root, manifest, allFiles, content, 'provided', noteAsyncDiscoveryBlockingRead)
   const reads = await mapWithConcurrency(
     pendingReads,
     discoveryWalkReadDirConcurrency,
-    // A failed read resolves '', which fails the JSON parse in inferWorkspace
-    // and lands on its existing unknown-confidence path — never a second,
-    // blocking read attempt. An unreadable sync read answered the same way.
-    ({ manifest }) =>
-      withFilesystemSlot(
-        () => readFile(path.join(root, manifest), 'utf8').catch(() => ''),
-        signal,
-        MANIFEST_PRE_READ_FS_PHASE,
-        discoveryWalkReadDirConcurrency,
-      ),
+    // Keep only the inferred workspace, not all the manifest bytes together.
+    ({ manifest }) => withFilesystemSlot(async () => {
+      const text = canonicalRoot ? await readRoutingMetadata(path.join(canonicalRoot, manifest)) : undefined
+      return infer(manifest, text)
+    }, signal, MANIFEST_PRE_READ_FS_PHASE, discoveryWalkReadDirConcurrency),
     signal,
   )
-  for (const [readIndex, { index }] of pendingReads.entries()) {
-    contents.set(index, reads[readIndex])
-  }
-  // `provided` unconditionally: a manifest this pre-read skipped has its text
-  // decided by its lockfile, and one it could not read answers via the
-  // unknown-confidence parse failure. Neither may fall back to a blocking read,
-  // so the mode is what makes the guarantee structural rather than per-index.
-  return manifests.map((manifest, index) =>
-    inferWorkspace(
-      root,
-      manifest,
-      allFiles,
-      contents.get(index),
-      'provided',
-      noteAsyncDiscoveryBlockingRead,
-    ),
-  )
+  const byIndex = new Map(pendingReads.map(({ index }, position) => [index, reads[position]]))
+  // Unread manifests are inferred from a lockfile or remain unknown. The
+  // 'provided' mode never falls back to a blocking read.
+  return manifests.map((manifest, index) => byIndex.get(index) ?? infer(manifest))
 }
 
 let asyncDiscoveryBlockingReads = 0
@@ -905,6 +937,7 @@ async function refreshToolProbes(
 }
 
 type WorkspaceDiscovery = {
+  inventory: RoutingInventory
   root: string
   manifests: string[]
   lockfiles: string[]
@@ -1106,21 +1139,23 @@ async function awaitDiscovery(
  */
 function buildDiscovery(
   root: string,
-  discovered: string[],
+  inventory: RoutingInventory,
   workspaces: ReturnType<typeof inferWorkspace>[],
 ): WorkspaceDiscovery {
+  const discovered = inventory.named
   const manifests = discovered.filter((file) => {
     const base = path.posix.basename(file)
     return (
       manifestNames.includes(base) ||
       base.endsWith('.csproj') ||
-      base.endsWith('.sln')
+      base.endsWith('.sln') ||
+      base === 'CMakeLists.txt'
     )
   })
   const lockfiles = discovered.filter((file) =>
     lockfileNames.includes(path.posix.basename(file)),
   )
-  return { root, manifests, lockfiles, workspaces }
+  return { root, inventory, manifests, lockfiles, workspaces }
 }
 
 /**
@@ -1136,7 +1171,8 @@ function discoverWorkspaces(cwd: string): WorkspaceDiscovery {
   if (cached && 'result' in cached && cached.expiresAt > Date.now()) {
     return cached.result
   }
-  const discovered = discoverNamedFiles(root)
+  const inventory = discoverNamedFiles(root)
+  const discovered = inventory.named
   // One shared lookup set for every manifest: `inferWorkspace` only ever calls
   // `has` on it, so rebuilding the set per manifest was pure
   // O(manifests x discovered files) allocation on a path the aux gate hits
@@ -1151,7 +1187,7 @@ function discoverWorkspaces(cwd: string): WorkspaceDiscovery {
     .map((manifest) =>
       inferWorkspace(root, manifest, discoveredSet, undefined, 'sync'),
     )
-  const result = buildDiscovery(root, discovered, workspaces)
+  const result = buildDiscovery(root, inventory, workspaces)
   storeDiscoveryEntry(root, {
     expiresAt: Date.now() + discoveryCacheTtlMs,
     result,
@@ -1243,17 +1279,19 @@ async function collectWorkspaceDiscoveryAsync(
     ) {
       return published.result
     }
-    const discovered = await discoverNamedFilesAsync(root, signal)
+    const inventory = await discoverNamedFilesAsync(root, signal)
+    const discovered = inventory.named
     const workspaces = await inferWorkspacesAsync(
       root,
       discovered.filter((file) =>
         manifestNames.includes(path.posix.basename(file)),
       ),
       new Set(discovered),
+      inventory.gaps,
       signal,
     )
     throwIfAborted(signal)
-    const result = buildDiscovery(root, discovered, workspaces)
+    const result = buildDiscovery(root, inventory, workspaces)
     // Identity-checked publish: a clear, an eviction, or a newer traversal that
     // landed while this walk ran must win, so the pre-invalidation workspace
     // view cannot be written back over the slot the caller invalidated.
@@ -1669,11 +1707,8 @@ function collectAffectedTestTargets(
 }
 
 /**
- * Off-loop twin of `collectAffectedTestTargets`, used by the `get_affected_tests`
- * tool. Same candidates in the same order and the same packageRoot; the only
- * difference is that path containment and each existence check are awaited, so
- * neither the realpath nor the stat blocks the event loop the CLI TUI renders
- * on.
+ * Off-loop compatibility twin of `collectAffectedTestTargets`.
+ * New tool consumers use `discoverAffectedTestRoutes` for checked routing.
  */
 async function collectAffectedTestTargetsAsync(
   cwd: string,
@@ -1779,6 +1814,8 @@ export type TestImpactOptions = {
    * index inject the seam here.
    */
   reverseDeps?: (file: string) => string[]
+  /** The already-retrieved relationship packet exceeded this tool's budget. */
+  referencesTruncated?: boolean
 }
 
 const testImpactConfidenceRank: Record<TestImpactConfidence, number> = {
@@ -1805,9 +1842,9 @@ function parsePackageTestScripts(raw: string | undefined): string[] {
   if (raw === undefined) return []
   try {
     const parsed = JSON.parse(raw) as { scripts?: Record<string, string> }
-    return Object.keys(parsed.scripts ?? {}).filter((name) =>
-      /(^|:)test(:|$)/.test(name),
-    )
+    return Object.entries(parsed.scripts ?? {}).filter(([name, script]) =>
+      typeof script === 'string' && /^[A-Za-z0-9:_-]+$/.test(name) && /(^|:)test(:|$)/.test(name),
+    ).map(([name]) => name)
   } catch {
     return []
   }
@@ -1961,8 +1998,9 @@ function assembleTestImpact(
   owning: ReturnType<typeof inferWorkspace> | undefined,
   directory: string,
   manifestText: string | undefined,
+  verifiedBuildTool?: ReturnType<typeof buildToolTestCommands>,
 ): TestImpactAnalysis {
-  const { commands: buildToolCommands, confirmed } = buildToolTestCommands(
+  const { commands: buildToolCommands, confirmed } = verifiedBuildTool ?? buildToolTestCommands(
     owning,
     directory,
     manifestText,
@@ -2201,7 +2239,7 @@ function assembleBuildTarget(
   let commands: string[] = []
   if (workspace.ecosystem === 'javascript') {
     scripts = parseBuildScripts(manifestText)
-    commands = scripts.map((script) => `${workspace.manager} run ${script}`)
+    commands = workspace.manager === 'unknown' ? [] : scripts.map((script) => `${workspace.manager} run ${script}`)
   } else if (workspace.manager === 'cargo')
     commands = ['cargo check', 'cargo test', 'cargo clippy', 'cargo build']
   else if (workspace.manager === 'go')
@@ -2262,10 +2300,8 @@ function collectBuildTargets(
 }
 
 /**
- * Off-loop twin of `collectBuildTargets`, used by the `get_build_targets` tool.
- * Identical selection, scripts, commands, and confidence; the path containment
- * and the javascript manifest text are both awaited instead of blocking on the
- * event loop the CLI TUI renders on.
+ * Off-loop compatibility collector. The read tool uses `prepareHarnessRouting`
+ * to verify workspace and runner evidence before offering typed checks.
  */
 async function collectBuildTargetsAsync(
   cwd: string,
@@ -2309,6 +2345,696 @@ export async function getBuildTargetsAsync(
 ): Promise<BuildTarget[]> {
   const { workspaces } = await discoverWorkspacesAsync(cwd, signal)
   return collectBuildTargetsAsync(cwd, files, workspaces, signal)
+}
+
+export const maxRoutingFiles = 500
+const maxRoutingCandidates = 12
+const maxRoutingCandidateProbes = 1_000
+const maxRoutingDirectories = 2_000
+const maxMetadataBytes = 1_048_576
+
+export type RoutingStatus = 'candidate' | 'unknown' | 'partial'
+export type RoutingWorkspace = {
+  root: string
+  cwd: string
+  manifest: string
+  ecosystem: string
+  manager: string
+  confidence: 'confirmed' | 'inferred' | 'unknown'
+  managerEvidence?: string
+}
+
+type Invocation = RoutingInvocationEvidence
+export type RoutingCheck = Invocation & {
+  basis: 'package-script' | 'workspace-manifest'
+  kind: 'test' | 'build' | 'typecheck' | 'lint'
+}
+type TestSelector = Invocation & { scope: 'file' | 'package' | 'workspace'; paths?: string[] }
+type WorkspaceRoute = {
+  workspace: RoutingWorkspace
+  name: string
+  legacy: BuildTarget
+  checks: RoutingCheck[]
+  fileRunner?: { executable: 'bun' | 'python'; argv: string[] }
+  selectedSuiteRunner?: true
+}
+
+type Workspace = ReturnType<typeof inferWorkspace>
+
+function isRoutingPath(file: string): boolean {
+  return file.length <= 1024 && !/[\\:\x00-\x1f\x7f]/.test(file) &&
+    file.split('/').every((segment) => segment && segment !== '.' && segment !== '..' && !ignoredDiscoveryDirectories.has(segment)) &&
+    !isMandatorySensitiveReadPath(file)
+}
+
+function ecosystemsFor(file: string): string[] {
+  const name = path.posix.basename(file)
+  if (name === 'package.json' || /\.[cm]?[jt]sx?$/.test(name)) return ['javascript']
+  if (name === 'pyproject.toml' || /\.pyi?$/.test(name) || ['requirements.txt', 'setup.cfg'].includes(name)) return ['python']
+  if (name === 'go.mod' || name === 'go.sum' || name.endsWith('.go')) return ['go']
+  if (name === 'pom.xml') return ['java']
+  if (/\.gradle(?:\.kts)?$/.test(name)) return ['jvm']
+  if (/\.(?:java|kt|kts|groovy|scala)$/.test(name)) return ['java', 'jvm']
+  if (name === 'Cargo.toml' || name === 'Cargo.lock' || name.endsWith('.rs')) return ['rust']
+  if (name === 'Package.swift' || name.endsWith('.swift')) return ['swift']
+  if (/\.(?:cs|csproj|sln)$/.test(name)) return ['dotnet']
+  if (name === 'CMakeLists.txt' || /\.(?:c|cc|cpp|cxx|h|hpp)$/.test(name)) return ['c-cpp']
+  return []
+}
+
+function nameKey(stem: string): string {
+  return stem.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase().replace(/[_ -]+/g, '-')
+}
+
+function routingTestKey(file: string): string | undefined {
+  const name = path.posix.basename(file)
+  const stem = name.slice(0, -path.posix.extname(name).length)
+  const [ecosystem] = ecosystemsFor(file)
+  if (ecosystem === 'javascript' && /\.[cm]?[jt]sx?$/.test(name)) {
+    const base = stem.replace(/\.(?:(?:integration|e2e)\.)?(?:test|spec)$/, '')
+    if (base !== stem || file.split('/').includes('__tests__')) return `js:${nameKey(base)}`
+  }
+  if (ecosystem === 'python' && name.endsWith('.py')) {
+    const base = stem.replace(/^test_/, '').replace(/_test$/, '')
+    if (base !== stem) return `py:${nameKey(base)}`
+  }
+  if (ecosystem === 'go' && name.endsWith('_test.go')) return `go:${path.posix.dirname(file)}`
+  if ((ecosystem === 'java' || ecosystem === 'jvm') && /(?:^|\/)src\/test\//.test(file)) {
+    const base = stem.replace(/^(?:Test)(?=[A-Z])|(?:Tests?|Spec|IT)$/, '')
+    if (base !== stem) return `jvm:${nameKey(base)}`
+  }
+  return undefined
+}
+
+function routingSourceKey(file: string): string | undefined {
+  const test = routingTestKey(file)
+  if (test) return test
+  const extension = path.posix.extname(file)
+  if (!/^\.(?:[cm]?[jt]sx?|pyi?|go|java|kt|kts|groovy|scala)$/.test(extension)) return undefined
+  const stem = path.posix.basename(file, extension)
+  switch (ecosystemsFor(file)[0]) {
+    case 'javascript': return `js:${nameKey(stem)}`
+    case 'python': return `py:${nameKey(stem)}`
+    case 'go': return `go:${path.posix.dirname(file)}`
+    case 'java': case 'jvm': return `jvm:${nameKey(stem)}`
+    default: return undefined
+  }
+}
+
+function withinRoutingRoot(root: string, file: string) {
+  return root === '.' || file === root || file.startsWith(`${root}/`)
+}
+
+function routingOwners(discovery: WorkspaceDiscovery) {
+  const byRoot = new Map<string, Workspace[]>()
+  for (const workspace of discovery.workspaces.concat(discovery.manifests.flatMap((manifest) => {
+    const name = path.posix.basename(manifest)
+    if (name === 'CMakeLists.txt') return [{
+      root: path.posix.dirname(manifest), manifest, ecosystem: 'c-cpp', manager: 'cmake', confidence: 'inferred' as const,
+    }]
+    if (/\.(csproj|sln)$/.test(name)) return [inferWorkspace(discovery.root, manifest, new Set(), undefined, 'provided')]
+    return []
+  }))) {
+    const group = byRoot.get(workspace.root) ?? []
+    group.push(workspace)
+    byRoot.set(workspace.root, group)
+  }
+  return (file: string): Workspace | undefined => {
+    const ecosystems = ecosystemsFor(file)
+    if (!ecosystems.length) return undefined
+    for (let dir = path.posix.dirname(file); ; dir = path.posix.dirname(dir)) {
+      const group = byRoot.get(dir)
+      if (group) {
+        const matches = group.filter((workspace) => ecosystems.includes(workspace.ecosystem))
+        const exact = matches.find((workspace) => workspace.manifest === file)
+        if (exact) return exact
+        if (matches.length === 1) return matches[0]
+        if (matches.length > 1 && ecosystems[0] === 'python') {
+          return matches.find(({ manifest }) => path.posix.basename(manifest) === 'pyproject.toml')
+            ?? matches.find(({ manifest }) => path.posix.basename(manifest) === 'setup.cfg')
+            ?? matches[0]
+        }
+        // Never ascend into a parent and silently broaden when this directory
+        // has a relevant but ambiguous project (e.g. Maven and Gradle).
+        if (matches.length > 1) return undefined
+      }
+      if (dir === '.') return undefined
+    }
+  }
+}
+
+function isMissing(error: unknown) {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+/** A deleted or proposed file still has an owner, but only through its nearest
+ * existing, non-symlink ancestor. A dangling link is not a deleted file. */
+async function isRoutingInput(root: string, file: string, inspect: InspectRoutingDirectory, signal?: AbortSignal): Promise<boolean> {
+  const absolute = path.join(root, file)
+  const leaf = await trackOffLoopProbe(async () => {
+    try { return (await lstat(absolute)).isFile() && await realpath(absolute) === absolute }
+    catch (error) { return isMissing(error) ? 'missing' : false }
+  }, signal)
+  if (leaf !== 'missing') return leaf
+  // Coalesce even missing ancestors across sources and ownership verification.
+  for (let dir = path.posix.dirname(file); ; dir = path.posix.dirname(dir)) {
+    const parent = await inspect(dir)
+    if (!parent) return false
+    if (parent.present) return true
+    if (dir === '.') return false
+  }
+}
+
+/** Fresh, canonical regular-file evidence, not a checkout attestation or launch permit. */
+export async function verifiedRoutingFile(root: string, file: string, signal?: AbortSignal, executable = false) {
+  if (!isRoutingPath(file)) return false
+  const absolute = path.join(root, file)
+  return trackOffLoopProbe(async () => {
+    try {
+      const info = await lstat(absolute)
+      return info.isFile() && info.nlink === 1 && (!executable || (info.mode & 0o111) !== 0) && (await realpath(absolute)) === absolute
+    } catch { return false }
+  }, signal)
+}
+
+async function readRoutingMetadata(absolute: string): Promise<string | undefined> {
+  try {
+    const before = await lstat(absolute)
+    if (!before.isFile() || before.nlink !== 1 || await realpath(absolute) !== absolute) return undefined
+    const handle = await open(absolute, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.nlink !== 1 || info.dev !== before.dev || info.ino !== before.ino || info.size > maxMetadataBytes) return undefined
+      const bytes = Buffer.alloc(info.size + 1)
+      let offset = 0
+      while (offset < bytes.length) {
+        const read = await handle.read(bytes, offset, bytes.length - offset, offset)
+        if (read.bytesRead === 0) break
+        offset += read.bytesRead
+      }
+      const current = await lstat(absolute)
+      if (offset !== info.size || !current.isFile() || current.nlink !== 1 || current.ino !== info.ino ||
+        current.dev !== info.dev || current.size !== info.size || current.mtimeMs !== info.mtimeMs ||
+        current.ctimeMs !== info.ctimeMs || await realpath(absolute) !== absolute) return undefined
+      return bytes.subarray(0, offset).toString('utf8')
+    } finally { await handle.close() }
+  } catch { return undefined }
+}
+
+const jsRoutingManagers = ['bun', 'npm', 'pnpm', 'yarn'] as const
+type JsRoutingManager = (typeof jsRoutingManagers)[number]
+type RoutingDirectory = { present: boolean; names: ReadonlySet<string> }
+type InspectRoutingDirectory = (directory: string) => Promise<RoutingDirectory | undefined>
+type VerifyRoutingFile = (file: string, executable?: boolean) => Promise<boolean>
+
+const sharedSuiteRunner = 'scripts/run-workspace-tests.ts'
+// The workspace runner uses repoRoot + its lane's workspace argument, not its
+// process cwd. Only use the documented unit entry points in the owning package.
+const unitSuiteWorkspaces = new Set([
+  '.agents', 'agents', 'common', 'evals', 'packages/agent-runtime', 'packages/code-map',
+  'packages/indexer', 'packages/internal', 'sdk', 'scripts',
+])
+function documentedSuiteEvidence(root: string, script: string): string[] | undefined {
+  if (root === 'cli' && script === 'bun --no-env-file --no-install scripts/run-cli-tests.ts unit') {
+    return ['cli/scripts/run-cli-tests.ts', 'cli/scripts/preload-opentui.ts', sharedSuiteRunner]
+  }
+  const runner = path.posix.relative(root, sharedSuiteRunner)
+  if (unitSuiteWorkspaces.has(root) && script === `bun --no-env-file --no-install ${runner} ${root} unit`) {
+    return [sharedSuiteRunner]
+  }
+  return undefined
+}
+
+async function routingJsManager(
+  root: string,
+  declaration: unknown,
+  inspect: InspectRoutingDirectory,
+  verify: VerifyRoutingFile,
+  gaps: Set<RoutingGap>,
+): Promise<{ manager: JsRoutingManager; confidence: 'confirmed' | 'inferred'; lock?: string; declared: boolean } | undefined> {
+  const declared = typeof declaration === 'string' && /^(bun|npm|pnpm|yarn)(?:@[0-9][A-Za-z0-9.+-]*)?$/.exec(declaration)?.[1]
+  if (declaration !== undefined && !declared) return undefined
+  for (let dir = root; ; dir = path.posix.dirname(dir)) {
+    const listing = await inspect(dir)
+    if (!listing?.present) {
+      gaps.add('workspace-unavailable')
+      return undefined
+    }
+    const locks = javascriptManagerLockfiles.filter(([name]) => listing.names.has(name))
+    if (locks.length) {
+      const managers = new Set(locks.map(([, manager]) => manager))
+      if (managers.size !== 1 || (declared && !managers.has(declared))) return undefined
+      const lock = path.posix.join(dir, locks[0]![0])
+      if (!await verify(lock)) {
+        gaps.add('workspace-unavailable')
+        return undefined
+      }
+      const manager = jsRoutingManagers.find((manager) => managers.has(manager))!
+      return { manager, lock, declared: !!declared, confidence: dir === root ? 'confirmed' : 'inferred' }
+    }
+    // Explicit current package metadata beats an ancestor's inferred manager.
+    if (declared) return { manager: declared as JsRoutingManager, declared: true, confidence: 'confirmed' }
+    if (dir === '.') return { manager: 'npm', declared: false, confidence: 'inferred' }
+  }
+}
+
+function isJvmGradleProject(build: string): boolean {
+  const text = build.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/[^\n]*/gm, '')
+  const plugins = /^\s*plugins\s*\{([^}]*)\}/.exec(text)?.[1]
+  return !!plugins?.split(/[;\n]/).some((line) => /^(?:java(?:-library)?|`java-library`|id\s*(?:\(\s*)?['"](?:java(?:-library)?|org\.jetbrains\.kotlin\.jvm)['"]\s*\)?|kotlin\s*\(\s*['"]jvm['"]\s*\))(?:\s+version\s+['"][^'"]+['"])?$/.test(line.trim()))
+}
+
+// These strings are compatibility labels for fixed suite/check recipes only.
+// Never render a path-based selector or tool-reported package id as shell text.
+export function displayRoutingCheck({ executable, argv }: RoutingCheck): string {
+  return [executable, ...argv].join(' ')
+}
+
+async function verifyWorkspaceRoute(
+  root: string,
+  owner: Workspace,
+  inspect: InspectRoutingDirectory,
+  verify: VerifyRoutingFile,
+  gaps: Set<RoutingGap>,
+  signal?: AbortSignal,
+): Promise<WorkspaceRoute | undefined> {
+  const cwd = path.join(root, owner.root)
+  const entries = (await inspect(owner.root))?.names
+  if (!entries?.has(path.posix.basename(owner.manifest))) return undefined
+  const readMetadata = (file: string) => trackOffLoopProbe(() => readRoutingMetadata(path.join(root, file)), signal)
+  const text = await readMetadata(owner.manifest)
+  if (text === undefined) return undefined
+  const workspace: RoutingWorkspace = {
+    root: owner.root, cwd, manifest: owner.manifest, ecosystem: owner.ecosystem,
+    manager: owner.manager, confidence: 'inferred',
+  }
+  const checks: RoutingCheck[] = []
+  const offer = (
+    kind: RoutingCheck['kind'], executable: Invocation['executable'], argv: string[],
+    basis: RoutingCheck['basis'] = 'workspace-manifest', paths: string[] = [],
+  ) => {
+    const { cwd, manifest } = workspace
+    checks.push({ kind, executable, argv, basis, cwd, manifest, evidencePaths: [...new Set([manifest, ...paths])] })
+  }
+  let name = path.basename(cwd)
+  let scripts: string[] = []
+  let fileRunner: WorkspaceRoute['fileRunner']
+  let selectedSuiteRunner: WorkspaceRoute['selectedSuiteRunner']
+  if (workspace.ecosystem === 'javascript') {
+    const parsed = parseRoutingPackage(text)
+    if (!parsed) return undefined
+    if (parsed.name && parsed.name.length <= 256 && !/[\x00-\x1f\x7f]/.test(parsed.name)) name = parsed.name
+    const scriptNames = ['typecheck', 'test', 'lint', 'build'] as const
+    scripts = scriptNames.filter((script) => parsed.scripts[script]?.trim())
+    const manager = await routingJsManager(owner.root, parsed.packageManager, inspect, verify, gaps)
+    workspace.manager = manager?.manager ?? 'unknown'
+    workspace.confidence = manager?.confidence ?? 'unknown'
+    if (manager) {
+      const managerPaths = manager.lock ? [manager.lock] : []
+      workspace.managerEvidence = manager.declared ? owner.manifest : manager.lock
+      const test = parsed.scripts.test?.trim() ?? ''
+      const bun = /^bun( --no-env-file --no-install)? test( --isolate)?$/.exec(test)
+      const runnerPaths = documentedSuiteEvidence(owner.root, test)
+      const documentedSuite = runnerPaths && (await Promise.all(runnerPaths.map((file) => verify(file)))).every(Boolean)
+      if (runnerPaths && !documentedSuite) gaps.add('workspace-unavailable')
+      // Opaque scripts (including a tsc-only `test` alias) are declarations,
+      // never a known test runner. Top-level suite runners do not accept a
+      // proven per-file selector; preserve their own discovery/preload logic.
+      if (bun || documentedSuite || /^(?:vitest run|jest|node --test)$/.test(test)) {
+        offer('test', manager.manager, ['run', 'test'], 'package-script', [...managerPaths, ...(documentedSuite ? runnerPaths : [])])
+      }
+      const noLifecycleWrappers = !Object.hasOwn(parsed.scripts, 'pretest') && !Object.hasOwn(parsed.scripts, 'posttest')
+      if (bun && manager.manager === 'bun' && noLifecycleWrappers) {
+        fileRunner = { executable: 'bun', argv: [...(bun[1] ? ['--no-env-file', '--no-install'] : []), 'test', ...(bun[2] ? ['--isolate'] : [])] }
+      }
+      if (documentedSuite && manager.manager === 'bun' && noLifecycleWrappers) selectedSuiteRunner = true
+      for (const kind of ['typecheck', 'lint', 'build'] as const) {
+        if (scripts.includes(kind)) offer(kind, manager.manager, ['run', kind], 'package-script', managerPaths)
+      }
+    }
+  } else if (workspace.ecosystem === 'go' && /^\s*module[ \t]+[^\s]+/m.test(text)) {
+    offer('test', 'go', ['test', './...'])
+    offer('build', 'go', ['build', './...'])
+  } else if (workspace.ecosystem === 'python') {
+    const config = path.posix.join(owner.root, 'pytest.ini')
+    const setup = path.posix.join(owner.root, 'setup.cfg')
+    // pytest.ini takes precedence over pyproject.toml, including an empty ini.
+    const evidence = entries.has('pytest.ini') ? config
+      : path.posix.basename(owner.manifest) === 'pyproject.toml' && /^\s*\[(?:tool\.pytest\.ini_options|tool\.pytest)\]\s*$/m.test(text) ? owner.manifest
+      : entries.has('setup.cfg') ? setup : undefined
+    if (evidence) {
+      const configText = evidence === owner.manifest ? text : await readMetadata(evidence)
+      const isConfigured = configText !== undefined && (evidence === config
+        ? !configText.trim() || /^[ \t]*\[pytest\][ \t]*\r?$/m.test(configText)
+        : evidence === setup ? /^[ \t]*\[tool:pytest\][ \t]*\r?$/m.test(configText) : true)
+      if (configText === undefined) gaps.add('workspace-unavailable')
+      else if (isConfigured) {
+        // Do not add dependency-sync or install steps for uv/Poetry projects.
+        workspace.manager = 'python'
+        offer('test', 'python', ['-m', 'pytest'], 'workspace-manifest', [evidence])
+        fileRunner = { executable: 'python', argv: ['-m', 'pytest'] }
+      }
+    }
+  } else if (workspace.ecosystem === 'java' && /^\s*(?:<\?xml[^>]*>\s*)?<project(?:\s|\/?>)/.test(text.replace(/<!--[\s\S]*?-->/g, ''))) {
+    const wrapper = path.posix.join(owner.root, 'mvnw')
+    workspace.manager = entries.has('mvnw') ? 'maven-wrapper' : 'maven'
+    if (entries.has('mvnw') && !await verify(wrapper, true)) gaps.add('workspace-unavailable')
+    else {
+      const wrapped = workspace.manager === 'maven-wrapper'
+      const executable = wrapped ? './mvnw' : 'mvn'
+      const paths = wrapped ? [wrapper] : []
+      offer('test', executable, ['test'], 'workspace-manifest', paths)
+      offer('build', executable, ['package'], 'workspace-manifest', paths)
+    }
+  } else if (workspace.ecosystem === 'jvm' && isJvmGradleProject(text)) {
+    const settings = gradleSettingsNames.filter((file) => entries.has(file))
+    // A nested build file does not tell us how (or if) settings include it.
+    // With a verified local settings file, use root project tasks only.
+    if (settings.length === 1) {
+      const settingsPath = path.posix.join(owner.root, settings[0]!)
+      const wrapper = path.posix.join(owner.root, 'gradlew')
+      const wrapped = entries.has('gradlew')
+      workspace.manager = wrapped ? 'gradle-wrapper' : 'gradle'
+      if (!await verify(settingsPath) || (wrapped && !await verify(wrapper, true))) gaps.add('workspace-unavailable')
+      else {
+        const executable = wrapped ? './gradlew' : 'gradle'
+        const paths = wrapped ? [settingsPath, wrapper] : [settingsPath]
+        offer('test', executable, [':test'], 'workspace-manifest', paths)
+        offer('build', executable, [':build'], 'workspace-manifest', paths)
+      }
+    }
+  } else if (workspace.ecosystem === 'rust') {
+    const crate = parseCargoPackageName(text)
+    if (crate && /^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$/.test(crate)) {
+      name = crate
+      offer('test', 'cargo', ['test', '-p', crate])
+      offer('build', 'cargo', ['build', '-p', crate])
+    }
+  } else if (workspace.ecosystem === 'swift' && /^\/\/\s*swift-tools-version:\s*\d/m.test(text)) {
+    offer('test', 'swift', ['test'])
+    offer('build', 'swift', ['build'])
+  }
+  const legacy: BuildTarget = {
+    packageRoot: workspace.root, scripts, manifest: workspace.manifest, manager: workspace.manager,
+    confidence: checks.length ? workspace.confidence : 'unknown', commands: checks.map(displayRoutingCheck),
+  }
+  return { workspace, name, legacy, checks, fileRunner, selectedSuiteRunner }
+}
+
+function parseRoutingPackage(text: string) {
+  try {
+    const raw = JSON.parse(text) as { name?: unknown; packageManager?: unknown; scripts?: unknown } | null
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+    const scripts = Object.fromEntries(Object.entries(raw.scripts && typeof raw.scripts === 'object' && !Array.isArray(raw.scripts) ? raw.scripts : {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+    return { name: typeof raw.name === 'string' ? raw.name : undefined, packageManager: raw.packageManager, scripts }
+  } catch { return undefined }
+}
+
+type OwnershipRequest = { file: string; workspace: RoutingWorkspace }
+
+/** Call-local fresh directory facts, shared by manager and ownership checks. */
+function routingDirectoryReader(root: string, gaps: Set<RoutingGap>, signal?: AbortSignal): InspectRoutingDirectory {
+  const listings = new Map<string, Promise<RoutingDirectory | undefined>>()
+  return (directory) => {
+    const cached = listings.get(directory)
+    if (cached) return cached
+    if (listings.size >= maxRoutingDirectories) {
+      gaps.add('ownership-limit')
+      return Promise.resolve(undefined)
+    }
+    const listing = trackOffLoopProbe(async () => {
+      const absolute = path.join(root, directory)
+      try {
+        if (!(await lstat(absolute)).isDirectory() || await realpath(absolute) !== absolute) return undefined
+      } catch (error) {
+        return isMissing(error) ? { present: false, names: new Set<string>() } : undefined
+      }
+      try {
+        const names = new Set<string>()
+        for (const entry of await readdir(absolute)) {
+          if (isWorkspaceManifest(entry) || lockfileNames.includes(entry) || discoveryMarkerNames.includes(entry)) {
+            if (names.size >= maxRoutingFiles) {
+              gaps.add('ownership-limit')
+              return undefined
+            }
+            names.add(entry)
+          }
+        }
+        return { present: true, names }
+      } catch { return undefined }
+    }, signal)
+    listings.set(directory, listing)
+    return listing
+  }
+}
+
+/** A cached walk may have missed a new workspace. Refuse to broaden to the
+ * previously detected owner when a closer (or competing) manifest appears. */
+function routingOwnershipVerifier(inspect: InspectRoutingDirectory, named: Set<string>, signal?: AbortSignal) {
+  return (requests: OwnershipRequest[]) => mapWithConcurrency(requests, discoveryWalkReadDirConcurrency, async ({ file, workspace }) => {
+    const ecosystems = ecosystemsFor(file)
+    for (let directory = path.posix.dirname(file); withinRoutingRoot(workspace.root, directory); directory = path.posix.dirname(directory)) {
+      const entries = (await inspect(directory))?.names
+      if (!entries) return false
+      if (directory === workspace.root && !entries.has(path.posix.basename(workspace.manifest))) return false
+      for (const entry of entries) {
+        if (!isWorkspaceManifest(entry) || !ecosystemsFor(entry).some((ecosystem) => ecosystems.includes(ecosystem))) continue
+        const manifest = path.posix.join(directory, entry)
+        if (manifest !== workspace.manifest && (directory !== workspace.root || !named.has(manifest))) return false
+      }
+      if (directory === workspace.root) return true
+    }
+    return false
+  }, signal)
+}
+
+function isWorkspaceManifest(name: string): boolean {
+  return manifestNames.includes(name) || gradleSettingsNames.includes(name) || name === 'CMakeLists.txt' || /\.(csproj|sln)$/.test(name)
+}
+
+/** Reuse the same discovery cache as inspect_environment, not an additional tree walk. */
+export async function prepareHarnessRouting(cwd: string, inputs: string[], signal?: AbortSignal) {
+  throwIfAborted(signal)
+  const lexicalRoot = path.resolve(cwd)
+  const rootIdentity = await trackOffLoopProbe(async () => {
+    try {
+      const cwd = await realpath(lexicalRoot)
+      const info = await lstat(cwd, { bigint: true })
+      return info.isDirectory() && !/[\x00-\x1f\x7f]/.test(cwd) ? { cwd, dev: info.dev, ino: info.ino } : undefined
+    } catch { return undefined }
+  }, signal)
+  const discovery = await discoverWorkspacesAsync(lexicalRoot, signal)
+  const gaps = new Set(discovery.inventory.gaps)
+  if (inputs.length > maxRoutingFiles) gaps.add('file-limit')
+  const root = rootIdentity?.cwd ?? discovery.root
+  const normalized = [...new Set(inputs.slice(0, maxRoutingFiles).map((input) => {
+    if (!rootIdentity || input.length > 2048 || /[\x00-\x1f\x7f]/.test(input) || input.split(/[\\/]/).includes('..')) return undefined
+    const file = path.relative(lexicalRoot, path.resolve(lexicalRoot, input)).split(path.sep).join('/')
+    return isRoutingPath(file) ? file : undefined
+  }))]
+  const inspectDirectory = routingDirectoryReader(root, gaps, signal)
+  const paths = await mapWithConcurrency(normalized, discoveryWalkReadDirConcurrency, async (file) =>
+    file && await isRoutingInput(root, file, inspectDirectory, signal) ? file : undefined, signal)
+  if (paths.some((file) => file === undefined)) gaps.add('unverified-input')
+  const files = paths.filter((file): file is string => file !== undefined)
+  const ownerFor = routingOwners(discovery)
+  const owners = files.map(ownerFor)
+  const uniqueOwners = [...new Map(owners.flatMap((owner) => owner ? [[owner.manifest, owner] as const] : [])).values()]
+  const fileChecks = new Map<string, Promise<boolean>>()
+  const verifyFile: VerifyRoutingFile = (file, executable = false) => {
+    const key = `${executable}:${file}`
+    const pending = fileChecks.get(key) ?? verifiedRoutingFile(root, file, signal, executable)
+    fileChecks.set(key, pending)
+    return pending
+  }
+  const verified = await mapWithConcurrency(uniqueOwners, discoveryWalkReadDirConcurrency,
+    (owner) => verifyWorkspaceRoute(root, owner, inspectDirectory, verifyFile, gaps, signal), signal)
+  if (verified.some((route) => !route)) gaps.add('workspace-unavailable')
+  const byManifest = new Map(verified.flatMap((route) => route ? [[route.workspace.manifest, route] as const] : []))
+  const verifyOwnership = routingOwnershipVerifier(inspectDirectory, new Set(discovery.inventory.named), signal)
+  const scoped = files.flatMap((file, index) => {
+    const owner = owners[index]
+    const route = owner && byManifest.get(owner.manifest)
+    return route ? [{ file, route }] : []
+  })
+  const ownership = await verifyOwnership(scoped.map(({ file, route }) => ({ file, workspace: route.workspace })))
+  const retained = new Map(scoped.flatMap(({ file, route }, index) => ownership[index] ? [[file, route] as const] : []))
+  if (ownership.some((current) => !current)) gaps.add('workspace-unavailable')
+  const checkRoot = async () => {
+    const attached = rootIdentity && await trackOffLoopProbe(async () => {
+      try {
+        const after = await lstat(rootIdentity.cwd, { bigint: true })
+        return after.dev === rootIdentity.dev && after.ino === rootIdentity.ino && await realpath(lexicalRoot) === rootIdentity.cwd
+      } catch { return false }
+    }, signal)
+    if (!attached) gaps.add('workspace-unavailable')
+    return !!attached
+  }
+  return {
+    root, checkRoot, ownerFor, verifyOwnership, verifyFile, gaps, testIndex: discovery.inventory.testIndex,
+    scopes: files.map((file) => ({ file, route: retained.get(file) })),
+    workspaces: [...new Set(retained.values())], visitedDirectories: discovery.inventory.visitedDirectories,
+    truncated: inputs.length > maxRoutingFiles,
+  }
+}
+
+export type HarnessRouting = Awaited<ReturnType<typeof prepareHarnessRouting>>
+
+export function routingDiscovery(routing: HarnessRouting) {
+  return {
+    evidence: 'discovery-only' as const,
+    scan: { status: routing.gaps.size ? 'partial' as const : 'complete' as const,
+      reasons: [...routing.gaps].sort(), visitedDirectories: routing.visitedDirectories },
+    ...(routing.truncated ? { truncated: true } : {}),
+  }
+}
+
+export function routingStatus(routing: HarnessRouting, usable: boolean): RoutingStatus {
+  return routing.gaps.size ? 'partial' : usable ? 'candidate' : 'unknown'
+}
+
+function testSelectors(route: WorkspaceRoute | undefined, candidates: string[]): TestSelector[] {
+  if (!route) return []
+  const defaultTest = route.checks.find((check) => check.kind === 'test')
+  if (!defaultTest) return []
+  const { kind: _kind, ...invocation } = defaultTest
+  const selectors: TestSelector[] = []
+  const relativeArg = (file: string) => `./${path.posix.relative(route.workspace.root, file)}`
+  const evidenceFor = (paths: string[]) => [...new Set([...invocation.evidencePaths, ...paths])]
+  if (route.fileRunner) {
+    const { executable, argv } = route.fileRunner
+    for (const candidate of candidates) {
+      // Bun defaults to test/spec files and Pytest accepts a concrete module.
+      // __tests__ helper files are useful hints but not known Bun selectors.
+      if (executable === 'bun' && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(candidate)) continue
+      selectors.push({ ...invocation, scope: 'file', executable, argv: [...argv, relativeArg(candidate)],
+        paths: [candidate], basis: 'runner-path', evidencePaths: evidenceFor([candidate]) })
+    }
+  } else if (route.workspace.ecosystem === 'go' && candidates.length) {
+    const directory = path.posix.relative(route.workspace.root, path.posix.dirname(candidates[0]))
+    // Go's package-path grammar is narrower than the host filesystem's.
+    // Spaces in the module cwd are fine; don't guess a selector for a
+    // directory whose package argument is not in that grammar.
+    if (!directory || directory.split('/').every((part) => /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/.test(part) && part !== 'vendor' && part !== 'testdata')) {
+      selectors.push({ ...invocation, scope: 'package', executable: 'go', argv: ['test', directory ? `./${directory}` : '.'],
+        paths: candidates, basis: 'go-package', evidencePaths: evidenceFor(candidates) })
+    }
+  }
+  selectors.push({ scope: 'workspace', ...invocation })
+  return selectors
+}
+
+function jvmSourcePackage(file: string, root: string, lane: 'main' | 'test'): string | undefined {
+  const relative = path.posix.relative(root, file)
+  const match = /^src\/(main|test)\/(?:java|kotlin|groovy|scala)\/(.+)$/.exec(relative)
+  return match?.[1] === lane ? path.posix.dirname(match[2]!) : undefined
+}
+
+export async function discoverAffectedTestRoutes(cwd: string, files: string[], options: TestImpactOptions = {}, signal?: AbortSignal) {
+  const routing = await prepareHarnessRouting(cwd, files, signal)
+  const graphAvailable = options.reverseDeps !== undefined
+  if (options.referencesTruncated) routing.gaps.add('candidate-limit')
+  const knownPaths = new Set<string>()
+  const speculativePaths = new Set<string>()
+  const proposed = routing.scopes.map(({ file, route }) => {
+    const owner = route?.workspace.manifest ?? routing.ownerFor(file)?.manifest
+    const ecosystems = ecosystemsFor(file)
+    const sameWorkspace = (candidate: string) => isRoutingPath(candidate) &&
+      (route ? withinRoutingRoot(route.workspace.root, candidate) && routing.ownerFor(candidate)?.manifest === owner :
+        !owner && ecosystems.some((ecosystem) => ecosystemsFor(candidate).includes(ecosystem)) && !routing.ownerFor(candidate))
+    const key = routingSourceKey(file)
+    const workspaceRoot = route?.workspace.root ?? '.'
+    const jvmPackage = key?.startsWith('jvm:') ? jvmSourcePackage(file, workspaceRoot, 'main') : undefined
+    const inPackage = (candidate: string) => jvmPackage === undefined || jvmSourcePackage(candidate, workspaceRoot, 'test') === jvmPackage
+    const local = new Set<string>()
+    if (routingTestKey(file) && sameWorkspace(file)) local.add(file)
+    else if (key?.startsWith('js:')) {
+      for (const candidate of testFileCandidates(file).map(path.posix.normalize)) {
+        if (sameWorkspace(candidate)) local.add(candidate)
+      }
+    } else if (key?.startsWith('go:')) {
+      const candidate = file.replace(/\.go$/, '_test.go')
+      if (sameWorkspace(candidate)) local.add(candidate)
+    }
+    const inventory = new Set(key ? (routing.testIndex.get(key) ?? []).filter((candidate) => sameWorkspace(candidate) && inPackage(candidate)) : [])
+    const convention = [...new Set([
+      ...[...local].filter((candidate) => inventory.has(candidate) || candidate === file),
+      ...inventory, ...local,
+    ])]
+    let graphPaths: string[] = []
+    try { graphPaths = options.reverseDeps?.(file) ?? [] }
+    catch { routing.gaps.add('relationship-unavailable') }
+    if (graphPaths.length > maxRoutingFiles) routing.gaps.add('candidate-limit')
+    const graph = [...new Set(graphPaths.slice(0, maxRoutingFiles).filter((candidate) => sameWorkspace(candidate) && routingTestKey(candidate)))]
+    const limit = (candidates: string[]) => {
+      if (candidates.length > maxRoutingCandidates) routing.gaps.add('candidate-limit')
+      return candidates.slice(0, maxRoutingCandidates)
+    }
+    const boundedConvention = limit(convention)
+    const boundedGraph = limit(graph)
+    for (const candidate of boundedConvention) {
+      if (inventory.has(candidate)) knownPaths.add(candidate)
+      else speculativePaths.add(candidate)
+    }
+    for (const candidate of boundedGraph) knownPaths.add(candidate)
+    return { file, route, convention: boundedConvention, graph: boundedGraph, local }
+  })
+  // Keep indexed/existing inventory ahead of hypothetical filenames across
+  // the entire request. Repeated paths consume one verification, not one/file.
+  const uniquePaths = new Set([...knownPaths, ...speculativePaths])
+  if (uniquePaths.size > maxRoutingCandidateProbes) routing.gaps.add('candidate-limit')
+  const probePaths = [...uniquePaths].slice(0, maxRoutingCandidateProbes)
+  const verified = await mapWithConcurrency(probePaths, discoveryWalkReadDirConcurrency,
+    (file) => routing.verifyFile(file), signal)
+  const present = new Set<string>()
+  for (const [index, candidate] of probePaths.entries()) {
+    if (verified[index]) present.add(candidate)
+    else if (knownPaths.has(candidate)) routing.gaps.add('unverified-candidate')
+  }
+  const candidateOwners = new Map<string, OwnershipRequest>()
+  for (const { route, convention, graph } of proposed) {
+    if (!route) continue
+    for (const candidate of [...convention, ...graph]) {
+      if (present.has(candidate)) candidateOwners.set(candidate, { file: candidate, workspace: route.workspace })
+    }
+  }
+  const toVerify = [...candidateOwners.values()]
+  const candidateOwnership = await routing.verifyOwnership(toVerify)
+  for (const [index, { file }] of toVerify.entries()) {
+    if (!candidateOwnership[index]) {
+      present.delete(file)
+      routing.gaps.add('workspace-unavailable')
+    }
+  }
+  const rootAttached = await routing.checkRoot()
+  if (!rootAttached) present.clear()
+  const impacts = proposed.map(({ file, route: scannedRoute, convention, graph, local }) => {
+    const route = rootAttached ? scannedRoute : undefined
+    const availableConvention = convention.filter((candidate) => present.has(candidate))
+    const availableGraph = graph.filter((candidate) => present.has(candidate))
+    const owner = route && { ...route.workspace, lockfile: undefined }
+    const test = route?.checks.find(({ kind }) => kind === 'test')
+    const impact = assembleTestImpact(file, availableConvention, availableGraph, owner, '.', undefined, {
+      commands: test ? [displayRoutingCheck(test)] : [], confirmed: route?.workspace.confidence === 'confirmed',
+    })
+    for (const candidate of impact.candidates) {
+      if (candidate.tier === 'convention' && !local.has(candidate.path) && candidate.path !== file) candidate.confidence = 'medium'
+    }
+    const candidates = [...new Set([...availableConvention, ...availableGraph])]
+    // An indexed path is an advisory relation even after path verification.
+    // It never upgrades coverage, and cannot manufacture a native selector.
+    // Same-name matches in several directories also need caller selection.
+    const selectable = availableConvention.filter((candidate) => local.has(candidate) || candidate === file)
+    const selectors = testSelectors(route,
+      selectable.length ? selectable : availableConvention.length === 1 || route?.workspace.ecosystem === 'go' ? availableConvention : [])
+    return {
+      target: { source: file, packageRoot: route?.workspace.root ?? '.', candidates, selectors,
+        status: routingStatus(routing, selectors.length > 0), ...(route ? { workspace: route.workspace } : {}) },
+      impact: { ...impact, ...(!graphAvailable ? { graphNote: 'No indexed relationships were supplied; the graph tier has no evidence.' } : {}) },
+    }
+  })
+  return { ...routingDiscovery(routing), targets: impacts.map(({ target }) => target), impact: impacts.map(({ impact }) => impact) }
 }
 
 export type ContextPacketItem = {

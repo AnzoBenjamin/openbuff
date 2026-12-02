@@ -604,6 +604,7 @@ export function buildDefaultSpawnSupervised(
     let runSteeringEnabled: true | undefined
     let agentMailboxEnabled: true | undefined
     let outcomeResolverEnabled = false
+    let specialistReadEvidenceEnabled = false
     let settled: SettledSubagentResult | undefined
     try {
       if (handlers) {
@@ -625,6 +626,7 @@ export function buildDefaultSpawnSupervised(
         runSteeringEnabled = (table as Partial<SupervisedBridgeHandlerTable>).runSteeringEnabled
         agentMailboxEnabled = (table as Partial<SupervisedBridgeHandlerTable>).agentMailboxEnabled
         outcomeResolverEnabled = typeof table.resolveRunOutcome === 'function'
+        specialistReadEvidenceEnabled = typeof table.checkSpecialistReadGaps === 'function'
         const tableNonce = (table as Partial<SupervisedBridgeHandlerTable>)
           .bridgeNonce
         if (typeof tableNonce === 'string' && tableNonce.length > 0) {
@@ -644,6 +646,7 @@ export function buildDefaultSpawnSupervised(
               ...(runSteeringEnabled ? { rpcRunSteering: true as const } : {}),
               ...(agentMailboxEnabled ? { rpcAgentMailbox: true as const } : {}),
               ...(outcomeResolverEnabled ? { rpcResolveRunOutcome: true as const } : {}),
+              ...(specialistReadEvidenceEnabled ? { rpcSpecialistReadEvidence: true as const } : {}),
             }
           : request
       // The request file carries the user prompt, the child systemPrompt, and
@@ -806,11 +809,10 @@ export function buildDefaultSpawnSupervised(
       try {
         rmSync(sandboxCwd, { recursive: true, force: true })
       } finally {
-        const ownership = journalOwnership
-        if (ownership) {
-          if (!settled?.cleanup || settled.cleanup.status === 'complete') ownership.release()
-          else void settled.whenCleanupConfirmed?.then(ownership.release).catch(() => {})
-        }
+        // Terminal process cleanup may remain unconfirmed, but the closed
+        // bridge can no longer issue journal RPCs. Do not retain its journal
+        // until an unrelated cleanup successor finds positive proof.
+        journalOwnership?.release()
       }
     }
   }
@@ -879,6 +881,9 @@ export function buildDefaultSpawnSupervised(
     let result = await runSettledAttempt(request, callOptions)
     let attemptNumber = 0
     while (
+      // No absence-of-receipt retry for detached/strict work: the previous
+      // process might have applied effects before losing its terminal proof.
+      request.detached !== true && request.processSupervision !== 'require' &&
       attemptNumber < policy.maxAttempts &&
       isRestartableCrash(result) &&
       // cancel-softlock fix: a parent-abort kill settles as a RESTARTABLE

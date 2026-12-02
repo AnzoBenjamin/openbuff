@@ -8,7 +8,7 @@ import {
   MemoryAuthorityModeSchema,
   MemoryTurnContextV2Schema,
 } from '@codebuff/common/types/memory-v2'
-import { runStatusFromOutcome } from '@codebuff/common/types/run-outcome'
+import { runCancellationOrigin, runStatusFromOutcome } from '@codebuff/common/types/run-outcome'
 import {
   AbortError,
   extractApiErrorDetails,
@@ -32,6 +32,7 @@ import {
   getEffectiveAgentToolNames,
   prepareUnlockedToolTiersForTurn,
 } from './util/agent-tool-names'
+import { getWriterCeiling } from './util/writer-scope'
 import {
   recordTokenObservation,
   setTokenCalibrationStorePath,
@@ -63,12 +64,25 @@ import {
 import type { RunResumeReport } from './util/run-journal'
 import { snapshotReplayValue } from './util/recorded-replay-prefix'
 import {
+  bindModelSpawnCatalog,
   buildAgentToolSet,
-  getModelVisibleSpawnableAgents,
+  modelToolNamesWithSpawnCatalog,
+  resolveModelSpawnCatalog,
 } from './templates/prompts'
 import { getAgentPrompt } from './templates/strings'
 import { getAdvertisedExternalToolDefinitions, getToolSet } from './tools/prompts'
+import { formatEffectiveToolHelp, projectEffectiveToolCatalog } from './tools/effective-tool-catalog'
 import { processStream } from './tools/stream-parser'
+import { MODEL_READ_REFERENCE_INSTRUCTION, projectModelReadReferences } from './tools/model-read-references'
+import {
+  getRetainedReadRefresh,
+  MAX_RETAINED_READ_RUNS,
+  READ_PLAN_RECOVERY_INSTRUCTION,
+  readFilesRecoveryStream,
+  retainedReadRefreshStream,
+  type ReadFilesRecoveryState,
+  type ReadPlan,
+} from './tools/read-files-recovery'
 import {
   BASE2_INSTRUCTIONS_TEMPLATE_PREFIX,
   INSTRUCTIONS_PROMPT_TAG,
@@ -77,7 +91,7 @@ import {
 } from './util/base2-turn-prompt'
 import { getAgentOutput } from './util/agent-output'
 import { formatAgentInbox } from './util/agent-coordination'
-import { reviewerVerdictIssue } from './util/reviewer-output'
+import { getSpecialistReviewAssignment, reviewerVerdictIssue } from './util/reviewer-output'
 import {
   initBudgetFromTemplate,
   checkBudgetExceeded,
@@ -106,6 +120,7 @@ import {
   COMPACTION_NO_PROGRESS_FRACTION,
   DEFAULT_MAX_CONTEXT_TOKENS,
   advanceGovernorIteration,
+  capSemanticCompactionBudget,
   createSemanticCompactionGovernor,
   getEffectiveContextLimits,
   getSemanticCompactionBudget,
@@ -118,12 +133,16 @@ import {
 import {
   deriveProtectedEvictionPaths,
   evictStaleToolResults,
-  EVICTION_KEEP_RECENT_STEPS,
 } from './util/tool-result-eviction'
-import {
-  archiveEvictedToolResults,
-  archivePreCompaction,
-} from './util/context-archive'
+import { archiveSettledTranscript, isHistoryRewriteArchive, stageRecallableToolEviction } from './util/context-archive'
+import type { ContextPlannerMode, ContextInputSource } from '@codebuff/common/types/context-planner'
+import { archivedVisibleMessageText } from '@codebuff/common/util/context-archive-message'
+import { applyTrustedContextInput, restoreActiveContextWork } from './util/context-work'
+import { compileActiveContextWork } from './util/active-context-packet'
+import { planAgentRequestContext } from './util/request-context-planner'
+import { commitArchivedHistoryReplacement } from './util/context-compaction-transaction'
+import type { CompactionEditor, CompactionRewriteObserver, ParentCompactionPermit } from './util/context-compaction-transaction'
+import type { SemanticCompactionBudget } from './util/context-pruning'
 import { maybeRunBackgroundConsolidation } from './util/context-consolidation-runner'
 import { verifyExtractionCoverage } from './util/compaction-verification'
 import {
@@ -145,6 +164,7 @@ import {
   mergeTaskMemoryDraft,
 } from './util/task-memory'
 import { prepareArchiveReferenceContext } from './util/context-archive-context'
+import { prepareCompactionRecovery } from './util/compaction-recovery'
 import {
   compileMemoryV2Context,
   countConceptAdvisoryEntries,
@@ -435,6 +455,7 @@ async function additionalToolDefinitions(
   >,
 ): Promise<CustomToolDefinitions> {
   const { agentTemplate, fileContext, agentState } = params
+  if (getWriterCeiling(agentTemplate)) return {}
   const effectiveToolNames = getEffectiveAgentToolNames(
     agentTemplate,
     agentState,
@@ -463,6 +484,7 @@ async function additionalToolDefinitions(
     // `agentTemplate` is a required non-optional param and `mcpServers` is a
     // required, schema-defaulted field on AgentTemplate — no assertion needed.
     mcpServers: agentTemplate.mcpServers,
+    mcpAllTools: agentTemplate.mcpAllTools,
     mcpAgentId: agentTemplate.id,
     mcpServerReferences: agentTemplate.mcpServerReferences,
     planOnly: agentTemplate.programmaticConfig?.planOnly === true,
@@ -554,6 +576,12 @@ export const runAgentStep = async (
     prepareLiveSteering?: () => Promise<Message | undefined>
     /** Ephemeral context (workspace snapshot and memory) assembled for this request. */
     memoryContextMessages?: Message[]
+    /** The alternative request-only bands, not the settled transcript. */
+    plannedContextMessages?: Message[]
+    contextPlanBudget?: { maxInputTokens?: number; toolTokens: number; omittedDirectives: number }
+    contextPlannerMode?: ContextPlannerMode
+    onAdmittedContextSteering?: (message: Message) => void
+    onManualCompaction?: CompactionRewriteObserver
     localAgentTemplates: Record<string, AgentTemplate>
 
     prompt: string | undefined
@@ -565,6 +593,8 @@ export const runAgentStep = async (
     // totalSteps). Optional and additive: omitted → journal stepNumber 0 exactly
     // as pre-P2-T2, so other callers are unchanged.
     stepNumber?: number
+    /** Internal recovery: one tool-free inference or a verified native refresh. */
+    readPlanRecovery?: true | ReadPlan
 
     trackEvent: TrackEventFn
     promptAiSdk: PromptAiSdkFn
@@ -578,6 +608,7 @@ export const runAgentStep = async (
     | 'messages'
     | 'onCostCalculated'
     | 'repoId'
+    | 'resolveModelReadReferences'
     | 'stream'
   > &
     ParamsExcluding<
@@ -615,6 +646,8 @@ export const runAgentStep = async (
   hitStepCap?: boolean
   toolCallErrorSignature?: string
   toolCallErrorTools?: string[]
+  selectorlessReadOnlyErrors?: boolean
+  readPlanRecoveryFailed?: string
   messageId: string | null
   nResponses?: string[]
 }> => {
@@ -784,32 +817,47 @@ export const runAgentStep = async (
 
   const liveSteering = await params.prepareLiveSteering?.()
   params.signal.throwIfAborted()
-  const agentMessagesUntruncated = buildArray<Message>(
-    ...expireMessages(
-      liveSteering ? [...agentState.messageHistory, liveSteering] : agentState.messageHistory,
-      'agentStep',
-    ),
-    ...(params.memoryContextMessages ?? []),
-
-    stepPrompt &&
-      userMessage({
-        content: stepPrompt,
-        tags: ['STEP_PROMPT'],
-
-        // James: Deprecate the below, only use tags, which are not prescriptive.
-        timeToLive: 'agentStep' as const,
-        keepDuringTruncation: true,
-      }),
+  const settledHistory = expireMessages(
+    liveSteering ? [...agentState.messageHistory, liveSteering] : agentState.messageHistory,
+    'agentStep',
   )
-
-  agentState.messageHistory = agentMessagesUntruncated
+  const reminder = stepPrompt ? userMessage({ content: stepPrompt, tags: ['STEP_PROMPT'], timeToLive: 'agentStep', keepDuringTruncation: true }) : undefined
+  const requestPlan = planAgentRequestContext({
+    mode: params.contextPlannerMode ?? 'legacy',
+    settled: settledHistory,
+    legacyBands: params.memoryContextMessages ?? [],
+    proposedBands: params.plannedContextMessages,
+    reminder,
+    system,
+    model: agentTemplate.model,
+    toolTokens: params.contextPlanBudget?.toolTokens ?? 0,
+    maxInputTokens: params.contextPlanBudget?.maxInputTokens,
+    omittedDirectives: params.contextPlanBudget?.omittedDirectives,
+  })
+  const requestHistory = requestPlan.messages
+  const separateRequestContext = requestPlan.selected === 'active'
+  agentState.messageHistory = separateRequestContext ? settledHistory : requestHistory
+  if (requestPlan.receipt) {
+    try { onResponseChunk({ type: 'context_plan', receipt: requestPlan.receipt }) }
+    catch { logger.debug('Context-plan observer failed (non-fatal)') }
+  }
+  let steeringRetained = false
+  const retainAdmittedSteering = () => {
+    if (liveSteering && (params.onAdmittedContextSteering || params.onSettledTranscript) && !steeringRetained) {
+      steeringRetained = true
+      try {
+        if (params.onAdmittedContextSteering) params.onAdmittedContextSteering(liveSteering)
+        else params.onSettledTranscript?.([liveSteering])
+      } catch { logger.warn('Could not retain admitted steering') }
+    }
+  }
   const emitted: string[] = []
   const memory = MemoryTurnContextV2Schema.safeParse(agentState.memoryV2Context)
   if (memory.success && memory.data.userInputId === userInputId.slice(0, 128)) {
     const compiled = compileMemoryV2Context(memory.data, {
       emittedObservationIds: emitted,
     })
-    const packed = agentMessagesUntruncated.some(
+    const packed = requestHistory.some(
       (message) =>
         message.tags?.includes('MEMORY_V2_CONTEXT') &&
         message.content.some(
@@ -855,7 +903,7 @@ export const runAgentStep = async (
     stepCreditsUsed += providerCostCents
   }
 
-  const iterationNum = agentState.messageHistory.length
+  const iterationNum = requestHistory.length
   const systemTokens = countTokensJson(system)
 
   let cacheDebugCorrelation:
@@ -879,7 +927,7 @@ export const runAgentStep = async (
           : {},
         messages: messagesWithSystem({
           system,
-          messages: agentState.messageHistory,
+          messages: requestHistory,
         }),
         logger,
         projectRoot: fileContext.projectRoot,
@@ -920,7 +968,7 @@ export const runAgentStep = async (
   // is an additional side-effect layered on top, gated by correlation.
   // P3-T10: set right before each stream call; the usage callback below
   // records it against the provider-reported actual.
-  let preRequestInputTokenEstimate = 0
+  let preRequestInputTokenEstimate = separateRequestContext ? countTokensJson({ system, messages: requestHistory }, model) : 0
   const onCacheDebugUsageReceived = (usage: CacheDebugUsageData) => {
     cacheUsageCallbackCount++
     const cacheDenominator =
@@ -1031,7 +1079,7 @@ export const runAgentStep = async (
         : undefined,
     )
     preRequestInputTokenEstimate = countTokensJson(
-      { system, messages: agentState.messageHistory },
+      { system, messages: requestHistory },
       model,
     )
     const usageCallbacksBeforeRequest = cacheUsageCallbackCount
@@ -1080,12 +1128,12 @@ export const runAgentStep = async (
         n: params.n,
         // This is the runtime request basis, not the final wire body after
         // provider routing/packing, which can have its own diagnostics.
-        input: { system, messages: agentState.messageHistory },
+        input: { system, messages: requestHistory },
       }))
     params.signal.throwIfAborted()
     const result = await promptAiSdk({
       ...params,
-      messages: agentState.messageHistory,
+      messages: requestHistory,
       model,
       n: params.n,
       onCostCalculated,
@@ -1131,6 +1179,7 @@ export const runAgentStep = async (
       }
     }
 
+    retainAdmittedSteering()
     const responsesString = result.value
     let nResponses: string[]
     try {
@@ -1214,12 +1263,26 @@ export const runAgentStep = async (
   let fullResponse = ''
   const toolResults: ToolMessage[] = []
 
+  const retainedRead = params.readPlanRecovery !== true ? params.readPlanRecovery : undefined
+  const modelReadView = !retainedRead && params.readPlanRecovery !== true
+    ? projectModelReadReferences(requestHistory, { projectId: fileContext.projectRoot ?? '', runId: params.runId })
+    : undefined
+  const providerRequestHistory = params.readPlanRecovery === true
+    ? [...requestHistory, userMessage({
+        content: withSystemTags(READ_PLAN_RECOVERY_INSTRUCTION), keepDuringTruncation: true,
+      })]
+    : modelReadView?.hasReferences
+      ? [...modelReadView.messages, userMessage({
+          content: withSystemTags(MODEL_READ_REFERENCE_INSTRUCTION), keepDuringTruncation: true,
+        })]
+      : modelReadView?.messages ?? requestHistory
+
   // P2-T2: journal the LLM request BEFORE the stream so a crash mid-stream is
   // classifiable as an in-flight LLM call on resume (P2-T2-DESIGN §2/§4a).
   // Slice 1 kept the payload bounded; the journal now stores the FULL request
   // payload per §8 ('the journal stores FULL payloads ... bound via retention,
   // not truncation') since replay re-issues recorded requests.
-  if (agentState.runId && params.journalWriter) {
+  if (!retainedRead && agentState.runId && params.journalWriter) {
     // Fail-open like every other journal write point (the step_boundary and
     // spawn appends are guarded the same way): a journaling outage — e.g. a
     // closed connection raced by a detached background child that outlived
@@ -1234,7 +1297,8 @@ export const runAgentStep = async (
           model: agentTemplate?.model,
           system,
           n: params.n ?? null,
-          messages: agentState.messageHistory,
+          messages: providerRequestHistory,
+          ...(params.readPlanRecovery && { readPlanRecovery: true }),
         },
       })
     } catch (journalError) {
@@ -1248,8 +1312,11 @@ export const runAgentStep = async (
   // Raw stream from AI SDK
   const cacheControlToolBreakpoint =
     agentTemplate.programmaticConfig?.cacheControlToolBreakpoint
-  const stream = getAgentStreamFromTemplate({
+  const providerStream = retainedRead
+    ? retainedReadRefreshStream(retainedRead, idGen.uuid())
+    : getAgentStreamFromTemplate({
     ...params,
+    ...(params.readPlanRecovery === true && { tools: {} }),
     // Use the stable agent type for model routing. Spawned subagents have a
     // generated runtime instance id in agentState.agentId; using that here
     // prevents openbuff.json overrides for generated runtime instance ids from matching.
@@ -1265,24 +1332,44 @@ export const runAgentStep = async (
     // (deferred to openbuff.json) is safe for the same reason.
     includeCacheControl: supportsCacheControl(agentTemplate.model ?? ''),
     cacheControlToolBreakpoint:
-      typeof cacheControlToolBreakpoint === 'string'
+      !params.readPlanRecovery && typeof cacheControlToolBreakpoint === 'string'
         ? cacheControlToolBreakpoint
         : undefined,
-    messages: messagesWithSystem({
-      system,
-      messages: agentState.messageHistory,
-    }),
+    messages: messagesWithSystem({ system, messages: providerRequestHistory }),
     onCacheDebugProviderRequestBuilt,
     onCacheDebugUsageReceived,
     onModelContextResolved,
     onModelRouteResolved: (route) => {
       onModelContextResolved(route.contextWindowTokens)
+      if (agentState.runId && params.journalWriter && route.model) {
+        try {
+          params.journalWriter.append(agentState.runId, {
+            eventType: 'provider_route',
+            stepNumber: params.stepNumber ?? 0,
+            correlation: agentStepId,
+            payload: { model: route.model.slice(0, 256), providerId: route.providerId?.slice(0, 128) },
+          })
+        } catch { /* Diagnostic storage cannot block the provider request. */ }
+      }
       params.onModelRouteResolved?.(route)
     },
     onRequestContextTrimmed,
-    template: agentTemplate,
+    template: params.readPlanRecovery === true
+      ? { ...agentTemplate, maxOutputTokens: Math.min(agentTemplate.maxOutputTokens ?? 1024, 1024) }
+      : agentTemplate,
     onCostCalculated,
   })
+  let recoveryRejection: string | undefined
+  const stream = params.readPlanRecovery === true
+    ? readFilesRecoveryStream(providerStream, idGen.uuid(), reason => { recoveryRejection = reason })
+    : providerStream
+
+  if (retainedRead) {
+    agentState.messageHistory = [...agentState.messageHistory, userMessage({
+      content: withSystemTags('Refreshing the exact regions previously read in this pending repair. This is a fresh native read, not a replay of old contents or edit capabilities.'),
+      timeToLive: 'userPrompt', keepDuringTruncation: true,
+    })]
+  }
 
   const usageCallbacksBeforeRequest = cacheUsageCallbackCount
   const {
@@ -1291,6 +1378,7 @@ export const runAgentStep = async (
     hadToolCallError,
     toolCallErrorSignature,
     toolCallErrorTools,
+    selectorlessReadOnlyErrors,
     messageId,
     toolCalls,
     toolResults: newToolResults,
@@ -1301,12 +1389,17 @@ export const runAgentStep = async (
     agentStepId,
     agentTemplate,
     fullResponse,
-    messages: agentState.messageHistory,
+    messages: requestHistory,
+    resolveModelReadReferences: modelReadView?.resolve,
+    commitStreamAttempt: (reason) => {
+      params.commitStreamAttempt?.(reason)
+      retainAdmittedSteering()
+    },
     repoId,
     stream,
     onCostCalculated,
   })
-  if (cacheUsageCallbackCount === usageCallbacksBeforeRequest) {
+  if (!retainedRead && cacheUsageCallbackCount === usageCallbacksBeforeRequest) {
     stepCacheUsageComplete = false
   }
 
@@ -1318,7 +1411,7 @@ export const runAgentStep = async (
   // journaled request/response pair defaults to re-issuing the recorded
   // request from the prior agentState checkpoint — messageId is for telemetry
   // correlation for body-bearing providers.
-  if (agentState.runId && params.journalWriter) {
+  if (!retainedRead && agentState.runId && params.journalWriter) {
     // Fail-open like every other journal write point: a journaling outage
     // (e.g. the closed-connection race with a detached background child)
     // must never fail the agent step itself.
@@ -1439,19 +1532,26 @@ export const runAgentStep = async (
         fallbackSummary: fullResponse,
       }),
     )
-    agentState.taskMemory = commitTaskMemory({
+    const nextMemory = commitTaskMemory({
       current: agentState.taskMemory,
       draft: compactedMemoryDraft,
       expectedRevision: agentState.taskMemory?.revision ?? -1,
       now: clock.now(),
     })
-    agentState.messageHistory = [
-      userMessage({
+    const previousMessages = agentState.messageHistory
+    commitArchivedHistoryReplacement({
+      state: agentState,
+      messages: [userMessage({
         content: withSystemTags(summaryText),
+        tags: ['COMPACTED_CONVERSATION'],
         keepDuringTruncation:
           pinnedBlocks.length > 0 || compactRequest.focus !== undefined,
-      }),
-    ]
+      })],
+      memory: nextMemory,
+      action: 'semantic_compaction',
+      preserveActiveRequestTokens: getSemanticCompactionBudget(agentState.contextWindowTokens).targetBudgetTokens,
+      now: clock.now(),
+    })
     // The retained ledger describes the still-cached system prompt, which is
     // unchanged by compaction (compaction only shrinks messageHistory, which
     // the ledger never records) — so annotate rather than discard it;
@@ -1461,6 +1561,7 @@ export const runAgentStep = async (
         agentState.contextBudgetLedger,
       )
     }
+    params.onManualCompaction?.(previousMessages, agentState)
     logger.debug({ summary: fullResponse }, 'Compacted messages')
   }
 
@@ -1539,7 +1640,7 @@ export const runAgentStep = async (
   agentState = {
     ...agentState,
     stepsRemaining:
-      agentState.stepsRemaining > 0
+      agentState.stepsRemaining > 0 && !retainedRead
         ? agentState.stepsRemaining - 1
         : agentState.stepsRemaining,
     agentContext,
@@ -1626,6 +1727,10 @@ export const runAgentStep = async (
     shouldEndTurn,
     toolCallErrorSignature,
     toolCallErrorTools,
+    selectorlessReadOnlyErrors,
+    ...(params.readPlanRecovery && !toolCalls.some(call => call.toolName === 'read_files') && {
+      readPlanRecoveryFailed: recoveryRejection ?? 'the recovery read was not admitted',
+    }),
     messageId,
     nResponses: undefined,
   }
@@ -1665,10 +1770,17 @@ export async function loopAgentSteps(
     fileContext: ProjectFileContext
     finishAgentRun: FinishAgentRunFn
     resolveRunOutcome?: AgentRuntimeDeps['resolveRunOutcome']
+    getCompactionRecoveryPlan?: AgentRuntimeDeps['getCompactionRecoveryPlan']
+    contextPlannerMode?: ContextPlannerMode
+    /** Host-selected continuation scope, never taken from a model tool argument. */
+    contextPlannerScope?: string
+    contextPlannerInputOrigin?: 'user' | 'plan-link'
     localAgentTemplates: Record<string, AgentTemplate>
     logger: Logger
     parentSystemPrompt?: string
     parentTools?: ToolSet
+    /** Runtime-owned editor; present only in an authorized in-process pruner child. */
+    compactionEditor?: CompactionEditor
     prompt: string | undefined
     signal: AbortSignal
     spawnParams: Record<string, any> | undefined
@@ -1695,6 +1807,7 @@ export async function loopAgentSteps(
     // get two retries and other agents remain bounded by the configured step
     // cap or cancellation. A positive integer overrides that default.
     maxMissingOutputRetries?: number
+    checkSpecialistReadGaps?: AgentRuntimeDeps['checkSpecialistReadGaps']
     resolveModelContextWindow?: (params: {
       agentId?: string
       model?: string
@@ -1751,6 +1864,8 @@ export async function loopAgentSteps(
       | 'agentTemplate'
       | 'memoryContextMessages'
       | 'prompt'
+      | 'readFilesRecovery'
+      | 'readPlanRecovery'
       | 'runId'
       | 'spawnParams'
       | 'system'
@@ -1794,10 +1909,9 @@ export async function loopAgentSteps(
     onCheckpoint,
     onResponseChunk,
     resumeInterruptedTurn,
-    maxContextLength,
+    maxContextLength: requestedMaxContextLength,
     resolveModelContextWindow,
   } = params
-
   // A clean retained suffix is not a reconstruction of this generator or
   // proof that earlier effects are present. Until an admitted verifier
   // supplies that proof, neither exact return path may enter live work.
@@ -1820,6 +1934,14 @@ export async function loopAgentSteps(
   if (!agentTemplate) {
     throw new Error(`Agent template not found for type: ${agentType}`)
   }
+  const contextPlannerMode = !initialAgentState.parentId && initialAgentState.ancestorRunIds.length === 0 &&
+    agentTemplate.programmaticConfig?.base2TurnContext === true
+    ? (params.contextPlannerMode ?? 'legacy') : 'legacy'
+  const contextCaps = [
+    requestedMaxContextLength,
+    agentTemplate.programmaticConfig?.base2TurnContext === true ? spawnParams?.maxContextLength : undefined,
+  ].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 1)
+  const maxContextLength = contextCaps.length ? Math.floor(Math.min(...contextCaps)) : undefined
   const runOutputContract =
     params.runOutputSchema !== undefined &&
     initialAgentState.ancestorRunIds.length === 0
@@ -1930,6 +2052,9 @@ export async function loopAgentSteps(
   initialAgentState.runOutcome = undefined
   initialAgentState.executionRecovery = { staleRefusals: 0 }
   initialAgentState.taskAcceptance = { status: 'unknown' }
+  const previousContextRunId = initialAgentState.runId
+  const retainedReadRunIds = Array.isArray(initialAgentState.retainedTranscriptRuns)
+    ? initialAgentState.retainedTranscriptRuns.slice(-MAX_RETAINED_READ_RUNS) : []
   const runId = await startAgentRun({
     ...params,
     agentId: agentTemplate.id,
@@ -2202,6 +2327,13 @@ export async function loopAgentSteps(
   }
 
   let currentAgentState: AgentState = initialAgentState
+  const contextWorkScope = params.contextPlannerScope ?? 'conversation'
+  let activeContextWork = contextPlannerMode === 'legacy' ? undefined : restoreActiveContextWork(initialAgentState.activeContextWork, contextWorkScope)
+  const acceptContextWorkInput = (text: string, source: ContextInputSource) => {
+    if (contextPlannerMode === 'legacy') return
+    activeContextWork = applyTrustedContextInput(activeContextWork, { scope: contextWorkScope, text, source })
+    if (contextPlannerMode === 'active') currentAgentState.activeContextWork = activeContextWork
+  }
   let totalSteps = params.readPlanStepOffset?.(runId) ?? 0
   let system = initialAgentState.systemPrompt ?? ''
 
@@ -2285,19 +2417,11 @@ export async function loopAgentSteps(
   // Cancellation during MCP discovery must settle the already started run.
   try {
     signal.throwIfAborted()
-    // Custom/MCP tool definitions are cached per `unlockedToolTiers` snapshot.
-    // Prompt rendering uses the turn-start tool schema snapshot; unchanged
-    // rendered prompts can still reuse provider cache prefixes. The per-step
-    // ToolSet build below bypasses the cache when tiers changed mid-turn so
-    // the model only ever sees the currently unlocked surface.
+    // Share the in-flight publication snapshot between prompt and schema.
+    // Keep only the current tier scope, never a previous or parent's grant.
     let cachedAdditionalToolDefinitions:
-      | { tiersKey: string; defs: CustomToolDefinitions }
+      | { tiersKey: string; defs: Promise<CustomToolDefinitions> }
       | undefined
-    // Single cache-backed implementation shared by both consumers,
-    // parameterized by which agent-state snapshot keys the tier cache: the
-    // prompt-facing callback keys on the initial state while the per-step
-    // callback keys on the live state (tracks mid-turn tier unlocks). Sharing
-    // one factory keeps the two from drifting apart.
     const createAdditionalToolDefinitionsWithCache = (
       getAgentState: () => Pick<
         AgentState,
@@ -2305,18 +2429,17 @@ export async function loopAgentSteps(
       >,
     ) => {
       return async () => {
+        signal.throwIfAborted()
         const agentState = getAgentState()
         const tiersKey = JSON.stringify(agentState.unlockedToolTiers ?? null)
-        if (
-          !cachedAdditionalToolDefinitions ||
-          cachedAdditionalToolDefinitions.tiersKey !== tiersKey
-        ) {
-          cachedAdditionalToolDefinitions = {
+        if (cachedAdditionalToolDefinitions?.tiersKey !== tiersKey) {
+          const snapshot = {
             tiersKey,
-            defs: await additionalToolDefinitions({
+            defs: additionalToolDefinitions({
               ...params,
               agentTemplate,
               agentState,
+              signal,
               executionActor: {
                 runId,
                 rootRunId: agentState.ancestorRunIds[0] ?? runId,
@@ -2324,8 +2447,15 @@ export async function loopAgentSteps(
               },
             }),
           }
+          cachedAdditionalToolDefinitions = snapshot
+          void snapshot.defs.catch(() => {
+            if (cachedAdditionalToolDefinitions === snapshot)
+              cachedAdditionalToolDefinitions = undefined
+          })
         }
-        return cachedAdditionalToolDefinitions.defs
+        const defs = await cachedAdditionalToolDefinitions.defs
+        signal.throwIfAborted()
+        return defs
       }
     }
     const additionalToolDefinitionsForPrompt =
@@ -2376,6 +2506,16 @@ export async function loopAgentSteps(
     // True only when the rendered system prompt changes or no prior ledger
     // exists. Ordinary turns re-render with current inputs, but an identical
     // result still describes the existing ledger and should not replace it.
+    // Resolve against this actor's registry once; each tier projects the same
+    // targets onto its own provider ToolSet and dispatch retains those bindings.
+    const modelSpawnCatalog = await resolveModelSpawnCatalog({
+      ...params,
+      spawnableAgents: agentTemplate.spawnableAgents,
+      spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+      agentTemplates: localAgentTemplates,
+    })
+    const spawnableAgentTypes = modelSpawnCatalog.targets.map(({ agentType }) => agentType)
+
     let builtSystemPromptThisTurn = false
     const systemPromptTemplateIdentity = createHash('sha256')
       .update(
@@ -2415,6 +2555,7 @@ export async function loopAgentSteps(
         agentTemplate,
         agentState: promptFacingAgentState,
         promptType: { type: 'systemPrompt' },
+        modelSpawnCatalog,
         agentTemplates: localAgentTemplates,
         additionalToolDefinitions: additionalToolDefinitionsForPrompt,
         ledger: contextBudgetLedger,
@@ -2427,11 +2568,9 @@ export async function loopAgentSteps(
 
     // Build the child's own native spawning surface even when its provider
     // order can be aligned with the parent.
-    const spawnableAgentTypes = getModelVisibleSpawnableAgents(
-      agentTemplate.spawnableAgents,
-    )
     const agentTools = await buildAgentToolSet({
       ...params,
+      modelSpawnCatalog,
       spawnableAgents: spawnableAgentTypes,
       spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
       agentTemplates: localAgentTemplates,
@@ -2470,26 +2609,23 @@ export async function loopAgentSteps(
         toolNames: effectiveToolNames,
       }
     }
+    const reviewerOutputSchema = agentTemplate.programmaticConfig?.nativeReviewerOutput === true
+      ? agentTemplate.outputSchema
+      : undefined
+    const reviewAssignment = reviewerOutputSchema && initialAgentState.ancestorRunIds.length === 1
+      ? getSpecialistReviewAssignment(params.spawnParams)
+      : undefined
     const buildTools = async (state: AgentState): Promise<ToolSet> => {
       const nextTools = await getToolSet({
-        toolNames: getEffectiveAgentToolNames(agentTemplate, state),
-        // Always discover against the active actor and tier state, rather
-        // than reusing the parent or the earlier prompt-facing snapshot.
-        additionalToolDefinitions: () =>
-          additionalToolDefinitions({
-            ...params,
-            agentTemplate,
-            agentState: state,
-            executionActor: {
-              runId,
-              rootRunId: state.ancestorRunIds[0] ?? runId,
-              agentId: state.agentId,
-            },
-          }),
+        agentId: agentTemplate.id,
+        reviewerOutputSchema,
+        toolNames: modelToolNamesWithSpawnCatalog(getEffectiveAgentToolNames(agentTemplate, state), modelSpawnCatalog),
+        additionalToolDefinitions: createAdditionalToolDefinitionsWithCache(() => state),
         agentTools,
         skills: fileContext.skills ?? {},
         spawnableAgentTypes,
       })
+      bindModelSpawnCatalog(nextTools, modelSpawnCatalog)
       if (
         agentTemplate.programmaticConfig?.planOnly !== true &&
         Object.keys(agentTemplate.mcpServers ?? {}).length === 0 &&
@@ -2507,13 +2643,24 @@ export async function loopAgentSteps(
       canAlignParentToolOrder({ agentState: initialAgentState, childTools: tools, parentTools }),
     )
     if (useParentToolOrder && parentTools) preferToolOrder(tools, parentTools)
+    const buildToolHelpMessage = (prepared: ToolSet): Message | undefined => {
+      const help = formatEffectiveToolHelp(projectEffectiveToolCatalog(agentTemplate, prepared))
+      return help ? userMessage({
+        content: withSystemTags(help),
+        tags: ['EFFECTIVE_TOOL_HELP'],
+        timeToLive: 'agentStep',
+      }) : undefined
+    }
+    let toolHelpMessage = buildToolHelpMessage(tools)
     const instructionsPrompt = await getAgentPrompt({
       ...params,
       agentTemplate,
       agentState: promptFacingAgentState,
       promptType: { type: 'instructionsPrompt' },
+      modelSpawnCatalog,
       agentTemplates: localAgentTemplates,
       useParentTools: useParentToolOrder,
+      preparedToolNames: Object.keys(tools),
       additionalToolDefinitions: additionalToolDefinitionsForPrompt,
     })
     let effectiveAgentTemplate =
@@ -2583,6 +2730,7 @@ export async function loopAgentSteps(
     const currentRequestPart = currentUserMessage?.content[0]
     const base2TurnContextMessage = base2TurnContextEnabled
       ? buildBase2TurnContextMessage({
+          agentId: agentTemplate.id,
           fileContext,
           taskText: (currentRequestPart?.type === 'text' ? parseUserMessage(currentRequestPart.text) : undefined) ?? prompt ?? '',
           now: clock.now(),
@@ -2616,6 +2764,14 @@ export async function loopAgentSteps(
     // caller's shared reference (e.g. SDK's sessionState.mainAgentState) even if
     // an error is thrown before we return.
     initialAgentState.messageHistory = initialMessages
+    if (currentUserMessage && contextPlannerMode !== 'legacy') {
+      const retained = contextPlannerMode === 'active' ? archiveSettledTranscript(initialAgentState, [currentUserMessage], clock.now()) : []
+      const original = retained.find((provenance) => provenance.message?.role === 'user')?.message
+      if (params.contextPlannerInputOrigin !== 'plan-link') acceptContextWorkInput(prompt ?? '', {
+        runId, userInputId, kind: 'user', ...(original ? { archivedMessage: original } : {}),
+      })
+    }
+    if (contextPlannerMode === 'active') initialAgentState.activeContextWork = activeContextWork
     initialAgentState.systemPrompt = system
     if (!(agentTemplate.inheritParentSystemPrompt && parentSystemPrompt)) {
       initialAgentState.systemPromptTemplateIdentity =
@@ -2639,6 +2795,10 @@ export async function loopAgentSteps(
     let shouldEndTurn = false
     let outputSchemaRetryCount = 0
     let lastToolCallErrorSignature: string | undefined
+    const readFilesRecovery: ReadFilesRecoveryState = { attempted: false }
+    let readPlanRecoveryPending: true | ReadPlan | undefined
+    let readPlanRecoveryUsed = false
+    let retainedReadRecoveryChecked = false
     let repeatedToolCallErrors = 0
     let currentPrompt = prompt
     let currentParams = spawnParams
@@ -2654,6 +2814,7 @@ export async function loopAgentSteps(
     // checkpoints (lastCheckpointTime starts at 0) so an early crash still has a
     // resume point. Only active when onCheckpoint is provided (main agent only).
     let lastCheckpointTime = 0
+    let lastCheckpointHistory: Message[] | undefined
     const CHECKPOINT_INTERVAL_MS = 30_000
     const maybeCheckpoint = (state: AgentState, force = false) => {
       if (!onCheckpoint) {
@@ -2664,6 +2825,7 @@ export async function loopAgentSteps(
         lastCheckpointTime = now
         try {
           onCheckpoint(state)
+          lastCheckpointHistory = state.messageHistory
         } catch (err) {
           // Checkpoint failures must never kill the run — log and continue.
           logger.warn(
@@ -2776,6 +2938,60 @@ export async function loopAgentSteps(
       // History was rewritten (compaction/trim): the next estimate must
       // recount fully rather than trusting stale per-message memoized counts.
       incrementalTokenCounter.reset()
+    }
+
+    let recoveryEpoch = !params.compactionEditor && (
+      initialAgentState.messageHistory.some((message) => message.tags?.includes('COMPACTED_CONVERSATION') || message.tags?.includes('ACTIVE_REQUEST_REFERENCE')) ||
+      initialAgentState.compactionArchive?.some((snapshot) => isHistoryRewriteArchive(snapshot.action))
+    ) ? 1 : 0
+    let deliveredRecovery = 0
+    let retainedRecovery: { key: string; at: number; message?: Message } | undefined
+    let shadowRecovery: { key: string; message?: Message } | undefined
+    const markRecovery = () => { if (!params.compactionEditor) recoveryEpoch++ }
+
+    const reportSemanticRewrite = (details: {
+      budget: SemanticCompactionBudget
+      reason: string
+      evictedTokens?: number
+      evictedCount?: number
+    }): CompactionRewriteObserver => (before, state) => {
+      markRecovery()
+      const beforeTokens = incrementalTokenCounter.messagesTokens(before)
+      invalidateHistoryAggregate()
+      const after = state.messageHistory
+      const afterTokens = incrementalTokenCounter.messagesTokens(after)
+      state.contextTokenCount = Math.max(afterTokens, state.contextTokenCount - beforeTokens + afterTokens)
+      const beforeCategories = getContextCategoryTelemetry(before)
+      const afterCategories = getContextCategoryTelemetry(after)
+      const removedCategories = (Object.keys(beforeCategories) as Array<keyof typeof beforeCategories>).filter(
+        (category) => afterCategories[category].messages < beforeCategories[category].messages ||
+          afterCategories[category].tokens < beforeCategories[category].tokens,
+      )
+      const telemetry = registerCompaction({
+        action: 'semantic_compaction',
+        preCompactionHistoryTokens: beforeTokens,
+        postCompactionHistoryTokens: afterTokens,
+      })
+      const retainedKnowledgeMemory = extractPinnedContextBlocks(after).some((block) => block.startsWith('<knowledge_memory>'))
+      const extraction = verifyExtractionCoverage({ preMessages: before, postMessages: after, taskMemory: state.taskMemory })
+      maybeCheckpoint(state, true)
+      onResponseChunk({
+        type: 'context_compaction',
+        action: 'semantic_compaction',
+        ...compactionCorrelation,
+        resolvedContextWindowTokens: details.budget.resolvedContextWindowTokens,
+        triggerBudgetTokens: details.budget.triggerBudgetTokens,
+        targetBudgetTokens: details.budget.targetBudgetTokens,
+        ...(details.evictedTokens ? { evictedTokens: details.evictedTokens, evictedCount: details.evictedCount } : {}),
+        compactionCount: telemetry.compactionCount,
+        consecutiveNoProgressCompactions: telemetry.consecutiveNoProgressCompactions,
+        reason: telemetry.noProgress ? `${details.reason} ${buildCompactionNoProgressClause(telemetry.consecutiveNoProgressCompactions)}` : details.reason,
+        before: { tokens: beforeTokens, messages: before.length, categories: beforeCategories },
+        after: { tokens: afterTokens, messages: after.length, categories: afterCategories },
+        removedCategories,
+        retainedKnowledgeMemory,
+        recovery: `${retainedKnowledgeMemory ? 'Resume from the retained <knowledge_memory> and verify exact live files before editing.' : 'Re-check exact live constraints and files before editing.'}${extraction.missing.length ? ` Pre-compaction details may be available via recall_context: ${extraction.missing.join(', ')}` : ''}`,
+      })
     }
 
     // Limit admission before a generator can dispatch tools or a compactor
@@ -2986,6 +3202,7 @@ export async function loopAgentSteps(
         buildCompiledTaskMemoryMessage(state),
         buildCompiledMemoryV2Message(state),
         buildCompiledPlaybooksMessage(state),
+        toolHelpMessage,
       )
       let messagesWithStepPrompt = buildArray(
         ...currentAgentState.messageHistory,
@@ -3025,22 +3242,20 @@ export async function loopAgentSteps(
       // authoritative budget for both this emission and the semantic branch
       // below.
       //
-      // Deliberately NOT gated on an explicit maxContextLength override:
-      // only the window-derived trigger may announce a start, otherwise
-      // every step of an overridden run would emit a spurious one.
-      const semanticBudget = getSemanticCompactionBudget(
+      const modelSemanticBudget = getSemanticCompactionBudget(
         currentAgentState.contextWindowTokens,
       )
+      const semanticBudget = capSemanticCompactionBudget(modelSemanticBudget, maxContextLength)
 
       // Continuous light consolidation, FIRST: deterministic, zero-cost
       // eviction of stale tool-result bodies above the eviction floor. This
       // frequently pulls context below the semantic trigger on its own, so
       // the pruner pass below (an extractive rewrite) becomes a last resort rather
-      // than the first response to context pressure. Skipped when the model
-      // window is unknown (floor 0): eviction is only valuable while it is
-      // strictly cheaper than the alternatives.
+      // than the first response to context pressure. Keep the floor below
+      // the effective trigger even when an explicit cap narrows the window.
       const evictionFloorTokens = getSemanticEvictionFloorTokens(
         currentAgentState.contextWindowTokens,
+        maxContextLength,
       )
       let evictedTokensThisIteration = 0
       let evictedCountThisIteration = 0
@@ -3061,7 +3276,10 @@ export async function loopAgentSteps(
             ),
           },
         )
-        if (evictionResult.messages !== currentAgentState.messageHistory) {
+        const recoverable = evictionResult.messages !== currentAgentState.messageHistory
+          ? stageRecallableToolEviction(currentAgentState, evictionResult.evicted, clock.now())
+          : undefined
+        if (recoverable) {
           // Eviction rewrites read-file bodies out of model-visible
           // history, so it owes the same post-compaction
           // read-authorization contract as the semantic and
@@ -3072,20 +3290,12 @@ export async function loopAgentSteps(
           // not carry stale entries for the replaced references, so the
           // estimate below starts from a fresh memo (M3-T2 full-recall point).
           invalidateHistoryAggregate()
-          // D26: archive the evicted segments' full content BEFORE the
-          // tombstoned history replaces the originals, so recall_context can
-          // still recover the detail. Cheap in-memory append on agentState;
-          // a no-op when the evictor reported nothing (its `evicted` field is
-          // omitted on the no-op paths).
-          const evictedCandidates = evictionResult.evicted
-          if (evictedCandidates && evictedCandidates.length > 0) {
-            archiveEvictedToolResults(
-              currentAgentState,
-              evictedCandidates,
-              clock.now(),
-            )
-          }
+          currentAgentState.compactionArchive = recoverable.compactionArchive
+          currentAgentState.contextArchiveBodies = recoverable.contextArchiveBodies
+          currentAgentState.contextArchiveRetention = recoverable.contextArchiveRetention
           currentAgentState.messageHistory = evictionResult.messages
+          markRecovery()
+          maybeCheckpoint(currentAgentState, true)
           evictedTokensThisIteration = evictionResult.tokensSaved
           evictedCountThisIteration = evictionResult.evictedCount
           // Same rebuild the post-prune branch performs below: the request
@@ -3129,8 +3339,6 @@ export async function loopAgentSteps(
         activeContextLimits.providerSafeMessageLimit
       const activeContextWindowForStatus =
         activeContextLimits.statusWindowTokens
-      const hasExplicitMaxContextLength = maxContextLength !== undefined
-
       const contextTokensForTrigger = currentAgentState.contextTokenCount
       const exceededSemanticTrigger =
         contextTokensForTrigger + 1_000 > semanticBudget.triggerBudgetTokens
@@ -3141,8 +3349,9 @@ export async function loopAgentSteps(
       const governorDecision = shouldRunSemanticPass(compactionGovernor, {
         contextTokens: contextTokensForTrigger,
         triggerBudgetTokens: semanticBudget.triggerBudgetTokens,
-        rearmBudgetTokens: getSemanticRearmBudgetTokens(
-          currentAgentState.contextWindowTokens,
+        rearmBudgetTokens: Math.min(
+          getSemanticRearmBudgetTokens(currentAgentState.contextWindowTokens),
+          semanticBudget === modelSemanticBudget ? Number.POSITIVE_INFINITY : Math.floor(semanticBudget.triggerBudgetTokens * 0.8),
         ),
         emergencyLimitTokens:
           activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS,
@@ -3200,30 +3409,20 @@ export async function loopAgentSteps(
 
       // 1. Run programmatic step first if it exists
       let n: number | undefined = undefined
-      const historyBeforeProgrammatic = currentAgentState.messageHistory
-      // Archive the pre-compaction transcript when this iteration will run
-      // a semantic pass: the pruner's rewrite below is the one history
-      // change with no deterministic recovery path, so the recall leg
-      // (`recall_context`) needs this snapshot. Identity-keyed inside
-      // archivePreCompaction, so an unchanged re-settle archives once.
-      if (announceSemanticPass) {
-        archivePreCompaction(
-          currentAgentState,
-          historyBeforeProgrammatic,
-          'semantic_compaction',
-          EVICTION_KEEP_RECENT_STEPS,
-          clock.now(),
-        )
-      }
-      // M3-T2: incremental accounting — heap allocation for every message in
-      // the transcript was priced fully; only its delta differs now.
-      const historyTokensBeforeProgrammatic =
-        incrementalTokenCounter.messagesTokens(historyBeforeProgrammatic)
-      const categoriesBeforeProgrammatic = getContextCategoryTelemetry(
-        historyBeforeProgrammatic,
-      )
+      let permit: ParentCompactionPermit | undefined = announceSemanticPass ? {
+        budget: semanticBudget,
+        onCommitted: reportSemanticRewrite({
+          budget: semanticBudget,
+          reason: semanticBudget === modelSemanticBudget
+            ? 'Total context exceeded the model-aware semantic trigger budget.'
+            : 'Total context exceeded the semantic trigger budget capped by the explicit maxContextLength override.',
+          evictedTokens: evictedTokensThisIteration,
+          evictedCount: evictedCountThisIteration,
+        }),
+      } : undefined
 
       if (agentTemplate.handleSteps) {
+        const archiveBeforeStep = currentAgentState.compactionArchive?.findLast((snapshot) => isHistoryRewriteArchive(snapshot.action))
         const programmaticResult = await runProgrammaticStep({
           ...params,
 
@@ -3244,6 +3443,12 @@ export async function loopAgentSteps(
           tools,
           template: agentTemplate,
           toolCallParams: currentParams,
+          takeParentCompactionPermit: () => {
+            const selected = permit
+            permit = undefined
+            return selected
+          },
+          onSettledProgrammaticTranscript: contextPlannerMode === 'active' ? (delta) => { archiveSettledTranscript(currentAgentState, delta, clock.now()) } : undefined,
           onCompactionOutcome: (outcome) => {
             if (unsettledCompactionStart) pendingCompactionOutcome = outcome
           },
@@ -3258,6 +3463,11 @@ export async function loopAgentSteps(
 
         Object.assign(initialAgentState, programmaticAgentState)
         currentAgentState = initialAgentState
+        const archiveAfterStep = currentAgentState.compactionArchive?.findLast((snapshot) => isHistoryRewriteArchive(snapshot.action))
+        if (archiveAfterStep && archiveAfterStep !== archiveBeforeStep && lastCheckpointHistory !== currentAgentState.messageHistory) {
+          markRecovery()
+          maybeCheckpoint(currentAgentState, true)
+        }
         totalSteps = stepNumber
 
         shouldEndTurn = endTurn
@@ -3292,6 +3502,7 @@ export async function loopAgentSteps(
           const nextTools = await buildTools(currentAgentState)
           preferToolOrder(nextTools, tools)
           tools = nextTools
+          toolHelpMessage = buildToolHelpMessage(tools)
           // Keep the execute-time permission template in lockstep with the
           // ToolSet offered to the model for this step.
           effectiveAgentTemplate =
@@ -3321,23 +3532,8 @@ export async function loopAgentSteps(
             countTokensJson(system) + countTokensJson(toolsForTokenCount)
           initialAgentState.toolDefinitions = toolDefinitions
         }
-      } else if (announceSemanticPass) {
-        // A prompt-only template has no generator to spawn the pruner, so the
-        // runtime drives exactly one semantic pass itself. Strictly the `else`
-        // branch: a `handleSteps` template must keep using only the generator
-        // path, otherwise one iteration would pay for two pruner calls.
-        //
-        // The helper still applies the ordinary spawn-permission contract, so
-        // a template that does not declare `context-pruner` in
-        // `spawnableAgents` declines the pass; the announcement above is
-        // trigger-gated and is settled either way.
-        //
-        // Placed between the historyTokensBefore/After measurements so the
-        // existing reporting branch observes the reduction unchanged, and
-        // before the task-memory goal capture below so the pruner's
-        // `set_messages` revision guard sees the same persisted revision the
-        // programmatic path does. Failures are absorbed by the helper and
-        // reported on the settle.
+      } else if (permit) {
+        // Prompt-only templates use the same parent-owned admission as inline pruners.
         pendingCompactionOutcome = await runRuntimeSemanticCompaction({
           ...params,
 
@@ -3348,6 +3544,7 @@ export async function loopAgentSteps(
           system,
           tools,
           userInputId,
+          compactionPermit: permit,
           onCompactionProgress: emitCompactionProgress,
         })
       }
@@ -3426,93 +3623,6 @@ export async function loopAgentSteps(
       // semantic/lifecycle telemetry below still keys off the same number.
       const historyTokensAfterProgrammatic =
         incrementalTokenCounter.messagesTokens(currentAgentState.messageHistory)
-      let compactedThisIteration = false
-      const retainedSemanticMemory = currentAgentState.messageHistory.some(
-        (message) =>
-          Array.isArray(message.content) &&
-          message.content.some(
-            (part) =>
-              part.type === 'text' &&
-              /<knowledge_memory>[\s\S]*?<\/knowledge_memory>/.test(part.text),
-          ),
-      )
-      if (
-        retainedSemanticMemory &&
-        historyTokensAfterProgrammatic < historyTokensBeforeProgrammatic &&
-        (exceededSemanticTrigger || hasExplicitMaxContextLength)
-      ) {
-        revokeImplicitReadAuthorizationsAfterCompaction(currentAgentState)
-        const categoriesAfterProgrammatic = getContextCategoryTelemetry(
-          currentAgentState.messageHistory,
-        )
-        const removedCategories = (
-          Object.keys(categoriesBeforeProgrammatic) as Array<
-            keyof typeof categoriesBeforeProgrammatic
-          >
-        ).filter(
-          (category) =>
-            categoriesAfterProgrammatic[category].messages <
-              categoriesBeforeProgrammatic[category].messages ||
-            categoriesAfterProgrammatic[category].tokens <
-              categoriesBeforeProgrammatic[category].tokens,
-        )
-        const compactionTelemetry = registerCompaction({
-          action: 'semantic_compaction',
-          preCompactionHistoryTokens: historyTokensBeforeProgrammatic,
-          postCompactionHistoryTokens: historyTokensAfterProgrammatic,
-        })
-        // Post-compaction extraction verification: derive the expected-fact
-        // set (paths read/written, commands run) from the PRE-compaction
-        // transcript and check each survived into the post-compaction
-        // history or task memory. Gaps surface in the recovery guidance
-        // below; the archive holds the verbatim source (recall_context).
-        const extractionVerification = verifyExtractionCoverage({
-          preMessages: historyBeforeProgrammatic,
-          postMessages: currentAgentState.messageHistory,
-          taskMemory: currentAgentState.taskMemory,
-        })
-        const semanticReason = exceededSemanticTrigger
-          ? 'Total context exceeded the model-aware semantic trigger budget.'
-          : 'An explicit maxContextLength override allowed semantic compaction before the model-aware trigger budget.'
-        onResponseChunk({
-          type: 'context_compaction',
-          action: 'semantic_compaction',
-          ...compactionCorrelation,
-          resolvedContextWindowTokens:
-            semanticBudget.resolvedContextWindowTokens,
-          triggerBudgetTokens: semanticBudget.triggerBudgetTokens,
-          targetBudgetTokens: semanticBudget.targetBudgetTokens,
-          ...(evictedTokensThisIteration > 0 && {
-            evictedTokens: evictedTokensThisIteration,
-            evictedCount: evictedCountThisIteration,
-          }),
-          compactionCount: compactionTelemetry.compactionCount,
-          consecutiveNoProgressCompactions:
-            compactionTelemetry.consecutiveNoProgressCompactions,
-          reason: compactionTelemetry.noProgress
-            ? `${semanticReason} ${buildCompactionNoProgressClause(
-                compactionTelemetry.consecutiveNoProgressCompactions,
-              )}`
-            : semanticReason,
-          before: {
-            tokens: historyTokensBeforeProgrammatic,
-            messages: historyBeforeProgrammatic.length,
-            categories: categoriesBeforeProgrammatic,
-          },
-          after: {
-            tokens: historyTokensAfterProgrammatic,
-            messages: currentAgentState.messageHistory.length,
-            categories: categoriesAfterProgrammatic,
-          },
-          removedCategories,
-          retainedKnowledgeMemory: true,
-          recovery:
-            extractionVerification.missing.length > 0
-              ? `Resume from the retained <knowledge_memory> and verify exact live files before editing. Pre-compaction detail was not retained (recover verbatim via recall_context): ${extractionVerification.missing.join(', ')}`
-              : 'Resume from the retained <knowledge_memory> and verify exact live files before editing.',
-        })
-        compactedThisIteration = true
-      }
 
       // Deterministic trimming is now an emergency brake after semantic
       // compaction, never the first response to context pressure.
@@ -3535,23 +3645,21 @@ export async function loopAgentSteps(
         logger,
       })
       if (pruningResult.pruned) {
-        // The mechanical trim drops whole messages with no recovery path,
-        // so the recall leg archives the pre-trim transcript first.
-        archivePreCompaction(
-          currentAgentState,
-          currentAgentState.messageHistory,
-          'mechanical_trim',
-          EVICTION_KEEP_RECENT_STEPS,
-          clock.now(),
-        )
-        revokeImplicitReadAuthorizationsAfterCompaction(currentAgentState)
-        currentAgentState.messageHistory = pruningResult.messages
+        commitArchivedHistoryReplacement({
+          state: currentAgentState,
+          messages: pruningResult.messages,
+          memory: currentAgentState.taskMemory,
+          action: 'mechanical_trim',
+          preserveActiveRequestTokens: activeMaxContextLength ?? semanticBudget.targetBudgetTokens,
+          now: clock.now(),
+        })
+        markRecovery()
         // History was rewritten by the mechanical trim: the full recount
         // below starts from a fresh per-message memo (M3-T2 full-recall
         // point).
         invalidateHistoryAggregate()
         messagesWithStepPrompt = buildArray(
-          ...pruningResult.messages,
+          ...currentAgentState.messageHistory,
           ...buildRequestContextMessages(currentAgentState),
           stepPrompt &&
             userMessage({
@@ -3605,14 +3713,7 @@ export async function loopAgentSteps(
               ? 'Resume from <knowledge_memory>; re-read exact live files before editing.'
               : 'Re-gather exact constraints, files, and validation evidence before continuing.',
         })
-        compactedThisIteration = true
-      }
-
-      if (compactedThisIteration) {
-        // Persist the compacted operational state before the next provider
-        // request. Otherwise a crash between compaction and the normal
-        // post-LLM checkpoint can resurrect the pre-compaction transcript or
-        // lose the newly synthesized recovery memory.
+        // Persist before the next provider request or terminal return.
         maybeCheckpoint(currentAgentState, true)
       }
 
@@ -3638,8 +3739,8 @@ export async function loopAgentSteps(
         // relation is part of the published contract — see
         // `printModeContextWindowSchema` in common/src/types/print-mode.ts —
         // so neither value is reconciled against the other before emission.
-        compactionTriggerTokens: semanticBudget.triggerBudgetTokens,
-        compactionTargetTokens: semanticBudget.targetBudgetTokens,
+        compactionTriggerTokens: modelSemanticBudget.triggerBudgetTokens,
+        compactionTargetTokens: modelSemanticBudget.targetBudgetTokens,
         ...(evictedTokensThisIteration > 0 && {
           evictedTokens: evictedTokensThisIteration,
         }),
@@ -3665,6 +3766,8 @@ export async function loopAgentSteps(
           'family' in outputSchemaShape &&
           'verdict' in outputSchemaShape)
       let reviewerOutputIssue: string | undefined
+      let reviewerReadGaps: readonly string[] = []
+      const attestationIssues: string[] = []
       if (
         shouldEndTurn &&
         !agentTemplate.handleSteps &&
@@ -3693,6 +3796,31 @@ export async function loopAgentSteps(
         reviewerOutputIssue ??= currentAgentState.lastSetOutputError
         if (reviewerOutputIssue) {
           currentAgentState.lastSetOutputError ??= reviewerOutputIssue
+        }
+        if (reviewAssignment && !hitStepCap) {
+          let evidence: Awaited<ReturnType<NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']>>>
+          try {
+            evidence = await params.checkSpecialistReadGaps?.({ actor: steeringActor, files: reviewAssignment.files })
+          } catch {
+            // This preflight cannot grant a pass; the parent still verifies the join.
+            logger.debug('Live specialist read check unavailable; the parent will verify the joined receipt')
+          }
+          signal.throwIfAborted()
+          reviewerReadGaps = evidence?.missingFiles ?? []
+          if (outputRecord?.snapshotFingerprint !== reviewAssignment.snapshotId) {
+            attestationIssues.push(`Echo the assigned snapshotFingerprint exactly: ${reviewAssignment.snapshotId}.`)
+          }
+          if (evidence) {
+            const absent = new Set(evidence.absentFiles)
+            const unavailable = new Set(evidence.unavailableFiles)
+            const reviewed = new Set(Array.isArray(outputRecord?.reviewedFiles) ? outputRecord.reviewedFiles : [])
+            const unlisted = reviewAssignment.files.filter(file => !absent.has(file) && !unavailable.has(file) && !reviewed.has(file))
+            if (unlisted.length > 0) attestationIssues.push(`Include these assigned files in reviewedFiles after reading them: ${JSON.stringify(unlisted.slice(0, 40))}`)
+          }
+          if (reviewerReadGaps.length > 0) {
+            attestationIssues.push('The host has not verified complete native reads for every assigned path.')
+          }
+          if (attestationIssues.length > 0) reviewerOutputIssue ??= attestationIssues[0]
         }
       }
 
@@ -3743,12 +3871,29 @@ export async function loopAgentSteps(
 
         // Add system message instructing to use set_output
         const attemptSuffix = `(attempt ${outputSchemaRetryCount})`
+        // The tool result already contains the full diagnostic and rejected
+        // input. Do not copy a potentially large receipt into the retry nudge.
+        const conciseRejection = rejection?.split('\n\nOriginal output value:', 1)[0]?.slice(0, 1_000)
         const outputSchemaMessage = withSystemTags(
-          rejection
-            ? `${currentAgentState.output === undefined ? 'Your set_output call was rejected and your output is still unset' : 'Your structured output needs correction'} ${attemptSuffix}. Fix exactly the reported fields and call set_output again with native object/array values. Keep your completed review and existing file reads; do not repeat the review. Rejection: ${rejection}`
+          attestationIssues.length > 0
+            ? [
+                `Correct this specialist receipt in the same review ${attemptSuffix}. Keep existing findings and verified reads. Do not start over.`,
+                ...attestationIssues,
+                ...(reviewerReadGaps.length > 0 ? [
+                  `Missing paths: ${JSON.stringify(reviewerReadGaps.slice(0, 40))}`,
+                  `Start with this native tool call: read_files(${JSON.stringify({ paths: reviewerReadGaps.slice(0, 8) })}). Read the remaining paths in batches; page large files via windows and attempt an exact read for deletions.`,
+                ] : []),
+                ...(conciseRejection ? [`Also correct the output schema: ${conciseRejection}`] : []),
+                'After reading the results, submit a fresh native set_output receipt. Do not claim evidence you did not read.',
+              ].join('\n')
+            : conciseRejection
+            ? `${currentAgentState.output === undefined ? 'Your set_output call was rejected and your output is still unset' : 'Your structured output needs correction'} ${attemptSuffix}. Fix exactly the reported fields and call set_output again with native object/array values. Keep your completed review and existing file reads; do not repeat the review.${reviewerOutputSchema ? ' Use top-level tool arguments (no data wrapper or JSON string). Put verdict, snapshotFingerprint and reviewedFiles first. Keep all material findings and requirement judgments, but shorten explanations and omit optional advisories if necessary.' : ''} Rejection: ${conciseRejection}`
             : `You must use the "set_output" tool to provide a result that matches the output schema before ending your turn ${attemptSuffix}. A prose answer or a Markdown JSON block does not populate structured output; the parent receives null.`,
         )
 
+        // A receipt produced before the missing bytes were visible is not the
+        // corrected report. Require a new set_output in this same child.
+        if (attestationIssues.length > 0) currentAgentState.output = undefined
         currentAgentState.messageHistory = [
           ...currentAgentState.messageHistory,
           userMessage({
@@ -3810,19 +3955,100 @@ export async function loopAgentSteps(
       // All repairs of this logical step share the SDK's request ledger.
       // Runtime may repair context; it does not select providers.
       const requestRepairId = `${runId}:${totalSteps}`
-      const runLlmStep = (
+      let performingReadPlanRecovery = readPlanRecoveryPending
+      readPlanRecoveryPending = undefined
+      if (performingReadPlanRecovery && performingReadPlanRecovery !== true) {
+        const latestScope = currentAgentState.base2ActiveWork?.pendingGateFiles
+        const paths = 'ranges' in performingReadPlanRecovery
+          ? performingReadPlanRecovery.ranges.map(range => range.path) : performingReadPlanRecovery.paths
+        if (steeringBatch?.length || agentMail?.length || !Array.isArray(latestScope) ||
+            !paths.every(path => latestScope.includes(path))) {
+          // New instructions or a changed gate can supersede the selected work.
+          performingReadPlanRecovery = undefined
+          readPlanRecoveryUsed = false
+        }
+      }
+      const runLlmStep = async (
         commitStreamAttempt: NonNullable<Parameters<typeof processStream>[0]['commitStreamAttempt']>,
-      ) =>
-        runAgentStep({
+      ) => {
+        const epoch = recoveryEpoch
+        const freeTokens = (activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS) - currentAgentState.contextTokenCount
+        const recoveryBudget = Math.min(1_100, Math.floor(activeContextWindowForStatus * 0.06), freeTokens - 128)
+        const recoveryKey = JSON.stringify([epoch, currentAgentState.workspaceState?.snapshotId, activeContextWork?.revision, Math.floor(recoveryBudget / 64)])
+        const recoveryBase = {
+          state: currentAgentState, actor, userInputId, prompt, deps: params, signal,
+          now: clock.now(), maxTokens: recoveryBudget,
+          includeLegacyMemory: !hasCorrelatedV2Authority(currentAgentState),
+        }
+        const sourceRunIds = [...new Set([
+          ...(Array.isArray(currentAgentState.retainedTranscriptRuns) ? currentAgentState.retainedTranscriptRuns : []),
+          ...(previousContextRunId ? [previousContextRunId] : []), runId,
+        ])].slice(-16)
+        const work = contextPlannerMode !== 'legacy'
+          ? compileActiveContextWork(activeContextWork, Math.min(750, Math.floor(activeContextWindowForStatus * 0.055), freeTokens - 96)) : undefined
+        let recovery: Message | undefined
+        let proposedRecovery: Message | undefined
+        if (contextPlannerMode === 'active') {
+          if (epoch > 0 || params.getCompactionRecoveryPlan || sourceRunIds.length > 1) {
+            const now = clock.now()
+            // Updates to task intent, compaction generation, or the observed workspace
+            // invalidate immediately. TTL also rechecks externally updated PlanLink files.
+            if (retainedRecovery?.key !== recoveryKey || now < retainedRecovery.at || now - retainedRecovery.at >= 5_000) {
+              retainedRecovery = { key: recoveryKey, at: now, message: await prepareCompactionRecovery({
+                ...recoveryBase, sourceRunIds,
+                maxTokens: recoveryBudget - (work?.message ? countTokensJson(work.message) : 0),
+              }) }
+            }
+            proposedRecovery = retainedRecovery.message
+            if (epoch > deliveredRecovery) recovery = proposedRecovery
+          }
+        } else {
+          if (epoch > deliveredRecovery) recovery = await prepareCompactionRecovery(recoveryBase)
+          if (contextPlannerMode === 'shadow') {
+            if (recovery) shadowRecovery = { key: recoveryKey, message: recovery }
+            proposedRecovery = shadowRecovery?.key === recoveryKey ? shadowRecovery.message : undefined
+          }
+        }
+        const baselineBands = buildRequestContextMessages(currentAgentState)
+        if (steeringBatch?.length || agentMail?.length) readFilesRecovery.pendingPath = undefined
+        signal.throwIfAborted()
+        const result = await runAgentStep({
           ...params,
+          readFilesRecovery,
+          readPlanRecovery: performingReadPlanRecovery,
           requestRepairId,
-          commitStreamAttempt,
+          commitStreamAttempt: (reason) => {
+            if (recovery) deliveredRecovery = epoch
+            commitStreamAttempt(reason)
+          },
           contextOverflowRecoveryOwner: 'agent-runtime',
+          contextPlannerMode,
+          onAdmittedContextSteering: contextPlannerMode !== 'legacy' ? (message) => {
+            const text = archivedVisibleMessageText(message)
+            const retained = contextPlannerMode === 'active' ? archiveSettledTranscript(currentAgentState, [message], clock.now()) : []
+            const original = retained.find((provenance) => provenance.message?.role === 'user')?.message
+            const sourceId = 'steering:' + createHash('sha256').update(JSON.stringify([userInputId, totalSteps, text])).digest('hex')
+            acceptContextWorkInput(text, { kind: 'steering', runId, userInputId: sourceId, ...(original ? { archivedMessage: original } : {}) })
+          } : undefined,
+          onSettledTranscript: contextPlannerMode === 'active' ? (delta) => {
+            const historical = parseCompactCommand(currentPrompt) ? delta.filter((message) => message.role !== 'assistant') : delta
+            archiveSettledTranscript(currentAgentState, historical, clock.now())
+          } : undefined,
 
           agentState: currentAgentState,
           backgroundAgentLifecycle: inboxEnabled ? params.backgroundAgentLifecycle : undefined,
           prepareLiveSteering,
-          memoryContextMessages: buildRequestContextMessages(currentAgentState),
+          memoryContextMessages: buildArray(...baselineBands, recovery),
+          plannedContextMessages: contextPlannerMode === 'legacy' ? undefined : buildArray(...baselineBands, work?.message, proposedRecovery),
+          contextPlanBudget: contextPlannerMode === 'legacy' ? undefined : {
+            maxInputTokens: activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS,
+            toolTokens: Math.max(0, systemAndToolsTokens - countTokensJson(system)),
+            omittedDirectives: work?.omitted ?? 0,
+          },
+          onManualCompaction: reportSemanticRewrite({
+            budget: semanticBudget,
+            reason: 'User requested conversation compaction.',
+          }),
           // Projected progressive surface so executeToolCall (which gates via
           // getEffectiveAgentToolNames without agentState) accepts unlocked
           // model tools and rejects still-locked ones for this step.
@@ -3836,6 +4062,9 @@ export async function loopAgentSteps(
           tools,
           additionalToolDefinitions: additionalToolDefinitionsWithCache,
         })
+        if (recovery && result.nResponses?.length) deliveredRecovery = epoch
+        return result
+      }
 
       const recoverFromContextOverflow = async (
         overflow: ContextOverflowClassification,
@@ -3848,18 +4077,20 @@ export async function loopAgentSteps(
           },
           'Provider rejected the request as over its context window; compacting harder and retrying once',
         )
-        const semanticBudget = getSemanticCompactionBudget(
-          currentAgentState.contextWindowTokens,
-        )
+        const previousRequestTokens = currentAgentState.contextTokenCount
+        const targetTokens = Math.max(1, Math.floor(Math.min(
+          previousRequestTokens * 0.5,
+          overflow.providerLimitTokens !== undefined ? overflow.providerLimitTokens * 0.75 : Number.POSITIVE_INFINITY,
+        )))
+        const repairBudget = capSemanticCompactionBudget(semanticBudget, targetTokens)
         onResponseChunk({
           type: 'context_compaction_status',
           state: 'started',
           ...compactionCorrelation,
-          contextTokens: currentAgentState.contextTokenCount,
-          resolvedContextWindowTokens:
-            semanticBudget.resolvedContextWindowTokens,
-          triggerBudgetTokens: semanticBudget.triggerBudgetTokens,
-          targetBudgetTokens: semanticBudget.targetBudgetTokens,
+          contextTokens: previousRequestTokens,
+          resolvedContextWindowTokens: repairBudget.resolvedContextWindowTokens,
+          triggerBudgetTokens: repairBudget.triggerBudgetTokens,
+          targetBudgetTokens: repairBudget.targetBudgetTokens,
         })
         const overflowCompactionOutcome = await runRuntimeSemanticCompaction({
           ...params,
@@ -3870,24 +4101,15 @@ export async function loopAgentSteps(
           system,
           tools,
           userInputId,
+          compactionPermit: {
+            budget: repairBudget,
+            onCommitted: reportSemanticRewrite({ budget: repairBudget, reason: 'Provider rejected the request as too large.' }),
+          },
           onCompactionProgress: emitCompactionProgress,
         })
-        invalidateHistoryAggregate()
-        const historyTokens = incrementalTokenCounter.messagesTokens(
-          currentAgentState.messageHistory,
-        )
+        signal.throwIfAborted()
+        const historyTokens = incrementalTokenCounter.messagesTokens(currentAgentState.messageHistory)
         const requestTokens = historyTokens + systemAndToolsTokens
-        const targetTokens = Math.max(
-          1,
-          Math.floor(
-            Math.min(
-              requestTokens * 0.5,
-              overflow.providerLimitTokens !== undefined
-                ? overflow.providerLimitTokens * 0.75
-                : Number.POSITIVE_INFINITY,
-            ),
-          ),
-        )
         const trim = maybePruneContext({
           messages: currentAgentState.messageHistory,
           systemTokens: systemAndToolsTokens,
@@ -3896,18 +4118,18 @@ export async function loopAgentSteps(
           logger,
         })
         if (trim.pruned && trim.report) {
-          archivePreCompaction(
-            currentAgentState,
-            currentAgentState.messageHistory,
-            'mechanical_trim',
-            EVICTION_KEEP_RECENT_STEPS,
-            clock.now(),
-          )
-          revokeImplicitReadAuthorizationsAfterCompaction(currentAgentState)
-          currentAgentState.messageHistory = trim.messages
+          commitArchivedHistoryReplacement({
+            state: currentAgentState,
+            messages: trim.messages,
+            memory: currentAgentState.taskMemory,
+            action: 'mechanical_trim',
+            preserveActiveRequestTokens: targetTokens,
+            now: clock.now(),
+          })
+          markRecovery()
           invalidateHistoryAggregate()
           currentAgentState.contextTokenCount =
-            incrementalTokenCounter.messagesTokens(trim.messages) +
+            incrementalTokenCounter.messagesTokens(currentAgentState.messageHistory) +
             systemAndToolsTokens
           const report = trim.report
           const telemetry = registerCompaction({
@@ -3952,7 +4174,7 @@ export async function loopAgentSteps(
           ...compactionCorrelation,
           ...compactionOutcomeFields(overflowCompactionOutcome),
         })
-        maybeCheckpoint(currentAgentState, true)
+        if (trim.pruned) maybeCheckpoint(currentAgentState, true)
         onResponseChunk({
           type: 'provider_status',
           status: 'retrying',
@@ -4055,9 +4277,6 @@ export async function loopAgentSteps(
           currentAgentState.contextTokenCount >
             0.7 * currentAgentState.contextWindowTokens
         ) {
-          const semanticBudget = getSemanticCompactionBudget(
-            currentAgentState.contextWindowTokens,
-          )
           onResponseChunk({
             type: 'context_compaction_status',
             state: 'started',
@@ -4079,8 +4298,13 @@ export async function loopAgentSteps(
             system,
             tools,
             userInputId,
+            compactionPermit: {
+              budget: semanticBudget,
+              onCommitted: reportSemanticRewrite({ budget: semanticBudget, reason: 'The provider returned an empty response under context pressure.' }),
+            },
             onCompactionProgress: emitCompactionProgress,
           })
+          signal.throwIfAborted()
           onResponseChunk({
             type: 'context_compaction_status',
             state: 'settled',
@@ -4112,6 +4336,8 @@ export async function loopAgentSteps(
         hitStepCap: llmHitStepCap,
         toolCallErrorSignature,
         toolCallErrorTools,
+        selectorlessReadOnlyErrors,
+        readPlanRecoveryFailed,
         messageId,
         nResponses: generatedResponses,
       } = llmStep
@@ -4141,25 +4367,76 @@ export async function loopAgentSteps(
       Object.assign(initialAgentState, newAgentState)
       currentAgentState = initialAgentState
       if (currentAgentState.runOutcome) break
+      if (readPlanRecoveryFailed) {
+        currentAgentState.runOutcome = {
+          termination: 'paused',
+          cause: {
+            code: 'invalid_tool_calls_repeated',
+            message: `${performingReadPlanRecovery === true
+              ? 'Paused after three consecutive identical invalid tool calls.'
+              : 'Paused after the previously read regions could not be refreshed.'} Tool arguments failed validation for: read_files. Recovery stopped because ${readPlanRecoveryFailed}. No file or edit was guessed.`,
+          },
+        }
+        currentAgentState.taskAcceptance = { status: 'unknown' }
+        break
+      }
       if (toolCallErrorSignature) {
         repeatedToolCallErrors =
           toolCallErrorSignature === lastToolCallErrorSignature
             ? repeatedToolCallErrors + 1
             : 1
         lastToolCallErrorSignature = toolCallErrorSignature
-        if (repeatedToolCallErrors >= 3) {
-          const toolDetails = toolCallErrorTools?.length
-            ? ` Tool arguments failed validation for: ${toolCallErrorTools.join(', ')}. See the preceding tool validation feedback for details.`
-            : ''
-          throw new Error(
-            `Stopped after three consecutive identical invalid tool calls.${toolDetails} Check the tool arguments or provider configuration and retry.`,
-          )
+        const canRecover = selectorlessReadOnlyErrors && !readPlanRecoveryUsed && !n &&
+          currentAgentState.stepsRemaining !== 0 && Object.hasOwn(tools, 'read_files')
+        let exactRefresh: ReadPlan | undefined
+        if (canRecover && !retainedReadRecoveryChecked) {
+          retainedReadRecoveryChecked = true
+          const pendingFiles = currentAgentState.base2ActiveWork?.pendingGateFiles
+          const actions = currentAgentState.actionOutcomes ?? []
+          if (agentTemplate.programmaticConfig?.base2TurnContext === true &&
+              currentAgentState.ancestorRunIds.length === 0 && /^continue[.!]?$/i.test((prompt ?? '').trim()) &&
+              !params.content?.length && !steeringBatch?.length && !agentMail?.length && Array.isArray(pendingFiles) &&
+              !actions.some(action => action.runId === runId && action.outcome === 'succeeded' &&
+                (action.toolName === 'read_files' || action.effect.status === 'confirmed'))) {
+            try {
+              exactRefresh = getRetainedReadRefresh({
+                reader: params.journalReader, previousRunId: previousContextRunId,
+                retainedRunIds: retainedReadRunIds, actions, pendingFiles,
+              })
+            } catch {
+              logger.debug('Retained read evidence could not be verified; only model-supplied explicit targets may be used')
+            }
+          }
+        }
+        if (exactRefresh || repeatedToolCallErrors >= 3) {
+          if (canRecover) {
+            // On a paused continuation, a journal-confirmed native read can
+            // recover the first empty request. Otherwise try one budgeted
+            // tool-free inference after the normal identical-call threshold.
+            readPlanRecoveryPending = exactRefresh ?? true
+            readPlanRecoveryUsed = true
+            lastToolCallErrorSignature = undefined
+            repeatedToolCallErrors = 0
+          } else {
+            const toolDetails = toolCallErrorTools?.length
+              ? ` Tool arguments failed validation for: ${toolCallErrorTools.join(', ')}. See the preceding tool validation feedback for details.`
+              : ''
+            const recoveryDetail = readPlanRecoveryUsed ? ' The one automatic read-only recovery has already been used.' : ''
+            const message = `Paused after three consecutive identical invalid tool calls.${toolDetails}${recoveryDetail} Send Continue to resume from completed work, or change the model or request if it repeats.`
+            currentAgentState.runOutcome = {
+              termination: 'paused',
+              cause: { code: 'invalid_tool_calls_repeated', message },
+            }
+            currentAgentState.taskAcceptance = { status: 'unknown' }
+            // Finish normally so previousRun retains the checkpoint.
+            break
+          }
         }
       } else {
         lastToolCallErrorSignature = undefined
         repeatedToolCallErrors = 0
       }
-      shouldEndTurn = llmShouldEndTurn
+      shouldEndTurn = !readPlanRecoveryPending && llmShouldEndTurn
       // Preserve the step-cap flag so the next programmatic-step invocation
       // can forward it to the generator (orchestrators like base2 use it to
       // break out instead of falling through to the gate, which would loop).
@@ -4219,6 +4496,7 @@ export async function loopAgentSteps(
       output:
         runOutcome &&
         (runOutcome.termination === 'failed' ||
+          runOutcome.termination === 'paused' ||
           runOutcome.termination === 'cancelled' ||
           runOutcome.termination === 'deadline_exhausted')
           ? {
@@ -4230,8 +4508,10 @@ export async function loopAgentSteps(
           : getAgentOutput(currentAgentState, agentTemplate),
     }
   } catch (error) {
-    // Handle user-initiated aborts separately - don't log as errors
-    if (signal.aborted || isAbortError(error)) {
+    // Only the owning signal proves cancellation; a provider or internal
+    // operation can also throw an AbortError while the run is still live.
+    if (signal.aborted) {
+      const origin = runCancellationOrigin(signal)
       if (clearUserPromptMessagesAfterResponse) {
         currentAgentState.messageHistory = expireMessages(
           currentAgentState.messageHistory,
@@ -4243,7 +4523,7 @@ export async function loopAgentSteps(
         ...currentAgentState.messageHistory,
         userMessage(
           withSystemTags(
-            "User interrupted the response. The assistant's previous work has been preserved.",
+            'The run was interrupted. Confirmed work has been preserved.',
           ),
         ),
       ]
@@ -4259,12 +4539,12 @@ export async function loopAgentSteps(
           messageHistory:
             currentAgentState.messageHistory.map(redactMessageForLog),
         },
-        'Agent run cancelled by user (abort error)',
+        'Agent run cancelled by the owning signal',
       )
 
       currentAgentState.runOutcome = {
         termination: 'cancelled',
-        cause: { code: 'user_cancelled', message: 'Run cancelled by user' },
+        cause: { code: origin === 'user' ? 'user_cancelled' : 'run_cancelled', message: origin === 'user' ? 'Run cancelled by user.' : 'Run cancelled.', origin },
       }
       await finalizeRun()
 
@@ -4303,19 +4583,18 @@ export async function loopAgentSteps(
       error instanceof Error ? error.message : getErrorObject(error).message
     const errorMessage = apiErrorDetails.message ?? fallbackMessage
     const statusCode = apiErrorDetails.statusCode
-    const failureCode =
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'request_spend_refused'
-        ? 'request_spend_refused'
-        : 'agent_execution_error'
+    const typedCode = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+    const providerFailure = typedCode === 'provider_stream_aborted' || typedCode === 'provider_finish_error'
+    const failureCode = providerFailure || typedCode === 'request_spend_refused'
+      ? typedCode
+      : isAbortError(error) ? 'operation_aborted' : 'agent_execution_error'
 
     currentAgentState.runOutcome ??= {
       termination: signal.aborted ? 'cancelled' : 'failed',
       cause: {
         code: signal.aborted ? 'user_cancelled' : failureCode,
         message: errorMessage,
+        ...(providerFailure && { origin: 'provider' as const }),
       },
     }
     await finalizeRun()

@@ -97,7 +97,7 @@ describe('B19 actual toolchain branch controls with authentic SDK host authority
           await observeBranchCase(fixture, async () => {
             if (fixture.zeroSelection) return zeroGate(fixture, branchId)
             const output = fixture.recordResult(await settled(() => runtime === 'async-production'
-              ? getBuildTargets(fixture.root, ['file.go'], undefined, fixture.context)
+              ? getBuildTargets(fixture.root, ['lib.rs', 'file.go'], undefined, fixture.context)
               : resolveOwningTargets({ cwd: fixture.root, files: ['file.go'], executionContext: fixture.context })))
             fixture.settlePolicies()
             await Promise.allSettled(fixture.children.map(entry => entry.close))
@@ -155,7 +155,7 @@ describe('B19 actual toolchain branch controls with authentic SDK host authority
   test('a required native profile remains unavailable at the actual SDK build consumer', async () => {
     const fixture = createToolchainBranchFixture({ producerId: 'native.selection', branchId: 'build.async-production.cargo', state: 'allow', nativeRequired: true })
     await observeBranchCase(fixture, async () => {
-      const output = fixture.recordResult(await settled(() => getBuildTargets(fixture.root, ['file.go'], undefined, fixture.context)))
+      const output = fixture.recordResult(await settled(() => getBuildTargets(fixture.root, ['lib.rs'], undefined, fixture.context)))
       expect(output.ok).toBe(false)
       expect(fixture.spawns).toHaveLength(0)
       expect(fixture.events.some(event => event.phase === 'spawn-observed')).toBe(false)
@@ -167,7 +167,7 @@ describe('B19 actual toolchain branch controls with authentic SDK host authority
     ...versionCommands.map(([command]) => ({ producerId: 'sdk.toolchain', branchId: `version.${command}`,
       tool: { toolName: 'inspect_environment' as const, input: {} } })),
     ...(['cargo', 'go'] as const).map(command => ({ producerId: 'sdk.build', branchId: `build.async-production.${command}`,
-      tool: { toolName: 'get_build_targets' as const, input: { files: ['file.go'] } },
+      tool: { toolName: 'get_build_targets' as const, input: { files: ['lib.rs', 'file.go'] } },
       earlier: `build.async-production.${command === 'cargo' ? 'go' : 'cargo'}` })),
     ...(['version', 'scan'] as const).map(phase => ({ producerId: 'sdk.bundle', branchId: `semgrep.${phase}`,
       tool: { toolName: 'get_change_review_bundle' as const, input: {} }, repository: true })),

@@ -3,7 +3,10 @@ import {
   getSystemPrompt,
   getInstructionsPrompt,
 } from './cli-agent-prompts'
-import { outputSchema } from './cli-agent-schemas'
+import {
+  CLI_AGENT_TERMINAL_PROFILE,
+  outputSchema,
+} from './cli-agent-schemas'
 import { CLI_AGENT_MODES } from './cli-agent-types'
 
 import type { CliAgentConfig } from './cli-agent-types'
@@ -65,7 +68,7 @@ export function createCliAgent(config: CliAgentConfig): AgentDefinition {
     outputMode: 'structured_output',
     outputSchema,
     includeMessageHistory: false,
-    terminalPermissionProfile: 'tmux-test',
+    terminalPermissionProfile: CLI_AGENT_TERMINAL_PROFILE,
 
     toolNames: [
       'run_terminal_command',

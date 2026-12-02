@@ -9,7 +9,12 @@ import type { RunState } from '@openbuff/sdk'
 import { logger } from '../../utils/logger'
 import { getProjectMemoryV2Provider } from './provider'
 import { getMemoryAuthoritySelection } from '../../utils/env'
-import { archiveSnapshotIdentity } from './context-archive-store'
+import {
+  ARCHIVE_SNAPSHOT_KINDS,
+  archiveSnapshotIdentity,
+  archiveSnapshotKind,
+  type ArchiveSnapshotLoadRequest,
+} from './context-archive-store'
 
 /**
  * Cross-session persistence for the compaction-fidelity context archive
@@ -32,24 +37,6 @@ import { archiveSnapshotIdentity } from './context-archive-store'
  * because of archive sync.
  */
 
-/**
- * Mirror of the runtime's per-kind archive caps in
- * packages/agent-runtime/src/util/context-archive.ts (MAX_ARCHIVE_SNAPSHOTS
- * and MAX_EVICTION_ARCHIVE_SNAPSHOTS). The runtime is deliberately
- * dependency-free and does not export into the CLI, so the constants are
- * re-declared here with this pointer comment; drift would show up as the
- * store holding more snapshots than the runtime archive can carry.
- */
-const MAX_ARCHIVE_SNAPSHOTS = 8
-const MAX_EVICTION_ARCHIVE_SNAPSHOTS = 16
-
-/**
- * Durable snapshots fetched per hydration, newest-first. 24 = the total of
- * the per-kind caps above (8 semantic/mechanical + 16 eviction), so one load
- * can fill every remaining slot.
- */
-const HYDRATION_SNAPSHOT_LIMIT = 24
-
 /** Narrowed shape of the repository's optional context-archive persist. */
 type PersistContextArchiveSnapshots = (request: {
   runId: string
@@ -64,10 +51,7 @@ type PersistContextArchiveSnapshots = (request: {
 }>
 
 /** Narrowed shape of the repository's optional context-archive load. */
-type LoadContextArchiveSnapshots = (request: {
-  runId?: string
-  limit?: number
-}) => Promise<{
+type LoadContextArchiveSnapshots = (request: ArchiveSnapshotLoadRequest) => Promise<{
   snapshots: ContextArchiveSnapshot[]
   status?: 'ok' | 'degraded' | 'unavailable'
   reasons?: string[]
@@ -155,7 +139,7 @@ export async function persistContextArchiveSnapshotsToRepository(
  */
 export async function loadContextArchiveSnapshotsFromRepository(
   repository: unknown,
-  request: { runId?: string; limit?: number },
+  request: ArchiveSnapshotLoadRequest,
 ): Promise<ContextArchiveSnapshot[] | null> {
   const load = optionalMethod<LoadContextArchiveSnapshots>(
     repository,
@@ -194,8 +178,9 @@ export async function loadContextArchiveSnapshotsFromRepository(
 
 /**
  * Flush the run's current context archive into the memory-v2 store. The
- * repository incrementally reconciles ordered snapshots per source run, so
- * the whole current archive is sent with its original run provenance.
+ * repository reconciles compaction and eviction snapshots per source run,
+ * but appends settled transcript batches. The whole current archive is sent
+ * with its original run provenance.
  * Best-effort and never throws: a missing runId, an
  * empty/absent archive, or an unavailable provider/repository all degrade to
  * a debug log. Fire-and-forget from the sync saveChatState path — never
@@ -303,7 +288,7 @@ export async function hydrateContextArchiveSnapshots(
       release = providerResult.release
       const snapshots = await loadContextArchiveSnapshotsFromRepository(
         providerResult.repository,
-        { limit: HYDRATION_SNAPSHOT_LIMIT },
+        { perKind: true },
       )
       if (snapshots) {
         durable = snapshots
@@ -339,11 +324,9 @@ export async function hydrateContextArchiveSnapshots(
  *   run; ambiguous source runs remain distinct.
  * - In-memory entries win on duplicate identity.
  * - Durable entries then fill the remaining per-kind cap slots in the
- *   store's newest-first order: semantic/mechanical snapshots share
- *   MAX_ARCHIVE_SNAPSHOTS and eviction snapshots have their own dedicated
- *   MAX_EVICTION_ARCHIVE_SNAPSHOTS (see
- *   packages/agent-runtime/src/util/context-archive.ts). In-memory entries
- *   are never dropped, even if the live archive already sits at/over a cap.
+ *   store's newest-first order: semantic/mechanical snapshots share one cap,
+ *   while eviction and transcript snapshots each have their own. In-memory
+ *   entries are never dropped, even if the live archive is at/over a cap.
  * - The RESULT follows the runtime archive array convention: chronological
  *   oldest-first by archivedAt (recallFromArchiveIndexed derives
  *   newest-first via row_index DESC over array order, and archivedAt via
@@ -361,12 +344,9 @@ export function mergeContextArchives(
       `${snapshot.runId ?? ''}\u0000${snapshot.archivedAt}\u0000${snapshot.action}`
     )
   }
-  const isEviction = (action: ContextArchiveSnapshot['action']): boolean =>
-    action === 'tool_result_eviction'
-
   const merged: ContextArchiveSnapshot[] = []
   const seenIdentities = new Set<string>()
-  const kindCounts = { semanticOrMechanical: 0, eviction: 0 }
+  const kindCounts = { compaction: 0, eviction: 0, transcript: 0 }
   const baseOf = (snapshot: ContextArchiveSnapshot) =>
     archiveSnapshotIdentity(snapshot, '') ??
     `${snapshot.archivedAt}\u0000${snapshot.action}`
@@ -389,26 +369,18 @@ export function mergeContextArchives(
         : snapshot
     merged.push(admitted)
     seenIdentities.add(identityOf(admitted))
-    if (isEviction(snapshot.action)) kindCounts.eviction += 1
-    else kindCounts.semanticOrMechanical += 1
+    kindCounts[archiveSnapshotKind(snapshot.action)] += 1
   }
 
-  // Load results arrive newest-first, so filling in array order prefers the
-  // newest durable snapshots for the remaining per-kind cap slots.
+  // Fill remaining slots newest-first within each kind.
   for (const snapshot of durable) {
     const identity = identityOf(snapshot)
     if (seenIdentities.has(identity)) continue
-    const cap = isEviction(snapshot.action)
-      ? MAX_EVICTION_ARCHIVE_SNAPSHOTS
-      : MAX_ARCHIVE_SNAPSHOTS
-    const kindCount = isEviction(snapshot.action)
-      ? kindCounts.eviction
-      : kindCounts.semanticOrMechanical
-    if (kindCount >= cap) continue
+    const kind = archiveSnapshotKind(snapshot.action)
+    if (kindCounts[kind] >= ARCHIVE_SNAPSHOT_KINDS[kind].limit) continue
     seenIdentities.add(identity)
     merged.push(snapshot)
-    if (isEviction(snapshot.action)) kindCounts.eviction += 1
-    else kindCounts.semanticOrMechanical += 1
+    kindCounts[kind] += 1
   }
   // Hydration must observe the runtime archive array convention:
   // chronological oldest-first by archivedAt. Recall derives newest-first

@@ -23,6 +23,7 @@ import memoryManager from './memory/memory-manager'
 import researcherDocs from './researcher/researcher-docs'
 import researcherWeb from './researcher/researcher-web'
 import codeReviewer from './reviewer/code-reviewer'
+import reviewTriage from './reviewer/review-triage'
 import securityReviewer from './security-reviewer/security-reviewer'
 import accessibilityReviewer from './specialists/accessibility-reviewer'
 import architect from './specialists/architect'
@@ -131,6 +132,8 @@ describe('agent tool reachability', () => {
       { unlockedToolTiers: [] },
     )
     expect(tools).toContain('tool_load')
+    expect(tools).toContain('update_plan_status')
+    expect(tools).not.toContain('create_plan')
     expect(tools).not.toContain('edit_transaction')
     for (const tool of LEGACY_DIRECT_EDIT_TOOLS)
       expect(tools).not.toContain(tool)
@@ -143,6 +146,15 @@ describe('agent tool reachability', () => {
     expect(fullSurface).toContain('run_terminal_command')
     expect(fullSurface).toContain('run_targeted_validation')
     expect(fullSurface).toContain('get_change_review_bundle')
+    expect(fullSurface).toContain('update_plan_status')
+    expect(fullSurface).not.toContain('create_plan')
+    for (const definition of [
+      createBase2('default'),
+      createBase2('default', { progressiveToolDisclosure: false }),
+    ]) {
+      expect(definition.toolNames ?? []).not.toContain('update_plan_status')
+      expect(definition.toolNames ?? []).not.toContain('create_plan')
+    }
     for (const tool of PROPOSAL_TOOLS) expect(tools).not.toContain(tool)
   })
 
@@ -178,6 +190,7 @@ describe('agent tool reachability', () => {
     thinker,
     'browser-use': browserUse,
     'code-reviewer': codeReviewer,
+    'review-triage': reviewTriage,
     'security-reviewer': securityReviewer,
     debugger: debuggerAgent,
     librarian,

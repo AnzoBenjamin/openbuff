@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef } from 'react'
 import stringWidth from 'string-width'
 
 import { useChatStore } from '../state/chat-store'
+import { logger } from '../utils/logger'
+import { useEvent } from './use-event'
 import type { InputMode } from '../utils/input-modes'
 import { getInputModeConfig } from '../utils/input-modes'
 
@@ -12,6 +14,12 @@ interface UseChatInputOptions {
   setAgentMode: (mode: AgentMode) => void
   separatorWidth: number
   initialPrompt: string | null
+  /** Additional launcher gates (e.g. mode initialization or setup overlays). */
+  initialPromptReady?: boolean
+  /** Owns the pending intent: check it live and claim it only on admission.
+   * Return the submission promise to keep retries single-flight. */
+  submitInitialPrompt?: (prompt: string, mode: AgentMode) => void | Promise<unknown>
+  /** Fallback for callers that do not provide a launch-specific submission. */
   claimInitialPrompt?: (prompt: string) => boolean
   onSubmitPrompt: (
     content: string,
@@ -20,6 +28,7 @@ interface UseChatInputOptions {
   ) => void | Promise<unknown>
   isCompactHeight: boolean
   isNarrowWidth: boolean
+  hideAgentModeToggle?: boolean
   /**
    * Columns the active mode's label/icon box occupies in front of the input
    * text. The input row renders that box as a flex sibling of the text, so the
@@ -60,16 +69,21 @@ export const useChatInput = ({
   setAgentMode,
   separatorWidth,
   initialPrompt,
+  initialPromptReady = true,
+  submitInitialPrompt,
   claimInitialPrompt,
   onSubmitPrompt,
   isCompactHeight,
   isNarrowWidth,
+  hideAgentModeToggle,
   modeWidthAdjustment,
 }: UseChatInputOptions) => {
   const hasAutoSubmittedRef = useRef(false)
+  const attemptInFlightRef = useRef(false)
+  const scheduleInitialPromptRef = useRef<(() => void) | null>(null)
   const inputMode = useChatStore((state) => state.inputMode)
 
-  const estimatedToggleWidth = estimatedAgentModeToggleWidth(
+  const estimatedToggleWidth = hideAgentModeToggle ? 0 : estimatedAgentModeToggleWidth(
     inputMode,
     agentMode,
     isCompactHeight,
@@ -92,20 +106,58 @@ export const useChatInput = ({
     })
   }, [setAgentMode, onSubmitPrompt])
 
-  useEffect(() => {
-    if (initialPrompt && !hasAutoSubmittedRef.current) {
-      const timer = setTimeout(() => {
-        if (claimInitialPrompt && !claimInitialPrompt(initialPrompt)) return
+  const attemptInitialPrompt = useEvent(async () => {
+    if (!initialPrompt || !initialPromptReady || attemptInFlightRef.current ||
+        useChatStore.getState().sessionRestore) return
+    attemptInFlightRef.current = true
+    try {
+      if (submitInitialPrompt) {
+        await submitInitialPrompt(initialPrompt, agentMode)
+      } else {
+        if (hasAutoSubmittedRef.current ||
+            (claimInitialPrompt && !claimInitialPrompt(initialPrompt))) return
         hasAutoSubmittedRef.current = true
-        void onSubmitPrompt(initialPrompt, agentMode)
-      }, 100)
-      return () => clearTimeout(timer)
+        await onSubmitPrompt(initialPrompt, agentMode)
+      }
+    } catch {
+      // The submission owner can retry; do not log launch text or credentials.
+      logger.warn('[launch-intent] Initial prompt submission failed')
+    } finally {
+      attemptInFlightRef.current = false
     }
-    return undefined
-  }, [initialPrompt, agentMode, onSubmitPrompt, claimInitialPrompt])
+  })
+
+  useEffect(() => {
+    if (!initialPrompt || !initialPromptReady) return
+    let disposed = false
+    let scheduled = false
+    const schedule = () => {
+      if (disposed || scheduled) return
+      scheduled = true
+      // Leave the store update stack before checking the live owner. This
+      // also catches loading → ready even when React batches both renders.
+      queueMicrotask(() => {
+        scheduled = false
+        if (!disposed) void attemptInitialPrompt()
+      })
+    }
+    scheduleInitialPromptRef.current = schedule
+    const unsubscribe = useChatStore.subscribe((state, previous) => {
+      if (previous.sessionRestore && !state.sessionRestore) schedule()
+    })
+    schedule()
+    return () => {
+      disposed = true
+      scheduleInitialPromptRef.current = null
+      unsubscribe()
+    }
+  }, [initialPrompt, initialPromptReady, attemptInitialPrompt])
+
+  const retryInitialPrompt = useCallback(() => scheduleInitialPromptRef.current?.(), [])
 
   return {
     inputWidth,
     handleBuildFast,
+    retryInitialPrompt,
   }
 }

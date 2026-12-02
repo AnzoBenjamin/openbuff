@@ -528,8 +528,8 @@ class LspServerConnection {
       },
       'initialize',
       this.startupTimeoutMs,
-    ).catch((error) => {
-      this.killChild()
+    ).catch(async (error) => {
+      await this.killChild()
       throw error instanceof LspServerError ||
         error instanceof LspServerUnavailableError
         ? error
@@ -902,8 +902,19 @@ class LspServerConnection {
     }
     // A message carrying a `method` is a server->client request or
     // notification, never a response to one of ours; never correlate (or
-    // reject pending work) against it.
-    if (typeof message['method'] === 'string') return
+    // reject pending work) against it. A request (it carries an id) must be
+    // answered or the server stalls waiting on its client.
+    if (typeof message['method'] === 'string') {
+      const requestId = message['id']
+      if (typeof requestId === 'number' || typeof requestId === 'string') {
+        this.replyToServerRequest(
+          requestId,
+          message['method'],
+          message['params'],
+        )
+      }
+      return
+    }
     const id = message['id']
     if (typeof id !== 'number') {
       rejectUncorrelated(`non-numeric response id ${describeValue(id)}`)
@@ -930,10 +941,56 @@ class LspServerConnection {
     entry.resolve(message['result'])
   }
 
+  /**
+   * Answer a server->client request. This client advertises no dynamic
+   * registration, workspace folders or UI capabilities, so only the
+   * bookkeeping requests servers send regardless are acknowledged; anything
+   * else gets MethodNotFound rather than silence.
+   */
+  private replyToServerRequest(
+    id: number | string,
+    method: string,
+    params: unknown,
+  ): void {
+    const child = this.child
+    if (!child) return
+    let reply: Record<string, unknown>
+    switch (method) {
+      case 'workspace/configuration': {
+        const items =
+          isRecord(params) && Array.isArray(params.items) ? params.items : []
+        reply = { jsonrpc: '2.0', id, result: items.map(() => null) }
+        break
+      }
+      case 'client/registerCapability':
+      case 'client/unregisterCapability':
+      case 'window/workDoneProgress/create':
+        reply = { jsonrpc: '2.0', id, result: null }
+        break
+      default:
+        reply = {
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32601,
+            message: `Method not found: ${method}`,
+          },
+        }
+    }
+    try {
+      this.write(child, reply)
+    } catch {
+      /* a dead transport is reported by the exit/error handlers */
+    }
+  }
+
   private handleGone(reason: string, rejection?: Error): void {
     const wasRunning = this.running
     this.running = false
-    this.child = null
+    // Abandoning a child (framing failure, runaway frame) must kill it rather
+    // than just forgetting the handle. Killing an already-exited child is a
+    // harmless no-op, so every teardown path funnels through here.
+    void this.killChild()
     this.rejectAll(
       rejection ??
         new LspServerError(`LSP server died (${reason}).`, {
@@ -959,7 +1016,11 @@ class LspServerConnection {
     } catch {
       /* ignore */
     }
-    child.kill()
+    try {
+      child.kill()
+    } catch {
+      /* already gone */
+    }
   }
 }
 
@@ -971,6 +1032,9 @@ type ServerEntry = {
   connection: LspServerConnection
   restarting: Promise<void> | null
 }
+
+/** Upper bound on documents whose last-issued version the multiplexer remembers. */
+const MAX_DOCUMENT_VERSIONS = 4096
 
 /** Upper bound on the upward rootMarker walk (monorepo depth safety). */
 const MAX_ROOT_WALK_DEPTH = 32
@@ -1022,18 +1086,23 @@ export function defaultRootResolver(params: {
   const cached = rootResolutionCache.get(cacheKey)
   if (cached && cached.expiresAt > now) return cached.root
   let root = parentDir
+  // An explicit `found` flag: a marker sitting in the file's own directory is
+  // a hit even though the resolved root equals parentDir, so later markers
+  // must not walk upward and override it.
+  let found = false
   for (const marker of params.rootMarkers) {
     let dir = parentDir
     for (let depth = 0; depth < MAX_ROOT_WALK_DEPTH; depth++) {
       if (fs.existsSync(path.join(dir, marker))) {
         root = dir
+        found = true
         break
       }
       const parent = path.dirname(dir)
       if (parent === dir) break // filesystem root
       dir = parent
     }
-    if (root !== parentDir) break
+    if (found) break
   }
   rootResolutionCache.delete(cacheKey)
   if (rootResolutionCache.size >= rootResolutionCacheMaxEntries) {
@@ -1300,6 +1369,36 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
 
   const missingCommands = new Map<string, LspServerUnavailableError>()
 
+  // Per-document version authority. Servers (and strict peers) require each
+  // textDocument version to strictly increase, so the multiplexer — not the
+  // callers that merely propose versions — hands out every version. It outlives
+  // connections (a restarted server resumes above the last version it saw) and
+  // didClose (a reopened document keeps climbing). Bounded, LRU-evicted; an
+  // evicted document that is still open is covered by the connection's own
+  // `opened` map, which the floor below also consults.
+  const documentVersions = new Map<string, number>()
+  function reserveDocumentVersion(
+    uri: string,
+    connection: LspServerConnection,
+    proposed?: number,
+  ): number {
+    const seen = documentVersions.get(uri)
+    const open = connection.versionOf(uri)
+    const last = seen === undefined ? open : open === undefined ? seen : Math.max(seen, open)
+    const wanted =
+      proposed !== undefined && Number.isSafeInteger(proposed) && proposed >= 0
+        ? proposed
+        : 1
+    const version = last === undefined ? wanted : Math.max(wanted, last + 1)
+    documentVersions.delete(uri)
+    documentVersions.set(uri, version)
+    if (documentVersions.size > MAX_DOCUMENT_VERSIONS) {
+      const oldest = documentVersions.keys().next()
+      if (!oldest.done) documentVersions.delete(oldest.value)
+    }
+    return version
+  }
+
   async function acquire(filePath: string, executionContext?: LspRequestContext): Promise<ServerEntry> {
     if (!executionContext || !options.resourceFactory) throw new LspExecutionError({ ok: false, reason: 'unavailable', cause: 'LSP execution context or resource factory is unavailable.' })
     throwIfAborted(executionContext.signal)
@@ -1404,7 +1503,10 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
                   entry.connection = fresh
                   await fresh.start(rootUri)
                 } catch {
-                  emit({ kind: 'gave-up', key, reason })
+                  // dispose()/eviction stopping a generation mid-start is not
+                  // the server giving up.
+                  if (!disposed && servers.get(key) === entry)
+                    emit({ kind: 'gave-up', key, reason })
                 } finally {
                   entry.restarting = null
                 }
@@ -1490,15 +1592,16 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
     if (entry.restarting)
       await raceAbort(entry.restarting, executionContext?.signal)
     // P4-T2 (real-server seam): auto-open an unopened document before a
-    // document-scoped request when the caller supplied bytes for it. Version
-    // 1 is correct here: versionOf is connection-local and the connection
-    // just acquired (or freshly restarted) has the uri unopened.
+    // document-scoped request when the caller supplied bytes for it. The
+    // version comes from the shared authority (1 for a never-seen document) so
+    // it stays above anything this document was ever sent: an earlier
+    // generation, or a version used before a didClose.
     if (options.openFile) {
       const uri = filePathToUri(filePath)
       if (entry.connection.versionOf(uri) === undefined) {
         const { documentLanguageId } = resolveSourceLanguage(filePath)
         const text = await options.openFile({ filePath })
-        const version = 1
+        const version = reserveDocumentVersion(uri, entry.connection)
         await withResourceUse(
           entry,
           executionContext,
@@ -1989,7 +2092,7 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
       if (!entry) return null
       return requestWorkspaceSymbols(entry, query, executionContext)
     },
-    async syncFile({ filePath, version, text, open, close }, executionContext) {
+    async syncFile({ filePath, version: proposedVersion, text, open, close }, executionContext) {
       const entry = await raceAbort(
         acquire(filePath, executionContext),
         executionContext?.signal,
@@ -2005,6 +2108,9 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
         )
         return
       }
+      // The caller's version is a proposal; the multiplexer owns the strictly
+      // increasing per-document sequence the server observes.
+      const version = reserveDocumentVersion(uri, entry.connection, proposedVersion)
       const known = entry.connection.versionOf(uri)
       if (open || known === undefined) {
         const { documentLanguageId } = resolveSourceLanguage(filePath)
@@ -2029,6 +2135,11 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
     async dispose() {
       disposed = true
       for (const [, entry] of servers) {
+        // Stopping the connection is sufficient for a restart still in
+        // flight: `entry.connection` is the pending generation, whose start
+        // refuses to spawn after admission once stopRequested is set, and the
+        // backoff path checks `disposed`. Awaiting `entry.restarting` here
+        // would instead block dispose on an admission it is meant to cancel.
         await entry.connection.stop()
       }
       servers.clear()

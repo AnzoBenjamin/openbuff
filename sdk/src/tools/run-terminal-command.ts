@@ -40,6 +40,7 @@ import {
 } from '../services/execution-launch'
 
 import type { CodebuffToolOutput } from '../../../common/src/tools/list'
+import type { TerminalExecutionStatus } from '@codebuff/common/tools/params/tool/run-terminal-command'
 import type { ClassifiedHarnessAction } from '../services/harness-enforcement'
 import type {
   ClassifiedEffect, ExecutionAdapterContext, Family, PreparedLaunch,
@@ -52,6 +53,22 @@ export type { TerminalTimeoutPolicy, TerminalTimeoutResolution } from '../servic
 import type { TerminalTimeoutPolicy } from '../services/terminal-timeout-policy'
 
 const COMMAND_OUTPUT_LIMIT = 50_000
+
+type NonExitStatus = Exclude<TerminalExecutionStatus, { kind: 'exited' }>['kind']
+
+export function terminalRefusalKind(reason: Refusal['reason']): NonExitStatus {
+  if (reason === 'deadline-exhausted') return 'timed-out'
+  if (reason === 'cancelled') return 'cancelled'
+  return 'refused'
+}
+
+function nonExitStatus(kind: NonExitStatus): TerminalExecutionStatus {
+  return { version: 1, kind }
+}
+
+function cleanupConfirmed(cleanup: ReturnType<typeof processCleanupSchema.parse>): boolean {
+  return cleanup.status === 'complete' && cleanup.satisfiesSelectedTier
+}
 
 async function admitWithCallerCancellation(
   launch: PreparedLaunch,
@@ -1318,6 +1335,7 @@ export async function runTerminalCommand({
   cwd,
   projectRoot,
   timeout_seconds,
+  save_full_log = false,
   env: requestedEnv,
   signal: requestedSignal,
   owner: requestedOwner,
@@ -1333,6 +1351,7 @@ export async function runTerminalCommand({
   timeoutPolicy,
   idleOutputHintMs = IDLE_OUTPUT_HINT_MS,
   onIdleOutput,
+  onOutputResumed,
 }: {
   command: string
   process_type: 'SYNC' | 'BACKGROUND'
@@ -1344,6 +1363,8 @@ export async function runTerminalCommand({
   projectRoot?: string
   /** Omitted/-1 adds no local timeout; explicit host defaults/caps and parent deadlines still apply. */
   timeout_seconds?: number
+  /** Also persist SYNC output that fits inline. */
+  save_full_log?: boolean
   env?: Record<string, string | undefined>
   /** Child inheritance is captured by the root host before this call. */
   inheritEnv?: boolean
@@ -1382,20 +1403,30 @@ export async function runTerminalCommand({
   idleOutputHintMs?: number
   /** Called once per silent period of at least `idleOutputHintMs`; the command is not stopped. */
   onIdleOutput?: (hint: TerminalIdleOutputHint) => void
+  /** Called on the first output after an idle notification, not on every chunk. */
+  onOutputResumed?: () => void
 }): Promise<CodebuffToolOutput<'run_terminal_command'>> {
   const mode = executionContext?.mode ?? requestedMode
   const permission_profile = requestedPermissionProfile ?? (executionContext?.profile.policy as TerminalPermissionProfile | undefined) ?? 'workspace-write'
   const env = requestedEnv ? { ...requestedEnv } : undefined
   let signal = executionContext?.signal ?? requestedSignal
-  const refused = (refusal: Refusal): CodebuffToolOutput<'run_terminal_command'> => [{
+  const refused = (
+    refusal: Refusal,
+    kind = terminalRefusalKind(refusal.reason),
+  ): CodebuffToolOutput<'run_terminal_command'> => [{
     type: 'json',
     value: {
       command, errorMessage: refusal.cause, executionRefusal: refusal,
+      executionStatus: nonExitStatus(kind),
       permissionProfile: permission_profile,
       ...(refusal.reason === 'denied' ? { permissionDenied: true } : {}),
       ...(refusal.reason === 'deadline-exhausted' ? { timedOut: true } : {}),
+      ...(kind === 'failed-to-start' ? { spawnFailed: true } : {}),
     },
   }]
+  if (typeof command !== 'string' || !command.trim() || command.includes('\0')) {
+    return refused(executionRefusal('invalid-context', 'Terminal command is empty or malformed'), 'malformed')
+  }
   if (signal?.aborted) return refused(refusalForSignal(signal))
   if (requestedSignal?.aborted) return refused(refusalForSignal(requestedSignal))
   const capturedTimeoutPolicy = captureTerminalTimeoutPolicy(timeoutPolicy)
@@ -1422,7 +1453,7 @@ export async function runTerminalCommand({
   const allowed_paths = requestedAllowedPaths ? [...requestedAllowedPaths] : [...context.value.allowedPaths]
   const resolvedCwd = resolveFilePathForOperation(effectiveProjectRoot, cwd)
   if (resolvedCwd === null || resolvedCwd.scope === 'owned-temp') {
-    return [{ type: 'json', value: { command, errorMessage: `Invalid cwd: Path '${cwd}' is outside the project directory.` } }]
+    return refused(executionRefusal('invalid-context', `Invalid cwd: Path '${cwd}' is outside the project directory.`))
   }
   const containedCwd = resolvedCwd.operationPath
   const policy = evaluateTerminalCommandPolicy({
@@ -1534,6 +1565,7 @@ export async function runTerminalCommand({
               command,
               errorMessage: `Commit blocked by staged-diff safety policy: ${safety.detail}`,
               permissionDenied: true,
+              executionStatus: nonExitStatus('refused'),
               permissionProfile: permission_profile,
             },
           },
@@ -1553,6 +1585,7 @@ export async function runTerminalCommand({
               command,
               errorMessage: `Commit safety preflight could not inspect the staged diff: ${safety.detail}`,
               safetyPreflightFailed: true,
+              executionStatus: nonExitStatus(safety.executionRefusal ? terminalRefusalKind(safety.executionRefusal.reason) : 'refused'),
               ...(safety.executionRefusal ? { executionRefusal: safety.executionRefusal } : {}),
               permissionProfile: permission_profile,
             },
@@ -1566,7 +1599,9 @@ export async function runTerminalCommand({
     return finalizeHarnessMetadata((async () => {
       const dirtyBefore = await observeDirty('terminal.safety.dirty-before')
       if (requestedSignal?.aborted) return refused(dirtyObservationRefusal ?? refusalForSignal(requestedSignal))
-      if (dirtyObservationRefusal && (dirtyObservationCleanupFailed || dirtyObservationRefusal.reason === 'cancelled' || dirtyObservationRefusal.reason === 'deadline-exhausted')) return refused(dirtyObservationRefusal)
+      if (dirtyObservationRefusal && (dirtyObservationCleanupFailed || dirtyObservationRefusal.reason === 'cancelled' || dirtyObservationRefusal.reason === 'deadline-exhausted')) {
+        return refused(dirtyObservationRefusal, dirtyObservationCleanupFailed ? 'cleanup-uncertain' : undefined)
+      }
       if (workspaceService && workspaceServiceApproval && !workspaceServiceApproval())
         return refused(executionRefusal('denied', 'The local named-service approval was withdrawn.'))
       let job
@@ -1582,11 +1617,12 @@ export async function runTerminalCommand({
           attached: !detach,
         })
       } catch (error) {
-        if (isExecutionRefusalError(error)) return refused(error.refusal)
+        if (isExecutionRefusalError(error)) return refused(error.refusal,
+          'dispatchFailed' in error.refusal && error.refusal.dispatchFailed ? 'failed-to-start' : undefined)
         throw error
       }
       const node = job.nodeLaunch!
-      let callerStop: Promise<unknown> | undefined
+      let callerStop: ReturnType<typeof node.scope.requestStop> | undefined
       let wakeCaller!: () => void
       const callerCancelled = new Promise<undefined>(resolve => { wakeCaller = () => resolve(undefined) })
       const onCallerAbort = () => {
@@ -1598,19 +1634,26 @@ export async function runTerminalCommand({
       const observed = await Promise.race([node.started, callerCancelled])
       requestedSignal?.removeEventListener('abort', onCallerAbort)
       if (callerStop) {
-        await callerStop
-        return refused(node.resourceRefusal() ?? refusalForSignal(requestedSignal!))
+        const processCleanup = processCleanupSchema.parse(await callerStop)
+        const result = refused(node.resourceRefusal() ?? refusalForSignal(requestedSignal!),
+          cleanupConfirmed(processCleanup) ? undefined : 'cleanup-uncertain')[0]
+        return [{ ...result, value: { ...result.value, processCleanup } }]
       }
-      if (!observed) return refused(executionRefusal('unavailable', 'Background start observation is unavailable'))
+      if (!observed) return refused(executionRefusal('unavailable', 'Background start observation is unavailable'), 'missing')
       if (!observed.ok) {
         killBackgroundJob(job.jobId, 'SIGTERM')
-        return refused(observed)
+        const processCleanup = processCleanupSchema.parse(await node.scope.requestStop('adapter-error'))
+        const kind = terminalRefusalKind(observed.reason)
+        const result = refused(observed, !cleanupConfirmed(processCleanup) ? 'cleanup-uncertain' :
+          observed.reason === 'unavailable' ? 'failed-to-start' : kind)[0]
+        return [{ ...result, value: { ...result.value, processCleanup } }]
       }
       return [{
         type: 'json' as const,
         value: {
           command, processId: observed.value.pid,
           backgroundProcessStatus: 'running' as const,
+          executionStatus: nonExitStatus('background-started'),
           detached: detach, jobId: job.jobId, logFile: job.logFile,
           startingCwd: containedCwd,
           ...(dirtyObservationRefusal ? { dirtyObservationRefusal } : {}),
@@ -1625,7 +1668,9 @@ export async function runTerminalCommand({
     (async () => {
       const dirtyBefore = await observeDirty('terminal.safety.dirty-before')
       if (requestedSignal?.aborted) return refused(dirtyObservationRefusal ?? refusalForSignal(requestedSignal))
-      if (dirtyObservationRefusal && (dirtyObservationCleanupFailed || dirtyObservationRefusal.reason === 'cancelled' || dirtyObservationRefusal.reason === 'deadline-exhausted')) return refused(dirtyObservationRefusal)
+      if (dirtyObservationRefusal && (dirtyObservationCleanupFailed || dirtyObservationRefusal.reason === 'cancelled' || dirtyObservationRefusal.reason === 'deadline-exhausted')) {
+        return refused(dirtyObservationRefusal, dirtyObservationCleanupFailed ? 'cleanup-uncertain' : undefined)
+      }
 
       const commandResult = await new Promise<
         CodebuffToolOutput<'run_terminal_command'>
@@ -1647,7 +1692,7 @@ export async function runTerminalCommand({
             droppedBytes: Math.max(0, seen - retained), complete: !outputLimitExceeded && !spoolError }
         } })
         if (!dispatched.ok) {
-          resolve(refused(dispatched))
+          resolve(refused(dispatched, 'dispatchFailed' in dispatched && dispatched.dispatchFailed ? 'failed-to-start' : undefined))
           return
         }
         const node = dispatched.value
@@ -1671,15 +1716,17 @@ export async function runTerminalCommand({
         // Idle-output watchdog: a hint only, never a kill.
         let lastOutputAt = performance.now()
         let maxIdleMs = 0
+        let idleNotified = false
         let idleTimer: ReturnType<typeof setTimeout> | undefined
         const armIdle = () => {
-          if (idleTimer !== undefined || !(idleOutputHintMs > 0)) return
+          if (idleTimer !== undefined || completing || terminationReason || !(idleOutputHintMs > 0)) return
           idleTimer = setTimeout(() => {
             idleTimer = undefined
-            if (settled || completing) return
+            if (settled || completing || terminationReason) return
             const idleMs = performance.now() - lastOutputAt
             if (idleMs < idleOutputHintMs) { armIdle(); return }
             maxIdleMs = Math.max(maxIdleMs, idleMs)
+            idleNotified = true
             try { onIdleOutput?.({ idleMs, stdoutBytes: stdoutSeenBytes, stderrBytes: stderrSeenBytes }) } catch { /* observer only */ }
             // Re-armed by the next output chunk, so one hint per silent period.
           }, Math.max(1, idleOutputHintMs - (performance.now() - lastOutputAt)))
@@ -1689,6 +1736,10 @@ export async function runTerminalCommand({
           const now = performance.now()
           maxIdleMs = Math.max(maxIdleMs, now - lastOutputAt)
           lastOutputAt = now
+          if (idleNotified && !completing && !terminationReason) {
+            idleNotified = false
+            try { onOutputResumed?.() } catch { /* observer only */ }
+          }
           armIdle()
         }
         const stopWatchdogs = () => {
@@ -1708,8 +1759,8 @@ export async function runTerminalCommand({
           if (
             !outputSpool &&
             !spoolError &&
-            (name === 'stdout' ? stdout : stderr).length + text.length >
-              COMMAND_OUTPUT_LIMIT
+            (save_full_log || (name === 'stdout' ? stdout : stderr).length + text.length >
+              COMMAND_OUTPUT_LIMIT)
           ) {
             try {
               outputSpool = new TerminalOutputSpool(stdout, stderr)
@@ -1847,13 +1898,15 @@ export async function runTerminalCommand({
           spoolChunk('stderr', stderrTail)
           stdout = appendCapped(stdout, stdoutTail)
           stderr = appendCapped(stderr, stderrTail)
+          const captureComplete = cleanupConfirmed(processCleanup) && processCleanup.output.complete
           if (terminationReason === 'abort') {
-            // Cancellation keeps what the command printed, like a timeout.
-            const output = refused(resourceRefusal ?? callerRefusal ?? refusalForSignal(resourceSignal))[0]
+            const refusal = resourceRefusal ?? callerRefusal ?? refusalForSignal(resourceSignal)
+            const output = refused(refusal,
+              cleanupConfirmed(processCleanup) ? terminalRefusalKind(refusal.reason) : 'cleanup-uncertain')[0]
             const partialStdout = truncateStringWithMessage({ str: stripColors(stdout), maxLength: COMMAND_OUTPUT_LIMIT, remove: 'MIDDLE' })
             const partialStderr = truncateStringWithMessage({ str: stripColors(stderr), maxLength: COMMAND_OUTPUT_LIMIT, remove: 'MIDDLE' })
             const partialLogFields = outputSpool
-              ? await outputSpool.finish({ command, startingCwd: spawnCwd, ...(exitCode !== null ? { exitCode } : {}) })
+              ? await outputSpool.finish({ command, startingCwd: spawnCwd, ...(exitCode !== null ? { exitCode } : {}) }, captureComplete)
               : spoolError ? {
                 logPersisted: false as const,
                 logError: 'Full command output could not be saved; only the bounded inline output remains.',
@@ -1865,24 +1918,31 @@ export async function runTerminalCommand({
           }
 
           const observation = node.observation()
-          if (native && !native.ok) {
-            await outputSpool?.discard()
-            const output = refused(native)[0]
-            resolve([{ ...output, value: { ...output.value, processCleanup } }])
-            return
-          }
-          if (!observation.ok) {
-            await outputSpool?.discard()
-            resolve(refused(observation))
+          const refusedObservation = native && !native.ok ? native : !observation.ok ? observation : undefined
+          if (refusedObservation && terminationReason !== 'timeout') {
+            const kind = terminalRefusalKind(refusedObservation.reason)
+            const output = refused(refusedObservation, !cleanupConfirmed(processCleanup) ? 'cleanup-uncertain'
+              : kind === 'refused' && !observation.ok && observation.reason === 'unavailable' ? 'failed-to-start' : kind)[0]
+            const partialLogFields = outputSpool
+              ? await outputSpool.finish({ command, startingCwd: spawnCwd }, false)
+              : spoolError ? {
+                logPersisted: false as const,
+                logError: 'Full command output could not be saved; only the bounded inline output remains.',
+              } : {}
+            resolve([{ ...output, value: {
+              ...output.value, processCleanup, startingCwd: spawnCwd, ...partialLogFields,
+              stdout: truncateStringWithMessage({ str: stripColors(stdout), maxLength: COMMAND_OUTPUT_LIMIT, remove: 'MIDDLE' }),
+              stderr: truncateStringWithMessage({ str: stripColors(stderr), maxLength: COMMAND_OUTPUT_LIMIT, remove: 'MIDDLE' }),
+            } }])
             return
           }
 
-          const fullLogFields = outputSpool
+          const fullLogFields: Partial<Awaited<ReturnType<TerminalOutputSpool['finish']>>> = outputSpool
             ? await outputSpool.finish({
                 command,
                 startingCwd: spawnCwd,
                 ...(exitCode !== null ? { exitCode } : {}),
-              })
+              }, captureComplete)
             : spoolError
               ? {
                   logPersisted: false as const,
@@ -1915,6 +1975,7 @@ export async function runTerminalCommand({
                       `(timeout_seconds was omitted). Pass a larger timeout_seconds for long builds or tests, or use BACKGROUND.`
                     : 'Command resource deadline exhausted',
                   timedOut: true,
+                  executionStatus: nonExitStatus(cleanupConfirmed(processCleanup) ? 'timed-out' : 'cleanup-uncertain'),
                   executionRefusal: executionRefusal('deadline-exhausted', defaultTimeoutFired
                     ? 'Default SYNC command timeout exhausted' : 'Command resource deadline exhausted'),
                   startingCwd: spawnCwd,
@@ -1931,16 +1992,33 @@ export async function runTerminalCommand({
             return
           }
 
+          const unverifiedWait = native?.ok && (
+            native.value.waitStatusSource === 'bwrap-status-ambiguous' || native.value.waitStatusSource === 'not-observed'
+          )
+          const signal = native?.ok ? native.value.signal : childProcess.signalCode
+          const nonExitKind: NonExitStatus | undefined = !cleanupConfirmed(processCleanup) ? 'cleanup-uncertain'
+            : outputLimitExceeded || processCleanup.trigger === 'output-limit' ? 'output-limit'
+            : resourceRefusal ? terminalRefusalKind(resourceRefusal.reason)
+            : fullLogFields.logPersisted === false ? 'log-failed'
+            : signal != null ? 'signalled'
+            : !captureComplete || unverifiedWait || exitCode === null || !Number.isSafeInteger(exitCode) || exitCode < 0 ? 'missing'
+            : undefined
+          const executionStatus: TerminalExecutionStatus = nonExitKind || exitCode === null
+            ? nonExitStatus(nonExitKind ?? 'missing')
+            : { version: 1, kind: 'exited', exitCode, source: 'host' }
           const combinedOutput = {
             command,
             startingCwd: spawnCwd,
             processCleanup,
+            executionStatus,
             ...nativeFields,
-            ...(native?.ok && native.value.signal !== null ? { errorMessage: `Command terminated by signal ${native.value.signal}` } : {}),
-            ...(resourceRefusal?.reason === 'unavailable' ? { errorMessage: resourceRefusal.cause } : {}),
+            ...(signal != null ? { errorMessage: `Command terminated by signal ${signal}` } : {}),
+            ...(resourceRefusal ? { errorMessage: resourceRefusal.cause, executionRefusal: resourceRefusal } : {}),
             ...(outputLimitExceeded ? { errorMessage: 'Command exceeded the retained output quota' } : {}),
-            ...(processCleanup.status !== 'complete' ? {
-              errorMessage: 'Command exited but covered process cleanup remains unconfirmed',
+            ...(nonExitKind === 'missing' ? { errorMessage: 'Command exit or output could not be confirmed' } : {}),
+            ...(nonExitKind === 'log-failed' ? { errorMessage: fullLogFields.logError } : {}),
+            ...(!cleanupConfirmed(processCleanup) ? {
+              errorMessage: 'Command settled but covered process cleanup remains unconfirmed',
             } : {}),
             ...idleFields(),
             ...fullLogFields,
@@ -1977,7 +2055,7 @@ export async function runTerminalCommand({
             stdout = appendCapped(stdout, stdoutTail)
             stderr = appendCapped(stderr, stderrTail)
             fullLogFields = outputSpool
-              ? await outputSpool.finish({ command, startingCwd: spawnCwd })
+              ? await outputSpool.finish({ command, startingCwd: spawnCwd }, processCleanup.output.complete && cleanupConfirmed(processCleanup))
               : spoolError ? {
                 logPersisted: false as const,
                 logError: 'Full command output could not be saved; only the bounded inline output remains.',
@@ -1996,6 +2074,9 @@ export async function runTerminalCommand({
                 command,
                 errorMessage: refusal.cause,
                 executionRefusal: refusal,
+                executionStatus: nonExitStatus(!cleanupConfirmed(processCleanup) ? 'cleanup-uncertain'
+                  : refusal.reason === 'deadline-exhausted' || refusal.reason === 'cancelled' ? terminalRefusalKind(refusal.reason)
+                  : node.facts().profile.active === null ? 'failed-to-start' : 'missing'),
                 ...(node.facts().profile.active === null ? { spawnFailed: true } : {}),
                 ...(refusal.reason === 'deadline-exhausted' ? { timedOut: true } : {}),
                 startingCwd: spawnCwd,
@@ -2035,13 +2116,14 @@ export async function runTerminalCommand({
               ...part.value,
               ...(dirtyObservationRefusal ? { dirtyObservationRefusal } : {}),
               ...(dirtyObservationCleanupFailed && dirtyObservationRefusal ? {
+                executionStatus: nonExitStatus('cleanup-uncertain'),
                 ...(!('executionRefusal' in part.value) ? {
                   errorMessage: dirtyObservationRefusal.cause,
                   executionRefusal: dirtyObservationRefusal,
                 } : {}),
               } : {}),
-              ...(requestedSignal?.aborted && !('executionRefusal' in part.value)
-                ? { executionRefusal: dirtyObservationRefusal ?? refusalForSignal(requestedSignal) }
+              ...(!dirtyObservationCleanupFailed && requestedSignal?.aborted && !('executionRefusal' in part.value)
+                ? { executionRefusal: refusalForSignal(requestedSignal), executionStatus: nonExitStatus(terminalRefusalKind(refusalForSignal(requestedSignal).reason)) }
                 : {}),
             } as Record<string, unknown>,
             touched,

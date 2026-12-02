@@ -16,6 +16,10 @@ export function isAttestableSnapshotFingerprint(value: string): boolean {
 }
 
 export function hashGateSnapshotDetails(details: string): string {
+  // The digest of an error marker is not evidence of the underlying bytes.
+  if (details.startsWith('files-v4\n') && /\tunreadable:[^\n]*\n/.test(details)) {
+    return 'unreadable:snapshot-file'
+  }
   const getBuiltinModule =
     typeof process === 'object' &&
     process !== null &&

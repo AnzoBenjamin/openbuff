@@ -3,10 +3,7 @@ import React, { useCallback, useRef, useState } from 'react'
 
 import { Button } from './button'
 
-import {
-  buildReviewPrompt,
-  REVIEW_BASE_PROMPT,
-} from '../commands/prompt-builders'
+import { buildReviewCommand } from '../commands/prompt-builders'
 import { useTheme } from '../hooks/use-theme'
 import { isPlainEnterKey } from '../utils/terminal-enter-detection'
 
@@ -23,9 +20,6 @@ const REVIEW_OPTIONS: ReviewOption[] = [
   { id: 'branch', label: 'This branch vs main' },
   { id: 'custom', label: 'Custom scope…' },
 ]
-
-// Re-export for backward compatibility
-export { REVIEW_BASE_PROMPT }
 
 interface ReviewScreenProps {
   onSelectOption: (reviewText: string) => void
@@ -54,8 +48,7 @@ export const ReviewScreen: React.FC<ReviewScreenProps> = ({
       }
 
       const scope = option.id as 'conversation' | 'uncommitted' | 'branch'
-      const reviewText = buildReviewPrompt(scope)
-      onSelectOption(reviewText)
+      onSelectOption(buildReviewCommand(scope))
     },
     [onSelectOption, onCustom],
   )

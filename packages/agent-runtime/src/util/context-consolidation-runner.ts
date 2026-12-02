@@ -83,7 +83,7 @@ export function maybeRunBackgroundConsolidation(
     if (agentTemplate.programmaticConfig?.backgroundSnapshotConsolidation !== true) return
     if (activeConsolidations.has(agentState)) return
     const snapshots = selectUnconsolidatedSnapshots(
-      agentState.compactionArchive,
+      agentState.compactionArchive?.filter((snapshot) => snapshot.action !== 'transcript_retention'),
       agentState.contextConsolidations,
     )
     if (snapshots.length === 0) return

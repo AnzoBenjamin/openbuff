@@ -551,10 +551,15 @@ export function classifyRetryableError(
     return { retryable: true }
   }
 
-  // A non-retryable explicit status (e.g. 400/401/404) is a client error:
-  // no transient-message pattern can rescue it.
-  if (statusCode !== undefined) return { retryable: false }
+  // A non-retryable explicit error status (e.g. 400/401/404) is a client
+  // error: no transient-message pattern can rescue it. A 1xx/2xx/3xx status is
+  // not an error status: the AI SDK wraps a stream that dies after a 200
+  // (e.g. ECONNRESET) as "Failed to process successful response" with
+  // statusCode 200, so the cause chain must still be classified below.
+  if (statusCode !== undefined && statusCode >= 400) return { retryable: false }
 
+  if (error && typeof error === 'object' && 'code' in error && error.code === 'provider_stream_aborted')
+    return { retryable: true }
   if (NoOutputGeneratedError.isInstance(error)) return { retryable: true }
   if (isTransientNetworkError(error)) return { retryable: true }
 

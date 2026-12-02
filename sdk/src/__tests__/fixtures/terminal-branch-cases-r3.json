@@ -612,19 +612,6 @@
       "note": "Standalone authentic adapter branch control. Never credited as execution of an approved SDK producer edge."
     },
     {
-      "id": "sdk.bundle:git-status.bounded.diff-unstaged.all:bundle:changed:assistant:default",
-      "branchId": "git-status.bounded.diff-unstaged.all",
-      "producerId": "sdk.bundle",
-      "route": "sdk-run",
-      "scenario": "git-status.bounded.diff-unstaged.all",
-      "worktree": "changed",
-      "mode": "assistant",
-      "origin": "action",
-      "sourceFile": "tracked.ts",
-      "supportsEarlierBranchExhaustion": true,
-      "phase": "bundle"
-    },
-    {
       "id": "supplemental.adapter.git-status.bounded.diff-unstaged.all:git-status.bounded.diff-unstaged.all:direct:changed:assistant:default",
       "branchId": "git-status.bounded.diff-unstaged.all",
       "producerId": "supplemental.adapter.git-status.bounded.diff-unstaged.all",
@@ -1297,6 +1284,21 @@
       "sourceFile": "tracked.ts",
       "supportsEarlierBranchExhaustion": true,
       "phase": "bundle"
+    },
+    {
+      "id": "sdk.bundle:bundle.full-binary-diff:bundle:changed:assistant:static-review",
+      "branchId": "bundle.full-binary-diff",
+      "producerId": "sdk.bundle",
+      "route": "sdk-run",
+      "scenario": "bundle.full-binary-diff",
+      "worktree": "changed",
+      "mode": "assistant",
+      "origin": "action",
+      "sourceFile": "tracked.ts",
+      "supportsEarlierBranchExhaustion": true,
+      "phase": "bundle",
+      "skipSecurityScan": true,
+      "note": "Static-review input exercises the worktree diff used for presentation instead of the retired unstaged status preview."
     },
     {
       "id": "sdk.bundle:bundle.full-binary-diff:bundle:clean:assistant:default",

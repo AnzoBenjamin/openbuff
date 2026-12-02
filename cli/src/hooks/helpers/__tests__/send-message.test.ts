@@ -847,13 +847,21 @@ describe('handleRunCompletion', () => {
       expect(released).toBe(true)
     })
 
-  test('empty typed failure does not issue a successful completion', () => {
+  test('authoritative failure replaces a stale tool banner before persistence', async () => {
     const timerController = createMockTimerController()
     let messages = createBaseMessages()
     const updater = createBatchedMessageUpdater('ai-1', (fn: any) => {
       messages = fn(messages)
     })
-    handleRunCompletion({
+    updater.setError('Earlier tool tier was not loaded')
+    const persisted = () => {
+      expect(messages[0].userError).toBe('Run failed.')
+      expect(messages[0].runOutcome?.termination).toBe('failed')
+      settled = true
+    }
+    let settled = false
+    await handleRunCompletion({
+      onMessageSettled: persisted,
       runState: {
         output: { type: 'lastMessage', value: [] },
         runOutcome: {
@@ -874,6 +882,7 @@ describe('handleRunCompletion', () => {
     })
     updater.flush()
     expect(timerController.stopCalls).toEqual(['error'])
+    expect(settled).toBe(true)
     expect(messages[0].runOutcome?.termination).toBe('failed')
     expect(messages[0].userError?.trim().length).toBeGreaterThan(0)
   })

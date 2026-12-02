@@ -197,6 +197,9 @@ export function classifyActionOutput(
         return failed('browser_action_failed', message)
       }
       if (typeof value.errorMessage === 'string') {
+        if (value.errorCode === 'invalid_tool_arguments' || value.errorCode === 'tool_tier_required') {
+          return failed(value.errorCode, value.errorMessage, 'refused')
+        }
         return failed(
           value.permissionDenied === true
             ? 'permission_denied'
@@ -209,7 +212,8 @@ export function classifyActionOutput(
       }
       if (value.isError === true)
         return failed('tool_error', 'The tool reported an error result.')
-      if (typeof value.exitCode === 'number' && value.exitCode !== 0)
+      if (typeof value.exitCode === 'number' && value.exitCode !== 0 &&
+          !(value.exitCode === 1 && (toolName === 'code_search' || toolName === 'find_files_matching_content')))
         return failed(
           'nonzero_exit',
           `Command exited with code ${value.exitCode}.`,

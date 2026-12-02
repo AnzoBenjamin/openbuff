@@ -1,6 +1,15 @@
 import type { AgentRuntimeDeps } from '@codebuff/common/types/contracts/agent-runtime'
 import type { ExecutionActor } from '@codebuff/common/types/contracts/client'
 import {
+  CONTEXT_ARCHIVE_MAX_SEARCH_QUERY_CHARS,
+  isContextArchiveSearchScope,
+} from '@codebuff/common/types/context-archive-search'
+import {
+  conversationArchiveName,
+  isReservedConversationArchiveKey,
+  parseConversationArchiveKey,
+} from '@codebuff/common/util/context-archive-message'
+import {
   isContextArchiveBodyPageOutcome,
   CONTEXT_ARCHIVE_MAX_PAGE_BYTES,
   CONTEXT_ARCHIVE_PAGE_BYTES,
@@ -58,10 +67,16 @@ export function buildContextArchiveBodyReader(params: {
       )
     const maxBytes = request.maxBytes ?? CONTEXT_ARCHIVE_PAGE_BYTES,
       offsetBytes = request.offsetBytes ?? 0
+    const message =
+      typeof request.toolCallId === 'string'
+        ? parseConversationArchiveKey(request.toolCallId)
+        : undefined
     if (
       typeof request.toolCallId !== 'string' ||
       !request.toolCallId ||
       request.toolCallId.length > 2048 ||
+      (isReservedConversationArchiveKey(request.toolCallId) &&
+        (!message || !request.sourceRunId)) ||
       (request.sourceRunId !== undefined &&
         (typeof request.sourceRunId !== 'string' ||
           !request.sourceRunId ||
@@ -110,6 +125,8 @@ export function buildContextArchiveBodyReader(params: {
       if (
         outcome.status === 'ok' &&
         (outcome.toolCallId !== selector.toolCallId ||
+          (message !== undefined &&
+            outcome.toolName !== conversationArchiveName(message.role)) ||
           (selector.sourceRunId !== undefined &&
             outcome.runId !== selector.sourceRunId) ||
           (selector.expectedSha256 !== undefined &&
@@ -169,7 +186,8 @@ export function buildContextArchiveSearchReader(
         'Archive search is unavailable for this actor/task/branch read boundary.',
       )
     const search = params.repository?.searchContextArchive,
-      limit = request.limit ?? 6
+      limit = request.limit ?? 6,
+      sourceRunIds = request.sourceRunIds
     if (!search)
       return unavailable(
         'The selected repository has no durable archive search.',
@@ -177,16 +195,24 @@ export function buildContextArchiveSearchReader(
     if (
       typeof request.query !== 'string' ||
       !request.query.trim() ||
-      request.query.length > 512 ||
+      request.query.length > CONTEXT_ARCHIVE_MAX_SEARCH_QUERY_CHARS ||
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
-      limit > 6
+      limit > 6 ||
+      (sourceRunIds !== undefined && !isContextArchiveSearchScope(sourceRunIds))
     )
       return unavailable('Invalid bounded archive search selector.')
+    const sources =
+      sourceRunIds === undefined ? undefined : new Set(sourceRunIds)
+    const selector = {
+      query: request.query,
+      limit,
+      ...(sources ? { sourceRunIds: [...sources] } : {}),
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       const outcome = await Promise.race([
-        search.call(params.repository, { query: request.query, limit }),
+        search.call(params.repository, selector),
         new Promise<ReturnType<typeof unavailable>>((resolve) => {
           timer = setTimeout(
             () =>
@@ -202,9 +228,16 @@ export function buildContextArchiveSearchReader(
         !Array.isArray(outcome.matches) ||
         outcome.matches.length > limit ||
         !Number.isSafeInteger(outcome.snapshotsSearched) ||
-        outcome.snapshotsSearched < 0 ||
-        outcome.matches.some(
+        outcome.snapshotsSearched < 0
+      )
+        return unavailable('The archive returned an invalid search page.')
+      const matches = sources
+        ? outcome.matches.filter((match) => match && sources.has(match.runId))
+        : outcome.matches
+      if (
+        matches.some(
           (match) =>
+            !match ||
             ![match.runId, match.toolName, match.toolCallId].every(
               (value) =>
                 typeof value === 'string' &&
@@ -216,11 +249,18 @@ export function buildContextArchiveSearchReader(
             !Number.isFinite(match.archivedAt) ||
             typeof match.snippet !== 'string' ||
             match.snippet.length > 600 ||
-            (match.body &&
-              (!/^[a-f0-9]{64}$/.test(match.body.sha256) ||
+            (match.body !== undefined &&
+              (!match.body ||
+                typeof match.body.sha256 !== 'string' ||
+                !/^[a-f0-9]{64}$/.test(match.body.sha256) ||
                 match.body.bodyId !== `sha256:${match.body.sha256}` ||
                 !Number.isSafeInteger(match.body.utf8Bytes) ||
-                match.body.utf8Bytes < 0)),
+                match.body.utf8Bytes < 0)) ||
+            (match.matchOffsetBytes !== undefined &&
+              (!match.body ||
+                !Number.isSafeInteger(match.matchOffsetBytes) ||
+                match.matchOffsetBytes < 0 ||
+                match.matchOffsetBytes >= match.body.utf8Bytes)),
         )
       )
         return unavailable('The archive returned an invalid search page.')
@@ -231,21 +271,39 @@ export function buildContextArchiveSearchReader(
         reasons: outcome.reasons?.slice(0, 8),
         snapshotsSearched: outcome.snapshotsSearched,
         retention: 'retention' in outcome ? outcome.retention : undefined,
-        matches: outcome.matches.map((match) => ({
-          runId: match.runId,
-          archivedAt: match.archivedAt,
-          step: match.step,
-          toolName: match.toolName,
-          toolCallId: match.toolCallId,
-          snippet: match.snippet,
-          body: match.body
-            ? {
-                bodyId: match.body.bodyId,
-                sha256: match.body.sha256,
-                utf8Bytes: match.body.utf8Bytes,
-              }
-            : undefined,
-        })),
+        matches: matches.map((match) => {
+          const message = parseConversationArchiveKey(
+            match.toolCallId,
+            match.toolName,
+          )
+          const role =
+            message?.role ??
+            ((match.role === 'user' || match.role === 'assistant') &&
+            match.toolName === conversationArchiveName(match.role) &&
+            match.toolCallId.startsWith('ob-transcript:legacy:')
+              ? match.role
+              : undefined)
+          return {
+            runId: match.runId,
+            archivedAt: match.archivedAt,
+            step: match.step,
+            toolName: match.toolName,
+            toolCallId: match.toolCallId,
+            snippet: match.snippet,
+            ...(role ? { role } : {}),
+            ...(message ? { message } : {}),
+            body: match.body
+              ? {
+                  bodyId: match.body.bodyId,
+                  sha256: match.body.sha256,
+                  utf8Bytes: match.body.utf8Bytes,
+                }
+              : undefined,
+            ...(match.matchOffsetBytes !== undefined
+              ? { matchOffsetBytes: match.matchOffsetBytes }
+              : {}),
+          }
+        }),
       }
     } catch {
       return unavailable('Durable archive search failed.')

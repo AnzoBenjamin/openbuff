@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 import { describe, expect, test } from 'bun:test'
@@ -152,6 +153,7 @@ function loadInlineWriterTargetHelpers(): WriterTargetHelpers {
     'isAlnumChar',
     'basenameContainsSensitiveName',
     'matchesSecuritySensitiveGlob',
+    'isReviewableGateFile',
     'selectAuxRelevantFiles',
   ] as const
 
@@ -269,14 +271,24 @@ describe('base2 writer target selection predicates', () => {
     const commonGroup = selection.groups.find((group) =>
       group.targetFiles.includes('common/src/util/array.ts'),
     )
-    expect(agentsGroup?.testCommand).toBe(
-      'cd agents && bun run typecheck && bun test',
-    )
+    expect(agentsGroup?.testCommand).toBe('bun run test')
     expect(agentsGroup?.packageRoot).toBe('agents')
-    expect(commonGroup?.testCommand).toBe(
-      'cd common && bun run typecheck && bun test',
-    )
+    expect(commonGroup?.testCommand).toBe('bun run test')
     expect(commonGroup?.packageRoot).toBe('common')
+  })
+
+  test('keeps same-command fallback targets in distinct workspaces', () => {
+    const selection = helpers.selectTestWriterTargets([
+      'packages/alpha/src/item.ts',
+      'packages/beta/src/item.ts',
+      'src/root.ts',
+    ])
+    expect(selection.groups.map(({ packageRoot, targetFiles }) => ({ packageRoot, targetFiles }))).toEqual([
+      { packageRoot: 'packages/alpha', targetFiles: ['packages/alpha/src/item.ts'] },
+      { packageRoot: 'packages/beta', targetFiles: ['packages/beta/src/item.ts'] },
+      { packageRoot: '.', targetFiles: ['src/root.ts'] },
+    ])
+    expect(helpers.docWriterScopePatterns(['src/root.ts'])).toContain('docs/**')
   })
 
   test('selectTestWriterTargets returns no groups for empty, test-only, or non-source files', () => {
@@ -349,6 +361,10 @@ describe('base2 writer target selection predicates', () => {
         'packages/sdk/src/__tests__/cache.test.ts',
       ]),
     ).toEqual(['agents/base2/base2.ts'])
+  })
+
+  test('keeps SQL and UI artifacts eligible for specialist routing without re-arming on docs', () => {
+    expect(helpers.selectAuxRelevantFiles(['db/bootstrap.sql', 'ui/theme.css', 'docs/example.html'])).toEqual(['db/bootstrap.sql', 'ui/theme.css'])
   })
 
   test('selectAuxRelevantFiles reconstruction fails LOUDLY when a closed-over helper or constant is missing', () => {
@@ -538,15 +554,25 @@ describe('base2 writer request predicates and sequential aux gates', () => {
     expect(testWriterSpawn.input.params.target_files).toEqual([
       'agents/base2/base2.ts',
     ])
-    expect(testWriterSpawn.input.params.test_command).toBe(
-      'cd agents && bun run typecheck && bun test',
-    )
+    expect(testWriterSpawn.input.params.test_command).toBe('bun run test')
     expect(testWriterSpawn.input.handoff.permissions.writablePaths).toEqual(
       expect.arrayContaining(['agents/**/*.test.*', 'agents/**/__tests__/**']),
+    )
+    expect(testWriterSpawn.input.handoff.permissions.allowedTools.toSorted()).toEqual(
+      ['edit_transaction', 'read_files', 'read_outline', 'set_output'],
     )
     // Inline spawn is sequential/blocking; writers are not launched via
     // spawn_agents batching that would run in parallel with each other.
     expect(testWriterSpawn.toolName).toBe('spawn_agent_inline')
+    const failure = gen.next({ toolResult: [{ type: 'json', value: {} }] } as any)
+    expect(failure.value).toMatchObject({ toolName: 'add_message' })
+    expect((failure.value as any).input.content).toContain('still pending')
+    expect((agentState as any).base2ActiveWork).toMatchObject({
+      currentPhase: 'blocked',
+      testWriterGateDone: false,
+      auxWriterRequests: { tests: 'Add tests for the new gate behavior' },
+    })
+    expect(gen.next().done).toBe(true)
   })
 
   test('doc request spawns doc-writer after optional test gate with multi-root write scope', () => {
@@ -585,12 +611,121 @@ describe('base2 writer request predicates and sequential aux gates', () => {
     expect(docWriterSpawn.input.params.source_files).toEqual([
       'common/src/util/array.ts',
     ])
+    expect(docWriterSpawn.input.handoff.permissions.allowedTools.toSorted()).toEqual(
+      ['edit_transaction', 'read_files', 'read_outline', 'read_subtree', 'set_output'],
+    )
     expect(docWriterSpawn.input.handoff.permissions.writablePaths).toEqual(
       expect.arrayContaining(['common/docs/**', 'common/**/*.md']),
     )
     expect(docWriterSpawn.input.handoff.permissions.readablePaths).toEqual([
       '**/*',
     ])
+  })
+
+  test('passes a package name containing spaces as Basher cwd, not shell text', () => {
+    const base2 = createBase2('default')
+    const source = 'packages/example workspace/src/item.ts'
+    const gen = base2.handleSteps!({
+      agentState: { agentId: 'writer-cwd-fixture' },
+      prompt: 'Add tests for this behavior', params: {}, config: base2.programmaticConfig,
+    } as any)
+    const result = (value: unknown) => ({ toolResult: [{ type: 'json', value }] }) as any
+    advanceToPostEditGitStatus(gen, source)
+    expect(gen.next(result({ status: ` M ${source}` })).value).toMatchObject({ toolName: 'inspect_environment' })
+    expect(gen.next(result({})).value).toMatchObject({ toolName: 'get_affected_tests' })
+    expect(gen.next(result({ targets: [] })).value).toMatchObject({ toolName: 'get_build_targets' })
+    const packageRoot = 'packages/example workspace'
+    const cwd = '/owned-fixture/packages/example workspace'
+    const manifest = `${packageRoot}/package.json`
+    const writer = gen.next(result({ evidence: 'discovery-only', targets: [{
+      packageRoot, manifest, workspace: { root: packageRoot, cwd, manifest, confidence: 'confirmed' },
+      checks: [{ kind: 'test', basis: 'package-script', executable: 'bun', argv: ['run', 'test'], cwd, manifest, evidencePaths: [manifest] }],
+    }] })).value
+    expect(writer).toMatchObject({ toolName: 'spawn_agent_inline', input: { agent_type: 'test-writer', params: { test_command: 'bun run test' } } })
+    expect(gen.next(result({ result: { type: 'structuredOutput' }, agentReceipt: {
+      schemaVersion: 1, receiptId: 'writer-cwd', status: 'completed',
+      changedFiles: [{ path: 'packages/example workspace/src/item.test.ts', mutationReceiptId: 'mutation-cwd' }],
+      output: { type: 'structuredOutput', value: { completionKind: 'changed', evidence: [] } },
+    } })).value).toMatchObject({ toolName: 'spawn_agents', input: { agents: [{
+      agent_type: 'basher', params: { command: 'bun run test', cwd: 'packages/example workspace' },
+    }] } })
+  })
+
+  test.each([false, true])('resumes unfinished package groups and reopens stale proof (drift=%p)', (drift) => {
+    const definition = createBase2('default')
+    const sources = ['a', 'b', 'c'].map((id) => `packages/writer-${id}/src/item.ts`)
+    const artifacts = sources.map((file) => file.replace('item.ts', 'item.test.ts'))
+    const files = new Map(sources.map((file) => [file, 'export const item = 1\n']))
+    const headCommit = 'b'.repeat(40)
+    const workspace = {
+      identity: 'workspace-writer-resume', requestFingerprint: 'initial-request-key',
+      matchesCheckout: (root: string) => root === '/owned-fixture',
+      observeComparisonBasis: () => headCommit,
+      observe(path: string) {
+        const bytes = files.get(path)
+        return bytes === undefined ? { kind: 'absent' } : {
+          kind: 'file', digest: createHash('sha256').update(bytes).digest('hex'),
+          byteLength: Buffer.byteLength(bytes),
+        }
+      },
+    }
+    const makeGenerator = (state: Record<string, any>, prompt: string) => definition.handleSteps!({
+      agentState: state, prompt, config: definition.programmaticConfig,
+      params: { orchestrationControlPlane: { gateWorkspace: workspace } },
+    } as any)
+    const result = (value: unknown) => ({ toolResult: [{ type: 'json', value }] }) as any
+    const drive = (gen: ReturnType<typeof makeGenerator>, start = gen.next()) => {
+      let step = start
+      const steps: unknown[] = []
+      for (let i = 0; i < 40 && !step.done; i++) {
+        const call = step.value as any
+        steps.push(call?.toolName ?? call)
+        if (call?.toolName === 'spawn_agent_inline' && call.input.agent_type === 'test-writer') return call
+        if (call?.toolName === 'git_status') {
+          const changes = [...files.keys()].map((path) => ({ path, xy: ' M' }))
+          step = gen.next(result({ status: '', changes, workspaceBasis: {
+            kind: 'observed', checkoutRoot: '/owned-fixture', headCommit, confirmedDeletions: [],
+          } }))
+        } else if (call === 'STEP') {
+          step = gen.next({ stepsComplete: true, toolResult: sources.map((file) => ({ type: 'json', value: editReceipt(file) })) } as any)
+        } else if (['inspect_environment', 'get_affected_tests', 'get_build_targets'].includes(call?.toolName)) {
+          step = gen.next(result({ targets: [] }))
+        } else if ((call?.toolName === 'spawn_agent_inline' && call.input.agent_type === 'context-pruner') || call?.toolName === 'add_message') {
+          step = gen.next()
+        } else break
+      }
+      throw new Error(`Expected writer dispatch: ${JSON.stringify(steps)}`)
+    }
+    const writerResult = (index: number, status: 'completed' | 'partial') => {
+      files.set(artifacts[index]!, `export const testFixture = ${index}\n`)
+      return result({ result: { type: 'structuredOutput' }, agentReceipt: {
+        schemaVersion: 1, receiptId: `writer-${index}`, agentId: `writer-${index}`, status,
+        changedFiles: [{ path: artifacts[index], mutationReceiptId: `mutation-${index}` }],
+        output: { type: 'structuredOutput', value: { status, completionKind: 'changed', evidence: [] } },
+      } })
+    }
+    const state: Record<string, any> = { agentId: 'writer-resume-root' }
+    const first = makeGenerator(state, 'Add tests for the requested behavior')
+    expect(drive(first).input.params.target_files).toEqual([sources[0]])
+    expect(first.next(writerResult(0, 'completed')).value).toMatchObject({
+      toolName: 'spawn_agents', input: { agents: [{ agent_type: 'basher' }] },
+    })
+    expect(drive(first, first.next(result({ executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' } }))).input.params.target_files).toEqual([sources[1]])
+    expect(first.next(writerResult(1, 'partial')).value).toMatchObject({
+      toolName: 'add_message', input: { content: expect.stringContaining('tests are still pending') },
+    })
+    const persisted = JSON.parse(JSON.stringify(state))
+    const rows = Object.values(persisted.base2ActiveWork.auxWriterGroupProgress.tests.groups) as Array<{ status: string }>
+    expect(rows.map(({ status }) => status)).toEqual(['complete', 'failed', 'pending'])
+    expect(files.has(artifacts[1]!)).toBe(true)
+    if (drift) files.set(artifacts[0]!, 'export const testFixture = 9\n')
+    const resumed = makeGenerator(persisted, 'Continue the pending deliverables')
+    const selected = drift ? 0 : 1
+    expect(drive(resumed).input.params.target_files).toEqual([sources[selected]])
+    if (!drift) {
+      expect(resumed.next(writerResult(1, 'completed')).value).toMatchObject({ toolName: 'spawn_agents' })
+      expect(drive(resumed, resumed.next(result({ executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' } }))).input.params.target_files).toEqual([sources[2]])
+    }
   })
 
   test('combined test+docs request runs writers sequentially, not in parallel', () => {
@@ -651,6 +786,7 @@ describe('editor / repair-editor / test-writer cohesion', () => {
       agentState,
       prompt: 'Make the requested change now please',
       params: {},
+      config: base2.programmaticConfig,
     } as any)
 
     advanceToPostEditGitStatus(gen, 'src/a.ts')
@@ -715,6 +851,13 @@ describe('editor / repair-editor / test-writer cohesion', () => {
     })
     expect(repairSpawn.input.agents).toHaveLength(1)
     expect(repairSpawn.input.agents[0].agent_type).not.toBe('repair-editor')
+    const permissions = repairSpawn.input.agents[0].handoff.permissions
+    expect(permissions.allowedTools.toSorted()).toEqual(
+      ['edit_transaction', 'read_files', 'read_outline', 'set_output'],
+    )
+    expect(permissions.writablePaths).toContain('**/tests/**')
+    expect(permissions.writablePaths).toContain('**/*.test.*')
+    expect(permissions.writablePaths).not.toContain('src/a.ts')
   })
 
   test('mixed code + coverage findings keep repair-editor only (no parallel test-writer)', () => {
@@ -798,7 +941,7 @@ describe('editor / repair-editor / test-writer cohesion', () => {
       'You cannot observe results from parallel agents unless the prompt explicitly includes those completed results',
     )
     expect(reviewer.spawnableAgents).toEqual([])
-    expect(reviewer.toolNames).toEqual(['read_files', 'set_output'])
+    expect(reviewer.toolNames).toEqual(['read_files', 'code_search', 'set_output'])
   })
 
   test('createSpecialist agents never spawn editor/repair-editor/test-writer children', () => {

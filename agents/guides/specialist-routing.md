@@ -14,9 +14,27 @@ Gather the exact source and snapshot evidence before spawning. Advisory speciali
 
 Post-edit reviewer-family specialists are routed automatically by the orchestrator's gate. Do not manually re-spawn them after edits, after compaction, or merely because set_output is unavailable; wait for the runtime-owned gate result. Manual specialist calls are for pre-edit advisory work or an explicit user request.
 
+## Evidence-led post-edit routing
+
+Current hosts run the read-only `review-triage` agent on bounded Git hunks
+from task-owned pending paths before selecting additional specialists. The
+triager classifies behavioral impact, not language or prompt keywords, and must
+cite evidence IDs assigned to actual changed hunks. A validated accessibility or
+visual route can therefore target a controller, a template in an unfamiliar
+format, or an extensionless file. These are leads for independent reviewers,
+not findings, execution authority, or `v3:` review credit.
+
+A fully assessed packet replaces soft keyword and filename routes; manifest
+and CI policy, security review, and previously owed reviews stay in place. Incomplete or
+unavailable evidence falls back to compatibility routing and is reported as
+such. Binary or untracked files and omitted hunks do not count as assessed.
+The old path-and-keyword contract below also applies to older hosts without
+the triage capability. The TUI `/review` advisory entrypoint remains distinct
+from the automatically enforced post-edit gate.
+
 ## Deterministic routing triggers
 
-Post-edit reviewer-family routing is a pure deterministic function of (reviewable pending file paths, prompt text), computed by `selectSpecialistReviewers` (`common/src/agents/specialist-risk-router.ts`, mirrored inline in `agents/base2/base2.ts`). At runtime the orchestrator populates `params.orchestrationControlPlane.selectSpecialistReviewers` with that canonical export (`packages/agent-runtime/src/run-programmatic-step.ts`), so the inline mirror runs only as a fallback when the control plane is absent. Behavioral coverage lives in `agents/__tests__/specialist-risk-router.test.ts`, and inline-fallback parity is enforced by `agents/__tests__/specialist-router-parity.test.ts`. Identical inputs always produce the same routed set; the table below is the exact vocabulary the router matches against.
+Compatibility routing is a pure deterministic function of (reviewable pending file paths, prompt text), computed by `selectSpecialistReviewers` (`common/src/agents/specialist-risk-router.ts`, mirrored inline in `agents/base2/base2.ts`). At runtime the orchestrator populates `params.orchestrationControlPlane.selectSpecialistReviewers` with that canonical export (`packages/agent-runtime/src/run-programmatic-step.ts`), so the inline mirror runs only as a fallback when the control plane is absent. Behavioral coverage lives in `agents/__tests__/specialist-risk-router.test.ts`, and inline-fallback parity is enforced by `agents/__tests__/specialist-router-parity.test.ts`. Identical inputs always produce the same routed set; the table below is the exact vocabulary the router matches against.
 
 | Specialist               | Path signals                                                                                                                                                                                                                                                                     | Prompt (requirements) keywords                                                                                                                                        |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----- | ---------- | ----- | ------- | ----- | ----------- | ----- | ------- | --------- | ---- | ------- | ------- | ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -44,10 +62,11 @@ Widening the vocabulary or path patterns in the router is the supported way to c
 The router also matches these additional signals (added to reduce false negatives); they route to the same specialists as their row above:
 
 - `reliability-reviewer` — stems: `mutex`, `semaphore`, `throttle`, `debounce`, `latch`, `barrier`, `channel`, `stream(s)`, `socket(s)`, `transaction(s)`, `saga`, `reconcile`, `reconciler`, `watchdog`, `heartbeat`. Keywords: `mutex`, `semaphore`, `throttl*`, `debounc*`, `livelock`, `lock contention`, `data race`, `atomic*`, `reentran*`, `backpressure`/`back-pressure`, `graceful shutdown`, `dropped event(s)`/`dropped message(s)`.
-- `performance-specialist` — keywords: `memory leak`, `oom`, `regress*`, `slow*`, `bottleneck`, `cache miss`, `n+1`. Path: `flamegraph`.
+- `performance-specialist` — keywords: `memory leak`, `oom`, `slow*`, `bottleneck`, `cache miss`, `n+1`. Path: `flamegraph`. A generic `regression` alone does not identify performance risk.
 - `compatibility-reviewer` — keywords: `backwards compat`, `wire format`, `api contract`, `schema version*`, `protocol version*`, `semver`, `feature flag`.
 - `migration-reviewer` — keywords: `data migration`, `reindex*`, `data backfill`, `dual-write`/`dual write`.
-- `dependency-reviewer` — keywords: `cve`, `sbom`, `transitive dep*`, `peer dep*`.
+- `dependency-reviewer` — keywords: `cve`, `sbom`, `transitive dep*`, `peer dep*`; `.github/workflows/*.yml` / `*.yaml` also route for CI dependency and provenance changes.
+- `migration-reviewer` — `.sql` is evaluated per path, regardless of the order of changed files. UI-only source changes remain eligible for accessibility and visual review when the request identifies the corresponding risk.
 
 ## Gate vs Specialists
 

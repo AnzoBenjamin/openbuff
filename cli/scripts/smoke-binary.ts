@@ -5,15 +5,11 @@
  * `--version` and `--help` exit via commander synchronously, before async
  * startup failures (e.g. the unhandled rejection from Parser.init when the
  * tree-sitter wasm load fails) get a chance to fire. This script first runs
- * deterministic tree-sitter and OpenTUI-native probes. It can then spawn the
- * full CLI, let it run for a few seconds, and assert that the TUI rendered a
- * known boot screen.
+ * deterministic tree-sitter, code-map, and OpenTUI-native probes. It can then
+ * spawn the full CLI and look for a known boot screen during an observation window.
  *
- * The positive check matters more than the negative one: a "did the boot
- * screen appear" assertion catches *any* startup failure — known fatals,
- * novel error messages, silent crashes, hangs, segfaults that produce no
- * output. Negative pattern matches are kept only for clearer diagnostics
- * when a known regression recurs.
+ * Require affirmative startup evidence as well as a valid exit and no known
+ * fatal output. A boot marker alone cannot rule out a later startup failure.
  *
  * Full-screen output through a pipe is not deterministic on every supported
  * runtime (legacy Intel macOS may initialize correctly without painting).
@@ -23,8 +19,7 @@
  * Usage:
  *   bun cli/scripts/smoke-binary.ts <path-to-binary> [seconds] [--probe-only]
  *
- * Exits 0 if the deterministic probes pass and, unless probe-only, a boot
- * signal is detected with no fatal markers; exits 1 otherwise.
+ * Exits 0 if the selected checks pass, or nonzero otherwise.
  */
 
 import { spawn } from 'child_process'
@@ -58,11 +53,6 @@ const BOOT_SIGNAL_PATTERNS = [
 ] as const
 // RF-4: patterns stay without /g so .test() has no lastIndex state across chunk scans.
 
-// Fatal markers we already know about — kept for nicer error messages on
-// regressions of bugs we've already seen. The boot-signal check above is
-// the real gate: it fails on *any* startup problem, including ones whose
-// error text we never thought to add here.
-//
 // Note both paths the cli error handlers print: "Fatal error during
 // startup" (earlyFatalHandler in cli/src/index.tsx, fires while main()
 // is still wiring up) and "Unhandled rejection:" / "Uncaught exception:"
@@ -85,18 +75,13 @@ const FATAL_PATTERNS = [
 // a generous default of 10s.
 const DEFAULT_RUN_SECONDS = 10
 
-// A hanging probe must fail the harness instead of hanging CI, so each
-// deterministic probe gets a fixed budget. Reusing DEFAULT_RUN_SECONDS keeps
-// the whole smoke bounded by the same value (10s) a probe can reasonably take.
 const PROBE_TIMEOUT_SECONDS = DEFAULT_RUN_SECONDS
+const CLOSE_GRACE_MS = 2_000
 
-// Only the first CAPTURED_OUTPUT_CAP bytes of a child's stdout/stderr are
-// retained in memory (capture handlers short-circuit past this). The failure
-// reporter truncates further to 8 KB (half the cap) for readable diagnostics,
-// so the 16 KB cap bounds memory while the 8 KB slice keeps error logs concise.
-// Both values are intentionally aligned via CAPTURED_OUTPUT_CAP — keep them in sync.
+// Keep bounded head and tail excerpts for diagnostics independently of scanning.
+// These are decoded character counts, not raw byte counts.
 const CAPTURED_OUTPUT_CAP = 16 * 1024
-const CAPTURED_OUTPUT_FAIL_SLICE = 8 * 1024 // half of CAPTURED_OUTPUT_CAP for truncated error output
+const CAPTURED_OUTPUT_FAIL_SLICE = CAPTURED_OUTPUT_CAP / 2
 // Overlap retained across chunk boundaries so a fatal/boot pattern split
 // across two data events is still detected by stream scanning.
 const SCAN_OVERLAP = 512
@@ -124,15 +109,14 @@ type ProcessResult = {
   markerHit: RegExp | null
   code: number | null
   signal: NodeJS.Signals | null
+  stoppedAfterObservation: boolean
 }
 
-/** Shared bounded capture with stream-scanning so late output beyond the
- * head cap is not missed (RF-6). Deduplicates append/cap logic between
- * runProbe() and the full-TUI spawn (RF-5). */
+/** Scan each stream beyond the retained excerpts, including across chunk boundaries. */
 function createBoundedCapture(marker?: RegExp) {
   let head = ''
   let tail = ''
-  let scanTail = ''
+  const scanTails = { stdout: '', stderr: '' }
   let fatalHit: RegExp | null = null
   let bootHit: RegExp | null = null
   let markerHit: RegExp | null = null
@@ -140,10 +124,8 @@ function createBoundedCapture(marker?: RegExp) {
   const safeMarker = marker
     ? new RegExp(marker.source, marker.flags.replace('g', ''))
     : null
-  const append = (chunk: Buffer): void => {
-    const text = chunk.toString('utf8')
-    // RF-4: scanCandidate is scanTail+text per chunk (bounded to SCAN_OVERLAP + chunk length); patterns must stay without /g to avoid lastIndex bleed.
-    const scanCandidate = scanTail + text
+  const append = (stream: keyof typeof scanTails, text: string): void => {
+    const scanCandidate = scanTails[stream] + text
     if (!fatalHit) {
       for (const p of FATAL_PATTERNS) {
         if (p.test(scanCandidate)) {
@@ -163,7 +145,7 @@ function createBoundedCapture(marker?: RegExp) {
     if (safeMarker && !markerHit && safeMarker.test(scanCandidate)) {
       markerHit = safeMarker
     }
-    scanTail = scanCandidate.slice(-SCAN_OVERLAP)
+    scanTails[stream] = scanCandidate.slice(-SCAN_OVERLAP)
     if (head.length < CAPTURED_OUTPUT_CAP) {
       const remaining = CAPTURED_OUTPUT_CAP - head.length
       head += text.length > remaining ? text.slice(0, remaining) : text
@@ -183,84 +165,89 @@ function createBoundedCapture(marker?: RegExp) {
     bootMatched: () => bootHit,
     markerMatched: () => markerHit,
     append,
-    attach: (proc: {
-      stdout?: NodeJS.ReadableStream | null
-      stderr?: NodeJS.ReadableStream | null
-    }) => {
-      proc.stdout?.on('data', append)
-      proc.stderr?.on('data', append)
-    },
-    detach: (proc: {
-      stdout?: NodeJS.ReadableStream | null
-      stderr?: NodeJS.ReadableStream | null
-    }) => {
-      proc.stdout?.removeListener('data', append)
-      proc.stderr?.removeListener('data', append)
-    },
   }
 }
 
-function runProbe(
+async function runSmokeProcess(
   binary: string,
   flag: string,
+  seconds: number,
   marker?: RegExp,
 ): Promise<ProcessResult> {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(binary, [flag], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: buildSmokeEnv(),
-    })
+  const proc = spawn(binary, [flag], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: buildSmokeEnv(),
+  })
+  const cap = createBoundedCapture(marker)
+  const observeBoot = marker === undefined
+  proc.stdout
+    .setEncoding('utf8')
+    .on('data', (text: string) => cap.append('stdout', text))
+  proc.stderr
+    .setEncoding('utf8')
+    .on('data', (text: string) => cap.append('stderr', text))
 
-    const cap = createBoundedCapture(marker)
-    cap.attach(proc)
-    const cleanup = () => cap.detach(proc)
-
-    // Time out a hanging probe so a defective binary can't stall CI. Kill the
-    // child and reject; `requireProbe`'s await throws and the harness fails.
-    const timer = setTimeout(() => {
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // process already dead or not killable; reject is what matters
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let closeTimer: ReturnType<typeof setTimeout> | undefined
+  let stoppedAfterObservation = false
+  let deadlineFailure: Error | undefined
+  try {
+    return await new Promise<ProcessResult>((resolve, reject) => {
+      const waitForClose = () => {
+        closeTimer ??= setTimeout(() => {
+          reject(
+            deadlineFailure ??
+              new Error(
+                `smoke for flag ${flag} did not close stdout and stderr`,
+              ),
+          )
+        }, CLOSE_GRACE_MS)
       }
-      cleanup()
-      proc.removeAllListeners()
-      reject(
-        new Error(
-          `probe for flag ${flag} timed out after ${PROBE_TIMEOUT_SECONDS}s`,
-        ),
-      )
-    }, PROBE_TIMEOUT_SECONDS * 1000)
 
-    proc.once('error', (err: Error) => {
-      // A spawn 'error' (e.g. ENOENT) fires before 'exit'; the child may still
-      // be alive. Kill it so we never leak a live process, mirroring the
-      // full-TUI path which SIGKILLs on timeout.
-      clearTimeout(timer)
-      try {
-        proc.kill('SIGKILL')
-      } catch {
-        // process already dead or not killable; reject is what matters
-      }
-      cleanup()
-      proc.removeAllListeners()
-      reject(err)
-    })
-    proc.once('exit', (code, signal) => {
-      clearTimeout(timer)
-      cleanup()
-      proc.removeAllListeners()
-      resolve({
-        captured: cap.getCaptured(),
-        tail: cap.getTail(),
-        fatalHit: cap.fatalMatched(),
-        bootHit: cap.bootMatched(),
-        markerHit: cap.markerMatched(),
-        code,
-        signal,
+      timer = setTimeout(() => {
+        if (!observeBoot) {
+          deadlineFailure = new Error(
+            `probe for flag ${flag} timed out after ${seconds}s`,
+          )
+        }
+        if (proc.exitCode === null && proc.signalCode === null) {
+          try {
+            const killed = proc.kill('SIGKILL')
+            stoppedAfterObservation = observeBoot && killed
+          } catch {
+            // An exit can race the stop; the close result still decides success.
+          }
+        }
+        waitForClose()
+      }, seconds * 1_000)
+
+      proc.once('error', reject)
+      proc.once('exit', waitForClose)
+      // `exit` can precede the last reads and an inherited pipe can delay `close`.
+      proc.once('close', (code, signal) => {
+        if (deadlineFailure) {
+          reject(deadlineFailure)
+          return
+        }
+        resolve({
+          captured: cap.getCaptured(),
+          tail: cap.getTail(),
+          fatalHit: cap.fatalMatched(),
+          bootHit: cap.bootMatched(),
+          markerHit: cap.markerMatched(),
+          code,
+          signal,
+          stoppedAfterObservation,
+        })
       })
     })
-  })
+  } finally {
+    clearTimeout(timer)
+    clearTimeout(closeTimer)
+    proc.stdout.destroy()
+    proc.stderr.destroy()
+    proc.unref()
+  }
 }
 
 async function requireProbe(
@@ -269,8 +256,19 @@ async function requireProbe(
   marker: RegExp,
   label: string,
 ): Promise<void> {
-  const result = await runProbe(binary, flag, marker)
-  if (result.code === 0 && result.markerHit !== null) return
+  const result = await runSmokeProcess(
+    binary,
+    flag,
+    PROBE_TIMEOUT_SECONDS,
+    marker,
+  )
+  if (
+    result.code === 0 &&
+    result.signal === null &&
+    result.markerHit &&
+    !result.fatalHit
+  )
+    return
 
   // RF-2: include stream-scanned fatalHit and bounded tail so late fatals beyond the head cap are not lost in diagnostics.
   const headSlice = result.captured.slice(0, CAPTURED_OUTPUT_FAIL_SLICE)
@@ -282,7 +280,7 @@ async function requireProbe(
     ? ` stream fatal ${result.fatalHit} (stream-scanned)`
     : ''
   const tailInfo = tailSlice
-    ? `\n--- tail (last ${CAPTURED_OUTPUT_FAIL_SLICE / 1024}KB) ---\n${tailSlice}`
+    ? `\n--- tail (last ${CAPTURED_OUTPUT_FAIL_SLICE} characters) ---\n${tailSlice}`
     : ''
   throw new Error(
     `${label} smoke failed (${formatExit(result.code, result.signal)})${fatalInfo}\n${headSlice}${tailInfo}`,
@@ -353,120 +351,50 @@ async function main(): Promise<void> {
 
   vLog(`smoke-binary: spawning full TUI for ${runSeconds}s…`)
 
-  const proc = spawn(binary, ['--smoke-bootscreen'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: buildSmokeEnv(),
-  })
-
-  const cap = createBoundedCapture()
-  cap.attach(proc)
-
-  let earlyExitCode: number | null = null
-  let exitSignal: NodeJS.Signals | null = null
-  let spawnError: Error | null = null
-  const exited = new Promise<void>((resolve) => {
-    // A spawn 'error' (e.g. ENOENT, EACCES) fires before 'exit' and the child
-    // never emits 'exit' afterwards, so resolve here too; otherwise the await
-    // below would hang forever (the killTimer only handles a live child).
-    // Resolving with spawnError set lets the failure report cleanly.
-    proc.once('error', (err: Error) => {
-      spawnError = err
-      resolve()
-    })
-    proc.once('exit', (code, signal) => {
-      earlyExitCode = code
-      exitSignal = signal
-      resolve()
-    })
-  })
-
-  let timedOut = false
-  const killTimer = setTimeout(() => {
-    // SIGKILL is the only signal that's portable across Linux/macOS/Windows
-    // here; SIGTERM may be ignored by the renderer on some platforms. Wrapped in
-    // try/catch so an ESRCH from the child exiting right at the timeout boundary
-    // (between the exit event and clearTimeout below) can't escape into main's
-    // catch and turn a clean timeout into an unexpected-exit(2) failure.
-    // Only mark as timeout after confirming the kill was delivered; if the child
-    // already exited proc.kill throws ESRCH and timedOut stays false so the
-    // early-exit failure below is not masked (RF-1).
-    try {
-      if (proc.kill('SIGKILL')) {
-        timedOut = true
-      }
-    } catch {
-      // ESRCH – child already exited, leave timedOut false
-    }
-  }, runSeconds * 1_000)
-
-  await exited
-  clearTimeout(killTimer)
-  // RF-1: detach bounded-capture listeners after the child has exited so handlers don't leak if the proc object is reused or keeps emitting.
-  cap.detach(proc)
-  proc.removeAllListeners()
+  const {
+    captured: head,
+    tail,
+    fatalHit,
+    bootHit,
+    code,
+    signal,
+    stoppedAfterObservation,
+  } = await runSmokeProcess(binary, '--smoke-bootscreen', runSeconds)
 
   const fail = (reason: string): never => {
-    const head = cap.getCaptured()
-    const tail = cap.getTail()
     console.error(
-      `smoke-binary: FAIL — ${reason} (${formatExit(earlyExitCode, exitSignal)}).`,
+      `smoke-binary: FAIL — ${reason} (${formatExit(code, signal)}).`,
     )
     console.error(
-      `--- captured output head (truncated to ${CAPTURED_OUTPUT_FAIL_SLICE / 1024}KB) ---`,
+      `--- captured output head (truncated to ${CAPTURED_OUTPUT_FAIL_SLICE} characters) ---`,
     )
     console.error(head.slice(0, CAPTURED_OUTPUT_FAIL_SLICE))
     if (tail && tail !== head) {
       console.error(
-        `--- captured output tail (last ${CAPTURED_OUTPUT_FAIL_SLICE / 1024}KB) ---`,
+        `--- captured output tail (last ${CAPTURED_OUTPUT_FAIL_SLICE} characters) ---`,
       )
       console.error(tail.slice(-CAPTURED_OUTPUT_FAIL_SLICE))
     }
     process.exit(1)
   }
 
-  // A spawn 'error' never emits 'exit', so fail cleanly rather than treating
-  // the unresolved child as a boot failure or, without the handler above, an
-  // uncaught 'error' event.
-  if (spawnError) {
-    fail(`failed to spawn binary: ${spawnError.message}`)
+  if (fatalHit) {
+    fail(`output matched ${fatalHit} (stream-scanned)`)
   }
-
-  // Negative gate first: a known fatal marker gives us a more specific error
-  // message than "no boot signal found" would. Stream-scanning via
-  // cap.fatalMatched() catches late wasm rejections beyond the 16KB head cap
-  // (RF-6); head/tail string checks provide a bounded fallback for diagnostics.
-  const streamFatal = cap.fatalMatched()
-  if (streamFatal) {
-    fail(`output matched ${streamFatal} (stream-scanned)`)
+  if (
+    !(code === 0 && signal === null) &&
+    !(stoppedAfterObservation && signal === 'SIGKILL')
+  ) {
+    fail('binary terminated unexpectedly')
   }
-  for (const pattern of FATAL_PATTERNS) {
-    if (pattern.test(cap.getCaptured()) || pattern.test(cap.getTail())) {
-      fail(`output matched ${pattern}`)
-    }
-  }
-
-  if (!timedOut && (exitSignal !== null || earlyExitCode !== 0)) {
-    fail('binary terminated before the smoke timeout')
-  }
-
-  // Positive gate: the binary must have rendered a known boot screen. This
-  // is the load-bearing assertion — it catches *any* startup failure (silent
-  // crashes, hangs, novel error messages, segfaults), not just the listed
-  // fatals. Checked via stream-scanned bootHit plus bounded head/tail fallback.
-  const streamBoot = cap.bootMatched()
-  const matchedSignal =
-    streamBoot ??
-    BOOT_SIGNAL_PATTERNS.find(
-      (p) => p.test(cap.getCaptured()) || p.test(cap.getTail()),
-    )
-  if (!matchedSignal) {
+  if (!bootHit) {
     fail(
       `binary never reached a known boot screen — checked ${BOOT_SIGNAL_PATTERNS.length} patterns`,
     )
   }
 
   vLog(
-    `smoke-binary: OK (matched ${matchedSignal}, ${formatExit(earlyExitCode, exitSignal)}, ${cap.getCaptured().length} bytes head, ${cap.getTail().length} bytes tail).`,
+    `smoke-binary: OK (matched ${bootHit}, ${formatExit(code, signal)}, ${head.length} characters head, ${tail.length} characters tail).`,
   )
 }
 

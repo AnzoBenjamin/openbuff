@@ -755,7 +755,7 @@ const definition: AgentDefinition = {
       agentState.contextTokenCount ?? 0,
       estimatedContextTokens,
     )
-    if (contextTokenCount + TOKEN_COUNT_FUDGE_FACTOR <= maxContextLength) {
+    if (!params?.forceCompaction && contextTokenCount + TOKEN_COUNT_FUDGE_FACTOR <= maxContextLength) {
       yield {
         toolName: 'set_messages',
         input: { messages: currentMessages },
@@ -782,15 +782,28 @@ const definition: AgentDefinition = {
     // 2. Walk backwards through summarized parts to apply token budgets
     // 3. Older summarized parts beyond the budgets are dropped
 
+    const liveRequestIndex = currentMessages.findLastIndex((message) => {
+      if (message.role !== 'user' || !message.tags?.includes('USER_PROMPT')) return false
+      const text = getTextContent(message).trim().replace(/^<user_message>\s*/, '').replace(/\s*<\/user_message>$/, '').trim()
+      return !/^\/compact(?:\s|$)|^compact$/i.test(text)
+    })
+    const candidateRequest = params?.activeRequest
+    const protectedActiveRequest: UserMessage | undefined = candidateRequest?.role === 'user' && Array.isArray(candidateRequest.content)
+      ? candidateRequest
+      : liveRequestIndex !== -1 ? currentMessages[liveRequestIndex] as UserMessage : undefined
+    const requestReserve = protectedActiveRequest
+      ? Math.ceil(getTextContent(protectedActiveRequest).length / CHARS_PER_TOKEN)
+      : 0
+    const summaryTarget = Math.max(1, targetContextLength - requestReserve)
     const assistantToolBudget: number =
       params?.assistantToolBudget ??
-      Math.floor(targetContextLength * ASSISTANT_TOOL_BUDGET_FRACTION)
+      Math.floor(summaryTarget * ASSISTANT_TOOL_BUDGET_FRACTION)
     const userBudget: number =
       params?.userBudget ??
-      Math.floor(targetContextLength * USER_BUDGET_FRACTION)
+      Math.floor(summaryTarget * USER_BUDGET_FRACTION)
     const toolFactsBudget: number =
       params?.toolFactsBudget ??
-      Math.floor(targetContextLength * TOOL_FACTS_BUDGET_FRACTION)
+      Math.floor(summaryTarget * TOOL_FACTS_BUDGET_FRACTION)
 
     function shouldExcludeMessage(message: Message): boolean {
       if (message.tags?.includes('INSTRUCTIONS_PROMPT')) return true
@@ -801,7 +814,13 @@ const definition: AgentDefinition = {
 
     function isConversationSummary(message: Message): boolean {
       if (message.role !== 'user') return false
-      return getTextContent(message).includes('<conversation_summary>')
+      if (message.tags?.includes('COMPACTED_CONVERSATION')) return true
+      if (message.tags?.length) return false
+      // Old runtime summaries were untagged. Only recognize the generated
+      // envelope, not a user request that happens to mention its markup.
+      const text = getTextContent(message).trimStart().replace(/^<system>\s*/, '')
+      const opening = '<conversation_summary>'
+      return text.startsWith(opening) && text.slice(opening.length).trimStart().startsWith(SUMMARY_HEADER) && text.includes('</conversation_summary>')
     }
 
     function extractSummaryContent(message: Message): string {
@@ -809,7 +828,11 @@ const definition: AgentDefinition = {
       const match = text.match(
         /<conversation_summary>([\s\S]*?)<\/conversation_summary>/,
       )
-      if (!match) return ''
+      if (!match) {
+        // A served checkpoint can explicitly mark a clipped historical recap.
+        // Retain that text as evidence rather than interpreting it as a new request.
+        return message.tags?.includes('COMPACTED_CONVERSATION') ? text.trim() : ''
+      }
       let content = match[1].trim()
       if (content.startsWith(SUMMARY_HEADER)) {
         content = content.slice(SUMMARY_HEADER.length).trim()
@@ -2575,14 +2598,9 @@ const definition: AgentDefinition = {
       }
     }
 
-    // If pruning happens before the assistant has started responding to the
-    // current user prompt, preserve that prompt as a real message after the
-    // memory artifact. If pruning happens mid-turn, keep the prompt in the
-    // historical memory with the assistant/tool progress that followed it and
-    // append a synthetic continuation prompt instead.
-    const latestLiveUserPromptIndex = currentMessages.findLastIndex((message) =>
-      message.tags?.includes('USER_PROMPT'),
-    )
+    // A live request remains authoritative both before and during execution.
+    // Do not send it through the lossy history selection budget.
+    const latestLiveUserPromptIndex = liveRequestIndex
     const latestLiveUserPromptMessage =
       latestLiveUserPromptIndex !== -1
         ? currentMessages[latestLiveUserPromptIndex]
@@ -2598,10 +2616,7 @@ const definition: AgentDefinition = {
 
     // Filter out excluded, conversation summary, and live-prompt messages for summarization
     const messagesToSummarize = currentMessages
-      .filter(
-        (_message, index) =>
-          isMidTurnPrune || index !== latestLiveUserPromptIndex,
-      )
+      .filter((_message, index) => index !== latestLiveUserPromptIndex)
       .filter(
         (message) =>
           !shouldExcludeMessage(message) && !isConversationSummary(message),
@@ -3232,6 +3247,7 @@ ${SUMMARY_DISCLAIMER}`,
     const summarizedMessage: UserMessage = {
       role: 'user',
       content: summaryContentParts,
+      tags: ['COMPACTED_CONVERSATION'],
       sentAt: now,
       keepDuringTruncation:
         hasSubstantivePinnedActiveWork || knowledgeMemoryBlock.length > 0,
@@ -3257,11 +3273,10 @@ ${SUMMARY_DISCLAIMER}`,
       // Update sentAt to current time so future cache miss checks use fresh timestamps
       finalMessages.push({ ...instructionsPromptMessage, sentAt: now })
     }
-    if (isMidTurnPrune) {
-      finalMessages.push(continuationMessage)
-    } else if (latestLiveUserPromptMessage) {
-      finalMessages.push({ ...latestLiveUserPromptMessage, sentAt: now })
+    if (protectedActiveRequest) {
+      finalMessages.push({ ...protectedActiveRequest, keepDuringTruncation: true })
     }
+    if (isMidTurnPrune) finalMessages.push(continuationMessage)
 
     const memoryEvidence = Array.isArray(persistedTaskMemory?.evidence)
       ? persistedTaskMemory.evidence.slice(-192)

@@ -877,6 +877,18 @@ describe('codeSearch', () => {
   })
 
   describe('glob pattern handling', () => {
+    it('supports an exact TSX type without changing the semantics of other type filters', async () => {
+      const searchPromise = codeSearch({
+        projectPath: '/test/project', pattern: 'import', flags: ['--type=tsx', '-t', 'js'],
+      })
+      await waitForSpawn()
+      mockProcess.emit('close', 1)
+      const result = asCodeSearchResult((await searchPromise)[0])
+      expect(result.errorMessage).toBeUndefined()
+      const args = mockSpawn.mock.calls.at(-1)![1] as string[]
+      expect(args.slice(0, args.indexOf('--')).join(' ')).toContain('--type-add tsx:*.tsx')
+      expect(args.slice(0, args.indexOf('--')).join(' ')).toContain('--type tsx -t js')
+    })
     it('should handle -g flag with glob patterns like *.ts', async () => {
       const searchPromise = codeSearch({
         projectPath: '/test/project',

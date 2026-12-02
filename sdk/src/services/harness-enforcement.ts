@@ -1191,7 +1191,9 @@ function gitReadQueryKind(args: readonly string[]): GitReadQueryKind | undefined
   ].some(expected => exactArgv(query, expected))) return 'identity'
   const workingTreeQueries = [
     ['status'], ['status', '--porcelain'], ['status', '--porcelain', '-uall'],
+    ['status', '--porcelain', '-z', '-uall'],
     ['status', '--short', '--branch'],
+    ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
     ['diff'], ['diff', '--no-color'], ['diff', '--binary', 'HEAD'],
   ]
   if (workingTreeQueries.some(expected => exactArgv(query, expected))) return 'working-tree'

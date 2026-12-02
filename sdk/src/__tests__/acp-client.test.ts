@@ -143,6 +143,28 @@ function inMemoryAcpPair(
 }
 
 describe('AcpRemoteBackend (in-memory ACP roundtrip)', () => {
+  test('a legacy server never receives a prompt with a required PLAN authority', async () => {
+    let prompts = 0
+    const { backend, disconnect } = inMemoryAcpPair(() => ({
+      prompt: async () => { prompts++; return { stopReason: 'end_turn' } },
+    }))
+    try {
+      const client = new OpenbuffClient({ backend })
+      const plan = await client.run({ agent: 'base2-plan', prompt: 'do not send', runAuthority: 'plan' })
+      expect(plan.runOutcome?.cause?.code).toBe('remote_plan_authority_unavailable')
+      expect(prompts).toBe(0)
+      const review = await client.run({ agent: 'base2', prompt: 'do not send', advisoryReview: { kind: 'commits', base: 'release' } })
+      expect(review.runOutcome?.cause?.code).toBe('remote_advisory_review_unavailable')
+      expect(review.advisoryReview?.status).toBe('evidence_gap')
+      expect(prompts).toBe(0)
+      const serverOwned = await client.run({ agent: 'base2', prompt: 'server-owned control' })
+      expect(serverOwned.runOutcome?.termination).toBe('completed')
+      expect(prompts).toBe(1)
+    } finally {
+      await backend.close()
+      disconnect()
+    }
+  })
   for (const stage of ['initialize', 'newSession', 'loadSession'] as const) {
     test(`bounds a stalled ${stage} and never publishes late session state`, async () => {
       const entered = Promise.withResolvers<void>()

@@ -1,5 +1,5 @@
 import { getProjectRoot } from '../project-files'
-import { runFailureMessage } from '@codebuff/common/types/run-outcome'
+import { base2GateVerificationSchema, runFailureMessage } from '@codebuff/common/types/run-outcome'
 import { captureRunDeadline, projectRunOutcomes } from '@openbuff/sdk'
 import { getCodebuffClient } from '../utils/codebuff-client'
 import { localAgentWorkspaceJobs } from '../utils/agent-workspace-jobs'
@@ -39,6 +39,8 @@ export type RunCommandArgs = {
   model?: string
   /** Explicit file holding the root run's JSON object result contract. */
   outputSchema?: string
+  /** Require fresh, run-scoped Base2 change evidence. */
+  requireGate?: boolean
   /** Start a new turn using an explicitly selected or last saved headless conversation. */
   continue?: boolean
   continueId?: string
@@ -376,9 +378,19 @@ export async function runHeadlessCommand(
       }
     }
     flushStdout()
+    const root = result.sessionState?.mainAgentState
+    const parsedGate = base2GateVerificationSchema.safeParse(
+      root && 'base2GateVerification' in root ? root.base2GateVerification : undefined,
+    )
+    const gate = parsedGate.success && parsedGate.data.runId === root?.runId
+      ? parsedGate.data : undefined
+    const requiredGateFailure = args.requireGate && (
+      result.runOutcome?.termination !== 'completed' || !gate ||
+      gate.review !== 'passed' || gate.validation !== 'passed' || gate.workRemaining
+    ) ? `--require-gate: no fresh completed change gate (validation=${gate?.validation ?? 'unverified'}, review=${gate?.review ?? 'unverified'}${gate?.workRemaining ? ', work remains' : ''}).` : undefined
     const message = timedOut
       ? `timed out after ${timeoutSeconds} seconds (--timeout); the run was aborted`
-      : runFailureMessage(result)
+      : runFailureMessage(result) ?? requiredGateFailure
     if (message) {
       const runOutcome = timedOut
         ? {
@@ -393,6 +405,7 @@ export async function runHeadlessCommand(
             message,
             runOutcome,
             taskAcceptance: result.taskAcceptance,
+            ...(args.requireGate && gate ? { gateVerification: gate } : {}),
           }) + '\n',
         )
       }

@@ -98,3 +98,22 @@ test('an unsupported backend does not produce a misleading empty inventory', asy
   expect(code).toBe(1)
   expect(failures[0]).toContain('--workspace-jobs')
 })
+
+test('headless Jobs does not turn owner loss into a JSON inventory or start a wait', async () => {
+  const calls: string[] = []
+  const failures: string[] = []
+  const code = await runWorkspaceJobsCommand(
+    { token: 'test', socketPath: '/tmp/owned.sock', json: true },
+    {
+      connect: () => ({
+        jobs: async (request) => { calls.push(request.op); return { status: 'unavailable' } },
+        close: async () => { calls.push('close') },
+      }),
+      write: () => { throw new Error('Should not report an empty inventory') },
+      fail: (message) => { failures.push(message) },
+    },
+  )
+  expect(code).toBe(1)
+  expect(calls).toEqual(['snapshot', 'close'])
+  expect(failures[0]).toContain('owning host or worktree is unavailable')
+})

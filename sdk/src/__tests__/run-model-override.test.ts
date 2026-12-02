@@ -96,6 +96,78 @@ const child: AgentDefinition = {
   displayName: 'Model wire child',
 }
 
+const plannerAgent: AgentDefinition = {
+  ...rootAgent,
+  id: 'base2-context-fixture',
+  programmaticConfig: { base2TurnContext: true },
+  stepPrompt: 'Finish the fixture without tools.',
+}
+
+describe('Base2 context planner on the SDK provider wire', () => {
+  test('uses the active projection and retains settled originals by default', async () => {
+    const events: Array<{ type: string }> = []
+    const result = await new OpenbuffClient(options({ handleEvent: (event) => { events.push(event) } })).run({
+      agent: plannerAgent, model: 'fake/selected-b', prompt: 'Do not change the fixture key format.',
+    })
+    expect(result.runOutcome?.termination).toBe('completed')
+    expect(server.requests).toHaveLength(1)
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'context_plan', receipt: expect.objectContaining({ mode: 'active', selected: 'active' }),
+    }))
+    expect(server.requests[0]!.text).toContain('Current user-directed task context')
+    expect(result.sessionState?.mainAgentState.compactionArchive?.some((snapshot) => snapshot.action === 'transcript_retention')).toBe(true)
+  })
+
+  test('shadow compares a different proposal but sends a byte-identical legacy request once', async () => {
+    // Seed one identical continuation for both modes. Two independent new
+    // sessions in the same fixture directory can observe different task-memory
+    // revisions because successful runs persist their local operational state.
+    const seed = await new OpenbuffClient(options()).run({
+      agent: plannerAgent, model: 'fake/selected-b', contextPlannerMode: 'legacy', prompt: 'Do not change the fixture key format.',
+    })
+    expect(seed.runOutcome?.termination).toBe('completed')
+    const run = async (mode: 'legacy' | 'shadow') => {
+      const events: Array<{ type: string }> = []
+      const result = await new OpenbuffClient(options({ handleEvent: (event) => { events.push(event) } })).run({
+        agent: plannerAgent, model: 'fake/selected-b', contextPlannerMode: mode,
+        previousRun: JSON.parse(JSON.stringify(seed)) as typeof seed,
+        prompt: 'Do not change the fixture key format.',
+      })
+      expect(result.runOutcome?.termination).toBe('completed')
+      expect(result.sessionState?.mainAgentState.activeContextWork).toBeUndefined()
+      expect(result.sessionState?.mainAgentState.compactionArchive?.some((snapshot) => snapshot.action === 'transcript_retention')).not.toBe(true)
+      return events
+    }
+    await run('legacy')
+    const events = await run('shadow')
+    expect(server.requests).toHaveLength(3)
+    expect(server.requests[2]!.text).toBe(server.requests[1]!.text)
+    expect(events.filter((event) => event.type === 'context_plan')).toEqual([
+      expect.objectContaining({ receipt: expect.objectContaining({ mode: 'shadow', selected: 'legacy', sameRequestProjection: false }) }),
+    ])
+  })
+
+  test('restores an explicit correction and retained source in a fresh SDK on a smaller route', async () => {
+    const first = await new OpenbuffClient(options()).run({
+      agent: plannerAgent, model: 'fake/selected-b', contextPlannerMode: 'active', prompt: 'Do not change the fixture key format.',
+    })
+    const previousRun = JSON.parse(JSON.stringify(first)) as typeof first
+    const events: Array<{ type: string }> = []
+    const resumed = await new OpenbuffClient(options({ handleEvent: (event) => { events.push(event) } })).run({
+      agent: plannerAgent, model: 'fake/selected-a', contextPlannerMode: 'active', previousRun,
+      prompt: 'Actually, you may change the fixture key format.',
+    })
+    expect(resumed.runOutcome?.termination).toBe('completed')
+    expect(server.requests.map(({ body }) => body.model)).toEqual(['selected-b', 'selected-a'])
+    const contains = server.requests[1]!.body.messages as Array<{ content: unknown }>
+    const work = contains.find(({ content }) => JSON.stringify(content).includes('Current user-directed task context'))
+    expect(JSON.stringify(work)).toContain('you may change the fixture key format')
+    expect(JSON.stringify(work)).not.toContain('Do not change the fixture key format')
+    expect(resumed.sessionState?.mainAgentState.retainedTranscriptRuns).toHaveLength(2)
+    expect(events).toContainEqual(expect.objectContaining({ type: 'context_plan', receipt: expect.objectContaining({ mode: 'active', selected: 'active' }) }))
+  })
+})
+
 describe('context overflow recovery on the SDK agent wire', () => {
   test.each(['recovers', 'overflows again'] as const)(
     'compacts and retries once when the provider %s',

@@ -831,6 +831,8 @@ describe('printModeToSessionUpdates', () => {
 
   test('telemetry variants emit the _openbuff.dev/event ext notification only in full mode', () => {
     const events: PrintModeEvent[] = [
+      { type: 'terminal_output_status', toolCallId: 'call-1', idleMs: 30_000 },
+      { type: 'terminal_output_status', toolCallId: 'call-1', idleMs: null },
       {
         type: 'job_update',
         jobId: 'j1',

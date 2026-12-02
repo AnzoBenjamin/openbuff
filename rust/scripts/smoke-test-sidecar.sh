@@ -39,18 +39,29 @@ set -e
   || fail "'bogus-role' exited $UNKNOWN_STATUS, expected 1"
 echo "smoke: unknown-role exit 1 ok"
 
-# 3. An unimplemented role must exit exactly 2 with a structured
-#    not_implemented JSON line. `exec` now requires the implemented JSON-RPC
-#    initialize handshake; `daemon` remains the explicit placeholder probe.
+# 3. A role that is implemented but started without its arguments must exit
+#    exactly 2 with a structured refusal. `infer` is still an unimplemented
+#    placeholder and must say so.
 set +e
 ROLE_OUT="$("$BIN" daemon)"
 ROLE_STATUS=$?
 set -e
 [ "$ROLE_STATUS" -eq 2 ] \
-  || fail "'daemon' exited $ROLE_STATUS, expected 2"
+  || fail "'daemon' without arguments exited $ROLE_STATUS, expected 2"
+case "$ROLE_OUT" in
+  *arguments-required*) ;;
+  *) fail "'daemon' stdout missing arguments-required marker: $ROLE_OUT" ;;
+esac
+echo "smoke: daemon arguments-required exit 2 ok"
+set +e
+ROLE_OUT="$("$BIN" infer)"
+ROLE_STATUS=$?
+set -e
+[ "$ROLE_STATUS" -eq 2 ] \
+  || fail "'infer' exited $ROLE_STATUS, expected 2"
 case "$ROLE_OUT" in
   *not_implemented*) ;;
-  *) fail "'daemon' stdout missing not_implemented marker: $ROLE_OUT" ;;
+  *) fail "'infer' stdout missing not_implemented marker: $ROLE_OUT" ;;
 esac
 echo "smoke: not_implemented exit 2 ok"
 

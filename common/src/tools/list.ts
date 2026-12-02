@@ -39,6 +39,7 @@ import { readSubtreeParams } from './params/tool/read-subtree'
 import {
   preparedRangeMutationSchema,
   replaceRangeParams,
+  replaceRangeProviderInputSchema,
 } from './params/tool/replace-range'
 import { rewriteSymbolParams } from './params/tool/rewrite-symbol'
 import { renameSymbolParams } from './params/tool/rename-symbol'
@@ -297,7 +298,7 @@ export const clientToolCallSchema = z.discriminatedUnion('toolName', [
     // capability-shaped SDK callers retain the provider-shaped range variant.
     input: z.union([
       preparedRangeMutationSchema,
-      toolParams.replace_range.providerInputSchema,
+      replaceRangeProviderInputSchema,
     ]),
   }),
   z.object({

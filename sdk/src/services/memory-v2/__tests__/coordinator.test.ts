@@ -2386,7 +2386,7 @@ describe('MemoryV2Coordinator lifecycle', () => {
       query: 'capture',
     })
     const before = allEvents(repository).length
-    await coordinator.recordToolObservation({
+    const receipt = await coordinator.recordToolObservation({
       toolName: 'record_decision',
       callId: 'call:supersede',
       userInputId: 'input:supersede',
@@ -2409,21 +2409,25 @@ describe('MemoryV2Coordinator lifecycle', () => {
             evidenceCount: 1,
             text: 'Use Postgres because durability',
             evidenceSelectors: ['docs/architecture.md'],
-            supersedes: [
-              'observation:old-b',
-              'observation:old-a',
-              'observation:old-b',
-            ],
+            supersedes: ['observation:old-b', 'observation:old-a'],
+            session: { status: 'recorded', revision: 0, evidenceStatus: 'unverified_citations' },
+            durability: { status: 'unavailable' },
           },
         },
       ],
       native: true,
+      completed: true,
     })
     const newEvents = allEvents(repository).slice(before)
     const recorded = newEvents[0]!
     expect(recorded.eventType).toBe('observation.recorded')
     if (recorded.eventType !== 'observation.recorded') return
     const capturedObservationId = recorded.payload.observation.observationId
+    expect(receipt).toEqual({
+      status: 'committed', disposition: 'recorded',
+      eventId: recorded.eventId, observationId: capturedObservationId,
+      supersededObservationIds: ['observation:old-a', 'observation:old-b'],
+    })
     const superseded = newEvents.filter(
       (
         candidate,
@@ -2505,7 +2509,7 @@ describe('MemoryV2Coordinator lifecycle', () => {
         repository.observationStatusFailure = 'reject'
       }
       const beforeRequests = repository.requests.length
-      await coordinator.recordToolObservation({
+      const receipt = await coordinator.recordToolObservation({
         toolName: 'record_decision',
         callId: 'call:supersede-invalid',
         userInputId: 'input:supersede-invalid',
@@ -2525,11 +2529,16 @@ describe('MemoryV2Coordinator lifecycle', () => {
               text: 'Use Postgres because durability',
               evidenceSelectors: ['docs/architecture.md'],
               supersedes: ['observation:old-a', 'observation:old-b'],
+              session: { status: 'recorded', revision: 0, evidenceStatus: 'unverified_citations' },
+              durability: { status: 'unavailable' },
             },
           },
         ],
         native: true,
+        completed: true,
       })
+      expect(receipt).toMatchObject({ status: 'committed', disposition: 'recorded' })
+      expect(receipt).not.toHaveProperty('supersededObservationIds')
       const newRequests = repository.requests.slice(beforeRequests)
       expect(newRequests).toHaveLength(1)
       const newEvents = newRequests[0]!.events

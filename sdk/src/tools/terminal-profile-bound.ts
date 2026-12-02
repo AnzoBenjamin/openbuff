@@ -1,5 +1,6 @@
 import path from 'node:path'
 
+import { scopedDiagnosticAdmissionError } from './diagnostic-terminal-policy'
 import { evaluateTerminalCommandPolicy } from './terminal-command-policy'
 
 import type { TerminalPermissionProfile } from './terminal-command-policy'
@@ -18,9 +19,9 @@ import type { CodebuffToolOutput } from '@codebuff/common/tools/list'
  * This helper retains the original host/task policy as an additional gate
  * after that authenticated attenuation; it does not verify the sandbox.
  *
- * Only `read-only` and `workspace-write` declarations bind in non-plan runs.
- * Task-specific declarations retain their previous behavior there. For plan
- * actions, `enforceCapturedProfile` is used only with the root-captured
+ * Binding declarations constrain non-plan tool dispatch without replacing
+ * the host's configured policy. For plan actions, `enforceCapturedProfile`
+ * is used only with the root-captured
  * original host policy, so narrowing cannot discard its lexical restrictions.
  * Agents that declare no profile are forwarded as `full-access`; their
  * execute-mode behavior is unchanged.
@@ -28,6 +29,9 @@ import type { CodebuffToolOutput } from '@codebuff/common/tools/list'
 export const BINDING_TERMINAL_PROFILES = [
   'read-only',
   'workspace-write',
+  'dependency-mutation',
+  'validation-diagnosis',
+  'tmux-test',
 ] as const
 export type BindingTerminalProfile = (typeof BINDING_TERMINAL_PROFILES)[number]
 
@@ -60,8 +64,18 @@ export function refuseByDeclaredTerminalProfile(params: {
       !params.enforceCapturedProfile)
   )
     return undefined
-  if (declaredProfile === hostProfile) return undefined
-  const decision = evaluateTerminalCommandPolicy({
+  if (params.mode === 'user') return undefined
+  // These local checks add refusals only; passing this gate never selects or
+  // expands the captured host policy. Tmux lifecycle is not a shell effect.
+  let roleRefusal: string | undefined
+  if (declaredProfile === 'tmux-test') {
+    roleRefusal = 'use a host-provided owned tmux playback tool; raw terminal dispatch is not available to this role'
+  } else if (declaredProfile === 'validation-diagnosis') {
+    roleRefusal = scopedDiagnosticAdmissionError(params)
+  } else if (declaredProfile === hostProfile && declaredProfile !== 'dependency-mutation') {
+    return undefined
+  }
+  const decision = roleRefusal ? { allowed: false as const, reason: roleRefusal } : evaluateTerminalCommandPolicy({
     command: params.command,
     mode: params.mode,
     permissionProfile: declaredProfile,
@@ -78,6 +92,7 @@ export function refuseByDeclaredTerminalProfile(params: {
         command: params.command,
         errorMessage: cause,
         executionRefusal: { ok: false, reason: 'denied', cause },
+        executionStatus: { version: 1, kind: 'refused' },
         permissionProfile: declaredProfile,
         permissionDenied: true,
       },

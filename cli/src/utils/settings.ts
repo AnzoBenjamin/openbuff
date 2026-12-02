@@ -153,12 +153,14 @@ export const saveSettings = (newSettings: Partial<Settings>): void => {
   }
 }
 
+const DEFAULT_LANDING_VIEW: LandingView = 'chat'
+
 /** A landing preference is profile-local and never creates or repairs a file on launch. */
 export const loadLandingViewPreference = (): LandingView => {
   try {
-    return validateSettings(JSON.parse(fs.readFileSync(getSettingsPath(), 'utf8'))).landingView ?? 'chat'
+    return validateSettings(JSON.parse(fs.readFileSync(getSettingsPath(), 'utf8'))).landingView ?? DEFAULT_LANDING_VIEW
   } catch {
-    return 'chat'
+    return DEFAULT_LANDING_VIEW
   }
 }
 

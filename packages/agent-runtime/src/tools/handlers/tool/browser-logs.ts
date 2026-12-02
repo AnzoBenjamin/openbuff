@@ -52,6 +52,7 @@ export const handleBrowserLogs = (async (params: {
           type: 'json',
           value: {
             success: false,
+            failure: 'policy_denied',
             action: toolCall.input.type,
             error: refusal,
             logs: [],

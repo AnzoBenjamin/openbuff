@@ -1,4 +1,4 @@
-import { Command, Option } from 'commander'
+import { Command, InvalidArgumentError, Option } from 'commander'
 import { parseProviderCommandArgs } from './commands/provider-command-args'
 import { parseWorkspaceServiceCommandArgs, type WorkspaceServiceCommandArgs } from './commands/workspace-service-args'
 import { COMMAND_APPROVAL_MODES } from './utils/command-approvals'
@@ -19,6 +19,7 @@ export type ParsedArgs = {
   initialMode?: AgentMode
   trustProjectAgents: boolean
   approvalMode?: HarnessApprovalMode
+  tmuxPlaybackExecutable?: string
   init?: { cwd?: string }
   provider?: ProviderCommandArgs
   jobs?: { socketPath: string; token?: string; cwd?: string; json: boolean }
@@ -62,6 +63,7 @@ export type ParsedArgs = {
     agentId?: string
     model?: string
     outputSchema?: string
+    requireGate?: boolean
     continue?: boolean
     continueId?: string
     timeout?: number
@@ -84,6 +86,8 @@ export type ParsedArgs = {
     model?: string
     json: boolean
   }
+  /** Operator-selected check; there is no provider or renderer on this path. */
+  reviewRuntime?: { cwd?: string; command: string; timeoutSeconds: number; expectedSnapshotId?: string }
   /**
    * Populated ONLY when the `dash` subcommand ran (undefined otherwise).
    * P2-T7: localhost+token HTTP dashboard over the run journals, receipts,
@@ -127,6 +131,7 @@ export function isRendererCommand(args: ParsedArgs): boolean {
     !args.service &&
     !args.mcp &&
     !args.run &&
+    !args.reviewRuntime &&
     !args.replay &&
     !args.dash
   )
@@ -152,7 +157,7 @@ export function getCliUserArgs(argv: string[]): string[] {
 
 /** Early diagnostic routing must agree with the parser before SDK imports run. */
 export function isNonRendererCommandArgv(argv: string[]): boolean {
-  return ['init', 'provider', 'run', 'serve', 'mcp', 'replay', 'dash', 'jobs', 'service'].includes(
+  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'replay', 'dash', 'jobs', 'service'].includes(
     getCliUserArgs(argv)[0],
   )
 }
@@ -379,6 +384,31 @@ export function parseCliArgs(
     }
   }
 
+  if (userArgs[0] === 'review-runtime') {
+    const command = new Command()
+      .name('openbuff review-runtime')
+      .description('Run one operator-selected check in a trusted Git worktree and emit a JSON receipt. Runs project code as you, not in a sandbox by default; never clears the review gate.')
+      .requiredOption('--command <shell-command>', 'Exact local test, smoke check, or benchmark to run')
+      .option('--cwd <directory>', 'Working directory (default: current directory)')
+      .option('--timeout <seconds>', 'Overall deadline in seconds, 1–900', '120')
+      .option('--snapshot <id>', 'Require the bare worktree snapshot ID before running (not a v3 gate token)')
+      .allowExcessArguments(false)
+    if (options.exitOverride) command.exitOverride()
+    command.parse([argv[0], argv[1], ...userArgs.slice(1)])
+    const opts = command.opts<{ command: string; cwd?: string; timeout: string; snapshot?: string }>()
+    const timeoutSeconds = Number(opts.timeout)
+    if (!/^\d+$/.test(opts.timeout) || timeoutSeconds < 1 || timeoutSeconds > 900)
+      command.error('--timeout must be an integer from 1 to 900 seconds.')
+    if (!opts.command.trim() || opts.command.length > 4000 || opts.command.includes('\0'))
+      command.error('--command must contain 1–4000 characters of shell command text.')
+    if (opts.snapshot !== undefined && !/^[a-f0-9]{64}$/.test(opts.snapshot))
+      command.error('--snapshot must be a 64-character lowercase hex worktree ID, not a v3 gate token.')
+    return {
+      initialPrompt: null, clearLogs: false, continue: false, continueId: null, trustProjectAgents: false,
+      reviewRuntime: { command: opts.command, cwd: opts.cwd, timeoutSeconds, expectedSnapshotId: opts.snapshot },
+    }
+  }
+
   if (userArgs[0] === 'run') {
     // `openbuff run` subcommand (P1-T5): headless/CI mode. Kept off the
     // top-level program for exactly the reason the comment above names for
@@ -406,6 +436,10 @@ export function parseCliArgs(
       .option(
         '--output-schema <file>',
         'Require a bounded JSON object output schema; print validated JSON or a final --json result event',
+      )
+      .option(
+        '--require-gate',
+        'Exit non-zero without fresh configured validation and independent Base2 review of the resulting source',
       )
       .option(
         '--model <id>',
@@ -505,6 +539,7 @@ export function parseCliArgs(
         ...(runAgentId ? { agentId: runAgentId } : {}),
         ...(runModel !== undefined ? { model: runModel } : {}),
         ...(outputSchema !== undefined ? { outputSchema } : {}),
+        ...(runOpts.requireGate === true ? { requireGate: true } : {}),
         ...(runOpts.continue !== undefined ? { continue: true } : {}),
         ...(continueId !== undefined ? { continueId } : {}),
         ...(timeoutSeconds !== undefined ? { timeout: timeoutSeconds } : {}),
@@ -725,7 +760,13 @@ export function parseCliArgs(
       '--cwd <directory>',
       'Set the working directory (default: current directory)',
     )
-    .option('--plan', 'Start in PLAN mode')
+    .option('--plan', 'Require a compatible local read-only PLAN root (not available with --attach)')
+    .option('--tmux-playback-executable <path>',
+      'Opt into owned tmux playback in the local Linux TUI (one canonical absolute executable; always asks per playback)',
+      (value: string, previous?: string) => {
+        if (previous !== undefined) throw new InvalidArgumentError('select exactly one executable')
+        return value
+      })
     .option('--local', 'Local/BYOK mode (default; kept for compatibility)')
     .option(
       '--trust-project-agents',
@@ -745,7 +786,7 @@ export function parseCliArgs(
     )
     .addHelpText(
       'after',
-      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
+      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  review-runtime       Run a trusted local check: openbuff review-runtime --help\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
     )
     .helpOption('-h, --help', 'Show this help message')
     .argument('[prompt...]', 'Initial prompt to send to the agent')
@@ -795,6 +836,12 @@ export function parseCliArgs(
       '--approval-mode is controlled by openbuff serve when using --attach',
     )
   }
+  if (parsed.tmuxPlaybackExecutable !== undefined && (attach || parsed.plan === true)) {
+    program.error('--tmux-playback-executable is not available with --attach or --plan')
+  }
+  if (attach && (parsed.plan === true || parsed.agent !== undefined)) {
+    program.error('--plan and --agent are controlled by openbuff serve when using --attach; the client cannot verify PLAN authority.')
+  }
   if (attach && continueFlag !== undefined && (!continueId || !isHeadlessSessionId(continueId))) {
     program.error('--attach --continue requires the exact client chat ID shown in Workspace.')
   }
@@ -808,6 +855,7 @@ export function parseCliArgs(
     initialMode: parsed.plan ? 'PLAN' : undefined,
     trustProjectAgents: parsed.trustProjectAgents === true,
     ...(parsed.approvalMode ? { approvalMode: parsed.approvalMode } : {}),
+    ...(parsed.tmuxPlaybackExecutable !== undefined ? { tmuxPlaybackExecutable: parsed.tmuxPlaybackExecutable } : {}),
     serve: undefined,
     mcp: undefined,
     ...(attach ? { attach } : {}),

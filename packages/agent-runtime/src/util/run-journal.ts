@@ -2460,6 +2460,10 @@ export function planChildResume(
   for (let i = 0; i < events.length; i++) {
     const event = events[i]
     if (!targeted && event.eventType !== 'spawn') continue
+    const payload = event.payload as Record<string, unknown> | null | undefined
+    // Detached markers are keyed by job ID, not a joined child's run ID.
+    // Their separate intent/receipt reconciliation never grants replay.
+    if (payload?.background === true || payload?.backgroundLink === true || payload?.backgroundSettled === true) continue
     const childRunId = event.correlation
     if (childRunId == null) continue
     const reconciled = targeted
@@ -2677,6 +2681,12 @@ export function planBackgroundAgentResume(params: {
           status: intent.status,
         }
       case 'interrupted': {
+        if (intent.settlementPersistence?.status === 'unconfirmed') {
+          return {
+            kind: 'needs_confirmation', jobId: intent.jobId, agentType: intent.agentType,
+            reason: 'Detached work has no confirmed terminal proof; recovery must not relaunch it.',
+          }
+        }
         // Scan EVERY respawn marker for this job, not just the first: the
         // first marker must not mask a later settled one. An early marker
         // whose respawned child never reached a terminal journal tail stays

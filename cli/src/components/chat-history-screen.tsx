@@ -44,6 +44,9 @@ interface ChatHistoryScreenProps {
   onSelectChat: (chatId: string) => void
   onCancel: () => void
   onNewChat: () => void
+  suspended?: boolean
+  inspectChatId?: string
+  switchBlocked?: string
   dependencies?: {
     load: typeof getAllChatsAsync
     delete: typeof deleteChatSession
@@ -63,6 +66,9 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
   onSelectChat,
   onCancel,
   onNewChat,
+  suspended = false,
+  inspectChatId,
+  switchBlocked,
   dependencies = { load: getAllChatsAsync, delete: deleteChatSession },
 }) => {
   const theme = useTheme()
@@ -80,7 +86,7 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
     'loading' | 'partial' | 'loaded' | 'unavailable'
   >('loading')
   const [loadRevision, setLoadRevision] = useState(0)
-  const [inspectedId, setInspectedId] = useState<string | null>(null)
+  const [inspectedId, setInspectedId] = useState<string | null>(inspectChatId ?? null)
   const [pendingDelete, setPendingDelete] = useState<string | null>(null)
 
   // Chat ids deleted since this mount. The background getAllChatsAsync
@@ -262,17 +268,18 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
   // Handle chat selection
   const handleChatSelect = useCallback(
     (item: SelectableListItem) => {
-      if (pendingDelete) return
+      if (suspended || pendingDelete) return
+      if (switchBlocked) { setStatusMessage(switchBlocked); return }
       onSelectChat(item.id)
     },
-    [onSelectChat, pendingDelete],
+    [onSelectChat, pendingDelete, suspended, switchBlocked],
   )
 
   const handleChatDelete = useCallback(
     (item: SelectableListItem) => {
-      handleDeleteChat(item.id)
+      if (!suspended) handleDeleteChat(item.id)
     },
-    [handleDeleteChat],
+    [handleDeleteChat, suspended],
   )
 
   // Handle keyboard input
@@ -285,6 +292,7 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
       meta?: boolean
       option?: boolean
     }) => {
+      if (suspended) return true
       if (pendingDelete) {
         if (key.name === 'escape') {
           setPendingDelete(null)
@@ -308,7 +316,8 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
         return true
       }
       if (key.ctrl && key.name === 'n') {
-        onNewChat()
+        if (switchBlocked) setStatusMessage(switchBlocked)
+        else onNewChat()
         return true
       }
       if (key.ctrl && key.name === 'd') {
@@ -335,9 +344,7 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
       }
       if (isPlainEnterKey(key)) {
         const focused = filteredItems[focusedIndex]
-        if (focused) {
-          onSelectChat(focused.id)
-        }
+        if (focused) handleChatSelect(focused)
         return true
       }
       if (key.name === 'c' && key.ctrl) {
@@ -352,7 +359,9 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
       setFocusedIndex,
       filteredItems,
       focusedIndex,
-      onSelectChat,
+      handleChatSelect,
+      suspended,
+      switchBlocked,
       onCancel,
       onNewChat,
       pendingDelete,
@@ -370,6 +379,7 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
         chatId={inspectedId}
         metadata={`Session: ${inspectedId}\nSaved: ${chat?.timestamp ?? 'unknown'}\nMessages: ${chat?.messageCountKnown === false ? 'unknown' : (chat?.messageCount ?? 'unknown')}\n\n${chat?.lastPrompt ?? 'Prompt unavailable'}`}
         inspect={dependencies.inspect ?? readSavedTranscriptInspection}
+        suspended={suspended}
         onClose={() => setInspectedId(null)}
       />
     )
@@ -438,7 +448,7 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
             )}
             onKeyIntercept={handleKeyIntercept}
             placeholder="Search sessions…"
-            focused={true}
+            focused={!suspended}
             maxHeight={1}
             minHeight={1}
             cursorPosition={Math.min(searchCursor, searchQuery.length)}
@@ -547,7 +557,11 @@ export const ChatHistoryScreen: React.FC<ChatHistoryScreenProps> = ({
           {!isNarrowWidth && (
             <box style={{ flexDirection: 'row', gap: 1 }}>
               <Button
-                onClick={onNewChat}
+                onClick={() => {
+                  if (suspended) return
+                  if (switchBlocked) setStatusMessage(switchBlocked)
+                  else onNewChat()
+                }}
                 style={{
                   paddingLeft: 1,
                   paddingRight: 1,
@@ -582,11 +596,13 @@ function SavedTranscriptInspector({
   chatId,
   metadata,
   inspect,
+  suspended,
   onClose,
 }: {
   chatId: string
   metadata: string
   inspect: typeof readSavedTranscriptInspection
+  suspended: boolean
   onClose: () => void
 }) {
   const [document, setDocument] = useState<OutputDocument>(() =>
@@ -622,6 +638,7 @@ function SavedTranscriptInspector({
     <OutputReaderScreen
       messages={[]}
       initialDocument={document}
+      suspended={suspended}
       onClose={onClose}
     />
   )

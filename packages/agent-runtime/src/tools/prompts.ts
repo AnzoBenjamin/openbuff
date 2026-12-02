@@ -1,3 +1,4 @@
+import { reviewImpactAssessmentSchema } from '@codebuff/common/agents/review-impact'
 import { applyToolSchemaConstraints } from '@codebuff/common/tools/provider-schema'
 import { endsAgentStepParam } from '@codebuff/common/tools/constants'
 import { toolParams } from '@codebuff/common/tools/list'
@@ -533,7 +534,16 @@ ${toolDescriptionsList.join('\n\n')}
 `.trim()
 }
 
+const reviewTriageProviderInput = jsonSchemaToZod({
+  type: 'object',
+  additionalProperties: false,
+  properties: { data: { ...reviewImpactAssessmentSchema, additionalProperties: false } },
+  required: ['data'],
+})
+
 export async function getToolSet(params: {
+  agentId?: string
+  reviewerOutputSchema?: z.ZodType
   toolNames: string[]
   additionalToolDefinitions: () => Promise<CustomToolDefinitions>
   agentTools: ToolSet
@@ -572,6 +582,26 @@ export async function getToolSet(params: {
             AVAILABLE_SKILLS_PLACEHOLDER,
             replacement,
           ),
+        }
+      } else if (toolName === 'set_output' && params.agentId === 'review-triage') {
+        // The generic data map advertises no required child fields and its
+        // prose example contradicts this agent's receipt. Keep the generic
+        // dispatch parser for compatibility; specialize the provider contract.
+        resolvedToolDef = {
+          ...providerToolDef,
+          inputSchema: reviewTriageProviderInput,
+          description: 'Publish triage of the supplied Git hunks. Provide assessed evidence IDs and recommendations. Every recommendation must name a risk enum value and cite an assessed ID.',
+        }
+      } else if (toolName === 'set_output' && params.reviewerOutputSchema) {
+        // Advertise the actual receipt fields, rather than inviting an opaque
+        // data string. Native dispatch still accepts legacy receipt envelopes.
+        resolvedToolDef = {
+          ...providerToolDef,
+          inputSchema: params.reviewerOutputSchema instanceof z.ZodObject &&
+            Object.hasOwn(params.reviewerOutputSchema.shape, 'schemaVersion')
+              ? params.reviewerOutputSchema.partial({ schemaVersion: true })
+              : params.reviewerOutputSchema,
+          description: 'Publish a compact reviewer receipt using native top-level tool arguments. Include the verdict, assigned snapshot fingerprint, exact reviewed files, findings, and requirement coverage. Do not wrap the receipt in data or a JSON string. Omit schemaVersion or provide the number 1.',
         }
       } else if (
         toolName === 'spawn_agents' &&

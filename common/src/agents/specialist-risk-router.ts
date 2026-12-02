@@ -63,14 +63,15 @@ export function selectSpecialistReviewers(params: {
     file.replace(/\\/g, '/').toLowerCase(),
   )
   const requirements = (params.requirements ?? '').toLowerCase()
-  const joined = `${files.join('\n')}\n${requirements}`
   const selected = new Set<SpecialistReviewerAgent>()
 
   if (
-    files.some((file) =>
-      /(?:^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|pyproject\.toml|uv\.lock|poetry\.lock|cargo\.toml|cargo\.lock|go\.mod|go\.sum|gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|build\.gradle(?:\.kts)?|package\.swift)$/.test(
-        file,
-      ),
+    files.some(
+      (file) =>
+        /(?:^|\/)\.github\/workflows\/.+\.ya?ml$/.test(file) ||
+        /(?:^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|pyproject\.toml|uv\.lock|poetry\.lock|cargo\.toml|cargo\.lock|go\.mod|go\.sum|gemfile(?:\.lock)?|composer\.(?:json|lock)|pom\.xml|build\.gradle(?:\.kts)?|package\.swift)$/.test(
+          file,
+        ),
     ) ||
     /\b(?:dependency|dependencies|lockfile|package manager|supply chain|license|vulnerabilit|cve|sbom|transitive dep\w*|peer dep\w*)/.test(
       requirements,
@@ -78,8 +79,11 @@ export function selectSpecialistReviewers(params: {
   )
     selected.add('dependency-reviewer')
   if (
-    /(?:^|\/)(?:migrations?|schema|database|db)(?:\/|\.)|\.sql$|\b(?:migrations?|backfill|schema change|database compatibility|rollback|data migration|reindex\w*|data backfill|dual-write|dual write)\b/.test(
-      joined,
+    files.some((file) =>
+      /(?:^|\/)(?:migrations?|schema|database|db)(?:\/|\.)|\.sql$/.test(file),
+    ) ||
+    /\b(?:migrations?|backfill|schema change|database compatibility|rollback|data migration|reindex\w*|data backfill|dual-write|dual write)\b/.test(
+      requirements,
     )
   )
     selected.add('migration-reviewer')
@@ -128,10 +132,12 @@ export function selectSpecialistReviewers(params: {
     selected.add('reliability-reviewer')
   }
   if (
-    /\b(?:performance|latency|throughput|benchmark|profil\w*|allocation|hot path|load test|complexity|memory leak|oom|regress\w*|slow\w*|bottleneck|cache miss|n\+1)\b/.test(
+    /\b(?:performance|latency|throughput|benchmark|profil\w*|allocation|hot path|load test|complexity|memory leak|oom|slow\w*|bottleneck|cache miss|n\+1)\b/.test(
       requirements,
     ) ||
-    files.some((file) => /(?:bench|perf|load-test|profil|flamegraph)/.test(file))
+    files.some((file) =>
+      /(?:bench|perf|load-test|profil|flamegraph)/.test(file),
+    )
   )
     selected.add('performance-specialist')
   const hasUiFiles = files.some((file) =>

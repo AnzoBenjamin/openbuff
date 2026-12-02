@@ -1,296 +1,145 @@
-# Pattern: Audit a codebase (comprehensive, map-reduce)
+# Pattern: Audit a codebase (scope, join, verify)
 
-## When to use
+Use for broad audits, reviews across subsystems, and production-readiness
+assessments. The audit is inspection, not authority to change source or ship a
+release. Follow the appropriate lane below; neither a Markdown map nor a report
+is required to inspect a repository.
 
-The user asks to "audit", "review", or "find issues across" an entire codebase
-(or a large subtree too big to hold in one context). This pattern uses sharding +
-a durable scratchpad so findings survive context pruning and shards stay
-independent. Do NOT use this for a single-file review or a narrow bug hunt —
-use `code-reviewer` directly for those.
+## 1. Measure scope and choose a lane
 
-## Why this pattern exists
+Use the scope rubric mirrored by `classifyBreadth` and
+`evaluateMinimumShardRule` in `evals/buffbench/plan-sharding-signals.ts`:
 
-Four bottlenecks make naive audits fail on large codebases:
+- **Single explicit file:** use focused review, not the broad workflow.
+- **Broad intent or at least three distinct subsystems in the requested
+  scope:** use the broad workflow. A whole-repo request remains broad even in a
+  small repo; the measured scope sets its actual size.
+- **Unclear or narrow scope:** measure with bounded discovery. Review a focused
+  scope directly or use a small helper where needed; there is no default shard
+  floor for a one- or two-subsystem check.
 
-1. Parent-context synthesis is a single point of failure (pruner eats early
-   findings before later files are read).
-2. Subagents can't talk sideways (every report relays through the parent).
-3. Discovery is fuzzy and sequential (round-trips cost latency + context).
-4. "Fully audit" is unstructured (the agent wanders and burns context).
+Retain the `inspect_codebase_structure` snapshot and inventory for the chosen
+scope. File paths, subsystem IDs, entrypoints, routes, commands, public APIs,
+tests and the language/framework packet come from that native result;
+`query_index` supplements it with semantic discovery. Prompt nouns are only
+hints for choosing scope, not evidence that a subsystem was covered. Check
+whether there is a frontend: cover its page/route wiring, navigation, API,
+auth, loading/error/empty states, accessibility and responsiveness, or record
+why frontend review is out of scope.
 
-This pattern uses runtime-native, snapshot-bound structural and feature
-inventories. Markdown reports are optional renderings; they are not the
-control plane, so the audit remains usable when `.agents/` is read-only.
+| Lane | Allowed audit effects |
+| --- | --- |
+| **Durable** (non-PLAN, host-bound and writable) | One host-selected `sessionSlug`, one `snapshotId`, and a set of expected `shardId`s. Each admitted auditor may create only `.agents/sessions/<slug>/findings/<shard-id>.md`. A separately admitted synthesizer may create only that session's `AUDIT-REPORT.md`. No source, `MAP.md`, `STATUS.md`, or plan writes are conferred by audit authority. |
+| **PLAN / read-only / unwritable / unbound** | Bounded inspection and inline findings only. No `write_audit_findings`, shell or map renderer, or `synthesizer`. Do not substitute another path/tool or claim a saved report. The separate PLAN artifact workflow remains unchanged. |
 
-Every broad audit also evaluates **feature completeness**: entrypoint,
-implementation, consumer wiring, tests, documentation, and observable failure,
-loading, empty, cancellation, retry, and permission states.
+If native inventory/read capability is unavailable, use the permitted bounded
+read tools, label the inspection partial, and name the scope you could not
+verify. In the no-write lane, use bounded file-picker discovery and reasoning
+only as useful, omit durable shard parameters, and return compact inline
+findings with exact references and explicit omissions. Do not keep spawning
+agents to reach a persistence gate this lane cannot satisfy.
 
-## The 8 audit domains (the checklist)
+## 2. Join real discovery/audit pairs
 
-Every shard must evaluate its assigned files against ALL eight domains. A
-finding is only valid if it names the domain, the file:line, the concrete
-risk, and a suggested fix.
+Use vertical feature slices (entrypoint → implementation → consumers → tests,
+docs and failure states) and allocate additional structural/domain work where
+needed. In a durable broad audit, each in-scope subsystem must have a distinct
+joined discovery/audit pair. A cross-subsystem pair can contribute coverage to
+several slots but fills the pair floor once. Plural spellings, repeated
+geometry, spawn requests, and child headcount never establish coverage. Run
+independent discovery and audit work in waves bounded by the advertised spawn
+batch limit. Join each wave before planning the next.
 
-1. **Security** — injection, authn/authz bypass, secret leakage, path
-   traversal, unsafe deserialization, SSRF, missing input validation,
-   over-permissive CORS/cookies, prompt injection surfaces.
-2. **Correctness** — logic errors, off-by-one, wrong operator, race
-   conditions, incorrect error propagation, broken invariants, misused APIs,
-   type assertions that hide bugs.
-3. **State mutation** — unguarded shared mutable state, stale closures,
-   missing transaction boundaries, cache-invalidation gaps, leaked
-   background jobs/AbortSignals, double-frees, order-of-init bugs.
-4. **Error handling** — swallowed errors, `catch {}` that hides failures,
-   missing retries where required, retries without backoff, error messages
-   that leak internals, unhandled promise rejections, missing timeout on I/O.
-5. **Performance** — O(n^2) in a hot path, unnecessary clones, serial I/O
-   that could be parallel, missing pagination, unbounded memory growth,
-   redundant re-renders, N+1 queries.
-6. **Dependency hygiene** — pinned vs floating versions, unused deps, dup
-   deps, known-vulnerable versions, deps used without being declared, dev
-   deps shipped to runtime.
-7. **Test coverage gaps** — critical paths with no test, tests that don't
-   assert the failure mode, flaky-test patterns, missing error-path tests,
-   tests that mock too much to be meaningful.
-8. **API/ABI contract breaks** — exported signature changes, removed
-   exports, changed error shapes, breaking config/schema changes, changed
-   CLI flags/env vars, changed event payloads.
+1. Join a `file-picker` and record its concrete discovery agent ID and exact
+   candidate paths. That child is discovery-only and cannot issue a
+   `structuralReceipt`. A failed/partial discovery is a gap, not a successful
+   pair. Split a large scope rather than pretending one bounded shortlist is
+   the full inventory.
+2. Assign a `general-agent` the actual files from that result and the native
+   snapshot, host-bound session/shard IDs and assigned subsystem/domain IDs.
+   The typed trace links the audit spawn's `params.auditDiscoveryAgentId` to
+   the earlier joined picker instance, not an agent type or label. This is
+   linkage evidence, not write authority. Inspect the assigned source and only
+   claim the files/domains actually checked.
+3. For the durable lane only, have that shard call `write_audit_findings` with
+   the exact host-assigned `sessionSlug`, `shardId`, `snapshotId`, structured
+   findings, and actual subsystem/feature/file/domain coverage. For an examined
+   shard with zero issues, use empty findings and `noIssuesFound: true`; this
+   does not waive the coverage requirement. Join its exact typed
+   `structuralReceipt`, not a `set_output` reconstruction, Markdown title or
+   path/count summary. A byte-identical retry returns the same exact receipt;
+   a collision or failed write is not a second receipt. Never choose another
+   slug or shard ID to bypass the bound allocation.
 
-## The flow (map-reduce with a scratchpad)
+### The eight audit domains
 
-### Step 0 — Decide if a full audit is warranted
+Use the canonical IDs in the receipt, and cite file:line, consequence, and a
+specific fix for every finding:
 
-- If the target is < ~30 files OR < ~3k LOC, skip this pattern. Just read the
-  files and use `code-reviewer` directly. This pattern's overhead isn't worth
-  it for small scopes.
-- If the target is large, proceed.
+| Domain ID | Check for |
+| --- | --- |
+| `security` | Auth/permission gaps, input and path validation, injection surfaces, credential exposure |
+| `correctness` | Broken invariants, incorrect results, race conditions and unchecked type assumptions |
+| `state-mutation` | Shared mutable state, ordering, stale state, cancellation and resource cleanup |
+| `error-handling` | Swallowed errors, misleading success, missing recovery and failure diagnostics |
+| `performance` | Expensive hot paths, serialized I/O, unbounded work and memory |
+| `dependency-hygiene` | Missing, unused, duplicate or unpinned dependencies and version risk |
+| `test-coverage` | Missing runtime wiring and error-path tests, flaky or over-mocked tests |
+| `api-contract` | Incompatible API/ABI, configuration, CLI flag and event changes |
 
-**Breadth check (M10.1):** Before committing to the full audit flow, classify
-the request's breadth using `classifyBreadth(prompt)` from
-`evals/buffbench/plan-sharding-signals.ts`. A `broad-audit` verdict (>=3
-distinct subsystems OR a breadth marker like "whole codebase", AND no
-single-file target) confirms the full map-reduce flow. A `single-target`
-verdict means skip this pattern and use `code-reviewer` directly on that
-file. `unclear` prompts default to the <30-files / <3k-LOC heuristic above.
+## 3. Check coverage and report its limits
 
-### Step 1 — Build the native structural inventory
+Probe each claimed or discovered user-visible feature with
+`inspect_feature_completeness`. Pass its `coverageReceipt`, the exact joined
+`structuralReceipt`s, and the same native snapshot to `evaluate_audit_coverage`.
+For feature attestation, copy `read_proofs: [{ path, read_capability }]` from
+successful whole-file `read_files` results (`editAnchor.readCapability`) in
+the same run. Do not change the `evidence_kind` label to promote a heuristic
+receipt. Missing bound reads or a stale snapshot cannot verify the feature.
 
-Call `inspect_codebase_structure` once for the audit scope and retain its
-`snapshotId`. Its subsystems, entrypoints, routes, commands, public APIs,
-tests, manifests, generated sources, and language/framework capability packet
-are authoritative for shard allocation.
+Track **every in-scope subsystem × canonical domain on that snapshot** and
+actual covered files. Label slots `verified`, `missing`, or `out-of-scope`
+with a specific reason. Account for every relevant top-level directory;
+include explicit `out_of_scope: [{ id, reason }]` entries for requested
+exclusions. Native generated, live-state, or empty dispositions are not audit
+credit. Don't infer a slot from additional agents or silent omission. Re-shard
+or report gaps instead of synthesizing a complete durable audit from partial
+evidence.
 
-The legacy Markdown renderer remains available for humans:
+Keep three observations separate: (1) source inventory/inspection coverage,
+(2) feature maturity and observed gaps in tests or failure states, and
+(3) actual release readiness. A verified feature inspection can show that the
+feature is partial or unwired; verified source inspection never means that
+runtime, end-to-end or release validation ran. The no-write lane can still
+return useful findings, but its prose is not durable, verified audit coverage.
 
-```bash
-bun run scripts/build-structural-map.ts --out .agents/sessions/<slug>/MAP.md
-```
+## 4. Render only after durable admission
 
-Do not require this script for CLI correctness. It renders the native
-inventory plus index detail and may be skipped when the output directory is
-unwritable. In plan mode, skip the renderer entirely: the plan-only Basher is
-read-only and must not create `MAP.md`; use the native inventory plus
-`list_directory`, `glob`, and `query_index` instead.
+Only after the current native coverage result confirms complete **source
+inspection** and the joined pair/slot check has no gaps may the host bind the
+synthesizer. The host recovers each expected shard with
+`recoverAuditFindings({ cwd, fs, reference, signal })` and checks the exact
+recovered receipt, path and hash against the joined artifact. It supplies an
+`AuditSynthesisBinding` through the trusted generator context: one session,
+one snapshot, the expected IDs, the matching exact path/hash references, and
+`.agents/sessions/<slug>/AUDIT-REPORT.md`. Prompt paths, `params`, report
+prose, and directory globs cannot supply authority. The isolated SDK host
+composition supplies this grant for host-selected scope and fresh native
+operations. Stock model-driven spawns do not receive this allocation yet:
+without a current host grant, stay inline. A legacy findings-tool result or
+successful coverage check is not synthesis authority.
 
-**Don't blindly rebuild if the map already exists.** The script has a
-non-destructive pre-flight that parses the existing map's `Built at:` timestamp
-and exits 0 (fresh) or 1 (stale/missing) without touching it:
+The synthesizer uses only the admitted findings and does not read source,
+enumerate directories, or overwrite a report. Its draft is not a receipt.
+Link the report only when `{ status: 'written', reportPath, reportReceipt }`
+agrees with the host's confirmed native creation effect for those bytes and
+that target. `not-written`, unsupported writes, stale/missing findings,
+collisions, and missing receipts mean no report path is claimed. Give inline
+priorities and limits instead; do not create a replacement through another
+agent or terminal command.
 
-```bash
-bun run scripts/build-structural-map.ts --out .agents/sessions/<slug>/MAP.md --check-stale
-```
-
-Use this before pinning. Exit 0 → reuse as-is. Exit 1 → rebuild (re-run
-without `--check-stale`). See the **Structural map lifecycle** section below
-for the full decision tree.
-
-### Step 2 — Inventory features and shard vertically
-
-Derive feature candidates from the request, docs, command/route/public-API
-entries, configuration examples, and tests. Call
-`inspect_feature_completeness` for each candidate. Primary shards follow a
-feature vertically from its entrypoint through implementation and consumers to
-tests, docs, and failure states. Secondary shards cover packages and
-cross-cutting domains. Pass the detected capability packet to the default
-editor/reviewer rather than creating a language-specific agent.
-
-**Minimum-shard rule (M10.2, SPEC R10.2):** For a `broad-audit` request
-(detected by `classifyBreadth` in `evals/buffbench/plan-sharding-signals.ts`),
-you MUST spawn at least `max(domainCount, 5)` shard **pairs** — never fewer
-than 5, even if fewer domains were enumerated. A "pair" = one `file-picker`
-subagent (discovers files) + one `general-agent` audit shard (analyzes them and
-persists findings); a shard with only one type does not count toward the
-minimum. This rule is
-machine-checked by the pure function `evaluateMinimumShardRule`, which is wired
-into `evaluateShardingVerdict` as an additional gate: a `broad-audit` trace
-that shards but falls short of the minimum-pair bar fails with a clear reason.
-For non-`broad-audit` breadth (`single-target` / `unclear`) the rule is
-skipped — only apply it when the breadth check returns `broad-audit`.
-
-### Step 3 — Spawn shard auditors in parallel
-
-For each shard, spawn a `general-agent` with unique `params.sessionSlug` and
-`params.shardId` plus `params.snapshotId` copied exactly from
-`inspect_codebase_structure`, and a prompt containing ONLY:
-
-- The shard's file list (paths).
-- The 8 domains above (copy them verbatim).
-- The output contract: "Call `write_audit_findings` exactly once with the exact
-  snapshotId, every structured finding, and the complete
-  subsystem/feature/file/domain coverage receipt. Then return only the tool's
-  compact receipt, including structuralReceipt. Do not repeat findings in your
-  response."
-- Instruction to `read_files` the shard's files, then analyze against all 8
-  domains, then persist the structured findings.
-
-Spawn shards in bounded `spawn_agents` waves of at most the tool's advertised
-batch limit. Run each wave concurrently, join it, record its findings, then
-launch another wave whenever the coverage check still has gaps. The batch
-limit is a concurrency bound, not a total-agent limit. Each shard can write
-only to `.agents/sessions/<slug>/findings/<shard-id>.md`; the runtime derives
-that path, validates the structured payload, and creates it exclusively. The
-parent receives only compact receipts, so raw findings never occupy its
-context.
-
-**Pair composition (M10.2):** Each shard pair MUST include both a
-`file-picker` (discovers the shard's files) and a `general-agent` audit shard
-(analyzes them and persists findings). A shard that runs only a `file-picker`
-or only a `general-agent` does **not** count toward the minimum-shard floor —
-the minimum is measured in complete pairs (`min(file-picker, general-agent)`),
-not raw subagent count. So a trace with 10 `file-picker`s and 0
-`general-agent`s has 0 pairs and fails the rule.
-
-### Step 3.5 — Machine-check the coverage matrix
-
-Before synthesizing, call `evaluate_audit_coverage` with the exact inventory
-snapshot, every shard's returned `structuralReceipt`, every feature tool's
-returned `coverageReceipt`, and explicit out-of-scope reasons. Heuristic feature
-receipts are valid input but intentionally keep the result incomplete; verify
-the cited evidence with exact file reads and change only `evidence_kind` to
-`verified` before retrying. Do not reconstruct receipts from prose or counts.
-An incomplete result blocks synthesis. Render the matrix in the durable
-session `STATUS.md`; it is only a rendering of the runtime result. Format:
-
-```
-# Coverage matrix
-
-| Domain | Shard IDs | Covered |
-|--------|-----------|--------|
-| agents | shard-0, shard-1 | yes |
-| sdk    | shard-2    | yes |
-| cli    |            | NO    |
-```
-
-List EVERY enumerated domain. Domains with no shard assigned are marked `NO` —
-these are silent under-coverage gaps. If any domain is uncovered, either
-re-shard to cover it or explicitly mark it out-of-scope in the matrix. This
-prevents the "you didn't look at X" complaint by making gaps visible before
-synthesis.
-
-### Step 3.6 — Subsystem-enumeration guard (M10.4, SPEC R10.4)
-
-Enumerate the repo's top-level directories (from `MAP.md` or `list_directory`
-of the project root). For EACH top-level dir, confirm one of:
-
-- **audited** — it was sharded (appears in the coverage matrix with >=1 shard).
-- **out-of-scope** — explicitly marked with a one-line reason (e.g. "docs:
-  out-of-scope (not code)", ".agents: out-of-scope (session artifacts)").
-
-Append a `## Subsystem enumeration` section to `STATUS.md` listing
-every top-level dir with its disposition. If any dir is missing BOTH a shard
-AND an out-of-scope mark, the audit is incomplete — the planner must either
-shard it or mark it out-of-scope before synthesizing. This is the direct fix
-for the user's "you didn't look at X" complaint.
-
-### Step 4 — Synthesize (P1)
-
-After all shards complete, spawn the `synthesizer` agent with a prompt
-pointing at the findings directory and report path:
-
-- "Read every Markdown file under
-  `.agents/sessions/<slug>/findings/` using `read_files`. Produce a single
-  cross-cutting report at `.agents/sessions/<slug>/AUDIT-REPORT.md`. The report
-  must:
-  1. De-duplicate findings reported by multiple shards for the same issue.
-  2. Group by domain, then sort by severity within each domain.
-  3. Add a **Cross-cutting findings** section for issues that span multiple
-     shards (these are usually the highest-impact: they indicate a systemic
-     pattern, not a one-off bug).
-  4. Add a **Top 10** summary at the top with the highest-leverage fixes.
-  5. End with a **Coverage** section that references the STATUS matrix
-     and lists which shards/files were audited and which (if any) were
-     skipped or marked out-of-scope, so the user knows the audit's scope."
-
-The synthesizer reads ONLY the durable finding files — never raw source. The
-parent receives only the synthesizer's compact report receipt, then folds the
-priorities into `SPEC.md` / `PLAN.md` and updates the resume checkpoint.
-
-### Step 5 — Report to the user
-
-Present the synthesized Top 10 and point to the durable session artifacts.
-Offer to fix specific findings as a follow-up.
-
-## Structural map lifecycle (auto-rebuild)
-
-This section applies only when a non-plan workflow explicitly opts into the
-legacy human-readable renderer. Plan mode uses the native snapshot and does
-not create or refresh `MAP.md` through Basher.
-
-The map is a timestamped snapshot, not a live view. The script embeds a
-`Built at: <ISO>` line at the top so staleness is machine-readable. The
-`--check-stale` pre-flight parses that line so you don't have to.
-
-**Before pinning the map, run this exact sequence once at session start and
-again at the top of any later work block:**
-
-```bash
-bun run scripts/build-structural-map.ts --out .agents/sessions/<slug>/MAP.md --check-stale
-```
-
-Then:
-
-- **Exit 0 (fresh)** → `read_files` the map and pin it. Skip the rebuild.
-- **Exit 1 (stale/missing)** → rebuild, then `read_files`:
-  ```bash
-  bun run scripts/build-structural-map.ts --out .agents/sessions/<slug>/MAP.md
-  ```
-- **Exit 2 (unparseable)** → the map is corrupted/edited by hand. Rebuild.
-
-**Default staleness threshold is 30 minutes.** Tune it per session:
-
-- Read-only audit of a static tree → `--max-age-minutes 120` (a stale map is
-  fine; avoid blocking the indexer).
-- Active-editing session where you're fixing findings as you find them →
-  `--max-age-minutes 10` (re-orient against the real layout before each
-  synthesis wave).
-- Long session (>2h) → re-run the pre-flight at the top of each new work
-  block, not just once at start. A 2h-old map can mislead.
-
-**Do not** rebuild on every shard — that defeats the point (one render, many
-reads). Only the parent orchestrator rebuilds; shards read the pinned map.
-
-## Conventions
-
-- The session slug goes under `.agents/sessions/<slug>/`. Use a date-stamped
-  slug like `audit-<repo>-YYYY-MM`.
-- Severity ordering is CRITICAL > HIGH > MEDIUM > LOW. When in doubt, downgrade
-  — false positives erode trust in the report.
-- A shard that finds nothing MUST still call `write_audit_findings` with
-  `noIssuesFound: true`, an empty findings array, and its full coverage receipt.
-
-## Risks
-
-- **Shards too large** — if a shard's file list exceeds ~3k LOC, the auditor
-  will prune and miss things. Split it. The map's per-file LOC counts help
-  you size shards.
-- **Shards too small** — spawning 50 single-file shards wastes overhead and
-  the synthesizer drowns in tiny files. Aim for 5–15 files per shard.
-- **Skipping the map** — tempting for "quick" audits, but per-shard discovery
-  reintroduces bottleneck #3. Always build the map first for large scopes.
-- **Unpersisted findings** — a shard is incomplete until
-  `write_audit_findings` returns an artifact path and hash. Do not accept raw
-  prose findings as a substitute.
-- **Synthesizer reading source** — if the synthesizer starts reading raw
-  source files, it re-introduces bottleneck #1. It must read ONLY finding
-  receipts. If a finding is unclear, it should flag it, not re-audit.
+The old human-readable structural map is an optional, separately authorized
+renderer (`bun run scripts/build-structural-map.ts --out <approved-path>`), not
+part of audit admission or coverage. Its `--check-stale` mode examines the
+retained map without replacing it. Never require or run it as a fallback for
+PLAN, read-only or unwritable scratch.

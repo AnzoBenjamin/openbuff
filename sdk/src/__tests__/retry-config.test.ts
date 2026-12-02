@@ -295,6 +295,30 @@ describe('retry matrix: error class × retry decision', () => {
     expect(classifyRetryableError(error)).toEqual({ retryable: true })
   })
 
+  test('a stream reset after a 200 response (wrapper status 200, ECONNRESET cause) IS retryable', () => {
+    const reset = Object.assign(
+      new TypeError(
+        'ECONNRESET: The socket connection was closed unexpectedly.',
+      ),
+      { code: 'ECONNRESET' },
+    )
+    const wrapper = Object.assign(
+      new Error('Failed to process successful response', { cause: reset }),
+      { name: 'AI_APICallError', statusCode: 200 },
+    )
+    expect(classifyRetryableError(wrapper)).toEqual({ retryable: true })
+  })
+
+  test('a 200 wrapper without a transient cause is NOT retryable', () => {
+    const wrapper = Object.assign(
+      new Error('Failed to process successful response', {
+        cause: new Error('Unexpected token < in JSON at position 0'),
+      }),
+      { name: 'AI_APICallError', statusCode: 200 },
+    )
+    expect(classifyRetryableError(wrapper)).toEqual({ retryable: false })
+  })
+
   test('programming errors and aborts are NOT retryable', () => {
     expect(classifyRetryableError(new Error('Cannot read properties of undefined'))).toEqual({
       retryable: false,

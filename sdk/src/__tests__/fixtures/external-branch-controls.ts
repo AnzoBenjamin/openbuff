@@ -16,6 +16,7 @@ import { createRunMcpExecution } from '../../services/run-mcp-execution'
 import { createNodeFileSystem } from '../../tools/node-filesystem'
 import { inspect3dAsset, render3dPreview, edit3dAsset } from '../../tools/3d-assets'
 import { browserLogs } from '../../tools/browser-logs'
+import { captureBrowserHostPolicy } from '../../tools/browser-logs-policy'
 import { hashFileContent } from '../../tools/filesystem-authority'
 import { buildDefaultSpawnSupervised } from '@codebuff/agent-runtime/supervision/supervised-spawn'
 import { spawnSettledSubagent } from '@codebuff/agent-runtime/supervision/process-supervisor'
@@ -108,6 +109,14 @@ export function controlFixture(targetBranch: string, control: Control, laterBran
 export type BranchFixture = ReturnType<typeof controlFixture>
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4e0AAAAASUVORK5CYII=', 'base64')
+
+/** The synthetic Blender "renders" the requested size; the SDK now decodes it. */
+function pngAtRequestedSize(env: NodeJS.ProcessEnv | undefined): Buffer {
+  const png = Buffer.from(PNG)
+  png.writeUInt32BE(Number(env?.OPENBUFF_3D_WIDTH ?? 1), 16)
+  png.writeUInt32BE(Number(env?.OPENBUFF_3D_HEIGHT ?? 1), 20)
+  return png
+}
 function nodeChild() {
   const child = new EventEmitter() as ChildProcess
   Object.assign(child, { pid: 31919, stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(), stdio: [], exitCode: null, signalCode: null,
@@ -124,7 +133,7 @@ export async function runBlenderBranch(f: BranchFixture, branch: typeof BLENDER_
       child.emit('spawn')
       if (options?.env?.OPENBUFF_3D_OUTPUT_DIR) {
         for (const view of String(options.env.OPENBUFF_3D_VIEWS).split(','))
-          writeFileSync(path.join(options.env.OPENBUFF_3D_OUTPUT_DIR, `${view}-${options.env.OPENBUFF_3D_MODE}.png`), PNG)
+          writeFileSync(path.join(options.env.OPENBUFF_3D_OUTPUT_DIR, `${view}-${options.env.OPENBUFF_3D_MODE}.png`), pngAtRequestedSize(options.env))
       }
       child.stdout?.emit('data', Buffer.from('OPENBUFF_3D_JSON:{"changed":[],"objects":[]}\n'))
       if (branch === 'blender.validate' && actualBranch === 'blender.edit') f.afterEarlierBoundary()
@@ -146,7 +155,8 @@ export async function runBlenderBranch(f: BranchFixture, branch: typeof BLENDER_
 function cdpReply(message: { id?: number; method?: string }, probeSupported = true) {
   const result = message.method === 'Target.getTargets' ? { targetInfos: probeSupported ? [{ targetId: 'page', type: 'page', url: 'about:blank' }] : [] }
     : message.method === 'Target.attachToTarget' ? { sessionId: 'attached' }
-      : message.method === 'Runtime.evaluate' ? { result: { value: { title: 'branch-fixture', text: 'branch-fixture', elements: [] } } } : {}
+      : message.method === 'Browser.getBrowserCommandLine' ? { arguments: ['--no-sandbox'] }
+        : message.method === 'Runtime.evaluate' ? { result: { value: { url: 'about:blank', title: 'branch-fixture', text: 'branch-fixture', elements: [] } } } : {}
   return { id: message.id, result }
 }
 
@@ -223,7 +233,8 @@ export async function runChromeBranch(f: BranchFixture, branch: typeof CHROME_BR
     })
     return child
   }
-  const execution = { ...f.context, resources: f.scope.resources, executablePath: path.join(f.root, 'chrome-fixture'), sandboxArgs: [], spawn }
+  const execution = { ...f.context, resources: f.scope.resources, executablePath: path.join(f.root, 'chrome-fixture'),
+    policy: captureBrowserHostPolicy({ OPENBUFF_BROWSER_SANDBOX: 'degraded' }), spawn }
   const sessionKey = `branch:${f.root}`
   try {
     trace('snapshot-wait')

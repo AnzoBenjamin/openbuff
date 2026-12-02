@@ -3,6 +3,38 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 
+// The local SDK verifier shares this healthy oracle without weakening the
+// B24 namespace requirement or reusing source extraction as packaged proof.
+async function observeHealthyLanguageAssets(sdk, project, rows) {
+  const files = rows.flatMap(row => [row.caller, row.definition])
+  const result = await sdk.getFileTokenScores(project, files)
+  const observed = rows.map(row => {
+    const caller = result.parsed[row.caller]
+    const definition = result.parsed[row.definition]
+    const text = fs.readFileSync(path.join(project, row.caller), 'utf8')
+    const imports = caller?.imports?.length ? caller.imports : sdk.extractImportSites(text, row.caller).map(site => site.specifier)
+    const callers = result.tokenCallers[row.definition]?.[row.callee] ?? []
+    return { ...row, identifiers: caller?.identifiers, targets: definition?.identifiers,
+      calls: caller?.calls, imports, callers }
+  })
+  return { rows: observed, coverage: result.coverage, diagnostics: result.diagnostics }
+}
+
+function assertHealthyLanguageAssets({ rows, coverage, diagnostics }) {
+  assert(rows.length > 0, 'No language cases were selected')
+  for (const row of rows) {
+    assert(row.identifiers?.includes(row.entry), `${row.extension} caller definition`)
+    assert(row.targets?.includes(row.callee), `${row.extension} target definition`)
+    assert(row.calls?.includes(row.callee), `${row.extension} direct call`)
+    assert(row.imports.some(specifier=>specifier.includes(row.importMarker)), `${row.extension} import`)
+    assert.deepEqual(row.callers, [row.caller], `${row.extension} exact same-family caller`)
+  }
+  assert.equal(coverage.parsedFiles, rows.length * 2)
+  assert.deepEqual(diagnostics, [])
+}
+
+module.exports = { observeHealthyLanguageAssets, assertHealthyLanguageAssets }
+
 async function main() {
   const [mode, scenario, checkout] = process.argv.slice(2)
   assert(!fs.existsSync(checkout), 'The checkout must be absent from the consumer namespace')
@@ -27,29 +59,13 @@ async function main() {
   }
   const sdk = mode === 'cjs' ? require('@openbuff/sdk') : await import('@openbuff/sdk')
   if (scenario === 'typed-override') sdk.setWasmDir('/override')
-  const result = await sdk.getFileTokenScores('/project', files)
   if (scenario === 'healthy' || scenario.endsWith('override')) {
-    const observed = rows.map(row => {
-      const caller = result.parsed[row.caller]
-      const definition = result.parsed[row.definition]
-      const text = fs.readFileSync(`/project/${row.caller}`, 'utf8')
-      const imports = caller?.imports?.length ? caller.imports : sdk.extractImportSites(text, row.caller).map(site => site.specifier)
-      const callers = result.tokenCallers[row.definition]?.[row.callee] ?? []
-      return { ...row, identifiers: caller?.identifiers, targets: definition?.identifiers,
-        calls: caller?.calls, imports, callers }
-    })
+    const observed = await observeHealthyLanguageAssets(sdk, '/project', rows)
     console.log('B24_RESULT '+JSON.stringify({ mode, scenario, entry, runtime: process.version,
-      noCheckout: true, rows: observed, coverage: result.coverage, diagnostics: result.diagnostics }))
-    for (const row of observed) {
-      assert(row.identifiers?.includes(row.entry), `${row.extension} caller definition`)
-      assert(row.targets?.includes(row.callee), `${row.extension} target definition`)
-      assert(row.calls?.includes(row.callee), `${row.extension} direct call`)
-      assert(row.imports.some(specifier=>specifier.includes(row.importMarker)), `${row.extension} import`)
-      assert.deepEqual(row.callers, [row.caller], `${row.extension} exact same-family caller`)
-    }
-    assert.equal(result.coverage.parsedFiles, files.length)
-    assert.deepEqual(result.diagnostics, [])
+      noCheckout: true, ...observed }))
+    assertHealthyLanguageAssets(observed)
   } else {
+    const result = await sdk.getFileTokenScores('/project', files)
     console.log('B24_RESULT '+JSON.stringify({ mode, scenario, entry, runtime: process.version,
       noCheckout: true, coverage: result.coverage, diagnostics: result.diagnostics,
       wrongAbi: scenario === 'wrong-abi' ? 255 : undefined }))
@@ -64,4 +80,6 @@ async function main() {
     }
   }
 }
-main().catch(error => { console.error(error); process.exitCode = 1 })
+if (require.main === module) {
+  main().catch(error => { console.error(error); process.exitCode = 1 })
+}

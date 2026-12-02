@@ -2,14 +2,15 @@ name: Nightly E2E Tests
 
 on:
   schedule:
-    # Run every day at 5:00 AM PT (12:00 UTC)
     - cron: '0 12 * * *'
-  workflow_dispatch: # Allow manual triggering
+  workflow_dispatch:
 
-# M1-T6: scope the workflow token to read-only contents — a scheduled workflow
-# must not run with the default write-scoped GITHUB_TOKEN.
 permissions:
   contents: read
+
+env:
+  CODEBUFF_GITHUB_ACTIONS: 'true'
+  NEXT_PUBLIC_CB_ENVIRONMENT: test
 
 jobs:
   e2e-tests:
@@ -17,55 +18,24 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-project
-
-      - name: Set environment variables
-        env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CANOPYWAVE_API_KEY: ${{ secrets.CANOPYWAVE_API_KEY }}
-          CODEBUFF_GITHUB_TOKEN: ${{ secrets.OPENBUFF_GITHUB_TOKEN }}
-          CONTEXT7_API_KEY: ${{ secrets.CONTEXT7_API_KEY }}
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
-          GRAVITY_API_KEY: ${{ secrets.GRAVITY_API_KEY }}
-          IPINFO_TOKEN: ${{ secrets.IPINFO_TOKEN }}
-          LINKUP_API_KEY: ${{ secrets.LINKUP_API_KEY }}
-          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
-          NEXT_PUBLIC_CODEBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_CODEBUFF_APP_URL }}
-          NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID: ${{ secrets.NEXT_PUBLIC_GOOGLE_SITE_VERIFICATION_ID }}
-          NEXT_PUBLIC_OPENBUFF_APP_URL: ${{ secrets.NEXT_PUBLIC_OPENBUFF_APP_URL }}
-          NEXT_PUBLIC_POSTHOG_API_KEY: ${{ secrets.NEXT_PUBLIC_POSTHOG_API_KEY }}
-          NEXT_PUBLIC_POSTHOG_HOST_URL: ${{ secrets.NEXT_PUBLIC_POSTHOG_HOST_URL }}
-          NEXT_PUBLIC_SUPPORT_EMAIL: ${{ secrets.NEXT_PUBLIC_SUPPORT_EMAIL }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPEN_ROUTER_API_KEY: ${{ secrets.OPEN_ROUTER_API_KEY }}
-          SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
-        run: |
-          VAR_NAMES=$(bun scripts/generate-ci-env.ts)
-          # Export each required var from its named step env entry above.
-          # M1-T6: no toJSON(secrets) dump — the whole secrets object used to
-          # be piped through jq; now only the named secrets above are exposed
-          # and only the required-and-present subset is persisted.
-          for name in $(printf '%s' "$VAR_NAMES" | jq -r '.[]'); do
-            value="${!name:-}"
-            if [ -n "$value" ]; then
-              echo "$name=$value" >> $GITHUB_ENV
-            fi
-          done
-          echo "CODEBUFF_GITHUB_ACTIONS=true" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_CB_ENVIRONMENT=test" >> $GITHUB_ENV
-          echo "NEXT_PUBLIC_INFISICAL_UP=true" >> $GITHUB_ENV
-          echo "CODEBUFF_GITHUB_TOKEN=$CODEBUFF_GITHUB_TOKEN" >> $GITHUB_ENV
 
       - name: Build SDK
         run: cd sdk && bun run build
 
-      - name: Run agents e2e tests
-        env:
-          RUN_CONTEXT_PRUNING_E2E: 'true'
-        run: cd agents && bun run test:e2e --timeout=120000
+      - name: Run deterministic agents E2E schedule (no live Deep/provider coverage)
+        run: |
+          cd agents
+          OPENBUFF_TEST_RECEIPT="$RUNNER_TEMP/agent-e2e-receipt.json" bun --no-env-file --no-install run test:e2e
 
-      # Hosted web docs and Playwright checks were removed with the web package.
+      - name: Upload agents E2E evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: agent-e2e-evidence
+          path: ${{ runner.temp }}/agent-e2e-receipt.json
+          if-no-files-found: error

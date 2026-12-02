@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
-import type { NativeToolObservation, SupervisedSpawnRequest } from '@codebuff/common/types/contracts/agent-runtime'
+import type { AgentRuntimeDeps, NativeToolObservation, SupervisedSpawnRequest } from '@codebuff/common/types/contracts/agent-runtime'
 import type { ExecutionActor, OnExecutionActionStart, ToolExecutionIdentity } from '@codebuff/common/types/contracts/client'
 import type { ExecutionAdapterContext } from '@codebuff/common/types/contracts/execution-context'
 import { hashActionInput } from '@codebuff/common/util/action-outcomes'
@@ -34,7 +34,7 @@ async function bounded<T>(promise: Promise<T>, ms = 3_000): Promise<T> {
     })])
   } finally { if (timer) clearTimeout(timer) }
 }
-function fixture(onObserve?: (value: NativeToolObservation) => void | Promise<void>) {
+function fixture(onObserve?: AgentRuntimeDeps['onNativeToolObservation']) {
   const controller = new AbortController(), captures: NativeToolObservation[] = []
   const starts: Parameters<OnExecutionActionStart>[0][] = []
   const executionContext = { execution: { signal: controller.signal }, signal: controller.signal } as ExecutionAdapterContext
@@ -47,7 +47,7 @@ function fixture(onObserve?: (value: NativeToolObservation) => void | Promise<vo
   const scope = createSupervisedExecutionScope({
     request, executionContext, registerExecutionActor: () => {},
     onExecutionActionStart: start => { starts.push(start) },
-    onNativeToolObservation: async value => { captures.push(value); await onObserve?.(value) },
+    onNativeToolObservation: async value => { captures.push(value); return onObserve?.(value) },
     startAgentRun: async () => `issued-${++runIds}`, requestToolCall: async () => ({ output: [] }), requestMcpToolData: async () => [],
   })
   const start = async (rawInput: unknown = input) => {
@@ -58,7 +58,10 @@ function fixture(onObserve?: (value: NativeToolObservation) => void | Promise<vo
     await scope.onExecutionActionStart({ identity: executionIdentity, toolName: 'record_decision', input: rawInput, signal: controller.signal })
     const observation: NativeToolObservation = { actor, executionIdentity, toolName: 'record_decision', callId: 'call',
       userInputId: request.userInputId!, input: structuredClone(input),
-      output: jsonToolResult({ ...input, message: 'Recorded decision', evidenceCount: 1 }), signal: new AbortController().signal }
+      output: jsonToolResult({ ...input, message: 'Recorded decision', evidenceCount: 1,
+        session: { status: 'recorded', revision: 0, evidenceStatus: 'unverified_citations' },
+        durability: { status: 'unavailable' },
+      }), signal: new AbortController().signal }
     return observation
   }
   return { request, scope, start, controller, captures, starts }
@@ -77,6 +80,17 @@ async function bridgeFor(scope: ReturnType<typeof fixture>['scope']) {
 }
 
 describe('supervised completed native observation transport', () => {
+  test('the bridge forwards a typed receipt from the authenticated host adapter', async () => {
+    const receipt = { status: 'committed', disposition: 'recorded', observationId: 'observation:confirmed', eventId: 'event:confirmed' } as const
+    const f = fixture(() => receipt), observation = await f.start()
+    const table = buildSupervisedBridgeHandlers({ ...TEST_AGENT_RUNTIME_IMPL, ...f.scope, apiKey: 'fixture', logger })
+    const child = buildBridgedChildDeps({
+      call: async (method, params) => table[method]!(params as never),
+      notify: () => { throw new Error('metadata must not use notify') }, close() {}, onClose() {},
+    }, { bridgeNonce: table.bridgeNonce })
+    expect(await child.onNativeToolObservation(observation)).toEqual(receipt)
+    expect(f.captures).toHaveLength(1)
+  })
   test('the real socket RPC awaits the host observer, with the authenticated actor signal', async () => {
     const observing = deferred(), release = deferred()
     const f = fixture(async () => { observing.resolve(); await release.promise })

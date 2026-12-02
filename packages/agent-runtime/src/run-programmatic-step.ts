@@ -1,5 +1,11 @@
 import { HandleStepsYieldValueSchema } from '@codebuff/common/types/agent-template'
 import { selectSpecialistReviewers } from '@codebuff/common/agents/specialist-risk-router'
+import { buildReviewImpactPacket, resolveReviewImpact } from '@codebuff/common/agents/review-impact'
+import {
+  defaultTrustedBundleStore,
+  resolveTrustedBundleHandleSteps,
+} from '@codebuff/common/templates/trusted-bundle'
+import { getSourceLanguageIdentityForPath } from '@codebuff/common/util/language-profiles'
 import { planDiscoveryBatch } from './orchestration/discovery-coordinator'
 import { createGateTelemetryRecorder } from './orchestration/gate-telemetry-sink'
 import {
@@ -8,6 +14,7 @@ import {
 } from './orchestration/workflow-engine'
 import { getErrorObject, isAbortError } from '@codebuff/common/util/error'
 import { assistantMessage, userMessage } from '@codebuff/common/util/messages'
+import { CHECK_SELECTED_TESTS } from '@codebuff/common/util/gate-workspace'
 
 import { toolNames } from '@codebuff/common/tools/constants'
 import { getAdvertisedExternalToolDefinitions } from './tools/prompts'
@@ -17,7 +24,10 @@ import {
   MISSING_TOOL_NAME_GUIDANCE,
   MISSING_TOOL_NAME_REASON,
 } from './util/tool-name-key'
-import { getEffectiveAgentToolNames } from './util/agent-tool-names'
+import {
+  getEffectiveAgentToolNames,
+  PROGRAMMATIC_CONTEXT_MANAGEMENT_TOOLS,
+} from './util/agent-tool-names'
 import {
   getModelContextMessageLimit,
   getSemanticCompactionBudget,
@@ -235,6 +245,7 @@ export async function runProgrammaticStep(
     onResponseChunk: (chunk: string | PrintModeEvent) => void
     /** Internal telemetry for generator-driven inline pruner attempts. */
     onCompactionOutcome?: (outcome: RuntimeSemanticCompactionOutcome) => void
+    onSettledProgrammaticTranscript?: (messages: ToolMessage[]) => void
     prompt: string | undefined
     repoId: string | undefined
     repoUrl: string | undefined
@@ -402,8 +413,32 @@ export async function runProgrammaticStep(
     // Function-typed handleSteps are unchanged: they were compiled
     // in-process from code the caller already trusted, not deserialized from
     // a stored string.
+    // A content-addressed bundle replaces the declared source with the exact
+    // generator that was built from the entrypoint and its imports. The bytes
+    // are re-hashed against the reference here, in this process, and any
+    // failure refuses the run: there is no fallback to the source text, which
+    // would execute the same agent with its imports missing.
+    let activeProgram: typeof program = program
+    let activeBundle: { sha256: string; exportName: string } | undefined
+    if (template.trustedBundleRef !== undefined) {
+      if (template.executionSource === 'database') {
+        throw new Error(
+          `Executable bundles are disabled for agent ${template.id} loaded from executionSource 'database'.`,
+        )
+      }
+      if (!projectRoot) {
+        throw new Error(
+          `Agent ${template.id} declares a trusted bundle but the run has no fileContext.projectRoot to locate the bundle store.`,
+        )
+      }
+      activeProgram = resolveTrustedBundleHandleSteps(
+        template.trustedBundleRef,
+        defaultTrustedBundleStore(projectRoot),
+      ) as unknown as typeof program
+      activeBundle = template.trustedBundleRef
+    }
     if (
-      typeof program === 'string' &&
+      typeof activeProgram === 'string' &&
       template.executionSource !== undefined &&
       !TRUSTED_STRING_HANDLE_STEPS_EXECUTION_SOURCES.has(
         template.executionSource,
@@ -417,11 +452,10 @@ export async function runProgrammaticStep(
     // helpers. Inject the authoritative model-aware policy so production does
     // not depend on a second copy of the budget arithmetic embedded in the
     // agent template. Keep the caller's explicit fields additive.
+    const { maxContextLength: requestedLimit, ...remainingToolParams } = toolCallParams ?? {}
     const requestedContextLimit =
-      typeof toolCallParams?.maxContextLength === 'number' &&
-      Number.isFinite(toolCallParams.maxContextLength) &&
-      toolCallParams.maxContextLength > 0
-        ? toolCallParams.maxContextLength
+      typeof requestedLimit === 'number' && Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? requestedLimit
         : undefined
     const modelMessageLimit =
       agentState.contextWindowTokens === undefined
@@ -452,7 +486,11 @@ export async function runProgrammaticStep(
       isContextPrunerAgentId(agentState.agentType)
     // Hoisted so the blank-root warning and the control-plane injection below
     // can never diverge on what counts as a base2 run.
-    const isBase2 = template.id.startsWith('base2')
+    const isBase2 = template.programmaticConfig?.base2TurnContext === true || template.id.startsWith('base2')
+    const triageTemplate = _localAgentTemplates?.['review-triage']
+    const canTriageReview = isBase2 && !!projectRoot && template.spawnableAgents?.includes('review-triage') &&
+      triageTemplate?.toolNames?.length === 1 && triageTemplate.toolNames[0] === 'set_output' &&
+      !triageTemplate.spawnableAgents?.length && triageTemplate.outputMode === 'structured_output'
     // The latch check is last, so only an actual blank-root base2 run consumes
     // the warning for this template id.
     if (
@@ -465,15 +503,23 @@ export async function runProgrammaticStep(
         `No fileContext.projectRoot for a base2 run: gate telemetry sink disabled, so no gate telemetry will be recorded. Warning once per base2 template id per process, for at most ${MISSING_BASE2_PROJECT_ROOT_WARN_KEY_CAP} ids.`,
       )
     }
+    const editor = isContextPruner ? params.compactionEditor : undefined
     const generatorParams = isContextPruner
       ? {
-          ...(toolCallParams ?? {}),
-          ...(clampedContextLimit === undefined
-            ? {}
-            : { maxContextLength: clampedContextLimit }),
-          semanticBudget: getSemanticCompactionBudget(
-            agentState.contextWindowTokens,
-          ),
+          ...remainingToolParams,
+          ...(!editor && clampedContextLimit !== undefined
+            ? { maxContextLength: clampedContextLimit }
+            : {}),
+          ...(editor ? {
+            archivePointers: editor.archivePointers,
+            // The governed target must not be inflated by spawn arguments.
+            assistantToolBudget: undefined,
+            userBudget: undefined,
+            toolFactsBudget: undefined,
+          } : {}),
+          forceCompaction: editor !== undefined,
+          activeRequest: editor?.activeRequest,
+          semanticBudget: editor?.budget ?? getSemanticCompactionBudget(agentState.contextWindowTokens),
           taskMemory: agentState.taskMemory,
           workspaceState: agentState.workspaceState,
         }
@@ -482,6 +528,15 @@ export async function runProgrammaticStep(
             ...(toolCallParams ?? {}),
             orchestrationControlPlane: {
               selectSpecialistReviewers,
+              // Captured by the runtime, never taken from a spawn/model payload.
+              gateProjectRoot: projectRoot ?? null,
+              gateWorkspace: params.resolveGateWorkspace?.({
+                actor: { runId: params.runId, rootRunId: params.ancestorRunIds[0] ?? params.runId, agentId: agentState.agentId },
+                userInputId,
+              }) ?? null,
+              ...(canTriageReview
+                ? { reviewImpact: { buildReviewImpactPacket, resolveReviewImpact, getSourceLanguageIdentityForPath } }
+                : {}),
               planDiscoveryBatch,
               transitionBase2Gate,
               transitionBase2GateSafe,
@@ -513,7 +568,11 @@ export async function runProgrammaticStep(
           agentId: agentState.agentId,
           templateId: template.id,
           stepNumber,
-          program,
+          program: activeProgram,
+          trustedReference:
+            typeof activeProgram === 'function' &&
+            typeof template.trustedHandleStepsRef === 'string',
+          trustedBundle: activeBundle,
           runtimeSource: Function.prototype.toString.call(runProgrammaticStep),
           configuration: template.programmaticConfig ?? null,
           input: { prompt: prompt ?? null, params: generatorParams ?? null },
@@ -522,7 +581,7 @@ export async function runProgrammaticStep(
     if (params.journalWriter?.captureProgrammaticReplay) params.signal.throwIfAborted()
     // Observe the exact retained source before materializing it.
     // eslint-disable-next-line @typescript-eslint/no-implied-eval
-    const generatorFn = typeof program === 'string' ? new Function(`return (${program})`)() : program
+    const generatorFn = typeof activeProgram === 'string' ? new Function(`return (${activeProgram})`)() : activeProgram
     const initializedGenerator = generatorFn({
       agentState,
       prompt,
@@ -745,7 +804,37 @@ export async function runProgrammaticStep(
       }
 
       // Process tool calls yielded by the generator
-      const toolCall = result.value as ToolCallToExecute
+      const yieldedCall = result.value as ToolCallToExecute
+      if (yieldedCall.toolName === CHECK_SELECTED_TESTS) {
+        // Private generator operation; STEP_TEXT/provider/custom tool dispatch
+        // cannot reach it. Re-resolve the host capability for this exact actor.
+        const check = params.ancestorRunIds.length === 0 &&
+          template.programmaticConfig?.base2TurnContext === true &&
+          template.programmaticConfig.planOnly !== true &&
+          template.programmaticConfig.automaticValidation === true &&
+          params.resolveGateWorkspace?.({
+            actor: { runId: params.runId, rootRunId: params.runId, agentId: agentState.agentId },
+            userInputId,
+          })?.checkSelectedTests
+        if (observation) {
+          // This private process operation is intentionally not replayable.
+          // A source observation cannot be used to run it a second time.
+          await observation.gap(stepNumber, 'unrecordable_data')
+        }
+        const outcome = check
+          ? await check(yieldedCall.input, params.signal)
+          : { status: 'inconclusive', reason: 'Selected test evidence is unavailable in this run.' }
+        params.signal.throwIfAborted()
+        toolResult = [{ type: 'json', value: outcome }]
+        continue
+      }
+      // Gate snapshots must carry a live comparison basis and complete path
+      // membership. This opt-in is host-owned and does not change fixture or
+      // standalone generator behavior without an admitted gate workspace.
+      const toolCall = yieldedCall.toolName === 'git_status' &&
+        template.programmaticConfig?.base2TurnContext === true && params.resolveGateWorkspace
+        ? { ...yieldedCall, input: { ...yieldedCall.input, capture_basis: true } }
+        : yieldedCall
 
       toolResult = await executeSingleToolCall(toolCall, {
         ...params,
@@ -948,13 +1037,6 @@ type ToolCallToExecute = {
   includeToolCall?: boolean
 }
 
-const PROGRAMMATIC_CONTEXT_MANAGEMENT_TOOLS = new Set([
-  'add_message',
-  'set_messages',
-  'set_output',
-  'end_turn',
-])
-
 function formatProgrammaticToolResultMessage(params: {
   toolName: string
   input: Record<string, unknown>
@@ -1003,6 +1085,7 @@ type ExecuteToolCallsArrayParams = Omit<
   agentState: AgentState
   addProgrammaticToolResultContext?: (message: Message) => void
   onCompactionOutcome?: (outcome: RuntimeSemanticCompactionOutcome) => void
+  onSettledProgrammaticTranscript?: (messages: ToolMessage[]) => void
   onResponseChunk: (chunk: string | PrintModeEvent) => void
   // P2-T2: real step index from runProgrammaticStep's params (both internal
   // call sites spread {...params}, so the parent value flows through).
@@ -1205,6 +1288,10 @@ async function executeSingleToolCallInner(
 
   agentState.messageHistory = [...agentState.messageHistory]
   agentState.messageHistory.push(...toolResultsToAddToMessageHistory)
+  if (toolResultsToAddToMessageHistory.length && params.onSettledProgrammaticTranscript) {
+    try { params.onSettledProgrammaticTranscript(toolResultsToAddToMessageHistory) }
+    catch { params.logger.warn('Could not retain settled programmatic tool results') }
+  }
 
   // Only this invocation can supply its generator result.
   const latestToolResult = toolResults.slice(firstInvocationResult)

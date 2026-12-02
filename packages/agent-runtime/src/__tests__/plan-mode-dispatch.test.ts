@@ -26,6 +26,7 @@ import {
   __resetPlanLineageJobsForTest,
   checkPlanModeToolCall,
   PLAN_MODE_READ_ONLY_ERROR_CODE,
+  recordPlanLineageJob,
 } from '../tools/plan-mode-guard'
 import { handleRunTerminalCommand } from '../tools/handlers/tool/run-terminal-command'
 import { deriveSpawnTemplateCapabilities } from '../tools/handlers/tool/spawn-agent-utils'
@@ -35,6 +36,7 @@ import { getEffectiveAgentToolNames } from '../util/agent-tool-names'
 
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
+import type { ToolMessage } from '@codebuff/common/types/messages/codebuff-message'
 
 const logger: Logger = {
   debug: () => undefined,
@@ -67,17 +69,23 @@ async function dispatch(params: {
   input: Record<string, unknown>
   agentTemplate: Partial<AgentTemplate>
   fromHandleSteps?: boolean
+  excludeToolFromMessageHistory?: boolean
+  ancestorRunIds?: string[]
 }) {
   const chunks: Array<Record<string, unknown>> = []
   const forwarded: unknown[] = []
+  const toolResults: ToolMessage[] = []
+  const toolResultsToAddToMessageHistory: ToolMessage[] = []
   await executeToolCall({
+    toolCallId: 'dispatch-call',
     toolName: params.toolName,
     input: params.input,
     fromHandleSteps: params.fromHandleSteps ?? false,
+    excludeToolFromMessageHistory: params.excludeToolFromMessageHistory,
     agentState: {
       agentId: 'agent-1',
       runId: 'root-plan-run',
-      ancestorRunIds: [],
+      ancestorRunIds: params.ancestorRunIds ?? [],
     },
     agentTemplate: {
       id: 'plan-agent',
@@ -97,8 +105,8 @@ async function dispatch(params: {
     signal: new AbortController().signal,
     toolCalls: [],
     toolCallsToAddToMessageHistory: [],
-    toolResults: [],
-    toolResultsToAddToMessageHistory: [],
+    toolResults,
+    toolResultsToAddToMessageHistory,
     onResponseChunk: (chunk: unknown) => {
       if (chunk && typeof chunk === 'object')
         chunks.push(chunk as Record<string, unknown>)
@@ -109,7 +117,7 @@ async function dispatch(params: {
     },
     onCostCalculated: async () => undefined,
   } as any)
-  return { chunks, forwarded }
+  return { chunks, forwarded, toolResults, toolResultsToAddToMessageHistory }
 }
 
 describe('plan-mode dispatch guard (p4)', () => {
@@ -162,6 +170,62 @@ describe('plan-mode dispatch guard (p4)', () => {
     })
     expect(forwarded).toHaveLength(1)
     expect(chunks.some((chunk) => chunk.errorCode !== undefined)).toBe(false)
+  })
+
+  it.each([false, true])('records a correlated PLAN refusal; hide transcript: %s', async (excludeToolFromMessageHistory) => {
+    const { chunks, forwarded, toolResults, toolResultsToAddToMessageHistory } = await dispatch({
+      toolName: 'rename_symbol',
+      input: { path: 'a.ts', line: 1, character: 13, new_name: 'renamed' },
+      agentTemplate: { toolNames: [], programmaticConfig: { planOnly: true } },
+      fromHandleSteps: true,
+      excludeToolFromMessageHistory,
+    })
+    expect(forwarded).toEqual([])
+    expect(chunks.map((chunk) => chunk.type)).toEqual(['error'])
+    expect(toolResults).toHaveLength(1)
+    expect(toolResults[0]).toMatchObject({
+      role: 'tool',
+      toolName: 'rename_symbol',
+      toolCallId: 'dispatch-call',
+      content: [{ type: 'json', value: { errorCode: PLAN_MODE_READ_ONLY_ERROR_CODE } }],
+    })
+    // The generator already added a call when it requested structured history.
+    expect(toolResultsToAddToMessageHistory).toEqual(excludeToolFromMessageHistory ? [] : toolResults)
+  })
+
+  it('uses validated canonical job arguments without changing PLAN ownership', async () => {
+    const agentTemplate: Partial<AgentTemplate> = {
+      toolNames: ['kill_job'],
+      programmaticConfig: { planOnly: true },
+    }
+    recordPlanLineageJob({
+      clientSessionId: 'session-1',
+      agentState: { agentId: 'agent-1', runId: 'root-plan-run', ancestorRunIds: [] },
+      jobId: 'owned-job',
+    })
+    const owned = await dispatch({ toolName: 'kill_job', input: { job_id: 'owned-job' }, agentTemplate })
+    expect(owned.forwarded).toHaveLength(1)
+    expect(owned.forwarded[0]).toMatchObject({ toolName: 'kill_job', input: { jobId: 'owned-job' } })
+
+    const sameRootChild = await dispatch({ toolName: 'kill_job', input: { job_id: 'owned-job' }, agentTemplate, ancestorRunIds: ['root-plan-run'] })
+    expect(sameRootChild.forwarded).toHaveLength(1)
+    const foreignRootChild = await dispatch({ toolName: 'kill_job', input: { job_id: 'owned-job' }, agentTemplate, ancestorRunIds: ['other-root'] })
+    expect(foreignRootChild.forwarded).toEqual([])
+    expect(foreignRootChild.chunks[0]?.errorCode).toBe(PLAN_MODE_READ_ONLY_ERROR_CODE)
+
+    for (const input of [
+      { job_id: 'foreign-job' },
+      { jobId: 'foreign-job', job_id: 'owned-job' },
+      { jobId: 0, job_id: 'owned-job' },
+    ]) {
+      const refused = await dispatch({ toolName: 'kill_job', input, agentTemplate })
+      expect(refused.forwarded).toEqual([])
+      expect(refused.toolResults[0]).toMatchObject({
+        toolCallId: 'dispatch-call',
+        content: [{ type: 'json', value: { errorCode: PLAN_MODE_READ_ONLY_ERROR_CODE } }],
+      })
+      expect(refused.toolResultsToAddToMessageHistory).toEqual([])
+    }
   })
 
   it('allows the plan artifact tools in plan lineage', () => {

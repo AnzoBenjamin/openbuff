@@ -87,5 +87,22 @@
     "frozenStreamUpdates": 20,
     "followLatest": true
   },
-  "scope": "Offline native OpenTUI renderer; fixture document cached before measured opens. Includes mounting/rendering and frozen stream reindexing. No emulator, provider or human timing claims."
+  "scope": "Offline native OpenTUI renderer; fixture document cached before measured opens. Includes mounting/rendering and frozen stream reindexing. No emulator, provider or human timing claims.",
+  "cliStartup": {
+    "runs": 5,
+    "scope": "Linux source CLI, Bun 1.4.4, isolated tmux 100x30 and loopback provider fixture",
+    "targets": {
+      "versionMs": 100,
+      "coldReadyToTypeMs": 800,
+      "staticPromptTokens": 25000
+    },
+    "budgets": {
+      "versionMs": { "p95Below": 100 },
+      "coldReadyToTypeMs": { "p95Below": 4500 },
+      "idleRssKiB": { "p95Below": 393216 },
+      "staticPromptTokens": { "p95Below": 25000 },
+      "keyToFrameMs": { "p95Below": 100 }
+    },
+    "budgetNote": "The 4500 ms startup ceiling is an interim regression guard, not the 800 ms N15 target. The 384 MiB RSS ceiling leaves headroom over observed source idle RSS. See the B32 checkpoint for measured values and limits."
+  }
 }

@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter as pathDelimiter, join } from 'node:path'
 
 import { describe, expect, test } from 'bun:test'
 
@@ -147,35 +147,120 @@ describe('eval gate workflows (N10)', () => {
     }
   })
 
-  test('nightly runs base2, uploads results and gates on the last green run', () => {
-    const nightly = read('nightly-evals.yml')
-    expect(nightly).not.toContain('base2-free')
-    expect(nightly).toContain('bun run-buffbench-nightly --dry-run')
-    expect(nightly).toContain('bun run-buffbench-nightly "${ARGS[@]}"')
-    expect(nightly).toContain('actions/upload-artifact')
-    expect(nightly).toContain('name: buffbench-nightly-results')
-    expect(nightly).toContain('--status success')
-    expect(nightly).toContain('bun eval-gate')
-    expect(nightly).toContain('exit $STATUS')
-    const main = readFileSync(
-      join(repoRoot, 'evals/buffbench/main-nightly.ts'),
-      'utf8',
-    )
-    expect(main).toContain("DEFAULT_AGENT = 'base2'")
+  test('the same evidence fixtures select the PR and main-push eval workflow', () => {
+    const pr = Bun.YAML.parse(read('eval-pr-subset.yml')) as {
+      on: Record<'pull_request' | 'push', { paths: string[]; branches?: string[] }>
+    }
+    expect(pr.on.push.branches).toEqual(['main'])
+    expect(pr.on.pull_request.paths).toEqual(pr.on.push.paths)
+    const patterns = pr.on.pull_request.paths.map((pattern) => new Bun.Glob(pattern))
+    for (const fixture of [
+      'agents/e2e/gate-lifecycle.e2e.test.ts',
+      'common/src/tools/params/tool/get-affected-tests.ts',
+      'sdk/src/tools/run-targeted-validation.ts',
+      'sdk/src/__tests__/plan-terminal-enforcement.test.ts',
+      'packages/agent-runtime/src/tools/handlers/tool/recall-context.ts',
+      'cli/src/__tests__/plan-admission.test.tsx',
+      'cli/scripts/run-cli-tests.ts',
+      'evals/scripts/download-eval-baseline.sh',
+      'test/fixtures/body/local-render-ui.ts',
+      'scripts/run-workspace-tests.ts',
+      '.github/workflows/ci.yml',
+      'bun.lock',
+    ]) {
+      expect({ fixture, matched: patterns.some((pattern) => pattern.match(fixture)) }).toEqual({ fixture, matched: true })
+    }
+    expect(patterns.some((pattern) => pattern.match('docs/testing.md'))).toBe(false)
   })
 
-  test('the PR subset runs on agent, tool-param and system-prompt changes', () => {
-    const pr = read('eval-pr-subset.yml')
-    for (const path of [
-      'agents/**',
-      'common/src/tools/params/**',
-      'packages/agent-runtime/src/system-prompt/**',
-    ]) {
-      expect(pr).toContain(`- '${path}'`)
+  for (const [file, subset, baseline] of [
+    ['eval-pr-subset.yml', 'pr-subset', 'eval-pr-subset.yml main push'],
+    ['nightly-evals.yml', 'nightly', 'nightly-evals.yml "$BASELINE_BRANCH" schedule'],
+  ] as const) {
+    test(`${file} keeps credentials step-local and never uses no-key/dry-run as a baseline`, () => {
+      const source = read(file)
+      const workflow = Bun.YAML.parse(source) as {
+        env: Record<string, string>
+        jobs: Record<string, { steps: Array<{
+          id?: string; name?: string; env?: Record<string, string>; run?: string;
+          if?: string; with?: Record<string, string>
+        }> }>
+      }
+      expect(source).not.toMatch(/toJSON\(secrets\)|SECRETS_CONTEXT|GITHUB_ENV|generate-ci-env/)
+      expect(JSON.stringify(workflow.env)).not.toContain('secrets.')
+      const steps = Object.values(workflow.jobs)[0]!.steps
+      const live = steps.find((step) => step.id === 'run')!
+      const namedKeys = Object.entries(live.env ?? {}).filter(([, value]) => value.includes('secrets.'))
+      expect(namedKeys.map(([name]) => name).sort()).toEqual([
+        'ANTHROPIC_API_KEY', 'CANOPYWAVE_API_KEY', 'DEEPSEEK_API_KEY', 'FIREWORKS_API_KEY',
+        'MOONSHOT_API_KEY', 'OPENAI_API_KEY', 'OPENCODE_API_KEY', 'OPENROUTER_API_KEY',
+        'OPEN_ROUTER_API_KEY', 'SILICONFLOW_API_KEY',
+      ])
+      for (const [name, expression] of namedKeys) {
+        expect(expression).toBe('${{ secrets.' + name + ' }}')
+      }
+      for (const step of steps) {
+        expect(step.run ?? '').not.toContain('secrets.')
+        if (step !== live) expect(JSON.stringify(step)).not.toContain('secrets.')
+        if (step.run) expect(spawnSync('bash', ['-n'], { input: step.run }).status).toBe(0)
+      }
+      const dry = steps.find((step) => step.name?.startsWith('Validate '))!
+      expect(dry.run).toContain(`run run-buffbench-${subset}`)
+      expect(dry.run).toContain('--dry-run')
+      expect(dry.run).toContain('DRY_RUN.json')
+      expect(dry.if).toBeUndefined()
+      expect(live.run).toContain('--skip-without-provider-key')
+      expect(live.run).toContain('>/dev/null 2>&1')
+
+      const download = steps.find((step) => step.run?.includes('download-eval-baseline.sh'))!
+      const gate = steps.find((step) => step.id === 'gate')!
+      expect(download.run).toContain(baseline)
+      expect(download.env).toMatchObject({ GH_TOKEN: '${{ github.token }}' })
+      expect(download.if).toBe("steps.run.outputs.status == 'live-measured'")
+      expect(gate.if).toBe(download.if)
+      expect(gate.run).toContain('run eval-gate')
+      expect(gate.run).not.toContain('|| true')
+      const results = steps.find((step) => step.with?.name === `buffbench-${subset}-results`)!
+      const evidence = steps.find((step) => step.with?.name === `buffbench-${subset}-evidence`)!
+      expect(results.if).toBe("steps.gate.outcome == 'success'")
+      expect(results.with?.path).toEndWith('/FINAL_RESULTS.json')
+      expect(evidence.if).toBe('always()')
+      expect(evidence.with?.path).not.toContain('eval-results')
+    })
+  }
+
+  test('baseline lookup skips a green run with no artifact but does not hide API/download failures', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'eval-baseline-control-'))
+    try {
+      const artifact = 'buffbench-pr-subset-results'
+      const gh = join(dir, 'gh')
+      writeFileSync(gh, [
+        '#!/usr/bin/env bash',
+        'set -eu',
+        'if [[ "$1 $2" == "run list" ]]; then printf "200\\n199\\n"; exit 0; fi',
+        'if [[ "$1" == api ]]; then',
+        '  if [[ "$SCENARIO" == lookup-failed ]]; then exit 17; fi',
+        '  if [[ "$4" == */199/artifacts && "$SCENARIO" != no-baseline ]]; then printf "%s\\n" "$ARTIFACT"; fi',
+        '  exit 0',
+        'fi',
+        '[[ "$1 $2 $3" == "run download 199" ]] || exit 22',
+        'if [[ "$SCENARIO" == download-failed ]]; then exit 18; fi',
+        'printf "{}" > "$9/FINAL_RESULTS.json"',
+      ].join('\n'), { mode: 0o700 })
+      for (const [scenario, exit, downloaded] of [
+        ['candidate', 0, true], ['no-baseline', 0, false],
+        ['lookup-failed', 17, false], ['download-failed', 18, false],
+      ] as const) {
+        const destination = join(dir, scenario)
+        const result = spawnSync('bash', [
+          join(repoRoot, 'evals/scripts/download-eval-baseline.sh'), 'eval-pr-subset.yml',
+          'main', 'push', artifact, destination,
+        ], { env: { PATH: `${dir}${pathDelimiter}${process.env.PATH}`, GITHUB_REPOSITORY: 'fixture/repo', SCENARIO: scenario, ARTIFACT: artifact }, encoding: 'utf8' })
+        expect({ scenario, status: result.status, downloaded: existsSync(join(destination, 'FINAL_RESULTS.json')) }).toEqual({ scenario, status: exit, downloaded })
+        expect(result.stdout.includes('No unexpired baseline')).toBe(scenario === 'no-baseline')
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
-    expect(pr).toContain('bun run-buffbench-pr-subset --dry-run')
-    expect(pr).toContain('bun eval-gate')
-    expect(pr).toContain('name: buffbench-pr-subset-results')
-    expect(pr).toContain('--branch main --event push')
   })
 })

@@ -622,7 +622,8 @@ let externalReadRootsOwner: string | undefined
 declare const hostReadPolicyBrand: unique symbol
 export type HostReadPolicy = Readonly<{ [hostReadPolicyBrand]: 'host-read-policy' }>
 const hostReadPolicies = new WeakMap<object, Readonly<{
-  projectRoot: string; realProjectRoot: string; roots: readonly string[]; realRoots: readonly string[]; projectOnly: boolean
+  projectRoot: string; realProjectRoot: string; roots: readonly string[]; realRoots: readonly string[];
+  workspaceOnly: boolean; projectOnly: boolean
 }>>()
 
 /** Capture one run's read boundary; copied or deserialized objects grant no reads. */
@@ -645,21 +646,33 @@ export function createHostReadPolicy(
   }
   hostReadPolicies.set(policy, Object.freeze({ projectRoot: path.resolve(projectRoot),
     realProjectRoot: canonical(path.resolve(projectRoot)), roots: capturedRoots,
-    realRoots: Object.freeze(capturedRoots.map(canonical)), projectOnly: false }))
+    realRoots: Object.freeze(capturedRoots.map(canonical)), workspaceOnly: false, projectOnly: false }))
   if (sandbox) bindFilesystemSandbox(policy, sandbox)
   return policy
 }
 
-/** Derive a narrower read token without recapturing or retargeting its roots. */
-export function deriveProjectOnlyReadPolicy(parent: HostReadPolicy): HostReadPolicy {
+function restrictHostReads(
+  parent: HostReadPolicy,
+  guarded: boolean,
+): HostReadPolicy {
   const state = hostReadPolicies.get(parent)
   if (!state) throw new Error('Invalid host read policy')
-  if (state.projectOnly) return parent
+  if (state.workspaceOnly && (!guarded || state.projectOnly)) return parent
   const policy = Object.freeze(Object.create(null)) as HostReadPolicy
-  hostReadPolicies.set(policy, Object.freeze({ ...state, projectOnly: true,
+  hostReadPolicies.set(policy, Object.freeze({ ...state, workspaceOnly: true, projectOnly: guarded,
     roots: Object.freeze([]), realRoots: Object.freeze([]) }))
   bindFilesystemSandbox(policy, { mode: 'project', allowPaths: [] })
   return policy
+}
+
+/** Derive a narrower, descriptor-guarded read token without recapturing its roots. */
+export function deriveProjectOnlyReadPolicy(parent: HostReadPolicy): HostReadPolicy {
+  return restrictHostReads(parent, true)
+}
+
+/** Scoped writers may resolve only project reads, without requiring the Linux-only guarded adapter. */
+export function deriveWorkspaceOnlyReadPolicy(parent: HostReadPolicy): HostReadPolicy {
+  return restrictHostReads(parent, false)
 }
 
 /** Only an authentic host-issued token can select the strict read boundary. */
@@ -1261,16 +1274,18 @@ export async function resolveProjectPathForFileSystem(
   }
 }
 
-function projectOnlyLexicalReadPath(
+function workspaceLexicalReadPath(
   projectRoot: string,
   input: string,
   readPolicy: HostReadPolicy,
 ): { fullPath: string; relativePath: string; realProjectRoot: string } | null {
   const state = hostReadPolicies.get(readPolicy)
-  if (!state?.projectOnly || state.projectRoot !== path.resolve(projectRoot) ||
+  if (!state?.workspaceOnly || state.projectRoot !== path.resolve(projectRoot) ||
     typeof input !== 'string' || !input || input.includes('\0')) return null
   const spelling = normalizePathSpelling(input)
-  if (spelling.hasTraversalSegment || /^[a-zA-Z]:/.test(spelling.canonical)) return null
+  if (spelling.hasTraversalSegment) return null
+  const driveAbsolute = /^[a-zA-Z]:\//.test(spelling.canonical)
+  if (/^[a-zA-Z]:/.test(spelling.canonical) && !(driveAbsolute && process.platform === 'win32')) return null
   const fullPath = resolveAgainstRoot(state.projectRoot, spelling.canonical || '.')
   const relativePath = path.relative(state.projectRoot, fullPath)
   if (escapesRoot(state.projectRoot, fullPath) ||
@@ -1278,10 +1293,20 @@ function projectOnlyLexicalReadPath(
   return { fullPath, relativePath, realProjectRoot: state.realProjectRoot }
 }
 
-function projectOnlyCanonicalReadAllowed(fullPath: string, realFullPath: string, realRoot: string): boolean {
+function workspaceCanonicalReadAllowed(fullPath: string, realFullPath: string, realRoot: string): boolean {
   return path.isAbsolute(realFullPath) && !realFullPath.includes('\0') &&
     !escapesRoot(realRoot, realFullPath) && !isMandatorySensitiveReadPath(realFullPath) &&
     !refusesWin32AliasedSensitivePath(realFullPath) && !isMandatorySensitiveReadPath(fullPath)
+}
+
+const missingEntry = (error: unknown): boolean =>
+  (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+
+// Unlike descriptor-only readers, scoped writers need to observe that a new
+// leaf is absent before a conditional create/move. A dangling link is not
+// absence, and the nearest acceptable parent is the existing direct parent.
+function allowWorkspaceMissingLeaf(readPolicy: HostReadPolicy, error: unknown): boolean {
+  return !isProjectOnlyReadPolicy(readPolicy) && missingEntry(error)
 }
 
 /**
@@ -1296,13 +1321,25 @@ export function resolveProjectPathForRead(
 ): ContainedProjectPath | null {
   readPolicy ??= getSandboxReadPolicyToken() as HostReadPolicy | undefined
   if (!matchesHostReadPolicy(projectRoot, readPolicy)) return null
-  if (isProjectOnlyReadPolicy(readPolicy)) {
-    const target = projectOnlyLexicalReadPath(projectRoot, input, readPolicy)
+  if (readPolicy && hostReadPolicies.get(readPolicy)?.workspaceOnly) {
+    const target = workspaceLexicalReadPath(projectRoot, input, readPolicy)
     if (!target) return null
     try {
       if (fs.realpathSync(path.resolve(projectRoot)) !== target.realProjectRoot) return null
-      const realFullPath = fs.realpathSync(target.fullPath)
-      if (!projectOnlyCanonicalReadAllowed(target.fullPath, realFullPath, target.realProjectRoot)) return null
+      let realFullPath: string
+      try {
+        realFullPath = fs.realpathSync(target.fullPath)
+      } catch (error) {
+        if (!allowWorkspaceMissingLeaf(readPolicy, error)) return null
+        try {
+          fs.lstatSync(target.fullPath)
+          return null
+        } catch (error) {
+          if (!missingEntry(error)) return null
+        }
+        realFullPath = path.join(fs.realpathSync(path.dirname(target.fullPath)), path.basename(target.fullPath))
+      }
+      if (!workspaceCanonicalReadAllowed(target.fullPath, realFullPath, target.realProjectRoot)) return null
       return { fullPath: target.fullPath, realFullPath, relativePath: target.relativePath, scope: 'project' }
     } catch { return null }
   }
@@ -1328,13 +1365,25 @@ export async function resolveProjectPathForFileSystemRead(
   readPolicy: HostReadPolicy | undefined = fileSystem.hostReadPolicy,
 ): Promise<ContainedProjectPath | null> {
   if (!matchesHostReadPolicy(projectRoot, readPolicy)) return null
-  if (isProjectOnlyReadPolicy(readPolicy)) {
-    const target = projectOnlyLexicalReadPath(projectRoot, input, readPolicy)
+  if (readPolicy && hostReadPolicies.get(readPolicy)?.workspaceOnly) {
+    const target = workspaceLexicalReadPath(projectRoot, input, readPolicy)
     if (!target) return null
     try {
       if (String(await fileSystem.realpath(path.resolve(projectRoot))) !== target.realProjectRoot) return null
-      const realFullPath = String(await fileSystem.realpath(target.fullPath))
-      if (!projectOnlyCanonicalReadAllowed(target.fullPath, realFullPath, target.realProjectRoot)) return null
+      let realFullPath: string
+      try {
+        realFullPath = String(await fileSystem.realpath(target.fullPath))
+      } catch (error) {
+        if (!allowWorkspaceMissingLeaf(readPolicy, error) || !fileSystem.lstat) return null
+        try {
+          await fileSystem.lstat(target.fullPath)
+          return null
+        } catch (error) {
+          if (!missingEntry(error)) return null
+        }
+        realFullPath = path.join(String(await fileSystem.realpath(path.dirname(target.fullPath))), path.basename(target.fullPath))
+      }
+      if (!workspaceCanonicalReadAllowed(target.fullPath, realFullPath, target.realProjectRoot)) return null
       return { fullPath: target.fullPath, realFullPath, relativePath: target.relativePath, scope: 'project' }
     } catch { return null }
   }

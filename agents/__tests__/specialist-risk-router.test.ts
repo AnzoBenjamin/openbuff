@@ -3,6 +3,20 @@ import { describe, expect, test } from 'bun:test'
 import { selectSpecialistReviewers } from '../base2/specialist-risk-router'
 
 describe('specialist risk router', () => {
+  test('routes a SQL artifact regardless of ordering or accompanying requirements', () => {
+    expect(selectSpecialistReviewers({
+      files: ['.github/workflows/ci.yml'],
+    })).toEqual(['dependency-reviewer'])
+    expect(selectSpecialistReviewers({
+      files: ['ops/check.sql', 'src/main.ts'],
+      requirements: 'Verify the change.',
+    })).toEqual(['migration-reviewer'])
+  })
+
+  test('does not confuse a generic regression with performance risk', () => {
+    expect(selectSpecialistReviewers({ files: ['src/main.ts'], requirements: 'Fix the regression.' })).toEqual([])
+    expect(selectSpecialistReviewers({ files: ['src/main.ts'], requirements: 'Fix the latency regression.' })).toEqual(['performance-specialist'])
+  })
   test('defaults omitted requirements to empty instead of throwing', () => {
     expect(selectSpecialistReviewers({ files: [] })).toEqual([])
     expect(

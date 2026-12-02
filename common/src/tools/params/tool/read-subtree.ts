@@ -11,6 +11,24 @@ import type { $ToolParams } from '../../constants'
 
 const toolName = 'read_subtree'
 const endsAgentStep = true
+
+// Separate the bounded, canonical path projection from the legacy outline.
+// A successful stat says what kind of entry exists, not that bytes were read.
+export const readSubtreeInventorySchema = z.object({
+  kind: z.literal('read_subtree_inventory'),
+  version: z.literal(1),
+  mode: z.enum(['paths', 'stat']),
+  pathBasis: z.literal('project-relative'),
+  rootPath: z.string(),
+  provenance: z.enum(['live', 'cached']),
+  status: z.enum(['complete', 'partial', 'stale']),
+  filePaths: z.array(z.string()).max(5000),
+  omissions: z.array(
+    z.enum(['node_limit', 'entry_limit', 'scan_error', 'unrepresentable_path']),
+  ),
+})
+export type ReadSubtreeInventory = z.infer<typeof readSubtreeInventorySchema>
+
 const inputSchema = z
   .object({
     paths: z
@@ -18,6 +36,12 @@ const inputSchema = z
       .optional()
       .describe(
         `List of paths to directories or files. Absolute or relative to the project root; access follows the configured sandbox policy. If omitted, the entire project tree is used.`,
+      ),
+    mode: z
+      .enum(['paths', 'stat'])
+      .optional()
+      .describe(
+        'Opt in to canonical project-relative inventory: paths lists bounded file paths; stat classifies only the named entries without walking directories. Omit for the legacy tree/symbol rendering.',
       ),
     maxTokens: z
       .number()
@@ -55,6 +79,7 @@ export const readSubtreeParams = {
           path: z.string(),
           type: z.literal('directory'),
           printedTree: z.string(),
+          inventory: readSubtreeInventorySchema.optional(),
           tokenCount: z.number(),
           truncationLevel: z.enum([
             'none',
@@ -109,6 +134,7 @@ export const readSubtreeParams = {
           path: z.string(),
           type: z.literal('file'),
           variables: z.array(z.string()),
+          inventory: readSubtreeInventorySchema.optional(),
           variablesSource: z.literal('cached').optional(),
           symbolsMayBeStale: z.boolean().optional(),
           provenance: z.enum(['live', 'cached']).optional(),

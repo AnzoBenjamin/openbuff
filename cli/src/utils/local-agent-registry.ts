@@ -437,6 +437,52 @@ export function filterPlanModeSpawnableAgents(
   }
 }
 
+export type LocalRunAdmission =
+  | { ok: true; agent: AgentDefinition | string; mode: AgentMode }
+  | { ok: false; reason: string }
+
+/** One decision for the composer and the actual in-process submission. */
+export function resolveLocalRunAdmission(
+  selectedMode: AgentMode,
+  explicitAgentId: string | undefined,
+  definitions: readonly AgentDefinition[],
+): LocalRunAdmission {
+  const id = explicitAgentId ?? AGENT_MODE_TO_ID[selectedMode]
+  const definition = definitions.findLast((candidate) => candidate.id === id)
+  const planOnly = definition?.programmaticConfig?.planOnly === true
+  if ((selectedMode === 'PLAN' || id === AGENT_MODE_TO_ID.PLAN) && !planOnly) {
+    return {
+      ok: false,
+      reason: `PLAN blocked: ${id} has no compatible read-only definition. Choose a PLAN-compatible agent or explicitly switch modes.`,
+    }
+  }
+  return {
+    ok: true,
+    agent: explicitAgentId ? definition ?? id : id,
+    mode: planOnly ? 'PLAN' : selectedMode,
+  }
+}
+
+export function loadAdmittedMentionAgents(
+  admission: LocalRunAdmission | undefined,
+  definitions: readonly AgentDefinition[],
+): LocalAgentInfo[] {
+  if (!admission?.ok) return []
+  const root = typeof admission.agent === 'string'
+    ? definitions.findLast((definition) => definition.id === admission.agent)
+    : admission.agent
+  if (!root?.toolNames?.includes('spawn_agents')) return []
+  const visibleIds = new Set(root.spawnableAgents ?? [])
+  visibleIds.delete('context-pruner')
+  return loadLocalAgents().filter((agent) => visibleIds.has(agent.id))
+}
+
+export function selectLocalAdvisoryReviewer() {
+  const custom = userAgentsCache['code-reviewer']
+  const definition = custom ?? getBundledAgents()['code-reviewer']
+  return { definition, source: custom ? 'custom' as const : 'bundled' as const }
+}
+
 export const loadAgentDefinitions = (): AgentDefinition[] => {
   // Start with bundled agents - these are the default Openbuff agents
   const bundledAgents = getBundledAgents()

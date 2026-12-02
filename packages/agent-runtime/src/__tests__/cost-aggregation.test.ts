@@ -145,6 +145,7 @@ describe('Cost Aggregation System', () => {
             stepsRemaining: 10,
             creditsUsed: 75, // First subagent uses 75 credits
           },
+          supervision: { mode: 'off', backend: 'in-process', reason: 'disabled' },
           output: {
             type: 'lastMessage',
             value: [assistantMessage('Sub-agent 1 response')],
@@ -158,6 +159,7 @@ describe('Cost Aggregation System', () => {
             stepsRemaining: 10,
             creditsUsed: 100, // Second subagent uses 100 credits
           },
+          supervision: { mode: 'off', backend: 'in-process', reason: 'disabled' },
           output: {
             type: 'lastMessage',
             value: [assistantMessage('Sub-agent 2 response')],
@@ -205,6 +207,7 @@ describe('Cost Aggregation System', () => {
             stepsRemaining: 10,
             creditsUsed: 50, // Successful agent
           },
+          supervision: { mode: 'off', backend: 'in-process', reason: 'disabled' },
           output: {
             type: 'lastMessage',
             value: [assistantMessage('Successful response')],
@@ -348,6 +351,7 @@ describe('Cost Aggregation System', () => {
             stepsRemaining: 10,
             creditsUsed: subAgent1Cost,
           } as AgentState,
+          supervision: { mode: 'off', backend: 'in-process', reason: 'disabled' },
           output: {
             type: 'lastMessage',
             value: [assistantMessage('Sub-agent 1 response')],
@@ -362,6 +366,7 @@ describe('Cost Aggregation System', () => {
             stepsRemaining: 10,
             creditsUsed: subAgent2Cost,
           } as AgentState,
+          supervision: { mode: 'off', backend: 'in-process', reason: 'disabled' },
           output: {
             type: 'lastMessage',
             value: [assistantMessage('Sub-agent 2 response')],

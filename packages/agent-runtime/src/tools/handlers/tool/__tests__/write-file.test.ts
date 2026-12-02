@@ -1,4 +1,15 @@
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import { describe, expect, it } from 'bun:test'
+import { getWriterMutationConstraint } from '@codebuff/common/types/writer-mutation-authority'
 import {
   captureTextDocument,
   getRawReadBasis,
@@ -42,13 +53,16 @@ function createFileProcessingState(): FileProcessingState {
 }
 
 describe('handleCreatePlan', () => {
-  it('initializes file processing state for a new plan path', async () => {
+  it('writes a PLAN artifact through the host callback under the captured session lock', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'create-plan-captured-'))
     const path = '.agents/sessions/anonymous-mental-health-app/SPEC.md'
     const plan = '# SPEC.md — Anonymous Mental Health App\n'
     const fileProcessingState = createFileProcessingState()
     const clientToolCalls: ClientToolCall<'create_plan'>[] = []
 
     const result = await handleCreatePlan({
+      fileContext: { projectRoot },
+      agentTemplate: { programmaticConfig: { planOnly: true } },
       previousToolCallFinished: Promise.resolve(),
       toolCall: {
         toolCallId: 'create-plan-new-path',
@@ -61,6 +75,32 @@ describe('handleCreatePlan', () => {
         toolCall: ClientToolCall<'create_plan'>,
       ): Promise<CodebuffToolOutput<'create_plan'>> => {
         clientToolCalls.push(toolCall)
+        const target = join(projectRoot, toolCall.input.path)
+        const scope = getWriterMutationConstraint()
+        const candidate = {
+          projectRoot,
+          canonicalPath: target,
+          operationPath: target,
+          portablePath: path,
+          scope: 'project',
+        }
+        expect(scope?.allows(candidate)).toBe(true)
+        expect(
+          scope?.allows({
+            ...candidate,
+            canonicalPath: join(projectRoot, 'foreign.md'),
+          }),
+        ).toBe(false)
+        expect(() =>
+          readFileSync(
+            join(
+              projectRoot,
+              '.agents/sessions/anonymous-mental-health-app/.plan-mutation.lock',
+            ),
+          ),
+        ).not.toThrow()
+        if (toolCall.input.type !== 'file') throw new Error('Expected a full plan write')
+        writeFileSync(target, toolCall.input.content)
         return [
           {
             type: 'json',
@@ -73,6 +113,22 @@ describe('handleCreatePlan', () => {
       },
       writeToClient: () => {},
     })
+      .then((result) => {
+        expect(readFileSync(join(projectRoot, path), 'utf8')).toBe(plan)
+        expect(
+          JSON.parse(
+            readFileSync(
+              join(
+                projectRoot,
+                '.agents/sessions/anonymous-mental-health-app/STATE.json',
+              ),
+              'utf8',
+            ),
+          ),
+        ).toMatchObject({ revision: 1, status: 'draft' })
+        return result
+      })
+      .finally(() => rmSync(projectRoot, { recursive: true, force: true }))
 
     expect(fileProcessingState.promisesByPath[path]).toHaveLength(1)
     expect(fileProcessingState.allPromises).toHaveLength(1)
@@ -95,6 +151,44 @@ describe('handleCreatePlan', () => {
         },
       },
     ])
+  })
+
+  it('refuses Execute Plan rewrites and planning paths aliased to another root before delegating', async () => {
+    const projectRoot = mkdtempSync(join(tmpdir(), 'create-plan-captured-'))
+    const other = mkdtempSync(join(tmpdir(), 'create-plan-other-'))
+    try {
+      const path = '.agents/sessions/demo/PLAN.md'
+      let dispatched = 0
+      const call = (planOnly: boolean) =>
+        handleCreatePlan({
+          fileContext: { projectRoot },
+          agentTemplate: { programmaticConfig: { planOnly } },
+          previousToolCallFinished: Promise.resolve(),
+          toolCall: {
+            toolCallId: 'rewrite',
+            toolName: 'create_plan',
+            input: { path, plan: '- [x] P1-T1 Done' },
+          },
+          fileProcessingState: createFileProcessingState(),
+          logger,
+          requestClientToolCall: async () => {
+            dispatched++
+            throw new Error('A refused plan request must not dispatch')
+          },
+          writeToClient: () => {},
+        })
+      expect((await call(false)).output[0].value).toMatchObject({
+        errorCode: 'plan_rewrite_disabled',
+      })
+      symlinkSync(other, join(projectRoot, '.agents'), 'dir')
+      expect((await call(true)).output[0].value).toMatchObject({
+        errorCode: 'plan_unsafe_path',
+      })
+      expect(dispatched).toBe(0)
+    } finally {
+      rmSync(projectRoot, { recursive: true, force: true })
+      rmSync(other, { recursive: true, force: true })
+    }
   })
 })
 

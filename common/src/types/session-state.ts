@@ -16,7 +16,8 @@ import type { TaskMemoryV1 } from './task-memory'
 import type { OrchestrationLedgerV1 } from './orchestration-ledger'
 import type { DiscoveryCoverageV1 } from './discovery-coverage'
 import type { AgentReceipt } from './agent-handoff'
-import type { ActionOutcome, RunOutcome, TaskAcceptance } from './run-outcome'
+import type { ActionOutcome, Base2GateVerification, RunOutcome, TaskAcceptance } from './run-outcome'
+import type { PlanExecutionClaim, PlanExecutionProof } from './plan-execution-proof'
 import type { WorkspaceStateV1 } from './workspace-state'
 import { createInitialWorkspaceState } from './workspace-state'
 import type {
@@ -408,6 +409,11 @@ export type AgentState = {
   runOutcome?: RunOutcome
   /** A named task oracle may accept a recovered task or reject a completed run. */
   taskAcceptance?: TaskAcceptance
+  /** Run-scoped Base2 validation and independent-review evidence. */
+  base2GateVerification?: Base2GateVerification
+  /** Runtime-only authority minted under the adopted session's mutation lock. */
+  planExecutionClaim?: PlanExecutionClaim
+  planExecutionProof?: PlanExecutionProof
   /** Earlier failed/refused attempts survive subsequent recovery. */
   actionOutcomes?: ActionOutcome[]
   /**
@@ -537,6 +543,12 @@ export type AgentState = {
    * `packages/agent-runtime/src/util/context-archive.ts`).
    */
   compactionArchive?: Array<ContextArchiveSnapshot>
+  /** Root runs that contributed admitted settled text to this conversation (bounded). */
+  retainedTranscriptRuns?: string[]
+  /** Runtime-owned positional watermark; no raw message copies are kept here. */
+  retainedTranscriptCursor?: { runId: string; nextOrdinal: number }
+  /** Versioned operator-authored task facts; independent of transcript recaps and V2 repository knowledge. */
+  activeContextWork?: import('./context-planner').ActiveContextWork
   /** Bounded single-copy originals, referenced by snapshot provenance rather than prompt text. */
   contextArchiveBodies?: Record<string, ContextArchiveBody>
   /** Storage/memory cutoff disclosure; not a source/edit/execution capability. */
@@ -566,8 +578,9 @@ export type AgentState = {
     startedAt: number
     completedAt?: number
     error?: string
-    /** Original stream holding the durably joined settlement, when available. */
+    /** Original stream holding the durable settlement, when available. */
     parentRunId?: string
+    settlementPersistence?: import('./background-settlement').BackgroundSettlementPersistence
     childRunId?: string
     receipt?: AgentReceipt
   }>
@@ -760,6 +773,8 @@ export type SessionState = {
   mainAgentState: AgentState
   /** Opaque conversation-local affinity seed, never a credential or policy grant. */
   promptCacheSessionId?: string
+  /** CLI/SDK host-selected plan association, scoped to the same workspace on continuation. */
+  compactionPlan?: { workspace: string; session: string }
   /** Durable root-shared provider-request admission authority for interrupted resume. */
   requestAdmission?: RequestAdmissionReference
 }

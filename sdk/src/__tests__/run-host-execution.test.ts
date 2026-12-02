@@ -14,6 +14,7 @@ import { OpenbuffClient } from '../client'
 import { captureRunDeadline } from '../run'
 import * as hostExecution from '../host-execution'
 import * as llm from '../impl/llm'
+import * as supervision from '@codebuff/agent-runtime/supervision/supervised-spawn'
 import { promptSuccess } from '@codebuff/common/util/error'
 import { createToolCallChunk } from '@codebuff/agent-runtime/__tests__/test-utils'
 import { nodeConfigReadFs } from '../host-config'
@@ -244,6 +245,102 @@ function assertStructuredOutput(result: RunState) {
     )
   expect(result.output.type).toBe('structuredOutput')
 }
+
+describe('P3.3 subagent supervision at SDK dispatch', () => {
+  test.each([
+    ['1', 'prefer'],
+    [' PrEfEr ', 'prefer'],
+    [' ReQuIrE ', 'require'],
+  ] as const)('unlaunchable SDK child with setting %j', async (setting, mode) => {
+    const f = fixture()
+    f.environment.OPENBUFF_PROCESS_SUPERVISION = setting
+    const probe = spyOn(supervision, 'isSupervisedSpawnSupported').mockReturnValue(false)
+    const stream = spyOn(llm, 'promptAiSdkStream').mockImplementation(async function* () {
+      yield { type: 'text', text: 'PREFERRED-IN-PROCESS' }
+      yield createToolCallChunk('end_turn', {})
+      return promptSuccess('preferred-child')
+    })
+    const child: AgentDefinition = {
+      id: 'supervision-child', displayName: 'Child', model: 'fixture-model',
+      toolNames: ['end_turn'], outputMode: 'last_message',
+    }
+    const parent: AgentDefinition = {
+      id: 'supervision-parent', displayName: 'Parent', model: 'fixture-model',
+      toolNames: ['spawn_agents', 'set_output'], spawnableAgents: ['supervision-child'],
+      outputMode: 'structured_output',
+      handleSteps: function* () {
+        const { toolResult } = yield { toolName: 'spawn_agents', input: { agents: [{ agent_type: 'supervision-child', prompt: 'Run exactly once' }] } }
+        yield { toolName: 'set_output', input: { result: toolResult } }
+      },
+    }
+    try {
+      const result = await f.run([], { agent: parent, agentDefinitions: [child] })
+      assertStructuredOutput(result)
+      const finish = f.callbacks.find((event) => event.type === 'subagent_finish' && event.agentType === child.id)
+      const expected = {
+        mode,
+        backend: mode === 'require' ? 'refused' : 'in-process',
+        reason: 'launcher-unavailable',
+      }
+      expect(finish).toMatchObject({ supervision: expected })
+      expect(JSON.stringify(result.output)).toContain(JSON.stringify(expected))
+      expect(stream).toHaveBeenCalledTimes(mode === 'require' ? 0 : 1)
+      expect(f.events.filter((event) => event.phase === 'spawn-observed' && event.facts.family === 'supervised-child')).toEqual([])
+      expect(terminalStarts(f.events)).toEqual([])
+      if (mode === 'require') expect(finish).toMatchObject({ runOutcome: { termination: 'failed', cause: { code: 'supervision_required' } } })
+    } finally {
+      stream.mockRestore()
+      probe.mockRestore()
+    }
+  })
+
+  test.each(['prefer', 'require'] as const)('a real supervised child inherits %s for nested spawns', async (mode) => {
+    const f = fixture()
+    f.environment.OPENBUFF_PROCESS_SUPERVISION = mode
+    const requests: string[] = []
+    const stream = spyOn(llm, 'promptAiSdkStream').mockImplementation(async function* ({ messages }) {
+      const middle = JSON.stringify(messages).includes('MIDDLE-CHILD')
+      requests.push(middle ? 'middle' : 'leaf')
+      if (requests.length === 1) {
+        yield createToolCallChunk('spawn_agents', { agents: [{ agent_type: 'supervision-leaf', prompt: 'LEAF-CHILD' }] })
+      } else {
+        yield { type: 'text', text: 'child result' }
+        yield createToolCallChunk('end_turn', {})
+      }
+      return promptSuccess('supervision-nested')
+    })
+    const leaf: AgentDefinition = {
+      id: 'supervision-leaf', displayName: 'Leaf', model: 'fixture-model',
+      toolNames: ['end_turn'], outputMode: 'last_message', includeMessageHistory: false,
+    }
+    const middle: AgentDefinition = {
+      id: 'supervision-middle', displayName: 'Middle', model: 'fixture-model',
+      toolNames: ['spawn_agents', 'end_turn'], spawnableAgents: [leaf.id],
+      spawnableAgentToolMode: 'generic', outputMode: 'last_message', includeMessageHistory: false,
+    }
+    const root: AgentDefinition = {
+      id: 'supervision-root', displayName: 'Root', model: 'fixture-model',
+      toolNames: ['spawn_agents', 'set_output'], spawnableAgents: [middle.id],
+      outputMode: 'structured_output',
+      handleSteps: function* () {
+        const { toolResult } = yield { toolName: 'spawn_agents', input: { agents: [{ agent_type: 'supervision-middle', prompt: 'MIDDLE-CHILD' }] } }
+        yield { toolName: 'set_output', input: { result: toolResult } }
+      },
+    }
+    try {
+      const result = await f.run([], { agent: root, agentDefinitions: [middle, leaf] })
+      assertStructuredOutput(result)
+      expect(f.callbacks.find((event) => event.type === 'subagent_finish' && event.agentType === middle.id))
+        .toMatchObject({ supervision: { mode, backend: 'supervised-process' }, runOutcome: { termination: 'completed' } })
+      expect(f.callbacks.find((event) => event.type === 'subagent_finish' && event.agentType === leaf.id))
+        .toMatchObject({ supervision: { mode, backend: mode === 'require' ? 'refused' : 'in-process', reason: 'nested-launcher-unavailable' } })
+      expect(requests).toEqual(mode === 'require' ? ['middle', 'middle'] : ['middle', 'leaf', 'middle'])
+      expect(f.events.filter((event) => event.phase === 'spawn-observed' && event.facts.family === 'supervised-child')).toHaveLength(1)
+    } finally {
+      stream.mockRestore()
+    }
+  }, 20_000)
+})
 
 describe('B19 actual programmatic run host wiring', () => {
   test('a restored synthetic snapshot cannot override the host workspace journal', async () => {
@@ -631,6 +728,24 @@ describe('B19 actual programmatic run host wiring', () => {
     expect(f.configReads.every((file) => file === f.configFile)).toBe(true)
   }, 15_000)
 
+  test('the client tool wire retains a requested private log and a nonzero terminal exit', async () => {
+    const f = fixture()
+    const command = "printf 'timeout: case not found' >&2; exit 7"
+    const result = await f.run([f.terminal(command, { save_full_log: true })])
+    assertStructuredOutput(result)
+    const callback = f.callbacks.find(event => event.type === 'tool_result' && event.toolName === 'run_terminal_command')
+    const logPath = callback?.type === 'tool_result'
+      ? (callback.output?.[0] as { value?: { fullLogPath?: string } } | undefined)?.value?.fullLogPath
+      : undefined
+    if (logPath) roots.push(path.dirname(logPath))
+    expect(callback).toMatchObject({ output: [{ type: 'json', value: {
+      executionStatus: { version: 1, kind: 'exited', exitCode: 7, source: 'host' },
+      command, exitCode: 7, logPersisted: true, logComplete: true, fullLogPath: expect.any(String),
+    } }] })
+    expect(JSON.parse(fs.readFileSync(logPath!, 'utf8'))).toMatchObject({ command, exitCode: 7, stderr: 'timeout: case not found' })
+    expect(terminalStarts(f.events)).toHaveLength(1)
+  })
+
   test('configured hooks honor the selected cap, default to unbounded, and do not infer repository scripts', async () => {
     const f = fixture({
       fileChangeHooks: [
@@ -659,6 +774,11 @@ describe('B19 actual programmatic run host wiring', () => {
     ])
     const after = hostExecution.executionClock.nowMs()
     expect(result.output.type).toBe('structuredOutput')
+    expect(f.callbacks.find(event => event.type === 'tool_result' && event.toolName === 'run_file_change_hooks')).toMatchObject({
+      output: [{ type: 'json', value: ['default', 'bounded', 'unbounded'].map(hookName => ({
+        hookName, exitCode: 0, executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' },
+      })) }],
+    })
     const hooks = f.events.filter(
       (event): event is Extract<LaunchEvent, { phase: 'spawn-observed' }> =>
         event.phase === 'spawn-observed' &&
@@ -940,6 +1060,7 @@ describe('B19 actual programmatic run host wiring', () => {
       cause: {
         code: 'run_deadline_exhausted',
         message: 'Run timed out after 500ms',
+        origin: 'deadline',
       },
     })
     expect(result.sessionState!.mainAgentState.workspaceState?.revision).toBe(1)

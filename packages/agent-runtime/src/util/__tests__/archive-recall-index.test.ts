@@ -6,7 +6,9 @@ import {
   archiveEvictedToolResults,
   archivePreCompaction,
   recallFromArchive,
+  recallFromArchiveByToolCallId,
 } from '../context-archive'
+import { conversationArchiveKey } from '@codebuff/common/util/context-archive-message'
 import {
   buildArchiveRecallRows,
   recallEmptyResultMessage,
@@ -14,7 +16,7 @@ import {
 } from '../archive-recall-index'
 import { evictStaleToolResults } from '../tool-result-eviction'
 
-import type { ContextArchiveSnapshot } from '@codebuff/common/types/context-archive'
+import type { ContextArchiveBody, ContextArchiveSnapshot } from '@codebuff/common/types/context-archive'
 import type { Message, ToolMessage } from '@codebuff/common/types/messages/codebuff-message'
 
 /** Archive a transcript through the real entry point; returns the state. */
@@ -265,7 +267,9 @@ describe('recallFromArchiveIndexed (D27)', () => {
       keepRecentSteps: 0,
       messages: [toolResult('huge', { output: 'x'.repeat(17_000_000) })],
     }
-    const result = await recallFromArchiveIndexed([huge], 'fact')
+    const result = await recallFromArchiveIndexed([huge], 'fact', {
+      createDatabase: () => { throw new Error('oversized input reached SQLite') },
+    })
     expect(result.indexState).toBe('fallback')
     expect(result.indexError).toContain('exceeds')
     expect(result.indexError!.length).toBeLessThanOrEqual(300)
@@ -380,6 +384,45 @@ describe('recallFromArchiveIndexed ordering contract', () => {
 })
 
 describe('recallFromArchiveIndexed RecallContextResult shape compatibility', () => {
+  it('retains message source, step and a non-authoritative reference in both scanner and FTS', async () => {
+    const source: {
+      runId: string
+      compactionArchive?: ContextArchiveSnapshot[]
+      contextArchiveBodies?: Record<string, ContextArchiveBody>
+    } = { runId: 'retained/source' }
+    const original = 'A🙂€B archive provenance ' + '🦉'.repeat(2200) + ' ORIGINAL-TAIL'
+    archivePreCompaction(source, [
+      { role: 'assistant', content: [{ type: 'text', text: original }] },
+    ], 'semantic_compaction', 0)
+    const [snapshot] = source.compactionArchive!
+    const [stored] = snapshot.provenance!
+    expect(stored.kind).toBe('excerpt')
+    const hydrated = [{ ...snapshot, runId: 'materializing-run', stepBase: 19 }]
+    const indexed = await recallFromArchiveIndexed(hydrated, 'archive provenance')
+    const fallback = await recallFromArchiveIndexed(hydrated, 'archive provenance', {
+      createDatabase: throwingCreateDatabase(),
+    })
+    expect(indexed.indexState).toBe('indexed')
+    expect(fallback.indexState).toBe('fallback')
+    expect(indexed.matches).toEqual(recallFromArchive(hydrated, 'archive provenance').matches)
+    expect(fallback.matches).toEqual(indexed.matches)
+    const [hit] = indexed.matches
+    expect(hit).toMatchObject({
+      runId: source.runId, step: stored.step, toolCallId: conversationArchiveKey(stored.message!),
+      body: stored.body, provenance: { message: stored.message, sourceRunId: source.runId, kind: 'excerpt' },
+    })
+    expect(hit.page).toBeUndefined()
+    expect(hit.snippet).not.toContain('ORIGINAL-TAIL')
+    const selector = { sourceRunId: hit.runId, expectedSha256: hit.body?.sha256, maxBytes: 5 }
+    const excerptOnly = recallFromArchiveByToolCallId(hydrated, hit.toolCallId, selector)
+    expect(excerptOnly).toMatchObject({ status: 'unavailable', matches: [] })
+    const withBodies = { ...selector, bodies: source.contextArchiveBodies }
+    const exact = recallFromArchiveByToolCallId(hydrated, hit.toolCallId, withBodies)
+    expect(exact.matches[0]).toMatchObject({ runId: source.runId, snippet: 'A🙂', page: { nextOffset: 5 } })
+    expect(recallFromArchiveByToolCallId(hydrated, hit.toolCallId, {
+      ...withBodies, sourceRunId: 'materializing-run',
+    })).toMatchObject({ status: 'missing', matches: [] })
+  })
   // Mirrors every assertion pattern from the `recallFromArchive` suite so the
   // indexed result is provably a drop-in for the existing contract.
   const archiveState = archive(buildTranscript(8))

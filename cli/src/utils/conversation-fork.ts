@@ -86,6 +86,7 @@ export function forkConversationBeforeMessage(
       sessionState: {
         ...session,
         promptCacheSessionId: undefined,
+        compactionPlan: undefined,
         mainAgentState: {
           ...agent,
           messageHistory: agent.messageHistory.slice(0, historyIndex),
@@ -97,6 +98,11 @@ export function forkConversationBeforeMessage(
           taskMemory: undefined,
           base2ActiveWork: undefined,
           compactionArchive: [],
+          contextArchiveBodies: undefined,
+          contextArchiveRetention: undefined,
+          retainedTranscriptRuns: undefined,
+          retainedTranscriptCursor: undefined,
+          activeContextWork: undefined,
           contextConsolidations: [],
           contextArchiveHydration: 'in-memory-only' as const,
           memoryV2: undefined,

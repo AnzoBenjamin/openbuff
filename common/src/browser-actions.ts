@@ -198,8 +198,37 @@ export const ImageContentSchema = z.object({
 })
 export type ImageContent = z.infer<typeof ImageContentSchema>
 
+const BrowserWindowSchema = z.object({
+  id: z.string(),
+  count: z.number().int().nonnegative(),
+  dropped: z.number().int().nonnegative(),
+})
+
 export const BrowserResponseSchema = z.object({
   success: z.boolean(),
+  failure: z.enum([
+    'policy_denied', 'origin_denied', 'host_unavailable', 'chrome_missing',
+    'sandbox_unavailable', 'startup_failed', 'action_failed', 'cancelled',
+    'timed_out', 'evidence_partial', 'cleanup_unconfirmed',
+  ]).optional(),
+  sandbox: z.object({
+    status: z.enum(['verified', 'degraded', 'unavailable']),
+    basis: z.enum(['chromium-linux-report', 'explicit-host-opt-in', 'not-verified']),
+  }).optional(),
+  observation: z.object({
+    stepId: z.string(),
+    sessionId: z.string(),
+    targetId: z.string(),
+    status: z.enum(['complete', 'partial']),
+    console: BrowserWindowSchema,
+    network: BrowserWindowSchema.extend({ pending: z.number().int().nonnegative() }),
+    captureId: z.string().optional(),
+  }).optional(),
+  cleanup: z.object({
+    id: z.string(),
+    sessionId: z.string().optional(),
+    status: z.enum(['confirmed', 'unconfirmed', 'no_session']),
+  }).optional(),
   error: z.string().optional(),
   action: z.string().optional(),
   url: z.string().optional(),

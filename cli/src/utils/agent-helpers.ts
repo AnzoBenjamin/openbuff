@@ -48,12 +48,15 @@ export function getAgentStatusInfo(
         color: theme.error,
         text: '⊘ cancelled',
       }
+    case 'queued':
+    case 'stopping':
+      return { indicator: '○', label: status, color: theme.muted, text: `○ ${status}` }
     default:
       return {
         indicator: '○',
-        label: 'waiting',
+        label: 'outcome unknown',
         color: theme.muted,
-        text: '○ waiting',
+        text: '○ outcome unknown',
       }
   }
 }

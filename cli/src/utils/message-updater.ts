@@ -6,6 +6,8 @@ export type SetMessagesFn = (
 ) => void
 
 export type MessageUpdater = {
+  /** Apply an ordered, read-side observation to the current turn's transcript. */
+  updateTranscript: (update: (messages: ChatMessage[]) => ChatMessage[]) => void
   updateAiMessage: (updater: (msg: ChatMessage) => ChatMessage) => void
   updateAiMessageBlocks: (
     blockUpdater: (blocks: ContentBlock[]) => ContentBlock[],
@@ -27,6 +29,15 @@ export type BatchedMessageUpdater = MessageUpdater & {
 
 /** Default interval for batched updates in milliseconds */
 export const DEFAULT_FLUSH_INTERVAL_MS = 100
+
+const updateOwnedTranscript = (
+  messages: ChatMessage[],
+  aiMessageId: string,
+  update: (messages: ChatMessage[]) => ChatMessage[],
+): ChatMessage[] =>
+  messages.some((message) => message.id === aiMessageId && message.variant === 'ai')
+    ? update(messages)
+    : messages
 
 export const createMessageUpdater = (
   aiMessageId: string,
@@ -111,6 +122,7 @@ export const createMessageUpdater = (
   }
 
   return {
+    updateTranscript: (update) => setMessages((messages) => updateOwnedTranscript(messages, aiMessageId, update)),
     updateAiMessage,
     updateAiMessageBlocks,
     markComplete,
@@ -126,8 +138,12 @@ export const createBatchedMessageUpdater = (
   setMessages: SetMessagesFn,
   flushIntervalMs: number = DEFAULT_FLUSH_INTERVAL_MS,
 ): BatchedMessageUpdater => {
-  // Queue of message updater functions to be applied on next flush
-  const pendingUpdaters: Array<(msg: ChatMessage) => ChatMessage> = []
+  // Keep transcript observations ordered with card creation in this same batch.
+  // Group ordinary updates so text streams still scan the message list only once.
+  const pendingUpdaters: Array<
+    | { kind: 'message'; updates: Array<(msg: ChatMessage) => ChatMessage> }
+    | { kind: 'transcript'; update: (messages: ChatMessage[]) => ChatMessage[] }
+  > = []
   let intervalId: ReturnType<typeof setInterval> | null = null
   let isDisposed = false
 
@@ -137,15 +153,12 @@ export const createBatchedMessageUpdater = (
     // Capture and clear the queue atomically
     const updaters = pendingUpdaters.splice(0, pendingUpdaters.length)
 
-    // Compose all pending updaters into a single transform
-    const composedUpdater = (msg: ChatMessage): ChatMessage => {
-      return updaters.reduce((m, fn) => fn(m), msg)
-    }
-
-    // Apply composed update to the target message
-    setMessages((prev) =>
-      prev.map((msg) => (msg.id === aiMessageId ? composedUpdater(msg) : msg)),
-    )
+    setMessages((prev) => updaters.reduce((messages, entry) =>
+      entry.kind === 'transcript'
+        ? updateOwnedTranscript(messages, aiMessageId, entry.update)
+        : messages.map((msg) => msg.id === aiMessageId
+          ? entry.updates.reduce((message, apply) => apply(message), msg)
+          : msg), prev))
   }
 
   const dispose = () => {
@@ -170,7 +183,14 @@ export const createBatchedMessageUpdater = (
       )
       return
     }
-    pendingUpdaters.push(updater)
+    const last = pendingUpdaters.at(-1)
+    if (last?.kind === 'message') last.updates.push(updater)
+    else pendingUpdaters.push({ kind: 'message', updates: [updater] })
+  }
+
+  const updateTranscript: MessageUpdater['updateTranscript'] = (update) => {
+    if (isDisposed) setMessages((messages) => updateOwnedTranscript(messages, aiMessageId, update))
+    else pendingUpdaters.push({ kind: 'transcript', update })
   }
 
   const updateAiMessageBlocks = (
@@ -275,6 +295,7 @@ export const createBatchedMessageUpdater = (
   }
 
   return {
+    updateTranscript,
     updateAiMessage,
     updateAiMessageBlocks,
     markComplete,

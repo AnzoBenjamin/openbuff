@@ -645,6 +645,7 @@ describe('Spawn Agents Message History', () => {
         evidence: [],
       },
     })
+    sessionState.mainAgentState.messageHistory = [userMessage('rewritten parent evidence '.repeat(100))]
     sessionState.mainAgentState.compactionArchive = [
       {
         archivedAt: 1,
@@ -657,11 +658,12 @@ describe('Spawn Agents Message History', () => {
     mockLoopAgentSteps.mockImplementationOnce(async (options: any) => {
       capturedLoopOptions = options
       capturedSubAgentState = options.agentState
+      options.compactionEditor.propose([userMessage('compacted transcript')], compactedMemory)
       return {
         agentState: {
           ...options.agentState,
-          messageHistory: [userMessage('compacted transcript')],
-          taskMemory: compactedMemory,
+          runOutcome: { termination: 'completed' },
+          messageHistory: [userMessage('child-only scaffolding')],
         },
         output: { type: 'lastMessage', value: [] },
       }
@@ -678,12 +680,16 @@ describe('Spawn Agents Message History', () => {
       agentState: sessionState.mainAgentState,
       agentTemplate: parentAgent,
       localAgentTemplates: { 'context-pruner': prunerAgent },
+      takeParentCompactionPermit: () => ({ budget: { triggerBudgetTokens: 120, targetBudgetTokens: 60 } }),
       toolCall,
     })
 
-    expect(capturedLoopOptions.spawnParams?.archivePointers).toEqual([
+    expect(capturedLoopOptions.spawnParams).toBeUndefined()
+    expect(capturedLoopOptions.compactionEditor.archivePointers).toEqual([
+      '[action=semantic_compaction steps=0-0 msgs=1] 1 archived messages',
       '[action=semantic_compaction steps=0-0 msgs=1] 1 archived messages',
     ])
+    expect(JSON.stringify(sessionState.mainAgentState.compactionArchive)).toContain('rewritten parent evidence')
     expect(sessionState.mainAgentState.messageHistory).toEqual([
       expect.objectContaining({
         role: 'user',

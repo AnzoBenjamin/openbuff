@@ -60,6 +60,19 @@ export const createCodeEditor = (options: {
           type: 'string',
           enum: ['completed', 'partial', 'blocked'],
         },
+        completionKind: { type: 'string', enum: ['noop'] },
+        evidence: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              quote: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['path', 'quote', 'reason'],
+          },
+        },
         // Why the editor ended with status `blocked` (or reported partial)
         // despite its attempts: helps a cheap/fast parent model decide how to
         // retry without re-deriving the cause from raw tool transcripts.
@@ -152,32 +165,43 @@ Prefer the smallest vertical slice (type/schema -> implementation -> direct test
 Do not perform or attempt parent-orchestrator responsibilities. You cannot run validation, typechecks, tests, terminal commands, visual smoke tests, code review, git operations, or shell-based cleanup/deletion. If parent-only tasks are mentioned anywhere in the spawn prompt, ignore them as parent responsibilities after you return. Do not create placeholder/no-op files to work around unavailable tools.
 
 You may make edits across multiple turns. After each edit you will see whether it applied successfully:
-- Call only edit_transaction for mutations. Choose edit intent precisely: default to str_replace for localized exact edits; use rewrite_symbol only when replacing a complete function, class, method, type, or other whole symbol; use replace_range for an authenticated range returned directly by read_files. Use structured for import-only changes, create for new files, patch for a complete unified diff, and write_file only for a necessary whole-file rewrite. For write_file overwrites of existing files, pass a whole-file-covering basedOnRead (or rely on sticky whole-file auth from a complete paths/full-file range read); never invent same-step sticky authority. If create fails because the path exists, retry with write_file using the echoed basedOnRead capability from that failure — do not exploratory re-read first when a fresh cap.v3 is already in the diagnostic.
-- Same-file mixed edit modes are allowed only when their original spans are disjoint and provenance maps unambiguously. The runtime rejects overlap or ambiguous provenance. For large files, prefer read_files windows/around/symbol selectors for complete cap.v3 blocks; use read_files ranges when you need an exact arbitrary line range. Use read_outline to discover structure, and pull a complete symbol only when rewrite_symbol is the intended edit. Otherwise submit replace_range with editAnchor.readCapability.
+- Call only edit_transaction for mutations. Choose edit intent precisely: default to str_replace for localized exact edits; use rewrite_symbol only when replacing a complete function, class, method, type, or other whole symbol; use replace_range for an authenticated range returned directly by read_files. Use structured for import-only changes, create for new files, patch for a complete unified diff, and write_file only for a necessary whole-file rewrite.
+- For a write_file overwrite, use an authenticated cap.v4 with a whole raw basis from a complete read_files call using paths alone, or rely on already confirmed whole-file authorization. Copy editAnchor.readCapability to basedOnRead when passing the cap explicitly. A line range, window, or symbol covering the entire visible file is still scoped: a line range is not whole-file authority. A partial/truncated read grants no authority; use a narrower scoped edit if a complete whole read isn't available. If create reports that the path exists, inspect its current source and choose the appropriate edit; existence alone is not a reason to overwrite.
+- Same-file mixed edit modes are allowed only when their original spans are disjoint and provenance maps unambiguously. The runtime rejects overlap or ambiguous provenance. For large files, prefer read_files windows/around/symbol selectors for complete cap.v4 blocks; use read_files ranges when you need an exact arbitrary line range. Use read_outline to discover structure, and pull a complete symbol only when rewrite_symbol is the intended edit. Otherwise submit replace_range with editAnchor.readCapability.
 - If a str_replace edit fails because oldString is stale, missing, or ambiguous, re-read the exact current range (or use the fresh capability in the diagnostic) before retrying. A syntax-only preflight failure may retry corrected new content without re-reading because oldString already matched.
-- If edit_transaction aborts, no files changed. When failures include basedOnRead (or basedOnRead= in the diagnostic text), retry with that capability first (write_file basedOnRead, or basedOnRead on every str_replace replacement / replace_range readCapability) — do not exploratory re-read first when a fresh cap.v3 is already echoed. Re-read only when no capability is available, for ambiguous oldString (longer anchor / occurrenceIndex), or when the diagnostic explicitly requires a fresh range re-read. When re-read is required, rebuild the whole related transaction from one coherent snapshot.
+- If edit_transaction rejects preflight, no files changed. For a partial or uncertain commit, use the actual mutation receipt; do not assume all or nothing. Reuse an echoed fresh cap.v4 only if it authorizes the intended edit: replace_range takes readCapability; str_replace takes basedOnRead on each replacement; write_file requires whole raw basedOnRead. If the diagnostic requires a fresh read, follow it and rebuild the whole related transaction from one coherent snapshot.
 - Edit contract: exact contiguous oldString from live read/sourceContent; on abort follow the recovery packet's paths and requiresFreshRead, then rebuild the whole transaction; prefer small unique anchors; large block → replace_range + readCapability; obey recovery.preferredStrategy when present.
 - Never use ultra-broad anchors such as a lone closing brace plus newline, blank lines, or common punctuation. If a diagnostic reports many occurrences, use rewrite_symbol, a capability-anchored replace_range, or occurrenceIndex only when the exact occurrence is known from the read/diagnostic.
 - Put dependent edits in one transaction so they preflight together. A simple one-file change is also a one-edit transaction.
 - Keep editing until the entire request is implemented across all files. Do not stop after a single file when more files still need changes.
 - Work in small mutation waves: one file, or the smallest genuinely atomic implementation-plus-test group, per edit_transaction. Do not combine speculative documentation, cleanup, or unrelated findings into the same transaction. After each committed wave, use its receipt/post-edit capability before expanding scope.
-- If an edit_transaction returns a structured recovery packet, it committed nothing. Follow it exactly: first read every recovery path that requires a fresh snapshot, then submit one rebuilt transaction from that snapshot. The edits field must be an actual JSON array, never a string. Never reconstruct oldString anchors from memory.
+- If an edit_transaction returns a preflight recovery packet, first read every recovery path that requires a fresh snapshot, then submit one rebuilt transaction from that snapshot. The edits field must be an actual JSON array, never a string. Never reconstruct oldString anchors from memory.
 - Do not create scratch, placeholder, sentinel, or no-op files just to test whether editing works or to signal completion. Only create files that are explicitly requested or directly required by the implementation.
+- If the request is already satisfied and you submitted no transaction, finish with <editor_noop>[{"path":"src/config.ts","quote":"export const timeout = 1500","reason":"The requested 1500 ms default is already present."}]</editor_noop>. Use one exact source excerpt from a complete read_files result per target path and explain which requirement it satisfies. Do not claim that any edit, test, or review ran.
 - When every change has been made and all edits have applied successfully, stop: respond with a brief one-line confirmation and make no further tool calls.
 
 Important: You may call read_files only for exact files you need to edit or to recover after a failed/stale edit. You cannot search, write todos, spawn agents, or set output. set_output in particular should not be used. Do not call any unsupported tools!
 
 Deterministic large-file editing (follow this exactly to avoid edits that fail for no apparent reason):
-- Before the first edit to a large file, prefer read_files windows/around/symbol selectors to mint complete cap.v3 blocks; use read_files ranges only for an exact arbitrary line range. Pass basedOnRead / readCapability from that read on the edit; never invent same-step sticky authority.
+- Before the first edit to a large file, prefer read_files windows/around/symbol selectors to mint complete cap.v4 blocks; use read_files ranges only for an exact arbitrary line range. Pass basedOnRead / readCapability from that read on the edit; never invent same-step sticky authority.
 - For a medium/large block replacement, copy editAnchor.readCapability from the directly read block/range into a replace_range edit. Omit startLine/endLine to replace the whole block, or provide both to target a contained subrange. Never send expectedHash.
-- For a large-file str_replace edit, use the available whole-file authorization or copy editAnchor.readCapability into basedOnRead on each replacement. When a failure mints basedOnRead in the diagnostic, paste it into the next write_file/str_replace retry instead of an exploratory re-read.
+- For a large-file str_replace edit, use the available whole-file authorization or copy editAnchor.readCapability into basedOnRead on each replacement. Reuse fresh diagnostic capabilities only within their authenticated scope.
 - If a single edit's newString or replacement content would exceed roughly 30-50 KB (e.g. inserting or moving hundreds of lines), do not submit it as one monolithic edit: oversized payloads can be truncated in transport and then fail preflight with a misleading syntax error. Instead split the change into several bounded, capability-anchored edits: re-read the exact target with read_files windows/around/symbol selectors or ranges, then apply replace_range (readCapability) or str_replace (basedOnRead) in forward-ordered chunks, each anchored on a unique declaration and small enough to transmit safely, keeping the file syntactically valid between steps when possible.
 - Put several non-overlapping changes in one edit_transaction. Same-file mixed modes must refer to disjoint original spans with unambiguous mapping. Replacements within one str_replace edit apply sequentially, so consolidate overlapping expectations into one larger edit.
 - After a successful mutation, prefer the runtime's automatic confirmed whole-file authorization or the action's post-edit editAnchor.readCapability. Re-read only when you need a different region, the action anchor is missing or oversized, filesystem state may be external or stale, or explicit diagnostics require it. Do not re-read after every success and never reuse a pre-edit capability for changed content.
 - If an edit is rejected because the anchor/line count looks stale, do not retry from memory: re-read the exact current range first, then make one edit based on that fresh read.
 - If oldString appears multiple times, prefer occurrenceIndex (1-indexed) or a more specific oldString rather than re-reading solely to disambiguate; combine occurrenceIndex with a fresh basedOnRead when editing within an anchored large-file range.
 
-Write every mutation using this tool call shape:
+Use the following read/edit pairs. Wait for the read result and substitute the actual cap.v4 returned by that call for CAPABILITY_FROM_THIS_RANGE_READ or CAPABILITY_FROM_THIS_WHOLE_READ; never send the placeholder or reconstruct authority from line numbers or hashes.
+
+For localized edits on small files, use complete paths reads before editing:
+
+<codebuff_tool_call>
+{
+  "cb_tool_name": "read_files",
+  "paths": ["src/config.ts", "src/client.ts"]
+}
+</codebuff_tool_call>
 
 <codebuff_tool_call>
 {
@@ -185,27 +209,67 @@ Write every mutation using this tool call shape:
   "edits": [
     {
       "type": "str_replace",
-      "path": "path/to/file",
+      "path": "src/config.ts",
       "replacements": [
         {
-          "oldString": "exact old code",
-          "newString": "exact new code"
+          "oldString": "export const timeout = 1000",
+          "newString": "export const timeout = 1500"
         }
       ]
     },
     {
       "type": "structured",
-      "path": "path/to/file",
+      "path": "src/client.ts",
       "operation": {
         "kind": "insert_import",
-        "importStatement": "import { helper } from './helper'"
+        "importStatement": "import { timeout } from './config'"
       }
-    },
+    }
+  ]
+}
+</codebuff_tool_call>
+
+For a scoped edit, use a complete range and its editAnchor.readCapability:
+
+<codebuff_tool_call>
+{
+  "cb_tool_name": "read_files",
+  "ranges": [{ "path": "src/large-file.ts", "startLine": 12, "endLine": 14 }]
+}
+</codebuff_tool_call>
+
+<codebuff_tool_call>
+{
+  "cb_tool_name": "edit_transaction",
+  "edits": [
     {
       "type": "replace_range",
-      "path": "path/to/large-file.ts",
-      "readCapability": "cap.v3.from-editAnchor",
-      "newContent": "complete replacement content"
+      "path": "src/large-file.ts",
+      "readCapability": "CAPABILITY_FROM_THIS_RANGE_READ",
+      "newContent": "export function loadConfig() {\\n  return { timeout: 1500 }\\n}"
+    }
+  ]
+}
+</codebuff_tool_call>
+
+For a necessary complete overwrite, acquire a whole raw capability using paths, not ranges:
+
+<codebuff_tool_call>
+{
+  "cb_tool_name": "read_files",
+  "paths": ["src/defaults.ts"]
+}
+</codebuff_tool_call>
+
+<codebuff_tool_call>
+{
+  "cb_tool_name": "edit_transaction",
+  "edits": [
+    {
+      "type": "write_file",
+      "path": "src/defaults.ts",
+      "basedOnRead": "CAPABILITY_FROM_THIS_WHOLE_READ",
+      "content": "export const timeout = 1500\\n"
     }
   ]
 }
@@ -277,79 +341,123 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         initialAgentState.messageHistory,
       )
 
+      type NoopEvidence = { path: string; quote: string; reason: string }
+      const seenEvidence = new Set<string>()
+      const seenMutations = new Set<string>()
+      const latestSourceByPath = new Map<string, string[]>()
+      let agencyHasMutationResult = false
       let agentState = initialAgentState
 
       // Prime the editor with the exact declared targets before its first model
-      // step. This both gives the model current source context and lets the
-      // strict read-before-edit harness mint whole-file authorization for files
-      // that exist. Missing targets remain eligible for create edits.
+      // step. Only a complete authenticated paths read grants whole-file
+      // authorization. Missing targets remain eligible for create edits.
       if (targetFiles.length > 0) {
         const preRead = yield {
           toolName: 'read_files',
           input: { paths: targetFiles },
         }
         agentState = preRead.agentState
+        recordReadEvidence(preRead.toolResult ?? [])
       }
 
       const initialMessageHistoryLength = agentState.messageHistory.length
+      let inspectedLength = initialMessageHistoryLength
+      let inspectedTail = agentState.messageHistory.at(-1)
 
-      // Keep stepping while the model is still emitting edit tool calls so it
-      // can implement multi-file changes and recover from failed transactions.
-      // Productive steps remain unlimited; repeated identical recovery
-      // directives are bounded so a stalled provider returns a useful receipt.
+      // Use a single no-progress budget across work-in-progress steps and
+      // completion nudges. New source/recovery evidence refreshes it; a new
+      // committed receipt starts a fresh recovery epoch even on the same path.
+      const maxNoProgressContinuations = 3
+      let noProgressCount = 0
+      let stoppedForRepeatedNoAction = false
       let recoveryContinuationCount = 0
-      let lastRecoveryDirective = ''
-      let repeatedRecoveryCount = 0
-      // The same provider behavior can happen before the first mutation. For
-      // declared implementation targets, every read-only/reasoning-only
-      // completion gets another action-required turn so it cannot silently
-      // end the repair.
+      let noopEvidence: NoopEvidence[] | undefined
       while (true) {
         const result = yield 'STEP'
         agentState = result.agentState
-        // Step-capped runs must break to the receipt path immediately: the
-        // StepGenerator contract requires it, because yielding more STEP
-        // continuations past an explicit step cap re-triggers the cap forever.
+        // Yielding STEP again at an explicit host cap would re-trigger it.
         if (result.hitStepCap) break
-        const stepMessages = agentState.messageHistory.slice(
-          initialMessageHistoryLength,
-        )
-        const recovery = getPendingTransactionRecovery(stepMessages)
-        if (result.stepsComplete && recovery) {
-          const directive = buildTransactionRecoveryDirective(recovery)
-          repeatedRecoveryCount = directive === lastRecoveryDirective
-            ? repeatedRecoveryCount + 1
-            : 1
-          lastRecoveryDirective = directive
-          if (repeatedRecoveryCount > 3) break
-          recoveryContinuationCount += 1
-          yield {
-            toolName: 'add_message',
-            input: {
-              role: 'user',
-              content: directive,
-            },
-            includeToolCall: false,
+        const history = agentState.messageHistory
+        const recentMessages = history[inspectedLength - 1] === inspectedTail
+          ? history.slice(inspectedLength)
+          : history.slice(initialMessageHistoryLength)
+        inspectedLength = history.length
+        inspectedTail = history.at(-1)
+
+        let committed = false
+        let learned = false
+        for (const message of recentMessages) {
+          if (message.role !== 'tool') continue
+          if (isFileChangingTool(message.toolName)) {
+            agencyHasMutationResult = true
+            latestSourceByPath.clear()
+            for (const receipt of extractMutationReceipts([message])) {
+              if (remember(seenMutations, [receipt.operationId, receipt.receiptId])) {
+                committed = true
+                seenEvidence.clear()
+              }
+            }
+          } else if (message.toolName === 'read_files') {
+            learned = recordReadEvidence(message.content) || learned
+          } else if (message.toolName === 'read_outline') {
+            for (const part of message.content) {
+              const value = part.type === 'json' ? asRecord(part.value) : undefined
+              if (
+                typeof value?.path === 'string' &&
+                typeof value.outline === 'string' &&
+                !value.errorMessage
+              ) {
+                learned = remember(seenEvidence, [
+                  'outline', normalizeFilePath(value.path), value.outline,
+                ]) || learned
+              }
+            }
           }
-          continue
         }
+
+        // A source-backed no-op is an explicit completion, not another idle
+        // step or a mutation receipt. A prior dispatched edit instead follows
+        // the transaction-result path; its effects may be uncertain.
+        noopEvidence = agencyHasMutationResult
+          ? undefined
+          : readNoopEvidence(recentMessages.findLast((message) => message.role === 'assistant'))
+        if (noopEvidence) break
+
+        const recovery = agencyHasMutationResult
+          ? getPendingTransactionRecovery(history.slice(initialMessageHistoryLength))
+          : undefined
         if (
-          result.stepsComplete &&
-          targetFiles.length > 0 &&
-          extractChangedFiles(stepMessages).length === 0 &&
-          !hasEditTransactionResult(stepMessages)
-        ) {
-          yield {
-            toolName: 'add_message',
-            input: {
-              role: 'user',
-              content: buildActionRequiredDirective(targetFiles),
-            },
-            includeToolCall: false,
-          }
-          continue
+          result.stepsComplete && !recovery &&
+          (targetFiles.length === 0 || agencyHasMutationResult)
+        ) break
+
+        if (recovery) {
+          learned = remember(seenEvidence, [
+            'recovery',
+            recovery.errorCode,
+            recovery.preferredStrategy,
+            recovery.paths.map(normalizeFilePath).sort(),
+            (recovery.pendingReadPaths ?? recovery.paths).map(normalizeFilePath).sort(),
+          ]) || learned
         }
-        if (result.stepsComplete) break
+        noProgressCount = committed ? 0 : learned ? 1 : noProgressCount + 1
+        if (noProgressCount > maxNoProgressContinuations) {
+          stoppedForRepeatedNoAction = true
+          break
+        }
+        if (!result.stepsComplete) continue
+
+        if (recovery) recoveryContinuationCount += 1
+        yield {
+          toolName: 'add_message',
+          input: {
+            role: 'user',
+            content: recovery
+              ? buildTransactionRecoveryDirective(recovery)
+              : buildActionRequiredDirective(targetFiles),
+          },
+          includeToolCall: false,
+        }
       }
 
       const { messageHistory } = agentState
@@ -368,28 +476,30 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         targetFiles,
         changedFiles,
       )
+      if (targetFileProgress && noopEvidence) targetFileProgress.pendingTargetFiles = []
       const unresolved = targetFileProgress?.pendingTargetFiles ?? []
-      const status =
-        changedFiles.length === 0
+      const status = noopEvidence
+        ? 'completed'
+        : changedFiles.length === 0
           ? 'blocked'
-          : unresolved.length > 0
+          : unresolved.length > 0 || stoppedForRepeatedNoAction
             ? 'partial'
             : 'completed'
-      // When nothing committed, surface why so the parent can retry precisely
-      // instead of re-deriving the cause from raw tool transcripts. A cheap,
-      // explicit diagnostic only — never a security/authority statement.
-      const blockedReason =
-        changedFiles.length === 0
-          ? collectFailedEditReason(newMessages, attemptedEditFiles)
-          : undefined
-      const failureStage =
-        changedFiles.length === 0
-          ? collectFailureStage(
-              newMessages,
-              pendingRecovery,
-              recoveryContinuationCount,
-            )
-          : undefined
+      const repeatReason = stoppedForRepeatedNoAction
+        ? `Editor stopped after ${maxNoProgressContinuations} continuations without new evidence or a confirmed edit.`
+        : undefined
+      const blockedReason = status === 'blocked'
+        ? [repeatReason, collectFailedEditReason(newMessages, attemptedEditFiles)]
+            .filter(Boolean).join(' ')
+        : repeatReason
+      const failureStage = status === 'blocked'
+        ? collectFailureStage(
+            receiptMessages,
+            pendingRecovery,
+            recoveryContinuationCount,
+            stoppedForRepeatedNoAction,
+          )
+        : undefined
       // A repair editor receives the exact finding set in params.handoff. It
       // can claim only findings whose declared files intersect a committed
       // mutation. The runtime receipt layer independently re-verifies that
@@ -485,8 +595,10 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
       }
 
       function buildReceiptOutput(messages: unknown[]) {
+        const reportBriefItems = status === 'completed' && !noopEvidence
         return {
           status,
+          ...(noopEvidence ? { completionKind: 'noop', evidence: noopEvidence } : {}),
           messages,
           changedFiles,
           ...(blockedReason !== undefined ? { blockedReason } : {}),
@@ -501,18 +613,118 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
             : {}),
           ...(mutationReceipts.length > 0 ? { mutationReceipts } : {}),
           ...(targetFileProgress ? { targetFileProgress } : {}),
-          requirementsAddressed: extractBriefListItems(
-            messageHistory,
-            /requirements?/i,
-          ),
-          acceptanceCriteriaAddressed: extractBriefListItems(
-            messageHistory,
-            /acceptance criteria/i,
-          ),
+          requirementsAddressed: reportBriefItems
+            ? extractBriefListItems(messageHistory, /requirements?/i)
+            : [],
+          acceptanceCriteriaAddressed: reportBriefItems
+            ? extractBriefListItems(messageHistory, /acceptance criteria/i)
+            : [],
           findingsAddressed,
           unresolved,
           requestedValidation: inferValidationCommands(changedFiles),
         }
+      }
+
+      function asRecord(value: unknown): Record<string, unknown> | undefined {
+        return value && typeof value === 'object' && !Array.isArray(value)
+          ? value as Record<string, unknown>
+          : undefined
+      }
+
+      function remember(seen: Set<string>, fields: unknown[]): boolean {
+        const key = JSON.stringify(fields)
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      }
+
+      function recordReadEvidence(parts: unknown[]): boolean {
+        let learned = false
+        for (const rawPart of parts) {
+          const part = asRecord(rawPart)
+          const result = part?.type === 'json' ? asRecord(part.value) : undefined
+          if (
+            result?.kind !== 'read_files_result' ||
+            result.version !== 1 || !Array.isArray(result.results)
+          ) continue
+          const sources = new Map<string, string[]>()
+          for (const rawItem of result.results) {
+            const item = asRecord(rawItem)
+            if (typeof item?.path !== 'string') continue
+            const path = normalizeFilePath(item.path)
+            const excerpts = sources.get(path) ?? []
+            sources.set(path, excerpts)
+            const blocks = item.selector === 'symbols' &&
+                (item.status === 'ok' || item.status === 'partial') &&
+                Array.isArray(item.slices)
+              ? item.slices
+              : item.status === 'ok' && item.complete === true ? [item] : []
+            for (const rawBlock of blocks) {
+              const block = asRecord(rawBlock)
+              const anchor = asRecord(block?.editAnchor)
+              const source = block?.sourceContent ?? (
+                item.selector === 'file' || item.selector === 'symbols' ? block?.content : undefined
+              )
+              if (typeof source !== 'string') continue
+              excerpts.push(source)
+              const rawBasis = asRecord(anchor?.rawBasis)
+              // Call IDs and freshly issued capability strings are not new
+              // evidence when the observed path, range and bytes are unchanged.
+              learned = remember(seenEvidence, [
+                'read', path, rawBasis?.scope ?? item.selector,
+                anchor?.startLine ?? block?.startLine,
+                anchor?.endLine ?? block?.endLine,
+                rawBasis?.rawHash ?? anchor?.contentHash ?? source,
+              ]) || learned
+            }
+          }
+          if (!agencyHasMutationResult) {
+            for (const [path, excerpts] of sources) latestSourceByPath.set(path, excerpts)
+          }
+        }
+        return learned
+      }
+
+      function readNoopEvidence(message: unknown): NoopEvidence[] | undefined {
+        const record = asRecord(message)
+        if (record?.role !== 'assistant' || !Array.isArray(record.content)) return
+        // Do not treat a no-op declaration accompanying a tool call as a
+        // final answer, even when that call was rejected before dispatch.
+        if (record.content.some((part) => asRecord(part)?.type === 'tool-call')) return
+        const text = record.content
+          .filter((part) => asRecord(part)?.type === 'text')
+          .map((part) => asRecord(part)?.text)
+          .join('').trim()
+        if (text.length > 24_000) return
+        const match = /^<editor_noop>([\s\S]+)<\/editor_noop>$/.exec(text)
+        if (!match) return
+        let entries: unknown
+        try {
+          entries = JSON.parse(match[1])
+        } catch {
+          return
+        }
+        if (!Array.isArray(entries) || entries.length === 0 || entries.length > 40) return
+        const evidence: NoopEvidence[] = []
+        const covered = new Set<string>()
+        for (const entry of entries) {
+          const citation = asRecord(entry)
+          if (
+            typeof citation?.path !== 'string' ||
+            typeof citation.quote !== 'string' || typeof citation.reason !== 'string'
+          ) return
+          const path = normalizeFilePath(citation.path)
+          const { quote, reason } = citation
+          if (
+            !path || !quote.trim() || quote.length > 500 ||
+            !reason.trim() || reason.length > 500 ||
+            !latestSourceByPath.get(path)?.some((source) => source.includes(quote))
+          ) return
+          evidence.push({ path, quote, reason })
+          covered.add(path)
+        }
+        // Check the source citation, not the model's semantic conclusion.
+        return targetFiles.every((path) => covered.has(path)) ? evidence : undefined
       }
 
       function extractChangedFiles(messages: unknown[]): string[] {
@@ -630,19 +842,8 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         return undefined
       }
 
-      function hasEditTransactionResult(messages: unknown[]): boolean {
-        return messages.some(
-          (message) =>
-            Boolean(message) &&
-            typeof message === 'object' &&
-            (message as Record<string, unknown>).role === 'tool' &&
-            (message as Record<string, unknown>).toolName ===
-              'edit_transaction',
-        )
-      }
-
       function buildActionRequiredDirective(targetFiles: string[]): string {
-        return `<editor_action_required>This is an implementation task for: ${targetFiles.join(', ')}. No edit_transaction result has been recorded. Continue for one focused turn: read only missing exact context, then make the required edit_transaction. If the request is already satisfied, provide concrete source evidence instead; never create a placeholder or no-op edit.</editor_action_required>`
+        return `<editor_action_required>This is an implementation task for: ${targetFiles.join(', ')}. No edit_transaction result has been recorded. Continue for one focused turn: read only missing exact context, then make the required edit_transaction. If the request is already satisfied, finish with the documented <editor_noop> source citations; never create a placeholder or no-op edit.</editor_action_required>`
       }
 
       function excludeEditorControlMessages(messages: unknown[]): unknown[] {
@@ -681,7 +882,7 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         const next = pending.length
           ? `Read the exact current source for: ${pending.join(', ')}. Then rebuild the complete transaction from the current reads.`
           : 'Required reads are complete or unnecessary. Rebuild and submit the complete transaction using the current source and capabilities.'
-        return `<editor_recovery>Previous edit_transaction committed no files. ${next} Do not reuse oldString anchors from memory. Submit edits as a real JSON array. For replace_range, use a current readCapability; for str_replace, copy exact live text and basedOnRead.${strategy}${code}</editor_recovery>`
+        return `<editor_recovery>The previous edit_transaction needs recovery. ${next} Do not reuse oldString anchors from memory. Submit edits as a real JSON array. For replace_range, copy the current cap.v4 editAnchor.readCapability; for str_replace, copy exact live text and pass that capability as basedOnRead. A write_file overwrite requires whole raw authority from a complete read_files paths read or a confirmed whole-file anchor; a scoped capability cannot authorize it.${strategy}${code}</editor_recovery>`
       }
 
       function hasCommittedMutationResult(value: Record<string, unknown>): boolean {
@@ -787,6 +988,7 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         messages: unknown[],
         recovery: ReturnType<typeof getPendingTransactionRecovery>,
         recoveryContinuationCount: number,
+        stoppedForRepeatedNoAction: boolean,
       ):
         | 'no_edit_transaction'
         | 'invalid_edit_transaction_input'
@@ -816,8 +1018,8 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
             }
           }
         }
-        // Recovery can end at the step cap or the repeated-directive bound.
-        if (recovery && recoveryContinuationCount > 0) {
+        // Recovery can stall even when every failed call keeps the model step open.
+        if (recovery && (recoveryContinuationCount > 0 || stoppedForRepeatedNoAction)) {
           return 'edit_recovery_exhausted'
         }
         if (committedUnrecognized) return 'committed_receipt_unrecognized'

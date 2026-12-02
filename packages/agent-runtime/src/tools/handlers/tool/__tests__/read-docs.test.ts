@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
 
 import { handleReadDocs } from '../read-docs'
 
+import { readDocsParams } from '@codebuff/common/tools/params/tool/read-docs'
+
 import type { CodebuffToolCall } from '@codebuff/common/tools/list'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 
@@ -33,11 +35,12 @@ afterEach(() => {
 async function runReadDocs(
   fetchImpl: (url: URL, init?: RequestInit) => Promise<Response>,
   extra: { context7ApiKey?: string; apiKey?: string } = {},
+  qualifiers: { libraryId?: string; ref?: string } = {},
 ) {
   const toolCall: CodebuffToolCall<'read_docs'> = {
     toolName: 'read_docs',
     toolCallId: 'tc-1',
-    input: { libraryTitle: 'React', topic: 'hooks' } as never,
+    input: { libraryTitle: 'React', topic: 'hooks', ...qualifiers },
   }
   const { output } = await handleReadDocs({
     previousToolCallFinished: Promise.resolve(),
@@ -55,6 +58,66 @@ async function runReadDocs(
   } as Parameters<typeof handleReadDocs>[0])
   return output[0].value as Record<string, unknown>
 }
+
+describe('read_docs exact-version output (C06)', () => {
+  const id = '/facebook/react'
+  const ref = 'v17.0.2'
+  const pin = { libraryId: id, ref }
+  const result = {
+    id, title: 'React', description: '', branch: 'main',
+    lastUpdateDate: '2026-01-01', state: 'finalized', totalTokens: 100,
+    totalSnippets: 1, totalPages: 1,
+  }
+
+  test('preserves safe qualifiers in the public schema and exposes verified provenance', async () => {
+    expect(readDocsParams.inputSchema.parse({ libraryTitle: 'React', topic: 'hooks', ...pin })).toMatchObject(pin)
+    for (const malformed of [
+      { libraryId: '//foreign.example/react' }, { libraryId: '/facebook/%2e%2e' },
+      { ref: 'v17\u0000' }, { ref: 'release/17' }, { ref: '^17' },
+    ]) {
+      expect(readDocsParams.inputSchema.safeParse({ libraryTitle: 'React', topic: 'hooks', ...malformed }).success).toBe(false)
+    }
+    const value = await runReadDocs(async (url) => {
+      if (url.pathname === '/api/v1/search') {
+        return Response.json({ results: [{ ...result, versions: [ref] }] })
+      }
+      expect(url.pathname).toBe(`/api/v1/${id}/${ref}`)
+      expect(url.searchParams.get('topic')).toBe('hooks')
+      return new Response('exact old hooks docs')
+    }, { context7ApiKey: CONTEXT7_TEST_KEY, apiKey: PROVIDER_TEST_KEY }, pin)
+    expect(value).toMatchObject({
+      documentation: 'exact old hooks docs',
+      selection: { ...pin, resolvedId: `${id}/${ref}`, resolvedRef: ref },
+    })
+    expect(readDocsParams.outputSchema.safeParse([{ type: 'json', value }]).success).toBe(true)
+  })
+
+  test('reports wrong_version with a parent-only fallback, never the newer content', async () => {
+    const fetchMock = mock(async (url: URL) => {
+      expect(url.pathname).toBe('/api/v1/search')
+      return Response.json({ results: [result] })
+    })
+    const value = await runReadDocs(fetchMock, { context7ApiKey: CONTEXT7_TEST_KEY }, pin)
+    expect(readDocsParams.outputSchema.safeParse([{ type: 'json', value }]).success).toBe(true)
+    expect(value).toMatchObject({
+      status: 'wrong_version',
+      selection: { ...pin, candidates: [{ id, branch: 'main' }] },
+    })
+    expect(value.nextStep).toMatch(/parent.*official version-pinned URL.*researcher-web/)
+    expect(value).not.toHaveProperty('library')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  test('a missing Context7 key cannot reuse the inference credential or auto-fallback', async () => {
+    const fetchMock = mock(async () => new Response('unexpected'))
+    expect(await runReadDocs(fetchMock, { apiKey: PROVIDER_TEST_KEY }, pin)).toMatchObject({
+      status: 'auth_required',
+      selection: pin,
+      nextStep: expect.stringContaining('official version-pinned URL'),
+    })
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
 
 describe('read_docs typed failures (N04)', () => {
   test.each([

@@ -10,12 +10,12 @@ import { connectLocalWorktreeJobs } from './local-coordination-relay'
 
 const unavailable = { status: 'unavailable' } as const
 
-export function sharedWorktreeJobsClient(cwd: string, operator?: string) {
+export function sharedWorktreeJobsClient(cwd: string, operator?: string, existingOnly = false) {
   let active: WorktreeJobsViewer | undefined
   let opening: Promise<WorktreeJobsViewer> | undefined
   let closed = false
   const open = () => {
-    opening ??= connectLocalWorktreeJobs(cwd, operator).then(
+    opening ??= connectLocalWorktreeJobs(cwd, operator, existingOnly).then(
       async (port) => {
         if (closed) {
           await port.close()

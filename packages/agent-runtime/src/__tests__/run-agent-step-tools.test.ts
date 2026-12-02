@@ -10,6 +10,7 @@ import {
   removeScratchParentIfEmpty,
 } from '@codebuff/common/testing'
 import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
+import { agentHandoffSchema } from '@codebuff/common/types/agent-handoff'
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 import { promptSuccess } from '@codebuff/common/util/error'
 import { assistantMessage, userMessage } from '@codebuff/common/util/messages'
@@ -51,6 +52,7 @@ import {
   mockFileContext as sharedMockFileContext,
 } from './test-utils'
 import { asUserMessage } from '../util/messages'
+import { deriveWriterCeiling } from '../util/writer-scope'
 
 import type { AgentTemplate } from '../templates/types'
 import type { CodebuffToolCall } from '@codebuff/common/tools/list'
@@ -853,7 +855,7 @@ describe('runAgentStep - set_output tool', () => {
         autoRecovering: true,
       }),
     )
-    // The spawn_agents tool_call proceeds with only the helper agent.
+    // Requested slots are retained even when only the helper can start.
     const spawnCall = chunks.find(
       (chunk) =>
         chunk &&
@@ -865,8 +867,12 @@ describe('runAgentStep - set_output tool', () => {
     const spawnInput = spawnCall?.input as {
       agents: Array<{ agent_type: string }>
     }
-    expect(spawnInput.agents).toHaveLength(1)
-    expect(spawnInput.agents[0]?.agent_type).toBe('test-helper-agent')
+    expect(spawnInput.agents.map((agent) => agent.agent_type)).toEqual([
+      'git-committer', 'test-helper-agent',
+    ])
+    expect(chunks.filter((chunk: any) => chunk?.type === 'subagent_start')).toEqual([
+      expect.objectContaining({ spawnIndex: 1 }),
+    ])
   })
 
   it('filters only the overlapping git-committer from a green mixed spawn_agents batch', async () => {
@@ -952,8 +958,16 @@ describe('runAgentStep - set_output tool', () => {
         spawnCall?.input as {
           agents: Array<{ agent_type: string; prompt: string }>
         }
-      ).agents,
-    ).toEqual([{ agent_type: 'test-helper-agent', prompt: 'Do helper work' }])
+      ).agents.map((agent) => agent.agent_type),
+    ).toEqual(['git-committer', 'test-helper-agent'])
+    expect(chunks).toContainEqual(expect.objectContaining({
+      type: 'tool_result',
+      toolName: 'spawn_agents',
+      output: [{ type: 'json', value: [
+        expect.objectContaining({ spawnIndex: 0, value: expect.objectContaining({ errorCode: 'spawn_commit_scope_blocked' }) }),
+        expect.objectContaining({ spawnIndex: 1, agentType: 'test-helper-agent' }),
+      ] }],
+    }))
   })
 
   it('blocks git-committer for malformed dirty metadata while retaining helpers', async () => {
@@ -1038,8 +1052,11 @@ describe('runAgentStep - set_output tool', () => {
           spawnCall?.input as {
             agents: Array<{ agent_type: string; prompt: string }>
           }
-        ).agents,
-      ).toEqual([{ agent_type: 'test-helper-agent', prompt: 'Keep helping' }])
+        ).agents.map((agent) => agent.agent_type),
+      ).toEqual(['git-committer', 'test-helper-agent'])
+      expect(chunks.filter((chunk: any) => chunk?.type === 'subagent_start')).toEqual([
+        expect.objectContaining({ spawnIndex: 1 }),
+      ])
     }
   })
 
@@ -2060,59 +2077,89 @@ describe('runAgentStep - set_output tool', () => {
   })
 
   it('still hard-blocks writes that escape the project via the filesystem write scope', async () => {
-    // The real containment boundary is escaping the project root. A write path
-    // that traverses above the project (../secret/out-of-scope.ts) is still
-    // hard-blocked for writes with the scope error, regardless of the softened
-    // in-project scope-mismatch policy.
-    const chunks: unknown[] = []
-    runAgentStepBaseParams = {
-      ...runAgentStepBaseParams,
-      onResponseChunk: (chunk) => chunks.push(chunk),
-    }
-    runAgentStepBaseParams.promptAiSdkStream = async function* ({}) {
-      yield createToolCallChunk('write_file', {
-        path: '../secret/out-of-scope.ts',
-        instructions: 'Write that escapes the project',
-        content: 'export const blocked = true\n',
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-editor-scope-'))
+    try {
+      fs.mkdirSync(path.join(projectRoot, 'packages'))
+      const allowedPath = 'packages/fix.ts'
+      const fileContext = { ...mockFileContext, projectRoot, cwd: projectRoot }
+      const repairEditorAgent = deriveWriterCeiling({
+        parent: testAgent,
+        child: {
+          ...testAgent,
+          id: 'repair-editor',
+          toolNames: ['write_file', 'end_turn'],
+          filesystemScope: { write: ['packages/**'] },
+        },
+        handoff: agentHandoffSchema.parse({
+          schemaVersion: 1,
+          taskId: 'repair-scope',
+          role: 'repair-editor',
+          objective: 'Repair an in-project finding',
+          requirements: [],
+          acceptanceCriteria: [],
+          context: [],
+          nonGoals: [],
+          findings: [{
+            id: 'finding-1',
+            text: 'Fix the scoped file',
+            files: [allowedPath],
+            snapshotFingerprint: 'fixture-snapshot',
+          }],
+          permissions: { writablePaths: [allowedPath], readablePaths: [], allowedTools: ['write_file'] },
+        }),
+        projectRoot,
       })
-      yield createToolCallChunk('end_turn', {})
-      return promptSuccess('mock-message-id')
-    }
+      const requestToolCall = mock(async () => ({ output: [] }))
+      const runWrite = async (targetPath: string) => {
+        const chunks: unknown[] = []
+        await withFilesystemSandbox({ mode: 'project', allowPaths: [] }, () =>
+          runAgentStep({
+            ...runAgentStepBaseParams,
+            fileContext,
+            fileSystem: fs.promises,
+            requestToolCall,
+            onResponseChunk: (chunk) => chunks.push(chunk),
+            promptAiSdkStream: async function* () {
+              yield createToolCallChunk('write_file', {
+                path: targetPath,
+                instructions: 'Write the fixture file',
+                content: 'export const fixture = true\n',
+              })
+              yield createToolCallChunk('end_turn', {})
+              return promptSuccess('mock-message-id')
+            },
+            agentType: repairEditorAgent.id,
+            localAgentTemplates: { [repairEditorAgent.id]: repairEditorAgent },
+            agentTemplate: repairEditorAgent,
+            agentState: getInitialSessionState(fileContext).mainAgentState,
+            prompt: 'Write the fixture file',
+          }), { projectRoot })
+        return chunks
+      }
 
-    const sessionState = getInitialSessionState(mockFileContext)
-    const agentState = sessionState.mainAgentState
-    const repairEditorAgent: AgentTemplate = {
-      ...testAgent,
-      id: 'repair-editor',
-      toolNames: ['write_file', 'end_turn'],
-      filesystemScope: { write: ['packages/**'] },
-    }
-
-    await runAgentStep({
-      ...runAgentStepBaseParams,
-      agentType: 'repair-editor',
-      localAgentTemplates: { 'repair-editor': repairEditorAgent },
-      agentTemplate: repairEditorAgent,
-      agentState,
-      prompt: 'Write a file outside the repair-editor write scope',
-    })
-
-    // The escaping write surfaces the write-scope error...
-    expect(chunks).toContainEqual(
-      expect.objectContaining({
+      const blocked = await runWrite('../out-of-scope.ts')
+      expect(blocked).toContainEqual(expect.objectContaining({
         type: 'error',
-        message: expect.stringContaining(
-          'was blocked by the repair-editor filesystem write scope',
-        ),
-      }),
-    )
-    // ...and is never published as a tool call.
-    expect(chunks).not.toContainEqual(
-      expect.objectContaining({
+        errorCode: 'filesystem_write_scope_denied',
+        message: expect.stringContaining('`write_file` requires every target'),
+      }))
+      expect(blocked).not.toContainEqual(expect.objectContaining({
         type: 'tool_call',
         toolName: 'write_file',
-      }),
-    )
+      }))
+      expect(requestToolCall).not.toHaveBeenCalled()
+
+      // Positive control: the same writer and filesystem can dispatch the
+      // exact admitted file; the escape is not blocked by a deny-all fixture.
+      const allowed = await runWrite(allowedPath)
+      expect(allowed).toContainEqual(expect.objectContaining({
+        type: 'tool_call',
+        toolName: 'write_file',
+      }))
+      expect(requestToolCall).toHaveBeenCalledTimes(1)
+    } finally {
+      fs.rmSync(projectRoot, { recursive: true, force: true })
+    }
   })
 
   it('still hard-blocks reads that escape the project via the filesystem read scope', async () => {
@@ -2122,8 +2169,10 @@ describe('runAgentStep - set_output tool', () => {
     // containment-boundary coverage now that in-project read scope mismatches
     // are softened to warnings.
     const chunks: unknown[] = []
+    const requestFiles = mock(runAgentStepBaseParams.requestFiles)
     runAgentStepBaseParams = {
       ...runAgentStepBaseParams,
+      requestFiles,
       onResponseChunk: (chunk) => chunks.push(chunk),
     }
     runAgentStepBaseParams.promptAiSdkStream = async function* ({}) {
@@ -2156,9 +2205,8 @@ describe('runAgentStep - set_output tool', () => {
     expect(chunks).toContainEqual(
       expect.objectContaining({
         type: 'error',
-        message: expect.stringContaining(
-          'was blocked by the repair-editor filesystem read scope',
-        ),
+        errorCode: 'filesystem_write_scope_denied',
+        message: expect.stringContaining('`read_files` requires paths in the admitted project workspace'),
       }),
     )
     // ...and is never published as a tool call.
@@ -2168,6 +2216,7 @@ describe('runAgentStep - set_output tool', () => {
         toolName: 'read_files',
       }),
     )
+    expect(requestFiles).not.toHaveBeenCalled()
   })
 
   it('hard-blocks reads that escape the project even when the agent has no filesystemScope', async () => {
@@ -3664,7 +3713,7 @@ describe('runAgentStep - set_output tool', () => {
     ).toBe(true)
   })
 
-  it('should spawn agent inline that deletes last two assistant messages', async () => {
+  it('denies model calls to the internal inline spawn tool without changing history', async () => {
     // Create a mock inline agent template that deletes messages
     const mockInlineAgentTemplate: AgentTemplate = {
       id: 'message-deleter-agent',
@@ -3786,17 +3835,10 @@ describe('runAgentStep - set_output tool', () => {
 
     const finalMessages = result.agentState.messageHistory
 
-    // This integration test demonstrates that spawn_agent_inline tool calls are executed successfully!
-    // The inline agent runs its handleSteps function and executes tool calls
-
-    // Verify that the inline agent executed and messages were properly deleted
-    // After refactoring, the execution flow may be different but the end result should be the same
-
-    // Check that some assistant messages were deleted (we started with 3, should have fewer now)
-    const assistantMessagesCount = finalMessages.filter(
-      (m) => m.role === 'assistant',
-    ).length
-    expect(assistantMessagesCount).toBeLessThan(3) // We should have deleted some assistant messages
+    expect(result.toolCallErrorTools ?? []).not.toContain('set_messages')
+    expect(finalMessages.filter((m) => m.role === 'assistant')).toHaveLength(3)
+    expect(finalMessages.some((m) => m.role === 'tool' && m.toolName === 'spawn_agent_inline')).toBe(false)
+    expect(finalMessages.some((m) => m.tags?.includes('TOOL_CALL_ERROR'))).toBe(true)
 
     // Check that we have the user prompt that triggered the inline agent
     expect(

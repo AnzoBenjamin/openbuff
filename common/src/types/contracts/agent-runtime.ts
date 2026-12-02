@@ -32,6 +32,7 @@ import type { CodebuffFileSystem } from '../filesystem'
 import type { MemoryAuthorityMode } from '../memory-v2'
 import type { PlaybookGateOutcomeEvent } from '../memory-playbook'
 import type { PrintModeToolCall } from '../print-mode'
+import type { ProcessSupervisionSetting, SupervisionUnavailableReason } from '../process-supervision'
 import type { RunOutcome } from '../run-outcome'
 
 /** Deterministic id generation (P2-T1). */
@@ -53,6 +54,7 @@ export interface JournalEvent {
   eventType:
     | 'llm_request'
     | 'llm_response'
+    | 'provider_route'
     | 'llm_replay_boundary'
     | 'tool_call'
     | 'tool_result'
@@ -163,6 +165,10 @@ export interface JournalReader {
  * to a temp file the child entrypoint reads from argv.
  */
 export type SupervisedSpawnRequest = {
+  /** Descendants retain the host's policy even when the child has no launcher. */
+  processSupervision?: 'prefer' | 'require'
+  /** Host-owned detached work must not retry an attempt with unknown effects. */
+  detached?: true
   /** Host-captured filesystem policy; survives the separate child process. */
   filesystemSandbox?: {
     policy: import('../../util/filesystem-sandbox').FilesystemSandboxPolicy
@@ -280,6 +286,8 @@ export type SupervisedSpawnRequest = {
   rpcAgentMailbox?: true
   /** Parent can settle this authenticated actor's host-owned resources. */
   rpcResolveRunOutcome?: true
+  /** Parent can check this assigned specialist's native read evidence while it is still running. */
+  rpcSpecialistReadEvidence?: true
 }
 
 /**
@@ -393,6 +401,12 @@ export type RenderUIDelivery = Readonly<{
 export type PresentRenderUI = (delivery: RenderUIDelivery) => void | Promise<void>
 
 /** Shared dependencies */
+export type SpecialistReviewReadEvidence = {
+  missingFiles: readonly string[]
+  absentFiles: readonly string[]
+  unavailableFiles: readonly string[]
+}
+
 export type AgentRuntimeDeps = {
   /** Opt in to attaching one-shot delivery to live in-process render_ui calls. */
   awaitRenderUIDelivery?: true
@@ -416,6 +430,8 @@ export type AgentRuntimeDeps = {
     | undefined
     | Promise<MemoryAuthorityMode | undefined>
   prepareRepositoryContext?: import('./repository-intelligence').PrepareRepositoryContext
+  /** Read current, explicitly linked plan evidence for the registered root actor. */
+  getCompactionRecoveryPlan?: (request: { actor: ExecutionActor; userInputId: string }) => Promise<unknown> | unknown
   /** Host-bound archive read; the actor/task is authenticated separately from model selectors. */
   readContextArchiveBodyPage?: (
     request: import('../context-archive').ContextArchiveBodyPageRequest & {
@@ -428,6 +444,8 @@ export type AgentRuntimeDeps = {
     userInputId: string
     query: string
     limit?: number
+    /** When supplied, search only these exact retained source runs. */
+    sourceRunIds?: readonly string[]
   }) => Promise<import('../context-archive-search').ContextArchiveSearchOutcome>
   classifyPlaybookTerminalActions?: (
     command: string,
@@ -438,6 +456,14 @@ export type AgentRuntimeDeps = {
     import('../memory-playbook').ValidationEvidenceContext | undefined
   >
   synchronizeWorkspace?: import('./client').SynchronizeWorkspace
+  /** Observe source for a registered root gate in its captured physical workspace. */
+  resolveGateWorkspace?: (request: {
+    actor: ExecutionActor
+    userInputId: string
+  }) => import('../../util/gate-workspace').GateWorkspace | null
+  /** Diagnostic only: never grants specialist credit or replaces the joined read verifier. */
+  checkSpecialistReadGaps?: (input: { actor: ExecutionActor; files: readonly string[] }) =>
+    SpecialistReviewReadEvidence | undefined | Promise<SpecialistReviewReadEvidence | undefined>
   /** Before native/cache/process dispatch, consult the captured actor read boundary. */
   authorizeToolRead?: import('./client').AuthorizeToolRead
   /** Host-captured procedural mode, preserved across process boundaries. */
@@ -445,13 +471,17 @@ export type AgentRuntimeDeps = {
   onExecutionActionStart?: OnExecutionActionStart
   /**
    * Host-owned observation of a validated successful LOCAL record_decision.
-   * Awaited with a bounded metadata-only budget before result publication;
-   * absence, failure or timeout must not change the completed tool outcome.
+   * Awaited with a bounded metadata-only budget before result publication.
+   * An optional receipt confirms storage, never verification of the claim.
+   * Absence, failure or timeout must not change the completed local outcome.
    * Cancellation is retained on the signal, not used to reauthorize metadata.
    */
   onNativeToolObservation?: (
     observation: NativeToolObservation,
-  ) => void | Promise<void>
+  ) =>
+    | import('../../tools/params/tool/record-decision').RecordDecisionDurability
+    | void
+    | Promise<import('../../tools/params/tool/record-decision').RecordDecisionDurability | void>
   /** Select the host's canonical terminal outcome before journal publication. */
   /** Host-owned cursor for the selected read-only replay adapter. */
   readPlanStepOffset?: (runId: string) => number
@@ -529,31 +559,10 @@ export type AgentRuntimeDeps = {
     event: PlaybookGateOutcomeEvent,
   ) => void | Promise<void>
 
-  // Process supervision (P2-T8)
-  /**
-   * Flag-gated adoption of the process supervisor for subagent spawns
-   * (P2-T8). Resolved from the `OPENBUFF_PROCESS_SUPERVISION` env var at the
-   * SDK impl entry seam (`sdk/src/impl/agent-runtime.ts`, via
-   * `getSystemProcessEnv`) — agent-runtime production files never read
-   * ambient `process.env`. At THIS contract level, `undefined` means off
-   * for direct agent-runtime consumers: a runtime handed this deps object
-   * with no `processSupervision` key keeps the in-process spawn path. The
-   * SDK entry seam resolves it to ON by default when the supervised child
-   * can be launched (Bun runtime with the child entry file on disk, not
-   * Windows), and to off under Node, inside the compiled CLI binary, or
-   * when `OPENBUFF_PROCESS_SUPERVISION` is `0`/`false`/`no`/`off`. When on,
-   * `executeSubagent` delegates to the supervised-spawn seam instead of
-   * `loopAgentSteps`; the seam itself is `spawnSupervised` below (and its
-   * env allowlist seed is built alongside it at the same seam).
-   */
-  processSupervision?: boolean
-  /**
-   * P2-T8: injectable supervised-spawn seam, consulted only when
-   * `processSupervision` is on. Seeded at the SDK impl entry seam alongside
-   * the flag (backed by supervision/process-supervisor.ts +
-   * supervision/child-entry.ts); tests inject a stub returning fixture
-   * envelopes.
-   */
+  /** Direct runtime consumers default off. Legacy true is preference, not a guarantee. */
+  processSupervision?: ProcessSupervisionSetting
+  supervisionUnavailableReason?: SupervisionUnavailableReason
+  /** Host-injected supervision seam. An unverified adapter is only used in preferred mode. */
   spawnSupervised?: (
     request: SupervisedSpawnRequest,
   ) => Promise<SettledSubagentResult>

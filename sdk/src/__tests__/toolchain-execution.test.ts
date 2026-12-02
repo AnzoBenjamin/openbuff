@@ -135,9 +135,9 @@ describe('toolchain execution adapters', () => {
     const fixture = executionFixture()
     const calls: Array<{ command: string; args: readonly string[]; options: unknown }> = []
     const context = { ...fixture.context, projectRoot: cwd, allowedPaths: [cwd], spawn: capturedSpawn(command => command === 'cargo' ? JSON.stringify({ packages: [] }) : JSON.stringify({ ImportPath: 'example.test/fixture', Dir: cwd }), calls) }
-    await resolveOwningTargetsAsync({ cwd, files: ['file.go'], executionContext: context })
-    expect(calls.map(call => [call.command, ...call.args])).toEqual([['cargo', 'metadata', '--no-deps', '--format-version', '1'], ['go', 'list', '-json', './...']])
-    expect(fixture.targets.map(target => target.branchId)).toEqual(['build.async-production.cargo', 'build.async-production.go'])
+    await resolveOwningTargetsAsync({ cwd, files: ['lib.rs', 'file.go'], executionContext: context })
+    expect(calls.map(call => [call.command, ...call.args]).sort()).toEqual([['cargo', 'metadata', '--no-deps', '--format-version', '1'], ['go', 'list', '-json', './...']])
+    expect(fixture.targets.map(target => target.branchId).sort()).toEqual(['build.async-production.cargo', 'build.async-production.go'])
   })
 
   test('legacy owning-target discovery mediates both real sync Cargo and Go fixtures', () => {

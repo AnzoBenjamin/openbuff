@@ -487,6 +487,37 @@ describe('spawn settle fault injection (M2-T1)', () => {
     assertNoDanglingSpawns(parent)
   })
 
+  it('foreground batch: keeps a successful sibling when one receipt cannot settle', async () => {
+    const parent = getInitialSessionState(mockFileContext).mainAgentState
+    reconcileFaultsRemaining = 1
+    const { output } = await handleSpawnAgents({
+      ...baseParams,
+      agentState: parent,
+      agentTemplate: parentAgent,
+      localAgentTemplates: { thinker: childAgent },
+      toolCall: {
+        toolName: 'spawn_agents',
+        toolCallId: 'fg-mixed-receipts',
+        input: { agents: [
+          { agent_type: 'thinker', prompt: 'First probe', handoff: faultHandoff },
+          { agent_type: 'thinker', prompt: 'Independent probe' },
+        ] },
+      },
+    } as never)
+    const part = output[0]
+    expect(part?.type).toBe('json')
+    if (part?.type !== 'json' || !Array.isArray(part.value)) throw new Error('Missing batch receipts')
+    expect(part.value).toHaveLength(2)
+    expect(part.value.map(report => report.spawnIndex)).toEqual([0, 1])
+    expect(part.value.filter(report => report.agentReceipt)).toHaveLength(1)
+    expect(part.value.filter(report => !report.agentReceipt)[0]).toMatchObject({
+      value: { status: 'failed', errorCode: 'spawn_receipt_unconfirmed' },
+    })
+    expect(JSON.stringify(output)).not.toContain(INJECTED_ERROR)
+    assertNoActiveLeases(parent)
+    assertNoDanglingSpawns(parent)
+  })
+
   it('background launch fault: rollback leaves coroutine-owned agents untouched', async () => {
     const parent = getInitialSessionState(mockFileContext).mainAgentState
     // Two background agents. The wiring loop's SECOND

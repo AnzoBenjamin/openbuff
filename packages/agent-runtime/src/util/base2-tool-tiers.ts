@@ -63,11 +63,9 @@ export type ToolTier = 'core' | 'implement' | 'audit' | 'media_3d' | 'job_extra'
 export type UnlockedToolTier = Exclude<ToolTier, 'core'>
 
 /** Tools unlocked by each non-core base2 tier. */
-export const BASE2_TIER_TOOL_NAMES: Record<
-  UnlockedToolTier,
-  readonly Exclude<ToolName, 'tool_load' | 'tool_search'>[]
-> = {
+export const BASE2_TIER_TOOL_NAMES = {
   implement: [
+    'record_decision',
     'edit_transaction',
     'rename_symbol',
     'code_action',
@@ -95,7 +93,12 @@ export const BASE2_TIER_TOOL_NAMES: Record<
     'edit_3d_asset',
   ],
   job_extra: ['kill_job'],
-}
+} as const satisfies Record<
+  UnlockedToolTier,
+  readonly Exclude<ToolName, 'tool_load' | 'tool_search'>[]
+>
+
+export type Base2TierToolName = (typeof BASE2_TIER_TOOL_NAMES)[UnlockedToolTier][number]
 
 /**
  * Explicit opt-out sentinel for the `templateAllows` ceiling: pass this to

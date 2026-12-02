@@ -640,6 +640,15 @@ describe('rehydrateLocalAgentTemplates (transport-boundary zod repair)', () => {
     expect(template.outputSchema as unknown).toBe(liveOutput as unknown)
   })
 
+  it('keeps a trusted bundle reference across the JSON transport boundary', () => {
+    const trustedBundleRef = { sha256: 'a'.repeat(64), exportName: 'default' }
+    const transported = JSON.parse(
+      JSON.stringify({ id: 'bundled', trustedBundleRef }),
+    )
+    const rehydrated = rehydrateLocalAgentTemplates({ bundled: transported })
+    expect(rehydrated.bundled?.trustedBundleRef).toEqual(trustedBundleRef)
+  })
+
   it('returns an empty record for an absent localAgentTemplates field', () => {
     expect(rehydrateLocalAgentTemplates(undefined)).toEqual({})
   })

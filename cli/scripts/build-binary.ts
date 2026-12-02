@@ -1802,16 +1802,14 @@ function patchOpenTuiAssetPaths() {
 
 // The OpenTUI native bundle is downloaded here via a direct registry fetch
 // (not `bun install`/npm resolution), so its integrity is verified against
-// pinned sha256 digests below rather than by extending the tree-sitter wasm
+// pinned SHA-512 digests below rather than by extending the tree-sitter wasm
 // manifest, which covers the sibling wasm assets staged elsewhere in this
-// script. Digests are pinned per released tarball version; re-pin (update
-// every entry together) whenever the OpenTUI core version bumps.
-// Re-pinned 2026-11-10 for @opentui/core 0.8.3; the version is read from the installed core's package.json, so
-// only these digests change on a bump.
+// script. Digests are pinned per released tarball version; re-pin every entry
+// together whenever the OpenTUI core version bumps.
 /**
  * Pinned integrity digests for the OpenTUI optional native packages, copied
  * from the `sha512-…` integrity records bun.lock resolved for the
- * @opentui/core 0.8.3 optionalDependencies. Because the pin shares a source
+ * @opentui/core 0.9.9 optionalDependencies. Because the pin shares a source
  * with the lock, assertTarballIntegrity cross-checks every pinned digest
  * against the dist.integrity the registry publishes for the exact version
  * (fetched live during the build) before trusting it: a compromised or
@@ -1825,14 +1823,14 @@ function patchOpenTuiAssetPaths() {
  * the build ships unverified tarballs.
  */
 const OPENTUI_TARBALL_SHA512: Record<string, string> = {
-  '@opentui/core-linux-x64': 'sha512-DIhEmsACFqucaqSMYZqQKXi10WmGuO0TpmqEz9hScqktcRlNAPpsB5qmO6qCEyXxTIbfaVxxlABcq1Xn3eB0aQ==',
-  '@opentui/core-linux-arm64': 'sha512-1GeV1UZqzMTfOUKuymGUhCHD5XTJC4w2eA+zPDs/jBVgv2NqPL7sofoBHLzkyhlxZpuptQR+vVPs4sW4T+7YVg==',
-  '@opentui/core-darwin-x64': 'sha512-rHW+b4mnUgdy7cs1jxFOQqd/C0n+sumjJaNVKIPKvk+EuVr+HM2pIdhFvOThnKWTyp2GlNZtIJNKCaAf+QxvkA==',
-  '@opentui/core-darwin-arm64': 'sha512-9YaOiVlld+J/POWW0TnUe9kX5+/9B0iEszdTAfgHFqSkVz4ndnYnFJTCC9fnwLrS+WOCked+7M9sS2DXiPpFQw==',
-  '@opentui/core-win32-x64': 'sha512-yjpxLUXeBc1eMW3pr4Fl9tpNuA7a4JdcGNVved9zFD3HZ07mM2YVfreLJeDn4n61jXUJKM8XtXVWBZM8RHF4gg==',
-  '@opentui/core-win32-arm64': 'sha512-g0R4PrOI93z7KaWXFw/PdA6DGWDcaK9aH88ECmnsI9At1KZoEb+Jik137qEz7bGWKGOXtn+JaHsne3vipB3vwQ==',
-  '@opentui/core-linux-x64-musl': 'sha512-MJoGBVxNtmaQSu8rvzHrJKjS0Fd/ER/Sf9NKD+ep8nPanlffJPhRbX0cT0gvkKhK3G2Od+RXUr/tlUqy0U69ow==',
-  '@opentui/core-linux-arm64-musl': 'sha512-U2IbCGI7sjUZoO8h8UizREHRDWk0u/bOAmJ0L46xB3uyMWKfNU9f8x5jQF4v6apMMmb56/TPl/PUoVR1sQg15A==',
+  '@opentui/core-linux-x64': 'sha512-7W0ffV5ci202+6IkY3oh5Y67QWj/CjVJY0LkSaGu56/rLtRWL6RIl0/V9S5NSu2EcwqAyTp8C+EIhBdOoDwhCA==',
+  '@opentui/core-linux-arm64': 'sha512-nHLjJH04gqsE2WW6P0yNuzlxddeBYTwDpyDfscico9YBtOj21stfpEf7G5PIGhfeMCSmsY3D1B52ebrISq0YgA==',
+  '@opentui/core-darwin-x64': 'sha512-3fz8z5kZwawz/PvewzDVDkyVYMrLqIDA/Eat1jwVkzFrqCVqh903P7Qr6Wpf/Ahg5La/qqqZMxRRYjc40qEW+A==',
+  '@opentui/core-darwin-arm64': 'sha512-KmDAKo9GnvJ8HNw8C9YSUdeA8jO1xjp7YxObPhhfdxfpWCwHOrM2W91pmgW14p52vOdvhCBMZvgX/1mHFAXYbQ==',
+  '@opentui/core-win32-x64': 'sha512-WhLVmvPr5V+K0LN7ss0Ss0LxgYHyM0SKAaOtWP9oJSt4LnyFnRd3Hy6OQh67dANlCmr/sSkRN8OqQ0thmWuFyA==',
+  '@opentui/core-win32-arm64': 'sha512-EiLfLFuNV4z1iXzx0fCDKGuweME4qkQOZgtLQmKak7IXicng02w3hbgkeWZrtPvuuZWB3WkqnNa0j6OD7UbpJQ==',
+  '@opentui/core-linux-x64-musl': 'sha512-LvFHYVK/oWTsjaMj7UknAWMmRlhfpo85vW+RALHd2Y/t0PnRCHlEr2uRWPAlrymqIxU4tqei6BIodQLozc0HLg==',
+  '@opentui/core-linux-arm64-musl': 'sha512-FdbKKXfXk6Y5z46wojVNnHyPuEns8Dn7/ONhYTgBi0Z/dBVc/aRWRYzXHIn7x3ZBLpA0fNU01wTAW3SxgOmBmQ==',
 }
 
 /**

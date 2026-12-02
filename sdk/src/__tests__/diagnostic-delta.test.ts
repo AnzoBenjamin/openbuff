@@ -41,6 +41,7 @@ import type { CleanupResult } from '@codebuff/common/types/contracts/process-sco
 import {
   createControlledExecutionClock,
   createExecutionProcessRecorder,
+  createRealExecutionProcessRecorder,
   createTerminalExecutionFixture,
   executionDeadlineMs,
 } from './fixtures/b19-terminal-execution'
@@ -1222,7 +1223,8 @@ describe('runFileChangeHooks diagnostic-delta gating', () => {
     expect(deltaInvoked).toBe(false)
     const results = jsonValue(out)
     expect(results).toEqual([
-      { hookName: 'typecheck', exitCode: 0, stdout: '', stderr: '' },
+      { hookName: 'typecheck', command: 'tsc --noEmit', exitCode: 0, stdout: '', stderr: '',
+        executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'legacy-exit-code' } },
     ])
   })
 
@@ -2144,6 +2146,58 @@ describe('diagnostic cancellation and cleanup regressions', () => {
     expect(result).toMatchObject({ exitCode: 0, stdout: 'complete', outputTruncated: false })
     expect(result.errorMessage).toBeUndefined()
   })
+
+  test.each([['confirmed', true], ['unconfirmed', false]] as const)(
+    'selected process cleanup retries an inconclusive observation and remains %s',
+    async (_label, retryConfirms) => {
+      const recorder = createRealExecutionProcessRecorder()
+      const host = independentDiagnosticHost(recorder.spawn, async () => ({
+        ok: true, basis: 'exact-action-approval', decisionId: 'selected-cleanup-test-approval',
+      }))
+      const dispatch = executionLaunch.dispatchNodeLaunch
+      let retryCalls = 0
+      let retryForce: boolean | undefined
+      let initialStop = true
+      const stub = spyOn(executionLaunch, 'dispatchNodeLaunch').mockImplementation((...args) => {
+        const actual = dispatch(...args)
+        if (!actual.ok) return actual
+        const scope = actual.value.scope
+        return { ...actual, value: { ...actual.value, scope: { ...scope,
+          requestStop: (reason, force) => scope.requestStop(reason, force).then(cleanup => {
+            if (reason === 'normal-leader-exit' && initialStop) {
+              initialStop = false
+              return { ...cleanup, status: 'unknown', satisfiesSelectedTier: false,
+                cause: 'controlled inconclusive process observation' }
+            }
+            return cleanup
+          }),
+          retryCleanup: async (force) => {
+            retryCalls++
+            retryForce = force
+            const cleanup = await scope.retryCleanup(force)
+            return retryConfirms ? cleanup : { ...cleanup, status: 'unknown',
+              satisfiesSelectedTier: false, cause: 'controlled inconclusive retry' }
+          },
+        } } }
+      })
+      try {
+        const result = await createDiagnosticCommandRunner({
+          spawn: recorder.spawn,
+          selection: { argv: [process.execPath, '-e', 'process.exit(0)'], id: 'selected-bun-tests' },
+        })({ command, cwd, timeoutSeconds: 30, executionContext: host.context })
+        expect({ retryCalls, result }).toMatchObject({ retryCalls: 1 })
+        expect(retryForce).toBe(true)
+        if (retryConfirms) {
+          expect(result).toMatchObject({ exitCode: 0, outputTruncated: false })
+          expect(result.cleanupUnconfirmed).toBeUndefined()
+          expect(result.errorMessage).toBeUndefined()
+        } else {
+          expect(result.cleanupUnconfirmed).toBe(true)
+          expect(result.errorMessage).toContain('controlled inconclusive retry')
+        }
+      } finally { stub.mockRestore() }
+    },
+  )
 
   test.each(['host', 'deadline'] as const)('%s cancellation joins cleanup and preserves output and refusal', async kind => {
     const recorder = createExecutionProcessRecorder({ autoClose: false })

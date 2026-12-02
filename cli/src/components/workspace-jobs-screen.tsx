@@ -1,54 +1,34 @@
 import { useKeyboard } from '@opentui/react'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { Button } from './button'
+import { MultilineInput } from './multiline-input'
 import { OutputReaderScreen } from './output-reader-screen'
-import {
-  useServedWorkspaceJobs,
-  type ServedWorkspaceJobsSource,
-} from '../hooks/use-served-workspace-jobs'
+import { SelectableList } from './selectable-list'
+import { readLocalJobs, useLocalWorkspaceJobs } from '../hooks/use-local-workspace-jobs'
+import { useServedWorkspaceJobs, type ServedWorkspaceJobsSource } from '../hooks/use-served-workspace-jobs'
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
 import { useTheme } from '../hooks/use-theme'
+import { useWorkspaceJobLog } from '../hooks/use-workspace-job-log'
+import { useWorkspaceJobStops } from '../hooks/use-workspace-job-stops'
 import { cleanActivityText } from '../utils/agent-activity'
-import {
-  createTextDocument,
-  type OutputDocument,
-} from '../utils/output-document'
+import { createTextPasteHandler } from '../utils/strings'
 import { sliceTextCells } from '../utils/text-boundaries'
+import {
+  filterJobs, identifyJob, isUnsettledStop, jobAge, jobIdentityKey, jobLabel,
+  jobsSourceLabel, jobState, matchesJob, observationTime, rememberJobsNavigation,
+  type JobIdentity, type JobsSourceKind, type JobsViewMemory, type JobStopObservation,
+} from '../utils/workspace-jobs-view'
 
-import type {
-  LocalWorkspaceJobs,
-  WorkspaceJobSummary,
-  WorkspaceJobOutputCursor,
-  WorkspaceJobStopReceipt,
-} from '@openbuff/sdk'
+import type { LocalWorkspaceJobs, WorkspaceJobSummary } from '@openbuff/sdk'
 
-const empty: ReturnType<LocalWorkspaceJobs['snapshot']> = {
-  jobs: [],
-  omitted: 0,
-}
-type Target = { job: WorkspaceJobSummary; generation?: string }
-type Selection = { jobId: string; generation?: string }
-type CapturedLog = {
-  target: Target
-  document: OutputDocument
-  nextBefore?: WorkspaceJobOutputCursor
-}
-type PendingStop = { requestId: string; target: Target; needsLookup: boolean }
-
-function describeReceipt(
-  receipt: WorkspaceJobStopReceipt,
-  generation: string | undefined,
-) {
-  const status = {
-    requested: 'Stop requested. Waiting for confirmed process cleanup.',
-    confirmed: 'Stop confirmed. The owning host verified cleanup.',
-    unconfirmed: 'Stop cleanup unconfirmed. Do not assume the process exited.',
-    'not-running':
-      'The job was not running or already stopping; no new stop was sent.',
-  }[receipt.status]
-  return receipt.generation === generation
-    ? status
-    : `${status} (previous host generation)`
+const empty = { jobs: [], omitted: 0 } as const
+const receiptLabels = {
+  sending: 'Sending stop request…', unknown: 'Stop outcome unknown · R check receipt',
+  requested: 'Stop requested · awaiting cleanup', confirmed: 'Stop confirmed · cleanup verified',
+  unconfirmed: 'Stop cleanup unconfirmed', 'not-running': 'Not running · no new stop sent',
+  full: 'Receipt store full · no stop sent', stale: 'Host changed · no stop sent',
+  unavailable: 'Job unavailable · stop not verified',
 }
 
 type WorkspaceJobsScreenProps = {
@@ -56,400 +36,433 @@ type WorkspaceJobsScreenProps = {
   served?: ServedWorkspaceJobsSource
   unavailable?: string
   shared?: boolean
+  /** Keep the view mounted, but let the higher-priority prompt own all input. */
+  suspended?: boolean
+  /** Stable canonical worktree + profile/authenticated source identity. No credentials. */
+  navigationScope?: string
+  /** Read-only exact host-stamped session resolution; never resolve by run or actor. */
+  canOpenSession?: (job: WorkspaceJobSummary) => boolean
+  /** Re-resolve the same session and use the caller's guarded switch. */
+  onOpenSession?: (job: WorkspaceJobSummary) => boolean
   onClose(): void
 }
 
 export function WorkspaceJobsScreen(props: WorkspaceJobsScreenProps) {
-  const [localOnly, setLocalOnly] = useState(false)
-  const canSwitch = props.shared && !!props.jobs && !!props.served
-  const showShared = props.shared && !localOnly
+  const scope = props.navigationScope ? JSON.stringify([props.navigationScope, props.served?.cwd]) : undefined
+  return <ScopedWorkspaceJobs key={scope} {...props} navigationScope={scope} />
+}
+
+function ScopedWorkspaceJobs(props: WorkspaceJobsScreenProps) {
+  const [navigation] = useState(() => rememberJobsNavigation(props.navigationScope))
+  const [localOnly, setLocalOnly] = useState(navigation.localOnly)
+  const canSwitch = !!(props.shared && props.jobs && props.served && !props.unavailable)
+  const kind = props.shared && !(canSwitch && localOnly) ? 'shared' : canSwitch || !props.served ? 'process' : 'attached'
   return (
-    <WorkspaceJobsView
-      key={showShared ? 'shared' : 'single-host'}
+    <JobsView
+      key={kind}
       {...props}
-      shared={showShared}
-      served={canSwitch && localOnly ? undefined : props.served}
-      toggleScope={canSwitch ? () => setLocalOnly((old) => !old) : undefined}
+      kind={kind}
+      served={kind === 'process' || props.unavailable ? undefined : props.served}
+      jobs={kind === 'process' && !props.unavailable ? props.jobs : undefined}
+      memory={navigation[kind]}
+      switchScope={canSwitch ? () => {
+        navigation.localOnly = !localOnly
+        setLocalOnly(!localOnly)
+      } : undefined}
     />
   )
 }
 
-function WorkspaceJobsView({
-  jobs: localJobs,
-  served,
-  unavailable,
-  onClose,
-  shared,
-  toggleScope,
-}: WorkspaceJobsScreenProps & { toggleScope?: () => void }) {
-  const jobs = served ? undefined : localJobs
-  const remote = useServedWorkspaceJobs(served)
+type Mode = 'list' | 'details' | 'filter' | 'receipts'
+type Confirmation = { target: JobIdentity; job: WorkspaceJobSummary; connection: object }
+
+function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchScope, canOpenSession, onOpenSession, onClose }:
+  WorkspaceJobsScreenProps & { kind: JobsSourceKind; memory: JobsViewMemory; switchScope?: () => void }) {
   const theme = useTheme()
   const { terminalWidth, terminalHeight } = useTerminalLayout()
-  const [local, setLocal] = useState(() => jobs?.snapshot() ?? empty)
-  const [selection, setSelection] = useState<Selection | null>(null)
-  const selectedRef = useRef<Selection | null>(null)
-  const awaiting = useRef<Target | undefined>(undefined)
-  const [confirmation, showConfirmation] = useState<Target>()
-  const confirm = (target?: Target) => {
-    awaiting.current = target
-    showConfirmation(target)
-  }
-  const [reader, setReader] = useState<CapturedLog>()
-  const logSequence = useRef(0)
-  const [notice, setNotice] = useState('')
-  const pending = useRef<PendingStop | undefined>(undefined)
-  const [receipt, setReceipt] = useState<WorkspaceJobStopReceipt>()
+  const width = Math.max(1, terminalWidth - 2)
+  // Attached inspection may use the admitted seat, never provision another.
+  const remote = useServedWorkspaceJobs(served, kind === 'attached')
+  const local = useLocalWorkspaceJobs(jobs)
+  const observed = served ? remote.snapshot : local.snapshot
+  const snapshot = observed ?? empty
   const generation = remote.snapshot?.generation
-  const online = served ? remote.status === 'live' : !!jobs
-  const snapshot = served ? (remote.snapshot ?? empty) : local
-  const rows = snapshot.jobs
-  const indexFor = (target: Selection | null) => target === null
-    ? 0
-    : target.generation === generation
-      ? rows.findIndex((row) => row.jobId === target.jobId)
-      : -1
+  const observedAt = served ? remote.observedAt : local.observedAt
+  const connection = served
+    ? remote.currentSnapshot(remote.connection) && remote.connection
+    : local.live ? jobs : undefined
+  const online = !!connection
+  const stops = useWorkspaceJobStops(memory, remote, local.live ? local.snapshot : undefined)
+  const [selection, setSelected] = useState(memory.selection)
+  const selectedRef = useRef(selection)
+  const [filter, setFilter] = useState(memory.filter)
+  const [draft, setDraft] = useState({ text: filter, cursorPosition: filter.length })
+  const [mode, setMode] = useState<Mode>('list')
+  const modeRef = useRef(mode)
+  const [notice, setNotice] = useState('')
+  const confirmationRef = useRef<Confirmation | undefined>(undefined)
+  const [confirmation, setConfirmation] = useState<Confirmation>()
+  const [receiptId, setReceiptId] = useState<string>()
+  const receiptRef = useRef(receiptId)
+  const split = width >= 84 && terminalHeight >= 19 && mode !== 'details'
+  const listWidth = split ? Math.floor(width * 0.51) - 1 : width
+  const rows = useMemo(() => filterJobs(snapshot.jobs, filter), [snapshot.jobs, filter])
+  const indexFor = (target?: JobIdentity) => target ? rows.findIndex((job) => matchesJob(target, job, generation)) : -1
   const index = indexFor(selection)
   const selected = rows[index]
-  const select = (jobId: string, generation?: string) => {
-    const target = { jobId, generation }
-    selectedRef.current = target
-    setSelection(target)
-  }
-  const pageSize = Math.max(1, terminalHeight - 13)
-  const start = Math.max(
-    0,
-    Math.min(
-      Math.max(index, 0) - Math.floor(pageSize / 2),
-      rows.length - pageSize,
-    ),
-  )
-  const receipts = remote.snapshot?.receipts
-  const pushed = pending.current
-    ? receipts?.find((item) => item.requestId === pending.current?.requestId)
-    : receipts?.[0]
-  const shownReceipt = pushed ?? receipt
-
-  useEffect(() => {
-    if (!jobs) return
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const unsubscribe = jobs.subscribe(() => {
-      timer ??= setTimeout(() => {
-        timer = undefined
-        setLocal(jobs.snapshot())
-      }, 75)
-    })
-    setLocal(jobs.snapshot())
-    return () => {
-      unsubscribe()
-      clearTimeout(timer)
-    }
-  }, [jobs])
-  const firstId = rows[0]?.jobId
-  useEffect(() => {
-    if (firstId && selectedRef.current === null) select(firstId, generation)
-  }, [firstId, generation])
-  useEffect(() => {
-    if (!served) return
-    if (!online || awaiting.current?.generation !== generation) confirm()
-    if (!online)
-      setReader((value) =>
-        value?.nextBefore ? { ...value, nextBefore: undefined } : value,
-      )
-    const action = pending.current
-    if (!action) return
-    if (pushed) {
-      action.needsLookup = false
-      setReceipt(pushed)
-      if (online) setNotice('')
-      return
-    }
-    if (!online) {
-      action.needsLookup = true
-      setNotice('Stop outcome unknown. Reconnect to check its receipt.')
-      return
-    }
-    if (!action.needsLookup) return
-    action.needsLookup = false
-    void remote
-      .request({ op: 'receipt', requestId: action.requestId })
-      .then((reply) => {
-        if (pending.current !== action) return
-        if (
-          reply?.status === 'receipt' &&
-          reply.receipt.requestId === action.requestId &&
-          reply.receipt.jobId === action.target.job.jobId &&
-          reply.receipt.generation === action.target.generation
-        ) {
-          setReceipt(reply.receipt)
-          setNotice('')
-        } else setNotice('Stop outcome unknown. No receipt is available.')
-      })
-  }, [served, online, generation, pushed, remote.request])
-
-  function showLog(
-    target: Target,
-    output: {
-      text: string
-      truncated: boolean
-      nextBefore?: WorkspaceJobOutputCursor
-    },
-    before?: WorkspaceJobOutputCursor,
-  ) {
+  const scopeLabel = jobsSourceLabel[kind]
+  const setPanel = (next: Mode) => {
+    modeRef.current = next
+    setMode(next)
     setNotice('')
-    setReader({
-      target,
-      nextBefore: output.nextBefore,
-      document: createTextDocument({
-        id: `workspace-job:${target.generation ?? 'local'}:${target.job.jobId}:${before?.sequence ?? 'tail'}:${before?.offset ?? ''}`,
-        title: `${target.job.label} · log ${before ? 'page' : 'tail'}`,
-        text: output.text || 'No output captured in this range.',
-        notice: output.nextBefore
-          ? 'F9 older output · bounded captured log'
-          : output.truncated
-            ? 'Earlier output was omitted. This is a bounded snapshot.'
-            : 'Captured log snapshot. Reopen to see newer output.',
-      }),
-    })
   }
 
-  function loadLog(target: Target, before?: WorkspaceJobOutputCursor) {
-    if (served && target.generation && online && served.isCurrent()) {
-      const capture = ++logSequence.current
-      setNotice('Reading captured output…')
-      void remote
-        .request({
-          op: 'output',
-          generation: target.generation,
-          jobId: target.job.jobId,
-          ...(before && { before }),
-        })
-        .then((reply) => {
-          if (capture !== logSequence.current) return
-          if (reply?.status === 'output') showLog(target, reply.output, before)
-          else if (reply) setNotice('The requested output is unavailable.')
-        })
-    } else if (jobs) {
-      const output = jobs.output(target.job.jobId)
-      if (output) showLog(target, output)
-      else setNotice('This job no longer has a captured log.')
-    }
-  }
-
-  function stop(target: Target) {
+  function currentJob(target: JobIdentity) {
     if (served) {
-      if (
-        !online ||
-        !target.generation ||
-        generation !== target.generation ||
-        !served.isCurrent()
-      )
-        return
-      const action: PendingStop = {
-        requestId: crypto.randomUUID(),
-        target,
-        needsLookup: false,
-      }
-      pending.current = action
-      setReceipt(undefined)
-      setNotice('Sending stop request…')
-      void remote
-        .request({
-          op: 'stop',
-          generation: target.generation,
-          jobId: target.job.jobId,
-          requestId: action.requestId,
-        })
-        .then((reply) => {
-          if (pending.current !== action) return
-          if (
-            reply?.status === 'receipt' &&
-            reply.receipt.requestId === action.requestId &&
-            reply.receipt.jobId === target.job.jobId &&
-            reply.receipt.generation === target.generation
-          ) {
-            setReceipt(reply.receipt)
-            setNotice('')
-          } else if (reply?.status === 'full' || reply?.status === 'stale') {
-            setNotice(
-              reply.status === 'full'
-                ? 'The receipt store is full. No stop was sent.'
-                : 'The host changed. No stop was sent.',
-            )
-            pending.current = undefined
-          } else {
-            action.needsLookup = true
-            setNotice('Stop outcome unknown. Refresh to check its receipt.')
-          }
-        })
-    } else if (jobs) {
-      const result = jobs.stop(target.job.jobId)
-      setLocal(jobs.snapshot())
-      setNotice(
-        result === 'requested'
-          ? 'Stop requested. Waiting for confirmed process cleanup.'
-          : result === 'not-running'
-            ? 'This job is not running or already stopping.'
-            : 'This job is no longer available to this workspace.',
-      )
+      const current = connection && remote.currentSnapshot(connection)
+      return current?.jobs.find((job) => matchesJob(target, job, current.generation))
     }
+    return readLocalJobs(jobs)?.jobs.find((job) => matchesJob(target, job))
+  }
+  const log = useWorkspaceJobLog({ local: jobs, remote, suspended, currentJob })
+
+  function select(job: WorkspaceJobSummary) {
+    const next = identifyJob(job, generation)
+    selectedRef.current = next
+    memory.selection = next
+    setSelected(next)
+  }
+  const first = online ? rows[0] : undefined
+  useLayoutEffect(() => {
+    // Once a selection existed, a removed, filtered, or replaced row never
+    // turns into the first neighbor. A movement/click must explicitly choose.
+    if (!selectedRef.current && first) select(first)
+  }, [first, generation])
+
+  function confirm(next?: Confirmation) {
+    confirmationRef.current = next
+    setConfirmation(next)
+  }
+  const visibleConfirmation = !suspended && confirmation?.connection === connection && selected &&
+    confirmation && matchesJob(confirmation.target, selected, generation) && selected.canStop
+    ? confirmation : undefined
+  useLayoutEffect(() => {
+    if (confirmation && !visibleConfirmation) confirm()
+  }, [confirmation, visibleConfirmation])
+
+  function pick(job: WorkspaceJobSummary) {
+    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    log.cancelPending()
+    select(job)
+    setNotice('')
+  }
+  function targetJob() { return rows[indexFor(selectedRef.current)] }
+  function isPending(target: JobIdentity) {
+    return memory.stops.getSnapshot().some((record) => record.jobId === target.jobId &&
+      record.generation === target.generation && (record.createdAt === undefined || record.createdAt === target.createdAt) &&
+      isUnsettledStop(record.status))
+  }
+  function disabledStop(job: WorkspaceJobSummary): string | undefined {
+    if (!online || job.state === 'lost') return 'Stop unavailable · owner not verified.'
+    if (isPending(identifyJob(job, generation))) return 'A stop receipt is still pending for this job.'
+    if (!job.canStop) return job.cleanup === 'confirmed' ? 'Process cleanup was verified.' : 'Stop is not available for this job.'
+    return memory.stops.hasRoom() ? undefined : 'Receipt history is full of unresolved stops.'
+  }
+  function askStop(): void {
+    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    const chosen = targetJob()
+    if (!chosen || !connection) return
+    const target = identifyJob(chosen, generation)
+    const job = currentJob(target)
+    if (!job) return setNotice('The exact job is no longer available.')
+    const blocked = disabledStop(job)
+    if (blocked) return setNotice(blocked)
+    log.cancelPending()
+    setNotice('')
+    confirm({ target, job, connection })
+  }
+  function sendStop(): void {
+    const exact = confirmationRef.current
+    if (suspended || !exact || exact !== visibleConfirmation || exact.connection !== connection) return
+    confirm()
+    const job = currentJob(exact.target)
+    if (!job) return setNotice('The exact job is no longer available; no stop was sent.')
+    const blocked = disabledStop(job)
+    if (blocked) return setNotice(blocked)
+    if (served && exact.target.generation) void stops.stopRemote(job, exact.target.generation)
+    else if (jobs) {
+      stops.stopLocal(job, jobs)
+      local.refresh()
+    }
+  }
+
+  function openLog() {
+    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    const job = targetJob()
+    if (job && online) {
+      setNotice('')
+      void log.capture(identifyJob(job, generation))
+    }
+  }
+  function hasSession(job?: WorkspaceJobSummary) {
+    if (!online || !job?.sessionId || job.state === 'lost' || !onOpenSession) return false
+    try { return canOpenSession?.(job) === true } catch { return false }
+  }
+  function openSession() {
+    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    const selected = targetJob()
+    if (!selected?.sessionId) return
+    const latest = currentJob(identifyJob(selected, generation))
+    if (!latest || latest.sessionId !== selected.sessionId || !hasSession(latest)) return
+    if (onOpenSession?.(latest) !== true) setNotice('The exact owning conversation cannot be opened safely.')
+  }
+  function startFilter() {
+    setDraft({ text: filter, cursorPosition: filter.length })
+    setPanel('filter')
+    log.cancelPending()
+  }
+  function editFilter(next: typeof draft) {
+    if (!suspended) setDraft({ text: next.text.slice(0, 160), cursorPosition: Math.min(160, next.cursorPosition) })
+  }
+  function applyFilter(text: string) {
+    if (suspended || modeRef.current !== 'filter') return
+    const query = cleanActivityText(text).replace(/\s+/g, ' ').trim().slice(0, 160)
+    memory.filter = query
+    setFilter(query)
+    setPanel('list')
+  }
+  function refresh() {
+    if (served) remote.retry()
+    else local.refresh()
+    setNotice('')
+    log.cancelPending()
+  }
+  function back() {
+    if (suspended) return
+    if (confirmation || confirmationRef.current) confirm()
+    else if (modeRef.current !== 'list') setPanel('list')
+    else onClose()
+  }
+
+  const selectedReceipt = selected && stops.records.find((stop) => stop.jobId === selected.jobId &&
+    stop.generation === generation && (stop.createdAt === undefined || stop.createdAt === selected.createdAt))
+  const receiptIndex = receiptId === undefined ? 0 : stops.records.findIndex((stop) => stop.requestId === receiptId)
+  const inspectedReceipt = stops.records[receiptIndex]
+  const counts = `${rows.length} shown · ${snapshot.jobs.length} retained · ${snapshot.omitted} omitted`
+  const status = unavailable ?? (online
+    ? snapshot.jobs.length ? 'Live snapshot' : snapshot.omitted ? 'Live · no rows retained' : 'Live · no jobs reported'
+    : served
+      ? remote.status === 'unsupported' ? 'Source does not support Workspace Jobs.'
+        : observedAt !== undefined ? 'Last seen · owner unreachable'
+          : remote.status === 'connecting' ? 'Connecting to the owning host…'
+            : remote.status === 'retrying' ? 'Retrying the owner connection…'
+              : kind === 'attached' ? 'Unavailable · reattach the owning session' : 'Unavailable · retrying the owning host'
+      : observedAt !== undefined ? 'Last seen · worktree unavailable' : 'Jobs are unavailable for this source.')
+  const selectedStatus = selected && disabledStop(selected)
+  const sessionAvailable = hasSession(selected)
+  const needsSelection = online && !selected && snapshot.jobs.length > 0
+  const message = notice || log.status
+  const headerRows = observedAt === undefined ? 4 : 5
+  const footerRows = mode === 'receipts' ? 5 : mode === 'filter' ? 2
+    : 3 + [selectedStatus, sessionAvailable, needsSelection, selectedReceipt, message].filter(Boolean).length
+  const bodyHeight = Math.max(1, terminalHeight - headerRows - footerRows)
+  const describe = (record: JobStopObservation, label?: string) => {
+    const status = record.status === 'sending' && !online ? 'unknown' : record.status
+    const text = label ?? (status === 'unknown' && !record.generation
+      ? 'Stop outcome unknown · cleanup not verified' : receiptLabels[status])
+    const earlier = record.generation && record.generation !== generation ? ' · previous host generation' : ''
+    return `${text}${earlier}`
   }
 
   useKeyboard((key) => {
-    if (key.defaultPrevented || key.ctrl || key.meta) return
-    if (reader) {
-      if (reader.nextBefore && key.name === 'f9') {
-        key.preventDefault()
-        loadLog(reader.target, reader.nextBefore)
-      }
-      return
-    }
-    if (key.name === 'l' && toggleScope && !awaiting.current) {
-      key.preventDefault()
-      toggleScope()
-      return
-    }
-    if (key.name === 'escape' || key.name === 'f10') {
-      key.preventDefault()
-      if (awaiting.current) confirm()
-      else onClose()
-      return
-    }
-    if (confirmation || awaiting.current) {
-      if (key.name !== 'return') return
-      key.preventDefault()
-      const target = awaiting.current
-      if (target && confirmation === target) {
-        confirm()
-        stop(target)
-      }
-      return
-    }
-    const index = indexFor(selectedRef.current)
-    const target = rows[index]
-    if (
-      key.name === 'up' ||
-      key.name === 'down' ||
-      key.name === 'pageup' ||
-      key.name === 'pagedown'
-    ) {
-      key.preventDefault()
-      const amount = key.name.startsWith('page') ? pageSize : 1
-      const offset =
-        key.name === 'up' || key.name === 'pageup' ? -amount : amount
-      const next =
-        rows[
-          index < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, index + offset))
-        ]
-      if (next) {
-        logSequence.current++
-        select(next.jobId, generation)
-        setNotice('')
-      }
-    } else if (key.name === 'r') {
-      key.preventDefault()
-      if (served) remote.retry()
-      else if (jobs) setLocal(jobs.snapshot())
-    } else if (online && key.name === 'x' && target?.canStop) {
-      key.preventDefault()
-      confirm({ job: target, generation })
-      setNotice('')
-    } else if (online && key.name === 'return' && target) {
-      key.preventDefault()
-      loadLog({ job: target, generation })
-    }
+    if (suspended || key.defaultPrevented || key.ctrl || key.meta || key.option || log.current.current || modeRef.current === 'filter') return
+    const name = key.name
+    if (name === 'escape' || name === 'f10') back()
+    else if (confirmation || confirmationRef.current) {
+      if (name === 'return') sendStop()
+    } else if (modeRef.current === 'receipts') {
+      if (name === 'v') setPanel('list')
+      else if (name === 'r') refresh()
+      else if (['up', 'down', 'pageup', 'pagedown'].includes(name)) {
+        const current = receiptRef.current === undefined ? 0 : stops.records.findIndex((stop) => stop.requestId === receiptRef.current)
+        const next = stops.records[moveIndex(current, name, bodyHeight, stops.records.length)]
+        if (next) {
+          receiptRef.current = next.requestId
+          setReceiptId(next.requestId)
+        }
+      } else return
+    } else if (name === 'l' && switchScope) switchScope()
+    else if (name === '/') startFilter()
+    else if (name === 'v') { log.cancelPending(); setPanel('receipts') }
+    else if (name === 'd') { log.cancelPending(); setPanel(modeRef.current === 'details' ? 'list' : 'details') }
+    else if (name === 'r') refresh()
+    else if (name === 'x') askStop()
+    else if (name === 'o') openSession()
+    else if (name === 'return') openLog()
+    else if (['up', 'down', 'pageup', 'pagedown'].includes(name)) {
+      const job = rows[moveIndex(indexFor(selectedRef.current), name, bodyHeight, rows.length)]
+      if (job) pick(job)
+    } else return
+    key.preventDefault()
   })
 
-  if (reader)
+  if (log.view) {
+    const { target, page, newer, omittedNewer } = log.view
+    const job = snapshot.jobs.find((item) => matchesJob(target, item, generation))
+    const canPage = online && !!job && job.state !== 'lost' && !log.loading
+    const frozen = !online ? 'Owner unreachable · showing retained capture.'
+      : !job || job.state === 'lost' ? 'Exact job or owner unavailable · showing retained capture.' : undefined
     return (
       <OutputReaderScreen
-        key={reader.document.id}
-        initialDocument={reader.document}
+        key={page.document.id}
+        initialDocument={page.document}
         messages={[]}
-        onClose={() => {
-          logSequence.current++
-          setReader(undefined)
+        suspended={suspended}
+        captureControls={{
+          context: `Jobs · ${scopeLabel}`,
+          status: frozen ?? (log.status || (omittedNewer && !newer.length ? 'Other newer pages are no longer retained.' : `Captured ${observationTime(page.capturedAt)}`)),
+          older: canPage && page.nextBefore ? log.older : undefined,
+          newer: !log.loading && newer.length ? log.newer : undefined,
+          refreshTail: canPage ? log.refresh : undefined,
         }}
+        onClose={log.close}
       />
     )
+  }
 
-  const line = (text: string, accent = false, id?: string) => (
-    <text
-      key={id}
-      fg={accent ? theme.primary : theme.foreground}
-      wrapMode="none"
-    >
-      {sliceTextCells(text, 0, Math.max(1, terminalWidth - 2))}
+  const line = (text: string, accent = false, cells = width) => (
+    <text fg={accent ? theme.primary : theme.foreground} wrapMode="none" style={{ height: 1, flexShrink: 0 }}>
+      {sliceTextCells(cleanActivityText(text), 0, cells)}
     </text>
   )
-  const status =
-    unavailable ??
-    (served
-      ? remote.status === 'unsupported'
-        ? 'The attached server does not support Workspace Jobs.'
-        : !online
-          ? snapshot.jobs.length
-            ? 'Disconnected · last seen. Controls are unavailable until reattached.'
-            : remote.status === 'connecting'
-              ? 'Connecting to the owning host…'
-              : 'Waiting for the owning host. Controls unavailable.'
-          : undefined
-      : undefined)
+  const action = (title: string, run: () => void) => (
+    <Button onClick={suspended ? undefined : run} focusable={false}>
+      {line(title, !suspended)}
+    </Button>
+  )
+  const actions = (children: React.ReactNode) => (
+    <box flexDirection="row" gap={2} height={1} flexShrink={0}>{children}</box>
+  )
+  const jobDetails = (cells: number) => selected ? (
+    <>
+      {line(`Details · ${jobLabel(selected.label)}`, true, cells)}
+      {line(`Process: ${jobState(selected)} · ${jobAge(selected, observedAt ?? Date.now())}`, false, cells)}
+      {line(`Owning session: ${selected.sessionId ?? 'not reported'}`, false, cells)}
+      {line('Consumer sessions: not reported', false, cells)}
+      {line(`Reported parent agent: ${selected.agentId || 'not reported'}`, false, cells)}
+      {line(`Job: ${selected.jobId}`, false, cells)}
+      {line(`Run: ${selected.runId}`, false, cells)}
+      {selected.cleanup === 'unconfirmed' && line('Process cleanup unconfirmed', true, cells)}
+    </>
+  ) : line('No exact job selected.', false, cells)
   return (
-    <box
-      flexDirection="column"
-      paddingLeft={1}
-      paddingRight={1}
-      width="100%"
-      height="100%"
-      backgroundColor={theme.surface}
-    >
-      {line(
-        shared ? 'Jobs · shared worktree' : 'Jobs · current workspace and host',
-        true,
+    <box flexDirection="column" paddingLeft={1} paddingRight={1} width="100%" height="100%" backgroundColor={theme.background}>
+      {line(`Jobs · ${scopeLabel}`, true)}
+      {line(status)}
+      {observedAt !== undefined && line(`Observed ${observationTime(observedAt)}`)}
+      {line(kind === 'attached' ? 'Only jobs reported by the attached host are listed.' : kind === 'shared'
+        ? 'Participating hosts in this worktree and profile.' : 'Process-local capture · logs are tail only.')}
+      {line(observed ? counts + (filter && mode !== 'filter' ? ` · Filter: ${filter}` : '') : 'No snapshot received.')}
+      {visibleConfirmation ? (
+        <>
+          {line(`Stop ${sliceTextCells(jobLabel(visibleConfirmation.job.label), 0, Math.max(1, width - 6))}?`, true)}
+          {line('Request stop now; cleanup must still be verified.')}
+          {actions(<>{action('Confirm stop (Enter)', sendStop)}{action('Cancel (Esc)', () => confirm())}</>)}
+        </>
+      ) : mode === 'receipts' ? (
+        <>
+          {line('Stop receipts · exact reported targets', true)}
+          <SelectableList
+            maxHeight={Math.min(bodyHeight, Math.max(1, stops.records.length))}
+            focusedIndex={receiptIndex}
+            emptyMessage="No stop receipts retained."
+            items={stops.records.map((stop) => {
+              const label = describe(stop, stop.status === 'confirmed' ? 'Cleanup confirmed' : undefined)
+              return { id: stop.requestId, label: `${sliceTextCells(stop.label ?? 'Job no longer displayed', 0, Math.max(1, width - 15 - label.length))} · ${label}` }
+            })}
+            onSelect={(item) => {
+              if (suspended) return
+              receiptRef.current = item.id
+              setReceiptId(item.id)
+            }}
+          />
+          {inspectedReceipt && line(`Job: ${inspectedReceipt.jobId}`)}
+          {inspectedReceipt && line(`Request: ${inspectedReceipt.requestId}`)}
+          {inspectedReceipt?.generation && line(`Generation: ${inspectedReceipt.generation}`)}
+          {actions(<>{action('R Check receipts', refresh)}{action('Esc Jobs', back)}</>)}
+        </>
+      ) : (
+        <>
+          {mode === 'filter' && (
+            <MultilineInput
+              focused={!suspended} pasteEnabled={!suspended} minHeight={1} maxHeight={1}
+              placeholder="Filter retained jobs (name, state, exit)…"
+              value={draft.text} cursorPosition={draft.cursorPosition}
+              onChange={editFilter}
+              onPaste={createTextPasteHandler(draft.text, draft.cursorPosition, editFilter)}
+              onSubmit={(next) => applyFilter((next ?? draft).text)}
+              onKeyIntercept={(key) => {
+                if (key.name !== 'escape' || suspended) return false
+                setPanel('list')
+                return true
+              }}
+            />
+          )}
+          <box flexDirection="row" gap={2}>
+            {(split || mode !== 'details') && (
+              <box flexDirection="column" width={listWidth}>
+                <SelectableList
+                  maxHeight={Math.min(bodyHeight, Math.max(1, rows.length))}
+                  focusedIndex={index}
+                  emptyMessage={filter && snapshot.jobs.length ? 'No matches in retained jobs.' : 'No rows in this view.'}
+                  items={rows.map((job, idx) => {
+                    const state = `${jobState(job)} · ${jobAge(job, observedAt ?? Date.now())}`
+                    const title = sliceTextCells(jobLabel(job.label), 0, Math.max(1, listWidth - state.length - 8))
+                    return { id: jobIdentityKey(identifyJob(job, generation)), label: `${idx === index ? '› ' : '  '}${title} · ${state}` }
+                  })}
+                  onSelect={(item) => {
+                    const row = rows.find((job) => jobIdentityKey(identifyJob(job, generation)) === item.id)
+                    if (row) pick(row)
+                  }}
+                />
+              </box>
+            )}
+            {(split || mode === 'details') && (
+              <box flexDirection="column" width={split ? width - listWidth - 2 : width} height={Math.min(bodyHeight, 8)} overflow="hidden">
+                {jobDetails(split ? width - listWidth - 2 : width)}
+              </box>
+            )}
+          </box>
+          {mode !== 'filter' && <>
+            {needsSelection && line('Select a job to use its controls.')}
+            {selectedStatus && line(selectedStatus)}
+            {selectedReceipt && line(`${describe(selectedReceipt)} · ${selectedReceipt.label ?? 'selected job'}`, true)}
+            {message && line(message, true)}
+            {actions(<>
+              {online && selected && selected.state !== 'lost' && action('Enter logs', openLog)}
+              {selected && action(mode === 'details' ? 'D List' : 'D Details', () => setPanel(mode === 'details' ? 'list' : 'details'))}
+              {selected && !selectedStatus && action('X Stop', askStop)}
+              {action('Esc Back', back)}
+            </>)}
+            {sessionAvailable && actions(action('O Open owning conversation', openSession))}
+            {actions(<>
+              {action('/ Filter', startFilter)}
+              {(jobs || served) && action(online ? 'R Refresh' : 'R Retry', refresh)}
+              {action(`V Receipts${stops.records.length ? ` (${stops.records.length})` : ''}`, () => setPanel('receipts'))}
+            </>)}
+            {actions(<>
+              {line('↑↓ Select · PgUp/PgDn Page')}
+              {switchScope && action(kind === 'shared' ? 'L This process' : 'L Shared', switchScope)}
+            </>)}
+          </>}
+          {mode === 'filter' && line('Enter apply · Esc cancel · empty clears filter')}
+        </>
       )}
-      {line(
-        `↑↓ select · PgUp/PgDn page · ${online ? 'Enter logs · X stop · ' : ''}R refresh · Esc back`,
-      )}
-      {line(shared
-        ? 'Only participating hosts in this worktree and profile are listed.'
-        : served
-          ? 'Only jobs reported by the attached host are listed.'
-          : 'Only background processes started by the current host are listed.')}
-      {toggleScope &&
-        line(shared ? 'L current host only' : 'L shared worktree')}
-      {status && line(status)}
-      {!status &&
-        rows.length === 0 &&
-        line('No Openbuff process jobs for this workspace.')}
-      {rows
-        .slice(start, start + pageSize)
-        .map((job) =>
-          line(
-            `${job.jobId === selected?.jobId ? '›' : ' '} ${job.state}${job.cleanup === 'unconfirmed' ? ' (cleanup unconfirmed)' : ''} · ${job.label}`,
-            job.jobId === selected?.jobId,
-            job.jobId,
-          ),
-        )}
-      {snapshot.omitted > 0 &&
-        line(`${snapshot.omitted} additional jobs omitted.`)}
-      {rows.length > pageSize &&
-        line(`${Math.max(0, index + 1)} of ${rows.length} jobs`)}
-      {selected &&
-        line(
-          `Job ${selected.jobId} · run ${selected.runId} · agent ${selected.agentId}${selected.exitCode == null ? '' : ` · exit ${selected.exitCode}`}`,
-        )}
-      {selected && line(`Owning session: ${selected.sessionId ? cleanActivityText(selected.sessionId) : 'not reported'}`)}
-      {selected && line('Consumer sessions: not reported')}
-      {online && rows.length > 0 && !selected && line('Select a job to use its controls.')}
-      {online &&
-        confirmation &&
-        line(
-          `Stop ${confirmation.job.label}? Enter confirm · Esc cancel`,
-          true,
-        )}
-      {notice && line(notice, true)}
-      {shownReceipt && line(describeReceipt(shownReceipt, generation), true)}
     </box>
   )
+}
+
+function moveIndex(index: number, key: string, pageSize: number, count: number) {
+  const amount = key.startsWith('page') ? pageSize : 1
+  return index < 0 ? 0 : Math.max(0, Math.min(count - 1, index + (key === 'up' || key === 'pageup' ? -amount : amount)))
 }

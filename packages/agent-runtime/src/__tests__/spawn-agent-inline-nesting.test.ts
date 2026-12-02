@@ -1,4 +1,5 @@
 import { TEST_USER_ID } from '@codebuff/common/old-constants'
+import { jsonToolResult } from '@codebuff/common/util/messages'
 import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
 import { agentReceiptSchema } from '@codebuff/common/types/agent-handoff'
 import {
@@ -27,6 +28,8 @@ import {
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
 import type { CodebuffToolCall } from '@codebuff/common/tools/list'
 import type { ParamsExcluding } from '@codebuff/common/types/function-params'
+import type { JSONObject } from '@codebuff/common/types/json'
+import type { ToolMessage } from '@codebuff/common/types/messages/codebuff-message'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
 import type { ActionOutcome } from '@codebuff/common/types/run-outcome'
 import type { AgentState } from '@codebuff/common/types/session-state'
@@ -568,15 +571,16 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
     expect(initialChildSystemPrompt).toBe('')
   })
 
-  it('still applies context-pruner history updates to the parent', async () => {
+  it('applies only the confirmed, parent-authorized context-pruner replacement', async () => {
     spyOn(runAgentStep, 'loopAgentSteps').mockImplementation(
       async (options) => {
+        options.compactionEditor!.propose([
+          { role: 'user', content: [{ type: 'text', text: 'compacted parent memory' }] },
+        ], options.agentState.taskMemory)
         options.agentState.messageHistory = [
-          {
-            role: 'user',
-            content: [{ type: 'text', text: 'compacted parent memory' }],
-          },
+          { role: 'user', content: [{ type: 'text', text: 'private child scaffolding' }] },
         ]
+        options.agentState.runOutcome = { termination: 'completed' }
         return {
           agentState: options.agentState,
           output: { type: 'lastMessage', value: [] },
@@ -591,9 +595,13 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
     }
     const childAgent = createMockAgent('context-pruner')
     const sessionState = getInitialSessionState(mockFileContext)
+    sessionState.mainAgentState.messageHistory = [{
+      role: 'user', content: [{ type: 'text', text: 'original parent fact '.repeat(100) }],
+    }]
 
     await handleSpawnAgentInline({
       ...handleSpawnAgentInlineBaseParams,
+      takeParentCompactionPermit: () => ({ budget: { triggerBudgetTokens: 100, targetBudgetTokens: 50 } }),
       tools: {},
       agentState: sessionState.mainAgentState,
       agentTemplate: parentAgent,
@@ -1345,178 +1353,83 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
     ).toBe(false)
   })
 
-  it('requires and preserves a structural receipt for general audit agents', () => {
+  describe('general audit receipts', () => {
+    const spawnParams = {
+      sessionSlug: 'readiness',
+      shardId: 'services',
+      snapshotId: 'snapshot-1',
+    }
     const artifactPath = '.agents/sessions/readiness/findings/services.md'
-    const receipt = buildRuntimeAgentReceipt({
-      agentType: 'general-agent',
-      agentId: 'general-2',
-      spawnParams: {
-        sessionSlug: 'readiness',
-        shardId: 'services',
-        snapshotId: 'snapshot-1',
+    const contentHash = `sha256:${'a'.repeat(64)}`
+    // The SDK returns the same canonical acknowledgment after a new write or
+    // a replay whose persisted artifact was verified byte-for-byte.
+    const acknowledgment = {
+      artifactPath,
+      artifacts: [artifactPath],
+      contentHash,
+      structuralReceipt: {
+        schema_version: 1,
+        snapshot_id: spawnParams.snapshotId,
+        shard_id: spawnParams.shardId,
+        subsystem_ids: ['server'],
+        files: ['server/src/worker.ts'],
+        domains: ['correctness'],
+        artifact: { session_slug: spawnParams.sessionSlug, content_hash: contentHash },
       },
-      output: {
-        type: 'lastMessage',
-        value: [
-          {
+    }
+    const collision = {
+      artifactPath,
+      errorMessage: 'An artifact already exists and its contents are not this call’s findings.',
+      alreadyPersisted: { schema_version: 1, shardId: spawnParams.shardId, artifactPath },
+    }
+    const auditToolMessage = (value: JSONObject): ToolMessage => ({
+      role: 'tool',
+      toolName: 'write_audit_findings',
+      toolCallId: 'audit-write-call',
+      content: jsonToolResult(value),
+    })
+    const buildAuditReceipt = (toolMessage: ToolMessage) =>
+      buildRuntimeAgentReceipt({
+        agentType: 'general-agent',
+        agentId: 'general-audit-child',
+        spawnParams,
+        output: {
+          type: 'lastMessage',
+          value: [{
             role: 'assistant',
-            content: [
-              {
-                type: 'tool-call',
-                toolName: 'task_completed',
-                input: {},
-              },
-            ],
-          },
-        ],
-      },
-      agentState: {
-        messageHistory: [
-          {
-            role: 'tool',
-            toolName: 'write_audit_findings',
-            content: [
-              {
-                type: 'json',
-                value: {
-                  artifacts: [artifactPath],
-                  structuralReceipt: {
-                    schema_version: 1,
-                    snapshot_id: 'snapshot-1',
-                    shard_id: 'services',
-                    subsystem_ids: ['server'],
-                    files: ['server/src/worker.ts'],
-                    domains: ['correctness'],
-                  },
-                },
-              },
-            ],
-          },
-        ],
-      } as any,
+            content: [{ type: 'tool-call', toolName: 'task_completed', toolCallId: 'completed-call', input: {} }],
+          }],
+        },
+        agentState: { ...getInitialAgentState(), messageHistory: [toolMessage] },
+      })
+
+    it('completes the shard and preserves the artifact from a scoped write acknowledgment', () => {
+      const receipt = buildAuditReceipt(auditToolMessage(acknowledgment))
+      expect(receipt.status).toBe('completed')
+      expect(receipt.artifacts).toEqual([artifactPath])
+      expect(receipt.errors).toEqual([])
     })
 
-    expect(receipt.status).toBe('completed')
-    expect(receipt.artifacts).toEqual([artifactPath])
-    expect(receipt.errors).toEqual([])
-  })
-
-  it('accepts an already-persisted collision result as the audit gate for a general audit agent', () => {
-    // write_audit_findings creates the artifact exclusively, so an
-    // already-exists rejection means this shard's findings are already durably
-    // at that path. The rejection carries no structuralReceipt, so without the
-    // snapshot-bound already-persisted marker the shard would resolve partial
-    // with a retryable audit-receipt error despite its persisted findings.
-    const artifactPath = '.agents/sessions/readiness/findings/services.md'
-    const receipt = buildRuntimeAgentReceipt({
-      agentType: 'general-agent',
-      agentId: 'general-audit-collision',
-      spawnParams: {
-        sessionSlug: 'readiness',
-        shardId: 'services',
-        snapshotId: 'snapshot-1',
-      },
-      output: {
-        type: 'lastMessage',
-        value: [
-          {
-            role: 'assistant',
-            content: [
-              { type: 'tool-call', toolName: 'task_completed', input: {} },
-            ],
-          },
-        ],
-      },
-      agentState: {
-        messageHistory: [
-          {
-            role: 'tool',
-            toolName: 'write_audit_findings',
-            content: [
-              {
-                type: 'json',
-                value: {
-                  artifactPath,
-                  errorMessage: `Failed to create file: the file already exists. Shard id "services": this shard's findings are already persisted at ${artifactPath}; treat this as already written and do not write a duplicate.`,
-                  alreadyPersisted: {
-                    schema_version: 1,
-                    shardId: 'services',
-                    artifactPath,
-                    snapshot_id: 'snapshot-1',
-                  },
-                },
-              },
-            ],
-          },
-        ],
-      } as any,
+    it.each([
+      ['a collision without an acknowledgment', auditToolMessage(collision)],
+      ['a collision claiming the requested snapshot', auditToolMessage({
+        ...collision,
+        alreadyPersisted: { ...collision.alreadyPersisted, snapshot_id: spawnParams.snapshotId },
+      })],
+      ['an acknowledgment for another snapshot', auditToolMessage({
+        ...acknowledgment,
+        structuralReceipt: { ...acknowledgment.structuralReceipt, snapshot_id: 'snapshot-2' },
+      })],
+      ['an acknowledgment copied into set_output', { ...auditToolMessage(acknowledgment), toolName: 'set_output' }],
+      ['a write result without a call ID', { ...auditToolMessage(acknowledgment), toolCallId: '' }],
+    ] as const)('does not complete the shard with %s', (_label, toolMessage) => {
+      const receipt = buildAuditReceipt(toolMessage)
+      expect(receipt.status).toBe('partial')
+      expect(receipt.errors).toEqual([expect.objectContaining({
+        message: expect.stringContaining('write_audit_findings structuralReceipt'),
+        retryable: true,
+      })])
     })
-
-    expect(receipt.status).toBe('completed')
-    expect(receipt.errors).toEqual([])
-    expect(
-      receipt.errors.some((error) =>
-        error.message.includes('write_audit_findings'),
-      ),
-    ).toBe(false)
-  })
-
-  it('still fails the audit gate when the collision marker names another snapshot', () => {
-    // The snapshot binding must keep the gate unforgeable by any colliding
-    // write, so a marker for a different snapshot stays partial + retryable.
-    const artifactPath = '.agents/sessions/readiness/findings/services.md'
-    const receipt = buildRuntimeAgentReceipt({
-      agentType: 'general-agent',
-      agentId: 'general-audit-collision-mismatch',
-      spawnParams: {
-        sessionSlug: 'readiness',
-        shardId: 'services',
-        snapshotId: 'snapshot-2',
-      },
-      output: {
-        type: 'lastMessage',
-        value: [
-          {
-            role: 'assistant',
-            content: [
-              { type: 'tool-call', toolName: 'task_completed', input: {} },
-            ],
-          },
-        ],
-      },
-      agentState: {
-        messageHistory: [
-          {
-            role: 'tool',
-            toolName: 'write_audit_findings',
-            content: [
-              {
-                type: 'json',
-                value: {
-                  artifactPath,
-                  errorMessage: 'the file already exists',
-                  alreadyPersisted: {
-                    schema_version: 1,
-                    shardId: 'services',
-                    artifactPath,
-                    snapshot_id: 'snapshot-1',
-                  },
-                },
-              },
-            ],
-          },
-        ],
-      } as any,
-    })
-
-    expect(receipt.status).toBe('partial')
-    expect(
-      receipt.errors.some(
-        (error) =>
-          error.retryable &&
-          error.message.includes('write_audit_findings structuralReceipt'),
-      ),
-    ).toBe(true)
   })
 })
 

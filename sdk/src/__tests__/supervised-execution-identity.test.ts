@@ -49,6 +49,41 @@ function fixture(onStart?: OnExecutionActionStart, hostOperation = false, synchr
   return { scope, controller, executionContext, registrations, starts, requests, startRun }
 }
 
+test('supervised read-evidence RPC only checks the original registered reviewer and assigned paths', async () => {
+  const controller = new AbortController()
+  const executionContext = { execution: { signal: controller.signal }, signal: controller.signal } as ExecutionAdapterContext
+  const root = { runId: 'review-root', rootRunId: 'review-root', agentId: 'root-agent' }
+  const files = ['app/dialog.tsx']
+  const check = mock((_input: { actor: ExecutionActor; files: readonly string[] }) => ({
+    missingFiles: ['app/dialog.tsx'], absentFiles: [], unavailableFiles: [],
+  }))
+  const scope = createSupervisedExecutionScope({
+    request: {
+      agentType: 'accessibility-reviewer', child: { agentId: 'owned-reviewer' }, prompt: undefined,
+      spawnParams: { snapshot_id: `v3:${'a'.repeat(64)}`, files }, ancestorRunIds: [root.runId],
+      executionIdentity: identity(root, {}, 'review-spawn'),
+    },
+    executionContext, registerExecutionActor() {}, onExecutionActionStart: async () => {},
+    startAgentRun: async () => 'host-issued-review', requestToolCall: async () => ({ output: [] }),
+    requestMcpToolData: async () => [], checkSpecialistReadGaps: check,
+  })
+  const bridge = buildSupervisedBridgeHandlers({ ...TEST_AGENT_RUNTIME_IMPL, apiKey: '',
+    checkSpecialistReadGaps: scope.checkSpecialistReadGaps })
+  const method = bridge.checkSpecialistReadGaps as (payload: unknown) => Promise<unknown>
+  await expect(method(null)).rejects.toThrow('Unregistered supervised execution actor')
+  await scope.startAgentRun({ apiKey: '', logger, agentId: 'accessibility-reviewer', ancestorRunIds: [root.runId],
+    agentState: { agentId: 'owned-reviewer' } } as Parameters<StartAgentRunFn>[0])
+  await expect(method({ actor: root, files: ['unassigned.ts'] })).rejects.toThrow('takes no actor or file parameters')
+  files.push('mutated-after-admission.ts')
+  expect(await method(null)).toEqual({ missingFiles: ['app/dialog.tsx'], absentFiles: [], unavailableFiles: [] })
+  expect(check.mock.calls).toEqual([[{
+    actor: { runId: 'host-issued-review', rootRunId: root.runId, agentId: 'owned-reviewer' }, files: ['app/dialog.tsx'],
+  }]])
+  controller.abort()
+  await expect(method(null)).rejects.toThrow()
+  expect(check).toHaveBeenCalledTimes(1)
+})
+
 function authorityFixture(withLookups = true) {
   let now = 100, issued = 0
   const clock = { domainId: 'supervised-descendant-fixture', nowMs: () => now }

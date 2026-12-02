@@ -14,15 +14,18 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { getCurrentChatId, getProjectRoot, setCurrentChatId } from '../project-files'
 import { createStreamController } from './stream-state'
 import { useChatStore } from '../state/chat-store'
+import { getConfigDir } from '../utils/auth'
+import { reconcileDetachedWorkerMessages } from '../utils/background-agent-observation'
 import { stampRunPromptBoundary } from '../utils/conversation-fork'
 import { getCodebuffClient, getAttachTarget } from '../utils/codebuff-client'
 import { getLocalCoordination } from '../utils/coordination'
 import { captureManagedWorkerLead } from '../utils/managed-workspace-workers'
 import { localAgentWorkspaceJobs } from '../utils/agent-workspace-jobs'
-import { AGENT_MODE_TO_COST_MODE, AGENT_MODE_TO_ID } from '../utils/constants'
+import { AGENT_MODE_TO_COST_MODE, AGENT_MODE_TO_ID, ATTACHED_MODE_UNAVAILABLE } from '../utils/constants'
 import { createEventHandlerState } from '../utils/create-event-handler-state'
 import { createRunConfig } from '../utils/create-run-config'
-import { loadAgentDefinitions } from '../utils/local-agent-registry'
+import { parseReviewCommand } from '../commands/prompt-builders'
+import { loadAgentDefinitions, resolveLocalRunAdmission, selectLocalAdvisoryReviewer } from '../utils/local-agent-registry'
 import { logger } from '../utils/logger'
 import { getPromptAttachmentBlockReason } from '../utils/pending-attachments'
 import { getOpenbuffProviderReadiness } from '../utils/openbuff-provider'
@@ -85,6 +88,52 @@ import {
 } from '../utils/run-journal-path'
 import { describeRunConfigForLog } from '../utils/run-config-digest'
 
+async function dispatchAdvisoryReview({ content, attached, signal, isCurrent }: {
+  content: string
+  attached: boolean
+  signal: AbortSignal
+  isCurrent: () => boolean
+}): Promise<Pick<RunState, 'advisoryReview' | 'runOutcome'> | undefined> {
+  const scope = parseReviewCommand(content)
+  const gap = (reason: string, code: string, termination: 'failed' | 'cancelled' = 'failed') => ({
+    advisoryReview: { scope, status: 'evidence_gap' as const, reason },
+    runOutcome: { termination, cause: { code, message: reason } },
+  })
+  const unavailable = () => gap(
+    'The attached peer cannot attest a read-only advisory review. No prompt was sent; run /review in a local session.',
+    'remote_advisory_review_unavailable',
+  )
+  const cancelled = () => gap('Advisory review cancelled before dispatch.', 'run_cancelled', 'cancelled')
+  // ACP has no negotiated read-only review lane. Don't even prepare a remote
+  // session, and don't let a cached local client stand in for the attached one.
+  if (attached || getAttachTarget()) return unavailable()
+  try {
+    await whenRegistriesReady()
+    if (!isCurrent()) return
+    if (signal.aborted) return cancelled()
+    if (getAttachTarget()) return unavailable()
+    const selection = selectLocalAdvisoryReviewer()
+    const client = await getCodebuffClient()
+    if (!isCurrent()) return
+    if (signal.aborted) return cancelled()
+    if (getAttachTarget() || client?.options.backend) return unavailable()
+    if (!client) return gap('No local provider client is available for advisory review.', 'advisory_review_dispatch_failed')
+    return await client.run({
+      agent: 'scoped-advisory-review',
+      prompt: content,
+      advisoryReview: scope,
+      advisoryReviewerSource: selection.source,
+      agentDefinitions: selection.definition ? [selection.definition] : [],
+      signal,
+      handleEvent: () => {},
+    })
+  } catch (error) {
+    if (signal.aborted) return cancelled()
+    logger.warn({ error }, '[review] Isolated advisory dispatch failed')
+    return gap('The isolated reviewer could not be dispatched. No independent verdict is available.', 'advisory_review_dispatch_failed')
+  }
+}
+
 type TrackedSteering = {
   chatId: string
   handle: RunSteering
@@ -98,6 +147,25 @@ type TrackedSteering = {
 }
 
 type ArchivedActivityTurn = LocalActivityTurn & { chatId: string }
+
+function captureRestoreScope() {
+  return {
+    cwd: getProjectRoot(),
+    profile: getConfigDir(),
+    chatId: getCurrentChatId(),
+    chatSessionId: useChatStore.getState().chatSessionId,
+    attachment: getAttachTarget(),
+  }
+}
+
+type RestoreScope = ReturnType<typeof captureRestoreScope>
+
+function restoreScopeIsCurrent(scope: RestoreScope): boolean {
+  return scope.cwd === getProjectRoot() && scope.profile === getConfigDir() &&
+    scope.chatId === getCurrentChatId() &&
+    scope.chatSessionId === useChatStore.getState().chatSessionId &&
+    scope.attachment === getAttachTarget()
+}
 
 interface UseSendMessageOptions {
   inputRef: React.MutableRefObject<any>
@@ -125,20 +193,6 @@ interface UseSendMessageOptions {
   continueChat: boolean
   continueChatId?: string
   claimRecentChat?(): boolean
-}
-
-// Choose the agent definition by explicit selection or mode-based fallback.
-const resolveAgent = (
-  agentMode: AgentMode,
-  agentId: string | undefined,
-  agentDefinitions: AgentDefinition[],
-): AgentDefinition | string => {
-  const selectedAgentDefinition =
-    agentId && agentDefinitions.length > 0
-      ? agentDefinitions.find((definition) => definition.id === agentId)
-      : undefined
-
-  return selectedAgentDefinition ?? agentId ?? AGENT_MODE_TO_ID[agentMode]
 }
 
 // Respect bash context, but avoid sending empty prompts when only images are attached.
@@ -224,6 +278,8 @@ export const useSendMessage = ({
   clearMessages: (runState?: RunState | null) => void
   retryRestore: () => void
   cancelRestore: () => void
+  /** Probe at launch dispatch, including the gap before the restore UI commits. */
+  isInitialPromptReady: () => boolean
   getSteeringTurnId: () => string | null
   getDetachedTurns: () => LocalActivityTurn[]
   activityRevision: number
@@ -288,6 +344,11 @@ export const useSendMessage = ({
     if (turns.get(turnId) !== turn) return
     const currentChat = turn.chatId === getCurrentChatId()
     const workers = readDetachedWorkers(turn.handle)
+    if (currentChat && workers.some((worker) => !worker.active && worker.outcome)) {
+      const state = useChatStore.getState()
+      const messages = reconcileDetachedWorkerMessages(state.messages, turnId, workers)
+      if (messages !== state.messages) state.setMessages(messages)
+    }
     if (!currentChat || (!turn.running && !workers.some((worker) => worker.active))) {
       turns.delete(turnId)
       turn.stopWatching()
@@ -352,6 +413,14 @@ export const useSendMessage = ({
   const restoreBlockedRef = useRef((continueChat || Boolean(claimRecentChat)) && !previousRunStateRef.current)
   const restoreRetryRef = useRef<(() => void) | null>(null)
   const restoreOwnerRef = useRef(Symbol('selected-session-restore'))
+  // Undefined before mount; null once the launch owner has been invalidated.
+  const launchScopeRef = useRef<RestoreScope | null | undefined>(undefined)
+  const restoreEffectLiveRef = useRef(false)
+  const isInitialPromptReady = useCallback(() => {
+    const scope = launchScopeRef.current
+    return !!scope && restoreEffectLiveRef.current && !restoreBlockedRef.current &&
+      useChatStore.getState().sessionRestore === null && restoreScopeIsCurrent(scope)
+  }, [])
 
   // Keep the latest scrollToLatest reachable without putting it in the restore
   // effect's dependency array: scrollToLatest's useCallback (useChatScrollbox)
@@ -367,15 +436,30 @@ export const useSendMessage = ({
   })
 
   useEffect(() => {
-    const startup = !continueChat && (recentClaim.current ??= claimRecentChat?.() === true)
-    if ((!continueChat && !startup) || previousRunStateRef.current) {
+    const scope = captureRestoreScope()
+    if (launchScopeRef.current === undefined) launchScopeRef.current = scope
+    restoreEffectLiveRef.current = true
+    const cleanupScope = () => { restoreEffectLiveRef.current = false }
+    // An attached seat is resolved by its remote owner, never by local captures.
+    const startup = !scope.attachment && !continueChat &&
+      (recentClaim.current ??= claimRecentChat?.() === true)
+    if (scope.attachment || (!continueChat && !startup) || previousRunStateRef.current) {
       restoreBlockedRef.current = false
-      return
+      return cleanupScope
     }
-    const startupScope = startup ? { cwd: getProjectRoot(), chatId: getCurrentChatId() } : undefined
     let cancelled = false
     let scrollTimer: ReturnType<typeof setTimeout> | undefined
     let activeRestoreController: AbortController | null = null
+    const ownsRestoreState = () =>
+      useChatStore.getState().sessionRestore?.owner === restoreOwnerRef.current
+    const abandonReplacedScope = () => {
+      if (restoreScopeIsCurrent(scope)) return false
+      activeRestoreController?.abort()
+      launchScopeRef.current = null
+      restoreBlockedRef.current = false
+      if (ownsRestoreState()) useChatStore.getState().setSessionRestore(null)
+      return true
+    }
     const restore = async () => {
       activeRestoreController?.abort()
       const controller = new AbortController()
@@ -387,17 +471,11 @@ export const useSendMessage = ({
         chatId: continueChatId,
         owner: restoreOwnerRef.current,
       })
-      const loadedState = startup
+      const loadedState = continueChatId === undefined
         ? await loadMostRecentChatStateAsync(undefined, controller.signal, 'startup')
         : await loadMostRecentChatStateAsync(continueChatId, controller.signal)
-      if (
-        cancelled ||
-        controller.signal.aborted ||
-        useChatStore.getState().sessionRestore?.owner !==
-          restoreOwnerRef.current
-      )
-        return
-      if (!loadedState || (startupScope && (startupScope.cwd !== getProjectRoot() || startupScope.chatId !== getCurrentChatId()))) {
+      if (cancelled || controller.signal.aborted || abandonReplacedScope() || !ownsRestoreState()) return
+      if (!loadedState) {
         if (startup) {
           restoreBlockedRef.current = false
           useChatStore.getState().setSessionRestore(null)
@@ -407,31 +485,33 @@ export const useSendMessage = ({
           status: 'error',
           chatId: continueChatId,
           owner: restoreOwnerRef.current,
-          message:
-            'The selected saved session is missing, corrupt, or unreadable. Retry restoration or cancel to start a new session; your draft is preserved.',
+          message: continueChatId === undefined
+            ? 'No usable local saved session was found. Retry or cancel to start a new session; your draft is preserved.'
+            : 'The selected saved session is missing, corrupt, or unreadable. Retry restoration or cancel to start a new session; your draft is preserved.',
         })
         return
       }
-      // The effect's own one-shot cancellation token: effect cleanup sets
-      // `cancelled` (a replaced run) and clearMessages aborts `controller`.
-      // Every late store write below is gated on it so a completed send or a
-      // replaced effect run can never have its messages overwritten by this
-      // load.
-      const restoreIsLive = () => !cancelled && !controller.signal.aborted
+      // Only this successful handoff can move the pending launch from the
+      // boot-time chat ID to the restored chat. Advancing the scope keeps
+      // delayed scroll/archive work bound to the restored owner, too.
       const { setRunState, setMessages } = useChatStore.getState()
-      if (!restoreIsLive()) return
-      if (loadedState.chatId) setCurrentChatId(loadedState.chatId)
+      if (loadedState.chatId) {
+        if (launchScopeRef.current && restoreScopeIsCurrent(launchScopeRef.current)) {
+          launchScopeRef.current = { ...scope, chatId: loadedState.chatId }
+        }
+        scope.chatId = loadedState.chatId
+        setCurrentChatId(loadedState.chatId)
+      }
+      const restoreIsLive = () => !cancelled && !controller.signal.aborted && restoreScopeIsCurrent(scope)
       previousRunStateRef.current = loadedState.runState
       setRunState(loadedState.runState)
       setMessages(loadedState.messages)
-      restoreBlockedRef.current = false
-      useChatStore.getState().setSessionRestore(null)
       // Wait for React to commit the restored messages before targeting the
       // bottom. scrollToLatestRef reads the latest scrollToLatest without
       // making it a dependency of this effect. scrollToLatest also verifies
       // against the settled layout.
       scrollTimer = setTimeout(() => {
-        if (!cancelled && !controller.signal.aborted) {
+        if (restoreIsLive()) {
           scrollToLatestRef.current({ immediate: true })
         }
       }, 0)
@@ -474,6 +554,7 @@ export const useSendMessage = ({
           },
         )
           .then((mergedArchive) => {
+            if (!restoreIsLive()) return
             const { runState: latestRunState, setRunState: setLatestRunState } =
               useChatStore.getState()
             const latestSessionState = latestRunState?.sessionState
@@ -512,13 +593,10 @@ export const useSendMessage = ({
             )
           })
       }
-      // Idle launch can hydrate a saved conversation, not resume an
-      // interrupted turn. Its checkpoint remains available to explicit restore.
-      if (startup) return
-      // P2-3: Check for a mid-turn checkpoint from an interrupted (crashed)
-      // turn. Validate that checkpointTurnId matches a message id in the
-      // restored messages — if not, the checkpoint is stale and discarded.
-      const checkpoint = loadCheckpoint()
+      // Only an explicit continuation considers an interrupted checkpoint;
+      // idle startup never prepares replay. Make the composer ready only once
+      // the restore has decided which checkpoint belongs to this conversation.
+      const checkpoint = startup ? null : loadCheckpoint()
       if (checkpoint) {
         const matchesMessage = loadedState.messages.some(
           (msg) => msg.id === checkpoint.checkpointTurnId,
@@ -539,16 +617,18 @@ export const useSendMessage = ({
           void clearCheckpoint()
         }
       }
+      restoreBlockedRef.current = false
+      useChatStore.getState().setSessionRestore(null)
     }
     let latestRestorePromise: Promise<void> | null = null
     const launchRestore = () => {
-      if (cancelled) return
+      if (cancelled || abandonReplacedScope()) return
       const pending = restore().catch(() => {
         if (
           cancelled ||
           restorePromiseRef.current !== pending ||
-          useChatStore.getState().sessionRestore?.owner !==
-            restoreOwnerRef.current
+          abandonReplacedScope() ||
+          !ownsRestoreState()
         )
           return
         restoreBlockedRef.current = true
@@ -566,6 +646,7 @@ export const useSendMessage = ({
     restoreRetryRef.current = launchRestore
     launchRestore()
     return () => {
+      cleanupScope()
       cancelled = true
       activeRestoreController?.abort()
       if (restoreRetryRef.current === launchRestore)
@@ -574,11 +655,7 @@ export const useSendMessage = ({
         restoreAbortRef.current = null
       if (restorePromiseRef.current === latestRestorePromise)
         restorePromiseRef.current = null
-      if (
-        useChatStore.getState().sessionRestore?.owner ===
-        restoreOwnerRef.current
-      )
-        useChatStore.getState().setSessionRestore(null)
+      if (ownsRestoreState()) useChatStore.getState().setSessionRestore(null)
       if (scrollTimer !== undefined) clearTimeout(scrollTimer)
     }
     // Deps intentionally exclude scrollToLatest (reached through
@@ -644,6 +721,10 @@ export const useSendMessage = ({
     setCanProcessQueue(!stillCancelling && !isQueuePausedRef?.current)
     updateChainInProgress(stillCancelling)
     restoreAbortRef.current?.abort()
+    // Do not make a fresh conversation await the discarded read; late
+    // results are independently rejected by the restore controller.
+    restoreAbortRef.current = null
+    restorePromiseRef.current = null
     restoreBlockedRef.current = false
     if (
       useChatStore.getState().sessionRestore?.owner === restoreOwnerRef.current
@@ -659,6 +740,8 @@ export const useSendMessage = ({
       restoreRetryRef.current?.()
   }, [])
   const cancelRestore = useCallback(() => {
+    if (useChatStore.getState().sessionRestore?.owner !== restoreOwnerRef.current) return
+    launchScopeRef.current = null
     restoreRetryRef.current = null
     clearMessages()
     setCurrentChatId(crypto.randomUUID())
@@ -675,6 +758,7 @@ export const useSendMessage = ({
       postUserMessage?: (prev: ChatMessage[]) => ChatMessage[]
       attachments: PendingAttachment[]
       consumeComposerAttachments: boolean
+      reviewOnly?: true
       isCurrent: () => boolean
       beforeCommit: () => void
     }) => {
@@ -701,7 +785,7 @@ export const useSendMessage = ({
 
   const sendMessage = useCallback<SendMessageFn>(
     async (
-      { content, agentMode, postUserMessage, attachments, onAccepted, coordinationTaskId },
+      { content, agentMode: selectedMode, postUserMessage, attachments, onAccepted, coordinationTaskId, compactionPlanSession, reviewOnly },
       queuedAdmission,
     ) => {
       const removedFromQueue = {
@@ -709,6 +793,7 @@ export const useSendMessage = ({
         reason: 'queued-item-removed',
       } as const
       if (queuedAdmission?.isPending() === false) return removedFromQueue
+      const reviewSubmittedWhileAttached = reviewOnly && getAttachTarget() !== undefined
       if (isTurnBisectionRunning()) {
         return { status: 'not-started', reason: 'bisection-active' }
       }
@@ -722,7 +807,7 @@ export const useSendMessage = ({
       }
       // A direct caller owns only the composer revision it submitted. An
       // explicit capture (queue or action) never reads from the composer.
-      const attachmentCandidates = coordinationTaskId ? [] : [
+      const attachmentCandidates = coordinationTaskId || reviewOnly ? [] : [
         ...(attachments ?? useChatStore.getState().pendingAttachments),
       ]
       // Read setters fresh from the live store on each invocation so they always
@@ -745,10 +830,6 @@ export const useSendMessage = ({
       isChainInProgressRef.current = true
       setCanProcessQueue(false)
       updateChainInProgress(true)
-
-      if (agentMode !== 'PLAN') {
-        setHasReceivedPlanResponse(false)
-      }
 
       // Initialize timer for elapsed time tracking
       const timerController = createSendMessageTimerController({
@@ -798,6 +879,7 @@ export const useSendMessage = ({
         return { status: 'rejected', reason, retryable: true }
       }
 
+      const restoring = restoreBlockedRef.current ? restoreAbortRef.current : null
       try {
         await restorePromiseRef.current
       } catch (error) {
@@ -814,7 +896,7 @@ export const useSendMessage = ({
       }
       let blocked = checkPendingAdmission()
       if (blocked) return blocked
-      if (restoreBlockedRef.current) {
+      if (restoreBlockedRef.current || restoring?.signal.aborted) {
         releaseUnstartedAdmission(false)
         return { status: 'not-started', reason: 'restore-blocked' }
       }
@@ -830,100 +912,112 @@ export const useSendMessage = ({
         return { status: 'not-started', reason: attachmentBlock }
       }
 
-      try {
-        await whenRegistriesReady()
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        const validationResult = await onBeforeMessageSend()
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        if (!validationResult.success) {
-          const reason =
-            validationResult.errors.map((error) => error.message).join('; ') ||
-            'Agent validation could not be completed.'
-          logger.warn(
-            { errors: validationResult.errors },
-            '[send-message] Validation failed',
-          )
-          return rejectAdmission(
-            reason,
-            `⚠️ ${reason} Fix the agent configuration or retry validation.`,
-          )
-        }
-      } catch (error) {
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        logger.error(
-          { error },
-          '[send-message] Validation before message send failed with exception',
-        )
-        // Yield before settlement so a conversation replacement/new owner can
-        // supersede this failed attempt; the stale attempt must not clear the
-        // newer owner's occupancy.
-        await yieldToEventLoop()
-        return rejectAdmission(
-          error instanceof Error ? error.message : String(error),
-          '⚠️ Agent validation failed unexpectedly. Please try again.',
-        )
-      }
-
-      let client: Awaited<ReturnType<typeof getCodebuffClient>>
-      try {
-        client = await getCodebuffClient()
-      } catch (error) {
-        blocked = checkPendingAdmission()
-        if (blocked) return blocked
-        logger.error({ error }, '[send-message] SDK client factory failed')
-        return rejectAdmission(
-          error instanceof Error ? error.message : String(error),
-          '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
-        )
-      }
-      blocked = checkPendingAdmission()
-      if (blocked) return blocked
-      if (!client) {
-        return rejectAdmission(
-          'No provider client is available.',
-          '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
-        )
-      }
-
-      let agentDefinitions: ReturnType<typeof loadAgentDefinitions>
-      let resolvedAgent: ReturnType<typeof resolveAgent>
       const attached = getAttachTarget() !== undefined
-      try {
-        agentDefinitions = loadAgentDefinitions()
-        resolvedAgent = resolveAgent(agentMode, agentId, agentDefinitions)
-        if (attached) {
-          const backend = client.backend
-          if (!backend?.prepareSession)
-            throw new Error('The attached client cannot prepare an ACP session.')
-          await backend.prepareSession({ cwd: client.options.cwd })
+      if (attached && !reviewOnly && (selectedMode !== 'DEFAULT' || agentId !== undefined)) {
+        return rejectAdmission(ATTACHED_MODE_UNAVAILABLE, ATTACHED_MODE_UNAVAILABLE)
+      }
+      let agentDefinitions: AgentDefinition[] = []
+      let resolvedAgent: AgentDefinition | string = AGENT_MODE_TO_ID.DEFAULT
+      let agentMode: AgentMode = 'DEFAULT'
+      let client: Awaited<ReturnType<typeof getCodebuffClient>> | undefined
+      if (!reviewOnly) {
+        try {
+          await whenRegistriesReady()
           blocked = checkPendingAdmission()
           if (blocked) return blocked
-        } else {
-          const providerReadiness = getOpenbuffProviderReadiness({
-            agent: resolvedAgent,
-            agentMode,
-          })
-          if (!providerReadiness.ok) {
-            return rejectAdmission(
-              providerReadiness.message,
-              providerReadiness.message,
-            )
+          if (!attached) {
+            agentDefinitions = loadAgentDefinitions()
+            const admission = resolveLocalRunAdmission(selectedMode, agentId, agentDefinitions)
+            if (!admission.ok) return rejectAdmission(admission.reason, admission.reason)
+            resolvedAgent = admission.agent
+            agentMode = admission.mode
+            const validationResult = await onBeforeMessageSend()
+            blocked = checkPendingAdmission()
+            if (blocked) return blocked
+            if (!validationResult.success) {
+              const reason =
+                validationResult.errors.map((error) => error.message).join('; ') ||
+                'Agent validation could not be completed.'
+              logger.warn(
+                { errors: validationResult.errors },
+                '[send-message] Validation failed',
+              )
+              return rejectAdmission(
+                reason,
+                `⚠️ ${reason} Fix the agent configuration or retry validation.`,
+              )
+            }
           }
+        } catch (error) {
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+          logger.error(
+            { error },
+            '[send-message] Validation before message send failed with exception',
+          )
+          // Yield before settlement so a conversation replacement/new owner can
+          // supersede this failed attempt; it must not clear newer occupancy.
+          await yieldToEventLoop()
+          return rejectAdmission(
+            error instanceof Error ? error.message : String(error),
+            '⚠️ Agent validation failed unexpectedly. Please try again.',
+          )
         }
-      } catch (error) {
+
+        try {
+          client = await getCodebuffClient()
+        } catch (error) {
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+          logger.error({ error }, '[send-message] SDK client factory failed')
+          return rejectAdmission(
+            error instanceof Error ? error.message : String(error),
+            '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
+          )
+        }
         blocked = checkPendingAdmission()
         if (blocked) return blocked
-        const reason = error instanceof Error ? error.message : String(error)
-        logger.error({ error }, '[send-message] Provider readiness failed')
-        return rejectAdmission(
-          reason,
-          attached
-            ? `⚠️ Unable to prepare the attached server: ${reason}`
-            : '⚠️ Unable to resolve provider readiness. Check provider configuration and retry.',
-        )
+        if (!client) {
+          return rejectAdmission(
+            'No provider client is available.',
+            '⚠️ Unable to initialize the provider client. Check provider configuration and retry.',
+          )
+        }
+
+        try {
+          if (attached) {
+            const backend = client.backend
+            if (!backend?.prepareSession)
+              throw new Error('The attached client cannot prepare an ACP session.')
+            await backend.prepareSession({ cwd: client.options.cwd })
+            blocked = checkPendingAdmission()
+            if (blocked) return blocked
+          } else {
+            const providerReadiness = getOpenbuffProviderReadiness({
+              agent: resolvedAgent,
+              agentMode,
+            })
+            if (!providerReadiness.ok) {
+              return rejectAdmission(
+                providerReadiness.message,
+                providerReadiness.message,
+              )
+            }
+          }
+        } catch (error) {
+          blocked = checkPendingAdmission()
+          if (blocked) return blocked
+          const reason = error instanceof Error ? error.message : String(error)
+          logger.error({ error }, '[send-message] Provider readiness failed')
+          return rejectAdmission(
+            reason,
+            attached
+              ? `⚠️ Unable to prepare the attached server: ${reason}`
+              : '⚠️ Unable to resolve provider readiness. Check provider configuration and retry.',
+          )
+        }
+
+        if (agentMode !== 'PLAN') setHasReceivedPlanResponse(false)
       }
 
       const assertNoBisection = () => {
@@ -937,7 +1031,8 @@ export const useSendMessage = ({
           agentMode,
           postUserMessage,
           attachments: attachmentCandidates,
-          consumeComposerAttachments: attachments === undefined,
+          consumeComposerAttachments: !reviewOnly && attachments === undefined,
+          reviewOnly,
           isCurrent: isCurrentRunOwner,
           beforeCommit: () => {
             assertNoBisection()
@@ -1069,6 +1164,40 @@ export const useSendMessage = ({
       // completion without weakening run ownership or cleanup.
       const completion = (async (): Promise<void> => {
         try {
+          if (reviewOnly) {
+            executionToken = Symbol('sdk-advisory-review')
+            sdkExecutionRef.current = executionToken
+            const runState = await dispatchAdvisoryReview({
+              content,
+              attached: reviewSubmittedWhileAttached || attached,
+              signal: abortController.signal,
+              isCurrent: isCurrentRunOwner,
+            })
+            finishSteeringTurn()
+            if (!isCurrentRunOwner() || !runState) return
+            setIsRetrying(false)
+            const review = runState.advisoryReview
+            const lines = [
+              review?.status === 'reviewed' ? `Static advisory review: ${review.verdict}` : 'Static advisory review: evidence gap',
+              ...(review?.reviewer ? [`Reviewer: ${review.reviewer.id} (${review.reviewer.source}: ${review.reviewer.displayName})`] : []),
+              ...(review?.comparison ? [
+                `Comparison: ${review.comparison.base} (${review.comparison.baseCommit}) → ${review.comparison.head} (${review.comparison.headCommit})`,
+                `Scope: ${review.comparison.files.map((file) => JSON.stringify(file)).join(', ')}`,
+              ] : []),
+              ...(review?.status === 'reviewed' ? review.findings.map((finding) => `- ${finding}`) : [review?.reason ?? 'No independent reviewer receipt is available.']),
+              '',
+              'No checks were run; no edit, delivery, or write-gate approval was granted.',
+            ]
+            updater.addBlock({ type: 'text', content: lines.join('\n') })
+            timerController.stop(review?.status === 'reviewed' ? 'success' : 'error')
+            updater.markComplete({ runOutcome: runState.runOutcome })
+            // The visible transcript may be retained, but active work and its
+            // checkpoint stay exactly as they were. Do not snapshot the worktree.
+            const activeState = useChatStore.getState().runState
+            if (activeState) saveChatState(activeState, useChatStore.getState().messages)
+            return
+          }
+          if (!client) return // Only an admitted non-review turn reaches the conversation client.
           // P2-T7: open the run journal ONLY now that the run is actually
           // starting (never at TUI startup, never on a validation failure, and
           // never on a providerReadiness failure early-return above).
@@ -1136,9 +1265,11 @@ export const useSendMessage = ({
           const runConfig = createRunConfig({
             logger,
             agent: resolvedAgent,
+            runAuthority: agentMode === 'PLAN' ? 'plan' : undefined,
             prompt: effectivePrompt,
             content: messageContent,
             previousRunState,
+            compactionPlanSession,
             agentDefinitions,
             eventHandlerState,
             isRenderUIActive: !getAttachTarget() && !resumeInterruptedTurn
@@ -1245,14 +1376,6 @@ export const useSendMessage = ({
             runState = stampRunPromptBoundary(runState, userMessageId)
             previousRunStateRef.current = runState
             setRunState(runState)
-            setMessages((currentMessages) => {
-              saveChatState(runState, currentMessages)
-              return currentMessages
-            })
-            // Serialize the clear with any in-flight checkpoint write.
-            await clearCheckpoint()
-            if (!isCurrentRunOwner()) return
-            resumableCheckpointRef.current = null
           }
           // A replay refusal is visible to the user, but it isn't a new
           // completed turn and must not overwrite the saved checkpoint.
@@ -1272,6 +1395,17 @@ export const useSendMessage = ({
             isProcessingQueueRef,
             isQueuePausedRef,
             isCurrentRunOwner,
+            onMessageSettled: replayRefused ? undefined : async () => {
+              if (!isCurrentRunOwner()) return
+              // Save the terminal message alongside its RunState before clearing
+              // the interrupted checkpoint or releasing the follow-up queue.
+              setMessages((currentMessages) => {
+                saveChatState(runState, currentMessages)
+                return currentMessages
+              })
+              await clearCheckpoint()
+              if (isCurrentRunOwner()) resumableCheckpointRef.current = null
+            },
             onSnapshotStarted: (completion) => {
               snapshotCompletionRef.current = completion
               void completion.then(() => {
@@ -1384,6 +1518,7 @@ export const useSendMessage = ({
     clearMessages,
     retryRestore,
     cancelRestore,
+    isInitialPromptReady,
     getSteeringTurnId,
     getDetachedTurns,
     activityRevision,

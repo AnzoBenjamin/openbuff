@@ -19,7 +19,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p .",
-    "test": "bun test --isolate"
+    "test": "bun --no-env-file --no-install ../../scripts/run-workspace-tests.ts packages/indexer unit"
   },
   "sideEffects": false,
   "engines": {
@@ -28,7 +28,7 @@
   "dependencies": {
     "@codebuff/code-map": "workspace:*",
     "@codebuff/common": "workspace:*",
-    "ignore": "^7.0.5",
+    "ignore": "^7.0.17",
     "oxc-resolver": "11.24.2",
     "typescript": "5.5.4"
   },

@@ -422,6 +422,39 @@ describe('createLspMultiplexer', () => {
     }
   })
 
+  test('a marker in the file directory itself is the nearest root and later markers cannot override it', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lsp-mux-near-'))
+    const pkg = path.join(root, 'pkg')
+    fs.mkdirSync(pkg, { recursive: true })
+    // tsconfig.json (first marker) sits beside the queried file; a later
+    // marker (package.json) exists higher up and must not claim the root.
+    fs.writeFileSync(path.join(pkg, 'tsconfig.json'), '{}')
+    fs.writeFileSync(path.join(root, 'package.json'), '{}')
+    const roots: string[] = []
+    const mux = createLspMultiplexer({
+      spawner: (spec: LspSpawnSpec) => {
+        roots.push(spec.cwd)
+        return makePeer(defaultBehavior).child
+      },
+    })
+    try {
+      await mux.definition({
+        filePath: path.join(pkg, 'a.ts'),
+        position: { line: 0, character: 0 },
+      })
+      expect(roots).toEqual([pkg])
+      expect(
+        defaultRootResolver({
+          filePath: path.join(pkg, 'a.ts'),
+          rootMarkers: ['tsconfig.json', 'package.json'],
+        }),
+      ).toBe(pkg)
+    } finally {
+      await mux.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('falls back to the parent directory when the spec has no rootMarkers', async () => {
     const roots: string[] = []
     const mux = createLspMultiplexer({
@@ -892,6 +925,301 @@ describe('createLspMultiplexer', () => {
     expect(peers.length).toBe(3)
     expect(events.filter((kind) => kind === 'started')).toHaveLength(2)
     await mux.dispose()
+  })
+
+  // B25 / F5: a connection torn down by broken framing must not leave a
+  // living child behind, and dispose must not race a restart into a new one.
+  test('a framing failure kills the child it abandons instead of orphaning it', async () => {
+    const peers: RawPeer[] = []
+    const mux = createLspMultiplexer({
+      spawner: () => {
+        const peer = makeRawPeer((message) =>
+          message.method === 'initialize'
+            ? { jsonrpc: '2.0', id: message.id as number, result: okInitialize }
+            : null,
+        )
+        peers.push(peer)
+        return peer.child
+      },
+      requestTimeoutMs: 5_000,
+    })
+    try {
+      await mux.syncFile({ filePath: '/proj/a.ts', version: 1, text: 'const x = 1' })
+      const inFlight = mux.hover({ filePath: '/proj/a.ts', position: { line: 0, character: 0 } })
+      await waitUntilSent(peers[0]!, 'textDocument/hover')
+      peers[0]!.emitRaw(Buffer.from('Content-Type: x\r\n\r\n{}', 'utf8'))
+      await inFlight.catch(() => undefined)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(peers[0]!.killCount()).toBeGreaterThan(0)
+    } finally {
+      await mux.dispose()
+    }
+  })
+
+  test('dispose during the restart backoff leaves no living server generation and spawns nothing new', async () => {
+    const peers: FakePeer[] = []
+    const mux = createLspMultiplexer({
+      spawner: () => {
+        const peer = makePeer(defaultBehavior)
+        peers.push(peer)
+        return peer.child
+      },
+    })
+    await mux.syncFile({ filePath: '/proj/a.ts', version: 1, text: 'const x = 1' })
+    peers[0]!.crash()
+    await mux.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(peers).toHaveLength(1)
+    expect(mux.warmServerCount()).toBe(0)
+    for (const peer of peers) expect(peer.killCount()).toBeGreaterThan(0)
+  })
+
+  test('dispose while a restarted server is still initializing kills that generation', async () => {
+    const peers: FakePeer[] = []
+    const mux = createLspMultiplexer({
+      startupTimeoutMs: 5_000,
+      spawner: () => {
+        // Generation 2 never answers initialize.
+        const peer = makePeer(peers.length === 0 ? defaultBehavior : () => null)
+        peers.push(peer)
+        return peer.child
+      },
+    })
+    await mux.syncFile({ filePath: '/proj/a.ts', version: 1, text: 'const x = 1' })
+    peers[0]!.crash()
+    for (let attempt = 0; attempt < 100 && peers.length < 2; attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(peers).toHaveLength(2)
+    await mux.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(peers).toHaveLength(2)
+    for (const peer of peers) expect(peer.killCount()).toBeGreaterThan(0)
+  })
+
+  // B25 / F9: server-to-client requests carry an id and must be answered;
+  // a server blocked on workspace/configuration otherwise stalls forever.
+  describe('server-to-client requests', () => {
+    type Wire = { id?: number; method?: string; result?: unknown; error?: { code: number } }
+    const wire = (peer: FakePeer): Wire[] => peer.received.map((body) => JSON.parse(body) as Wire)
+    const replyTo = (peer: FakePeer, id: number): Wire | undefined =>
+      wire(peer).find((message) => message.id === id && message.method === undefined)
+    async function waitForReply(peer: FakePeer, id: number): Promise<Wire> {
+      for (let attempt = 0; attempt < 50; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        const reply = replyTo(peer, id)
+        if (reply) return reply
+      }
+      throw new Error(`client never replied to server request ${id}`)
+    }
+    const serverMessage = (message: Record<string, unknown>) =>
+      frame(JSON.stringify({ jsonrpc: '2.0', ...message }))
+
+    async function warm() {
+      const peer = makeRawPeer((message) =>
+        message.method === 'initialize'
+          ? { jsonrpc: '2.0', id: message.id as number, result: okInitialize }
+          : message.method === 'textDocument/hover'
+            ? { jsonrpc: '2.0', id: message.id as number, result: { contents: { kind: 'markdown', value: 'ok' } } }
+            : null,
+      )
+      const mux = createLspMultiplexer({ spawner: () => peer.child })
+      await mux.syncFile({ filePath: '/proj/a.ts', version: 1, text: 'const x = 1' })
+      return { peer, mux }
+    }
+
+    test('answers workspace/configuration with one null per requested item', async () => {
+      const { peer, mux } = await warm()
+      try {
+        peer.emitRaw(serverMessage({
+          id: 7001,
+          method: 'workspace/configuration',
+          params: { items: [{ section: 'a' }, { section: 'b' }, { section: 'c' }] },
+        }))
+        const reply = await waitForReply(peer, 7001)
+        expect(reply.result).toEqual([null, null, null])
+        expect(reply.error).toBeUndefined()
+      } finally {
+        await mux.dispose()
+      }
+    })
+
+    test('acknowledges capability registration and work-done progress creation', async () => {
+      const { peer, mux } = await warm()
+      try {
+        let id = 7100
+        for (const method of [
+          'client/registerCapability',
+          'client/unregisterCapability',
+          'window/workDoneProgress/create',
+        ]) {
+          peer.emitRaw(serverMessage({ id: ++id, method, params: {} }))
+          const reply = await waitForReply(peer, id)
+          expect(reply.error).toBeUndefined()
+          expect(reply.result).toBeNull()
+        }
+      } finally {
+        await mux.dispose()
+      }
+    })
+
+    test('rejects unsupported requests with MethodNotFound and never replies to notifications', async () => {
+      const { peer, mux } = await warm()
+      try {
+        peer.emitRaw(serverMessage({ id: 7201, method: 'window/showDocument', params: {} }))
+        peer.emitRaw(serverMessage({ id: 'str-id', method: 'workspace/applyEdit', params: {} }))
+        peer.emitRaw(serverMessage({ method: 'window/logMessage', params: { type: 3, message: 'hi' } }))
+        const reply = await waitForReply(peer, 7201)
+        expect(reply.error?.code).toBe(-32601)
+        expect(reply.result).toBeUndefined()
+        const stringIdReply = peer.received
+          .map((body) => JSON.parse(body) as { id?: unknown; method?: string; error?: { code: number } })
+          .find((message) => message.id === 'str-id' && message.method === undefined)
+        expect(stringIdReply?.error?.code).toBe(-32601)
+        // Exactly two replies exist: one per request. The notification got none.
+        const replies = peer.received
+          .map((body) => JSON.parse(body) as { id?: unknown; method?: string })
+          .filter((message) => message.method === undefined)
+        expect(replies.map((message) => message.id)).toEqual([7201, 'str-id'])
+      } finally {
+        await mux.dispose()
+      }
+    })
+
+    test('keeps correlating client responses after a server request', async () => {
+      const { peer, mux } = await warm()
+      try {
+        peer.emitRaw(serverMessage({ id: 7301, method: 'workspace/configuration', params: { items: [] } }))
+        await waitForReply(peer, 7301)
+        const hover = await mux.hover({ filePath: '/proj/a.ts', position: { line: 0, character: 0 } })
+        expect(hover).not.toBeNull()
+      } finally {
+        await mux.dispose()
+      }
+    })
+  })
+
+  // B25 / F4: the multiplexer is the single authority on document versions.
+  describe('document version authority', () => {
+    type Doc = { method: string; uri: string; version: number; text?: string }
+    function documents(peer: FakePeer): Doc[] {
+      const out: Doc[] = []
+      for (const body of peer.received) {
+        const message = JSON.parse(body) as {
+          method?: string
+          params?: { textDocument?: { uri: string; version?: number; text?: string }; contentChanges?: Array<{ text: string }> }
+        }
+        const doc = message.params?.textDocument
+        if (!doc) continue
+        if (message.method === 'textDocument/didOpen')
+          out.push({ method: 'didOpen', uri: doc.uri, version: doc.version!, text: doc.text })
+        if (message.method === 'textDocument/didChange')
+          out.push({ method: 'didChange', uri: doc.uri, version: doc.version!, text: message.params?.contentChanges?.[0]?.text })
+        if (message.method === 'textDocument/didClose')
+          out.push({ method: 'didClose', uri: doc.uri, version: -1 })
+      }
+      return out
+    }
+    /** What a strict peer enforces: versions only ever increase per URI. */
+    function strictViolations(peer: FakePeer): string[] {
+      const last = new Map<string, number>()
+      const bad: string[] = []
+      for (const doc of documents(peer)) {
+        if (doc.method === 'didClose') continue
+        const previous = last.get(doc.uri)
+        if (previous !== undefined && doc.version <= previous)
+          bad.push(`${doc.method} ${doc.uri} v${doc.version} after v${previous}`)
+        last.set(doc.uri, doc.version)
+      }
+      return bad
+    }
+
+    test('query -> edit -> query on a strict peer sees increasing versions and the edited bytes', async () => {
+      const peer = makePeer(defaultBehavior)
+      let disk = 'const a = 1'
+      const mux = createLspMultiplexer({
+        spawner: () => peer.child,
+        rootResolver: () => '/proj',
+        openFile: async () => disk,
+      })
+      try {
+        await mux.hover({ filePath: '/proj/a.ts', position: { line: 0, character: 0 } })
+        disk = 'const a = 2'
+        // The caller's first proposal (1) collides with the auto-open version.
+        await mux.syncFile({ filePath: '/proj/a.ts', version: 1, text: disk })
+        await mux.hover({ filePath: '/proj/a.ts', position: { line: 0, character: 0 } })
+        expect(strictViolations(peer)).toEqual([])
+        const docs = documents(peer)
+        expect(docs.map((doc) => doc.method)).toEqual(['didOpen', 'didChange'])
+        expect(docs.at(-1)?.text).toBe('const a = 2')
+      } finally {
+        await mux.dispose()
+      }
+    })
+
+    test('stays strictly increasing across more than 64 documents re-proposed from version 1', async () => {
+      const peer = makePeer(defaultBehavior)
+      const mux = createLspMultiplexer({ spawner: () => peer.child, rootResolver: () => '/proj' })
+      try {
+        for (let pass = 0; pass < 3; pass++)
+          for (let index = 0; index < 100; index++)
+            // A service-level version map that evicted entries re-proposes 1.
+            await mux.syncFile({ filePath: `/proj/f${index}.ts`, version: 1, text: `pass ${pass}` })
+        expect(strictViolations(peer)).toEqual([])
+        expect(documents(peer)).toHaveLength(300)
+      } finally {
+        await mux.dispose()
+      }
+    })
+
+    test('a close then reopen keeps climbing and rereads the current disk bytes', async () => {
+      const peer = makePeer(defaultBehavior)
+      let disk = 'old bytes'
+      const mux = createLspMultiplexer({
+        spawner: () => peer.child,
+        rootResolver: () => '/proj',
+        openFile: async () => disk,
+      })
+      try {
+        await mux.hover({ filePath: '/proj/a.ts', position: { line: 0, character: 0 } })
+        disk = 'new bytes'
+        // Invalidation (oversized / past-the-cap / deleted path): no text pushed.
+        await mux.syncFile({ filePath: '/proj/a.ts', version: 2, text: '', close: true })
+        await mux.hover({ filePath: '/proj/a.ts', position: { line: 0, character: 0 } })
+        const docs = documents(peer)
+        expect(docs.map((doc) => doc.method)).toEqual(['didOpen', 'didClose', 'didOpen'])
+        expect(docs[2]?.text).toBe('new bytes')
+        expect(docs[2]!.version).toBeGreaterThan(docs[0]!.version)
+        expect(strictViolations(peer)).toEqual([])
+      } finally {
+        await mux.dispose()
+      }
+    })
+
+    test('versions keep climbing on the replacement connection after a crash restart', async () => {
+      const peers: FakePeer[] = []
+      const mux = createLspMultiplexer({
+        spawner: () => {
+          const peer = makePeer(defaultBehavior)
+          peers.push(peer)
+          return peer.child
+        },
+        rootResolver: () => '/proj',
+        openFile: async () => 'disk',
+      })
+      try {
+        await mux.syncFile({ filePath: '/proj/a.ts', version: 4, text: 'one' })
+        peers[0]!.crash()
+        for (let attempt = 0; attempt < 100 && peers.length < 2; attempt++)
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        await mux.syncFile({ filePath: '/proj/a.ts', version: 1, text: 'two' })
+        const all = peers.flatMap((peer) => documents(peer))
+        const versions = all.filter((doc) => doc.method !== 'didClose').map((doc) => doc.version)
+        expect(versions[0]).toBe(4)
+        expect(versions.at(-1)!).toBeGreaterThan(4)
+      } finally {
+        await mux.dispose()
+      }
+    })
   })
 
   // Remediation (uncorrelatable response frames): a framed response whose

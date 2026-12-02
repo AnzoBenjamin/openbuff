@@ -699,13 +699,12 @@ describe('terminal command permission policy', () => {
 
   it('allows only isolated package mutations in dependency-mutation mode', () => {
     for (const command of [
-      'npm install -w server',
-      'pnpm add prom-client --filter server',
-      "pnpm --filter 'server' add prom-client",
+      'npm install -w server prom-client',
+      "pnpm --filter '@scope/server' add --fail-if-no-match 'prom-client'",
       'yarn add prom-client',
       "yarn workspace 'server' add prom-client",
       'bun add prom-client',
-      "bun --filter 'server' add prom-client",
+      'uv sync --upgrade-package requests --upgrade-package urllib3',
       'uv sync',
       'cargo add serde',
       'go mod tidy',
@@ -715,7 +714,7 @@ describe('terminal command permission policy', () => {
       'flutter pub get',
       'mix deps.get',
       'mvn dependency:resolve',
-      './gradlew dependencies',
+      'gradle dependencies',
     ]) {
       expect(
         evaluateTerminalCommandPolicy({
@@ -735,6 +734,36 @@ describe('terminal command permission policy', () => {
       'pip install --user requests',
       "yarn workspace 'server' install",
       'npm install --prefix ../outside',
+      'npm install --prefix=other prom-client',
+      '\uFEFFnpm install prom-client',
+      'npm install prom-client\u00a0',
+      '\vnpm install prom-client',
+      "npm install '--global' prom-client",
+      'npm install --registry=https://registry.invalid prom-client',
+      'npm remove prom-client@4',
+      'npm update prom-client@4',
+      'npm install file:./local-project',
+      'npm install local-bundle.tgz',
+      'pip install local-bundle.whl',
+      'npm install https://registry.invalid/package.tgz',
+      'npm install $PACKAGE',
+      'npm install "${PACKAGE}"',
+      'npm install foo{,bar}',
+      'npm install -w server',
+      'npm install -w server -w other prom-client',
+      'pnpm add prom-client --filter server',
+      "pnpm --filter '@scope/server...' add --fail-if-no-match prom-client",
+      "pnpm --filter '@scope/server' add prom-client",
+      'bun --filter server add prom-client',
+      'yarn update server',
+      'yarn workspace server upgrade prom-client',
+      'uv sync --upgrade --upgrade-package requests',
+      'uv sync --package server',
+      'uv sync --upgrade-package',
+      'go get example.com/module@none',
+      'mix deps.update',
+      './gradlew dependencies',
+      'gradle dependencies --init-script init.gradle',
     ]) {
       expect(
         evaluateTerminalCommandPolicy({

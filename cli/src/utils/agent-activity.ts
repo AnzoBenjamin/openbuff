@@ -8,6 +8,7 @@ import { stripAnsiSequences } from '@opentui/core'
 import { LIVE_RENDER_UI_COMMIT } from '../types/chat'
 import { createTextDocument } from './output-document'
 
+import type { ActivityConnection } from '../hooks/use-served-activity'
 import type { ChatMessage, ContentBlock, ToolContentBlock } from '../types/chat'
 import type { InputValue } from '../types/store'
 import type { DetachedWorkerActivity } from '@openbuff/sdk'
@@ -16,6 +17,9 @@ type Status =
   | 'Idle'
   | 'Running'
   | 'Starting'
+  | 'Queued'
+  | 'Stopping'
+  | 'Unknown'
   | 'Complete'
   | 'Partial'
   | 'Failed'
@@ -46,6 +50,49 @@ export type AgentActivityRow = Readonly<{
 export type ActivityRosterRow = AgentActivityRow &
   Readonly<{ turnId: string | null; turnLabel?: string; depth?: number }>
 
+export type ActivitySnapshotState = 'live' | 'connecting' | 'no-snapshot' | 'last-seen'
+
+export function activitySnapshotState(
+  connection?: ActivityConnection,
+  available = true,
+): ActivitySnapshotState {
+  if (connection?.status === 'connecting') return 'connecting'
+  if (connection?.status === 'disconnected')
+    return connection.lastSeen === undefined ? 'no-snapshot' : 'last-seen'
+  return available ? 'live' : 'no-snapshot'
+}
+
+export const ACTIVITY_SNAPSHOT_LABEL: Record<ActivitySnapshotState, string> = {
+  live: 'Live', connecting: 'Connecting', 'no-snapshot': 'No snapshot', 'last-seen': 'Last seen',
+}
+
+export function activityRowFreshness(row: AgentActivityRow, source: ActivitySnapshotState) {
+  if (source !== 'live') return ACTIVITY_SNAPSHOT_LABEL[source]
+  if (row.status === 'Last seen running') return 'Last seen'
+  return row.status === 'Running' || row.status === 'Starting' ? 'Live' : 'Captured'
+}
+
+export function activityWorkerSummary(rows: readonly AgentActivityRow[]) {
+  const counts = new Map<Status, number>()
+  for (const { agentId, status } of rows) {
+    // A retained turn has its own root row; it is not a worker.
+    if (agentId !== undefined) counts.set(status, (counts.get(status) ?? 0) + 1)
+  }
+  const attention = (counts.get('Failed') ?? 0) + (counts.get('Partial') ?? 0) +
+    (counts.get('Cancelled') ?? 0) + (counts.get('Last seen running') ?? 0) +
+    (counts.get('Cleanup unconfirmed') ?? 0)
+  return [
+    counts.get('Running') && `${counts.get('Running')} running`,
+    counts.get('Starting') && `${counts.get('Starting')} starting`,
+    counts.get('Queued') && `${counts.get('Queued')} queued`,
+    counts.get('Stopping') && `${counts.get('Stopping')} stopping`,
+    attention > 0 && `${attention} need attention`,
+    counts.get('Complete') && `${counts.get('Complete')} complete`,
+    counts.get('Ended') && `${counts.get('Ended')} ended`,
+    counts.get('Unknown') && `${counts.get('Unknown')} unknown`,
+  ].filter(Boolean).join(' · ') || 'none captured'
+}
+
 export type ActivityThinking = { text: string; truncated: boolean; depth: number }
 export type LocalActivityTurn = {
   turnId: string
@@ -58,6 +105,7 @@ export type LocalActivityTurn = {
 export type ActivityGuidanceSettlement = 'applied' | 'not-delivered' | 'full' | 'unavailable'
 export type ActivityDraft = {
   turnId: string
+  turnLabel?: string
   agentId?: string
   label: string
   input: InputValue
@@ -169,12 +217,10 @@ export function projectAgentActivity(
         block.spawnIndex !== undefined &&
         block.agentId === `${block.spawnToolCallId}-${block.spawnIndex}`
       const label = `${activityLine(block.agentName, 80)} #${activityLine(block.agentId.slice(-6), 6)}`
-      const statuses = {
-        complete: 'Complete',
-        partial: 'Partial',
-        failed: 'Failed',
-        cancelled: 'Cancelled',
-      } as const
+      const statuses: Record<string, Status> = {
+        complete: 'Complete', partial: 'Partial', failed: 'Failed', cancelled: 'Cancelled',
+        queued: 'Queued', stopping: 'Stopping', unknown: 'Unknown',
+      }
       rows.push({
         turnId,
         turnLabel,
@@ -190,7 +236,7 @@ export function projectAgentActivity(
                 ? 'Starting'
                 : 'Running'
               : 'Last seen running'
-            : statuses[block.status],
+            : statuses[block.status] ?? 'Unknown',
         steerable: running && block.status === 'running' && !starting,
         task: block.initialPrompt?.slice(0, ACTIVITY_MAX_TASK),
         taskTruncated: (block.initialPrompt?.length ?? 0) > ACTIVITY_MAX_TASK,
@@ -351,7 +397,12 @@ function servedToolBlock(turnId: string, row: AgentActivityRow, tool: ServedActi
 }
 
 /** Give the reader only this actor's capture. Thinking requires a separate opt-in. */
-export function captureActivityOutput(turnId: string, row: AgentActivityRow, section: 'output' | 'task' | 'thinking' = 'output') {
+export function captureActivityOutput(
+  turnId: string,
+  row: AgentActivityRow & { turnLabel?: string },
+  section: 'output' | 'task' | 'thinking' = 'output',
+  source: ActivitySnapshotState = 'live',
+) {
   const id = `activity:${activityTargetKey(turnId, row.agentId)}`
   const blocks = row.blocks.flatMap((block): ContentBlock[] => {
     if (block.type === 'agent' || block.type === 'html' ||
@@ -378,17 +429,21 @@ export function captureActivityOutput(turnId: string, row: AgentActivityRow, sec
   const notice = section === 'output'
     ? [text ? 'Captured output' : 'No captured text', 'B browses actor blocks', row.toolsOmitted ? 'Some calls not captured' : ''].filter(Boolean).join(' · ')
     : body ? `Captured ${section}` : `No ${section} captured`
+  const identity = `${row.turnLabel ?? activityTurnLabel(turnId)} · ${activityRosterLabel(row.label, 27)}`
+  const freshness = activityRowFreshness(row, source)
+  const atOpen = freshness === 'Live' ? 'Live at open' : freshness
   return {
+    captureControls: { context: `${identity} · ${atOpen}` },
     messages: section === 'output' ? [message, ...(task ? [{
       id: `${id}:prompt`, variant: 'user' as const, timestamp: '', content: task,
     }] : [])] : [],
     initialDocument: createTextDocument({
       id: section === 'output' ? id : `${id}:${section}`,
-      title: `${row.label} · ${section === 'output' ? 'captured output' : section === 'task' ? 'Task' : 'Thinking'}`,
+      title: `${identity} · ${section === 'output' ? 'Output' : section === 'task' ? 'Task' : 'Thinking'}`,
       kind: section === 'output' ? 'markdown' : 'text',
       text: body,
       availability: body ? truncated ? 'limited' : 'retained' : 'unavailable',
-      notice: truncated ? `${notice} · capture limited` : notice,
+      notice: `${atOpen} · ${row.status} · ${notice}${truncated ? ' · capture limited' : ''}`,
     }),
   }
 }

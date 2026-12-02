@@ -150,6 +150,8 @@ export interface AgentDefinition {
 
   /** MCP servers by name. Names cannot contain `/`. */
   mcpServers?: Record<string, MCPConfig>
+  /** Opt attached servers into model-facing all-tools compatibility. Use [] to require selectors. */
+  mcpAllTools?: string[]
   /** Opaque references from a host-created session; these are not trust labels. */
   mcpServerReferences?: Record<string, string>
 
@@ -182,7 +184,7 @@ export interface AgentDefinition {
     | 'tmux-test'
     | 'workspace-write'
     | 'full-access'
-  /** Runtime-enforced project-relative glob allowlists for filesystem tools. */
+  /** Advisory project-relative glob hints, not a mutation or read authorization boundary. */
   filesystemScope?: {
     read?: string[]
     write?: string[]

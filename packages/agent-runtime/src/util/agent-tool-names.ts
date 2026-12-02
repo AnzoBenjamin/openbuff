@@ -3,9 +3,18 @@ import {
   filterByUnlockedTiers,
   type TierToolCeiling,
 } from './base2-tool-tiers'
+import { getWriterCeiling, isScopedWriterTool } from './writer-scope'
 
 import type { AgentTemplate } from '../templates/types'
 import type { AgentState } from '@codebuff/common/types/session-state'
+
+/** Implicit native grants of the generator, not a model tool surface. */
+export const PROGRAMMATIC_CONTEXT_MANAGEMENT_TOOLS: ReadonlySet<string> = new Set([
+  'add_message',
+  'set_messages',
+  'set_output',
+  'end_turn',
+])
 
 /** Reset per-turn progressive grants without invalidating an interrupted resume. */
 export function prepareUnlockedToolTiersForTurn(params: {
@@ -71,6 +80,7 @@ function resolveTierCeiling(rawSurface: unknown): TierToolCeiling {
  */
 export function getEffectiveAgentToolNames(
   agentTemplate: {
+    id?: string
     toolNames?: readonly string[]
     programmaticToolNames?: readonly string[]
     outputMode?: string
@@ -79,6 +89,9 @@ export function getEffectiveAgentToolNames(
   agentState?: { unlockedToolTiers?: string[] },
 ): string[] {
   const names = [...(agentTemplate.toolNames ?? [])]
+  const constrain = getWriterCeiling(agentTemplate)
+    ? (candidates: string[]) => candidates.filter(isScopedWriterTool)
+    : (candidates: string[]) => candidates
   const programmaticToolNames = agentTemplate.programmaticToolNames ?? []
   if (
     agentTemplate.outputMode === 'structured_output' &&
@@ -91,7 +104,7 @@ export function getEffectiveAgentToolNames(
     | { progressiveToolDisclosure?: unknown; fullToolSurface?: unknown }
     | undefined
   if (programmaticConfig?.progressiveToolDisclosure === false) {
-    return names
+    return constrain(names)
   }
   if (
     programmaticConfig?.progressiveToolDisclosure === true &&
@@ -103,11 +116,11 @@ export function getEffectiveAgentToolNames(
   }
   const unlockedTiers = agentState?.unlockedToolTiers
   if (!Array.isArray(unlockedTiers) || unlockedTiers.length === 0) {
-    return names
+    return constrain(names)
   }
-  return filterByUnlockedTiers(
+  return constrain(filterByUnlockedTiers(
     names,
     unlockedTiers,
     resolveTierCeiling(programmaticConfig?.fullToolSurface),
-  )
+  ))
 }

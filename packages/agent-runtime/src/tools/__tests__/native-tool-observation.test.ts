@@ -16,8 +16,11 @@ const input = {
   evidenceSelectors: ['src/storage.ts'],
 }
 const logger: Logger = { debug() {}, info() {}, warn() {}, error() {} }
-const successfulOutput = () => jsonToolResult({
-  ...input, message: 'Recorded decision with 1 evidence path(s).', evidenceCount: 1,
+const unconfirmed = { status: 'unconfirmed', reason: 'observer_unconfirmed' } as const
+const successfulOutput = (durability: { status: 'unavailable' } | typeof unconfirmed = { status: 'unavailable' }) => jsonToolResult({
+  ...input, message: 'Recorded decision in session memory with 1 unverified citation(s).', evidenceCount: 1,
+  session: { status: 'recorded', revision: 0, evidenceStatus: 'unverified_citations' } as const,
+  durability,
 })
 function deferred() {
   let resolve!: () => void
@@ -55,6 +58,7 @@ describe('runtime-local completed native observation', () => {
   test('the real local handler is observed once, awaited before UI, with the minted actor and call', async () => {
     const started = deferred(), release = deferred()
     const observations: NativeToolObservation[] = []
+    const receipt = { status: 'committed', disposition: 'recorded', observationId: 'observation:confirmed', eventId: 'event:confirmed' } as const
     let registration!: Parameters<OnExecutionActionStart>[0]
     const f = fixture({
       onExecutionActionStart: value => { registration = value },
@@ -63,6 +67,7 @@ describe('runtime-local completed native observation', () => {
         expect(f.params.agentState.taskMemory?.decisions).toEqual(['[decision] ' + input.text])
         started.resolve()
         await release.promise
+        return receipt
       },
     })
     const running = executeToolCall(f.params)
@@ -80,7 +85,8 @@ describe('runtime-local completed native observation', () => {
     expect(observations[0].input).toEqual(input)
     release.resolve()
     await running
-    expect(f.params.toolResults[0].content).toEqual(observations[0].output)
+    expect(observations[0].output[0].value).toMatchObject({ durability: { status: 'unavailable' } })
+    expect(f.params.toolResults[0].content).toEqual(jsonToolResult({ ...observations[0].output[0].value, durability: receipt }))
     expect(f.params.agentState.actionOutcomes?.[0]?.outcome).toBe('succeeded')
   })
 
@@ -128,7 +134,7 @@ describe('runtime-local completed native observation', () => {
     test(`absent/throwing/rejecting observer preserves the actual result (${String(observer)})`, async () => {
       const f = fixture({ onNativeToolObservation: observer })
       await executeToolCall(f.params)
-      expect(f.params.toolResults[0].content).toEqual(successfulOutput())
+      expect(f.params.toolResults[0].content).toMatchObject(successfulOutput(observer ? unconfirmed : undefined))
       expect(f.params.toolResultsToAddToMessageHistory[0]).toBe(f.params.toolResults[0])
       expect(f.params.agentState.taskMemory?.decisions).toHaveLength(1)
       expect(f.params.agentState.actionOutcomes?.[0]).toMatchObject({ outcome: 'succeeded', effect: { status: 'unobserved', confirmedPaths: [] } })
@@ -136,6 +142,13 @@ describe('runtime-local completed native observation', () => {
       await Promise.resolve()
     })
   }
+
+  test('an ill-formed host success reply does not publish committed durability', async () => {
+    const f = fixture({ onNativeToolObservation: (() => ({ status: 'committed' })) as never })
+    await executeToolCall(f.params)
+    expect(f.params.toolResults[0].content).toMatchObject(successfulOutput(unconfirmed))
+    expect(f.params.agentState.taskMemory?.decisions).toHaveLength(1)
+  })
 
   test('a timed-out metadata observer cannot hang productive work or leak a late rejection', async () => {
     let reject!: (error: Error) => void
@@ -147,7 +160,7 @@ describe('runtime-local completed native observation', () => {
     const before = Date.now()
     await executeToolCall(f.params)
     expect(Date.now() - before).toBeLessThan(3_000)
-    expect(f.params.toolResults[0].content).toEqual(successfulOutput())
+    expect(f.params.toolResults[0].content).toMatchObject(successfulOutput(unconfirmed))
     expect(warnings).toHaveLength(1)
     expect(JSON.stringify(warnings)).toContain('unconfirmed')
     reject(new Error('late observer rejection'))
@@ -204,7 +217,7 @@ describe('runtime-local completed native observation', () => {
         const f = fixture({ onNativeToolObservation })
         await executeToolCall(f.params)
         expect(f.costs).toEqual([7])
-        expect(f.params.toolResults[0].content).toEqual(successfulOutput())
+        expect(f.params.toolResults[0].content).toEqual(successfulOutput(unconfirmed))
         expect(f.params.agentState.actionOutcomes?.[0]?.effect).toEqual({ status: 'unobserved', receiptIds: [], confirmedPaths: [] })
       }
     } finally { handler.mockRestore() }
@@ -248,7 +261,7 @@ describe('runtime-local completed native observation', () => {
     expect(observations).toHaveLength(1)
     expect(observations[0].signal).toBe(controller.signal)
     expect(observations[0].signal.aborted).toBe(true)
-    expect(f.params.toolResults[0].content).toEqual(successfulOutput())
+    expect(f.params.toolResults[0].content).toMatchObject(successfulOutput(unconfirmed))
     expect(f.params.agentState.actionOutcomes?.[0]?.outcome).toBe('succeeded')
     expect(f.params.agentState.taskMemory?.decisions).toHaveLength(1)
     await expect(executeToolCall({ ...f.params, toolCallId: 'next-call' })).rejects.toThrow('caller cancelled')
@@ -264,7 +277,7 @@ describe('runtime-local completed native observation', () => {
       await Promise.resolve()
     } })
     await expect(executeToolCall(f.params)).rejects.toThrow('cancelled during metadata')
-    expect(f.params.toolResults[0].content).toEqual(successfulOutput())
+    expect(f.params.toolResults[0].content).toMatchObject(successfulOutput(unconfirmed))
     expect(f.params.agentState.actionOutcomes?.[0]?.outcome).toBe('succeeded')
   })
 

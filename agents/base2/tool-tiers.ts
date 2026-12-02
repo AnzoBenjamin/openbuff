@@ -72,7 +72,6 @@ export const MODE_NEUTRAL_TOOL_NAMES = [
   'query_index',
   'hover_type',
   'recall_context',
-  'record_decision',
   'read_docs',
   'read_files',
   'read_image',
@@ -111,6 +110,7 @@ export const MODE_GATED_TOOL_NAMES = [
   'create_plan',
   'update_plan_status',
   'write_todos',
+  'record_decision',
   'edit_transaction',
   'edit_3d_asset',
   'run_targeted_validation',
@@ -138,12 +138,14 @@ const MODE_NEUTRAL_ALLOWED: ReadonlySet<ModePolicyToolName> = new Set(
 export function modeAllowsTool(name: ModePolicyToolName, gates: ModeGates): boolean {
   switch (name) {
     case 'create_plan':
-    case 'update_plan_status':
       return gates.planOnly
+    case 'update_plan_status':
+      return gates.planOnly || gates.executePlan
     case 'ask_user':
       return !gates.noAskUser
     case 'write_todos':
       return !gates.isFast && !gates.planOnly
+    case 'record_decision':
     case 'edit_transaction':
     case 'edit_3d_asset':
     case 'run_targeted_validation':
@@ -224,7 +226,9 @@ export function resolveModelToolNames(
     // each readonly ToolName tuple to AllToolNames cleanly, and Set dedupes.
     const planModeCore: readonly AllToolNames[] = currentPlanOnly
       ? ['create_plan', 'update_plan_status']
-      : []
+      : currentExecutePlan
+        ? ['update_plan_status']
+        : []
     const combined = (BASE2_CORE_TOOL_NAMES as readonly ModePolicyToolName[]).concat(
       ...planModeCore,
       // Single pass over the canonical tier order: no intermediate filtered

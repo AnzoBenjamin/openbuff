@@ -984,6 +984,7 @@ describe('getMCPToolData untrusted-description delimiter and per-server isolatio
     const writeTo = await getMCPToolData({
       toolNames: [],
       mcpServers: { peer: config },
+      mcpAllTools: ['peer'],
       requestMcpToolData,
     })
 
@@ -1011,6 +1012,7 @@ describe('getMCPToolData untrusted-description delimiter and per-server isolatio
     const writeTo = await getMCPToolData({
       toolNames: [],
       mcpServers: { trusted: config },
+      mcpAllTools: ['trusted'],
       requestMcpToolData,
     })
 
@@ -1039,6 +1041,7 @@ describe('getMCPToolData untrusted-description delimiter and per-server isolatio
     const writeTo = await getMCPToolData({
       toolNames: [],
       mcpServers: { unmarked: config },
+      mcpAllTools: ['unmarked'],
       requestMcpToolData,
     })
 
@@ -1070,6 +1073,7 @@ describe('getMCPToolData untrusted-description delimiter and per-server isolatio
     const writeTo = await getMCPToolData({
       toolNames: [],
       mcpServers: { good: goodConfig, bad: badConfig },
+      mcpAllTools: ['good', 'bad'],
       requestMcpToolData,
       logger,
     })

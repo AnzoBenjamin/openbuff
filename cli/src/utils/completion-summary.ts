@@ -31,6 +31,7 @@ export type CompletionSummary = {
   filesRolledBack: number
   rollbackIncomplete: number
   reviewVerdict: string | null
+  gateIncomplete?: string
   testPassed: number
   testFailed: number
   hooksPassed: number
@@ -41,6 +42,35 @@ export type CompletionSummary = {
   auxiliaryCompleted: number
   auxiliaryFailed: number
   errors: number
+}
+
+/** A completed inference turn may leave the Base2 task unfinished. */
+export function incompleteGateReason(state: unknown): string | undefined {
+  if (!state || typeof state !== 'object' || !('base2ActiveWork' in state)) return
+  const work = state.base2ActiveWork as {
+    currentPhase?: unknown; pendingGateFiles?: unknown; latestWorkSummary?: unknown
+  } | null | undefined
+  if (!work || typeof work !== 'object') return
+  if (work.currentPhase === 'blocked') {
+    const detail = typeof work.latestWorkSummary === 'string' ? work.latestWorkSummary.trim().slice(0, 400) : ''
+    return detail ? `Work remains blocked: ${detail}` : 'Work remains blocked. Review or validation did not pass.'
+  }
+  if (Array.isArray(work.pendingGateFiles) && work.pendingGateFiles.length > 0 &&
+      ['awaiting_validation', 'awaiting_review', 'repair_loop', 'implementing'].some(phase => phase === work.currentPhase)) {
+    return 'Work remains: validation or review is still pending.'
+  }
+  return undefined
+}
+
+/** Retain all tool/child evidence, but don't promote a child verdict to a gate pass. */
+export function markIncompleteGate(blocks: ContentBlock[], reason: string): ContentBlock[] {
+  if (!blocks.some(block => block.type === 'completion-summary')) {
+    return [...blocks, { type: 'text', textType: 'status', content: reason }]
+  }
+  return blocks.map(block => block.type !== 'completion-summary' ? block : {
+    ...block,
+    summary: { ...block.summary, gateIncomplete: reason, reviewVerdict: null, reviewHistory: undefined },
+  })
 }
 
 /**

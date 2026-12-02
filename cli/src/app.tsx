@@ -3,7 +3,6 @@ import { useRenderer } from '@opentui/react'
 import { useShallow } from 'zustand/react/shallow'
 
 import { Chat } from './chat'
-import { ChatHistoryScreen } from './components/chat-history-screen'
 import { ProjectPickerScreen } from './components/project-picker-screen'
 import { TerminalLink } from './components/terminal-link'
 import { useTerminalFocus } from './hooks/use-terminal-focus'
@@ -12,7 +11,6 @@ import { getCurrentChatId, getProjectRoot, startNewChat } from './project-files'
 import { worktreeScope } from '@openbuff/sdk'
 import { workspaceNavigation, type WorkspaceDraftTarget } from './utils/workspace-navigation'
 import { useOutputReaderStore } from './state/output-reader-store'
-import { useChatHistoryStore } from './state/chat-history-store'
 import { useChatStore } from './state/chat-store'
 import { usePermissionsStore } from './state/permissions-store'
 import type { TopBannerType } from './types/store'
@@ -163,56 +161,45 @@ export const App = ({
     }
   }, [gitRoot, onProjectChange])
 
-  // Chat history state from store
-  const { showChatHistory, closeChatHistory } = useChatHistoryStore()
-
-  // State to track which chat to resume (set when user selects from history)
   const [resumeChatId, setResumeChatId] = useState<string | null>(null)
   const [workspaceRestore, setWorkspaceRestore] = useState<WorkspaceDraftTarget>()
   const [workspaceNavigationEpoch, bumpWorkspaceNavigationEpoch] = useState(0)
 
-  const handleResumeChat = useCallback(
-    (chatId: string) => {
-      if (getAttachTarget()) { closeChatHistory(); return }
-      try { setWorkspaceRestore({ chatId, scope: worktreeScope(getProjectRoot()) }) }
-      catch { setWorkspaceRestore(undefined) }
-      intent.discard()
-      setContinuation({ enabled: false, id: undefined })
-      closeChatHistory()
-      // Reset chat store to clear previous messages before loading the selected chat
-      resetChatStore()
-      setResumeChatId(chatId)
-    },
-    [closeChatHistory, resetChatStore, intent],
-  )
-
-  const handleWorkspaceResume = useCallback((target: WorkspaceDraftTarget) => {
-    try { if (worktreeScope(getProjectRoot()) !== target.scope) return false }
+  const saveBeforeSwitch = useCallback((scope: string) => {
+    try { if (worktreeScope(getProjectRoot()) !== scope) return false }
     catch { return false }
     const state = useChatStore.getState()
-    const current = getCurrentChatId()
-    if (getAttachTarget() || current === target.chatId || state.isChainInProgress ||
-        state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen) return false
-    if (!workspaceNavigation.saveDraft({ scope: target.scope, chatId: current }, {
+    if (getAttachTarget() || state.isChainInProgress || state.askUserState ||
+        state.sessionRestore || usePermissionsStore.getState().isOpen) return false
+    return workspaceNavigation.saveDraft({ scope, chatId: getCurrentChatId() }, {
       input: { text: state.inputValue, cursorPosition: state.cursorPosition, lastEditDueToNav: state.lastEditDueToNav },
       attachments: state.pendingAttachments,
-    })) return false
-    handleResumeChat(target.chatId)
+    })
+  }, [])
+
+  const handleWorkspaceResume = useCallback((target: WorkspaceDraftTarget) => {
+    if (getCurrentChatId() === target.chatId || !saveBeforeSwitch(target.scope)) return false
+    intent.discard()
+    setContinuation({ enabled: false, id: undefined })
+    resetChatStore()
+    setResumeChatId(target.chatId)
     setWorkspaceRestore(target)
     bumpWorkspaceNavigationEpoch((value) => value + 1)
     return true
-  }, [handleResumeChat])
+  }, [intent, resetChatStore, saveBeforeSwitch])
 
-  const handleNewChat = useCallback(() => {
+  const handleNewChat = useCallback((scope: string) => {
+    if (!saveBeforeSwitch(scope)) return false
     setWorkspaceRestore(undefined)
     intent.discard()
     setContinuation({ enabled: false, id: undefined })
-    closeChatHistory()
     startNewChat()
     useOutputReaderStore.getState().close()
     resetChatStore()
     setResumeChatId(null)
-  }, [closeChatHistory, resetChatStore, intent])
+    bumpWorkspaceNavigationEpoch((value) => value + 1)
+    return true
+  }, [intent, resetChatStore, saveBeforeSwitch])
 
   // Determine effective continueChat values
   const effectiveContinueChat = continuation.enabled || resumeChatId !== null
@@ -273,6 +260,7 @@ export const App = ({
       chatKey={chatKey}
       headerContent={headerContent}
       initialPrompt={intent.peekPrompt()}
+      peekInitialPrompt={intent.peekPrompt}
       claimInitialPrompt={intent.claimPrompt}
       startupIntent={intent}
       agentId={agentId}
@@ -285,11 +273,8 @@ export const App = ({
       initialMode={initialMode}
       gitRoot={gitRoot}
       onSwitchToGitRoot={handleSwitchToGitRoot}
-      showChatHistory={showChatHistory}
-      onSelectChat={handleResumeChat}
       onWorkspaceResume={handleWorkspaceResume}
       workspaceRestore={workspaceRestore}
-      onCancelChatHistory={closeChatHistory}
       onNewChat={handleNewChat}
     />
   )
@@ -299,6 +284,7 @@ interface AuthedSurfaceProps {
   chatKey: string
   headerContent: React.ReactNode
   initialPrompt: string | null
+  peekInitialPrompt?: () => string | null
   claimInitialPrompt?: (prompt: string) => boolean
   startupIntent: Pick<LaunchIntent, 'claimRecentChat' | 'claimWorkspaceLanding'>
   agentId?: string
@@ -311,18 +297,16 @@ interface AuthedSurfaceProps {
   initialMode: AgentMode | undefined
   gitRoot: string | null | undefined
   onSwitchToGitRoot: () => void
-  showChatHistory: boolean
-  onSelectChat: (chatId: string) => void
   onWorkspaceResume: (target: WorkspaceDraftTarget) => boolean
   workspaceRestore?: WorkspaceDraftTarget
-  onCancelChatHistory: () => void
-  onNewChat: () => void
+  onNewChat: (scope: string) => boolean
 }
 
 const AuthedSurface = ({
   chatKey,
   headerContent,
   initialPrompt,
+  peekInitialPrompt,
   claimInitialPrompt,
   startupIntent,
   agentId,
@@ -335,29 +319,16 @@ const AuthedSurface = ({
   initialMode,
   gitRoot,
   onSwitchToGitRoot,
-  showChatHistory,
-  onSelectChat,
   onWorkspaceResume,
   workspaceRestore,
-  onCancelChatHistory,
   onNewChat,
 }: AuthedSurfaceProps) => {
-  // Chat history renders inside AuthedSurface
-  if (showChatHistory) {
-    return (
-      <ChatHistoryScreen
-        onSelectChat={onSelectChat}
-        onCancel={onCancelChatHistory}
-        onNewChat={onNewChat}
-      />
-    )
-  }
-
   return (
     <Chat
       key={chatKey}
       headerContent={headerContent}
       initialPrompt={initialPrompt}
+      peekInitialPrompt={peekInitialPrompt}
       claimInitialPrompt={claimInitialPrompt}
       startupIntent={startupIntent}
       agentId={agentId}
@@ -372,6 +343,7 @@ const AuthedSurface = ({
       onSwitchToGitRoot={onSwitchToGitRoot}
       onWorkspaceResume={onWorkspaceResume}
       workspaceRestore={workspaceRestore}
+      onWorkspaceNewChat={onNewChat}
     />
   )
 }

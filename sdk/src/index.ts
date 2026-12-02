@@ -1,7 +1,22 @@
+import { createOwnedTmuxPlaybackTool } from './tools/tmux-playback'
+
+import type { CustomToolDefinition } from './custom-tool'
+import type { TmuxPlaybackApproval } from './tools/tmux-playback'
+
+/** Local host composition only. Does not register a provider/model tool or
+ * supply an approval; the caller must explicitly decide on each launch. */
+export function createLocalTmuxPlaybackTool(options: Readonly<{
+  executable: string
+  approve(launch: TmuxPlaybackApproval, signal: AbortSignal): boolean | Promise<boolean>
+}>): CustomToolDefinition {
+  return createOwnedTmuxPlaybackTool(options)
+}
+
 export type * from '@codebuff/common/types/json'
 export type * from '@codebuff/common/types/messages/codebuff-message'
 export type * from '@codebuff/common/types/messages/data-content'
 export type * from '@codebuff/common/types/print-mode'
+export type { ContextPlannerMode, ContextPlanReceipt } from '@codebuff/common/types/context-planner'
 export type * from '@codebuff/common/types/run-outcome'
 export type {
   TextPart,
@@ -12,14 +27,25 @@ export type {
 // can read the same journal-recorded moves hydration uses; without them,
 // moved-file evidence reconciles stale and prune deletes it.
 export { captureRunDeadline, collectWorkspaceMoves, run } from './run'
+/** @internal Explicit local host composition; never a model or terminal grant. */
+export { createStagedDependencyRunner } from './services/staged-dependency-runner'
+export type { ScopedAuditRequest, ScopedAuditResult } from './services/scoped-audit'
 export { openLocalWorkspaceJobs } from './services/workspace-jobs'
 export { openWorktreeJobDirectory, worktreeScope } from './services/worktree-job-directory'
 export { connectWorktreeJobsViewer, connectWorktreeJobsOwner } from './services/worktree-jobs-relay'
 export { publishWorkspaceJobs } from './services/worktree-jobs-publisher'
 export { ensureWorkspaceService } from './services/ensure-workspace-service'
-export { openWorkspaceWorkerAuthority } from './services/workspace-worker-authority'
+export { openWorkspaceWorkerAuthority, captureWorkspaceWorkerWorktree, workspaceWorkerWorktreeMatches, exactWorkspaceWorkerWorktree } from './services/workspace-worker-authority'
 export { createWorkspaceWorkerHost } from './services/workspace-worker-host'
-export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview } from './services/workspace-worker-host'
+export { readWorkspaceWorkerObservation } from './services/workspace-worker-observation'
+export { readWorkspaceWorkerAllocations, readWorkspaceWorkerAllocationReceipt } from './services/workspace-worker-allocation-observation'
+export type { WorkspaceWorkerAllocationIntent } from './services/workspace-worker-allocation-observation'
+export type { WorkspaceWorkerObservation, WorkspaceWorkerReadScope } from './services/workspace-worker-observation'
+export type { WorkspaceWorkerProgressEvent } from './services/workspace-worker-progress'
+export type { WorkspaceWorkerLeadDispatchPort, WorkspaceWorkerLeadSource } from './services/workspace-worker-run-policy'
+/** @internal Local interactive operator host only; never part of model or relay dispatch. */
+export { openWorktreeAllocationAuthority } from './services/worktree-allocation-authority'
+export type { WorkspaceWorkerHost, WorkspaceWorkerHostOptions, WorkspaceWorkerView, WorkspaceWorkerEditReview, WorkspaceWorkerDelegation, WorkspaceWorkerWait } from './services/workspace-worker-host'
 export type {
   WorkspaceWorkerAuthority,
   WorkspaceWorkerApproval,
@@ -29,6 +55,7 @@ export type {
   WorkspaceWorkerReservation,
   WorkspaceWorkerReserveResult,
   WorkspaceWorkerLaunchResult,
+  WorkspaceWorkerWorktree,
 } from './services/workspace-worker-authority'
 export type { ApprovedWorkspaceService, WorkspaceServiceLease, EnsureWorkspaceServiceResult } from './services/ensure-workspace-service'
 export type { WorktreeJobsOwnerIdentity } from './services/worktree-jobs-publisher'
@@ -182,6 +209,8 @@ export type {
 export { buildUserMessageContent } from '@codebuff/agent-runtime/util/messages'
 // Agent type exports
 export type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
+export type { SubagentSupervision } from '@codebuff/common/types/process-supervision'
+export type { BackgroundSettlementPersistence } from '@codebuff/common/types/background-settlement'
 export type { ToolName } from '@codebuff/common/tools/constants'
 export {
   codebuffFsToNodePromises,
@@ -371,6 +400,8 @@ export * from './credentials'
 export { saveProviderCredential, removeProviderCredential } from './provider-credential-store'
 export type { ProviderCredentialBinding } from './provider-credential-store'
 export { loadLocalAgents } from './agents/load-agents'
+export { buildTrustedBundle } from './agents/trusted-bundle-builder'
+export type { TrustedBundleBuild } from './agents/trusted-bundle-builder'
 export { loadMCPConfig, loadMCPConfigSync } from './agents/load-mcp-config'
 export { loadSkills } from './skills/load-skills'
 export { formatAvailableSkillsXml } from '@codebuff/common/util/skills'
@@ -473,6 +504,11 @@ export { inspectWorkspace } from './tools/inspect-workspace'
 export { getTask } from './tools/get-task'
 export { getChangeReviewBundle } from './tools/get-change-review-bundle'
 export { runTargetedValidation } from './tools/run-targeted-validation'
+export {
+  runDynamicReview,
+  type DynamicReviewRequest,
+  type DynamicReviewReceipt,
+} from './tools/run-dynamic-review'
 export { inspectEnvironment } from './tools/inspect-environment'
 export { getAffectedTests } from './tools/get-affected-tests'
 export { getBuildTargets } from './tools/get-build-targets'

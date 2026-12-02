@@ -46,11 +46,13 @@ import {
   runOutcomeSchema,
   runStatusFromOutcome,
 } from '@codebuff/common/types/run-outcome'
-import {
-  agentReceiptSchema,
-  type AgentReceipt,
-} from '@codebuff/common/types/agent-handoff'
+import type { AgentReceipt } from '@codebuff/common/types/agent-handoff'
 import type { JournalReader } from '@codebuff/common/types/contracts/agent-runtime'
+import {
+  matchesBackgroundSettlementProof,
+  readBackgroundSettlementProofs,
+  type BackgroundSettlementProof,
+} from './background-settlement'
 
 import type {
   AssertOwnedResult,
@@ -190,6 +192,11 @@ export interface BackgroundAgentJob {
  * transitions on the same object they were handed at allocation time.
  */
 const views = new Map<string, BackgroundAgentJob>()
+
+/** Private generation check; an ID in a stale intent cannot extend custody. */
+export function isCurrentBackgroundAgentJob(job: BackgroundAgentJob): boolean {
+  return views.get(job.jobId) === job && registry.get(job.jobId) !== undefined
+}
 
 /** Fold a core lifecycle state into the adapter's coarser status union. */
 function jobStateToStatus(state: JobState): BackgroundAgentJobStatus {
@@ -659,8 +666,8 @@ export function getBackgroundAgentJob(
  * Called at `loopAgentSteps` entry AND by the spawn preflight before it counts
  * the background concurrency budget off these intents, so a job that vanished
  * mid-turn stops consuming that budget instead of blocking later legitimate
- * background spawns until the next turn. Idempotent: a reconciled intent is no
- * longer 'running', so repeated calls within one turn are no-ops.
+ * background spawns until the next turn. A later pass may confirm an
+ * unconfirmed settlement only with consistent durable evidence.
  */
 export function reconcileInterruptedBackgroundAgentIntents(
   state: AgentState,
@@ -669,56 +676,28 @@ export function reconcileInterruptedBackgroundAgentIntents(
 ): void {
   const jobs = state.backgroundAgentJobs
   if (!jobs?.length) return
-  const recentRunRows = new Map<
-    string,
-    Map<string, { receipt: AgentReceipt; childRunId?: string; atMs?: number }>
-  >()
-  const readSettled = (parentRunId: string) => {
-    const seen = new Map<
-      string,
-      { receipt: AgentReceipt; childRunId?: string; atMs?: number }
-    >()
-    if (!reader) return seen
-    try {
-      for (const row of reader.events(parentRunId)) {
-        if (
-          row.eventType !== 'spawn' ||
-          typeof row.correlation !== 'string' ||
-          !row.payload ||
-          typeof row.payload !== 'object'
-        )
-          continue
-        const p = row.payload as Record<string, unknown>
-        if (p.backgroundSettled !== true || p.jobId !== row.correlation)
-          continue
-        const validated = agentReceiptSchema.safeParse(p.receipt)
-        if (!validated.success) continue
-        seen.set(row.correlation, {
-          receipt: validated.data,
-          childRunId:
-            typeof p.childRunId === 'string' && p.childRunId
-              ? p.childRunId
-              : undefined,
-          atMs: row.createdAt,
-        })
-      }
-    } catch {
-      /* an unreadable journal confers no settlement or replay authority */
-    }
-    return seen
-  }
+  const recentRunRows = new Map<string, Map<string, BackgroundSettlementProof>>()
   for (const job of jobs) {
-    if (job.status !== 'running' && job.status !== 'interrupted') continue
+    if (job.status !== 'running' && job.status !== 'interrupted' &&
+        job.settlementPersistence?.status !== 'unconfirmed') continue
     const live = getBackgroundAgentJob(job.jobId)
+    // A live owner, not a speculative journal read, settles a running job.
+    if (live && (job.status === 'running' || job.status === 'interrupted')) continue
     const parent = job.parentRunId ?? state.runId
-    if (parent && reader) {
+    const conflictKnown = job.settlementPersistence?.status === 'unconfirmed' &&
+      job.settlementPersistence.reason === 'terminal-proof-conflict'
+    if (parent && reader && !conflictKnown) {
       let rows = recentRunRows.get(parent)
       if (!rows) {
-        rows = readSettled(parent)
+        try { rows = readBackgroundSettlementProofs(reader, parent) }
+        catch { rows = new Map() } // Unreadable storage grants no settlement or replay authority.
         recentRunRows.set(parent, rows)
       }
       const observed = rows.get(job.jobId)
-      if (observed) {
+      if (observed && (observed.kind === 'conflict' || !matchesBackgroundSettlementProof(observed, job))) {
+        job.settlementPersistence = { status: 'unconfirmed', reason: 'terminal-proof-conflict' }
+      } else if (observed) {
+        job.settlementPersistence = { status: 'confirmed' }
         job.receipt = observed.receipt
         job.childRunId = observed.childRunId ?? job.childRunId
         const termination = observed.receipt.runOutcome?.termination
@@ -737,6 +716,9 @@ export function reconcileInterruptedBackgroundAgentIntents(
             observed.receipt.errors[0]?.message
         continue
       }
+    }
+    if (!live && (job.status === 'running' || job.status === 'interrupted')) {
+      job.settlementPersistence ??= { status: 'unconfirmed', reason: 'terminal-proof-missing' }
     }
     if (job.status === 'running' && !live) {
       job.status = 'interrupted'

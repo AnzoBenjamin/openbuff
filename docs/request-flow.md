@@ -49,8 +49,11 @@ through a hosted Openbuff/Codebuff service in this primary flow.
 The CLI requests `projectContextMode: 'paths'`: startup and continued turns
 refresh the project paths and knowledge files without parsing every source
 file for symbol scores before contacting the model. `query_index` and
-`read_subtree` still retrieve symbols on demand. SDK callers default to
-`'symbols'` and can opt into the same path-only startup mode.
+`read_subtree` still retrieve symbols on demand. The SDK now also defaults to
+path-only startup for a supplied Base2 root definition (inline or in
+`agentDefinitions`, with `base2TurnContext` enabled). Other SDK agents retain
+symbol startup; explicit `projectContextMode: 'symbols'` opts back into eager
+parsing.
 
 Run `bun scripts/benchmark-turn-startup.ts` from the repository root to
 compare both modes for initial and continued sessions without model requests.
@@ -127,7 +130,16 @@ Recorded local preparation timings are in
 4. Calls `loopAgentSteps()` with the agent template, prompt, and session
    state.
 
-### Cache reuse diagnostics
+### Prompt cache reuse and diagnostics
+
+Anthropic-compatible and OpenRouter Claude requests place the moving cache
+breakpoint before step/turn-only context, not at the end of that context. If a
+successful request left a matching checkpoint on the same conversation, model,
+route and credential, the SDK can re-mark it when the newer breakpoint is
+outside Claude's lookback. That window counts the leading breakpoint as one
+of its 20 positions; consecutive native tool uses/results are grouped. The
+local checkpoints are expiring, bounded digests, not saved prompt copies or
+proof that a provider cache is warm.
 
 Set `OPENBUFF_CACHE_DIAGNOSTICS=1` when starting a local session, then use
 `/usage` to compare requests. Diagnostics compare bounded request structure in

@@ -2,6 +2,7 @@
  * Chat streaming hook - connection status, timer, queue management, and exit handling.
  */
 
+import { userRunAbortReason } from '@codebuff/common/types/run-outcome'
 import { RECONNECTION_MESSAGE_DURATION_MS } from '@openbuff/sdk'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useState, useTransition } from 'react'
@@ -21,7 +22,6 @@ import { useTimeout } from './use-timeout'
 import { useChatStore } from '../state/chat-store'
 
 import type { ElapsedTimeTracker } from './use-elapsed-time'
-import type { PendingAttachment } from '../types/store'
 import type { SendMessageFn } from '../types/contracts/send-message'
 import type { AgentMode } from '../utils/constants'
 import type { MutableRefObject } from 'react'
@@ -92,11 +92,7 @@ export interface UseChatStreamingReturn {
   queuePaused: boolean
   streamMessageIdRef: MutableRefObject<string | null>
   getPromptTurnState: ReturnType<typeof useMessageQueue>['getPromptTurnState']
-  addToQueue: (
-    message: string,
-    attachments: PendingAttachment[],
-    agentMode: AgentMode,
-  ) => void
+  addToQueue: ReturnType<typeof useMessageQueue>['addToQueue']
   parkRejectedPrompt: ReturnType<typeof useMessageQueue>['parkRejectedPrompt']
   stopStreaming: () => void
   setCanProcessQueue: (value: boolean | ((prev: boolean) => boolean)) => void
@@ -232,6 +228,10 @@ export function useChatStreaming({
           content: message.content,
           agentMode: message.agentMode,
           attachments: message.attachments,
+          ...(message.reviewOnly && { reviewOnly: true as const }),
+          ...(message.compactionPlanSession !== undefined && {
+            compactionPlanSession: message.compactionPlanSession,
+          }),
         },
         admission,
       )
@@ -246,7 +246,7 @@ export function useChatStreaming({
       // its queue gate. Do not rely on the last render's queue length: an enqueue
       // may already have updated the queue ref in this same input batch.
       pauseQueue()
-      controller?.abort()
+      controller?.abort(userRunAbortReason())
     },
     [pauseQueue],
   )

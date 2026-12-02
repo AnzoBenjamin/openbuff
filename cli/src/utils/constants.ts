@@ -1,5 +1,8 @@
 import type { ToolName } from '@openbuff/sdk'
 
+export const ATTACHED_MODE_NOTICE = 'Server mode · Read-only not verified'
+export const ATTACHED_MODE_UNAVAILABLE = 'The attached server owns the agent and run mode. Local mode selection is unavailable; read-only authority is not verified.'
+
 // Agent IDs that should not be rendered in the CLI UI
 export const HIDDEN_AGENT_IDS = ['openbuff/context-pruner'] as const
 

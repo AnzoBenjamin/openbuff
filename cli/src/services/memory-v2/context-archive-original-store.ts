@@ -3,8 +3,10 @@ import type {
   ContextArchiveBody,
   ContextArchiveBodyPageOutcome,
   ContextArchiveBodyPageRequest,
+  ContextArchiveBodyReference,
   ContextArchiveRetentionPolicy,
   ContextArchiveRetentionReceipt,
+  ContextArchiveSnapshot,
 } from '../../../../common/src/types/context-archive'
 import {
   DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES,
@@ -14,6 +16,15 @@ import {
   pageContextArchiveBody,
   createContextArchiveBody,
 } from '../../../../common/src/util/context-archive-body'
+import {
+  archivedVisibleMessageText,
+  contextArchiveLocator,
+  isReservedConversationArchiveKey,
+  parseConversationArchiveKey,
+} from '@codebuff/common/util/context-archive-message'
+import type { ContextArchiveSearchMatch } from '@codebuff/common/types/context-archive-search'
+import { findArchiveMatchSpan } from '@codebuff/common/util/context-archive-spans'
+import { projectArchiveBodyReferences } from '../../utils/persisted-context-archive'
 import {
   archiveSnapshotId,
   collectArchiveOrphans,
@@ -106,64 +117,37 @@ const textOf = (content: unknown): string | undefined => {
     .join(' ')
 }
 
-import type { ContextArchiveSnapshot } from '../../../../common/src/types/context-archive'
-
-/** A supplied verified body has one physical full-text copy; snapshot rows retain only its immutable reference. */
+/** Verify the inline original before publishing only its immutable reference and an optional excerpt. */
 export function prepareOriginalArchiveSnapshot(
   snapshot: ContextArchiveSnapshot,
 ): PreparedArchiveSnapshot | null {
   const prepared = prepareArchiveSnapshot(snapshot)
   if (!prepared || !snapshot.provenance) return prepared
-  const projected: ContextArchiveSnapshot = {
-    ...snapshot,
-    snapshotId: undefined,
-    messages: snapshot.messages.map((message, index) => {
-      const provenance = snapshot.provenance![index],
-        reference = provenance.body
-      if (message.role !== 'tool' || !reference) return message
-      const content = textOf(message.content)
-      if (
-        provenance.kind === 'original' &&
-        (content === undefined ||
-          createContextArchiveBody(content).sha256 !== reference.sha256)
+  for (const [index, provenance] of snapshot.provenance.entries()) {
+    const reference = provenance.body
+    if (!reference) continue
+    const message = snapshot.messages[index]
+    const locator = contextArchiveLocator(message, provenance)
+    if (!locator)
+      throw new ArchiveInputError(
+        'Original source-call lineage does not match the archived message.',
       )
-        throw new ArchiveInputError(
-          'A declared full original does not match its immutable UTF-8 text reference.',
-        )
-      return {
-        ...message,
-        content: [
-          {
-            type: 'json' as const,
-            value: {
-              kind: 'context_archive_body_reference',
-              version: 1,
-              toolCallId: message.toolCallId,
-              sourceRunId: provenance.sourceRunId ?? snapshot.runId ?? '',
-              bodyId: reference.bodyId,
-              sha256: reference.sha256,
-              utf8Bytes: reference.utf8Bytes,
-            },
-          },
-        ],
-      }
-    }),
-    provenance: snapshot.provenance.map((provenance) =>
-      provenance.body
-        ? {
-            ...provenance,
-            kind: 'pointer' as const,
-            retainedRange: undefined,
-            body: {
-              bodyId: provenance.body.bodyId,
-              sha256: provenance.body.sha256,
-              utf8Bytes: provenance.body.utf8Bytes,
-            },
-          }
-        : provenance,
-    ),
+    if (provenance.kind !== 'original') continue
+    const content = locator.message
+      ? archivedVisibleMessageText(message)
+      : textOf(message.content)
+    const body = content === undefined ? undefined : createContextArchiveBody(content)
+    if (
+      !body ||
+      body.sha256 !== reference.sha256 ||
+      body.utf8Bytes !== reference.utf8Bytes ||
+      (locator.message && Buffer.from(body.text, 'utf8').toString('utf8') !== body.text)
+    )
+      throw new ArchiveInputError(
+        'A declared full original does not match its immutable UTF-8 text reference.',
+      )
   }
-  return prepareArchiveSnapshot(projected)
+  return prepareArchiveSnapshot(projectArchiveBodyReferences(snapshot))
 }
 
 export function archiveRetentionReceipt(
@@ -255,13 +239,15 @@ export function archiveSnapshotAdmissible(
     .get(runId) as { archived_at: number } | null
   if (cutoff && snapshot.archivedAt <= cutoff.archived_at) return false
   if (
-    snapshot.provenance?.some((provenance) => {
-      if (!provenance.body || !provenance.toolCallId) return false
+    snapshot.provenance?.some((provenance, index) => {
+      if (!provenance.body) return false
+      const locator = contextArchiveLocator(snapshot.messages[index], provenance)
+      if (!locator) return false
       const original = database
         .query(
           'SELECT retired_reason FROM context_archive_originals WHERE run_id=?1 AND tool_call_id=?2',
         )
-        .get(provenance.sourceRunId ?? runId, provenance.toolCallId) as {
+        .get(provenance.sourceRunId ?? runId, locator.id) as {
         retired_reason: string | null
       } | null
       return (
@@ -304,9 +290,9 @@ export function putArchiveOriginals(
       return
     }
     const message = snapshot.messages[index]
+    const locator = contextArchiveLocator(message, provenance)
     if (
-      message.role !== 'tool' ||
-      provenance.toolCallId !== message.toolCallId ||
+      !locator ||
       !Number.isSafeInteger(provenance.step) ||
       provenance.step < 0
     )
@@ -326,7 +312,7 @@ export function putArchiveOriginals(
       .query(
         'SELECT * FROM context_archive_originals WHERE run_id=?1 AND tool_call_id=?2',
       )
-      .get(owner, message.toolCallId) as OriginalRow | null
+      .get(owner, locator.id) as OriginalRow | null
     if (existing?.retired_reason)
       throw new ArchiveInputError(
         'Original is past its persisted retention cutoff.',
@@ -335,7 +321,7 @@ export function putArchiveOriginals(
       existing &&
       (existing.body_id !== reference.bodyId ||
         existing.step !== provenance.step ||
-        existing.tool_name !== message.toolName ||
+        existing.tool_name !== locator.name ||
         existing.captured_at !== capturedAt)
     )
       throw new ArchiveInputError(
@@ -369,7 +355,8 @@ export function putArchiveOriginals(
       body.utf8Bytes !== reference.utf8Bytes ||
       (stored &&
         (stored.sha256 !== body.sha256 || stored.text !== body.text)) ||
-      (provenance.kind === 'original' && textOf(message.content) !== body.text)
+      (provenance.kind === 'original' &&
+        (locator.message ? archivedVisibleMessageText(message) : textOf(message.content)) !== body.text)
     )
       throw new ArchiveInputError('Missing or corrupt original text/reference.')
     database
@@ -383,17 +370,17 @@ export function putArchiveOriginals(
       )
       .run(
         owner,
-        message.toolCallId,
+        locator.id,
         body.bodyId,
         capturedAt!,
         provenance.step,
-        message.toolName,
+        locator.name,
       )
     database
       .query(
         'INSERT OR IGNORE INTO context_archive_original_refs(snapshot_id,msg_index,run_id,tool_call_id,body_id) VALUES (?1,?2,?3,?4,?5)',
       )
-      .run(snapshotId, index, owner, message.toolCallId, body.bodyId)
+      .run(snapshotId, index, owner, locator.id, body.bodyId)
   })
 }
 
@@ -489,10 +476,44 @@ export function enforceArchiveRetention(
   return receipt
 }
 
+type OriginalMemberRow = ArchiveManifestRow & { msg_index: number }
+
+function verifiedOriginalLocator(
+  original: OriginalRow,
+  snapshot: ContextArchiveSnapshot | null,
+  index: number,
+  body: ContextArchiveBodyReference,
+) {
+  const provenance = snapshot?.provenance?.[index]
+  const locator = contextArchiveLocator(snapshot?.messages[index], provenance)
+  if (
+    locator?.id === original.tool_call_id &&
+    locator.name === original.tool_name &&
+    provenance &&
+    (provenance.sourceRunId ?? snapshot?.runId) === original.run_id &&
+    provenance.step === original.step &&
+    provenance.capturedAt === original.captured_at &&
+    provenance.body?.bodyId === original.body_id &&
+    provenance.body.sha256 === body.sha256 &&
+    provenance.body.utf8Bytes === body.utf8Bytes &&
+    !provenance.conflict
+  )
+    return locator
+  return undefined
+}
+
 export function readOriginalBodyPage(
   database: Database,
   request: ContextArchiveBodyPageRequest,
 ): ContextArchiveBodyPageOutcome {
+  if (
+    isReservedConversationArchiveKey(request.toolCallId) &&
+    (!parseConversationArchiveKey(request.toolCallId) || !request.sourceRunId)
+  )
+    return {
+      status: 'invalid-cursor',
+      reason: 'A conversation original requires a valid message identity and source run.',
+    }
   const rows = database
     .query(
       `SELECT * FROM context_archive_originals WHERE tool_call_id=?1 AND (?2 IS NULL OR run_id=?2) ORDER BY run_id LIMIT 2`,
@@ -518,33 +539,22 @@ export function readOriginalBodyPage(
   const members = database
     .query(
       `SELECT s.*,r.msg_index FROM context_archive_original_refs r
-    JOIN context_archive_snapshots s ON s.snapshot_id=r.snapshot_id WHERE r.run_id=?1 AND r.tool_call_id=?2 LIMIT 500`,
+    JOIN context_archive_snapshots s ON s.snapshot_id=r.snapshot_id WHERE r.run_id=?1 AND r.tool_call_id=?2 AND r.body_id=?3 LIMIT 500`,
     )
-    .all(row.run_id, row.tool_call_id) as Array<
-    ArchiveManifestRow & { msg_index: number }
-  >
-  const verified = members.some((member) => {
-    const snapshot = readArchiveSnapshot(database, member),
-      provenance = snapshot?.provenance?.[member.msg_index]
-    const message = snapshot?.messages[member.msg_index]
-    return (
-      message?.role === 'tool' &&
-      message.toolCallId === row.tool_call_id &&
-      message.toolName === row.tool_name &&
-      provenance?.toolCallId === row.tool_call_id &&
-      (provenance.sourceRunId ?? snapshot?.runId) === row.run_id &&
-      provenance.step === row.step &&
-      provenance.capturedAt === row.captured_at &&
-      provenance.body?.bodyId === row.body_id &&
-      !provenance.conflict
-    )
-  })
+    .all(row.run_id, row.tool_call_id, row.body_id) as OriginalMemberRow[]
   const body = database
     .query(
       'SELECT body_id bodyId,sha256,utf8_bytes utf8Bytes,text FROM context_archive_original_bodies WHERE body_id=?1',
     )
     .get(row.body_id) as ContextArchiveBody | null
-  if (!verified || !body)
+  let locator: ReturnType<typeof contextArchiveLocator>
+  if (body) {
+    for (const member of members) {
+      locator = verifiedOriginalLocator(row, readArchiveSnapshot(database, member), member.msg_index, body)
+      if (locator) break
+    }
+  }
+  if (!locator || !body)
     return {
       status: 'corrupt',
       reason:
@@ -557,6 +567,7 @@ export function readOriginalBodyPage(
     runId: row.run_id,
     toolCallId: row.tool_call_id,
     toolName: row.tool_name,
+    ...(locator.message ? { message: locator.message } : {}),
     step: row.step,
     bodyId: body.bodyId,
     sha256: body.sha256,
@@ -565,65 +576,201 @@ export function readOriginalBodyPage(
   }
 }
 
-/** Scoped SQL candidates precede the result cap; original text is not replaced by its pointer projection. */
+type OriginalSearchResult = {
+  matches: ContextArchiveSearchMatch[]
+  snapshotIds: string[]
+  capped: boolean
+}
+
+const SCOPED_ORIGINAL_SCAN_CAP = 500
+const SCOPED_ORIGINAL_SCAN_BYTES = DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES
+
+/** Only SQL-selected source runs can contribute text to this bounded original-body scan. */
+export function searchScopedOriginalArchive(
+  database: Database,
+  sourceRunIds: readonly string[],
+  query: string,
+  limit: number,
+): OriginalSearchResult {
+  type Candidate = OriginalRow & { sha256: string; utf8_bytes: number }
+  const candidates = database
+    .query(
+      `SELECT o.*, b.sha256, b.utf8_bytes
+       FROM context_archive_originals o
+       CROSS JOIN context_archive_original_bodies b ON b.body_id=o.body_id
+       WHERE o.run_id IN (${sourceRunIds.map(() => '?').join(',')})
+         AND o.retired_reason IS NULL AND b.utf8_bytes BETWEEN 1 AND ?
+       ORDER BY o.run_id,o.tool_call_id LIMIT ?`,
+    )
+    .all(
+      ...sourceRunIds,
+      DEFAULT_CONTEXT_ARCHIVE_MAX_BYTES,
+      SCOPED_ORIGINAL_SCAN_CAP + 1,
+    ) as Candidate[]
+  // Guard actual bytes as well as metadata so corrupt metadata cannot defeat the budget.
+  const loadText = database.query(
+    'SELECT text FROM context_archive_original_bodies WHERE body_id=? AND length(CAST(text AS BLOB))=?',
+  )
+  const loadMembers = database.query(
+    `SELECT s.*,r.msg_index FROM context_archive_original_refs r
+     JOIN context_archive_snapshots s ON s.snapshot_id=r.snapshot_id
+     WHERE r.run_id=? AND r.tool_call_id=? AND r.body_id=?
+     ORDER BY r.snapshot_id,r.msg_index LIMIT ?`,
+  )
+  let capped = candidates.length > SCOPED_ORIGINAL_SCAN_CAP
+  let bytesLeft = SCOPED_ORIGINAL_SCAN_BYTES
+  let membersLeft = SCOPED_ORIGINAL_SCAN_CAP
+  const bodyHits = new Map<
+    string,
+    { offset: number; snippet: string; score: number } | undefined
+  >()
+  const snapshots = new Set<string>()
+  const ranked: { score: number; match: ContextArchiveSearchMatch }[] = []
+  for (const row of candidates.slice(0, SCOPED_ORIGINAL_SCAN_CAP)) {
+    if (!Number.isSafeInteger(row.utf8_bytes)) continue
+    const body = {
+      bodyId: row.body_id,
+      sha256: row.sha256,
+      utf8Bytes: row.utf8_bytes,
+    }
+    if (!bodyHits.has(row.body_id)) {
+      if (row.utf8_bytes > bytesLeft) {
+        capped = true
+        continue
+      }
+      bytesLeft -= row.utf8_bytes
+      const original = loadText.get(row.body_id, row.utf8_bytes) as {
+        text: string
+      } | null
+      const span =
+        original && isContextArchiveBody({ ...body, text: original.text })
+          ? findArchiveMatchSpan(original.text, query)
+          : undefined
+      bodyHits.set(
+        row.body_id,
+        original && span
+          ? {
+              offset: span.startByte,
+              score: span.score,
+              snippet: Buffer.from(original.text, 'utf8')
+                .subarray(span.startByte, span.endByte)
+                .toString('utf8')
+                .slice(0, 600)
+                .replace(/[\uD800-\uDBFF]$/, ''),
+            }
+          : undefined,
+      )
+    }
+    const hit = bodyHits.get(row.body_id)
+    if (!hit) continue
+    const members = loadMembers.iterate(
+      row.run_id,
+      row.tool_call_id,
+      row.body_id,
+      membersLeft + 1,
+    ) as Iterable<OriginalMemberRow>
+    for (const member of members) {
+      if (membersLeft === 0) {
+        capped = true
+        break
+      }
+      membersLeft--
+      snapshots.add(member.snapshot_id)
+      const locator = verifiedOriginalLocator(
+        row,
+        readArchiveSnapshot(database, member),
+        member.msg_index,
+        body,
+      )
+      if (!locator) continue
+      ranked.push({
+        score: hit.score,
+        match: {
+          runId: row.run_id,
+          archivedAt: member.archived_at,
+          step: row.step,
+          toolName: locator.name,
+          toolCallId: locator.id,
+          ...(locator.message
+            ? { role: locator.message.role, message: locator.message }
+            : {}),
+          snippet: hit.snippet,
+          body,
+          matchOffsetBytes: hit.offset,
+        },
+      })
+      break
+    }
+  }
+  ranked.sort(
+    (a, b) => b.score - a.score || b.match.archivedAt - a.match.archivedAt,
+  )
+  return {
+    matches: ranked.slice(0, limit).map(({ match }) => match),
+    snapshotIds: [...snapshots],
+    capped,
+  }
+}
+
+/** Legacy keyword recall keeps its existing all-term matching and recency order. */
 export function searchOriginalArchive(
   database: Database,
   terms: readonly string[],
   limit: number,
-): {
-  matches: import('../../../../common/src/types/context-archive-search').ContextArchiveSearchMatch[]
-  snapshotIds: string[]
-  capped: boolean
-} {
+): OriginalSearchResult {
   if (!terms.length) return { matches: [], snapshotIds: [], capped: false }
   const clauses = terms.map(() => 'instr(lower(b.text),?)>0').join(' AND ')
   const rows = database
     .query(
-      `SELECT o.run_id,o.tool_call_id,o.tool_name,o.step,b.body_id,b.sha256,b.utf8_bytes,b.text,
-    s.snapshot_id,s.archived_at FROM context_archive_original_bodies b JOIN context_archive_originals o ON o.body_id=b.body_id
-    JOIN context_archive_original_refs r ON r.run_id=o.run_id AND r.tool_call_id=o.tool_call_id
+      `SELECT s.*,r.msg_index,o.run_id source_run_id,o.tool_call_id,o.tool_name,o.step,o.captured_at,o.retired_reason,b.body_id,b.sha256,b.utf8_bytes,b.text
+    FROM context_archive_original_bodies b JOIN context_archive_originals o ON o.body_id=b.body_id
+    JOIN context_archive_original_refs r ON r.run_id=o.run_id AND r.tool_call_id=o.tool_call_id AND r.body_id=o.body_id
     JOIN context_archive_snapshots s ON s.snapshot_id=r.snapshot_id WHERE o.retired_reason IS NULL AND ${clauses}
     ORDER BY s.archived_at DESC,s.snapshot_id,r.msg_index DESC LIMIT 500`,
     )
-    .all(...terms.map((term) => term.toLowerCase())) as Array<{
-    run_id: string
-    tool_call_id: string
-    tool_name: string
-    step: number
-    body_id: string
-    sha256: string
-    utf8_bytes: number
-    text: string
-    snapshot_id: string
-    archived_at: number
-  }>
+    .all(...terms.map((term) => term.toLowerCase())) as Array<
+    OriginalMemberRow & Omit<OriginalRow, 'run_id'> & {
+      source_run_id: string
+      sha256: string
+      utf8_bytes: number
+      text: string
+    }
+  >
   const seen = new Set<string>(),
-    matches: import('../../../../common/src/types/context-archive-search').ContextArchiveSearchMatch[] =
-      []
+    manifests = new Map<string, ContextArchiveSnapshot | null>(),
+    matches: ContextArchiveSearchMatch[] = []
   for (const row of rows) {
-    const key = JSON.stringify([row.run_id, row.tool_call_id])
+    const key = JSON.stringify([row.source_run_id, row.tool_call_id])
     if (seen.has(key)) continue
-    seen.add(key)
-    if (
-      !isContextArchiveBody({
-        bodyId: row.body_id,
-        sha256: row.sha256,
-        utf8Bytes: row.utf8_bytes,
-        text: row.text,
-      })
+    const body = {
+      bodyId: row.body_id,
+      sha256: row.sha256,
+      utf8Bytes: row.utf8_bytes,
+      text: row.text,
+    }
+    if (!isContextArchiveBody(body)) continue
+    if (!manifests.has(row.snapshot_id))
+      manifests.set(row.snapshot_id, readArchiveSnapshot(database, row))
+    const locator = verifiedOriginalLocator(
+      { run_id: row.source_run_id, tool_call_id: row.tool_call_id, tool_name: row.tool_name, body_id: row.body_id, step: row.step, captured_at: row.captured_at, retired_reason: row.retired_reason },
+      manifests.get(row.snapshot_id) ?? null,
+      row.msg_index,
+      body,
     )
-      continue
+    if (!locator) continue
+    seen.add(key)
     const lowered = row.text.toLowerCase(),
       first = Math.min(
         ...terms.map((term) => lowered.indexOf(term.toLowerCase())),
       )
     const start = Math.max(0, first - 120)
     matches.push({
-      runId: row.run_id,
+      runId: row.source_run_id,
       archivedAt: row.archived_at,
       step: row.step,
-      toolName: row.tool_name,
-      toolCallId: row.tool_call_id,
+      toolName: locator.name,
+      toolCallId: locator.id,
+      ...(locator.message ? { role: locator.message.role, message: locator.message } : {}),
       snippet: row.text.slice(start, start + 600),
       body: {
         bodyId: row.body_id,

@@ -1,11 +1,15 @@
+import { MAX_SPAWN_BATCH_SIZE } from '@codebuff/common/constants/agents'
 import { endsAgentStepParam, toolNames } from '@codebuff/common/tools/constants'
+import { normalizeToolInputAliases } from '@codebuff/common/tools/params/input-aliases'
 import { toolParams } from '@codebuff/common/tools/list'
 import { executionRefusalSchema } from '@codebuff/common/tools/params/execution-refusal'
+import { recordDecisionDurabilitySchema, type RecordDecisionDurability } from '@codebuff/common/tools/params/tool/record-decision'
 import { decodeJsonObjectString } from '@codebuff/common/util/model-payload-recovery'
 import {
   detectTransportTruncation,
   describeTruncationRecovery,
   MAX_TRUNCATION_RECOVERY_BYTES,
+  normalizeSpawnAgentList,
   parseJsonBounded,
   parseJsonStringWithRepair,
   postEditCapabilitiesPartSchema,
@@ -19,6 +23,7 @@ import {
   commitReceiptV1Schema,
   fileMutationResultV1Schema,
   mutationResultExceedsCheapBoundsV1,
+  nativeToolResultErrorOutputV1Schema,
   reconcileFileMutationResultV1,
   type ReadFilesItemV1,
 } from '@codebuff/common/tools/results/filesystem'
@@ -40,8 +45,10 @@ import {
   classifyActionOutput,
   hashActionInput,
 } from '@codebuff/common/util/action-outcomes'
+import { retainScopedAuditToolReceipt } from '@codebuff/common/util/audit-receipt'
 import type { ActionOutcome } from '@codebuff/common/types/run-outcome'
 import type { JSONObject } from '@codebuff/common/types/json'
+import { withWriterMutationConstraint } from '@codebuff/common/types/writer-mutation-authority'
 import {
   isExternalReadPath,
   isOwnedTempPath,
@@ -68,7 +75,15 @@ import {
   recordSessionGateOutcome,
   sessionGateHistoryFor,
 } from '../memory/session-gate-history'
-import { getAgentShortName, getAgentToolName } from '../templates/prompts'
+import {
+  getModelSpawnCatalog,
+  getPublishedDirectSpawnTarget,
+  getPublishedGenericSpawnSelectors,
+  resolveModelSpawnCatalog,
+  spawnSelectorOmissionDiagnostic,
+} from '../templates/prompts'
+import type { ModelSpawnCatalog } from '../templates/prompts'
+import { isContextPrunerAgentId } from '../util/context-pruner-identity'
 import { getEffectiveAgentToolNames } from '../util/agent-tool-names'
 import {
   normalizeScopedToolPath,
@@ -81,20 +96,28 @@ import {
 import { formatValueForError } from '../util/format-value'
 import { lifecycleTagsForToolResult } from '../util/tool-result-lifecycle'
 import { codebuffToolHandlers } from './handlers/list'
+import { getAvailableToolTiers } from './handlers/tool/base2-tool-disclosure'
 import {
   beginRenderUIDelivery,
   pendingRenderUIDelivery,
 } from './handlers/tool/render-ui'
 import { checkPlanModeToolCall } from './plan-mode-guard'
 import {
-  getMatchingSpawn,
-  isBaseAgent,
-  normalizeSpawnAgentType,
+  bindWriterMutation,
+  getWriterCeiling,
+  isScopedWriterTool,
+  WRITER_SCOPE_ERROR,
+} from '../util/writer-scope'
+import {
+  getProgrammaticSpawnPolicy,
+  getSpawnAgentIdentityName,
+  SpawnTargetResolutionError,
   toolNotAgentError,
   validateAgentInput,
   validateAndGetAgentTemplate,
+  type ResolvedSpawnTarget,
 } from './handlers/tool/spawn-agent-utils'
-import { getAgentTemplate } from '../templates/agent-registry'
+import type { SpawnAgentReport } from './handlers/tool/spawn-agents'
 import {
   bufferToolEvidenceForStep,
   recordToolEvidenceInTaskMemory,
@@ -138,7 +161,6 @@ import type { ToolResultOutput } from '@codebuff/common/types/messages/content-p
 import type { ProviderMetadata } from '@codebuff/common/types/messages/provider-metadata'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
 import type {
-  AgentTemplateType,
   AgentState,
   Subgoal,
 } from '@codebuff/common/types/session-state'
@@ -414,6 +436,7 @@ export function buildSpawnAgentsHandlerFailureOutput(
   // and for logging at the call site; only its sanitized validation prefix
   // (see extractSanitizedSpawnRecoveryHint) reaches agent-visible output.
   error: unknown,
+  preflightRejections?: ReadonlyMap<number, SpawnAgentReport>,
 ): CodebuffToolOutput<'spawn_agents'> {
   const inputRecord =
     input && typeof input === 'object'
@@ -446,7 +469,9 @@ export function buildSpawnAgentsHandlerFailureOutput(
       : agents.length > 0
         ? agents
         : [{}]
-  const reports = reportSources.map((agent): JSONObject => {
+  const reports = reportSources.map((agent, spawnIndex): JSONObject => {
+    const rejection = preflightRejections?.get(spawnIndex)
+    if (rejection) return rejection
     const agentType =
       agent &&
       typeof agent === 'object' &&
@@ -461,6 +486,10 @@ export function buildSpawnAgentsHandlerFailureOutput(
       errorMessage: isValidationFailure
         ? SPAWN_HANDLER_FAILURE_MESSAGE
         : SPAWN_HANDLER_EXECUTION_FAILURE_MESSAGE,
+      ...(preflightRejections && {
+        status: isValidationFailure ? 'rejected' : 'failed',
+        errorCode: isValidationFailure ? 'spawn_preflight_failed' : 'spawn_handler_failed',
+      }),
     }
     if (typeof recoveryHint === 'string' && recoveryHint.length > 0) {
       // String() is the identity on the already-sanitized primitive and keeps
@@ -531,97 +560,15 @@ export function buildSpawnAgentsHandlerFailureOutput(
       agentType,
       agentName: agentType,
       value,
+      ...(preflightRejections && { spawnIndex }),
     }
   })
 
   return jsonToolResult(reports) as CodebuffToolOutput<'spawn_agents'>
 }
 
-type SpawnGateFilterResult = {
-  agents: unknown
-  aborted: boolean
-  abortValue: Promise<void> | null
-}
-
-/**
- * Deterministically blocks git-committer spawns until the validation/reviewer
- * gate has passed. canSuggestFollowups is false precisely when the gate is
- * not green (edits pending review). This mirrors the suggest_followups guard
- * in executeToolCall and enforces the harness ordering: commit only after
- * review is green. When canSuggestFollowups is undefined (gate system not
- * active, e.g. non-base2 agents), this helper is NOT called by the caller.
- *
- * Only the git-committer entry is filtered; co-batched legitimate agents
- * proceed normally. Extracted into a dedicated helper so the pre-gate
- * refusal is unit-testable and re-used by any spawn_agents entry point.
- */
-function filterSpawnAgentsGate(params: {
-  agents: unknown
-  onResponseChunk: (chunk: string | PrintModeEvent) => void
-}): SpawnGateFilterResult {
-  const { agents: inputAgents, onResponseChunk } = params
-  if (!Array.isArray(inputAgents)) {
-    return { agents: inputAgents, aborted: false, abortValue: null }
-  }
-  const filteredAgents = inputAgents.filter(
-    (agent) =>
-      !(
-        agent &&
-        typeof agent === 'object' &&
-        typeof (agent as Record<string, unknown>).agent_type === 'string' &&
-        // Match on the resolved agent id so a git-committer alias cannot
-        // bypass the pre-gate block (consistent with spawn resolution).
-        normalizeSpawnAgentType(
-          String((agent as Record<string, unknown>).agent_type),
-        ) === 'git-committer'
-      ),
-  )
-  if (filteredAgents.length === inputAgents.length) {
-    return { agents: inputAgents, aborted: false, abortValue: null }
-  }
-  onResponseChunk({
-    type: 'error',
-    message:
-      'git-committer withheld: GATE: PENDING (need GATE: PASSED / phase=final_response_allowed). End your turn; do not retry or predict gate progress. Spawn git-committer once after GATE: PASSED.',
-    userMessage: GIT_COMMITTER_WITHHELD_USER_MESSAGE,
-    autoRecovering: true,
-  })
-  if (filteredAgents.length === 0) {
-    return {
-      agents: filteredAgents,
-      aborted: true,
-      abortValue: Promise.resolve(),
-    }
-  }
-  return { agents: filteredAgents, aborted: false, abortValue: null }
-}
-
-/**
- * Wrapper that returns abortablePreviousToolCallFinished when the gate
- * blocks all agents. The early-return value must match executeToolCall's
- * Promise<void> return type, so callers can `return` it directly.
- */
-function resolveSpawnGateAbort(
-  result: SpawnGateFilterResult,
-  abortablePreviousToolCallFinished: Promise<void>,
-): {
-  agents: unknown
-  shouldReturn: boolean
-  returnValue: Promise<void>
-} {
-  if (result.aborted) {
-    return {
-      agents: result.agents,
-      shouldReturn: true,
-      returnValue: abortablePreviousToolCallFinished,
-    }
-  }
-  return {
-    agents: result.agents,
-    shouldReturn: false,
-    returnValue: abortablePreviousToolCallFinished,
-  }
-}
+const GIT_COMMITTER_WITHHELD_MESSAGE =
+  'git-committer withheld: GATE: PENDING (need GATE: PASSED / phase=final_response_allowed). End your turn; do not retry or predict gate progress. Spawn git-committer once after GATE: PASSED.'
 
 /**
  * The playbook gate's per-session evidence ledger, held additively on agent
@@ -2390,10 +2337,12 @@ export function sanitizePathSegment(segment: string): string {
   return segment.replace(/[\\/\u0000]/g, '').replace(/\.\./g, '')
 }
 
+type TransactionEndpoint = { editIndex: number; field: 'path' | 'destinationPath'; path: string }
+
 export function getFilesystemToolPaths(
   toolName: string,
   input: Record<string, unknown>,
-): { access: 'read' | 'write'; paths: string[] } | undefined {
+): { access: 'read' | 'write'; paths: string[]; editTargets?: TransactionEndpoint[] } | undefined {
   const strings = (value: unknown): string[] =>
     Array.isArray(value)
       ? value.filter((item): item is string => typeof item === 'string')
@@ -2455,17 +2404,13 @@ export function getFilesystemToolPaths(
   }
   if (toolName === 'edit_transaction') {
     const edits = Array.isArray(input.edits) ? input.edits : []
-    return {
-      access: 'write',
-      paths: edits.flatMap((edit) =>
-        edit && typeof edit === 'object'
-          ? [
-              ...strings((edit as Record<string, unknown>).path),
-              ...strings((edit as Record<string, unknown>).destinationPath),
-            ]
-          : [],
-      ),
-    }
+    const editTargets: TransactionEndpoint[] = edits.flatMap((edit, editIndex) => {
+      if (!edit || typeof edit !== 'object') return []
+      return (['path', 'destinationPath'] as const).flatMap(field =>
+        strings((edit as Record<string, unknown>)[field]).map(path => ({ editIndex, field, path })),
+      )
+    })
+    return { access: 'write', paths: editTargets.map(target => target.path), editTargets }
   }
   if (toolName === 'write_audit_findings') {
     const sessionSlug = sanitizePathSegment(
@@ -2586,6 +2531,47 @@ const OWNED_TEMP_WRITE_EXEMPT_TOOLS = new Set([
   'write_file',
 ])
 
+// Keep the published schema strict. At dispatch only, a mixed, bounded list
+// can retain valid entries without treating an invalid entry as runnable.
+function recoverMixedSpawnArguments(
+  input: unknown,
+  rejections: Map<number, SpawnAgentReport>,
+): CodebuffToolCall<'spawn_agents'>['input'] | undefined {
+  const normalized = normalizeToolInputAliases('spawn_agents', input)
+  if (!normalized || typeof normalized !== 'object' || Array.isArray(normalized)) return
+  const rawAgents = (normalized as Record<string, unknown>).agents
+  if (rawAgents === undefined) return
+  const entries = normalizeSpawnAgentList(rawAgents)
+  if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_SPAWN_BATCH_SIZE) return
+
+  const agents = Array.from(entries, (entry: unknown, spawnIndex) => {
+    const result = toolParams.spawn_agents.inputSchema.safeParse({ agents: [entry] })
+    if (result.success) return result.data.agents[0]
+    const type = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).agent_type : undefined
+    const agentType = typeof type === 'string' && type ? type : 'unknown'
+    const validationIssues = extractSpawnValidationIssues(result.error)
+    rejections.set(spawnIndex, {
+      spawnIndex,
+      agentType,
+      agentName: agentType,
+      value: {
+        status: 'rejected',
+        errorCode: 'spawn_invalid_arguments',
+        errorMessage: 'Invalid spawn entry.',
+        ...(validationIssues && { validationIssues: validationIssues.map(issue => ({
+          path: issue.path.replace(/^agents\.0(?=\.|$)/, `agents.${spawnIndex}`),
+          message: issue.message,
+        })) }),
+      },
+    })
+    // Keep its wire position but do not advertise executable arguments for
+    // a malformed request. Even by itself, this placeholder is not runnable.
+    return { agent_type: '' }
+  })
+  if (rejections.size === 0 || rejections.size === agents.length) return
+  return { agents }
+}
+
 export function parseRawToolCall<T extends ToolName = ToolName>(params: {
   rawToolCall: {
     toolName: T
@@ -2600,7 +2586,7 @@ export function parseRawToolCall<T extends ToolName = ToolName>(params: {
    * heuristic in `detectTransportTruncation` stays the only signal.
    */
   providerReportedTruncation?: boolean
-}): CodebuffToolCall<T> | ToolCallError {
+}, spawnPreflightRejections?: Map<number, SpawnAgentReport>): CodebuffToolCall<T> | ToolCallError {
   const { rawToolCall, logger } = params
   const toolName = rawToolCall.toolName
 
@@ -2685,6 +2671,15 @@ export function parseRawToolCall<T extends ToolName = ToolName>(params: {
   }
 
   if (!result.success) {
+    if (toolName === 'spawn_agents' && spawnPreflightRejections && !params.providerReportedTruncation) {
+      const mixed = recoverMixedSpawnArguments(repairedInput, spawnPreflightRejections)
+      if (mixed) return {
+        toolName,
+        input: mixed,
+        toolCallId: rawToolCall.toolCallId,
+        ...(rawToolCall.providerOptions && { providerOptions: rawToolCall.providerOptions }),
+      } as CodebuffToolCall<T>
+    }
     // Keep the public set_output schema strict so providers are guided toward
     // object-valued data. If a model still stringifies data, publish the tool
     // call and let the handler return a recoverable validation result. This
@@ -2754,6 +2749,12 @@ export type ExecuteToolCallParams<T extends string = ToolName> = {
   fileProcessingState: FileProcessingState
   fingerprintId: string
   fromHandleSteps?: boolean
+  /** Bound runtime metadata, not part of model-controlled tool input. */
+  modelSpawnCatalog?: ModelSpawnCatalog
+  directSpawnToolName?: string
+  /** Runtime-owned context editing authority; never taken from tool input. */
+  takeParentCompactionPermit?: () => import('../util/context-compaction-transaction').ParentCompactionPermit | undefined
+  compactionEditor?: import('../util/context-compaction-transaction').CompactionEditor
   fullResponse: string
   localAgentTemplates: Record<string, AgentTemplate>
   logger: Logger
@@ -2821,24 +2822,27 @@ const NATIVE_TOOL_OBSERVATION_TIMEOUT_MS = 2_000
 async function observeCompletedNativeTool(
   params: Pick<AgentRuntimeDeps, 'onNativeToolObservation' | 'logger'>,
   observation: NativeToolObservation,
-): Promise<void> {
+): Promise<RecordDecisionDurability> {
   const observer = params.onNativeToolObservation
-  if (!observer) return
+  if (!observer) return { status: 'unavailable' }
+  const unconfirmed = { status: 'unconfirmed', reason: 'observer_unconfirmed' } as const
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    await Promise.race([
+    const reply = await Promise.race([
       Promise.resolve().then(() => observer(observation)),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error('Native tool observation metadata budget expired')), NATIVE_TOOL_OBSERVATION_TIMEOUT_MS)
         timer.unref?.()
       }),
     ])
+    return recordDecisionDurabilitySchema.safeParse(reply).data ?? unconfirmed
   } catch (error) {
-    // Promise.race observes late rejections too. Reporting cannot affect the tool.
+    // Promise.race observes late rejections too. Reporting cannot undo the local commit.
     try {
       params.logger.warn({ error, toolName: observation.toolName, callId: observation.callId },
         'Native tool observation is unconfirmed (non-fatal)')
     } catch { /* An observational logger is not tool authority either. */ }
+    return unconfirmed
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
@@ -3141,6 +3145,22 @@ async function executeNativeToolCall<T extends ToolName>(
     params.signal,
   )
 
+  // A refused call is still an owned attempt/result. Only handleSteps with
+  // structured history already added an assistant call to pair with it.
+  const recordPreDispatchResult = (content: ToolResultOutput[]) => {
+    const result: ToolMessage = {
+      role: 'tool',
+      toolName,
+      toolCallId,
+      content,
+      sentAt: (params.clock ?? realClock).now(),
+    }
+    toolResults.push(result)
+    if (fromHandleSteps && !excludeToolFromMessageHistory) {
+      toolResultsToAddToMessageHistory.push(result)
+    }
+  }
+
   // Availability must be decided BEFORE parsing, for every caller. A removed or
   // otherwise unregistered native name has no `toolParams` entry, so
   // `parseRawToolCall` would dereference `undefined` and throw. Model-emitted
@@ -3156,17 +3176,17 @@ async function executeNativeToolCall<T extends ToolName>(
       { toolName, agentId: agentTemplate.id, fromHandleSteps },
       `Blocked unregistered tool ${toolName} before parsing its input`,
     )
-    onResponseChunk({
-      type: 'error',
-      message: buildUnavailableToolMessage({
-        toolName,
-        agentId: agentTemplate.id,
-        availableTools: getEffectiveAgentToolNames(agentTemplate),
-      }),
+    const message = buildUnavailableToolMessage({
+      toolName,
+      agentId: agentTemplate.id,
+      availableTools: getEffectiveAgentToolNames(agentTemplate),
     })
+    onResponseChunk({ type: 'error', message })
+    recordPreDispatchResult(jsonToolResult({ errorCode: 'tool_unavailable', errorMessage: message }))
     return abortablePreviousToolCallFinished
   }
 
+  const spawnPreflightRejections = new Map<number, SpawnAgentReport>()
   const toolCall: CodebuffToolCall<T> | ToolCallError = parseRawToolCall<T>({
     rawToolCall: {
       toolName,
@@ -3176,14 +3196,16 @@ async function executeNativeToolCall<T extends ToolName>(
     },
     logger,
     providerReportedTruncation,
-  })
+  }, spawnPreflightRejections)
 
   // Plan mode is read-only (N03). Enforced here for every caller, including
   // handleSteps (which skips the tool-list check below), so a plan lineage
   // cannot reach a mutating tool through any template or programmatic step.
   const planModeRefusal = checkPlanModeToolCall({
     toolName,
-    input,
+    // Mutating names are refused regardless of parse success; a job can
+    // pass the ownership check only with a validated, canonical jobId.
+    input: 'error' in toolCall ? undefined : toolCall.input,
     agentTemplate,
     agentState,
     clientSessionId: params.clientSessionId,
@@ -3199,27 +3221,136 @@ async function executeNativeToolCall<T extends ToolName>(
       userMessage: planModeRefusal.userMessage,
       errorCode: planModeRefusal.errorCode,
     } as PrintModeEvent & { errorCode: typeof planModeRefusal.errorCode })
+    recordPreDispatchResult(jsonToolResult({
+      errorCode: planModeRefusal.errorCode,
+      errorMessage: planModeRefusal.message,
+      permissionDenied: true,
+    }))
     return abortablePreviousToolCallFinished
   }
 
-  // Filter out restricted tools - emit error instead of tool call/result
-  // This prevents the CLI from showing tool calls that the agent doesn't have permission to use
-  if (
-    toolCall.toolName &&
-    !getEffectiveAgentToolNames(agentTemplate).includes(toolCall.toolName) &&
-    !fromHandleSteps
-  ) {
-    const availableTools = getEffectiveAgentToolNames(agentTemplate)
-    // Emit an error event instead of tool call/result pair
-    // The stream parser will convert this to a user message for proper API compliance
-    onResponseChunk({
-      type: 'error',
-      message: buildUnavailableToolMessage({
-        toolName,
-        agentId: agentTemplate.id,
-        availableTools,
-      }),
+  const spawnAgents = toolName === 'spawn_agents' && !('error' in toolCall)
+    ? (toolCall.input as CodebuffToolCall<'spawn_agents'>['input']).agents
+    : undefined
+  const indices = new Map(spawnAgents?.map((agent, spawnIndex) => [agent, spawnIndex]))
+  const rejectSpawnAgent = (
+    agent: CodebuffToolCall<'spawn_agents'>['input']['agents'][number],
+    errorCode: string,
+    errorMessage: string,
+    diagnostics?: JSONObject,
+  ) => {
+    const spawnIndex = indices.get(agent)!
+    spawnPreflightRejections.set(spawnIndex, {
+      spawnIndex,
+      agentType: agent.agent_type,
+      agentName: agent.agent_type,
+      value: { ...diagnostics, status: 'rejected', errorCode, errorMessage },
     })
+  }
+  const recordSpawnRejections = () => {
+    recordPreDispatchResult(jsonToolResult(
+      [...spawnPreflightRejections.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, report]) => report),
+    ))
+  }
+
+  const publishedSpawnCatalog = getModelSpawnCatalog(params.tools)
+  const externalDefinitions = getAdvertisedExternalToolDefinitions(params.tools)
+  const modelSpawnCatalog = toolName === 'spawn_agents' && !fromHandleSteps
+    ? publishedSpawnCatalog ?? params.modelSpawnCatalog ?? await resolveModelSpawnCatalog({
+        ...params,
+        spawnableAgents: agentTemplate.spawnableAgents,
+        spawnableAgentToolMode: agentTemplate.spawnableAgentToolMode,
+        agentTemplates: params.localAgentTemplates,
+      })
+    : undefined
+  // An explicit direct alias must itself be published. It cannot fall back to
+  // the generic grant, and the model's payload cannot pick a different child.
+  const directSpawnToolName = params.directSpawnToolName
+  const directSpawnTarget = directSpawnToolName !== undefined &&
+    !Object.hasOwn(externalDefinitions ?? {}, directSpawnToolName)
+    ? getPublishedDirectSpawnTarget(params.tools, publishedSpawnCatalog, directSpawnToolName)
+    : undefined
+  const availableTools = getEffectiveAgentToolNames(agentTemplate)
+  const hasPublishedGenericSpawn = params.tools && Object.hasOwn(params.tools, 'spawn_agents') &&
+    !Object.hasOwn(externalDefinitions ?? {}, 'spawn_agents')
+  // Compatibility for low-level callers without a provider ToolSet: only the
+  // registered generic tool may use the declaration as its publication.
+  const legacyGenericSpawn = !publishedSpawnCatalog && !externalDefinitions &&
+    (!params.tools || Object.keys(params.tools).length === 0)
+  const genericSpawnGranted = publishedSpawnCatalog
+    ? hasPublishedGenericSpawn && publishedSpawnCatalog.targets.length > 0
+    : availableTools.includes('spawn_agents') && (hasPublishedGenericSpawn || legacyGenericSpawn)
+  const fallbackGenericSelectors = toolName === 'spawn_agents' && !fromHandleSteps &&
+    !directSpawnTarget && !publishedSpawnCatalog && hasPublishedGenericSpawn
+    ? getPublishedGenericSpawnSelectors(params.tools)
+    : undefined
+  const directSpawnGranted = directSpawnToolName !== undefined && directSpawnTarget !== undefined
+  const toolGranted = toolName === 'spawn_agents'
+    ? (directSpawnToolName !== undefined ? directSpawnGranted : genericSpawnGranted)
+    : toolName !== 'spawn_agent_inline' && availableTools.includes(toolName)
+  const getTargetForPublishedSelector = (selector: string) => {
+    const target = modelSpawnCatalog?.bySelector.get(selector)
+    if (target && fallbackGenericSelectors && (
+      !fallbackGenericSelectors.has(selector) || !fallbackGenericSelectors.has(target.agentType)
+    )) return undefined
+    return target
+  }
+  const getModelTargetForSelector = (selector: string) => {
+    const target = getTargetForPublishedSelector(selector)
+    if (directSpawnTarget && (spawnAgents?.length !== 1 || target !== directSpawnTarget)) return undefined
+    return target
+  }
+  const describeOmittedSpawn = (selector: string) => {
+    const reason = modelSpawnCatalog?.omittedSelectors.get(selector) ??
+      (isContextPrunerAgentId(selector) ? 'internal_only' : undefined)
+    return reason && spawnSelectorOmissionDiagnostic(reason)
+  }
+  const recordRefusedSpawn = (errorCode: string, message: string, includeOmissions = false) => {
+    if (!spawnAgents) {
+      if (spawnPreflightRejections.size > 0) recordSpawnRejections()
+      else if (toolName === 'spawn_agents' || toolName === 'spawn_agent_inline') {
+        recordPreDispatchResult(jsonToolResult({ errorCode, errorMessage: message }))
+      }
+      return
+    }
+    for (const [index, agent] of spawnAgents.entries()) {
+      if (spawnPreflightRejections.has(index)) continue
+      const omission = includeOmissions ? describeOmittedSpawn(agent.agent_type) : undefined
+      rejectSpawnAgent(agent, omission?.errorCode ?? errorCode, omission?.errorMessage ?? message,
+        omission && { reason: omission.reason })
+    }
+    recordSpawnRejections()
+  }
+
+  // Refused model calls stay out of the provider transcript; the stream
+  // parser supplies its existing recovery message from the error event.
+  if (!fromHandleSteps && !toolGranted) {
+    const lockedTier = availableTools.includes('tool_load') && toolName !== 'spawn_agents' &&
+      getAvailableToolTiers(agentTemplate)?.find(({ tier, tools }) =>
+        !agentState.unlockedToolTiers?.includes(tier) && tools.some(name => name === toolName),
+      )
+    if (lockedTier) {
+      const message = `Tool \`${toolName}\` is allowed but not loaded for agent \`${agentTemplate.id}\`. Call tool_load({"tier":"${lockedTier.tier}"}) on its own, then use \`${toolName}\` on the next model step. The current call was not executed.`
+      onResponseChunk({ type: 'error', message, autoRecovering: true })
+      recordPreDispatchResult(jsonToolResult({
+        errorCode: 'tool_tier_required', errorMessage: message, tier: lockedTier.tier,
+      }))
+      return abortablePreviousToolCallFinished
+    }
+    const message = buildUnavailableToolMessage({
+      toolName: directSpawnToolName ?? toolName,
+      agentId: agentTemplate.id,
+      availableTools: (publishedSpawnCatalog && (toolName === 'spawn_agents' || toolName === 'spawn_agent_inline')
+        ? Object.keys(params.tools)
+        : availableTools).filter(name => name !== 'spawn_agent_inline'),
+    })
+    onResponseChunk({ type: 'error', message })
+    if (toolName === 'spawn_agents') recordRefusedSpawn('tool_not_granted', message, true)
+    else recordPreDispatchResult(jsonToolResult({
+      errorCode: 'tool_not_granted', errorMessage: message, permissionDenied: true,
+    }))
     return abortablePreviousToolCallFinished
   }
 
@@ -3246,6 +3377,14 @@ async function executeNativeToolCall<T extends ToolName>(
       { toolCall, error: toolCall.error },
       `${toolName} error: ${toolCall.error}`,
     )
+    if (spawnPreflightRejections.size > 0) {
+      recordSpawnRejections()
+    } else {
+      recordPreDispatchResult(jsonToolResult({
+        errorCode: 'invalid_tool_arguments',
+        errorMessage: malformedToolCallUserMessage(toolName),
+      }))
+    }
     return abortablePreviousToolCallFinished
   }
 
@@ -3268,6 +3407,68 @@ async function executeNativeToolCall<T extends ToolName>(
   // wrong boundary rather than failing. Skip the backstop instead; the SDK
   // handlers remain the authoritative containment layer either way.
   const scopeProjectRoot = resolveProjectRootOrEmpty(params.fileContext)
+  const writerCeiling = getWriterCeiling(agentTemplate)
+  const refuseScopedWriter = (detail: string, denial?: {
+    reason: string
+    editIndex?: number
+    field?: TransactionEndpoint['field']
+  }) => {
+    const message = `${WRITER_SCOPE_ERROR}: ${detail}`
+    onResponseChunk({
+      type: 'error',
+      message,
+      errorCode: WRITER_SCOPE_ERROR,
+    } as PrintModeEvent)
+    if (toolName === 'spawn_agents' || toolName === 'spawn_agent_inline') {
+      recordRefusedSpawn(WRITER_SCOPE_ERROR, message)
+    } else {
+      recordPreDispatchResult(jsonToolResult({
+        errorCode: WRITER_SCOPE_ERROR,
+        errorMessage: message,
+        permissionDenied: true,
+        ...(denial && { writeScopeDenial: denial }),
+      }))
+    }
+  }
+  if (writerCeiling && !isScopedWriterTool(toolName)) {
+    refuseScopedWriter(`\`${toolName}\` is unavailable to this scoped writer.`)
+    return abortablePreviousToolCallFinished
+  }
+  const writerBinding =
+    writerCeiling && filesystemAccess?.access === 'write'
+      ? await bindWriterMutation({
+          ceiling: writerCeiling,
+          projectRoot: scopeProjectRoot,
+          fileSystem: params.fileSystem,
+          paths: filesystemAccess.paths,
+        })
+      : undefined
+  const writerMutation = writerBinding?.allowed ? writerBinding.constraint : undefined
+  if (writerCeiling && isFileChangingTool(toolName) && !writerMutation) {
+    if (toolName === 'edit_transaction' && writerBinding && !writerBinding.allowed) {
+      const { reason } = writerBinding
+      const target = 'targetIndex' in writerBinding
+        ? filesystemAccess?.editTargets?.[writerBinding.targetIndex]
+        : undefined
+      // Identify the model's argument without echoing protected, absolute or
+      // otherwise unverified filesystem paths in the UI or recovery prompt.
+      const endpoint = target ? `edits[${target.editIndex}].${target.field}` : 'The edit target'
+      const detail = reason === 'outside_admitted_scope'
+        ? `${endpoint} is outside the admitted write scope. Use only approved targets. If this endpoint is required, report it to the caller for a corrected handoff; both ends of a move must be admitted.`
+        : reason === 'project_path_unverified'
+          ? `${endpoint} is not a verified project path. Check for a missing parent directory or a filesystem alias before retrying.`
+          : reason === 'no_write_targets'
+            ? 'No write targets were supplied.'
+            : 'The runtime could not verify the project workspace for this writer.'
+      refuseScopedWriter(`No edits applied. ${detail}`, {
+        reason,
+        ...(target && { editIndex: target.editIndex, field: target.field }),
+      })
+    } else {
+      refuseScopedWriter(`\`${toolName}\` requires every target (including both ends of a move) to be in the admitted write scope and have a verified project path.`)
+    }
+    return abortablePreviousToolCallFinished
+  }
   if (filesystemAccess && scopeProjectRoot === '') {
     logger.warn(
       { toolName, agentId: agentTemplate.id },
@@ -3335,20 +3536,24 @@ async function executeNativeToolCall<T extends ToolName>(
         filesystemAccess.access === 'write' &&
         OWNED_TEMP_WRITE_EXEMPT_TOOLS.has(toolName) &&
         isOwnedTempPath(rawPath)
-      const containmentExempt = externalReadAllowed || ownedTempWriteAllowed
+      const containmentExempt =
+        !writerCeiling && (externalReadAllowed || ownedTempWriteAllowed)
       // A path "escapes" the project when it traverses above the root or is
       // absolute (either lexically or after canonicalization). Escapes are the
       // real containment boundary: an agent must never read or write outside
       // the project, so these are always hard-blocked — except for the exempt
       // owned-temp / allowlisted-external cases above.
+      const outsideWriterProject =
+        writerCeiling !== undefined &&
+        (normalizedEscapesProject(normalized) || normalizedEscapesProject(canonical))
       const escapesProject =
-        hasFilesystemSandbox(params.fileSystem?.hostReadPolicy)
+        outsideWriterProject ||
+        (hasFilesystemSandbox(params.fileSystem?.hostReadPolicy)
           ? (filesystemAccess.access === 'read'
-            ? resolveProjectPathForRead(scopeProjectRoot, rawPath, params.fileSystem?.hostReadPolicy)
-            : resolveProjectPath(scopeProjectRoot, rawPath)) === null
+              ? resolveProjectPathForRead(scopeProjectRoot, rawPath, params.fileSystem?.hostReadPolicy)
+              : resolveProjectPath(scopeProjectRoot, rawPath)) === null
           : !containmentExempt &&
-        (normalizedEscapesProject(normalized) ||
-          normalizedEscapesProject(canonical))
+            (normalizedEscapesProject(normalized) || normalizedEscapesProject(canonical)))
       // An in-project path is a scope mismatch when it stays inside the project
       // but does not match the agent's declared filesystemScope patterns. Only
       // meaningful when the agent declared a scope for this access type. An
@@ -3379,6 +3584,10 @@ async function executeNativeToolCall<T extends ToolName>(
     //     in-project operation is not stopped merely because the path was not
     //     pre-declared in the agent's filesystem scope.
     if (escapedPaths.length > 0) {
+      if (writerCeiling) {
+        refuseScopedWriter(`\`${toolName}\` requires paths in the admitted project workspace.`)
+        return abortablePreviousToolCallFinished
+      }
       const allowedSuffix = allowedPatterns
         ? ` Allowed patterns: ${allowedPatterns.join(', ')}.`
         : ''
@@ -3432,6 +3641,7 @@ async function executeNativeToolCall<T extends ToolName>(
       userMessage: FOLLOWUPS_ORDERING_USER_MESSAGE,
       autoRecovering: true,
     })
+    recordRefusedSpawn('spawn_followups_blocked', postFollowupsBlockReason)
     return abortablePreviousToolCallFinished
   }
 
@@ -3479,26 +3689,57 @@ async function executeNativeToolCall<T extends ToolName>(
       false
   }
 
-  // Pre-validate spawn_agents to filter out non-existent agents before
-  // streaming. The git-committer gate filter is extracted into a dedicated
-  // helper so it can be unit-tested and re-used by any spawn_agents entry
-  // point.
-  let effectiveInput = toolCall.input as Record<string, unknown>
-
-  if (toolName === 'spawn_agents' && canSuggestFollowups === false) {
-    const gateResult = filterSpawnAgentsGate({
-      agents: effectiveInput.agents,
-      onResponseChunk,
-    })
-    const resolved = resolveSpawnGateAbort(
-      gateResult,
-      abortablePreviousToolCallFinished,
-    )
-    if (resolved.shouldReturn) {
-      return resolved.returnValue
+  // Preserve the submitted order for receipts, child events and the CLI's
+  // optimistic cards. Only the gate's own input view excludes entries it
+  // already refused. The handler receives refusals out of band, not from
+  // model-controlled tool arguments.
+  const resolvedSpawnTargets = new Map<number, ResolvedSpawnTarget>()
+  let resolvedInlineSpawnTarget: ResolvedSpawnTarget | undefined
+  const spawnPolicy = toolName === 'spawn_agents' || toolName === 'spawn_agent_inline'
+    ? getProgrammaticSpawnPolicy({ ...params, fromHandleSteps })
+    : 'declared'
+  const initialSpawnCandidates = spawnAgents?.filter((_, index) => !spawnPreflightRejections.has(index))
+  const runtimeSpawnLookups = new Map<number, PromiseSettledResult<ResolvedSpawnTarget>>()
+  if (fromHandleSteps && initialSpawnCandidates) {
+    const lookups = await Promise.allSettled(initialSpawnCandidates.map(agent =>
+      validateAndGetAgentTemplate({
+        ...params, agentTypeStr: agent.agent_type, parentAgentTemplate: agentTemplate, spawnPolicy,
+      }),
+    ))
+    for (const [index, lookup] of lookups.entries()) {
+      runtimeSpawnLookups.set(indices.get(initialSpawnCandidates[index])!, lookup)
     }
-    if (resolved.agents !== effectiveInput.agents) {
-      effectiveInput = { ...effectiveInput, agents: resolved.agents }
+  }
+  const isCommitterSpawn = (agent: NonNullable<typeof spawnAgents>[number]) => {
+    const lookup = runtimeSpawnLookups.get(indices.get(agent)!)
+    const resolved = lookup?.status === 'fulfilled' ? lookup.value : getModelTargetForSelector(agent.agent_type)
+    const identities = resolved ? [resolved.agentType, resolved.agentTemplate.id] :
+      legacyGenericSpawn && !fromHandleSteps ? [agent.agent_type] : []
+    return identities.some(type => getSpawnAgentIdentityName(type) === 'git-committer')
+  }
+  const canonicalInput = toolCall.input as Record<string, unknown>
+  let effectiveInput = initialSpawnCandidates
+    ? { ...canonicalInput, agents: initialSpawnCandidates }
+    : canonicalInput
+
+  if (initialSpawnCandidates && canSuggestFollowups === false) {
+    const eligibleAgents = initialSpawnCandidates.filter((agent) => {
+      if (!isCommitterSpawn(agent)) return true
+      rejectSpawnAgent(agent, 'spawn_gate_blocked', GIT_COMMITTER_WITHHELD_MESSAGE)
+      return false
+    })
+    if (eligibleAgents.length !== initialSpawnCandidates.length) {
+      onResponseChunk({
+        type: 'error',
+        message: GIT_COMMITTER_WITHHELD_MESSAGE,
+        userMessage: GIT_COMMITTER_WITHHELD_USER_MESSAGE,
+        autoRecovering: true,
+      })
+      if (eligibleAgents.length === 0) {
+        recordSpawnRejections()
+        return abortablePreviousToolCallFinished
+      }
+      effectiveInput = { ...effectiveInput, agents: eligibleAgents }
     }
   }
 
@@ -3671,6 +3912,7 @@ async function executeNativeToolCall<T extends ToolName>(
         if (verdict.outcome === 'blocked') playbookBlocked = true
       }
       if (playbookBlocked) {
+        recordRefusedSpawn('spawn_playbook_blocked', 'Spawn was refused by the active playbook.')
         return abortablePreviousToolCallFinished
       }
     } catch (error) {
@@ -3718,7 +3960,7 @@ async function executeNativeToolCall<T extends ToolName>(
     const metadataMalformed =
       hasUncommittedUnvalidatedFiles &&
       !Array.isArray(uncommittedUnvalidatedFiles)
-    const agents = effectiveInput.agents
+    const agents = effectiveInput.agents as typeof spawnAgents
     if (
       (metadataMalformed ||
         (Array.isArray(uncommittedUnvalidatedFiles) &&
@@ -3855,18 +4097,7 @@ async function executeNativeToolCall<T extends ToolName>(
       // specific file(s) instead of a generic "not available yet" message.
       const blockingDirtyFiles = new Set<string>()
       const filteredAgents = agents.filter((agent) => {
-        if (
-          !(
-            agent &&
-            typeof agent === 'object' &&
-            typeof (agent as Record<string, unknown>).agent_type === 'string' &&
-            normalizeSpawnAgentType(
-              String((agent as Record<string, unknown>).agent_type),
-            ) === 'git-committer'
-          )
-        ) {
-          return true
-        }
+        if (!isCommitterSpawn(agent)) return true
         const agentParams = (agent as Record<string, unknown>).params
         const ownedPaths =
           agentParams && typeof agentParams === 'object'
@@ -3911,6 +4142,9 @@ async function executeNativeToolCall<T extends ToolName>(
           }
           return true
         })
+        if (coversDirty) {
+          rejectSpawnAgent(agent, 'spawn_commit_scope_blocked', 'The requested commit scope covers unvalidated dirty files.')
+        }
         return !coversDirty
       })
       if (filteredAgents.length < agents.length) {
@@ -3925,15 +4159,16 @@ async function executeNativeToolCall<T extends ToolName>(
           message: `git-committer blocked by unvalidated dirty file(s): ${blockedFiles}. These working-tree files were left pending and have not passed the validation/reviewer gate, so the committer will not stage them. Either wait for the gate to pass for those files, or reply "COMMIT ANYWAY" to authorize committing despite them.`,
         })
         if (filteredAgents.length === 0) {
+          recordSpawnRejections()
           return abortablePreviousToolCallFinished
         }
         effectiveInput = { ...effectiveInput, agents: filteredAgents }
       }
     }
   }
-  if (toolName === 'spawn_agents') {
-    const agents = effectiveInput.agents
-    if (Array.isArray(agents)) {
+  if (spawnAgents) {
+    const agents = effectiveInput.agents as typeof spawnAgents
+    if (agents) {
       // Pre-flight size warning: a single agent entry whose serialized form
       // exceeds 4KB is likely carrying a large file body or heredoc inside
       // params.command — the canonical truncation anti-pattern. Surface a
@@ -4005,119 +4240,76 @@ async function executeNativeToolCall<T extends ToolName>(
           )
         }
       }
-      const isParentBaseAgent = isBaseAgent(agentTemplate.id)
-
-      const validationResults = await Promise.allSettled(
-        agents.map(async (agent) => {
-          if (!agent || typeof agent !== 'object') {
-            return { valid: false as const, error: 'Invalid agent entry' }
-          }
-          const agentTypeStr = (agent as Record<string, unknown>).agent_type
-          if (typeof agentTypeStr !== 'string' || !agentTypeStr) {
-            return {
-              valid: false as const,
-              error: 'Agent entry missing agent_type',
-            }
-          }
-
-          let agentIdToLoad = normalizeSpawnAgentType(agentTypeStr)
-          if (!isParentBaseAgent) {
-            const matchingSpawn = getMatchingSpawn(
-              agentTemplate.spawnableAgents,
-              agentTypeStr,
-            )
-            if (!matchingSpawn) {
-              if (toolNames.includes(agentTypeStr as ToolName)) {
-                return {
-                  valid: false as const,
-                  error: toolNotAgentError(agentTypeStr),
-                }
-              }
-              return {
-                valid: false as const,
-                error: `Agent "${agentTypeStr}" is not available to spawn`,
-              }
-            }
-            agentIdToLoad = matchingSpawn
-          }
-
-          try {
-            const template = await getAgentTemplate({
-              agentId: agentIdToLoad,
-              localAgentTemplates: params.localAgentTemplates,
-              fetchAgentFromDatabase: params.fetchAgentFromDatabase,
-              databaseAgentCache: params.databaseAgentCache,
-              logger,
-              apiKey: params.apiKey,
-            })
-            if (!template) {
-              if (toolNames.includes(agentTypeStr as ToolName)) {
-                return {
-                  valid: false as const,
-                  error: toolNotAgentError(agentTypeStr),
-                }
-              }
-              return {
-                valid: false as const,
-                error: `Agent "${agentTypeStr}" does not exist`,
-              }
-            }
-            const entry = agent as Record<string, unknown>
-            validateAgentInput(
-              template,
-              agentTypeStr,
-              typeof entry.prompt === 'string' ? entry.prompt : undefined,
-              entry.params,
-            )
-          } catch (error) {
-            return {
-              valid: false as const,
-              error:
-                error instanceof Error
-                  ? error.message
-                  : `Agent "${agentTypeStr}" could not be loaded or validated`,
-            }
-          }
-
-          return { valid: true as const, agent }
-        }),
-      )
-
-      const validAgents: unknown[] = []
       const errors: string[] = []
-
-      for (const result of validationResults) {
-        if (result.status === 'rejected') {
-          errors.push('Agent validation failed unexpectedly')
-        } else if (result.value.valid) {
-          validAgents.push(result.value.agent)
-        } else {
-          errors.push(result.value.error)
+      for (const agent of agents) {
+        const { agent_type: selector, prompt, params: spawnParams } = agent
+        const index = indices.get(agent)!
+        const reject = (code: string, message: string, extra?: JSONObject, hint?: string) => {
+          rejectSpawnAgent(agent, code, message, extra)
+          errors.push(hint ?? message)
+        }
+        if (!selector) {
+          reject('spawn_invalid_arguments', 'Agent entry missing agent_type')
+          continue
+        }
+        const omission = describeOmittedSpawn(selector)
+        if (omission) {
+          reject(omission.errorCode, omission.errorMessage, { reason: omission.reason })
+          continue
+        }
+        if (fallbackGenericSelectors && (
+          !fallbackGenericSelectors.has(selector) ||
+          (modelSpawnCatalog?.bySelector.has(selector) && !getTargetForPublishedSelector(selector))
+        )) {
+          reject('spawn_not_allowed', 'The selector or its resolved target was not advertised by the generic spawn tool.', { reason: 'not_advertised' })
+          continue
+        }
+        const modelTarget = getModelTargetForSelector(selector)
+        const runtimeLookup = runtimeSpawnLookups.get(index)
+        if (runtimeLookup?.status === 'rejected') {
+          const error = runtimeLookup.reason
+          if (error instanceof SpawnTargetResolutionError) reject(error.code, error.message)
+          else {
+            logger.warn({ error, toolName, toolCallId, spawnIndex: index }, 'Agent lookup failed during spawn preflight')
+            reject('spawn_unavailable', 'Agent could not be loaded.')
+          }
+          continue
+        }
+        const target = modelTarget ?? runtimeLookup?.value
+        if (!target) {
+          reject('spawn_not_allowed', toolNames.includes(selector as ToolName)
+            ? toolNotAgentError(selector)
+            : `Agent "${selector}" is not available to spawn`)
+          continue
+        }
+        if (isContextPrunerAgentId(target.agentTemplate.id) || isContextPrunerAgentId(target.agentType)) {
+          const internal = spawnSelectorOmissionDiagnostic('internal_only')
+          reject(internal.errorCode, internal.errorMessage, { reason: internal.reason })
+          continue
+        }
+        try {
+          validateAgentInput(target.agentTemplate, target.agentType, prompt, spawnParams)
+          resolvedSpawnTargets.set(index, target)
+        } catch (error) {
+          logger.warn({ error, toolName, toolCallId, spawnIndex: index }, 'Agent input rejected during spawn preflight')
+          const recoveryHint = extractSanitizedSpawnRecoveryHint(error)
+          const validationIssues = extractSpawnValidationIssues(error)
+          reject('spawn_invalid_arguments', SPAWN_HANDLER_FAILURE_MESSAGE, {
+            ...(recoveryHint && { recoveryHint }),
+            ...(validationIssues && { validationIssues }),
+          }, recoveryHint)
         }
       }
-
       if (errors.length > 0) {
-        if (validAgents.length === 0) {
-          logger.debug(
-            { toolName, errors },
-            'All agents in spawn_agents failed pre-validation; publishing the call so the handler can return a structured failure result',
-          )
-          onResponseChunk({
-            type: 'error',
-            message: `All agents could not be spawned: ${errors.join('; ')}`,
-            userMessage: SPAWN_INVALID_PARAMS_USER_MESSAGE,
-            autoRecovering: true,
-          })
-        } else {
-          const errorMsg = `Some agents could not be spawned: ${errors.join('; ')}. Proceeding with valid agents only.`
-          onResponseChunk({
-            type: 'error',
-            message: errorMsg,
-            userMessage: SPAWN_INVALID_PARAMS_USER_MESSAGE,
-            autoRecovering: true,
-          })
-          effectiveInput = { ...effectiveInput, agents: validAgents }
-        }
+        const allFailed = resolvedSpawnTargets.size === 0
+        onResponseChunk({
+          type: 'error',
+          message: allFailed
+            ? `All agents could not be spawned: ${errors.join('; ')}`
+            : `Some agents could not be spawned: ${errors.join('; ')}. Proceeding with valid agents only.`,
+          userMessage: SPAWN_INVALID_PARAMS_USER_MESSAGE,
+          autoRecovering: true,
+        })
       }
     }
   } else if (toolName === 'spawn_agent_inline') {
@@ -4132,6 +4324,7 @@ async function executeNativeToolCall<T extends ToolName>(
           ...params,
           agentTypeStr: inlineInput.agent_type,
           parentAgentTemplate: agentTemplate,
+          spawnPolicy,
         })
         validateAgentInput(
           validated.agentTemplate,
@@ -4141,6 +4334,7 @@ async function executeNativeToolCall<T extends ToolName>(
             : undefined,
           inlineInput.params,
         )
+        resolvedInlineSpawnTarget = validated
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         onResponseChunk({
@@ -4153,6 +4347,10 @@ async function executeNativeToolCall<T extends ToolName>(
           { toolName, error: message },
           'spawn_agent_inline input failed pre-publication validation',
         )
+        recordPreDispatchResult(jsonToolResult({
+          errorCode: 'spawn_preflight_failed',
+          errorMessage: 'Inline spawn failed preflight. Check the agent type and arguments.',
+        }))
         return abortablePreviousToolCallFinished
       }
     }
@@ -4167,7 +4365,7 @@ async function executeNativeToolCall<T extends ToolName>(
     type: 'tool_call',
     toolCallId,
     toolName,
-    input: effectiveInput,
+    input: canonicalInput,
     agentId: agentState.agentId,
     parentAgentId: agentState.parentId,
     includeToolCall: !excludeToolFromMessageHistory,
@@ -4193,15 +4391,20 @@ async function executeNativeToolCall<T extends ToolName>(
     toolName
   ] as unknown as CodebuffToolHandlerFunction<T>
 
-  // Use effective input for spawn_agents so the handler receives the correct agent types
-  const finalToolCall =
-    toolName === 'spawn_agents'
-      ? { ...toolCall, input: effectiveInput }
-      : toolCall
+  const finalToolCall = toolCall
 
   toolCalls.push(finalToolCall)
+  // Dispatch, journaling and events use the canonical spawn batch. Replay to
+  // the model uses the name and argument envelope that it could actually call.
   if (!excludeToolFromMessageHistory) {
-    toolCallsToAddToMessageHistory.push(finalToolCall)
+    if (directSpawnTarget && spawnAgents?.length === 1) {
+      const { agent_type: _selector, ...providerInput } = spawnAgents[0]
+      toolCallsToAddToMessageHistory.push({
+        ...finalToolCall, toolName: directSpawnTarget.toolName, input: providerInput,
+      })
+    } else {
+      toolCallsToAddToMessageHistory.push(finalToolCall)
+    }
   }
 
   let canonicalReceipt: unknown
@@ -4212,6 +4415,11 @@ async function executeNativeToolCall<T extends ToolName>(
     return handler({
       ...params,
       toolCall: finalToolCall,
+      ...(spawnAgents && {
+        spawnPreflightRejections,
+        resolvedSpawnTargets,
+      }),
+      ...(resolvedInlineSpawnTarget && { resolvedInlineSpawnTarget }),
       renderUIAcknowledgement: renderDelivery?.acknowledgement,
       previousToolCallFinished: abortablePreviousToolCallFinished,
       writeToClient: onResponseChunk,
@@ -4223,17 +4431,30 @@ async function executeNativeToolCall<T extends ToolName>(
           return []
         }
 
-        const clientToolResult = await requestToolCall({
+        const dispatch = () => requestToolCall({
           userInputId,
           callId: clientToolCall.toolCallId,
           toolName: clientToolCall.toolName,
           input: clientToolCall.input,
           signal: params.signal,
         })
+        // Carry the exact actor-scoped path constraint to the host's native
+        // filesystem authority. It rechecks the actual resolved paths before
+        // any commit; these are not input fields a model can forge or omit.
+        const clientToolResult = await (writerMutation
+          ? withWriterMutationConstraint(writerMutation, dispatch)
+          : dispatch())
         canonicalReceipt = clientToolResult.canonicalReceipt
         const clientOutput = clientToolResult.output as CodebuffToolOutput<T>
         if (getToolMetadata(toolName).resultContract !== 'mutation_v1') {
           return clientOutput
+        }
+        if (writerMutation && canonicalReceipt === undefined) {
+          const refusal = nativeToolResultErrorOutputV1Schema.safeParse(clientOutput)
+          const value = refusal.data?.[0].value
+          if (value?.error.code === 'blocked' && value.toolName === toolName &&
+            value.lifecycle.callId === toolCall.toolCallId)
+            return clientOutput
         }
         const mutationPart = clientOutput.find(
           (part) => part.type === 'json' && part.value,
@@ -4297,7 +4518,7 @@ async function executeNativeToolCall<T extends ToolName>(
     return {
       output:
         toolName === 'spawn_agents'
-          ? buildSpawnAgentsHandlerFailureOutput(finalToolCall.input, error)
+          ? buildSpawnAgentsHandlerFailureOutput(finalToolCall.input, error, spawnPreflightRejections)
           : (buildNativeToolResultErrorOutputV1({
               toolName,
               callId: toolCall.toolCallId,
@@ -4408,20 +4629,30 @@ async function executeNativeToolCall<T extends ToolName>(
         )
       }
     }
+    if (toolName === 'write_audit_findings' && handlerSucceeded && nativeOutputValid) {
+      retainScopedAuditToolReceipt(agentState, validatedOutput)
+    }
     const completedSuccessfulRecord = completedLocalRecord && nativeOutputValid && !outputCarriesToolError(output) && !outputCarriesToolError(validatedOutput)
     if (!completedSuccessfulRecord) params.signal.throwIfAborted()
-    if (completedSuccessfulRecord && params.onNativeToolObservation && params.executionIdentity) {
-      const identity = params.executionIdentity
-      await observeCompletedNativeTool(params, {
-        actor: Object.freeze({ runId: identity.runId, rootRunId: identity.rootRunId, agentId: identity.agentId }),
-        executionIdentity: identity,
-        toolName: 'record_decision',
-        callId: toolCall.toolCallId,
-        userInputId,
-        input: cloneDeep(finalToolCall.input) as NativeToolObservation['input'],
-        output: cloneDeep(validatedOutput) as NativeToolObservation['output'],
-        signal: params.signal,
-      })
+    if (completedSuccessfulRecord) {
+      const local = toolParams.record_decision.outputSchema.safeParse(validatedOutput).data
+      const value = local?.[0].value
+      if (local && value && !('errorMessage' in value)) {
+        const identity = params.executionIdentity
+        const durability = identity
+          ? await observeCompletedNativeTool(params, {
+              actor: Object.freeze({ runId: identity.runId, rootRunId: identity.rootRunId, agentId: identity.agentId }),
+              executionIdentity: identity,
+              toolName: 'record_decision',
+              callId: toolCall.toolCallId,
+              userInputId,
+              input: cloneDeep(finalToolCall.input) as NativeToolObservation['input'],
+              output: cloneDeep(local),
+              signal: params.signal,
+            })
+          : { status: 'unavailable' as const }
+        validatedOutput = jsonToolResult({ ...value, durability }) as typeof output
+      }
     }
     const lifecycleTags = lifecycleTagsForToolResult(toolName)
     const toolResult: ToolMessage = {
@@ -4507,7 +4738,9 @@ async function executeNativeToolCall<T extends ToolName>(
     }
 
     if (!excludeToolFromMessageHistory) {
-      toolResultsToAddToMessageHistory.push(toolResult)
+      toolResultsToAddToMessageHistory.push(directSpawnTarget
+        ? { ...toolResult, toolName: directSpawnTarget.toolName }
+        : toolResult)
     }
 
     // After tool completes, resolve any pending creditsUsed promise
@@ -4709,6 +4942,14 @@ async function executeExternalToolCall(
     }
     return abortablePreviousToolCallFinished
   }
+  if (getWriterCeiling(agentTemplate)) {
+    onResponseChunk({
+      type: 'error',
+      message: `${WRITER_SCOPE_ERROR}: custom and MCP callbacks are unavailable to scoped writers.`,
+      errorCode: WRITER_SCOPE_ERROR,
+    } as PrintModeEvent)
+    return abortablePreviousToolCallFinished
+  }
   // Same last-tool / emitted-flag enforcement as executeToolCall. Custom and
   // MCP tools are never terminal companions, so they must not run after
   // same-step suggest_followups (or after the emitted flag is already set).
@@ -4743,6 +4984,7 @@ async function executeExternalToolCall(
       executionActor: { runId: params.runId, rootRunId: params.ancestorRunIds[0] ?? params.runId, agentId: agentState.agentId },
       toolNames: externalToolNames,
       mcpServers: agentTemplate.mcpServers,
+      mcpAllTools: agentTemplate.mcpAllTools,
       mcpAgentId: agentTemplate.id,
       mcpServerReferences: agentTemplate.mcpServerReferences,
       reservedAliases: Object.keys(fileContext.customToolDefinitions ?? {}),
@@ -4973,23 +5215,11 @@ async function executeExternalToolCall(
     })
 }
 
-export function tryTransformAgentToolCall(params: {
-  toolName: string
+/** Build canonical arguments for an already-authorized direct spawn target. */
+export function wrapDirectAgentToolInput(params: {
+  agentType: string
   input: unknown
-  spawnableAgents: AgentTemplateType[]
 }): { toolName: 'spawn_agents'; input: Record<string, unknown> } | null {
-  const { toolName, spawnableAgents } = params
-
-  const matchesAgentToolName = (agentType: AgentTemplateType) =>
-    getAgentToolName(agentType) === toolName ||
-    getAgentShortName(agentType) === toolName
-
-  // Find the full agent type for this direct-call alias.
-  const fullAgentType = spawnableAgents.find(matchesAgentToolName)
-  if (!fullAgentType) {
-    return null
-  }
-
   const parsedInput = parseJsonBounded(params.input)
   if (
     parsedInput === null ||
@@ -5013,9 +5243,9 @@ export function tryTransformAgentToolCall(params: {
   // Convert to spawn_agents call - input already has prompt and params as top-level fields
   // (consistent with spawn_agents schema)
   const agentEntry: Record<string, unknown> = {
-    agent_type: fullAgentType,
+    agent_type: params.agentType,
   }
-  if (typeof input.prompt === 'string') {
+  if (Object.hasOwn(input, 'prompt')) {
     agentEntry.prompt = input.prompt
   }
   if (Object.hasOwn(input, 'params')) {

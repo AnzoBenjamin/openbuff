@@ -38,6 +38,14 @@ test('preserves browser refusal, cancellation and incomplete observations', () =
   })
 })
 
+test('ripgrep no-match is successful only for search tools', () => {
+  const empty = [{ type: 'json' as const, value: { exitCode: 1, stdout: '' } }]
+  expect(classifyActionOutput('code_search', empty).outcome).toBe('succeeded')
+  expect(classifyActionOutput('run_terminal_command', empty).outcome).toBe('failed')
+  const invalid = [{ type: 'json' as const, value: { exitCode: 2, errorMessage: 'Unknown file type' } }]
+  expect(classifyActionOutput('code_search', invalid).outcome).toBe('failed')
+})
+
 test('unbacked application cannot confirm an action or an effect', () => {
   const { authorityReceipt: _receipt, ...unbacked } = committedMutationFixture([
     { path: 'a.ts', content: 'after' },

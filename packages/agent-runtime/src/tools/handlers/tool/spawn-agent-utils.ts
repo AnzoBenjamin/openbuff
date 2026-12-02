@@ -13,7 +13,7 @@ import {
   parseAgentId,
 } from '@codebuff/common/util/agent-id-parsing'
 import { generateCompactId } from '@codebuff/common/util/string'
-import { containsStructuralAuditReceipt } from '@codebuff/common/util/audit-receipt'
+import { hasScopedAuditToolReceipt } from '@codebuff/common/util/audit-receipt'
 import { MODEL_PAYLOAD_JSON_CHAR_LIMIT } from '@codebuff/common/util/model-payload-recovery'
 import {
   agentHandoffSchema,
@@ -29,15 +29,18 @@ import {
   createSessionEvidenceLog,
   recordSessionEvidence,
 } from '../../../memory/session-evidence-log'
+import { isMcpToolSelector } from '../../../mcp'
 import { loopAgentSteps } from '../../../run-agent-step'
 import { getAgentTemplate } from '../../../templates/agent-registry'
-import { inheritPlanLineage } from '../../plan-mode-guard'
+import { inheritPlanLineage, isPlanLineage } from '../../plan-mode-guard'
 import { isContextPrunerAgentId } from '../../../util/context-pruner-identity'
 import { formatValidationIssues } from '../../../util/format-validation-issues'
 import { formatValueForError } from '../../../util/format-value'
 import { getEffectiveAgentToolNames } from '../../../util/agent-tool-names'
+import { deriveWriterCeiling, getWriterCeiling, shippedWriterRole } from '../../../util/writer-scope'
 import { narrowFilesystemPatterns } from '../../../util/filesystem-scope'
 import { holdForSubagentCleanup } from '../../../util/workspace-path-leases'
+import { finalizeOwnedLibrarianClone as finalizeLibrarianCustody, prepareOwnedLibrarianClone } from './spawn-agent-librarian-custody'
 import {
   isPartialExhaustion,
   SUPERVISED_CLEANUP_UNCONFIRMED,
@@ -76,6 +79,7 @@ import type { ReceiptOutcome } from '../../../supervision/process-supervisor'
 // TYPE-ONLY import (erased at compile time — the supervision module is still
 // loaded lazily by the seam on the flag-on path, never statically here).
 import type { SpawnSupervisedFn } from '../../../supervision/supervised-spawn'
+import type { ProcessSupervisionSetting, SubagentSupervision, SupervisionUnavailableReason } from '@codebuff/common/types/process-supervision'
 import type {
   SettledSubagentResult,
   SupervisedSpawnRequest,
@@ -189,6 +193,7 @@ export function extractSubagentContextParams(
     // injectable supervised-spawn seam ride the context params into
     // executeSubagent; the flag-off path is unchanged.
     processSupervision: params.processSupervision,
+    supervisionUnavailableReason: params.supervisionUnavailableReason,
     spawnSupervised: params.spawnSupervised,
     onExecutionActionStart: params.onExecutionActionStart,
     synchronizeWorkspace: params.synchronizeWorkspace,
@@ -202,6 +207,9 @@ export function extractSubagentContextParams(
     getPlaybookValidationEvidence: params.getPlaybookValidationEvidence,
     executionIdentity: params.executionIdentity,
     executionHostOperation: params.executionHostOperation,
+    fileSystem: params.fileSystem,
+    getFileSystemForActor: params.getFileSystemForActor,
+    authorizeToolRead: params.authorizeToolRead,
 
     // AgentRuntimeScopedDeps - Client (WebSocket)
     handleStepsLogChunk: params.handleStepsLogChunk,
@@ -226,20 +234,13 @@ export function extractSubagentContextParams(
   }
 }
 
-/**
- * Known agent-name typo corrections applied before permission checks and
- * template lookup. Currently empty; keep the table so restoring a narrow alias
- * stays a one-line change.
- */
-const SPAWN_AGENT_TYPE_ALIASES: Readonly<Record<string, string>> = {}
-
-/**
- * Canonicalizes known agent-name typos before permission checks and template
- * lookup. Keep this list narrow so legitimate custom agent IDs are unaffected.
- */
+/** Canonicalizes only mechanical aliases in the agent-name segment. */
 export function normalizeSpawnAgentType(agentTypeStr: string): string {
-  const typoCorrected = SPAWN_AGENT_TYPE_ALIASES[agentTypeStr] ?? agentTypeStr
-  return normalizeAgentIdForLookup(typoCorrected)
+  return normalizeAgentIdForLookup(agentTypeStr)
+}
+
+export function getSpawnAgentIdentityName(agentType: string): string | undefined {
+  return parseAgentId(normalizeSpawnAgentType(agentType)).agentId
 }
 
 /**
@@ -254,12 +255,12 @@ export function getMatchingSpawn(
     publisherId: childPublisherId,
     agentId: childAgentId,
     version: childVersion,
-  } = parseAgentId(normalizeAgentIdForLookup(normalizedChildAgentId))
+  } = parseAgentId(normalizedChildAgentId)
 
-  if (!childAgentId) {
-    return null
-  }
+  if (!childAgentId) return null
+  if (spawnableAgents.includes(childFullAgentId)) return childFullAgentId
 
+  let matched: string | null = null
   for (const spawnableAgent of spawnableAgents) {
     const {
       publisherId: spawnablePublisherId,
@@ -278,20 +279,13 @@ export function getMatchingSpawn(
     if (spawnableAgentId !== childAgentId) continue
     if (childPublisherId && spawnablePublisherId !== childPublisherId) continue
     if (childVersion && spawnableVersion !== childVersion) continue
-    return spawnableAgent
+    if (matched !== null && matched !== spawnableAgent) return null
+    matched = spawnableAgent
   }
-  return null
+  return matched
 }
 
-/**
- * Agent IDs that have unrestricted spawning permissions.
- *
- * Base agents can spawn any agent type directly via `normalizeAgentIdForLookup`;
- * non-base agents must declare the child agent in their `spawnableAgents` list
- * and pass through `getMatchingSpawn`. Centralizing this list here keeps the
- * runtime's `validateAndGetAgentTemplate` and `tool-executor.ts` pre-validation
- * paths in lockstep — adding a new base agent is now a single edit.
- */
+/** Legacy root IDs; the ID alone is not a spawn grant. */
 export const BASE_AGENT_IDS = [
   'base',
   'base-free',
@@ -301,13 +295,34 @@ export const BASE_AGENT_IDS = [
 
 const BASE_AGENT_ID_SET = new Set<string>(BASE_AGENT_IDS as readonly string[])
 
-/**
- * Returns true if the given agent ID is a base agent with unrestricted
- * spawning permissions. Shared by `validateAndGetAgentTemplate` and the
- * `tool-executor.ts` spawn_agents pre-validation block.
- */
 export function isBaseAgent(agentId: string): boolean {
   return BASE_AGENT_ID_SET.has(agentId)
+}
+
+type ProgrammaticSpawnPolicy = 'declared' | 'legacy-unrestricted-root'
+
+/** Selected by the executor, never by tool input or a template configuration field. */
+export function getProgrammaticSpawnPolicy(params: {
+  fromHandleSteps: boolean
+  agentTemplate: AgentTemplate
+  agentState: Pick<AgentState, 'parentId' | 'ancestorRunIds'>
+  ancestorRunIds: readonly string[]
+}): ProgrammaticSpawnPolicy {
+  const { agentTemplate, agentState } = params
+  return params.fromHandleSteps && isBaseAgent(agentTemplate.id) &&
+    !agentTemplate.spawnableAgents.length && !agentState.parentId &&
+    !agentState.ancestorRunIds?.length && !params.ancestorRunIds?.length &&
+    !isPlanLineage(agentTemplate) && !getWriterCeiling(agentTemplate)
+    ? 'legacy-unrestricted-root'
+    : 'declared'
+}
+
+export type ResolvedSpawnTarget = { agentTemplate: AgentTemplate; agentType: string }
+
+export class SpawnTargetResolutionError extends Error {
+  constructor(readonly code: 'spawn_not_allowed' | 'spawn_unavailable', message: string) {
+    super(message)
+  }
 }
 
 /**
@@ -336,46 +351,26 @@ export async function validateAndGetAgentTemplate(
   params: {
     agentTypeStr: string
     parentAgentTemplate: AgentTemplate
+    spawnPolicy?: ProgrammaticSpawnPolicy
     localAgentTemplates: Record<string, AgentTemplate>
     logger: Logger
   } & ParamsExcluding<typeof getAgentTemplate, 'agentId'>,
-): Promise<{ agentTemplate: AgentTemplate; agentType: string }> {
+): Promise<ResolvedSpawnTarget> {
   const { agentTypeStr, parentAgentTemplate } = params
-  const normalizedAgentType = normalizeSpawnAgentType(agentTypeStr)
-  const isParentBaseAgent = isBaseAgent(parentAgentTemplate.id)
-  const agentType = isParentBaseAgent
-    ? normalizeAgentIdForLookup(normalizedAgentType)
-    : getMatchingSpawn(parentAgentTemplate.spawnableAgents, normalizedAgentType)
-
+  const agentType = params.spawnPolicy === 'legacy-unrestricted-root'
+    ? normalizeSpawnAgentType(agentTypeStr)
+    : getMatchingSpawn(parentAgentTemplate.spawnableAgents, agentTypeStr)
+  const toolError = toolNames.includes(agentTypeStr as any)
+    ? toolNotAgentError(agentTypeStr, parentAgentTemplate.spawnableAgents)
+    : undefined
   if (!agentType) {
-    if (toolNames.includes(agentTypeStr as any)) {
-      throw new Error(
-        toolNotAgentError(
-          agentTypeStr,
-          parentAgentTemplate.spawnableAgents ?? [],
-        ),
-      )
-    }
-    throw new Error(
-      `Agent type ${parentAgentTemplate.id} is not allowed to spawn child agent type ${agentTypeStr}.`,
-    )
+    throw new SpawnTargetResolutionError('spawn_not_allowed', toolError ??
+      `Agent type ${parentAgentTemplate.id} is not allowed to spawn child agent type ${agentTypeStr}.`)
   }
 
-  const agentTemplate = await getAgentTemplate({
-    ...params,
-    agentId: agentType,
-  })
-
+  const agentTemplate = await getAgentTemplate({ ...params, agentId: agentType })
   if (!agentTemplate) {
-    if (toolNames.includes(agentTypeStr as any)) {
-      throw new Error(
-        toolNotAgentError(
-          agentTypeStr,
-          parentAgentTemplate.spawnableAgents ?? [],
-        ),
-      )
-    }
-    throw new Error(`Agent type ${agentTypeStr} not found.`)
+    throw new SpawnTargetResolutionError('spawn_unavailable', toolError ?? `Agent type ${agentTypeStr} not found.`)
   }
 
   return { agentTemplate, agentType }
@@ -439,8 +434,9 @@ export function validateVersionedAgentHandoff(params: {
   handoff: unknown
 }): void {
   const record = params.handoff as Record<string, unknown> | undefined
+  const isRepair = shippedWriterRole(params.agentType) === 'repair-editor'
   if (!record) {
-    if (params.agentType === 'repair-editor') {
+    if (isRepair) {
       throw new Error(
         'repair-editor requires a versioned handoff with schemaVersion: 1, taskId, objective, at least one finding, and explicit permissions.',
       )
@@ -478,7 +474,7 @@ export function validateVersionedAgentHandoff(params: {
     )
   }
 
-  if (params.agentType !== 'repair-editor') return
+  if (!isRepair) return
   const findings = record?.findings
   if (
     record?.schemaVersion !== 1 ||
@@ -530,9 +526,11 @@ export function deriveSpawnTemplateCapabilities(params: {
   // Plan lineage (N03): the child is marked plan-only, loses every
   // plan-refused tool, and runs terminal commands under `read-only`. The
   // dispatch guard in tool-executor enforces the same rule per call.
-  const inheritedTemplate: AgentTemplate = inheritPlanLineage({
-    child: agentTemplate,
+  const inheritedTemplate = deriveWriterCeiling({
+    child: inheritPlanLineage({ child: agentTemplate, parent: parentAgentTemplate }),
     parent: parentAgentTemplate,
+    handoff,
+    projectRoot,
   })
   if (!handoff) return inheritedTemplate
 
@@ -562,9 +560,8 @@ export function deriveSpawnTemplateCapabilities(params: {
     )
   }
 
-  // Only narrow when the handoff actually listed paths; otherwise preserve
-  // static scope (undefined = unrestricted). Empty array must NOT become a
-  // zero-read/write lockout — empty is truthy and matches nothing.
+  // Legacy advisory hints narrow only when the handoff listed paths. Scoped
+  // writer write ceilings have already applied their explicit-empty semantics.
   const read =
     handoff.permissions.readablePaths.length > 0
       ? narrowFilesystemPatterns({
@@ -576,8 +573,12 @@ export function deriveSpawnTemplateCapabilities(params: {
         })
       : inheritedTemplate.filesystemScope?.read
 
-  const write =
-    handoff.permissions.writablePaths.length > 0
+  // Scoped writers intersect the admitted predicates at dispatch. Testing one
+  // glob string against another is not a subset check (e.g. package/**).
+  // Keep the advisory view for scheduler compatibility; it grants no writes.
+  const write = getWriterCeiling(inheritedTemplate)
+    ? handoff.permissions.writablePaths
+    : handoff.permissions.writablePaths.length > 0
       ? narrowFilesystemPatterns({
           requested: handoff.permissions.writablePaths,
           staticPatterns: inheritedTemplate.filesystemScope?.write,
@@ -617,8 +618,17 @@ export function deriveSpawnTemplateCapabilities(params: {
       ),
       ...grantedReadOnlyTools,
     ],
-    // KEEP programmatic tools from the static template (not model-visible)
-    programmaticToolNames: inheritedTemplate.programmaticToolNames,
+    // A nonempty handoff is a narrowing. Broad attachment is not a static
+    // selector, and generator-only MCP declarations outside this handoff do
+    // not survive it. Keep the legacy treatment of native programmatic tools.
+    ...(handoff.permissions.allowedTools.length > 0 && Object.keys(inheritedTemplate.mcpServers).length > 0
+      ? {
+          mcpAllTools: [],
+          programmaticToolNames: inheritedTemplate.programmaticToolNames?.filter((name) =>
+            requestedTools.has(name) || !isMcpToolSelector(name, Object.keys(inheritedTemplate.mcpServers)),
+          ),
+        }
+      : {}),
     // KEEP child's static spawnableAgents (getMatchingSpawn already enforces ceiling)
     spawnableAgents: inheritedTemplate.spawnableAgents,
     ...(filesystemScope !== undefined ? { filesystemScope } : {}),
@@ -2530,7 +2540,9 @@ function buildRuntimeAgentReceiptOrThrow(params: {
     isGeneralAgent && !hasExplicitCompletionOrHarvest
   const missingAuditReceipt =
     auditRequested &&
-    !containsStructuralAuditReceipt(receiptSources, trimmedSnapshotId)
+    !hasScopedAuditToolReceipt(params.agentState?.messageHistory, {
+      sessionSlug: sessionSlug.trim(), shardId: shardId.trim(), snapshotId: trimmedSnapshotId,
+    }, params.agentState)
   const completionContractFailed =
     missingExplicitCompletion || missingAuditReceipt
   const runtimeMutationToolMessages = extractRuntimeMutationToolMessages(
@@ -2652,6 +2664,10 @@ function buildRuntimeAgentReceiptOrThrow(params: {
         (right.workspaceRevision ?? -1) - (left.workspaceRevision ?? -1),
     )[0]
   const inferredRole = inferAgentRole(params.agentType, params.handoff)
+  const shippedRole = shippedWriterRole(params.agentType)
+  const deliverableWriter =
+    inferredRole === 'test-writer' || inferredRole === 'doc-writer' ||
+    shippedRole === 'test-writer' || shippedRole === 'doc-writer'
   const mutationAgent = [
     'editor',
     'repair-editor',
@@ -2674,13 +2690,13 @@ function buildRuntimeAgentReceiptOrThrow(params: {
         return !!finding?.files.some((path) => actualChangedPaths.has(path))
       })
     : claimedFindingIds
-  // RF-2/RF-7/RF-11/RF-16: runtime-attested mutations are the completion
-  // authority for editor-family agents. A stale blocked/null child output must
-  // not hide applied work from the parent gate, while receipt errors still
-  // fail closed.
+  // Mutation custody and requested deliverable completion are separate. An
+  // editor's retained work still feeds review; auxiliary writers cannot turn
+  // a partial/blocked or missing report into a completed deliverable.
   const hasMutationProgress = mutationAttestations.length > 0
   const foundOutputStatus = findReceiptStatus(params.output)
   const mutationsComplete =
+    !deliverableWriter &&
     mutationAgent &&
     hasMutationProgress &&
     errors.length === 0 &&
@@ -2828,15 +2844,11 @@ function buildRuntimeAgentReceiptOrThrow(params: {
   const reviewerMissingVerdict =
     isReviewerFamilyOutput === true &&
     typeof reviewerOutputRecord?.verdict !== 'string'
-  // schema_invalid diagnostic detail: the set_output rejection when one was
-  // recorded, else the supervised crash-envelope message that carries the
-  // schema_invalid settle detail. A degenerate reviewer-family payload names
-  // the real problem (missing verdict) instead of the generic fallback.
-  const schemaInvalidDetail = reviewerMissingVerdict
+  // A rejected tool call never installed a receipt. Prefer the concrete
+  // rejection over a missing-verdict symptom from the null/placeholder output.
+  const schemaInvalidDetail = lastSetOutputErrorText ?? (reviewerMissingVerdict
     ? `${params.agentType} returned a reviewer-family receipt without a verdict field; the review cannot be accepted.`
-    : (lastSetOutputErrorText ??
-      crashEnvelopeMessage ??
-      'set_output failed schema validation')
+    : crashEnvelopeMessage ?? 'set_output failed schema validation')
   const outcome:
     | 'ok'
     | 'missing_output'
@@ -2865,6 +2877,21 @@ function buildRuntimeAgentReceiptOrThrow(params: {
     outcome !== 'truncated' &&
     !mutationsComplete &&
     params.status === undefined
+  const writerPayload = rawOutputRecord?.type === 'structuredOutput' &&
+    rawOutputRecord.value && typeof rawOutputRecord.value === 'object' &&
+    !Array.isArray(rawOutputRecord.value)
+    ? rawOutputRecord.value as Record<string, unknown>
+    : undefined
+  const writerStatus = writerPayload?.status
+  const settledWriterStatus =
+    writerStatus === 'partial' || writerStatus === 'blocked' ||
+    writerStatus === 'failed' || writerStatus === 'cancelled'
+      ? writerStatus
+      : writerStatus === 'completed' && outcome === 'ok' &&
+          !(Array.isArray(writerPayload?.unresolved) && writerPayload.unresolved.length > 0) &&
+          (params.status === undefined || params.status === 'completed')
+        ? 'completed'
+        : changedFiles.length > 0 ? 'partial' : 'blocked'
   const resolvedStatus = nonCompletedRun
     ? runOutcome.termination === 'cancelled'
       ? 'cancelled'
@@ -2873,13 +2900,15 @@ function buildRuntimeAgentReceiptOrThrow(params: {
       ? 'partial'
       : errors.length > 0
         ? 'failed'
-        : mutationsComplete
-          ? 'completed'
-          : envelopeUnderminesCompletion
-            ? 'partial'
-            : (params.status ??
-              foundOutputStatus ??
-              (mutationAgent ? 'blocked' : 'completed'))
+        : deliverableWriter
+          ? settledWriterStatus
+          : mutationsComplete
+            ? 'completed'
+            : envelopeUnderminesCompletion
+              ? 'partial'
+              : (params.status ??
+                foundOutputStatus ??
+                (mutationAgent ? 'blocked' : 'completed'))
   if (envelopeUnderminesCompletion) {
     if (outcome === 'crashed') {
       // Dedupe: params.error already contributed an equivalent crash error
@@ -2964,8 +2993,11 @@ function buildRuntimeAgentReceiptOrThrow(params: {
       : undefined
   bindArtifactOutputCopies(normalizedOutput, reconciledOutput)
   const cleanOutput = stripUndefinedValuedKeys(reconciledOutput)
-  const receipt = agentReceiptSchema.parse({
+  // Zod accepts explicitly undefined optional fields, but the native JSON
+  // boundary does not. Normalize the entire envelope, not just child output.
+  const receipt = agentReceiptSchema.parse(stripUndefinedValuedKeys({
     schemaVersion: 1,
+    supervision: params.agentState ? supervisionByState.get(params.agentState) : undefined,
     receiptId: generateCompactId(),
     taskId: params.handoff?.taskId ?? `spawn-${params.agentId}`,
     role: inferredRole,
@@ -3011,7 +3043,7 @@ function buildRuntimeAgentReceiptOrThrow(params: {
     output: cleanOutput as any,
     ...(reviewCoreRecord ? { review: reviewCoreRecord } : {}),
     ...(contextUsage ? { contextUsage } : {}),
-  })
+  }))
   bindArtifactOutputCopies(cleanOutput, receipt.output)
   return receipt
 }
@@ -3061,6 +3093,8 @@ export function buildRuntimeAgentReceipt(params: {
       taskId,
       role: 'specialist',
       agentId,
+      ...(params.agentState && supervisionByState.has(params.agentState)
+        ? { supervision: supervisionByState.get(params.agentState) } : {}),
       status: 'failed',
       runOutcome: {
         termination: 'failed',
@@ -3894,6 +3928,39 @@ function createSupervisedCancellationError(agentType: string): Error {
 // Host-only, by function identity: neither an injected seam nor a result or
 // flag on the wire can opt into the built-in supervisor's join contract.
 const joinedSupervisedSpawns = new WeakSet<SpawnSupervisedFn>()
+const supervisionByState = new WeakMap<AgentState, SubagentSupervision>()
+
+export function selectSubagentSupervision(options: {
+  agentTemplate: AgentTemplate
+  processSupervision?: ProcessSupervisionSetting
+  supervisionUnavailableReason?: SupervisionUnavailableReason
+  spawnSupervised?: SpawnSupervisedFn
+  compactionEditor?: unknown
+}): SubagentSupervision {
+  const mode = options.processSupervision === 'require' ? 'require'
+    : options.processSupervision === true || options.processSupervision === 'prefer' ? 'prefer' : 'off'
+  if (mode === 'off') return { mode, backend: 'in-process', reason: 'disabled' }
+  if (isContextPrunerAgentId(options.agentTemplate.id)) {
+    // Only the private, permit-backed parent compaction operation is exempt
+    // from a required policy; an ordinary spawn cannot claim this route.
+    if (mode === 'require' && !options.compactionEditor) {
+      return { mode, backend: 'refused', reason: 'internal-pruner-permit-missing' }
+    }
+    return { mode, backend: 'in-process', reason: 'internal-parent-compaction' }
+  }
+  const decline = getWriterCeiling(options.agentTemplate) !== undefined
+    ? 'writer-authority-not-transportable'
+    : !options.spawnSupervised ? options.supervisionUnavailableReason ?? 'launcher-unavailable'
+    : mode === 'require' && !joinedSupervisedSpawns.has(options.spawnSupervised) ? 'adapter-unverified'
+    : undefined
+  if (decline) return mode === 'require'
+    ? { mode, backend: 'refused', reason: decline }
+    : { mode, backend: 'in-process', reason: decline }
+  if (mode === 'prefer' && !joinedSupervisedSpawns.has(options.spawnSupervised!)) {
+    return { mode, backend: 'supervised-adapter' }
+  }
+  return { mode, backend: 'supervised-process' }
+}
 
 /** Register the SDK-owned default seam, which awaits process and bridge cleanup. */
 export function registerJoinedSupervisedSpawn(
@@ -3929,6 +3996,8 @@ async function runSupervisedSubagent(params: {
   playbookGateMode?: 'off' | 'warn' | 'block'
   executionIdentity?: SupervisedSpawnRequest['executionIdentity']
   executionHostOperation?: SupervisedSpawnRequest['executionHostOperation']
+  processSupervision: 'prefer' | 'require'
+  detached: boolean
   spawnSupervised: SpawnSupervisedFn
   /** Parent or combined parent/background-job signal; forwarded per call. */
   parentSignal?: AbortSignal
@@ -3997,6 +4066,8 @@ async function runSupervisedSubagent(params: {
     params.fileContext.mcpSessionReference = bound.sessionReference
   }
   const request: SupervisedSpawnRequest = {
+    processSupervision: params.processSupervision,
+    ...(params.detached ? { detached: true } : {}),
     ...(params.executionIdentity ? { executionIdentity: params.executionIdentity } : {}),
     ...(params.executionHostOperation ? { executionHostOperation: params.executionHostOperation } : {}),
     agentType: agentTemplate.id,
@@ -4244,8 +4315,10 @@ export async function executeSubagent(
       ancestorRunIds: string[]
       spawnToolCallId?: string
       spawnIndex?: number
-      // P2-T8 flag-gated process supervision (see SubagentContextParams).
-      processSupervision?: boolean
+      /** Detached work cannot claim a joined checkout lifetime. */
+      detached?: boolean
+      processSupervision?: ProcessSupervisionSetting
+      supervisionUnavailableReason?: SupervisionUnavailableReason
       // cancel-softlock fix: SpawnSupervisedFn carries the optional per-call
       // `{ signal }` options so the supervisor can group-kill the child when
       // the parent aborts.
@@ -4253,7 +4326,12 @@ export async function executeSubagent(
     } & ParamsExcluding<typeof loopAgentSteps, 'agentType' | 'ancestorRunIds'>,
     'isOnlyChild' | 'clearUserPromptMessagesAfterResponse'
   >,
-) {
+): Promise<{
+  agentState: AgentState
+  output: unknown
+  supervision: SubagentSupervision
+  supervisedReceipt?: AgentReceipt
+}> {
   const withDefaults = {
     isOnlyChild: false,
     clearUserPromptMessagesAfterResponse: true,
@@ -4286,8 +4364,43 @@ export async function executeSubagent(
     )
   }
 
+  const supervision = selectSubagentSupervision(withDefaults)
+  const isLibrarian = normalizeAgentIdForLookup(agentTemplate.id).split('@')[0]?.split('/').at(-1) === 'librarian'
+  const librarianCustody = isLibrarian ? await prepareOwnedLibrarianClone({
+    startAgentRun: withDefaults.startAgentRun,
+    idGen: withDefaults.idGen,
+    agentId: withDefaults.agentState.agentId,
+    ...(parentAgentState.runId && { parentActor: {
+      agentId: parentAgentState.agentId,
+      runId: parentAgentState.runId,
+      rootRunId: ancestorRunIds[0] ?? parentAgentState.runId,
+    } }),
+    ...(withDefaults.executionIdentity && { executionIdentity: withDefaults.executionIdentity }),
+    repoUrl: spawnParams?.repoUrl,
+    planOnly: agentTemplate.programmaticConfig?.planOnly === true,
+    joinedInProcess: supervision.backend === 'in-process' && withDefaults.detached !== true,
+    signal: withDefaults.signal,
+  }) : undefined
+  if (librarianCustody?.status !== undefined && librarianCustody.status !== 'ready') {
+    withDefaults.agentState.runOutcome = {
+      termination: librarianCustody.status === 'cancelled' ? 'cancelled' : 'failed',
+      cause: { code: librarianCustody.status === 'refused' && agentTemplate.programmaticConfig?.planOnly === true
+        ? 'plan_mode_read_only' : `librarian_checkout_${librarianCustody.status}`, message: librarianCustody.error },
+    }
+    return {
+      agentState: withDefaults.agentState, supervision,
+      output: await finalizeLibrarianCustody(librarianCustody, undefined, { retain: false, signal: withDefaults.signal }),
+    }
+  }
+  if (librarianCustody?.status === 'ready') {
+    withDefaults.agentTemplate = {
+      ...agentTemplate, programmaticConfig: { ...agentTemplate.programmaticConfig, librarianCheckout: librarianCustody.receipt },
+    }
+  }
+  supervisionByState.set(withDefaults.agentState, supervision)
   const startEvent = {
     type: 'subagent_start' as const,
+    supervision,
     agentId: withDefaults.agentState.agentId,
     agentType: agentTemplate.id,
     displayName: agentTemplate.displayName,
@@ -4314,83 +4427,24 @@ export async function executeSubagent(
     supervisedReceipt?: AgentReceipt
   }
   let failed = false
-  // P2-T8: flag-gated process supervision. With `processSupervision` AND an
-  // injectable `spawnSupervised` seam present, the child runs in a supervised
-  // Bun subprocess (supervision/child-entry.ts through
-  // supervision/process-supervisor.ts) and its settled receipt rides
-  // `result.supervisedReceipt` into the existing settle chains
-  // (reconcileAgentReceiptIntoParent unchanged). Otherwise — the DEFAULT —
-  // loopAgentSteps runs in-process exactly as before (byte-identical
-  // flag-off path). The flag is seeded at the SDK impl entry seam; no ambient
-  // process.env is read in this module.
-  //
-  // Slice limitations (documented, non-goals for this slice):
-  //  - the supervised child still does NOT observe the parent AbortSignal
-  //    internally (the request is JSON-serialized) — but the PARENT kills it
-  //    (cancel-softlock fix): the parent signal is threaded into the seam
-  //    and the supervisor group-kills the child's process group on abort
-  //    (SIGTERM → SIGKILL grace), so a cancelled run no longer hangs
-  //    awaiting the child; explicitly-bounded children keep the supervisor's
-  //    wall-clock deadline as their hard bound;
-  //  - process-group teardown IS shipped: the default seam spawns the child
-  //    as a detached group leader and the supervisor kills the WHOLE group on
-  //    deadline (supervision/supervised-spawn.ts; process-supervisor.ts
-  //    killGroup), so shell grandchildren die with the direct child. The
-  //    residual gap: no test yet exercises reaping of REAL shell
-  //    grandchildren;
-  //  - the parent→child RPC bridge for the non-serializable callback deps
-  //    HAS landed in this same series (P2-T8b): the bridged dep set —
-  //    including the LLM prompt methods (promptAiSdk /
-  //    promptAiSdkStream / promptAiSdkStructured) — is proxied to the
-  //    supervised child over the parent-owned socket carried by the
-  //    serialized request's rpcSocketPath, so supported children run real
-  //    steps; only deps outside the bridged set degrade honestly with a
-  //    structured 'unsupported-deps' failed receipt (child-entry.ts)
-  //    rather than half-running.
-  let spawnSupervised =
-    withDefaults.processSupervision === true
-      ? withDefaults.spawnSupervised
-      : undefined
-  /**
-   * Context-pruner carve-out (P2-T8 supervision routing): even under
-   * flag-on supervision a context-pruner child NEVER routes to the
-   * supervised seam. The context-pruner's contract is to copy its PRUNED
-   * history back onto the parent's IN-MEMORY AgentState; a supervised
-   * child prunes a serialized COPY of that state inside its subprocess,
-   * so the pruned history can never reach the parent and supervised
-   * pruning silently no-ops. Verified empirically:
-   * agents/e2e/context-pruner.e2e.test.ts +
-   * context-pruning-threshold.e2e.test.ts settle wasPruned === false under
-   * the default-on seam, and pass 5/0 with supervision opted out.
-   *
-   * Identity is agent-id-based via isContextPrunerAgentId: bare,
-   * publisher-qualified, and version-pinned spellings of the pruner agent
-   * id all match — never string-compare the template id here.
-   */
-  const isPrunerChild = isContextPrunerAgentId(agentTemplate.id)
-  if (spawnSupervised !== undefined && isPrunerChild) {
-    spawnSupervised = undefined
-  }
-  if (
-    spawnSupervised === undefined &&
-    withDefaults.processSupervision === true &&
-    !isPrunerChild
-  ) {
-    // Flag on without a wired seam (tests, or a host that disabled the seam):
-    // fail open to the in-process path rather than crashing the spawn, with a
-    // warn so the misconfiguration is visible. A pruner child running
-    // in-process is DELIBERATE (see the carve-out above), not a
-    // misconfiguration — it must not warn on every compaction pass.
-    withDefaults.logger.warn(
-      { agentType: agentTemplate.id },
-      'processSupervision is enabled but no spawnSupervised seam is wired; running the subagent in-process',
-    )
-  }
-  if (spawnSupervised !== undefined) {
+  const spawnSupervised = supervision.backend === 'supervised-process' || supervision.backend === 'supervised-adapter'
+    ? withDefaults.spawnSupervised
+    : undefined
+  if (supervision.backend === 'refused') {
+    const message = `Required process supervision declined for ${agentTemplate.id}: ${supervision.reason}`
+    withDefaults.agentState.runOutcome = {
+      termination: 'failed', cause: { code: 'supervision_required', message },
+    }
+    withDefaults.agentState.taskAcceptance = { status: 'unknown' }
+    result = { agentState: withDefaults.agentState, output: { type: 'error', message } }
+  } else if (spawnSupervised !== undefined) {
     try {
       result = await runSupervisedSubagent({
-        playbookGateMode: withDefaults.playbookGateMode,        executionIdentity: withDefaults.executionIdentity,
+        playbookGateMode: withDefaults.playbookGateMode,
+        executionIdentity: withDefaults.executionIdentity,
         executionHostOperation: withDefaults.executionHostOperation,
+        processSupervision: supervision.mode === 'require' ? 'require' : 'prefer',
+        detached: withDefaults.detached === true || withDefaults.backgroundJobLink !== undefined,
         spawnSupervised,
         // cancel-softlock fix: the parent's own signal gates the supervised
         // spawn (abort group-kills the child and the await settles as
@@ -4452,6 +4506,7 @@ export async function executeSubagent(
         params: spawnParams,
         spawnToolCallId,
         spawnIndex,
+        supervision,
         error: errorMessage,
         runOutcome: withDefaults.agentState.runOutcome,
         taskAcceptance: withDefaults.agentState.taskAcceptance,
@@ -4473,6 +4528,12 @@ export async function executeSubagent(
       }
     }
   } else {
+    // Useful for direct runtime embedders without the SDK readiness warning.
+    if (supervision.backend === 'in-process' && supervision.reason === 'launcher-unavailable' &&
+        !withDefaults.supervisionUnavailableReason) {
+      withDefaults.logger.warn({ agentType: agentTemplate.id },
+        'processSupervision is enabled but no spawnSupervised seam is wired; running the subagent in-process')
+    }
     try {
       result = await loopAgentSteps({
         ...withDefaults,
@@ -4520,6 +4581,7 @@ export async function executeSubagent(
         params: spawnParams,
         spawnToolCallId,
         spawnIndex,
+        supervision,
         error: errorMessage,
         runOutcome: withDefaults.agentState.runOutcome,
         taskAcceptance: withDefaults.agentState.taskAcceptance,
@@ -4540,46 +4602,12 @@ export async function executeSubagent(
       // aborted we degrade to the structured error output below instead of
       // taking down the session.
       if (parentSignalAborted) {
-        // reliability-reviewer: cancel-rethrow-skips-librarian-clone-cleanup —
-        // A librarian subagent may have already cloned its repo into /tmp when
-        // the parent signal aborts, so rethrowing here must never skip the
-        // clone-cleanup step. Run the same cleanup the success path runs (with
-        // a synthetic cancellation error output) so the clone is not leaked,
-        // then still rethrow so genuine cancellation keeps unwinding the run.
-        try {
-          const cleanedOutput = await finalizeOwnedLibrarianClone({
-            agentType: agentTemplate.id,
-            spawnParams,
-            messageHistory: withDefaults.agentState.messageHistory,
-            output: {
-              type: 'error' as const,
-              message: `Subagent ${agentTemplate.id} was cancelled`,
-            },
-            logger: withDefaults.logger,
-          })
-          withDefaults.logger.debug(
-            {
-              agentType: agentTemplate.id,
-              agentId: withDefaults.agentState.agentId,
-              cancelled: true,
-            },
-            `Cleaned up owned librarian clone resources for cancelled subagent ${agentTemplate.id} (cleanup output: ${JSON.stringify(cleanedOutput)})`,
-          )
-        } catch (cleanupError) {
-          // The cleanup result found nothing to clean (e.g. the subagent never
-          // owned resources); log-and-continue so that this does not mask the
-          // original abort error we still need to re-throw.
-          withDefaults.logger.warn(
-            {
-              agentType: agentTemplate.id,
-              agentId: withDefaults.agentState.agentId,
-              cleanupError:
-                cleanupError instanceof Error
-                  ? cleanupError.message
-                  : String(cleanupError),
-            },
-            `Failed to clean up owned resources of cancelled subagent ${agentTemplate.id}; continuing to rethrow parent cancellation`,
-          )
+        if (librarianCustody) {
+          const cleanup = await finalizeLibrarianCustody(librarianCustody, undefined, { retain: false, signal: withDefaults.signal, incomplete: true })
+          if (cleanup.value.cloneCustody === 'unconfirmed') {
+            withDefaults.logger.warn({ agentId: withDefaults.agentState.agentId, cleanup: cleanup.value },
+              'Librarian checkout cleanup remains unconfirmed after cancellation')
+          }
         }
         // reliability-reviewer: cancel-rethrow-skips-librarian-clone-cleanup —
         // the cancelled/abandoned child runId must still land in the parent's
@@ -4614,9 +4642,28 @@ export async function executeSubagent(
     }
   } // end flag-off in-process branch (P2-T8 supervised alternative above)
 
+  if (librarianCustody) {
+    const settled = await finalizeLibrarianCustody(librarianCustody, result.output, {
+      retain: spawnParams?.retainClone === true,
+      signal: withDefaults.signal,
+      incomplete: failed || result.agentState.runOutcome?.termination !== 'completed',
+    })
+    result = { ...result, output: settled }
+    if (settled.value.cloneCustody === 'unconfirmed' && result.agentState.runOutcome?.termination === 'completed') {
+      result.agentState.runOutcome = { termination: 'cleanup_failure', cause: {
+        code: 'librarian_checkout_cleanup_unconfirmed', message: 'The host could not confirm cleanup of the owned Librarian checkout.',
+      } }
+    }
+  }
+  supervisionByState.set(result.agentState, supervision)
+  if (result.supervisedReceipt) {
+    // A child's wire envelope cannot choose the parent's backend report.
+    result.supervisedReceipt = { ...result.supervisedReceipt, supervision }
+  }
   if (!failed) {
     onResponseChunk({
       type: 'subagent_finish',
+      supervision,
       agentId: result.agentState.agentId,
       agentType: agentTemplate.id,
       displayName: agentTemplate.displayName,
@@ -4655,18 +4702,7 @@ export async function executeSubagent(
   // later pointer for that identity. Release happens only where no receipt
   // reaches the parent (the cancellations above, which rethrow).
 
-  result = {
-    ...result,
-    output: await finalizeOwnedLibrarianClone({
-      agentType: agentTemplate.id,
-      spawnParams,
-      messageHistory: result.agentState.messageHistory,
-      output: result.output,
-      logger: withDefaults.logger,
-    }),
-  }
-
-  return result
+  return { ...result, supervision }
 }
 
 /**

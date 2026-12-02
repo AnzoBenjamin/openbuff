@@ -21,13 +21,10 @@ Implementation modes that still run the automated validation/reviewer gate use t
 | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
 | `editor`        | Non-trivial **implementation** edits after discovery. Self-contained handoff only. Mutates via `edit_transaction`.                                                                                                                                                                                             | Validation, basher, review, git, todos, visual smoke, shell cleanup. Parent-only work stays with the orchestrator.                        |
 | `repair-editor` | **Finding-scoped** fixes: parseable validation diagnostics or stable reviewer finding IDs. Same edit surface as editor plus `read_subtree` for diagnosis.                                                                                                                                                      | Unrelated refactors, docs, feature work, or protocol/attestation failures (snapshot mismatch is not a source repair).                     |
-| `test-writer`   | New/extended tests under existing test paths only (`*.test.*`, `*.spec.*`, `__tests__/`, `test/`, `tests/`). Mutates via `edit_transaction` (use `str_replace` / `create` / `write_file` edit _types_ inside the transaction; never as standalone tools). Reports `requestedValidation` for the parent/basher. | Production source (except when a test is unobservable without a minimal source change — still not the default). Running terminals itself. |
+| `test-writer`   | New/extended tests under existing test paths only (`*.test.*`, `*.spec.*`, `__tests__/`, `test/`, `tests/`). Mutates via `edit_transaction` (use `str_replace` / `create` / `write_file` edit _types_ inside the transaction; never as standalone tools). Reports `requestedValidation` for the parent/basher. | Production source; ask the parent to delegate any needed source change. Running terminals itself.                                       |
 | `doc-writer`    | Documentation paths only (`docs/**`, `README*`, `**/*.md`, `**/*.mdx`). Mutates via `edit_transaction` (use `str_replace` / `create` / `write_file` edit _types_ inside the transaction; never as standalone tools). Verifies against source; never invents API behavior.                                      | Production source edits.                                                                                                                  |
 
-All four use structured `set_output` receipts. Writers expose `status`, `completionKind` (`changed` \| `noop`), `changedFiles`, and `evidence`. The runtime accepts writer receipts only when status is `completed` and either:
-
-- `completionKind=changed` with non-empty `changedFiles`, or
-- `completionKind=noop` with empty `changedFiles` and non-empty `evidence`.
+The runtime keeps confirmed mutations even when the writer reports partial work. Base2 accepts a changed deliverable only with completed output and receipt-backed paths. For a no-op, leave `changedFiles` empty and use `project/relative/path: case or section and rationale` for each evidence entry. The joined writer must have completed native reads covering the exact current bytes of each cited in-scope artifact. A citation alone does not clear the gate or prove an assertion executed.
 
 Empty or partial output blocks finalization for automated writer spawns and marks **reduced assurance** rather than looping forever.
 
@@ -38,6 +35,8 @@ Empty or partial output blocks finalization for automated writer spawns and mark
 Use phase-triggered delegation, not random spawns:
 
 - **`editor`** — after discovery for non-trivial source changes in default mode. Prompt must be implementation-only: Requirements, Target files, Constraints/non-goals, Patterns, Risks. Omit parent-only work.
+  - For a whole-file overwrite, `read_files({ paths: [path] })` must return a complete authenticated whole raw `cap.v4`. Copy `editAnchor.readCapability` into the `write_file` edit's `basedOnRead`, or rely on confirmed whole-file authorization. A range, window, or symbol read stays scoped even at EOF; copy its capability into `replace_range.readCapability` or a `str_replace` replacement's `basedOnRead`, not into a whole overwrite. Truncated reads grant no authority.
+  - The editor stops after three continuations with unchanged evidence, including repeated reads or transaction failures. The receipt names the failure stage and any pending targets if nothing landed, and preserves any confirmed edits if progress was partial. An explicit `<editor_noop>` with exact source excerpts for the targets can finish without any edit; citations are not proof of validation or reviewer clearance.
 - **Direct orchestrator edit** — narrow exception only: one file, roughly ≤12 lines, no behavior/public-contract change, no required tests, no security/concurrency risk, no open reviewer findings. Otherwise use `editor`.
 - **`repair-editor`** — validation/reviewer repairs with exact diagnostics or finding IDs. Prefer runtime-owned repair loops over free-form re-edits when the gate already owns the findings.
 - **`test-writer` / `doc-writer`** — when documentation or test coverage is required or directly implied by acceptance criteria. Pass `params.target_files` / `params.source_files` (and `test_command` / optional `target_doc_files`) plus a self-contained verified contract in the prompt; writers do not inherit parent history.
@@ -56,14 +55,14 @@ When the automated gate is on and edits produced a non-empty pending file set, b
 
 Each aux step uses `spawn_agent_inline` (or `spawn_agents` for specialist batches / repair). The generator **waits** for the child before the next gate. After any aux spawn fires, the loop re-enters so validation/review sees writer outputs in the pending set.
 
-Done-flags (`testWriterGateDone`, `docWriterGateDone`, …) reset only when the **aux-relevant** pending subset changes — not when writer outputs (new tests/docs) join pending. That prevents infinite re-spawn loops.
+Writer outputs (new tests/docs) do not start another writer batch just by changing the pending file set. A failed batch saves completed, failed, and unattempted test groups separately. On continuation, a completed group is reused only if its request, workspace, source and artifact bytes still match; failed and unattempted groups stay pending. A resolved group passes its project-relative directory to Basher separately from the command.
 
 ### Aux predicate truth table (when each aux gate fires)
 
 | Agent               | Fires when (predicate)                                                                                                      | Skips when                                             | Example trigger file                |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ----------------------------------- |
-| `test-writer`       | `selectTestWriterTargets` non-empty: non-test source with inferable `test_command` + prompt mentions `test`/`test coverage` | Prompt lacks test intent or no eligible source/command | `packages/<pkg>/src/bar.ts`         |
-| `doc-writer`        | `selectDocWriterTargets` non-empty: public-API source + prompt mentions `docs`/`documentation`/`readme`/`guide`             | Prompt lacks docs intent or no public-API source       | `packages/<pkg>/src/index.ts`       |
+| `test-writer`       | `selectTestWriterTargets` non-empty: non-test source with inferable `test_command` + prompt mentions `test`/`test coverage` | Prompt lacks test intent                              | `packages/<pkg>/src/bar.ts`         |
+| `doc-writer`        | `selectDocWriterTargets` non-empty: public-API source + prompt mentions `docs`/`documentation`/`readme`/`guide`             | Prompt lacks docs intent                              | `packages/<pkg>/src/index.ts`       |
 | `security-reviewer` | `matchesSecuritySensitiveGlob` matches pending path                                                                         | No security-sensitive pending paths                    | `src/auth/*`                        |
 | specialists         | `selectSpecialistReviewers` routes ≥1 specialist                                                                            | No specialist routing match                            | `apps/web/src/payments/checkout.ts` |
 
@@ -75,9 +74,9 @@ All of the following must hold:
 2. **User prompt requires tests** — positive match on add/write/update/fix/increase/improve + `test(s)` or `test coverage`, and **not** a nearby “do not / don't / without / no … tests|test coverage” negation.
 3. Target selection yields at least one group: non-test source files with an inferable package test command (monorepo package roots, ecosystem fallbacks such as `bun test` / `pytest` / `go test`, or project-aware `get_affected_tests` + `get_build_targets` when the prompt requires tests).
 
-If the prompt does not require tests, or there are no eligible source targets, the gate marks the test-writer step done and **skips silently**.
+If the prompt does not require tests, the step is skipped. If tests are required but no eligible target is available, the deliverable stays pending.
 
-After a successful writer receipt, the parent may run the group’s `test_command` via basher. Crash, incomplete receipt, or failed validation → reduced assurance and continue (no infinite retry).
+After a successful writer receipt, the parent may run the group’s `test_command` via basher. A crash, incomplete receipt, or failed validation blocks finalization instead of looping on the same failure.
 
 **Coverage-only reviewer findings:** if the final code-reviewer returns blockers that are **all** pure test-coverage gaps, the harness routes repair to **`test-writer`**, not `repair-editor`. Mixed or code findings still use `repair-editor`.
 
@@ -91,7 +90,7 @@ All of the following must hold:
 
 Write scope for the automated handoff is **package-rooted** from those source paths (`docs/**`, `README*`, `**/*.md`, `**/*.mdx` under each inferred workspace root). The agent may **read** the whole repo to verify contracts; it may **write** only documentation paths. It does not blanket-update every markdown file in the monorepo — targets follow the changed public sources and neighboring doc layout.
 
-If docs are not required in the prompt or no public-API sources are pending, the step is marked done and skipped.
+If docs are not requested, the step is skipped. A request for a source-code documentation comment belongs to the editor. An explicit documentation deliverable without an eligible source target stays pending.
 
 ### Why writers often “never spawn”
 

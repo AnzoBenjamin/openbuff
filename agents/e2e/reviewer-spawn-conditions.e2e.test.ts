@@ -482,7 +482,7 @@ describe('base2 reviewer spawn conditions e2e', () => {
     })
   })
 
-  test('no edits detected emits passed no-edits gate and does not spawn reviewer', () => {
+  test('no edits detected emits a skipped gate and does not spawn reviewer', () => {
     const base2 = createBase2('default')
     const agentState = { agentId: 'base2-custom' }
     const gen = base2.handleSteps!({
@@ -512,7 +512,7 @@ describe('base2 reviewer spawn conditions e2e', () => {
     const noEditsState = parseGateStateBlock(noEditsText)
     expect(noEditsState).toMatchObject({
       gate: 'validation/reviewer',
-      status: 'passed',
+      status: 'skipped',
     })
     expect(noEditsState.details).toContain('no edited files were detected')
     expect((agentState as any).base2ActiveWork).toMatchObject({

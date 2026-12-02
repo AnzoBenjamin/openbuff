@@ -1,11 +1,33 @@
-/**
- * Centralized prompt builders for /review commands.
- * This ensures consistent behavior regardless of entry path.
- */
+import type { RunOptions } from '@openbuff/sdk'
 
-// Base prompt for review command - always gathers context first
-export const REVIEW_BASE_PROMPT =
-  'Please gather all relevant context and then spawn @thinker to review:'
+/** Build a slash command, not model instructions; the router admits review explicitly. */
+export function buildReviewCommand(scope: 'conversation' | 'uncommitted' | 'branch'): string {
+  return `/review --${scope}`
+}
+
+/** Only called for an admitted review command, including edited queued reviews. */
+export function parseReviewCommand(content: string): NonNullable<RunOptions['advisoryReview']> {
+  const input = content.trim().replace(/^\/review(?:\s+|$)/i, '')
+  if (input === '--branch') return { kind: 'commits', base: 'main', head: 'HEAD' }
+  if (input === '--conversation') return { kind: 'conversation' }
+  if (input === '--uncommitted') return { kind: 'uncommitted' }
+  const supportedRef = (ref: string | undefined): ref is string =>
+    !!ref && ref.length <= 160 && !ref.includes('..') && /^[a-zA-Z0-9][a-zA-Z0-9._/~-]*$/.test(ref)
+  const explicit = /^--base\s+(\S+)(?:\s+--head\s+(\S+))?(?:\s+--\s+([\s\S]+))?$/.exec(input)
+  if (explicit && supportedRef(explicit[1]) && supportedRef(explicit[2] ?? 'HEAD')) {
+    return { kind: 'commits', base: explicit[1], head: explicit[2] ?? 'HEAD', ...(explicit[3] && { focus: explicit[3] }) }
+  }
+  // Do not turn Git's three-dot merge-base syntax into an endpoint comparison.
+  const endpoints = input.split('..')
+  if (endpoints.length === 2 && !input.includes('...') && supportedRef(endpoints[0]) && supportedRef(endpoints[1])) {
+    return { kind: 'commits', base: endpoints[0], head: endpoints[1] }
+  }
+  const compare = /^compare\s+(\S+)\s+to\s+(\S+)$/i.exec(input)
+  if (compare && supportedRef(compare[1]) && supportedRef(compare[2])) {
+    return { kind: 'commits', base: compare[2], head: compare[1] }
+  }
+  return { kind: 'custom', request: input }
+}
 
 const normalizePlanSessionTarget = (target: string): string => {
   const trimmed = target.trim()
@@ -45,7 +67,7 @@ export function splitPlanCommandArgs(input: string): PlanCommandArgs | null {
 type ResumePlanInput = { target: string; artifactsText: string }
 export function buildResumePlanPrompt(input: ResumePlanInput): string {
   return [
-    `Resume the durable plan session at ${input.target}. Treat the artifact contents below as the initial authoritative source of truth — do not assume stale chat context is complete. Use the injected STATUS.md and PLAN.md contents to find the next actionable milestone, then continue execution. Read artifacts directly only when their injected contents are missing, truncated, stale, or have changed. As you make progress, keep STATUS.md updated (current state, completed/pending/blocked items, next checkpoint) and append to LESSONS.md whenever you discover gotchas, decisions, or follow-up notes. Prefer the update_plan_status tool for incremental STATUS.md / LESSONS.md updates so the artifacts stay current without rewriting them whole; reserve create_plan for SPEC.md / PLAN.md edits, for any substantial rewrite, or for creating a missing artifact. Do not let STATUS.md/LESSONS.md drift behind the actual implementation state.`,
+    `Resume the durable plan session at ${input.target}. Treat the artifact contents below as the initial authoritative source of truth — do not assume stale chat context is complete. Use the injected STATUS.md and PLAN.md contents to find the next actionable task. Read artifacts directly only when the injected contents are missing, truncated, stale, or have changed. In Execute Plan, use update_plan_status with expectedRevision from STATE.json (0 if absent) to claim one task by exact ID and record progress, evidence, blockers, or lessons. Completion checkpoints require a fresh, issued validation/review receipt for that exact task and current comparison basis. Without a receipt, leave the task in progress. Create-plan rewrites are disabled in Execute Plan. Do not bypass those limits with edits or shell. Report the task ID, actual validation/review evidence, and what remains.`,
     '',
     'Existing artifacts:',
     input.artifactsText,
@@ -91,63 +113,4 @@ export function buildInterviewPrompt(input: string): string {
     return INTERVIEW_BASE_PROMPT
   }
   return `${INTERVIEW_BASE_PROMPT}\n\n${trimmedInput}`
-}
-
-/**
- * Review scope presets for the review screen.
- */
-type ReviewScope = 'conversation' | 'uncommitted' | 'branch' | 'custom'
-
-/**
- * Get the default text for a review scope preset.
- */
-function getReviewScopeText(scope: ReviewScope): string {
-  switch (scope) {
-    case 'conversation':
-      return 'all changes made in this conversation'
-    case 'uncommitted':
-      return 'uncommitted changes'
-    case 'branch':
-      return 'this branch compared to main'
-    case 'custom':
-      return ''
-  }
-}
-
-/**
- * Build a review prompt from scope or custom input.
- * @param scope - The selected review scope (conversation, uncommitted, branch, or custom)
- * @param customInput - Optional custom review focus (when scope is 'custom')
- * @returns The full prompt to send to the agent
- */
-export function buildReviewPrompt(
-  scope: ReviewScope,
-  customInput?: string,
-): string {
-  const scopeText = getReviewScopeText(scope)
-
-  // For custom input, append the user's specific focus
-  if (scope === 'custom' && customInput?.trim()) {
-    return `${REVIEW_BASE_PROMPT} ${customInput.trim()}`
-  }
-
-  // For preset scopes, use the scope text
-  if (scopeText) {
-    return `${REVIEW_BASE_PROMPT} ${scopeText}`
-  }
-
-  // Fallback for custom with no input
-  return REVIEW_BASE_PROMPT
-}
-
-/**
- * Build a review prompt from direct argument (e.g., /review foo).
- * This is used when the user provides review text directly after the command.
- * @param input - The user's review request
- * @returns The full prompt to send to the agent
- */
-export function buildReviewPromptFromArgs(input: string): string {
-  const trimmedInput = input.trim()
-  // Use the same format as preset scopes for consistency
-  return `${REVIEW_BASE_PROMPT} ${trimmedInput}`
 }

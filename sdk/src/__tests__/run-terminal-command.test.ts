@@ -6,7 +6,9 @@ import path from 'path'
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 
 import { jobRegistry } from '@codebuff/common/util/job-registry'
+import { registerInjectedNodeScopeDriver } from '@codebuff/common/util/node-process-scope'
 import { getOwnedTempRoots } from '@codebuff/common/util/project-path-containment'
+import { runTerminalCommandParams } from '@codebuff/common/tools/params/tool/run-terminal-command'
 
 import {
   __clearJobsForTest,
@@ -113,7 +115,9 @@ describe('B19 terminal termination mediation', () => {
       expect(actual.signals).toEqual([reason === 'deadline-exhausted' ? 'SIGKILL' : 'SIGTERM'])
       actual.finish(undefined, reason === 'deadline-exhausted' ? 'SIGKILL' : 'SIGTERM')
       const output = await pending
-      expect(output[0].value).toMatchObject({ executionRefusal: { reason } })
+      expect(output[0].value).toMatchObject({ executionRefusal: { reason }, executionStatus: {
+        version: 1, kind: reason === 'deadline-exhausted' ? 'timed-out' : 'cancelled',
+      } })
       if (reason === 'deadline-exhausted') expect(output[0].value).toMatchObject({ timedOut: true, stdout: 'started' })
       await new Promise(resolve => setTimeout(resolve, 60))
       expect(actual.signals).toHaveLength(1)
@@ -240,7 +244,8 @@ describe('runTerminalCommand cwd containment', () => {
       mode: 'assistant', permission_profile: 'read-only',
       cwd: process.cwd(), projectRoot: process.cwd(), timeout_seconds: 5,
     })
-    expect(result[0].value).toMatchObject({ permissionDenied: true, permissionProfile: 'read-only', executionRefusal: { reason: 'denied' } })
+    expect(result[0].value).toMatchObject({ permissionDenied: true, permissionProfile: 'read-only', executionRefusal: { reason: 'denied' }, executionStatus: { version: 1, kind: 'refused' } })
+    expect(result[0].value).not.toHaveProperty('fullLogPath')
     expect(executionHosts.at(-1)!.policyInputs).toHaveLength(0)
   })
 
@@ -301,6 +306,7 @@ describe('runTerminalCommand cwd containment', () => {
       }
 
       expect(value.timedOut).toBe(true)
+      expect(result[0].value).toMatchObject({ executionStatus: { version: 1, kind: 'timed-out' } })
       expect(value.errorMessage).toContain('deadline exhausted')
       expect(value.stdout).toContain('started')
     } finally { fs.rmSync(projectRoot, { recursive: true, force: true }) }
@@ -326,6 +332,8 @@ describe('runTerminalCommand cwd containment', () => {
         owner,
       })
       value = result[0].value as { jobId?: string; detached?: boolean }
+      expect(result[0].value).toMatchObject({ executionStatus: { version: 1, kind: 'background-started' } })
+      expect(result[0].value).not.toHaveProperty('exitCode')
       expect(value.detached).toBe(false)
       expect(value.jobId).toBeDefined()
 
@@ -1541,6 +1549,101 @@ describe('runTerminalCommand SYNC full-output persistence on truncation', () => 
   // mid-stream truncated and the persisted artifact holds the FULL output.
   const OVER_LIMIT_BYTES = 60_000
 
+  it('attests a verified requested log even for short output and preserves the suite exit through the wire', async () => {
+    const command = "printf 'ordinary output'; printf 'timeout: case not found' >&2; exit 7"
+    const result = await runMediatedTerminal({
+      command, process_type: 'SYNC', save_full_log: true,
+      cwd: process.cwd(), timeout_seconds: 5,
+    })
+    const parsed = runTerminalCommandParams.outputSchema.parse(result)[0].value
+    const fullLogPath = 'fullLogPath' in parsed ? parsed.fullLogPath : undefined
+    expect(fullLogPath).toBeDefined()
+    try {
+      expect(parsed).toMatchObject({
+        command, exitCode: 7, logPersisted: true, logComplete: true,
+        executionStatus: { version: 1, kind: 'exited', exitCode: 7, source: 'host' },
+      })
+      expect(JSON.parse(fs.readFileSync(fullLogPath!, 'utf8'))).toMatchObject({
+        command, exitCode: 7, stdout: 'ordinary output', stderr: 'timeout: case not found',
+      })
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(path.dirname(fullLogPath!)).mode & 0o777).toBe(0o700)
+        expect(fs.statSync(fullLogPath!).mode & 0o777).toBe(0o600)
+      }
+    } finally {
+      if (fullLogPath) fs.rmSync(path.dirname(fullLogPath), { recursive: true, force: true })
+    }
+  })
+
+  it('marks an over-quota stream as a partial retained log, never a successful exit', async () => {
+    const result = await runMediatedTerminal({
+      command: 'head -c 11000000 /dev/zero', process_type: 'SYNC',
+      cwd: process.cwd(), permission_profile: 'full-access', timeout_seconds: 15,
+    })
+    const value = result[0].value
+    const fullLogPath = 'fullLogPath' in value ? value.fullLogPath : undefined
+    try {
+      expect(value).toMatchObject({
+        logPersisted: true, logComplete: false,
+        executionStatus: { version: 1, kind: 'output-limit' },
+      })
+      expect(fullLogPath).toBeDefined()
+    } finally {
+      if (fullLogPath) fs.rmSync(path.dirname(fullLogPath), { recursive: true, force: true })
+    }
+  })
+
+  it('distinguishes a synchronous launch failure from a shell exit', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-spawn-failure-'))
+    const recorder = createExecutionProcessRecorder()
+    try {
+      const result = await runMediatedTerminal({
+        command: 'printf must-not-run', process_type: 'SYNC', save_full_log: true,
+        cwd, projectRoot: cwd, timeout_seconds: 5,
+      }, { spawn: (exe, argv, options) => {
+        if (exe === '/bin/bash') throw new Error('fixture terminal spawn failed')
+        return recorder.spawn(exe, argv, options)
+      } })
+      expect(result[0].value).toMatchObject({
+        spawnFailed: true, executionStatus: { version: 1, kind: 'failed-to-start' },
+      })
+      expect(result[0].value).not.toHaveProperty('exitCode')
+      expect(result[0].value).not.toHaveProperty('fullLogPath')
+    } finally { fs.rmSync(cwd, { recursive: true, force: true }) }
+  })
+
+  it('does not report exit proof when the selected cleanup tier is unconfirmed', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-unknown-cleanup-'))
+    const recorder = createExecutionProcessRecorder()
+    const streams = { stdin: 'closed', stdout: 'drained', stderr: 'drained' } as const
+    let confirmed = false
+    try {
+      const result = await runMediatedTerminal({
+        command: 'printf fixture', process_type: 'SYNC', cwd, projectRoot: cwd, timeout_seconds: 5,
+      }, { spawn: (exe, argv, options) => {
+        const child = recorder.spawn(exe, argv, options)
+        if (exe === '/bin/bash') registerInjectedNodeScopeDriver(child, {
+          leaderExited: Promise.resolve('exited-reaped'), streamsFinished: Promise.resolve(streams),
+          async observe() { return {
+            sampledAtMs: performance.now(), clockDomainId: 'process-monotonic', leader: 'exited-reaped',
+            scopePresence: confirmed ? 'absent' : 'unknown', members: [], membershipComplete: confirmed,
+            identity: confirmed ? 'verified' : 'unknown', streams,
+          } },
+          async signal(signal) { return { signal, atMs: performance.now(), targetTier: 'injected', result: 'already-absent' } },
+          closeInput() {},
+        })
+        return child
+      } })
+      expect(result[0].value).toMatchObject({
+        exitCode: 0, executionStatus: { version: 1, kind: 'cleanup-uncertain' },
+        processCleanup: { satisfiesSelectedTier: false },
+      })
+    } finally {
+      confirmed = true
+      fs.rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
   it('omits fullLogPath when output fits under the inline limit', async () => {
     const result = await runMediatedTerminal({
       command: `printf ${JSON.stringify('a'.repeat(1000))}`,
@@ -1557,6 +1660,9 @@ describe('runTerminalCommand SYNC full-output persistence on truncation', () => 
     }
 
     expect(value.errorMessage).toBeUndefined()
+    expect(result[0].value).toMatchObject({
+      exitCode: 0, executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' },
+    })
     expect(value.stdout?.length).toBe(1000)
     expect(value.fullLogPath).toBeUndefined()
     expect(value.logBytes).toBeUndefined()
@@ -1613,7 +1719,9 @@ describe('runTerminalCommand SYNC full-output persistence on truncation', () => 
         projectRoot: process.cwd(),
         timeout_seconds: 10,
       })
-      expect(result[0].value).toMatchObject({ logPersisted: false })
+      expect(result[0].value).toMatchObject({
+        exitCode: 0, logPersisted: false, executionStatus: { version: 1, kind: 'log-failed' },
+      })
       expect(result[0].value).not.toHaveProperty('fullLogPath')
       expect(result[0].value).toHaveProperty('logError')
     } finally {

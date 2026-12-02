@@ -41,6 +41,7 @@ export const PLAN_MODE_ALLOWED_ARTIFACT_TOOL_NAMES = [
  */
 export const PLAN_MODE_REFUSED_TOOL_NAMES = [
   'write_file',
+  'record_decision',
   'str_replace',
   'replace_range',
   'edit_transaction',

@@ -1,8 +1,8 @@
 # tmux Knowledge for CLI Testing
 
-## OpenTUI 0.8 verification
+## OpenTUI verification
 
-- Use Bun 1.4.4 and OpenTUI 0.8.3 for current CLI captures. The launch screen has a compact wordmark and project path; tool results use grouped readable fields with Inspect for captured data.
+- Use Bun 1.4.4 and OpenTUI 0.9.9 for current CLI captures. The launch screen has a compact wordmark and project path; tool results use grouped readable fields with Inspect for captured data.
 - Start a fresh pane for each launch scenario. Native component fixtures must draw/flush a frame before reading text or geometry; light-theme Markdown checks also assert captured foreground colors. Current light/dark previews and live launch scope are recorded in [the UI refinement](../docs/design/cli-overhaul/REFINEMENT.md).
 
 ## Long-run Checkpoint Verification
@@ -10,6 +10,11 @@
 - When exercising a long agent run, distinguish a resumable `Agent step limit reached` checkpoint from a crash. The checkpoint should remain visible in the final capture and must not be rendered as `No response from agent`.
 - Completion-summary captures should report recovered nested tool attempts only inside the expanded agent card, not inflate the terminal `errors` count after the agent ultimately succeeds.
 - Changes limited to generated agent/tool type sources are non-visual; validate generator idempotence and CLI typechecking instead of requiring a tmux interaction capture.
+
+## Owned playback, separate from the test harness
+
+- `--tmux-playback-executable <canonical-absolute-path>` opts a local interactive Linux CLI into the shipped playback lane. Each exact executable, argv, cwd, action list and timeout still requires **Allow once**. PLAN, attached, headless and scoped hosts do not get a shell fallback.
+- The owned playback integration fixtures assert cleanup of the original private socket and process scope, not just exit or a captured screen. Do not reuse a test-harness pane or an external tmux socket as playback authority. See [operator-approved local playback](../docs/local-mode.md#operator-approved-local-playback).
 
 ## tmux Harness Behavior
 

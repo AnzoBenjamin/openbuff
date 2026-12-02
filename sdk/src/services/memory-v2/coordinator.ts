@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto'
 
+import {
+  normalizeRecordDecisionEvidencePath,
+  recordDecisionParams,
+  type RecordDecisionDurability,
+} from '@codebuff/common/tools/params/tool/record-decision'
+
 import { deriveClaimId } from '@codebuff/common/util/claim-identity'
 import { STABLE_CHUNK_ID_RE } from '@codebuff/common/util/contradiction-detector'
 import { classifyMemoryArtifactPath } from '@codebuff/common/util/memory-artifact-policy'
@@ -11,6 +17,7 @@ import {
   MemoryAppendOutcomeSchema,
   MemoryAppendRequestSchema,
   MemoryEventIdSchema,
+  ObservationIdSchema,
   MemoryExportOutcomeSchema,
   MemoryQueryOutcomeSchema,
   MemoryRetrievalRequestSchema,
@@ -825,6 +832,15 @@ export class MemoryV2Coordinator {
       )
       if (!current()) return false
       if (outcome.outcome === 'appended') {
+        const acknowledged = new Set(outcome.entries.map((entry) => entry.eventId))
+        if (
+          outcome.entries.length !== events.length ||
+          acknowledged.size !== events.length ||
+          !events.every((event) => acknowledged.has(event.eventId))
+        ) {
+          this.logger?.warn({}, 'Memory V2 append did not acknowledge the exact requested events')
+          return false
+        }
         runtimeState.lastEventId = outcome.lastEventId
         return true
       }
@@ -1440,8 +1456,17 @@ export class MemoryV2Coordinator {
     mcp?: boolean
     /** Host-correlated completed metadata only; does not authorize execution. */
     completed?: boolean
-  }): Promise<void> {
-    return this.bestEffort(() => this.captureToolObservation(params))
+  }): Promise<RecordDecisionDurability | void> {
+    try {
+      return await this.captureToolObservation(params)
+    } catch (error) {
+      try {
+        this.logger?.warn({ error }, 'Memory V2 observation capture failed')
+      } catch { /* Logging cannot confirm durability. */ }
+      if (params.completed && params.toolName === 'record_decision') {
+        return { status: 'unconfirmed', reason: 'append_unconfirmed' }
+      }
+    }
   }
 
   async verifyCapturedPaths(params: {
@@ -1501,7 +1526,7 @@ export class MemoryV2Coordinator {
     native: boolean
     mcp?: boolean
     completed?: boolean
-  }): Promise<void> {
+  }): Promise<RecordDecisionDurability | void> {
     const runtimeState = this.runtimeState
     const preparation = this.activePreparation
     const completed =
@@ -1519,6 +1544,28 @@ export class MemoryV2Coordinator {
           this.activePreparation === preparation &&
           preparation.generation === this.preparationGeneration
         : this.isCurrent(preparation))
+    const inactive = { status: 'unconfirmed', reason: 'inactive_turn' } as const
+    const unconfirmed = { status: 'unconfirmed', reason: 'observer_unconfirmed' } as const
+    if (completed) {
+      if (this.config.capture !== 'safe') return { status: 'disabled' }
+      if (!this.config.repository) return { status: 'unavailable' }
+      if (!current() || !this.preparationReady) return inactive
+      // Bind the observation body to the registered request, not merely to
+      // a success payload supplied by a supervised worker. Path citations
+      // and prose are still unverified and give no authority over the files.
+      const input = recordDecisionParams.inputSchema.safeParse(params.input).data
+      const output = recordDecisionParams.outputSchema.safeParse(params.output).data?.[0].value
+      if (!input || !output || 'errorMessage' in output) return unconfirmed
+      const selectors = [...new Set(input.evidenceSelectors.map(normalizeRecordDecisionEvidencePath))]
+      const targets = input.supersedes && [...new Set(input.supersedes.map((id) => id.trim()))]
+      if (
+        output.text !== input.text ||
+        output.kind !== input.kind ||
+        output.excerpt !== input.excerpt ||
+        JSON.stringify(output.evidenceSelectors) !== JSON.stringify(selectors) ||
+        JSON.stringify(output.supersedes) !== JSON.stringify(targets)
+      ) return unconfirmed
+    }
     if (
       this.config.capture !== 'safe' ||
       !current() ||
@@ -1708,8 +1755,8 @@ export class MemoryV2Coordinator {
       if (dedup?.status === 'ok' && Array.isArray(dedup.entries)) {
         const entry = dedup.entries[0]
         if (
-          typeof entry?.observationId === 'string' &&
-          entry.observationId.length > 0
+          entry?.claimId === claimId &&
+          ObservationIdSchema.safeParse(entry.observationId).success
         ) {
           observationId = entry.observationId
           dedupHit = { claimId, observationId: entry.observationId }
@@ -1888,7 +1935,7 @@ export class MemoryV2Coordinator {
           },
         })
       : event
-    if (!current()) return
+    if (!current()) return completed ? inactive : undefined
     const captureCommitted = await this.append(
       [mainEvent],
       runtimeState,
@@ -1898,7 +1945,11 @@ export class MemoryV2Coordinator {
     // Dependent retractions/citations/verification need the confirmed primary
     // record (or reinforcement). A failed/lost-ack capture cannot erase an old
     // useful claim or cite a replacement that has not been confirmed stored.
-    if (!captureCommitted) return
+    if (!captureCommitted) {
+      if (completed) return current() ? { status: 'unconfirmed', reason: 'append_unconfirmed' } : inactive
+      return
+    }
+    let supersededObservationIds: string[] | undefined
 
     // P7 wave X: explicit record_decision supersedes targets emit a
     // best-effort second batch: one claim.superseded draft per validated,
@@ -1932,6 +1983,7 @@ export class MemoryV2Coordinator {
             ? statusRead.entries
                 .filter(
                   (entry) =>
+                    entry.observationId !== observationId &&
                     entry.status === 'active' && entry.taskId === activeTaskId,
                 )
                 .map((entry) => entry.observationId)
@@ -1997,17 +2049,29 @@ export class MemoryV2Coordinator {
               ignored: [],
             },
           })
-          if (current()) {
-            await this.append(
-              [...supersededDrafts, reusedDraft],
-              runtimeState,
-              preparation,
-              current,
+          if (current() && await this.append(
+            [...supersededDrafts, reusedDraft],
+            runtimeState,
+            preparation,
+            current,
+          )) {
+            supersededObservationIds = supersededDrafts.flatMap((draft) =>
+              draft.eventType === 'claim.superseded' ? [draft.payload.observationId] : [],
             )
           }
         }
       } catch (error) {
-        this.logger?.warn({ error }, 'Memory V2 supersedes append failed')
+        try { this.logger?.warn({ error }, 'Memory V2 supersedes append failed') }
+        catch { /* Reporting must not discard the confirmed primary receipt. */ }
+      }
+    }
+    if (completed) {
+      return {
+        status: 'committed',
+        disposition: dedupHit ? 'reinforced' : 'recorded',
+        observationId,
+        eventId: mainEvent.eventId,
+        ...(supersededObservationIds?.length ? { supersededObservationIds } : {}),
       }
     }
 

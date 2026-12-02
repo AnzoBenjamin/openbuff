@@ -210,6 +210,20 @@ async function referenceDelays(policy: {
 }
 
 describe('supervised-spawn restart policy (P2-T8c)', () => {
+  it.each([
+    { detached: true, processSupervision: 'prefer' },
+    { processSupervision: 'require' },
+  ] as const)('never relaunches a receipt-less attempt under %j', async (policy) => {
+    resetSpawnQueue()
+    const ambiguous = settledCrash('nonzero_exit')
+    queueSpawns(ambiguous, settledOk())
+    const { seam, record } = buildRestartingSeam({ maxAttempts: 3 })
+    expect(await settleBounded(seam, { ...REQUEST, ...policy })).toEqual(ambiguous)
+    expect(spawnCallParams).toHaveLength(1)
+    expect(record.delays).toEqual([])
+    expect(record.observes).toEqual([])
+  })
+
   it.each(['failed', 'unknown'] as const)(
     'refuses another spawn after %s physical cleanup',
     async (status) => {

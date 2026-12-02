@@ -86,20 +86,23 @@ describe('Context Pruner Agent Integration', () => {
         model: 'anthropic/claude-haiku-4.5',
         includeMessageHistory: true,
         toolNames: ['spawn_agent_inline'],
+        programmaticToolNames: ['set_output'],
         spawnableAgents: ['context-pruner'],
+        outputMode: 'structured_output',
+        programmaticConfig: { base2TurnContext: true },
         handleSteps: function* () {
-          // spawn_agent_inline copies pruned history back onto the parent.
+          // The runtime authorizes and applies the rewrite to the parent.
           yield {
             toolName: 'spawn_agent_inline',
-            input: {
-              agent_type: 'context-pruner',
-              params: {
-                maxContextLength: 1_500, // Low limit to force pruning
-              },
-            },
+            input: { agent_type: 'context-pruner' },
             includeToolCall: false,
           } as any
-          yield { type: 'STEP_TEXT', text: 'PRUNING_COMPLETE' }
+          // Completion must not depend on assistant text surviving the trim.
+          yield {
+            toolName: 'set_output',
+            input: { status: 'PRUNING_COMPLETE' },
+            includeToolCall: false,
+          }
         },
       }
 
@@ -141,14 +144,14 @@ describe('Context Pruner Agent Integration', () => {
         agent: 'context-pruner-test-agent',
         prompt: '', // Empty prompt since we pre-populated messages
         previousRun: runStateWithMessages,
+        params: { maxContextLength: 1_500 }, // Parent cap to force pruning
         handleEvent: () => {},
       })
 
-      // Verify no error
-      if (run.output.type === 'error') {
-        console.error('Test 1 Error:', JSON.stringify(run.output, null, 2))
-      }
-      expect(run.output.type).not.toEqual('error')
+      expect(run.output).toEqual({
+        type: 'structuredOutput',
+        value: { status: 'PRUNING_COMPLETE' },
+      })
 
       // Get the final message history from session state
       const finalMessages =
@@ -199,6 +202,11 @@ describe('Context Pruner Agent Integration', () => {
         hasSummary || finalMessages.length < initialMessages.length
       expect(wasPruned).toBe(true)
       expect(finalMessages.length).toBeLessThan(initialMessages.length)
+      expect(run.sessionState?.mainAgentState.compactionArchive).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ action: 'semantic_compaction' }),
+        ]),
+      )
     },
     { timeout: 120_000 },
   )
@@ -213,19 +221,21 @@ describe('Context Pruner Agent Integration', () => {
         model: 'anthropic/claude-haiku-4.5',
         includeMessageHistory: true,
         toolNames: ['spawn_agent_inline'],
+        programmaticToolNames: ['set_output'],
         spawnableAgents: ['context-pruner'],
+        outputMode: 'structured_output',
+        programmaticConfig: { base2TurnContext: true },
         handleSteps: function* () {
           yield {
             toolName: 'spawn_agent_inline',
-            input: {
-              agent_type: 'context-pruner',
-              params: {
-                maxContextLength: 400, // Very low limit to force aggressive pruning
-              },
-            },
+            input: { agent_type: 'context-pruner' },
             includeToolCall: false,
           } as any
-          yield { type: 'STEP_TEXT', text: 'DONE' }
+          yield {
+            toolName: 'set_output',
+            input: { status: 'DONE' },
+            includeToolCall: false,
+          }
         },
       }
 
@@ -263,14 +273,14 @@ describe('Context Pruner Agent Integration', () => {
         agent: 'aggressive-prune-test-agent',
         prompt: '',
         previousRun: runStateWithMessages,
+        params: { maxContextLength: 400 }, // Very low parent cap
         handleEvent: () => {},
       })
 
-      // Should complete without error
-      if (run.output.type === 'error') {
-        console.error('Test 2 Error:', JSON.stringify(run.output, null, 2))
-      }
-      expect(run.output.type).not.toEqual('error')
+      expect(run.output).toEqual({
+        type: 'structuredOutput',
+        value: { status: 'DONE' },
+      })
 
       // Get final messages and verify tool pairs are intact
       const finalMessages =
@@ -317,6 +327,11 @@ describe('Context Pruner Agent Integration', () => {
         hasSummary || finalMessages.length < initialMessages.length
       expect(wasPruned).toBe(true)
       expect(finalMessages.length).toBeLessThan(initialMessages.length)
+      expect(run.sessionState?.mainAgentState.compactionArchive).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ action: 'semantic_compaction' }),
+        ]),
+      )
     },
     { timeout: 60_000 },
   )

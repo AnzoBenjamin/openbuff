@@ -1,5 +1,18 @@
 import { describe, test, expect } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { applyPatch } from 'diff'
+import { editTransactionParams } from '@codebuff/common/tools/params/tool/edit-transaction'
+import { readFilesParams } from '@codebuff/common/tools/params/tool/read-files'
+import { readFilesResultV1Schema } from '@codebuff/common/tools/results/filesystem'
+import { handleEditTransaction } from '@codebuff/agent-runtime/tools/handlers/tool/edit-transaction'
+import { handleReadFiles } from '@codebuff/agent-runtime/tools/handlers/tool/read-files'
+import {
+  buildReadFilesResponseV1,
+  confirmedMutationOutput,
+  createFileProcessingState,
+  defaultTestHandlerAuthority,
+  defaultTestAuthorityScope,
+} from '@codebuff/agent-runtime/__tests__/read-files-edit-state-fixtures'
 
 import editor, { createCodeEditor } from '../editor/editor'
 import repairEditor from '../editor/repair-editor'
@@ -122,7 +135,9 @@ describe('editor agent', () => {
       expect(editor.instructionsPrompt).toContain(
         'parent responsibilities after you return',
       )
-      expect(editor.instructionsPrompt).toContain('If edit_transaction aborts')
+      expect(editor.instructionsPrompt).toContain('If edit_transaction rejects preflight')
+      expect(editor.instructionsPrompt).toContain('a line range is not whole-file authority')
+      expect(editor.instructionsPrompt).not.toContain('cap.v3')
       expect(editor.instructionsPrompt).toContain(
         'rebuild the whole related transaction',
       )
@@ -293,11 +308,107 @@ describe('editor agent', () => {
       expect(editor.instructionsPrompt).toContain('"newContent"')
     })
 
-    test('contains write_file format example', () => {
-      expect(editor.instructionsPrompt).toContain('write_file')
+    test('advertises whole overwrite only with a complete paths read', () => {
       expect(editor.instructionsPrompt).toContain(
         'write_file only for a necessary whole-file rewrite',
       )
+      expect(editor.instructionsPrompt).toContain('using paths, not ranges')
+    })
+
+    test('read and edit examples use real capabilities and reject a full-span line token for overwrite', async () => {
+      type Example = { cb_tool_name: string } & Record<string, unknown>
+      const examples = Array.from(editor.instructionsPrompt!.matchAll(
+        /<codebuff_tool_call>\s*(\{[\s\S]*?\})\s*<\/codebuff_tool_call>/g,
+      ), ([, json]) => JSON.parse(json) as Example)
+      expect(examples.map(({ cb_tool_name }) => cb_tool_name)).toEqual([
+        'read_files', 'edit_transaction',
+        'read_files', 'edit_transaction',
+        'read_files', 'edit_transaction',
+      ])
+
+      const before: Record<string, string> = {
+        'src/config.ts': 'export const timeout = 1000\n',
+        'src/client.ts': 'export const client = true\n',
+        'src/large-file.ts': '// context\n'.repeat(11) +
+          'export function loadConfig() {\n  return { timeout: 1000 }\n}\n',
+        'src/defaults.ts': '\uFEFFexport const timeout = 1000\r\n',
+      }
+      const after = {
+        'src/config.ts': 'export const timeout = 1500\n',
+        'src/client.ts': "import { timeout } from './config'\n\nexport const client = true\n",
+        'src/large-file.ts': before['src/large-file.ts'].replace('1000', '1500'),
+        'src/defaults.ts': 'export const timeout = 1500\n',
+      }
+      const verify = async (read: Example, edit: Example, refused = false) => {
+        const fileProcessingState = createFileProcessingState()
+        fileProcessingState.strictReadBeforeEdit = true
+        const common = {
+          ...defaultTestHandlerAuthority,
+          previousToolCallFinished: Promise.resolve(),
+          logger: noopLogger,
+          requestOptionalFile: async ({ filePath }: { filePath: string }) => before[filePath] ?? null,
+        }
+        const { output: readOutput } = await handleReadFiles({
+          ...common,
+          toolCall: {
+            toolCallId: 'editor-example-read',
+            toolName: 'read_files',
+            input: readFilesParams.inputSchema.parse(read),
+          },
+          fileProcessingState,
+          requestFiles: async (input) => buildReadFilesResponseV1(input, (path) => before[path] ?? null),
+        })
+        const readResult = readFilesResultV1Schema.parse(readOutput[0]?.value)
+        expect(readResult.status).toBe('ok')
+        const anchor = 'editAnchor' in readResult.results[0] && readResult.results[0].editAnchor
+        expect(anchor).toBeTruthy()
+        if (!anchor) throw new Error('The example read must issue a capability')
+        const hasLines = (read.ranges as unknown[] | undefined)?.length
+        expect(anchor.rawBasis?.scope).toBe(hasLines ? 'lines' : 'whole')
+        const editInput = JSON.parse(JSON.stringify(edit).replace(
+          /CAPABILITY_FROM_THIS_(?:WHOLE|RANGE)_READ/g, anchor.readCapability,
+        ))
+        expect(editTransactionParams.providerInputSchema.safeParse(editInput).success).toBe(true)
+        const input = editTransactionParams.inputSchema.parse(editInput)
+        const applied: Record<string, string> = {}
+        const explicit = input.edits.some((edit) => edit.type === 'write_file' || edit.type === 'replace_range')
+        const { output } = await handleEditTransaction({
+          ...common,
+          toolCall: { toolCallId: 'editor-example-edit', toolName: 'edit_transaction', input },
+          // Prove these explicit tokens work without relying on sticky authority.
+          fileProcessingState: explicit ? { ...createFileProcessingState(), strictReadBeforeEdit: true } : fileProcessingState,
+          requestClientToolCall: async (call) => {
+            for (const change of call.input) {
+              if (!('content' in change)) throw new Error('Expected a content edit')
+              const next = change.type === 'file' ? change.content : applyPatch(before[change.path], change.content)
+              if (next === false) throw new Error(`Could not apply example edit: ${change.path}`)
+              applied[change.path] = next
+            }
+            return confirmedMutationOutput(call, applied, defaultTestAuthorityScope) as any
+          },
+        })
+        if (refused) {
+          expect(applied).toEqual({})
+          expect(output[0]?.value).toMatchObject({
+            errorMessage: expect.any(String),
+            failures: [expect.objectContaining({
+              errorMessage: expect.stringContaining('a range capability cannot authorize a whole-file overwrite'),
+            })],
+          })
+          return
+        }
+        expect(output[0]?.value).not.toHaveProperty('errorMessage')
+        expect(applied).toEqual(Object.fromEntries(input.edits.map(({ path }) => [
+          path, after[path as keyof typeof after],
+        ])))
+      }
+
+      for (let index = 0; index < examples.length; index += 2) {
+        await verify(examples[index], examples[index + 1])
+      }
+      await verify({
+        cb_tool_name: 'read_files', ranges: [{ path: 'src/defaults.ts', startLine: 1, endLine: 2 }],
+      }, examples[5], true)
     })
 
     test('contains edit_transaction format example', () => {
@@ -1515,8 +1626,8 @@ describe('editor agent', () => {
         }).value,
       ).toBe('STEP')
 
-      // Continuations are unlimited: a second stepsComplete with still-no
-      // edits yields ANOTHER action-required directive, not the receipt.
+      // A second stepsComplete without edits still gets a retry, within the
+      // no-edit retry budget.
       const secondActionRequired = generator.next({
         agentState: createMockAgentState([
           ...preReadMessages,
@@ -1560,6 +1671,205 @@ describe('editor agent', () => {
       expect((result.value as any).input.output.messages).toEqual([
         editorMessage,
       ])
+    })
+
+    test('reports a blocked receipt after bounded completions without an edit', () => {
+      const state = createMockAgentState([])
+      const generator = editor.handleSteps!({
+        agentState: state,
+        logger: noopLogger as any,
+        prompt: 'Target files:\n- src/target.ts',
+        params: {},
+      })
+      expect(generator.next().value).toMatchObject({ toolName: 'read_files' })
+      const stepResult = { agentState: state, toolResult: undefined, stepsComplete: true }
+      expect(generator.next(stepResult).value).toBe('STEP')
+      for (let attempt = 0; attempt < 3; attempt++) {
+        expect(generator.next(stepResult).value).toMatchObject({ toolName: 'add_message' })
+        expect(generator.next(stepResult).value).toBe('STEP')
+      }
+      expect(generator.next(stepResult).value).toMatchObject({
+        toolName: 'set_output',
+        input: { output: { status: 'blocked', failureStage: 'no_edit_transaction' } },
+      })
+    })
+
+    describe('no-action convergence', () => {
+      const path = 'src/target.ts'
+      const source = 'export const limit = 2'
+      const read = (call: number, content = source) => ({
+        role: 'tool',
+        toolName: 'read_files',
+        toolCallId: `read-${call}`,
+        content: [{
+          type: 'json' as const,
+          value: {
+            kind: 'read_files_result',
+            version: 1,
+            results: [{
+              selector: 'file',
+              path,
+              status: 'ok',
+              complete: true,
+              content,
+              editAnchor: {
+                startLine: 1,
+                endLine: 1,
+                contentHash: `hash:${content}`,
+                readCapability: `cap.v4.fixture-${call}`,
+              },
+            }],
+          },
+        }],
+      })
+      const rejected = (call: number) => ({
+        role: 'tool',
+        toolName: 'edit_transaction',
+        toolCallId: `edit-${call}`,
+        content: [{
+          type: 'json',
+          value: {
+            requiresFreshRead: true,
+            errorCode: 'no_match',
+            recovery: { paths: [path], preferredStrategy: 'replace_range' },
+          },
+        }],
+      })
+      const start = (preRead?: ReturnType<typeof read>) => {
+        let messages: unknown[] = []
+        const handleSteps = new Function(
+          `return (${editor.handleSteps!.toString()})`,
+        )() as NonNullable<typeof editor.handleSteps>
+        const generator = handleSteps({
+          agentState: createMockAgentState(),
+          logger: noopLogger as any,
+          prompt: `Requirements:\n- Set the limit to 2\n\nTarget files:\n- ${path}`,
+          params: {},
+        })
+        const step = (stepsComplete: boolean, ...newMessages: unknown[]) => {
+          messages = [...messages, ...newMessages]
+          return generator.next({
+            agentState: createMockAgentState(messages),
+            toolResult: undefined,
+            stepsComplete,
+          }).value
+        }
+        expect(generator.next().value).toMatchObject({ toolName: 'read_files' })
+        expect(generator.next({
+          agentState: createMockAgentState(messages),
+          toolResult: preRead?.content,
+          stepsComplete: false,
+        }).value).toBe('STEP')
+        const resume = (directive: unknown) => {
+          expect(directive).toMatchObject({ toolName: 'add_message' })
+          const { input } = directive as { input: { content: string } }
+          expect(step(false, { role: 'user', content: input.content })).toBe('STEP')
+        }
+        return { step, resume }
+      }
+
+      test('stops repeated identical read-only evidence across completion and in-progress steps', () => {
+        const { step, resume } = start(read(0))
+        expect(step(false, read(1))).toBe('STEP')
+        resume(step(true, {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Looking at the file again.' }],
+        }))
+        expect(step(false, read(2))).toBe('STEP')
+        expect(step(false, read(3))).toMatchObject({
+          toolName: 'set_output',
+          input: { output: {
+            status: 'blocked',
+            failureStage: 'no_edit_transaction',
+            blockedReason: expect.stringContaining('without new evidence'),
+            changedFiles: [],
+            requirementsAddressed: [],
+            unresolved: [path],
+            targetFileProgress: { pendingTargetFiles: [path] },
+          } },
+        })
+      })
+
+      test('stops repeated identical transaction recovery even when tools keep the step open', () => {
+        const { step } = start()
+        for (let call = 1; call <= 3; call++) {
+          expect(step(false, rejected(call))).toBe('STEP')
+        }
+        expect(step(false, rejected(4))).toMatchObject({
+          toolName: 'set_output',
+          input: { output: {
+            status: 'blocked',
+            failureStage: 'edit_recovery_exhausted',
+            changedFiles: [],
+            unresolved: [path],
+            recovery: { paths: [path], errorCode: 'no_match', attempts: 0 },
+          } },
+        })
+      })
+
+      test('allows fresh source evidence and fruitful recovery after three no-action completions', () => {
+        const { step, resume } = start(read(0))
+        for (let attempt = 0; attempt < 3; attempt++) resume(step(true))
+        resume(step(true, read(1, 'export const limit = 3')))
+        resume(step(true, rejected(2)))
+        expect(step(false, read(3, 'export const limit = 4'))).toBe('STEP')
+        for (let edit = 1; edit <= 5; edit++) {
+          const operationId = `productive-${edit}`
+          expect(step(false, {
+            role: 'tool',
+            toolName: 'edit_transaction',
+            content: [{ type: 'json', value: withCommittedReceipt({
+              kind: 'file_mutation_result',
+              version: 1,
+              operationId,
+              outcome: 'applied',
+              authorityTier: 'portable_path',
+              actions: [{
+                index: 0,
+                actionId: `${operationId}:0`,
+                action: 'update',
+                path,
+                outcome: 'applied',
+                afterHash: `after-${edit}`,
+              }],
+              errors: [],
+              freshCapabilities: [],
+            }) }],
+          })).toBe('STEP')
+        }
+        expect(step(true)).toMatchObject({
+          toolName: 'set_output',
+          input: { output: {
+            status: 'completed',
+            changedFiles: [path],
+            unresolved: [],
+            mutationReceipts: Array.from({ length: 5 }, (_, index) => ({
+              operationId: `productive-${index + 1}`,
+            })),
+          } },
+        })
+      })
+
+      test.each([true, false])('finishes an explicit no-op only when the source supports its quote (%s)', (supported) => {
+        const { step, resume } = start(read(0))
+        for (let attempt = 0; attempt < 3; attempt++) resume(step(true))
+        const evidence = [{
+          path,
+          quote: supported ? source : 'export const limit = 99',
+          reason: 'The requested limit is already set.',
+        }]
+        const result = step(true, {
+          role: 'assistant',
+          content: [{ type: 'text', text: `<editor_noop>${JSON.stringify(evidence)}</editor_noop>` }],
+        })
+        expect(result).toMatchObject({
+          toolName: 'set_output',
+          input: { output: supported
+            ? { status: 'completed', completionKind: 'noop', changedFiles: [], evidence, unresolved: [] }
+            : { status: 'blocked', failureStage: 'no_edit_transaction', changedFiles: [], unresolved: [path] },
+          },
+        })
+      })
     })
 
     test('reports target file progress when one target remains unchanged', () => {

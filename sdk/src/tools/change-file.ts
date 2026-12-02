@@ -10,6 +10,7 @@ import {
   type FileContentChange,
 } from '@codebuff/common/actions'
 import { fileExists } from '@codebuff/common/util/file'
+import { getScopedWriterMutationConstraint } from '@codebuff/common/types/writer-mutation-authority'
 import {
   getContentHash,
   getExactContentHash,
@@ -380,7 +381,9 @@ export async function changeFiles(params: {
         failedIndex: authorized.length,
         error: filesystemError(
           'outside_project',
-          'Transaction path is outside the project or blocked by policy.',
+          source.code === 'filesystem_write_scope_denied'
+            ? `${source.code}: transaction path lacks scoped writer authority or verified native custody.`
+            : 'Transaction path is outside the project or blocked by policy.',
         ),
       })
     }
@@ -400,7 +403,9 @@ export async function changeFiles(params: {
           failedIndex: authorized.length,
           error: filesystemError(
             'outside_project',
-            'Move destination is outside the project or blocked by policy.',
+            result.code === 'filesystem_write_scope_denied'
+              ? `${result.code}: move destination lacks scoped writer authority or verified native custody.`
+              : 'Move destination is outside the project or blocked by policy.',
           ),
         })
       }
@@ -609,6 +614,7 @@ export async function changeFiles(params: {
     let durableTransactionId: string | undefined
     if (durableIntentLog) {
       let admitted: IntentOutcome
+      let admissionThrown: unknown
       try {
         if (!broker) {
           throw new Error(
@@ -616,6 +622,28 @@ export async function changeFiles(params: {
           )
         }
         await broker.preflightTransactionActions(prepared.length)
+        // Durable admission records the identity of every target's parent
+        // directory, so a missing parent must exist before capture. Creates
+        // and move destinations are allowed to establish their parents (the
+        // single-file path and the commit step already do), so a batch that
+        // creates `lib/new-dir/a.ts` must not be rejected for lacking
+        // `lib/new-dir`. Skipped under a scoped writer constraint, which
+        // forbids creating directories outside its granted scope.
+        if (!getScopedWriterMutationConstraint()) {
+          const parents = new Set<string>()
+          for (const change of prepared) {
+            const target =
+              change.action === 'move'
+                ? change.destination
+                : change.action === 'create'
+                  ? change.source
+                  : undefined
+            if (target) parents.add(path.dirname(target.operationPath))
+          }
+          for (const parent of parents) {
+            await fs.mkdir(parent, { recursive: true })
+          }
+        }
         for (const change of prepared) {
           const entries = await captureDurableChange(change, cwd, fs)
           const staged = entries.map((entry) => {
@@ -633,6 +661,7 @@ export async function changeFiles(params: {
           inFlight: true,
         })
       } catch (error) {
+        admissionThrown = error
         admitted = {
           ok: false,
           error: error instanceof Error ? error.message : String(error),
@@ -644,6 +673,13 @@ export async function changeFiles(params: {
           succeeded: false,
           errorCode: 'INTENT_ADMISSION_FAILED',
         })
+        // A failure thrown while capturing targets (as opposed to one reported
+        // by the intent log) is usually a property of the request itself, so
+        // an identical retry cannot succeed. Say so instead of inviting it.
+        const capture =
+          admissionThrown === undefined
+            ? undefined
+            : classifyFilesystemFailure(admissionThrown)
         return transactionFailureResult({
           authority,
           callId: callId ?? operationId,
@@ -656,17 +692,25 @@ export async function changeFiles(params: {
               ? 'resource_limit'
               : admitted.code === 'recovery_required'
                 ? 'recovery_required'
-                : 'io_error',
+                : (capture?.code ?? 'io_error'),
             `Transaction was not admitted to the durable intent log; no files were changed: ${admitted.error}`,
-            {
-              retryable: true,
-              recovery:
-                admitted.code === 'capacity'
-                  ? 'split_transaction'
-                  : admitted.code === 'recovery_required'
-                    ? 'inspect_rollback'
-                    : 'retry',
-            },
+            capture
+              ? {
+                  retryable: capture.retryable,
+                  recovery: capture.recovery,
+                  ...(capture.requiresFreshRead
+                    ? { requiresFreshRead: true }
+                    : {}),
+                }
+              : {
+                  retryable: true,
+                  recovery:
+                    admitted.code === 'capacity'
+                      ? 'split_transaction'
+                      : admitted.code === 'recovery_required'
+                        ? 'inspect_rollback'
+                        : 'retry',
+                },
           ),
         })
       }
@@ -1223,6 +1267,77 @@ async function captureDurableChange(
   ]
 }
 
+type FilesystemFailureClass = {
+  code: FilesystemError['code']
+  retryable: boolean
+  recovery: NonNullable<FilesystemError['recovery']>
+  requiresFreshRead?: boolean
+}
+
+const DETERMINISTIC_BLOCKED_ERRNO = new Set(['EACCES', 'EPERM', 'EROFS'])
+const DETERMINISTIC_PATH_ERRNO = new Set([
+  'ENOTDIR',
+  'EEXIST',
+  'EISDIR',
+  'ELOOP',
+  'ENAMETOOLONG',
+  'EINVAL',
+])
+
+/**
+ * Decide whether an unexpected filesystem failure can succeed on an identical
+ * retry. Marking a deterministic failure (missing path, permission, a file in
+ * place of a directory, a protected or out-of-workspace target, a binary or
+ * oversized file) as retryable makes an agent resend the same request forever,
+ * so only genuinely transient or stale-state failures stay retryable.
+ */
+function classifyFilesystemFailure(error: unknown): FilesystemFailureClass {
+  const errno =
+    error && typeof error === 'object' && 'code' in error
+      ? String((error as { code?: unknown }).code)
+      : undefined
+  const message = error instanceof Error ? error.message : String(error)
+  if (errno === 'ENOENT') {
+    return { code: 'not_found', retryable: false, recovery: 'discover_path' }
+  }
+  if (errno && DETERMINISTIC_BLOCKED_ERRNO.has(errno)) {
+    return { code: 'blocked', retryable: false, recovery: 'choose_new_path' }
+  }
+  if (errno && DETERMINISTIC_PATH_ERRNO.has(errno)) {
+    return { code: 'io_error', retryable: false, recovery: 'choose_new_path' }
+  }
+  if (
+    /not contained in the workspace|protected path|unverified parent|Cannot bind durable|require verified broker/i.test(
+      message,
+    )
+  ) {
+    return { code: 'blocked', retryable: false, recovery: 'choose_new_path' }
+  }
+  if (/UNSUPPORTED_BINARY/.test(message)) {
+    return {
+      code: 'binary',
+      retryable: false,
+      recovery: 'change_edit_strategy',
+    }
+  }
+  if (/unsafe or oversized|exceeds the byte limit/i.test(message)) {
+    return {
+      code: 'resource_limit',
+      retryable: false,
+      recovery: 'change_edit_strategy',
+    }
+  }
+  if (/basis changed|changed while reading|replaced parent/i.test(message)) {
+    return {
+      code: 'stale_state',
+      retryable: true,
+      recovery: 'read_again',
+      requiresFreshRead: true,
+    }
+  }
+  return { code: 'io_error', retryable: true, recovery: 'retry' }
+}
+
 function filesystemError(
   code: FilesystemError['code'],
   message: string,
@@ -1436,9 +1551,11 @@ async function commitPreparedTransactionChange(
     } else throw new Error('Conditional delete is unsupported')
   }
   if (change.action === 'move') {
-    await fs.mkdir(path.dirname(change.destination!.operationPath), {
-      recursive: true,
-    })
+    if (!getScopedWriterMutationConstraint()) {
+      await fs.mkdir(path.dirname(change.destination!.operationPath), {
+        recursive: true,
+      })
+    }
     const moved = await authority.conditionalMove(
       change.source,
       change.destination!,
@@ -1448,7 +1565,9 @@ async function commitPreparedTransactionChange(
     if (!moved.supported) throw new Error('Conditional move is unsupported')
     return moved.result.applied
   }
-  await fs.mkdir(path.dirname(change.source.operationPath), { recursive: true })
+  if (!getScopedWriterMutationConstraint()) {
+    await fs.mkdir(path.dirname(change.source.operationPath), { recursive: true })
+  }
   if (change.action === 'create') {
     try {
       const created = await authority.createExclusive(
@@ -1533,9 +1652,11 @@ async function rollbackPreparedTransactionChange(
     ) {
       return false
     }
-    await fs.mkdir(path.dirname(change.source.operationPath), {
-      recursive: true,
-    })
+    if (!getScopedWriterMutationConstraint()) {
+      await fs.mkdir(path.dirname(change.source.operationPath), {
+        recursive: true,
+      })
+    }
     const restored = await authority.createExclusive(
       change.source,
       change.beforeContent!,
@@ -1976,7 +2097,9 @@ async function applyChange(params: {
         }
         try {
           if (!exists) {
-            await fs.mkdir(path.dirname(fullPath), { recursive: true })
+            if (!getScopedWriterMutationConstraint()) {
+              await fs.mkdir(path.dirname(fullPath), { recursive: true })
+            }
             const created = await authority.createExclusive(
               commitAuthorization.path,
               newContent,
@@ -2070,13 +2193,26 @@ async function applyChange(params: {
     const filesystemFailure =
       error instanceof MutationApplicationError
         ? error.filesystemError
-        : filesystemError(
-            signal?.aborted ? 'cancelled' : 'io_error',
-            signal?.aborted
-              ? `Mutation cancelled for ${relativePath}.`
-              : `Mutation failed for ${relativePath}: ${error instanceof Error ? error.message : String(error)}`,
-            { retryable: true, recovery: 'retry' },
-          )
+        : signal?.aborted
+          ? filesystemError(
+              'cancelled',
+              `Mutation cancelled for ${relativePath}.`,
+              { retryable: true, recovery: 'retry' },
+            )
+          : (() => {
+              const failure = classifyFilesystemFailure(error)
+              return filesystemError(
+                failure.code,
+                `Mutation failed for ${relativePath}: ${error instanceof Error ? error.message : String(error)}`,
+                {
+                  retryable: failure.retryable,
+                  recovery: failure.recovery,
+                  ...(failure.requiresFreshRead
+                    ? { requiresFreshRead: true }
+                    : {}),
+                },
+              )
+            })()
     logger?.error(
       {
         path: relativePath,

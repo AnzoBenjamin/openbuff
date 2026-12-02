@@ -1032,7 +1032,7 @@ describe('detectPipeSupport (pipe compatibility probe)', () => {
   // Protocol peers remain injected; the cache scope and host context are authentic.
   function probePipeSupport(overrides?: Partial<PipeProbeHooks>) {
     return detectPipeSupport(overrides, { ...host.context, resources: host.resources,
-      executablePath: '/usr/bin/fake-chrome', sandboxArgs: [] })
+      executablePath: '/usr/bin/fake-chrome' })
   }
 
   test('missing captured authority refuses before the injected probe spawn', async () => {

@@ -17,7 +17,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 
-import { OpenbuffClient, loadLocalAgents } from '@openbuff/sdk'
+import { OpenbuffClient } from '@openbuff/sdk'
 import pLimit from 'p-limit'
 import { z } from 'zod/v4'
 
@@ -27,6 +27,7 @@ import { formatTaskResults } from './format-output'
 import { judgeCommitResult, type JudgingResult } from './judge'
 import { extractAgentLessons, saveAgentLessons } from './lessons-extractor'
 import { applyProposals, decideProposalPromotion } from './proposals'
+import { loadShippedAgents, shippedAgentsDir } from './shipped-agents'
 import {
   standardError,
   isEvaluationExecutionEligible,
@@ -1000,11 +1001,10 @@ async function runBuffBenchWithEnvironment(options: {
           logger,
         }))
 
-  // Load local agent definitions and type definition file for analyzers
-  const agentsPath = path.join(__dirname, '../../agents')
-  const loadedAgents = await loadLocalAgents({ agentsPath })
+  // Load the declared shipped definitions and type reference for analyzers.
+  const loadedAgents = await loadShippedAgents()
   const agentTypeDefinitionPath = path.join(
-    agentsPath,
+    shippedAgentsDir,
     'types',
     'agent-definition.ts',
   )

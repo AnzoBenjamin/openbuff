@@ -17,7 +17,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function isReadOnlyBrowserAction(root: unknown): boolean {
+export function isReadOnlyBrowserAction(root: unknown): boolean {
   // Check the entire diagnose tree before dispatch, not just steps selected by
   // maxSteps. Iteration avoids stack overflow for untyped callers; active
   // ancestors catch cycles without rejecting a legitimately reused step.
@@ -55,9 +55,9 @@ function isReadOnlyBrowserAction(root: unknown): boolean {
 
 /**
  * Return a refusal for a browser_logs dispatch, or undefined if permitted.
- * Policy comes from the caller's spawn params and runtime-stamped lineage,
- * never the browser action or any terminal permission. Only the exact opt-in
- * allows interactions with otherwise valid browser actions outside plan mode.
+ * Spawn params are an interaction preference, not user authorization. The
+ * SDK host independently checks its captured origin grants. PLAN ancestry
+ * cannot be overridden by a spawn parameter or a terminal permission.
  */
 export function checkBrowserActionPolicy(
   action: unknown,
@@ -71,5 +71,5 @@ export function checkBrowserActionPolicy(
   if (isReadOnlyBrowserAction(action)) return undefined
   return planOnly === true
     ? 'Browser interaction denied because plan-only ancestry enforces read-only browser inspection.'
-    : 'Browser interaction denied by the read-only interactionPolicy. Set params.interactionPolicy="allow-interactions" only after user authorization.'
+    : 'Browser interaction denied by the read-only interactionPolicy. Request allow-interactions only for a host-approved origin.'
 }

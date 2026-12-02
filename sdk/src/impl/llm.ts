@@ -44,7 +44,6 @@ import {
   waitForSignal,
 } from './provider-retry'
 import type { AttemptDecision } from './provider-retry'
-import { buildSpawnAgentsInputForDirectAgentCall } from './direct-agent-tool-repair'
 import { createCachePrefixTracker } from './cache-prefix-tracker'
 import {
   getMaxOutputBytesForModel,
@@ -1247,11 +1246,14 @@ export function withToolsCacheBreakpoint<T>(
         ...(breakpointTool.providerOptions ?? {}),
         anthropic: {
           ...(breakpointTool.providerOptions?.anthropic ?? {}),
-          cacheControl: { type: 'ephemeral' },
+          ...(breakpointTool.providerOptions?.anthropic?.cacheControl === undefined &&
+            breakpointTool.providerOptions?.anthropic?.cache_control === undefined
+            ? { cacheControl: { type: 'ephemeral' } }
+            : {}),
         },
         openaiCompatible: {
-          ...(breakpointTool.providerOptions?.openaiCompatible ?? {}),
           cache_control: { type: 'ephemeral' },
+          ...(breakpointTool.providerOptions?.openaiCompatible ?? {}),
         },
       },
     },
@@ -1625,7 +1627,10 @@ export async function* promptAiSdkStream(
             costMode: params.costMode,
             requiresVision: valueContainsImageInput(params.messages),
             sessionId: params.fingerprintId ?? params.clientSessionId,
-            ...(deps?.promptCacheSessionId ? { promptCacheSessionId: deps.promptCacheSessionId } : {}),
+            ...(deps?.promptCacheSessionId ? {
+              promptCacheSessionId: deps.promptCacheSessionId,
+              promptCacheHistoryScope: params.requestScope === 'root' ? 'main' : `run:${params.runId}`,
+            } : {}),
             preferModelParam: candidate !== routes.primary,
             ...(candidate.target ? { routeCandidate: candidate } : {}),
           }
@@ -1661,7 +1666,8 @@ export async function* promptAiSdkStream(
             const selected = routes.metadata(candidate)
             const providerId = modelResult.providerId ?? selected?.providerId
             const capabilities = providerId && resolveModelCapabilities({ providerId, model: effectiveModel, loadedConfig, target: candidate.target })
-            params.onModelRouteResolved({ contextWindowTokens: safeContextWindowTokens,
+            params.onModelRouteResolved({ model: effectiveModel.slice(0, 256), providerId: providerId?.slice(0, 128),
+              contextWindowTokens: safeContextWindowTokens,
               maxOutputTokens: effectiveMaxOutputTokens, supportsTools: compatibility.supportsTools !== false,
               supportsVision: capabilities ? capabilities.input?.image : undefined,
               supportsStructuredOutput: capabilities ? capabilities.tools?.structuredOutputs : undefined,
@@ -1761,6 +1767,7 @@ export async function* promptAiSdkStream(
             // N01: same gate as the non-streaming paths. The route's resolved
             // compatibility decides; the provider type and the caller's hint do not.
             includeCacheControl: requestCacheControl,
+            cacheControlTextOnly: modelResult.cacheControlTextOnly,
           })
           const tools = compatibility.supportsTools === false ? undefined : committedTools(streamParams.tools, boundOptions)
           const dispatchMessages = compatibility.supportsTools === false ? textOnlyToolHistory(requestMessages) : requestMessages
@@ -1806,77 +1813,16 @@ export async function* promptAiSdkStream(
             prompt: undefined,
             model: aiSDKModel,
             messages: dispatchMessages,
+            // Host-assembled history carries system/cache-control blocks as messages.
+            allowSystemInMessages: true,
             maxRetries: 0,
             ...(hasProviderOptions(requestProviderOptions)
               ? { providerOptions: requestProviderOptions }
               : {}),
-            // Handle tool call errors gracefully by passing them through to our validation layer
-            // instead of throwing (which would halt the agent). The only special case is when
-            // the tool name matches a spawnable agent - transform those to spawn_agents calls.
-            experimental_repairToolCall: async ({ toolCall, tools, error }) => {
-              const { spawnableAgents = [], localAgentTemplates = {} } = params
+            // Unknown names must not be repaired into a different authorized tool.
+            // In particular, generic spawn does not grant unpublished direct aliases.
+            experimental_repairToolCall: async ({ toolCall, error }) => {
               const toolName = toolCall.toolName
-
-              // Check if this is a NoSuchToolError for a spawnable agent
-              // If so, transform to spawn_agents call
-              if (
-                NoSuchToolError.isInstance(error) &&
-                'spawn_agents' in tools
-              ) {
-                // Also check for underscore variant (e.g., "file_picker" -> "file-picker")
-                const toolNameWithHyphens = toolName.replace(/_/g, '-')
-
-                const matchingAgentId = spawnableAgents.find((agentId) => {
-                  const withoutVersion = agentId.split('@')[0]
-                  const parts = withoutVersion.split('/')
-                  const agentName = parts[parts.length - 1]
-                  return (
-                    agentName === toolName ||
-                    agentName === toolNameWithHyphens ||
-                    agentId === toolName
-                  )
-                })
-                const isSpawnableAgent = matchingAgentId !== undefined
-                const isLocalAgent =
-                  toolName in localAgentTemplates ||
-                  toolNameWithHyphens in localAgentTemplates
-
-                if (isSpawnableAgent || isLocalAgent) {
-                  // Use the matching agent ID or corrected name with hyphens
-                  const correctedAgentType =
-                    matchingAgentId ??
-                    (toolNameWithHyphens in localAgentTemplates
-                      ? toolNameWithHyphens
-                      : toolName)
-
-                  const spawnAgentsInput =
-                    buildSpawnAgentsInputForDirectAgentCall({
-                      agentType: correctedAgentType,
-                      input: toolCall.input,
-                    })
-                  if (!spawnAgentsInput) {
-                    logger.warn(
-                      { originalToolName: toolName },
-                      'Could not safely parse direct agent tool input; leaving the original call for normal validation',
-                    )
-                    return toolCall
-                  }
-
-                  logger.info(
-                    {
-                      originalToolName: toolName,
-                      transformedInput: spawnAgentsInput,
-                    },
-                    'Transformed agent tool call to spawn_agents',
-                  )
-
-                  return {
-                    ...toolCall,
-                    toolName: 'spawn_agents',
-                    input: JSON.stringify(spawnAgentsInput),
-                  }
-                }
-              }
 
               // InvalidToolInputError: attempt a bounded truncation repair
               // of the tool input JSON. The AI SDK only hands the repair hook
@@ -1941,7 +1887,10 @@ export async function* promptAiSdkStream(
 
           for await (const chunkValue of readProviderStream(response.fullStream, scope.signal)) {
             scope.signal.throwIfAborted()
-            if (chunkValue.type === 'abort') throw new DOMException('Provider stream aborted', 'AbortError')
+            if (chunkValue.type === 'abort') throw Object.assign(
+              new Error('The provider ended its response stream early.'),
+              { code: 'provider_stream_aborted' },
+            )
             if (chunkValue.type !== 'text-delta') {
               const flushed = stopSequenceHandler.flush()
               if (flushed) {
@@ -2092,6 +2041,9 @@ export async function* promptAiSdkStream(
           checkProviderFinish(finishReason, attemptModel, undefined, pendingToolCallChunks.length > 0)
           const runtimeMayRepairEmpty = !retry.committed && pendingToolCallChunks.length === 0 && pendingToolErrors.length === 0
             && (finishReason === 'stop' || finishReason === 'unknown')
+          if (!runtimeMayRepairEmpty && (finishReason === 'stop' || finishReason === 'tool-calls' || finishReason === 'length')) {
+            modelResult.commitAnthropicCheckpoints?.()
+          }
           retry.commit()
           // Band diagnostic (config-side envelope, not a producer comparison):
           // the marker below is set solely from the provider's 'length' report.
@@ -2446,6 +2398,7 @@ type NonStreamingRequest<T> = {
     headers?: Record<string, string | undefined>
     supportsTools: boolean
     boundOptions: boolean
+    requestCacheControl: boolean
   }) => Promise<{
     response: Pick<Awaited<ReturnType<typeof generateText>>, 'finishReason' | 'usage' | 'providerMetadata' | 'request'>
     content: T
@@ -2482,7 +2435,10 @@ async function runNonStreaming<T>(params: NonStreamingInput, options: NonStreami
             skipChatGptOAuth: true, requiresVision: valueContainsImageInput(params.messages),
             ...('costMode' in params ? { costMode: params.costMode } : {}),
             sessionId: params.fingerprintId ?? params.clientSessionId,
-            ...(deps?.promptCacheSessionId ? { promptCacheSessionId: deps.promptCacheSessionId } : {}),
+            ...(deps?.promptCacheSessionId ? {
+              promptCacheSessionId: deps.promptCacheSessionId,
+              promptCacheHistoryScope: `run:${params.runId}`,
+            } : {}),
             preferModelParam: candidate !== routes.primary,
             ...(candidate.target ? { routeCandidate: candidate } : {}),
             providerContext: deps?.providerContext,
@@ -2508,6 +2464,7 @@ async function runNonStreaming<T>(params: NonStreamingInput, options: NonStreami
               model: effectiveModel, onTrimmed: params.onRequestContextTrimmed,
             }),
             includeCacheControl: compatibility.stripCacheControl === false,
+            cacheControlTextOnly: resolved.cacheControlTextOnly,
           })
           const maxOutputTokens = options.maxOutputTokens ?? resolved.maxOutputTokens
           const requestMessages = supportsTools ? messages : textOnlyToolHistory(messages)
@@ -2520,8 +2477,13 @@ async function runNonStreaming<T>(params: NonStreamingInput, options: NonStreami
             model: validateNonStreamingModelFinish(model, effectiveModel, options.responseLabel),
             messages: requestMessages, maxOutputTokens, providerOptions, abortSignal: scope.signal,
             headers: routeHeaders(options.headers, boundOptions), supportsTools, boundOptions,
+            requestCacheControl: compatibility.stripCacheControl === false,
           }), scope.signal)
           checkProviderFinish(response.finishReason, effectiveModel, options.responseLabel)
+          scope.signal.throwIfAborted()
+          if (response.finishReason === 'stop' || response.finishReason === 'tool-calls' || response.finishReason === 'length') {
+            resolved.commitAnthropicCheckpoints?.()
+          }
           retry.commit()
           const usage = normalizeProviderUsage(response.usage, response.providerMetadata, usageFormat)
           const reported = calculateProviderCostCents(providerCostDollars(response.providerMetadata))
@@ -2583,10 +2545,11 @@ export async function promptAiSdk(
   return runNonStreaming(params, {
     system: params.system, tools: params.tools, maxOutputTokens: params.maxOutputTokens,
     headers: params.headers, providerOptions: params.providerOptions, abortSignal: params.abortSignal,
-    generate: async ({ supportsTools, boundOptions, ...request }) => {
+    generate: async ({ supportsTools, boundOptions, requestCacheControl, ...request }) => {
+      const tools = supportsTools ? committedTools(params.tools, boundOptions) : undefined
       const response = await generateText({
-        ...params, ...request, prompt: undefined, maxRetries: 0,
-        tools: supportsTools ? committedTools(params.tools, boundOptions) : undefined,
+        ...params, ...request, prompt: undefined, allowSystemInMessages: true, maxRetries: 0,
+        tools: requestCacheControl ? withToolsCacheBreakpoint(tools) : tools,
         toolChoice: supportsTools ? params.toolChoice : undefined,
       })
       return { response, content: response.text, toolCalls: response.toolCalls }
@@ -2608,9 +2571,9 @@ export async function promptAiSdkStructured<T>(
     responseLabel: 'structured response', maxOutputTokens: params.maxTokens,
     headers: requestOptions.headers, providerOptions: requestOptions.providerOptions,
     abortSignal: requestOptions.abortSignal,
-    generate: async ({ supportsTools: _tools, boundOptions: _bound, ...request }) => {
+    generate: async ({ supportsTools: _tools, boundOptions: _bound, requestCacheControl: _cacheControl, ...request }) => {
       const response = await generateObject<z.ZodType<T>, 'object'>({
-        ...params, ...request, output: 'object', prompt: undefined, maxRetries: 0,
+        ...params, ...request, output: 'object', prompt: undefined, allowSystemInMessages: true, maxRetries: 0,
       })
       return { response, content: response.object }
     },

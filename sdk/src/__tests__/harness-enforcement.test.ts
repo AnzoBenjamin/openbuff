@@ -86,6 +86,7 @@ describe('bounded exact argv read classification', () => {
   test.each([
     ['status'], ['status', '--porcelain'], ['status', '--porcelain', '-uall'],
     ['status', '--short', '--branch'], ['status', '--short', '--branch', '--', 'file with spaces'],
+    ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'],
     ['diff'], ['diff', '--cached'], ['diff', '--cached', '--check'], ['diff', '--cached', '-U0'],
     ['diff', '--cached', '--name-only', '-z'], ['diff', '--no-color'], ['diff', '--staged', '--no-color'],
     ['diff', '--no-color', 'HEAD~1', 'HEAD', '--'],

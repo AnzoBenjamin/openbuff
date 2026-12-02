@@ -1,7 +1,430 @@
+import {
+  createDependencyCommandPolicy,
+  dependencyCommandPolicy,
+  dependencyManagers,
+  dependencyOperations,
+} from '@codebuff/common/tools/dependency-commands'
+
 import { publisher } from '../constants'
 
+import type { DependencyManager, DependencyOperation } from '@codebuff/common/tools/dependency-commands'
+import type { TerminalExecutionStatus } from '@codebuff/common/tools/params/tool/run-terminal-command'
+import type { ReadFilesItemV1 } from '@codebuff/common/tools/results/filesystem'
 import type { ToolCall } from '../types/agent-definition'
 import type { SecretAgentDefinition } from '../types/secret-agent-definition'
+
+type HandleSteps = NonNullable<SecretAgentDefinition['handleSteps']>
+
+// SDK and CLI template transport serializes handleSteps as source. This body
+// has no module closures: the shared policy is its only runtime dependency.
+function* dependencySteps(
+  { params }: Parameters<HandleSteps>[0],
+  policy: typeof dependencyCommandPolicy,
+): ReturnType<HandleSteps> {
+  const {
+    buildDependencyCommand, isDependencyPackage, isDependencyWorkspaceName,
+    supportedDependencyOperations,
+  } = policy
+
+  const jsManifest = ['package.json']
+  const dependencyFiles: Record<DependencyManager, { manifests: readonly string[]; lockfiles: readonly string[] }> = {
+    npm: { manifests: jsManifest, lockfiles: ['package-lock.json', 'npm-shrinkwrap.json'] },
+    pnpm: { manifests: jsManifest, lockfiles: ['pnpm-lock.yaml'] },
+    yarn: { manifests: jsManifest, lockfiles: ['yarn.lock'] },
+    bun: { manifests: jsManifest, lockfiles: ['bun.lock', 'bun.lockb'] },
+    uv: { manifests: ['pyproject.toml'], lockfiles: ['uv.lock'] },
+    poetry: { manifests: ['pyproject.toml'], lockfiles: ['poetry.lock'] },
+    pip: { manifests: ['requirements.txt', 'pyproject.toml', 'setup.py', 'setup.cfg'], lockfiles: [] },
+    cargo: { manifests: ['Cargo.toml'], lockfiles: ['Cargo.lock'] },
+    go: { manifests: ['go.mod'], lockfiles: ['go.sum'] },
+    dotnet: { manifests: [], lockfiles: ['packages.lock.json'] },
+    bundler: { manifests: ['Gemfile'], lockfiles: ['Gemfile.lock'] },
+    composer: { manifests: ['composer.json'], lockfiles: ['composer.lock'] },
+    swift: { manifests: ['Package.swift'], lockfiles: ['Package.resolved'] },
+    dart: { manifests: ['pubspec.yaml'], lockfiles: ['pubspec.lock'] },
+    flutter: { manifests: ['pubspec.yaml'], lockfiles: ['pubspec.lock'] },
+    mix: { manifests: ['mix.exs'], lockfiles: ['mix.lock'] },
+    maven: { manifests: ['pom.xml'], lockfiles: [] },
+    gradle: { manifests: ['build.gradle', 'build.gradle.kts'], lockfiles: ['gradle.lockfile'] },
+  }
+  const guardFiles = ['scripts/dependency-provenance-guard.ts', 'scripts/types-declaration-guard.ts']
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+  const safePath = (value: string) =>
+    !/[\\:\0\r\n]/.test(value) && value.split('/').every((part) => part && part !== '.' && part !== '..')
+  const at = (cwd: string, file: string) => cwd === '.' ? file : `${cwd}/${file}`
+  const directory = (file: string) => file.slice(0, Math.max(0, file.lastIndexOf('/'))) || '.'
+
+  function singleJson(result: unknown) {
+    const part = Array.isArray(result) && result.length === 1 ? result[0] : undefined
+    return isRecord(part) && part.type === 'json' && isRecord(part.value) ? part.value : undefined
+  }
+
+  function startingCwd(root: unknown, cwd: string) {
+    if (typeof root !== 'string' || root.includes('\0')) return undefined
+    const sep = root.startsWith('/') ? '/' : /^(?:[a-zA-Z]:\\|\\\\)/.test(root) ? '\\' : undefined
+    if (!sep) return undefined
+    if (cwd === '.') return root
+    return `${root.endsWith(sep) ? root : root + sep}${cwd.replaceAll('/', sep)}`
+  }
+
+  type NonExit = Exclude<TerminalExecutionStatus, { kind: 'exited' }>['kind']
+  const nonExitKinds: readonly NonExit[] = [
+    'refused', 'failed-to-start', 'timed-out', 'cancelled', 'background-started',
+    'cleanup-uncertain', 'output-limit', 'log-failed', 'signalled', 'missing',
+    'malformed', 'legacy-unclassified',
+  ]
+  const nonExit = (kind: NonExit): TerminalExecutionStatus => ({ version: 1, kind })
+
+  // The native tool validates the wire schema; require the positive facts
+  // needed here as well. A legacy exit, prose status, or mismatched echo is
+  // not execution evidence, regardless of what stdout claims.
+  function observeTerminal(result: unknown, command: string, expectedCwd: string) {
+    const receipt = singleJson(result)
+    const status = receipt?.executionStatus
+    let executionStatus: TerminalExecutionStatus
+    if (!receipt) {
+      executionStatus = nonExit(result == null || (Array.isArray(result) && result.length === 0) ? 'missing' : 'malformed')
+    } else if (receipt.kind === 'native_tool_result_error' || receipt.command !== command) {
+      executionStatus = nonExit('malformed')
+    } else if (status === undefined) {
+      executionStatus = nonExit('legacy-unclassified')
+    } else if (!isRecord(status) || status.version !== 1) {
+      executionStatus = nonExit('malformed')
+    } else if (status.kind !== 'exited') {
+      const kind = status.kind as NonExit
+      executionStatus = nonExit(nonExitKinds.includes(kind) &&
+        !(kind === 'refused' && (receipt.exitCode !== undefined || receipt.processId !== undefined))
+        ? kind : 'malformed')
+    } else if (status.source === 'legacy-exit-code') {
+      executionStatus = nonExit('legacy-unclassified')
+    } else if (status.source !== 'host' || typeof status.exitCode !== 'number' ||
+      !Number.isSafeInteger(status.exitCode) || status.exitCode < 0 ||
+      receipt.exitCode !== status.exitCode || receipt.startingCwd !== expectedCwd ||
+      ['error', 'errorMessage', 'executionRefusal', 'dirtyObservationRefusal', 'executionSignal', 'backgroundProcessStatus', 'processId', 'logError'].some((key) => receipt[key] !== undefined) ||
+      ['timedOut', 'spawnFailed', 'permissionDenied', 'safetyPreflightFailed'].some((key) => receipt[key] !== undefined && receipt[key] !== false) ||
+      (receipt.status !== undefined && receipt.status !== (status.exitCode === 0 ? 'passed' : 'failed')) ||
+      receipt.executionWaitStatusSource === 'not-observed' || receipt.executionWaitStatusSource === 'bwrap-status-ambiguous' ||
+      receipt.logPersisted === false || receipt.logComplete === false ||
+      (receipt.processCleanup !== undefined && (!isRecord(receipt.processCleanup) ||
+        receipt.processCleanup.status !== 'complete' || receipt.processCleanup.satisfiesSelectedTier !== true ||
+        !isRecord(receipt.processCleanup.output) || receipt.processCleanup.output.complete !== true))) {
+      executionStatus = nonExit('malformed')
+    } else {
+      executionStatus = { version: 1, kind: 'exited', exitCode: status.exitCode, source: 'host' }
+    }
+    return { ...receipt, command, executionStatus }
+  }
+
+  type FileTarget = { path: string; role: 'manifest' | 'lockfile' }
+  type FileImage =
+    | { kind: 'present'; rawHash: string; size: number }
+    | { kind: 'missing' }
+    | { kind: 'unknown' }
+
+  function fileReads(result: unknown, paths: readonly string[]) {
+    const receipt = singleJson(result)
+    const items = new Map<string, ReadFilesItemV1 | undefined>()
+    if (receipt?.kind === 'read_files_result' && receipt.version === 1 && Array.isArray(receipt.results)) {
+      const indexByPath = new Map(paths.map((path, index) => [path, index]))
+      for (const item of receipt.results) {
+        if (!isRecord(item) || item.selector !== 'file' || typeof item.path !== 'string' || !indexByPath.has(item.path)) continue
+        items.set(item.path, items.has(item.path) || item.requestIndex !== indexByPath.get(item.path)
+          ? undefined : item as ReadFilesItemV1)
+      }
+    }
+    return items
+  }
+
+  function fileImage(item: ReadFilesItemV1 | undefined): FileImage {
+    if (item?.selector === 'file') {
+      if (item.status === 'error') return { kind: item.error.code === 'not_found' ? 'missing' : 'unknown' }
+      const basis = item.editAnchor?.rawBasis
+      if (item.status === 'ok' && item.complete === true && item.metadataComplete === true &&
+        item.template === false && !item.truncation && basis?.version === 1 && basis.scope === 'whole' &&
+        (basis.view === 'descriptor' || basis.view === 'adapter_bytes') &&
+        typeof basis.rawHash === 'string' && /^sha256:[a-f0-9]{64}$/.test(basis.rawHash) &&
+        basis.rawHash === basis.documentRawHash && Number.isSafeInteger(basis.documentBytes) &&
+        basis.documentBytes >= 0 && basis.startByte === 0 && basis.endByteExclusive === basis.documentBytes) {
+        // Whole-byte observations, not command-owned postimages. Do not
+        // reconstruct exact bytes from the tool's normalized display text.
+        return { kind: 'present', rawHash: basis.rawHash, size: basis.documentBytes }
+      }
+    }
+    return { kind: 'unknown' }
+  }
+
+  function manifestJson(item: ReadFilesItemV1 | undefined) {
+    if (item?.selector !== 'file' || item.status !== 'ok' || typeof item.content !== 'string') return undefined
+    try {
+      const parsed: unknown = JSON.parse(item.content)
+      return isRecord(parsed) ? parsed : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  function hasDeclaredJsWorkspace(root: Record<string, unknown>, memberPath: string) {
+    const declaration = root.workspaces
+    const patterns = isRecord(declaration) ? declaration.packages : declaration
+    // Do not approximate complex globs or ignore negations. Support exact
+    // directory paths and single-level * segments only.
+    if (!Array.isArray(patterns) || !patterns.every((pattern): pattern is string =>
+      typeof pattern === 'string' && pattern.split('/').every((part) => /^([\w@-][\w.@-]*|\*)$/.test(part)))) return false
+    const memberSegments = directory(memberPath).split('/')
+    return patterns.some((pattern) => {
+      const segments = pattern.split('/')
+      return segments.length === memberSegments.length && segments.every((segment, index) =>
+        segment === memberSegments[index] || (segment === '*' && !memberSegments[index]?.startsWith('.')))
+    })
+  }
+
+  function npmMajor(version: unknown) {
+    const match = typeof version === 'string' && /^(?:npm )?v?(\d+)\.\d+\.\d+(?:$|[-+])/.exec(version)
+    return match ? Number(match[1]) : undefined
+  }
+
+  function compareImages(before: FileImage, after: FileImage): boolean | null {
+    if (before.kind === 'unknown' || after.kind === 'unknown') return null
+    if (before.kind === 'present' && after.kind === 'present') {
+      return before.rawHash !== after.rawHash || before.size !== after.size
+    }
+    return before.kind !== after.kind
+  }
+
+  function readPaths(paths: string[]): ToolCall<'read_files'> {
+    return { toolName: 'read_files', input: { paths }, includeToolCall: false }
+  }
+
+  const manager = (typeof params?.manager === 'string' ? params.manager : '') as DependencyManager
+  const operation = (typeof params?.operation === 'string' ? params.operation : '') as DependencyOperation
+  const emit = (
+    status: 'success' | 'partial' | 'failed' | 'unsupported' | 'invalid' | 'refused' | 'indeterminate',
+    message: string,
+    extra: Record<string, unknown> = {},
+  ): ToolCall<'set_output'> => ({
+    toolName: 'set_output',
+    input: { data: { schemaVersion: 2, status, manager, operation, message, ...extra } },
+    includeToolCall: false,
+  })
+  const supportedOperations = supportedDependencyOperations(manager)
+  if (!supportedOperations.includes(operation)) {
+    yield emit('unsupported', `Manager '${manager}' does not support '${operation}' here.`, { supportedOperations })
+    return
+  }
+  const capability = dependencyFiles[manager]
+
+  const packages = params?.packages === undefined ? [] : params.packages
+  if (!Array.isArray(packages) || !Array.from(packages).every((value): value is string => isDependencyPackage(manager, value))) {
+    yield emit('invalid', 'Package specifications must be supported named operands, not paths, URLs, patterns, or flags.')
+    return
+  }
+  const workspace = params?.workspace
+  if (workspace !== undefined && !isDependencyWorkspaceName(workspace)) {
+    yield emit('invalid', 'The workspace selector must be an exact package name.')
+    return
+  }
+  const cwd = typeof params?.cwd === 'string' && params.cwd !== './'
+    ? params.cwd.replace(/^\.\//, '').replace(/\/$/, '') : '.'
+  if ((params?.cwd !== undefined && typeof params.cwd !== 'string') || (cwd !== '.' && !safePath(cwd))) {
+    yield emit('invalid', 'cwd must be a project-relative directory without traversal.')
+    return
+  }
+  if ((operation === 'add' || operation === 'remove') && (packages.length === 0 ||
+    (manager === 'dotnet' && packages.length !== 1))) {
+    yield emit('invalid', manager === 'dotnet' ? 'dotnet add/remove requires exactly one package.' : `${operation} requires explicit packages.`)
+    return
+  }
+  const command = buildDependencyCommand(manager, operation, packages, workspace)
+  if (!command || (workspace && cwd !== '.')) {
+    yield emit('unsupported', 'This command cannot honor the requested dependency selection without widening scope.')
+    return
+  }
+
+  const { toolResult: environmentResult } = yield {
+    toolName: 'inspect_environment', input: {}, includeToolCall: false,
+  } as ToolCall<'inspect_environment'>
+  const environment = singleJson(environmentResult)
+  const manifests = environment?.manifests
+  const expectedCwd = startingCwd(environment?.cwd, cwd)
+  if (!environment || environment.kind === 'native_tool_result_error' || !expectedCwd || !Array.isArray(manifests) ||
+    !manifests.every((value): value is string => typeof value === 'string' && safePath(value))) {
+    yield emit('indeterminate', 'Repository dependency scope could not be inspected; no command was dispatched.')
+    return
+  }
+  const tool = isRecord(environment.tools) ? environment.tools[manager] : undefined
+  if (isRecord(tool) && tool.available === false) {
+    yield emit('refused', `The environment did not confirm that '${manager}' is available.`)
+    return
+  }
+  const matchesManifest = (path: string) => capability.manifests.includes(path.split('/').at(-1)!) ||
+    (manager === 'dotnet' && /\.(?:csproj|sln)$/.test(path))
+  const workspaceRecords: unknown[] = Array.isArray(environment.workspaces) ? environment.workspaces : []
+  const workspaces = workspaceRecords.filter(isRecord)
+  const evidence = workspaces.find((entry) => entry.root === cwd &&
+    typeof entry.manifest === 'string' && matchesManifest(entry.manifest))
+  const detectedManager = evidence?.confidence === 'confirmed' ? evidence.manager
+    : !evidence && cwd === '.' && capability.manifests === jsManifest ? environment.packageManager : undefined
+  if (typeof detectedManager === 'string' && detectedManager !== manager) {
+    yield emit('invalid', `Selected manager '${manager}' conflicts with repository evidence for '${detectedManager}'.`, { detectedManager })
+    return
+  }
+  if (cwd !== '.' && manifests.some((path) => matchesManifest(path) &&
+    (directory(path) === '.' || cwd.startsWith(`${directory(path)}/`)))) {
+    yield emit('unsupported', 'cwd has an ancestor dependency project; use a supported explicit selector rather than assuming the command stays in the subdirectory.')
+    return
+  }
+
+  let workspaceManifest: string | undefined
+  if (workspace) {
+    const candidates = [...new Set(manifests.filter((path) => path.endsWith('/package.json')))]
+    if (candidates.length === 0 || candidates.length > 100) {
+      yield emit('unsupported', 'Could not resolve the workspace to a single discovered package manifest.')
+      return
+    }
+    const { toolResult } = yield readPaths(candidates)
+    const reads = fileReads(toolResult, candidates)
+    const members = candidates.map((path) => ({ path, manifest: manifestJson(reads.get(path)) }))
+    const matches = members.filter(({ manifest }) => manifest?.name === workspace)
+    const ambiguousNpmPath = manager === 'npm' && candidates.some((path) => path !== matches[0]?.path &&
+      (directory(path) === workspace || path.startsWith(`${workspace}/`)))
+    if (matches.length !== 1 || ambiguousNpmPath || members.some(({ path, manifest }) =>
+      !manifest || fileImage(reads.get(path)).kind !== 'present')) {
+      yield emit('unsupported', 'Could not resolve the workspace to a single complete package manifest.')
+      return
+    }
+    workspaceManifest = matches[0].path
+  }
+  const mainManifests = manager === 'dotnet'
+    ? [...new Set(manifests.filter((path) => matchesManifest(path) && directory(path) === cwd))]
+    : capability.manifests.map((name) => at(cwd, name))
+  if (mainManifests.length === 0 || (manager === 'dotnet' && mainManifests.length !== 1)) {
+    yield emit('unsupported', 'The command needs an unambiguous dependency manifest in cwd.')
+    return
+  }
+  // Probe known lock paths directly, including candidates not present in the
+  // cached environment inventory. Only a typed not_found read proves absence.
+  const targets: FileTarget[] = mainManifests.map((path) => ({ path, role: 'manifest' }))
+  if (workspaceManifest) targets.push({ path: workspaceManifest, role: 'manifest' })
+  const lockRoots = workspaceManifest ? [cwd, directory(workspaceManifest)] : [cwd]
+  for (const root of lockRoots) for (const name of capability.lockfiles) {
+    targets.push({ path: at(root, name), role: 'lockfile' })
+  }
+  const paths = targets.map(({ path }) => path)
+  const { toolResult: beforeResult } = yield readPaths(paths)
+  const beforeReads = fileReads(beforeResult, paths)
+  const before = targets.map((target) => ({ ...target, image: fileImage(beforeReads.get(target.path)) }))
+  const absentBasis = before.some(({ image }) => image.kind === 'unknown')
+  const selectedManifest = mainManifests.find((path) => fileImage(beforeReads.get(path)).kind === 'present')
+  if (absentBasis || !selectedManifest ||
+    (workspaceManifest && manifestJson(beforeReads.get(workspaceManifest))?.name !== workspace)) {
+    yield emit(absentBasis ? 'indeterminate' : 'refused', 'A complete dependency preimage for the requested scope was not available; no command was dispatched.', {
+      dependencySnapshots: before,
+    })
+    return
+  }
+
+  if (capability.manifests === jsManifest) {
+    const root = manifestJson(beforeReads.get(selectedManifest))
+    if (!root) {
+      yield emit('indeterminate', 'The selected package manifest is not a JSON object; no command was dispatched.')
+      return
+    }
+    const pin = root.packageManager
+    const managerPin = typeof pin === 'string' && /^([a-z]+)@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)$/.exec(pin)
+    if (pin !== undefined && !managerPin) {
+      yield emit('unsupported', 'The selected package manifest has an unsupported packageManager declaration; no command was dispatched.')
+      return
+    }
+    if (managerPin && managerPin[1] !== manager) {
+      yield emit('invalid', `Selected manager '${manager}' conflicts with the packageManager declaration.`, { detectedManager: managerPin[1] })
+      return
+    }
+    if (workspaceManifest && (root.name === workspace ||
+      ((manager === 'npm' || manager === 'yarn') && !hasDeclaredJsWorkspace(root, workspaceManifest)))) {
+      yield emit('unsupported', 'The selector does not identify a unique declared workspace in this project; no command was dispatched.')
+      return
+    }
+    if (workspaceManifest && manager === 'npm' && [
+      npmMajor(managerPin && managerPin[2]), npmMajor(isRecord(tool) ? tool.version : undefined),
+    ].some((major) => major !== undefined && major < 7)) {
+      yield emit('unsupported', 'The known npm version predates workspace support; no command was dispatched.')
+      return
+    }
+  }
+
+  const timeoutSeconds = typeof params?.timeout_seconds === 'number' &&
+    Number.isFinite(params.timeout_seconds) && params.timeout_seconds > 0
+    ? Math.max(1, Math.min(1800, Math.floor(params.timeout_seconds))) : -1
+  const { toolResult: terminalResult } = yield {
+    toolName: 'run_terminal_command',
+    input: { command, cwd, process_type: 'SYNC', timeout_seconds: timeoutSeconds },
+    includeToolCall: false,
+  } as ToolCall<'run_terminal_command'>
+  const terminal = observeTerminal(terminalResult, command, expectedCwd)
+  const execution = terminal.executionStatus
+  const evidenceFields = { detectedManager, manifests, workspace: cwd, manifest: workspaceManifest ?? selectedManifest, dependencySnapshots: before, commands: [command], results: [terminal] }
+  if (execution.kind === 'refused') {
+    yield emit('refused', 'The terminal refused the dependency command.', evidenceFields)
+    return
+  }
+  const { toolResult: afterResult } = yield readPaths(paths)
+  const afterReads = fileReads(afterResult, paths)
+  const filesChanged = before.map(({ image, ...target }) => {
+    const after = fileImage(afterReads.get(target.path))
+    return { ...target, before: image, after, changed: compareImages(image, after) }
+  })
+  const changed = filesChanged.some((file) => file.changed === true)
+  const unknown = filesChanged.some((file) => file.changed === null)
+  if (execution.kind !== 'exited' || execution.exitCode !== 0) {
+    // A before/after read is not ownership evidence. Neither write_file nor
+    // a newly authorized delete can bind a command-owned postimage to a
+    // guarded restore. Never overwrite/delete potentially concurrent bytes.
+    const uncertain = execution.kind !== 'exited' || unknown
+    const rollbackRequired = changed || uncertain
+    yield emit(changed ? 'partial' : uncertain ? 'indeterminate' : 'failed',
+      execution.kind === 'exited' ? `Dependency command exited with code ${execution.exitCode}.` : `No confirmed dependency command exit (${execution.kind}).`, {
+        ...evidenceFields, verification: { filesChanged, attribution: 'before-after-observation' }, rollbackRequired,
+        rollbackReceipt: {
+          schemaVersion: 2, status: rollbackRequired ? 'incomplete' : 'not_needed',
+          ...(rollbackRequired && { reason: changed ? 'postimage_ownership_unavailable' : 'outcome_unconfirmed' }),
+          restoredFiles: [], deletedCreatedFiles: [],
+          undeletedCreatedFiles: filesChanged.filter((file) => file.role === 'lockfile' && file.before.kind === 'missing' && file.after.kind === 'present').map((file) => file.path),
+          results: filesChanged.map(({ changed, ...file }) => ({
+            ...file,
+            status: changed === null || (execution.kind !== 'exited' && changed === false) ? 'unknown'
+              : changed === false ? 'unchanged' : file.after.kind === 'missing' ? 'missing' : 'unowned',
+          })),
+        },
+      })
+    return
+  }
+
+  // Known repo guards are validation work, not a dependency shell escape.
+  const { toolResult: guardResult } = yield readPaths(guardFiles)
+  const guardReads = fileReads(guardResult, guardFiles)
+  const presentGuards = guardFiles.filter((path) => {
+    const item = guardReads.get(path)
+    return item && item.status !== 'error'
+  })
+  const guards = { paths: presentGuards, status: presentGuards.length ? 'deferred' :
+    guardFiles.every((path) => fileImage(guardReads.get(path)).kind === 'missing') ? 'not_detected' : 'unknown' }
+  const manifestMissing = filesChanged.some((file) => file.role === 'manifest' && file.before.kind === 'present' && file.after.kind === 'missing')
+  const verified = !unknown && !manifestMissing && guards.status === 'not_detected'
+  yield emit(verified ? 'success' : 'partial', verified
+    ? changed ? 'Dependency command exited successfully; changes to tracked dependency files were observed. Command ownership was not established.' : 'Dependency command exited successfully; tracked dependency files were unchanged.'
+    : 'Dependency command exited successfully, but dependency file verification or repository validation remains incomplete.', {
+    ...evidenceFields, verification: { filesChanged, guards, attribution: 'before-after-observation' }, rollbackRequired: false,
+  })
+}
+
+const handleSteps: HandleSteps = (context) => dependencySteps(context, dependencyCommandPolicy)
+// Compose only trusted module source, never config, params or tool results.
+// The SDK/CLI's existing .toString() materialization then gets both the exact
+// generator and its shared policy, without importing from the user's cwd.
+handleSteps.toString = () => `function* (context) {
+  yield* (${dependencySteps.toString()})(context, (${createDependencyCommandPolicy.toString()})());
+}`
 
 const definition: SecretAgentDefinition = {
   id: 'dependency-manager',
@@ -13,829 +436,25 @@ const definition: SecretAgentDefinition = {
     params: {
       type: 'object',
       properties: {
-        manager: {
-          type: 'string',
-          enum: [
-            'npm',
-            'pnpm',
-            'yarn',
-            'bun',
-            'uv',
-            'poetry',
-            'pip',
-            'cargo',
-            'go',
-            'dotnet',
-            'bundler',
-            'composer',
-            'swift',
-            'dart',
-            'flutter',
-            'mix',
-            'maven',
-            'gradle',
-          ],
-        },
-        operation: {
-          type: 'string',
-          enum: ['add', 'remove', 'sync', 'restore', 'update'],
-        },
-        packages: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Exact package specifications requested by the user.',
-        },
-        workspace: { type: 'string' },
-        cwd: { type: 'string' },
-        timeout_seconds: {
-          type: 'number',
-          minimum: 1,
-          maximum: 1800,
-          description:
-            'Optional wall-clock bound for each package-manager command. Package-manager commands are unbounded by default.',
-        },
+        manager: { type: 'string', enum: [...dependencyManagers] },
+        operation: { type: 'string', enum: [...dependencyOperations] },
+        packages: { type: 'array', items: { type: 'string' }, description: 'Exact package specifications requested by the user.' },
+        workspace: { type: 'string', description: 'Exact package name for supported JavaScript workspace operations.' },
+        cwd: { type: 'string', description: 'Project-relative directory of the selected manifest.' },
+        timeout_seconds: { type: 'number', minimum: 1, maximum: 1800, description: 'Optional wall-clock bound for the package-manager command.' },
       },
       required: ['manager', 'operation'],
     },
   },
   outputMode: 'structured_output',
   includeMessageHistory: false,
-  toolNames: ['run_terminal_command', 'read_files', 'write_file'],
-  programmaticToolNames: [
-    'inspect_environment',
-    'read_files',
-    'write_file',
-    'edit_transaction',
-    'set_output',
-  ],
+  toolNames: [],
+  programmaticToolNames: ['inspect_environment', 'read_files', 'run_terminal_command', 'set_output'],
   terminalPermissionProfile: 'dependency-mutation',
   spawnableAgents: [],
-  systemPrompt:
-    'You are a deterministic polyglot dependency manager. You construct bounded package-manager commands from structured inputs and never execute arbitrary shell.',
-  instructionsPrompt:
-    'Use repository environment evidence to confirm the selected manager when possible. Add/remove operations require explicit package names. Sync/restore operations use the existing manifest and lockfile. Do not chain commands, add shell syntax, use global installation, switch package managers, or mutate dependencies merely because validation reported a missing package.',
-  handleSteps: function* ({ params }) {
-    const manager = String(params?.manager ?? '')
-    const operation = String(params?.operation ?? '')
-    const rawPackages = Array.isArray(params?.packages) ? params.packages : []
-    const packages = rawPackages.filter(
-      (value): value is string =>
-        typeof value === 'string' &&
-        value.trim().length > 0 &&
-        !value.trim().startsWith('-') &&
-        !/[\0;&|`\r\n]/.test(value) &&
-        !/:\/\/[^/@\s]+:[^/@\s]+@/.test(value),
-    )
-    const workspace =
-      typeof params?.workspace === 'string' ? params.workspace.trim() : ''
-    const timeoutSeconds =
-      typeof params?.timeout_seconds === 'number' &&
-      Number.isFinite(params.timeout_seconds) &&
-      params.timeout_seconds > 0
-        ? Math.max(1, Math.min(1800, Math.floor(params.timeout_seconds)))
-        : -1
-    const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`
-    const packageArgs = packages.map(quote).join(' ')
-    const emit = (
-      status: 'success' | 'partial' | 'failed' | 'unsupported' | 'invalid',
-      message: string,
-      extra: Record<string, unknown> = {},
-    ) => ({
-      toolName: 'set_output' as const,
-      input: {
-        data: {
-          // v2: `rollbackReceipt.deletedCreatedFiles` lists only the deletes
-          // that actually applied (v1 listed every requested delete) and the
-          // new `undeletedCreatedFiles` carries the rest, so a consumer can
-          // tell the two semantics apart from the version alone. The break and
-          // its consumer migration are documented in `docs/request-flow.md`
-          // ('Consumer-visible change: dependency-manager output schemaVersion 2').
-          schemaVersion: 2,
-          status,
-          manager,
-          operation,
-          message,
-          ...extra,
-        },
-      },
-    })
-    const extractFileSnapshots = (
-      value: unknown,
-    ): Array<{ path: string; content: string }> => {
-      const snapshots: Array<{ path: string; content: string }> = []
-      const seen = new Set<string>()
-      const visit = (item: unknown, depth = 0): void => {
-        if (!item || depth > 8) return
-        if (Array.isArray(item)) {
-          for (const nested of item) visit(nested, depth + 1)
-          return
-        }
-        if (typeof item !== 'object') return
-        const record = item as Record<string, unknown>
-        const filePath =
-          typeof record.path === 'string'
-            ? record.path
-            : typeof record.canonicalPath === 'string'
-              ? record.canonicalPath
-              : undefined
-        if (
-          filePath &&
-          typeof record.content === 'string' &&
-          !seen.has(filePath)
-        ) {
-          seen.add(filePath)
-          snapshots.push({ path: filePath, content: record.content })
-        }
-        for (const nested of Object.values(record)) visit(nested, depth + 1)
-      }
-      visit(value)
-      return snapshots
-    }
-    /**
-     * Paths a `read_files` result actually granted whole-file authorization for.
-     * `edit_transaction` refuses a delete on a path that was never completely
-     * read, so a partial, `too_large`, or errored entry must not be treated as
-     * deletable even though it may still carry some content.
-     */
-    const extractWholeFileAuthorizedPaths = (value: unknown): Set<string> => {
-      const authorized = new Set<string>()
-      const visit = (item: unknown, depth = 0): void => {
-        if (!item || depth > 8) return
-        if (Array.isArray(item)) {
-          for (const nested of item) visit(nested, depth + 1)
-          return
-        }
-        if (typeof item !== 'object') return
-        const record = item as Record<string, unknown>
-        const anchor =
-          record.editAnchor && typeof record.editAnchor === 'object'
-            ? (record.editAnchor as Record<string, unknown>)
-            : undefined
-        const filePath =
-          typeof record.path === 'string'
-            ? record.path
-            : typeof record.canonicalPath === 'string'
-              ? record.canonicalPath
-              : undefined
-        if (
-          filePath &&
-          typeof record.content === 'string' &&
-          record.status !== 'too_large' &&
-          (record.complete === true ||
-            typeof anchor?.readCapability === 'string')
-        ) {
-          authorized.add(filePath)
-        }
-        for (const nested of Object.values(record)) visit(nested, depth + 1)
-      }
-      visit(value)
-      return authorized
-    }
-
-    /**
-     * Positive applied evidence that `edit_transaction` deleted `targetPath`.
-     * Only the canonical `file_mutation_result` proves a mutation reached disk:
-     * a missing result, an unparseable payload, a `native_tool_result_error`
-     * envelope (whose message lives at `error.message`, never `errorMessage`),
-     * a non-applied outcome, or an action for a different path all count as NOT
-     * deleted. `partial` means some actions applied and others did not, so the
-     * per-action `path`/`outcome` check is what authorizes this path.
-     */
-    const deleteApplied = (result: unknown, targetPath: string): boolean => {
-      const parts = Array.isArray(result) ? result : []
-      const jsonPart = parts.find(
-        (part) =>
-          !!part &&
-          typeof part === 'object' &&
-          (part as Record<string, unknown>).type === 'json',
-      ) as Record<string, unknown> | undefined
-      const value = jsonPart?.value
-      if (!value || typeof value !== 'object' || Array.isArray(value)) {
-        return false
-      }
-      const record = value as Record<string, unknown>
-      if (
-        record.kind !== 'file_mutation_result' ||
-        record.version !== 1 ||
-        (record.outcome !== 'applied' && record.outcome !== 'partial')
-      ) {
-        return false
-      }
-      const actions = Array.isArray(record.actions) ? record.actions : []
-      return actions.some((action) => {
-        if (!action || typeof action !== 'object') return false
-        const entry = action as Record<string, unknown>
-        return (
-          entry.action === 'delete' &&
-          entry.path === targetPath &&
-          entry.outcome === 'applied'
-        )
-      })
-    }
-    /**
-     * Structured failure evidence anywhere in a rollback result: a string or
-     * object `error` (including `error.message`), an `errorMessage`, a native
-     * error envelope, or a terminal-but-unsuccessful lifecycle state.
-     */
-    const hasFailureEvidence = (value: unknown): boolean => {
-      let failed = false
-      const visit = (item: unknown, depth = 0): void => {
-        if (failed || !item || depth > 8) return
-        if (Array.isArray(item)) {
-          for (const nested of item) visit(nested, depth + 1)
-          return
-        }
-        if (typeof item !== 'object') return
-        const record = item as Record<string, unknown>
-        const lifecycle =
-          record.lifecycle && typeof record.lifecycle === 'object'
-            ? (record.lifecycle as Record<string, unknown>)
-            : undefined
-        if (
-          (typeof record.error === 'string' &&
-            record.error.trim().length > 0) ||
-          (!!record.error && typeof record.error === 'object') ||
-          (typeof record.errorMessage === 'string' &&
-            record.errorMessage.trim().length > 0) ||
-          record.kind === 'native_tool_result_error' ||
-          lifecycle?.state === 'failed' ||
-          lifecycle?.state === 'cancelled'
-        ) {
-          failed = true
-          return
-        }
-        for (const nested of Object.values(record)) visit(nested, depth + 1)
-      }
-      visit(value)
-      return failed
-    }
-
-    if (rawPackages.length !== packages.length) {
-      yield emit(
-        'invalid',
-        'Package specifications must be non-empty positional arguments, cannot contain shell-control characters or begin with a dash, and cannot embed URL credentials.',
-      ) as ToolCall<'set_output'>
-      return
-    }
-    if (workspace.startsWith('-') || /[\0;&|`\r\n]/.test(workspace)) {
-      yield emit(
-        'invalid',
-        'The workspace selector is not a safe positional value.',
-      ) as ToolCall<'set_output'>
-      return
-    }
-    if (
-      (operation === 'add' || operation === 'remove') &&
-      packages.length === 0
-    ) {
-      yield emit(
-        'invalid',
-        `${operation} requires at least one explicit package specification.`,
-      ) as ToolCall<'set_output'>
-      return
-    }
-    if (
-      manager === 'dotnet' &&
-      (operation === 'add' || operation === 'remove') &&
-      packages.length > 1
-    ) {
-      yield emit(
-        'invalid',
-        'dotnet add/remove accepts one package per dependency transaction so a later command cannot leave a partial multi-package mutation.',
-      ) as ToolCall<'set_output'>
-      return
-    }
-
-    const supportedOperations: Record<string, string[]> = {
-      npm: ['add', 'remove', 'sync', 'restore', 'update'],
-      pnpm: ['add', 'remove', 'sync', 'restore', 'update'],
-      yarn: ['add', 'remove', 'sync', 'restore', 'update'],
-      bun: ['add', 'remove', 'sync', 'restore', 'update'],
-      uv: ['add', 'remove', 'sync', 'restore', 'update'],
-      poetry: ['add', 'remove', 'sync', 'restore', 'update'],
-      pip: ['add', 'remove'],
-      cargo: ['add', 'remove', 'sync', 'restore', 'update'],
-      go: ['add', 'sync', 'restore', 'update'],
-      dotnet: ['add', 'remove', 'restore'],
-      bundler: ['add', 'remove', 'sync', 'restore', 'update'],
-      composer: ['add', 'remove', 'sync', 'restore', 'update'],
-      swift: ['sync', 'restore', 'update'],
-      dart: ['add', 'remove', 'sync', 'restore', 'update'],
-      flutter: ['add', 'remove', 'sync', 'restore', 'update'],
-      mix: ['sync', 'restore', 'update'],
-      maven: ['sync', 'restore'],
-      gradle: ['sync', 'restore'],
-    }
-    if (!supportedOperations[manager]?.includes(operation)) {
-      yield emit(
-        'unsupported',
-        `Manager '${manager}' does not support the structured '${operation}' operation.`,
-        { supportedOperations: supportedOperations[manager] ?? [] },
-      ) as ToolCall<'set_output'>
-      return
-    }
-
-    const { toolResult: environmentResult } = yield {
-      toolName: 'inspect_environment',
-      input: {},
-      includeToolCall: false,
-    } as ToolCall<'inspect_environment'>
-    const environmentValue = environmentResult?.find(
-      (part) => part.type === 'json',
-    )?.value as Record<string, unknown> | undefined
-    const detectedPackageManager =
-      typeof environmentValue?.packageManager === 'string'
-        ? environmentValue.packageManager
-        : undefined
-    const manifests = Array.isArray(environmentValue?.manifests)
-      ? environmentValue.manifests.filter(
-          (value): value is string => typeof value === 'string',
-        )
-      : []
-    const normalizedCwd =
-      typeof params?.cwd === 'string'
-        ? params.cwd.trim().replace(/\\/g, '/').replace(/^\.\//, '') || '.'
-        : '.'
-    const workspaces = Array.isArray(environmentValue?.workspaces)
-      ? environmentValue.workspaces.filter(
-          (value): value is Record<string, unknown> =>
-            !!value && typeof value === 'object',
-        )
-      : []
-    const selectedWorkspace = workspaces.find(
-      (value) => value.root === normalizedCwd,
-    )
-    const manifestManager = manifests.includes('Cargo.toml')
-      ? 'cargo'
-      : manifests.includes('go.mod')
-        ? 'go'
-        : manifests.includes('pom.xml')
-          ? 'maven'
-          : manifests.some((value) =>
-                ['build.gradle', 'build.gradle.kts'].includes(value),
-              )
-            ? 'gradle'
-            : manifests.includes('Package.swift')
-              ? 'swift'
-              : undefined
-    const javascriptManagers = ['npm', 'pnpm', 'yarn', 'bun']
-    const workspaceManager =
-      typeof selectedWorkspace?.manager === 'string'
-        ? selectedWorkspace.manager
-        : undefined
-    const detectedManager =
-      workspaceManager ??
-      (javascriptManagers.includes(manager)
-        ? detectedPackageManager
-        : manifestManager)
-    if (detectedManager && detectedManager !== manager) {
-      yield emit(
-        'invalid',
-        `Selected manager '${manager}' conflicts with repository evidence for '${detectedManager}'.`,
-        { detectedManager, manifests },
-      ) as ToolCall<'set_output'>
-      return
-    }
-
-    const selectedManifest =
-      typeof selectedWorkspace?.manifest === 'string'
-        ? selectedWorkspace.manifest
-        : manifests.find((manifest) =>
-            normalizedCwd === '.'
-              ? !manifest.includes('/')
-              : manifest.startsWith(`${normalizedCwd}/`),
-          )
-    const selectedLockfiles = (
-      Array.isArray(environmentValue?.lockfiles)
-        ? environmentValue.lockfiles.filter(
-            (value): value is string => typeof value === 'string',
-          )
-        : []
-    ).filter((lockfile) =>
-      normalizedCwd === '.'
-        ? !lockfile.includes('/')
-        : lockfile.startsWith(`${normalizedCwd}/`),
-    )
-    const snapshotPaths = [
-      ...(selectedManifest ? [selectedManifest] : []),
-      ...selectedLockfiles,
-    ]
-    let dependencySnapshots: Array<{ path: string; content: string }> = []
-    if (snapshotPaths.length > 0) {
-      const { toolResult: dependencyRead } = yield {
-        toolName: 'read_files',
-        input: { paths: snapshotPaths },
-        includeToolCall: false,
-      } as ToolCall<'read_files'>
-      dependencySnapshots = extractFileSnapshots(dependencyRead)
-    }
-
-    const commands: string[] = []
-    if (manager === 'npm') {
-      const workspaceArg = workspace ? ` -w ${quote(workspace)}` : ''
-      commands.push(
-        operation === 'add'
-          ? `npm install${workspaceArg} ${packageArgs}`
-          : operation === 'remove'
-            ? `npm remove${workspaceArg} ${packageArgs}`
-            : operation === 'update'
-              ? `npm update${workspaceArg}${packageArgs ? ` ${packageArgs}` : ''}`
-              : `npm install${workspaceArg}`,
-      )
-    } else if (manager === 'pnpm') {
-      const filter = workspace ? ` --filter ${quote(workspace)}` : ''
-      const verb =
-        operation === 'add'
-          ? 'add'
-          : operation === 'remove'
-            ? 'remove'
-            : operation === 'update'
-              ? 'update'
-              : 'install'
-      commands.push(
-        `pnpm${filter} ${verb}${packageArgs ? ` ${packageArgs}` : ''}`,
-      )
-    } else if (manager === 'yarn') {
-      const isWorkspaceOperation = ['add', 'remove', 'update'].includes(
-        operation,
-      )
-      const prefix =
-        workspace && isWorkspaceOperation
-          ? `yarn workspace ${quote(workspace)}`
-          : 'yarn'
-      const verb =
-        operation === 'add'
-          ? 'add'
-          : operation === 'remove'
-            ? 'remove'
-            : operation === 'update'
-              ? 'upgrade'
-              : 'install'
-      commands.push(`${prefix} ${verb}${packageArgs ? ` ${packageArgs}` : ''}`)
-    } else if (manager === 'bun') {
-      const filter = workspace ? ` --filter ${quote(workspace)}` : ''
-      const verb =
-        operation === 'add'
-          ? 'add'
-          : operation === 'remove'
-            ? 'remove'
-            : operation === 'update'
-              ? 'update'
-              : 'install'
-      commands.push(
-        `bun${filter} ${verb}${packageArgs ? ` ${packageArgs}` : ''}`,
-      )
-    } else if (manager === 'uv') {
-      commands.push(
-        operation === 'add'
-          ? `uv add ${packageArgs}`
-          : operation === 'remove'
-            ? `uv remove ${packageArgs}`
-            : operation === 'update'
-              ? 'uv sync --upgrade'
-              : 'uv sync',
-      )
-    } else if (manager === 'poetry') {
-      commands.push(
-        operation === 'add'
-          ? `poetry add ${packageArgs}`
-          : operation === 'remove'
-            ? `poetry remove ${packageArgs}`
-            : operation === 'update'
-              ? `poetry update${packageArgs ? ` ${packageArgs}` : ''}`
-              : operation === 'sync'
-                ? 'poetry install --sync'
-                : 'poetry install',
-      )
-    } else if (manager === 'pip') {
-      commands.push(
-        `pip ${operation === 'add' ? 'install' : 'uninstall -y'} ${packageArgs}`,
-      )
-    } else if (manager === 'cargo') {
-      commands.push(
-        operation === 'add'
-          ? `cargo add ${packageArgs}`
-          : operation === 'remove'
-            ? `cargo rm ${packageArgs}`
-            : operation === 'update'
-              ? `cargo update${packageArgs ? ` ${packageArgs}` : ''}`
-              : 'cargo fetch',
-      )
-    } else if (manager === 'go') {
-      commands.push(
-        operation === 'add' || operation === 'update'
-          ? `go get ${packageArgs}`
-          : operation === 'sync'
-            ? 'go mod tidy'
-            : 'go mod download',
-      )
-    } else if (manager === 'dotnet') {
-      if (operation === 'restore') commands.push('dotnet restore')
-      else {
-        for (const packageName of packages) {
-          commands.push(`dotnet ${operation} package ${quote(packageName)}`)
-        }
-      }
-    } else if (manager === 'bundler') {
-      const verb =
-        operation === 'add'
-          ? 'add'
-          : operation === 'remove'
-            ? 'remove'
-            : operation === 'update'
-              ? 'update'
-              : 'install'
-      commands.push(`bundle ${verb}${packageArgs ? ` ${packageArgs}` : ''}`)
-    } else if (manager === 'composer') {
-      const verb =
-        operation === 'add'
-          ? 'require'
-          : operation === 'remove'
-            ? 'remove'
-            : operation === 'update'
-              ? 'update'
-              : 'install'
-      commands.push(`composer ${verb}${packageArgs ? ` ${packageArgs}` : ''}`)
-    } else if (manager === 'swift') {
-      commands.push(
-        `swift package ${operation === 'update' ? 'update' : 'resolve'}`,
-      )
-    } else if (manager === 'dart' || manager === 'flutter') {
-      const verb =
-        operation === 'add'
-          ? 'add'
-          : operation === 'remove'
-            ? 'remove'
-            : operation === 'update'
-              ? 'upgrade'
-              : 'get'
-      commands.push(
-        `${manager} pub ${verb}${packageArgs ? ` ${packageArgs}` : ''}`,
-      )
-    } else if (manager === 'mix') {
-      commands.push(
-        operation === 'update'
-          ? `mix deps.update${packageArgs ? ` ${packageArgs}` : ''}`
-          : 'mix deps.get',
-      )
-    } else if (manager === 'maven') {
-      commands.push('mvn dependency:resolve')
-    } else if (manager === 'gradle') {
-      commands.push('./gradlew dependencies')
-    }
-
-    const results: Record<string, unknown>[] = []
-    for (const command of commands) {
-      const { toolResult } = yield {
-        toolName: 'run_terminal_command',
-        input: {
-          command,
-          cwd: typeof params?.cwd === 'string' ? params.cwd : undefined,
-          timeout_seconds: timeoutSeconds,
-        },
-      } as ToolCall<'run_terminal_command'>
-      const resultValue = toolResult?.find((part) => part.type === 'json')
-        ?.value as Record<string, unknown> | undefined
-      const failed =
-        typeof resultValue?.errorMessage === 'string' ||
-        (typeof resultValue?.exitCode === 'number' &&
-          resultValue.exitCode !== 0)
-      results.push({ command, ...(resultValue ?? {}) })
-      if (failed) {
-        const rollbackResults: Record<string, unknown>[] = []
-        for (const snapshot of dependencySnapshots) {
-          const { toolResult: restoreResult } = yield {
-            toolName: 'write_file',
-            input: {
-              path: snapshot.path,
-              instructions:
-                'Restore the exact pre-operation dependency file snapshot after command failure.',
-              content: snapshot.content,
-            },
-            includeToolCall: false,
-          } as ToolCall<'write_file'>
-          rollbackResults.push({
-            action: 'restore',
-            path: snapshot.path,
-            result: restoreResult,
-          })
-        }
-        const { toolResult: postFailureEnvironment } = yield {
-          toolName: 'inspect_environment',
-          input: {},
-          includeToolCall: false,
-        } as ToolCall<'inspect_environment'>
-        const postFailureValue = postFailureEnvironment?.find(
-          (part) => part.type === 'json',
-        )?.value as Record<string, unknown> | undefined
-        const createdLockfiles = Array.isArray(postFailureValue?.lockfiles)
-          ? postFailureValue.lockfiles.filter(
-              (value): value is string =>
-                typeof value === 'string' &&
-                !selectedLockfiles.includes(value) &&
-                (normalizedCwd === '.'
-                  ? !value.includes('/')
-                  : value.startsWith(`${normalizedCwd}/`)),
-            )
-          : []
-        const deletableLockfiles: string[] = []
-        const unauthorizedLockfiles: string[] = []
-        if (createdLockfiles.length > 0) {
-          // edit_transaction enforces strict read-before-edit, so a lockfile the
-          // failed command created must be read in this run before it can be
-          // deleted. The read result is inspected instead of assumed: a lockfile
-          // that produced no complete whole-file snapshot (over the `too_large`
-          // gate, io_error) registers no authorization, so the delete would be
-          // refused and the receipt must not claim it.
-          const { toolResult: createdLockfileRead } = yield {
-            toolName: 'read_files',
-            input: { paths: createdLockfiles },
-            includeToolCall: false,
-          } as ToolCall<'read_files'>
-          const authorizedPaths =
-            extractWholeFileAuthorizedPaths(createdLockfileRead)
-          for (const createdLockfile of createdLockfiles) {
-            if (authorizedPaths.has(createdLockfile)) {
-              deletableLockfiles.push(createdLockfile)
-              continue
-            }
-            unauthorizedLockfiles.push(createdLockfile)
-            rollbackResults.push({
-              action: 'delete-created-lockfile',
-              path: createdLockfile,
-              result: {
-                errorMessage: `Rollback read registered no complete whole-file authorization for '${createdLockfile}', so edit_transaction would refuse the delete.`,
-              },
-            })
-          }
-        }
-        const deletedLockfiles: string[] = []
-        for (const createdLockfile of deletableLockfiles) {
-          const { toolResult: deleteResult } = yield {
-            toolName: 'edit_transaction',
-            input: {
-              edits: [{ path: createdLockfile, type: 'delete' }],
-            },
-            includeToolCall: false,
-          } as ToolCall<'edit_transaction'>
-          // Only a canonical `file_mutation_result` proving this exact path's
-          // delete applied may claim the deletion; every attempted delete stays
-          // in `rollbackResults` so the receipt keeps a complete audit trail.
-          if (deleteApplied(deleteResult, createdLockfile)) {
-            deletedLockfiles.push(createdLockfile)
-          }
-          rollbackResults.push({
-            action: 'delete-created-lockfile',
-            path: createdLockfile,
-            result: deleteResult,
-          })
-        }
-        const undeletedLockfiles = [
-          ...unauthorizedLockfiles,
-          ...deletableLockfiles.filter(
-            (path) => !deletedLockfiles.includes(path),
-          ),
-        ]
-        // A path that was never confirmed deleted can never report a complete
-        // rollback, even when no result carried explicit failure evidence.
-        const rollbackFailed =
-          undeletedLockfiles.length > 0 ||
-          rollbackResults.some((entry) => hasFailureEvidence(entry.result))
-        yield emit('failed', `Dependency command failed: ${command}`, {
-          detectedManager,
-          manifests,
-          workspace: normalizedCwd,
-          manifest: selectedManifest,
-          dependencySnapshots: dependencySnapshots.map((snapshot) => ({
-            path: snapshot.path,
-            size: snapshot.content.length,
-          })),
-          rollbackRequired: rollbackFailed,
-          rollbackReceipt: {
-            // Receipts are also read detached from the envelope, so they
-            // restate the version that defines their field semantics. See
-            // `docs/request-flow.md` for the v1 -> v2 consumer migration.
-            schemaVersion: 2,
-            status: rollbackFailed ? 'incomplete' : 'rolled_back',
-            restoredFiles: dependencySnapshots.map((snapshot) => snapshot.path),
-            // Only files whose delete actually applied; a refused or unauthorized
-            // delete stays in `undeletedCreatedFiles` so the receipt never
-            // asserts a deletion that did not occur.
-            deletedCreatedFiles: deletedLockfiles,
-            undeletedCreatedFiles: undeletedLockfiles,
-            results: rollbackResults,
-          },
-          commands: commands.map((value) =>
-            value.replace(/:\/\/[^/@\s]+:[^/@\s]+@/g, '://[redacted]@'),
-          ),
-          results,
-        }) as ToolCall<'set_output'>
-        return
-      }
-    }
-    // Post-operation verification: a package-manager command exiting 0 says
-    // the MANAGER succeeded, not that the task's end state holds — `bun
-    // install` exits 0 as a no-op while the lockfile may still disagree with
-    // the manifests (a bare "completed successfully" then ends the task on
-    // partial). Verify what the repository can prove: whether the dependency
-    // files actually changed, and — when this repository ships the offline
-    // dependency guards — that they still pass after the operation.
-    let postSnapshots: Array<{ path: string; content: string }> = []
-    if (snapshotPaths.length > 0) {
-      const { toolResult: postRead } = yield {
-        toolName: 'read_files',
-        input: { paths: snapshotPaths },
-        includeToolCall: false,
-      } as ToolCall<'read_files'>
-      postSnapshots = extractFileSnapshots(postRead)
-    }
-    const filesChanged = snapshotPaths.map((path) => ({
-      path,
-      changed:
-        (dependencySnapshots.find((snapshot) => snapshot.path === path)
-          ?.content ?? null) !==
-        (postSnapshots.find((snapshot) => snapshot.path === path)?.content ??
-          null),
-    }))
-    const guardChecks: Array<Record<string, unknown>> = []
-    for (const guard of [
-      { script: 'guard:dependency-provenance', file: 'scripts/dependency-provenance-guard.ts' },
-      { script: 'guard:types-declaration', file: 'scripts/types-declaration-guard.ts' },
-    ]) {
-      const { toolResult: guardScriptRead } = yield {
-        toolName: 'read_files',
-        input: { paths: [guard.file] },
-        includeToolCall: false,
-      } as ToolCall<'read_files'>
-      if (extractFileSnapshots(guardScriptRead).length === 0) continue
-      // A fixed, unchained command: the same determinism contract as the
-      // operation commands above, so verification never widens the shell
-      // surface this agent is allowed to construct.
-      const command = `bun --cwd=scripts run ${guard.script}`
-      const { toolResult: guardResult } = yield {
-        toolName: 'run_terminal_command',
-        input: {
-          command,
-          cwd: typeof params?.cwd === 'string' ? params.cwd : undefined,
-          timeout_seconds: timeoutSeconds,
-        },
-      } as ToolCall<'run_terminal_command'>
-      const guardValue = guardResult?.find((part) => part.type === 'json')
-        ?.value as Record<string, unknown> | undefined
-      guardChecks.push({
-        command,
-        exitCode: guardValue?.exitCode,
-        errorMessage: guardValue?.errorMessage,
-      })
-    }
-    const failedGuard = guardChecks.find(
-      (check) =>
-        typeof check.errorMessage === 'string' ||
-        (typeof check.exitCode === 'number' && check.exitCode !== 0),
-    )
-    if (failedGuard) {
-      yield emit(
-        'partial',
-        `Dependency operation completed but post-operation verification FAILED (${failedGuard.command} exited non-zero): the repository's dependency invariants do not hold after the operation. Do not treat the task as done — inspect the guard output and remediate.`,
-        {
-          detectedManager,
-          manifests,
-          workspace: normalizedCwd,
-          manifest: selectedManifest,
-          verification: { filesChanged, guards: guardChecks },
-          commands: commands.map((value) =>
-            value.replace(/:\/\/[^/@\s]+:[^/@\s]+@/g, '://[redacted]@'),
-          ),
-          results,
-        },
-      ) as ToolCall<'set_output'>
-      return
-    }
-    yield emit(
-      'success',
-      guardChecks.length > 0
-        ? 'Dependency operation completed successfully and passed the repository dependency guards.'
-        : filesChanged.every((file) => !file.changed)
-          ? 'Dependency operation completed; no dependency file changed (the operation was a no-op for the current state).'
-          : 'Dependency operation completed successfully.',
-      {
-        detectedManager,
-        manifests,
-        workspace: normalizedCwd,
-        manifest: selectedManifest,
-        verification: { filesChanged, guards: guardChecks },
-        dependencySnapshots: dependencySnapshots.map((snapshot) => ({
-          path: snapshot.path,
-          size: snapshot.content.length,
-        })),
-        rollbackRequired: false,
-        commands: commands.map((value) =>
-          value.replace(/:\/\/[^/@\s]+:[^/@\s]+@/g, '://[redacted]@'),
-        ),
-        results,
-      },
-    ) as ToolCall<'set_output'>
-  },
+  systemPrompt: 'You are a deterministic polyglot dependency manager. You construct bounded package-manager commands from structured inputs and never execute arbitrary shell.',
+  instructionsPrompt: 'Use repository environment evidence to confirm the manager. Never widen a workspace or package selector, chain commands, use global installation, or mutate dependencies merely because validation reported a missing package.',
+  handleSteps,
 }
 
 export default definition

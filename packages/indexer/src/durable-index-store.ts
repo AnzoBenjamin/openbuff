@@ -109,6 +109,7 @@ export interface IndexGenerationManifest {
   fileCount: number
   nextEdgeOrder: number
   indexedJournalCursor: number
+  lastFullReconciliationAt?: number
   workspaceRevision?: string | number
   graphConfigFingerprint?: string
   sourceConfigFingerprint?: string
@@ -636,6 +637,9 @@ async function publishIndexGeneration(
     nextEdgeOrder: gathered.nextEdgeOrder,
     indexedJournalCursor:
       index.indexedJournalCursor ?? current?.manifest.indexedJournalCursor ?? 0,
+    lastFullReconciliationAt:
+      index.lastFullReconciliationAt ??
+      current?.manifest.lastFullReconciliationAt,
     workspaceRevision: index.workspaceRevision,
     graphConfigFingerprint: index.graphConfigFingerprint,
     sourceConfigFingerprint: index.sourceConfigFingerprint,
@@ -1085,6 +1089,7 @@ function hydrateIndex(
     parserDegraded: manifest.parserDegraded,
     workspaceRevision: manifest.workspaceRevision,
     indexedJournalCursor: manifest.indexedJournalCursor,
+    lastFullReconciliationAt: manifest.lastFullReconciliationAt,
     freshness: manifest.freshness,
     unverifiedPaths: manifest.unverifiedPaths,
   }

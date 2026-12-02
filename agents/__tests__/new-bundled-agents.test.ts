@@ -1,6 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 
-import { shouldRunBrowserUseAgentTest } from '../browser-use/browser-use.test'
 import debuggerAgent from '../debugger/debugger'
 import docWriter from '../doc-writer/doc-writer'
 import { shouldRunLibrarianAgentTest } from '../librarian/librarian.test'
@@ -141,16 +140,18 @@ describe('new bundled agents (M2.6)', () => {
       expect(debuggerAgent.model).toBeUndefined()
     })
 
-    test('exposes read + terminal + git tools', () => {
+    test('exposes read and git tools but hides deterministic terminal execution', () => {
       const tools = debuggerAgent.toolNames ?? []
       expect(tools).toContain('read_files')
-      expect(tools).toContain('run_terminal_command')
+      expect(tools).not.toContain('run_terminal_command')
+      expect(debuggerAgent.programmaticToolNames).toContain('run_terminal_command')
+      expect(debuggerAgent.terminalPermissionProfile).toBe('validation-diagnosis')
       expect(tools).toContain('git_status')
     })
 
     test('instructions prompt mentions root cause + does not apply fix', () => {
       const p = debuggerAgent.instructionsPrompt ?? ''
-      expect(p).toContain('Root cause')
+      expect(p.toLowerCase()).toContain('root cause')
       expect(p.toLowerCase()).toContain('do not')
     })
   })
@@ -178,22 +179,6 @@ describe('new bundled agents (M2.6)', () => {
   })
 
   describe('opt-in E2E test scripts', () => {
-    test('browser-use script is skipped unless explicitly enabled', () => {
-      expect(shouldRunBrowserUseAgentTest({}, true)).toBe(false)
-      expect(
-        shouldRunBrowserUseAgentTest(
-          { OPENBUFF_RUN_BROWSER_USE_AGENT_TEST: '1' },
-          false,
-        ),
-      ).toBe(false)
-      expect(
-        shouldRunBrowserUseAgentTest(
-          { OPENBUFF_RUN_BROWSER_USE_AGENT_TEST: '1' },
-          true,
-        ),
-      ).toBe(true)
-    })
-
     test('librarian script is skipped unless explicitly enabled', () => {
       expect(shouldRunLibrarianAgentTest({}, true)).toBe(false)
       expect(

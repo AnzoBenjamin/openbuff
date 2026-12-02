@@ -5,6 +5,7 @@ import path from 'node:path'
 import {
   createHostReadPolicy,
   deriveProjectOnlyReadPolicy,
+  deriveWorkspaceOnlyReadPolicy,
   getHostReadProjectRoot,
   getHostReadRoots,
   isProjectOnlyReadPolicy,
@@ -70,6 +71,27 @@ describe('authenticated opt-in project-only read policy', () => {
       expect(await resolveProjectPathForFileSystemRead(project, path.join(external, 'notes.txt'), adapter, strict)).toBeNull()
       expect(resolveProjectPathForRead(project, 'source.ts', strict)?.scope).toBe('project')
     })
+  })
+
+  test('workspace-confined readers cannot inherit outside access and resolve only ordinary missing leaves', async () => {
+    const scoped = deriveWorkspaceOnlyReadPolicy(parent)
+    expect(isProjectOnlyReadPolicy(scoped)).toBe(false)
+    expect(deriveWorkspaceOnlyReadPolicy(scoped)).toBe(scoped)
+    const strict = deriveProjectOnlyReadPolicy(scoped)
+    expect(deriveWorkspaceOnlyReadPolicy(strict)).toBe(strict)
+    fs.symlinkSync(path.join(external, 'missing.txt'), path.join(project, 'dangling.txt'))
+    fs.symlinkSync(external, path.join(project, 'subdir'))
+    for (const candidate of [
+      '.env', 'dangling.txt', 'subdir/missing.txt', 'absent-dir/missing.txt', path.join(external, 'notes.txt'),
+    ]) {
+      expect(resolveProjectPathForRead(project, candidate, scoped)).toBeNull()
+      expect(await resolveProjectPathForFileSystemRead(project, candidate, adapter, scoped)).toBeNull()
+    }
+    const missingPath = path.join(project, 'new-doc.md')
+    expect(resolveProjectPathForRead(project, 'new-doc.md', scoped)?.realFullPath).toBe(missingPath)
+    expect((await resolveProjectPathForFileSystemRead(project, 'new-doc.md', adapter, scoped))?.realFullPath).toBe(missingPath)
+    expect(resolveProjectPathForRead(project, 'new-doc.md', strict)).toBeNull()
+    expect(await resolveProjectPathForFileSystemRead(project, 'new-doc.md', adapter, strict)).toBeNull()
   })
 
   test('forged, cloned and wrong-project tokens fail closed', async () => {

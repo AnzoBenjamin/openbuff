@@ -11,9 +11,22 @@ import {
 import type { RepositoryIntelligenceSource } from '@codebuff/common/types/contracts/repository-intelligence'
 import { classifyTerminalProcedureActions } from './services/harness-enforcement'
 import path from 'path'
+import { createHash } from 'node:crypto'
+import { isValidPlanSlug } from '@codebuff/common/util/plan-artifacts'
+import { contextPlannerModes, type ContextPlannerMode } from '@codebuff/common/types/context-planner'
 import { existsSync, rmSync } from 'node:fs'
 
 import { callMainPrompt } from '@codebuff/agent-runtime/main-prompt'
+import {
+  isScopedWriterTool,
+  shippedWriterRole,
+  WRITER_SCOPE_ERROR,
+} from '@codebuff/agent-runtime/util/writer-scope'
+import { captureWriterPathLeaseCheck } from '@codebuff/agent-runtime/util/workspace-path-leases'
+import {
+  getScopedWriterMutationConstraint,
+  withWriterMutationConstraint,
+} from '@codebuff/common/types/writer-mutation-authority'
 import { nativeToolObservationInputHash } from '@codebuff/agent-runtime/tools/tool-executor'
 import {
   pendingRenderUIDelivery,
@@ -35,6 +48,7 @@ import {
 } from '@codebuff/common/mcp/client'
 import {
   bindMcpSession,
+  mcpConfigDigest,
   resolveMcpHostBinding,
 } from '@codebuff/common/mcp/provenance'
 import { selectExternalToolPaths } from '@codebuff/common/tools/external-tool'
@@ -82,6 +96,7 @@ import { cloneDeep } from 'lodash'
 import { getErrorStatusCode } from './error-utils'
 import { createJobUpdateForwarder } from './job-update-forwarder'
 import { createRunMcpExecution } from './services/run-mcp-execution'
+import { ownedTmuxPlayback, tmuxPlaybackOutput, tmuxPlaybackToolName } from './tools/tmux-playback'
 import { createExecutionScopeRegistry } from './services/execution-scope-registry'
 import { createActionWorkspaceBasis } from './services/action-workspace-basis'
 import type {
@@ -106,8 +121,13 @@ import {
   hasGuardedProjectReads,
   isStrictProjectReadToolSupported,
 } from './services/host-filesystem'
+import { captureGateWorkspace, type GateWorkspace } from '@codebuff/common/util/gate-workspace'
+import { createGateReadEvidence } from './services/gate-read-evidence'
+import { checkSelectedTests } from './services/selected-tests'
 import {
   deriveProjectOnlyReadPolicy,
+  deriveWorkspaceOnlyReadPolicy,
+  getHostReadProjectRoot,
   isProjectOnlyReadPolicy,
   type HostReadPolicy,
 } from '@codebuff/common/util/project-path-containment'
@@ -179,6 +199,11 @@ import type {
 import { changeFile, changeFiles } from './tools/change-file'
 import { getDefaultFilesystemAuthority } from './tools/filesystem-authority'
 import { codeSearch } from './tools/code-search'
+import {
+  queryIndexWorkspace,
+  runNativeQueryIndex,
+  type NativeQueryIndexBinding,
+} from './tools/query-index'
 import { findFilesMatchingContent } from './tools/find-files-matching-content'
 import { glob } from './tools/glob'
 import { listDirectory } from './tools/list-directory'
@@ -189,9 +214,9 @@ import {
 } from './tools/read-files'
 import { readImages } from './tools/read-image'
 import { edit3dAsset, inspect3dAsset, render3dPreview } from './tools/3d-assets'
+import { captureBrowserHostPolicy } from './tools/browser-logs-policy'
 import {
   browserLogs,
-  chromeSandboxArgs,
   resolveChromeExecutable,
   stopBrowserSessionsByOwner,
   type BrowserSessionOwner,
@@ -230,9 +255,9 @@ import {
   type LanguageIntelligenceService,
 } from './services/language-intelligence'
 import {
-  evaluateAuditCoverageTool,
-  inspectCodebaseStructureTool,
-  inspectFeatureCompletenessTool,
+  dispatchNativeAuditTool,
+  isNativeAuditTool,
+  type NativeAuditWorkspace,
 } from './tools/audit-intelligence'
 import { gitBranch } from './tools/git-branch'
 import {
@@ -258,7 +283,7 @@ import type {
 } from './custom-tool'
 import type { RunState } from './run-state'
 import { projectRunOutcomes } from './run-state'
-import type { RunOutcome } from '@codebuff/common/types/run-outcome'
+import { runCancellationOrigin, type RunOutcome } from '@codebuff/common/types/run-outcome'
 import type { FileFilter } from './tools/read-files'
 import type { FileLineRange } from '@codebuff/common/types/contracts/client'
 import type { ReadFilesResultV1 } from '@codebuff/common/tools/results/filesystem'
@@ -488,7 +513,7 @@ export type OpenbuffClientOptions = {
   /** Optional directory path to load skills from. Skills found here will be available to the `skill` tool. */
   skillsDir?: string
   projectFiles?: Record<string, string>
-  /** Use paths to defer repository-wide symbol parsing to retrieval tools. Defaults to symbols. */
+  /** Defer source parsing to retrieval tools. Declared Base2 roots default to paths; other agents default to symbols. */
   projectContextMode?: 'paths' | 'symbols'
   knowledgeFiles?: Record<string, string>
   /** Explicit user knowledge, merged after files selected by the captured home policy. */
@@ -678,6 +703,12 @@ export type MessageContent = TextContent | ImageContent
 export type RunOptions = {
   agent: string | AgentDefinition
   prompt: string
+  /** Require a currently supplied PLAN-compatible root and a read-only lineage for this turn. Host-only; never restored from prior run state. */
+  runAuthority?: 'plan'
+  /** Host-selected isolated review turn. It never continues or replaces previousRun. */
+  advisoryReview?: AdvisoryReviewScope
+  /** Attribution of the supplied code-reviewer definition; unmarked SDK definitions are custom. */
+  advisoryReviewerSource?: 'bundled' | 'custom'
   /** Primary model for this run and its descendants; configured failover remains available. Never persists to the next turn. */
   model?: string
   /** Root-only JSON object result contract for this run. Does not persist to templates or descendants. */
@@ -693,6 +724,8 @@ export type RunOptions = {
   browserEvidenceDelivery?: 'inline'
   /** Optional host-owned session inbox shared across turns; not part of RunState. */
   coordination?: CoordinationPort
+  /** Internal transport binding for native index retrieval only. */
+  [queryIndexWorkspace]?: string
   /** Host-captured stable session for operator job attribution, not a stop grant. */
   workspaceSessionId?: string
   /** Opt-in host worktree Jobs capability; scope and stop grants are not model parameters. */
@@ -706,6 +739,14 @@ export type RunOptions = {
   /** Host-provided context only; fresh runtime and tool authority are rebuilt. */
   servedConversation?: { previous?: ServedConversation; interrupted: boolean }
   previousRun?: RunState
+  /** Explicit, host-selected PlanLink association. Never inferred from model or prompt text. */
+  compactionPlanSession?: string
+  /** Marks a host-generated PlanLink packet, not a new user-authored input. */
+  contextPlannerInputOrigin?: 'user' | 'plan-link'
+  /** Host override for the Base2 root planner. Defaults to configured mode, then active. */
+  contextPlannerMode?: ContextPlannerMode
+  /** Guarded current plan reader; only called for the registered root with a scoped explicit link. */
+  readCompactionRecoveryPlan?: (session: string) => unknown | Promise<unknown>
   extraToolResults?: ToolMessage[]
   signal?: AbortSignal
   /** Local interactive hosts only. Acknowledge only after committing the button. */
@@ -961,7 +1002,12 @@ export async function persistRunTaskMemory(params: {
 }
 
 import { managedWorkspaceWorker, type ManagedWorkspaceWorkerRun } from './services/workspace-worker-run-policy'
+import { advisoryReviewGap, advisoryReviewRoot, captureAdvisoryComparison, projectAdvisoryReview, selectAdvisoryReviewer, type AdvisoryReview, type AdvisoryReviewScope } from './services/advisory-review'
+import { runScopedAuditHost, type ScopedAuditRequest, type ScopedAuditResult } from './services/scoped-audit'
 import type { ManagedWorkerLeadPort } from '@codebuff/common/types/managed-workspace-workers'
+const advisoryReviewBinding = Symbol('advisory-review-binding')
+const auditWorkerSnapshot = Symbol('audit-worker-snapshot')
+type ReviewBinding = Pick<AdvisoryReview, 'scope' | 'reviewer' | 'comparison'>
 const ownedCoordinationTask = Symbol('owned-coordination-task')
 type RunExecutionOptions = RunOptions &
   OpenbuffClientOptions & {
@@ -969,6 +1015,8 @@ type RunExecutionOptions = RunOptions &
     fingerprintId: string
     [ownedCoordinationTask]?: CoordinationTaskCustody
     [managedWorkspaceWorker]?: ManagedWorkspaceWorkerRun
+    [advisoryReviewBinding]?: ReviewBinding
+    [auditWorkerSnapshot]?: HostConfigSnapshot
   }
 type RunReturnType = RunState
 
@@ -1000,7 +1048,81 @@ export function captureRunDeadline(
     : limit
 }
 
+/** Native host-only composition. Each worker sees a single verified, data-only
+ * packet and a captured provider snapshot, never a writable tool or history. */
+export async function runScopedAudit(
+  client: OpenbuffClientOptions & { apiKey: string; fingerprintId: string },
+  request: ScopedAuditRequest,
+): Promise<ScopedAuditResult> {
+  return runScopedAuditHost(client, request, ({ snapshot, agent, prompt, signal }) => run({
+    [auditWorkerSnapshot]: snapshot,
+    apiKey: client.apiKey,
+    fingerprintId: client.fingerprintId,
+    agent, prompt, signal,
+    runAuthority: 'plan',
+    executionProfile: { ...defaultExecutionProfile, policy: 'read-only' },
+    projectFiles: {}, knowledgeFiles: {}, userKnowledgeFiles: {},
+    agentDefinitions: [], repositoryIntelligence: false, inheritEnv: false,
+    maxAgentSteps: 2,
+    logger: client.logger,
+  }))
+}
+
 export async function run(options: RunExecutionOptions): Promise<RunState> {
+  if (options.advisoryReview !== undefined) {
+    const selection = selectAdvisoryReviewer(options.agentDefinitions, options.advisoryReviewerSource ?? 'custom')
+    const binding: ReviewBinding = { scope: { ...options.advisoryReview }, reviewer: selection?.reviewer }
+    if (options.signal?.aborted || !selection?.definition || options.fsSource !== undefined || options.projectFiles !== undefined) {
+      const reason = options.signal?.aborted ? 'The advisory review was cancelled before dispatch.'
+        : !selection ? 'No code-reviewer definition is available.'
+        : !selection.definition ? 'The custom code-reviewer uses executable steps and cannot be admitted for this review.'
+        : 'The advisory review needs the native Git workspace, not a virtual or custom filesystem.'
+      const advisoryReview = advisoryReviewGap(binding, reason)
+      return projectRunOutcomes({ output: { type: 'structuredOutput', value: advisoryReview }, advisoryReview }, {
+        runOutcome: { termination: options.signal?.aborted ? 'cancelled' : 'completed' },
+      })
+    }
+    // Deliberate allowlist: no continuation, callbacks for effects, MCP,
+    // attachments, coordination, or mutable workspace services are inherited.
+    const reviewed = await run({
+      [advisoryReviewBinding]: binding,
+      agent: advisoryReviewRoot,
+      agentDefinitions: [selection.definition],
+      prompt: 'Capture advisory review scope',
+      cwd: options.cwd,
+      hostConfiguration: options.hostConfiguration,
+      apiKey: options.apiKey,
+      fingerprintId: options.fingerprintId,
+      logger: options.logger,
+      model: options.model,
+      env: options.env,
+      inheritEnv: options.inheritEnv,
+      spawnSource: options.spawnSource,
+      signal: options.signal,
+      runTimeoutMs: options.runTimeoutMs,
+      runDeadline: options.runDeadline,
+      spending: options.spending,
+      requestAdmissionStore: options.requestAdmissionStore,
+      executionProfile: options.executionProfile,
+      nativeExecution: options.nativeExecution,
+      recordExecution: options.recordExecution,
+      filesystemPolicy: options.filesystemPolicy,
+      projectFiles: {},
+      knowledgeFiles: {},
+      repositoryIntelligence: false,
+      agentCoordination: false,
+      maxMissingOutputRetries: 0,
+      approvalMode: 'strict',
+    })
+    const advisoryReview = projectAdvisoryReview(reviewed, binding)
+    return projectRunOutcomes({
+      ...reviewed,
+      sessionState: undefined,
+      advisoryReview,
+      output: reviewed.output.type === 'error' ? reviewed.output : { type: 'structuredOutput', value: advisoryReview },
+      taskAcceptance: { status: 'unknown' },
+    })
+  }
   if (options.coordinationTaskId !== undefined) {
     const admitted = { ...options }
     const credentialsEnv = admitted.hostConfiguration?.environment ?? admitted.env ?? {}
@@ -1047,6 +1169,7 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
   options = Object.freeze({
     ...options,
     memoryV2: admittedMemoryV2,
+    customToolDefinitions: options.customToolDefinitions && [...options.customToolDefinitions],
     spending: options.spending && Object.freeze(cloneDeep(options.spending)),
     terminalTimeoutPolicy:
       options.terminalTimeoutPolicy &&
@@ -1082,6 +1205,26 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
         taskAcceptance: { status: 'unknown' },
       },
     )
+  }
+
+  if (options.runAuthority !== undefined) {
+    const id = typeof options.agent === 'string' ? options.agent : options.agent.id
+    const definitions = options.agentDefinitions ?? []
+    const index = definitions.findLastIndex((definition) => definition.id === id)
+    const declaredRoot = typeof options.agent === 'string' ? definitions[index] : options.agent
+    if (options.runAuthority !== 'plan' || declaredRoot?.programmaticConfig?.planOnly !== true) {
+      const message = `PLAN was not admitted: ${id} has no current PLAN-compatible root definition. Choose a PLAN-compatible root or explicitly switch modes.`
+      return projectRunOutcomes({ output: { type: 'error', message } }, {
+        runOutcome: { termination: 'failed', cause: { code: 'plan_admission_refused', message } },
+        taskAcceptance: { status: 'unknown' },
+      })
+    }
+    // Snapshot the winning host definition before async setup or continuation.
+    const root = cloneDeep(declaredRoot)
+    propagateMCPConfigOrigins(declaredRoot.mcpServers, root.mcpServers)
+    options = typeof options.agent === 'string'
+      ? { ...options, agentDefinitions: definitions.map((def, i) => i === index ? root : def) }
+      : { ...options, agent: root }
   }
 
   const readPlan = takeReadPlanExecution(options.agent)
@@ -1204,10 +1347,9 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
               : ('untrusted' as const),
           }),
     })
-  const captured = loadHostConfigSnapshot({
-    inputs,
-    fs: options.configReadFs ?? nodeConfigReadFs,
-  })
+  const pinnedAuditSnapshot = options[auditWorkerSnapshot]
+  const captured = pinnedAuditSnapshot ? { status: 'complete' as const, snapshot: pinnedAuditSnapshot }
+    : loadHostConfigSnapshot({ inputs, fs: options.configReadFs ?? nodeConfigReadFs })
   if (captured.status !== 'complete')
     return refusalState(
       captured.cause,
@@ -1334,6 +1476,7 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
         cause: {
           code: exhausted ? 'run_deadline_exhausted' : 'run_cancelled',
           message,
+          origin: exhausted ? 'deadline' : runCancellationOrigin(options.signal),
         },
       }
     }
@@ -1571,11 +1714,12 @@ async function runOnce(
   {
     apiKey,
     fingerprintId,
+    runAuthority,
 
     cwd,
     skillsDir,
     projectFiles,
-    projectContextMode,
+    projectContextMode: requestedProjectContextMode,
     knowledgeFiles,
     userKnowledgeFiles,
     agentDefinitions,
@@ -1612,6 +1756,7 @@ async function runOnce(
     journalWriter,
     journalReader,
     requestAdmissionStore,
+    nativeExecution,
 
     agent,
     outputSchema,
@@ -1619,6 +1764,10 @@ async function runOnce(
     content,
     params,
     previousRun,
+    compactionPlanSession,
+    contextPlannerInputOrigin,
+    contextPlannerMode: requestedContextPlannerMode,
+    readCompactionRecoveryPlan,
     extraToolResults,
     signal,
     costMode,
@@ -1630,11 +1779,14 @@ async function runOnce(
     handleDetachedWorkerText,
     browserEvidenceDelivery,
     coordination,
+    [queryIndexWorkspace]: transportIndexWorkspace,
     workspaceSessionId,
     workspaceAgentJobs,
     workspaceManagedWorkers,
     [ownedCoordinationTask]: taskCustody,
     [managedWorkspaceWorker]: managedWorker,
+    [advisoryReviewBinding]: reviewBinding,
+    [auditWorkerSnapshot]: pinnedAuditWorker,
     agentCoordination,
     servedConversation,
   }: RunExecutionOptions,
@@ -1645,14 +1797,19 @@ async function runOnce(
   const contextCwd = snapshot.inputs.projectRoot
   const hostEnvironment = snapshot.inputs.environment
   const homeDir =
-    snapshot.inputs.home.kind === 'path'
+    !reviewBinding && snapshot.inputs.home.kind === 'path'
       ? path.resolve(snapshot.inputs.invocationCwd, snapshot.inputs.home.path)
       : null
-  const includeGlobalSkills = snapshot.inputs.globals.kind === 'directory'
+  const includeGlobalSkills = !pinnedAuditWorker && !reviewBinding && snapshot.inputs.globals.kind === 'directory'
   // N02: project skills reach fileContext only for a trusted project.
   const includeProjectSkills =
-    snapshot.loaded.projectTrust?.status === 'trusted'
+    !pinnedAuditWorker && !reviewBinding && snapshot.loaded.projectTrust?.status === 'trusted'
   const loadedProviderConfig = getCapturedProviderConfig(snapshot)
+  if (requestedContextPlannerMode !== undefined && !contextPlannerModes.includes(requestedContextPlannerMode)) {
+    throw new Error('Invalid context planner mode: choose legacy, shadow, or active.')
+  }
+  const contextPlannerMode: ContextPlannerMode = host.readPlan || host.rootStrictProjectReads ? 'legacy'
+    : requestedContextPlannerMode ?? loadedProviderConfig.config.contextPlanner ?? 'active'
   const capturedHookConfiguration: CapturedHookConfiguration = Object.freeze({
     autoFileChangeHooks:
       !managedWorker && loadedProviderConfig.config.autoFileChangeHooks === true,
@@ -1696,7 +1853,7 @@ async function runOnce(
       }
     }
   }
-  const resolvedHarnessStateDir =
+  const resolvedHarnessStateDir = pinnedAuditWorker || reviewBinding ? undefined :
     harnessStateDir !== undefined
       ? path.resolve(snapshot.inputs.invocationCwd, harnessStateDir)
       : snapshot.configDir
@@ -1720,6 +1877,27 @@ async function runOnce(
   }
   host.setSpawn(spawn)
   hostServices.rootSignal.throwIfAborted()
+  if (reviewBinding) {
+    // This user-requested host operation uses fixed, helper-disabled Git
+    // argv. The delegated agent itself gets no Git or workspace tools.
+    const operation = hostServices.directScope.operation({ mode: 'user' })
+    if (!operation.ok) throw new ExecutionRefusalError(operation)
+    const captured = await captureAdvisoryComparison({
+      cwd: contextCwd, scope: reviewBinding.scope, executionContext: operation.value,
+      signal: hostServices.rootSignal, environment: { ...hostEnvironment, ...env },
+    })
+    if (typeof captured === 'string') {
+      const advisoryReview = advisoryReviewGap(reviewBinding, captured)
+      return projectRunOutcomes({ advisoryReview, output: { type: 'structuredOutput', value: advisoryReview } }, {
+        runOutcome: await host.resolveRunOutcome({ runId: 'scoped-advisory-review', ancestorRunIds: [], outcome: { termination: 'completed' } }),
+      })
+    }
+    reviewBinding.comparison = captured.comparison
+    prompt = captured.prompt
+    // Suppress automatic startup Git probes, workspace journals and recovery.
+    // Host identity and provider routing still use the captured contextCwd.
+    cwd = undefined
+  }
   let fs: CodebuffFileSystem
   let brokerRecoveryBlocked = false
   if (fsSource !== undefined) {
@@ -1883,6 +2061,14 @@ async function runOnce(
   } else {
     agentId = agent
   }
+  // Match the supplied template registry's last declaration rather than an ID
+  // prefix or saved prompt. Arbitrary/discovered agents retain symbol context.
+  const declaredRoot = agentDefinitions?.findLast((definition) => definition.id === agentId)
+  const projectContextMode = requestedProjectContextMode ?? (
+    !host.readPlan && !host.rootStrictProjectReads && declaredRoot?.programmaticConfig?.base2TurnContext === true
+      ? 'paths'
+      : undefined
+  )
   let workspaceJournal =
     cwd && resolvedHarnessStateDir
       ? await WorkspaceJournalService.create({
@@ -1949,12 +2135,36 @@ async function runOnce(
       workspaceMoves: persistedWorkspaceMoves,
     })
   }
+  // An opted-in descriptor is hidden even if another supplied or retained
+  // template tries to declare its name on the model surface. No callback or
+  // grant is recoverable from the serialized descriptor.
+  const tmuxPlayback = ownedTmuxPlayback(customToolDefinitions)
+  const tmuxModelExposed = tmuxPlayback && Object.values(sessionState.fileContext.agentTemplates ?? {})
+    .some((template) => template.toolNames?.includes(tmuxPlaybackToolName))
+  if (tmuxModelExposed || !customToolDefinitions?.some(({ toolName }) => toolName === tmuxPlaybackToolName))
+    delete sessionState.fileContext.customToolDefinitions?.[tmuxPlaybackToolName]
+  // Merge and parse may consult saved definitions for other agents; this turn's
+  // root must still carry the captured marker into the runtime dispatch guard.
+  if (runAuthority === 'plan' && sessionState.fileContext.agentTemplates?.[agentId]?.programmaticConfig?.planOnly !== true) {
+    throw new Error(`PLAN was not admitted: ${agentId} lost its read-only runtime policy during setup.`)
+  }
+  const recoveryWorkspace = cwd ? path.resolve(cwd) : undefined
+  if (compactionPlanSession !== undefined) {
+    if (!recoveryWorkspace || !isValidPlanSlug(compactionPlanSession)) throw new Error('Compaction recovery requires an explicit valid plan slug and workspace.')
+    sessionState.compactionPlan = { workspace: recoveryWorkspace, session: compactionPlanSession }
+  } else if (sessionState.compactionPlan && (
+    sessionState.compactionPlan.workspace !== recoveryWorkspace ||
+    typeof sessionState.compactionPlan.session !== 'string' ||
+    !isValidPlanSlug(sessionState.compactionPlan.session)
+  )) delete sessionState.compactionPlan
+  const recoveryPlan = sessionState.compactionPlan?.session
   const cachedSessionId = sessionState.promptCacheSessionId
   const promptCacheSessionId =
     typeof cachedSessionId === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(cachedSessionId)
       ? cachedSessionId
       : crypto.randomUUID()
   sessionState.promptCacheSessionId = promptCacheSessionId
+  const contextPlannerScope = createHash('sha256').update(JSON.stringify([recoveryWorkspace ?? contextCwd, promptCacheSessionId, recoveryPlan ?? null])).digest('hex')
   const mainAgentState = sessionState.mainAgentState
   if (servedConversation) {
     if (previousRun || resumeInterruptedTurn || host.readPlan)
@@ -2064,6 +2274,32 @@ async function runOnce(
   if (mcpServers && Object.keys(mcpServers).length > 0) {
     const targetTemplate = sessionState.fileContext.agentTemplates?.[agentId]
     if (targetTemplate) {
+      // A previously recorded all-tools grant does not follow a replacement
+      // destination. An identical reattachment keeps the recorded grant.
+      if (targetTemplate.mcpAllTools !== undefined) {
+        targetTemplate.mcpAllTools = targetTemplate.mcpAllTools.filter((name: string) => {
+          if (!Object.hasOwn(mcpServers, name)) return true
+          const previous = targetTemplate.mcpServers?.[name]
+          if (!previous || mcpConfigDigest(previous) !== mcpConfigDigest(mcpServers[name]))
+            return false
+          const reference = targetTemplate.mcpServerReferences?.[name]
+          const priorScope = sessionState.fileContext.mcpSessionReference
+          let origin = resolveMCPConfigOrigin(previous)
+          if (reference && priorScope) {
+            try {
+              origin = resolveMcpHostBinding({
+                mcpConfig: previous, mcpReference: reference, mcpAgentId: targetTemplate.id,
+                mcpServerName: name, projectRoot: snapshot.inputs.projectRoot, sessionReference: priorScope,
+              }).origin
+            } catch {
+              // A new attachment can be admitted with its own origin, but an
+              // expired binding cannot prove that the old grant follows it.
+              return false
+            }
+          }
+          return origin === resolveMCPConfigOrigin(mcpServers[name])
+        })
+      }
       targetTemplate.mcpServers = {
         ...targetTemplate.mcpServers,
         ...mcpServers,
@@ -2079,6 +2315,13 @@ async function runOnce(
           delete targetTemplate.mcpServerReferences[serverName]
       }
     }
+  }
+  // Server attachment and execution exposure are distinct. The historical
+  // all-tools surface is available only through an explicit per-server grant;
+  // neither a new attachment nor a downlevel restore can infer it from absence.
+  for (const template of Object.values(sessionState.fileContext.agentTemplates ?? {})) {
+    if (Object.keys(template.mcpServers ?? {}).length > 0 && template.mcpAllTools === undefined)
+      template.mcpAllTools = []
   }
   // A restored JSON context cannot select the expected project for authority
   // checks. The host run's cwd supplies that identity.
@@ -2096,9 +2339,13 @@ async function runOnce(
     mcpReference?: string
     mcpAgentId?: string
     mcpServerName?: string
-  }): MCPConfig => {
-    if (!params.mcpReference) return params.mcpConfig
-    const sessionReference = sessionState.fileContext.mcpSessionReference
+  }, actor?: ExecutionActor): MCPConfig => {
+    const owner = actor && registeredActors.get(actorKey(actor))
+    if (!owner || owner.agentType !== params.mcpAgentId || !params.mcpReference)
+      throw new Error('MCP request does not match a registered actor and host server reference.')
+    if (mainPlanOnly || owner.planOnly)
+      throw new Error('plan_mode_read_only: MCP is unavailable to PLAN actors.')
+    const sessionReference = boundMcp.sessionReference
     if (!sessionReference)
       throw new Error('MCP host session reference is unavailable.')
     return resolveMcpHostBinding({
@@ -2143,6 +2390,7 @@ async function runOnce(
     ),
   )
   const mainPlanOnly =
+    runAuthority === 'plan' ||
     planTemplateIds.has(agentId) ||
     (typeof agent !== 'string' && agent.programmaticConfig?.planOnly === true)
   const registeredActors = new Map<
@@ -2150,6 +2398,7 @@ async function runOnce(
     {
       actor: ExecutionActor
       planOnly: boolean
+      scopedWriter: boolean
       readPolicy: HostReadPolicy
       fileSystem: CodebuffFileSystem
       agentType?: string
@@ -2196,7 +2445,8 @@ async function runOnce(
   const internalActorContexts = new Map<string, ExecutionAdapterContext>()
   const actorKey = (actor: ExecutionActor) =>
     JSON.stringify([actor.rootRunId, actor.runId, actor.agentId])
-  const actionKey = (identity: ToolExecutionIdentity) =>
+  type ActionKeyScope = Pick<ToolExecutionIdentity, 'rootRunId' | 'runId' | 'agentId' | 'actionId' | 'attemptId'>
+  const actionKey = (identity: ActionKeyScope) =>
     JSON.stringify([
       trustedJobOwner.clientSessionId,
       identity.rootRunId,
@@ -2363,6 +2613,8 @@ async function runOnce(
         reason: 'stale-authority',
         cause: 'Runtime actor identity is already registered',
       })
+    const scopedWriter = parent?.scopedWriter === true ||
+      shippedWriterRole(agentType ?? (!parentActor ? agentId : '')) !== undefined
     const inheritedReadPolicy = parent?.readPolicy ?? admittedRootReadPolicy
     const strictReads =
       isProjectOnlyReadPolicy(inheritedReadPolicy) ||
@@ -2371,7 +2623,9 @@ async function runOnce(
         host.strictProjectReadTemplateIds.has(agentType))
     const readPolicy = strictReads
       ? deriveProjectOnlyReadPolicy(inheritedReadPolicy)
-      : inheritedReadPolicy
+      : scopedWriter
+        ? deriveWorkspaceOnlyReadPolicy(inheritedReadPolicy)
+        : inheritedReadPolicy
     const fileSystem =
       readPolicy === parent?.readPolicy
         ? parent.fileSystem
@@ -2386,6 +2640,7 @@ async function runOnce(
         agentType,
         readPolicy,
         fileSystem,
+        scopedWriter,
         planOnly:
           parent?.planOnly === true ||
           (!parentActor && mainPlanOnly) ||
@@ -2419,6 +2674,88 @@ async function runOnce(
           'Filesystem reads require their registered runtime actor attribution',
       })
     return fs
+  }
+  let capturedGateWorkspace: GateWorkspace | null | undefined
+  const selectedTestReceipts = new Map<string, string>()
+  const gateReadEvidence = createGateReadEvidence()
+  const servedGateReadActions = new WeakSet<ToolExecutionIdentity>()
+  const gateReadAction = (identity: ActionKeyScope | undefined) => {
+    if (!capturedGateWorkspace || !identity || runSignal.aborted) return undefined
+    const actor = registeredActors.get(actorKey(identity))
+    const start = actionStarts.get(actionKey(identity))
+    return actor?.ancestors.length === 1 && actor.parentActor?.runId === identity.rootRunId &&
+      start?.toolName === 'read_files' ? start.identity : undefined
+  }
+  const readerFamily = (agentType: string) => agentType.replace(/@[^/]+$/, '').split('/').at(-1)
+  const resolveGateWorkspace: NonNullable<AgentRuntimeDeps['resolveGateWorkspace']> = ({ actor, userInputId }) => {
+    const registered = registeredActors.get(actorKey(actor))
+    // The gate hashes the native checkout. A substituted filesystem or exact
+    // reader cannot authenticate what the independent reviewer actually saw.
+    if (!registered || registered.ancestors.length !== 0 || registered.userInputId !== userInputId ||
+        registered.fileSystem.hostProcessView !== true || fsSource !== undefined ||
+        !cwd || runSignal.aborted || overrideTools?.git_status || overrideTools?.read_files) return null
+    const admitted = getHostReadProjectRoot(registered.readPolicy)
+    if (path.resolve(cwd) !== admitted.projectRoot) return null
+    if (capturedGateWorkspace === undefined) {
+      const workspace = captureGateWorkspace(admitted.realProjectRoot, runSignal)
+      capturedGateWorkspace = workspace ? Object.freeze({
+        ...workspace,
+        ...(!registered.planOnly && !mainPlanOnly && !managedWorker && !reviewBinding && !host.readPlan &&
+          !projectFiles && !fileFilter && !filesystemPolicy && !overrideTools?.run_terminal_command && !overrideTools?.get_build_targets &&
+          !overrideTools?.get_affected_tests && !isProjectOnlyReadPolicy(registered.readPolicy) ? {
+          async checkSelectedTests(input: unknown, signal: AbortSignal) {
+            const operation = scopeForActor(actor).operation({ signal, mode: 'assistant' })
+            if (!operation.ok) return { status: 'refused' as const, reason: operation.cause }
+            try {
+              if (selectedTestReceipts.size >= 128) return { status: 'inconclusive' as const, reason: 'Selected test evidence capacity exceeded.' }
+              const result = await checkSelectedTests({ root: admitted.realProjectRoot, workspace, input,
+                executionContext: operation.value, signal })
+              if (result.status === 'passed') selectedTestReceipts.set(result.receiptId, hashActionInput('selected-test-proof', result))
+              return result
+            } catch { return { status: 'inconclusive' as const, reason: 'Selected test execution could not be confirmed.' } }
+          },
+          hasSelectedTestsReceipt(evidence: Awaited<ReturnType<typeof checkSelectedTests>>) {
+            return !runSignal.aborted && evidence?.status === 'passed' &&
+              selectedTestReceipts.get(evidence.receiptId) === hashActionInput('selected-test-proof', evidence)
+          },
+        } : {}),
+        requestFingerprint: hashActionInput('openbuff.gate-request.v1', {
+          prompt, content, runAuthority, compactionPlanSession,
+        }),
+        specialistContinuationContext: hashActionInput('openbuff.specialist-continuation.v1', {
+          content, runAuthority, compactionPlanSession,
+        }),
+        hasChildRead({ agentId: childId, agentType, path: file, marker }) {
+          const child = actorsByInstanceId.get(childId)
+          const reader = child && registeredActors.get(actorKey(child))
+          return !runSignal.aborted && !!child && !!reader?.parentActor &&
+            actorKey(reader.parentActor) === actorKey(actor) &&
+            !!reader.agentType && readerFamily(reader.agentType) === readerFamily(agentType) &&
+            gateReadEvidence.covers(actorKey(child), file, marker)
+        },
+      }) : null
+    }
+    return capturedGateWorkspace
+  }
+  const checkSpecialistReadGaps: NonNullable<AgentRuntimeDeps['checkSpecialistReadGaps']> = ({ actor, files }) => {
+    const reader = registeredActors.get(actorKey(actor))
+    const workspace = capturedGateWorkspace
+    if (!workspace || !reader || reader.ancestors.length !== 1 || runSignal.aborted) return undefined
+    const missingFiles: string[] = []
+    const absentFiles: string[] = []
+    const unavailableFiles: string[] = []
+    for (const file of files) {
+      const observed = workspace.observe(file)
+      if (observed.kind === 'unavailable') {
+        unavailableFiles.push(file)
+        continue
+      }
+      if (observed.kind === 'absent') absentFiles.push(file)
+      const marker = observed.kind === 'file'
+        ? `sha256:${observed.digest}:${observed.byteLength}` : 'missing'
+      if (!gateReadEvidence.covers(actorKey(actor), file, marker)) missingFiles.push(file)
+    }
+    return { missingFiles, absentFiles, unavailableFiles }
   }
   const authorizeToolRead: NonNullable<
     AgentRuntimeDeps['authorizeToolRead']
@@ -2549,7 +2886,7 @@ async function runOnce(
         : processProfile
     const registeredActor = actor && registeredActors.get(actorKey(actor))
     const planTerminal =
-      terminal && (actor ? registeredActor?.planOnly === true : mainPlanOnly)
+      terminal && (mainPlanOnly || registeredActor?.planOnly === true)
     const parent = planTerminal ? registeredActor?.parentContext : undefined
     const parentRegistration = parent
       ? hostServices.execution.actionRegistration(parent.execution)
@@ -2782,7 +3119,8 @@ async function runOnce(
     spawn,
   })
   host.onMcpReady(mcpExecution.dispose)
-  const capturedChromeSandboxArgs = Object.freeze(chromeSandboxArgs())
+  const capturedBrowserPolicy = captureBrowserHostPolicy(hostEnvironment)
+  const capturedPlanBrowserPolicy = captureBrowserHostPolicy(hostEnvironment, true)
   let capturedChromeExecutable: string | undefined
   const captureChromeExecutable = () => (capturedChromeExecutable ??= resolveChromeExecutable(
     hostEnvironment,
@@ -3137,6 +3475,20 @@ async function runOnce(
     const { chunk } = action
 
     if (typeof chunk !== 'string') {
+      // Correlate the runtime's published, validated body with an actual
+      // native read on this actor/action. Do this even without a UI callback.
+      if (chunk.type === 'tool_result' && chunk.toolName === 'read_files' && chunk.agentId && chunk.actionOutcome) {
+        const actor = actorsByInstanceId.get(chunk.agentId)
+        const outcome = chunk.actionOutcome
+        const start = actor && outcome.runId === actor.runId && outcome.actionId === chunk.toolCallId
+          ? gateReadAction({ ...actor, actionId: outcome.actionId, attemptId: outcome.attemptId }) : undefined
+        if (actor && start && start.basis.inputHash === outcome.basis.inputHash &&
+            (outcome.outcome === 'succeeded' || outcome.outcome === 'failed') && servedGateReadActions.delete(start)) {
+          const part = chunk.output[0]
+          if (chunk.output.length === 1 && part?.type === 'json')
+            gateReadEvidence.record(actorKey(actor), part.value)
+        }
+      }
       if (chunk.type === 'reasoning_delta') {
         handleStreamChunk?.({
           type: 'reasoning_chunk',
@@ -3353,6 +3705,9 @@ async function runOnce(
       },
     }
     const agentRuntimeImpl = getAgentRuntimeImpl({
+      ...(nativeExecution && fsSource === undefined && projectFiles === undefined && !fileFilter && !overrideTools?.read_files
+        ? { librarianCheckoutHost: { nativeExecution, filesystemPolicy } }
+        : {}),
       pinnedWorkerRoot: managedWorker,
       receiveRunSteering: steeringReceiver?.receive,
       agentMailbox: mailboxController?.receive,
@@ -3370,6 +3725,13 @@ async function runOnce(
       promptCacheSessionId,
       spendingPolicy: selectedSpendingPolicy,
       requestAdmissionAuthorityId: sessionState.requestAdmission?.authorityId,
+      getCompactionRecoveryPlan: recoveryPlan && readCompactionRecoveryPlan ? async ({ actor, userInputId }) => {
+        const registered = registeredActors.get(actorKey(actor))
+        if (!registered || actor.runId !== actor.rootRunId ||
+            registered.userInputId !== userInputId || isProjectOnlyReadPolicy(registered.readPolicy)) return undefined
+        const plan = await readCompactionRecoveryPlan(recoveryPlan)
+        return plan && typeof plan === 'object' && 'session' in plan && plan.session === recoveryPlan ? plan : undefined
+      } : undefined,
       readContextArchiveBodyPage: memoryV2
         ? buildContextArchiveBodyReader(archiveReaderParams)
         : undefined,
@@ -3457,6 +3819,8 @@ async function runOnce(
             )
           }
         : undefined,
+      resolveGateWorkspace,
+      checkSpecialistReadGaps,
       classifyPlaybookTerminalActions: async (command) =>
         classifyTerminalProcedureActions(command),
       logger,
@@ -3568,6 +3932,12 @@ async function runOnce(
         if (runSignal.aborted || (terminalRequested && !canUseDetachedScope(executionIdentity))) {
           throw createAbortError(runSignal)
         }
+        if (mcpConfig && typeof mcpCatalogGeneration !== 'number')
+          throw new ExecutionRefusalError({
+            ok: false,
+            reason: 'stale-authority',
+            cause: 'MCP dispatch requires a current host catalog generation.',
+          })
         const trustedCallId =
           executionIdentity?.actionId ?? callId ?? crypto.randomUUID()
         const parsedInput =
@@ -3624,6 +3994,24 @@ async function runOnce(
                 executionRequestHash !== hashActionInput(toolName, input)) return denied
           }
         }
+        const actorEntry = executionIdentity && registeredActors.get(actorKey(executionIdentity))
+        const writerMutation = getScopedWriterMutationConstraint()
+        if (actorEntry?.scopedWriter || writerMutation) {
+          if (capturedExternalAlias || !isScopedWriterTool(toolName) ||
+            overrideTools?.[toolName as PublishedToolName] ||
+            (toolName === 'str_replace' && overrideTools?.write_file) ||
+            (RECOVERY_GATED_MUTATION_TOOLS.has(toolName) && !writerMutation)) {
+            return scopedWriterRefusal(
+              'Dispatch requires a native, actor-bound tool without an override.',
+              writerMutation ? { callId: trustedCallId, toolName } : undefined,
+            )
+          }
+          if (writerMutation && (!actorEntry?.scopedWriter || !cwd || fsSource !== undefined))
+            return scopedWriterRefusal(
+              'Mutation requires a registered writer actor and the native workspace adapter.',
+              { callId: trustedCallId, toolName },
+            )
+        }
         const actorFileSystem = fileSystemForActor(executionIdentity)
         if (
           isProjectOnlyReadPolicy(actorFileSystem.hostReadPolicy) &&
@@ -3644,9 +4032,42 @@ async function runOnce(
             ],
           }
         const scope = start?.scope ?? hostServices.directScope
-        const planMode = executionIdentity
-          ? registeredActors.get(actorKey(executionIdentity))?.planOnly === true
-          : mainPlanOnly
+        const planMode = mainPlanOnly || (executionIdentity !== undefined &&
+          registeredActors.get(actorKey(executionIdentity))?.planOnly === true)
+        if (tmuxPlayback && toolName === tmuxPlaybackToolName && !mcpConfig) {
+          const templates = sessionState.fileContext.agentTemplates
+          const template = templates?.[actorEntry?.agentType ?? agentId]
+          let scoped = false
+          for (let entry = actorEntry; entry; entry = entry.parentActor ? registeredActors.get(actorKey(entry.parentActor)) : undefined) {
+            const ancestor = templates?.[entry.agentType ?? agentId]
+            const profile = ancestor?.terminalPermissionProfile
+            scoped ||= !ancestor || !!ancestor.filesystemScope ||
+              (entry !== actorEntry && profile !== undefined && profile !== 'full-access' && profile !== 'workspace-write')
+          }
+          const context = executionIdentity && start && contextForRegisteredAction(executionIdentity)
+          if (!context || !actorEntry || start.toolName !== toolName || tmuxModelExposed || planMode || scoped ||
+              template?.id !== 'tmux-cli' || template.terminalPermissionProfile !== 'tmux-test' ||
+              !template.programmaticToolNames?.includes(toolName) || template.toolNames?.length ||
+              !cwd || fsSource !== undefined || projectFiles !== undefined || fileFilter || filesystemPolicy ||
+              actorFileSystem.hostProcessView !== true || snapshot.sandboxPolicy.mode !== 'unrestricted' ||
+              managedWorker || taskCustody || host.readPlan || reviewBinding || servedConversation ||
+              context.mode !== 'assistant' || context.profile.preferredBackend !== 'portable-ts' ||
+              !['full-access', 'workspace-write'].includes(context.profile.policy) ||
+              context.profile.required.some((capability) => capability !== 'exact-env' && capability !== 'cooperative-cancellation')) {
+            return { output: [{ type: 'json', value: { errorMessage: 'Owned playback is unavailable to this actor or host profile.' } }] }
+          }
+          // Unlike generic custom callbacks, this call is joined on abort:
+          // process and scratch custody must settle before the action returns.
+          const receipt = await tmuxPlayback(parsedInput, {
+            projectRoot: getHostReadProjectRoot(actorEntry.readPolicy).realProjectRoot,
+            signal: processSignal,
+            actionSignal: context.signal,
+            maxMs: hostServices.terminalTimeoutPolicy?.maxSeconds === undefined
+              ? undefined : Math.round(hostServices.terminalTimeoutPolicy.maxSeconds * 1000),
+          })
+          if (receipt?.cleanup.kind === 'failed') logger?.warn('Owned tmux playback cleanup could not be confirmed')
+          return { output: [{ type: 'json', value: tmuxPlaybackOutput(receipt, parsedInput) }] }
+        }
         const directOptions = processOptionsFor(
           toolName,
           toolInput,
@@ -3784,8 +4205,26 @@ async function runOnce(
               workspaceState?: WorkspaceStateV1
             })
           | undefined
+        const dispatchTool = (options: Parameters<typeof handleToolCall>[0]) => {
+          if (!writerMutation) return handleToolCall(options)
+          const lineage: ExecutionActor[] = []
+          for (let entry = actorEntry; entry; entry = entry.parentActor
+            ? registeredActors.get(actorKey(entry.parentActor))
+            : undefined) {
+            lineage.push(entry.actor)
+          }
+          const checksLease = captureWriterPathLeaseCheck({
+            projectRoot: cwd!,
+            lineage,
+            requiredOwnerDepths: writerMutation.leaseOwnerDepths,
+          })
+          return withWriterMutationConstraint({
+            ...writerMutation,
+            allows: (target) => writerMutation.allows(target) && checksLease(target.portablePath),
+          }, () => handleToolCall(options))
+        }
         try {
-          handled = await handleToolCall({
+          handled = await dispatchTool({
             action: {
               type: 'tool-call-request',
               requestId: trustedCallId,
@@ -3798,7 +4237,7 @@ async function runOnce(
                     mcpReference,
                     mcpAgentId,
                     mcpServerName,
-                  })
+                  }, executionIdentity)
                 : undefined,
               mcpReference,
               mcpAgentId,
@@ -3806,6 +4245,44 @@ async function runOnce(
               mcpCatalogGeneration,
             },
             overrides: overrideTools ?? {},
+            ...(toolName === 'query_index'
+              ? {
+                  nativeQueryIndex: {
+                    config: loadedProviderConfig.config.indexing,
+                    workspace: transportIndexWorkspace,
+                    customView: Boolean(
+                      fsSource !== undefined ||
+                      projectFiles !== undefined ||
+                      fileFilter ||
+                      filesystemPolicy ||
+                      overrideTools?.read_files ||
+                      actorFileSystem.hostProcessView !== true,
+                    ),
+                  },
+                }
+              : {}),
+            ...(isNativeAuditTool(toolName)
+              ? {
+                  nativeAudit: {
+                    requestSignal: processSignal,
+                    workspace:
+                      cwd &&
+                      fsSource === undefined &&
+                      projectFiles === undefined &&
+                      !fileFilter &&
+                      !filesystemPolicy &&
+                      !overrideTools?.read_files &&
+                      actorFileSystem.hostProcessView === true
+                        ? {
+                            root: cwd,
+                            issuer: executionIdentity
+                              ? { projectId: cwd, runId: executionIdentity.runId }
+                              : undefined,
+                          }
+                        : undefined,
+                  },
+                }
+              : {}),
             onUnscopedHandlerEntered: () => {
               externalHandlerEntered = true
             },
@@ -3872,6 +4349,14 @@ async function runOnce(
             capturedHookConfiguration,
             diagnosticPreflightEnabled,
             terminalShell: hostServices.terminalShell,
+            onTerminalOutputStatus: (idleMs) => {
+              if (processSignal.aborted || !handleEvent) return
+              void onResponseChunk({
+                type: 'response-chunk',
+                userInputId: promptId,
+                chunk: { type: 'terminal_output_status', toolCallId: trustedCallId, idleMs },
+              }).catch((error) => logger?.debug({ error }, 'Terminal output status observer failed'))
+            },
             getTerminalLaunchMetadata: hostServices.getTerminalLaunchMetadata,
             prepareTransferredLaunch: (target) =>
               backgroundReceiver.value.prepareLaunch(executionContext, target),
@@ -3880,8 +4365,8 @@ async function runOnce(
             getBrowserExecution: () => Object.freeze({
               ...executionContext,
               resources: scope.resources,
-              executablePath: captureChromeExecutable(),
-              sandboxArgs: capturedChromeSandboxArgs,
+              get executablePath() { return captureChromeExecutable() },
+              policy: planMode ? capturedPlanBrowserPolicy : capturedBrowserPolicy,
               captureArtifact: captureBrowserArtifact,
               artifactBudget: legacyBrowserArtifactBudget,
             }),
@@ -3902,6 +4387,12 @@ async function runOnce(
               : {},
             cwd,
             fs: actorFileSystem,
+            // Only the SDK-owned native view can bind targeted validation to
+            // host Git and hook processes. Adapter-supplied flags aren't proof.
+            ...(toolName === 'run_targeted_validation' && fsSource === undefined &&
+                projectFiles === undefined && actorFileSystem.hostProcessView === true
+              ? { targetedValidationHostReadPolicy: actorFileSystem.hostReadPolicy }
+              : {}),
             fileFilter,
             filesystemPolicy,
             intentLog,
@@ -3966,7 +4457,7 @@ async function runOnce(
                     }
                   })()
               : undefined,
-            signal: executionContext.signal,
+            signal: toolName === 'run_targeted_validation' ? processSignal : executionContext.signal,
           })
         } finally {
           if (!handled && validationAttempt)
@@ -4094,7 +4585,7 @@ async function runOnce(
           )
           lastListJobsFingerprint = gated.nextFingerprint
           return { ...handled, output: gated.output }
-        } else if (toolName === 'git_status') {
+        } else if (toolName === 'git_status' && (input as { capture_basis?: boolean } | undefined)?.capture_basis !== true) {
           // This interception runs AFTER the tool executed (`handled.output`),
           // so every git_status observation still runs; only its context
           // encoding is compacted when the worktree is byte-identical.
@@ -4119,38 +4610,26 @@ async function runOnce(
           throw new Error(
             'strict_project_reads_unavailable: MCP discovery has no guarded read contract',
           )
+        // Resolve actor, plan lineage and current config binding even on a
+        // catalog hit. Never let an empty grant open a connection.
+        const config = resolveRunMcpConfig(request, request.executionActor)
+        if (request.toolNames?.length === 0 && !request.mcpAliasSelectors?.length)
+          return { kind: 'mcp_tool_catalog', schemaVersion: 1, generation: null,
+            complete: true, incompleteReasons: [], tools: [], origin: resolveMCPConfigOrigin(config) }
         const scope = scopeForActor(request.executionActor)
-        const signal = request.signal
-          ? AbortSignal.any([runSignal, request.signal])
-          : runSignal
+        const ownerSignal = request.signal ?? runSignal
+        const signal = ownerSignal === runSignal ? runSignal : AbortSignal.any([runSignal, ownerSignal])
         const registered = scope.operation({
           signal,
           profile: hostServices.profile,
-          limit: { kind: 'finite', durationMs: 15_000 },
+          limit: { kind: 'finite', durationMs: 3_000 },
         })
         if (!registered.ok) throw new ExecutionRefusalError(registered)
-        const config = resolveRunMcpConfig(request)
-        const access = await mcpExecution.request(
-          config,
-          scope,
-          registered.value,
-        )
-        try {
-          const catalog = await access.listToolCatalog({
-            signal: registered.value.signal,
-          })
-          return {
-            ...catalog,
-            origin: resolveMCPConfigOrigin(config),
-            tools: request.toolNames
-              ? catalog.tools.filter((tool) =>
-                  request.toolNames!.includes(tool.name),
-                )
-              : catalog.tools,
-          }
-        } finally {
-          access.release()
-        }
+        return mcpExecution.discover({
+          ...request,
+          config, scope, context: registered.value, ownerSignal,
+          serverName: request.mcpServerName!, reference: request.mcpReference!,
+        })
       },
       requestFiles: ({
         filePaths,
@@ -4186,10 +4665,12 @@ async function runOnce(
         if (readSignal.aborted || (terminalRequested && !canUseDetachedScope(executionActor))) {
           throw createAbortError(readSignal)
         }
+        const scopedWriterOverride = executionActor && overrideTools?.read_files &&
+          registeredActors.get(actorKey(executionActor))?.scopedWriter
         if (
-          isProjectOnlyReadPolicy(actorFileSystem.hostReadPolicy) &&
-          (overrideTools?.read_files ||
-            !hasGuardedProjectReads(actorFileSystem))
+          scopedWriterOverride ||
+          (isProjectOnlyReadPolicy(actorFileSystem.hostReadPolicy) &&
+            (overrideTools?.read_files || !hasGuardedProjectReads(actorFileSystem)))
         ) {
           return Promise.resolve(
             buildReadFilesResultV1(
@@ -4208,15 +4689,17 @@ async function runOnce(
                 status: 'error' as const,
                 error: {
                   code: 'unsupported' as const,
-                  message:
-                    'Strict project reads are unavailable for this adapter or override.',
+                  message: scopedWriterOverride
+                    ? `${WRITER_SCOPE_ERROR}: scoped writers cannot use the read_files override.`
+                    : 'Strict project reads are unavailable for this adapter or override.',
                   retryable: false,
                 },
               })),
             ),
           )
         }
-        return readFiles({
+        const gateRead = gateReadAction(executionIdentity)
+        const reading = readFiles({
           filePaths,
           ranges,
           override: overrideTools?.read_files,
@@ -4226,6 +4709,10 @@ async function runOnce(
           signal: readSignal,
           capabilityIssuer,
         })
+        return gateRead ? reading.then((result) => {
+          if (!readSignal.aborted) servedGateReadActions.add(gateRead)
+          return result
+        }) : reading
       },
       requestOptionalFile: async ({
         filePath,
@@ -4263,6 +4750,9 @@ async function runOnce(
         // regular read_files rendering truncates large files at 100k chars for the
         // model; using that here corrupts edit validation (e.g. a 4,499-line file
         // appears to have only ~2,889 lines, rejecting valid basedOnRead anchors).
+        if (overrideTools?.read_files && executionActor &&
+          registeredActors.get(actorKey(executionActor))?.scopedWriter)
+          throw new Error(`${WRITER_SCOPE_ERROR}: scoped writers cannot use the read_files override for an edit preimage.`)
         const override = overrideTools?.read_files
         if (override) {
           const raw = await executeOverride({
@@ -4471,6 +4961,9 @@ async function runOnce(
       ...(outputSchema !== undefined ? { runOutputSchema: outputSchema } : {}),
       ...agentRuntimeImpl,
       awaitRenderUIDelivery: presentRenderUI && !resumeInterruptedTurn && !host.readPlan ? true : undefined,
+      contextPlannerScope,
+      contextPlannerInputOrigin,
+      contextPlannerMode,
       promptId,
       action: {
         type: 'prompt',
@@ -4719,7 +5212,7 @@ export function buildNativeToolObservationReporter(params: {
       ])
       if (delivered.has(key)) return
       delivered.add(key)
-      await coordinator.recordToolObservation({
+      return await coordinator.recordToolObservation({
         toolName: 'record_decision',
         callId: observation.callId,
         userInputId: actor.userInputId,
@@ -5001,6 +5494,24 @@ async function readFiles({
   })
 }
 
+function scopedWriterRefusal(
+  detail: string,
+  mutation?: { callId: string; toolName: string },
+): { output: ToolResultOutput[] } {
+  const message = `${WRITER_SCOPE_ERROR}: ${detail}`
+  return { output: [{ type: 'json', value: mutation ? {
+    kind: 'native_tool_result_error',
+    version: 1,
+    toolName: mutation.toolName,
+    lifecycle: {
+      kind: 'tool_lifecycle', version: 1, callId: mutation.callId,
+      sequence: 0, state: 'failed',
+    },
+    error: { code: 'blocked', message, retryable: false },
+    issueCount: 1,
+  } : { errorCode: WRITER_SCOPE_ERROR, errorMessage: message } }] }
+}
+
 /**
  * Dispatches one client tool call and applies the post-dispatch mutation
  * wiring (workspace state/journal advance plus change-observer notification).
@@ -5010,6 +5521,8 @@ async function readFiles({
 export async function handleToolCall({
   action,
   overrides,
+  nativeQueryIndex,
+  nativeAudit,
   customToolDefinitions,
   cwd,
   fs,
@@ -5050,15 +5563,20 @@ export async function handleToolCall({
   capturedHookConfiguration,
   diagnosticPreflightEnabled,
   terminalShell,
+  onTerminalOutputStatus,
   getTerminalLaunchMetadata,
   prepareTransferredLaunch,
   resolveMcpRequest,
   getBrowserExecution,
   runBrowserResearch,
+  targetedValidationHostReadPolicy,
   signal: requestedSignal,
 }: {
   action: ServerAction<'tool-call-request'>
   overrides: NonNullable<OpenbuffClientOptions['overrideTools']>
+  nativeQueryIndex?: NativeQueryIndexBinding
+  // Private host admission, never sourced from native tool arguments.
+  nativeAudit?: { workspace?: NativeAuditWorkspace; requestSignal: AbortSignal }
   customToolDefinitions: Record<string, CustomToolDefinition>
   cwd?: string
   fs: CodebuffFileSystem
@@ -5127,6 +5645,8 @@ export async function handleToolCall({
   capturedHookConfiguration?: CapturedHookConfiguration
   diagnosticPreflightEnabled?: boolean
   terminalShell?: Parameters<typeof runTerminalCommand>[0]['terminalShell']
+  onTerminalOutputStatus?: (idleMs: number | null) => void
+  targetedValidationHostReadPolicy?: Parameters<typeof runTargetedValidation>[0]['hostReadPolicy']
   getTerminalLaunchMetadata?: Parameters<
     typeof runTerminalCommand
   >[0]['getTerminalLaunchMetadata']
@@ -5812,6 +6332,10 @@ export async function handleToolCall({
           signal,
           executionContext,
           terminalShell,
+          ...(onTerminalOutputStatus && {
+            onIdleOutput: ({ idleMs }) => onTerminalOutputStatus(Math.round(idleMs)),
+            onOutputResumed: () => onTerminalOutputStatus(null),
+          }),
           getTerminalLaunchMetadata,
           prepareTransferredLaunch,
         }))
@@ -5935,6 +6459,16 @@ export async function handleToolCall({
         { ...(browserOwner ?? trustedJobOwner), projectRoot: cwd },
         getBrowserExecution?.(),
       )
+    } else if (parsed?.toolName === 'query_index') {
+      const query = runNativeQueryIndex({
+        callId: action.requestId,
+        input: parsed.input,
+        cwd,
+        readPolicy: fs.hostReadPolicy,
+        binding: nativeQueryIndex,
+        signal,
+      })
+      result = signal ? await raceAgainstAbort(query, signal) : await query
     } else if (toolName === 'code_search') {
       if (fs.hostProcessView === false) {
         throw new Error(
@@ -6070,6 +6604,7 @@ export async function handleToolCall({
       result = await getChangeReviewBundle({
         cwd: requireCwd(cwd, 'get_change_review_bundle'),
         max_chars: (input as { max_chars?: number }).max_chars,
+        skipSecurityScan: (input as { skip_security_scan?: boolean }).skip_security_scan,
         stateDir: harnessStateDir,
         workspaceState: getWorkspaceState(),
         signal,
@@ -6087,8 +6622,11 @@ export async function handleToolCall({
         files: validationInput.files,
         artifactKinds: validationInput.artifact_kinds,
         env,
-        signal,
-        fileSystem: fs,
+        // Preserve the separate caller signal; the validator joins the captured action deadline.
+        signal: requestedSignal,
+        fileSystem: targetedValidationHostReadPolicy !== undefined &&
+          fs.hostReadPolicy === targetedValidationHostReadPolicy && fs.hostProcessView === true ? undefined : fs,
+        hostReadPolicy: targetedValidationHostReadPolicy,
         diagnosticDelta,
         executionContext,
         capturedConfiguration: capturedHookConfiguration,
@@ -6104,10 +6642,12 @@ export async function handleToolCall({
         executionContext,
       )
     } else if (toolName === 'get_affected_tests') {
+      const affectedInput = input as { files: string[]; references?: Array<{ source: string; path: string }> }
       result = await getAffectedTests(
         requireCwd(cwd, 'get_affected_tests'),
-        (input as { files: string[] }).files,
+        affectedInput.files,
         signal,
+        { references: affectedInput.references },
       )
     } else if (toolName === 'go_to_definition') {
       result = await goToDefinition(
@@ -6221,21 +6761,17 @@ export async function handleToolCall({
         signal,
         executionContext,
       )
-    } else if (toolName === 'inspect_codebase_structure') {
-      result = inspectCodebaseStructureTool(
-        requireCwd(cwd, toolName),
-        (input as { scope?: string[] }).scope,
-      )
-    } else if (toolName === 'inspect_feature_completeness') {
-      result = inspectFeatureCompletenessTool(
-        requireCwd(cwd, toolName),
-        input as { feature: string; snapshot_id: string; scope?: string[] },
-      )
-    } else if (toolName === 'evaluate_audit_coverage') {
-      result = evaluateAuditCoverageTool(
-        requireCwd(cwd, toolName),
-        input as Parameters<typeof evaluateAuditCoverageTool>[1],
-      )
+    } else if (isNativeAuditTool(toolName)) {
+      const request = nativeAudit?.requestSignal
+      result = await dispatchNativeAuditTool({
+        tool: toolName,
+        input,
+        workspace: nativeAudit?.workspace,
+        signal:
+          signal && request
+            ? AbortSignal.any([signal, request])
+            : signal ?? request,
+      })
     } else if (toolName === 'git_branch') {
       // The Zod schema (`common/src/tools/params/tool/git-branch.ts`) exposes
       // snake_case input: `{ branch_name, switch, allow_dirty }`. The SDK

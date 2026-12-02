@@ -16,8 +16,10 @@ import {
   loadSemanticVectors,
   MAX_CARRIED_SEMANTIC_VECTORS,
   MAX_CHUNK_SIDECAR_BYTES,
+  MAX_SEMANTIC_VECTOR_CACHE_BYTES,
   MAX_METADATA_INDEX_BYTES,
   reclaimStaleLock,
+  fitSemanticCacheToBytes,
   reduceIndexForByteCap,
   releaseOwnedLock,
   sanitizeIndexCacheDir,
@@ -1014,11 +1016,88 @@ describe('index cache ownership', () => {
     )
     const dir = getIndexDir(root)
     await fs.promises.mkdir(dir, { recursive: true })
-    await fs.promises.writeFile(
+    // Sparse via truncate so the test never materializes 64MB.
+    const handle = await fs.promises.open(
       path.join(dir, 'semantic-vectors.json'),
-      'x'.repeat(8_000_001),
+      'w',
     )
+    await handle.truncate(MAX_SEMANTIC_VECTOR_CACHE_BYTES + 1)
+    await handle.close()
     expect(await loadSemanticVectors(root, 'model')).toEqual([])
+  })
+
+  test('round-trips realistic 1536-dimensional vectors above the old 8MB bound', async () => {
+    const root = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'openbuff-vectors-1536-'),
+    )
+    const vectors = Array.from({ length: 400 }, (_, i) => ({
+      path: `src/f${i}.ts`,
+      embeddingHash: `hash-${i}`,
+      vector: Array.from({ length: 1536 }, (_, j) => Math.sin(i * 1536 + j) / 3),
+    }))
+    await saveSemanticVectors(root, 'model-1536', vectors)
+    const stat = await fs.promises.stat(
+      path.join(getIndexDir(root), 'semantic-vectors.json'),
+    )
+    expect(stat.size).toBeGreaterThan(MAX_CHUNK_SIDECAR_BYTES)
+    const loaded = await loadSemanticVectors(root, 'model-1536')
+    expect(loaded).toHaveLength(400)
+    expect(loaded[399]!.vector).toEqual(vectors[399]!.vector)
+  })
+
+  test('drops carried-over vectors, never current ones, to fit the byte cap', () => {
+    const cache = {
+      version: 'x',
+      projectRoot: '/p',
+      fingerprints: {
+        old: { updatedAt: 1, vectors: { o: [1, 2, 3] } },
+        cur: {
+          updatedAt: 2,
+          vectors: { a: [1, 2, 3], b: [4, 5, 6], c: [7, 8, 9] },
+        },
+      },
+    }
+    const size = Buffer.byteLength(JSON.stringify(cache))
+    const fitted = structuredClone(cache)
+    expect(
+      fitSemanticCacheToBytes(fitted as never, 'cur', new Set(['c']), size - 10),
+    ).toBe(true)
+    expect(fitted.fingerprints).not.toHaveProperty('old')
+    expect(fitted.fingerprints.cur.vectors).toHaveProperty('c')
+    const tight = structuredClone(cache)
+    expect(
+      fitSemanticCacheToBytes(tight as never, 'cur', new Set(['a', 'b', 'c']), 20),
+    ).toBe(false)
+  })
+
+  test('measures metadata cap in UTF-8 bytes, not UTF-16 length', () => {
+    const index = {
+      version: '2',
+      projectRoot: '/p',
+      builtAt: 1,
+      fileCount: 1,
+      files: {
+        'a.ts': {
+          path: 'a.ts',
+          mtime: 1,
+          size: 1,
+          hash: 'h',
+          ext: '.ts',
+          symbols: [],
+          imports: [],
+          headings: [],
+          concepts: [],
+          contentSample: '漢字😀'.repeat(200),
+        },
+      },
+      graph: { nodes: {}, edges: [] },
+    } as never
+    const full = reduceIndexForByteCap(index, Number.MAX_SAFE_INTEGER)
+    expect(full.size).toBe(Buffer.byteLength(JSON.stringify(index)))
+    expect(full.size).toBeGreaterThan(JSON.stringify(index).length)
+    // A budget between UTF-16 length and UTF-8 bytes must trigger reduction.
+    const between = JSON.stringify(index).length + 10
+    expect(reduceIndexForByteCap(index, between).tiers).toContain('contentSample')
   })
 
   test('refuses to load an oversized chunks.json sidecar before reading it', async () => {

@@ -102,65 +102,23 @@ export function collectToolInputFiles(input: unknown, out: Set<string>): void {
   }
 }
 
-/**
- * Collect paths from a schemaVersion=1 agent receipt or a runtime envelope
- * with `agentReceipt`. Paths may be strings or `{ path: string }`.
- *
- * Mirrors the inline base2 P1 helper so multi-file editor spawn batches that
- * only surface `agentReceipt.changedFiles` (without a file_mutation_result)
- * still contribute to the gate file set.
- */
+/** Collect the receipt-backed subset of a joined native spawn, not child prose. */
 export function collectAgentReceiptChangedFiles(
   record: Record<string, unknown>,
   out: Set<string>,
 ): void {
-  const collectFromChangedFiles = (changedFiles: unknown): void => {
-    if (!Array.isArray(changedFiles)) return
-    for (const item of changedFiles) {
-      if (typeof item === 'string' && item.trim()) {
-        out.add(item)
-        continue
-      }
-      if (item && typeof item === 'object') {
-        const path = (item as Record<string, unknown>).path
-        if (typeof path === 'string' && path.trim()) out.add(path)
-      }
-    }
-  }
-  const isAgentReceipt = (candidate: Record<string, unknown>): boolean =>
-    candidate.schemaVersion === 1 &&
-    typeof candidate.receiptId === 'string' &&
-    Array.isArray(candidate.changedFiles)
-  if (isAgentReceipt(record)) {
-    collectFromChangedFiles(record.changedFiles)
-  }
-  if (
-    record.agentReceipt &&
-    typeof record.agentReceipt === 'object' &&
-    !Array.isArray(record.agentReceipt)
-  ) {
-    const receipt = record.agentReceipt as Record<string, unknown>
-    if (isAgentReceipt(receipt)) {
-      collectFromChangedFiles(receipt.changedFiles)
-    } else if (Array.isArray(receipt.changedFiles)) {
-      // Runtime envelopes may omit schemaVersion on a nested receipt;
-      // still adopt changedFiles when present.
-      collectFromChangedFiles(receipt.changedFiles)
-    }
+  if (!record.agentReceipt || typeof record.agentReceipt !== 'object' || Array.isArray(record.agentReceipt)) return
+  if (!Object.hasOwn(record, 'result') && !(typeof record.agentId === 'string' && typeof record.agentName === 'string' &&
+      typeof record.agentType === 'string' && Object.hasOwn(record, 'value'))) return
+  const receipt = record.agentReceipt as Record<string, unknown>
+  if (receipt.schemaVersion !== 1 || typeof receipt.receiptId !== 'string' || !receipt.receiptId || !Array.isArray(receipt.changedFiles)) return
+  for (const entry of receipt.changedFiles) {
+    if (entry && typeof entry === 'object' && typeof entry.path === 'string' && entry.path.trim() &&
+        typeof entry.mutationReceiptId === 'string' && entry.mutationReceiptId.trim()) out.add(entry.path)
   }
 }
 
-/**
- * Recursively visits any value (typically a tool-result or message-history
- * fragment) and adds every changed file path it finds to `out`.
- *
- * Recognized shapes:
- *   - file-changing tool calls with a structured `input`
- *   - canonical file_mutation_result actions whose outcome is `applied`
- *   - schemaVersion=1 agent receipts / nested `agentReceipt.changedFiles`
- *   - `type: 'json'` envelope parts where the inner `value` recurses
- * Legacy mutation-shaped fields are traversed but never counted.
- */
+/** Follow native mutation or spawn results, without inspecting arbitrary payloads. */
 export function visitToolValue(value: unknown, out: Set<string>): void {
   if (!value) return
   if (Array.isArray(value)) {
@@ -172,23 +130,28 @@ export function visitToolValue(value: unknown, out: Set<string>): void {
   const record = value as Record<string, unknown>
   if (record.type === 'json' && 'value' in record) {
     visitToolValue(record.value, out)
+    return
   }
-  if (hasEditArtifact(record)) {
-    for (const action of record.actions as Array<Record<string, unknown>>) {
-      if (action.outcome !== 'applied') continue
-      if (typeof action.path === 'string') out.add(action.path)
-      if (
-        action.action === 'move' &&
-        typeof action.destinationPath === 'string'
-      ) {
+  if (record.kind === 'file_mutation_result') {
+    const parsed = fileMutationResultV1Schema.safeParse(record)
+    if (!parsed.success) return
+    for (const action of getConfirmedAppliedActionsV1(parsed.data)) {
+      if (action.action === 'move' && action.destinationPath && action.destinationPath !== action.path) {
+        out.add(action.path)
         out.add(action.destinationPath)
-      }
+      } else if (action.beforeHash !== action.afterHash) out.add(action.path)
     }
+    return
   }
-  // P1: adopt agent receipt changedFiles (multi-file editor spawn batches
-  // that only surface agentReceipt.changedFiles, without a file_mutation_result).
-  collectAgentReceiptChangedFiles(record, out)
-  for (const nested of Object.values(record)) {
-    visitToolValue(nested, out)
+  if (record.agentReceipt) {
+    collectAgentReceiptChangedFiles(record, out)
+    return
   }
+  if (record.role === 'tool' && typeof record.toolName === 'string' &&
+      (isFileChangingTool(record.toolName) || record.toolName === 'spawn_agents' || record.toolName === 'spawn_agent_inline')) {
+    visitToolValue(record.content, out)
+    return
+  }
+  if (record.toolResult) visitToolValue(record.toolResult, out)
+  else if (record.result) visitToolValue(record.result, out)
 }
