@@ -24,9 +24,15 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(arg) => match parse_role(arg) {
+            #[cfg(unix)]
             Some(Role::Daemon) if std::env::args().len() > 2 => {
                 let rest: Vec<String> = std::env::args().skip(2).collect();
                 ExitCode::from(openbuff_native::authority::server::run(&rest) as u8)
+            }
+            #[cfg(not(unix))]
+            Some(Role::Daemon) if std::env::args().len() > 2 => {
+                println!("{{\"ok\":false,\"role\":\"daemon\",\"error\":\"unsupported-platform\"}}");
+                ExitCode::from(2)
             }
             Some(role) => match handle_role(role) {
                 RoleOutcome::NotImplemented { line } | RoleOutcome::Refused { line } => {
