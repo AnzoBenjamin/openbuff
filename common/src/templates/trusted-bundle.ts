@@ -82,7 +82,9 @@ export function bundleSha256(bytes: Uint8Array | string): string {
 
 type Loaded = Record<string, unknown>
 const loaded = new Map<string, Loaded>()
-const requireModule = createRequire(import.meta.url)
+// Only absolute bundle paths are ever loaded, so the anchor is irrelevant.
+// `import.meta.url` is undefined once this file is bundled to CommonJS.
+const requireModule = createRequire(path.join(process.cwd(), 'trusted-bundle.cjs'))
 
 /**
  * Verify the stored bytes against the reference, load the module and return the
