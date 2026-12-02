@@ -742,7 +742,11 @@ export function createSupervisedExecutionScope(p: {
   // The socket peer can request a check but cannot supply a path, actor,
   // snapshot or alternate owner. The original registered child is required.
   const checkSpecialistReadGaps = reviewAssignment && p.checkSpecialistReadGaps
-    ? () => p.checkSpecialistReadGaps!({ actor: requireActor(initialActor), files: reviewAssignment.files })
+    ? () => p.checkSpecialistReadGaps!({
+        actor: requireActor(initialActor),
+        files: reviewAssignment.files,
+        ...(reviewAssignment.lines ? { lines: reviewAssignment.lines } : {}),
+      })
     : undefined
   return {
     startAgentRun,

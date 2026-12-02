@@ -63,3 +63,23 @@ linuxTest('typed absence is distinct from unavailable and a replaced root never 
   expect(workspace.matchesCheckout(left)).toBe(false)
   expect(workspace.identity).not.toBe(captureGateWorkspace(left)?.identity)
 }))
+
+linuxTest('reviewed text keeps refusals, the BOM and its size bound, and rejects non-UTF-8 bytes', () => withWorktrees((left) => {
+  const bom = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('one\r\ntwo\n')])
+  fs.writeFileSync(path.join(left, 'bom.ts'), bom)
+  fs.writeFileSync(path.join(left, '.env'), 'PRIVATE=secret')
+  fs.writeFileSync(path.join(left, 'binary.bin'), Buffer.from([0xff, 0xfe, 0x00, 0x80]))
+  fs.writeFileSync(path.join(left, 'large.ts'), Buffer.alloc(1024 * 1024 + 1, 0x61))
+  const workspace = captureGateWorkspace(left)!
+  expect(workspace.readReviewedText('bom.ts')).toEqual({
+    kind: 'file',
+    digest: createHash('sha256').update(bom).digest('hex'),
+    byteLength: bom.length,
+    text: '﻿one\r\ntwo\n',
+  })
+  expect(workspace.readReviewedText('.env')).toEqual({ kind: 'unavailable', reason: 'protected' })
+  expect(workspace.readReviewedText('binary.bin')).toEqual({ kind: 'unavailable', reason: 'read-failed' })
+  expect(workspace.readReviewedText('large.ts')).toEqual({ kind: 'unavailable', reason: 'too-large' })
+  // The digest-only observation still reads the large file.
+  expect(workspace.observe('large.ts').kind).toBe('file')
+}))

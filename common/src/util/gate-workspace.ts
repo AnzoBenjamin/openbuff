@@ -4,6 +4,8 @@ import path from 'node:path'
 
 import { isMandatorySensitiveReadPath } from './sensitive-paths'
 
+import type { GateLineRange } from './gate-line-spans'
+
 export type GateFileObservation =
   | { kind: 'file'; digest: string; byteLength: number }
   | { kind: 'absent' }
@@ -33,6 +35,30 @@ export type GateSelectedTestsResult =
       files: GateSelectedTestsInput['files']
     }
 
+/**
+ * What changed in a file since a specialist approved exactly `priorMarker`.
+ * `regions` are current-document line ranges around every change, already
+ * expanded by the requested context and merged; `patch` is a compact unified
+ * diff of the change itself. `declarationChanged` is set when a changed line
+ * (on either side) looks like a declaration, export or import, where the
+ * effect can reach code outside the changed lines.
+ */
+export type GateChangeDelta =
+  | {
+      status: 'changed'
+      marker: string
+      totalLines: number
+      changedLines: number
+      declarationChanged: boolean
+      regions: GateLineRange[]
+      patch: string
+      patchTruncated: boolean
+    }
+  | {
+      status: 'unchanged' | 'unavailable'
+      reason: string
+    }
+
 /** Host-owned runtime capability, never part of a model or restored template input. */
 export type GateWorkspace = Readonly<{
   identity: string
@@ -53,9 +79,47 @@ export type GateWorkspace = Readonly<{
     path: string
     marker: string
   }): boolean
+  /**
+   * Retain the exact current bytes of a file a specialist just approved, for
+   * the rest of this run only (never session state), so a later re-review can
+   * be limited to what changed. False when the bytes no longer match
+   * `marker`, are not text, or exceed the retention bounds.
+   */
+  retainReviewedContent?(path: string, marker: string): boolean
+  /** Changes in the current bytes since retained `priorMarker` bytes. */
+  describeChangesSince?(input: {
+    path: string
+    priorMarker: string
+    contextLines: number
+    maxPatchChars: number
+  }): GateChangeDelta
+  /**
+   * Verify a direct child's completed native reads of the exact current bytes
+   * (`marker`) covered every line in `lines`; a whole-file read also counts.
+   */
+  hasChildReadLines?(input: {
+    agentId: string
+    agentType: string
+    path: string
+    marker: string
+    lines: readonly GateLineRange[]
+  }): boolean
 }>
 
+/** Text of a file approved for review: never exposed to agent code. */
+export type GateReviewedText =
+  | { kind: 'file'; digest: string; byteLength: number; text: string }
+  | GateFileObservation
+
+/** Host-side capture result; `readReviewedText` stays with the host. */
+export type CapturedGateWorkspace = GateWorkspace & {
+  readReviewedText(path: string): GateReviewedText
+}
+
 const MAX_GATE_FILE_BYTES = 128 * 1024 * 1024
+const MAX_COMPARISON_TEXT_BYTES = 4 * 1024 * 1024
+/** Reviewed text is retained in memory per run; keep each file modest. */
+const MAX_REVIEWED_TEXT_BYTES = 1024 * 1024
 const procFd = (fd: number) => `/proc/self/fd/${fd}`
 const unavailable = (reason: Extract<GateFileObservation, { kind: 'unavailable' }>['reason']): GateFileObservation => ({ kind: 'unavailable', reason })
 const sameIdentity = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino
@@ -63,7 +127,7 @@ const sameGeneration = (a: BigIntStats, b: BigIntStats) =>
   sameIdentity(a, b) && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size && a.mode === b.mode
 
 /** Capture the admitted physical worktree once; do not recapture after replacement. */
-export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal): GateWorkspace | undefined {
+export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal): CapturedGateWorkspace | undefined {
   if (!path.isAbsolute(projectRoot) || process.platform !== 'linux' ||
       !fs.existsSync('/proc/self/fd') || !fs.constants.O_NOFOLLOW ||
       !fs.constants.O_DIRECTORY || !fs.constants.O_NONBLOCK) return undefined
@@ -82,13 +146,17 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
   const readFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
   const dirFlags = readFlags | fs.constants.O_DIRECTORY
 
-  type CapturedFile = GateFileObservation | { kind: 'file'; digest: string; byteLength: number; text: string }
-  function observe(relativePath: string, captureComparisonText = false): CapturedFile {
+  type CapturedFile = GateReviewedText
+  // 'comparison' reads fixed git metadata (no sensitive-path refusal);
+  // 'reviewed' reads a review target's text and keeps every refusal.
+  type ObserveMode = 'digest' | 'comparison' | 'reviewed'
+  function observe(relativePath: string, mode: ObserveMode = 'digest'): CapturedFile {
+      const captureComparisonText = mode !== 'digest'
       if (signal?.aborted) return unavailable('cancelled')
       const parts = relativePath.split('/')
       if (/[\\:\x00-\x1f\x7f]/.test(relativePath) ||
           parts.some(part => !part || part === '.' || part === '..')) return unavailable('unsafe-path')
-        if (!captureComparisonText && (isMandatorySensitiveReadPath(relativePath) ||
+        if (mode !== 'comparison' && (isMandatorySensitiveReadPath(relativePath) ||
           isMandatorySensitiveReadPath(path.join(root, relativePath)))) return unavailable('protected')
       const held: Array<{ fd: number; entry: string; absolute: string; stat: BigIntStats }> = []
       const open = (entry: string, absolute: string, flags: number) => {
@@ -126,7 +194,10 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
           }
         }
         if (!current.stat.isFile() || current.stat.nlink !== 1n) return unavailable('unsafe-path')
-        if (current.stat.size > BigInt(captureComparisonText ? 4 * 1024 * 1024 : MAX_GATE_FILE_BYTES)) return unavailable('too-large')
+        const sizeLimit = mode === 'comparison'
+          ? MAX_COMPARISON_TEXT_BYTES
+          : mode === 'reviewed' ? MAX_REVIEWED_TEXT_BYTES : MAX_GATE_FILE_BYTES
+        if (current.stat.size > BigInt(sizeLimit)) return unavailable('too-large')
         if (!attached()) return unavailable('changed')
         const length = Number(current.stat.size)
         const bytes = Buffer.allocUnsafe(64 * 1024)
@@ -144,8 +215,10 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
         if (fs.readSync(current.fd, bytes, 0, 1, position) !== 0 || !attached() ||
             !sameGeneration(current.stat, fs.fstatSync(current.fd, { bigint: true }))) return unavailable('changed')
         const digest = hash.digest('hex')
+        // Reviewed text keeps a leading BOM so line byte offsets match the
+        // raw document `read_files` reports.
         return content
-          ? { kind: 'file', digest, byteLength: length, text: new TextDecoder('utf-8', { fatal: true }).decode(content) }
+          ? { kind: 'file', digest, byteLength: length, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: mode === 'reviewed' }).decode(content) }
           : { kind: 'file', digest, byteLength: length }
       } catch {
         return unavailable('read-failed')
@@ -158,16 +231,16 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
 
   const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
   const readHead = (): string | undefined => {
-    const head = observe('.git/HEAD', true)
+    const head = observe('.git/HEAD', 'comparison')
     if (head.kind !== 'file' || !('text' in head)) return undefined
     const value = head.text.trim()
     if (oid.test(value)) return value
     const ref = value.match(/^ref: (refs\/heads\/[a-zA-Z0-9._/-]+)$/)?.[1]
     if (!ref || ref.split('/').some(part => !part || part === '.' || part === '..')) return undefined
-    const loose = observe(`.git/${ref}`, true)
+    const loose = observe(`.git/${ref}`, 'comparison')
     if (loose.kind === 'file' && 'text' in loose) return oid.test(loose.text.trim()) ? loose.text.trim() : undefined
     if (loose.kind !== 'absent') return undefined
-    const packed = observe('.git/packed-refs', true)
+    const packed = observe('.git/packed-refs', 'comparison')
     if (packed.kind === 'absent') return 'unborn'
     if (packed.kind !== 'file' || !('text' in packed)) return undefined
     const matches = packed.text.split('\n').flatMap(line => {
@@ -190,6 +263,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
       }
     },
     observe: (file: string) => observe(file),
+    readReviewedText: (file: string) => observe(file, 'reviewed'),
     // Only fixed HEAD/ref metadata is read here, never config or worktree
     // gitdir redirects. Repeat to catch a concurrent reference replacement.
     observeComparisonBasis() {

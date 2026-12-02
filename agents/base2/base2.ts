@@ -3800,6 +3800,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // computed over EXACTLY that spawned list so the prompt file list
           // and the echo-attestation contract stay coherent.
           const specialistScopedFileSets = new Map<string, string[]>()
+          const specialistDeltaPlans = new Map<
+            string,
+            ReturnType<typeof planSpecialistDeltaReview>
+          >()
           const specialistScopedDetails = new Map<string, string>()
           const specialistScopedFingerprints = new Map<string, string>()
           const specialistScopedDeletedFiles = new Map<string, string[]>()
@@ -3829,6 +3833,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 ? driftedFiles
                 : scopedRoutingFiles
             specialistScopedFileSets.set(agentType, scopedFiles)
+            specialistDeltaPlans.set(
+              agentType,
+              planSpecialistDeltaReview(agentType, scopedFiles),
+            )
             const scopedDetails = specialistSnapshotDetails(scopedFiles)
             specialistScopedDetails.set(agentType, scopedDetails)
             specialistScopedFingerprints.set(
@@ -4081,6 +4089,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               const specialistReadIssues = (agentType: string) => reusedSpecialistResults.has(agentType) ? [] : collectJoinedReviewReadIssues(
                 specialistJoinedBatches.get(agentType), agentType,
                 specialistScopedDetails.get(agentType) ?? '', specialistScopedFileSets.get(agentType) ?? [],
+                specialistDeltaPlans.get(agentType),
               )
               const specialistSnapshots = new Map<string, string>()
               for (const agentType of spawnableSpecialists) {
@@ -4115,7 +4124,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         specialistCreditFingerprint,
                       userPrompt: reviewRequirements,
                       extraLines: [
-                        ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
+                        ...(gateWorkspace
+                          ? [(specialistDeltaPlans.get(agentType)?.size ?? 0) > 0
+                              ? 'Read all bytes of every in-scope path via native read_files, paging through large files, except the delta-scoped files listed below. Attempt an exact read of deleted paths.'
+                              : 'Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.']
+                          : []),
+                        ...specialistDeltaPromptLines(specialistDeltaPlans.get(agentType)),
                         ...specialistBundleEvidence(bundle, specialistScopedFileSets.get(agentType) ?? []),
                         ...(impactResult?.routes.some(route => route.agent === agentType)
                           ? [`Evidence-based routing leads (verify, not findings): ${JSON.stringify(impactResult.routes.filter(route => route.agent === agentType))}`]
@@ -4133,6 +4147,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       snapshot_id:
                         specialistScopedFingerprints.get(agentType) ??
                         specialistCreditFingerprint,
+                      ...specialistDeltaParams(specialistDeltaPlans.get(agentType)),
                     },
                   })),
                 },
@@ -4209,6 +4224,15 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 )
                 const retryScopedFingerprints = new Map<string, string>()
                 for (const agentType of retrySpecialists) {
+                  // Re-plan against the current bytes: a stale region list must
+                  // never stand in for coverage of bytes that moved again.
+                  specialistDeltaPlans.set(
+                    agentType,
+                    planSpecialistDeltaReview(
+                      agentType,
+                      specialistScopedFileSets.get(agentType) ?? [],
+                    ),
+                  )
                   const details = specialistSnapshotDetails(specialistScopedFileSets.get(agentType) ?? [])
                   specialistScopedDetails.set(agentType, details)
                   retryScopedFingerprints.set(
@@ -4272,7 +4296,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             specialistCreditFingerprint,
                           userPrompt: reviewRequirements,
                           extraLines: [
-                            ...(gateWorkspace ? ['Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.'] : []),
+                            ...(gateWorkspace
+                              ? [(specialistDeltaPlans.get(agentType)?.size ?? 0) > 0
+                                  ? 'Read all bytes of every in-scope path via native read_files, paging through large files, except the delta-scoped files listed below. Attempt an exact read of deleted paths.'
+                                  : 'Read all bytes of every in-scope path via native read_files, paging through large files. Attempt an exact read of deleted paths.']
+                              : []),
+                            ...specialistDeltaPromptLines(specialistDeltaPlans.get(agentType)),
                             ...(retryDiagnostics.get(agentType) ?? []).slice(0, 12).map(issue => `Prior attempt: ${issue}`),
                             ...specialistBundleEvidence(retryBundle, specialistScopedFileSets.get(agentType) ?? []),
                             'Correct the structured output directly; do not request source edits for this protocol error.',
@@ -4283,6 +4312,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           snapshot_id:
                             retryScopedFingerprints.get(agentType) ??
                             specialistCreditFingerprint,
+                          ...specialistDeltaParams(specialistDeltaPlans.get(agentType)),
                         },
                       })),
                     },
@@ -4445,8 +4475,17 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       for (const scopedFile of specialistScopedFileSets.get(
                         agentType,
                       ) ?? []) {
-                        markerMap[scopedFile] =
-                          readGateFileContentMarker(scopedFile)
+                        const approvedMarker = readGateFileContentMarker(scopedFile)
+                        markerMap[scopedFile] = approvedMarker
+                        // Retain the approved bytes (host-side, this run only)
+                        // so a re-review after a later repair can be limited to
+                        // what changed.
+                        if (approvedMarker.startsWith('sha256:')) {
+                          gateWorkspace?.retainReviewedContent?.(
+                            scopedFile,
+                            approvedMarker,
+                          )
+                        }
                       }
                     }
                     // Wave 3 (A8): record which planned wave(s) this pass just
@@ -5252,8 +5291,17 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       for (const scopedFile of specialistScopedFileSets.get(
                         agentType,
                       ) ?? []) {
-                        markerMap[scopedFile] =
-                          readGateFileContentMarker(scopedFile)
+                        const approvedMarker = readGateFileContentMarker(scopedFile)
+                        markerMap[scopedFile] = approvedMarker
+                        // Retain the approved bytes (host-side, this run only)
+                        // so a re-review after a later repair can be limited to
+                        // what changed.
+                        if (approvedMarker.startsWith('sha256:')) {
+                          gateWorkspace?.retainReviewedContent?.(
+                            scopedFile,
+                            approvedMarker,
+                          )
+                        }
                       }
                     }
                     clearOwedReviewer(agentType)
@@ -9015,6 +9063,107 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // Empty when the specialist's per-file map is ABSENT (legacy scalar
       // state): the full aux-relevant set is then re-reviewed, byte-identical
       // to the pre-Phase-4 spawn. Inline for the same serialization reason.
+      // Delta re-review (re-review after a repair). A specialist that approved a
+      // file at exact bytes re-reviews only what changed since, plus context,
+      // instead of re-reading the whole file. Every changed byte still gets an
+      // independent review; the earlier approval covers the unchanged bytes.
+      // The host computes changes from content it retained when the
+      // approval was recorded (this run only). Any doubt falls back to the
+      // whole-file review: nothing retained, a small file, a large change, or a
+      // changed declaration/export/import line, whose effect can reach code
+      // outside the changed lines.
+      function planSpecialistDeltaReview(
+        agentType: string,
+        files: string[],
+      ): Map<string, { marker: string; regions: Array<readonly [number, number]>; changedLines: number; totalLines: number; patch: string; patchTruncated: boolean }> {
+        const SPECIALIST_DELTA_CONTEXT_LINES = 40
+        const SPECIALIST_DELTA_MIN_FILE_LINES = 120
+        const SPECIALIST_DELTA_MAX_CHANGED_LINES = 200
+        const SPECIALIST_DELTA_MAX_REGION_SHARE = 0.6
+        const SPECIALIST_DELTA_MAX_REGIONS = 64
+        const SPECIALIST_DELTA_MAX_PATCH_CHARS = 4_000
+        const plans = new Map<string, { marker: string; regions: Array<readonly [number, number]>; changedLines: number; totalLines: number; patch: string; patchTruncated: boolean }>()
+        const storedFileMarkers =
+          activeWorkState.specialistReviewFileMarkers?.[agentType]
+        if (!gateWorkspace?.describeChangesSince || !gateWorkspace.hasChildReadLines || !storedFileMarkers) {
+          return plans
+        }
+        for (const file of files) {
+          const prior = storedFileMarkers[file]
+          if (typeof prior !== 'string' || !prior.startsWith('sha256:')) continue
+          const current = readGateFileContentMarker(file)
+          if (!current.startsWith('sha256:') || current === prior) continue
+          let delta: ReturnType<NonNullable<GateWorkspace['describeChangesSince']>>
+          try {
+            delta = gateWorkspace.describeChangesSince({
+              path: file,
+              priorMarker: prior,
+              contextLines: SPECIALIST_DELTA_CONTEXT_LINES,
+              maxPatchChars: SPECIALIST_DELTA_MAX_PATCH_CHARS,
+            })
+          } catch {
+            continue
+          }
+          if (delta.status !== 'changed' || delta.marker !== current || delta.declarationChanged) continue
+          const regionLines = delta.regions.reduce(
+            (total, [start, end]) => total + (end - start + 1),
+            0,
+          )
+          if (
+            delta.totalLines < SPECIALIST_DELTA_MIN_FILE_LINES ||
+            delta.changedLines > SPECIALIST_DELTA_MAX_CHANGED_LINES ||
+            delta.regions.length === 0 ||
+            delta.regions.length > SPECIALIST_DELTA_MAX_REGIONS ||
+            regionLines > delta.totalLines * SPECIALIST_DELTA_MAX_REGION_SHARE
+          ) {
+            continue
+          }
+          plans.set(file, {
+            marker: current,
+            regions: delta.regions.map(([start, end]) => [start, end] as const),
+            changedLines: delta.changedLines,
+            totalLines: delta.totalLines,
+            patch: delta.patch,
+            patchTruncated: delta.patchTruncated,
+          })
+        }
+        return plans
+      }
+
+      function specialistDeltaPromptLines(
+        plans: ReturnType<typeof planSpecialistDeltaReview> | undefined,
+      ): string[] {
+        if (!plans || plans.size === 0) return []
+        const lines = [
+          'Delta-scoped files: your reviewer family approved each file below at its earlier exact bytes, and only the listed line regions changed since (current line numbers, context included). Review the change in its context: read at least every listed range with native read_files ranges (a whole-file read also counts), read further wherever the change could affect code outside those regions, and list these files in reviewedFiles as usual.',
+        ]
+        for (const [file, plan] of plans) {
+          const ranges = plan.regions
+            .map(([start, end]) => (start === end ? `${start}` : `${start}-${end}`))
+            .join(', ')
+          lines.push(
+            `- ${file}: read lines ${ranges} (${plan.changedLines} changed line(s) of ${plan.totalLines}). Change since your approval:`,
+          )
+          lines.push('~~~diff', plan.patch, '~~~')
+          if (plan.patchTruncated) {
+            lines.push('  (diff truncated; read the listed regions for the complete change)')
+          }
+        }
+        return lines
+      }
+
+      function specialistDeltaParams(
+        plans: ReturnType<typeof planSpecialistDeltaReview> | undefined,
+      ): { changed_regions?: Array<{ path: string; lines: Array<[number, number]> }> } {
+        if (!plans || plans.size === 0) return {}
+        return {
+          changed_regions: [...plans].map(([path, plan]) => ({
+            path,
+            lines: plan.regions.map(([start, end]) => [start, end] as [number, number]),
+          })),
+        }
+      }
+
       function specialistDriftedFiles(
         agentType: string,
         auxRelevantReviewableFiles: string[],
@@ -15483,6 +15632,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
 
       function collectJoinedReviewReadIssues(
         output: unknown, reviewer: string, snapshotDetails: string, files: string[],
+        deltaPlans?: ReturnType<typeof planSpecialistDeltaReview>,
       ): string[] {
         if (gateWorkspace === undefined || files.length === 0) return []
         const hasRead = gateWorkspace?.hasChildRead
@@ -15498,11 +15648,25 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         }
         const unobserved = files.filter((path) => {
           const marker = markers.get(path)
-          return !marker || !isCreditableContentMarker(marker) ||
-            !hasRead({ agentId: joined.agentId!, agentType: reviewer, path, marker })
+          if (!marker || !isCreditableContentMarker(marker)) return true
+          if (hasRead({ agentId: joined.agentId!, agentType: reviewer, path, marker })) return false
+          // A delta-scoped file is covered by reads of its assigned changed
+          // regions of the exact current bytes; a whole-file read also counts.
+          const plan = deltaPlans?.get(path)
+          return !(
+            plan &&
+            plan.marker === marker &&
+            gateWorkspace?.hasChildReadLines?.({
+              agentId: joined.agentId!,
+              agentType: reviewer,
+              path,
+              marker,
+              lines: plan.regions,
+            }) === true
+          )
         })
         return unobserved.length === 0 ? [] : [
-          `BLOCKING: the reviewer did not read the exact snapshot bytes for ${formatPinnedFileList(unobserved, 8)}. Read all required paths using native read_files, including an absence check for each deletion.`,
+          `BLOCKING: the reviewer did not read the exact snapshot bytes for ${formatPinnedFileList(unobserved, 8)}. Read all required paths using native read_files (for a delta-scoped file, every assigned changed region), including an absence check for each deletion.`,
         ]
       }
 

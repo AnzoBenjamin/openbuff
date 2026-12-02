@@ -136,6 +136,34 @@ export function createSpecialist(
               ? 'Optional assigned gate snapshot fingerprint for this spawn — when present, the gate-assigned opaque v3:… token from the parent gate (not bare hex from get_change_review_bundle.snapshotId). Echo it exactly as snapshotFingerprint.'
               : 'Optional assigned gate snapshot fingerprint for this spawn — when supplied, the gate-assigned opaque v3:<64-hex> token from the parent gate (params.snapshot_id / specialistCreditFingerprint), not bare hex from get_change_review_bundle.snapshotId. Manual spawns omit this key entirely; runtime-owned spawns echo it exactly as snapshotFingerprint.',
           },
+          // Gate-assigned only: delta scope for a re-review after a repair.
+          // Listed files were approved earlier at exact bytes; only these
+          // regions changed since, so reading them (with their context) is
+          // the required coverage for those files.
+          changed_regions: {
+            type: 'array',
+            maxItems: MAX_REVIEWED_FILES,
+            items: {
+              type: 'object',
+              properties: {
+                path: boundedString(MAX_PATH_LENGTH),
+                lines: {
+                  type: 'array',
+                  maxItems: 64,
+                  items: {
+                    type: 'array',
+                    minItems: 2,
+                    maxItems: 2,
+                    items: { type: 'integer', minimum: 1 },
+                  },
+                  description: '1-indexed inclusive [startLine, endLine] ranges in the current file.',
+                },
+              },
+              required: ['path', 'lines'],
+            },
+            description:
+              'Gate-assigned delta scope for files approved earlier; omit on manual spawns.',
+          },
           ...(config.terminal
             ? {
                 command: {
