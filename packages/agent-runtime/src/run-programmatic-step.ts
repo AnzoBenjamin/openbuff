@@ -1,6 +1,10 @@
 import { HandleStepsYieldValueSchema } from '@codebuff/common/types/agent-template'
 import { selectSpecialistReviewers } from '@codebuff/common/agents/specialist-risk-router'
 import { buildReviewImpactPacket, resolveReviewImpact } from '@codebuff/common/agents/review-impact'
+import {
+  defaultTrustedBundleStore,
+  resolveTrustedBundleHandleSteps,
+} from '@codebuff/common/templates/trusted-bundle'
 import { getSourceLanguageIdentityForPath } from '@codebuff/common/util/language-profiles'
 import { planDiscoveryBatch } from './orchestration/discovery-coordinator'
 import { createGateTelemetryRecorder } from './orchestration/gate-telemetry-sink'
@@ -409,8 +413,32 @@ export async function runProgrammaticStep(
     // Function-typed handleSteps are unchanged: they were compiled
     // in-process from code the caller already trusted, not deserialized from
     // a stored string.
+    // A content-addressed bundle replaces the declared source with the exact
+    // generator that was built from the entrypoint and its imports. The bytes
+    // are re-hashed against the reference here, in this process, and any
+    // failure refuses the run: there is no fallback to the source text, which
+    // would execute the same agent with its imports missing.
+    let activeProgram: typeof program = program
+    let activeBundle: { sha256: string; exportName: string } | undefined
+    if (template.trustedBundleRef !== undefined) {
+      if (template.executionSource === 'database') {
+        throw new Error(
+          `Executable bundles are disabled for agent ${template.id} loaded from executionSource 'database'.`,
+        )
+      }
+      if (!projectRoot) {
+        throw new Error(
+          `Agent ${template.id} declares a trusted bundle but the run has no fileContext.projectRoot to locate the bundle store.`,
+        )
+      }
+      activeProgram = resolveTrustedBundleHandleSteps(
+        template.trustedBundleRef,
+        defaultTrustedBundleStore(projectRoot),
+      ) as unknown as typeof program
+      activeBundle = template.trustedBundleRef
+    }
     if (
-      typeof program === 'string' &&
+      typeof activeProgram === 'string' &&
       template.executionSource !== undefined &&
       !TRUSTED_STRING_HANDLE_STEPS_EXECUTION_SOURCES.has(
         template.executionSource,
@@ -540,10 +568,11 @@ export async function runProgrammaticStep(
           agentId: agentState.agentId,
           templateId: template.id,
           stepNumber,
-          program,
+          program: activeProgram,
           trustedReference:
-            typeof program === 'function' &&
+            typeof activeProgram === 'function' &&
             typeof template.trustedHandleStepsRef === 'string',
+          trustedBundle: activeBundle,
           runtimeSource: Function.prototype.toString.call(runProgrammaticStep),
           configuration: template.programmaticConfig ?? null,
           input: { prompt: prompt ?? null, params: generatorParams ?? null },
@@ -552,7 +581,7 @@ export async function runProgrammaticStep(
     if (params.journalWriter?.captureProgrammaticReplay) params.signal.throwIfAborted()
     // Observe the exact retained source before materializing it.
     // eslint-disable-next-line @typescript-eslint/no-implied-eval
-    const generatorFn = typeof program === 'string' ? new Function(`return (${program})`)() : program
+    const generatorFn = typeof activeProgram === 'string' ? new Function(`return (${activeProgram})`)() : activeProgram
     const initializedGenerator = generatorFn({
       agentState,
       prompt,

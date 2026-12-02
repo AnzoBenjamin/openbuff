@@ -10,7 +10,15 @@ import { loadMarkdownAgent } from './load-markdown-agent'
 
 import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
 import { markAllMCPConfigOrigins } from '@codebuff/common/mcp/client'
+import {
+  defaultTrustedBundleStore,
+  resolveTrustedBundleHandleSteps,
+} from '@codebuff/common/templates/trusted-bundle'
 import { registerTrustedHandleSteps } from '@codebuff/common/templates/trusted-handle-steps'
+
+import { buildTrustedBundle } from './trusted-bundle-builder'
+
+import type { TrustedBundleRef } from '@codebuff/common/templates/trusted-bundle'
 
 /**
  * Agent definition with source file path metadata.
@@ -32,6 +40,12 @@ export type LoadedAgentDefinition = AgentDefinition & {
    * source text cannot carry. Never valid in another process.
    */
   trustedHandleStepsRef?: string
+  /**
+   * Content address of the built bundle holding this agent's generator and its
+   * imports. Present only when the loader was asked to build trusted bundles.
+   * Plain data: it crosses process boundaries and is hash-checked on use.
+   */
+  trustedBundleRef?: TrustedBundleRef
   /**
    * Runtime provenance for executable-template trust boundaries (mirrors
    * common/src/types/agent-template.ts). Locally loaded definitions are
@@ -314,6 +328,7 @@ export async function loadLocalAgents(options: {
   includeProjectAgents?: boolean
   verbose?: boolean
   validate: true
+  trustedBundles?: { projectRoot: string }
 }): Promise<LoadLocalAgentsResult>
 
 // Overload: validate: false or omitted returns just agents (backward compatible)
@@ -322,6 +337,7 @@ export async function loadLocalAgents(options: {
   includeProjectAgents?: boolean
   verbose?: boolean
   validate?: false
+  trustedBundles?: { projectRoot: string }
 }): Promise<LoadedAgents>
 
 // Implementation
@@ -330,11 +346,21 @@ export async function loadLocalAgents({
   includeProjectAgents = false,
   verbose = false,
   validate = false,
+  trustedBundles,
 }: {
   agentsPath?: string
   includeProjectAgents?: boolean
   verbose?: boolean
   validate?: boolean
+  /**
+   * Opt in to content-addressed bundles for agents that declare
+   * `handleSteps`. Each such entrypoint is built together with its imports and
+   * stored under `<projectRoot>/.openbuff/trusted-bundles`, the store a run
+   * for that project root reads from. An agent whose bundle cannot be built, or
+   * whose default export has no generator `handleSteps`, is reported as a load
+   * error instead of silently running without its imports.
+   */
+  trustedBundles?: { projectRoot: string }
 }): Promise<LoadedAgents | LoadLocalAgentsResult> {
   const agents: LoadedAgents = {}
   const loadErrors: AgentValidationError[] = []
@@ -394,6 +420,22 @@ export async function loadLocalAgents({
           agentDefinition.handleSteps.toString()
         const ref = registerTrustedHandleSteps(agentDefinition.handleSteps)
         if (ref) processedAgentDefinition.trustedHandleStepsRef = ref
+        if (trustedBundles) {
+          if (markdown || !agentModule.default?.handleSteps) {
+            throw new Error(
+              'trusted bundles require a default export that declares handleSteps',
+            )
+          }
+          const storeDir = defaultTrustedBundleStore(trustedBundles.projectRoot)
+          const built = await buildTrustedBundle({
+            entrypoint: fullPath,
+            storeDir,
+          })
+          // Prove the stored bytes load and expose a generator before the
+          // reference is handed to a run.
+          resolveTrustedBundleHandleSteps(built.ref, storeDir)
+          processedAgentDefinition.trustedBundleRef = built.ref
+        }
       }
 
       // Locally loaded templates are trusted local code: stamp the execution

@@ -2,6 +2,10 @@ import * as analytics from '@codebuff/common/analytics'
 import { TEST_USER_ID } from '@codebuff/common/old-constants'
 import { TEST_AGENT_RUNTIME_IMPL } from '@codebuff/common/testing/impl/agent-runtime'
 import { validateSingleAgent } from '@codebuff/common/templates/agent-validation'
+import {
+  bundleSha256,
+  trustedBundleFile,
+} from '@codebuff/common/templates/trusted-bundle'
 import { registerTrustedHandleSteps } from '@codebuff/common/templates/trusted-handle-steps'
 import { getInitialSessionState } from '@codebuff/common/types/session-state'
 import { jsonSchemaToZod } from '@codebuff/common/util/json-schema'
@@ -453,6 +457,113 @@ describe('runProgrammaticStep', () => {
           }),
         )
       })
+    })
+  })
+
+  describe('content-addressed trusted bundle', () => {
+    const BUNDLE = [
+      'const LIMIT = "bundle-constant"',
+      'const helper = (value) => `bundled:${value}`',
+      'export default { id: "test-agent", handleSteps: function* () {',
+      '  yield { toolName: "end_turn", input: { text: helper(LIMIT) } }',
+      '} }',
+      '',
+    ].join('\n')
+    // The declared source cannot see helper or LIMIT, so only the bundle can
+    // produce the bundled text.
+    const SOURCE_ONLY = `function* () { yield { toolName: 'end_turn', input: { text: helper(LIMIT) } } }`
+    let root: string
+    let storeFileFor: (bytes: string) => string
+
+    beforeEach(() => {
+      root = mkdtempSync(join(tmpdir(), 'trusted-bundle-run-'))
+      storeFileFor = (bytes) => {
+        const sha256 = bundleSha256(bytes)
+        const file = trustedBundleFile(join(root, '.openbuff', 'trusted-bundles'), sha256)
+        mkdirSync(join(root, '.openbuff', 'trusted-bundles'), { recursive: true })
+        writeFileSync(file, bytes)
+        return sha256
+      }
+    })
+    afterEach(() => rmSync(root, { recursive: true, force: true }))
+
+    const run = (template: Record<string, unknown>, projectRoot = root) =>
+      runProgrammaticStep({
+        ...mockParams,
+        fileContext: { ...mockFileContext, projectRoot },
+        template: {
+          ...mockTemplate,
+          handleSteps: SOURCE_ONLY,
+          executionSource: 'local',
+          ...template,
+        } as unknown as AgentTemplate,
+      })
+
+    it('runs the bundled generator with its imports and constants', async () => {
+      const sha256 = storeFileFor(BUNDLE)
+      const result = await run({ trustedBundleRef: { sha256, exportName: 'default' } })
+      expect(result.endTurn).toBe(true)
+      expect(result.agentState.output?.error).toBeUndefined()
+      expect(executeToolCallSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolName: 'end_turn',
+          input: { text: 'bundled:bundle-constant' },
+        }),
+      )
+    })
+
+    it('refuses bytes that no longer match the reference and never falls back to source', async () => {
+      const sha256 = storeFileFor(BUNDLE)
+      writeFileSync(
+        trustedBundleFile(join(root, '.openbuff', 'trusted-bundles'), sha256),
+        BUNDLE.replace('bundled:', 'tampered:'),
+      )
+      await expect(
+        run({ trustedBundleRef: { sha256, exportName: 'default' } }),
+      ).rejects.toThrow('bundle_hash_mismatch')
+      expect(executeToolCallSpy).not.toHaveBeenCalled()
+    })
+
+    it('refuses a missing bundle and a run without a project root', async () => {
+      const ref = { sha256: 'a'.repeat(64), exportName: 'default' }
+      await expect(run({ trustedBundleRef: ref })).rejects.toThrow('bundle_missing')
+      await expect(run({ trustedBundleRef: ref }, '')).rejects.toThrow('fileContext.projectRoot')
+      expect(executeToolCallSpy).not.toHaveBeenCalled()
+    })
+
+    it('never executes a bundle for a database-sourced template', async () => {
+      const sha256 = storeFileFor(BUNDLE)
+      await expect(
+        run({
+          executionSource: 'database',
+          trustedBundleRef: { sha256, exportName: 'default' },
+        }),
+      ).rejects.toThrow("executionSource 'database'")
+      expect(executeToolCallSpy).not.toHaveBeenCalled()
+    })
+
+    it('validation keeps a well-formed reference and drops one on database templates', () => {
+      const sha256 = 'b'.repeat(64)
+      const template = {
+        id: 'test-agent',
+        displayName: 'Test Agent',
+        model: 'claude-3-5-sonnet-20241022',
+        handleSteps: SOURCE_ONLY,
+        trustedBundleRef: { sha256, exportName: 'default' },
+      }
+      expect(validateSingleAgent({ template }).agentTemplate?.trustedBundleRef).toEqual({
+        sha256,
+        exportName: 'default',
+      })
+      expect(
+        validateSingleAgent({ template: { ...template, executionSource: 'database' } })
+          .agentTemplate?.trustedBundleRef,
+      ).toBeUndefined()
+      expect(
+        validateSingleAgent({
+          template: { ...template, trustedBundleRef: { sha256: '../x', exportName: 'default' } },
+        }).agentTemplate?.trustedBundleRef,
+      ).toBeUndefined()
     })
   })
 

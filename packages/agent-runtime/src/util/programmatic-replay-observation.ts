@@ -52,6 +52,11 @@ export async function beginProgrammaticReplayObservation(params: {
   program: unknown
   /** The callable is a live in-process reference the loader registered. */
   trustedReference?: boolean
+  /**
+   * The callable was loaded from a content-addressed bundle whose bytes the
+   * runtime re-hashed against this reference just before use.
+   */
+  trustedBundle?: { sha256: string; exportName: string }
   runtimeSource: string
   configuration: unknown
   input: unknown
@@ -118,7 +123,14 @@ export async function beginProgrammaticReplayObservation(params: {
     agentId: params.agentId,
     templateId: params.templateId,
     artifact:
-      typeof params.program === 'string'
+      params.trustedBundle && typeof params.program === 'function'
+        ? {
+            kind: 'trusted_bundle',
+            bundleSha256: params.trustedBundle.sha256,
+            exportName: params.trustedBundle.exportName,
+            sourceSha256: hashSource(params.program.toString()),
+          }
+        : typeof params.program === 'string'
         ? {
             kind: 'serialized_handle_steps',
             sourceSha256: hashSource(params.program),
@@ -135,7 +147,9 @@ export async function beginProgrammaticReplayObservation(params: {
     // is a bundle closure, so no automatic continuation is eligible.
     reconstruction: {
       mode:
-        typeof params.program === 'string'
+        params.trustedBundle && typeof params.program === 'function'
+          ? 'content_addressed_bundle'
+          : typeof params.program === 'string'
           ? 'source_text_global_scope'
           : params.trustedReference
             ? 'in_process_reference'
@@ -162,6 +176,7 @@ export async function beginProgrammaticReplayObservation(params: {
     limitations: [
       'runtime_component_not_bundle_closure',
       'live_agent_state_and_host_io_not_captured',
+      ...(params.trustedBundle ? ['bundle_fixes_code_not_state'] : []),
     ],
   })
   if (!active) return undefined

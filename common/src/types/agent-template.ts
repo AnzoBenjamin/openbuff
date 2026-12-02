@@ -9,6 +9,7 @@ import { z } from 'zod/v4'
 
 import type { MCPConfig } from './mcp'
 import type { Model } from '../old-constants'
+import type { TrustedBundleRef } from '../templates/trusted-bundle'
 import type { ToolResultOutput } from './messages/content-part'
 import type { AgentState, AgentTemplateType } from './session-state'
 import type {
@@ -118,6 +119,14 @@ export type AgentTemplate<
    * process that registered it and only while the source still matches.
    */
   trustedHandleStepsRef?: string
+  /**
+   * Content address of a built bundle holding this agent's generator together
+   * with its imports (see templates/trusted-bundle). Unlike
+   * `trustedHandleStepsRef` it is plain data and crosses process boundaries;
+   * the consumer resolves it from its own bundle store and refuses a hash
+   * mismatch. Never honoured for database-sourced templates.
+   */
+  trustedBundleRef?: TrustedBundleRef
   id: AgentTemplateType
   displayName: string
   /**

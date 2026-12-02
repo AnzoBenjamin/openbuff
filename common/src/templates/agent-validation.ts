@@ -13,6 +13,7 @@ import {
   DynamicAgentTemplateSchema,
 } from '../types/dynamic-agent-template'
 
+import { isTrustedBundleRef } from './trusted-bundle'
 import { resolveTrustedHandleSteps } from './trusted-handle-steps'
 
 import type { AgentTemplate } from '../types/agent-template'
@@ -296,6 +297,20 @@ export function validateSingleAgent(params: {
       if (live) {
         agentTemplate.handleSteps = live as unknown as AgentTemplate['handleSteps']
         agentTemplate.trustedHandleStepsRef = template.trustedHandleStepsRef
+      }
+    }
+
+    // A bundle reference is plain data. It is carried only for templates that
+    // are not database-sourced and only when well formed; the runtime resolves
+    // and hash-checks it, and refuses rather than falling back to source text.
+    if (
+      validatedConfig.handleSteps &&
+      template.executionSource !== 'database' &&
+      isTrustedBundleRef(template.trustedBundleRef)
+    ) {
+      agentTemplate.trustedBundleRef = {
+        sha256: template.trustedBundleRef.sha256,
+        exportName: template.trustedBundleRef.exportName,
       }
     }
 

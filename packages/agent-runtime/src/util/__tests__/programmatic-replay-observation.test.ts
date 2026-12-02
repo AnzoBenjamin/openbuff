@@ -75,7 +75,26 @@ describe('bounded production replay observations', () => {
     })
     expect(reference.reconstruction.requires).toContain('recorded_input_prefix')
     expect((await run({ program: live })).artifact.kind).toBe('opaque_callable')
-    for (const payload of [text, reference]) {
+    const bundled = await run({
+      program: live,
+      trustedBundle: { sha256: 'c'.repeat(64), exportName: 'default' },
+    })
+    expect(bundled.artifact).toMatchObject({
+      kind: 'trusted_bundle',
+      bundleSha256: 'c'.repeat(64),
+      exportName: 'default',
+    })
+    // The hash pins code. It does not make the generator's state or I/O
+    // replayable, so eligibility stays unavailable.
+    expect(bundled.reconstruction).toMatchObject({
+      mode: 'content_addressed_bundle',
+      eligibility: 'unavailable',
+    })
+    expect(bundled.reconstruction.requires).toContain(
+      'no_unrecorded_mutable_state_or_io',
+    )
+    expect(bundled.limitations).toContain('bundle_fixes_code_not_state')
+    for (const payload of [text, reference, bundled]) {
       expect(payload.replayPermitted).toBe(false)
     }
   })
