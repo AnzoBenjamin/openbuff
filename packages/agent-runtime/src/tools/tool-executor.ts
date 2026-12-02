@@ -4,6 +4,7 @@ import { normalizeToolInputAliases } from '@codebuff/common/tools/params/input-a
 import { toolParams } from '@codebuff/common/tools/list'
 import { executionRefusalSchema } from '@codebuff/common/tools/params/execution-refusal'
 import { recordDecisionDurabilitySchema, type RecordDecisionDurability } from '@codebuff/common/tools/params/tool/record-decision'
+import { spawnAgentTypeSelectors } from '@codebuff/common/tools/params/tool/spawn-agents'
 import { decodeJsonObjectString } from '@codebuff/common/util/model-payload-recovery'
 import {
   detectTransportTruncation,
@@ -94,6 +95,7 @@ import {
   type ValidationIssue,
 } from '../util/format-validation-issues'
 import { formatValueForError } from '../util/format-value'
+import { isSelectorlessRead } from './read-files-recovery'
 import { lifecycleTagsForToolResult } from '../util/tool-result-lifecycle'
 import { codebuffToolHandlers } from './handlers/list'
 import { getAvailableToolTiers } from './handlers/tool/base2-tool-disclosure'
@@ -1826,8 +1828,10 @@ export function buildUnavailableToolMessage(params: {
   toolName: string
   agentId: string
   availableTools: string[]
+  /** The agent's spawnable agent types, to recognize an agent called as a tool. */
+  spawnableAgents?: readonly string[]
 }): string {
-  const { toolName, agentId, availableTools } = params
+  const { toolName, agentId, availableTools, spawnableAgents = [] } = params
   const availableList =
     availableTools.length > 0
       ? availableTools.map((name) => `\`${name}\``).join(', ')
@@ -1858,6 +1862,22 @@ export function buildUnavailableToolMessage(params: {
       return `${base} Use the granted \`code_search\` tool directly (pattern/flags/cwd/maxResults). For several patterns, issue one \`code_search\` call per pattern.`
     }
     return `${base} \`${toolName}\` is a registered tool but is not granted to this agent; use one of the available tools above, or spawn an agent that provides that capability.`
+  }
+  // Case 1b: the name is one of this agent's spawnable agents (e.g. `basher`).
+  // Agents are never tools; show the exact spawn_agents call instead of letting
+  // the model guess another tool name.
+  if (
+    availableTools.includes('spawn_agents') &&
+    spawnableAgents.some((agentType) =>
+      spawnAgentTypeSelectors([agentType]).includes(toolName),
+    )
+  ) {
+    const agentType = toolName.replaceAll('_', '-')
+    const example =
+      agentType === 'basher'
+        ? `{ "agents": [{ "agent_type": "basher", "prompt": "Run the tests", "params": { "command": "bun test" } }] }`
+        : `{ "agents": [{ "agent_type": "${agentType}", "prompt": "..." }] }`
+    return `${base} \`${toolName}\` is an agent, not a tool: spawn it with spawn_agents, e.g. ${example}.`
   }
   // Case 2: likely a typo/near-miss of a granted tool.
   const suggestion = suggestClosestToolName(toolName, availableTools)
@@ -1985,6 +2005,13 @@ function getToolValidationHint(
       'Selector entries are objects, and `window`/`occurrence` are 1-indexed. A sole `paths` entry infers the path for selector entries that omit `path`.',
     ].join('\n')
     const targetedHints: string[] = []
+    if (isSelectorlessRead(input)) {
+      // Observed: a model announced a read, sent { "paths": [] }, then edited
+      // as if the read had happened. Say plainly that nothing was read.
+      targetedHints.push(
+        'This call named no files, so nothing was read: do not rely on it. Resend it with the exact path(s) you meant, and put any `ranges`/`windows`/`around`/`symbols` selector in the same call.',
+      )
+    }
     if (fieldNames.has('around')) {
       targetedHints.push(
         [
@@ -2120,6 +2147,38 @@ function valueAtPath(value: unknown, path: PropertyKey[]): unknown {
   return current
 }
 
+const MALFORMED_JSON_STRING_PREVIEW_CHARS = 120
+
+/**
+ * Echo an invalid value back to the model, except a JSON-looking string that
+ * does not parse: quoting up to 1,600 characters of corrupted escaping back
+ * into the next request invites the model to copy it (observed: a burst of
+ * 13 consecutive broken spawn_agents/write_todos strings). Only the shape
+ * problem is actionable, so show a short prefix and say what to send instead.
+ */
+export function formatExcerptValue(value: unknown): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trimStart()
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      let parses = true
+      try {
+        JSON.parse(trimmed)
+      } catch {
+        parses = false
+      }
+      if (!parses) {
+        const omitted = value.length - MALFORMED_JSON_STRING_PREVIEW_CHARS
+        return `${JSON.stringify(value.slice(0, MALFORMED_JSON_STRING_PREVIEW_CHARS))}${
+          omitted > 0 ? ` [${omitted} more characters omitted]` : ''
+        }\n(This value is a string of malformed JSON. Send the ${
+          trimmed.startsWith('[') ? 'array' : 'object'
+        } itself as the argument value, not as a string.)`
+      }
+    }
+  }
+  return formatValueForError(value, 1_600)
+}
+
 function formatInvalidInputExcerpts(
   input: unknown,
   issues: ValidationIssue[],
@@ -2155,9 +2214,7 @@ function formatInvalidInputExcerpts(
       : '<root>'
     if (seen.has(label)) continue
     seen.add(label)
-    excerpts.push(
-      `${label}:\n${formatValueForError(valueAtPath(input, excerptPath), 1_600)}`,
-    )
+    excerpts.push(`${label}:\n${formatExcerptValue(valueAtPath(input, excerptPath))}`)
     if (excerpts.join('\n\n').length >= 6_000) break
   }
   return excerpts.join('\n\n') || formatValueForError(input, 2_000)
@@ -3179,6 +3236,7 @@ async function executeNativeToolCall<T extends ToolName>(
     const message = buildUnavailableToolMessage({
       toolName,
       agentId: agentTemplate.id,
+      spawnableAgents: agentTemplate.spawnableAgents,
       availableTools: getEffectiveAgentToolNames(agentTemplate),
     })
     onResponseChunk({ type: 'error', message })
@@ -3342,6 +3400,7 @@ async function executeNativeToolCall<T extends ToolName>(
     const message = buildUnavailableToolMessage({
       toolName: directSpawnToolName ?? toolName,
       agentId: agentTemplate.id,
+      spawnableAgents: agentTemplate.spawnableAgents,
       availableTools: (publishedSpawnCatalog && (toolName === 'spawn_agents' || toolName === 'spawn_agent_inline')
         ? Object.keys(params.tools)
         : availableTools).filter(name => name !== 'spawn_agent_inline'),
@@ -5050,6 +5109,7 @@ async function executeExternalToolCall(
       message: buildUnavailableToolMessage({
         toolName,
         agentId: agentTemplate.id,
+        spawnableAgents: agentTemplate.spawnableAgents,
         availableTools,
       }),
     })

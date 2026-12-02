@@ -5,10 +5,43 @@ const readFilesSelectors = ['paths', 'ranges', 'windows', 'around', 'symbol', 's
 /** Add constraints that Zod refinements cannot express in JSON Schema.
  * Call this for every published representation of a built-in input schema.
  */
+const schemaNameMapKeys = new Set([
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+])
+const literalValueKeys = new Set(['const', 'enum', 'default', 'examples'])
+
+/**
+ * zod's `.int()` publishes `Number.MAX_SAFE_INTEGER` / `MIN_SAFE_INTEGER`
+ * bounds. They constrain nothing a model could emit and repeat on every integer
+ * field, so drop them in place; real bounds (e.g. `maximum: 5000`) are kept.
+ * Shared by the generated artifacts and the provider schemas so both stay equal.
+ */
+export function stripSafeIntegerBounds(value: unknown, isNameMap = false): void {
+  if (Array.isArray(value)) {
+    for (const child of value) stripSafeIntegerBounds(child)
+    return
+  }
+  if (!value || typeof value !== 'object') return
+  const record = value as Record<string, unknown>
+  if (!isNameMap) {
+    if (record.maximum === Number.MAX_SAFE_INTEGER) delete record.maximum
+    if (record.minimum === Number.MIN_SAFE_INTEGER) delete record.minimum
+  }
+  for (const [key, child] of Object.entries(record)) {
+    if (!isNameMap && literalValueKeys.has(key)) continue
+    stripSafeIntegerBounds(child, !isNameMap && schemaNameMapKeys.has(key))
+  }
+}
+
 export function applyToolSchemaConstraints(
   schema: JSONSchema7,
   toolName?: string,
 ): JSONSchema7 {
+  stripSafeIntegerBounds(schema)
   // Zod refinements do not survive JSON Schema conversion. Publish the
   // cross-field requirements explicitly so an empty object is not advertised
   // as a valid call to providers with native schema enforcement.

@@ -233,11 +233,24 @@ const spawnAgentEntryFields = {
     .describe('Parameters object for the agent'),
 }
 
+// Provider-facing projection of one spawn entry. Runtime validation still runs
+// the full `spawnAgentEntryFields` (canonical AgentHandoff, params coercion);
+// this copy only shapes what the model is shown. The versioned handoff schema
+// alone cost ~1.1k tokens on every request, so its shape is documented once in
+// the tool description, and per-agent params come from the spawnable-agent
+// catalog's required/optional param hints instead of a merged property list.
+const spawnAgentProviderEntryFields = {
+  prompt: spawnAgentEntryFields.prompt,
+  background: spawnAgentEntryFields.background,
+  handoff: z.record(z.string(), z.unknown()).optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
+}
+
 function spawnAgentsAgentsArraySchema(agentTypeSchema: z.ZodTypeAny) {
   return z
     .object({
       agent_type: agentTypeSchema,
-      ...spawnAgentEntryFields,
+      ...spawnAgentProviderEntryFields,
     })
     .array()
     .min(1)
@@ -296,12 +309,12 @@ const inputSchema = z
   })
   .describe(spawnAgentsInputDescription)
 const description = `
-Spawn agents in parallel (up to batch max). Pass \`agents\` as a real array of objects — do not JSON.stringify entries.
+Spawn up to ${MAX_SPAWN_BATCH_SIZE} agents in parallel. Pass \`agents\` as a real array of objects, not JSON strings.
 
-- **\`agent_type\` must be a name from the live "You can spawn the following agents" catalog** (hyphenated ids; underscores accepted). It is an agent name (e.g. basher, file-picker, general-agent), **not a tool name** (read_files, str_replace, …). Call tools directly; do not wrap them in spawn_agents.
-- Prefer spawn_agents over single-agent tool aliases so multiple agents can run in parallel. Same nested \`prompt\` + \`params\` schema either way.
-- Include required agent params (e.g. basher \`command\`, git-committer \`owned_paths\`, librarian \`repoUrl\`, dependency-manager \`manager\`+\`operation\`, security-reviewer \`changed_files\`+\`snapshot_fingerprint\`, repair-editor versioned \`handoff\`). Reviewer-family \`snapshot_id\` is NOT a manual param: manual spawns omit it entirely (the gate-assigned \`v3:\` token is minted only for runtime-owned spawns); put scoped files in \`params.files\` and the question in the prompt. Agent-specific fields go in \`params\`, not only the prompt.
-- \`background: true\` returns a jobId immediately. Continue independent work; results arrive via the agent inbox on the next eligible step. When blocked, use \`agent_inbox\` with \`op: 'wait'\` instead of polling.
+- \`agent_type\` is an agent name from the live "You can spawn the following agents" catalog (hyphenated ids; underscores accepted), **not a tool name**: call tools such as read_files directly instead of wrapping them in spawn_agents. Prefer spawn_agents over single-agent tool aliases so agents run in parallel.
+- Put agent-specific fields in \`params\`, not only the prompt; the catalog lists each agent's required and optional params. Reviewer-family \`snapshot_id\` is not a manual param: manual spawns omit it entirely (the runtime mints it only for its own spawns); put scoped files in \`params.files\` and the question in the prompt.
+- \`handoff\` is optional except for repair-editor, but any handoff must be a complete versioned envelope: { schemaVersion: 1, taskId, role (e.g. "repair-editor"), objective, requirements: [{ id, text, required }], acceptanceCriteria: [{ id, behavior, verification }], context, nonGoals: [], findings: [{ id, text, files, snapshotFingerprint }] (at least one), permissions: { readablePaths, writablePaths, allowedTools } }. Optional fields include currentBehavior, desiredBehavior, invariants, risks, unknowns, constraints, and successCriteria.
+- \`background: true\` returns a jobId immediately; results arrive via the agent inbox on a later step. When blocked, use \`agent_inbox\` with \`op: 'wait'\` instead of polling.
 
 Example:
 ${$getNativeToolCallExampleString({
