@@ -200,6 +200,7 @@ async function runTaskWithEnvironment(options: {
   cacheRecallEval?: EvalDataV2['cacheRecallEval']
   disableAnalysis?: boolean
   saveTraces?: boolean
+  baselineFinalChecks?: boolean
   runAgentOnCommitImpl?: typeof runAgentOnCommit
 }) {
   const {
@@ -280,6 +281,7 @@ async function runTaskWithEnvironment(options: {
         externalAgentType,
         artifactSink: sink,
         executionScope: options.executionScope,
+        baselineFinalChecks: options.baselineFinalChecks,
       })
       retainedResult = agentResult
       evidence.runOutcome = agentResult.runOutcome
@@ -307,7 +309,7 @@ async function runTaskWithEnvironment(options: {
             ? agentResult.finalCheckOutputs
                 .map(
                   (output) =>
-                    `### ${output.command}\n\`\`\`\n${output.stdout}${output.stderr ? '\nSTDERR:\n' + output.stderr : ''}\n\`\`\``,
+                    `### ${output.command}${output.baselineFailed ? ' (pre-existing failure: this check also fails on the untouched parent commit, so it is not caused by the change)' : ''}\n\`\`\`\n${output.stdout}${output.stderr ? '\nSTDERR:\n' + output.stderr : ''}\n\`\`\``,
                 )
                 .join('\n\n')
             : undefined,
@@ -662,6 +664,17 @@ export const EvalDataV2Schema = z.looseObject({
   // present but never required, so eval files that predate the field still
   // load (the runner never reads it).
   generationDate: z.string().optional(),
+  // Child-process environment values must be strings: the exact-environment
+  // merge in common/src/util/execution-context.ts refuses anything else, which
+  // used to fail every task at repo setup ("Invalid exact child environment")
+  // when an eval file wrote e.g. `"PORT": 3003`. Normalize scalar JSON values
+  // here and reject non-scalars at load time with a named issue instead.
+  env: z
+    .record(
+      z.string().min(1),
+      z.union([z.string(), z.number(), z.boolean()]).transform(String),
+    )
+    .optional(),
   evalCommits: z.array(EvalCommitV2Schema),
 })
 
@@ -873,6 +886,12 @@ async function runBuffBenchWithEnvironment(options: {
   experimentId?: string
   providerRoutes?: Record<string, string>
   executionScope?: EvalAttemptEvidence['executionScope']
+  /**
+   * Run final checks on the untouched parent commit first so checks that
+   * already fail there do not clamp scores (default true). Disable for evals
+   * whose checks are meant to fail before the change.
+   */
+  baselineFinalChecks?: boolean
   runAgentOnCommitImpl?: typeof runAgentOnCommit
 }) {
   const {
@@ -1045,8 +1064,9 @@ async function runBuffBenchWithEnvironment(options: {
       taskConcurrency,
       providerRoutes: options.providerRoutes ?? {},
       executionScope: options.executionScope ?? 'trusted_task',
+      baselineFinalChecks: options.baselineFinalChecks ?? true,
     }),
-    evaluatorVersion: `buffbench-v2/bun-${Bun.version}/${hash(['run-buffbench.ts', 'agent-runner.ts', 'runners/codebuff.ts', 'judge.ts', 'statistics.ts', 'evaluation-artifacts.ts', 'evaluation-environment.ts', 'evaluation-model-attempts.ts'].map((file) => fs.readFileSync(path.join(__dirname, file), 'utf8')))}`,
+    evaluatorVersion: `buffbench-v2/bun-${Bun.version}/${hash(['run-buffbench.ts', 'agent-runner.ts', 'runners/codebuff.ts', 'judge.ts', 'statistics.ts', 'evaluation-artifacts.ts', 'evaluation-environment.ts', 'evaluation-model-attempts.ts', 'baseline-final-checks.ts', 'deterministic-signals.ts'].map((file) => fs.readFileSync(path.join(__dirname, file), 'utf8')))}`,
   }
 
   for (const agentId of agents) {
@@ -1096,6 +1116,7 @@ async function runBuffBenchWithEnvironment(options: {
           repeat: entry.repeat ?? 0,
         },
         executionScope: options.executionScope,
+        baselineFinalChecks: options.baselineFinalChecks,
         runAgentOnCommitImpl: options.runAgentOnCommitImpl,
         index,
         totalTasks: commitsToRun.length,

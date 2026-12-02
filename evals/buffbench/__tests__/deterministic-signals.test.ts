@@ -21,6 +21,7 @@ function makeOutput(
   overrides: Partial<FinalCheckOutput> = {},
 ): FinalCheckOutput {
   return {
+    ...overrides,
     command,
     exitCode,
     stdout: overrides.stdout ?? '',
@@ -138,6 +139,7 @@ describe('parseFinalCheckOutputs', () => {
       category: 'compile',
       passed: true,
       exitCode: 0,
+      preexisting: false,
     })
     expect(parsed[1].category).toBe('test')
     expect(parsed[1].passed).toBe(false)
@@ -254,6 +256,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const clamped = clampScoresByDeterministicSignals(result, {
       commandCount: 0,
       failCount: 0,
+      preexistingFailureCount: 0,
       hasAnyFailure: false,
       isEmpty: true,
     })
@@ -265,6 +268,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const clamped = clampScoresByDeterministicSignals(result, {
       commandCount: 3,
       failCount: 0,
+      preexistingFailureCount: 0,
       compiles: true,
       testsPass: true,
       lintPass: true,
@@ -283,6 +287,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 3,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       testsPass: true,
       lintPass: true,
@@ -302,6 +307,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 2,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: true,
       testsPass: false,
       lintPass: true,
@@ -319,6 +325,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 3,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: true,
       testsPass: true,
       lintPass: false,
@@ -335,6 +342,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 2,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: true,
       testsPass: undefined,
       lintPass: undefined,
@@ -351,6 +359,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 3,
       failCount: 3,
+      preexistingFailureCount: 0,
       compiles: false,
       testsPass: false,
       lintPass: false,
@@ -368,6 +377,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 1,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       hasAnyFailure: true,
       isEmpty: false,
@@ -385,6 +395,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 1,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       hasAnyFailure: true,
       isEmpty: false,
@@ -401,6 +412,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 1,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       hasAnyFailure: true,
       isEmpty: false,
@@ -414,6 +426,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 1,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       hasAnyFailure: true,
       isEmpty: false,
@@ -429,6 +442,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 1,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       hasAnyFailure: true,
       isEmpty: false,
@@ -443,6 +457,7 @@ describe('clampScoresByDeterministicSignals', () => {
     const signals: DeterministicSignals = {
       commandCount: 1,
       failCount: 1,
+      preexistingFailureCount: 0,
       compiles: false,
       hasAnyFailure: true,
       isEmpty: false,
@@ -489,5 +504,44 @@ describe('integration: compute → clamp', () => {
     const result = makeJudgeResult({ overallScore: 9 })
     const clamped = clampScoresByDeterministicSignals(result, signals)
     expect(clamped).toBe(result)
+  })
+})
+
+describe('pre-existing failures (baseline-final-checks)', () => {
+  test('a failure that also failed on the parent commit does not clamp', () => {
+    // The live failure mode: the eval repo's `bun run test` script uses a
+    // workspace filter the current bun no longer matches, so it fails before
+    // any test runs, with or without the agent's change.
+    const outputs: FinalCheckOutput[] = [
+      makeOutput('bun run typecheck', 0),
+      makeOutput('bun run test', 1, { baselineFailed: true, baselineExitCode: 1 }),
+    ]
+    const signals = computeDeterministicSignals(outputs)
+    expect(signals.failCount).toBe(0)
+    expect(signals.preexistingFailureCount).toBe(1)
+    expect(signals.testsPass).toBeUndefined()
+    expect(signals.compiles).toBe(true)
+    const result = makeJudgeResult({ overallScore: 9 })
+    expect(clampScoresByDeterministicSignals(result, signals)).toBe(result)
+  })
+
+  test('a new failure still clamps alongside a pre-existing one', () => {
+    const outputs: FinalCheckOutput[] = [
+      makeOutput('bun run typecheck', 2),
+      makeOutput('bun run test', 1, { baselineFailed: true }),
+    ]
+    const signals = computeDeterministicSignals(outputs)
+    expect(signals.failCount).toBe(1)
+    expect(signals.compiles).toBe(false)
+    const clamped = clampScoresByDeterministicSignals(makeJudgeResult({ overallScore: 9 }), signals)
+    expect(clamped.overallScore).toBe(3)
+  })
+
+  test('baselineFailed on a passing check is ignored', () => {
+    const [parsed] = parseFinalCheckOutputs([
+      makeOutput('bun run test', 0, { baselineFailed: true }),
+    ])
+    expect(parsed.preexisting).toBe(false)
+    expect(parsed.passed).toBe(true)
   })
 })

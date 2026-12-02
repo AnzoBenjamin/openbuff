@@ -69,6 +69,24 @@ function makeAgentResults(runs: EvalRun[]): AgentEvalResults {
 }
 
 describe('EvalDataV2Schema (M5-T7 eval-file validation)', () => {
+  test('normalizes scalar env values to strings and rejects non-scalars', () => {
+    const base = { repoUrl: 'https://example.com/repo', evalCommits: [] }
+    const parsed = EvalDataV2Schema.safeParse({
+      ...base,
+      env: { PORT: 3003, DEBUG: false, NAME: 'x' },
+    })
+    expect(parsed.success).toBe(true)
+    expect(parsed.success && parsed.data.env).toEqual({
+      PORT: '3003',
+      DEBUG: 'false',
+      NAME: 'x',
+    })
+    expect(
+      EvalDataV2Schema.safeParse({ ...base, env: { NESTED: { a: 1 } } })
+        .success,
+    ).toBe(false)
+  })
+
   test('accepts the in-repo eval fixture and preserves optional config keys', () => {
     const evalPath = path.join(__dirname, '..', 'eval-idioms-v1.json')
     const raw = JSON.parse(fs.readFileSync(evalPath, 'utf8')) as unknown

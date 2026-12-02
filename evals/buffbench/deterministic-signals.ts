@@ -31,14 +31,21 @@ export interface ParsedCheck {
   category: CheckCategory
   passed: boolean
   exitCode: number
+  /**
+   * Failed here AND on the untouched parent commit (baseline-final-checks.ts):
+   * a pre-existing failure that says nothing about the agent's change.
+   */
+  preexisting: boolean
 }
 
 /** Aggregate deterministic signals derived from a set of final-check outputs. */
 export interface DeterministicSignals {
   /** Total number of final-check commands that ran. */
   commandCount: number
-  /** Number of commands that exited non-zero. */
+  /** Number of commands that exited non-zero and did not already fail on the parent commit. */
   failCount: number
+  /** Number of failed commands that already failed on the untouched parent commit (never clamp). */
+  preexistingFailureCount: number
   /** At least one compile-category command ran and all passed (undefined if none ran). */
   compiles?: boolean
   /** At least one test-category command ran and all passed (undefined if none ran). */
@@ -134,6 +141,7 @@ export function parseFinalCheckOutputs(
     category: classifyCommand(output.command),
     passed: output.exitCode === 0,
     exitCode: output.exitCode,
+    preexisting: output.exitCode !== 0 && output.baselineFailed === true,
   }))
 }
 
@@ -151,13 +159,18 @@ export function computeDeterministicSignals(
     return {
       commandCount: 0,
       failCount: 0,
+      preexistingFailureCount: 0,
       hasAnyFailure: false,
       isEmpty: true,
     }
   }
 
-  const parsed = parseFinalCheckOutputs(outputs)
-  const commandCount = parsed.length
+  const all = parseFinalCheckOutputs(outputs)
+  const commandCount = all.length
+  const preexistingFailureCount = all.filter((p) => p.preexisting).length
+  // A check that already fails on the parent commit carries no signal about
+  // the change, so it counts toward neither failures nor category signals.
+  const parsed = all.filter((p) => !p.preexisting)
   const failCount = parsed.filter((p) => !p.passed).length
   const hasAnyFailure = failCount > 0
 
@@ -173,6 +186,7 @@ export function computeDeterministicSignals(
   return {
     commandCount,
     failCount,
+    preexistingFailureCount,
     compiles: categorySignal('compile'),
     testsPass: categorySignal('test'),
     lintPass: categorySignal('lint'),
