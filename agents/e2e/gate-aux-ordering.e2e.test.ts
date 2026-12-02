@@ -3002,6 +3002,44 @@ describe('base2 specialist reviewer-gate state machine e2e', () => {
       ]),
     )
     const g3bFingerprint = specialistFingerprintFromSpawn(spawn2.value)
+    // Each family's fresh packet carries its own repair context: the repair
+    // claimed only the reliability finding, so only that finding is marked,
+    // and neither specialist packet includes executed validation evidence.
+    const promptFor = (agentType: string): string =>
+      String(
+        (
+          (spawn2.value as any).input.agents as Array<{
+            agent_type: string
+            prompt: string
+          }>
+        ).find((agent) => agent.agent_type === agentType)!.prompt,
+      )
+    const lineAfterFinding = (prompt: string, summary: string): string => {
+      const lines = prompt.split('\n')
+      const index = lines.findIndex(
+        (line) => line.startsWith('  - ') && line.includes(summary),
+      )
+      expect(index).toBeGreaterThan(-1)
+      return lines[index + 1] ?? ''
+    }
+    const relPrompt = promptFor('reliability-reviewer')
+    const compatPrompt = promptFor('compatibility-reviewer')
+    expect(relPrompt).toContain('Repair round: 1. This is a re-review.')
+    expect(lineAfterFinding(relPrompt, relFinding.summary)).toBe(
+      '    (gate note: the latest repair claims it addressed this finding; verify against current bytes.)',
+    )
+    expect(compatPrompt).toContain('Repair round: 1. This is a re-review.')
+    expect(lineAfterFinding(compatPrompt, compatFinding.summary)).not.toContain(
+      'gate note',
+    )
+    expect(compatPrompt).toContain(
+      'Findings this repair claims to address (0): 0 marked inline above',
+    )
+    for (const prompt of [relPrompt, compatPrompt]) {
+      expect(prompt).toContain(
+        '  - Executed validation: no gate-run validation result for this exact snapshot is included in this packet; treat the requested checks above as not run.',
+      )
+    }
     // Feed every routed agent again: reliability-reviewer now PASSES while
     // compatibility-reviewer still blocks, so only reliability's owed entry
     // clears and the compatibility blocking notice is the next yield.
@@ -3032,6 +3070,66 @@ describe('base2 specialist reviewer-gate state machine e2e', () => {
     expect(
       (agentState as any).base2ActiveWork.specialistReviewGatesDone,
     ).toContain('reliability-reviewer')
+    // A clean pass resolves the family's findings, so its repair history is
+    // dropped; the still-blocking family keeps its own.
+    const remainingAttempts = (agentState as any).base2ActiveWork
+      .repairAttempts as Array<{ reviewer: string }>
+    expect(
+      remainingAttempts.some(
+        (attempt) => attempt.reviewer === 'reliability-reviewer',
+      ),
+    ).toBe(false)
+    expect(
+      remainingAttempts.some(
+        (attempt) => attempt.reviewer === 'compatibility-reviewer',
+      ),
+    ).toBe(true)
+  })
+
+  test('a specialist with no findings or repairs of its own is not told it is re-reviewing in a later round', () => {
+    // specialistRepairRoundCount is shared by every specialist family, so a
+    // later round must not label a family's first review as a re-review.
+    mkdirSync(`${SPECIALIST_SCRATCH_ROOT}/state`, { recursive: true })
+    writeFileSync(SPECIALIST_FILE, 'export const session = "v1"\n')
+    const agentState = {
+      agentId: 'base2-custom',
+      base2ActiveWork: specialistSeed({
+        openReviewerBlockers: [],
+        openReviewerFindings: [],
+        specialistRepairRoundCount: 2,
+        owedReviewerRevalidations: [
+          'reliability-reviewer',
+          'performance-specialist',
+        ],
+        requiredReviewerRevalidation: 'reliability-reviewer',
+      }),
+    }
+    const gen = createBase2('default').handleSteps!({
+      agentState,
+      prompt: 'Please finish the pending work.',
+      params: {},
+    } as any)
+    gen.next() // git_status
+    gen.next(feedJson({ status: ` M ${SPECIALIST_FILE}` })) // context-pruner
+    gen.next() // pinned message
+    expect(gen.next().value).toBe('STEP')
+    gen.next(finishStepWithToolResult({})) // post-step git_status
+    gen.next(feedJson({ status: ` M ${SPECIALIST_FILE}` })) // review bundle
+    const spawn = gen.next(
+      feedJson({ snapshotId: 'later-round', files: [SPECIALIST_FILE] }),
+    )
+    const agents = (spawn.value as any).input.agents as Array<{
+      agent_type: string
+      prompt: string
+    }>
+    expect(agents.map((agent) => agent.agent_type)).toEqual(
+      expect.arrayContaining(['reliability-reviewer', 'performance-specialist']),
+    )
+    for (const agent of agents) {
+      expect(agent.prompt).not.toContain('Repair round:')
+      expect(agent.prompt).not.toContain('Repair re-review.')
+      expect(agent.prompt).not.toContain('Current repair delta')
+    }
   })
 
   test.each([true, false])(

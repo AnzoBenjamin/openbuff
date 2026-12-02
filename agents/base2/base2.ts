@@ -1358,9 +1358,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // empty wave ledger.
       activeWorkState.specialistWaveCreditMarkers ??= {}
       activeWorkState.reviewReceipts ??= []
-      if (!Array.isArray(activeWorkState.repairAttempts)) {
-        activeWorkState.repairAttempts = []
-      }
+      // Serialized state can come from another build or be hand-edited; drop
+      // malformed repair attempts instead of letting the ledger throw on them.
+      activeWorkState.repairAttempts = normalizeRepairAttempts(
+        activeWorkState.repairAttempts,
+      )
       activeWorkState.auxGatesLastPendingFiles ??= []
       // Gate-issued per-task plan validation receipts, published ONLY when the
       // validation/reviewer gate actually runs. The PRESENCE of this key is
@@ -6656,6 +6658,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         repairRound: Number(
                           activeWorkState.reviewerRepairRoundCount ?? 0,
                         ),
+                        executedValidationSummary: validationSummary,
                       },
                     ),
                     'Read large files via read_files windows (bounded block reads), paging through the whole file. Read every pending path with native read_files and cover all bytes. For a deletion, attempt one read of that exact path. A quoted hash, outline, or name does not substitute for the native read.',
@@ -6711,6 +6714,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                           repairRound: Number(
                             activeWorkState.reviewerRepairRoundCount ?? 0,
                           ),
+                          executedValidationSummary: validationSummary,
                         },
                       ),
                       '',
@@ -8452,6 +8456,13 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           scopeFiles?: string[]
           currentFingerprint?: string
           repairRound?: number
+          /**
+           * Gate-run validation result for this exact snapshot, when the
+           * caller has one. Without it the packet says plainly that no
+           * executed result is included, so requested checks are never read
+           * as having run.
+           */
+          executedValidationSummary?: string
         },
       ): string[] {
         const lines: string[] = []
@@ -8464,27 +8475,53 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         const familyAttempts = (activeWorkState.repairAttempts ?? []).filter(
           (attempt) => attempt.reviewer === reviewer,
         )
-        if (repairRound > 0) {
-          lines.push(`Repair round: ${repairRound}. This is a re-review.`)
-        } else if (ownFindings.length > 0 || familyAttempts.length > 0) {
+        const currentAttempt =
+          familyAttempts.length > 0
+            ? familyAttempts[familyAttempts.length - 1]
+            : undefined
+        // Only a family with its own open findings or repair attempts is
+        // re-reviewing. The caller's counter can be shared across families
+        // (specialistRepairRoundCount counts every specialist's repairs), so
+        // a family with neither is on its first review even in a later round,
+        // and its own latest attempt round wins over the shared counter.
+        if (ownFindings.length > 0 || familyAttempts.length > 0) {
+          const familyRound =
+            currentAttempt?.round !== undefined && currentAttempt.round > 0
+              ? currentAttempt.round
+              : repairRound
           lines.push(
-            'Repair re-review. This reviewer execution is fresh; verify the repair independently against current bytes.',
+            familyRound > 0
+              ? `Repair round: ${familyRound}. This is a re-review.`
+              : 'Repair re-review. This reviewer execution is fresh; verify the repair independently against current bytes.',
           )
         }
+        const claimedFindingIds = new Set(currentAttempt?.findingIds ?? [])
         if (ownFindings.length > 0) {
           lines.push(
-            'Findings raised earlier are listed below. Repair receipts are claims, not clearance: independently verify each finding against exact current file reads. If a finding is genuinely fixed, omit it. If a fix is wrong or incomplete, re-raise the finding with its ORIGINAL text repeated VERBATIM and put your reason on a separate line: the gate matches re-raises by exact text (and by stable finding id when you supplied one), so a reworded re-raise is treated as a brand-new finding and the repair loop cannot converge. You may also raise any new issue you independently find.',
+            'Findings raised earlier are listed below. Repair receipts are claims, not clearance: independently verify each finding against exact current file reads. If a finding is genuinely fixed, omit it from findings and add a requirementCoverage entry for it with status "satisfied", the finding\'s original text or id as the requirement, and the exact file:line that fixes it as evidence. If a fix is wrong or incomplete, re-raise the finding with its ORIGINAL text repeated VERBATIM and put your reason on a separate line: the gate matches re-raises by exact text (and by stable finding id when you supplied one), so a reworded re-raise is treated as a brand-new finding and the repair loop cannot converge. You may also raise any new issue you independently find.',
           )
+          if (claimedFindingIds.size > 0) {
+            lines.push(
+              'Lines starting "(gate note:" are annotations, never part of a finding\'s text; do not copy them into a re-raise.',
+            )
+          }
           // Active findings are convergence obligations, not historical
           // transcript. Never silently drop one from a fresh reviewer's
           // packet; every open finding must remain available for verification
-          // or an identity-preserving re-raise.
+          // or an identity-preserving re-raise. The verbatim text carries no
+          // gate-synthesized id, so the latest repair's claim is marked on its
+          // own line under the finding it names.
           for (const finding of ownFindings) {
             lines.push(`  - ${finding.text}`)
+            if (claimedFindingIds.has(finding.id)) {
+              lines.push(
+                '    (gate note: the latest repair claims it addressed this finding; verify against current bytes.)',
+              )
+            }
           }
         }
 
-        if (familyAttempts.length > 0) {
+        if (currentAttempt) {
           const formatAttemptSummary = (
             attempt: NonNullable<Base2ActiveWorkState['repairAttempts']>[number],
           ): string =>
@@ -8505,7 +8542,6 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             }
           }
 
-          const currentAttempt = familyAttempts[familyAttempts.length - 1]
           lines.push(
             'Current repair delta (newest attempt; navigational claims only, independently verify exact current bytes):',
           )
@@ -8521,10 +8557,19 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               `  - ${label} (${totalCount}): ${shown.join(', ') || '(none)'}${omitted > 0 ? `; +${omitted} more retained by count only` : ''}`,
             )
           }
-          appendDeltaList(
-            'Addressed finding IDs',
-            currentAttempt.findingIds,
-            currentAttempt.findingCount,
+          const listedFindingIds = new Set(ownFindings.map((finding) => finding.id))
+          const markedCount = currentAttempt.findingIds.filter((id) =>
+            listedFindingIds.has(id),
+          ).length
+          const unlistedClaims = currentAttempt.findingIds.filter(
+            (id) => !listedFindingIds.has(id),
+          )
+          const unretainedClaims = Math.max(
+            0,
+            currentAttempt.findingCount - currentAttempt.findingIds.length,
+          )
+          lines.push(
+            `  - Findings this repair claims to address (${currentAttempt.findingCount}): ${markedCount} marked inline above${unlistedClaims.length > 0 ? `; not among the findings listed above: ${unlistedClaims.slice(0, 8).join(', ')}` : ''}${unretainedClaims > 0 ? `; +${unretainedClaims} more retained by count only (not marked)` : ''}`,
           )
           appendDeltaList(
             'Runtime-confirmed changed files',
@@ -8534,10 +8579,17 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           appendDeltaList(
             'Requested validation (requested, NOT executed evidence)',
             currentAttempt.requestedValidation,
-            Number(
-              currentAttempt.requestedValidationCount ??
-                currentAttempt.requestedValidation.length,
-            ),
+            currentAttempt.requestedValidationCount,
+          )
+          const executedValidation = (
+            options?.executedValidationSummary ?? ''
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+          lines.push(
+            executedValidation
+              ? `  - Executed validation for this exact snapshot (gate-run): ${executedValidation.length > 300 ? `${executedValidation.slice(0, 297).trimEnd()}...` : executedValidation}`
+              : '  - Executed validation: no gate-run validation result for this exact snapshot is included in this packet; treat the requested checks above as not run.',
           )
           if (currentAttempt.truncated) {
             lines.push(
@@ -13454,6 +13506,66 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         )
       }
 
+      // Keeps only well-formed repair attempts (the shape recordReviewerRepairAttempt
+      // writes). A record missing its requestedValidationCount, written before
+      // that field existed, is normalized to the retained list's length.
+      function normalizeRepairAttempts(
+        value: unknown,
+      ): NonNullable<Base2ActiveWorkState['repairAttempts']> {
+        if (!Array.isArray(value)) return []
+        const isStringList = (candidate: unknown): candidate is string[] =>
+          Array.isArray(candidate) &&
+          candidate.every((item) => typeof item === 'string')
+        const isCount = (candidate: unknown): candidate is number =>
+          typeof candidate === 'number' &&
+          Number.isSafeInteger(candidate) &&
+          candidate >= 0
+        const normalized: NonNullable<Base2ActiveWorkState['repairAttempts']> = []
+        for (const entry of value) {
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+          const record = entry as Record<string, unknown>
+          if (
+            typeof record.sessionId !== 'string' ||
+            typeof record.reviewer !== 'string' ||
+            record.reviewer.length === 0 ||
+            (record.agentType !== 'repair-editor' &&
+              record.agentType !== 'test-writer') ||
+            (record.round !== undefined && !isCount(record.round)) ||
+            typeof record.status !== 'string' ||
+            !isStringList(record.findingIds) ||
+            !isCount(record.findingCount) ||
+            !isStringList(record.changedFiles) ||
+            !isCount(record.changedFileCount) ||
+            !isStringList(record.requestedValidation) ||
+            (record.requestedValidationCount !== undefined &&
+              !isCount(record.requestedValidationCount)) ||
+            typeof record.recordedAt !== 'string' ||
+            (record.truncated !== undefined &&
+              typeof record.truncated !== 'boolean')
+          ) {
+            continue
+          }
+          normalized.push({
+            sessionId: record.sessionId,
+            reviewer: record.reviewer,
+            agentType: record.agentType,
+            ...(record.round !== undefined ? { round: record.round as number } : {}),
+            status: record.status,
+            findingIds: record.findingIds,
+            findingCount: record.findingCount,
+            changedFiles: record.changedFiles,
+            changedFileCount: record.changedFileCount,
+            requestedValidation: record.requestedValidation,
+            requestedValidationCount:
+              (record.requestedValidationCount as number | undefined) ??
+              record.requestedValidation.length,
+            recordedAt: record.recordedAt,
+            ...(record.truncated === true ? { truncated: true } : {}),
+          })
+        }
+        return normalized
+      }
+
       function recordReviewerRepairAttempt(options: {
         reviewer: string
         agentType: 'repair-editor' | 'test-writer'
@@ -13501,10 +13613,13 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             )
             .map((finding) => finding.id),
         )
+        // Only ids naming this family's own open findings are recorded. With
+        // no open findings at all, a claim cannot be checked against anything
+        // (and may name another family's finding), so nothing is recorded.
         const claimedFindingIds = options.receipt?.findingsAddressed ?? []
-        const relevantFindingIds = allOpenFindings.length > 0
-          ? claimedFindingIds.filter((id) => ownOpenFindingIds.has(id))
-          : claimedFindingIds
+        const relevantFindingIds = claimedFindingIds.filter((id) =>
+          ownOpenFindingIds.has(id),
+        )
         const findings = compactList(
           relevantFindingIds,
           MAX_RETAINED_LIST_ITEMS,
@@ -13828,6 +13943,21 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           ),
           fitReceiptToStorageBound(receipt),
         ].slice(-24)
+        // A clean LOOKS_GOOD resolves every finding this family raised, so its
+        // repair history no longer describes open work. Keeping it would show
+        // a stale "current repair delta" on a later re-review of this family
+        // (for example an owed revalidation after another family's repair)
+        // and hold retention slots that families with open work need.
+        // NON_BLOCKING keeps the history: that family's nits stay open.
+        if (result.verdict === 'LOOKS_GOOD') {
+          const retainedAttempts = (activeWorkState.repairAttempts ?? []).filter(
+            (attempt) => attempt.reviewer !== reviewer,
+          )
+          if (retainedAttempts.length !== (activeWorkState.repairAttempts ?? []).length) {
+            activeWorkState.repairAttempts = retainedAttempts
+            markActiveWorkStateChanged()
+          }
+        }
       }
 
       function resetAuxGateFlags(

@@ -85,15 +85,51 @@ A fresh post-repair reviewer receives all active findings and a bounded, truthfu
 - Cleared repair history on all gate-pass paths, including conversation-state reuse.
 - Added unit, lifecycle, multi-family eviction, compaction, retry, and regression coverage without introducing transcript resume.
 
+### Review follow-ups (2026-12-02)
+
+A review of the first implementation found these gaps; all are fixed:
+
+1. Specialist packets were told "Repair round: N. This is a re-review." from the
+   shared `specialistRepairRoundCount` even when the family had no findings or
+   attempts of its own. The round header now appears only for a family with its
+   own open findings or repair attempts, and its own latest attempt round wins
+   over the shared counter.
+2. A family's repair history survived its own clean pass, so a later re-review
+   (for example an owed revalidation after another family's repair) saw a stale
+   "current repair delta". A `LOOKS_GOOD` receipt now drops that family's
+   attempts; `NON_BLOCKING` keeps them because its nits stay open.
+3. Findings are rendered verbatim without gate-synthesized ids (`RF-…`), so the
+   delta's "Addressed finding IDs" could not be matched to them. The latest
+   repair's claim is now marked on its own `(gate note: …)` line under the
+   finding it names; the delta reports how many claims were marked and names
+   any claim not among the listed findings.
+4. Security and specialist packets showed requested validation with nothing
+   about what ran. Every delta now states executed validation: the final
+   reviewer gets the gate-run summary for the exact snapshot, and packets
+   without one (security and specialist reviews run before this snapshot's
+   validation) say no executed result is included and to treat requested checks
+   as not run.
+5. Clearing a finding by omission left no evidence trail. Reviewers are now asked
+   to add a `satisfied` requirementCoverage entry citing the exact file:line that
+   fixes each cleared finding (all three reviewer families have that field).
+6. Serialized repair attempts were only checked to be an array, so a malformed
+   entry made the ledger throw. Entries are now validated on load and malformed
+   ones dropped; a record missing `requestedValidationCount` is normalized.
+7. With no open findings at all, the recorder stored every claimed id unfiltered,
+   including other families' ids. Only ids naming the family's own open findings
+   are recorded now.
+
 ### Validation evidence
 
-- `bun --filter=@codebuff/agents run test` — **1501 passed, 0 failed** across 56 files.
-- `bun --filter=@codebuff/agents run typecheck` — passed.
-- Regenerated `cli/src/agents/bundled-agents.generated.ts`.
-- `bun --no-env-file --no-install test --isolate sdk/src/__tests__/shipped-base2-contract.test.ts` — **18 passed, 0 failed**.
-- `cd sdk && bun run typecheck` — passed.
-- `git diff --check` — passed.
+On `main` with #95 (base2 prompt slimming) merged:
 
-### Pre-existing fixture issue resolved
+- agents: typecheck clean; `bun run test` 1514 pass / 0 fail; gate end-to-end
+  66 pass. The new review follow-up tests fail without their fixes (one, the
+  cross-family id filter with open findings, guards behavior that already held).
+- Gate helpers `--check` fresh; N10 prompt budget passes.
+- Repo-wide typecheck passes.
+- SDK: 7339 pass / 0 fail; offline shipped Base2 lifecycle 18/18.
 
-`execute-plan-with-tests` initially failed because its fixture hashed the provider-projected `read_files` response (`read:<id>`), while the archive correctly retained the native tool result (`cap.v4…`). The fixture now hashes and asserts the native result bytes while retaining provider-wire assertions for compaction behavior. The archive implementation and its corruption refusals were not changed.
+The shipped-base2 SDK fixture change described in an earlier draft of this plan
+(hashing the native read result instead of the provider-projected one) is not
+part of this PR: `main` already carries the same fix from #95.
