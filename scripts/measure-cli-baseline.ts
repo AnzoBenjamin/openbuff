@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { cpus, networkInterfaces, release } from 'node:os'
 import {
+  createReadStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -620,7 +621,7 @@ async function benchmark({
 
 async function hashFile(path: string) {
   const digest = createHash('sha256')
-  for await (const chunk of Bun.file(path).stream()) digest.update(chunk)
+  for await (const chunk of createReadStream(path)) digest.update(chunk)
   return digest.digest('hex')
 }
 
