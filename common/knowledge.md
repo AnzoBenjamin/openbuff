@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Repository authority protocol
+
+- `common/src/util/repository-authority-client.ts` supplies the shared versioned daemon client for the SDK, indexer, and CLI. A bound workspace verifies the physical root and selected epoch. Refusals carry stable codes, and dropped connections surface as authority unavailability.
+- Child process monitor credentials stay distinct from cancellation credentials. A cancellation owner can transfer while the original process monitor continues to report liveness and confirm cleanup.
+
 ## Admitted tools, gates and execution receipts
 
 - Provider schemas, authorizations and tool outcomes are separate contracts. The canonical tool mirrors and CLI starter types come from `scripts/generate-tool-definitions.ts`; do not invent authority from a generator-only name, compatibility alias, or bare SDK result.

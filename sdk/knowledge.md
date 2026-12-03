@@ -1,5 +1,11 @@
 # SDK Package Knowledge
 
+## Native repository cutover
+
+- `migrateRepositoryAuthority` quiesces the repository, stages exact legacy transaction and child evidence, and activates the selected daemon epoch. Recovery retains the original intent log and fences paths whose ownership remains unresolved.
+- The selected native daemon publishes file transactions, workspace checkpoints, run journal events, and normalized index generations. A lost write response leaves the result unconfirmed until reconciliation.
+- Managed worktree landing requires completed workers and exact validation receipts for the selected checkouts. Publication uses a dedicated Git ref and preserves the source branch and checkout contents.
+
 ## Owned operator actions and verified package candidates
 
 - `OpenbuffClient.runScopedAudit` is an explicit artifact-only host lane; ordinary model results do not grant it. Scoped data-only workers, native artifact receipts, and bound source snapshots precede synthesis. The staged dependency runner can restore attributable broker postimages, not arbitrary shell effects.
