@@ -619,6 +619,22 @@ export type Base2ActiveWorkState = Base2GateState & {
   }
   /** Reviewer-family specialist gates completed for the current pending set. */
   specialistReviewGatesDone?: string[]
+  specialistRuntimeEvidence?: Array<{
+    id: string
+    reviewer: string
+    snapshot: string
+    workspaceSnapshot: string
+    files: string[]
+    description: string
+    run?: {
+      receiptId: string
+      command: string
+      stdout: string
+      stderr: string
+      fullLogPath?: string
+    }
+    attemptedReviewReceiptId?: string
+  }>
   /**
    * Every reviewer family that still owes a fresh re-attestation. Superset of
    * requiredReviewerRevalidation, which is retained as the first entry for

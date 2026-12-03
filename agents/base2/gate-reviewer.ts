@@ -45,6 +45,76 @@ type StructuredReviewerOutput = {
   reviewedFiles?: string[]
   schemaVersion?: number
   findingRecords?: ReviewerFindingRecord[]
+  runtimeEvidenceRequests?: ReviewerRuntimeEvidenceRequest[]
+}
+
+type ReviewerRuntimeEvidenceRequest = {
+  id: string
+  description: string
+}
+
+export function partitionSpecialistReviewBlockers(
+  reviewer: string,
+  toolResult: unknown,
+) {
+  const raw = collectReviewerBlockers(toolResult)
+  const parentOwned = collectParentOwnedRequirementBlockers(raw, toolResult)
+  const source = raw.filter((blocker) => !parentOwned.has(blocker))
+  const outputs = collectStructuredReviewerOutputs(toolResult)
+  const requests = new Map<string, ReviewerRuntimeEvidenceRequest>()
+  for (const output of outputs) {
+    for (const request of output.runtimeEvidenceRequests ?? []) {
+      requests.set(request.id, request)
+    }
+  }
+  // Persisted performance receipts predate the separate runtime channel.
+  // Only the recorded measurement-only dimension variants are equivalent.
+  const legacyBenchmark = reviewer === 'performance-specialist' &&
+    outputs.flatMap((output) => output.requirementCoverage ?? []).find((row) =>
+      (row.status === 'uncertain' || row.status === 'missing') &&
+      /runtime before\/after performance evidence.*p95 TTFB.*cache warm/i.test(row.requirement),
+    )
+  if (legacyBenchmark && requests.size === 0) {
+    requests.set('warm-cache-p95-ttfb', {
+      id: 'warm-cache-p95-ttfb',
+      description: legacyBenchmark.requirement,
+    })
+  }
+  const benchmarkDimensions = new Set<string>()
+  if (legacyBenchmark) {
+    for (const output of outputs) {
+      for (const dimension of ['measurement_design_and_fixed_baselines', 'statistical_before_after_evidence']) {
+        const status = output.dimensions?.[dimension]
+        if (status && /^block\w*:\s*(?:no\b|missing\b|insufficient\b)/i.test(status)) {
+          benchmarkDimensions.add(`${dimension} review dimension failed`)
+        }
+      }
+    }
+  }
+  const blockers = requests.size === 0 ? source : source.filter((blocker) => {
+    const text = blocker.replace(/^(?:(?:BLOCKING|NON_BLOCKING):\s*|\[performance-specialist:[^\]]+\]\s*|requirement (?:missing|uncertain):\s*)+/i, '').trim()
+    if (text === '(no findings provided)') return false
+    if (legacyBenchmark && (text === legacyBenchmark.requirement.trim() || benchmarkDimensions.has(text))) return false
+    return true
+  })
+  return { raw, blockers, parentOwned, requests: [...requests.values()].slice(0, 4) }
+}
+
+export function specialistFindingPaths(
+  record: { evidence?: string[]; correction?: string } | undefined,
+  text: string,
+  scope: string[],
+): string[] {
+  const allowed = new Set(scope.map(normalizeGateFilePath))
+  const cited = new Set<string>()
+  for (const citation of [text, ...(record?.evidence ?? []), record?.correction ?? '']) {
+    for (const match of citation.matchAll(/(?:^|[\s`'"(\[,])((?:\.\/)?[\w@./+\x2D]*\.[\w-]+)(?=$|[\s`'":),;\]])/g)) {
+      const path = normalizeGateFilePath(match[1])
+      if (allowed.has(path)) cited.add(path)
+    }
+  }
+  if (cited.size === 0 && allowed.size === 1) return [...allowed]
+  return [...cited]
 }
 
 export type ReviewerFindingRecord = {
@@ -715,7 +785,7 @@ export function collectReviewerBlockers(toolResult: unknown): string[] {
   // Nested spawn/set_output wrappers can surface the same structured receipt
   // twice; exact-string de-dupe keeps first-seen order without dropping
   // legitimately distinct blockers.
-  if (structuredBlockers.length > 0) {
+  if (structured.length > 0) {
     return dedupeExactStringsPreserveOrder(structuredBlockers)
   }
 
@@ -934,7 +1004,9 @@ function resolveReviewerFinalizationVerdict(
   const structured = collectStructuredReviewerOutputs(toolResult)
   // Coverage-adequacy contract (M6.3): missing coverage blocks finalization
   // even if the text verdict is LOOKS_GOOD / NON_BLOCKING.
-  if (structured.some((entry) => entry.coverage === 'missing')) {
+  if (structured.some((entry) =>
+    entry.coverage === 'missing' || (entry.runtimeEvidenceRequests?.length ?? 0) > 0,
+  )) {
     return ''
   }
   // Incomplete in-scope requirements (missing/uncertain) also block
@@ -1197,6 +1269,15 @@ function visitForStructuredVerdict(
                     : {}),
                 },
               ]
+            })
+          : undefined,
+        runtimeEvidenceRequests: Array.isArray(record.runtimeEvidenceRequests)
+          ? record.runtimeEvidenceRequests.slice(0, 4).flatMap((item) => {
+              if (!item || typeof item !== 'object') return []
+              const { id, description } = item as Record<string, unknown>
+              if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
+                typeof description !== 'string' || !description.trim() || description.length > 1000) return []
+              return [{ id, description: description.trim() }]
             })
           : undefined,
       })

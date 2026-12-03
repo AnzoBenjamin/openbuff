@@ -69,6 +69,7 @@ export const createCodeEditor = (options: {
               path: { type: 'string' },
               quote: { type: 'string' },
               reason: { type: 'string' },
+              findingId: { type: 'string' },
             },
             required: ['path', 'quote', 'reason'],
           },
@@ -134,6 +135,17 @@ export const createCodeEditor = (options: {
           items: { type: 'string' },
         },
         findingsAddressed: { type: 'array', items: { type: 'string' } },
+        findingOutcomes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              status: { type: 'string', enum: ['edited', 'already_satisfied', 'unresolved'] },
+            },
+            required: ['id', 'status'],
+          },
+        },
         unresolved: { type: 'array', items: { type: 'string' } },
         requestedValidation: { type: 'array', items: { type: 'string' } },
       },
@@ -336,12 +348,23 @@ ${PLACEHOLDER.LANGUAGE_PROFILE}
 ${PLACEHOLDER.FRONTEND_SECTION}`,
 
     handleSteps: function* ({ agentState: initialAgentState, prompt, params }) {
-      const targetFiles = extractTargetFiles(
-        prompt,
-        initialAgentState.messageHistory,
-      )
+      const handoff = asRecord(asRecord(params)?.handoff)
+      const handoffFindings = Array.isArray(handoff?.findings)
+        ? handoff.findings.flatMap((item) => {
+            const finding = asRecord(item)
+            if (typeof finding?.id !== 'string' || !Array.isArray(finding.files)) return []
+            const paths = finding.files.filter((path): path is string => typeof path === 'string')
+              .map(normalizeFilePath).filter(Boolean)
+            return [{ id: finding.id, paths }]
+          })
+        : []
+      const declaredFiles = extractTargetFiles(prompt, initialAgentState.messageHistory)
+      const targetFiles = [...new Set([
+        ...declaredFiles,
+        ...handoffFindings.flatMap(({ paths }) => paths),
+      ])]
 
-      type NoopEvidence = { path: string; quote: string; reason: string }
+      type NoopEvidence = { path: string; quote: string; reason: string; findingId?: string }
       const seenEvidence = new Set<string>()
       const seenMutations = new Set<string>()
       const latestSourceByPath = new Map<string, string[]>()
@@ -351,10 +374,10 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
       // Prime the editor with the exact declared targets before its first model
       // step. Only a complete authenticated paths read grants whole-file
       // authorization. Missing targets remain eligible for create edits.
-      if (targetFiles.length > 0) {
+      if (declaredFiles.length > 0) {
         const preRead = yield {
           toolName: 'read_files',
-          input: { paths: targetFiles },
+          input: { paths: declaredFiles },
         }
         agentState = preRead.agentState
         recordReadEvidence(preRead.toolResult ?? [])
@@ -376,7 +399,6 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         const result = yield 'STEP'
         agentState = result.agentState
         // Yielding STEP again at an explicit host cap would re-trigger it.
-        if (result.hitStepCap) break
         const history = agentState.messageHistory
         const recentMessages = history[inspectedLength - 1] === inspectedTail
           ? history.slice(inspectedLength)
@@ -418,10 +440,14 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         // A source-backed no-op is an explicit completion, not another idle
         // step or a mutation receipt. A prior dispatched edit instead follows
         // the transaction-result path; its effects may be uncertain.
-        noopEvidence = agencyHasMutationResult
-          ? undefined
-          : readNoopEvidence(recentMessages.findLast((message) => message.role === 'assistant'))
-        if (noopEvidence) break
+        const finalMessage = recentMessages.findLast((message) => message.role === 'assistant')
+        noopEvidence = (!agencyHasMutationResult || handoffFindings.length > 0)
+          ? readNoopEvidence(finalMessage)
+          : undefined
+        if (result.hitStepCap ||
+          (noopEvidence && !agencyHasMutationResult && targetFiles.every((path) =>
+            noopEvidence?.some((citation) => citation.path === path),
+          ))) break
 
         const recovery = agencyHasMutationResult
           ? getPendingTransactionRecovery(history.slice(initialMessageHistoryLength))
@@ -476,13 +502,30 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         targetFiles,
         changedFiles,
       )
-      if (targetFileProgress && noopEvidence) targetFileProgress.pendingTargetFiles = []
+      if (targetFileProgress && noopEvidence) {
+        targetFileProgress.pendingTargetFiles = targetFileProgress.pendingTargetFiles.filter((path) =>
+          !noopEvidence?.some((citation) => citation.path === path),
+        )
+      }
+      const findingOutcomes = handoffFindings.map(({ id, paths }) => ({
+        id,
+        status: paths.some((path) => changedFiles.some((changed) => normalizeFilePath(changed) === path))
+          ? 'edited'
+          : paths.length > 0 && paths.every((path) =>
+              noopEvidence?.some((citation) => citation.findingId === id && citation.path === path),
+            )
+            ? 'already_satisfied'
+            : 'unresolved',
+      }))
       const unresolved = targetFileProgress?.pendingTargetFiles ?? []
-      const status = noopEvidence
+      const unresolvedFindings = findingOutcomes.some((finding) => finding.status === 'unresolved')
+      const noopComplete = !!noopEvidence && !agencyHasMutationResult &&
+        unresolved.length === 0 && !unresolvedFindings
+      const status = noopComplete
         ? 'completed'
         : changedFiles.length === 0
           ? 'blocked'
-          : unresolved.length > 0 || stoppedForRepeatedNoAction
+          : unresolved.length > 0 || unresolvedFindings || stoppedForRepeatedNoAction
             ? 'partial'
             : 'completed'
       const repeatReason = stoppedForRepeatedNoAction
@@ -506,10 +549,7 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
       // intersection against canonical mutation receipts before the parent
       // gate trusts the claim, so this preserves the fail-closed handoff
       // contract without making every completed repair look incomplete.
-      const findingsAddressed = extractAddressedHandoffFindingIds(
-        params,
-        changedFiles,
-      )
+      const findingsAddressed = findingOutcomes.filter(({ status }) => status === 'edited').map(({ id }) => id)
 
       const receiptResult = yield {
         toolName: 'set_output',
@@ -595,10 +635,12 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
       }
 
       function buildReceiptOutput(messages: unknown[]) {
-        const reportBriefItems = status === 'completed' && !noopEvidence
+        const reportBriefItems = status === 'completed' && !noopComplete
         return {
           status,
-          ...(noopEvidence ? { completionKind: 'noop', evidence: noopEvidence } : {}),
+          ...(noopComplete ? { completionKind: 'noop' } : {}),
+          ...(noopEvidence ? { evidence: noopEvidence } : {}),
+          ...(findingOutcomes.length > 0 ? { findingOutcomes } : {}),
           messages,
           changedFiles,
           ...(blockedReason !== undefined ? { blockedReason } : {}),
@@ -678,9 +720,7 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
               ]) || learned
             }
           }
-          if (!agencyHasMutationResult) {
-            for (const [path, excerpts] of sources) latestSourceByPath.set(path, excerpts)
-          }
+          for (const [path, excerpts] of sources) latestSourceByPath.set(path, excerpts)
         }
         return learned
       }
@@ -696,8 +736,9 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
           .map((part) => asRecord(part)?.text)
           .join('').trim()
         if (text.length > 24_000) return
-        const match = /^<editor_noop>([\s\S]+)<\/editor_noop>$/.exec(text)
-        if (!match) return
+        const matches = [...text.matchAll(/<editor_noop>([\s\S]*?)<\/editor_noop>/g)]
+        if (matches.length !== 1) return
+        const [match] = matches
         let entries: unknown
         try {
           entries = JSON.parse(match[1])
@@ -720,11 +761,16 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
             !reason.trim() || reason.length > 500 ||
             !latestSourceByPath.get(path)?.some((source) => source.includes(quote))
           ) return
-          evidence.push({ path, quote, reason })
+          const findingId = typeof citation.findingId === 'string' ? citation.findingId : undefined
+          if (handoffFindings.length > 0 && !handoffFindings.some((finding) =>
+            finding.id === findingId && finding.paths.includes(path),
+          )) return
+          evidence.push({ path, quote, reason, ...(findingId ? { findingId } : {}) })
           covered.add(path)
         }
         // Check the source citation, not the model's semantic conclusion.
-        return targetFiles.every((path) => covered.has(path)) ? evidence : undefined
+        return handoffFindings.length > 0 || targetFiles.every((path) => covered.has(path))
+          ? evidence : undefined
       }
 
       function extractChangedFiles(messages: unknown[]): string[] {
@@ -1048,45 +1094,6 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         return Object.values(value as Record<string, unknown>).some((item) =>
           containsMalformedTransactionInput(item, depth + 1),
         )
-      }
-
-      function extractAddressedHandoffFindingIds(
-        value: unknown,
-        changedFiles: string[],
-      ): string[] {
-        if (!value || typeof value !== 'object') return []
-        const handoff = (value as Record<string, unknown>).handoff
-        if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)) {
-          return []
-        }
-        const findings = (handoff as Record<string, unknown>).findings
-        if (!Array.isArray(findings)) return []
-
-        const changedPaths = new Set(
-          changedFiles.map(normalizeFilePath).filter(Boolean),
-        )
-        if (changedPaths.size === 0) return []
-
-        const addressed = new Set<string>()
-        for (const finding of findings) {
-          if (!finding || typeof finding !== 'object' || Array.isArray(finding)) {
-            continue
-          }
-          const record = finding as Record<string, unknown>
-          const id = typeof record.id === 'string' ? record.id.trim() : ''
-          const files = Array.isArray(record.files) ? record.files : []
-          if (
-            id &&
-            files.some(
-              (file) =>
-                typeof file === 'string' &&
-                changedPaths.has(normalizeFilePath(file)),
-            )
-          ) {
-            addressed.add(id)
-          }
-        }
-        return [...addressed]
       }
 
       // Called only when `changedFiles.length === 0` (so the status resolves to

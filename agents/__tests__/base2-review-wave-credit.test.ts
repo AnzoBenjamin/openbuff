@@ -320,8 +320,9 @@ describe('base2 wave credit accumulation across specialists', () => {
       'return spawnableSpecialists.filter((agentType) => {',
     )
     expect(base2Source).toContain(
-      'if (!specialistTerminalFailure) {\n                for (const agentType of spawnableSpecialists) {',
+      'if (!specialistTerminalFailure) {\n                const adjudicationOrder = [',
     )
+    expect(base2Source).toContain('for (const agentType of adjudicationOrder) {')
     expect(base2Source).toContain(
       'for (const routedAgent of spawnableSpecialists) {',
     )
@@ -333,7 +334,7 @@ describe('base2 wave credit accumulation across specialists', () => {
       'if (blockers.length === 0) {\n                      recordWaveCompletionsForFiles('
     expect(base2Source.split(guardedWaveRecord).length - 1).toBe(2)
     expect(base2Source).toContain(
-      'for (const agentType of spawnableSpecialists) {\n                  const expectedSnapshotId',
+      'for (const agentType of adjudicationOrder) {\n                  const expectedSnapshotId',
     )
   })
 

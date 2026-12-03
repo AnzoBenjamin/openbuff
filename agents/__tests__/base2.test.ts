@@ -12549,6 +12549,97 @@ describe('base2 gate-state reviewer-family and skip-reason fields', () => {
     }
   })
 
+  test('routes runtime evidence to basher and reopens the originating specialist', () => {
+    const { tmpDir, gateFile } = seedReliabilityFixture('base2-specialist-runtime-')
+    try {
+      const agentState = { agentId: 'base2-custom', base2ActiveWork: seededSpecialistGateState(gateFile) }
+      const { gen, fingerprint } = driveToSpecialistSpawn(gateFile, agentState)
+      const reviewer = (snapshotFingerprint: string, needsBenchmark: boolean) => feedJson({
+        agentType: 'reliability-reviewer',
+        value: {
+          schemaVersion: 1, family: 'reviewer', verdict: 'LOOKS_GOOD',
+          snapshotFingerprint, reviewedFiles: [gateFile], findings: [], coverage: 'covered',
+          dimensions: {}, requirementCoverage: [
+            { requirement: 'BLOCKING: previously missing retry handling', status: 'satisfied', evidence: ['Source verified'] },
+          ],
+          ...(needsBenchmark && { runtimeEvidenceRequests: [{ id: 'retry-latency', description: 'Measure p95 retry latency.' }] }),
+        },
+      })
+      const pending = gen.next(reviewer(fingerprint, true)).value as any
+      expect(pending).toMatchObject({ toolName: 'add_message' })
+      const id = 'reliability-reviewer/' + fingerprint + '/retry-latency'
+      expect(pending.input.content).toContain(id)
+      expect(pending.input.content).toContain('evidence_request_id')
+      const work = agentState.base2ActiveWork as any
+      expect(work.specialistReviewGatesDone).toEqual([])
+      const runner = (receiptId: string, exitCode: number, stdout: string) => ({
+        agentType: 'basher', agentId: receiptId, agentName: 'Basher', value: {},
+        agentReceipt: {
+          schemaVersion: 1, receiptId, status: 'completed', changedFiles: [],
+          output: { type: 'structuredOutput', value: {
+            evidenceRequestId: id, command: 'bun run benchmark',
+            executionStatus: { version: 1, kind: 'exited', exitCode }, stdout,
+          } },
+        },
+      })
+      let next = gen.next().value as any
+      let executed = false
+      for (let i = 0; i < 12 && next?.toolName !== 'spawn_agents'; i++) {
+        if (next === 'STEP') {
+          expect(executed).toBe(false)
+          next = gen.next(finishStepWithToolResult([
+            runner('failed', 1, 'invalid measurements'),
+            runner('measured', 0, 'p95 retry latency 4 ms'),
+          ])).value
+          executed = true
+        } else if (next?.toolName === 'git_status') {
+          next = gen.next(feedJson({ status: ` M ${gateFile}` })).value
+        } else if (next?.toolName === 'get_change_review_bundle') {
+          next = gen.next(feedJson({ snapshotId: 'runtime-bundle', files: [gateFile] })).value
+        } else if (next?.toolName === 'spawn_agent_inline' && next.input.agent_type === 'context-pruner') {
+          next = gen.next().value
+        } else {
+          expect(next?.toolName).toBe('add_message')
+          next = gen.next().value
+        }
+      }
+      expect(next).toMatchObject({
+        toolName: 'spawn_agents', input: { agents: [{ agent_type: 'reliability-reviewer' }] },
+      })
+      const [recheck] = next.input.agents
+      expect(recheck.prompt).toContain('p95 retry latency 4 ms')
+      expect(recheck.prompt).not.toContain('invalid measurements')
+      expect(work.specialistReviewGatesDone).toEqual([])
+      gen.next(reviewer(recheck.params.snapshot_id, false))
+      expect(work.specialistRuntimeEvidence).toEqual([])
+      expect(work.specialistReviewGatesDone).toContain('reliability-reviewer')
+      gen.return()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test.each(['Execution deadline exhausted', 'Failed to process successful response'])(
+    'retries an interrupted specialist once without a source repair (%s)',
+    (message) => {
+      const { tmpDir, gateFile } = seedReliabilityFixture('base2-specialist-interrupted-')
+      try {
+        const agentState = { agentId: 'base2-custom', base2ActiveWork: seededSpecialistGateState(gateFile) }
+        const { gen } = driveToSpecialistSpawn(gateFile, agentState)
+        const error = feedJson({ agentType: 'reliability-reviewer', value: { type: 'error', message } })
+        expect(gen.next(error).value).toMatchObject({ toolName: 'get_change_review_bundle' })
+        expect(gen.next(feedJson({ snapshotId: 'retry-bundle', files: [gateFile] })).value).toMatchObject({
+          toolName: 'spawn_agents',
+          input: { agents: [{ agent_type: 'reliability-reviewer', prompt: expect.stringContaining(message) }] },
+        })
+        expect(gen.next(error).value).toMatchObject({ toolName: 'add_message' })
+        expect(gen.next().done).toBe(true)
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true })
+      }
+    },
+  )
+
   test('specialist rate-limit crash carries reviewers and the specialist-rate-limited skip token', () => {
     const { tmpDir, gateFile } = seedReliabilityFixture(
       'base2-gate-state-specialist-ratelimit-',

@@ -8,6 +8,7 @@
 ## Admitted tools, gates and execution receipts
 
 - Provider schemas, authorizations and tool outcomes are separate contracts. The canonical tool mirrors and CLI starter types come from `scripts/generate-tool-definitions.ts`; do not invent authority from a generator-only name, compatibility alias, or bare SDK result.
+- `common/src/tools/results/filesystem.ts` carries edit transaction rejection details through native result normalization. Failure indexes and scoped recovery instructions can guide a retry. Mutation authority still requires the canonical commit receipt.
 - A completed run is not an accepted task. Confirmed terminal execution, refusal, timeout and cleanup uncertainty remain distinct. Only live host-bound validation, exact review and admitted plan checkpoint proofs can carry gate credit; waived or stale evidence cannot.
 
 ## Static review evidence contracts

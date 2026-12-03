@@ -783,6 +783,7 @@ const CONTROL_PLANE_ARRAY_FIELDS = new Set([
   'requirementsAddressed',
   'acceptanceCriteriaAddressed',
   'findingsAddressed',
+  'findingOutcomes',
   'mutationReceipts',
   'recovery',
   'errors',
@@ -858,6 +859,7 @@ function coerceReviewerPayloadFields(
     'findings',
     'reviewedFiles',
     'requirementCoverage',
+    'runtimeEvidenceRequests',
     'advisories',
   ]) {
     const parsed = parseBoundedJsonString(output[key])
@@ -1057,6 +1059,9 @@ function extractReviewerAttestationCore(
         : {}),
       ...(typeof record.coverage === 'string'
         ? { coverage: record.coverage }
+        : {}),
+      ...(Array.isArray(record.runtimeEvidenceRequests)
+        ? { runtimeEvidenceRequests: compactAgentOutputValue(record.runtimeEvidenceRequests.slice(0, 4)) }
         : {}),
       ...(Array.isArray(record.findings)
         ? {
@@ -2695,8 +2700,12 @@ function buildRuntimeAgentReceiptOrThrow(params: {
   // a partial/blocked or missing report into a completed deliverable.
   const hasMutationProgress = mutationAttestations.length > 0
   const foundOutputStatus = findReceiptStatus(params.output)
+  const partialRepair = inferredRole === 'repair-editor' &&
+    (foundOutputStatus === 'partial' || foundOutputStatus === 'blocked') &&
+    extractReceiptStringArray(params.output, 'findingOutcomes').length > 0
   const mutationsComplete =
     !deliverableWriter &&
+    !partialRepair &&
     mutationAgent &&
     hasMutationProgress &&
     errors.length === 0 &&
@@ -2906,7 +2915,7 @@ function buildRuntimeAgentReceiptOrThrow(params: {
             ? 'completed'
             : envelopeUnderminesCompletion
               ? 'partial'
-              : (params.status ??
+              : ((partialRepair ? foundOutputStatus : params.status) ??
                 foundOutputStatus ??
                 (mutationAgent ? 'blocked' : 'completed'))
   if (envelopeUnderminesCompletion) {

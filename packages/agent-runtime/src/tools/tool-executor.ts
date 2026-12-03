@@ -22,6 +22,7 @@ import {
   buildNativeToolResultErrorOutputV1,
   buildReadFilesResultV1,
   commitReceiptV1Schema,
+  editTransactionRejectionSchema,
   fileMutationResultV1Schema,
   mutationResultExceedsCheapBoundsV1,
   nativeToolResultErrorOutputV1Schema,
@@ -184,6 +185,7 @@ export type ToolCallError = {
   input: unknown
   error: string
   formattedInput?: string
+  validationIssues?: Array<{ code: string; path: Array<string | number> }>
 } & Pick<CodebuffToolCall, 'toolCallId'>
 
 function makeAbortableBarrier(
@@ -926,6 +928,25 @@ export function normalizeNativeToolOutput<T extends ToolName>(params: {
               : undefined
         const operationId = `${params.toolCallId}:legacy`
         const hasError = typeof diagnostic?.errorMessage === 'string'
+        const rejection = params.toolName === 'edit_transaction' && hasError
+          ? editTransactionRejectionSchema.safeParse(diagnostic)
+          : undefined
+        const details = rejection?.success ? rejection.data : undefined
+        const error = {
+          code: details?.errorCode === 'stale_capability' || details?.errorCode === 'fresh_read_required'
+            ? 'stale_read' as const
+            : details?.errorCode === 'no_match' || details?.errorCode === 'occurrence_not_found'
+              ? 'no_match' as const
+              : 'application_rejected' as const,
+          message,
+          retryable: true,
+          ...(details?.requiresFreshRead === undefined ? {} : { requiresFreshRead: details.requiresFreshRead }),
+          recovery: details?.requiresFreshRead || details?.recovery?.requiresFreshRead
+            ? 'read_again' as const
+            : params.toolName === 'edit_transaction'
+              ? 'change_edit_strategy' as const
+              : 'read_again' as const,
+        }
         return {
           valid: true,
           output: jsonToolResult(
@@ -947,28 +968,15 @@ export function normalizeNativeToolOutput<T extends ToolName>(params: {
                       ...(patch ? { patch } : {}),
                       ...(hasError
                         ? {
-                            error: {
-                              code: 'application_rejected',
-                              message,
-                              retryable: true,
-                              recovery: 'read_again',
-                            },
+                            error,
                           }
                         : {}),
                     },
                   ]
                 : [],
               authorityTier: null,
-              errors: hasError
-                ? [
-                    {
-                      code: 'application_rejected',
-                      message,
-                      retryable: true,
-                      recovery: 'read_again',
-                    },
-                  ]
-                : [],
+              errors: hasError ? [error] : [],
+              ...details,
               freshCapabilities: [],
             }),
           ) as CodebuffToolOutput<T>,
@@ -2773,6 +2781,12 @@ export function parseRawToolCall<T extends ToolName = ToolName>(params: {
       input: rawToolCall.input,
       error: `Invalid parameters for ${toolName}: ${summary}\n\nRaw validation issues:\n${validationDetails}${hint ? `\n\n${hint}` : ''}`,
       formattedInput: formatInvalidInputExcerpts(repairedInput, issues),
+      validationIssues: result.error.issues.slice(0, 8).map(({ code, path }) => ({
+        code,
+        path: path.slice(0, 12).filter((part): part is string | number =>
+          typeof part === 'number' || (typeof part === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/.test(part)),
+        ),
+      })),
     }
   }
 
@@ -3442,6 +3456,7 @@ async function executeNativeToolCall<T extends ToolName>(
       recordPreDispatchResult(jsonToolResult({
         errorCode: 'invalid_tool_arguments',
         errorMessage: malformedToolCallUserMessage(toolName),
+        ...(toolCall.validationIssues && { validationIssues: toolCall.validationIssues }),
       }))
     }
     return abortablePreviousToolCallFinished

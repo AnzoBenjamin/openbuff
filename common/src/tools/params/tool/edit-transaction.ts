@@ -10,7 +10,7 @@ import {
 } from '../utils'
 import { areEditBlocksEnabled, parseEditBlocks } from '../edit-blocks'
 import { basedOnReadSchema, canonicalBasedOnReadSchema } from '../based-on-read'
-import { fileMutationResultV1Schema } from '../../results/filesystem'
+import { editTransactionRejectionSchema, fileMutationResultV1Schema } from '../../results/filesystem'
 import { decodeReadCapabilityToken } from '../../../util/content-hash'
 import {
   MAX_FILE_CHANGES_PER_TRANSACTION,
@@ -24,7 +24,6 @@ import {
   skipIfMissingDescription,
   updateFileResultSchema,
 } from './str-replace'
-import { structuredEditErrorCodes } from '../../../util/error'
 
 import type { $ToolParams } from '../../constants'
 
@@ -489,79 +488,8 @@ export const editTransactionResultSchema = z.union([
   }),
   z.object({
     errorMessage: z.string(),
-    failures: z.array(
-      z.object({
-        editIndex: z.number().int().min(-1),
-        id: z.string().optional(),
-        path: z.string(),
-        errorMessage: z.string(),
-        basedOnRead: basedOnReadSchema
-          .optional()
-          .describe(
-            'Ready-to-paste whole-file or recovery capability echoed on residual failures.',
-          ),
-        failureKind: z
-          .enum([
-            'capability_stale',
-            'capability_scope',
-            'capability_invalid',
-            'no_match',
-            'anchor_scope_mismatch',
-            'preflight_failed',
-            'payload_truncated',
-            'generic',
-          ])
-          .optional()
-          .describe(
-            'Structured classification of capability, match, or preflight failures; lets consumers classify without parsing errorMessage.',
-          ),
-      }),
-    ),
-    requiresFreshRead: z
-      .boolean()
-      .optional()
-      .describe(
-        'True when retrying this aborted transaction requires a fresh read of every recovery.paths target from one coherent snapshot.',
-      ),
-    // M2-T3: derived from the shared closed vocabulary in util/error.ts — one
-    // schema definition per contract, so codes sibling emitters actually send
-    // on this channel (fresh_read_required, occurrence_not_found,
-    // str_replace_circuit_breaker) stay valid without hand-mirroring the tuple.
-    errorCode: z
-      .enum(structuredEditErrorCodes)
-      .optional()
-      .describe(
-        'Compact machine-readable abort code models can key off without parsing errorMessage. payload_truncated means the tool-call argument payload was cut in transport (distinct from a genuine syntax preflight failure).',
-      ),
-    recovery: z
-      .object({
-        action: z.enum([
-          'rebuild_whole_transaction',
-          'read_again',
-          'change_edit_strategy',
-        ]),
-        requiresFreshRead: z.boolean(),
-        paths: z
-          .array(z.string())
-          .describe(
-            'All unique transaction paths that must be re-read before rebuilding the whole aborting transaction.',
-          ),
-        failedEditIndex: z.number().int().min(0).optional(),
-        failedReplacementIndex: z.number().int().min(0).optional(),
-        preferredStrategy: z
-          .enum(['replace_range', 'smaller_oldString', 'rewrite_symbol'])
-          .optional(),
-        tool: z.literal('read_files').optional(),
-        input: z
-          .object({
-            paths: z.array(z.string()),
-          })
-          .optional(),
-      })
-      .optional()
-      .describe(
-        'Structured abort recovery packet. Additive; models should obey these fields when present without parsing prose.',
-      ),
+    ...editTransactionRejectionSchema.shape,
+    failures: editTransactionRejectionSchema.shape.failures.unwrap(),
   }),
 ])
 
