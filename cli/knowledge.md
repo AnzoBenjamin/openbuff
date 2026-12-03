@@ -26,7 +26,7 @@
 ## Transcript scrolling and Agents
 
 - Chat owns its scroll offset through `useChatScrollbox`. Native layout changes update the tail while following. User scrolling retains the reading position, and opening a workspace pauses writes without clearing the prior intent.
-- Spawn receipts link to exact turn and agent identities. F8 shows the current tree, retained worker turns, actor timelines, and captured evidence. Older local turns load on demand. Attached evidence uses the host’s bounded captures and labels a transcript-only fallback as captured.
+- Spawn receipts link to exact turn and agent identities. F8 uses turn-grouped cards for navigation, with a separate selected-run view for the task brief, outcome, Markdown output, and expandable tool results. Older local turns load on demand. Attached evidence stays in the host’s bounded captures; a transcript-only fallback is labeled captured, and remote tool output does not enter local artifact recovery.
 
 ## Provider authentication warnings and compaction outcomes
 

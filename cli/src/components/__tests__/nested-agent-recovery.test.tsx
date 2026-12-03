@@ -395,7 +395,7 @@ nativeTest('compact spawn receipts open the exact agent timeline on a narrow ter
     await React.act(async () => setup.mockMouse.click(slots[1]!.line.indexOf('Worker') + 1, slots[1]!.index))
     await setup.renderOnce()
     expect(setup.captureCharFrame()).toContain('Activity · newest first')
-    expect(setup.captureCharFrame()).toContain('read files')
+    expect(setup.captureCharFrame()).toContain('▸ Read files')
     expect(setup.captureCharFrame()).toContain('SECOND_AGENT_EVIDENCE')
     expect(setup.captureCharFrame()).not.toContain('PRIVATE_FIRST')
     await React.act(async () => setup.mockInput.pressKey('i'))

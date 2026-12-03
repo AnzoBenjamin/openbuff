@@ -473,30 +473,31 @@ function servedToolBlock(turnId: string, row: AgentActivityRow, tool: ServedActi
   }
 }
 
-export function activityTimeline(row: ActivityRosterRow) {
-  const entries: Array<{ key: string; text: string; tool?: ToolContentBlock; status?: string }> = []
+export type ActivityTimelineEntry = { key: string } & (
+  | { kind: 'prose'; text: string }
+  | { kind: 'delegation'; text: string; status: string }
+  | { kind: 'tool'; tool: ToolContentBlock }
+  | { kind: 'served-tool'; tool: ToolContentBlock; captured: ServedActivityTool }
+)
+
+export function activityTimeline(row: ActivityRosterRow): ActivityTimelineEntry[] {
+  const entries: ActivityTimelineEntry[] = []
   row.blocks.forEach((block, index) => {
     if (isActivityTool(block, row)) {
-      entries.push({
-        key: `tool:${block.toolCallId}:${index}`,
-        text: block.toolName.replaceAll('_', ' '),
-        status: block.lifecycle,
-        tool: block,
-      })
+      entries.push({ kind: 'tool', key: `tool:${block.toolCallId}:${index}`, tool: block })
     } else if (block.type === 'text' && block.textType !== 'reasoning' && block.content.trim()) {
-      entries.push({ key: `text:${index}`, text: cleanActivityText(block.content).slice(-MAX_PREVIEW_CHARS) })
+      entries.push({ kind: 'prose', key: `text:${index}`, text: cleanActivityText(block.content).slice(-MAX_PREVIEW_CHARS) })
     } else if (block.type === 'agent') {
-      entries.push({ key: `child:${block.agentId}:${index}`, text: `Delegated to ${block.agentName}`, status: block.status })
+      entries.push({ kind: 'delegation', key: `child:${block.agentId}:${index}`, text: `Delegated to ${activityLine(block.agentName, 80)}`, status: block.status })
     }
   })
   for (const tool of row.tools ?? []) {
-    entries.push({ key: `served:${tool.id}`, text: tool.name.replaceAll('_', ' '), status: tool.state,
+    entries.push({ kind: 'served-tool', key: `served:${tool.id}`, captured: tool,
       tool: servedToolBlock(row.turnId!, row, tool) })
   }
   if (row.detachedText || (row.text && !row.blocks.some((block) => block.type === 'text' && block.textType !== 'reasoning' && block.content))) {
-    entries.push({ key: 'output', text: cleanActivityText(row.detachedText || row.text).slice(-MAX_PREVIEW_CHARS) })
+    entries.push({ kind: 'prose', key: 'output', text: cleanActivityText(row.detachedText || row.text).slice(-MAX_PREVIEW_CHARS) })
   }
-  if (row.outcomeDetail) entries.push({ key: 'outcome', text: cleanActivityText(row.outcomeDetail).slice(0, MAX_PREVIEW_CHARS) })
   return entries
 }
 

@@ -15,6 +15,37 @@ import { hasMarkdown } from '../../utils/markdown-renderer'
 import { CollapseButton } from '../collapse-button'
 import { ShimmerText } from '../shimmer-text'
 
+export function AgentCardFrame({
+  children,
+  highlighted,
+  backgroundColor,
+}: {
+  children: ReactNode
+  highlighted: boolean
+  backgroundColor?: string
+}) {
+  const theme = useTheme()
+  return (
+    <box
+      border
+      borderStyle="single"
+      borderColor={highlighted ? theme.primary : theme.border}
+      customBorderChars={BORDER_CHARS}
+      style={{
+        backgroundColor,
+        flexDirection: 'column',
+        flexGrow: 1,
+        flexShrink: 1,
+        minWidth: 0,
+        width: '100%',
+        overflow: 'hidden',
+      }}
+    >
+      {children}
+    </box>
+  )
+}
+
 interface AgentBranchItemProps {
   name: string
   children?: ReactNode
@@ -88,7 +119,6 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
   }
 
   const isExpanded = !isCollapsed
-  const toggleFrameColor = isExpanded ? theme.primary : theme.border
   const toggleIconColor = isStreaming ? theme.primary : theme.foreground
   const bulletChar = '• '
   const toggleIndicator = onToggle ? (isCollapsed ? '▸ ' : '▾ ') : ''
@@ -220,25 +250,7 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
         flexShrink: 1,
       }}
     >
-      <box
-        border
-        borderStyle="single"
-        borderColor={toggleFrameColor}
-        customBorderChars={BORDER_CHARS}
-        style={{
-          flexDirection: 'column',
-          gap: 0,
-          paddingLeft: 0,
-          paddingRight: 0,
-          paddingTop: 0,
-          paddingBottom: 0,
-          flexGrow: 1,
-          minWidth: 0,
-          flexShrink: 1,
-          width: '100%',
-          overflow: 'hidden',
-        }}
-      >
+      <AgentCardFrame highlighted={isExpanded}>
         <Button
           style={{
             flexDirection: 'row',
@@ -391,7 +403,7 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
             </text>
           </box>
         )}
-      </box>
+      </AgentCardFrame>
     </box>
   )
 })

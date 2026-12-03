@@ -113,7 +113,8 @@ terminalTest('Workspace switches and restores local chats without a provider req
     press('F8')
     await see('Agents ·')
     press('Escape')
-    await see('Latest', alphaTail)
+    await waitFor(capture, (frame) => frame.includes('Latest') &&
+      !frame.includes('Agents ·') && !frame.includes(alphaTail), 'the earlier transcript after Agents closes')
     press('PageDown')
     await see(alphaTail, isWorkspace)
     tmuxCommand(['send-keys', '-l', '-t', pane, '/workspace'])

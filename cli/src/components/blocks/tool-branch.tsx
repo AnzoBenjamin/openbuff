@@ -30,7 +30,7 @@ import {
   outputScopeId,
   type OutputScope,
 } from '../../utils/output-catalog'
-import { createJsonDocument } from '../../utils/output-document'
+import { createJsonDocument, type OutputDocument } from '../../utils/output-document'
 import { useOutputReaderStore } from '../../state/output-reader-store'
 import { InlineResultScope } from '../tools/inline-results'
 import { copyTextToClipboard } from '../../utils/clipboard'
@@ -49,6 +49,8 @@ interface ToolBranchProps {
   keyPrefix: string
   availableWidth: number
   onToggleCollapsed: (id: string) => void
+  /** Use the owning workspace's reader and scoped key instead of chat's reader. */
+  onInspectOutput?: (document: OutputDocument) => void
   markdownPalette: MarkdownPalette
 }
 
@@ -61,13 +63,18 @@ export const ToolBranch = memo(
     keyPrefix,
     availableWidth,
     onToggleCollapsed,
+    onInspectOutput,
     markdownPalette,
   }: ToolBranchProps) => {
     const theme = useTheme()
-    // Derive streaming boolean for this specific tool to avoid re-renders when other tools/agents change
-    const isStreaming = useChatStore((state) =>
-      state.streamingAgents.has(toolBlock.toolCallId),
-    )
+    // A workspace capture uses its own lifecycle, not a same-ID call in live chat.
+    const isStreaming = useChatStore((state) => onInspectOutput
+      ? toolBlock.lifecycle === 'running'
+      : state.streamingAgents.has(toolBlock.toolCallId))
+    const inspectOutput = (document: OutputDocument) => {
+      if (onInspectOutput) onInspectOutput(document)
+      else useOutputReaderStore.getState().open({ document })
+    }
 
     const sanitizePreview = (value: string): string => {
       const text = cleanPreviewText(value)
@@ -92,7 +99,8 @@ export const ToolBranch = memo(
 
     const displayInfo = { name: toolBlock.toolName }
     const outputId = outputScope && siblingBlocks
-      ? outputScopeId(outputBlockScope(outputScope, siblingBlocks, toolBlock)) : `tool:${toolBlock.toolCallId}`
+      ? outputScopeId(outputBlockScope(outputScope, siblingBlocks, toolBlock))
+      : `tool:${onInspectOutput ? keyPrefix : toolBlock.toolCallId}`
     const children = siblingBlocks?.filter((block): block is Extract<ContentBlock, { type: 'agent' }> => block.type === 'agent' && block.spawnToolCallId === toolBlock.toolCallId)
     const inspectSpawnChild = outputScope && siblingBlocks && toolBlock.toolName === 'spawn_agents'
       ? (spawnIndex: number, agentId?: string) => {
@@ -258,15 +266,11 @@ export const ToolBranch = memo(
             <text fg={theme.muted}>Input</text>
             <StructuredResult value={inputContent} />
             <Button
-              onClick={() =>
-                useOutputReaderStore.getState().open({
-                  document: createJsonDocument(
-                    `${outputId}:input`,
-                    'Submitted input · captured request',
-                    inputContent,
-                  ),
-                })
-              }
+              onClick={() => inspectOutput(createJsonDocument(
+                `${outputId}:input`,
+                'Submitted input · captured request',
+                inputContent,
+              ))}
             >
               <text fg={theme.muted}>Inspect input</text>
             </Button>
@@ -365,11 +369,7 @@ export const ToolBranch = memo(
             toolBlock.output !== undefined) && (
             <InspectAction
               label="Inspect captured output"
-              onClick={() =>
-                useOutputReaderStore
-                  .getState()
-                  .open({ document: documentForTool(toolBlock, outputId) })
-              }
+              onClick={() => inspectOutput(documentForTool(toolBlock, outputId))}
             />
           )}
       </box>

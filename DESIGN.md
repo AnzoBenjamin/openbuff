@@ -50,7 +50,8 @@
 
 - Chat keeps compact spawn receipts in turn order. Each visible child links to its exact Agents entry. Agent timelines and full output use the existing workspace and reader.
 - Keep Agents available beside the composer after a turn ends. Show active and attention counts when they fit. Keep detached workers discoverable across turns.
-- F8 opens the current turn tree. Earlier turns and detached workers remain reachable. Wide terminals use a roster and details together. Narrow terminals switch between the roster and an agent’s full-width activity. Reuse semantic colors, inset surfaces and the shared output reader.
+- F8 opens the Agents workspace. Group run cards by turn and show status, task or latest tool, and a short output preview as the run updates. Reuse the rounded frame from the original agent cards and the CLI’s semantic colors and slate insets.
+- Wide terminals show the run cards and selected activity side by side, with additional columns when cards have room to breathe. Narrow terminals use full-width cards and a separate full-width activity view. Keep run navigation and evidence shortcuts visible alongside scrollable content. Use cards for navigation only; details use a task brief, outcome, native Markdown, and expandable tool results with an exact-run reader.
 - On resume and send, follow the bottom as the native viewport lays out. An explicit scroll up keeps the reading position. Latest follows again immediately. Opening Agents preserves the draft and any earlier reading position.
 
 ## Design principles
