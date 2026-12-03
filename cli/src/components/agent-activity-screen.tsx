@@ -1,6 +1,7 @@
 import { useKeyboard, useRenderer } from '@opentui/react'
 import React, { Activity, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { documentForTool } from '../utils/output-catalog'
 import { Button } from './button'
 import {
   CoordinationPanel,
@@ -17,6 +18,7 @@ import {
   activityRowFreshness,
   activitySnapshotState,
   activityTargetKey,
+  activityTimeline,
   activityTurnLabel,
   captureActivityOutput,
   isActivityTool,
@@ -25,10 +27,11 @@ import {
 import { createTextPasteHandler } from '../utils/strings'
 import { sliceTextCells } from '../utils/text-boundaries'
 
-import type { BoxRenderable, Renderable } from '@opentui/core'
+import type { BoxRenderable, Renderable, ScrollBoxRenderable } from '@opentui/core'
 
 import type { ActivityDraft, ActivityDrafts, ActivityGuidanceSettlement, ActivityRosterRow, ActivitySteeringReceipt } from '../utils/agent-activity'
 import type { ActivityConnection } from '../hooks/use-served-activity'
+import type { ToolContentBlock } from '../types/chat'
 import type { InputValue } from '../types/store'
 
 export type { ActivityDrafts } from '../utils/agent-activity'
@@ -47,6 +50,8 @@ export function AgentActivityScreen({
   omittedActors,
   selectedKey: controlledSelection,
   onSelectionChange,
+  detailOnOpen = false,
+  onLoadEarlier,
   connection,
   activityAvailable,
   suspended = false,
@@ -65,6 +70,8 @@ export function AgentActivityScreen({
   omittedActors?: boolean
   selectedKey?: string | null
   onSelectionChange?(key: string | null): void
+  detailOnOpen?: boolean
+  onLoadEarlier?(): void
   connection?: ActivityConnection
   /** Set false for an unobserved source when no connection state is available. */
   activityAvailable?: boolean
@@ -89,7 +96,14 @@ export function AgentActivityScreen({
   const renderer = useRenderer()
   const { terminalHeight, terminalWidth } = useTerminalLayout()
   const wide = terminalWidth >= 100
-  const source = activitySnapshotState(connection, activityAvailable)
+  const [narrowDetail, setNarrowDetail] = useState(detailOnOpen)
+  const timelineBox = useRef<ScrollBoxRenderable>(null)
+  const showRoster = wide || !narrowDetail
+  const showDetail = wide || narrowDetail
+  const snapshot = activitySnapshotState(connection, activityAvailable)
+  const source = (snapshot === 'no-snapshot' || snapshot === 'connecting') &&
+    activityAvailable && suppliedRows.some(({ capturedOnly }) => capturedOnly)
+    ? 'last-seen' : snapshot
   const rows = useMemo(() => source === 'live' || source === 'last-seen'
     ? suppliedRows.filter(({ turnId }) => turnId !== null) : [], [source, suppliedRows])
   const [localSelection, setLocalSelection] = useState<string | null>(null)
@@ -140,16 +154,17 @@ export function AgentActivityScreen({
   const isEligible = (target?: ActivityRosterRow) =>
     source === 'live' && !!target?.steerable && target.turnId !== null && canSteer(target.turnId, target.agentId)
   const eligible = isEligible(row)
+  const showRowDetail = wide && terminalHeight >= 26
   const listSize = wide
-    ? Math.max(2, terminalHeight - 8)
-    : Math.max(2, Math.min(6, Math.floor(terminalHeight / 3)))
+    ? Math.max(1, Math.floor((terminalHeight - 8) / (showRowDetail ? 2 : 1)))
+    : Math.max(1, terminalHeight - (terminalWidth < 76 ? 12 : 10))
   const listStart = Math.max(
     0,
     Math.min(index - Math.floor(listSize / 2), rows.length - listSize),
   )
   const shown = rows.slice(listStart, listStart + listSize)
   const preview = useMemo(() => row ? recentAgentText(row) : '', [row])
-  const lastTool = row?.tools?.at(-1)?.name ?? row?.blocks.findLast((block) => isActivityTool(block, row))?.toolName
+  const timeline = useMemo(() => row && showDetail ? activityTimeline(row) : [], [row, showDetail])
   const pick = (key: string | null) => {
     if (suspended) return
     strideSelection.current = key
@@ -354,11 +369,24 @@ export function AgentActivityScreen({
       return
     if (key.name === 'escape' || key.name === 'f8') {
       key.preventDefault()
-      onClose()
+      if (key.name === 'escape' && !wide && narrowDetail) setNarrowDetail(false)
+      else onClose()
+    } else if (key.name === 'tab' && !wide) {
+      key.preventDefault()
+      setNarrowDetail((show) => !show)
+    } else if (key.name === 'h' && !key.shift && onLoadEarlier) {
+      key.preventDefault()
+      onLoadEarlier()
+    } else if (key.name === 'j' || key.name === 'k') {
+      key.preventDefault()
+      timelineBox.current?.scrollBy(key.name === 'j' ? 1 : -1)
     } else if (key.name === 'up' || key.name === 'down' || key.name === 'pageup' || key.name === 'pagedown') {
       key.preventDefault()
       const direction = key.name === 'up' || key.name === 'pageup' ? -1 : 1
-      move(direction * (key.name.startsWith('page') ? listSize : 1))
+      if (!wide && narrowDetail) {
+        const box = timelineBox.current
+        box?.scrollBy(direction * (key.name.startsWith('page') ? Math.max(1, box.viewport.height - 1) : 1))
+      } else move(direction * (key.name.startsWith('page') ? listSize : 1))
     } else if (key.name === 'left' || key.name === 'right') {
       key.preventDefault()
       jumpTurn(key.name === 'left' ? -1 : 1)
@@ -380,7 +408,8 @@ export function AgentActivityScreen({
       startSteering()
     } else if (key.name === 'return' || (key.name === 'i' && !key.shift)) {
       key.preventDefault()
-      openInspection()
+      if (key.name === 'return' && !wide && !narrowDetail && currentRow()) setNarrowDetail(true)
+      else openInspection()
     } else if ((key.name === 't' || key.name === 'y') && !key.shift) {
       key.preventDefault()
       openInspection(key.name === 't' ? 'task' : 'thinking')
@@ -444,27 +473,6 @@ export function AgentActivityScreen({
   ].filter(Boolean).join(' · ') : ''
   const draftTarget = editing === null ? undefined : rows[roster.indexes.get(editing) ?? -1]
   const extraActionRow = terminalWidth < 76 && canOpenCoordination && !!onOpenManagedWorkers
-  const detailRows =
-    3 +
-    Number(Boolean(row?.parent)) +
-    Number(Boolean(row?.task)) +
-    Number(Boolean(lastTool)) +
-    Number(eligible)
-  const listRows = wide ? 0 : shown.length + Number(rows.length > listSize) + 1
-  const previewRows = Math.max(
-    0,
-    Math.min(
-      16,
-      terminalHeight -
-        5 -
-        Number(Boolean(transportNotice)) -
-        Number(extraActionRow) -
-        listRows -
-        detailRows -
-        Number(Boolean(notice || draftStatus)),
-    ),
-  )
-
   const fit = (text: string, width = terminalWidth - 2) => sliceTextCells(text, 0, Math.max(1, width))
   const action = (label: string, run: (() => void) | undefined, enabled = !!run) => (
     <Button onClick={!suspended && enabled ? run : undefined} focusable={false} flexShrink={0}>
@@ -475,7 +483,8 @@ export function AgentActivityScreen({
     ? rows.length === 0 ? omittedActors ? 'No actors captured' : 'Idle' : `${roster.activeCount} ${queuedCount ? 'active' : 'workers active'}`
     : ACTIVITY_SNAPSHOT_LABEL[source]
   const managedLabel = "M This Lead's workers"
-  const detailWidth = terminalWidth - (wide ? 41 : 2)
+  const rosterWidth = wide ? Math.min(48, Math.floor(terminalWidth * 0.39)) : terminalWidth - 2
+  const detailWidth = terminalWidth - (wide ? rosterWidth + 4 : 2)
   return (
     <box
       flexDirection="column"
@@ -487,19 +496,22 @@ export function AgentActivityScreen({
       backgroundColor={theme.background ?? 'transparent'}
     >
       <text fg={theme.primary} wrapMode="none" flexShrink={0}>
-        {fit(`Current chat activity · ${headerStatus}${queuedCount ? ` · ${queuedCount} guidance queued` : ''}`)}
+        {fit(`Agents · ${headerStatus}${queuedCount ? ` · ${queuedCount} guidance queued` : ''}`)}
       </text>
       <text fg={theme.muted} wrapMode="none" flexShrink={0}>
         {fit(draftIsOpen
           ? 'Enter send · Shift+Enter new line · Esc keep draft'
-          : '↑↓ select · Enter Open · S steer · D drafts · Esc back')}
+          : wide ? '↑↓ select · I inspect · J/K scroll activity · S steer · Esc back'
+            : narrowDetail ? '↑↓ scroll · I inspect · Tab agents · S steer · Esc back'
+              : '↑↓ select · Enter activity · S steer · D drafts · Esc back')}
       </text>
       {transportNotice && <text fg={theme.muted} wrapMode="none">{transportNotice}</text>}
       {!draftIsOpen && (
         <>
-          <text fg={theme.muted} wrapMode="none">{fit('← newer · older → · P parent · PgUp/PgDn · L latest')}</text>
+          <text fg={theme.muted} wrapMode="none">{fit('← newer · older → · P parent · L latest · D drafts')}</text>
           <box flexDirection="row" gap={2} flexShrink={0}>
             {action('I Inspect', () => openInspection(), !!row)}
+            {onLoadEarlier && action('H Earlier', onLoadEarlier)}
             {action('T Task', () => openInspection('task'), !!row)}
             {action('Y Thinking', () => openInspection('thinking'), !!row)}
             {canOpenCoordination && action('C Coordination', openCoordination)}
@@ -554,81 +566,91 @@ export function AgentActivityScreen({
           minHeight={0}
           gap={1}
         >
-          <box flexDirection="column" width={wide ? 38 : '100%'} flexShrink={0}>
-            {shown.map((item) => (
-              <text
-                key={rowKey(item)}
-                fg={item === row ? theme.primary : theme.foreground}
-                wrapMode="none"
-                onMouseDown={suspended ? undefined : () => {
-                  pick(rowKey(item))
-                  setNotice('')
-                }}
-              >
-                {fit(`${item === row ? '›' : ' '}${' '.repeat(Math.min(item.depth ?? 0, 3) * 2)} ${activityRosterLabel(
-                  item.agentId === undefined
-                    ? `${item.turnLabel ?? activityTurnLabel(item.turnId)} · ${item.label}`
-                    : item.label,
-                  wide ? 22 : Math.max(12, terminalWidth - 32),
-                )} · ${source === 'last-seen' && item.status === 'Running' ? 'Last seen running' : item.status}`, wide ? 38 : terminalWidth - 2)}
-              </text>
-            ))}
-            {rows.length > listSize && (
-              <text fg={theme.muted}>
-                {index + 1} of {rows.length} agents
-              </text>
-            )}
-          </box>
-          {row ? (
+          {showRoster && (
+            <box flexDirection="column" width={rosterWidth} flexShrink={0} minHeight={0}
+              backgroundColor={theme.surface} paddingX={1}>
+              {shown.map((item) => {
+                const selected = item === row
+                const turn = item.turnId === rows[0]?.turnId ? 'Current turn' : item.turnLabel ?? activityTurnLabel(item.turnId)
+                const name = item.agentId === undefined ? `${turn} · ${item.label}` : item.label
+                const status = source === 'last-seen' && item.status === 'Running' ? 'Last seen running' : item.status
+                const statusLabel = item.background ? `${status} · background` : status
+                const indent = ' '.repeat(Math.min(item.depth ?? 0, 3) * 2)
+                const latestAction = item.tools?.at(-1)?.name ??
+                  item.blocks.findLast((block): block is ToolContentBlock => isActivityTool(block, item))?.toolName
+                const detail = [latestAction?.replaceAll('_', ' '), item.task && activityLine(item.task, 120)].filter(Boolean).join(' · ')
+                const statusColor = status === 'Failed' ? theme.error : status === 'Complete' ? theme.success : theme.muted
+                return (
+                  <Button key={rowKey(item)} focusable={false} flexDirection="column"
+                    onClick={suspended ? undefined : () => {
+                      pick(rowKey(item))
+                      setNotice('')
+                      if (!wide) setNarrowDetail(true)
+                    }}>
+                    <text fg={selected ? theme.primary : theme.foreground} wrapMode="none"
+                      bg={selected ? theme.surfaceHover : theme.surface}>
+                      {selected ? '› ' : '  '}{indent}
+                      {activityRosterLabel(name, Math.max(8, rosterWidth - indent.length - statusLabel.length - 8))}
+                      <span fg={statusColor}>{` · ${statusLabel}`}</span>
+                    </text>
+                    {showRowDetail && detail && <text fg={theme.muted} wrapMode="none">{fit(`  ${indent}${detail}`, rosterWidth - 2)}</text>}
+                  </Button>
+                )
+              })}
+              {rows.length > listSize && <text fg={theme.muted}>{index + 1} of {rows.length} actors</text>}
+              {!wide && row && (
+                <box flexShrink={0} flexDirection="column">
+                  {row.turnId !== rows[0]?.turnId && <text fg={theme.muted} wrapMode="none">{fit(`${row.turnLabel ?? activityTurnLabel(row.turnId)} · earlier turn`, rosterWidth - 2)}</text>}
+                  {row.task && <text fg={theme.muted} wrapMode="none">{fit(activityLine(row.task, 240), rosterWidth - 2)}</text>}
+                  {preview && <text fg={theme.muted} wrapMode="none">{fit(activityLine(preview, 240), rosterWidth - 2)}</text>}
+                </box>
+              )}
+            </box>
+          )}
+          {showDetail && row && (
             <box flexDirection="column" flexGrow={1} minWidth={0} minHeight={0}>
-              <text fg={theme.primary} wrapMode="none">
-                {fit(`${row.turnLabel ?? activityTurnLabel(row.turnId)} · ${activityLine(row.label, 96)}`, detailWidth)}
-              </text>
-              <text fg={theme.muted} wrapMode="none">
-                {fit(`${activityRowFreshness(row, source)} · ${row.status}${row.turnId !== rows[0]?.turnId ? ' · earlier turn' : ''}`, detailWidth)}
+              <text fg={theme.primary} wrapMode="none" flexShrink={0}>{fit(row.label, detailWidth)}</text>
+              <text fg={theme.muted} wrapMode="none" flexShrink={0}>
+                {fit(`${row.turnLabel ?? activityTurnLabel(row.turnId)} · ${activityRowFreshness(row, source)} · ${row.status}${row.background ? ' · background' : ''}${row.turnId !== rows[0]?.turnId ? ' · earlier turn' : ''}`, detailWidth)}
               </text>
               {row.parent && (
-                <text fg={theme.muted} wrapMode="none" onMouseDown={suspended ? undefined : jumpParent}>
-                  {fit(`Parent: ${row.parent}`, detailWidth)}
+                <text fg={theme.muted} wrapMode="none" flexShrink={0} onMouseDown={suspended ? undefined : jumpParent}>
+                  {fit(`Parent  ${row.parent}`, detailWidth)}
                 </text>
               )}
-              {row.task && (
-                <text fg={theme.muted} wrapMode="none">
-                  {fit(`Task: ${activityLine(row.task, 240)}`, detailWidth)}
-                </text>
-              )}
-              {lastTool && (
-                <text fg={theme.muted} wrapMode="none">
-                  {fit(`Latest tool: ${lastTool}`, detailWidth)}
-                </text>
-              )}
-              <text fg={theme.muted} wrapMode="none">
-                {preview
-                  ? row.truncated
-                    ? 'Recent output (capture truncated)'
-                    : 'Recent output (preview)'
-                  : 'No captured text output yet'}
+              {row.task && <text fg={theme.foreground} wrapMode="none" flexShrink={0}>{fit(`Task  ${activityLine(row.task, 240)}`, detailWidth)}</text>}
+              <text fg={theme.secondary} wrapMode="none" flexShrink={0}>
+                {timeline.length ? 'Activity · newest first' : 'No activity captured yet'}
               </text>
-              {preview && previewRows > 0 && (
-                <scrollbox
-                  key={rowKey(row)}
-                  height={previewRows}
-                  maxHeight={previewRows}
-                  minHeight={0}
-                  stickyScroll
-                  stickyStart="bottom"
-                >
-                  <text fg={theme.foreground} wrapMode="word">
-                    {preview}
-                  </text>
-                </scrollbox>
-              )}
-              {eligible && action(`[S] Steer ${row.label}`, startSteering)}
+              <scrollbox ref={timelineBox} key={rowKey(row)} flexGrow={1} minHeight={0} scrollX={false}
+                horizontalScrollbarOptions={{ visible: false }}>
+                <box flexDirection="column" gap={1} paddingRight={1}>
+                  {timeline.slice(-80).reverse().map((entry) => {
+                    const firstLine = entry.tool ? `${entry.text}${entry.status ? ` · ${entry.status}` : ''}` : entry.text
+                    const openTool = () => {
+                      if (suspended || !entry.tool || row.turnId === null) return
+                      const capture = captureActivityOutput(row.turnId, row, 'output', source)
+                      setInspection({ ...capture, initialDocument: documentForTool(entry.tool) })
+                    }
+                    return entry.tool ? (
+                      <Button key={entry.key} focusable={false} onClick={openTool}>
+                        <text fg={theme.link} wrapMode="word">{`${firstLine} ↗`}</text>
+                      </Button>
+                    ) : <text key={entry.key} fg={entry.status ? theme.muted : theme.foreground} wrapMode="word">
+                      {entry.status ? `${firstLine} · ${entry.status}` : firstLine}
+                    </text>
+                  })}
+                  {timeline.length > 80 && <text fg={theme.muted}>I Inspect for earlier captured output</text>}
+                  {(row.truncated || row.toolsOmitted) && <text fg={theme.muted}>Some output was unavailable or limited.</text>}
+                </box>
+              </scrollbox>
+              {eligible && action(`S Steer ${row.label}`, startSteering)}
             </box>
-          ) : (
+          )}
+          {!row && (
             <text fg={theme.muted} wrapMode="none">
-              {selection !== null ? 'Selected agent is no longer listed. Choose another target.' :
-                source === 'live' ? 'No turns or workers captured in this chat.' : ''}
+              {selection !== null ? 'Selected agent changed. Its activity may be unavailable.' :
+                source === 'live' ? 'No turns or workers captured in this chat.' : ACTIVITY_SNAPSHOT_LABEL[source]}
             </text>
           )}
         </box>

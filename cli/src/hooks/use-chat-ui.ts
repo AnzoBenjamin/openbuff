@@ -4,20 +4,18 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
-import { computeIsNearBottom, useChatScrollbox } from './use-scroll-management'
+import { useChatScrollbox } from './use-scroll-management'
 import { useTerminalDimensions } from './use-terminal-dimensions'
 import { useTerminalLayout } from './use-terminal-layout'
 import { useTheme } from './use-theme'
 import { createChatScrollAcceleration } from '../utils/chat-scroll-accel'
 import { createMarkdownPalette } from '../utils/theme-system'
 
-import type { ChatMessage } from '../types/chat'
 import type { ChatTheme } from '../types/theme-system'
 import type { MarkdownPalette } from '../utils/markdown-renderer'
 import type { ScrollBoxRenderable } from '@opentui/core'
 
 export interface UseChatUIOptions {
-  messages: ChatMessage[]
   isUserCollapsing: () => boolean
   readingPaused?: boolean
 }
@@ -25,6 +23,7 @@ export interface UseChatUIOptions {
 export interface UseChatUIReturn {
   // Scroll management
   scrollRef: React.RefObject<ScrollBoxRenderable | null>
+  attachScrollbox: (box: ScrollBoxRenderable | null) => void
   scrollToLatest: (options?: { immediate?: boolean }) => void
   scrollUp: () => void
   scrollDown: () => void
@@ -50,11 +49,15 @@ export interface UseChatUIReturn {
 }
 
 export function useChatUI({
-  messages,
   isUserCollapsing,
   readingPaused,
 }: UseChatUIOptions): UseChatUIReturn {
   const scrollRef = useRef<ScrollBoxRenderable | null>(null)
+  const [mountedScrollbox, setMountedScrollbox] = useState<ScrollBoxRenderable | null>(null)
+  const attachScrollbox = useCallback((box: ScrollBoxRenderable | null) => {
+    scrollRef.current = box
+    setMountedScrollbox(box)
+  }, [])
   const [hasOverflow, setHasOverflow] = useState(false)
   const hasOverflowRef = useRef(false)
 
@@ -81,30 +84,10 @@ export function useChatUI({
     scrollIntentRef,
     isFollowing,
     pauseFollowing,
-  } = useChatScrollbox(scrollRef, messages, isUserCollapsing, readingPaused)
+  } = useChatScrollbox(scrollRef, mountedScrollbox, isUserCollapsing, readingPaused)
 
-  // Imperative at-bottom probe for the windowing hook: true while the scroll
-  // position is pinned to the bottom. Width changes re-derive every offset, so
-  // the anchor path is skipped and an at-bottom view is re-pinned to the new
-  // bottom instead of delta-anchored across the change.
-  const isAtBottomNow = useCallback((): boolean => {
-    const scrollbox = scrollRef.current
-    if (!scrollbox) return true
-    const maxScroll = Math.max(
-      0,
-      scrollbox.scrollHeight - scrollbox.viewport.height,
-    )
-    // Read the position through the same source every other scroll-position
-    // reader in this data flow uses (verticalScrollBar.scrollPosition) and
-    // compare with the shared computeIsNearBottom: scrollbox.scrollTop can
-    // transiently diverge from the scrollbar position (e.g. right after a
-    // programmatic scrollTop write), and a divergent read here would misdrive
-    // the width-change re-pin decision.
-    return isFollowing() && computeIsNearBottom(
-      scrollbox.verticalScrollBar.scrollPosition,
-      maxScroll,
-    )
-  }, [scrollRef, isFollowing])
+  // Following is an intent, even while native layout is growing the range.
+  const isAtBottomNow = isFollowing
 
   // Check if content has overflowed and needs scrolling
   useEffect(() => {
@@ -123,12 +106,14 @@ export function useChatUI({
     }
 
     checkOverflow()
-    scrollbox.verticalScrollBar.on('change', checkOverflow)
+    scrollbox.content.on('resize', checkOverflow)
+    scrollbox.viewport.on('resize', checkOverflow)
 
     return () => {
-      scrollbox.verticalScrollBar.off('change', checkOverflow)
+      scrollbox.content.off('resize', checkOverflow)
+      scrollbox.viewport.off('resize', checkOverflow)
     }
-  })
+  }, [mountedScrollbox])
 
   // Inertial scroll acceleration
   const inertialScrollAcceleration = useMemo(
@@ -147,6 +132,7 @@ export function useChatUI({
   return {
     // Scroll management
     scrollRef,
+    attachScrollbox,
     scrollToLatest,
     scrollUp,
     scrollDown,

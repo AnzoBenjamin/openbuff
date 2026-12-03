@@ -74,14 +74,19 @@ On a local interactive Linux terminal, `openbuff --tmux-playback-executable <can
 
 ## Coordinate running sessions
 
-Press **F8** in chat to open Activity. Select an agent and press **S** to give
-it live guidance, **I** to inspect its captured output, or **C** to open
-**Sessions + inbox**. In the inbox, **U** filters unread items and **T** filters
-items needing attention. Background worker receipts arrive without a status
-check, including after the prompt has returned. A retained worker stays visible
-and steerable in its original Activity row until it settles, even while a newer
-orchestrator turn runs. Reading an inbox item does not remove it from the
-orchestrator's pending context.
+Open **Agents (F8)** beside the composer to see the current turn and its agent
+tree. Select a child in a spawn receipt to open that agent directly. On narrow
+terminals, **Enter** opens activity and **Tab** switches between the roster and
+details. Use **←/→** to browse turns, **L** for the current turn, and **H** to
+load earlier local turns when available. The activity timeline shows the newest
+captured work first. **I** opens the output reader, where **B** browses captured
+tool calls and results. **T** shows the full captured task and **S** gives a
+steerable agent guidance.
+
+Background workers remain visible in their original turn while a newer turn runs.
+Use **C** for **Sessions + inbox**, **U** to filter unread items, and **T** there
+to filter items needing attention. Reading an inbox item leaves it available in
+the orchestrator’s pending context.
 
 Two Unix CLI sessions under the same Openbuff config profile can link whether
 running independently or attached to a local `openbuff serve --socket` host.

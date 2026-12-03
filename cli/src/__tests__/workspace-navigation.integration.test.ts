@@ -67,6 +67,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     (frame) => frame.includes(text) && (!absent || !frame.includes(absent)), text)
   const isWorkspace = 'Workspace ·'
   const first = 'Workspace fixture: alpha'
+  const alphaTail = 'Restored alpha transcript tail'
   const second = 'Workspace fixture: beta'
   const foreign = 'Foreign-worktree conversation'
   const draft = 'Unsent alpha draft'
@@ -87,7 +88,13 @@ terminalTest('Workspace switches and restores local chats without a provider req
       writeFileSync(join(dir, 'chat-state.json'), JSON.stringify({
         version: 1,
         runState: { runOutcome: { termination: 'completed' } },
-        messages: [{ id, variant: 'user', content, timestamp: new Date(0).toISOString() }],
+        messages: [{ id, variant: 'user', content, timestamp: new Date(0).toISOString() },
+          ...(id === 'alpha' ? [
+            ...Array.from({ length: 70 }, (_, index) => ({
+              id: `old-${index}`, variant: 'user', content: `Older saved line ${index}`, timestamp: new Date(0).toISOString(),
+            })),
+            { id: 'alpha-tail', variant: 'user', content: alphaTail, timestamp: new Date(0).toISOString() },
+          ] : [])],
       }))
     }
     // Directory modification time is the local saved-session recency order.
@@ -100,14 +107,22 @@ terminalTest('Workspace switches and restores local chats without a provider req
     const endpoint = join(profile, 'state', 'coordination', 'standalone', 'endpoint')
     await waitFor(() => existsSync(endpoint), Boolean, 'the relay endpoint')
     start(112, 26, '--continue', 'alpha')
-    await see(first, isWorkspace)
+    await see(alphaTail, isWorkspace)
+    press('PageUp')
+    await see('Latest', alphaTail)
+    press('F8')
+    await see('Agents ·')
+    press('Escape')
+    await see('Latest', alphaTail)
+    press('PageDown')
+    await see(alphaTail, isWorkspace)
     tmuxCommand(['send-keys', '-l', '-t', pane, '/workspace'])
     await see('/workspace')
     press('Enter')
     await see(isWorkspace)
     expect(await see(second)).not.toContain(foreign)
     press('Escape')
-    await see(first, isWorkspace)
+    await see(alphaTail, isWorkspace)
     tmuxCommand(['send-keys', '-l', '-t', pane, draft])
     await see(draft)
     press('F7')
@@ -124,7 +139,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     press('F7')
     await see(isWorkspace)
     press('F8')
-    await see('Current chat activity', isWorkspace)
+    await see('Agents ·', isWorkspace)
     press('Escape')
     await see(isWorkspace)
     press('F10')
@@ -139,7 +154,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     const settings = join(profile, 'settings.json')
     rmSync(settings, { force: true })
     start(112, 26)
-    expect(await see(first, isWorkspace)).not.toContain(foreign)
+    expect(await see(alphaTail, isWorkspace)).not.toContain(foreign)
     close()
 
     writeFileSync(settings, JSON.stringify({ landingView: 'workspace' }))
@@ -147,7 +162,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await see(isWorkspace)
     await see(second)
     press('Enter') // Open the already selected, restored conversation.
-    await see(first, isWorkspace)
+    await see(alphaTail, isWorkspace)
     expect(requests).toEqual([])
   } finally {
     tmuxCommand(['kill-server'], false)

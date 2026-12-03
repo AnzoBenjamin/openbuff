@@ -43,6 +43,7 @@ function projectTurn(turn: Turn, live: boolean): ActivityRosterRow[] {
       turnId: turn.id,
       turnLabel,
       agentId: actor.id === 'root' ? undefined : actor.id,
+      background: !turn.running && actor.id !== 'root' && actor.status === 'running',
       label: label(actor),
       parent: parent ? label(parent) : actor.id !== 'root' ? 'Not captured' : undefined,
       parentKey: parent ? activityTargetKey(turn.id, parent.id === 'root' ? undefined : parent.id) : undefined,

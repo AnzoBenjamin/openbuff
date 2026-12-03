@@ -1,4 +1,5 @@
-import { memo, useCallback } from 'react'
+import { AgentActivityLink } from '../agent-activity-link'
+import { memo, useCallback, useContext } from 'react'
 
 import { ContentWithMarkdown } from './content-with-markdown'
 import { useTheme } from '../../hooks/use-theme'
@@ -78,6 +79,7 @@ export const ToolBranch = memo(
       return shown.length < text.length ? `${shown}…` : text
     }
 
+    const openActivity = useContext(AgentActivityLink)
     if (toolBlock.toolName === 'end_turn') {
       return null
     }
@@ -91,6 +93,7 @@ export const ToolBranch = memo(
     const displayInfo = { name: toolBlock.toolName }
     const outputId = outputScope && siblingBlocks
       ? outputScopeId(outputBlockScope(outputScope, siblingBlocks, toolBlock)) : `tool:${toolBlock.toolCallId}`
+    const children = siblingBlocks?.filter((block): block is Extract<ContentBlock, { type: 'agent' }> => block.type === 'agent' && block.spawnToolCallId === toolBlock.toolCallId)
     const inspectSpawnChild = outputScope && siblingBlocks && toolBlock.toolName === 'spawn_agents'
       ? (spawnIndex: number, agentId?: string) => {
           const findChild = (blocks: ContentBlock[]) => {
@@ -109,6 +112,11 @@ export const ToolBranch = memo(
               outputScopeId(outputBlockScope(outputScope, latest, block)) === outputId)) return
             const target = findChild(latest)
             if (!target) return
+            if (openActivity) {
+              openActivity({ turnId: outputScope.messageId, agentId: target.agentId,
+                spawnToolCallId: target.spawnToolCallId, spawnIndex: target.spawnIndex })
+              return
+            }
             const document = documentForAgent(target, outputBlockScope(outputScope, latest, target))
             useOutputReaderStore.getState().open({ document })
           }
@@ -122,6 +130,8 @@ export const ToolBranch = memo(
       labelWidth: 0,
       outputId,
       inspectSpawnChild,
+      compactSpawn: !!openActivity,
+      spawnChildren: children,
     })
 
     // Tools without a registered component (fallback rendering) should be collapsed by default

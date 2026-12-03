@@ -1,4 +1,4 @@
-import React, { memo, useMemo, useRef, type ReactNode } from 'react'
+import React, { memo, useContext, useMemo, useRef, type ReactNode } from 'react'
 
 import { AgentBlockGrid } from './agent-block-grid'
 import { AgentBranchWrapper } from './agent-branch-wrapper'
@@ -12,6 +12,8 @@ import {
   processBlocks,
   type BlockProcessorHandlers,
 } from '../../utils/block-processor'
+import { AgentActivityLink } from '../agent-activity-link'
+import { InspectAction } from '../inspect-action'
 import { ErrorBoundary } from '../error-boundary'
 import { InlineResultScope } from '../tools/inline-results'
 import { useOutputReaderStore } from '../../state/output-reader-store'
@@ -20,7 +22,7 @@ import {
   createTextDocument,
 } from '../../utils/output-document'
 
-import type { ContentBlock } from '../../types/chat'
+import type { AgentContentBlock, ContentBlock } from '../../types/chat'
 import type { MarkdownPalette } from '../../utils/markdown-renderer'
 
 interface BlocksRendererProps {
@@ -55,6 +57,7 @@ interface BlocksRendererPropsRef {
   isLastMessage?: boolean
   contentToCopy?: string
   lastTextBlockIndex: number
+  openActivity: React.ContextType<typeof AgentActivityLink>
 }
 
 /** Stands in for a block whose render threw. */
@@ -121,6 +124,20 @@ export const isolateBlock = (
   </ErrorBoundary>
 )
 
+function agentLinks(
+  agents: AgentContentBlock[],
+  props: BlocksRendererPropsRef,
+) {
+  return agents.map((agent) => {
+    // A visible spawn receipt already links to this exact child.
+    if (agent.spawnToolCallId && agent.spawnIndex !== undefined && props.sourceBlocks.some((block) =>
+      block.type === 'tool' && block.toolName === 'spawn_agents' &&
+      block.toolCallId === agent.spawnToolCallId && block.includeToolCall !== false)) return null
+    return <InspectAction key={agent.agentId} label={`${agent.agentName} · ${agent.status} · View in Agents`}
+      onClick={() => props.openActivity?.({ turnId: props.messageId, agentId: agent.agentId })} />
+  })
+}
+
 export const BlocksRenderer = memo(
   ({
     sourceBlocks,
@@ -137,6 +154,7 @@ export const BlocksRenderer = memo(
     isLastMessage,
     contentToCopy,
   }: BlocksRendererProps) => {
+    const openActivity = useContext(AgentActivityLink)
     const lastTextBlockIndex = contentToCopy
       ? sourceBlocks.reduceRight(
           (acc, block, idx) =>
@@ -162,6 +180,7 @@ export const BlocksRenderer = memo(
       isLastMessage,
       contentToCopy,
       lastTextBlockIndex,
+      openActivity,
     }
 
     // Handlers are stable (empty deps) and read latest props from ref
@@ -215,6 +234,7 @@ export const BlocksRenderer = memo(
 
         onImplementorGroup: (implementors, startIndex) => {
           const p = propsRef.current
+          if (p.openActivity) return agentLinks(implementors, p)
           return isolateBlock(
             `${p.messageId}-implementor-group-${startIndex}`,
             'implementor',
@@ -229,6 +249,7 @@ export const BlocksRenderer = memo(
 
         onAgentGroup: (agentBlocks, startIndex) => {
           const p = propsRef.current
+          if (p.openActivity) return agentLinks(agentBlocks, p)
           return isolateBlock(
             `${p.messageId}-agent-grid-${startIndex}`,
             'agent',

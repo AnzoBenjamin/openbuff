@@ -422,14 +422,7 @@ export const useSendMessage = ({
       useChatStore.getState().sessionRestore === null && restoreScopeIsCurrent(scope)
   }, [])
 
-  // Keep the latest scrollToLatest reachable without putting it in the restore
-  // effect's dependency array: scrollToLatest's useCallback (useChatScrollbox)
-  // depends on `messages` plus scroll helpers, so its identity changes on every
-  // store message mutation. Listing it in the restore effect's deps would tear
-  // down and re-run an in-flight one-shot restore (aborting the controller,
-  // nulling restorePromiseRef, and scheduling a second load of the same chat),
-  // opening a window where handleSendMessage's `await restorePromiseRef.current`
-  // observes null and proceeds from pre-restore state.
+  // Scroll intent changes must not restart an in-flight restore.
   const scrollToLatestRef = useRef(scrollToLatest)
   useEffect(() => {
     scrollToLatestRef.current = scrollToLatest
@@ -448,7 +441,6 @@ export const useSendMessage = ({
       return cleanupScope
     }
     let cancelled = false
-    let scrollTimer: ReturnType<typeof setTimeout> | undefined
     let activeRestoreController: AbortController | null = null
     const ownsRestoreState = () =>
       useChatStore.getState().sessionRestore?.owner === restoreOwnerRef.current
@@ -506,15 +498,9 @@ export const useSendMessage = ({
       previousRunStateRef.current = loadedState.runState
       setRunState(loadedState.runState)
       setMessages(loadedState.messages)
-      // Wait for React to commit the restored messages before targeting the
-      // bottom. scrollToLatestRef reads the latest scrollToLatest without
-      // making it a dependency of this effect. scrollToLatest also verifies
-      // against the settled layout.
-      scrollTimer = setTimeout(() => {
-        if (restoreIsLive()) {
-          scrollToLatestRef.current({ immediate: true })
-        }
-      }, 0)
+      // The scroll controller follows the next laid-out transcript, even if
+      // the restore screen still owns the viewport at this point.
+      if (restoreIsLive()) scrollToLatestRef.current({ immediate: true })
       // Cross-session context-archive hydration (SEAM: this restore effect —
       // the place where loadMostRecentChatState's result is applied to the
       // live session via setRunState, so it is where durable memory-v2
@@ -656,7 +642,6 @@ export const useSendMessage = ({
       if (restorePromiseRef.current === latestRestorePromise)
         restorePromiseRef.current = null
       if (ownsRestoreState()) useChatStore.getState().setSessionRestore(null)
-      if (scrollTimer !== undefined) clearTimeout(scrollTimer)
     }
     // Deps intentionally exclude scrollToLatest (reached through
     // scrollToLatestRef above): this is a one-shot restore per

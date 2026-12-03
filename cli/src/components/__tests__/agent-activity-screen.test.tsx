@@ -543,6 +543,8 @@ renderTest('uses the current actor for rapid Enter and holds the exact reader an
       setup.mockInput.pressEnter()
     })
     expect(await frame()).toContain('First worker output')
+    expect(await frame()).toContain('Activity · newest first')
+    await React.act(async () => setup.mockInput.pressKey('i'))
     expect(await frame()).toContain('Line 1/2')
     expect(await frame()).toContain('Live at open')
     await React.act(async () => setup.mockInput.pressArrow('down'))
@@ -561,7 +563,7 @@ renderTest('uses the current actor for rapid Enter and holds the exact reader an
     await React.act(async () => setup.mockInput.typeText('ence'))
     expect(await frame()).toContain('evidence▍')
     await escape() // search → reader
-    await escape() // reader → roster
+    await escape() // reader → activity
     await React.act(async () => setup.mockInput.pressKey('s'))
     expect(await frame()).toContain('Guidance → Worker #er-one')
     expect(await frame()).toContain('Turn')

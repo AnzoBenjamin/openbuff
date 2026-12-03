@@ -4,6 +4,9 @@ import { AgentBranchWrapper } from '../blocks/agent-branch-wrapper'
 import { AgentBlockGrid } from '../blocks/agent-block-grid'
 import { SingleBlock } from '../blocks/single-block'
 import { MessageWithAgents } from '../message-with-agents'
+import { AgentActivityLink, type AgentActivityTarget } from '../agent-activity-link'
+import { AgentActivityScreen, type ActivityDrafts } from '../agent-activity-screen'
+import { activityTargetKey, projectAgentActivity } from '../../utils/agent-activity'
 import { BlocksRenderer } from '../blocks/blocks-renderer'
 import { collectOutputEntries } from '../../utils/output-catalog'
 import { initializeThemeStore } from '../../hooks/use-theme'
@@ -349,6 +352,56 @@ nativeTest('the real spawn tool renderer opens only the requested captured sibli
     const selected = collectOutputEntries([message]).find((entry) => entry.id === (request?.documentId ?? request?.document?.id))?.read()
     expect(selected?.text).toBe('DETACHED_CAPTURE')
     expect(selected?.copyLine(0)).not.toContain('JOINED_CAPTURE')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+nativeTest('compact spawn receipts open the exact agent timeline on a narrow terminal', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const children = ['PRIVATE_FIRST', 'SECOND_AGENT_EVIDENCE'].map((content, index) => ({
+    type: 'agent' as const, agentId: `actor-${index}`, agentType: 'fixture', agentName: 'Worker',
+    status: 'running' as const, content, spawnToolCallId: 'spawn', spawnIndex: index,
+    blocks: [{ type: 'tool' as const, toolName: 'read_files' as const,
+      toolCallId: `read-${index}`, input: {}, lifecycle: 'succeeded' as const, output: content }],
+  }))
+  const message: ChatMessage = {
+    id: 'ai-test', variant: 'ai', content: '', timestamp: '',
+    blocks: [{ type: 'tool', toolName: 'spawn_agents', toolCallId: 'spawn',
+      input: { agents: [{ agent_type: 'fixture' }, { agent_type: 'fixture' }] } }, ...children],
+  }
+  useChatStore.getState().setMessages([message])
+  function Harness() {
+    const [target, setTarget] = React.useState<AgentActivityTarget>()
+    const [drafts, setDrafts] = React.useState<ActivityDrafts>({})
+    return target ? <AgentActivityScreen rows={projectAgentActivity(message, true)}
+      selectedKey={activityTargetKey(target.turnId, target.agentId)} onSelectionChange={() => {}}
+      detailOnOpen drafts={drafts} setDrafts={setDrafts} canSteer={() => false}
+      onSteer={() => ({ status: 'rejected', reason: 'unavailable' })} onClose={() => setTarget(undefined)} />
+      : <AgentActivityLink.Provider value={setTarget}>
+        <BlocksRenderer sourceBlocks={message.blocks!} messageId={message.id}
+          isLoading={false} isComplete={false} isUser={false} textColor="#ffffff" availableWidth={66}
+          markdownPalette={createMarkdownPalette(chatThemes.dark)} onToggleCollapsed={() => {}}
+          onBuildFast={() => {}} onInsertCommand={() => {}} />
+      </AgentActivityLink.Provider>
+  }
+  const setup = await testRender(<Harness />, { width: 66, height: 22 })
+  try {
+    await setup.renderOnce()
+    const lines = setup.captureCharFrame().split('\n')
+    expect(lines.join('\n')).not.toContain('SECOND_AGENT_EVIDENCE')
+    const slots = lines.map((line, index) => ({ line, index })).filter(({ line }) => line.includes('Worker · running'))
+    expect(slots).toHaveLength(2)
+    await React.act(async () => setup.mockMouse.click(slots[1]!.line.indexOf('Worker') + 1, slots[1]!.index))
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain('Activity · newest first')
+    expect(setup.captureCharFrame()).toContain('read files')
+    expect(setup.captureCharFrame()).toContain('SECOND_AGENT_EVIDENCE')
+    expect(setup.captureCharFrame()).not.toContain('PRIVATE_FIRST')
+    await React.act(async () => setup.mockInput.pressKey('i'))
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain('SECOND_AGENT_EVIDENCE')
+    expect(setup.captureCharFrame()).not.toContain('PRIVATE_FIRST')
   } finally {
     await React.act(async () => setup.renderer.destroy())
   }

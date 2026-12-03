@@ -2258,7 +2258,7 @@ To initialize an existing directory without launching the TUI, use
 `openbuff init [--cwd <directory>]`.
 
 **F7** or `/workspace` opens a worktree view of the current conversation,
-saved local chats, and linked presence. **F8** opens Activity and **F10** or
+saved local chats, and linked presence. **F8** opens Agents and **F10** or
 `/jobs` opens Jobs. Browsing these views does not start a model turn. A linked
 session is not a local transcript, and an attached client does not browse
 local saved chats through Workspace. Jobs shows the owning session when the

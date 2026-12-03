@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { activityTargetKey, captureActivityOutput, projectAgentActivity, projectLocalActivity, recentAgentText } from '../agent-activity'
+import { activityComposerSummary, activityTargetKey, captureActivityOutput, findServedActivityTarget, projectAgentActivity, projectLocalActivity, recentAgentText } from '../agent-activity'
 
 import type {
   AgentContentBlock,
@@ -139,4 +139,21 @@ test('keeps ordinary hierarchy and matched prompts for a retained older turn, wi
   expect(body.line(2)).toBe('Final detached evidence')
   expect(captureActivityOutput(older.id, row, 'task').initialDocument.line(0)).toBe('Nested task')
   expect(captureActivityOutput(older.id, row, 'thinking').initialDocument.line(0)).toBe('Native thought')
+})
+
+test('direct links reveal earlier turns without dropping the active roster or confusing repeated actors', () => {
+  const prompts = Array.from({ length: 9 }, (_, index) => ({
+    ...turn(child('reused', { status: index === 0 ? 'failed' : 'complete' })),
+    id: `ai-${index}`,
+  }))
+  const rows = projectLocalActivity(prompts, 'ai-8', [], true, { turnLimit: 2, revealTurnId: 'ai-0' })
+  expect(rows.filter(({ agentId }) => agentId === undefined).map(({ turnId }) => turnId))
+    .toEqual(['ai-8', 'ai-7', 'ai-0'])
+  const selected = rows.find(({ turnId, agentId }) => turnId === 'ai-0' && agentId === 'reused')!
+  expect(activityComposerSummary(rows).full).toContain('1 needs attention')
+  const captured = { ...selected, blocks: [{ type: 'tool' as const, toolName: 'read_files' as const, toolCallId: 'exact-call', input: {} }] }
+  const old = { ...selected, turnId: 'remote-old', tools: [{ id: 'exact-call', name: 'read_files', state: 'completed' as const }] }
+  const recent = { ...selected, turnId: 'remote-recent', tools: [{ id: 'other-call', name: 'read_files', state: 'completed' as const }] }
+  expect(findServedActivityTarget([recent], captured)).toBeUndefined()
+  expect(findServedActivityTarget([recent, old], captured)).toBe(old)
 })
