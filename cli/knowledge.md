@@ -3,6 +3,7 @@
 ## Daemon-backed worktree publication
 
 - The managed Worktrees panel requires an explicit selection and confirmation before running the host-configured lane validation command. Successful receipts bind each checkout and the reviewed tree before publication to `refs/openbuff/landings/`.
+- Manual review displays the merge preview and changed-path count. The terminal integration test checks that preview leaves Git refs and checkout files as they were.
 - A daemon-bound checkout publishes private turn snapshots through the selected repository authority. The CLI keeps synchronous bisection ownership while checking admission, and refuses unsupported restore operations in the native epoch.
 
 ## Agent and tool reliability
