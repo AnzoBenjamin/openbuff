@@ -12549,6 +12549,67 @@ describe('base2 gate-state reviewer-family and skip-reason fields', () => {
     }
   })
 
+  test.each(['satisfied', 'uncertain', 'confirmed finding'] as const)(
+    're-reviews an uncertainty-only specialist receipt before taking action (%s)',
+    (outcome) => {
+      const { tmpDir, gateFile } = seedReliabilityFixture('base2-specialist-uncertain-')
+      try {
+        const agentState = {
+          agentId: 'base2-custom',
+          base2ActiveWork: seededSpecialistGateState(gateFile),
+        }
+        const { gen, fingerprint } = driveToSpecialistSpawn(gateFile, agentState)
+        const requirement = 'Session retry remains safe after operator configuration changes (triage lead C11)'
+        const result = (status: 'satisfied' | 'uncertain', hasFinding = false) => feedJson({
+          agentType: 'reliability-reviewer',
+          value: {
+            schemaVersion: 1, family: 'reviewer',
+            verdict: hasFinding ? 'BLOCKING' : 'LOOKS_GOOD',
+            snapshotFingerprint: fingerprint, reviewedFiles: [gateFile],
+            findings: hasFinding ? ['Fix the confirmed race in the session retry path.'] : [],
+            coverage: 'covered', dimensions: {},
+            requirementCoverage: [{ requirement, status, evidence: [`${gateFile}:1`] }],
+          },
+        })
+        expect(gen.next(result('uncertain')).value).toMatchObject({ toolName: 'get_change_review_bundle' })
+        const retry = gen.next(feedJson({ snapshotId: 'retry-bundle', files: [gateFile] })).value as any
+        expect(retry).toMatchObject({
+          toolName: 'spawn_agents',
+          input: { agents: [{ agent_type: 'reliability-reviewer', params: { snapshot_id: fingerprint } }] },
+        })
+        expect(retry.input.agents[0].prompt).toContain(requirement)
+        const next = gen.next(result(outcome === 'satisfied' ? 'satisfied' : 'uncertain', outcome === 'confirmed finding')).value as any
+        const work = agentState.base2ActiveWork
+        if (outcome === 'confirmed finding') {
+          expect(next.input.content).toContain('Fix the confirmed race')
+          expect(next.input.content).not.toContain(requirement)
+          const repair = gen.next().value as any
+          expect(repair).toMatchObject({
+            toolName: 'spawn_agents', input: { agents: [{ agent_type: 'repair-editor' }] },
+          })
+          expect(repair.input.agents[0].handoff.findings.map((finding: { text: string }) => finding.text))
+            .toEqual(['BLOCKING: Fix the confirmed race in the session retry path.'])
+        } else if (outcome === 'uncertain') {
+          expect(next).toMatchObject({ toolName: 'add_message' })
+          expect(next.input.content).toContain(requirement)
+          expect(next.input.content).not.toContain('BYPASS REVIEWER')
+          expect(work.currentPhase).toBe('blocked')
+          expect(work.lastReviewerGateSkipReason).toBe('specialist-requirements-uncertain')
+          expect(work.openReviewerFindings).toEqual([])
+          expect(work.specialistReviewGatesDone).toEqual([])
+          expect(gen.next().done).toBe(true)
+        } else {
+          expect<string[]>(work.specialistReviewGatesDone).toEqual(['reliability-reviewer'])
+          expect(work.openReviewerFindings).toEqual([])
+          expect(next).toMatchObject({ toolName: 'spawn_agent_inline', input: { agent_type: 'context-pruner' } })
+        }
+        gen.return()
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true })
+      }
+    },
+  )
+
   test('routes runtime evidence to basher and reopens the originating specialist', () => {
     const { tmpDir, gateFile } = seedReliabilityFixture('base2-specialist-runtime-')
     try {

@@ -91,13 +91,30 @@ export function partitionSpecialistReviewBlockers(
       }
     }
   }
-  const blockers = requests.size === 0 ? source : source.filter((blocker) => {
+  const actionableOrUncertain = requests.size === 0 ? source : source.filter((blocker) => {
     const text = blocker.replace(/^(?:(?:BLOCKING|NON_BLOCKING):\s*|\[performance-specialist:[^\]]+\]\s*|requirement (?:missing|uncertain):\s*)+/i, '').trim()
     if (text === '(no findings provided)') return false
     if (legacyBenchmark && (text === legacyBenchmark.requirement.trim() || benchmarkDimensions.has(text))) return false
     return true
   })
-  return { raw, blockers, parentOwned, requests: [...requests.values()].slice(0, 4) }
+  // An unverified requirement is a review gap, not an instruction to edit.
+  // Identify generated coverage rows without suppressing explicit findings.
+  const uncertaintyRows = new Set(outputs.flatMap((output) =>
+    (output.requirementCoverage ?? [])
+      .filter((row) => row.status === 'uncertain')
+      .map((row) => `BLOCKING: requirement uncertain: ${row.requirement}`),
+  ))
+  const explicitBlockers = new Set(outputs.flatMap((output) =>
+    output.findings.map((finding) => `${output.verdict}: ${finding}`),
+  ))
+  const uncertainRequirements = actionableOrUncertain.filter((blocker) =>
+    uncertaintyRows.has(blocker) && !explicitBlockers.has(blocker),
+  )
+  const blockers = actionableOrUncertain.filter((blocker) =>
+    !uncertainRequirements.includes(blocker) &&
+    !(uncertainRequirements.length > 0 && blocker === 'BLOCKING: (no findings provided)' && !explicitBlockers.has(blocker)),
+  )
+  return { raw, blockers, parentOwned, uncertainRequirements, requests: [...requests.values()].slice(0, 4) }
 }
 
 export function specialistFindingPaths(

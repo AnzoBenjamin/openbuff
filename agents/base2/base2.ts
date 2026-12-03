@@ -4104,7 +4104,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                 | 'rate-limited'
                 | 'terminal'
                 | 'child-failed'
+                | 'requirements-uncertain'
                 | 'non-attestable' = 'terminal'
+              let specialistUncertainRequirements: string[] = []
               // Set only by the bounded specialist repair loop when it must
               // exit the OUTER while loop (repair budget exhausted, missing
               // repair receipt, repair crash, or no snapshot-visible progress).
@@ -4186,7 +4188,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         ...specialistEvidenceLines(agentType, specialistSnapshots.get(agentType)!),
                         ...specialistBundleEvidence(bundle, specialistScopedFileSets.get(agentType) ?? []),
                         ...(impactResult?.routes.some(route => route.agent === agentType)
-                          ? [`Evidence-based routing leads (verify, not findings): ${JSON.stringify(impactResult.routes.filter(route => route.agent === agentType))}`]
+                          ? [`Advisory triage leads (hypotheses, not requirements or findings): ${JSON.stringify(impactResult.routes.filter(route => route.agent === agentType))}`]
                           : []),
                         ...buildReviewerRoundLedgerLines(agentType, {
                           scopeFiles: specialistScopedFileSets.get(agentType) ?? [],
@@ -4266,7 +4268,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     retryDiagnostics.set(agentType, attestationIssues)
                     return true
                   }
-                  const { blockers, requests } = partitionSpecialistReviewBlockers(agentType, result)
+                  const { blockers, requests, uncertainRequirements } = partitionSpecialistReviewBlockers(agentType, result)
                   if (blockers.length > 0) {
                     sourceBlockingSpecialists.add(agentType)
                     hasVerifiedSourceBlockers = true
@@ -4299,6 +4301,18 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       ...outstanding,
                     ]
                     markActiveWorkStateChanged()
+                  }
+                  // Retry the review, not the source, when the specialist only
+                  // has an unresolved question and no parent evidence to collect.
+                  if (blockers.length === 0 && uncertainRequirements.length > 0 && outstanding.length === 0) {
+                    incompleteSpecialists.add(agentType)
+                    addOwedReviewer(agentType)
+                    retryDiagnostics.set(agentType, uncertainRequirements)
+                    if (specialistPlan && Object.hasOwn(specialistPlan.results, agentType)) {
+                      delete specialistPlan.results[agentType]
+                      markActiveWorkStateChanged()
+                    }
+                    return true
                   }
                   if (specialistPlan && !reusedSpecialistResults.has(agentType) &&
                       Object.keys(specialistPlan.results).length < 16) {
@@ -4414,7 +4428,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             }),
                             ...(retryDiagnostics.get(agentType) ?? []).slice(0, 12).map(issue => `Prior attempt: ${issue}`),
                             ...specialistBundleEvidence(retryBundle, specialistScopedFileSets.get(agentType) ?? []),
-                            'Return a complete structured review. An interrupted attempt or attestation error is not a source finding.',
+                            'Return a complete structured review. An interrupted attempt or attestation error is not a source finding. If a prior requirement was uncertain, determine whether it is an actual in-scope acceptance criterion or only a triage hypothesis. Omit the latter from requirementCoverage; report a concrete source defect only if verified, or request runtime evidence if needed for a real criterion.',
                           ],
                         }),
                         params: {
@@ -4529,7 +4543,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     specialistTerminalFailureClass = 'terminal'
                     break
                   }
-                  const { raw: rawBlockers, blockers } = partitionSpecialistReviewBlockers(
+                  const { raw: rawBlockers, blockers, uncertainRequirements } = partitionSpecialistReviewBlockers(
                     agentType, derivedSpecialistToolResult,
                   )
                   const pendingEvidence = evidenceForSpecialist(agentType, expectedSnapshotId)
@@ -4539,6 +4553,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     activeWorkState.specialistReviewGatesDone =
                       (activeWorkState.specialistReviewGatesDone ?? []).filter((reviewer) => reviewer !== agentType)
                     continue
+                  }
+                  if (!crash && blockers.length === 0 && uncertainRequirements.length > 0) {
+                    specialistBlocked = true
+                    specialistTerminalFailure = true
+                    specialistTerminalFailureAgents = [agentType]
+                    specialistTerminalFailureClass = 'requirements-uncertain'
+                    specialistUncertainRequirements = uncertainRequirements
+                    break
                   }
                   const parentOwnedOnlyBlockers =
                     rawBlockers.length > 0 && blockers.length === 0
@@ -5445,6 +5467,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     activeWorkState.lastReviewerGateSkipReason ===
                       'specialist-terminal-failure' ||
                     activeWorkState.lastReviewerGateSkipReason ===
+                      'specialist-requirements-uncertain' ||
+                    activeWorkState.lastReviewerGateSkipReason ===
                       'specialist-rate-limited'
                   ) {
                     activeWorkState.lastReviewerGateSkipReason = ''
@@ -5661,7 +5685,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   // evidence. The bypass credits the specialist exactly like
                   // its success path so re-routing skips it, then re-enters the
                   // loop toward the final code-reviewer (never finalizes here).
-                  const canOfferSpecialistBypass = !hasVerifiedSourceBlockers && pendingRuntimeEvidence.length === 0
+                  const requirementsUncertain = specialistTerminalFailureClass === 'requirements-uncertain'
+                  const canOfferSpecialistBypass = !requirementsUncertain && !hasVerifiedSourceBlockers && pendingRuntimeEvidence.length === 0
                   const specialistBypassAuthorized = canOfferSpecialistBypass &&
                     hasReviewerBypassAuthorization(
                       currentConversationMessages,
@@ -5785,25 +5810,34 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   // its distinct token.
                   activeWorkState.lastReviewerGateSkipReason = rateLimited
                     ? 'specialist-rate-limited'
-                    : 'specialist-terminal-failure'
-                  const specialistBypassChallenge =
-                    ensureReviewerBypassChallenge(
-                      reviewChallengeFingerprint(currentPendingGateFiles),
-                      currentConversationMessages,
-                    )
-                  const terminalHeadline = specialistTerminalFailureClass === 'child-failed'
+                    : requirementsUncertain
+                      ? 'specialist-requirements-uncertain'
+                      : 'specialist-terminal-failure'
+                  const specialistBypassChallenge = requirementsUncertain
+                    ? undefined
+                    : ensureReviewerBypassChallenge(
+                        reviewChallengeFingerprint(currentPendingGateFiles),
+                        currentConversationMessages,
+                      )
+                  const terminalHeadline = requirementsUncertain
+                    ? 'Specialist requirements remain unverified after one automatic re-review.'
+                    : specialistTerminalFailureClass === 'child-failed'
                     ? 'Specialist review did not finish.'
                     : specialistTerminalFailureClass === 'non-attestable'
                       ? 'Specialist review could not verify the workspace snapshot.'
                       : 'Specialist review gate failed snapshot/file attestation after one automatic refresh.'
                   activeWorkState.currentPhase = 'blocked'
                   if (!rateLimited) {
-                    activeWorkState.nextRequiredAction = !canOfferSpecialistBypass
-                      ? 'Complete the incomplete specialist review and satisfy the remaining source or runtime evidence requirements.'
-                      : `Obtain a fresh matching specialist review against a stable review bundle before finalization can continue, or explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`
-                    activeWorkState.latestWorkSummary = specialistTerminalFailureClass === 'child-failed'
-                      ? 'A specialist did not finish. Finalization remains blocked.'
-                      : 'Specialist review protocol failed after one automatic refresh; finalization remains blocked.'
+                    activeWorkState.nextRequiredAction = requirementsUncertain
+                      ? 'Verify the outstanding specialist requirements or clarify their scope; no source repair was authorized by the uncertain review.'
+                      : !canOfferSpecialistBypass || !specialistBypassChallenge
+                        ? 'Complete the incomplete specialist review and satisfy the remaining source or runtime evidence requirements.'
+                        : `Obtain a fresh matching specialist review against a stable review bundle before finalization can continue, or explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`
+                    activeWorkState.latestWorkSummary = requirementsUncertain
+                      ? `${terminalHeadline} Finalization remains blocked.`
+                      : specialistTerminalFailureClass === 'child-failed'
+                        ? 'A specialist did not finish. Finalization remains blocked.'
+                        : 'Specialist review protocol failed after one automatic refresh; finalization remains blocked.'
                   }
                   mutableAgentState.canSuggestFollowups = false
                   finalResponseGateOpen = false
@@ -5819,7 +5853,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                             ...activeWorkState.openReviewerBlockers,
                             '',
                             'This is a transient provider limit, not a source-code finding. The harness did not spawn repair-editor or recompute bare-hex fingerprints. End turn and retry later.',
-                            ...(canOfferSpecialistBypass ? [`Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`] : []),
+                            ...(canOfferSpecialistBypass && specialistBypassChallenge ? [`Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`] : []),
                             formatGateStateBlock(
                               'reviewer',
                               'failed',
@@ -5836,10 +5870,12 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         : [
                             terminalHeadline,
                             '',
-                            ...activeWorkState.openReviewerBlockers,
+                            ...(requirementsUncertain ? specialistUncertainRequirements : activeWorkState.openReviewerBlockers),
                             '',
-                            'This is an incomplete specialist review, not a source-code verdict. Finalization remains blocked. Continue to complete the missing review against the same snapshot.',
-                            ...(canOfferSpecialistBypass ? [`Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`] : []),
+                            requirementsUncertain
+                              ? 'No confirmed source defect was supplied for these requirements. The harness did not spawn repair-editor for them. Verify the criteria or clarify their scope before finalization.'
+                              : 'This is an incomplete specialist review, not a source-code verdict. Finalization remains blocked. Continue to complete the missing review against the same snapshot.',
+                            ...(canOfferSpecialistBypass && specialistBypassChallenge ? [`Or, to finalize on the recorded validation evidence for this snapshot only, explicitly reply "BYPASS REVIEWER ${specialistBypassChallenge.id}".`] : []),
                             formatGateStateBlock(
                               'reviewer',
                               'failed',
@@ -10127,7 +10163,7 @@ function partitionSpecialistReviewBlockers(reviewer: string, toolResult: unknown
             }
         }
     }
-    const blockers = requests.size === 0 ? source : source.filter((blocker) => {
+    const actionableOrUncertain = requests.size === 0 ? source : source.filter((blocker) => {
         const text = blocker.replace(/^(?:(?:BLOCKING|NON_BLOCKING):\s*|\[performance-specialist:[^\]]+\]\s*|requirement (?:missing|uncertain):\s*)+/i, '').trim();
         if (text === '(no findings provided)')
             return false;
@@ -10135,7 +10171,16 @@ function partitionSpecialistReviewBlockers(reviewer: string, toolResult: unknown
             return false;
         return true;
     });
-    return { raw, blockers, parentOwned, requests: [...requests.values()].slice(0, 4) };
+    // An unverified requirement is a review gap, not an instruction to edit.
+    // Identify generated coverage rows without suppressing explicit findings.
+    const uncertaintyRows = new Set(outputs.flatMap((output) => (output.requirementCoverage ?? [])
+        .filter((row) => row.status === 'uncertain')
+        .map((row) => `BLOCKING: requirement uncertain: ${row.requirement}`)));
+    const explicitBlockers = new Set(outputs.flatMap((output) => output.findings.map((finding) => `${output.verdict}: ${finding}`)));
+    const uncertainRequirements = actionableOrUncertain.filter((blocker) => uncertaintyRows.has(blocker) && !explicitBlockers.has(blocker));
+    const blockers = actionableOrUncertain.filter((blocker) => !uncertainRequirements.includes(blocker) &&
+        !(uncertainRequirements.length > 0 && blocker === 'BLOCKING: (no findings provided)' && !explicitBlockers.has(blocker)));
+    return { raw, blockers, parentOwned, uncertainRequirements, requests: [...requests.values()].slice(0, 4) };
 }
 
 function specialistFindingPaths(record: {
@@ -13485,7 +13530,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           input.title,
           'Requirements (specialist-domain only):',
           `- Review only in-scope ${domainLabel} risks in the changed files.`,
-          '- Score requirementCoverage only for requirements this specialist can judge from source/diff evidence.',
+          '- Score requirementCoverage only for in-scope acceptance criteria this specialist can judge from source/diff evidence. Triage leads are hypotheses, not acceptance criteria; omit them from requirementCoverage. Use advisories for unconfirmed leads, and report a finding only for a concrete defect.',
           '- Do NOT treat parent workflow as review requirements: rewriting git commits, running full validation, commit/push, confirming CI/CD green, or other operator/orchestrator duties. Omit those from requirementCoverage (or if mentioned only as context, never mark them missing/uncertain for the gate).',
           `Changed files: ${input.files.join(', ') || '(none)'}`,
           `Snapshot fingerprint (echo exactly): ${input.snapshotFingerprint}`,
