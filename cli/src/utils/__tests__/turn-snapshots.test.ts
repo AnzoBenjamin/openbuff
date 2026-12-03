@@ -1,3 +1,5 @@
+import { nativeBinary, startNativeRepositoryAuthority } from '../../../../sdk/src/__tests__/fixtures/native-repository-authority'
+import { RepositoryAuthorityClient } from '@codebuff/common/util/repository-authority-client'
 import { execFile, spawn } from 'node:child_process'
 import {
   existsSync,
@@ -85,6 +87,38 @@ async function initTempRepo(): Promise<string> {
   await git(root, 'commit', '-m', 'initial')
   return root
 }
+
+test.skipIf(!nativeBinary)('bound turn snapshots publish through the selected daemon and preserve HEAD and index', async () => {
+  const root = await initTempRepo()
+  const state = mkdtempSync(path.join(tmpdir(), 'ob-turn-daemon-'))
+  const old = process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
+  const daemon = await startNativeRepositoryAuthority(root, path.join(state, 'authority'))
+  try {
+    process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET = daemon.socketPath
+    const before = await headSha(root)
+    writeFileSync(path.join(root, 'tracked.txt'), 'native snapshot\n')
+    const created = await createTurnSnapshot({ projectRoot: root })
+    expect(created).toMatchObject({ status: 'created' })
+    if (created.status !== 'created') throw new Error(JSON.stringify(created))
+    expect(await git(root, 'show', `${created.sha}:tracked.txt`)).toBe('native snapshot\n')
+    expect(await headSha(root)).toBe(before)
+    expect(await stagedFiles(root)).toEqual([])
+    const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+    try {
+      expect((await client.journal()).entries).toContainEqual(expect.objectContaining({
+        kind: 'snapshot-committed', epoch: 2, scope: TURN_SNAPSHOT_REF, afterHash: created.sha,
+      }))
+    } finally { client.close() }
+    expect(await createTurnSnapshot({ projectRoot: root })).toMatchObject({ status: 'skipped' })
+    expect(await restoreToTurn(created.sha, { projectRoot: root })).toMatchObject({ status: 'error' })
+  } finally {
+    if (old === undefined) delete process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
+    else process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET = old
+    await daemon.stop()
+    rmSync(state, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 describe('turn-snapshots', () => {
   let repoRoot: string

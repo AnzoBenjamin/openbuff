@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { REPOSITORY_AUTHORITY_BINDING, withTsRepositoryWriter } from './repository-authority-client'
 import { constants as fsConstants, promises as fs } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -145,6 +147,7 @@ export type WorkspaceMutationMoveResult = CodebuffConditionalMoveResult & {
 export type WorkspaceMutationBrokerOptions = {
   cwd: string
   stateDir: string
+  repositoryAuthoritySocket?: string
   sandboxPolicy?: FilesystemSandboxPolicy
   executionContext?: ExecutionAdapterContext
   lockTimeoutMs?: number
@@ -278,6 +281,8 @@ export class WorkspaceMutationBroker {
   private readonly lockTimeoutMs: number
   private readonly lockPollMs: number
   private readonly sandboxPolicy?: FilesystemSandboxPolicy
+  private readonly repositoryAuthoritySocket?: string
+  private readonly repositoryWriter = new AsyncLocalStorage<{ active: boolean }>()
 
   private constructor(params: {
     workspaceRoot: string
@@ -288,8 +293,10 @@ export class WorkspaceMutationBroker {
     lockTimeoutMs: number
     lockPollMs: number
     sandboxPolicy?: FilesystemSandboxPolicy
+    repositoryAuthoritySocket?: string
   }) {
     this.workspaceRoot = params.workspaceRoot
+    this.repositoryAuthoritySocket = params.repositoryAuthoritySocket
     this.repositoryId = params.repositoryId
     this.workspaceId = params.workspaceId
     this.identitySource = params.identitySource
@@ -324,6 +331,28 @@ export class WorkspaceMutationBroker {
   static async create(
     options: WorkspaceMutationBrokerOptions,
   ): Promise<WorkspaceMutationBroker> {
+    const broker = await WorkspaceMutationBroker.bind(options)
+    await broker.initialize()
+    registeredBrokers.add(broker)
+    return broker
+  }
+
+  /** Reads a forward receipt and the matching postimage without modifying the legacy store. */
+  static async legacyReceiptReader(options: WorkspaceMutationBrokerOptions) {
+    const broker = await WorkspaceMutationBroker.bind(options)
+    return async (proof: TransactionStageProof): Promise<WorkspaceMutationReceipt | undefined> => {
+      try {
+        await broker.verifyTransactionStageLocked(proof)
+        return await broker.readActionReceipt(proof.evidence.correlation.actionId)
+      } catch (error) {
+        if (error instanceof WorkspaceMutationBrokerRecoveryError ||
+            (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+        throw error
+      }
+    }
+  }
+
+  private static async bind(options: WorkspaceMutationBrokerOptions): Promise<WorkspaceMutationBroker> {
     options = {
       ...options,
       executionContext: captureWorkspaceBootstrapExecution(options),
@@ -345,7 +374,7 @@ export class WorkspaceMutationBroker {
       cwd: workspaceRoot,
       executionContext: options.executionContext,
     })
-    const broker = new WorkspaceMutationBroker({
+    return new WorkspaceMutationBroker({
       workspaceRoot,
       stateDir,
       repositoryId: identity.repositoryId,
@@ -354,10 +383,8 @@ export class WorkspaceMutationBroker {
       lockTimeoutMs: options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
       lockPollMs: options.lockPollMs ?? DEFAULT_LOCK_POLL_MS,
       sandboxPolicy: options.sandboxPolicy,
+      repositoryAuthoritySocket: options.repositoryAuthoritySocket,
     })
-    await broker.initialize()
-    registeredBrokers.add(broker)
-    return broker
   }
 
   async conditionalCommit(
@@ -1357,10 +1384,27 @@ export class WorkspaceMutationBroker {
   private async withWorkspaceLock<T>(operation: () => Promise<T>): Promise<T> {
     const release = await this.acquireWorkspaceLock()
     try {
-      return await operation()
+      return await this.withRepositoryWriter(operation)
     } finally {
       await release()
     }
+  }
+
+  /** Keep one daemon enrollment through all stages of a mediated operation. */
+  async withRepositoryWriter<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.repositoryWriter.getStore()?.active) return operation()
+    return withTsRepositoryWriter({
+      root: this.workspaceRoot,
+      socketPath: this.repositoryAuthoritySocket,
+      operation: async () => {
+        const admission = { active: true }
+        try {
+          return await this.repositoryWriter.run(admission, operation)
+        } finally {
+          admission.active = false
+        }
+      },
+    })
   }
 
   private async acquireWorkspaceLock(): Promise<() => Promise<void>> {
@@ -1863,9 +1907,12 @@ export class WorkspaceMutationBroker {
         `Workspace mutation path is outside the broker root: ${raw}`,
       )
     }
+    const relativePath = this.relativeFromAbsolute(absolutePath)
+    if (relativePath.toLowerCase() === REPOSITORY_AUTHORITY_BINDING)
+      throw new Error('The repository authority store binding is reserved.')
     return {
       absolutePath,
-      relativePath: this.relativeFromAbsolute(absolutePath),
+      relativePath,
     }
   }
 

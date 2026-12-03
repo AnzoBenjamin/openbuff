@@ -75,7 +75,8 @@ export function observePlanCompaction(events: PrintModeEvent[], source: string, 
           return { tool: 'read_files', input: { paths: [source] } }
         case 3: {
           expect(compactions()).toEqual([])
-          const { toolCallId } = result('read_files')
+          const nativeRead = result('read_files')
+          const { toolCallId } = nativeRead
           const [text, ...extra] = wireResult(request, toolCallId)
           expect(extra).toEqual([])
           if (!text) throw new Error('Original native read was not on the provider wire')
@@ -88,7 +89,7 @@ export function observePlanCompaction(events: PrintModeEvent[], source: string, 
           // provider wire copy above has its capabilities projected to `read:`
           // references, so identity comes from the native tool_result event,
           // serialized exactly as the archive does (archiveToolText).
-          const nativeText = nativeToolText(result('read_files'))
+          const nativeText = nativeToolText(nativeRead)
           original = { toolCallId, text: nativeText, sha256: createHash('sha256').update(nativeText).digest('hex') }
           return { tool: 'read_files', input: { paths: [pressureFile] } }
         }

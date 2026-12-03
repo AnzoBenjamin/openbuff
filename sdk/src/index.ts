@@ -599,3 +599,6 @@ export type {
   RepositoryContextPacket,
   PrepareRepositoryContextRequest,
 } from '@codebuff/common/types/contracts/repository-intelligence'
+
+export { migrateRepositoryAuthority } from './services/repository-authority-migration'
+export { parseWorktreeValidationContract } from './services/worktree-lane-validation'

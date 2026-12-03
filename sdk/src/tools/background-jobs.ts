@@ -22,7 +22,7 @@ import { registerAttachedJob } from './attached-job-lifetime'
 
 import type { AdmittedNodeLaunch, NodeDispatchHandle } from '../services/execution-launch'
 import type { ExecutionAdapterContext } from '@codebuff/common/types/contracts/execution-context'
-import type { CleanupResult } from '@codebuff/common/types/contracts/process-scope'
+import type { CleanupResult, StopReason } from '@codebuff/common/types/contracts/process-scope'
 import type { NativeFinalResult } from '../services/native-exec'
 
 /**
@@ -947,7 +947,8 @@ export function startBackgroundJob(params: {
   const onResourceAbort = () => {
     resourceDeadlineExpired ||= refusalForSignal(resourceSignal).reason === 'deadline-exhausted'
     errorTerminationRequested = true
-    killBackgroundJob(jobId, resourceDeadlineExpired ? 'SIGKILL' : 'SIGTERM')
+    killBackgroundJob(jobId, resourceDeadlineExpired ? 'SIGKILL' : 'SIGTERM',
+      resourceDeadlineExpired ? 'deadline' : 'owner-cancel')
   }
   const logQuotaTimer = setInterval(() => {
     try {
@@ -1087,7 +1088,8 @@ export function startBackgroundJob(params: {
       resourceDeadlineExpired ||= refusal.reason === 'deadline-exhausted'
       if (!errorTerminationRequested && !terminationInProgress.has(job)) {
         errorTerminationRequested = true
-        killBackgroundJob(jobId, resourceDeadlineExpired ? 'SIGKILL' : 'SIGTERM')
+        killBackgroundJob(jobId, resourceDeadlineExpired ? 'SIGKILL' : 'SIGTERM',
+          resourceDeadlineExpired ? 'deadline' : 'owner-cancel')
       }
       return
     }
@@ -1500,7 +1502,11 @@ function scheduleKillEscalation(job: BackgroundJob, recovered: boolean): void {
   job.killEscalationTimer = timer
 }
 
-function requestOwnedBackgroundScopeStop(job: BackgroundJob, signal: 'SIGTERM' | 'SIGKILL'): boolean {
+function requestOwnedBackgroundScopeStop(
+  job: BackgroundJob,
+  signal: 'SIGTERM' | 'SIGKILL',
+  reason: StopReason = 'job-kill',
+): boolean {
   if (!job.nodeLaunch || job.processCleanup?.status === 'complete' || !job.child.pid) return false
   if (job.status === 'running') {
     jobRegistry.emit(job.jobId, { type: 'lifecycle', state: 'stopping' })
@@ -1508,7 +1514,7 @@ function requestOwnedBackgroundScopeStop(job: BackgroundJob, signal: 'SIGTERM' |
   }
   const cleanup = job.processCleanup
     ? job.nodeLaunch.scope.retryCleanup(signal === 'SIGKILL')
-    : job.nodeLaunch.scope.requestStop('job-kill', signal === 'SIGKILL')
+    : job.nodeLaunch.scope.requestStop(reason, signal === 'SIGKILL')
   void cleanup.then(result => {
     if (job.finalizeCleanup) job.finalizeCleanup(result)
     else { job.processCleanup = result; writeBackgroundJobMetadata(job) }
@@ -1527,6 +1533,7 @@ export function stopWorkspaceBackgroundJob(worktreeKey: string, jobId: string): 
 export function killBackgroundJob(
   jobId: string,
   signal: 'SIGTERM' | 'SIGKILL' = 'SIGTERM',
+  reason: StopReason = 'job-kill',
 ):
   | {
       jobId: string
@@ -1544,7 +1551,7 @@ export function killBackgroundJob(
     }
   }
 
-  if (requestOwnedBackgroundScopeStop(job, signal)) {
+  if (requestOwnedBackgroundScopeStop(job, signal, reason)) {
     return { jobId, status: job.status, killed: true, signal, exitCode: job.exitCode }
   }
 

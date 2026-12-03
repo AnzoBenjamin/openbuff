@@ -187,6 +187,7 @@ export const queryIndexParams = {
         .object({
           schemaVersion: z.literal(1),
           snapshotId: z.string(),
+          retrievalGenerationId: z.string().optional(),
           indexVersion: z.literal('2'),
           builtAt: z.number(),
           workspaceRevision: z.union([z.string(), z.number()]).optional(),

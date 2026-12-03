@@ -539,6 +539,12 @@ export function retainJournalForChild(
     : undefined
 }
 
+/** Forward private lifetime ownership through a host journal publisher. */
+export function inheritJournalChildCustody(source: JournalWriter, publisher: JournalWriter): void {
+  const retain = childJournalOwners.get(source)
+  if (retain) childJournalOwners.set(publisher, retain)
+}
+
 const readPlanJournalOperations = new WeakMap<
   JournalWriter,
   {

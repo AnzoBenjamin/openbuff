@@ -14,11 +14,13 @@ import { formatAgentResult } from '../format-output'
 import { JUDGE_UNTRUSTED_END, judgeCommitResult } from '../judge'
 import {
   EvalDataV2Schema,
+  describeHeldOutBuffBenchWorkload,
   installBinaries,
   mergeIdiomPatternFindings,
   parseInstallScriptArgv,
   runTask,
   runBuffBench,
+  runHeldOutBuffBench,
   summarizeAgentRuns,
 } from '../run-buffbench'
 
@@ -55,6 +57,44 @@ function makeEvalRun(overrides: Partial<EvalRun> = {}): EvalRun {
     finalCheckOutputs: overrides.finalCheckOutputs,
   }
 }
+
+test('prepares a held-out workload without running it and refuses source drift before any trial command', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-held-out-'))
+  try {
+    const evalFile = path.join(root, 'tasks.json')
+    const marker = path.join(root, 'installer-ran')
+    const tasks = ['first', 'second'].map(id => ({
+      id, sha: id, parentSha: 'baseline', spec: 'fixture', prompt: 'fixture',
+      supplementalFiles: [], fileDiffs: [], languages: ['typescript'],
+    }))
+    const fixture = {
+      repoUrl: 'fixture.invalid/should-not-be-reached',
+      evalCommits: tasks,
+      binInstalls: [{ name: 'fixture', binPath: 'fixture', installScript: `touch ${marker}` }],
+    }
+    fs.writeFileSync(evalFile, JSON.stringify(fixture))
+    const description = describeHeldOutBuffBenchWorkload({
+      evalDataPaths: [evalFile], taskIds: ['first', 'second'],
+      agentId: 'fixture', providerRoute: 'local/mock', repeats: 1, seed: 1,
+    })
+    const plan = {
+      ...description, schemaVersion: 1, agentId: 'fixture', experimentId: 'fixture',
+      providerRoute: 'local/mock', trainingTasks: [], repeats: 1, seed: 1,
+      confidence: 0.95, minimumTasksPerLanguage: 2, minimumImprovement: 1,
+      languageMargins: { typescript: 0 }, maximumExtraCost: 0,
+    }
+    tasks[0]!.prompt = 'changed workload'
+    fs.writeFileSync(evalFile, JSON.stringify(fixture))
+    const agent = { id: 'fixture', displayName: 'Fixture' }
+    await expect(runHeldOutBuffBench({
+      plan, evalDataPaths: [evalFile], artifactsRoot: path.join(root, 'artifacts'),
+      baseline: agent, candidate: { ...agent, systemPrompt: 'candidate' },
+    })).rejects.toThrow('differs from the held-out plan')
+    expect(fs.existsSync(marker)).toBe(false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
 
 function makeAgentResults(runs: EvalRun[]): AgentEvalResults {
   return {

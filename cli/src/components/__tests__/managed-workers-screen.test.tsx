@@ -283,6 +283,7 @@ renderTest('allocation fields retain their exact ref and tab; approval rechecks 
   const unavailable = () => ({ status: 'unavailable' as const, reason: 'fixture', alternative: 'Use a manually prepared local worktree.' })
   const source = { cwd: '/fixture/source  with spaces', ref: 'refs/heads/selected', commit: 'a'.repeat(40) }
   const operator: NonNullable<Snapshot['worktrees']> = {
+    landingAvailable: false, land: async () => unavailable(),
     list: () => ({ status: 'listed', rows: [] }), receipt: unavailable, decide: unavailable, cleanup: unavailable, delegate: unavailable, cancel: unavailable,
     preview(input) {
       calls.push(['preview', input])
@@ -338,6 +339,12 @@ renderTest('Worktree observation is passive; retained evidence and mutually exac
   let rows = [red, blue]
   const selection = (row: Row) => ({ allocationId: row.id, receiptId: (row.id === red.id ? 'b' : 'c').repeat(64) })
   const operator: Operator = {
+    landingAvailable: true,
+    async land(input) {
+      calls.push(['land', input])
+      return { status: 'landed', ref: 'refs/openbuff/landings/sample', commit: 'e'.repeat(40),
+        tree: input.expectedTree, epoch: 2, alreadyPublished: false, validations: [] }
+    },
     list() { calls.push(['list']); return { status: 'listed', rows } },
     receipt(id) {
       calls.push(['receipt', id])
@@ -347,7 +354,13 @@ renderTest('Worktree observation is passive; retained evidence and mutually exac
         source: row.source, head: { kind: 'detached', commit: row.source.commit }, reviewCredit: 'none', jobs: [],
         changes: id === red.id ? [{ path: 'changed.txt', before: null, after: { mode: '100644', oid: 'd'.repeat(40) } }] : [] } }
     },
-    decide(input) { calls.push(['decide', input]); return { status: 'kept-separate', reviewCredit: 'none', receipts: input.receipts } },
+    decide(input) {
+      calls.push(['decide', input])
+      const receipt = { reviewCredit: 'none' as const, receipts: input.receipts }
+      return input.decision === 'keep-separate'
+        ? { status: 'kept-separate', ...receipt }
+        : { status: 'manual-review-required', ...receipt, merge: { baseCommit: 'a'.repeat(40), tree: 'f'.repeat(40), changedPaths: 1 } }
+    },
     cleanup(input) { calls.push(['cleanup', input]); return { status: 'retained', reason: 'stale-receipt' } },
     preview: unavailable, delegate: unavailable, cancel: unavailable,
   }
@@ -374,6 +387,13 @@ renderTest('Worktree observation is passive; retained evidence and mutually exac
     expect(await ui.press('k')).toContain('No merge')
     await ui.press('y', 'y')
     expect(calls.filter(([op]) => op === 'decide')).toEqual([['decide', { decision: 'keep-separate', receipts: [selection(red), selection(blue)] }]])
+    expect(await ui.press('l')).toContain('Publish this worktree landing?')
+    expect(calls.filter(([op]) => op === 'land')).toEqual([])
+    await ui.press('y')
+    expect(calls.filter(([op]) => op === 'land')).toEqual([['land', {
+      receipts: [selection(red), selection(blue)], expectedTree: 'f'.repeat(40),
+    }]])
+    expect(await ui.frame()).toContain('Published refs/openbuff/landings/sample')
     expect(await ui.press('enter')).toContain('No changes')
     expect(await ui.press('c')).toContain('Remove clean worktree?')
     rows = [blue, red]

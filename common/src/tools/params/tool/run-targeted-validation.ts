@@ -14,6 +14,8 @@ const targetedCheckSchema = z.discriminatedUnion('kind', [
     hookName: z.string().min(1),
     command: z.string().min(1),
     exitCode: z.number().int().nonnegative(),
+    validationRoot: z.string().optional(),
+    contractGroup: z.string().optional(),
   }),
   z.object({ kind: z.literal('diagnostic-delta') }),
 ])
@@ -46,6 +48,11 @@ export const runTargetedValidationParams = {
       // Optional for historical tool outputs. Current producers include both.
       executedChecks: z.array(targetedCheckSchema).optional(),
       attestedChecks: z.array(targetedCheckSchema).optional(),
+      contracts: z.array(z.object({
+        group: z.string(),
+        status: z.enum(['passed', 'failed']),
+        checks: z.array(targetedCheckSchema),
+      })).optional(),
       status: z.enum(['passed', 'failed', 'skipped']),
       assurance: z.enum(['full', 'reduced', 'none']),
       summary: z.string(),

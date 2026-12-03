@@ -377,6 +377,37 @@ function structuredOutput(result: RunState): string {
 
 const leafTurn = { agent: leaf.id, prompt: 'Query the fixture' }
 
+test('affected-test discovery consumes host index references as advisory candidates', async () => {
+  const fixture = makeSdkIndexFixture()
+  try {
+    const agent: AgentDefinition = {
+      id: 'index-affected-tests',
+      displayName: 'Affected tests fixture',
+      toolNames: ['get_affected_tests', 'set_output'],
+      outputMode: 'structured_output',
+      handleSteps: function* () {
+        const result = yield {
+          toolName: 'get_affected_tests',
+          input: { files: ['src/engine.ts'] },
+        }
+        yield { toolName: 'set_output', input: { affected: result.toolResult } }
+      },
+    }
+    writeFileSync(join(fixture.cwd, 'package.json'), JSON.stringify({
+      packageManager: 'bun@1.4.4', scripts: { test: 'bun test' },
+    }))
+    writeFileSync(join(fixture.cwd, 'bun.lock'), '')
+    writeFileSync(join(fixture.cwd, 'src/engine.ts'), 'export const engine = 1\n')
+    writeFileSync(join(fixture.cwd, 'src/smoke.test.ts'), "import { engine } from './engine'\nconsole.log(engine)\n")
+    const output = structuredOutput(await fixture.client.run({ agent, prompt: 'Find tests' }))
+    expect(output).toContain('"graph":["src/smoke.test.ts"]')
+    expect(output).not.toContain('"scope":"file"')
+    expect(fixture.provider.requests).toHaveLength(0)
+  } finally {
+    await fixture.close()
+  }
+}, 15_000)
+
 test('bare SDK root and joined child query the admitted workspace and isolate a second cwd', async () => {
   const a = makeSdkIndexFixture({ semantic: true })
   const b = makeSdkIndexFixture()

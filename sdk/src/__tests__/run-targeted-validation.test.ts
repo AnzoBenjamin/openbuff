@@ -750,6 +750,52 @@ describe('runTargetedValidation', () => {
     })
   })
 
+  test.skipIf(!fs.existsSync('/usr/bin/cc') || !fs.existsSync('/usr/bin/python3'))('joins a C producer and Python ABI consumer from their own roots', async () => {
+    const cwd = createRepository()
+    for (const dir of ['producer', 'consumer']) {
+      fs.mkdirSync(path.join(cwd, dir))
+      fs.writeFileSync(path.join(cwd, dir, 'abi-version'), '2\n')
+    }
+    fs.writeFileSync(path.join(cwd, 'producer', 'contract.c'),
+      'int contract_version(void) { return 2; }\n')
+    fs.writeFileSync(path.join(cwd, 'consumer', 'check.py'), [
+      'import ctypes, subprocess, tempfile',
+      'from pathlib import Path',
+      'with tempfile.TemporaryDirectory() as directory:',
+      '    library = Path(directory) / "contract.so"',
+      '    subprocess.run(["/usr/bin/cc", "-shared", "-fPIC", "../producer/contract.c", "-o", str(library)], check=True)',
+      '    assert ctypes.CDLL(str(library)).contract_version() == int(Path("abi-version").read_text())',
+    ].join('\n'))
+    const validate = async () => {
+      const snapshot = await computeWorktreeSnapshotIdentity({ cwd, executionContext: capturedExecution(cwd) })
+      if ('errorMessage' in snapshot) throw new Error(snapshot.errorMessage)
+      return (await runMediatedValidation({
+        cwd, snapshotId: snapshot.snapshotId,
+        files: ['producer/abi-version'],
+        capturedConfiguration: { fileChangeHooks: [
+          { name: 'producer', root: 'producer', contractGroup: 'abi-v2', command: '/usr/bin/cc -fsyntax-only contract.c' },
+          { name: 'consumer', root: 'consumer', contractGroup: 'abi-v2', command: '/usr/bin/python3 check.py' },
+        ] },
+      }))[0].value
+    }
+    expect(await validate()).toMatchObject({
+      status: 'passed',
+      contracts: [{ group: 'abi-v2', status: 'passed', checks: [
+        { hookName: 'producer', validationRoot: 'producer', exitCode: 0 },
+        { hookName: 'consumer', validationRoot: 'consumer', exitCode: 0 },
+      ] }],
+    })
+    fs.writeFileSync(path.join(cwd, 'consumer', 'abi-version'), '1\n')
+    expect(await validate()).toMatchObject({
+      status: 'failed', attestedChecks: [], contracts: [{ group: 'abi-v2', status: 'failed' }],
+    })
+    fs.renameSync(path.join(cwd, 'consumer'), path.join(cwd, 'moved'))
+    fs.symlinkSync('moved', path.join(cwd, 'consumer'), 'dir')
+    expect(await validate()).toMatchObject({
+      status: 'failed', attestedChecks: [], executionRefusal: { reason: 'unavailable' },
+    })
+  })
+
   test('accepts validation across a workspace-journal advance with no file change', async () => {
     // The snapshotId is content-keyed: a journal-only advance between the
     // bundle read and the validation call (the journal bumps on every

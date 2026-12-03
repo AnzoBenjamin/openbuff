@@ -502,9 +502,29 @@ export function ManagedWorkersScreen(props: ManagedWorkersScreenProps) {
     ], () => {
       const result = owner.decide({ decision, receipts })
       if (result.status === 'kept-separate') return 'Kept separate. No review credit.'
-      if (result.status === 'manual-review-required') return 'Manual review required. Nothing was merged; run fresh checks and review on integrated bytes.'
+      if (result.status === 'manual-review-required') return `Merge preview ${result.merge.tree.slice(0, 12)} · ${result.merge.changedPaths} changed paths. Manual integration and fresh validation required.`
       const conflict = result.status === 'blocked' ? result.conflict : undefined
       return `Integration blocked (${result.reason})${conflict ? `: ${quoted(conflict.path)} overlaps ${quoted(conflict.otherPath)}` : ''}. No review credit.`
+    }, owner)
+  }
+  function landWorktrees(owner: ManagedWorktreeOperator) {
+    const capture = captureFor(owner)
+    if (!capture || !canChangeWorktrees(owner) || !owner.landingAvailable) return
+    const receipts = [...capture.marked.values()]
+    const preview = owner.decide({ decision: 'review-manual-integration', receipts })
+    if (preview.status !== 'manual-review-required') { setNotice(`Landing blocked (${preview.status === 'kept-separate' ? 'no preview' : preview.reason}).`); return }
+    const { tree, baseCommit, changedPaths } = preview.merge
+    confirm('Publish this worktree landing?', [
+      `Base commit ${baseCommit}`, `Selected tree ${tree}`, `${changedPaths} changed paths`,
+      'Runs the configured validation command in both checkouts before publishing a dedicated local Git ref.',
+    ], () => {
+      void owner.land({ receipts, expectedTree: tree }).then(result => {
+        if (!captureFor(owner)) return
+        if (result.status === 'landed') setNotice(`Published ${result.ref} at ${result.commit}.`)
+        else if (result.status === 'unconfirmed' && 'ref' in result) setNotice(`Landing acknowledgement unavailable. Inspect ${result.ref}.`)
+        else setNotice(`Landing blocked (${result.reason}).`)
+      }, () => { if (captureFor(owner)) setNotice('Landing acknowledgement unavailable.') })
+      return 'Publishing the selected worktree landing…'
     }, owner)
   }
   function worktreeActions(target: Allocation): Action[] {
@@ -581,6 +601,7 @@ export function ManagedWorkersScreen(props: ManagedWorkersScreenProps) {
         if (props.agentIds.length) add('n', 'Preview allocation', () => startAllocation(owner))
         if (observedWorktrees?.marked.size) {
           add('a', 'Manual review', () => decide(owner, 'review-manual-integration'))
+          if (owner.landingAvailable && observedWorktrees.marked.size >= 2) add('l', 'Publish landing', () => landWorktrees(owner))
           add('k', 'Keep separate', () => decide(owner, 'keep-separate'))
         }
       }

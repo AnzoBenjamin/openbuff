@@ -19,7 +19,7 @@ fn scratch(label: &str) -> PathBuf {
     File::open("/dev/urandom").unwrap().read_exact(&mut bytes).unwrap();
     let dir = std::env::temp_dir().join(format!("ob-auth-{label}-{}", hex_encode(&bytes)));
     fs::create_dir_all(&dir).unwrap();
-    dir
+    fs::canonicalize(dir).unwrap()
 }
 
 fn clock(now: &Arc<AtomicI64>) -> Clock {
@@ -135,6 +135,33 @@ fn populated_legacy_state_is_refused_not_imported() {
 }
 
 #[test]
+fn a_second_state_directory_cannot_open_the_same_physical_repository() {
+    let mut harness = Harness::new("root-gate");
+    harness.activate();
+    let other_state = harness.state.with_file_name("other-state");
+    let error = Authority::open(&harness.root, &other_state, system_clock())
+        .err()
+        .expect("alternate state directory must not open a second authority");
+    assert_eq!(error.code, "authority-already-held");
+    assert!(!other_state.exists());
+    assert_eq!(harness.call(json!({"op": "status"}))["epoch"], 2);
+}
+
+#[test]
+fn an_active_repository_cannot_restart_with_a_different_database() {
+    let mut harness = Harness::new("durable-store-gate");
+    harness.activate();
+    let root = harness.root.clone();
+    let state = harness.state.clone();
+    drop(harness.authority);
+    let alternate = state.with_file_name("alternate");
+    let error = Authority::open(&root, &alternate, system_clock()).err().unwrap();
+    assert_eq!(error.code, "store-binding-mismatch");
+    assert!(!alternate.exists());
+    assert_eq!(Authority::open(&root, &state, system_clock()).unwrap().record().unwrap().epoch, 2);
+}
+
+#[test]
 fn live_and_expired_holders_both_block_cutover_until_released() {
     let mut harness = Harness::new("holders");
     harness.call(json!({"op": "enroll", "holder": "ts-1", "label": "old cli", "ttlMs": 100}));
@@ -161,6 +188,21 @@ fn new_ts_writers_are_refused_while_quiescing_and_after_activation() {
     harness.call(json!({"op": "unenroll", "holder": "late"}));
     harness.activate();
     assert_eq!(error(&harness.call(enroll)), "not-ts-active");
+}
+
+#[test]
+fn a_quiescing_backend_renews_only_live_enrollments_in_the_current_epoch() {
+    let mut harness = Harness::new("renew-enrollment");
+    harness.call(json!({"op": "enroll", "holder": "worker", "label": "supervised", "ttlMs": 100}));
+    harness.call(json!({"op": "quiesce"}));
+    harness.now.fetch_add(50, Ordering::SeqCst);
+    let renew = |epoch, holder| json!({"op": "renew-enrollment", "epoch": epoch, "holder": holder, "ttlMs": 200});
+    assert_eq!(error(&harness.call(renew(2, "worker"))), "stale-epoch");
+    assert_eq!(error(&harness.call(renew(1, "other"))), "enrollment-not-live");
+    assert_eq!(harness.call(renew(1, "worker"))["expiresMs"], 1_250);
+    harness.now.fetch_add(200, Ordering::SeqCst);
+    assert_eq!(error(&harness.call(renew(1, "worker"))), "enrollment-not-live");
+    assert_eq!(harness.call(json!({"op": "status"}))["enrollments"][0]["expired"], true);
 }
 
 #[test]
@@ -299,7 +341,7 @@ fn scopes_cannot_leave_the_repository_root() {
     let mut harness = Harness::new("scope");
     let epoch = harness.activate();
     let ticket = harness.ticket("w1");
-    for scope in ["../outside.txt", "/etc/passwd", "a/../../b", "", "a\0b"] {
+    for scope in ["../outside.txt", "/etc/passwd", "a/../../b", "", "a\0b", "a//b", "a/./b", "a/b/"] {
         let reply = harness.lease(&ticket, scope, epoch);
         assert!(reply["ok"] == false, "{scope}: {reply}");
     }
@@ -308,6 +350,31 @@ fn scopes_cannot_leave_the_repository_root() {
     std::os::unix::fs::symlink(&outside, harness.root.join("link")).unwrap();
     assert_eq!(error(&harness.lease(&ticket, "link/x.txt", epoch)), "scope-escapes-root");
     assert!(!outside.join("x.txt").exists());
+}
+
+#[test]
+fn recovery_preserves_outside_bytes_and_does_not_treat_an_unobservable_scope_as_missing() {
+    let mut harness = Harness::new("recovery-symlink-parent");
+    let epoch = harness.activate();
+    let ticket = harness.ticket("w1");
+    let scope = "folder/file.txt";
+    let parent = harness.root.join("folder");
+    fs::create_dir(&parent).unwrap();
+    harness.lease(&ticket, scope, epoch);
+    harness.authority.begin_commit(&json!({
+        "op": "commit", "epoch": epoch, "ticket": ticket, "scope": scope,
+        "generation": 1, "contentHex": hex_encode(b"new"), "basis": null
+    })).unwrap();
+    let original = harness.root.join("original-folder");
+    fs::rename(&parent, &original).unwrap();
+    let outside = harness.root.parent().unwrap().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("file.txt"), "foreign").unwrap();
+    std::os::unix::fs::symlink(&outside, &parent).unwrap();
+    let recovery = harness.authority.recover().unwrap();
+    assert_eq!(recovery[0]["outcome"], "uncertain");
+    assert!(!original.join("file.txt").exists());
+    assert_eq!(fs::read_to_string(outside.join("file.txt")).unwrap(), "foreign");
 }
 
 #[test]
@@ -423,4 +490,228 @@ fn malformed_requests_get_typed_refusals() {
     assert_eq!(error(&harness.call(json!({"nope": 1}))), "bad-request");
     assert_eq!(error(&harness.call(json!({"op": "teleport"}))), "unknown-op");
     assert_eq!(error(&harness.call(json!({"op": "activate"}))), "not-quiescing");
+}
+
+#[test]
+fn landing_checks_the_reviewed_tree_and_base_and_preserves_the_checkout() {
+    use std::process::Command;
+
+    let mut h = Harness::new("landing");
+    let git = |args: &[&str]| -> String {
+        let result = Command::new("/usr/bin/git")
+            .current_dir(&h.root)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@local"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-b", "main"]);
+    let file = h.root.join("file.txt");
+    fs::write(&file, b"base").unwrap();
+    git(&["add", "file.txt"]);
+    git(&["commit", "-m", "base"]);
+    let base = git(&["rev-parse", "HEAD"]);
+    let base_tree = git(&["write-tree"]);
+    fs::write(&file, b"reviewed").unwrap();
+    git(&["add", "file.txt"]);
+    let tree = git(&["write-tree"]);
+    git(&["read-tree", &base]);
+    fs::write(&file, b"local edits").unwrap();
+    let root = h.root.clone();
+    let git = move |args: &[&str]| -> String {
+        let result = Command::new("/usr/bin/git").current_dir(&root).args(args).output().unwrap();
+        assert!(result.status.success(), "{args:?}: {}", String::from_utf8_lossy(&result.stderr));
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    let epoch = h.activate();
+    let ticket = h.ticket("land");
+    let id = "a".repeat(64);
+    let scope = format!(".openbuff/landings/{id}");
+    let generation = h.lease(&ticket, &scope, epoch)["generation"].as_i64().unwrap();
+    let mut validations = Vec::new();
+    for index in 0..2 {
+        let lane = format!("00000000-0000-0000-0000-{:012}", index);
+        let checkout = h.state.join(format!("lane-{index}"));
+        git(&["worktree", "add", "--detach", checkout.to_str().unwrap(), &base]);
+        let scope = format!(".openbuff/lane-validations/{lane}");
+        let lane_generation = h.lease(&ticket, &scope, epoch)["generation"].as_i64().unwrap();
+        let receipt = "c".repeat(64);
+        let validation = h.call(json!({
+            "op":"record-lane-validation","epoch":epoch,"ticket":ticket,"generation":lane_generation,
+            "laneId":lane,"receiptId":receipt,"baseCommit":base,"contractDigest":"d".repeat(64),
+            "checkout":checkout,"checkoutIdentity":root_identity(&checkout).unwrap(),
+            "outcome":{"passed":true,"cleanupConfirmed":true,"exitCode":0,"stdoutDigest":"e".repeat(64),"stderrDigest":"f".repeat(64)}
+        }));
+        assert_eq!(validation["ok"], true, "{validation}");
+        validations.push(json!({"laneId":lane,"receiptId":receipt,"validationId":validation["validationId"]}));
+    }
+    let mut request = json!({
+        "op":"land", "epoch": epoch, "ticket": ticket, "landingId": id,
+        "generation": generation, "baseRef": "refs/heads/main", "baseCommit": base,
+        "validations": validations, "tree": base_tree, "changes": [{"path":"file.txt","mode":"100644","contentHex":hex_encode(b"reviewed")}]
+    });
+    let mismatch = h.call(request.clone());
+    assert_eq!(error(&mismatch), "landing-tree-mismatch", "{mismatch}");
+    request["tree"] = json!(tree);
+    git(&["update-ref", "refs/heads/moved", &base]);
+    request["baseRef"] = json!("refs/heads/missing");
+    assert_eq!(error(&h.call(request.clone())), "landing-conflict");
+    request["baseRef"] = json!("refs/heads/main");
+    let published = h.call(request.clone());
+    assert_eq!(published["ok"], true, "{published}");
+    let target = published["ref"].as_str().unwrap();
+    assert_eq!(git(&["show", &format!("{target}:file.txt")]), "reviewed");
+    assert_eq!(git(&["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&["write-tree"]), base_tree);
+    assert_eq!(fs::read(&file).unwrap(), b"local edits");
+    h.authority.conn.execute("DELETE FROM journal WHERE kind = 'landing-committed'", []).unwrap();
+    let Harness { root, state, now, authority, .. } = h;
+    drop(authority);
+    let mut authority = Authority::open(&root, &state, clock(&now)).unwrap();
+    let mut session = Session::default();
+    assert_eq!(authority.handle(&mut session, &json!({"op":"hello","protocol":1}))["ok"], true);
+    let recovered = authority.handle(&mut session, &json!({"op":"journal"}));
+    let entries = recovered["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|row| row["kind"] == "landing-recovered-committed" && row["scope"] == target));
+    let retried = authority.handle(&mut session, &request);
+    assert_eq!(retried["alreadyPublished"], true, "{retried}");
+    assert_eq!(retried["commit"], published["commit"]);
+}
+
+#[test]
+fn child_custody_preserves_cancellation_and_fences_a_transferred_owner() {
+    let mut h = Harness::new("children");
+    let first = "a".repeat(64);
+    let next = "b".repeat(64);
+    let monitor = "c".repeat(64);
+    let created = h.call(json!({
+        "op":"child-register","epoch":1,"childId":"supervised:original","kind":"supervised",
+        "owner":"lead","ownerSecret":first,"monitorSecret":monitor,"runId":"child-run","parentId":"parent-run","ttlMs":1000,
+    }));
+    assert_eq!(created["generation"],1,"{created}");
+    h.now.store(3_000, Ordering::SeqCst);
+    h.call(json!({"op":"quiesce"}));
+    assert_eq!(error(&h.call(json!({"op":"activate","expectedEpoch":1,
+        "legacy":{"unresolvedTransactions":0,"childState":1}}))),"children-block-cutover");
+    let cancelled = h.call(json!({"op":"child-cancel","epoch":1,"childId":"supervised:original","ownerSecret":first,"generation":1}));
+    assert_eq!(cancelled["requested"],true);
+    let adopted = h.call(json!({
+        "op":"child-adopt","epoch":1,"childId":"supervised:original","ownerSecret":first,
+        "generation":1,"owner":"reconnected","newOwnerSecret":next,"ttlMs":5000,
+    }));
+    assert_eq!(adopted["cancelRequested"],true);
+    assert_eq!(adopted["generation"],2);
+    let observed = h.call(json!({"op":"child-monitor","epoch":1,"childId":"supervised:original","monitorSecret":monitor,"ttlMs":1000}));
+    assert_eq!(observed["cancelRequested"],true,"{observed}");
+    assert_eq!(error(&h.call(json!({"op":"child-renew","epoch":1,"childId":"supervised:original",
+        "ownerSecret":first,"generation":1,"ttlMs":5000}))),"child-owner-fenced");
+    assert_eq!(h.call(json!({"op":"child-settle","epoch":1,"childId":"supervised:original",
+        "monitorSecret":monitor,"cleanupConfirmed":true,"outcome":{"status":"cancelled"}}))["phase"],"settled");
+    assert_eq!(h.call(json!({"op":"activate","expectedEpoch":1,
+        "legacy":{"unresolvedTransactions":0,"childState":1}}))["epoch"],2);
+    assert_eq!(error(&h.call(json!({"op":"child-cancel","epoch":1,"childId":"supervised:original",
+        "ownerSecret":next,"generation":2}))),"stale-epoch");
+    let children = h.call(json!({"op":"child-inventory"}));
+    assert_eq!(children["unresolved"],0);
+    assert_eq!(children["children"][0]["runId"],"child-run");
+    assert_eq!(children["children"][0]["originalEpoch"],1);
+    assert_eq!(children["children"][0]["outcome"]["status"],"cancelled");
+}
+
+#[test]
+fn index_publication_is_repository_scoped_and_checks_versions_before_any_write() {
+    let mut h = Harness::new("index");
+    let epoch = h.activate();
+    let ticket = h.ticket("index");
+    let status = h.call(json!({"op":"status"}));
+    let scope = json!({"repositoryId": status["repositoryId"], "worktreeId": status["namespace"]});
+    let result = h.call(json!({"op":"index-batch","epoch":epoch,"ticket":ticket,"puts":[
+        {"scope":scope,"table":"state","key":"head","value":{"generation":1}}
+    ]}));
+    assert_eq!(result["committed"],true,"{result}");
+    let version = &result["versions"][0]["version"];
+    let refused = h.call(json!({"op":"index-batch","epoch":epoch,"ticket":ticket,
+        "checks":[{"scope":scope,"table":"state","key":"head","expectedVersion":null}],
+        "puts":[{"scope":scope,"table":"state","key":"unreachable","value":true}]
+    }));
+    assert_eq!(refused["committed"],false);
+    let after = h.call(json!({"op":"index-query","epoch":epoch,"scope":scope,"table":"state"}));
+    assert_eq!(after["records"],json!([{"key":"head","version":version,"value":{"generation":1}}]));
+    assert_eq!(error(&h.call(json!({"op":"index-query","epoch":epoch,"table":"state",
+        "scope":{"repositoryId":"foreign","worktreeId":status["namespace"]}}))),"invalid-index-scope");
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn populated_legacy_transactions_are_refused_without_linux_fencing() {
+    let mut h = Harness::new("legacy-recovery-unsupported");
+    let state = h.call(json!({"op":"quiesce"}));
+    let staged = h.call(json!({
+        "op":"stage-legacy-transactions","epoch":1,
+        "migrationId":state["migrationId"],"sourceDigest":sha256_label(b"legacy log"),
+        "transactions":[{
+            "transactionId":"previous-tx","operationId":"previous-op",
+            "startedAt":"2026-12-01T00:00:00Z","mayAlreadyBeCommitted":false,"entries":[]
+        }]
+    }));
+    assert_eq!(error(&staged), "unsupported-platform");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn migrated_legacy_intents_preserve_foreign_bytes_and_retry_a_replaced_parent() {
+    use std::os::unix::fs::symlink;
+
+    let mut h = Harness::new("legacy-recovery");
+    let cwd = h.root.clone();
+    let unstable = cwd.join("unstable");
+    fs::create_dir(&unstable).unwrap();
+    fs::write(unstable.join("owned.txt"), b"after").unwrap();
+    fs::write(cwd.join("foreign.txt"), b"foreign").unwrap();
+    let parent = fs::metadata(&unstable).unwrap();
+    let live = fs::metadata(unstable.join("owned.txt")).unwrap();
+    let root = fs::metadata(&cwd).unwrap();
+    let ctime = i128::from(live.ctime()) * 1_000_000_000 + i128::from(live.ctime_nsec());
+    let intent = json!({
+        "transactionId":"previous-tx","operationId":"previous-op","startedAt":"2026-12-01T00:00:00Z","mayAlreadyBeCommitted":false,
+        "entries":[
+            {"path":"unstable/owned.txt","beforeHash":sha256_label(b"before\r\n"),
+             "beforeBytes":"before\r\n","beforeMode":493,"afterKnown":true,"afterHash":sha256_label(b"after"),
+             "afterMode":live.mode()&0o777,"parent":{"canonicalPath":unstable,"dev":parent.dev().to_string(),"ino":parent.ino().to_string()},
+             "actionId":"action-original","proof":{"receiptId":"receipt-original","actionId":"action-original",
+             "dev":live.dev().to_string(),"ino":live.ino().to_string(),"ctimeNs":ctime.to_string(),"mode":live.mode()&0o777}},
+            {"path":"foreign.txt","beforeHash":sha256_label(b"base"),"beforeBytes":"base",
+             "afterKnown":false,"parent":{"canonicalPath":cwd,"dev":root.dev().to_string(),"ino":root.ino().to_string()}},
+        ]
+    });
+    let state = h.call(json!({"op":"quiesce"}));
+    let staged = h.call(json!({"op":"stage-legacy-transactions","epoch":1,
+        "migrationId":state["migrationId"],"sourceDigest":sha256_label(b"original legacy log"),"transactions":[intent]}));
+    assert_eq!(staged["ok"],true,"{staged}");
+    let original = cwd.join("retained-parent");
+    let outside = h.state.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("owned.txt"),b"outside").unwrap();
+    fs::rename(&unstable,&original).unwrap();
+    symlink(&outside,&unstable).unwrap();
+    let active = h.call(json!({"op":"activate","expectedEpoch":1,
+        "legacy":{"unresolvedTransactions":1,"childState":0,"manifestDigest":staged["manifestDigest"]}}));
+    assert_eq!(active["epoch"],2,"{active}");
+    let status = h.call(json!({"op":"legacy-status"}));
+    assert_eq!(status["transactions"][0]["terminal"],false);
+    assert_eq!(fs::read(outside.join("owned.txt")).unwrap(),b"outside");
+    assert_eq!(fs::read(cwd.join("foreign.txt")).unwrap(),b"foreign");
+    fs::remove_file(&unstable).unwrap();
+    fs::rename(&original,&unstable).unwrap();
+    let pending = h.call(json!({"op":"recover-transactions","epoch":2}));
+    assert_eq!(pending["legacy"][0]["restored"],json!(["unstable/owned.txt"]));
+    assert_eq!(pending["legacy"][0]["unresolved"][0]["reason"],"legacy-missing-after-state");
+    assert_eq!(fs::read(unstable.join("owned.txt")).unwrap(),b"before\r\n");
+    assert_eq!(fs::metadata(unstable.join("owned.txt")).unwrap().mode()&0o777,0o755);
+    assert_eq!(fs::read(cwd.join("foreign.txt")).unwrap(),b"foreign");
 }
