@@ -66,7 +66,8 @@ export function observePlanCompaction(events: PrintModeEvent[], source: string, 
           return { tool: 'read_files', input: { paths: [source] } }
         case 3: {
           expect(compactions()).toEqual([])
-          const { toolCallId } = result('read_files')
+          const nativeRead = result('read_files')
+          const { toolCallId } = nativeRead
           const [text, ...extra] = wireResult(request, toolCallId)
           expect(extra).toEqual([])
           if (!text) throw new Error('Original native read was not on the provider wire')
@@ -75,7 +76,20 @@ export function observePlanCompaction(events: PrintModeEvent[], source: string, 
             content: expect.stringContaining(before.trim()),
             editAnchor: { rawBasis: { scope: 'whole', rawHash: getExactContentHash(before) } },
           }] })
-          original = { toolCallId, text, sha256: createHash('sha256').update(text).digest('hex') }
+          // The provider view replaces cap.v4 capabilities with read:<id>
+          // references. The archive retains the native, unprojected result,
+          // so its digest and snippet must come from the native event rather
+          // than the provider-wire string. Keep this serialization in parity
+          // with archiveToolText: JSON strings verbatim, other JSON values
+          // stringified, non-JSON parts represented as [media], joined by ' '.
+          const nativeText = nativeRead.output.map(part =>
+            part.type === 'json'
+              ? typeof part.value === 'string'
+                ? part.value
+                : JSON.stringify(part.value)
+              : '[media]',
+          ).join(' ')
+          original = { toolCallId, text: nativeText, sha256: createHash('sha256').update(nativeText).digest('hex') }
           return { tool: 'read_files', input: { paths: [pressureFile] } }
         }
         case 4: {

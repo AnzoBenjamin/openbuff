@@ -5,7 +5,7 @@
 //! connection error; nothing in this crate falls back to another backend.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -105,8 +105,12 @@ pub fn run(args: &[String]) -> i32 {
             return 3;
         }
     };
-    // The gate is held, so no other live daemon can own this socket path.
-    let _ = std::fs::remove_file(&parsed.socket);
+    // A different repository can be configured with the same custom path.
+    // Only reclaim an abandoned socket and preserve existing non-socket files.
+    if let Err(error) = remove_abandoned_socket(&parsed.socket) {
+        println!("{}", json!({"ok": false, "role": "daemon", "error": "bind-failed", "message": error.to_string()}));
+        return 3;
+    }
     let listener = match UnixListener::bind(&parsed.socket) {
         Ok(listener) => listener,
         Err(error) => {
@@ -140,4 +144,19 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+fn remove_abandoned_socket(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(info) if info.file_type().is_socket() => {}
+        Ok(_) => return Err(Error::new(ErrorKind::AlreadyExists, "socket path is occupied by a non-socket file")),
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(Error::new(ErrorKind::AddrInUse, "socket is already accepting connections")),
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+        Err(error) => Err(error),
+    }
 }

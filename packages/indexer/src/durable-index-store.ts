@@ -2,8 +2,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 
+import { RepositoryAuthorityUnavailable } from '@codebuff/common/util/repository-authority-client'
 import type { ParsedFileTokens } from '@codebuff/code-map'
 
+import { createRepositoryIndexStorage, selectRepositoryIndexAuthority, withLegacyIndexWriter } from './repository-index-storage'
 import { createEmbeddedIndexStorage } from './embedded-storage'
 import {
   assertCacheOwnership,
@@ -173,7 +175,17 @@ class ReopeningIndexStorage implements IndexStoragePort {
     try {
       await this.releasing
       this.opening ??= this.openBackend()
-      return await operation(await this.opening)
+      const opening = this.opening
+      const backend = await opening
+      try {
+        return await operation(backend)
+      } catch (error) {
+        if (error instanceof RepositoryAuthorityUnavailable && this.opening === opening) {
+          this.opening = undefined
+          await backend.close().catch(() => {})
+        }
+        throw error
+      }
     } finally {
       this.activeRequests -= 1
       if (this.activeRequests === 0) {
@@ -260,6 +272,8 @@ export async function getIndexStorageIdentity(
   projectRoot: string,
   cacheDir = '.codebuff-index',
 ): Promise<IndexStorageIdentity> {
+  const authority = await selectRepositoryIndexAuthority(projectRoot)
+  if (authority?.record.backend === 'native') return authority.identity
   const directory = getIndexDir(projectRoot, cacheDir)
   await assertCacheOwnership(directory)
   await fs.mkdir(directory, { recursive: true })
@@ -355,7 +369,10 @@ export async function openIndexStorage(
   cacheDir = '.codebuff-index',
 ): Promise<OpenStorage> {
   const directory = getIndexDir(projectRoot, cacheDir)
-  const factory = getIndexStorageFactory()
+  const authority = await selectRepositoryIndexAuthority(projectRoot)
+  const factory = authority?.record.backend === 'native'
+    ? createRepositoryIndexStorage
+    : getIndexStorageFactory()
   const cached = openStores.get(directory)
   if (cached) {
     const opened = await cached
@@ -380,7 +397,8 @@ export async function openIndexStorage(
       { directory, identity },
     )
     // Establish backend/protocol validity before publishing this handle.
-    await store.initialize()
+    if (factory === createRepositoryIndexStorage) await store.initialize()
+    else await withLegacyIndexWriter(projectRoot, () => store.initialize())
     return { identity, store, factory }
   })()
   openStores.set(directory, opening)
@@ -429,7 +447,7 @@ export async function loadIndexGeneration(
     options?.onDiscovery?.(loaded.index)
     return loaded.index
   }
-  if (options?.migrateLegacy === false) return null
+  if (options?.migrateLegacy === false || opened.factory === createRepositoryIndexStorage) return null
   const previousDiscovery = await loadLegacyIndex(
     projectRoot,
     cacheDir,
@@ -489,6 +507,9 @@ export async function saveIndexGeneration(
   options: PublishIndexGenerationOptions = {},
 ): Promise<boolean> {
   options.onVerifiedWrite?.(false)
+  const authority = await selectRepositoryIndexAuthority(projectRoot)
+  if (authority?.record.backend === 'native')
+    return await publishIndexGeneration(index, projectRoot, cacheDir, options)
   await getIndexStorageIdentity(projectRoot, cacheDir)
   return withCacheLock(getIndexDir(projectRoot, cacheDir), () =>
     publishIndexGeneration(index, projectRoot, cacheDir, options),
@@ -704,10 +725,12 @@ async function publishIndexGeneration(
     references,
     facts: gathered.facts,
   })
-  await atomicWrite(
-    path.join(getIndexDir(projectRoot, cacheDir), NORMALIZED_INDEX_MARKER),
-    '1\n',
-  )
+  if (opened.factory !== createRepositoryIndexStorage) {
+    await atomicWrite(
+      path.join(getIndexDir(projectRoot, cacheDir), NORMALIZED_INDEX_MARKER),
+      '1\n',
+    )
+  }
   options.onVerifiedWrite?.(true)
   if (checkpoint && current) {
     try {

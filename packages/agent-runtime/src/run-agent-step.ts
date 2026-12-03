@@ -1,3 +1,4 @@
+import { isHostBackgroundLifecycle } from '@codebuff/common/types/agent-coordination'
 import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
 import { selectAgentStepBudget } from '@codebuff/common/util/agent-limits'
 import { captureRunOutputSchema } from '@codebuff/common/util/run-output-schema'
@@ -3427,7 +3428,8 @@ export async function loopAgentSteps(
           ...params,
 
           agentState: currentAgentState,
-          backgroundAgentLifecycle: inboxEnabled ? params.backgroundAgentLifecycle : undefined,
+          backgroundAgentLifecycle: inboxEnabled || isHostBackgroundLifecycle(params.backgroundAgentLifecycle)
+            ? params.backgroundAgentLifecycle : undefined,
           localAgentTemplates,
           nResponses,
           hitStepCap,
@@ -4036,7 +4038,8 @@ export async function loopAgentSteps(
           } : undefined,
 
           agentState: currentAgentState,
-          backgroundAgentLifecycle: inboxEnabled ? params.backgroundAgentLifecycle : undefined,
+          backgroundAgentLifecycle: inboxEnabled || isHostBackgroundLifecycle(params.backgroundAgentLifecycle)
+            ? params.backgroundAgentLifecycle : undefined,
           prepareLiveSteering,
           memoryContextMessages: buildArray(...baselineBands, recovery),
           plannedContextMessages: contextPlannerMode === 'legacy' ? undefined : buildArray(...baselineBands, work?.message, proposedRecovery),

@@ -27,6 +27,8 @@ import { formatTaskResults } from './format-output'
 import { judgeCommitResult, type JudgingResult } from './judge'
 import { extractAgentLessons, saveAgentLessons } from './lessons-extractor'
 import { applyProposals, decideProposalPromotion } from './proposals'
+import { assertDisjointTrialTasks, compareHeldOutTrial, heldOutPlanSchema } from './held-out-comparison'
+import type { AgentDefinition, OpenbuffClientOptions } from '@openbuff/sdk'
 import { loadShippedAgents, shippedAgentsDir } from './shipped-agents'
 import {
   standardError,
@@ -832,74 +834,7 @@ interface CommitWithSource {
   repeat?: number
 }
 
-export async function runBuffBench(
-  options: Parameters<typeof runBuffBenchWithEnvironment>[0],
-) {
-  if (
-    options.executionScope === 'key_free_environment' &&
-    options.runAgentOnCommitImpl
-  )
-    throw new Error(
-      'Key-free evaluation refuses in-process execution overrides',
-    )
-  if (
-    options.executionScope === 'key_free_environment' &&
-    options.client &&
-    !isIsolatedEvaluationClient(options.client)
-  )
-    throw new Error('Key-free evaluation refuses injected in-process clients')
-  return withEvaluationEnvironment(
-    options.executionScope ?? 'trusted_task',
-    undefined,
-    (env) => runBuffBenchWithEnvironment({ ...options, evaluatorEnv: env }),
-  )
-}
-
-async function runBuffBenchWithEnvironment(options: {
-  evalDataPaths: string[]
-  agents: string[]
-  taskConcurrency?: number
-  client?: OpenbuffClient
-  taskIds?: string[]
-  extractLessons?: boolean
-  disableAnalysis?: boolean
-  saveTraces?: boolean
-  repeats?: number
-  seed?: number
-  evaluatorEnv?: Record<string, string>
-  artifactsRoot?: string
-  lessonsDir?: string
-  now?: () => Date
-  experimentId?: string
-  providerRoutes?: Record<string, string>
-  executionScope?: EvalAttemptEvidence['executionScope']
-  runAgentOnCommitImpl?: typeof runAgentOnCommit
-}) {
-  const {
-    evalDataPaths,
-    agents,
-    taskConcurrency = 1,
-    taskIds,
-    extractLessons = false,
-    disableAnalysis = false,
-    saveTraces = false,
-    repeats = 1,
-    seed = 1,
-  } = options
-
-  if (evalDataPaths.length === 0) {
-    throw new Error('At least one eval data path is required')
-  }
-  if (
-    !Number.isSafeInteger(repeats) ||
-    repeats < 1 ||
-    repeats > 1000 ||
-    !Number.isSafeInteger(seed)
-  ) {
-    throw new Error('Invalid evaluation repeats or seed')
-  }
-
-  // Load all eval files and create a mapping of commits to their source eval data
+function loadEvalWorkloads(evalDataPaths: string[]) {
   const allCommitsWithSource: CommitWithSource[] = []
   const loadedEvalFiles: { path: string; data: EvalDataV2 }[] = []
 
@@ -937,6 +872,192 @@ async function runBuffBenchWithEnvironment(options: {
     }
   }
 
+  return { allCommitsWithSource, loadedEvalFiles }
+}
+
+function measureWorkload(commitsToRun: CommitWithSource[], {
+  repeats, seed, taskConcurrency, providerRoutes, executionScope,
+}: {
+  repeats: number
+  seed: number
+  taskConcurrency: number
+  providerRoutes?: Record<string, string>
+  executionScope?: EvalAttemptEvidence['executionScope']
+}) {
+  const hash = (value: unknown) =>
+    createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  return {
+    workloadHash: hash(
+      commitsToRun.map(({ commit, evalData }) => ({
+        commit,
+        repoUrl: evalData.repoUrl,
+        initCommand: evalData.initCommand,
+        finalCheckCommands: evalData.finalCheckCommands,
+        envHash: hash(evalData.env ?? {}),
+      })),
+    ),
+    measurementConfigHash: hash({
+      repeats,
+      seed,
+      taskConcurrency,
+      providerRoutes: providerRoutes ?? {},
+      executionScope: executionScope ?? 'trusted_task',
+    }),
+    evaluatorVersion: `buffbench-v2/bun-${Bun.version}/${hash(['run-buffbench.ts', 'agent-runner.ts', 'runners/codebuff.ts', 'judge.ts', 'statistics.ts', 'evaluation-artifacts.ts', 'evaluation-environment.ts', 'evaluation-model-attempts.ts'].map((file) => fs.readFileSync(path.join(__dirname, file), 'utf8')))}`,
+  }
+}
+
+/** Prepare the workload identities before running or scoring any held-out task. */
+export function describeHeldOutBuffBenchWorkload(options: {
+  evalDataPaths: string[]
+  taskIds: string[]
+  agentId: string
+  providerRoute: string
+  repeats: number
+  seed: number
+}) {
+  const { allCommitsWithSource } = loadEvalWorkloads(options.evalDataPaths)
+  const tasks = options.taskIds.map(id => {
+    const matched = allCommitsWithSource.filter(({ commit }) => commit.id === id)
+    if (matched.length !== 1) throw new Error(`Expected one held-out task with id ${id}`)
+    return matched[0]!
+  })
+  return {
+    ...measureWorkload(tasks, {
+      repeats: options.repeats, seed: options.seed, taskConcurrency: 1,
+      providerRoutes: { [options.agentId]: options.providerRoute },
+    }),
+    heldOutTasks: tasks.map(({ commit }) => ({ taskId: commit.id, commitSha: commit.sha, languages: commit.languages ?? [] })),
+  }
+}
+
+export async function runBuffBench(
+  options: Parameters<typeof runBuffBenchWithEnvironment>[0],
+) {
+  if (
+    options.executionScope === 'key_free_environment' &&
+    options.runAgentOnCommitImpl
+  )
+    throw new Error(
+      'Key-free evaluation refuses in-process execution overrides',
+    )
+  if (
+    options.executionScope === 'key_free_environment' &&
+    options.client &&
+    !isIsolatedEvaluationClient(options.client)
+  )
+    throw new Error('Key-free evaluation refuses injected in-process clients')
+  return withEvaluationEnvironment(
+    options.executionScope ?? 'trusted_task',
+    undefined,
+    (env) => runBuffBenchWithEnvironment({ ...options, evaluatorEnv: env }),
+  )
+}
+
+export async function runHeldOutBuffBench(options: {
+  plan: unknown
+  evalDataPaths: string[]
+  artifactsRoot: string
+  baseline: AgentDefinition
+  candidate: AgentDefinition
+}) {
+  const plan = heldOutPlanSchema.parse(options.plan)
+  assertDisjointTrialTasks(plan)
+  const baseline = structuredClone(options.baseline)
+  const candidate = structuredClone(options.candidate)
+  if (baseline.id !== plan.agentId || candidate.id !== plan.agentId)
+    throw new Error('Both trial definitions must use the declared agent ID')
+  const sink = createRunArtifactSink(options.artifactsRoot)
+  sink.writeJson('trial-plan.json', { plan, baseline, candidate })
+  const common = {
+    evalDataPaths: [...options.evalDataPaths],
+    agents: [plan.agentId],
+    taskIds: plan.heldOutTasks.map(task => task.taskId),
+    repeats: plan.repeats,
+    seed: plan.seed,
+    experimentId: plan.experimentId,
+    providerRoutes: { [plan.agentId]: plan.providerRoute },
+    disableAnalysis: true,
+    heldOutPlan: plan,
+  }
+  const before = await runBuffBench({ ...common, artifactsRoot: path.join(sink.root, 'baseline'), trialAgent: baseline })
+  const after = await runBuffBench({ ...common, artifactsRoot: path.join(sink.root, 'candidate'), trialAgent: candidate })
+  const attempts = (result: typeof before) => (result.agents[plan.agentId]?.runs ?? []).map(run => ({
+    ...run, agentId: plan.agentId, overallScore: run.judging.overallScore,
+  }))
+  const comparison = compareHeldOutTrial(plan, attempts(before), attempts(after))
+  const qualifies = comparison.qualifies
+  sink.writeJson('trial-result.json', {
+    comparison,
+    baseline: before.metadata.logsDirectory,
+    candidate: after.metadata.logsDirectory,
+  })
+  const selectAgent = (decision: 'apply' | 'rollback') => {
+    if (decision !== 'apply' && decision !== 'rollback') throw new Error('An explicit trial decision is required')
+    if (decision === 'apply' && !qualifies) throw new Error('The candidate did not qualify')
+    sink.writeJson(`decision-${randomUUID()}.json`, { decision, agentId: plan.agentId })
+    return structuredClone(decision === 'apply' ? candidate : baseline)
+  }
+  return {
+    comparison,
+    evidenceDirectory: sink.root,
+    selectAgent,
+    createClient(decision: 'apply' | 'rollback', host: OpenbuffClientOptions) {
+      const selected = selectAgent(decision)
+      const agentDefinitions = (host.agentDefinitions ?? []).filter(agent => agent.id !== selected.id)
+      return new OpenbuffClient({ ...host, agentDefinitions: [...agentDefinitions, selected] })
+    },
+  }
+}
+
+async function runBuffBenchWithEnvironment(options: {
+  evalDataPaths: string[]
+  agents: string[]
+  taskConcurrency?: number
+  client?: OpenbuffClient
+  taskIds?: string[]
+  extractLessons?: boolean
+  disableAnalysis?: boolean
+  saveTraces?: boolean
+  repeats?: number
+  seed?: number
+  evaluatorEnv?: Record<string, string>
+  artifactsRoot?: string
+  lessonsDir?: string
+  now?: () => Date
+  experimentId?: string
+  providerRoutes?: Record<string, string>
+  executionScope?: EvalAttemptEvidence['executionScope']
+  runAgentOnCommitImpl?: typeof runAgentOnCommit
+  heldOutPlan?: z.infer<typeof heldOutPlanSchema>
+  trialAgent?: AgentDefinition
+}) {
+  const {
+    evalDataPaths,
+    agents,
+    taskConcurrency = 1,
+    taskIds,
+    extractLessons = false,
+    disableAnalysis = false,
+    saveTraces = false,
+    repeats = 1,
+    seed = 1,
+  } = options
+
+  if (evalDataPaths.length === 0) {
+    throw new Error('At least one eval data path is required')
+  }
+  if (
+    !Number.isSafeInteger(repeats) ||
+    repeats < 1 ||
+    repeats > 1000 ||
+    !Number.isSafeInteger(seed)
+  ) {
+    throw new Error('Invalid evaluation repeats or seed')
+  }
+
+  const { allCommitsWithSource, loadedEvalFiles } = loadEvalWorkloads(evalDataPaths)
+
   console.log(
     `Loaded ${loadedEvalFiles.length} eval file(s) with ${allCommitsWithSource.length} total tasks`,
   )
@@ -961,16 +1082,15 @@ async function runBuffBenchWithEnvironment(options: {
       'Key-free environment evaluation requires preinstalled tools; trusted binary installers are unsupported',
     )
   }
-  const { tempDir: binsTempDir, env: binsEnv } =
-    installBinaries(uniqueBinInstalls)
-
   let commitsToRun: CommitWithSource[]
   if (taskIds && taskIds.length > 0) {
     const foundCommits: CommitWithSource[] = []
     const notFoundIds: string[] = []
 
     for (const taskId of taskIds) {
-      const found = allCommitsWithSource.find((c) => c.commit.id === taskId)
+      const matches = allCommitsWithSource.filter(c => c.commit.id === taskId)
+      if (options.heldOutPlan && matches.length > 1) throw new Error(`Ambiguous held-out task ${taskId}`)
+      const found = matches[0]
       if (found) {
         foundCommits.push(found)
       } else {
@@ -1002,7 +1122,8 @@ async function runBuffBenchWithEnvironment(options: {
         }))
 
   // Load the declared shipped definitions and type reference for analyzers.
-  const loadedAgents = await loadShippedAgents()
+  const loadedAgents: Record<string, AgentDefinition> = await loadShippedAgents()
+  if (options.trialAgent) loadedAgents[options.trialAgent.id] = options.trialAgent
   const agentTypeDefinitionPath = path.join(
     shippedAgentsDir,
     'types',
@@ -1027,27 +1148,22 @@ async function runBuffBenchWithEnvironment(options: {
   )
   const logsDir = sink.root
   const runId = randomUUID()
-  const hash = (value: unknown) =>
-    createHash('sha256').update(JSON.stringify(value)).digest('hex')
-  const measurement = {
-    workloadHash: hash(
-      commitsToRun.map(({ commit, evalData }) => ({
-        commit,
-        repoUrl: evalData.repoUrl,
-        initCommand: evalData.initCommand,
-        finalCheckCommands: evalData.finalCheckCommands,
-        envHash: hash(evalData.env ?? {}),
-      })),
-    ),
-    measurementConfigHash: hash({
-      repeats,
-      seed,
-      taskConcurrency,
-      providerRoutes: options.providerRoutes ?? {},
-      executionScope: options.executionScope ?? 'trusted_task',
-    }),
-    evaluatorVersion: `buffbench-v2/bun-${Bun.version}/${hash(['run-buffbench.ts', 'agent-runner.ts', 'runners/codebuff.ts', 'judge.ts', 'statistics.ts', 'evaluation-artifacts.ts', 'evaluation-environment.ts', 'evaluation-model-attempts.ts'].map((file) => fs.readFileSync(path.join(__dirname, file), 'utf8')))}`,
+  const measurement = measureWorkload(commitsToRun, {
+    repeats, seed, taskConcurrency, providerRoutes: options.providerRoutes, executionScope: options.executionScope,
+  })
+
+  if (options.heldOutPlan) {
+    const plan = options.heldOutPlan
+    if (Object.entries(measurement).some(([key, value]) => plan[key as keyof typeof measurement] !== value))
+      throw new Error('The evaluation workload, configuration or evaluator version differs from the held-out plan')
+    for (const [index, { commit }] of commitsToRun.entries()) {
+      const task = plan.heldOutTasks[index]
+      if (!task || task.taskId !== commit.id || task.commitSha !== commit.sha ||
+          JSON.stringify([...new Set(task.languages)].sort()) !== JSON.stringify([...new Set(commit.languages ?? [])].sort()))
+        throw new Error(`Held-out task identity differs from the plan for ${commit.id}`)
+    }
   }
+  const { tempDir: binsTempDir, env: binsEnv } = installBinaries(uniqueBinInstalls)
 
   for (const agentId of agents) {
     results[agentId] = {

@@ -8,6 +8,7 @@ import {
   captureNodeMutationBroker,
   captureNodeProjectReadFactory,
 } from '../tools/node-filesystem'
+import { captureNativeRepositoryWriter, markNativeRepositoryFileSystem } from './native-repository-writer'
 import { projectReadUnavailable } from '../tools/guarded-project-read'
 
 const projectReaders = new WeakMap<
@@ -151,6 +152,8 @@ export function bindHostFileSystem(
     })
   }
   if (projectReader) projectReaders.set(bound, projectReader)
+  const nativeWriter = captureNativeRepositoryWriter(source)
+  if (nativeWriter) markNativeRepositoryFileSystem(bound, nativeWriter)
   const broker = captureHostMutationBroker(source)
   if (broker) mutationBrokers.set(bound, broker)
   if (strict && projectReader) guardedViews.set(bound, readPolicy)

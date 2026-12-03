@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 
 import { z } from 'zod/v4'
 
+import { RepositoryAuthorityClient, RepositoryAuthorityRefusal, type RepositoryLandingChange, type RepositoryLaneValidation } from './repository-authority-client'
 import { holdPrivateStateWriter, openPrivateStateFile } from './private-state-file'
 import { openWorkspaceWorkerAuthority, workspaceWorkerApprovalSchema } from './workspace-worker-authority'
+import { RepositoryChildCustody } from './repository-child-custody'
+import { validateWorktreeLane, type WorktreeValidationContract } from './worktree-lane-validation'
 import { createWorktreeBoundWorkerHost } from './workspace-worker-host'
 import {
   contains, manualWorktree, openWorktreeGit, sourceApprovalSchema, sourceBasisSchema, worktreeBindingSchema,
@@ -46,14 +49,17 @@ type WorkerOptions = Omit<WorkspaceWorkerHostOptions, 'authority' | 'cwd' | 'sta
 
 const retained = (reason: string) => ({ status: 'retained' as const, reason })
 const refused = (reason: string) => ({ status: 'refused' as const, reason, alternative: manualWorktree })
-type WorktreeConflict = { allocationId: string; path: string; otherAllocationId: string; otherPath: string }
+type WorktreeConflict = { allocationId: string; path: string; otherAllocationId?: string; otherPath: string }
 const blocked = (reason: string, conflict?: WorktreeConflict) => ({ status: 'blocked' as const, reason, reviewCredit: 'none' as const, ...(conflict && { conflict }) })
 const view = ({ id, source, binding, grantId }: OwnedAllocation) => ({
   id, cwd: binding.root.path, grantId, source: source.approval, head: { kind: 'detached' as const, commit: source.approval.commit },
 })
 
 /** Internal operator control plane. No caller from model/relay dispatch, and no merge or job replay. */
-export function openWorktreeAllocationAuthority(directory: string, options: { gitExecutable: string; runWorker?: typeof run }) {
+export function openWorktreeAllocationAuthority(directory: string, options: {
+  gitExecutable: string; runWorker?: typeof run
+  daemonSocket?: string; validationContract?: WorktreeValidationContract
+}) {
   if (process.platform !== 'linux') throw new Error(`Worktree allocation authority is Linux-only. ${manualWorktree}`)
   const git = openWorktreeGit(options.gitExecutable)
   const runWorker = options.runWorker
@@ -146,6 +152,49 @@ export function openWorktreeAllocationAuthority(directory: string, options: { gi
         return { status: 'unconfirmed' as const, allocationId: id, cwd, alternative: manualWorktree }
       }
     }
+    const decide = (input: z.input<typeof decisionSchema>, landing?: RepositoryLandingChange[]) => {
+      const parsed = decisionSchema.safeParse(input)
+      if (!parsed.success) return blocked('invalid-selection')
+      const { decision, receipts } = parsed.data
+      const selected = []
+      for (const { allocationId, receiptId } of receipts) {
+        const row = find(allocationId)
+        const current = receiptFor(row)
+        if (row?.phase !== 'allocated' || current.status !== 'observed' || current.receipt.receiptId !== receiptId)
+          return blocked('stale-receipt')
+        selected.push({ row, receipt: current.receipt })
+      }
+      const evidence = { receipts, reviewCredit: 'none' as const }
+      if (decision === 'keep-separate') return { status: 'kept-separate' as const, ...evidence }
+      const basis = selected[0]!.row.source
+      if (selected.some(({ row }) => JSON.stringify(row.source) !== JSON.stringify(basis))) return blocked('different-base')
+      try { git.verifyRef(basis) } catch { return blocked('source-moved') }
+      if (selected.some(({ receipt }) => !receipt.jobs.length || receipt.jobs.some(({ outcome }) => outcome !== 'completed')))
+        return blocked('incomplete-worker')
+      if (selected.every(({ receipt }) => !receipt.changes.length)) return blocked('nothing-to-review')
+      const prior = new Map<string, string>()
+      for (const { receipt: { allocationId, changes } } of selected) {
+        for (const { path } of changes) {
+          for (const [otherPath, otherAllocationId] of prior) {
+            if (otherAllocationId !== allocationId && (contains(path, otherPath) || contains(otherPath, path)))
+              return blocked('overlap', { allocationId, path, otherAllocationId, otherPath })
+          }
+          prior.set(path, allocationId)
+        }
+      }
+      try {
+        const path = git.integrationConflict(basis, selected.flatMap(({ receipt }) => receipt.changes))
+        if (path) return blocked('source-worktree-conflict', {
+          allocationId: prior.get(path)!, path, otherPath: path,
+        })
+        const merge = git.previewMerge(basis, selected.map(({ row, receipt }) => ({ binding: row.binding, changes: receipt.changes })), landing)
+        if (selected.some(({ row, receipt }) => {
+          const current = receiptFor(row)
+          return current.status !== 'observed' || current.receipt.receiptId !== receipt.receiptId
+        })) return blocked('stale-receipt')
+        return { status: 'manual-review-required' as const, ...evidence, merge }
+      } catch { return blocked('source-checkout-unconfirmed') }
+    }
     return {
       allocate: (input: unknown) => allocate(input),
       /** Read-only Git preview; recheck the captured root, metadata and ref on one explicit approval. */
@@ -180,51 +229,114 @@ export function openWorktreeAllocationAuthority(directory: string, options: { gi
           return { ...summary, grant, worker }
         })
       },
-      openWorker(id: string, options: WorkerOptions) {
+      openWorker(id: string, workerOptions: WorkerOptions) {
         const refused = { status: 'refused' as const }
         const row = find(id)
-        if (row?.phase !== 'allocated' || hosts.has(id) || typeof options.reviewEdit !== 'function' || !owned(row)) return refused
+        if (row?.phase !== 'allocated' || hosts.has(id) || typeof workerOptions.reviewEdit !== 'function' || !owned(row)) return refused
         const { grant, unsettled } = workerState(row)
         if (!grant || unsettled || grant.revokedAt !== undefined || grant.paused || grant.expiresAt <= Date.now()) return refused
-        const host = createWorktreeBoundWorkerHost({ ...options, authority: workers, cwd: row.binding.root.path, stateDirectory: row.binding.slot.path },
-          { grantId: row.grantId, ownsWorktree: () => owned(row) }, runWorker)
+        const custody = options.daemonSocket ? new RepositoryChildCustody(
+          row.source.approval.cwd, options.daemonSocket, grant.leadSessionId,
+        ) : undefined
+        const host = createWorktreeBoundWorkerHost({ ...workerOptions, authority: workers, cwd: row.binding.root.path, stateDirectory: row.binding.slot.path },
+          { grantId: row.grantId, ownsWorktree: () => owned(row),
+            ...(custody && { admit: (job, cancel) => custody.begin({
+              childId: `lane:${row.id}:${job.sessionId}`, kind: 'lane',
+              runId: job.runId, parentId: row.id,
+            }, cancel) }),
+          }, runWorker)
         hosts.set(id, host)
         return { status: 'opened' as const, host }
       },
       receipt(id: string) { return receiptFor(find(id)) },
-      decide(input: z.input<typeof decisionSchema>) {
-        const parsed = decisionSchema.safeParse(input)
-        if (!parsed.success) return blocked('invalid-selection')
-        const { decision, receipts } = parsed.data
-        const selected = []
-        for (const { allocationId, receiptId } of receipts) {
+      decide: (input: z.input<typeof decisionSchema>) => decide(input),
+      async land(input: { receipts: z.input<typeof decisionSchema>['receipts']; expectedTree: string; socketPath: string; leadSessionId: string }) {
+        const { expectedTree, socketPath, leadSessionId } = input
+        const receipts = input.receipts.map(receipt => ({ ...receipt }))
+        if (!isAbsolute(socketPath) || !leadSessionId ||
+            (options.daemonSocket && options.daemonSocket !== socketPath)) return blocked('authority-unavailable')
+        const changes: RepositoryLandingChange[] = []
+        const preview = decide({ decision: 'review-manual-integration', receipts }, changes)
+        if (preview.status === 'blocked') return preview
+        if (preview.status !== 'manual-review-required' || preview.merge.tree !== expectedTree)
+          return blocked('stale-preview')
+        const contentHexLength = changes.reduce((total, change) => total + (change.contentHex?.length ?? 0), 0)
+        if (changes.length > 256 || contentHexLength > 8 * 1024 * 1024 ||
+            Buffer.byteLength(JSON.stringify(changes)) > 8 * 1024 * 1024 + 60 * 1024)
+          return blocked('landing-too-large')
+        const first = find(receipts[0]!.allocationId)
+        if (first?.phase !== 'allocated') return blocked('stale-receipt')
+        const { cwd, ref: baseRef, commit: baseCommit } = first.source.approval
+        if (receipts.some(({ allocationId }) => {
           const row = find(allocationId)
-          const current = receiptFor(row)
-          if (row?.phase !== 'allocated' || current.status !== 'observed' || current.receipt.receiptId !== receiptId)
-            return blocked('stale-receipt')
-          selected.push({ row, receipt: current.receipt })
-        }
-        const evidence = { receipts, reviewCredit: 'none' as const }
-        if (decision === 'keep-separate') return { status: 'kept-separate' as const, ...evidence }
-        const basis = selected[0]!.row.source
-        if (selected.some(({ row }) => JSON.stringify(row.source) !== JSON.stringify(basis))) return blocked('different-base')
-        try { git.verifyRef(basis) } catch { return blocked('source-moved') }
-        if (selected.some(({ receipt }) => !receipt.jobs.length || receipt.jobs.some(({ outcome }) => outcome !== 'completed')))
-          return blocked('incomplete-worker')
-        if (selected.every(({ receipt }) => !receipt.changes.length)) return blocked('nothing-to-review')
-        const prior = new Map<string, string>()
-        for (const { receipt: { allocationId, changes } } of selected) {
-          for (const { path } of changes) {
-            for (const [otherPath, otherAllocationId] of prior) {
-              if (otherAllocationId !== allocationId && (contains(path, otherPath) || contains(otherPath, path)))
-                return blocked('overlap', { allocationId, path, otherAllocationId, otherPath })
+          return row?.phase !== 'allocated' || workerState(row).grant?.leadSessionId !== leadSessionId
+        })) return blocked('selection-owner-changed')
+        const landingId = createHash('sha256').update(JSON.stringify({
+          baseRef, baseCommit, expectedTree,
+          receipts: [...receipts].sort((a, b) => a.allocationId.localeCompare(b.allocationId)),
+        })).digest('hex')
+        const validationContract = options.validationContract
+        if (!validationContract) return blocked('lane-validation-required')
+        const scope = `.openbuff/landings/${landingId}`
+        let connected: Awaited<ReturnType<typeof RepositoryAuthorityClient.connect>> | undefined
+        try {
+          connected = await RepositoryAuthorityClient.connect({ socketPath, timeoutMs: 30_000 })
+          const { client, record } = connected
+          if (record.root !== cwd || record.backend !== 'native') return blocked('authority-unavailable')
+          const validations: RepositoryLaneValidation[] = []
+          for (const selected of receipts) {
+            const lane = find(selected.allocationId)
+            const observed = receiptFor(lane)
+            if (lane?.phase !== 'allocated' || observed.status !== 'observed' ||
+                observed.receipt.receiptId !== selected.receiptId) return blocked('stale-receipt')
+            const checkout = lane.binding.root
+            const validationScope = `.openbuff/lane-validations/${lane.id}`
+            const validationAttempt = randomUUID()
+            const { ticket } = await client.register({
+              sessionId: leadSessionId, runId: observed.receipt.jobs.at(-1)!.runId, turnId: landingId,
+              taskId: lane.id, actionId: 'validate-worktree-lane', attemptId: validationAttempt,
+            })
+            const { generation } = await client.leaseAcquire(record.epoch, ticket, validationScope, 120_000)
+            try {
+              const { contractDigest, ...outcome } = await validateWorktreeLane(checkout.path, validationContract)
+              const refreshed = receiptFor(find(lane.id))
+              if (refreshed.status !== 'observed' || refreshed.receipt.receiptId !== selected.receiptId)
+                return blocked('lane-validation-stale')
+              const result = await client.recordLaneValidation({
+                epoch: record.epoch, ticket, generation, laneId: lane.id, receiptId: selected.receiptId,
+                baseCommit, contractDigest, checkout: checkout.path,
+                checkoutIdentity: `${checkout.dev}:${checkout.ino}`, outcome,
+              })
+              if (!outcome.passed) return blocked('lane-validation-failed')
+              validations.push({ laneId: lane.id, receiptId: selected.receiptId, validationId: result.validationId })
+            } finally {
+              await client.leaseRelease(record.epoch, ticket, validationScope, generation).catch(() => {})
             }
-            prior.set(path, allocationId)
           }
+          const { ticket } = await client.register({
+            sessionId: leadSessionId, runId: landingId, turnId: landingId, taskId: landingId,
+            actionId: 'land-worktrees', attemptId: landingId,
+          })
+          const { generation } = await client.leaseAcquire(record.epoch, ticket, scope, 60_000)
+          try {
+            const refreshed = decide({ decision: 'review-manual-integration', receipts })
+            if (refreshed.status !== 'manual-review-required' || refreshed.merge.tree !== expectedTree)
+              return blocked('stale-preview')
+            const result = await client.land({
+              epoch: record.epoch, ticket, generation, landingId, baseRef, baseCommit, tree: expectedTree, changes, validations,
+            })
+            return { ...result, validations, status: 'landed' as const }
+          } finally {
+            // Publication can be confirmed independently of lease release.
+            await client.leaseRelease(record.epoch, ticket, scope, generation).catch(() => {})
+          }
+        } catch (error) {
+          return error instanceof RepositoryAuthorityRefusal && error.code !== 'store-error'
+            ? blocked(error.code)
+            : { status: 'unconfirmed' as const, ref: `refs/openbuff/landings/${landingId}` }
+        } finally {
+          connected?.client.close()
         }
-        // This is a handoff for manual review, not a merge plan, a mergeability
-        // guarantee, or validation/review credit for any future merged bytes.
-        return { status: 'manual-review-required' as const, ...evidence }
       },
       cleanup(input: z.input<typeof selectionSchema>) {
         const parsed = selectionSchema.safeParse(input)

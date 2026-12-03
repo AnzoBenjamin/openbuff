@@ -1,3 +1,4 @@
+import { selectRepositoryIndexAuthority, withLegacyIndexWriter } from './repository-index-storage'
 import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -95,6 +96,8 @@ export async function hasNormalizedIndex(
   projectRoot: string,
   cacheDir = DEFAULT_CACHE_DIR,
 ): Promise<boolean> {
+  const authority = await selectRepositoryIndexAuthority(projectRoot)
+  if (authority?.record.backend === 'native') return true
   try {
     await fs.promises.access(
       path.join(
@@ -262,106 +265,108 @@ export async function saveLegacyIndex(
 ): Promise<boolean> {
   const dir = getIndexDir(projectRoot, cacheDir)
   await assertCacheOwnership(dir)
-  await fs.promises.mkdir(dir, { recursive: true })
   const indexPath = path.join(dir, INDEX_FILE)
-  return await withCacheLock(dir, async () => {
-    await writeOwnerFile(dir)
-    await ensureGitInfoExcludes(projectRoot, cacheDir)
-    const { index: current, token: currentPublicationToken } =
-      await readCurrentIndexForCas(indexPath)
-    if (
-      Object.prototype.hasOwnProperty.call(
-        options,
-        'expectedPublicationToken',
-      ) &&
-      (options.expectedPublicationToken === undefined ||
-        currentPublicationToken !== options.expectedPublicationToken)
-    )
-      return false
-    const currentBuiltAt =
-      isRecord(current) &&
-      current.projectRoot === projectRoot &&
-      typeof current.builtAt === 'number'
-        ? current.builtAt
-        : null
-    if (
-      Object.prototype.hasOwnProperty.call(options, 'expectedBuiltAt') &&
-      currentBuiltAt !== options.expectedBuiltAt
-    ) {
-      return false
-    }
-    if (Object.prototype.hasOwnProperty.call(options, 'expectedSnapshotId')) {
-      let currentSnapshotId: string | null = null
-      if (current !== null) {
-        try {
-          currentSnapshotId = computeIndexSnapshotId(current as MetadataIndex)
-        } catch {
-          return false
-        }
-      }
-      if (currentSnapshotId !== options.expectedSnapshotId) return false
-    }
-    if (currentBuiltAt !== null && currentBuiltAt > index.builtAt) {
-      // A newer inter-process build won the race. Do not replace it with an
-      // older snapshot that began before the winning process.
-      return false
-    }
-    // Write-side cap: measure the serialized doc and, when over
-    // MAX_METADATA_INDEX_BYTES, persist a REDUCED snapshot instead of an
-    // artifact loadIndex would refuse (the
-    // skip→full-rebuild→rewrite-oversized loop). Tiers drop only data that
-    // is rebuildable at load, in increasing cost order (see
-    // reduceIndexForByteCap). The reduction never mutates the caller's
-    // in-memory index, which index-manager keeps serving.
-    const reduced = reduceIndexForByteCapWithPayload(
-      index,
-      MAX_METADATA_INDEX_BYTES,
-    )
-    if (reduced.size > MAX_METADATA_INDEX_BYTES) {
-      // Tier 4: even the fully reduced doc does not fit — skip persisting
-      // entirely (metadata AND sidecar; the sidecar must never describe a
-      // snapshot metadata.json does not contain) and keep the in-memory
-      // index serving.
-      console.warn(
-        `[index-store] metadata index exceeds the write cap even after reduction (${reduced.size} bytes); serving in-memory only`,
+  return await withLegacyIndexWriter(projectRoot, async () => {
+    await fs.promises.mkdir(dir, { recursive: true })
+    return withLocalCacheLock(dir, async () => {
+      await writeOwnerFile(dir)
+      await ensureGitInfoExcludes(projectRoot, cacheDir)
+      const { index: current, token: currentPublicationToken } =
+        await readCurrentIndexForCas(indexPath)
+      if (
+        Object.prototype.hasOwnProperty.call(
+          options,
+          'expectedPublicationToken',
+        ) &&
+        (options.expectedPublicationToken === undefined ||
+          currentPublicationToken !== options.expectedPublicationToken)
       )
+        return false
+      const currentBuiltAt =
+        isRecord(current) &&
+        current.projectRoot === projectRoot &&
+        typeof current.builtAt === 'number'
+          ? current.builtAt
+          : null
+      if (
+        Object.prototype.hasOwnProperty.call(options, 'expectedBuiltAt') &&
+        currentBuiltAt !== options.expectedBuiltAt
+      ) {
+        return false
+      }
+      if (Object.prototype.hasOwnProperty.call(options, 'expectedSnapshotId')) {
+        let currentSnapshotId: string | null = null
+        if (current !== null) {
+          try {
+            currentSnapshotId = computeIndexSnapshotId(current as MetadataIndex)
+          } catch {
+            return false
+          }
+        }
+        if (currentSnapshotId !== options.expectedSnapshotId) return false
+      }
+      if (currentBuiltAt !== null && currentBuiltAt > index.builtAt) {
+        // A newer inter-process build won the race. Do not replace it with an
+        // older snapshot that began before the winning process.
+        return false
+      }
+      // Write-side cap: measure the serialized doc and, when over
+      // MAX_METADATA_INDEX_BYTES, persist a REDUCED snapshot instead of an
+      // artifact loadIndex would refuse (the
+      // skip→full-rebuild→rewrite-oversized loop). Tiers drop only data that
+      // is rebuildable at load, in increasing cost order (see
+      // reduceIndexForByteCap). The reduction never mutates the caller's
+      // in-memory index, which index-manager keeps serving.
+      const reduced = reduceIndexForByteCapWithPayload(
+        index,
+        MAX_METADATA_INDEX_BYTES,
+      )
+      if (reduced.size > MAX_METADATA_INDEX_BYTES) {
+        // Tier 4: even the fully reduced doc does not fit — skip persisting
+        // entirely (metadata AND sidecar; the sidecar must never describe a
+        // snapshot metadata.json does not contain) and keep the in-memory
+        // index serving.
+        console.warn(
+          `[index-store] metadata index exceeds the write cap even after reduction (${reduced.size} bytes); serving in-memory only`,
+        )
+        return true
+      }
+      if (reduced.reduced) {
+        console.warn(
+          `[index-store] metadata index over write cap; persisting without ${reduced.tiers.join('/')} (${reduced.size} bytes)`,
+        )
+      }
+      const written = await atomicWriteJson(
+        indexPath,
+        reduced.index,
+        reduced.compact,
+      )
+      publicationTokens.set(index, publicationToken(written))
+      if (options.onVerifiedWrite) {
+        let verified = false
+        if (!reduced.reduced) {
+          try {
+            verified = (await fs.promises.readFile(indexPath, 'utf8')) === written
+          } catch {
+            // The manager will use its normal validation/recovery path.
+          }
+        }
+        options.onVerifiedWrite(verified)
+      }
+      // Sidecar shares the same lock txn + CAS/newest-wins gate above so it
+      // can never describe a snapshot that lost the race, and is built from
+      // the ORIGINAL full index — not the reduced doc. Best-effort: a
+      // sidecar write failure must not fail the metadata persist.
+      try {
+        await atomicWriteJson(
+          path.join(dir, CHUNKS_FILE),
+          buildChunkSidecarDocument(index),
+        )
+      } catch {
+        // Best-effort only; metadata.json remains authoritative.
+      }
       return true
-    }
-    if (reduced.reduced) {
-      console.warn(
-        `[index-store] metadata index over write cap; persisting without ${reduced.tiers.join('/')} (${reduced.size} bytes)`,
-      )
-    }
-    const written = await atomicWriteJson(
-      indexPath,
-      reduced.index,
-      reduced.compact,
-    )
-    publicationTokens.set(index, publicationToken(written))
-    if (options.onVerifiedWrite) {
-      let verified = false
-      if (!reduced.reduced) {
-        try {
-          verified = (await fs.promises.readFile(indexPath, 'utf8')) === written
-        } catch {
-          // The manager will use its normal validation/recovery path.
-        }
-      }
-      options.onVerifiedWrite(verified)
-    }
-    // Sidecar shares the same lock txn + CAS/newest-wins gate above so it
-    // can never describe a snapshot that lost the race, and is built from
-    // the ORIGINAL full index — not the reduced doc. Best-effort: a
-    // sidecar write failure must not fail the metadata persist.
-    try {
-      await atomicWriteJson(
-        path.join(dir, CHUNKS_FILE),
-        buildChunkSidecarDocument(index),
-      )
-    } catch {
-      // Best-effort only; metadata.json remains authoritative.
-    }
-    return true
+    })
   })
 }
 
@@ -551,90 +556,92 @@ export async function saveSemanticVectors(
 ): Promise<void> {
   const dir = getIndexDir(projectRoot, cacheDir)
   await assertCacheOwnership(dir)
-  await fs.promises.mkdir(dir, { recursive: true })
 
   const cachePath = path.join(dir, SEMANTIC_VECTOR_FILE)
-  await withCacheLock(dir, async () => {
-    await writeOwnerFile(dir)
-    const existing =
-      (await readSemanticVectorCache(projectRoot, cacheDir)) ??
-      emptySemanticVectorCache(projectRoot)
-    const currentEntry = existing.fingerprints[fingerprint]
-    // Generation CAS (mirrors saveIndex's expectedBuiltAt): when the caller
-    // pins the fingerprint generation it observed, a parallel writer that
-    // already advanced the generation wins and this stale write is dropped
-    // instead of clobbering it.
-    if (
-      currentEntry &&
-      options.expectedUpdatedAt !== undefined &&
-      currentEntry.updatedAt !== options.expectedUpdatedAt
-    ) {
-      return
-    }
-    // Union-merge over the entry currently on disk so a writer that raced
-    // the lock cannot erase vectors for embedding hashes it never observed.
-    // Bounded merge: vectors for the current index always win, and only the
-    // most recent MAX_CARRIED_SEMANTIC_VECTORS carried-over hashes survive,
-    // so vectors for deleted files and superseded file revisions are pruned
-    // as the index advances instead of accumulating forever (reliability
-    // finding semantic-vector-union-merge-unbounded-growth).
-    const savedHashes = new Set<string>()
-    for (const entry of vectors) {
-      if (entry.embeddingHash && isValidVector(entry.vector)) {
-        savedHashes.add(entry.embeddingHash)
+  await withLegacyIndexWriter(projectRoot, async () => {
+    await fs.promises.mkdir(dir, { recursive: true })
+    return withLocalCacheLock(dir, async () => {
+      await writeOwnerFile(dir)
+      const existing =
+        (await readSemanticVectorCache(projectRoot, cacheDir)) ??
+        emptySemanticVectorCache(projectRoot)
+      const currentEntry = existing.fingerprints[fingerprint]
+      // Generation CAS (mirrors saveIndex's expectedBuiltAt): when the caller
+      // pins the fingerprint generation it observed, a parallel writer that
+      // already advanced the generation wins and this stale write is dropped
+      // instead of clobbering it.
+      if (
+        currentEntry &&
+        options.expectedUpdatedAt !== undefined &&
+        currentEntry.updatedAt !== options.expectedUpdatedAt
+      ) {
+        return
       }
-    }
-    // Carried-over vectors first, in their on-disk (insertion) order, so the
-    // merged entry's key order stays stable across saves and callers that
-    // inspect loadSemanticVectors see existing hashes before newly added
-    // ones.
-    const carried: Array<[string, number[]]> = []
-    for (const [hash, vector] of Object.entries(currentEntry?.vectors ?? {})) {
-      if (!savedHashes.has(hash)) carried.push([hash, vector])
-    }
-    const dropped = Math.max(0, carried.length - MAX_CARRIED_SEMANTIC_VECTORS)
-    const byHash: Record<string, number[]> = {}
-    for (let i = dropped; i < carried.length; i++) {
-      byHash[carried[i]![0]] = carried[i]![1]
-    }
-    // The current write's vectors land last but still win: the loop above
-    // only fills hashes the current write never observed.
-    for (const entry of vectors) {
-      if (entry.embeddingHash && isValidVector(entry.vector)) {
-        byHash[entry.embeddingHash] = entry.vector
+      // Union-merge over the entry currently on disk so a writer that raced
+      // the lock cannot erase vectors for embedding hashes it never observed.
+      // Bounded merge: vectors for the current index always win, and only the
+      // most recent MAX_CARRIED_SEMANTIC_VECTORS carried-over hashes survive,
+      // so vectors for deleted files and superseded file revisions are pruned
+      // as the index advances instead of accumulating forever (reliability
+      // finding semantic-vector-union-merge-unbounded-growth).
+      const savedHashes = new Set<string>()
+      for (const entry of vectors) {
+        if (entry.embeddingHash && isValidVector(entry.vector)) {
+          savedHashes.add(entry.embeddingHash)
+        }
       }
-    }
-    existing.fingerprints[fingerprint] = {
-      // Strictly advance the generation: when two writes land in the same
-      // millisecond, a raw Date.now() would leave the generation unchanged
-      // and the expectedUpdatedAt CAS could never detect the second writer
-      // as stale. Bumping past the previous value keeps every successful
-      // write observationally distinct for the CAS.
-      updatedAt: Math.max(Date.now(), (currentEntry?.updatedAt ?? 0) + 1),
-      vectors: byHash,
-    }
+      // Carried-over vectors first, in their on-disk (insertion) order, so the
+      // merged entry's key order stays stable across saves and callers that
+      // inspect loadSemanticVectors see existing hashes before newly added
+      // ones.
+      const carried: Array<[string, number[]]> = []
+      for (const [hash, vector] of Object.entries(currentEntry?.vectors ?? {})) {
+        if (!savedHashes.has(hash)) carried.push([hash, vector])
+      }
+      const dropped = Math.max(0, carried.length - MAX_CARRIED_SEMANTIC_VECTORS)
+      const byHash: Record<string, number[]> = {}
+      for (let i = dropped; i < carried.length; i++) {
+        byHash[carried[i]![0]] = carried[i]![1]
+      }
+      // The current write's vectors land last but still win: the loop above
+      // only fills hashes the current write never observed.
+      for (const entry of vectors) {
+        if (entry.embeddingHash && isValidVector(entry.vector)) {
+          byHash[entry.embeddingHash] = entry.vector
+        }
+      }
+      existing.fingerprints[fingerprint] = {
+        // Strictly advance the generation: when two writes land in the same
+        // millisecond, a raw Date.now() would leave the generation unchanged
+        // and the expectedUpdatedAt CAS could never detect the second writer
+        // as stale. Bumping past the previous value keeps every successful
+        // write observationally distinct for the CAS.
+        updatedAt: Math.max(Date.now(), (currentEntry?.updatedAt ?? 0) + 1),
+        vectors: byHash,
+      }
 
-    const retained = Object.entries(existing.fingerprints)
-      .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
-      .slice(0, MAX_SEMANTIC_FINGERPRINTS)
-    existing.fingerprints = Object.fromEntries(retained)
-    if (
-      !fitSemanticCacheToBytes(
-        existing,
-        fingerprint,
-        savedHashes,
-        MAX_SEMANTIC_VECTOR_CACHE_BYTES,
-      )
-    ) {
-      // Even the current write alone exceeds the load cap: persisting it
-      // would only produce a cache the loader rejects. Keep the previous
-      // file; callers keep serving the in-memory vectors.
-      console.warn(
-        `[index-store] semantic vector cache exceeds the ${MAX_SEMANTIC_VECTOR_CACHE_BYTES} byte cap for fingerprint ${fingerprint}; not persisting`,
-      )
-      return
-    }
-    await atomicWriteJson(cachePath, existing)
+      const retained = Object.entries(existing.fingerprints)
+        .sort(([, a], [, b]) => b.updatedAt - a.updatedAt)
+        .slice(0, MAX_SEMANTIC_FINGERPRINTS)
+      existing.fingerprints = Object.fromEntries(retained)
+      if (
+        !fitSemanticCacheToBytes(
+          existing,
+          fingerprint,
+          savedHashes,
+          MAX_SEMANTIC_VECTOR_CACHE_BYTES,
+        )
+      ) {
+        // Even the current write alone exceeds the load cap: persisting it
+        // would only produce a cache the loader rejects. Keep the previous
+        // file; callers keep serving the in-memory vectors.
+        console.warn(
+          `[index-store] semantic vector cache exceeds the ${MAX_SEMANTIC_VECTOR_CACHE_BYTES} byte cap for fingerprint ${fingerprint}; not persisting`,
+        )
+        return
+      }
+      await atomicWriteJson(cachePath, existing)
+    })
   })
 }
 
@@ -1085,7 +1092,6 @@ export async function saveChunkSidecar(
   }
   const dir = getIndexDir(projectRoot, cacheDir)
   await assertCacheOwnership(dir)
-  await fs.promises.mkdir(dir, { recursive: true })
   const sidecarPath = path.join(dir, CHUNKS_FILE)
   // Write-side mirror of the loader's stat-first cap, in UTF-8 bytes: never
   // persist a sidecar the loader would refuse (the prior sidecar stays).
@@ -1096,9 +1102,12 @@ export async function saveChunkSidecar(
     )
     return false
   }
-  await withCacheLock(dir, async () => {
-    await writeOwnerFile(dir)
-    await atomicWriteJson(sidecarPath, normalized, compact)
+  await withLegacyIndexWriter(projectRoot, async () => {
+    await fs.promises.mkdir(dir, { recursive: true })
+    return withLocalCacheLock(dir, async () => {
+      await writeOwnerFile(dir)
+      await atomicWriteJson(sidecarPath, normalized, compact)
+    })
   })
   return true
 }
@@ -1229,6 +1238,10 @@ export async function withCacheLock<T>(
   dir: string,
   operation: () => Promise<T>,
 ): Promise<T> {
+  return withLegacyIndexWriter(path.dirname(dir), () => withLocalCacheLock(dir, operation))
+}
+
+async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): Promise<T> {
   const lockPath = path.join(dir, LOCK_FILE)
   const deadline = Date.now() + LOCK_TIMEOUT_MS
   let handle: fs.promises.FileHandle

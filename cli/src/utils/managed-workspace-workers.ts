@@ -5,12 +5,14 @@ import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
 import {
   captureWorkspaceWorkerWorktree, createWorkspaceWorkerHost, exactWorkspaceWorkerWorktree,
   openWorkspaceWorkerAuthority, openWorktreeAllocationAuthority, readWorkspaceWorkerAllocations,
+  parseWorktreeValidationContract,
   readWorkspaceWorkerAllocationReceipt, readWorkspaceWorkerObservation, workspaceWorkerWorktreeMatches,
 } from '@openbuff/sdk'
 
 import { getCurrentChatId, getProjectRoot } from '../project-files'
 import { getConfigDir } from './auth'
 import { getAttachTarget } from './codebuff-client'
+import { getSystemProcessEnv } from './env'
 import { loadAgentDefinitions } from './local-agent-registry'
 import { logger } from './logger'
 
@@ -211,6 +213,9 @@ const contains = (parent: string, child: string) => {
 
 /** Local panel port only. Allocation grants do not enter the same-worktree Lead dispatch. */
 export function captureManagedWorktreeOperator(cwd: string, lead: string, agentIds: readonly string[], isCurrent: () => boolean) {
+  const environment = getSystemProcessEnv()
+  const daemonSocket = environment.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
+  const validationContract = parseWorktreeValidationContract(environment.OPENBUFF_WORKTREE_VALIDATION_COMMAND)
   const binding = captureLocalBinding(cwd, lead, 'worktree-allocations')
   const { path: directory, exact: sourceIsCurrent, worktree } = binding
   const source = worktree?.cwd ?? resolve(cwd)
@@ -229,7 +234,9 @@ export function captureManagedWorktreeOperator(cwd: string, lead: string, agentI
       if (!allocationAuthority) {
         const opened = createPrivateDirectory(directory)
         if (!sourceIsCurrent() || !isCurrent() || privateDirectoryIdentity(directory) !== opened.identity) return unavailable('allocation scope changed')
-        allocationAuthority = openWorktreeAllocationAuthority(directory, { gitExecutable: '/usr/bin/git' })
+        allocationAuthority = openWorktreeAllocationAuthority(directory, {
+          gitExecutable: '/usr/bin/git', daemonSocket, validationContract,
+        })
         allocationDirectory = opened
       }
       return perform(allocationAuthority)
@@ -279,6 +286,13 @@ export function captureManagedWorktreeOperator(cwd: string, lead: string, agentI
         return input.receipts.length >= 2 && input.receipts.every(({ allocationId }) => ids.has(allocationId))
       }
       return exact() ? act((service) => exact() ? service.decide(input) : unavailable('selection changed')) : unavailable('selection is outside this workspace')
+    },
+    landingAvailable: Boolean(daemonSocket && isAbsolute(daemonSocket) && validationContract),
+    async land(input: Omit<Parameters<AllocationAuthority['land']>[0], 'socketPath' | 'leadSessionId'>) {
+      if (!daemonSocket || !isAbsolute(daemonSocket)) return unavailable('native daemon socket is unavailable')
+      const ids = new Set(readRows()?.filter(row => row.grant && row.phase === 'allocated').map(row => row.id))
+      if (input.receipts.some(receipt => !ids.has(receipt.allocationId))) return unavailable('selection changed')
+      return await act(service => service.land({ ...input, socketPath: daemonSocket, leadSessionId: lead }))
     },
     cleanup: (input: ManagedWorktreeSelection) => {
       const exact = () => {

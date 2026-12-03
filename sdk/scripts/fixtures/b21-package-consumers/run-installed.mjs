@@ -103,7 +103,7 @@ function liveInputs(names) {
 
 // Dependencies are copied from the locked local installation. Every resulting
 // link stays inside scratch; no checkout node_modules directory is linked.
-function copyDependencies(packageRoot, destination) {
+function copyDependencies(packageRoot, destination, dependencyRoot) {
   const store = path.join(destination, 'dependency-store')
   fs.mkdirSync(store)
   const copied = new Map(),
@@ -188,7 +188,7 @@ function copyDependencies(packageRoot, destination) {
   const manifest = read(path.join(packageRoot, 'package.json')),
     direct = []
   for (const [name, declared] of Object.entries(manifest.dependencies)) {
-    const actual = locate(name, path.join(ROOT, 'sdk'))
+    const actual = locate(name, dependencyRoot)
     assert.ok(actual, 'Declared dependency is unavailable offline: ' + name)
     const installed = read(path.join(actual, 'package.json'))
     assert.equal(installed.name, name)
@@ -738,7 +738,11 @@ try {
     read(path.join(installedPackage, 'package.json')).name,
     '@openbuff/sdk',
   )
-  const dependencies = copyDependencies(installedPackage, scratch)
+  const dependencies = copyDependencies(
+    installedPackage,
+    scratch,
+    sdkPackagePath ?? path.join(ROOT, 'sdk'),
+  )
   json(path.join(out, 'dependencies.json'), dependencies)
   dependencyBefore = createHash('sha256')
     .update(JSON.stringify(dependencies))

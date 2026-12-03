@@ -1,0 +1,152 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { realpath } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import type {
+  CodebuffConditionalCommitResult,
+  CodebuffFileContent,
+  CodebuffFileSystem,
+} from '@codebuff/common/types/filesystem'
+import type { PathLike } from 'node:fs'
+import {
+  type AuthorityIdentity,
+  type AuthorityRecord,
+  type NativeTransactionChange,
+  type NativeTransactionOutcome,
+  RepositoryAuthorityClient,
+  RepositoryAuthorityRefusal,
+  RepositoryAuthorityUnavailable,
+} from './repository-authority-client'
+
+const action = new AsyncLocalStorage<AuthorityIdentity>()
+export const withNativeRepositoryAction = <T>(identity: AuthorityIdentity, operation: () => T): T =>
+  action.run(identity, operation)
+
+const nativeFileSystems = new WeakMap<CodebuffFileSystem, NativeRepositoryWriter>()
+export const captureNativeRepositoryWriter = (fs: CodebuffFileSystem) => nativeFileSystems.get(fs)
+export const usesNativeRepositoryWriter = (fs: CodebuffFileSystem) => nativeFileSystems.has(fs)
+export const markNativeRepositoryFileSystem = (fs: CodebuffFileSystem, writer: NativeRepositoryWriter) =>
+  nativeFileSystems.set(fs, writer)
+
+export type NativeTransactionFile = Omit<NativeTransactionChange, 'generation' | 'scope' | 'contentHex'> & {
+  path: PathLike
+  content: string | null
+}
+
+export class NativeCommitUnconfirmed extends Error {
+  constructor(cause: unknown) {
+    super('The native authority could not confirm the mutation. Inspect its journal before retrying.', { cause })
+    this.name = 'NativeCommitUnconfirmed'
+  }
+}
+
+export class NativeRepositoryWriter {
+  static async select(cwd: string, socketPath: string): Promise<NativeRepositoryWriter | undefined> {
+    if (!path.isAbsolute(socketPath)) throw new RepositoryAuthorityUnavailable('the daemon socket path must be absolute')
+    const root = await realpath(cwd)
+    const { client, record } = await RepositoryAuthorityClient.connect({ socketPath })
+    try {
+      if (record.root !== root) throw new RepositoryAuthorityUnavailable('daemon and writer refer to different repositories')
+      return record.backend === 'native' ? new NativeRepositoryWriter(root, socketPath, record) : undefined
+    } finally {
+      client.close()
+    }
+  }
+
+  private constructor(
+    private readonly root: string,
+    private readonly socketPath: string,
+    private readonly selected: AuthorityRecord,
+  ) {}
+
+  async commit(filePath: PathLike, data: CodebuffFileContent, basis: string | null): Promise<CodebuffConditionalCommitResult> {
+    const scope = this.scopeFor(filePath)
+    const content = typeof data === 'string'
+      ? Buffer.from(data)
+      : Buffer.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+    if (content.byteLength > 4 * 1024 * 1024)
+      throw new RepositoryAuthorityRefusal('content-too-large', 'native repository writes are limited to 4 MiB')
+    return this.withPathLeases([scope], async (client, epoch, ticket, generations) => {
+      try {
+        await client.commit({ epoch, ticket, scope, generation: generations.get(scope)!, content, basis })
+        return { applied: true }
+      } catch (error) {
+        if (error instanceof RepositoryAuthorityRefusal && error.code === 'basis-conflict') {
+          const observed = error.detail?.observed
+          if (typeof observed === 'string' || observed === null) return { applied: false, actualHash: observed }
+        }
+        throw this.commitFailure(error)
+      }
+    })
+  }
+
+  async commitTransaction(transactionId: string, files: readonly NativeTransactionFile[]): Promise<NativeTransactionOutcome> {
+    const changes = files.map(({ path: filePath, content, ...basis }) => ({
+      ...basis,
+      scope: this.scopeFor(filePath),
+      contentHex: content === null ? null : Buffer.from(content).toString('hex'),
+    }))
+    if (changes.reduce((total, row) => total + (row.contentHex?.length ?? 0), 0) > 8 * 1024 * 1024 ||
+        Buffer.byteLength(JSON.stringify(changes)) > 8 * 1024 * 1024 + 50 * 1024) {
+      throw new RepositoryAuthorityRefusal('content-too-large', 'a native file group is limited to 4 MiB of new content')
+    }
+    return this.withPathLeases(changes.map(change => change.scope), async (client, epoch, ticket, generations) => {
+      try {
+        return await client.commitTransaction({
+          epoch, ticket, transactionId,
+          changes: changes.map(change => ({ ...change, generation: generations.get(change.scope)! })),
+        })
+      } catch (error) {
+        throw this.commitFailure(error)
+      }
+    })
+  }
+
+  private scopeFor(filePath: PathLike): string {
+    const name = typeof filePath === 'string'
+      ? filePath
+      : Buffer.isBuffer(filePath) ? filePath.toString() : fileURLToPath(filePath)
+    const scope = path.relative(this.root, path.resolve(this.root, name)).split(path.sep).join('/')
+    if (!scope || scope === '..' || scope.startsWith('../') || path.isAbsolute(scope))
+      throw new RepositoryAuthorityUnavailable('native mutation target is outside the repository')
+    return scope
+  }
+
+  private commitFailure(error: unknown): unknown {
+    return error instanceof RepositoryAuthorityUnavailable ||
+      (error instanceof RepositoryAuthorityRefusal && ['write-unconfirmed', 'store-error'].includes(error.code))
+      ? new NativeCommitUnconfirmed(error)
+      : error
+  }
+
+  private async withPathLeases<T>(
+    scopes: readonly string[],
+    operation: (client: RepositoryAuthorityClient, epoch: number, ticket: string, generations: Map<string, number>) => Promise<T>,
+  ): Promise<T> {
+    const identity = action.getStore()
+    if (!identity) throw new RepositoryAuthorityUnavailable('native mutation requires a registered SDK action')
+    const { client, record } = await RepositoryAuthorityClient.connect({ socketPath: this.socketPath, timeoutMs: 30_000 })
+    try {
+      if (record.root !== this.root || record.repositoryId !== this.selected.repositoryId ||
+          record.epoch !== this.selected.epoch || record.backend !== 'native') {
+        throw new RepositoryAuthorityUnavailable('the selected native repository authority changed')
+      }
+      const { ticket } = await client.register(identity)
+      const generations = new Map<string, number>()
+      try {
+        for (const scope of [...new Set(scopes)].sort()) {
+          const { generation } = await client.leaseAcquire(record.epoch, ticket, scope, 60_000)
+          generations.set(scope, generation)
+        }
+        return await operation(client, record.epoch, ticket, generations)
+      } finally {
+        // A failed release cannot undo an acknowledged commit. Leases expire.
+        await Promise.all([...generations].map(([scope, generation]) =>
+          client.leaseRelease(record.epoch, ticket, scope, generation).catch(() => {})))
+      }
+    } finally {
+      client.close()
+    }
+  }
+}

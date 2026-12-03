@@ -35,6 +35,15 @@ import {
   spyOn,
 } from 'bun:test'
 
+import { nativeBinary, startNativeRepositoryAuthority } from './fixtures/native-repository-authority'
+import { migrateRepositoryAuthority } from '../services/repository-authority-migration'
+import { RepositoryAuthorityClient, RepositoryAuthorityUnavailable } from '../services/repository-authority-client'
+import { buildMetadataIndex, closeIndexStorage, loadIndexGeneration, openIndexStorage, saveIndexGeneration } from '@codebuff/indexer'
+import { withRepositoryAuthoritySocket } from '@codebuff/common/util/repository-authority-client'
+import { createRunJournal } from '@codebuff/agent-runtime/util/run-journal'
+import { createRepositoryRunJournal } from '../services/repository-run-journal'
+import { RepositoryChildCustody } from '../services/repository-child-custody'
+import { spawnSettledSubagent } from '@codebuff/agent-runtime/supervision/process-supervisor'
 import { OpenbuffClient } from '../client'
 import {
   beginSdkCallback,
@@ -119,6 +128,7 @@ function mockDatabase() {
  * through the real `handleToolCall` wiring, returning each tool output.
  */
 async function dispatchToolCalls(params: {
+  beforeCalls?: () => Promise<void>
   calls: Array<{ toolName: string; input: unknown }>
   clientOptions: OpenbuffClientOptions
   /**
@@ -137,6 +147,7 @@ async function dispatchToolCalls(params: {
       const { sendAction, promptId } = promptParams
       const callback = await beginSdkCallback(promptParams)
       const { sessionState, request: requestToolCall } = callback
+      await params.beforeCalls?.()
       for (const call of params.calls) {
         const handled = await requestToolCall({
           userInputId: promptId,
@@ -797,6 +808,287 @@ describe('write_audit_findings dispatch advances workspace state', () => {
     expect(
       await fs.readFile(callbackFixture.file(auditArtifactPath), 'utf8'),
     ).toBe('existing\n')
+  })
+})
+
+describe('SDK dispatch with native repository authority', () => {
+  afterEach(() => { mock.restore() })
+
+  it.skipIf(!nativeBinary)('holds the TS epoch for the lifetime of an admitted SDK run', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const daemon = await startNativeRepositoryAuthority(cwd, path.join(callbackFixture.harnessStateDir, 'daemon-sdk-ts'), false)
+    const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+    const legacy = { unresolvedTransactions: 0, childState: 0 }
+    try {
+      await dispatchToolCalls({
+        clientOptions: { cwd, fsSource: undefined, repositoryAuthoritySocket: daemon.socketPath },
+        calls: [],
+        async beforeCalls() {
+          expect((await client.status()).enrollments).toContainEqual(expect.objectContaining({
+            label: 'sdk-run-and-children', expired: false,
+          }))
+          await client.quiesce()
+          await expect(client.activate(1, legacy)).rejects.toMatchObject({ code: 'holders-block-cutover' })
+        },
+      })
+      expect((await client.status()).enrollments).toEqual([])
+      await expect(client.activate(1, legacy)).resolves.toMatchObject({ epoch: 2 })
+    } finally {
+      client.close()
+      await daemon.stop()
+    }
+  })
+
+  it.skipIf(!nativeBinary)('publishes one native SDK transaction with a move, delete, and nested create', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const stateDir = callbackFixture.harnessStateDir
+    writeFileSync(path.join(cwd, 'before.txt'), 'moved\r\n', { mode: 0o755 })
+    writeFileSync(path.join(cwd, 'remove.txt'), 'gone')
+    const daemon = await startNativeRepositoryAuthority(cwd, path.join(stateDir, 'daemon-group'))
+    try {
+      const receipts: Array<CommitReceiptV1 | undefined> = []
+      const [output] = await dispatchToolCalls({
+        clientOptions: { cwd, fsSource: undefined, repositoryAuthoritySocket: daemon.socketPath },
+        canonicalReceipts: receipts,
+        calls: [{
+          toolName: 'edit_transaction',
+          input: [
+            { type: 'move', path: 'before.txt', destinationPath: 'after.txt', expectedHash: getContentHash('moved\r\n'), destinationExpectedHash: null },
+            { type: 'delete', path: 'remove.txt', expectedHash: getContentHash('gone') },
+            { type: 'file', path: 'deep/added.txt', content: 'new', expectedHash: null },
+          ],
+        }],
+      })
+      expect(fileMutationResultV1Schema.parse(jsonValue(output)).outcome).toBe('applied')
+      expect(receipts[0]?.transactionId).toBeDefined()
+      expect(readFileSync(path.join(cwd, 'after.txt'), 'utf8')).toBe('moved\r\n')
+      expect(statSync(path.join(cwd, 'after.txt')).mode & 0o777).toBe(0o755)
+      expect(() => statSync(path.join(cwd, 'before.txt'))).toThrow('ENOENT')
+      expect(() => statSync(path.join(cwd, 'remove.txt'))).toThrow('ENOENT')
+      expect(readFileSync(path.join(cwd, 'deep/added.txt'), 'utf8')).toBe('new')
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        expect((await client.journal()).entries).toContainEqual(expect.objectContaining({
+          kind: 'transaction-committed', scope: receipts[0]!.transactionId, epoch: 2,
+        }))
+      } finally { client.close() }
+    } finally { await daemon.stop() }
+  })
+
+  it.skipIf(!nativeBinary)('imports an unresolved SDK transaction and restores its broker-attested preimage', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const stateDir = callbackFixture.harnessStateDir
+    const log = createTransactionIntentLogForWorkspace({ cwd, stateDir })
+    const broker = await WorkspaceMutationBroker.create({ cwd, stateDir })
+    const fs = createNodeFileSystem({ mutationBroker: broker })
+    writeFileSync(path.join(cwd, 'owned.txt'), 'before\r\n', { mode: 0o755 })
+    fs.createFileExclusive = async () => { throw new Error('fixture: next action failed') }
+    const stopLocalRollback = spyOn(broker, 'restoreTransactionStage').mockRejectedValueOnce(new Error('fixture: local rollback unavailable'))
+    let transactionId: string | undefined
+    try {
+      const failed = await changeFiles({ cwd, fs, intentLog: log, parameters: [
+        { type: 'file', path: 'owned.txt', content: 'owned after', expectedHash: getContentHash('before\r\n') },
+        { type: 'file', path: 'future.txt', content: 'unused', expectedHash: null },
+      ] })
+      const mutation = fileMutationResultV1Schema.parse(jsonValue(failed))
+      expect(mutation.outcome).toBe('rollback_incomplete')
+      transactionId = mutation.authorityReceipt?.transactionId
+      expect(stopLocalRollback).toHaveBeenCalledTimes(1)
+    } finally { stopLocalRollback.mockRestore() }
+    expect(transactionId).toBeDefined()
+    expect(readFileSync(path.join(cwd, 'owned.txt'), 'utf8')).toBe('owned after')
+    const original = readFileSync(log.filePath)
+    const daemon = await startNativeRepositoryAuthority(cwd, path.join(stateDir, 'daemon-migrate'), false)
+    try {
+      const result = await migrateRepositoryAuthority({ cwd, stateDir, socketPath: daemon.socketPath })
+      expect(result).toMatchObject({
+        epoch: 2,
+        transactions: [{ transactionId, terminal: true, outcome: { status: 'rolled-back', restored: ['owned.txt'] } }],
+      })
+      expect(readFileSync(path.join(cwd, 'owned.txt'), 'utf8')).toBe('before\r\n')
+      expect(statSync(path.join(cwd, 'owned.txt')).mode & 0o777).toBe(0o755)
+      expect(readFileSync(log.filePath)).toEqual(original)
+      await dispatchToolCalls({
+        clientOptions: { cwd, fsSource: undefined, repositoryAuthoritySocket: daemon.socketPath },
+        calls: [],
+      })
+    } finally { await daemon.stop() }
+  })
+
+  it.skipIf(!nativeBinary)('publishes normalized index generations and run journal events in the native store', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const stateDir = path.join(callbackFixture.harnessStateDir, 'daemon-index')
+    writeFileSync(path.join(cwd, 'index.ts'), 'export const AuthorityFixture = 1\n')
+    let daemon = await startNativeRepositoryAuthority(cwd, stateDir)
+    const local = createRunJournal({ path: ':memory:' })
+    try {
+      await withRepositoryAuthoritySocket(daemon.socketPath, async () => {
+        const index = await buildMetadataIndex(cwd)
+        expect(await saveIndexGeneration(index, cwd)).toBe(true)
+        const { store } = await openIndexStorage(cwd)
+        expect((await store.stats()).backend).toBe('repository-authority')
+        await closeIndexStorage(cwd)
+      })
+      const writer = createRepositoryRunJournal({ root: cwd, socketPath: daemon.socketPath, projection: local })
+      await writer.appendDurable!('native-run', { eventType: 'tool_call', stepNumber: 1, correlation: 'fixture-call', payload: { toolName: 'read_files' } })
+      expect(local.events('native-run')).toHaveLength(1)
+
+      await daemon.stop()
+      daemon = await startNativeRepositoryAuthority(cwd, stateDir, false)
+      await withRepositoryAuthoritySocket(daemon.socketPath, async () => {
+        const reopened = await loadIndexGeneration(cwd)
+        expect(reopened?.files['index.ts']).toBeDefined()
+        await closeIndexStorage(cwd)
+      })
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        expect((await client.readRunEvents(2, 'native-run')).events).toMatchObject([
+          { event: { eventType: 'tool_call', correlation: 'fixture-call' } },
+        ])
+      } finally { client.close() }
+    } finally {
+      await local.close()
+      await daemon.stop()
+    }
+  })
+
+  it.skipIf(!nativeBinary)('moves detached child journal outcomes across cutover and blocks unknown legacy children', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const stateDir = callbackFixture.harnessStateDir
+    const journal = createRunJournal({ path: path.join(cwd, 'fixture-child-journal.sqlite') })
+    const daemon = await startNativeRepositoryAuthority(cwd, path.join(stateDir, 'daemon-children'), false)
+    try {
+      const parentId = 'legacy-parent'
+      const jobId = 'exact-legacy-child'
+      const agentType = 'reader'
+      journal.append(parentId, {
+        eventType: 'spawn', stepNumber: 0, correlation: jobId, payload: { background: true, jobId, agentType },
+      })
+      const options = { cwd, stateDir, socketPath: daemon.socketPath, legacyJournals: [journal] }
+      await expect(migrateRepositoryAuthority(options)).rejects.toMatchObject({ code: 'children-block-cutover' })
+      journal.append(parentId, {
+        eventType: 'spawn', stepNumber: 0, correlation: jobId,
+        payload: { backgroundSettled: true, jobId, agentType, childRunId: 'legacy-run',
+          receipt: {
+            schemaVersion: 1, receiptId: 'legacy-terminal', taskId: 'legacy-task', role: 'explorer', agentId: jobId,
+            status: 'completed', runOutcome: { termination: 'completed' },
+            changedFiles: [], requirementsAddressed: [], acceptanceCriteriaAddressed: [], findingsAddressed: [],
+            evidence: [], assumptions: [], unresolved: [], requestedValidation: [], artifacts: [], errors: [],
+          },
+        },
+      })
+      await expect(migrateRepositoryAuthority(options)).resolves.toMatchObject({ epoch: 2 })
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        expect((await client.childInventory()).children).toMatchObject([
+          { childId: jobId, parentId, runId: 'legacy-run', originalEpoch: 1, phase: 'settled',
+            outcome: { status: 'completed', receiptId: 'legacy-terminal' } },
+        ])
+      } finally { client.close() }
+    } finally {
+      await journal.close()
+      await daemon.stop()
+    }
+  })
+
+  it.skipIf(!nativeBinary)('transfers cancellation while the original monitor still stops a real supervised child', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const daemon = await startNativeRepositoryAuthority(cwd, path.join(callbackFixture.harnessStateDir, 'daemon-cancel'))
+    const controller = new AbortController()
+    try {
+      const custody = new RepositoryChildCustody(cwd, daemon.socketPath, 'original-owner')
+      const worker = await custody.begin({
+        childId: 'live-supervised-fixture', runId: 'actual-child-run', parentId: 'fixture-parent', kind: 'supervised',
+      }, () => controller.abort())
+      const running = spawnSettledSubagent({
+        childModulePath: import.meta.path,
+        cmdOverride: [process.execPath, '--no-env-file', '-e', 'setInterval(() => {}, 1000)'],
+        timeoutMs: 10_000, cwd, env: {}, signal: controller.signal,
+      })
+      const transferred = await worker.transferCancellation('reattached-owner')
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        expect((await client.childCancel(transferred)).requested).toBe(true)
+        const settled = await running
+        expect(controller.signal.aborted).toBe(true)
+        expect(settled.cleanup).toMatchObject({ status: 'complete', satisfiesSelectedTier: true })
+        await worker.settle({ status: 'cancelled' }, settled.cleanup?.status === 'complete')
+        expect((await client.childInventory()).children).toMatchObject([
+          { owner: 'reattached-owner', generation: 2, cancelRequested: true, phase: 'settled', outcome: { status: 'cancelled' } },
+        ])
+      } finally { client.close() }
+    } finally {
+      controller.abort()
+      await daemon.stop()
+    }
+  })
+
+  it.skipIf(!nativeBinary)('journals SDK creates and updates under the native epoch', async () => {
+    const cwd = realpathSync(callbackFixture.cwd)
+    const daemon = await startNativeRepositoryAuthority(cwd, path.join(callbackFixture.harnessStateDir, 'daemon-sdk'))
+    try {
+      const receipts: Array<CommitReceiptV1 | undefined> = []
+      const outputs = await dispatchToolCalls({
+        clientOptions: { cwd, fsSource: undefined, repositoryAuthoritySocket: daemon.socketPath },
+        calls: [
+          { toolName: 'write_file', input: { type: 'file', path: 'dir/target.txt', content: 'original', expectedHash: null } },
+          { toolName: 'write_file', input: { type: 'file', path: 'dir/target.txt', content: 'updated', expectedHash: getContentHash('original') } },
+        ],
+        canonicalReceipts: receipts,
+      })
+      expect(outputs.map(output => fileMutationResultV1Schema.parse(jsonValue(output)).outcome)).toEqual(['applied', 'applied'])
+      expect(receipts.every(Boolean)).toBe(true)
+      expect(readFileSync(path.join(cwd, 'dir/target.txt'), 'utf8')).toBe('updated')
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        const records = (await client.journal()).entries.filter(row => row.kind === 'committed')
+        expect(records).toHaveLength(2)
+        expect(records.every(row => row.epoch === 2 && row.ticket && row.scope === 'dir/target.txt')).toBe(true)
+        expect(records[0]!.ticket).not.toBe(records[1]!.ticket)
+      } finally { client.close() }
+      const realConnect = RepositoryAuthorityClient.connect.bind(RepositoryAuthorityClient)
+      const loseReply = spyOn(RepositoryAuthorityClient, 'connect').mockImplementation(async options => {
+        const connection = await realConnect(options)
+        const commit = connection.client.commit
+        connection.client.commit = async input => {
+          await commit(input)
+          throw new RepositoryAuthorityUnavailable('simulated disconnect after publication')
+        }
+        return connection
+      })
+      try {
+        const receipts: Array<CommitReceiptV1 | undefined> = []
+        const [output] = await dispatchToolCalls({
+          clientOptions: { cwd, fsSource: undefined, repositoryAuthoritySocket: daemon.socketPath },
+          calls: [{ toolName: 'write_file', input: { type: 'file', path: 'lost.txt', content: 'committed', expectedHash: null } }],
+          canonicalReceipts: receipts,
+        })
+        expect(fileMutationResultV1Schema.parse(jsonValue(output))).toMatchObject({
+          outcome: 'unconfirmed',
+          actions: [{ outcome: 'unconfirmed', error: { code: 'recovery_required', retryable: false } }],
+        })
+        expect(receipts).toEqual([undefined])
+        expect(readFileSync(path.join(cwd, 'lost.txt'), 'utf8')).toBe('committed')
+      } finally { loseReply.mockRestore() }
+      const log = createTransactionIntentLogForWorkspace({ cwd, stateDir: callbackFixture.harnessStateDir })
+      const intent = await log.beginTransaction({
+        transactionId: 'legacy-native-cutover', operationId: 'op-legacy', callId: 'call-legacy',
+        entries: [{ path: 'dir/target.txt', beforeHash: getExactContentHash('original'), beforeBytes: 'original' }],
+      })
+      expect(intent.ok).toBe(true)
+      const before = readFileSync(log.filePath)
+      const sdk = new OpenbuffClient(sdkCallbackOptions(cwd, {
+        fsSource: undefined, repositoryAuthoritySocket: daemon.socketPath,
+        harnessStateDir: callbackFixture.harnessStateDir,
+      }))
+      const requiresRecovery = await sdk.run({ agent: 'base2', prompt: 'dispatch' })
+      expect(requiresRecovery.output).toMatchObject({ type: 'error', message: expect.stringContaining('legacy-recovery-required') })
+      expect(readFileSync(log.filePath)).toEqual(before)
+      await daemon.stop()
+      const unavailable = await sdk.run({ agent: 'base2', prompt: 'dispatch' })
+      expect(unavailable.output).toMatchObject({ type: 'error', message: expect.stringContaining('authority-unavailable') })
+      expect(readFileSync(path.join(cwd, 'dir/target.txt'), 'utf8')).toBe('updated')
+    } finally { await daemon.stop() }
   })
 })
 

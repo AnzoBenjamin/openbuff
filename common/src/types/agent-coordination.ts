@@ -113,6 +113,18 @@ export type BackgroundAgentLifecycle = Readonly<{
   cancel?: () => 'requested' | 'too-late' | 'unavailable'
 }>
 
+const hostOwnedBackgroundLifecycles = new WeakSet<object>()
+
+/** Host-owned admission stays active even when the agent inbox is unavailable. */
+export function keepHostBackgroundLifecycle<T extends (event: BackgroundAgentLifecycle) => unknown>(lifecycle: T): T {
+  hostOwnedBackgroundLifecycles.add(lifecycle)
+  return lifecycle
+}
+
+export function isHostBackgroundLifecycle(lifecycle: object | undefined): boolean {
+  return lifecycle !== undefined && hostOwnedBackgroundLifecycles.has(lifecycle)
+}
+
 export type CoordinationGrant = 'observe' | 'message' | 'steer' | 'assign'
 export type CoordinationRole = 'orchestrator' | 'lead'
 export type CoordinationPeer = Readonly<{

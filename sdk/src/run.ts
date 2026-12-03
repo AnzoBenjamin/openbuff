@@ -1,3 +1,4 @@
+import { keepHostBackgroundLifecycle } from '@codebuff/common/types/agent-coordination'
 import { createValidationReceiptRegistry } from './services/validation-receipts'
 import {
   buildContextArchiveBodyReader,
@@ -12,6 +13,7 @@ import type { RepositoryIntelligenceSource } from '@codebuff/common/types/contra
 import { classifyTerminalProcedureActions } from './services/harness-enforcement'
 import path from 'path'
 import { createHash } from 'node:crypto'
+import { realpath as canonicalRepositoryPath } from 'node:fs/promises'
 import { isValidPlanSlug } from '@codebuff/common/util/plan-artifacts'
 import { contextPlannerModes, type ContextPlannerMode } from '@codebuff/common/types/context-planner'
 import { existsSync, rmSync } from 'node:fs'
@@ -155,7 +157,7 @@ import {
   codebuffFsToNodePromises,
   saveMergedTaskMemory,
 } from './services/task-memory-store'
-import { WorkspaceJournalService } from './services/workspace-journal'
+import { NativeWorkspaceJournalService, WorkspaceJournalService } from './services/workspace-journal'
 import {
   WorkspaceMutationBroker,
   WorkspaceMutationBrokerRecoveryError,
@@ -198,8 +200,14 @@ import type {
 } from './services/harness-enforcement'
 import { changeFile, changeFiles } from './tools/change-file'
 import { getDefaultFilesystemAuthority } from './tools/filesystem-authority'
+import { NativeRepositoryWriter, withNativeRepositoryAction } from './services/native-repository-writer'
+import { createRepositoryRunJournal } from './services/repository-run-journal'
+import { RepositoryChildCustody } from './services/repository-child-custody'
+import { requireImportedLegacyTransactions } from './services/repository-authority-migration'
+import { enrollTsRepositoryRun, hasRepositoryAuthorityBinding, RepositoryAuthorityUnavailable, withRepositoryAuthoritySocket } from './services/repository-authority-client'
 import { codeSearch } from './tools/code-search'
 import {
+  findIndexedTestReferences,
   queryIndexWorkspace,
   runNativeQueryIndex,
   type NativeQueryIndexBinding,
@@ -510,6 +518,8 @@ export type OpenbuffClientOptions = {
   apiKey?: string
 
   cwd?: string
+  /** Trusted local daemon socket for an explicitly managed workspace. */
+  repositoryAuthoritySocket?: string
   /** Optional directory path to load skills from. Skills found here will be available to the `skill` tool. */
   skillsDir?: string
   projectFiles?: Record<string, string>
@@ -944,7 +954,7 @@ function raceAgainstAbort<T>(
  * persisted task-memory evidence paths across sessions. Bounded defensively.
  */
 export function collectWorkspaceMoves(
-  workspaceJournal: WorkspaceJournalService | undefined,
+  workspaceJournal: Pick<WorkspaceJournalService, 'read'> | undefined,
 ): { from: string; to: string }[] {
   if (!workspaceJournal) return []
   try {
@@ -1405,6 +1415,8 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
   let cancellationReady = false
   const completion = new AbortController()
   let disposeMcp: (() => Promise<void>) | undefined
+  let flushRepositoryJournal: (() => Promise<void>) | undefined
+  let releaseRepositoryRun: ((cleanupConfirmed: boolean) => Promise<void>) | undefined
   const detachedSettlements = new Set<Promise<unknown>>()
   const retainDetachedAgent = (settled: Promise<unknown>) => {
     detachedSettlements.add(settled)
@@ -1537,12 +1549,27 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
     } catch (error) {
       options.logger?.warn({ error }, 'Run-owned MCP cleanup failed')
     }
+    try {
+      await flushRepositoryJournal?.()
+    } catch (error) {
+      options.logger?.warn({ error }, 'Native run journal acknowledgement remains unconfirmed')
+    }
+    if (releaseRepositoryRun) {
+      const release = releaseRepositoryRun
+      const releaseWhenSettled = async () => {
+        while (detachedSettlements.size) await Promise.allSettled([...detachedSettlements])
+        await release(cleanup.every(result => result.status === 'complete'))
+      }
+      const settled = releaseWhenSettled().catch(error => options.logger?.warn({ error }, 'Repository cutover holder remains enrolled'))
+      if (!detachedSettlements.size) await settled
+    }
   }
   try {
     const execution = withFilesystemSandbox(
       snapshot.sandboxPolicy,
-      () =>
-        runOnce(capturedOptions, {
+      () => withRepositoryAuthoritySocket(
+        capturedOptions.repositoryAuthoritySocket ?? snapshot.inputs.environment.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET,
+        () => runOnce(capturedOptions, {
           readPlan,
           snapshot,
           hostServices,
@@ -1572,10 +1599,17 @@ export async function run(options: RunExecutionOptions): Promise<RunState> {
           onMcpReady: (value) => {
             disposeMcp = value
           },
+          onRepositoryJournalReady: (value) => {
+            flushRepositoryJournal = value
+          },
+          onRepositoryRunReady: (value) => {
+            releaseRepositoryRun = value
+          },
           retainDetachedAgent,
           resolveRunOutcome: ({ ancestorRunIds, outcome }) =>
             ancestorRunIds.length === 0 ? resolveRootOutcome(outcome) : outcome,
         }),
+      ),
       {
         projectRoot: snapshot.inputs.projectRoot,
         readPolicyToken: hostServices.readPolicy,
@@ -1708,6 +1742,8 @@ type RunHostBootstrap = {
   }): void
   onCancellationReady(): void
   onMcpReady(dispose: () => Promise<void>): void
+  onRepositoryJournalReady(flush: () => Promise<void>): void
+  onRepositoryRunReady(release: (cleanupConfirmed: boolean) => Promise<void>): void
 }
 
 async function runOnce(
@@ -1718,6 +1754,7 @@ async function runOnce(
 
     cwd,
     skillsDir,
+    repositoryAuthoritySocket,
     projectFiles,
     projectContextMode: requestedProjectContextMode,
     knowledgeFiles,
@@ -1753,7 +1790,7 @@ async function runOnce(
     logger,
     memoryV2,
     repositoryIntelligence,
-    journalWriter,
+    journalWriter: journalProjection,
     journalReader,
     requestAdmissionStore,
     nativeExecution,
@@ -1900,9 +1937,32 @@ async function runOnce(
   }
   let fs: CodebuffFileSystem
   let brokerRecoveryBlocked = false
+  const boundRepository = fsSource === undefined && cwd !== undefined && await hasRepositoryAuthorityBinding(cwd)
+  const selectedAuthoritySocket = repositoryAuthoritySocket ??
+    (boundRepository ? hostEnvironment.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET : undefined)
+  const managedRepository = fsSource === undefined && cwd !== undefined &&
+    (boundRepository || selectedAuthoritySocket !== undefined)
+  if (managedRepository && (!selectedAuthoritySocket || !resolvedHarnessStateDir))
+    throw new RepositoryAuthorityUnavailable('this workspace requires its trusted daemon socket and harness state directory')
+  const nativeRepositoryWriter = managedRepository && cwd && selectedAuthoritySocket
+    ? await NativeRepositoryWriter.select(cwd, selectedAuthoritySocket)
+    : undefined
+  if (cwd && selectedAuthoritySocket && managedRepository && !nativeRepositoryWriter) {
+    const release = await enrollTsRepositoryRun(cwd, selectedAuthoritySocket)
+    if (hostServices.rootSignal.aborted) {
+      await release(true)
+      hostServices.rootSignal.throwIfAborted()
+    }
+    host.onRepositoryRunReady(release)
+  }
+  if (nativeRepositoryWriter && cwd && resolvedHarnessStateDir && selectedAuthoritySocket) {
+    await requireImportedLegacyTransactions(cwd, resolvedHarnessStateDir, selectedAuthoritySocket)
+  }
   if (fsSource !== undefined) {
     const fsSourceValue = typeof fsSource === 'function' ? fsSource() : fsSource
     fs = await fsSourceValue
+  } else if (nativeRepositoryWriter) {
+    fs = createNodeFileSystem({ nativeRepositoryWriter })
   } else if (cwd && resolvedHarnessStateDir) {
     try {
       const mutationBroker = await WorkspaceMutationBroker.create({
@@ -1910,10 +1970,11 @@ async function runOnce(
         stateDir: resolvedHarnessStateDir,
         executionContext: hostServices.bootstrap,
         sandboxPolicy: snapshot.sandboxPolicy,
+        repositoryAuthoritySocket: selectedAuthoritySocket,
       })
       fs = createNodeFileSystem({ mutationBroker })
     } catch (error) {
-      if (isExecutionRefusalError(error)) throw error
+      if (managedRepository || isExecutionRefusalError(error)) throw error
       brokerRecoveryBlocked =
         error instanceof WorkspaceMutationBrokerRecoveryError
       logger?.warn(
@@ -1946,7 +2007,7 @@ async function runOnce(
   // clean result: an interrupted group can appear after startup, and a later
   // tool call or run must be able to retry it.
   let intentLog: TransactionIntentLog | undefined
-  if (cwd && resolvedHarnessStateDir) {
+  if (cwd && resolvedHarnessStateDir && !nativeRepositoryWriter) {
     intentLog = createTransactionIntentLogForWorkspace({
       stateDir: resolvedHarnessStateDir,
       cwd,
@@ -2069,8 +2130,17 @@ async function runOnce(
       ? 'paths'
       : undefined
   )
-  let workspaceJournal =
-    cwd && resolvedHarnessStateDir
+  const journalWriter = nativeRepositoryWriter && cwd && selectedAuthoritySocket && journalProjection && !host.readPlan
+    ? createRepositoryRunJournal({
+        root: await canonicalRepositoryPath(cwd), socketPath: selectedAuthoritySocket, projection: journalProjection,
+      })
+    : journalProjection
+  if (journalWriter !== journalProjection && journalWriter?.flush) host.onRepositoryJournalReady(journalWriter.flush)
+  const nativeWorkspaceJournal = nativeRepositoryWriter && cwd && selectedAuthoritySocket
+    ? await NativeWorkspaceJournalService.create({ cwd: await canonicalRepositoryPath(cwd), socketPath: selectedAuthoritySocket })
+    : undefined
+  let workspaceJournal: WorkspaceJournalService | NativeWorkspaceJournalService | undefined =
+    nativeWorkspaceJournal ?? (cwd && resolvedHarnessStateDir
       ? await WorkspaceJournalService.create({
           rootDir: resolvedHarnessStateDir,
           cwd,
@@ -2083,7 +2153,7 @@ async function runOnce(
           )
           return undefined
         })
-      : undefined
+      : undefined)
   // Moves recorded by prior sessions rebind persisted evidence paths during
   // task-memory hydration inside initialSessionState below.
   const persistedWorkspaceMoves = collectWorkspaceMoves(workspaceJournal)
@@ -2381,6 +2451,9 @@ async function runOnce(
     },
     parentAgentId: sessionState.mainAgentState.agentId,
   }
+  const repositoryChildCustody = managedRepository && selectedAuthoritySocket && cwd
+    ? new RepositoryChildCustody(await canonicalRepositoryPath(cwd), selectedAuthoritySocket, trustedJobOwner.clientSessionId)
+    : undefined
   // Capture template mode once, before any model, generator or bridged child runs.
   // A child's claimed template cannot discard its registered parent's plan lineage.
   const planTemplateIds = new Set(
@@ -3704,6 +3777,17 @@ async function runOnce(
           : undefined
       },
     }
+    const backgroundLifecycle: AgentRuntimeDeps['backgroundAgentLifecycle'] = mailboxController || steeringReceiver || repositoryChildCustody
+      ? async (event) => {
+          await repositoryChildCustody?.background(event)
+          if (event.state === 'settled') {
+            const status = event.outcome?.completion?.status
+            if (status) steeringReceiver?.recordDetachedOutcome(event.agentId, status)
+            retireActorCoordination(event.agentId)
+          }
+          return mailboxController?.onBackgroundLifecycle(event)
+        }
+      : undefined
     const agentRuntimeImpl = getAgentRuntimeImpl({
       ...(nativeExecution && fsSource === undefined && projectFiles === undefined && !fileFilter && !overrideTools?.read_files
         ? { librarianCheckoutHost: { nativeExecution, filesystemPolicy } }
@@ -3711,16 +3795,8 @@ async function runOnce(
       pinnedWorkerRoot: managedWorker,
       receiveRunSteering: steeringReceiver?.receive,
       agentMailbox: mailboxController?.receive,
-      backgroundAgentLifecycle: mailboxController || steeringReceiver
-        ? (event) => {
-            if (event.state === 'settled') {
-              const status = event.outcome?.completion?.status
-              if (status) steeringReceiver?.recordDetachedOutcome(event.agentId, status)
-              retireActorCoordination(event.agentId)
-            }
-            return mailboxController?.onBackgroundLifecycle(event)
-          }
-        : undefined,
+      backgroundAgentLifecycle: repositoryChildCustody && backgroundLifecycle
+        ? keepHostBackgroundLifecycle(backgroundLifecycle) : backgroundLifecycle,
       requestAdmissionStore: activeRequestAdmissionStore,
       promptCacheSessionId,
       spendingPolicy: selectedSpendingPolicy,
@@ -3931,6 +4007,10 @@ async function runOnce(
       }) => {
         if (runSignal.aborted || (terminalRequested && !canUseDetachedScope(executionIdentity))) {
           throw createAbortError(runSignal)
+        }
+        if (nativeWorkspaceJournal) {
+          await nativeWorkspaceJournal.refresh()
+          refreshHostWorkspace()
         }
         if (mcpConfig && typeof mcpCatalogGeneration !== 'number')
           throw new ExecutionRefusalError({
@@ -4206,7 +4286,18 @@ async function runOnce(
             })
           | undefined
         const dispatchTool = (options: Parameters<typeof handleToolCall>[0]) => {
-          if (!writerMutation) return handleToolCall(options)
+          const execute = () => handleToolCall(options)
+          const executeWithAuthority = () => nativeRepositoryWriter && executionIdentity
+            ? withNativeRepositoryAction({
+                sessionId: trustedJobOwner.clientSessionId,
+                runId: executionIdentity.runId,
+                turnId: userInputId ?? promptId,
+                taskId: executionIdentity.agentId,
+                actionId: executionIdentity.actionId,
+                attemptId: executionIdentity.attemptId,
+              }, execute)
+            : execute()
+          if (!writerMutation) return executeWithAuthority()
           const lineage: ExecutionActor[] = []
           for (let entry = actorEntry; entry; entry = entry.parentActor
             ? registeredActors.get(actorKey(entry.parentActor))
@@ -4221,7 +4312,7 @@ async function runOnce(
           return withWriterMutationConstraint({
             ...writerMutation,
             allows: (target) => writerMutation.allows(target) && checksLease(target.portablePath),
-          }, () => handleToolCall(options))
+          }, executeWithAuthority)
         }
         try {
           handled = await dispatchTool({
@@ -4245,7 +4336,7 @@ async function runOnce(
               mcpCatalogGeneration,
             },
             overrides: overrideTools ?? {},
-            ...(toolName === 'query_index'
+            ...(toolName === 'query_index' || toolName === 'get_affected_tests'
               ? {
                   nativeQueryIndex: {
                     config: loadedProviderConfig.config.indexing,
@@ -4429,8 +4520,7 @@ async function runOnce(
               sessionState.mainAgentState.workspaceState = state
             },
             advanceWorkspaceJournal: workspaceJournal
-              ? (change) =>
-                  (() => {
+              ? async (change) => {
                     if (!workspaceJournal) {
                       return advanceWorkspaceState(
                         sessionState.mainAgentState.workspaceState,
@@ -4438,7 +4528,7 @@ async function runOnce(
                       )
                     }
                     try {
-                      return workspaceJournal.advance({
+                      return await workspaceJournal.advance({
                         runId:
                           sessionState.mainAgentState.runId ??
                           sessionState.mainAgentState.agentId,
@@ -4455,7 +4545,7 @@ async function runOnce(
                         change,
                       )
                     }
-                  })()
+                  }
               : undefined,
             signal: toolName === 'run_targeted_validation' ? processSignal : executionContext.signal,
           })
@@ -4489,7 +4579,7 @@ async function runOnce(
             let state: WorkspaceStateV1
             try {
               state = workspaceJournal
-                ? workspaceJournal.advance({
+                ? await workspaceJournal.advance({
                     runId: trustedJobOwner.rootRunId,
                     ...change,
                   })
@@ -4903,6 +4993,10 @@ async function runOnce(
         })
       },
     })
+
+    if (repositoryChildCustody && agentRuntimeImpl.spawnSupervised) {
+      agentRuntimeImpl.spawnSupervised = repositoryChildCustody.wrapSupervised(agentRuntimeImpl.spawnSupervised)
+    }
 
     // Send input
     const userInfo = await raceAgainstAbort(
@@ -5614,7 +5708,7 @@ export async function handleToolCall({
     operationId?: string
     receiptId?: string
     actions: FilesystemMutationEvent['actions']
-  }) => WorkspaceStateV1
+  }) => WorkspaceStateV1 | Promise<WorkspaceStateV1>
   /** Private composition callback, invoked only for a canonical local transition before LSP sync. */
   onConfirmedWorkspaceTransition?: (
     transition: ConfirmedWorkspaceTransition,
@@ -6643,11 +6737,17 @@ export async function handleToolCall({
       )
     } else if (toolName === 'get_affected_tests') {
       const affectedInput = input as { files: string[]; references?: Array<{ source: string; path: string }> }
+      const affectedRoot = requireCwd(cwd, 'get_affected_tests')
+      const indexed = nativeQueryIndex && !nativeQueryIndex.customView && nativeQueryIndex.config.enabled !== false
+        ? await findIndexedTestReferences(affectedInput.files, {
+          callId: action.requestId, cwd: affectedRoot, readPolicy: fs.hostReadPolicy, binding: nativeQueryIndex, signal,
+        })
+        : undefined
       result = await getAffectedTests(
-        requireCwd(cwd, 'get_affected_tests'),
+        affectedRoot,
         affectedInput.files,
         signal,
-        { references: affectedInput.references },
+        { ...indexed, references: affectedInput.references },
       )
     } else if (toolName === 'go_to_definition') {
       result = await goToDefinition(
@@ -6885,7 +6985,7 @@ export async function handleToolCall({
     }
     const beforeWorkspaceState = getWorkspaceState()
     const workspaceState = advanceWorkspaceJournal
-      ? advanceWorkspaceJournal(workspaceChange)
+      ? await advanceWorkspaceJournal(workspaceChange)
       : advanceWorkspaceState(beforeWorkspaceState, workspaceChange)
     setWorkspaceState(workspaceState)
     confirmedWorkspaceState = workspaceState

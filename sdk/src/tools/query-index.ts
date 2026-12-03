@@ -2,6 +2,7 @@ import { lstat, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
 import { getPackagedCliAssetDir } from '@codebuff/code-map/utils'
+import { queryIndexParams } from '@codebuff/common/tools/params/tool/query-index'
 import {
   getHostReadProjectRoot,
   isProjectOnlyReadPolicy,
@@ -129,6 +130,43 @@ function isQueryablePath(value: string): boolean {
       .split('/')
       .every((part) => part !== '' && part !== '.' && part !== '..')
   )
+}
+
+export async function findIndexedTestReferences(
+  files: readonly string[],
+  context: Omit<Parameters<typeof runNativeQueryIndex>[0], 'input'>,
+) {
+  const maxSeeds = 10
+  const limit = 50
+  const seeds = [...new Set(files.filter(isQueryablePath))]
+  const references = await Promise.all(seeds.slice(0, maxSeeds).map(async (source) => {
+    const result = queryIndexParams.outputSchema.safeParse(await runNativeQueryIndex({
+      ...context,
+      input: { query: '', mode: 'references', from: source, limit },
+    }))
+    const value = result.success ? result.data[0]?.value : undefined
+    if (!value?.status?.ready || value.status.stale || value.status.refreshing || !value.snapshot)
+      return undefined
+    return {
+      source,
+      generation: value.snapshot.retrievalGenerationId ?? value.snapshot.snapshotId,
+      partial: value.status.state !== 'ready',
+      capped: value.results.length === limit,
+      paths: value.results.filter(row =>
+        row.matchedOn.includes('graph') &&
+        row.relatedFiles?.some(related => related.path === source),
+      ).map(row => row.path),
+    }
+  }))
+  const observed = references.filter(row => row !== undefined)
+  const mixedGenerations = new Set(observed.map(row => row.generation)).size > 1
+  const bySource = new Map(mixedGenerations ? [] : observed.map(row => [row.source, row.paths] as const))
+  return {
+    reverseDeps: bySource.size ? (file: string) => bySource.get(file) ?? [] : undefined,
+    referencesTruncated: seeds.length > maxSeeds || observed.some(row => row.capped),
+    referencesUnavailable: mixedGenerations || observed.some(row => row.partial) ||
+      observed.length < references.length,
+  }
 }
 
 /** The in-process index is lexical only. Never attach/reuse an embedder and

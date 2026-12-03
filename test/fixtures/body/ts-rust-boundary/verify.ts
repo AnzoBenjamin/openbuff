@@ -334,7 +334,7 @@ try {
         input: {
           command: input.command,
           process_type: input.background ? 'BACKGROUND' : 'SYNC',
-          timeout_seconds: 5,
+          timeout_seconds: input.timeoutSeconds ?? 5,
         },
       }
       const results = [result.toolResult]
@@ -343,7 +343,7 @@ try {
         if (!jobId) throw new Error('Background job was not started')
         const poll = yield {
           toolName: 'check_job',
-          input: { jobId, timeout_seconds: 2 },
+          input: { jobId, timeout_seconds: input.pollSeconds ?? 2 },
         }
         results.push(poll.toolResult)
       }
@@ -384,6 +384,14 @@ try {
       command: 'printf background-body-A; sleep 0.1; exit 7',
       profile: scoped,
       background: true,
+    },
+    {
+      name: 'deadline-terminates-descendant',
+      command: "trap '' TERM; (trap '' TERM; exec sleep 30) & printf 'descendant-started\\n'; wait",
+      profile: scoped,
+      background: true,
+      timeoutSeconds: 3,
+      pollSeconds: 6,
     },
     {
       name: 'direct-target-signal',
@@ -471,6 +479,18 @@ try {
         poll.executionUsage.scope,
         'actual-target-wait4; maxrss is target peak',
       )
+    } else if (scenario.name === 'deadline-terminates-descendant') {
+      const poll = results[1][0].value
+      assert.equal(poll.processCleanup.status, 'complete')
+      assert.equal(poll.processCleanup.trigger, 'deadline')
+      assert.ok(poll.events.some((event: { payload: { data?: string } }) =>
+        event.payload.data?.includes('descendant-started'),
+      ))
+      assert.equal(poll.processCleanup.selectedTier, 'linux-pid-namespace')
+      assert.equal(poll.processCleanup.satisfiesSelectedTier, true)
+      assert.equal(poll.processCleanup.selectedLimitSatisfied, true)
+      assert.equal(poll.processCleanup.finalObservation.scopePresence, 'absent')
+      assert.ok(observations.at(-1)!.elapsedMs < 10_000)
     } else {
       assert.equal(terminal.executionSignal, 11)
       assert.ok(terminal.errorMessage && terminal.executionUsage)

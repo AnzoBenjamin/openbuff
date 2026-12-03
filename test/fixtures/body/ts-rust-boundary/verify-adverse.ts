@@ -7,37 +7,38 @@ import * as sdk from '../../../../sdk/src/index'
 
 // Companion to the reviewed positive fixture: real configured SDK refusals.
 // Mutated artifacts are negative-control inputs, never source-built candidates.
-const [manifestArgument, evidenceArgument] = process.argv.slice(2)
-assert.ok(manifestArgument && evidenceArgument && process.argv.length === 4)
-const manifestPath = path.resolve(manifestArgument)
-const evidenceDir = path.resolve(evidenceArgument)
-fs.mkdirSync(evidenceDir)
 const hash = (file: string) =>
   createHash('sha256').update(fs.readFileSync(file)).digest('hex')
-const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
-const artifact = manifest.artifacts.find(
+const args = process.argv.slice(2)
+const local = args[0] === '--local-current'
+assert.equal(args.length, local ? 4 : 2,
+  'Use <manifest> <evidence-dir> or --local-current <native-binary> <bwrap> <evidence-dir>')
+const evidenceDir = path.resolve(args.at(-1)!)
+const manifest = local ? undefined : JSON.parse(fs.readFileSync(path.resolve(args[0]!), 'utf8'))
+const artifact = manifest?.artifacts.find(
   (row: any) => row.id === 'native-checkout',
 )
-assert.ok(artifact?.sha256 && artifact.buildReceipt)
-assert.equal(hash(artifact.path), artifact.sha256)
-assert.equal(hash(artifact.buildReceipt.path), artifact.buildReceipt.sha256)
-const bindings = Object.fromEntries(
-  Object.values(manifest.inputs)
-    .flat()
-    .map((row: any) => [row.path, row.sha256]),
-)
+if (manifest) assert.ok(artifact?.path && artifact.buildReceipt)
+const sourceBinary = fs.realpathSync(local ? args[1]! : artifact.path)
+const artifactSha256 = hash(sourceBinary)
+const bindings: Record<string, string> = local
+  ? { [sourceBinary]: artifactSha256 }
+  : Object.fromEntries(Object.values(manifest.inputs).flat().map((row: any) => [row.path, row.sha256]))
+if (manifest) {
+  assert.equal(artifactSha256, artifact.sha256)
+  assert.equal(hash(artifact.buildReceipt.path), artifact.buildReceipt.sha256)
+}
 for (const [file, expected] of Object.entries(bindings))
   assert.equal(hash(file), expected)
-const bwrap = fs.realpathSync('/usr/bin/bwrap')
-assert.equal(
-  hash(bwrap),
-  manifest.tools.bwrap.expectedSha256ByHost['linux-x64'],
-)
-const before = { ...bindings, [import.meta.path]: hash(import.meta.path) }
-const sourceBinary = path.resolve(artifact.path)
+const bwrap = fs.realpathSync(local ? args[2]! : '/usr/bin/bwrap')
+const bwrapSha256 = hash(bwrap)
+if (manifest) assert.equal(bwrapSha256, manifest.tools.bwrap.expectedSha256ByHost['linux-x64'])
+const before = { ...bindings, [bwrap]: bwrapSha256, [import.meta.path]: hash(import.meta.path) }
+fs.mkdirSync(evidenceDir)
 const installed = path.join(evidenceDir, 'openbuff-native')
 fs.copyFileSync(sourceBinary, installed, fs.constants.COPYFILE_EXCL)
 fs.chmodSync(installed, 0o700)
+assert.equal(hash(installed), artifactSha256)
 const originalFetch = globalThis.fetch
 let providerCalls = 0
 globalThis.fetch = Object.assign(
@@ -84,12 +85,12 @@ try {
   const native = {
     artifact: {
       path: installed,
-      sha256: artifact.sha256,
+      sha256: artifactSha256,
       platform: 'linux-x64-gnu',
       crateVersion: '0.1.0',
       workspaceProtocol: '1',
     },
-    bwrap: { path: bwrap, sha256: hash(bwrap) },
+    bwrap: { path: bwrap, sha256: bwrapSha256 },
     runtimePaths: ['/usr', '/bin', '/lib', '/lib64'],
     network: 'deny',
     landlock: 'optional',
@@ -119,7 +120,7 @@ try {
     JSON.stringify(
       {
         offsets,
-        originalSha256: artifact.sha256,
+        originalSha256: artifactSha256,
         mutatedSha256: hash(incompatible),
         status: incompatibleProbe.status,
         stdout: incompatibleProbe.stdout,
@@ -390,7 +391,7 @@ try {
           'authored fixture A adverse real configured source SDK controls',
         sourceBefore: before,
         sourceAfter: after,
-        artifactSha256: artifact.sha256,
+        artifactSha256,
         installedSha256: hash(installed),
         providerCalls,
         observations,

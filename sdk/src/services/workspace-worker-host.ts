@@ -17,6 +17,7 @@ import type { Logger } from '@codebuff/common/types/contracts/logger'
 import type { RunState } from '../run-state'
 import type { WorkspaceWorkerAuthority, WorkspaceWorkerGrant, WorkspaceWorkerRequest, WorkspaceWorkerReservation, WorkspaceWorkerLaunchResult } from './workspace-worker-authority'
 import type { WorkspaceWorkerView } from './workspace-worker-observation'
+import type { RepositoryChildHandle } from './repository-child-custody'
 import type { WorkspaceWorkerEditReview, WorkspaceWorkerLeadSource } from './workspace-worker-run-policy'
 const text = z.string().min(1).max(4096).refine((value) => !!value.trim())
 const hash = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex')
@@ -67,7 +68,11 @@ export function createWorkspaceWorkerHost(options: WorkspaceWorkerHostOptions) {
   return createHost(options, run)
 }
 
-type WorktreeBinding = Readonly<{ grantId: string; ownsWorktree(): boolean }>
+type WorktreeBinding = Readonly<{
+  grantId: string
+  ownsWorktree(): boolean
+  admit?(job: WorkspaceWorkerReservation, cancel: () => void): Promise<RepositoryChildHandle>
+}>
 
 /** Internal: the operator allocation service supplies custody, not a worker request. */
 export function createWorktreeBoundWorkerHost(options: WorkspaceWorkerHostOptions, binding: WorktreeBinding, executeRun: typeof run = run) {
@@ -143,12 +148,20 @@ function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run,
     const execute = async () => {
       let dispatched = false
       let confirmed = false
+      let daemonChild: RepositoryChildHandle | undefined
       let termination: z.infer<typeof workerTerminationSchema> | undefined
       let taskAcceptance: 'accepted' | 'rejected' | 'unknown' | undefined
       try {
         if (!owns()) {
           confirmed = authority.releaseUndispatchedLaunch(claim)
           return
+        }
+        if (binding?.admit) {
+          daemonChild = await binding.admit(reservation, () => controller.abort())
+          if (!owns()) {
+            confirmed = authority.releaseUndispatchedLaunch(claim)
+            return
+          }
         }
         dispatched = true
         progress.start()
@@ -215,8 +228,14 @@ function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run,
           !result.executionCleanup?.some(({ status, satisfiesSelectedTier }) => status !== 'complete' || !satisfiesSelectedTier)
         if (joined && termination) confirmed = authority.recordCleanup({ ...claim, cleanup: 'confirmed', terminal: workerRunReceipt(termination) })
       } catch {
-        // An exception after dispatch is not independently verified cleanup.
+        if (!dispatched) {
+          try { confirmed = authority.releaseUndispatchedLaunch(claim) } catch { /* Retain the original reservation. */ }
+        }
       } finally {
+        if (daemonChild) {
+          await daemonChild.settle({ status: termination ?? (dispatched ? 'unknown' : 'undispatched'),
+            taskAcceptance, lane: binding?.grantId }, confirmed).catch(() => {})
+        }
         if (!confirmed) {
           try { authority.recordCleanup({ ...claim, cleanup: 'unconfirmed' }) } catch { /* The occupied slot stays fenced. */ }
         }

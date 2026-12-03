@@ -1816,6 +1816,8 @@ export type TestImpactOptions = {
   reverseDeps?: (file: string) => string[]
   /** The already-retrieved relationship packet exceeded this tool's budget. */
   referencesTruncated?: boolean
+  /** At least one requested host index lookup did not establish current coverage. */
+  referencesUnavailable?: boolean
 }
 
 const testImpactConfidenceRank: Record<TestImpactConfidence, number> = {
@@ -2935,6 +2937,7 @@ export async function discoverAffectedTestRoutes(cwd: string, files: string[], o
   const routing = await prepareHarnessRouting(cwd, files, signal)
   const graphAvailable = options.reverseDeps !== undefined
   if (options.referencesTruncated) routing.gaps.add('candidate-limit')
+  if (options.referencesUnavailable) routing.gaps.add('relationship-unavailable')
   const knownPaths = new Set<string>()
   const speculativePaths = new Set<string>()
   const proposed = routing.scopes.map(({ file, route }) => {

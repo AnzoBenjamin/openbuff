@@ -1,18 +1,16 @@
-//! M22-CORE repository authority: one admitted backend/epoch per repository,
-//! common identity tickets, owner leases with fencing generations, a durable
-//! journal and a fenced commit primitive.
-//!
-//! Scope of this baseline (and what it deliberately does not do):
-//! - Only **fresh** namespaces activate. A legacy manifest that reports
-//!   unresolved transactions or child state is refused (M22-TXN / M22-CHILD own
-//!   those imports).
-//! - The fence covers operations admitted through this daemon. A same-user
-//!   process that writes the file directly is outside the fence; the commit
-//!   primitive observes it as a basis conflict and keeps the evidence.
-//! - Once the native backend is active there is no fallback to the TS backend
-//!   and no in-place rollback of the old state.
+//! Repository authority for the selected TS or native epoch. The daemon owns
+//! the physical repository gate, durable ownership and publication records,
+//! transaction recovery, and staged cutover state. Fences cover participating
+//! writers; independent filesystem changes are checked against captured bases.
 
 pub mod server;
+mod children;
+mod index_storage;
+mod landing;
+mod lanes;
+mod migration;
+mod run_journal;
+mod transactions;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -127,9 +125,11 @@ pub struct Record {
 pub struct Authority {
     conn: Connection,
     root: PathBuf,
+    state_dir: PathBuf,
     clock: Clock,
     // Held for the daemon's life: the OS releases it when the process dies.
     _gate: File,
+    _root_gate: File,
 }
 
 const SCHEMA: &str = "
@@ -205,10 +205,89 @@ fn root_identity(root: &Path) -> R<String> {
     Ok(format!("{}:{}", meta.dev(), meta.ino()))
 }
 
+const STORE_BINDING: &str = ".openbuff/repository-authority-store.json";
+
+fn store_identity(state_dir: &Path) -> R<Value> {
+    let database = state_dir.join("authority.db");
+    let info = fs::symlink_metadata(&database)?;
+    if !info.is_file() || info.nlink() != 1 {
+        return Err(Refusal::new("store-binding-mismatch", "repository authority database is not a private regular file"));
+    }
+    Ok(json!({
+        "schemaVersion": 1,
+        "stateDir": fs::canonicalize(state_dir)?,
+        "databaseIdentity": format!("{}:{}", info.dev(), info.ino()),
+    }))
+}
+
+fn read_store_binding(root: &Path) -> R<Option<Value>> {
+    let binding = root.join(STORE_BINDING);
+    let metadata_dir = binding.parent().unwrap();
+    match fs::symlink_metadata(metadata_dir) {
+        Ok(info) if info.is_dir() && info.uid() == fs::metadata(root)?.uid() => {}
+        Ok(_) => return Err(Refusal::new("store-binding-mismatch", "repository authority metadata directory was replaced")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let info = match fs::symlink_metadata(&binding) {
+        Ok(info) => info,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !info.is_file() || info.nlink() != 1 || info.mode() & 0o077 != 0
+        || info.uid() != fs::metadata(root)?.uid() || info.len() > 8192
+    {
+        return Err(Refusal::new("store-binding-mismatch", "repository authority store binding is not private"));
+    }
+    Ok(Some(serde_json::from_slice(&fs::read(binding)?)
+        .map_err(|error| Refusal::new("store-binding-mismatch", error.to_string()))?))
+}
+
+fn publish_store_binding(root: &Path, value: &Value) -> R<()> {
+    let binding = root.join(STORE_BINDING);
+    let parent = binding.parent().unwrap();
+    if !parent.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(parent)?;
+        File::open(root)?.sync_all()?;
+    }
+    // The physical root lock serializes publishers. An incomplete marker
+    // after a crash conservatively requires operator reconciliation.
+    let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&binding)?;
+    file.write_all(value.to_string().as_bytes())?;
+    file.sync_all()?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 impl Authority {
     pub fn open(root: &Path, state_dir: &Path, clock: Clock) -> R<Authority> {
         let root = fs::canonicalize(root)
             .map_err(|e| Refusal::new("root-unavailable", format!("{}: {e}", root.display())))?;
+        let root_gate = File::open(&root)?;
+        let held_root = root_gate.metadata()?;
+        let named_root = fs::symlink_metadata(&root)?;
+        if !named_root.is_dir()
+            || (held_root.dev(), held_root.ino()) != (named_root.dev(), named_root.ino())
+        {
+            return Err(Refusal::new("root-mismatch", "repository root changed during admission"));
+        }
+        match root_gate.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Refusal::new(
+                    "authority-already-held",
+                    "another process holds this physical repository's authority gate",
+                ))
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let binding = read_store_binding(&root)?;
+        if let Some(expected) = &binding {
+            if store_identity(state_dir).ok().as_ref() != Some(expected) {
+                return Err(Refusal::new("store-binding-mismatch", "this repository is already bound to a different authority store"));
+            }
+        }
         fs::create_dir_all(state_dir)?;
         fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))?;
         let gate = OpenOptions::new()
@@ -233,9 +312,21 @@ impl Authority {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
-        let mut authority = Authority { conn, root, clock, _gate: gate };
+        conn.execute_batch(transactions::SCHEMA)?;
+        conn.execute_batch(migration::SCHEMA)?;
+        conn.execute_batch(children::SCHEMA)?;
+        conn.execute_batch(lanes::SCHEMA)?;
+        conn.execute_batch(index_storage::SCHEMA)?;
+        conn.execute_batch(run_journal::SCHEMA)?;
+        let mut authority = Authority { conn, root, state_dir: fs::canonicalize(state_dir)?, clock, _gate: gate, _root_gate: root_gate };
         authority.ensure_record()?;
+        if binding.is_none() {
+            publish_store_binding(&authority.root, &store_identity(state_dir)?)?;
+        }
         authority.recover()?;
+        authority.recover_landings()?;
+        authority.recover_file_transactions()?;
+        authority.recover_legacy_transactions()?;
         Ok(authority)
     }
 
@@ -309,6 +400,7 @@ impl Authority {
         let record = self.record()?;
         Ok(json!({
             "repositoryId": record.repository_id,
+            "root": self.root,
             "backend": record.backend,
             "epoch": record.epoch,
             "phase": record.phase,
@@ -358,13 +450,15 @@ impl Authority {
         };
         let mut resolved = Vec::new();
         for (seq, epoch, ticket, scope, basis, after) in pending {
-            let observed = self.observe(&scope).ok().flatten();
-            let (kind, detail) = if observed.is_some() && observed == after {
-                ("recovered-committed", "file already holds the intended bytes")
-            } else if observed == basis {
-                ("recovered-abandoned", "file still holds the captured basis")
-            } else {
-                ("uncertain", "file matches neither the basis nor the intended bytes; originals and foreign bytes are untouched")
+            let (observed, kind, detail) = match self.observe(&scope) {
+                Ok(observed) if observed.is_some() && observed == after =>
+                    (observed, "recovered-committed", "file already holds the intended bytes".into()),
+                Ok(observed) if observed == basis =>
+                    (observed, "recovered-abandoned", "file still holds the captured basis".into()),
+                Ok(observed) =>
+                    (observed, "uncertain", "file matches neither the basis nor the intended bytes; originals and foreign bytes are untouched".into()),
+                Err(error) =>
+                    (None, "uncertain", format!("could not observe the original scope: {}", error.message)),
             };
             self.journal(
                 epoch,
@@ -374,7 +468,7 @@ impl Authority {
                 basis.as_deref(),
                 after.as_deref(),
                 observed.as_deref(),
-                Some(detail),
+                Some(&detail),
                 Some(seq),
             )?;
             resolved.push(json!({"intentSeq": seq, "outcome": kind, "scope": scope}));
@@ -382,31 +476,43 @@ impl Authority {
         Ok(resolved)
     }
 
-    /// Resolve `scope` under the root. Rejects absolute paths, `..`, NUL and
-    /// anything whose existing ancestor resolves outside the root.
+    /// Validate the physical repository and require one spelling per fenced path.
     fn resolve(&self, scope: &str) -> R<PathBuf> {
-        if scope.contains('\0') {
-            return Err(Refusal::new("bad-scope", "scope contains NUL"));
+        let held = self._root_gate.metadata()?;
+        let named = fs::symlink_metadata(&self.root)?;
+        if !named.is_dir() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+            return Err(Refusal::new("root-mismatch", "the physical repository root changed"));
         }
         let relative = Path::new(scope);
-        if relative.is_absolute()
-            || relative.components().any(|c| !matches!(c, Component::Normal(_)))
-            || relative.components().next().is_none()
+        if scope == STORE_BINDING || relative.starts_with(".git") {
+            return Err(Refusal::new("bad-scope", "scope points to repository authority metadata"));
+        }
+        if scope.contains(['\0', '\\'])
+            || scope.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with(".openbuff-txn-"))
         {
             return Err(Refusal::new("bad-scope", format!("`{scope}` must be a normalised relative path")));
         }
-        let target = self.root.join(relative);
-        let mut ancestor = target.parent().map(Path::to_path_buf).unwrap_or_else(|| self.root.clone());
-        while !ancestor.exists() {
-            if !ancestor.pop() {
-                break;
+        let mut candidate = self.root.clone();
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                return Err(Refusal::new("bad-scope", "scope is not project-relative"));
+            };
+            candidate.push(name);
+            match fs::symlink_metadata(&candidate) {
+                Ok(info) if info.file_type().is_symlink() => {
+                    return Err(Refusal::new("scope-escapes-root", format!("`{scope}` traverses a symbolic link")));
+                }
+                Ok(info) if (components.peek().is_some() && !info.is_dir())
+                    || (components.peek().is_none() && !info.is_file()) => {
+                    return Err(Refusal::new("bad-scope", format!("`{scope}` does not name a regular file path")));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
-        let real = fs::canonicalize(&ancestor)?;
-        if !real.starts_with(&self.root) {
-            return Err(Refusal::new("scope-escapes-root", format!("`{scope}` resolves outside the repository root")));
-        }
-        Ok(target)
+        Ok(candidate)
     }
 
     fn observe(&self, scope: &str) -> R<Option<String>> {
@@ -451,14 +557,36 @@ impl Authority {
             "status" => self.status(),
             "register" => self.register(request),
             "enroll" => self.enroll(request),
+            "renew-enrollment" => self.renew_enrollment(request),
             "unenroll" => self.unenroll(request),
             "quiesce" => self.quiesce(),
+            "stage-legacy-transactions" => self.stage_legacy_transactions(request),
+            "legacy-status" => self.legacy_status(),
+            "child-register" => self.child_register(request),
+            "child-renew" => self.child_renew(request),
+            "child-monitor" => self.child_monitor(request),
+            "child-adopt" => self.child_adopt(request),
+            "child-cancel" => self.child_cancel(request),
+            "child-settle" => self.child_settle(request),
+            "child-inventory" => self.child_inventory(),
+            "stage-legacy-children" => self.stage_legacy_children(request),
             "abandon-quiesce" => self.abandon_quiesce(),
             "activate" => self.activate(request),
             "lease-acquire" => self.lease_acquire(request),
             "lease-renew" => self.lease_renew(request),
             "lease-release" => self.lease_release(request),
             "commit" => self.commit(request),
+            "commit-transaction" => self.commit_transaction(request),
+            "recover-transactions" => self.retry_file_transaction_recovery(request),
+            "land" => self.land(request),
+            "snapshot-publish" => self.publish_turn_snapshot(request),
+            "record-lane-validation" => self.record_lane_validation(request),
+            "index-get" => self.index_get(request),
+            "index-query" => self.index_query(request),
+            "index-batch" => self.index_batch(request),
+            "index-stats" => self.index_stats(request),
+            "publish-run-event" => self.publish_run_event(request),
+            "read-run-events" => self.read_run_events(request),
             "journal" => self.journal_since(request),
             other => Err(Refusal::new("unknown-op", format!("unknown operation `{other}`"))),
         }
@@ -505,7 +633,11 @@ impl Authority {
                 "identity-remint",
                 "this attempt id is already registered under a different identity tuple",
             )),
-            Some(found) => Ok(json!({"ticket": found, "epoch": record.epoch, "adopted": true})),
+            Some(found) => {
+                self.conn.execute("UPDATE tickets SET registered_epoch=?1 WHERE ticket=?2 AND registered_epoch!=?1",
+                    params![record.epoch, found])?;
+                Ok(json!({"ticket": found, "epoch": record.epoch, "adopted": true}))
+            }
             None => {
                 self.conn.execute(
                     "INSERT INTO tickets(ticket, session_id, run_id, turn_id, task_id, action_id, attempt_id, registered_epoch)
@@ -520,9 +652,14 @@ impl Authority {
     fn require_ticket(&self, ticket: &str) -> R<()> {
         let found: Option<i64> = self
             .conn
-            .query_row("SELECT 1 FROM tickets WHERE ticket = ?1", [ticket], |r| r.get(0))
+            .query_row("SELECT registered_epoch FROM tickets WHERE ticket = ?1", [ticket], |r| r.get(0))
             .optional()?;
-        found.map(|_| ()).ok_or_else(|| Refusal::new("unknown-ticket", "ticket is not registered"))
+        match found {
+            None => Err(Refusal::new("unknown-ticket", "ticket is not registered")),
+            Some(epoch) if epoch != self.record()?.epoch =>
+                Err(Refusal::new("stale-ticket", "the original identity must be adopted in the selected epoch")),
+            Some(_) => Ok(()),
+        }
     }
 
     fn require_native(&self, request: &Value) -> R<Record> {
@@ -581,11 +718,14 @@ impl Authority {
         let holder = text_field(request, "holder")?;
         let label = text_field(request, "label")?;
         let ttl = int_field(request, "ttlMs")?.clamp(1, 24 * 60 * 60 * 1000);
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT INTO enrollments(holder, label, enrolled_ms, ttl_ms) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(holder) DO UPDATE SET label = ?2, enrolled_ms = ?3, ttl_ms = ?4",
+             ON CONFLICT(holder) DO NOTHING",
             params![holder, label, self.now(), ttl],
         )?;
+        if inserted != 1 {
+            return Err(Refusal::new("enrollment-exists", "renew the live holder or reconcile its previous enrollment"));
+        }
         Ok(json!({"holder": holder, "epoch": record.epoch}))
     }
 
@@ -593,6 +733,29 @@ impl Authority {
         let holder = text_field(request, "holder")?;
         let removed = self.conn.execute("DELETE FROM enrollments WHERE holder = ?1", [holder])?;
         Ok(json!({"released": removed > 0}))
+    }
+
+    fn renew_enrollment(&mut self, request: &Value) -> R<Value> {
+        let record = self.record()?;
+        let epoch = int_field(request, "epoch")?;
+        if record.epoch != epoch {
+            return Err(Refusal::new("stale-epoch", "the enrollment belongs to a different repository epoch"));
+        }
+        if record.backend != "ts" {
+            return Err(Refusal::new("not-ts-active", "the native backend is active"));
+        }
+        let holder = text_field(request, "holder")?;
+        let ttl = int_field(request, "ttlMs")?.clamp(1, 24 * 60 * 60 * 1000);
+        let now = self.now();
+        let renewed = self.conn.execute(
+            "UPDATE enrollments SET enrolled_ms = ?1, ttl_ms = ?2
+             WHERE holder = ?3 AND enrolled_ms + ttl_ms > ?1",
+            params![now, ttl, holder],
+        )?;
+        if renewed != 1 {
+            return Err(Refusal::new("enrollment-not-live", "unknown or expired holder needs explicit reconciliation"));
+        }
+        Ok(json!({"holder": holder, "epoch": epoch, "expiresMs": now + ttl}))
     }
 
     fn quiesce(&mut self) -> R<Value> {
@@ -605,14 +768,20 @@ impl Authority {
             PHASE_TS_QUIESCING => {}
             _ => return Err(Refusal::new("not-ts-active", "only the TS backend can be quiesced")),
         }
-        Ok(json!({"phase": PHASE_TS_QUIESCING, "enrollments": self.enrollment_list()?}))
+        Ok(json!({"phase": PHASE_TS_QUIESCING, "migrationId": self.migration_id()?, "enrollments": self.enrollment_list()?}))
     }
 
     fn abandon_quiesce(&mut self) -> R<Value> {
         let record = self.record()?;
         match record.phase.as_str() {
             PHASE_TS_QUIESCING => {
-                self.conn.execute("UPDATE authority SET phase = ?1 WHERE id = 1", [PHASE_TS_ACTIVE])?;
+                let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute("UPDATE authority SET phase = ?1 WHERE id = 1", [PHASE_TS_ACTIVE])?;
+                tx.execute("DELETE FROM legacy_transaction_paths", [])?;
+                tx.execute("DELETE FROM staged_legacy_children", [])?;
+                tx.execute("DELETE FROM legacy_transactions", [])?;
+                tx.execute("DELETE FROM authority_migration", [])?;
+                tx.commit()?;
                 self.journal(record.epoch, None, "abandon-quiesce", None, None, None, None, None, None)?;
                 Ok(json!({"phase": PHASE_TS_ACTIVE, "epoch": record.epoch}))
             }
@@ -647,7 +816,9 @@ impl Authority {
                 "`legacy.unresolvedTransactions` and `legacy.childState` must be integers",
             ));
         };
-        if unresolved != 0 || children != 0 {
+        let digest = legacy.get("manifestDigest").and_then(Value::as_str);
+        self.require_known_children_for_cutover(children)?;
+        if !self.legacy_manifest_matches(unresolved, digest)? {
             return Err(Refusal::new(
                 "populated-namespace",
                 "legacy transaction or child state exists; its import is gated by M22-TXN and M22-CHILD, not this baseline",
@@ -667,6 +838,7 @@ impl Authority {
             )
             .with(json!({"holders": holders})));
         }
+        let now = self.now();
         let next = record.epoch + 1;
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
@@ -677,7 +849,9 @@ impl Authority {
             "INSERT INTO journal(epoch, kind, detail, at_ms) VALUES (?1, 'activate', ?2, ?3)",
             params![next, format!("epoch {} -> {}", record.epoch, next), (self.clock)()],
         )?;
+        Self::adopt_legacy_children(&tx, record.epoch, now)?;
         tx.commit()?;
+        self.recover_legacy_transactions()?;
         Ok(json!({"epoch": next, "phase": PHASE_NATIVE_ACTIVE, "backend": "native"}))
     }
 
@@ -800,6 +974,7 @@ impl Authority {
             Some(_) => return Err(Refusal::new("bad-request", "`basis` must be a sha256 label or null")),
         };
         self.resolve(&scope)?;
+        self.require_available_transaction_path(&scope)?;
         self.check_lease(&ticket, &scope, generation)?;
         let after = sha256_label(&content);
         let seq = self.journal(
@@ -834,7 +1009,10 @@ impl Authority {
             return Err(Refusal::new("basis-conflict", "the file changed since the basis was captured")
                 .with(json!({"basis": basis, "observed": observed, "intentSeq": seq})));
         }
-        if let Err(error) = self.write_atomic(&scope, &content, seq) {
+        if let Err(error) = self.write_atomic(&scope, &content, seq, basis.is_none()) {
+            if error.code == "write-unconfirmed" {
+                return Err(error);
+            }
             self.journal(
                 record.epoch,
                 Some(&ticket),
@@ -862,7 +1040,7 @@ impl Authority {
         Ok(json!({"seq": outcome, "intentSeq": seq, "scope": scope, "afterHash": after, "epoch": record.epoch}))
     }
 
-    fn write_atomic(&self, scope: &str, content: &[u8], seq: i64) -> R<()> {
+    fn write_atomic(&self, scope: &str, content: &[u8], seq: i64, create_only: bool) -> R<()> {
         let target = self.resolve(scope)?;
         let parent = target.parent().unwrap_or(&self.root).to_path_buf();
         fs::create_dir_all(&parent)?;
@@ -878,11 +1056,25 @@ impl Authority {
             file.write_all(content)?;
             file.sync_all()?;
         }
-        if let Err(error) = fs::rename(&temporary, &target) {
+        let publication = if create_only {
+            let result = fs::hard_link(&temporary, &target);
             let _ = fs::remove_file(&temporary);
+            result
+        } else {
+            fs::rename(&temporary, &target)
+        };
+        if let Err(error) = publication {
+            let _ = fs::remove_file(&temporary);
+            if create_only && error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(Refusal::new("basis-conflict", "the path was created during the write")
+                    .with(json!({"basis": null, "observed": self.observe(scope)?, "intentSeq": seq})));
+            }
             return Err(error.into());
         }
-        File::open(&parent)?.sync_all()?;
+        File::open(&parent).and_then(|directory| directory.sync_all()).map_err(|error| {
+            Refusal::new("write-unconfirmed", format!("published bytes but could not confirm directory durability: {error}"))
+                .with(json!({"intentSeq": seq}))
+        })?;
         Ok(())
     }
 

@@ -16,6 +16,13 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
+import {
+  hasRepositoryAuthorityBinding,
+  RepositoryAuthorityClient,
+  RepositoryAuthorityUnavailable,
+  withTsRepositoryWriter,
+} from '@codebuff/common/util/repository-authority-client'
+
 import { getProjectRoot } from '../project-files'
 import { getSystemProcessEnv } from './env'
 import { logger } from './logger'
@@ -428,6 +435,59 @@ export async function createTurnSnapshot(
   if (!root) {
     return { status: 'unavailable' }
   }
+  try {
+    const { socketPath } = await locateSnapshotAuthority(root)
+    if (!socketPath) return await withTsRepositoryWriter({
+      root, operation: () => captureTurnSnapshot(root, opts, deps),
+    })
+    const canonicalRoot = realpathSync(root)
+    const { client, record } = await RepositoryAuthorityClient.connect({ socketPath })
+    try {
+      if (record.root !== canonicalRoot) throw new RepositoryAuthorityUnavailable('snapshot and daemon roots differ')
+      if (record.backend === 'ts') {
+        return await withTsRepositoryWriter({
+          root: canonicalRoot, socketPath, operation: () => captureTurnSnapshot(root, opts, deps),
+        })
+      }
+      const operation = randomUUID()
+      const { ticket } = await client.register({
+        sessionId: operation, runId: operation, turnId: operation, taskId: record.repositoryId,
+        actionId: 'publish-turn-snapshot', attemptId: operation,
+      })
+      const scope = '.openbuff/turns'
+      const { generation } = await client.leaseAcquire(record.epoch, ticket, scope, 30_000)
+      try {
+        return await captureTurnSnapshot(root, opts, deps, async input => {
+          await client.publishSnapshot({ ...input, epoch: record.epoch, ticket, generation })
+        })
+      } finally {
+        await client.leaseRelease(record.epoch, ticket, scope, generation).catch(() => {})
+      }
+    } finally { client.close() }
+  } catch (error) {
+    return { status: 'error', message: toErrorMessage(error), dispatchBlocked: true }
+  }
+}
+
+async function locateSnapshotAuthority(root: string) {
+  if (!await hasRepositoryAuthorityBinding(root)) return { socketPath: undefined }
+  const socketPath = getSystemProcessEnv().OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
+  if (!socketPath || !path.isAbsolute(socketPath))
+    throw new RepositoryAuthorityUnavailable('a bound snapshot repository requires its trusted daemon socket')
+  return { socketPath }
+}
+
+async function withLegacySnapshotWriter<T>(root: string, operation: () => Promise<T>): Promise<T> {
+  const { socketPath } = await locateSnapshotAuthority(root)
+  return withTsRepositoryWriter({ root: socketPath ? realpathSync(root) : root, socketPath, operation })
+}
+
+async function captureTurnSnapshot(
+  root: string,
+  opts: TurnSnapshotOpts | undefined,
+  deps: TurnSnapshotDeps | undefined,
+  publish?: (input: { commit: string; tree: string; head: string; parent: string | null }) => Promise<void>,
+): Promise<TurnSnapshotOutcome> {
   // A running bisection is rewriting the tracked working tree and walking the
   // snapshot chain. A concurrent snapshot would chain onto a temporarily
   // rolled-back probed tree (or the in-flight final restore) instead of the
@@ -472,7 +532,9 @@ export async function createTurnSnapshot(
     // Seed the temp index from HEAD's tree, then apply working-tree changes
     // for tracked paths only (`add -u`, never `-A`) so untracked files are
     // not captured by the snapshot.
-    await runGitCommand(deps, ['read-tree', 'HEAD'], root, indexEnv)
+    const head = publish ? await revParse(deps, 'HEAD', root, env) : undefined
+    if (publish && !head) return { status: 'unavailable' }
+    await runGitCommand(deps, ['read-tree', head ?? 'HEAD'], root, indexEnv)
     await runGitCommand(deps, ['add', '-u'], root, indexEnv)
     const tree = (
       await runGitCommand(deps, ['write-tree'], root, indexEnv)
@@ -508,17 +570,18 @@ export async function createTurnSnapshot(
     const sha = (await runGitCommand(deps, commitArgs, root, env)).stdout.trim()
     // Empty expected value means the ref must not exist. Git performs the
     // comparison and publication under its ref lock, including first publish.
-    await runGitCommand(
-      deps,
-      ['update-ref', TURN_SNAPSHOT_REF, sha, parent ?? ''],
-      root,
-      env,
-    )
-
-    // SEC retention bound: cap how many uncommitted-tree snapshots stay
-    // reachable from the private ref (see the SECURITY WARNING above).
-    // Best-effort: a failed prune must never fail the just-created snapshot.
-    await pruneTurnSnapshots({ projectRoot: root }, deps)
+    if (publish && head) {
+      await publish({ commit: sha, tree, head, parent: parent ?? null })
+    } else {
+      await runGitCommand(
+        deps,
+        ['update-ref', TURN_SNAPSHOT_REF, sha, parent ?? ''],
+        root,
+        env,
+      )
+      // The enclosing writer enrollment covers retention for the local path.
+      await pruneTurnSnapshotsWithinAdmission(root, opts, deps)
+    }
 
     return { status: 'created', sha, label }
   } catch (error) {
@@ -614,6 +677,16 @@ export async function pruneTurnSnapshots(
   if (!root) {
     return
   }
+  try {
+    await withLegacySnapshotWriter(root, () => pruneTurnSnapshotsWithinAdmission(root, opts, deps))
+  } catch { /* Retention is best effort. */ }
+}
+
+async function pruneTurnSnapshotsWithinAdmission(
+  root: string,
+  opts: { projectRoot?: string; maxRetained?: number } | undefined,
+  deps: TurnSnapshotDeps | undefined,
+): Promise<void> {
   try {
     const env = { ...getSystemProcessEnv() }
     if (!(await revParse(deps, TURN_SNAPSHOT_REF, root, env))) {
@@ -743,22 +816,24 @@ export async function undoLastTurn(
     return { status: 'unavailable' }
   }
   try {
-    const env = { ...getSystemProcessEnv() }
-    if (!(await isSnapshotCapableRepo(deps, root, env))) {
-      return { status: 'unavailable' }
-    }
-    const tip = await revParse(deps, TURN_SNAPSHOT_REF, root, env)
-    if (!tip) {
-      return { status: 'nothing-to-undo' }
-    }
-    // Undo steps back one snapshot: target is the parent of the newest one.
-    // Newer snapshots are kept (the ref is not moved).
-    const parent = await revParse(deps, `${tip}^`, root, env)
-    if (!parent) {
-      return { status: 'nothing-to-undo' }
-    }
-    await checkoutSnapshotTree(deps, parent, root)
-    return { status: 'undone', toSha: parent }
+    return await withLegacySnapshotWriter(root, async () => {
+      const env = { ...getSystemProcessEnv() }
+      if (!(await isSnapshotCapableRepo(deps, root, env))) {
+        return { status: 'unavailable' }
+      }
+      const tip = await revParse(deps, TURN_SNAPSHOT_REF, root, env)
+      if (!tip) {
+        return { status: 'nothing-to-undo' }
+      }
+      // Undo steps back one snapshot: target is the parent of the newest one.
+      // Newer snapshots are kept (the ref is not moved).
+      const parent = await revParse(deps, `${tip}^`, root, env)
+      if (!parent) {
+        return { status: 'nothing-to-undo' }
+      }
+      await checkoutSnapshotTree(deps, parent, root)
+      return { status: 'undone', toSha: parent }
+    })
   } catch (error) {
     return { status: 'error', message: toErrorMessage(error) }
   }
@@ -780,16 +855,18 @@ export async function restoreToTurn(
     return { status: 'not-found' }
   }
   try {
-    const env = { ...getSystemProcessEnv() }
-    if (!(await isSnapshotCapableRepo(deps, root, env))) {
-      return { status: 'unavailable' }
-    }
-    const resolved = await revParse(deps, `${sha}^{commit}`, root, env)
-    if (!resolved) {
-      return { status: 'not-found' }
-    }
-    await checkoutSnapshotTree(deps, resolved, root)
-    return { status: 'restored', sha: resolved }
+    return await withLegacySnapshotWriter(root, async () => {
+      const env = { ...getSystemProcessEnv() }
+      if (!(await isSnapshotCapableRepo(deps, root, env))) {
+        return { status: 'unavailable' }
+      }
+      const resolved = await revParse(deps, `${sha}^{commit}`, root, env)
+      if (!resolved) {
+        return { status: 'not-found' }
+      }
+      await checkoutSnapshotTree(deps, resolved, root)
+      return { status: 'restored', sha: resolved }
+    })
   } catch (error) {
     return { status: 'error', message: toErrorMessage(error) }
   }
@@ -1126,6 +1203,32 @@ export async function runTurnBisection(
         'another openbuff process owns the snapshot/bisection repository gate, or its preserved owner requires recovery - retry after ownership is resolved.',
     }
   }
+  bisectRunning = true
+  try {
+    return await withLegacySnapshotWriter(root, () => runTurnBisectionWithinAdmission(root, { ...opts, projectRoot: root }, deps))
+  } catch (error) {
+    return { status: 'error', message: toErrorMessage(error) }
+  } finally {
+    bisectRunning = false
+    releaseTurnBisectionLock(root)
+  }
+}
+
+async function runTurnBisectionWithinAdmission(
+  root: string,
+  opts?: {
+    projectRoot?: string
+    command?: string
+    keepBestState?: boolean
+    onProgress?: (progress: BisectProgress) => void
+  },
+  deps?: TurnSnapshotDeps & {
+    runTestSuite?: (
+      entry: TurnSnapshotEntry,
+      next: TurnSnapshotEntry | undefined,
+    ) => Promise<boolean>
+  },
+): Promise<BisectOutcome> {
   const command = opts?.command ?? 'bun test'
   const runSuite =
     deps?.runTestSuite ??
@@ -1138,7 +1241,6 @@ export async function runTurnBisection(
       // A throwing progress callback must never break the bisection.
     }
   }
-  bisectRunning = true
   try {
     const newestFirst = await listTurnSnapshots(opts, deps)
     if (newestFirst.length === 0) {
@@ -1248,8 +1350,5 @@ export async function runTurnBisection(
       // The error outcome is still reported even if this restore fails.
     }
     return { status: 'error', message: toErrorMessage(error) }
-  } finally {
-    bisectRunning = false
-    releaseTurnBisectionLock(root)
   }
 }
