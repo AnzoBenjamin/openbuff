@@ -123,6 +123,12 @@ impl Authority {
                 "legacy transaction count exceeds its bound",
             ));
         }
+        if !cfg!(target_os = "linux") && !transactions.is_empty() {
+            return Err(Refusal::new(
+                "unsupported-platform",
+                "legacy transaction recovery requires Linux directory fencing",
+            ));
+        }
         let mut ids = std::collections::BTreeSet::new();
         for transaction in &transactions {
             if transaction.transaction_id.is_empty()

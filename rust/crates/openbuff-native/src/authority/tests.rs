@@ -19,7 +19,7 @@ fn scratch(label: &str) -> PathBuf {
     File::open("/dev/urandom").unwrap().read_exact(&mut bytes).unwrap();
     let dir = std::env::temp_dir().join(format!("ob-auth-{label}-{}", hex_encode(&bytes)));
     fs::create_dir_all(&dir).unwrap();
-    dir
+    fs::canonicalize(dir).unwrap()
 }
 
 fn clock(now: &Arc<AtomicI64>) -> Clock {
@@ -645,6 +645,23 @@ fn index_publication_is_repository_scoped_and_checks_versions_before_any_write()
         "scope":{"repositoryId":"foreign","worktreeId":status["namespace"]}}))),"invalid-index-scope");
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn populated_legacy_transactions_are_refused_without_linux_fencing() {
+    let mut h = Harness::new("legacy-recovery-unsupported");
+    let state = h.call(json!({"op":"quiesce"}));
+    let staged = h.call(json!({
+        "op":"stage-legacy-transactions","epoch":1,
+        "migrationId":state["migrationId"],"sourceDigest":sha256_label(b"legacy log"),
+        "transactions":[{
+            "transactionId":"previous-tx","operationId":"previous-op",
+            "startedAt":"2026-12-01T00:00:00Z","mayAlreadyBeCommitted":false,"entries":[]
+        }]
+    }));
+    assert_eq!(error(&staged), "unsupported-platform");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn migrated_legacy_intents_preserve_foreign_bytes_and_retry_a_replaced_parent() {
     use std::os::unix::fs::symlink;

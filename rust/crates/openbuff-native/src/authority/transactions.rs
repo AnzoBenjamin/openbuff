@@ -148,8 +148,10 @@ pub(super) fn rename_no_replace(from: &Path, to: &Path) -> R<()> {
         .map_err(|_| Refusal::new("bad-scope", "invalid destination name"))?;
     // Both names are relative to already opened parent descriptors under
     // /proc/self/fd. RENAME_NOREPLACE makes concurrent creates observable.
+    // Call the kernel directly so the same operation works with glibc and musl.
     let status = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
