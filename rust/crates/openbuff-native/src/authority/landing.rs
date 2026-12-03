@@ -20,6 +20,9 @@ fn git(root: &Path, index: &Path, args: &[&str], input: &[u8]) -> R<String> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ATTR_NOSYSTEM", "1")
+        // Some system Git builds lack the CLI flag. Disallow all transports
+        // even when Git does not recognize GIT_NO_LAZY_FETCH.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_AUTHOR_NAME", "Openbuff")
@@ -31,7 +34,6 @@ fn git(root: &Path, index: &Path, args: &[&str], input: &[u8]) -> R<String> {
         .args([
             "--no-optional-locks",
             "--no-replace-objects",
-            "--no-lazy-fetch",
             "-c",
             "core.hooksPath=/dev/null",
             "-c",

@@ -555,7 +555,8 @@ fn landing_checks_the_reviewed_tree_and_base_and_preserves_the_checkout() {
         "generation": generation, "baseRef": "refs/heads/main", "baseCommit": base,
         "validations": validations, "tree": base_tree, "changes": [{"path":"file.txt","mode":"100644","contentHex":hex_encode(b"reviewed")}]
     });
-    assert_eq!(error(&h.call(request.clone())), "landing-tree-mismatch");
+    let mismatch = h.call(request.clone());
+    assert_eq!(error(&mismatch), "landing-tree-mismatch", "{mismatch}");
     request["tree"] = json!(tree);
     git(&["update-ref", "refs/heads/moved", &base]);
     request["baseRef"] = json!("refs/heads/missing");
