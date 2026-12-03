@@ -1,14 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync,
-  readSync, realpathSync, type BigIntStats,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync,
+  readSync, realpathSync, rmSync, type BigIntStats,
 } from 'node:fs'
-import { devNull } from 'node:os'
+import { devNull, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { TextDecoder } from 'node:util'
 
 import { z } from 'zod/v4'
+import type { RepositoryLandingChange } from './repository-authority-client'
 
 const MAX_ENTRIES = 4_096
 const MAX_BYTES = 32 * 1024 * 1024
@@ -44,6 +45,14 @@ const identity = (path: string, stat: BigIntStats): Identity => ({ path, dev: St
 const same = (a: Identity, b: Identity) => a.path === b.path && a.dev === b.dev && a.ino === b.ino
 const stable = (a: BigIntStats, b?: BigIntStats) => !!b && a.dev === b.dev && a.ino === b.ino &&
   a.mode === b.mode && a.size === b.size && a.nlink === b.nlink && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+function blobAt(path: string, stat: BigIntStats, maxBytes: number, oidLength: number): { blob: Blob; bytes: Buffer } {
+  const link = stat.isSymbolicLink()
+  const bytes = link ? readlinkSync(path, { encoding: 'buffer' }) : readExact(path, maxBytes, stat)
+  requireExact(bytes.length <= maxBytes && stable(stat, at(path)))
+  const mode = link ? '120000' : stat.mode & 0o100n ? '100755' : '100644'
+  const oid = createHash(oidLength === 40 ? 'sha1' : 'sha256').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
+  return { blob: { mode, oid }, bytes }
+}
 function capture(path: string, kind: 'directory' | 'private' | 'marker'): Identity {
   const stat = at(path)
   requireExact(stat && stat.uid === BigInt(process.geteuid!()) && realpathSync(path) === path)
@@ -92,13 +101,9 @@ function snapshot(root: string, oidLength: number) {
         addDirectory(path, depth + 1)
         requireExact(blobs.size > count) // Empty directories are not represented in Git; retain them.
       } else {
-        const link = stat.isSymbolicLink()
-        const bytes = link ? readlinkSync(absolute, { encoding: 'buffer' }) : readExact(absolute, remaining, stat)
+        const { blob, bytes } = blobAt(absolute, stat, remaining, oidLength)
         remaining -= bytes.length
-        requireExact(remaining >= 0 && stable(stat, at(absolute)))
-        const mode = link ? '120000' : stat.mode & 0o100n ? '100755' : '100644'
-        const oid = createHash(oidLength === 40 ? 'sha1' : 'sha256').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
-        blobs.set(path, { mode, oid })
+        blobs.set(path, blob)
       }
     }
     requireExact(stable(before, at(dir)))
@@ -117,16 +122,17 @@ export function openWorktreeGit(executable: string) {
     if (canonicalPath.safeParse(executable).success && realpathSync(executable) === executable) selected = at(executable)
   } catch { /* No substitution for the executable. */ }
   if (!selected?.isFile() || !(selected.mode & 0o111n)) throw new Error(`Selected local Git is unavailable. ${manualWorktree}`)
-  const git = (cwd: string, ...argv: string[]) => {
+  const runGit = (cwd: string, argv: string[], options?: { env: NodeJS.ProcessEnv; input?: Buffer }) => {
     requireExact(stable(selected, at(executable)))
     return decode(execFileSync(executable, [
       '--no-pager', '--no-optional-locks', '--no-replace-objects', '--no-lazy-fetch',
       '-c', `core.hooksPath=${devNull}`, '-c', 'core.fsmonitor=false', '-c', 'core.sparseCheckout=false',
       '-c', `core.attributesFile=${devNull}`, '-c', 'core.autocrlf=false', '-c', 'core.symlinks=true',
       '-c', 'submodule.recurse=false', '-c', 'worktree.useRelativePaths=false', ...argv,
-    ], { cwd, stdio: ['ignore', 'pipe', 'pipe'], timeout: 5_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
-      env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' } }))
+    ], { cwd, input: options?.input, stdio: [options?.input ? 'pipe' : 'ignore', 'pipe', 'pipe'], timeout: 5_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
+      env: { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', ...options?.env } }))
   }
+  const git = (cwd: string, ...argv: string[]) => runGit(cwd, argv)
   const verifySource = ({ root, gitDir }: Pick<SourceBasis, 'root' | 'gitDir'>) => {
     requireExact(same(root, capture(root.path, 'directory')) &&
       same(gitDir, capture(join(root.path, '.git'), 'directory')))
@@ -185,6 +191,105 @@ export function openWorktreeGit(executable: string) {
       return source
     },
     verifyRef,
+    integrationConflict(source: SourceBasis, changes: readonly ObservedWorktreeChange[]): string | undefined {
+      verifyRef(source)
+      const { cwd, commit } = source.approval
+      requireExact(!inProgress.some(name => at(join(source.gitDir.path, name))))
+      const stage = new Map<string, string[]>()
+      for (const record of nulRecords(git(cwd, 'ls-files', '--stage', '-z'))) {
+        const delimiter = record.indexOf('\t')
+        requireExact(delimiter > 0)
+        const path = record.slice(delimiter + 1)
+        const entries = stage.get(path) ?? []
+        entries.push(record.slice(0, delimiter))
+        stage.set(path, entries)
+      }
+      const stagedPaths = [...stage.keys()]
+      let remaining = MAX_BYTES
+      for (const { path, before } of changes) {
+        const expected = before ? `${before.mode} ${before.oid} 0` : undefined
+        const entries = stage.get(path) ?? []
+        if (expected ? entries.length !== 1 || entries[0] !== expected : entries.length > 0) return path
+        if (!before && stagedPaths.some(staged =>
+          staged.startsWith(`${path}/`) || path.startsWith(`${staged}/`))) return path
+        const absolute = join(cwd, path)
+        // Walk named ancestors before touching the leaf. A symlink or a file
+        // where a directory is needed also conflicts with a new lane path.
+        let ancestor = cwd
+        for (const component of path.split('/').slice(0, -1)) {
+          ancestor = join(ancestor, component)
+          const metadata = at(ancestor)
+          if (metadata && (!metadata.isDirectory() || realpathSync(ancestor) !== ancestor)) return path
+        }
+        const stat = at(absolute)
+        if (!stat) {
+          if (before) return path
+          continue
+        }
+        if (!before || (!stat.isSymbolicLink() && !stat.isFile())) return path
+        const { blob, bytes } = blobAt(absolute, stat, remaining, commit.length)
+        remaining -= bytes.length
+        if (blob.mode !== before.mode || blob.oid !== before.oid) return path
+      }
+      verifyRef(source)
+      return undefined
+    },
+    previewMerge(source: SourceBasis, lanes: ReadonlyArray<{ binding: WorktreeBinding; changes: readonly ObservedWorktreeChange[] }>, landing?: RepositoryLandingChange[]) {
+      verifyRef(source)
+      const { cwd, commit } = source.approval
+      const base = baseTree(source)
+      const sourceObjects = capture(join(source.gitDir.path, 'objects'), 'directory').path
+      // Git interprets the alternate object path as a list. Use a single
+      // owned canonical path and refuse repositories with delegated objects.
+      requireExact(!sourceObjects.includes(':') && !at(join(sourceObjects, 'info', 'alternates')))
+      const scratch = mkdtempSync(join(tmpdir(), 'openbuff-merge-preview-'))
+      try {
+        const env = {
+          GIT_INDEX_FILE: join(scratch, 'index'),
+          GIT_OBJECT_DIRECTORY: join(scratch, 'objects'),
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: sourceObjects,
+        }
+        mkdirSync(env.GIT_OBJECT_DIRECTORY, { mode: 0o700 })
+        runGit(cwd, ['read-tree', commit], { env })
+        const removals: string[] = []
+        const updates: string[] = []
+        const seen = new Set<string>()
+        let remaining = MAX_BYTES
+        for (const { binding, changes } of lanes) {
+          requireExact(owns(source, binding))
+          for (const change of changes) {
+            const previous = base.get(change.path)
+            requireExact(!seen.has(change.path) && previous?.oid === change.before?.oid && previous?.mode === change.before?.mode)
+            seen.add(change.path)
+            if (!change.after) {
+              landing?.push({ path: change.path, mode: '0' })
+              removals.push(`0 ${'0'.repeat(commit.length)}\t${change.path}\0`)
+              continue
+            }
+            const file = join(binding.root.path, change.path)
+            const folder = dirname(file)
+            requireExact(realpathSync(folder) === folder)
+            const stat = at(file)
+            requireExact(stat)
+            const { blob, bytes } = blobAt(file, stat, remaining, commit.length)
+            remaining -= bytes.length
+            requireExact(blob.mode === change.after.mode && blob.oid === change.after.oid)
+            landing?.push({ path: change.path, mode: blob.mode, contentHex: bytes.toString('hex') })
+            requireExact(runGit(cwd, ['hash-object', '-w', '--stdin'], { env, input: bytes }).trim() === blob.oid)
+            updates.push(`${blob.mode} ${blob.oid}\t${change.path}\0`)
+          }
+          requireExact(owns(source, binding))
+        }
+        runGit(cwd, ['update-index', '-z', '--index-info'], {
+          env, input: Buffer.from([...removals, ...updates].join('')),
+        })
+        const tree = commitIdSchema.parse(runGit(cwd, ['write-tree'], { env }).trim())
+        verifyRef(source)
+        return { tree, baseCommit: commit, changedPaths: seen.size }
+      } finally {
+        rmSync(scratch, { force: true, recursive: true })
+      }
+    },
     add(source: SourceBasis, slotPath: string, cwd: string): WorktreeBinding {
       const slot = capture(slotPath, 'private')
       verifyRef(source)

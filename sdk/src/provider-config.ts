@@ -565,6 +565,12 @@ export const fileChangeHookSharedOutputsSchema = z.array(
   }, 'Expected a literal workspace-relative output path (no traversal or glob).'),
 ).max(32).readonly()
 
+export const fileChangeHookRootSchema = z.string().min(1).max(1024).refine(value =>
+  value === value.trim() && !/[\\:\x00-\x1f\x7f]/.test(value) &&
+  value.split('/').every(part => part && part !== '.' && part !== '..'),
+  'Expected a normalized repository-relative validation root.',
+)
+
 export const providerConfigFileSchema = z
   .object({
     /** Base config fragment(s) loaded before this file. Relative paths resolve from the declaring file. */
@@ -634,6 +640,8 @@ export const providerConfigFileSchema = z
             .optional(),
           /** Run the command once per matching changed file instead of project-wide (FileChangeHook.runPerFile). */
           runPerFile: z.boolean().optional(),
+          root: fileChangeHookRootSchema.optional(),
+          contractGroup: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/).optional(),
           sharedOutputs: fileChangeHookSharedOutputsSchema.optional().describe(
             'Literal workspace-relative files or directories. Intersecting declarations serialize hooks in the same SDK process.',
           ),
@@ -1360,7 +1368,7 @@ export function mergeFileChangeHooks(
   // retains the base entry's position (so a project can tune a global hook
   // without reordering the hook set).
   const hookKey = (hook: FileChangeHook): string =>
-    `${hook.command}\u0000${hook.filePattern ?? ''}\u0000${hook.name ?? ''}`
+    `${hook.command}\u0000${hook.filePattern ?? ''}\u0000${hook.name ?? ''}\u0000${hook.root ?? ''}`
 
   const overrideByKey = new Map<string, FileChangeHook>()
   for (const hook of overrideHooks) {

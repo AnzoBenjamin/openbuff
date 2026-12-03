@@ -120,11 +120,15 @@ export const runFileChangeHooksParams = {
           z.object({
             hookName: z.string(),
             diagnostics: z.array(diagnosticSchema).optional(),
+            validationRoot: z.string().optional(),
+            contractGroup: z.string().optional(),
           }),
         ),
         z.object({
           errorMessage: z.string(),
           hookName: z.string().optional(),
+          validationRoot: z.string().optional(),
+          contractGroup: z.string().optional(),
           executionRefusal: executionRefusalSchema.optional(),
           validationStatus: z.literal('hooks_unavailable').optional(),
         }),

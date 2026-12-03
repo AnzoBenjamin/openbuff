@@ -20,6 +20,8 @@ import type {
   CodebuffTextReadOptions,
   CodebuffRangeReadResult,
 } from '@codebuff/common/types/filesystem'
+import { markNativeRepositoryFileSystem, type NativeRepositoryWriter } from '../services/native-repository-writer'
+import { RepositoryAuthorityRefusal } from '../services/repository-authority-client'
 import { WorkspaceMutationBroker } from '../services/workspace-mutation-broker'
 import {
   transactionForward,
@@ -104,6 +106,7 @@ export function captureNodeMutationBroker(source: CodebuffFileSystem) {
 
 export type NodeFileSystemOptions = {
   mutationBroker?: WorkspaceMutationBroker
+  nativeRepositoryWriter?: NativeRepositoryWriter
   textReadInstrumentation?: NodeTextReadInstrumentation
 }
 
@@ -118,6 +121,10 @@ export function createNodeFileSystem(
   options: NodeFileSystemOptions = {},
 ): CodebuffFileSystem {
   const mutationBroker = options.mutationBroker
+  const nativeWriter = options.nativeRepositoryWriter
+  const unavailable = async (): Promise<never> => {
+    throw new RepositoryAuthorityRefusal('native-operation-unsupported', 'the selected authority requires a journaled mutation')
+  }
   const readTextRange = Object.assign(
     (
       filePath: PathLike,
@@ -197,6 +204,19 @@ export function createNodeFileSystem(
             ),
         }
       : {}),
+    ...(nativeWriter ? {
+      mutationAuthority: 'native_atomic',
+      mkdir: unavailable,
+      writeFile: unavailable,
+      unlink: unavailable,
+      conditionalCommit: (
+        filePath: PathLike,
+        data: CodebuffFileContent,
+        commitOptions: CodebuffConditionalCommitOptions,
+      ) => commitOptions.recovery
+        ? unavailable()
+        : nativeWriter.commit(filePath, data, commitOptions.expectedHash),
+    } : {}),
     readTextRange,
     readTextFile,
     readRange: readNodeRange,
@@ -215,12 +235,10 @@ export function createNodeFileSystem(
       data: CodebuffFileContent,
       createOptions?: TransactionForwardOptions,
     ) => {
-      if (mutationBroker) {
-        const result = await mutationBroker.createExclusive(
-          filePath,
-          data,
-          createOptions?.[transactionForward],
-        )
+      if (nativeWriter || mutationBroker) {
+        const result = nativeWriter
+          ? await nativeWriter.commit(filePath, data, null)
+          : await mutationBroker!.createExclusive(filePath, data, createOptions?.[transactionForward])
         if (!result.applied) {
           const error = new Error(`File already exists: ${String(filePath)}`)
           Object.assign(error, { code: 'EEXIST' })
@@ -230,10 +248,11 @@ export function createNodeFileSystem(
       }
       await nodeFs.writeFile(filePath, data, { flag: 'wx' })
     },
-    renameFile: (source: PathLike, destination: PathLike) =>
+    renameFile: nativeWriter ? unavailable : (source: PathLike, destination: PathLike) =>
       nodeFs.rename(source, destination),
-    setMode: (filePath: PathLike, mode: number) => nodeFs.chmod(filePath, mode),
+    setMode: nativeWriter ? unavailable : (filePath: PathLike, mode: number) => nodeFs.chmod(filePath, mode),
   }) as CodebuffFileSystem
+  if (nativeWriter) markNativeRepositoryFileSystem(adapter, nativeWriter)
   if (WorkspaceMutationBroker.isRegistered(mutationBroker))
     nodeMutationBrokers.set(adapter, mutationBroker)
   const observe = options.textReadInstrumentation?.observe

@@ -12,15 +12,16 @@ import {
   RepositoryAuthorityUnavailable,
   type AuthorityIdentity,
 } from '../../../sdk/src/services/repository-authority-client'
+import { WorkspaceMutationBroker } from '../../../sdk/src/services/workspace-mutation-broker'
 
 /**
  * M22-CORE: two real clients against the real `openbuff-native daemon`.
  *
- * Client "ts" plays the transition-aware TS backend (a stale live operation
- * holder); client "native" plays a native client. An unaware external writer
+ * The TS client and production SDK broker enroll against the daemon before
+ * cutover. The second client exercises native writes. An unaware external writer
  * (plain fs) is deliberately outside the fence and must surface as an observed
  * basis conflict. Nothing here imports legacy transactions or child state
- * (M22-TXN / M22-CHILD) and nothing is wired into the production broker.
+ * (M22-TXN / M22-CHILD).
  */
 
 const sha = (data: string | Uint8Array) =>
@@ -177,11 +178,8 @@ async function main(args: string[]) {
     return args[index + 1]!
   }
   assert.equal(args.length, 8, 'Usage: --manifest --native-binary --milestone --evidence-dir')
-  assert.equal(
-    flag('--milestone'),
-    'M22-CORE',
-    'this fixture only proves M22-CORE; M22-TXN and M22-CHILD are separate',
-  )
+  const milestone = flag('--milestone')
+  assert(['M22-CORE', 'M22-TXN', 'M22-CHILD'].includes(milestone), 'select one M22 milestone')
   const manifestPath = path.resolve(flag('--manifest'))
   const binary = fs.realpathSync(path.resolve(flag('--native-binary')))
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
@@ -195,6 +193,31 @@ async function main(args: string[]) {
 
   const evidenceDir = path.resolve(flag('--evidence-dir'))
   fs.mkdirSync(evidenceDir, { mode: 0o700 })
+  if (milestone !== 'M22-CORE') {
+    const pattern = milestone === 'M22-TXN'
+      ? 'publishes one native SDK transaction|imports an unresolved SDK transaction|legacy.*recovery'
+      : 'moves detached child journal outcomes|holds the TS epoch|transfers cancellation|two live managed writers'
+    const started = Date.now()
+    const test = Bun.spawn([bun, '--no-env-file', '--no-install', 'test',
+      'sdk/src/__tests__/run-mutation-dispatch.test.ts',
+      'sdk/src/__tests__/worktree-allocation-authority.test.ts', '--test-name-pattern', pattern], {
+      cwd: repo,
+      env: { ...process.env, OPENBUFF_TEST_AUTHORITY_BINARY: binary },
+      stderr: 'pipe', stdout: 'pipe',
+    })
+    const [output, error, exitCode] = await Promise.all([
+      new Response(test.stdout).text(), new Response(test.stderr).text(), test.exited,
+    ])
+    fs.writeFileSync(path.join(evidenceDir, 'tests.log'), output + error, { mode: 0o600 })
+    assert.equal(exitCode, 0, `See ${evidenceDir}/tests.log`)
+    fs.writeFileSync(path.join(evidenceDir, 'receipt.json'), JSON.stringify({
+      milestone, accepted: false, nativeBinarySha256: shaFile(binary), manifestSha256: shaFile(manifestPath),
+      bunSha256: shaFile(bun), testPattern: pattern, testLogSha256: sha(output + error),
+      durationMs: Date.now() - started,
+    }, null, 2), { mode: 0o600 })
+    console.log(JSON.stringify({ ok: true, milestone, evidenceDir }))
+    return
+  }
   const workspace = path.join(fs.realpathSync(evidenceDir), 'workspace')
   const stateDir = path.join(fs.realpathSync(evidenceDir), 'state')
   fs.mkdirSync(workspace, { mode: 0o700 })
@@ -213,6 +236,7 @@ async function main(args: string[]) {
   const sourceInputs = [
     'test/fixtures/body/daemon-two-client.ts',
     'sdk/src/services/repository-authority-client.ts',
+    'sdk/src/services/workspace-mutation-broker.ts',
     'rust/crates/openbuff-native/src/authority/mod.rs',
     'rust/crates/openbuff-native/src/authority/server.rs',
     'rust/crates/openbuff-native/src/authority/tests.rs',
@@ -239,6 +263,11 @@ async function main(args: string[]) {
 
     const connectedTs = await RepositoryAuthorityClient.connect({ socketPath: socket })
     const connectedNative = await RepositoryAuthorityClient.connect({ socketPath: socket })
+    const broker = await WorkspaceMutationBroker.create({
+      cwd: workspace, stateDir: path.join(evidenceDir, 'sdk-broker-state'), repositoryAuthoritySocket: socket,
+    })
+    await broker.createExclusive(path.join(workspace, 'sdk-writer.txt'), 'enrolled SDK writer\n')
+    assert.equal(fs.readFileSync(path.join(workspace, 'sdk-writer.txt'), 'utf8'), 'enrolled SDK writer\n')
     const tsClient = track(connectedTs.client)
     const nativeClient = track(connectedNative.client)
     assert.equal(connectedTs.record.backend, 'ts')
@@ -275,8 +304,27 @@ async function main(args: string[]) {
 
     // ---- 2. a stale live TS-backend holder blocks cutover ---------------------
     await tsClient.enrollTsWriter('ts-holder-1', 'transition-aware ts backend', 60_000)
+    let markAdmitted!: () => void
+    let continueOperation!: () => void
+    const admitted = new Promise<void>(resolve => { markAdmitted = resolve })
+    const barrier = new Promise<void>(resolve => { continueOperation = resolve })
+    const sdkWriter = broker.withRepositoryWriter(async () => {
+      markAdmitted()
+      await barrier
+      await broker.createExclusive(path.join(workspace, 'drained-sdk-writer.txt'), 'admitted before quiescence\n')
+    })
+    void sdkWriter.catch(() => {})
+    await Promise.race([admitted, sdkWriter])
     const quiesced = await nativeClient.quiesce()
     assert.equal(quiesced.phase, 'ts-quiescing')
+    assert((await nativeClient.status()).enrollments.some(holder => holder.label === 'sdk-mutation-broker'))
+    await refusal('quiescing', broker.createExclusive(path.join(workspace, 'late-sdk-writer.txt'), 'must be refused\n'))
+    assert.equal(fs.existsSync(path.join(workspace, 'late-sdk-writer.txt')), false)
+    const renewed = await tsClient.renewTsWriter(1, 'ts-holder-1', 60_000)
+    assert.equal(renewed.epoch, 1)
+    await refusal('stale-epoch', tsClient.renewTsWriter(2, 'ts-holder-1', 60_000))
+    await refusal('enrollment-not-live', tsClient.renewTsWriter(1, 'unknown-holder', 60_000))
+    observations.enrollmentRenewal = renewed
     await refusal(
       'quiescing',
       tsClient.enrollTsWriter('ts-holder-2', 'late writer', 60_000),
@@ -287,6 +335,9 @@ async function main(args: string[]) {
       nativeClient.activate(1, legacyClean),
     )
     observations.holderBlocksCutover = blocked.detail
+    continueOperation()
+    await sdkWriter
+    assert.equal(fs.readFileSync(path.join(workspace, 'drained-sdk-writer.txt'), 'utf8'), 'admitted before quiescence\n')
     await refusal(
       'populated-namespace',
       nativeClient.activate(1, { unresolvedTransactions: 1, childState: 0 }),
@@ -307,6 +358,10 @@ async function main(args: string[]) {
     assert.equal(afterActivation.backend, 'native')
     assert.equal(afterActivation.phase, 'native-active')
     assert.equal(afterActivation.epoch, 2)
+    await refusal('not-ts-active', broker.createExclusive(path.join(workspace, 'late-sdk-writer.txt'), 'must be refused\n'))
+    await refusal('stale-ticket', nativeClient.leaseAcquire(2, nativeTicket.ticket, 'src/shared.txt', 60_000))
+    assert.equal((await tsClient.register(identity('attempt-ts'))).ticket, tsTicket.ticket)
+    assert.equal((await nativeClient.register(identity('attempt-native'))).ticket, nativeTicket.ticket)
     await refusal('already-active', nativeClient.activate(2, legacyClean))
     await refusal(
       'not-ts-active',
@@ -441,18 +496,22 @@ async function main(args: string[]) {
     })
     assert.equal(fs.readFileSync(path.join(workspace, scope), 'utf8'), 'native\n')
 
-    // One daemon per state directory.
-    const rival = await runToCompletion(binary, [
-      'daemon',
-      '--root',
-      workspace,
-      '--state-dir',
-      stateDir,
-      '--socket',
-      path.join(socketDir, 'rival.sock'),
-    ])
-    assert.equal(rival.code, 3)
-    assert(rival.stdout.includes('authority-already-held'), rival.stdout)
+    // Competing state directories also contend on the physical root.
+    const alternateState = path.join(evidenceDir, 'alternate-state')
+    for (const attemptedState of [stateDir, alternateState]) {
+      const rival = await runToCompletion(binary, [
+        'daemon',
+        '--root',
+        workspace,
+        '--state-dir',
+        attemptedState,
+        '--socket',
+        path.join(socketDir, 'rival.sock'),
+      ])
+      assert.equal(rival.code, 3)
+      assert(rival.stdout.includes('authority-already-held'), rival.stdout)
+    }
+    assert.equal(fs.existsSync(alternateState), false)
 
     const journalBefore = (await nativeClient.journal(0, 500)).entries
     const kinds = journalBefore.map((entry) => entry.kind)

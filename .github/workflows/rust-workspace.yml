@@ -26,10 +26,22 @@ on:
   push:
     paths:
       - "rust/**"
+      - "sdk/**"
+      - "common/**"
+      - "packages/**"
+      - "test/fixtures/body/ts-rust-boundary/**"
+      - "scripts/body-bootstrap.ts"
+      - "bun.lock"
       - ".github/workflows/rust-workspace.yml"
   pull_request:
     paths:
       - "rust/**"
+      - "sdk/**"
+      - "common/**"
+      - "packages/**"
+      - "test/fixtures/body/ts-rust-boundary/**"
+      - "scripts/body-bootstrap.ts"
+      - "bun.lock"
       - ".github/workflows/rust-workspace.yml"
   workflow_dispatch:
 
@@ -57,6 +69,60 @@ jobs:
 
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p openbuff-native
+
+      - name: Set up Bun for the SDK native boundary
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Install locked SDK dependencies
+        working-directory: .
+        run: bun install --frozen-lockfile
+
+      - name: Exercise Linux native exec through the SDK
+        working-directory: .
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          evidence="$RUNNER_TEMP/b21-native"
+          mkdir "$evidence"
+          native="$PWD/rust/target/release/openbuff-native"
+          bwrap="$(realpath "$(command -v bwrap)")"
+          git rev-parse HEAD > "$evidence/source-revision.txt"
+          sha256sum "$native" "$bwrap" rust/Cargo.lock bun.lock > "$evidence/sha256sums.txt"
+          "$native" version --json > "$evidence/native-version.json"
+          bun --no-env-file --no-install test --isolate \
+            sdk/src/__tests__/native-exec.test.ts \
+            sdk/src/__tests__/native-host-integration.test.ts 2>&1 | tee "$evidence/sdk-tests.log"
+          bun --no-env-file --no-install test/fixtures/body/ts-rust-boundary/verify.ts \
+            --local-current --native-binary "$native" --bwrap "$bwrap" \
+            --without-python --evidence-dir "$evidence/fixture-a" 2>&1 | tee "$evidence/fixture-a.log"
+          bun --no-env-file --no-install test/fixtures/body/ts-rust-boundary/verify-adverse.ts \
+            --local-current "$native" "$bwrap" "$evidence/adverse" 2>&1 | tee "$evidence/adverse.log"
+          OPENBUFF_TEST_PLAN_NATIVE=1 OPENBUFF_TEST_NATIVE_ARTIFACT="$native" \
+            OPENBUFF_TEST_NATIVE_BWRAP="$bwrap" OPENBUFF_TEST_PLAN_NATIVE_EVIDENCE_DIR="$evidence/plan-terminal" \
+            bun --no-env-file --no-install test --isolate \
+              sdk/src/__tests__/plan-terminal-native.integration.test.ts 2>&1 | tee "$evidence/plan-terminal.log"
+          test -s "$evidence/fixture-a/receipt.json"
+          test -s "$evidence/adverse/receipt.json"
+          test -s "$evidence/plan-terminal/result.json"
+
+      - name: Upload Linux native exec evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-native-exec-evidence
+          path: |
+            ${{ runner.temp }}/b21-native/**/*.json
+            ${{ runner.temp }}/b21-native/*.txt
+            ${{ runner.temp }}/b21-native/*.log
+          if-no-files-found: error
 
   # D49: `openbuff-native` is ONE multi-call binary shipped for all 5 targets.
   # Each leg runs on a host whose toolchain can link that target (native OS

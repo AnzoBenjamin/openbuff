@@ -1,10 +1,10 @@
 import fs from 'fs'
-import { readdir, readFile, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import path from 'path'
 
 import micromatch from 'micromatch'
 
-import { fileChangeHookSharedOutputsSchema, mergeFileChangeHooks } from '../provider-config'
+import { fileChangeHookRootSchema, fileChangeHookSharedOutputsSchema, mergeFileChangeHooks } from '../provider-config'
 import {
   deriveExecutionContext,
   ExecutionRefusalError,
@@ -46,6 +46,10 @@ export type FileChangeHook = {
   timeoutSeconds?: number
   /** Run the command once per matching changed file instead of project-wide. */
   runPerFile?: boolean
+  /** Run this configured check from a directory beneath the checkout. */
+  root?: string
+  /** Selecting any member schedules every check declared for the contract. */
+  contractGroup?: string
   /** Literal workspace-relative files or directories that must not be used by overlapping hooks. */
   sharedOutputs?: readonly string[]
 }
@@ -212,11 +216,23 @@ export function selectMatchingHooks(
   hooks: FileChangeHook[],
   files: string[],
 ): FileChangeHook[] {
-  return hooks.filter((hook) => {
-    if (!hook.filePattern) return true
-    if (files.length === 0) return false
-    return micromatch.some(files, hook.filePattern)
-  })
+  const directlySelected = new Set(hooks.filter(hook =>
+    hook.filePattern ? micromatch.some(files, hook.filePattern) :
+      hook.root === undefined || files.some(file => file.startsWith(`${hook.root}/`)),
+  ))
+  const groups = new Set([...directlySelected].flatMap(hook => hook.contractGroup ? [hook.contractGroup] : []))
+  return hooks.filter(hook => directlySelected.has(hook) || Boolean(hook.contractGroup && groups.has(hook.contractGroup)))
+}
+
+async function observeHookRoot(cwd: string, root: string) {
+  if (!fileChangeHookRootSchema.safeParse(root).success)
+    throw new ExecutionRefusalError(executionRefusal('invalid-context', 'Invalid validation root.'))
+  const checkout = await realpath(cwd)
+  const target = path.join(checkout, root)
+  const metadata = await lstat(target, { bigint: true }).catch(() => undefined)
+  if (!metadata?.isDirectory() || await realpath(target).catch(() => undefined) !== target)
+    throw new ExecutionRefusalError(executionRefusal('unavailable', 'Validation root is missing or traverses a symbolic link.'))
+  return { target, dev: metadata.dev, ino: metadata.ino }
 }
 
 export function inferFileChangeHooks(cwd: string): FileChangeHook[] {
@@ -1891,7 +1907,8 @@ export async function runFileChangeHooks(params: {
       { kind: 'unbounded' },
     )
     if (!context.ok) return { status: 'rejected', reason: new ExecutionRefusalError(context) }
-    const hookCommand = buildHookCommand(hook, files, cwd)
+    const hookCwd = hook.root ? path.resolve(cwd, hook.root) : cwd
+    const hookCommand = buildHookCommand(hook, files, cwd, hookCwd)
     if ('errorMessage' in hookCommand) return {
       status: 'fulfilled', value: {
         command: hook.command, hookName,
@@ -1931,10 +1948,12 @@ export async function runFileChangeHooks(params: {
           await params.assertCheckout()
           assertActive()
         }
+        const root = hook.root === undefined ? undefined : await observeHookRoot(cwd, hook.root)
+        assertActive()
         const out = await run({
           command: hookCommand.command,
           process_type: 'SYNC',
-          cwd,
+          cwd: root?.target ?? cwd,
           projectRoot: cwd,
           timeout_seconds: hook.timeoutSeconds ?? HOOK_DEFAULT_TIMEOUT_SECONDS,
           env,
@@ -1947,7 +1966,12 @@ export async function runFileChangeHooks(params: {
           terminalShell: params.terminalShell,
           getTerminalLaunchMetadata: params.getTerminalLaunchMetadata,
         })
-        const result = projectHookTerminalResult(out, hookCommand.command, hookName, cwd)
+        if (root && hook.root !== undefined) {
+          const after = await observeHookRoot(cwd, hook.root)
+          if (root.target !== after.target || root.dev !== after.dev || root.ino !== after.ino)
+            throw new ExecutionRefusalError(executionRefusal('stale-authority', 'Validation root changed while the check was running.'))
+        }
+        const result = projectHookTerminalResult(out, hookCommand.command, hookName, root?.target ?? cwd)
         const stopped = getRefusal()
         // A runner returning a stale success after its deadline has settled
         // but did not validate within that deadline. Preserve typed cleanup.
@@ -1964,11 +1988,17 @@ export async function runFileChangeHooks(params: {
   throwIfAborted(signal)
 
   const results = settled.map((s, i): HookRecord => {
-    if (s.status === 'fulfilled') return s.value
+    const hook = matching[i]!
+    const scope = {
+      ...(hook.root !== undefined ? { validationRoot: hook.root } : {}),
+      ...(hook.contractGroup ? { contractGroup: hook.contractGroup } : {}),
+    }
+    if (s.status === 'fulfilled') return { ...s.value, ...scope }
     const command = matching[i].command
     const hookName = matching[i].name ?? command
     const refusal = isExecutionRefusalError(s.reason) ? s.reason.refusal : undefined
     return {
+      ...scope,
       command, hookName,
       errorMessage: `Hook "${hookName}" failed to run: ${
         refusal?.cause ?? (s.reason instanceof Error ? s.reason.message : String(s.reason))
@@ -2061,6 +2091,7 @@ function buildHookCommand(
   hook: FileChangeHook,
   files: string[],
   cwd: string,
+  hookCwd = cwd,
 ): { command: string } | { errorMessage: string } {
   if (!hook.runPerFile) return { command: hook.command }
   const matchingFiles = hook.filePattern
@@ -2068,7 +2099,7 @@ function buildHookCommand(
     : files
   const safeFiles = matchingFiles.flatMap((file) => {
     const absolute = path.resolve(cwd, file)
-    const relative = path.relative(cwd, absolute)
+    const relative = path.relative(hookCwd, absolute)
     if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
       return []
     }

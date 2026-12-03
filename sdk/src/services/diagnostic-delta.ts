@@ -253,23 +253,48 @@ export function supportedDiagnosticFiles(files: readonly string[]): string[] {
   return files.filter((file) => languageIdForFile(file) !== undefined)
 }
 
+function selectDiagnosticFiles(files: readonly string[], limit: number): string[] {
+  const byLanguage = new Map<SupportedLanguageId, string[]>()
+  for (const file of files) {
+    const language = languageIdForFile(file)
+    if (!language) continue
+    const queue = byLanguage.get(language) ?? []
+    queue.push(file)
+    byLanguage.set(language, queue)
+  }
+  const selected: string[] = []
+  for (let round = 0; selected.length < limit; round++) {
+    const sizeBefore = selected.length
+    for (const queue of byLanguage.values()) {
+      const file = queue[round]
+      if (file) selected.push(file)
+      if (selected.length === limit) break
+    }
+    if (selected.length === sizeBefore) break
+  }
+  return selected
+}
+
 /**
- * All diagnostic commands needed to cover `files`, ordered by first use.
- * Capture applies the command cap and records every omitted scope. Project/package-wide commands (cargo
- * check, tsc, go vet) run once per capture rather than per file.
+ * Interleave language command lists so secondary linters cannot exhaust the
+ * budget before another language's first check. Scope omissions stay visible.
  */
 function collectDiagnosticCommands(files: readonly string[]): string[] {
-  const commands: string[] = []
   const seenLanguages = new Set<SupportedLanguageId>()
   for (const file of files) {
     const languageId = languageIdForFile(file)
-    if (!languageId || seenLanguages.has(languageId)) continue
-    seenLanguages.add(languageId)
-    for (const command of DIAGNOSTIC_COMMANDS[languageId] ?? []) {
-      if (!commands.includes(command)) commands.push(command)
+    if (languageId) seenLanguages.add(languageId)
+  }
+  const queues = [...seenLanguages].map(language => DIAGNOSTIC_COMMANDS[language] ?? [])
+  const commands = new Set<string>()
+  const rounds = Math.max(0, ...queues.map(queue => queue.length))
+  for (let round = 0; round < rounds; round++) {
+    for (const queue of queues) {
+      const command = queue[round]
+      if (command) commands.add(command)
     }
   }
-  return commands
+  return [...commands]
 }
 
 type CaptureParams = {
@@ -443,10 +468,10 @@ export async function captureDiagnosticObservation(
   const signal = params.signal ?? hostSignal
   const maxFiles = Math.max(
     1,
-    Math.min(MAX_PREFLIGHT_FILES, params.maxFiles ?? MAX_PREFLIGHT_FILES),
+    Math.min(MAX_PREFLIGHT_FILES, Math.trunc(params.maxFiles ?? MAX_PREFLIGHT_FILES)),
   )
   const requestedFiles = [...new Set(params.files)]
-  const files = supportedDiagnosticFiles(requestedFiles).slice(0, maxFiles)
+  const files = selectDiagnosticFiles(requestedFiles, maxFiles)
   const planned = collectDiagnosticCommands(files)
   const commands = planned.slice(0, MAX_DIAGNOSTIC_COMMANDS)
   const phase = params.phase ?? 'current'

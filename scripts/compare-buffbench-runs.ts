@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { compareHeldOutTrial } from '../evals/buffbench/held-out-comparison'
 import {
   isMeasuredScoreEligible,
   mean,
@@ -27,6 +28,7 @@ interface Attempt {
   scoringStatus?: string
   runOutcome?: { termination: string }
   costEvidence?: { status: string }
+  finalCheckOutputs?: ReadonlyArray<{ checkId?: string; exitCode: number; outcome?: string }>
 }
 
 function loadAttempts(directory: string): Attempt[] {
@@ -193,14 +195,27 @@ export function compareBuffbenchRuns(beforeDir: string, afterDir: string) {
   }
 }
 
+export function compareHeldOutBuffbenchRuns(beforeDir: string, afterDir: string, plan: unknown) {
+  return compareHeldOutTrial(plan, loadAttempts(beforeDir), loadAttempts(afterDir))
+}
+
 if (import.meta.main) {
-  if (process.argv.includes('--help') || !process.argv[2] || !process.argv[3]) {
+  const [beforeDir, afterDir, option, planPath, ...extra] = process.argv.slice(2)
+  if (process.argv.includes('--help') || !beforeDir || !afterDir) {
     console.log(
-      'Usage: bun scripts/compare-buffbench-runs.ts <log-dir-before> <log-dir-after>',
+      'Usage: bun scripts/compare-buffbench-runs.ts <log-dir-before> <log-dir-after> [--held-out-plan <plan.json>]',
     )
   } else {
     try {
-      compareBuffbenchRuns(process.argv[2], process.argv[3])
+      if (option === undefined) compareBuffbenchRuns(beforeDir, afterDir)
+      else {
+        if (option !== '--held-out-plan' || !planPath || extra.length)
+          throw new Error('Expected --held-out-plan <plan.json>')
+        const plan = JSON.parse(readFileSync(planPath, 'utf8')) as unknown
+        const result = compareHeldOutBuffbenchRuns(beforeDir, afterDir, plan)
+        console.log(JSON.stringify(result, null, 2))
+        if (!result.qualifies) process.exitCode = 1
+      }
     } catch (error) {
       console.error(
         `Comparison rejected: ${error instanceof Error ? error.message : String(error)}`,

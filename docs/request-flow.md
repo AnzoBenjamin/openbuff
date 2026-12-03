@@ -62,13 +62,19 @@ Recorded local preparation timings are in
 
 1. `run()` → `runOnce()` is called with the prompt, agent ID, cost mode, and
    session state.
-2. When `cwd` is present and the host did not inject a custom filesystem, the
-   SDK initializes the worktree's cooperative mutation broker in the local
-   harness state directory. It serializes participating Openbuff processes,
-   checks exact-byte hashes under the lock, writes durable receipts, and uses
-   crash-safe replacement/no-clobber primitives. If broker locking or durable
-   state is unavailable, guarded mutations fail closed. Arbitrary external
-   editors are not excluded by this broker.
+2. When `cwd` is present and the host uses the default filesystem, the SDK
+   reads the repository's selected authority. The cooperative mutation broker
+   serializes participating Openbuff processes, checks exact-byte hashes under
+   the lock, and writes durable receipts. In a daemon-bound repository, SDK
+   runs and their detached work hold a TS enrollment through cleanup while
+   the TS backend is active. In the native epoch, SDK file operations use
+   action tickets and daemon leases, and multi-file transactions recover from
+   the exact bytes and physical identities recorded for each path. The daemon
+   publishes normalized indexes, workspace checkpoints, run events and private
+   turn snapshots. The Worktrees panel requires the same configured validation
+   contract to pass on every selected checkout before publication. Guarded
+   writes fail closed when their authority is unavailable. Arbitrary external
+   editors can still write and cause basis conflicts.
 3. **Session state** is initialized fresh or restored from `previousRun`.
 4. **Provider routing** is resolved from `openbuff.json` (`defaultModel`,
    `modes`, `agents`, and provider entries). No `codebuff.json` fallback is
@@ -210,6 +216,13 @@ run-event journal. A settled attempt that exceeds its own reservation blocks
 new capped requests even if the total is still below the cap; already admitted
 requests can still settle or overshoot remotely. This is not a billing guarantee.
 
+The host-selected `migrateRepositoryAuthority` operation drains enrolled
+writers, captures legacy transaction receipts and any supplied run-journal
+inventory, and activates against the daemon's staged manifest. It preserves
+the original transaction log and keeps unresolved imported paths fenced until
+recovery. Live or unconfirmed children block cutover. A restart keeps the
+selected epoch and rechecks pending recovery records.
+
 A host that supplies a run journal can opt into bounded generator observations
 with `createRunJournal({ path, captureProgrammaticReplay: true })`. The journal
 retains the exact serialized `handleSteps` digest (a live callable is opaque),
@@ -290,6 +303,8 @@ LLM Response (tool_call)          Agent Runtime processes stream
 ```
 
 Control-plane reads and validation use the same local dispatch path. A targeted validation call must include the snapshot ID observed before execution; the SDK rejects the call if the workspace is already stale and rejects its result if files mutate while the command is running. This prevents an old compiler/test result or reviewer verdict from clearing a newer change.
+
+Configured file-change hooks can declare a repository-relative `root` for their working directory and a `contractGroup` shared by producer and consumer checks. Any matching member selects the group. A hook without a file pattern selects on changes within its root. Grouped validation reports the participating roots and requires successful results on the same attested snapshot.
 
 Before each new tool attempt, the runtime synchronizes its workspace view with
 the host, including for subagents. The attempt retains its original snapshot

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { describe, expect, test } from 'bun:test'
 
-import { compareBuffbenchRuns } from '../compare-buffbench-runs'
+import { compareBuffbenchRuns, compareHeldOutBuffbenchRuns } from '../compare-buffbench-runs'
 
 function withAttempts(
   before: Record<string, unknown>[],
@@ -23,7 +23,7 @@ function withAttempts(
         writeFileSync(
           join(directory, `ANALYSIS-${repeat}.json`),
           JSON.stringify({
-            commitSha: 'fixed',
+            commitSha: extra.commitSha ?? 'fixed',
             results: [
               {
                 agentId: 'fixture',
@@ -128,4 +128,53 @@ describe('compareBuffbenchRuns measured populations and monetary totals', () => 
       )
     },
   )
+})
+
+test('held-out comparison counts unique tasks, rejects incomplete evidence, and retains failed spend', () => {
+  const plan = {
+    schemaVersion: 1,
+    agentId: 'fixture',
+    experimentId: 'fixed',
+    workloadHash: 'a'.repeat(64),
+    measurementConfigHash: 'b'.repeat(64),
+    evaluatorVersion: 'fixed',
+    providerRoute: 'offline',
+    trainingTasks: [{ taskId: 'training', commitSha: 'training-commit' }],
+    heldOutTasks: ['first', 'second'].map(taskId => ({
+      taskId, commitSha: taskId, languages: ['typescript'], requiredChecks: ['contract'],
+    })),
+    repeats: 2,
+    seed: 1,
+    confidence: 0.95,
+    minimumTasksPerLanguage: 2,
+    minimumImprovement: 0.5,
+    languageMargins: { typescript: 0 },
+    maximumExtraCost: 3,
+  }
+  const baseline = plan.heldOutTasks.flatMap(task => [0, 1].map(repeat => ({
+    taskId: task.taskId, commitSha: task.commitSha, languages: task.languages,
+    repeat, workloadHash: plan.workloadHash,
+    measurementConfigHash: plan.measurementConfigHash,
+    runOutcome: { termination: 'completed' },
+    finalCheckOutputs: [{ checkId: 'contract', exitCode: 0, outcome: 'passed' }],
+  })))
+  const candidate = baseline.map(run => ({ ...run, overallScore: 9 }))
+  withAttempts(baseline, candidate, (before, after) => {
+    const result = compareHeldOutBuffbenchRuns(before, after, plan)
+    expect(result.qualifies).toBe(true)
+    expect(result.strata[0]).toMatchObject({ language: 'typescript', taskCount: 2 })
+    expect(compareHeldOutBuffbenchRuns(before, after, { ...plan, minimumTasksPerLanguage: 3 }).qualifies).toBe(false)
+    expect(() => compareHeldOutBuffbenchRuns(before, after, { ...plan, trainingTasks: [plan.heldOutTasks[0]] })).toThrow()
+  })
+  const cancelled = {
+    ...candidate[0]!, runOutcome: { termination: 'cancelled' }, cost: 4,
+    finalCheckOutputs: [{ checkId: 'contract', exitCode: 1, outcome: 'failed' }],
+  }
+  withAttempts(baseline, [cancelled, ...candidate.slice(1)], (before, after) => {
+    const result = compareHeldOutBuffbenchRuns(before, after, plan)
+    expect(result.qualifies).toBe(false)
+    expect(result.population.candidate).toMatchObject({ attempts: 4, observedCost: 7 })
+    expect(result.reasons).toContain('Held-out attempts are missing eligible paired scores')
+    expect(result.reasons).toContain('A required deterministic check failed or is missing')
+  })
 })

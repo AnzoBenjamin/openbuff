@@ -981,6 +981,32 @@ describe('B36 diagnostic observation truth', () => {
     },
   )
 
+  test('reserves diagnostic command slots for primary checks across languages', async () => {
+    const capture = await captureDiagnosticObservation({
+      files: ['src/a.ts', 'src/a.py', 'src/a.rs', 'src/a.go'],
+      cwd: '/repo',
+      runCommand: async () => ({ exitCode: 0 }),
+    })
+    expect(capture.commands.map(row => row.command)).toEqual([
+      'tsc --noEmit --pretty false', 'ruff check --output-format=json',
+      'cargo check --message-format=json', 'go vet ./...',
+    ])
+    expect(capture.coverage.status).toBe('incomplete')
+    expect(capture.coverage.reasons).toContain('command_cap')
+  })
+
+  test('applies the diagnostic file cap across languages', async () => {
+    const capture = await captureDiagnosticObservation({
+      files: ['src/first.ts', 'src/second.ts', 'src/other.rs'],
+      cwd: '/repo',
+      maxFiles: 2,
+      runCommand: async () => ({ exitCode: 0 }),
+    })
+    expect(capture.coverage.observedFiles).toEqual(['src/first.ts', 'src/other.rs'])
+    expect(capture.coverage.unobservedFiles).toEqual(['src/second.ts'])
+    expect(capture.coverage.reasons).toContain('file_cap')
+  })
+
   test.each([
     [['src/a.swift'], 'unavailable', 'missing_language_command'],
     [['src/a.rs', 'src/a.swift'], 'incomplete', 'missing_language_command'],
@@ -1902,7 +1928,9 @@ describe('B19 diagnostic launch controls', () => {
       manual.advance(20)
     }
     const capture = await pending
-    expect(capture.commands.map(command => command.command)).toEqual(vectors.slice(0, 4).map(vector => vector[0]))
+    expect(capture.commands.map(command => command.command)).toEqual(
+      [vectors[0], vectors[2], vectors[1], vectors[3]].map(vector => vector![0]),
+    )
     expect(capture.commands.slice(2).every(command => command.status === 'timed_out')).toBe(true)
     expect(recorder.calls).toHaveLength(delay === 100 ? 2 : 4)
     for (const [index, actual] of recorder.calls.entries()) {

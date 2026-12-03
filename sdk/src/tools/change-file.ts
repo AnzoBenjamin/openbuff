@@ -1,5 +1,7 @@
 import path from 'path'
+import { RepositoryAuthorityRefusal, type NativeTransactionOutcome } from '../services/repository-authority-client'
 
+import { captureNativeRepositoryWriter, NativeCommitUnconfirmed, usesNativeRepositoryWriter, type NativeTransactionFile } from '../services/native-repository-writer'
 import {
   CHANGES,
   FileContentChangeSchema,
@@ -81,6 +83,7 @@ type ApplyChangeResult =
     }
   | {
       status: 'invalid'
+      unconfirmed?: true
       file: string
       error: FilesystemError
       /**
@@ -124,7 +127,7 @@ export function boundedDiagnosticEcho(value: unknown): string {
     : UNREPORTABLE_ECHO
 }
 
-export async function changeFile(params: {
+type ChangeFileParams = {
   parameters: unknown
   cwd: string
   fs: CodebuffFileSystem
@@ -142,7 +145,14 @@ export async function changeFile(params: {
    */
   expectedExactHash?: string | null
   logger?: Logger
-}): Promise<CodebuffToolOutput<'str_replace'>> {
+}
+
+export async function changeFile(params: ChangeFileParams): Promise<CodebuffToolOutput<'str_replace'>> {
+  const broker = captureHostMutationBroker(params.fs)
+  return broker ? broker.withRepositoryWriter(() => changeFileWithinAdmission(params)) : changeFileWithinAdmission(params)
+}
+
+async function changeFileWithinAdmission(params: ChangeFileParams): Promise<CodebuffToolOutput<'str_replace'>> {
   const {
     parameters,
     cwd,
@@ -247,6 +257,7 @@ export async function changeFile(params: {
         : targetExisted
           ? 'update'
           : 'create'
+  const outcome = result.status === 'invalid' && result.unconfirmed ? 'unconfirmed' : 'not_applied'
   return [
     {
       type: 'json',
@@ -254,14 +265,14 @@ export async function changeFile(params: {
         kind: 'file_mutation_result',
         version: 1,
         operationId,
-        outcome: 'not_applied',
+        outcome,
         actions: [
           {
             actionId: `${operationId}:0`,
             index: 0,
             action: attemptedAction,
             path: resolvedPath.relativePath,
-            outcome: 'not_applied',
+            outcome,
             beforeHash: null,
             afterHash: null,
             ...(result.status === 'patchFailed' ? { patch: result.patch } : {}),
@@ -276,7 +287,7 @@ export async function changeFile(params: {
   ]
 }
 
-export async function changeFiles(params: {
+type ChangeFilesParams = {
   parameters: unknown
   cwd: string
   fs: CodebuffFileSystem
@@ -291,7 +302,14 @@ export async function changeFiles(params: {
    */
   intentLog?: TransactionIntentLog
   logger?: Logger
-}): Promise<CodebuffToolOutput<'edit_transaction'>> {
+}
+
+export async function changeFiles(params: ChangeFilesParams): Promise<CodebuffToolOutput<'edit_transaction'>> {
+  const broker = captureHostMutationBroker(params.fs)
+  return broker ? broker.withRepositoryWriter(() => changeFilesWithinAdmission(params)) : changeFilesWithinAdmission(params)
+}
+
+async function changeFilesWithinAdmission(params: ChangeFilesParams): Promise<CodebuffToolOutput<'edit_transaction'>> {
   const {
     parameters,
     cwd,
@@ -320,6 +338,7 @@ export async function changeFiles(params: {
     throw parsedChanges.error
   }
   const changes = parsedChanges.data
+  const nativeWriter = captureNativeRepositoryWriter(fs)
   const authority = getDefaultFilesystemAuthority(
     cwd,
     fs,
@@ -338,7 +357,7 @@ export async function changeFiles(params: {
       change.expectedHash !== null,
   )
   const tier =
-    hasGuardedMutation &&
+    nativeWriter || (hasGuardedMutation &&
     changes.every((change) =>
       change.type === 'delete'
         ? Boolean(fs.conditionalDelete)
@@ -347,7 +366,7 @@ export async function changeFiles(params: {
           : change.expectedHash === null
             ? true
             : Boolean(fs.conditionalCommit),
-    )
+    ))
       ? ('conditional_commit' as const)
       : ('portable_path' as const)
   const authorized: Array<{
@@ -475,7 +494,7 @@ export async function changeFiles(params: {
         error: resourceFailure.error,
       })
     }
-    const unsupportedChange = prepared.find((change) =>
+    const unsupportedChange = !nativeWriter && prepared.find((change) =>
       change.action === 'create'
         ? !fs.createFileExclusive
         : change.action === 'delete'
@@ -604,7 +623,7 @@ export async function changeFiles(params: {
     }
 
     // A supplied log is the admission boundary, not asynchronous telemetry.
-    const durableIntentLog = prepared.length > 1 ? intentLog : undefined
+    const durableIntentLog = !nativeWriter && prepared.length > 1 ? intentLog : undefined
     const broker = durableIntentLog ? captureHostMutationBroker(fs) : undefined
     const durableEntries: TransactionIntentEntry[] = []
     const byChange = new Map<
@@ -726,8 +745,74 @@ export async function changeFiles(params: {
       number,
       NonNullable<CommitActionReceiptV1['forward']>
     >()
+    let nativeCommitted = false
+    const nativeFailure = (result: NativeTransactionOutcome | undefined, error: FilesystemError): CodebuffToolOutput<'edit_transaction'> => {
+      const unconfirmed = result === undefined || result.status === 'recovery-required'
+      const restored = new Set(result?.restored ?? [])
+      const outcome = unconfirmed ? 'unconfirmed' : restored.size ? 'rolled_back' : 'not_applied'
+      authority.finishCommit(begun.lease, { succeeded: false, errorCode: error.code.toUpperCase() })
+      return [{
+        type: 'json',
+        value: fileMutationResultV1Schema.parse({
+          kind: 'file_mutation_result',
+          version: 1,
+          operationId,
+          outcome,
+          actions: prepared.map((change) => ({
+            actionId: change.actionId,
+            index: change.index,
+            action: change.action,
+            path: change.path,
+            destinationPath: change.destinationPath,
+            outcome: unconfirmed ? 'unconfirmed' :
+              restored.has(change.path) || restored.has(change.destinationPath ?? '') ? 'rolled_back' : 'not_applied',
+            beforeHash: null,
+            afterHash: null,
+            error,
+          })),
+          authorityTier: tier,
+          errors: [error],
+          freshCapabilities: [],
+        }),
+      }]
+    }
     try {
-      for (const change of prepared) {
+      if (nativeWriter) {
+        try {
+          const result = await nativeWriter.commitTransaction(transactionId, nativeTransactionFiles(prepared))
+          if (result.status !== 'committed') {
+            const requiresRecovery = result.status === 'recovery-required'
+            return nativeFailure(result, filesystemError(
+              requiresRecovery ? 'recovery_required' : result.reason === 'basis-conflict' ? 'stale_state' : 'application_rejected',
+              requiresRecovery
+                ? `Native transaction ${transactionId} requires reconciliation for ${result.unresolved?.map(item => item.scope).join(', ') ?? 'unconfirmed paths'}.`
+                : `Native transaction ${transactionId} stopped before completing${result.scope ? ` at ${result.scope}` : ''}.`,
+              { retryable: !requiresRecovery, recovery: requiresRecovery ? 'inspect_rollback' : 'read_again' },
+            ))
+          }
+          nativeCommitted = true
+          durableTransactionId = transactionId
+          for (const change of prepared) {
+            forwardEvidence.set(change.index, { outcome: 'applied', afterHashes: expectedTransactionChangeHashes(change) })
+          }
+        } catch (error) {
+          if (error instanceof NativeCommitUnconfirmed) {
+            return nativeFailure(undefined, filesystemError('recovery_required',
+              `Native transaction ${transactionId} is unconfirmed. Inspect the daemon journal before retrying.`,
+              { retryable: false, recovery: 'inspect_rollback' }))
+          }
+          const refusal = error instanceof RepositoryAuthorityRefusal ? error.code : undefined
+          const code = refusal === 'basis-conflict' ? 'stale_state' :
+            refusal === 'content-too-large' ? 'resource_limit' :
+            refusal === 'transaction-recovery-required' ? 'recovery_required' : 'application_rejected'
+          return nativeFailure({ status: 'aborted', transactionId, restored: [] },
+            filesystemError(code, error instanceof Error ? error.message : String(error), {
+              retryable: code === 'stale_state' || code === 'resource_limit',
+              ...(code === 'resource_limit' ? { recovery: 'split_transaction' as const } : {}),
+            }))
+        }
+      }
+      for (const change of nativeWriter ? [] : prepared) {
         // Recheck the abort signal before EACH per-change commit: the
         // pre-commit check above ran before any file was touched, so a
         // caller that aborted after the first commit landed would
@@ -1533,6 +1618,23 @@ async function prepareTransactionChange(
   }
 }
 
+function nativeTransactionFiles(changes: readonly PreparedTransactionChange[]): NativeTransactionFile[] {
+  const requireParent = Boolean(getScopedWriterMutationConstraint())
+  return changes.flatMap((change): NativeTransactionFile[] => {
+    const source = {
+      path: change.source.operationPath,
+      requireParent,
+      basis: change.beforeContent === null ? null : hashFileContent(change.beforeContent),
+      content: change.afterContent,
+    }
+    if (change.action !== 'move') return [source]
+    return [
+      { path: change.destination!.operationPath, basis: null, content: change.afterContent, requireParent, mode: change.beforeMode },
+      { ...source, content: null },
+    ]
+  })
+}
+
 async function commitPreparedTransactionChange(
   change: PreparedTransactionChange,
   fs: CodebuffFileSystem,
@@ -2097,7 +2199,7 @@ async function applyChange(params: {
         }
         try {
           if (!exists) {
-            if (!getScopedWriterMutationConstraint()) {
+            if (!getScopedWriterMutationConstraint() && !usesNativeRepositoryWriter(fs)) {
               await fs.mkdir(path.dirname(fullPath), { recursive: true })
             }
             const created = await authority.createExclusive(
@@ -2190,10 +2292,13 @@ async function applyChange(params: {
     // operation, so it is a no-op once a commit lease was begun and finished,
     // and `pruneTerminalOperations` can then reclaim the entry.
     authority.cancel(operationId)
+    const unconfirmed = error instanceof NativeCommitUnconfirmed
     const filesystemFailure =
       error instanceof MutationApplicationError
         ? error.filesystemError
-        : signal?.aborted
+        : unconfirmed
+          ? filesystemError('recovery_required', error.message, { retryable: false })
+          : signal?.aborted
           ? filesystemError(
               'cancelled',
               `Mutation cancelled for ${relativePath}.`,
@@ -2224,6 +2329,7 @@ async function applyChange(params: {
     )
     return {
       status: 'invalid',
+      ...(unconfirmed ? { unconfirmed: true as const } : {}),
       file: relativePath,
       exists: observedExists,
       error: filesystemFailure,

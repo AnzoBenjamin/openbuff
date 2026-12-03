@@ -7,6 +7,7 @@ import { terminalExecutionStatusSchema } from '@codebuff/common/tools/params/too
 import { getHostReadProjectRoot, type HostReadPolicy } from '@codebuff/common/util/project-path-containment'
 
 import { ExecutionRefusalError, executionRefusal, isExecutionRefusalError, refusalForSignal } from '../services/execution-launch'
+import { fileChangeHookRootSchema } from '../provider-config'
 
 import { computeWorktreeSnapshotIdentity, runGitBounded } from './get-change-review-bundle'
 import {
@@ -117,15 +118,22 @@ function classifyHookOutput(
     }
     if (injected) {
       const match = unmatched.findIndex(hook => !hook.runPerFile &&
-        hook.command === row.command && (hook.name ?? hook.command) === row.hookName)
+        hook.command === row.command && (hook.name ?? hook.command) === row.hookName &&
+        hook.root === row.validationRoot && hook.contractGroup === row.contractGroup)
       if (match === -1) {
         failed = true
         continue
       }
       unmatched.splice(match, 1)
     }
-    const exitCode = confirmedHookExit(row, cwd, injected)
-    if (exitCode !== undefined) executedChecks.push({ kind: 'hook', hookName: row.hookName, command: row.command, exitCode })
+    const root = row.validationRoot === undefined ? undefined : fileChangeHookRootSchema.safeParse(row.validationRoot)
+    const exitCode = root && !root.success ? undefined
+      : confirmedHookExit(row, root?.success ? path.join(cwd, root.data) : cwd, injected)
+    if (exitCode !== undefined) executedChecks.push({
+      kind: 'hook', hookName: row.hookName, command: row.command, exitCode,
+      ...(root?.success ? { validationRoot: root.data } : {}),
+      ...(typeof row.contractGroup === 'string' ? { contractGroup: row.contractGroup } : {}),
+    })
     if (exitCode !== 0) failed = true
   }
   const hasExecutedHook = executedChecks.length > 0
@@ -358,6 +366,12 @@ export async function runTargetedValidation(params: {
   const snapshotChanged = 'snapshotId' in after && after.snapshotId !== before.snapshotId
   const status = snapshotChanged || afterIdentityError !== undefined ? 'failed' : hookResult.status
   const refusal = cancellation ?? ('errorMessage' in after ? after.executionRefusal : undefined) ?? hookResult.refusal
+  const groups = new Set(hookResult.results.flatMap(row => typeof row.contractGroup === 'string' ? [row.contractGroup] : []))
+  const contracts = [...groups].map(group => ({
+    group,
+    status: status === 'passed' ? 'passed' as const : 'failed' as const,
+    checks: hookResult.executedChecks.filter(check => check.kind === 'hook' && check.contractGroup === group),
+  }))
   return [
     {
       type: 'json',
@@ -383,6 +397,7 @@ export async function runTargetedValidation(params: {
         results: hookResult.results,
         executedChecks: hookResult.executedChecks,
         attestedChecks: status === 'passed' ? hookResult.executedChecks : [],
+        ...(contracts.length ? { contracts } : {}),
         ...(refusal ? { executionRefusal: refusal } : {}),
       },
     },

@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { spawnSettledSubagent } from '@codebuff/agent-runtime/supervision/process-supervisor'
 import { execFileSync } from 'node:child_process'
 import {
   existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
@@ -7,6 +8,8 @@ import {
 import { devNull, tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 
+import { nativeBinary, startNativeRepositoryAuthority } from './fixtures/native-repository-authority'
+import { RepositoryAuthorityClient } from '../services/repository-authority-client'
 import { openWorktreeAllocationAuthority } from '../services/worktree-allocation-authority'
 import { managedWorkspaceWorker } from '../services/workspace-worker-run-policy'
 import { getDefaultFilesystemAuthority, hashFileContent } from '../tools/filesystem-authority'
@@ -42,15 +45,46 @@ function fixture() {
   const launches = new Map<string, {
     input: Parameters<typeof run>[0]
     finish(termination: NonNullable<RunState['runOutcome']>['termination']): void
+    readyFile?: string
   }>()
-  const runWorker: typeof run = (input) => new Promise((resolve) => {
-    launches.set(input.cwd!, { input, finish: (termination) => resolve({ output: { type: 'lastMessage', value: [] }, runOutcome: { termination } }) })
-  })
+  let superviseLocal = false
+  const runWorker: typeof run = async (input) => {
+    if (!superviseLocal) return new Promise((resolve) => {
+      launches.set(input.cwd!, { input, finish: (termination) => resolve({ output: { type: 'lastMessage', value: [] }, runOutcome: { termination } }) })
+    })
+    const completion = join(input.harnessStateDir!, 'supervised-fixture-finish')
+    const readyFile = join(input.harnessStateDir!, 'supervised-fixture-ready')
+    const receipt = {
+      schemaVersion: 1, receiptId: `receipt-${launches.size}`, taskId: 'fixture-validation', role: 'editor', agentId: typeof input.agent === 'string' ? input.agent : input.agent.id,
+      status: 'completed', runOutcome: { termination: 'completed' }, changedFiles: [],
+      requirementsAddressed: [], acceptanceCriteriaAddressed: [], findingsAddressed: [],
+      evidence: [], assumptions: [], unresolved: [], requestedValidation: [], artifacts: [], errors: [],
+    }
+    const childCode = `
+      import { existsSync, writeFileSync } from 'node:fs'
+      if (!existsSync('seed.txt')) process.exit(2)
+      writeFileSync(${JSON.stringify(readyFile)}, process.cwd())
+      while (!existsSync(${JSON.stringify(completion)})) await Bun.sleep(10)
+      console.log(${JSON.stringify(JSON.stringify(receipt))})
+    `
+    const pending = spawnSettledSubagent({
+      childModulePath: import.meta.path, cmdOverride: [process.execPath, '--no-env-file', '-e', childCode],
+      cwd: input.cwd, env: {}, signal: input.signal, timeoutMs: 30_000,
+    })
+    launches.set(input.cwd!, { input, readyFile, finish: () => writeFileSync(completion, 'release') })
+    const settled = await pending
+    return {
+      output: { type: 'lastMessage', value: [] },
+      runOutcome: { termination: settled.cleanup?.status === 'complete' && settled.receipt ? 'completed' : 'cleanup_failure' },
+      executionCleanup: settled.cleanup ? [settled.cleanup] : [],
+    }
+  }
   const services: ReturnType<typeof openWorktreeAllocationAuthority>[] = []
   return {
     cwd, pool, git, approval, launches,
-    open() {
-      const service = openWorktreeAllocationAuthority(pool, { gitExecutable, runWorker })
+    open(daemonSocket?: string) {
+      superviseLocal ||= daemonSocket !== undefined
+      const service = openWorktreeAllocationAuthority(pool, { gitExecutable, runWorker, daemonSocket, validationContract: ['/usr/bin/test', '-f', 'seed.txt'] })
       services.push(service)
       return service
     },
@@ -148,10 +182,12 @@ linuxTest('previews a selected non-HEAD ref without a checkout or grant and cons
   } finally { await f.close() }
 })
 
-linuxTest('two live managed writers cannot address each other’s jobs or files; exact receipts only advise manual integration', async () => {
+linuxTest('two live managed writers stay isolated and exact receipts select the reviewed tree', async () => {
   const f = fixture()
+  const daemonDirectory = join(f.pool, 'daemon-landing')
+  let daemon = nativeBinary ? await startNativeRepositoryAuthority(f.cwd, daemonDirectory) : undefined
   try {
-    const service = f.open()
+    const service = f.open(daemon?.socketPath)
     const refs = f.git('show-ref')
     const sourceFile = join(f.cwd, 'seed.txt')
     writeFileSync(sourceFile, 'operator source dirt\n')
@@ -169,13 +205,19 @@ linuxTest('two live managed writers cannot address each other’s jobs or files;
     const reviews: WorkspaceWorkerEditReview[] = []
     const hosts = rows.map((row) => opened(f.openWorker(service, row, reviews)))
     const jobs = hosts.map((host, i) => started(host.delegate(request(rows[i]!.grantId, `job-${i}`))))
-    await Promise.resolve() // both worker runners have entered, neither has settled
+    const bothReady = () => f.launches.size === rows.length &&
+      [...f.launches.values()].every(entry => !entry.readyFile || existsSync(entry.readyFile))
+    for (let attempt = 0; attempt < 100 && !bothReady(); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(bothReady()).toBe(true)
     for (const [i, host] of hosts.entries()) {
       const own = rows[i]!
       const foreign = rows[1 - i]!
       const ownJob = jobs[i]!
       const otherJob = jobs[1 - i]!
       const entry = f.launches.get(own.cwd)!
+      if (entry.readyFile) expect(readFileSync(entry.readyFile, 'utf8')).toBe(own.cwd)
       expect(entry.input.hostConfiguration).toMatchObject({ invocationCwd: own.cwd, projectRoot: own.cwd })
       expect(host.list(leadSessionId).reservations).toEqual([ownJob])
       expect(host.inspect(leadSessionId, ownJob.sessionId)?.live).toBe(true)
@@ -220,8 +262,23 @@ linuxTest('two live managed writers cannot address each other’s jobs or files;
     expect(reviews.map(({ cwd, runId, sessionId }) => ({ cwd, runId, sessionId }))).toEqual(
       rows.map((row, i) => ({ cwd: row.cwd, runId: jobs[i]!.runId, sessionId: jobs[i]!.sessionId })),
     )
+    if (daemon) {
+      await daemon.stop()
+      daemon = await startNativeRepositoryAuthority(f.cwd, daemonDirectory, false)
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        expect((await client.childInventory()).children.filter(row => row.kind === 'lane').map(row => row.runId).sort())
+          .toEqual(jobs.map(job => job.runId).sort())
+      } finally { client.close() }
+    }
     for (const row of rows) f.launches.get(row.cwd)!.finish('completed')
     await Promise.all(hosts.map((host, i) => host.wait(leadSessionId, jobs[i]!.sessionId, 1_000)))
+    if (daemon) {
+      const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
+      try {
+        expect((await client.childInventory()).unresolved).toBe(0)
+      } finally { client.close() }
+    }
     const receipts = rows.map((row) => observed(service, row.id))
     for (const [i, receipt] of receipts.entries()) {
       expect(receipt).toMatchObject({ allocationId: rows[i]!.id, cwd: rows[i]!.cwd, source: f.approval.source,
@@ -232,7 +289,35 @@ linuxTest('two live managed writers cannot address each other’s jobs or files;
       })
     }
     const choice = { decision: 'review-manual-integration' as const, receipts: selection(receipts) }
-    expect(service.decide(choice)).toMatchObject({ status: 'manual-review-required', reviewCredit: 'none' })
+    expect(service.decide(choice)).toMatchObject({
+      status: 'manual-review-required', reviewCredit: 'none',
+      merge: { tree: expect.stringMatching(/^[a-f0-9]{40}$/), baseCommit: f.approval.source.commit, changedPaths: 2 },
+    })
+    let landingRef: string | undefined
+    if (daemon) {
+        const preview = service.decide(choice)
+        if (preview.status !== 'manual-review-required') throw new Error('Expected the selected tree')
+        const selection = { receipts: choice.receipts, expectedTree: preview.merge.tree, socketPath: daemon.socketPath, leadSessionId }
+        expect(await service.land({ ...selection, expectedTree: '0'.repeat(40) })).toMatchObject({ status: 'blocked', reason: 'stale-preview' })
+        expect(await service.land({ ...selection, leadSessionId: 'outside' })).toMatchObject({ status: 'blocked', reason: 'selection-owner-changed' })
+        const landing = await service.land(selection)
+        expect(landing).toMatchObject({ status: 'landed', epoch: 2, tree: preview.merge.tree, alreadyPublished: false })
+        if (landing.status !== 'landed') throw new Error(JSON.stringify(landing))
+        landingRef = landing.ref
+        expect(f.git('show', `${landing.ref}:owned-0.txt`)).toBe('edit in 0')
+        expect(f.git('show', `${landing.ref}:owned-1.txt`)).toBe('edit in 1')
+        expect(f.git('rev-parse', 'HEAD')).toBe(f.approval.source.commit)
+        expect(await service.land(selection)).toMatchObject({ status: 'landed', commit: landing.commit, alreadyPublished: true })
+      expect(landing.validations).toHaveLength(2)
+    }
+    const occupied = join(f.cwd, 'owned-0.txt')
+    writeFileSync(occupied, 'operator created the same path\n')
+    expect(service.decide(choice)).toMatchObject({ status: 'blocked', reason: 'source-worktree-conflict', conflict: { path: 'owned-0.txt' } })
+    expect(readFileSync(occupied, 'utf8')).toBe('operator created the same path\n')
+    f.git('add', '--', 'owned-0.txt')
+    unlinkSync(occupied)
+    expect(service.decide(choice)).toMatchObject({ status: 'blocked', reason: 'source-worktree-conflict' })
+    f.git('update-index', '--force-remove', '--', 'owned-0.txt')
     expect(service.decide({ ...choice, receipts: [choice.receipts[0]!, choice.receipts[0]!] })).toMatchObject({ status: 'blocked', reason: 'invalid-selection' })
     for (const row of rows) writeFileSync(join(row.cwd, 'seed.txt'), `conflicts in ${row.id}\n`)
     expect(service.decide(choice)).toMatchObject({ status: 'blocked', reason: 'stale-receipt', reviewCredit: 'none' })
@@ -240,11 +325,11 @@ linuxTest('two live managed writers cannot address each other’s jobs or files;
     expect(service.decide(conflicting)).toMatchObject({ status: 'blocked', reason: 'overlap', reviewCredit: 'none' })
     expect(service.decide({ ...conflicting, decision: 'keep-separate' })).toMatchObject({ status: 'kept-separate', reviewCredit: 'none' })
     for (const row of rows) expect(readFileSync(join(row.cwd, 'seed.txt'), 'utf8')).toBe(`conflicts in ${row.id}\n`)
-    expect(f.git('show-ref')).toBe(refs)
+    expect(f.git('show-ref').split('\n').filter(line => !landingRef || !line.endsWith(` ${landingRef}`)).join('\n')).toBe(refs)
     expect(readFileSync(sourceFile, 'utf8')).toBe('operator source dirt\n')
     f.git('commit', '--quiet', '-am', 'Owned fixture advances approved ref')
     expect(service.decide(conflicting)).toMatchObject({ status: 'blocked', reason: 'source-moved', reviewCredit: 'none' })
-  } finally { await f.close() }
+  } finally { try { await f.close() } finally { await daemon?.stop() } }
 })
 
 linuxTest('clean cleanup is exact and non-forced; ignored data and staged divergence are retained', async () => {

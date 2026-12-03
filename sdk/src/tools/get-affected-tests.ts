@@ -9,17 +9,21 @@ export async function getAffectedTests(
   signal?: AbortSignal,
   options: TestImpactOptions & { references?: ReadonlyArray<{ source: string; path: string }> } = {},
 ): Promise<CodebuffToolOutput<'get_affected_tests'>> {
-  // These are already-retrieved relationships, not a request to start or
-  // refresh an index. The routing service rechecks each test path on disk.
+  // Caller references supplement host discovery. The routing service rechecks
+  // each candidate on disk and keeps the result advisory.
   const bySource = new Map<string, string[]>()
   for (const { source, path } of options.references?.slice(0, 500) ?? []) {
     const paths = bySource.get(source) ?? []
     paths.push(path)
     bySource.set(source, paths)
   }
-  const reverseDeps = options.reverseDeps ?? (options.references?.length ? (file: string) => bySource.get(file) ?? [] : undefined)
+  const reverseDeps = options.reverseDeps || bySource.size
+    ? (file: string) => [...new Set([...(options.reverseDeps?.(file) ?? []), ...(bySource.get(file) ?? [])])]
+    : undefined
   const value = await discoverAffectedTestRoutes(cwd, files, {
-    reverseDeps, referencesTruncated: (options.references?.length ?? 0) > 500,
+    reverseDeps,
+    referencesTruncated: options.referencesTruncated || (options.references?.length ?? 0) > 500,
+    referencesUnavailable: options.referencesUnavailable,
   }, signal)
   return [{ type: 'json', value }]
 }
