@@ -43,6 +43,7 @@ export type WorkspaceWorkerHostOptions = {
   hostConfiguration?: HostConfigurationInputs
   logger?: Logger
   reviewEdit?: (request: WorkspaceWorkerEditReview) => Promise<boolean>
+  /** Optional wall-clock limit for each worker run. */
   runTimeoutMs?: number
 }
 export type WorkspaceWorkerDelegation = Omit<WorkspaceWorkerRequest, 'taskBasis'> & {
@@ -171,7 +172,7 @@ function createHost(options: WorkspaceWorkerHostOptions, executeRun: typeof run,
           projectContextMode: 'paths', projectFiles: {}, repositoryIntelligence: false,
           harnessStateDir: options.stateDirectory, approvalMode: 'strict', inheritEnv: false,
           signal: controller.signal, steering, agentCoordination: false, workspaceSessionId: sessionId,
-          logger: options.logger, runTimeoutMs: options.runTimeoutMs ?? 120_000, maxAgentSteps: 24,
+          logger: options.logger, runTimeoutMs: options.runTimeoutMs, maxAgentSteps: 24,
           spending: { mode: 'strict-capped', currency: 'USD', capCents: reservation.budgetUsdMicros / 10_000 },
           // read_files resolves its own path aliases and uses fileFilter, not
           // the mutation authority's filesystemPolicy.

@@ -36,6 +36,33 @@ function fixture() {
   return { directory, cwd, profile, ledger, observation, open, approve, request, read, expire: () => { now += 2000 }, close: () => rmSync(directory, { recursive: true, force: true }) }
 }
 
+linuxTest.each([undefined, 5_000])('worker forwards only the selected run timeout (%s)', async (runTimeoutMs) => {
+  const f = fixture()
+  mkdirSync(f.profile, { mode: 0o700 })
+  const authority = f.open()
+  const grant = f.approve(authority)
+  const dispatched: Parameters<typeof run>[0][] = []
+  const host = createWorktreeBoundWorkerHost({
+    authority, cwd: f.cwd, stateDirectory: f.profile, runTimeoutMs,
+    agentDefinitions: [{ id: 'worker', displayName: 'Worker' }],
+  }, { grantId: grant.id, ownsWorktree: () => true }, async (options) => {
+    dispatched.push(options)
+    return joined('completed')
+  })
+  try {
+    const job = host.delegate(f.request(grant.id, 'worker-timeout'))
+    if (job.status !== 'started') throw new Error(`Expected a start: ${job.status}`)
+    expect(await host.wait('lead', job.reservation.sessionId, 1_000)).toMatchObject({
+      waitStatus: 'joined', terminal: { outcome: 'completed' },
+    })
+    expect(dispatched.map((options) => options.runTimeoutMs)).toEqual([runTimeoutMs])
+  } finally {
+    await host.close()
+    authority.close()
+    f.close()
+  }
+})
+
 linuxTest('projects exact concurrent actors using one join per batched revision, not raw chunks', async () => {
   const f = fixture()
   try {

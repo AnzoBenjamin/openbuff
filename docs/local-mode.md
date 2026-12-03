@@ -191,6 +191,9 @@ silently cancel admitted work. An authorized Lead can use `agent_inbox`'s
 `managed-task` operation. A completed run is not proof that an edit applied or
 a task passed validation.
 
+Managed worker runs have no default wall-clock limit. SDK hosts can set
+`runTimeoutMs` to impose one.
+
 **W** opens Worktrees for detached, explicitly approved allocations. Review
 the exact ref and commit before creating a checkout. Use the allocation's
 detail for receipts, manual integration review, or exact clean-only removal.

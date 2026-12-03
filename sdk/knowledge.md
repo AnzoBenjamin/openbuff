@@ -22,6 +22,7 @@
 ## Workspace worker and service custody
 
 - `workspace-worker-authority.ts` holds owner-private grants and one-use reservations. `workspace-worker-host.ts` pins a managed run to that scope, reserves a strict provider budget, and requires exact edit approval. Unconfirmed cleanup holds the write slot across restart. Linked assignments and general ACP prompts cannot consume these grants.
+- Managed worker runs have no default wall-clock deadline. `WorkspaceWorkerHostOptions.runTimeoutMs` lets an SDK host select a deadline for each run.
 - Saved ACP reattachment requires the original private owner record. Workspace status and passive reads do not create replacement sessions. Shared services remain with their original process host even when the initiating consumer releases its lease. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
 
 ## Typed documentation and filesystem results
