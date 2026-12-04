@@ -46,11 +46,42 @@ type StructuredReviewerOutput = {
   schemaVersion?: number
   findingRecords?: ReviewerFindingRecord[]
   runtimeEvidenceRequests?: ReviewerRuntimeEvidenceRequest[]
+  runtimeEvidenceAssessments?: Array<{
+    id: string
+    receiptId: string
+    status: 'satisfied' | 'insufficient'
+  }>
 }
 
 type ReviewerRuntimeEvidenceRequest = {
   id: string
   description: string
+  criterion?: string
+}
+
+/** Triage and reviewer proposals cannot add mandatory acceptance criteria. */
+export function declaredRuntimeCriteria(requirements: string): string[] {
+  return requirements.slice(0, 16_000).split(/[\r\n;]+|(?<=[.!?])\s+/)
+    .map(normalizeRuntimeCriterion)
+    .filter((text) => text.length <= 500 && !/\b(?:optional|if convenient|if useful|not required|do not|don't|no need)\b/i.test(text))
+    .filter((text) => /^(?:required )?runtime evidence:\s*\S/i.test(text) ||
+      /^(?:please\s+)?(?:measure|benchmark|profile)\s+\S/i.test(text) ||
+      /^(?:please\s+)?(?:verify|confirm)\s+(?:at runtime\b|in a (?:local|test|staging) (?:instance|environment|server)\b)/i.test(text))
+    .slice(0, 20)
+}
+
+function normalizeRuntimeCriterion(text: string): string {
+  return text.trim().replace(/^(?:[-*]\s+|\d+[.)]\s+)/, '').replace(/\s+/g, ' ')
+}
+
+export function matchRuntimeCriterion(criterion: string | undefined, declared: string[]): string | undefined {
+  return criterion === undefined ? undefined : declared.find((text) => text === normalizeRuntimeCriterion(criterion))
+}
+
+/** Runtime requirements are adjudicated by the specialist evidence ledger. */
+export function getSpecialistSourceVerdict(toolResult: unknown): ReviewerFinalizationVerdict {
+  const verdict = resolveReviewerFinalizationVerdict(toolResult, false, true)
+  return verdict === 'NON_BLOCKING' ? '' : verdict
 }
 
 export function partitionSpecialistReviewBlockers(
@@ -1016,13 +1047,14 @@ export function getSecurityReviewerFinalizationVerdict(
 function resolveReviewerFinalizationVerdict(
   toolResult: unknown,
   allowNonBlocking: boolean,
+  sourceOnly = false,
 ): 'LOOKS_GOOD' | 'NON_BLOCKING' | '' {
   // Automated gates accept only schema-backed structured reviewer output.
   const structured = collectStructuredReviewerOutputs(toolResult)
   // Coverage-adequacy contract (M6.3): missing coverage blocks finalization
   // even if the text verdict is LOOKS_GOOD / NON_BLOCKING.
   if (structured.some((entry) =>
-    entry.coverage === 'missing' || (entry.runtimeEvidenceRequests?.length ?? 0) > 0,
+    entry.coverage === 'missing' || (!sourceOnly && (entry.runtimeEvidenceRequests?.length ?? 0) > 0),
   )) {
     return ''
   }
@@ -1288,13 +1320,25 @@ function visitForStructuredVerdict(
               ]
             })
           : undefined,
+        runtimeEvidenceAssessments: Array.isArray(record.runtimeEvidenceAssessments)
+          ? record.runtimeEvidenceAssessments.slice(0, 4).flatMap((item) => {
+              if (!item || typeof item !== 'object') return []
+              const { id, receiptId, status } = item as Record<string, unknown>
+              if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
+                typeof receiptId !== 'string' || !receiptId || receiptId.length > 240 ||
+                (status !== 'satisfied' && status !== 'insufficient')) return []
+              return [{ id, receiptId, status }]
+            })
+          : undefined,
         runtimeEvidenceRequests: Array.isArray(record.runtimeEvidenceRequests)
           ? record.runtimeEvidenceRequests.slice(0, 4).flatMap((item) => {
               if (!item || typeof item !== 'object') return []
-              const { id, description } = item as Record<string, unknown>
+              const { id, description, criterion } = item as Record<string, unknown>
               if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
                 typeof description !== 'string' || !description.trim() || description.length > 1000) return []
-              return [{ id, description: description.trim() }]
+              return [{ id, description: description.trim(),
+                ...(typeof criterion === 'string' && criterion.length <= 500 && { criterion }),
+              }]
             })
           : undefined,
       })

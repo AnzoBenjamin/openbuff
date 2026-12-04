@@ -2590,13 +2590,20 @@ export async function loopAgentSteps(
     // the progressive surface onto a per-step template.toolNames so unlocked
     // model tools are accepted and still-locked tools stay rejected at execute
     // time without changing the tool-executor signature.
+    const reviewerOutputSchema = agentTemplate.programmaticConfig?.nativeReviewerOutput === true
+      ? agentTemplate.outputSchema : undefined
+    const reviewAssignment = reviewerOutputSchema && initialAgentState.ancestorRunIds.length === 1
+      ? getSpecialistReviewAssignment(params.spawnParams) : undefined
+    // Assigned specialists receive the parent's scoped diff as data. Manual
+    // reviews retain the ordinary bundle tool; direct source reads stay local.
+    const effectiveNames = (state: AgentState) => {
+      const names = getEffectiveAgentToolNames(agentTemplate, state)
+      return reviewAssignment ? names.filter(name => name !== 'get_change_review_bundle') : names
+    }
     const projectEffectiveAgentTemplate = (
       state: AgentState,
     ): AgentTemplate => {
-      const effectiveToolNames = getEffectiveAgentToolNames(
-        agentTemplate,
-        state,
-      )
+      const effectiveToolNames = effectiveNames(state)
       if (
         effectiveToolNames.length === agentTemplate.toolNames.length &&
         effectiveToolNames.every(
@@ -2610,17 +2617,11 @@ export async function loopAgentSteps(
         toolNames: effectiveToolNames,
       }
     }
-    const reviewerOutputSchema = agentTemplate.programmaticConfig?.nativeReviewerOutput === true
-      ? agentTemplate.outputSchema
-      : undefined
-    const reviewAssignment = reviewerOutputSchema && initialAgentState.ancestorRunIds.length === 1
-      ? getSpecialistReviewAssignment(params.spawnParams)
-      : undefined
     const buildTools = async (state: AgentState): Promise<ToolSet> => {
       const nextTools = await getToolSet({
         agentId: agentTemplate.id,
         reviewerOutputSchema,
-        toolNames: modelToolNamesWithSpawnCatalog(getEffectiveAgentToolNames(agentTemplate, state), modelSpawnCatalog),
+        toolNames: modelToolNamesWithSpawnCatalog(effectiveNames(state), modelSpawnCatalog),
         additionalToolDefinitions: createAdditionalToolDefinitionsWithCache(() => state),
         agentTools,
         skills: fileContext.skills ?? {},
@@ -3445,6 +3446,7 @@ export async function loopAgentSteps(
           tools,
           template: agentTemplate,
           toolCallParams: currentParams,
+          hasParentCompactionPermit: () => permit !== undefined,
           takeParentCompactionPermit: () => {
             const selected = permit
             permit = undefined
@@ -4431,7 +4433,7 @@ export async function loopAgentSteps(
           cause: {
             code: 'invalid_tool_calls_repeated',
             message: `${performingReadPlanRecovery === true
-              ? 'Paused after three consecutive identical invalid tool calls.'
+              ? 'Paused after repeated file reads without selectors.'
               : 'Paused after the previously read regions could not be refreshed.'} Tool arguments failed validation for: read_files. Recovery stopped because ${readPlanRecoveryFailed}. No file or edit was guessed.`,
           },
         }
@@ -4466,11 +4468,12 @@ export async function loopAgentSteps(
             }
           }
         }
-        if (exactRefresh || repeatedToolCallErrors >= 3) {
+        if (exactRefresh || (canRecover && repeatedToolCallErrors >= 2) || repeatedToolCallErrors >= 3) {
           if (canRecover) {
             // On a paused continuation, a journal-confirmed native read can
             // recover the first empty request. Otherwise try one budgeted
-            // tool-free inference after the normal identical-call threshold.
+            // tool-free inference as soon as the first correction repeats
+            // the empty call. Let other argument errors use the usual limit.
             readPlanRecoveryPending = exactRefresh ?? true
             readPlanRecoveryUsed = true
             lastToolCallErrorSignature = undefined

@@ -47,32 +47,48 @@ function addInterval(intervals: Interval[], next: Interval): Interval[] {
  * Only compact byte ranges/hashes are retained, never file contents. */
 export function createGateReadEvidence() {
   const byActor = new Map<string, Map<string, Observation>>()
+  const incomplete = new Set<string>()
   let totalPaths = 0
   return {
     record(actor: string, value: unknown) {
       const result = readFilesResultV1Schema.safeParse(value)
-      if (!result.success) return
+      if (!result.success) { incomplete.add(actor); return }
       let paths = byActor.get(actor)
       for (const item of result.data.results) {
         const path = item.path
         if (path.length > 4_096 || /[\\:\x00-\x1f\x7f]/.test(path) ||
-            path.split('/').some((part) => !part || part === '.' || part === '..')) continue
+            path.split('/').some((part) => !part || part === '.' || part === '..')) {
+          incomplete.add(actor)
+          continue
+        }
         const observed = projectItem(item)
-        if (!observed) continue
+        if (!observed) { incomplete.add(actor); continue }
         if (!paths) {
-          if (byActor.size >= maxActors) return
+          if (byActor.size >= maxActors) { incomplete.add(actor); return }
           paths = new Map()
           byActor.set(actor, paths)
         }
         const prior = paths.get(path)
         if (!prior) {
-          if (paths.size >= maxPathsPerActor || totalPaths >= maxObservedPaths) continue
+          if (paths.size >= maxPathsPerActor || totalPaths >= maxObservedPaths) {
+            incomplete.add(actor)
+            continue
+          }
           totalPaths++
+        } else if (prior.marker !== observed.marker) {
+          // The reviewer saw two versions; the later read is still usable for
+          // in-run attestation, but cannot describe the inputs to a saved verdict.
+          incomplete.add(actor)
         }
         paths.set(path, prior?.marker === observed.marker
           ? { ...observed, intervals: addInterval(prior.intervals, observed.intervals[0]!) }
           : observed)
       }
+    },
+    dependencies(actor: string): Readonly<Record<string, string>> | undefined {
+      const observed = byActor.get(actor)
+      if (!observed?.size || incomplete.has(actor)) return undefined
+      return Object.freeze(Object.fromEntries([...observed].map(([path, value]) => [path, value.marker])))
     },
     covers(actor: string, path: string, marker: string): boolean {
       const observed = byActor.get(actor)?.get(path)

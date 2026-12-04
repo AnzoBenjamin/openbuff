@@ -860,6 +860,7 @@ function coerceReviewerPayloadFields(
     'reviewedFiles',
     'requirementCoverage',
     'runtimeEvidenceRequests',
+    'runtimeEvidenceAssessments',
     'advisories',
   ]) {
     const parsed = parseBoundedJsonString(output[key])
@@ -1062,6 +1063,9 @@ function extractReviewerAttestationCore(
         : {}),
       ...(Array.isArray(record.runtimeEvidenceRequests)
         ? { runtimeEvidenceRequests: compactAgentOutputValue(record.runtimeEvidenceRequests.slice(0, 4)) }
+        : {}),
+      ...(Array.isArray(record.runtimeEvidenceAssessments)
+        ? { runtimeEvidenceAssessments: compactAgentOutputValue(record.runtimeEvidenceAssessments.slice(0, 4)) }
         : {}),
       ...(Array.isArray(record.findings)
         ? {
@@ -2904,6 +2908,8 @@ function buildRuntimeAgentReceiptOrThrow(params: {
   const resolvedStatus = nonCompletedRun
     ? runOutcome.termination === 'cancelled'
       ? 'cancelled'
+      : runOutcome.termination === 'paused' && params.agentType === 'git-committer' && runOutcome.cause?.code.startsWith('commit_')
+        ? 'blocked'
       : isPartialExhaustion(runOutcome.termination) ? 'partial' : 'failed'
     : completionContractFailed
       ? 'partial'

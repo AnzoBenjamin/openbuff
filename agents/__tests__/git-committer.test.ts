@@ -151,7 +151,7 @@ describe('git-committer (M5.2 resurrected)', () => {
       input: { command: 'git status --short --branch' },
     })
     const branchStep = gen.next({
-      toolResult: [{ type: 'json', value: { stdout: '' } }],
+      toolResult: [{ type: 'json', value: { stdout: '', exitCode: 0 } }],
     } as any).value
     expect(branchStep).toMatchObject({
       toolName: 'git_branch',
@@ -223,6 +223,7 @@ describe('git-committer (M5.2 resurrected)', () => {
     gen: CommitterSteps,
     ownedPaths: string[],
     stagedStdout: string,
+    whitespaceExitCode = 0,
   ): unknown => {
     expect(gen.next().value).toMatchObject({
       toolName: 'run_terminal_command',
@@ -234,11 +235,10 @@ describe('git-committer (M5.2 resurrected)', () => {
       'git rev-parse --git-common-dir',
       'git branch --show-current',
       'git rev-parse --abbrev-ref --symbolic-full-name @{upstream}',
-      'git diff HEAD',
       'git log --oneline -10',
       `git add -- ${ownedPaths.map((path) => shellQuotePosix(path)).join(' ')}`,
       'git diff --cached --check',
-      'git diff --cached --name-only',
+      ...(whitespaceExitCode === 0 ? ['git diff --cached --name-only'] : []),
     ]
     for (const command of expectedCommands) {
       expect(step).toMatchObject({
@@ -249,12 +249,20 @@ describe('git-committer (M5.2 resurrected)', () => {
         feedJson({
           stdout:
             command === 'git diff --cached --name-only' ? stagedStdout : '',
-          exitCode: 0,
+          exitCode: command === 'git diff --cached --check' ? whitespaceExitCode : 0,
         }),
       ).value
     }
     return step
   }
+
+  test('whitespace rejection emits a blocked delivery result before inference', () => {
+    const gen = gitCommitter.handleSteps!({ params: { owned_paths: ['src/a.ts'] } } as any)
+    expect(advancePastStagedListing(gen, ['src/a.ts'], '', 2)).toMatchObject({
+      type: 'STEP_TEXT', blocked: { code: 'commit_whitespace_check_failed' },
+    })
+    expect(gen.next().done).toBe(true)
+  })
 
   test('handleSteps unstages offending staged paths and stops instead of committing', () => {
     if (!gitCommitter.handleSteps) return
@@ -392,7 +400,6 @@ describe('git-committer (M5.2 resurrected)', () => {
       'git rev-parse --git-common-dir',
       'git branch --show-current',
       'git rev-parse --abbrev-ref --symbolic-full-name @{upstream}',
-      'git diff HEAD',
       'git log --oneline -10',
     ]) {
       expect(step).toMatchObject({

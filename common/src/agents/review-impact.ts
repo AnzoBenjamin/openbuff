@@ -162,6 +162,7 @@ export function buildReviewImpactPacket(
         continue
       }
       if (!capturing || oldPath === undefined || newPath === undefined) continue
+      if (oldPath && newPath && oldPath !== newPath) continue
       const path = newPath || oldPath
       if (!scope.has(path)) continue
       const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)

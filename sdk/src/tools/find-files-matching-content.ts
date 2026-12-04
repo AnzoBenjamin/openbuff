@@ -1,6 +1,7 @@
 import {
   launchSearchProcess,
   finishSearchProcess,
+  reportSearchDeadline,
   searchExitStatus,
   searchExitError,
 } from './search-execution'
@@ -192,6 +193,7 @@ export async function findFilesMatchingContent({
         },
       },
     ]
+  const deadline = { label: 'File content search', timeoutSeconds, executionContext, callerSignal: signal }
   const launched = await launchSearchProcess({
     executionContext,
     callerSignal: signal,
@@ -205,7 +207,7 @@ export async function findFilesMatchingContent({
     return [
       {
         type: 'json',
-        value: { errorMessage: launched.cause, executionRefusal: launched },
+        value: reportSearchDeadline({ errorMessage: launched.cause, executionRefusal: launched }, deadline),
       },
     ]
   const node = launched.value
@@ -253,7 +255,7 @@ export async function findFilesMatchingContent({
       removeAbortListener()
       cancelTimeout()
       void finishSearchProcess(node, payload, partialOutput).then((value) =>
-        resolve([{ type: 'json', value }]),
+        resolve([{ type: 'json', value: reportSearchDeadline(value, deadline) }]),
       )
     }
 

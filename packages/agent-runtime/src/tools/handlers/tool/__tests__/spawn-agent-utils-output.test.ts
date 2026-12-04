@@ -193,6 +193,7 @@ describe('normalizeSpawnedAgentOutput missing-output durability', async () => {
     // The review is nested one level below the surface so the oversize
     // fallback's verdict-shaped fast path does NOT apply — this is the
     // destructive `{ type: 'agentReceipt', summary }` branch.
+    const assessments = [{ id: 'load-test', receiptId: 'basher-checked', status: 'satisfied' }]
     const normalized = (await normalizeAndPersist(
       {
         nested: {
@@ -201,6 +202,7 @@ describe('normalizeSpawnedAgentOutput missing-output durability', async () => {
           snapshotFingerprint: fingerprint,
           coverage: 'covered',
           reviewedFiles: ['src/a.ts'],
+          runtimeEvidenceAssessments: assessments,
           ...payload,
         },
       },
@@ -211,6 +213,7 @@ describe('normalizeSpawnedAgentOutput missing-output durability', async () => {
     expect(normalized.verdict).toBe('LOOKS_GOOD')
     expect(normalized.snapshotFingerprint).toBe(fingerprint)
     expect(normalized.reviewedFiles).toEqual(['src/a.ts'])
+    expect(normalized.runtimeEvidenceAssessments).toEqual(assessments)
   })
 
   test('bounds the attestation-core findings on the oversize summary fallback', async () => {

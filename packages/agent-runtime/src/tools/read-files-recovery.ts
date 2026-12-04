@@ -27,6 +27,33 @@ export function isSelectorlessRead(input: unknown): boolean {
   )
 }
 
+const SELECTOR_EXAMPLES = {
+  paths: { paths: ['src/file.ts'] },
+  ranges: { ranges: [{ path: 'src/file.ts', startLine: 20, endLine: 45 }] },
+  windows: { windows: [{ path: 'src/file.ts', window: 1 }] },
+  around: { around: [{ path: 'src/file.ts', match: 'export function run' }] },
+  symbol: { symbol: [{ path: 'src/file.ts', name: 'run', occurrence: 1 }] },
+  symbols: { symbols: [{ path: 'src/file.ts', names: ['run'] }] },
+}
+
+/** Canonical shapes only. Never echo untrusted arguments or choose a target. */
+export function buildReadFilesArgumentRecovery(
+  input: unknown,
+  issues: ReadonlyArray<{ path?: ReadonlyArray<PropertyKey> }> = [],
+) {
+  const args = record(input)
+  const missingSelector = isSelectorlessRead(input)
+  const examples = Object.entries(SELECTOR_EXAMPLES).flatMap(([field, example]) =>
+    issues.some(issue => issue.path?.[0] === field) || (args && Object.hasOwn(args, field))
+      ? [example] : [],
+  )
+  return {
+    reason: missingSelector ? 'missing_selector' : 'invalid_selector',
+    guidance: 'No files were read. Retry with a native object containing a non-empty selector array; omit unused selectors. Keep the intended paths and bounds. Each scoped selector needs its exact path; line, window and occurrence numbers are 1-indexed integers, not strings. Use the following shapes only as examples.',
+    examples: examples.length > 0 ? examples : [SELECTOR_EXAMPLES.paths, SELECTOR_EXAMPLES.ranges],
+  }
+}
+
 export function takeReadFilesRecoveryWindow(
   state: ReadFilesRecoveryState | undefined,
   input: unknown,

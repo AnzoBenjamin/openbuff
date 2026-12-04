@@ -207,6 +207,46 @@ for (const search of searches) {
     }
   })
 
+  test(`${search.name}: a search-only deadline during admission does not terminate its owner`, async () => {
+    const recorder = createExecutionProcessRecorder()
+    const clock = createControlledExecutionClock()
+    let entered!: () => void
+    let release!: () => void
+    const enteredApproval = new Promise<void>((resolve) => { entered = resolve })
+    const approval = new Promise<void>((resolve) => { release = resolve })
+    const root = project()
+    const fixture = createTerminalExecutionFixture({
+      projectRoot: root,
+      spawn: recorder.spawn,
+      clock: clock.clock,
+      scheduler: clock.scheduler,
+      authorize: async () => {
+        entered()
+        await approval
+        return { ok: true, basis: 'explicit-policy', decisionId: 'search-local-limit' }
+      },
+    })
+    try {
+      const pending = search.run({
+        projectPath: root,
+        pattern: 'AUTHORITY_SEARCH_MATCH',
+        timeoutSeconds: 1,
+        executionContext: fixture.context,
+      })
+      await enteredApproval
+      clock.advance(1_000)
+      release()
+      const value = (await pending)[0].value
+      expect(value.errorMessage).toMatch(/timed out after 1 second/i)
+      expect(value.executionRefusal).toBeUndefined()
+      expect(fixture.context.signal?.aborted).not.toBe(true)
+      expect(recorder.calls).toHaveLength(0)
+    } finally {
+      release()
+      fixture.dispose()
+    }
+  })
+
   test(`${search.name}: missing authority refuses before ripgrep`, async () => {
     const result = await search.run({
       projectPath: project(),

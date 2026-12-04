@@ -784,6 +784,14 @@ export async function processStream(
         params.commitStreamAttempt?.('tool-dispatch')
         let toolPromise: Promise<void>
         if (isNativeTool || transformed) {
+          if (agentTemplate.id === 'git-committer' && resolvedToolName === 'run_terminal_command') {
+            // The workspace revision is captured when executeToolCall starts,
+            // before the handler waits on its dependency. Queue this actor's
+            // shell calls before admission so its own preceding command cannot
+            // invalidate the next call's basis.
+            await previousPromise
+            signal.throwIfAborted()
+          }
           // Use executeToolCall for native tools or transformed agent calls
           toolPromise = executeToolCall({
             ...params,

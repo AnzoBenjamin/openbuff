@@ -734,11 +734,16 @@ contents to `HEAD` (including staged-only edits). Untracked paths need separate
 source reads. A clean worktree may yield a last-commit diff; this is not a
 substitute for a requested branch comparison or an empty uncommitted scope.
 
-During a post-edit specialist gate, a required runtime measurement appears as
-a runtime evidence request. Base2 can run an in-scope check through basher and
-return the successful, snapshot-bound command receipt to the requesting
-specialist. The specialist still has to evaluate the result before the gate
-can pass. Source findings go to repair-editor with their cited paths.
+During a post-edit specialist gate, an additional runtime measurement can block
+only when the review quotes a runtime criterion explicitly declared by the user.
+For example: `Required runtime evidence: measure p95 retry latency under the
+reconnect workload.` Other specialist proposals remain advisories; this does
+not make failing configured hooks or source findings optional. Base2 can run an
+in-scope check through basher. The originating specialist must accept the exact
+request and command receipt before the requirement clears. When the reviewed
+files change within the same task, the requirement stays open but its old
+measurement no longer counts. Source findings go to repair-editor with their
+cited paths.
 
 Select a specific local functional test, smoke check, or benchmark for runtime
 review:

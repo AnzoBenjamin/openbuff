@@ -72,6 +72,10 @@ export type GateWorkspace = Readonly<{
   requestFingerprint?: string
   /** Input authority other than the prompt; a bare Continue may keep specialist review work. */
   specialistContinuationContext?: string
+  /** Host-captured validation policy and non-prompt authority for delivery-only reuse. */
+  deliveryContinuationContext?: string
+  /** Complete, host-observed source inputs for a joined direct reviewer, or unavailable for opaque discovery. */
+  childReviewDependencies?(input: { agentId: string; agentType: string }): Readonly<Record<string, string>> | undefined
   /** Verify a direct child's completed native read against the gate's snapshot marker. */
   hasChildRead?(input: {
     agentId: string

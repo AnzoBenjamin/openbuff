@@ -278,6 +278,8 @@ export type Base2GateState = {
 export type Base2ActiveWorkState = Base2GateState & {
   /** Worktree/requirements that gave the live per-file credit its authority. */
   gateWorkspaceBasis?: string
+  /** Request-independent checkout and policy context for reusing a completed pass on delivery-only turns. */
+  gateDeliveryContext?: string
   touchedFiles: string[]
   changedFiles: string[]
   currentPhase: Base2ActiveWorkPhase
@@ -581,6 +583,13 @@ export type Base2ActiveWorkState = Base2GateState & {
    * Backward-compatible.
    */
   testWriterGateDone?: boolean
+  /** Exact cases introduced by the reviewer repair flow. A new turn must
+   * verify them again before using them as gate evidence. */
+  reviewerCoverageChecks?: Array<{
+    packageRoot: string
+    files: string[]
+    cases: import('@codebuff/common/util/gate-workspace').GateSelectedTestCase[]
+  }>
   /**
    * M3 (R1c) — true after the automated post-edit doc-writer gate has fired
    * for the current pending gate file set. Reset on pending-file-set change.
@@ -615,7 +624,12 @@ export type Base2ActiveWorkState = Base2GateState & {
       reviewableFiles: string[]
       result: import('@codebuff/common/agents/review-impact').ReviewImpact
     }
-    results: Record<string, { fingerprint: string; output: unknown }>
+    results: Record<string, {
+      fingerprint: string
+      output: unknown
+      /** A clean source verdict may cross cohort changes only with these complete native inputs. */
+      dependencyMarkers?: Readonly<Record<string, string>>
+    }>
   }
   /** Reviewer-family specialist gates completed for the current pending set. */
   specialistReviewGatesDone?: string[]
@@ -624,6 +638,9 @@ export type Base2ActiveWorkState = Base2GateState & {
     reviewer: string
     snapshot: string
     workspaceSnapshot: string
+    /** Durable requirement identity; a changed snapshot invalidates only the measurement. */
+    taskBasis?: string
+    criterion?: string
     files: string[]
     description: string
     run?: {

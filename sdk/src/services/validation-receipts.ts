@@ -73,6 +73,7 @@ type Pending = {
   actor: ExecutionActor
   baseline: Snapshot
   check?: Check
+  reuseBasis?: string
 }
 
 const SKIP_DIRECTORIES = new Set([
@@ -299,7 +300,7 @@ function scriptCapabilities(
   ): ResolvedCapabilities | undefined => {
     if (depth > 16) return undefined
     if (
-      /^(?:(?:tsc|vue-tsc) --noEmit(?: -p (?:\.|\.?\/[A-Za-z0-9_./-]+))?|(?:bunx|npx) --no-install (?:tsc|vue-tsc) --noEmit|(?:pnpm|yarn) exec (?:tsc|vue-tsc) --noEmit)$/.test(
+      /^(?:(?:tsc|vue-tsc) --noEmit(?: --pretty false)?(?: -p (?:\.|\.?\/[A-Za-z0-9_./-]+))?|(?:bunx|npx) --no-install (?:tsc|vue-tsc) --noEmit|(?:pnpm|yarn) exec (?:tsc|vue-tsc) --noEmit)$/.test(
         command,
       )
     ) {
@@ -329,7 +330,7 @@ function scriptCapabilities(
           : [launcher, ...(launcher === 'pytest' ? [] : ['node'])],
       )
     }
-    if (/^(?:eslint (?:\.|[A-Za-z0-9_./-]+)|biome check \.)$/.test(command)) {
+    if (/^(?:eslint (?:\.|[A-Za-z0-9_./-]+)|biome check \.|next lint --max-warnings=0)$/.test(command)) {
       const launcher = command.split(' ')[0]!
       return capabilitiesWithTools(
         ['lint'],
@@ -622,6 +623,7 @@ export function createValidationReceiptRegistry(
   const now = options.clock?.now.bind(options.clock) ?? Date.now
   const pending = new Map<ValidationReceiptAttempt, Pending>()
   let receipts: ValidationReceipt[] = []
+  const receiptReuseBases = new WeakMap<ValidationReceipt, string>()
   let closed = false
   const toolHashCache = new Map<string, { identity: string; hash: string }>()
   let observedPlan: ToolPlan = { executables: [], packages: [] }
@@ -1219,6 +1221,7 @@ export function createValidationReceiptRegistry(
       actor: ExecutionActor
       validationKind?: ValidationKind
       nativeHookCommands?: readonly string[]
+      reuseBasis?: string
     }): Promise<ValidationReceiptAttempt | undefined> {
       if (closed || !validActor(params.actor) || pending.size >= 16)
         return undefined
@@ -1291,11 +1294,26 @@ export function createValidationReceiptRegistry(
           actor: { ...params.actor },
           baseline,
           check,
+          reuseBasis: params.reuseBasis,
         })
         return token
       } catch {
         return undefined
       }
+    },
+    reuse(token: ValidationReceiptAttempt | undefined): ValidationReceipt | undefined {
+      const attempt = token && pending.get(token)
+      if (closed || !token || !attempt?.check || !attempt.reuseBasis) return undefined
+      const receipt = receipts.findLast((entry) =>
+        entry.rootRunId === attempt.actor.rootRunId &&
+        entry.producer.runId === attempt.actor.runId && entry.producer.agentId === attempt.actor.agentId &&
+        entry.cwd === attempt.cwd && entry.command === attempt.command &&
+        entry.checkKind === attempt.check?.kind && receiptReuseBases.get(entry) === attempt.reuseBasis &&
+        unchanged(entry.dependencyHashes, attempt.baseline.hashes),
+      )
+      if (!receipt) return undefined
+      pending.delete(token)
+      return structuredClone(receipt)
     },
     async complete(
       token: ValidationReceiptAttempt | undefined,
@@ -1309,7 +1327,14 @@ export function createValidationReceiptRegistry(
         const root = await rootPromise
         const checks: Array<{ check: Check; command: string }> = []
         if (attempt.check) {
-          if (outcome.exitCode !== 0) return undefined
+          if (outcome.exitCode !== 0) {
+            for (const receipt of receipts) {
+              if (receipt.command === attempt.command && receipt.cwd === attempt.cwd &&
+                  receipt.producer.runId === attempt.actor.runId && receipt.producer.agentId === attempt.actor.agentId &&
+                  receiptReuseBases.get(receipt) === attempt.reuseBasis) receiptReuseBases.delete(receipt)
+            }
+            return undefined
+          }
           checks.push({ check: attempt.check, command: attempt.command })
         } else {
           if (
@@ -1380,6 +1405,7 @@ export function createValidationReceiptRegistry(
         let result: ValidationReceipt | undefined
         for (const { check, command } of checks) {
           result = makeReceipt(attempt, check, command)
+          if (attempt.check && attempt.reuseBasis) receiptReuseBases.set(result, attempt.reuseBasis)
           result = aggregate(attempt, check, after) ?? result
         }
         return result

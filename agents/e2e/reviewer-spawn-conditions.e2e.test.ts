@@ -1290,10 +1290,13 @@ describe('base2 reviewer spawn conditions e2e', () => {
       touchedFiles: [],
       pendingGateFiles: [],
     })
-    // The bypass flag is published (turn-start recognition), but the gate is
-    // not re-armed: canSuggestFollowups stays unset (not forced to false).
-    expect((agentState as any).commitScopeBypassAuthorized).toBe(true)
     expect((agentState as any).canSuggestFollowups).toBeUndefined()
+    // The bypass binds after the status snapshot has been published. No path
+    // from a stale publication or unrelated dirt enters its scope.
+    gen.next()
+    expect((agentState as any).commitScopeBypassAuthorized).toBe(true)
+    expect((agentState as any).commitScopeBypassRecord.unvalidatedFiles).toEqual([])
+    expect((agentState as any).base2ActiveWork.pendingGateFiles).toEqual([])
   })
 
   test('test-local gateFileMarker matches production readGateFileContentMarker (parity guard)', () => {

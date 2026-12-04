@@ -367,6 +367,10 @@ exposes a stable structured contract to the user:
   reviewed snapshot and the live file.
 - Durable pass freshness is keyed on that same marker: a previously
   recorded pass is only honored if the current file's marker still matches.
+  If a credited file drifts, or a change of HEAD invalidates credit for paths
+  that are still dirty, the gate reopens instead of finalizing on stale credit.
+  A commit-only request can reuse a completed pass on the same checkout, HEAD,
+  validation policy, and approved file contents.
 - A file **deleted in the changeset** is recorded with the stable marker
   `missing`, which is creditable: the reviewer attests-by-absence, and a
   stable `missing` marker stays credited instead of re-arming the gate on
@@ -392,7 +396,19 @@ exposes a stable structured contract to the user:
   dimensions and nonempty requirement evidence. Eligible reduced reviews keep
   their explicit smaller contract.
 - Missing hooks or hooks that match no changed files are surfaced as
-  `REDUCED_ASSURANCE`, not ordinary validation success.
+  `REDUCED_ASSURANCE`. The progress message reports validation as skipped,
+  not passed, even if source review can proceed. A confirmed hook skip or
+  exact receipt reuse needs no extra status scan while HEAD is unchanged;
+  the gate still compares the approved bytes and rechecks the dirty scope
+  before granting credit. View the diff on demand with `/diff`.
+- Mixed source and test-coverage findings run through separate repair handoffs.
+  The source repair lands first. The test writer gets exact test targets and
+  identifies the new cases for the host to run. The coverage findings stay open
+  for the matching reviewer, and a resumed gate checks retained case selections
+  before granting credit.
+- Base2 reuses recognized validation commands within the same run when the
+  command, checkout, HEAD, execution profile, and captured inputs match a
+  successful receipt. `reuse_validation: false` requests a fresh execution.
 - Explicit reviewer bypasses retain the reason, authorization timestamp,
   pending files, fingerprint, and completed validation summary.
 
@@ -401,6 +417,10 @@ terminal `touchedPaths`), see
 [Concurrent gate isolation](./agents-and-tools.md#concurrent-gate-isolation-selfmutatedpaths).
 
 ### Git-committer commit guard and COMMIT ANYWAY bypass
+
+Git-committer runs terminal calls in order, admitting each call after the
+previous call settles. A failed staging or inspection preflight returns a
+blocked delivery receipt with the specific reason.
 
 When the gate system is active (`canSuggestFollowups !== undefined`), the
 tool executor (`packages/agent-runtime/src/tools/tool-executor.ts`) runs two

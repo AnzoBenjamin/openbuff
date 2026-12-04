@@ -373,7 +373,11 @@ export interface AgentStepContext {
   config?: Record<string, unknown>
 }
 
-export type StepText = { type: 'STEP_TEXT'; text: string }
+export type StepText = {
+  type: 'STEP_TEXT'
+  text: string
+  blocked?: { code: string; message: string }
+}
 export type GenerateN = { type: 'GENERATE_N'; n: number }
 
 /**

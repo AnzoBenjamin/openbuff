@@ -312,6 +312,9 @@ async function resolveSecurityScan(params: {
   if (scannable.length === 0) {
     return { status: 'skipped', reason: 'no-source-files', findings: [] }
   }
+  if (params.skipScan) {
+    return { status: 'skipped', reason: 'before-bundle-skipped', findings: [] }
+  }
   try {
     const baselineCommit = await resolveSecurityScanBaseline(params)
     if (!baselineCommit) {
@@ -321,7 +324,6 @@ async function resolveSecurityScan(params: {
       cwd: params.cwd,
       baselineCommit,
       files: scannable,
-      skipScan: params.skipScan,
       runner: params.runner,
       // P3 audit fix: forward the caller's cancellation so an aborted scan
       // settles promptly instead of waiting out the full timeout.
@@ -743,6 +745,8 @@ export async function getChangeReviewBundle(params: {
   cwd: string
   stateDir?: string
   max_chars?: number
+  /** Omit the display-only status scan while retaining exact Git membership. */
+  includeStatus?: boolean
   workspaceState?: WorkspaceStateV1
   signal?: AbortSignal
   securityScanRunner?: SemgrepRunner
@@ -761,15 +765,16 @@ export async function getChangeReviewBundle(params: {
   // the head.exitCode !== 0 arm below already fails closed on), and the
   // workspace identity resolves under the same bound — a wedged git can no
   // longer hang the bundle the gate invokes every cycle.
+  const includeStatus = params.includeStatus !== false
   const [git, head, workspace] = await Promise.all([
-    gitStatus({
+    includeStatus ? gitStatus({
       cwd: params.cwd,
       include_diff: false,
       signal: params.signal,
       timeoutMs: SNAPSHOT_ID_GIT_TIMEOUT_MS,
       executionContext: params.executionContext,
       phase: 'bundle',
-    }),
+    }) : undefined,
     runGitBounded(['rev-parse', 'HEAD'], params.cwd, params.signal, {
       timeoutMs: SNAPSHOT_ID_GIT_TIMEOUT_MS,
       maxOutputBytes: 4096,
@@ -791,14 +796,12 @@ export async function getChangeReviewBundle(params: {
   if (isExecutionRefusalError(workspace)) {
     return [{ type: 'json', value: { errorMessage: workspace.message, executionRefusal: workspace.refusal } }]
   }
-  const value = git[0]?.type === 'json' ? git[0].value : undefined
+  const value = git?.[0]?.type === 'json' ? git[0].value : undefined
   // Direct gitStatus() never emits the per-turn suppressed { unchanged }
   // variant (only applyGitStatusGate does). Fail closed if it appears so
   // TypeScript narrows to the full status/diff/truncated branch below.
   if (
-    !value ||
-    'errorMessage' in value ||
-    'unchanged' in value ||
+    (includeStatus && (!value || 'errorMessage' in value || 'unchanged' in value)) ||
     head.exitCode !== 0
   ) {
     return [
@@ -826,7 +829,7 @@ export async function getChangeReviewBundle(params: {
     ]
   }
   const headCommit = head.stdout.trim()
-  const status = value.status
+  const status = value && 'status' in value ? value.status : undefined
   // Derive `files` and the identity status from an uncollapsed porcelain
   // listing. `gitStatus` runs `git status --short --branch`, which collapses a
   // fully untracked directory into a single shallow entry (e.g. `?? .agents/`)
@@ -1016,7 +1019,7 @@ export async function getChangeReviewBundle(params: {
         workspaceRevision: params.workspaceState?.revision,
         workspaceSnapshotId: params.workspaceState?.snapshotId,
         headCommit,
-        status,
+        ...(status !== undefined && { status }),
         files,
         diff,
         diffBasis,

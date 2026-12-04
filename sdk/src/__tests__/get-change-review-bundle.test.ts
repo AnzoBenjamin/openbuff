@@ -110,6 +110,17 @@ describe('getChangeReviewBundle', () => {
     fs.writeFileSync(path.join(cwd, 'new.txt'), 'untracked\n')
     const [{ value }] = await getMediatedBundle({ cwd, skipSecurityScan: true })
     expect(value).toMatchObject({ diffBasis: 'worktree-vs-head', untrackedFiles: ['new.txt'] })
+    expect(value).toHaveProperty('status')
+    const executionHost = createTerminalExecutionFixture({ projectRoot: cwd })
+    executionHosts.push(executionHost)
+    const [{ value: scoped }] = await getMediatedBundle({
+      cwd, includeStatus: false, skipSecurityScan: true, executionContext: executionHost.context,
+    })
+    const { status: _displayStatus, ...evidence } = value as Extract<typeof value, { files: string[] }>
+    expect(scoped).toEqual(evidence)
+    const branches = executionHost.policyInputs.map(input => input.facts.branchId)
+    expect(branches).toContain('bundle.bundle-porcelain')
+    expect(branches).not.toContain('git-status.bounded.status.all')
     expect('diff' in value && value.diff).toContain('+staged')
     if (!('diff' in value)) throw new Error('Expected Git diff evidence')
     expect(buildReviewImpactPacket(['tracked.txt', 'new.txt'], value)).toMatchObject({

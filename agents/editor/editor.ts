@@ -192,7 +192,7 @@ You may make edits across multiple turns. After each edit you will see whether i
 - If the request is already satisfied and you submitted no transaction, finish with <editor_noop>[{"path":"src/config.ts","quote":"export const timeout = 1500","reason":"The requested 1500 ms default is already present."}]</editor_noop>. Use one exact source excerpt from a complete read_files result per target path and explain which requirement it satisfies. Do not claim that any edit, test, or review ran.
 - When every change has been made and all edits have applied successfully, stop: respond with a brief one-line confirmation and make no further tool calls.
 
-Important: You may call read_files only for exact files you need to edit or to recover after a failed/stale edit. You cannot search, write todos, spawn agents, or set output. set_output in particular should not be used. Do not call any unsupported tools!
+Important: Targets listed in the brief are automatically pre-read before your first step. Use the supplied complete read results directly. Request only missing or truncated context, new targets, or a required freshness/recovery read; never submit an empty paths array. You may call read_files only for exact files you need to edit or to recover after a failed/stale edit. Use the complete source already in view when it covers the edit; read again if needed after compaction, a change, or a freshness diagnostic. For repair handoffs, choose the smallest live read that can resolve the current finding; the listed companions are not a pre-read queue. You cannot search, write todos, spawn agents, or set output. set_output in particular should not be used. Do not call any unsupported tools!
 
 Deterministic large-file editing (follow this exactly to avoid edits that fail for no apparent reason):
 - Before the first edit to a large file, prefer read_files windows/around/symbol selectors to mint complete cap.v4 blocks; use read_files ranges only for an exact arbitrary line range. Pass basedOnRead / readCapability from that read on the edit; never invent same-step sticky authority.
@@ -358,6 +358,9 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
             return [{ id: finding.id, paths }]
           })
         : []
+      // A repair handoff's files describe where the finding can be diagnosed
+      // or fixed; they are not a checklist of mandatory mutations.
+      const repairByFinding = handoff?.role === 'repair-editor' && handoffFindings.length > 0
       const declaredFiles = extractTargetFiles(prompt, initialAgentState.messageHistory)
       const targetFiles = [...new Set([
         ...declaredFiles,
@@ -371,10 +374,10 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
       let agencyHasMutationResult = false
       let agentState = initialAgentState
 
-      // Prime the editor with the exact declared targets before its first model
-      // step. Only a complete authenticated paths read grants whole-file
-      // authorization. Missing targets remain eligible for create edits.
-      if (declaredFiles.length > 0) {
+      // Ordinary implementation briefs list work targets. A repair handoff
+      // can list diagnostic and writable companions, so let the model select
+      // the exact paths or ranges it needs instead of prefetching all of them.
+      if (declaredFiles.length > 0 && handoff?.role !== 'repair-editor') {
         const preRead = yield {
           toolName: 'read_files',
           input: { paths: declaredFiles },
@@ -444,10 +447,10 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         noopEvidence = (!agencyHasMutationResult || handoffFindings.length > 0)
           ? readNoopEvidence(finalMessage)
           : undefined
-        if (result.hitStepCap ||
-          (noopEvidence && !agencyHasMutationResult && targetFiles.every((path) =>
-            noopEvidence?.some((citation) => citation.path === path),
-          ))) break
+        const noopCoversWork = repairByFinding
+          ? handoffFindings.every(({ id, paths }) => hasFindingNoop(id, paths))
+          : targetFiles.every((path) => noopEvidence?.some((citation) => citation.path === path))
+        if (result.hitStepCap || (noopEvidence && !agencyHasMutationResult && noopCoversWork)) break
 
         const recovery = agencyHasMutationResult
           ? getPendingTransactionRecovery(history.slice(initialMessageHistoryLength))
@@ -502,30 +505,43 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
         targetFiles,
         changedFiles,
       )
-      if (targetFileProgress && noopEvidence) {
-        targetFileProgress.pendingTargetFiles = targetFileProgress.pendingTargetFiles.filter((path) =>
-          !noopEvidence?.some((citation) => citation.path === path),
-        )
-      }
-      const findingOutcomes = handoffFindings.map(({ id, paths }) => ({
+      const changedPathSet = new Set(changedFiles.map(normalizeFilePath))
+      const findings = handoffFindings.map(({ id, paths }) => ({
         id,
-        status: paths.some((path) => changedFiles.some((changed) => normalizeFilePath(changed) === path))
+        paths,
+        status: paths.some((path) => changedPathSet.has(path))
           ? 'edited'
-          : paths.length > 0 && paths.every((path) =>
-              noopEvidence?.some((citation) => citation.findingId === id && citation.path === path),
-            )
+          : hasFindingNoop(id, paths)
             ? 'already_satisfied'
             : 'unresolved',
       }))
-      const unresolved = targetFileProgress?.pendingTargetFiles ?? []
-      const unresolvedFindings = findingOutcomes.some((finding) => finding.status === 'unresolved')
-      const noopComplete = !!noopEvidence && !agencyHasMutationResult &&
-        unresolved.length === 0 && !unresolvedFindings
+      const findingOutcomes = findings.map(({ id, status }) => ({ id, status }))
+      const unresolvedFindings = findings.filter(({ status }) => status === 'unresolved')
+      const pendingRepairPaths = repairByFinding
+        ? [...new Set([
+            ...unresolvedFindings.flatMap(({ paths }) => paths),
+            ...(pendingRecovery?.paths ?? []).map(normalizeFilePath).filter(Boolean),
+          ])]
+        : undefined
+      if (targetFileProgress) {
+        if (pendingRepairPaths) {
+          const pending = new Set(pendingRepairPaths)
+          targetFileProgress.pendingTargetFiles = targetFiles.filter((path) => pending.has(path))
+        } else if (noopEvidence) {
+          targetFileProgress.pendingTargetFiles = targetFileProgress.pendingTargetFiles.filter((path) =>
+            !noopEvidence?.some((citation) => citation.path === path),
+          )
+        }
+      }
+      const unresolved = pendingRepairPaths ?? targetFileProgress?.pendingTargetFiles ?? []
+      const incomplete = unresolved.length > 0 || unresolvedFindings.length > 0 ||
+        (repairByFinding && pendingRecovery !== undefined)
+      const noopComplete = !!noopEvidence && !agencyHasMutationResult && !incomplete
       const status = noopComplete
         ? 'completed'
         : changedFiles.length === 0
           ? 'blocked'
-          : unresolved.length > 0 || unresolvedFindings || stoppedForRepeatedNoAction
+          : incomplete || stoppedForRepeatedNoAction
             ? 'partial'
             : 'completed'
       const repeatReason = stoppedForRepeatedNoAction
@@ -723,6 +739,12 @@ ${PLACEHOLDER.FRONTEND_SECTION}`,
           for (const [path, excerpts] of sources) latestSourceByPath.set(path, excerpts)
         }
         return learned
+      }
+
+      function hasFindingNoop(id: string, paths: string[]): boolean {
+        return paths.length > 0 && paths.every((path) =>
+          noopEvidence?.some((citation) => citation.findingId === id && citation.path === path),
+        )
       }
 
       function readNoopEvidence(message: unknown): NoopEvidence[] | undefined {

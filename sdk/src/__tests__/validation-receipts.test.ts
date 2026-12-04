@@ -256,6 +256,22 @@ describe('host validation receipt registry', () => {
     expect(await begin(registry())).toBeDefined()
   }, 30_000)
 
+  test('reuses the exact completed native check only on the same inputs, actor, and checkout basis', async () => {
+    const store = registry()
+    const request = { command: 'bun test src/value.test.ts', cwd: root, actor, reuseBasis: 'checkout-and-head-a' }
+    const receipt = await store.complete(await store.begin(request), { exitCode: 0 })
+    expect(receipt).toBeDefined()
+    expect(store.reuse(await store.begin(request))?.receiptId).toBe(receipt!.receiptId)
+    expect(store.reuse(await store.begin({ ...request, reuseBasis: 'checkout-and-head-b' }))).toBeUndefined()
+    expect(store.reuse(await store.begin({ ...request, actor: committer }))).toBeUndefined()
+    expect(store.reuse(await store.begin({ ...request, command: 'bun test' }))).toBeUndefined()
+    await store.complete(await store.begin(request), { exitCode: 1 })
+    expect(store.reuse(await store.begin(request))).toBeUndefined()
+    await store.complete(await store.begin(request), { exitCode: 0 })
+    await writeFile(path.join(root, 'src/value.ts'), 'export const value = 2\n')
+    expect(store.reuse(await store.begin(request))).toBeUndefined()
+  })
+
   test('invalidates included source, configuration, lockfile and input-roster changes', async () => {
     const mutations = [
       () =>

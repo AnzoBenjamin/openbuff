@@ -42,6 +42,42 @@ import type { ReadCapabilityIssuer } from '@codebuff/common/util/content-hash'
 import type { RequestFilesFn } from '@codebuff/common/types/contracts/client'
 
 describe('read_files edit-state recovery', () => {
+  it('uses one exact source observation for whole and structural selectors in a batch, never across reads', async () => {
+    const path = 'src/shared.ts'
+    let source = 'export const value = 1\r\nexport const second = 2\r\n'
+    const fileProcessingState = createFileProcessingState()
+    const requests: string[][] = []
+    const requestFiles: RequestFilesFn = async (input) => {
+      requests.push(input.filePaths)
+      return buildReadFilesResponseV1(input, () => source)
+    }
+    const read = (input: Parameters<typeof handleReadFiles>[0]['toolCall']['input']) => handleReadFiles({
+      ...defaultTestHandlerAuthority,
+      previousToolCallFinished: Promise.resolve(),
+      toolCall: { toolName: 'read_files', toolCallId: `read-${requests.length}`, input },
+      fileProcessingState,
+      requestFiles,
+      requestOptionalFile: async () => source,
+      logger,
+    })
+
+    const first = await read({ paths: [path], windows: [{ path, windowSize: 1 }], around: [{ path, match: 'second' }] })
+    expect(requests).toEqual([[path]])
+    expect(first.output[0]).toMatchObject({ type: 'json', value: { results: [
+      { selector: 'file', requestIndex: 0, path, status: 'ok', editAnchor: { rawBasis: { scope: 'whole' } } },
+      { selector: 'window', requestIndex: 1, path, status: 'ok', sourceContent: 'export const value = 1', editAnchor: { rawBasis: { scope: 'lines' } } },
+      { selector: 'around', requestIndex: 2, path, status: 'ok', sourceContent: expect.stringContaining('export const second = 2') },
+    ] } })
+
+    // An external change does not need to advance the runtime revision. A new
+    // explicit read must still return current content and scoped authority.
+    source = source.replace('value = 1', 'value = 3')
+    const second = await read({ paths: [], windows: [{ path, windowSize: 1 }] })
+    expect(requests).toEqual([[path], [path]])
+    expect(second.output[0]).toMatchObject({ type: 'json', value: { results: [
+      { selector: 'window', path, status: 'ok', sourceContent: 'export const value = 3', editAnchor: { rawBasis: { scope: 'lines' } } },
+    ] } })
+  })
   it('blocks a capability-bearing edit when the authoritative scope is empty', async () => {
     const path = 'src/scoped.ts'
     const diskContent = 'export const value = 1\n'

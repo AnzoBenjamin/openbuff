@@ -2755,6 +2755,8 @@ async function runOnce(
   let capturedGateWorkspace: GateWorkspace | null | undefined
   const selectedTestReceipts = new Map<string, string>()
   const gateReadEvidence = createGateReadEvidence()
+  const reviewActorsWithOpaqueInputs = new Set<string>()
+  const reviewActorsWithPendingReads = new Map<string, Set<string>>()
   // Approved specialist content, retained in memory for this run only so a
   // re-review after a repair can be limited to what changed. The reader is
   // host-side: it is stripped from the workspace handed to agent code.
@@ -2824,7 +2826,27 @@ async function runOnce(
         }),
         specialistContinuationContext: hashActionInput('openbuff.specialist-continuation.v1', {
           content, runAuthority, compactionPlanSession,
+          sandbox: loadedProviderConfig.config.sandbox, projectTrust: snapshot.loaded.projectTrust?.status,
         }),
+        ...(!overrideTools?.run_file_change_hooks && !overrideTools?.git_status && {
+          deliveryContinuationContext: hashActionInput('openbuff.gate-delivery-context.v1', {
+            content, runAuthority, compactionPlanSession,
+            capturedHookConfiguration, terminalTimeoutPolicy: hostServices.terminalTimeoutPolicy,
+            approvalMode: hostServices.approvalMode,
+            sandbox: loadedProviderConfig.config.sandbox,
+            projectTrust: snapshot.loaded.projectTrust?.status,
+          }),
+        }),
+        childReviewDependencies({ agentId: childId, agentType }) {
+          const child = actorsByInstanceId.get(childId)
+          const key = child && actorKey(child)
+          const reader = key && registeredActors.get(key)
+          if (runSignal.aborted || !key || !reader || !reader.parentActor ||
+              actorKey(reader.parentActor) !== actorKey(actor) || !reader.agentType ||
+              readerFamily(reader.agentType) !== readerFamily(agentType) ||
+              reviewActorsWithOpaqueInputs.has(key) || reviewActorsWithPendingReads.has(key)) return undefined
+          return gateReadEvidence.dependencies(key)
+        },
         hasChildRead({ agentId: childId, agentType, path: file, marker }) {
           const child = actorsByInstanceId.get(childId)
           const reader = child && registeredActors.get(actorKey(child))
@@ -3159,6 +3181,18 @@ async function runOnce(
       ),
     }
     actionStarts.set(key, entry)
+    if (capturedGateWorkspace && registeredActors.get(actorKey(identity))?.ancestors.length === 1) {
+      const readerKey = actorKey(identity)
+      if (toolName === 'read_files') {
+        const reads = reviewActorsWithPendingReads.get(readerKey) ?? new Set<string>()
+        reads.add(key)
+        reviewActorsWithPendingReads.set(readerKey, reads)
+      } else if (!['set_output', 'end_turn', 'tool_load'].includes(toolName)) {
+        // Search/outline/command results may depend on files the reviewer did
+        // not read, including a file that did not exist at review time.
+        reviewActorsWithOpaqueInputs.add(readerKey)
+      }
+    }
     actionContexts.set(key, registered.value)
     if (toolName === 'agent_inbox') {
       const parsed = agentInboxInputSchema.safeParse(input)
@@ -3611,8 +3645,13 @@ async function runOnce(
         if (actor && start && start.basis.inputHash === outcome.basis.inputHash &&
             (outcome.outcome === 'succeeded' || outcome.outcome === 'failed') && servedGateReadActions.delete(start)) {
           const part = chunk.output[0]
-          if (chunk.output.length === 1 && part?.type === 'json')
-            gateReadEvidence.record(actorKey(actor), part.value)
+          if (chunk.output.length === 1 && part?.type === 'json') {
+            const readerKey = actorKey(actor)
+            gateReadEvidence.record(readerKey, part.value)
+            const reads = reviewActorsWithPendingReads.get(readerKey)
+            reads?.delete(actionKey(start))
+            if (reads?.size === 0) reviewActorsWithPendingReads.delete(readerKey)
+          }
         }
       }
       if (chunk.type === 'reasoning_delta') {
@@ -4295,6 +4334,11 @@ async function runOnce(
           (toolName === 'run_terminal_command' ||
             toolName === 'run_file_change_hooks') &&
           executionIdentity
+        const validationHead = trustedValidation && toolName === 'run_terminal_command'
+          ? capturedGateWorkspace?.observeComparisonBasis?.() : undefined
+        const validationReuseBasis = validationHead && capturedGateWorkspace
+          ? hashActionInput('validation-reuse', { workspace: capturedGateWorkspace.identity, head: validationHead, profile: executionContext.profile })
+          : undefined
         const validationAttempt =
           trustedValidation && validationReceipts
             ? await validationReceipts.begin({
@@ -4303,10 +4347,11 @@ async function runOnce(
                     ? 'run_file_change_hooks'
                     : String(toolInput.command ?? ''),
                 cwd:
-                  typeof toolInput.starting_directory === 'string'
-                    ? path.resolve(cwd ?? '.', toolInput.starting_directory)
+                  typeof toolInput.cwd === 'string'
+                    ? path.resolve(cwd ?? '.', toolInput.cwd)
                     : (cwd ?? '.'),
                 actor: executionIdentity,
+                reuseBasis: validationReuseBasis,
                 ...(toolName === 'run_file_change_hooks'
                   ? {
                       validationKind: 'file-change-hooks' as const,
@@ -4318,6 +4363,24 @@ async function runOnce(
                   : {}),
               })
             : undefined
+        const isBase2Validator = actorEntry?.ancestors.length === 0 && actorEntry.agentType !== undefined &&
+          sessionState.fileContext.agentTemplates?.[actorEntry.agentType]?.programmaticConfig?.base2TurnContext === true
+        if (toolName === 'run_terminal_command' && (toolInput.reuse_validation ?? isBase2Validator) === true &&
+            (toolInput.process_type === undefined || toolInput.process_type === 'SYNC') &&
+            toolInput.save_full_log !== true && toolInput.approval_receipt_id === undefined &&
+            !planMode && start && executionIdentity && validationHead &&
+            validationHead === capturedGateWorkspace?.observeComparisonBasis?.()) {
+          processSignal.throwIfAborted()
+          refreshHostWorkspace()
+          if (start.workspaceBasis.isCurrent(executionIdentity.basisId, sessionState.mainAgentState.workspaceState)) {
+            const receipt = validationReceipts?.reuse(validationAttempt)
+            if (receipt) return { output: [{ type: 'json', value: {
+              command: receipt.command, startingCwd: receipt.cwd,
+              reusedValidationReceiptId: receipt.receiptId,
+              message: 'Reused a successful validation receipt for the matching command and inputs. No process was started.',
+            } }] }
+          }
+        }
         let externalHandlerEntered = false
         const scopedBrowserOwner: BrowserSessionOwner = executionIdentity ? {
           clientSessionId: trustedJobOwner.clientSessionId,
@@ -4679,7 +4742,7 @@ async function runOnce(
                     !nativeResult.executionRefusal &&
                     !nativeResult.errorMessage &&
                     nativeResult.process_type !== 'BACKGROUND'
-                      ? typeof nativeResult.exitCode === 'number'
+                      ? validationHead === capturedGateWorkspace?.observeComparisonBasis?.() && typeof nativeResult.exitCode === 'number'
                         ? nativeResult.exitCode
                         : undefined
                       : undefined,
@@ -6751,6 +6814,7 @@ export async function handleToolCall({
       result = await getChangeReviewBundle({
         cwd: requireCwd(cwd, 'get_change_review_bundle'),
         max_chars: (input as { max_chars?: number }).max_chars,
+        includeStatus: (input as { include_status?: boolean }).include_status,
         skipSecurityScan: (input as { skip_security_scan?: boolean }).skip_security_scan,
         stateDir: harnessStateDir,
         workspaceState: getWorkspaceState(),

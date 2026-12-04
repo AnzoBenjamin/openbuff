@@ -247,6 +247,7 @@ export type GenerateN = { type: 'GENERATE_N'; n: number }
 export const StepTextSchema = z.object({
   type: z.literal('STEP_TEXT'),
   text: z.string(),
+  blocked: z.object({ code: z.string().min(1).max(128), message: z.string().min(1).max(4_000) }).optional(),
 })
 
 export const GenerateNSchema = z.object({

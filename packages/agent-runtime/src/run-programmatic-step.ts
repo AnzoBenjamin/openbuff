@@ -33,7 +33,7 @@ import {
   getSemanticCompactionBudget,
 } from './util/context-pruning'
 import { remintConfirmedPostEditAnchors } from './util/read-authorization'
-import { isContextPrunerAgentId } from './util/context-pruner-identity'
+import { CONTEXT_PRUNER_AGENT_ID, isContextPrunerAgentId } from './util/context-pruner-identity'
 import { inlineCompactionOutcome } from './util/programmatic-compaction-outcome'
 import type { RuntimeSemanticCompactionOutcome } from './util/runtime-semantic-compaction'
 import { createWarnLatch } from './util/warn-latch'
@@ -243,6 +243,8 @@ export async function runProgrammaticStep(
     logger: Logger
     nResponses?: string[]
     onResponseChunk: (chunk: string | PrintModeEvent) => void
+    /** Non-consuming view of this iteration's runtime-owned permit. */
+    hasParentCompactionPermit?: () => boolean
     /** Internal telemetry for generator-driven inline pruner attempts. */
     onCompactionOutcome?: (outcome: RuntimeSemanticCompactionOutcome) => void
     onSettledProgrammaticTranscript?: (messages: ToolMessage[]) => void
@@ -762,6 +764,17 @@ export async function runProgrammaticStep(
       }
 
       if ('type' in result.value && result.value.type === 'STEP_TEXT') {
+        const parsed = parseResult.data
+        if (typeof parsed !== 'string' && 'type' in parsed && parsed.type === 'STEP_TEXT' && parsed.blocked) {
+          flushProgrammaticToolResultContext()
+          // A diagnostic from a process is text, even if it contains tool-call syntax.
+          const text = result.value.text
+          onResponseChunk(text)
+          agentState.messageHistory = [...agentState.messageHistory, assistantMessage(text)]
+          agentState.runOutcome = { termination: 'paused', cause: parsed.blocked }
+          endTurn = true
+          break
+        }
         // Parse text and tool calls, preserving interleaved order
         const segments = parseTextWithToolCalls(result.value.text)
 
@@ -805,6 +818,24 @@ export async function runProgrammaticStep(
 
       // Process tool calls yielded by the generator
       const yieldedCall = result.value as ToolCallToExecute
+      // Base2's hidden pruner poll is a maintenance hint, not an explicit
+      // spawn. With no live permit (including one already consumed in this
+      // drive), resume with the normal no-tool-results input. Do not dispatch
+      // or invent a tool receipt/compaction outcome. Keep custom generators and
+      // explicit spawn calls on the existing, fully validated tool path.
+      if (
+        template.programmaticConfig?.base2TurnContext === true &&
+        yieldedCall.toolName === 'spawn_agent_inline' &&
+        yieldedCall.includeToolCall === false &&
+        yieldedCall.input.agent_type === CONTEXT_PRUNER_AGENT_ID &&
+        template.programmaticToolNames?.includes('spawn_agent_inline') &&
+        template.spawnableAgents.includes(CONTEXT_PRUNER_AGENT_ID) &&
+        Object.keys(yieldedCall.input).every((key) => key === 'agent_type' || key === 'params') &&
+        params.hasParentCompactionPermit?.() === false
+      ) {
+        toolResult = []
+        continue
+      }
       if (yieldedCall.toolName === CHECK_SELECTED_TESTS) {
         // Private generator operation; STEP_TEXT/provider/custom tool dispatch
         // cannot reach it. Re-resolve the host capability for this exact actor.

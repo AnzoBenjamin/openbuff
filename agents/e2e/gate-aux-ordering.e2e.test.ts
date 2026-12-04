@@ -632,17 +632,8 @@ describe('base2 pre-reviewer aux gate ordering e2e', () => {
     // A stale attestation (coverage 'missing' + stale-snapshot finding) does
     // NOT attestEverything, so it uses the one bounded evidence refresh/retry
     // while identity stays the gate-owned v3 fingerprint.
-    expect(
-      gen.next(
-        staleSpawnedReviewerResult(
-          'reliability-reviewer',
-          protocolFingerprint,
-          [SPECIALIST_FILE],
-        ),
-      ).value,
-    ).toMatchObject({ toolName: 'get_change_review_bundle' })
     const retrySpawn = gen.next(
-      feedJson({ snapshotId: 'specialist-protocol-snapshot-refreshed' }),
+      staleSpawnedReviewerResult('reliability-reviewer', protocolFingerprint, [SPECIALIST_FILE]),
     )
     expect(retrySpawn.value).toMatchObject({
       toolName: 'spawn_agents',
@@ -2619,17 +2610,10 @@ describe('base2 specialist reviewer-gate state machine e2e', () => {
 
     // Force one post-repair protocol retry. The retry execution—not just the
     // initial respawn—must retain the original finding and repair handoff.
-    const retryBundle = gen.next(
+    const retrySpawn = gen.next(
       staleSpawnedReviewerResult('reliability-reviewer', snap2, [
         SPECIALIST_FILE,
       ]),
-    )
-    expect(retryBundle.value).toMatchObject({
-      toolName: 'get_change_review_bundle',
-      includeToolCall: false,
-    })
-    const retrySpawn = gen.next(
-      feedJson({ snapshotId: 'spec-snap-retry', files: [SPECIALIST_FILE] }),
     )
     expect(retrySpawn.value).toMatchObject({
       toolName: 'spawn_agents',
@@ -3191,13 +3175,7 @@ describe('base2 specialist reviewer-gate state machine e2e', () => {
         // A missing sibling attestation first gets the accepted reviewer-only
         // retry. Keep it unattested on retry so only reliability's finding can
         // enter the repair handoff below.
-        expect(notice.value).toMatchObject({
-          toolName: 'get_change_review_bundle',
-          includeToolCall: false,
-        })
-        const retry = gen.next(
-          feedJson({ snapshotId: 'batch-retry', files: [SPECIALIST_FILE] }),
-        )
+        const retry = notice
         expect(retry.value).toMatchObject({
           toolName: 'spawn_agents',
           input: { agents: [{ agent_type: 'performance-specialist' }] },
@@ -4080,12 +4058,10 @@ describe('base2 specialist delta re-review after a repair', () => {
     const { gen, agentState, spawn, calls } = startDeltaReview(host)
     const agent = spawn.input.agents[0]
     const describedForInitialSpawn = calls.describe.length
-    const retryBundle = gen.next(joinedResult('delta-reader', agent.params.snapshot_id)).value as any
-    expect(retryBundle).toMatchObject({ toolName: 'get_change_review_bundle' })
+    const retry = gen.next(joinedResult('delta-reader', agent.params.snapshot_id)).value as any
     expect(
       (agentState as any).base2ActiveWork.specialistReviewFileMarkers['reliability-reviewer'][SPECIALIST_FILE],
     ).toBe(markerOf(approvedText))
-    const retry = gen.next(feedJson({ snapshotId: 'delta-retry', files: [SPECIALIST_FILE] })).value as any
     expect(retry).toMatchObject({
       toolName: 'spawn_agents',
       input: { agents: [{ agent_type: 'reliability-reviewer' }] },
