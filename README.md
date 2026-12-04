@@ -169,9 +169,7 @@ bun run smoke:openbuff
 ## Web, images, MCP and local integrations
 
 - **Web research:** `web_search` supports keyless search and direct public-URL
-  fetches; URL requests use the shared pinned-address egress policy. The
-  optional browser-backed workflow is described in
-  [Researcher Web Browser](./docs/execution/body-roadmap/researcher-web-agent-browser.md).
+  fetches. URL requests use the shared pinned-address egress policy.
 - **Images:** `read_image` exposes local image content to a vision-capable
   configured model. Vision support depends on the selected provider/model;
   see [provider configuration](./docs/configuration.md).

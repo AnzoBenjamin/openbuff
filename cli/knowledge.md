@@ -54,7 +54,8 @@
 
 - Headless `run` accepts stdin or `-p`, per-run `--model`, validated `--output-schema` and private project-scoped `--continue [id]`. Continuation starts a new turn and disables the legacy interrupted-effect reader; it is not uncertain-tool replay. Provider readiness uses the TUI checker before journal admission. See [local mode](../docs/local-mode.md).
 - The shipped `knowledge-retriever`, `knowledge-reviewer` and `memory-manager` return evidence-backed proposals only. Their authenticated strict reads require the guarded Linux descriptor backend; raw index/archive/control readers and disk skill bootstrap are withheld. Ordinary unrestricted defaults are unchanged. See [agent boundaries](../docs/agents-and-tools.md#read-only-knowledge-and-memory-agents).
-- Plan artifact prefix/page/resume reads validate held no-follow regular single-link targets; command discovery/menu/help share static metadata. Queue admission checks live turn and backlog ownership, not the last render. Interrupt and refusal park work until explicit Resume; only a started revision is removed, and late preparation cannot discard a newer draft or its context. Current verification and formal acceptance limits are in the [body checkpoint](../docs/execution/body-roadmap/STATE.md).
+- Plan artifact prefix/page/resume reads validate held no-follow regular single-link targets; command discovery/menu/help share static metadata. Queue admission checks live turn and backlog ownership, not the last render. Interrupt and refusal park work until explicit Resume; only a started revision is removed, and late preparation cannot discard a newer draft or its context.
+- `/extensions` opens the skills and MCP settings screen. `openbuff ext` exposes the same settings to scripts. The project trust decision applies to project extension settings and configuration.
 - `/resume-plan` carries the selected plan slug with the admitted prompt, including via the queue. `plan-compaction-recovery.ts` reads the linked plan through guarded artifact readers; the global `/plan-use` pointer does not retarget an existing conversation link.
 
 ## Release smoke checks
@@ -104,7 +105,7 @@ The ASCII layout path counts uniform hard wraps arithmetically at integral width
 - MCP image/audio bytes and embedded resource blobs are omitted by `cli/src/utils/payload-sanitizer.ts` with explicit `openbuffOmission` metadata. Text and structured results survive persistence. Keep this projection self-contained because the sanitizer factory is serialized into persistence workers.
 - `cli/src/commands/index-command.ts` passes an injected execution context or asynchronous context getter into SCIP ingestion. Execution refusals remain distinct from unavailable binaries and suppress misleading installation hints.
 - Yield-gate benchmarks in `cli/src/utils/__tests__/opentui-syntax-style.test.ts` copy completed event-loop statistics before starting the next configuration because Bun 1.3.5 reuses its histogram. The 8ms default, three-pass measurement windows and recorded performance ceilings remain pinned.
-- The [body execution checkpoint](../docs/execution/body-roadmap/STATE.md) records original accepted milestones, current source validation and pending execution-context/researcher/browser work. Source changes require affected acceptance renewal; current source checks do not establish installed CLI coverage.
+- Recheck affected behavior after source changes. The [testing guide](../docs/testing.md) describes installed CLI and source-level validation.
 
 ## Retained-output readers and recovery
 
