@@ -9,6 +9,14 @@ import {
 } from '@openbuff/sdk'
 
 import type { MCPConfig } from '@codebuff/common/types/mcp'
+import { applyMcpServerGrants } from '@codebuff/common/extensions/mcp-grants'
+import {
+  emptyExtensionsSettings,
+  type ExtensionsSettings,
+} from '@codebuff/common/extensions/settings'
+import { loadExtensionsSettings } from '@openbuff/sdk'
+
+import type { ExtensionDiagnostic } from '@codebuff/common/extensions/types'
 import type { AgentValidationError } from '@openbuff/sdk'
 
 import { getProjectRoot } from '../project-files'
@@ -59,6 +67,10 @@ let userAgentsCache: Record<string, AgentDefinition> = {}
 let userAgentFilePaths: Map<string, string> = new Map()
 // Cache for MCP servers loaded from mcp.json in .agents directories
 let mcpServersCache: Record<string, MCPConfig> = {}
+// extensions.json (option A: explicit MCP tool grants)
+let extensionsSettingsCache: ExtensionsSettings = emptyExtensionsSettings()
+let extensionsSettingsDiagnostics: ExtensionDiagnostic[] = []
+let extensionsSettingsSource = 'extensions.json'
 let agentRegistryDiagnostics: AgentValidationError[] = []
 let projectAgentsTrusted = false
 let agentRegistryRoot: string | null = null
@@ -76,6 +88,7 @@ interface AgentRegistryLoadDeps {
     validationErrors: AgentValidationError[]
   }>
   loadMcpConfig: typeof loadMCPConfigSync
+  loadExtensionsSettings: typeof loadExtensionsSettings
 }
 
 const defaultLoadDeps: AgentRegistryLoadDeps = {
@@ -83,6 +96,7 @@ const defaultLoadDeps: AgentRegistryLoadDeps = {
   getCwd: () => process.cwd(),
   loadAgents: (options) => sdkLoadLocalAgents(options),
   loadMcpConfig: loadMCPConfigSync,
+  loadExtensionsSettings,
 }
 
 // ============================================================================
@@ -153,6 +167,8 @@ export async function initializeAgentRegistry(
     userAgentsCache = {}
     userAgentFilePaths = new Map()
     mcpServersCache = {}
+    extensionsSettingsCache = emptyExtensionsSettings()
+    extensionsSettingsDiagnostics = []
     agentRegistryDiagnostics = []
   }
   agentRegistryRoot = root
@@ -224,6 +240,23 @@ export async function initializeAgentRegistry(
       { error },
       'Failed to load MCP config from .agents directories',
     )
+  }
+
+  // extensions.json is registry-derived content too: it must land before the
+  // landing bump for the same reason as mcp.json above.
+  try {
+    const loadedSettings = await deps.loadExtensionsSettings({
+      cwd: root,
+      includeProjectSettings: trustProjectAgents,
+    })
+    if (ownsLoad()) {
+      extensionsSettingsCache = loadedSettings.settings
+      extensionsSettingsDiagnostics = loadedSettings.diagnostics
+      extensionsSettingsSource =
+        loadedSettings.sources.at(-1) ?? 'extensions.json'
+    }
+  } catch (error) {
+    activeLogger().warn({ error }, 'Failed to load extensions.json')
   }
 
   // Landing bump: the load-start bump above already invalidated pre-reload
@@ -528,21 +561,14 @@ export const loadAgentDefinitions = (): AgentDefinition[] => {
 
   // Merge MCP servers from mcp.json into base agents
   // This allows users to configure MCP tools that are available to the main agent
+  // Attach + grant per extensions.json (explicit opt-in; see mcp-grants.ts).
   if (Object.keys(mcpServersCache).length > 0) {
-    for (const def of definitions) {
-      // Consider any agent with an ID starting with 'base' as a base agent
-      if (def.id.startsWith('base')) {
-        // Initialize mcpServers if not present
-        if (!def.mcpServers) {
-          def.mcpServers = {}
-        }
-        // Merge MCP servers (user config can override existing servers)
-        def.mcpServers = {
-          ...def.mcpServers,
-          ...mcpServersCache,
-        }
-      }
-    }
+    applyMcpServerGrants(
+      definitions,
+      mcpServersCache,
+      extensionsSettingsCache,
+      extensionsSettingsSource,
+    )
   }
 
   return definitions
@@ -645,9 +671,26 @@ export const __resetLocalAgentRegistryForTests = (): void => {
   userAgentsCache = {}
   userAgentFilePaths = new Map()
   mcpServersCache = {}
+  extensionsSettingsCache = emptyExtensionsSettings()
+  extensionsSettingsDiagnostics = []
+  extensionsSettingsSource = 'extensions.json'
   agentRegistryDiagnostics = []
   projectAgentsTrusted = true
 }
+
+/** Settings-file problems plus grant warnings (e.g. grant_needed) for UI/doctor. */
+export const getMcpExtensionDiagnostics = (): ExtensionDiagnostic[] => [
+  ...extensionsSettingsDiagnostics,
+  ...applyMcpServerGrants(
+    loadAgentDefinitions().map((d) => ({ id: d.id })),
+    mcpServersCache,
+    extensionsSettingsCache,
+    extensionsSettingsSource,
+  ).diagnostics,
+]
+
+export const getExtensionsSettings = (): ExtensionsSettings =>
+  extensionsSettingsCache
 
 /**
  * Get the currently loaded MCP servers from mcp.json.

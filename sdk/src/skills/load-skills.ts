@@ -13,6 +13,14 @@ import {
   type SkillsMap,
 } from '@codebuff/common/types/skill'
 import matter from 'gray-matter'
+import { resolveExtensions, toLegacyRecord } from '@codebuff/common/extensions/resolve'
+
+import type {
+  ExtensionCandidate,
+  ExtensionDiagnostic,
+  ExtensionRegistrySnapshot,
+  ExtensionScope,
+} from '@codebuff/common/extensions/types'
 
 // Re-export from common for backward compatibility
 export { formatAvailableSkillsXml } from '@codebuff/common/util/skills'
@@ -47,14 +55,20 @@ function loadSkillFromFile(
   skillDir: string,
   skillFilePath: string,
   verbose: boolean,
+  diagnostics: ExtensionDiagnostic[] = [],
 ): SkillDefinition | null {
   const dirName = path.basename(skillDir)
+  const report = (
+    code: ExtensionDiagnostic['code'],
+    message: string,
+  ) => diagnostics.push({ code, severity: 'error', message, sourcePath: skillFilePath, id: dirName })
 
   // Read the file
   let content: string
   try {
     content = fs.readFileSync(skillFilePath, 'utf8')
   } catch {
+    report('read_failed', `Failed to read skill file: ${skillFilePath}`)
     if (verbose) {
       console.error(`Failed to read skill file: ${skillFilePath}`)
     }
@@ -64,6 +78,7 @@ function loadSkillFromFile(
   // Parse frontmatter
   const parsed = parseFrontmatter(content)
   if (!parsed) {
+    report('invalid_frontmatter', `Invalid frontmatter in skill file: ${skillFilePath}`)
     if (verbose) {
       console.error(`Invalid frontmatter in skill file: ${skillFilePath}`)
     }
@@ -73,6 +88,7 @@ function loadSkillFromFile(
   // Validate frontmatter
   const result = SkillFrontmatterSchema.safeParse(parsed.frontmatter)
   if (!result.success) {
+    report('invalid_schema', `Invalid skill frontmatter: ${result.error.message}`)
     if (verbose) {
       console.error(
         `Invalid skill frontmatter in ${skillFilePath}: ${result.error.message}`,
@@ -85,6 +101,10 @@ function loadSkillFromFile(
 
   // Verify name matches directory name
   if (frontmatter.name !== dirName) {
+    report(
+      'name_mismatch',
+      `Skill name '${frontmatter.name}' does not match directory name '${dirName}'`,
+    )
     if (verbose) {
       console.error(
         `Skill name '${frontmatter.name}' does not match directory name '${dirName}' in ${skillFilePath}`,
@@ -110,6 +130,7 @@ function loadSkillFromFile(
 function discoverSkillsFromDirectory(
   skillsDir: string,
   verbose: boolean,
+  diagnostics: ExtensionDiagnostic[] = [],
 ): SkillsMap {
   const skills: SkillsMap = {}
 
@@ -132,6 +153,13 @@ function discoverSkillsFromDirectory(
     }
 
     if (!isValidSkillName(entry)) {
+      diagnostics.push({
+        code: 'invalid_name',
+        severity: 'warning',
+        message: `Skipping invalid skill directory name: ${entry}`,
+        sourcePath: skillDir,
+        id: entry,
+      })
       if (verbose) {
         console.warn(`Skipping invalid skill directory name: ${entry}`)
       }
@@ -147,7 +175,7 @@ function discoverSkillsFromDirectory(
       continue
     }
 
-    const skill = loadSkillFromFile(skillDir, skillFilePath, verbose)
+    const skill = loadSkillFromFile(skillDir, skillFilePath, verbose, diagnostics)
     if (skill) {
       skills[skill.name] = skill
     }
@@ -235,9 +263,15 @@ export type LoadSkillsOptions = {
  * console.log(gitReleaseSkill.description)
  * ```
  */
-export async function loadSkills(
+export type SkillsRegistrySnapshot = ExtensionRegistrySnapshot<SkillDefinition>
+
+/**
+ * Same discovery as {@link loadSkills}, but returns every candidate with its
+ * scope, shadowed lower-precedence copies, and load diagnostics.
+ */
+export async function loadSkillsDetailed(
   options: LoadSkillsOptions = {},
-): Promise<SkillsMap> {
+): Promise<SkillsRegistrySnapshot> {
   const {
     cwd = process.cwd(),
     homeDir,
@@ -247,17 +281,36 @@ export async function loadSkills(
     verbose = false,
   } = options
 
-  const skills: SkillsMap = {}
-
+  const globalCount = includeGlobalSkills
+    ? getDefaultSkillsDirs(cwd, false, homeDir, true).length
+    : 0
   const skillsDirs = skillsPath
     ? [skillsPath]
     : getDefaultSkillsDirs(cwd, includeProjectSkills, homeDir, includeGlobalSkills)
 
-  for (const skillsDir of skillsDirs) {
-    const dirSkills = discoverSkillsFromDirectory(skillsDir, verbose)
-    // Later directories override earlier ones (project overrides global)
-    Object.assign(skills, dirSkills)
-  }
+  const diagnostics: ExtensionDiagnostic[] = []
+  const candidates: ExtensionCandidate<SkillDefinition>[] = []
+  skillsDirs.forEach((skillsDir, order) => {
+    const scope: ExtensionScope =
+      !skillsPath && order < globalCount ? 'global' : 'project'
+    const dirSkills = discoverSkillsFromDirectory(skillsDir, verbose, diagnostics)
+    for (const skill of Object.values(dirSkills)) {
+      candidates.push({
+        kind: 'skill',
+        id: skill.name,
+        scope,
+        order,
+        sourcePath: skill.filePath,
+        value: skill,
+      })
+    }
+  })
 
-  return skills
+  return resolveExtensions('skill', candidates, diagnostics)
+}
+
+export async function loadSkills(
+  options: LoadSkillsOptions = {},
+): Promise<SkillsMap> {
+  return toLegacyRecord(await loadSkillsDetailed(options))
 }

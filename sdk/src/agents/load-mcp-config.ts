@@ -8,6 +8,14 @@ import { z } from 'zod/v4'
 
 import type { MCPConfig, MCPConfigOrigin } from '@codebuff/common/types/mcp'
 import { markMCPConfigOrigin } from '@codebuff/common/mcp/client'
+import { resolveExtensions } from '@codebuff/common/extensions/resolve'
+
+import type {
+  ExtensionCandidate,
+  ExtensionDiagnostic,
+  ExtensionRegistrySnapshot,
+  ExtensionScope,
+} from '@codebuff/common/extensions/types'
 
 /**
  * Schema for the mcp.json file format.
@@ -176,6 +184,83 @@ export async function loadMCPConfig(options: {
   }
 
   return mergedConfig
+}
+
+export type MCPRegistrySnapshot = ExtensionRegistrySnapshot<MCPConfig>
+
+/**
+ * Same discovery order as {@link loadMCPConfig}, but returns every server with
+ * its scope, shadowed lower-precedence definitions, and file diagnostics.
+ * Origin marking is identical to the legacy loader.
+ */
+export async function loadMCPConfigDetailed(options: {
+  includeProjectConfig?: boolean
+}): Promise<MCPRegistrySnapshot> {
+  const { includeProjectConfig = false } = options
+  const dirs = getDefaultMcpConfigDirs(includeProjectConfig)
+  const scopes: ExtensionScope[] = includeProjectConfig
+    ? ['global', 'parent', 'project']
+    : ['global']
+
+  const diagnostics: ExtensionDiagnostic[] = []
+  const candidates: ExtensionCandidate<MCPConfig>[] = []
+
+  for (const [order, dir] of dirs.entries()) {
+    const configPath = path.join(dir, MCP_CONFIG_FILE_NAME)
+    let content: string
+    try {
+      await fsPromises.access(configPath)
+    } catch {
+      continue
+    }
+    try {
+      content = await fsPromises.readFile(configPath, 'utf8')
+    } catch (error) {
+      diagnostics.push({
+        code: 'read_failed',
+        severity: 'error',
+        sourcePath: configPath,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      continue
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(content)
+    } catch (error) {
+      diagnostics.push({
+        code: 'invalid_json',
+        severity: 'error',
+        sourcePath: configPath,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      continue
+    }
+    const parsed = mcpFileSchema.safeParse(raw)
+    if (!parsed.success) {
+      diagnostics.push({
+        code: 'invalid_schema',
+        severity: 'error',
+        sourcePath: configPath,
+        message: parsed.error.message,
+      })
+      continue
+    }
+    const origin = mcpConfigOriginForPath(configPath)
+    for (const [serverName, serverConfig] of Object.entries(parsed.data.mcpServers)) {
+      markMCPConfigOrigin(serverConfig, origin)
+      candidates.push({
+        kind: 'mcp',
+        id: serverName,
+        scope: scopes[order],
+        order,
+        sourcePath: configPath,
+        value: serverConfig,
+      })
+    }
+  }
+
+  return resolveExtensions('mcp', candidates, diagnostics)
 }
 
 /**

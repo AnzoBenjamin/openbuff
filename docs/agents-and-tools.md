@@ -2259,7 +2259,7 @@ usage hint or description. For example, `/plu` can find `/plan-use`.
 | Agent shortcut | `/agent:general` (inserts `@general-agent `) |
 | Feedback and media | `/feedback` (`/bug`, `/report`), `/image` (`/img`) |
 | Mode switching | `/mode:default` (`/model:default`), `/mode:plan` (`/model:plan`), `/mode:execute_plan` (`/model:execute_plan`) |
-| Workspace navigation | `/workspace`, `/jobs` |
+| Workspace navigation | `/workspace`, `/jobs`, `/extensions` (`/skills`, `/mcp`) |
 | Workspace snapshots | `/undo-turn`, `/restore`, `/bisect-turn` |
 | Session and appearance | `/detach`, `/attach`, `/theme:toggle`, `/exit` (`/quit`, `/q`) |
 | Updates | `/update` (`/upgrade`, `/check-update`) |
@@ -2269,8 +2269,16 @@ To initialize an existing directory without launching the TUI, use
 `openbuff init [--cwd <directory>]`.
 
 **F7** or `/workspace` opens a worktree view of the current conversation,
-saved local chats, and linked presence. **F8** opens Agents and **F10** or
-`/jobs` opens Jobs. Browsing these views does not start a model turn. A linked
+saved local chats, and linked presence. **F8** opens Agents, **F9** or
+`/extensions` opens Extensions (skills and MCP servers; MCP servers expose
+no tools until granted there or in `.agents/extensions.json`), and **F10** or
+`/jobs` opens Jobs. The same settings are scriptable without the TUI:
+`openbuff ext list [--json]`, `openbuff ext enable|disable <name> [--skill|--mcp]`,
+`openbuff ext grant <server> <tool...>|--all`, `openbuff ext revoke <server> [tool...]`
+and `openbuff ext probe <server>` (runs the server command). Writes go to
+`.agents/extensions.json` when the project is trusted, or to
+`~/.agents/extensions.json` with `--global`. `probe` exits 1 when the server is
+unhealthy; usage errors exit 2. Browsing these views does not start a model turn. A linked
 session is not a local transcript, and an attached client does not browse
 local saved chats through Workspace. Jobs shows the owning session when the
 host reports it; consumer session identities are not reported.

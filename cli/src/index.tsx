@@ -503,6 +503,7 @@ async function main(): Promise<void> {
     service,
     serve,
     mcp,
+    ext,
     run,
     reviewRuntime,
     replay,
@@ -776,6 +777,19 @@ async function main(): Promise<void> {
     // (previously they were awaited synchronously in main()).
     await awaitRegistriesReady({ shouldLoadAgents, effectiveTrust })
     await runAcpServeCommand({ ...serve, trustProjectAgents: effectiveTrust })
+    return
+  }
+
+  // `openbuff ext` manages skills/MCP settings and exits; no renderer.
+  // Loaded lazily so the SDK is only imported when this path runs.
+  if (ext) {
+    const { runExtCommand } = await import('./commands/ext-command')
+    const { getProjectRoot: extRoot } = await import('./project-files')
+    process.exitCode = await runExtCommand(ext.args, {
+      cwd: extRoot() || process.cwd(),
+      trustProject: effectiveTrust,
+      global: ext.global,
+    })
     return
   }
 

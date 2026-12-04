@@ -56,6 +56,12 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     description: 'Navigate worktree sessions, agent activity, inbox and jobs',
   },
   {
+    id: 'extensions',
+    label: 'extensions',
+    description: 'Manage skills and MCP servers: enable, grant tools, probe health (F9)',
+    aliases: ['skills', 'mcp'],
+  },
+  {
     id: 'jobs',
     label: 'jobs',
     description: 'Inspect and stop background processes owned by this workspace and host',

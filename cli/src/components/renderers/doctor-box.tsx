@@ -79,6 +79,9 @@ export const DoctorBox = memo(({ block, onInsertCommand }: DoctorBoxProps) => {
         <text style={{ wrapMode: 'word', fg: theme.foreground }}>
           <span style={{ fg: theme.secondary }}>Loaded MCP servers:</span>
           <span style={{ fg: theme.foreground }}>{` ${block.mcpCount}`}</span>
+          {(block.mcpGrantNeeded ?? 0) > 0 && (
+            <span style={{ fg: theme.warning }}>{` · ${block.mcpGrantNeeded} need a tool grant → F9`}</span>
+          )}
         </text>
       </box>
       {providerLines.length > 0 ? (

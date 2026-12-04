@@ -402,10 +402,24 @@ export type { ProviderCredentialBinding } from './provider-credential-store'
 export { loadLocalAgents } from './agents/load-agents'
 export { buildTrustedBundle } from './agents/trusted-bundle-builder'
 export type { TrustedBundleBuild } from './agents/trusted-bundle-builder'
-export { loadMCPConfig, loadMCPConfigSync } from './agents/load-mcp-config'
-export { loadSkills } from './skills/load-skills'
+export {
+  loadMCPConfig,
+  loadMCPConfigDetailed,
+  loadMCPConfigSync,
+} from './agents/load-mcp-config'
+export { loadSkills, loadSkillsDetailed } from './skills/load-skills'
+export { loadExtensionsSettings } from './extensions/load-settings'
+export { ExtensionsManager } from './extensions/manager'
+export { createMcpProbe } from './extensions/mcp-probe'
+export type {
+  ExtensionsManagerOptions,
+  ExtensionsState,
+  McpProbeResult,
+  SettingsTarget,
+} from './extensions/manager'
+export type { LoadedExtensionsSettings } from './extensions/load-settings'
 export { formatAvailableSkillsXml } from '@codebuff/common/util/skills'
-export type { LoadSkillsOptions } from './skills/load-skills'
+export type { LoadSkillsOptions, SkillsRegistrySnapshot } from './skills/load-skills'
 export type { SkillDefinition, SkillsMap } from '@codebuff/common/types/skill'
 export type {
   LoadedAgents,
@@ -413,7 +427,11 @@ export type {
   LoadLocalAgentsResult,
   AgentValidationError,
 } from './agents/load-agents'
-export type { MCPFileConfig, LoadedMCPConfig } from './agents/load-mcp-config'
+export type {
+  MCPFileConfig,
+  LoadedMCPConfig,
+  MCPRegistrySnapshot,
+} from './agents/load-mcp-config'
 
 export { validateAgents } from './validate-agents'
 export type { ValidationResult, ValidateAgentsOptions } from './validate-agents'

@@ -98,6 +98,7 @@ export type ChatKeyboardHandlers = {
   onOpenAgentActivity?: () => void
   onOpenWorkspace?: () => void
   onOpenWorkspaceJobs?: () => void
+  onOpenExtensions?: () => void
 
   // Toggle prompt history search handler (Ctrl+R)
   onTogglePromptHistory: () => void
@@ -331,7 +332,8 @@ export function useChatKeyboard({
         markReturnKeySeenForKey(key)
         const openActivity = key.name === 'f8' ? handlers.onOpenAgentActivity
           : key.name === 'f7' ? handlers.onOpenWorkspace
-          : key.name === 'f10' ? handlers.onOpenWorkspaceJobs : undefined
+          : key.name === 'f10' ? handlers.onOpenWorkspaceJobs
+          : key.name === 'f9' ? handlers.onOpenExtensions : undefined
         if (
           openActivity &&
           !key.ctrl &&

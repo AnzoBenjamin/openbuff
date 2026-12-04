@@ -19,9 +19,27 @@ const encodedMcpAlias = /^openbuff_ext_mcp_[a-f0-9]{32}$/
 
 /** Recognize selectors before discovery, including opaque encoded aliases. */
 export function isMcpToolSelector(name: string, servers: readonly string[]): boolean {
-  return encodedMcpAlias.test(name) || servers.some(
-    (server) => name.startsWith(server + '/') || name.startsWith(server + '__'),
-  )
+  return encodedMcpAlias.test(name) || mcpSelectorOwner(name, servers) !== undefined
+}
+
+/**
+ * The single attached server a plain selector belongs to. The longest matching
+ * server name wins, so with `team` and `team__api` attached, `team__api__read`
+ * belongs only to `team__api` (audit 10-F9).
+ */
+export function mcpSelectorOwner(
+  name: string,
+  servers: readonly string[],
+): string | undefined {
+  let owner: string | undefined
+  for (const server of servers) {
+    if (
+      (name.startsWith(server + '/') || name.startsWith(server + '__')) &&
+      (owner === undefined || server.length > owner.length)
+    )
+      owner = server
+  }
+  return owner
 }
 
 export async function getMCPToolData(params: {
@@ -51,7 +69,8 @@ export async function getMCPToolData(params: {
   const attached = Object.keys(mcpServers)
   const entries = Object.entries(mcpServers).filter(([server]) =>
     params.mcpAllTools?.includes(server) || toolNames.some((name) =>
-      !params.reservedAliases?.includes(name) && isMcpToolSelector(name, [server]),
+      !params.reservedAliases?.includes(name) &&
+      (encodedMcpAlias.test(name) || mcpSelectorOwner(name, attached) === server),
     ),
   )
   // Catalog replacement owns removals too. A failed refresh never leaves a
@@ -81,7 +100,9 @@ export async function getMCPToolData(params: {
       const allTools = params.mcpAllTools?.includes(serverName) === true
       const aliases = toolNames.filter((name) =>
         !params.reservedAliases?.includes(name) &&
-        (encodedMcpAlias.test(name) || name.startsWith(serverName + '__')),
+        (encodedMcpAlias.test(name) ||
+          (name.startsWith(serverName + '__') &&
+            mcpSelectorOwner(name, attached) === serverName)),
       )
       if (!allTools && aliases.length === 0 && requested.length === 0) {
         throw new Error('ambiguous_tool_selection')
