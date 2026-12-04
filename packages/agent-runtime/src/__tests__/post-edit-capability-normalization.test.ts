@@ -22,6 +22,33 @@ import { normalizeNativeToolOutput } from '../tools/tool-executor'
 const scope = { projectId: '/project', runId: 'run-1' }
 const content = '\uFEFFa😀e\u0301\r\nb\n'
 
+test('normalization retains transaction rejection and scoped recovery details', () => {
+  const failures = [{
+    path: 'a.txt', editIndex: 1, id: 'specific-edit', failedReplacementIndex: 2,
+    failureKind: 'no_match', errorMessage: 'Exact source did not match.',
+  }]
+  const recovery = {
+    action: 'rebuild_whole_transaction', requiresFreshRead: true,
+    paths: ['a.txt'], failedEditIndex: 1, failedReplacementIndex: 2,
+    preferredStrategy: 'smaller_oldString', tool: 'read_files', input: { paths: ['a.txt'] },
+  }
+  const normalized = normalizeNativeToolOutput({
+    toolName: 'edit_transaction', toolCallId: 'preflight-test',
+    output: [{ type: 'json', value: {
+      errorMessage: 'Preflight rejected all edits.', errorCode: 'no_match',
+      failures, recovery, requiresFreshRead: true,
+    } }] as CodebuffToolOutput<'edit_transaction'>,
+  })
+  expect(normalized).toMatchObject({
+    valid: true,
+    output: [{ type: 'json', value: {
+      outcome: 'unconfirmed', errorCode: 'no_match', failures, recovery,
+      errors: [{ code: 'no_match', requiresFreshRead: true, recovery: 'read_again' }],
+      freshCapabilities: [],
+    } }],
+  })
+})
+
 function capability(path = 'a.txt', issuer = scope, source = content) {
   const document = captureTextDocument(source)
   return {

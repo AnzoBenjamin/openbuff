@@ -46,6 +46,155 @@ const message: ChatMessage = {
 
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
 
+renderTest('shows live run cards in a grid and preserves the clicked run through resize', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  let publish!: (rows: ActivityRosterRow[]) => void
+  function Harness() {
+    const [rows, setRows] = useState(() => projectAgentActivity(message, true))
+    publish = setRows
+    return (
+      <AgentActivityScreen
+        rows={rows}
+        drafts={{}}
+        setDrafts={() => {}}
+        canSteer={() => false}
+        onSteer={() => ({ status: 'rejected', reason: 'unavailable' })}
+        onClose={() => {}}
+      />
+    )
+  }
+  const setup = await testRender(<Harness />, { width: 152, height: 26 })
+  const frame = async () => {
+    await setup.renderOnce()
+    return setup.captureCharFrame()
+  }
+  try {
+    const initial = (await frame()).split('\n')
+    const cardLine = initial.findIndex((line) => line.includes('Worker #er-one'))
+    expect(initial[cardLine]).toMatch(/│ › Orchestrator.*│.*│.*Worker #er-one.*● Running/)
+    expect(initial[cardLine + 2]).toContain('First worker output')
+    await React.act(async () => setup.mockMouse.click(initial[cardLine].indexOf('Worker #er-one') + 1, cardLine))
+    expect(await frame()).toContain('› Worker #er-one')
+
+    const finalText = `Working through the changes\n${'verified '.repeat(10)}Ready for review`
+    await React.act(async () => {
+      publish(projectAgentActivity({
+        ...message,
+        blocks: [{ ...worker('worker-one', finalText), status: 'complete' }, worker('worker-two', 'Second worker output')],
+      }, true))
+    })
+    const updated = (await frame()).split('\n')
+    const selectedLine = updated.findIndex((line) => line.includes('› Worker #er-one'))
+    expect(updated[selectedLine]).toContain('✓ Complete')
+    expect(updated[selectedLine + 2].slice(40, 82)).toContain('Ready for review')
+    expect(updated.join('\n')).toContain('1 running · 1 complete')
+
+    await React.act(async () => setup.resize(60, 18))
+    expect(await frame()).toMatch(/│ › Worker #er-one.*✓ Complete/)
+    await React.act(async () => setup.mockInput.pressEnter())
+    const detail = await frame()
+    expect(detail).toContain('Activity · newest first')
+    expect(detail).toContain('Ready for review')
+    expect(detail).not.toContain('Second worker output')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+renderTest('renders the selected brief and expandable native tool evidence without sibling content', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const { getSharedTreeSitterClient, resetTreeSitterClientStateForTests } =
+    await import('../../utils/tree-sitter-client')
+  const selected = worker('worker-one', '')
+  const rows = projectAgentActivity({
+    ...message,
+    blocks: [{
+      ...selected,
+      initialPrompt: '## Verify the fix\n\nKeep the **existing** workflow.',
+      blocks: [
+        { type: 'tool', toolName: 'run_terminal_command', toolCallId: 'shared-call',
+          input: { command: 'bun test selected' }, lifecycle: 'succeeded',
+          outputRaw: [{ type: 'json', value: { stdout: 'Selected check passed\n', exitCode: 0 } }] },
+        { type: 'text', textType: 'reasoning', content: 'Private reasoning marker' },
+        worker('nested-child', 'Nested child evidence'),
+        { type: 'text', content: '## Verification notes\n\nThe **checks** are ready.' },
+      ],
+    }, { ...worker('worker-two', 'Sibling-only evidence'), blocks: [
+      { type: 'tool', toolName: 'run_terminal_command', toolCallId: 'shared-call',
+        input: { command: 'bun test sibling' }, lifecycle: 'succeeded',
+        output: 'Sibling-only tool log' },
+      { type: 'text', content: 'Sibling-only evidence' },
+    ] }],
+  }, true)
+  const setup = await testRender(<AgentActivityScreen
+    rows={rows} detailOnOpen
+    selectedKey={JSON.stringify([message.id, selected.agentId])} onSelectionChange={() => {}}
+    drafts={{}} setDrafts={() => {}} onClose={() => {}} canSteer={() => false}
+    onSteer={() => ({ status: 'rejected', reason: 'unavailable' })}
+  />, { width: 152, height: 30 })
+  const frame = async (rightOnly = false) => {
+    await setup.renderOnce()
+    const lines = setup.captureCharFrame().split('\n')
+    return (rightOnly ? lines.map((line) => line.slice(82)) : lines).join('\n')
+  }
+  const click = async (label: string) => {
+    const lines = (await frame()).split('\n')
+    const y = lines.findIndex((line) => line.indexOf(label, 82) !== -1)
+    expect(y).toBeGreaterThanOrEqual(0)
+    await React.act(async () => setup.mockMouse.click(lines[y]!.indexOf(label, 82), y))
+  }
+  try {
+    const wide = await frame(true)
+    expect(wide).toContain('Task brief')
+    expect(wide).toContain('Verify the fix')
+    expect(wide).toContain('Keep the existing workflow.')
+    expect(wide).toContain('Verification notes')
+    expect(wide).toContain('The checks are ready.')
+    expect(wide).not.toContain('## ')
+    expect(wide).not.toContain('**')
+    expect(wide).toContain('▸ Run terminal command')
+    expect(wide).toContain('bun test selected')
+    expect(wide).not.toContain('Selected check passed')
+    expect(wide.indexOf('Verification notes')).toBeLessThan(wide.indexOf('Run terminal command'))
+    await click('▸ Run terminal command')
+    expect(await frame(true)).toContain('Selected check passed')
+
+    await React.act(async () => setup.resize(62, 25))
+    const narrow = await frame()
+    expect(narrow).toContain('Selected check passed')
+    expect(narrow).toContain('Verification notes')
+    for (const excluded of ['Sibling-only', 'Nested child evidence', 'Private reasoning marker']) {
+      expect(wide).not.toContain(excluded)
+      expect(narrow).not.toContain(excluded)
+    }
+    let visible = narrow
+    for (let step = 0; step < 6 && !visible.includes('Inspect captured output'); step++) {
+      await React.act(async () => setup.mockInput.pressKey('j'))
+      visible = await frame()
+    }
+    const visibleLines = visible.split('\n')
+    const line = visibleLines.findIndex((text) => text.includes('Inspect captured output'))
+    expect(visible).toContain('Inspect captured output')
+    await React.act(async () => setup.mockMouse.click(visibleLines[line]!.indexOf('Inspect captured output'), line))
+    const inspected = await frame()
+    expect(inspected).toContain('Worker #er-one')
+    expect(inspected).toContain('Selected check passed')
+    expect(inspected).not.toContain('Sibling-only tool log')
+    await React.act(async () => {
+      setup.mockInput.pressEscape()
+      await Bun.sleep(70)
+    })
+    await React.act(async () => setup.mockInput.pressKey('t'))
+    const fullTask = await frame()
+    expect(fullTask).toContain('Worker #er-one')
+    expect(fullTask).toContain('Keep the **existing** workflow.')
+  } finally {
+    await React.act(async () => setup.dispose())
+    await getSharedTreeSitterClient()?.destroy()
+    resetTreeSitterClientStateForTests()
+  }
+})
+
 renderTest(
   'keeps inspection and guidance on the retained worker when a new turn reuses its actor ID',
   async () => {
@@ -116,7 +265,8 @@ renderTest(
       const roster = await frame()
       expect(roster).toContain('First worker output')
       expect(roster).toContain('earlier turn')
-      expect(roster).not.toContain('New turn worker output')
+      expect(roster).toContain('› Worker #er-one')
+      expect(roster).toContain('New turn worker output')
       await React.act(async () => setup.mockInput.pressKey('s'))
       expect(await frame()).toContain('Guide the original worker')
       await React.act(async () => setup.mockInput.pressEnter())
@@ -194,8 +344,9 @@ renderTest(
       await setup.renderOnce()
       const focused = setup.captureCharFrame()
       expect(focused).toContain('Second worker output')
-      expect(focused).not.toContain('First worker output')
-      expect(focused).toContain('S steer')
+      expect(focused).toContain('First worker output')
+      expect(focused).toContain('› Worker #er-two')
+      expect(focused).toContain('S Steer')
       await React.act(async () => setup.mockInput.pressKey('s'))
       await setup.renderOnce()
       expect(setup.captureCharFrame()).toContain('Guidance → Worker #er-two')
@@ -445,10 +596,10 @@ renderTest('navigates retained turns and exact parents and browses private attac
   const parent = { ...root, id: 'lead', parent: 'root', label: 'Parent lead' }
   const actor = { ...root, id: 'child', label: 'Nested worker', parent: 'lead' }
   const evidence = (line: string) => [{ id: 'identical-call', name: 'read_files',
-    state: 'completed' as const, args: '{}', result: line }]
+    state: 'failed' as const, args: '{}', result: `${line}\nSecond captured result line`, omitted: true }]
   const older = { id: 'prior', ordinal: 1, running: false, omittedActors: false,
     actors: [{ ...root, task: 'Older root task' }, parent,
-      { ...actor, tools: evidence('Older worker result') }] }
+      { ...actor, truncated: true, toolsOmitted: true, tools: evidence('Older worker result') }] }
   const rows = projectServedActivity({ revision: 1, turn: { ...older, id: 'current', ordinal: 2,
     actors: [root, parent, { ...actor, tools: evidence('Current worker result') },
       ...Array.from({ length: 5 }, (_, index) => ({ ...parent, id: `extra-${index}` }))] },
@@ -480,14 +631,29 @@ renderTest('navigates retained turns and exact parents and browses private attac
     return setup.captureCharFrame()
   }
   try {
+    await setup.renderOnce()
     const page = await press('pagedown')
-    expect(page).toContain('xtra-3')
+    expect(page).toMatch(/› Parent lead #xtra-\d/)
     expect(page).toContain('Disconnected')
     expect(await press('right')).toContain('Older root task')
     await press('down')
     await press('down')
     expect(await press('p')).toContain('Parent lead')
     await press('down')
+    const collapsed = await press('return')
+    expect(collapsed).toContain('Some output was not captured. Some tool calls were not captured.')
+    expect(collapsed).toContain('▸ Read files · Failed')
+    expect(collapsed).toContain('Older worker result')
+    expect(collapsed).not.toContain('Second captured result line')
+    const lines = collapsed.split('\n')
+    const callLine = lines.findIndex((line) => line.includes('▸ Read files'))
+    await React.act(async () => setup.mockMouse.click(lines[callLine]!.indexOf('▸ Read files'), callLine))
+    await setup.renderOnce()
+    const expanded = setup.captureCharFrame()
+    expect(expanded).toContain('Second captured result line')
+    expect(expanded).toContain('Some call details were withheld or limited.')
+    expect(expanded).not.toContain('Current worker result')
+    await press('escape')
     await press('escape')
     await React.act(async () => toggle())
     expect(await press('i')).toContain('Turn 1 · Nested worker')
@@ -543,6 +709,8 @@ renderTest('uses the current actor for rapid Enter and holds the exact reader an
       setup.mockInput.pressEnter()
     })
     expect(await frame()).toContain('First worker output')
+    expect(await frame()).toContain('Activity · newest first')
+    await React.act(async () => setup.mockInput.pressKey('i'))
     expect(await frame()).toContain('Line 1/2')
     expect(await frame()).toContain('Live at open')
     await React.act(async () => setup.mockInput.pressArrow('down'))
@@ -561,7 +729,7 @@ renderTest('uses the current actor for rapid Enter and holds the exact reader an
     await React.act(async () => setup.mockInput.typeText('ence'))
     expect(await frame()).toContain('evidence▍')
     await escape() // search → reader
-    await escape() // reader → roster
+    await escape() // reader → activity
     await React.act(async () => setup.mockInput.pressKey('s'))
     expect(await frame()).toContain('Guidance → Worker #er-one')
     expect(await frame()).toContain('Turn')

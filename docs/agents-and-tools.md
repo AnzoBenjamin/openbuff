@@ -734,6 +734,12 @@ contents to `HEAD` (including staged-only edits). Untracked paths need separate
 source reads. A clean worktree may yield a last-commit diff; this is not a
 substitute for a requested branch comparison or an empty uncommitted scope.
 
+During a post-edit specialist gate, a required runtime measurement appears as
+a runtime evidence request. Base2 can run an in-scope check through basher and
+return the successful, snapshot-bound command receipt to the requesting
+specialist. The specialist still has to evaluate the result before the gate
+can pass. Source findings go to repair-editor with their cited paths.
+
 Select a specific local functional test, smoke check, or benchmark for runtime
 review:
 
@@ -2258,7 +2264,7 @@ To initialize an existing directory without launching the TUI, use
 `openbuff init [--cwd <directory>]`.
 
 **F7** or `/workspace` opens a worktree view of the current conversation,
-saved local chats, and linked presence. **F8** opens Activity and **F10** or
+saved local chats, and linked presence. **F8** opens Agents and **F10** or
 `/jobs` opens Jobs. Browsing these views does not start a model turn. A linked
 session is not a local transcript, and an attached client does not browse
 local saved chats through Workspace. Jobs shows the owning session when the

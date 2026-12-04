@@ -5,6 +5,8 @@ import { ContentWithMarkdown } from '../blocks/content-with-markdown'
 import { createMarkdownPalette } from '../../utils/theme-system'
 
 import { useTheme } from '../../hooks/use-theme'
+import { Button } from '../button'
+import { sliceTextCells } from '../../utils/text-boundaries'
 import { InspectAction } from '../inspect-action'
 import { defineToolComponent } from './types'
 import { extractReceiptCore } from './set-output'
@@ -195,6 +197,37 @@ export const SpawnAgentsComponent = defineToolComponent({
                 ? `Agent results (${count}) · ${backgroundCount} launched in background`
                 : allJoined ? `Agents completed (${count})` : `Agent results (${count})`
             : `Agent requests (${count})`
+
+    if (options.compactSpawn) {
+      const resultBySlot = new Map(results.map((result, index) => [slotOf(result, index), summaries[index]!]))
+      const childBySlot = new Map(options.spawnChildren?.map((child) => [child.spawnIndex, child]))
+      const slots = [...new Set([...agents.keys(), ...resultBySlot.keys(),
+        ...[...childBySlot.keys()].filter((slot): slot is number => slot !== undefined)])].sort((a, b) => a - b)
+      const failure = getStructuredErrorMessages(toolBlock.outputRaw)[0]
+      return {
+        collapsedPreview: header,
+        content: (
+          <box flexDirection="column" width="100%">
+            <text fg={toolBlock.lifecycle === 'failed' ? theme.error : theme.primary} attributes={TextAttributes.BOLD}>{header}</text>
+            {slots.map((slot) => {
+              const child = childBySlot.get(slot)
+              const summary = resultBySlot.get(slot)
+              const name = summary?.name ?? child?.agentName ?? shortAgentName(agents[slot]?.agent_type ?? 'Agent')
+              const status = summary?.verdict ?? child?.status ?? summary?.state ?? 'Requested'
+              const detail = summary?.detail?.replace(/\s+/g, ' ').trim()
+              const open = options.inspectSpawnChild?.(slot, child?.agentId)
+              const label = `${name} · ${status}${detail ? ` · ${detail}` : ''}`
+              const content = <text fg={open ? theme.link : theme.foreground} wrapMode="none">
+                <span fg={summary ? theme[summary.color] : theme.muted}>{summary?.glyph ?? '•'} </span>
+                {sliceTextCells(label, 0, Math.max(1, options.availableWidth - (open ? 6 : 4)))}{open ? ' ↗' : ''}
+              </text>
+              return open ? <Button key={slot} onClick={open}>{content}</Button> : <box key={slot}>{content}</box>
+            })}
+            {failure && <text fg={theme.error}>{failure}</text>}
+          </box>
+        ),
+      }
+    }
 
     // Per-child verdict lines once results exist: the spawn result is an
     // array of per-agent records (agentType + receipt JSON), so the user can

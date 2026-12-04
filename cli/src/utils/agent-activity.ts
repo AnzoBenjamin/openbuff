@@ -41,7 +41,12 @@ export type AgentActivityRow = Readonly<{
   thinkingTruncated?: boolean
   blocks: readonly ContentBlock[]
   tools?: readonly ServedActivityTool[]
+  background?: boolean
+  capturedOnly?: boolean
+  outcomeDetail?: string
   toolsOmitted?: boolean
+  spawnToolCallId?: string
+  spawnIndex?: number
   text: string
   detachedText?: string
   truncated?: boolean
@@ -67,6 +72,7 @@ export const ACTIVITY_SNAPSHOT_LABEL: Record<ActivitySnapshotState, string> = {
 }
 
 export function activityRowFreshness(row: AgentActivityRow, source: ActivitySnapshotState) {
+  if (row.capturedOnly) return 'Captured'
   if (source !== 'live') return ACTIVITY_SNAPSHOT_LABEL[source]
   if (row.status === 'Last seen running') return 'Last seen'
   return row.status === 'Running' || row.status === 'Starting' ? 'Live' : 'Captured'
@@ -172,6 +178,7 @@ export function projectAgentActivity(
   detachedWorkers: readonly DetachedWorkerActivity[] = [],
   turnId = message?.id ?? null,
   capture?: LocalActivityTurn,
+  legacyChildren?: ReadonlyMap<string, readonly ChatMessage[]>,
 ): ActivityRosterRow[] {
   const turnLabel = activityTurnLabel(turnId)
   const thinkingAt = (agentId: string | undefined, depth: number) => {
@@ -202,6 +209,7 @@ export function projectAgentActivity(
     taskTruncated: capture?.taskTruncated || (capture?.task?.length ?? 0) > ACTIVITY_MAX_TASK,
     ...thinkingAt(undefined, 0),
     status: rootStatus,
+    outcomeDetail: message?.runOutcome?.cause?.message,
     steerable: running,
     blocks: message?.blocks ?? [],
     text: message?.content ?? '',
@@ -237,7 +245,11 @@ export function projectAgentActivity(
                 : 'Running'
               : 'Last seen running'
             : statuses[block.status] ?? 'Unknown',
+        outcomeDetail: block.runOutcome?.cause?.message,
         steerable: running && block.status === 'running' && !starting,
+        background: block.backgroundJobId !== undefined,
+        spawnToolCallId: block.spawnToolCallId,
+        spawnIndex: block.spawnIndex,
         task: block.initialPrompt?.slice(0, ACTIVITY_MAX_TASK),
         taskTruncated: (block.initialPrompt?.length ?? 0) > ACTIVITY_MAX_TASK,
         blocks: block.blocks ?? [],
@@ -247,6 +259,29 @@ export function projectAgentActivity(
     }
   }
   visit(root.blocks, root.label, undefined, 1)
+  if (message && legacyChildren?.has(message.id)) {
+    const pending = [{ id: message.id, row: root, depth: 1 }]
+    for (let i = 0; i < pending.length; i++) {
+      const owner = pending[i]!
+      for (const child of legacyChildren.get(owner.id) ?? []) {
+        if (child.variant !== 'agent' || seen.has(child.id)) continue
+        seen.add(child.id)
+        const label = child.agent?.agentName ?? 'Agent'
+        const row: ActivityRosterRow = {
+          turnId, turnLabel, agentId: child.id, label, parent: owner.row.label,
+          parentKey: activityTargetKey(turnId, owner.row.agentId),
+          status: child.runOutcome?.termination === 'completed' ? 'Complete'
+            : child.runOutcome?.termination === 'cancelled' ? 'Cancelled'
+              : child.runOutcome?.termination === 'failed' ? 'Failed'
+                : child.isComplete ? 'Ended' : running ? 'Running' : 'Last seen running',
+          steerable: false, blocks: child.blocks ?? [], text: child.content,
+        }
+        rows.push(row)
+        visit(row.blocks, label, child.id, owner.depth + 1)
+        pending.push({ id: child.id, row, depth: owner.depth + 1 })
+      }
+    }
+  }
   if (!detachedWorkers.length) return orderActivityRows(rows)
 
   const transcript = new Map(rows.map((row) => [row.agentId, row]))
@@ -265,6 +300,7 @@ export function projectAgentActivity(
       turnId,
       turnLabel,
       agentId: worker.agentId,
+      background: true,
       label: labels.get(worker.agentId)!,
       parent: parent ?? captured?.parent ?? (rootParent ? root.label : 'Not captured'),
       parentKey: parent ? activityTargetKey(turnId, worker.parentAgentId)
@@ -291,15 +327,57 @@ export function projectAgentActivity(
   ])
 }
 
+export function findServedActivityTarget(rows: readonly ActivityRosterRow[], target: ActivityRosterRow) {
+  // The attached host owns a different turn ID. Bind the actor to that turn
+  // through a shared tool-call ID when the transcript turn itself differs.
+  const calls = new Set(target.blocks.flatMap((block) => block.type === 'tool' ? [block.toolCallId] : []))
+  const matches = rows.filter((row) => row.agentId === target.agentId &&
+    (row.turnId === target.turnId || row.tools?.some(({ id }) => calls.has(id))))
+  return matches.length === 1 ? matches[0] : undefined
+}
+
+export function isLocalActivityTurn(message: ChatMessage) {
+  return message.variant === 'ai' && (message.id.startsWith('ai-') || message.blocks?.some((block) => block.type === 'agent'))
+}
+
+export function activityComposerSummary(rows: readonly ActivityRosterRow[]) {
+  const workers = rows.filter((row) => row.agentId !== undefined)
+  const running = workers.filter(({ status }) => status === 'Running' || status === 'Starting' || status === 'Stopping').length
+  const queued = workers.filter(({ status }) => status === 'Queued').length
+  const attention = workers.filter(({ status }) =>
+    ['Failed', 'Partial', 'Last seen running', 'Cleanup unconfirmed'].includes(status)).length
+  return {
+    hasWorkers: workers.length > 0,
+    full: [
+      running ? `${running} running` : '',
+      queued ? `${queued} queued` : '',
+      attention ? `${attention} ${attention === 1 ? 'needs' : 'need'} attention` : '',
+    ].filter(Boolean).join(' · '),
+    compact: [
+      running ? `${running} running` : '',
+      queued && !running ? `${queued} queued` : '',
+      attention ? `${attention} alert${attention === 1 ? '' : 's'}` : '',
+    ].filter(Boolean).join(' · '),
+  }
+}
+
 /** Read recent actual turns from the transcript, plus retained worker turns
  * older than that window. Only the tracked foreground turn can be running. */
 export function projectLocalActivity(
   messages: readonly ChatMessage[], activeTurnId: string | null,
   captures: readonly LocalActivityTurn[], running: boolean,
+  options: {
+    turnLimit?: number
+    revealTurnId?: string
+    legacyChildren?: ReadonlyMap<string, readonly ChatMessage[]>
+  } = {},
 ) {
+  const turnLimit = options.turnLimit ?? ACTIVITY_MAX_RECENT_TURNS
+  const legacyChildren = options.legacyChildren
   const tracked = new Map(captures.map((capture) => [capture.turnId, capture]))
   const kept = new Set(captures.filter(({ workers }) => workers.length > 0).map(({ turnId }) => turnId))
   if (activeTurnId) kept.add(activeTurnId)
+  if (options.revealTurnId) kept.add(options.revealTurnId)
   const turns: Array<{ id: string; message?: ChatMessage; prompt?: string }> = []
   let pending: typeof turns[number] | undefined
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -308,22 +386,21 @@ export function projectLocalActivity(
       pending.prompt = message.content
       pending = undefined
     }
-    if (message.variant !== 'ai' || (!tracked.has(message.id) && !message.id.startsWith('ai-') &&
-        !message.blocks?.some((block) => block.type === 'agent'))) continue
+    if (!isLocalActivityTurn(message) && !(message.variant === 'ai' && (tracked.has(message.id) || legacyChildren?.has(message.id)))) continue
     pending = undefined
     const isKept = kept.delete(message.id)
-    if (turns.length < ACTIVITY_MAX_RECENT_TURNS || isKept) {
+    if (turns.length < turnLimit || isKept) {
       pending = { id: message.id, message }
       turns.push(pending)
     }
-    if (turns.length >= ACTIVITY_MAX_RECENT_TURNS && !kept.size && !pending) break
+    if (turns.length >= turnLimit && !kept.size && !pending) break
   }
   if (activeTurnId && kept.delete(activeTurnId)) turns.unshift({ id: activeTurnId })
-  for (const id of kept) turns.push({ id })
+  for (const id of kept) if (tracked.has(id)) turns.push({ id })
   return turns.flatMap(({ id, message, prompt }) => {
     const captured = tracked.get(id)
     const data: LocalActivityTurn = { turnId: id, workers: [], ...captured, task: captured?.task || prompt }
-    return projectAgentActivity(message, id === activeTurnId && running, data.workers, id, data)
+    return projectAgentActivity(message, id === activeTurnId && running, data.workers, id, data, legacyChildren)
   })
 }
 
@@ -394,6 +471,34 @@ function servedToolBlock(turnId: string, row: AgentActivityRow, tool: ServedActi
       ...(tool.omitted ? ['', 'Some details were withheld or limited.'] : []),
     ].join('\n'),
   }
+}
+
+export type ActivityTimelineEntry = { key: string } & (
+  | { kind: 'prose'; text: string }
+  | { kind: 'delegation'; text: string; status: string }
+  | { kind: 'tool'; tool: ToolContentBlock }
+  | { kind: 'served-tool'; tool: ToolContentBlock; captured: ServedActivityTool }
+)
+
+export function activityTimeline(row: ActivityRosterRow): ActivityTimelineEntry[] {
+  const entries: ActivityTimelineEntry[] = []
+  row.blocks.forEach((block, index) => {
+    if (isActivityTool(block, row)) {
+      entries.push({ kind: 'tool', key: `tool:${block.toolCallId}:${index}`, tool: block })
+    } else if (block.type === 'text' && block.textType !== 'reasoning' && block.content.trim()) {
+      entries.push({ kind: 'prose', key: `text:${index}`, text: cleanActivityText(block.content).slice(-MAX_PREVIEW_CHARS) })
+    } else if (block.type === 'agent') {
+      entries.push({ kind: 'delegation', key: `child:${block.agentId}:${index}`, text: `Delegated to ${activityLine(block.agentName, 80)}`, status: block.status })
+    }
+  })
+  for (const tool of row.tools ?? []) {
+    entries.push({ kind: 'served-tool', key: `served:${tool.id}`, captured: tool,
+      tool: servedToolBlock(row.turnId!, row, tool) })
+  }
+  if (row.detachedText || (row.text && !row.blocks.some((block) => block.type === 'text' && block.textType !== 'reasoning' && block.content))) {
+    entries.push({ kind: 'prose', key: 'output', text: cleanActivityText(row.detachedText || row.text).slice(-MAX_PREVIEW_CHARS) })
+  }
+  return entries
 }
 
 /** Give the reader only this actor's capture. Thinking requires a separate opt-in. */

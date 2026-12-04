@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { AgentActivityLink } from './agent-activity-link'
 import { MessageWithAgents } from './message-with-agents'
 import { useViewportWindow } from '../hooks/use-viewport-window'
 import { captureNativeReadingAnchor, nativeReadingAnchorDelta, type NativeReadingAnchor } from '../utils/native-reading-anchor'
@@ -56,6 +57,7 @@ export const MessageListWindow = memo(
     isAtBottomNow,
     scrollToLatest,
   }: MessageListWindowProps) => {
+    const compactAgents = useContext(AgentActivityLink) !== null
     const previousWidth = useRef(availableWidth)
     const lastAnchor = useRef<NativeReadingAnchor | null>(null)
     const resizeAnchor = useRef<{ anchor: NativeReadingAnchor; intent: number } | null>(null)
@@ -90,6 +92,7 @@ export const MessageListWindow = memo(
       scrollRef,
       messages,
       availableWidth,
+      compactAgents,
       headerHeight: headerRef ? headerHeight : 1,
       hasLoadPrevious: headerRef ? false : hasLoadPrevious,
       adjustScrollTop,

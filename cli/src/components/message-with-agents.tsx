@@ -1,6 +1,8 @@
+import { AgentActivityLink } from './agent-activity-link'
+import { InspectAction } from './inspect-action'
 import { TextAttributes } from '@opentui/core'
 import { useRenderer } from '@opentui/react'
-import { memo, useCallback, useMemo, type ReactNode } from 'react'
+import { memo, useCallback, useContext, useMemo, type ReactNode } from 'react'
 import React from 'react'
 import { useShallow } from 'zustand/react/shallow'
 
@@ -132,6 +134,7 @@ export const MessageWithAgents = memo(
   }: MessageWithAgentsProps): ReactNode => {
     const SIDE_GUTTER = 1
     const isAgent = message.variant === 'agent'
+    const openAgent = useContext(AgentActivityLink)
 
     // Use useShallow for grouped selectors to prevent unnecessary re-renders
     const { theme, markdownPalette, isWaitingForResponse, timerStartTime } =
@@ -387,7 +390,10 @@ export const MessageWithAgents = memo(
           )}
         </box>
 
-        {hasAgentChildren && (
+        {openAgent && agentChildren.map((child) => <InspectAction key={child.id}
+          label={`${child.agent?.agentName ?? 'Agent'} · View in Agents`}
+          onClick={() => openAgent({ turnId: message.id, agentId: child.id })} />)}
+        {!openAgent && hasAgentChildren && (
           <AgentChildrenGrid
             agentChildren={agentChildren}
             depth={depth}

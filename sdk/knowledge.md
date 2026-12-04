@@ -22,6 +22,7 @@
 ## Workspace worker and service custody
 
 - `workspace-worker-authority.ts` holds owner-private grants and one-use reservations. `workspace-worker-host.ts` pins a managed run to that scope, reserves a strict provider budget, and requires exact edit approval. Unconfirmed cleanup holds the write slot across restart. Linked assignments and general ACP prompts cannot consume these grants.
+- Managed worker runs have no default wall-clock deadline. `WorkspaceWorkerHostOptions.runTimeoutMs` lets an SDK host select a deadline for each run.
 - Saved ACP reattachment requires the original private owner record. Workspace status and passive reads do not create replacement sessions. Shared services remain with their original process host even when the initiating consumer releases its lease. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
 
 ## Typed documentation and filesystem results
@@ -83,7 +84,8 @@
 
 - Resource startup and restart use the registered target's captured mode and profile for admission, including run-owned MCP variants.
 - Diagnostic coverage treats a missing executable as unavailable. If a child has started, incomplete output drainage still prevents complete coverage.
-- Validation receipt fixtures capture the runner-selected Node executable for TypeScript checks. The pnpm recipe fixture supplies its own package installation so CI exercises recipe recognition with no global pnpm prerequisite.
+- The cross-actor native validation receipt test uses a small fixture-owned toolchain so CI exercises real hook launches and receipt reuse without hashing ambient compiler installations. The registry suite also verifies real Bun and separately covers pnpm recipe recognition.
+- If compaction revokes implicit edit authority, an `edit_transaction` rejection reports `fresh_read_required` and `read_again` without granting a capability. The SDK regression also checks that a recalled whole-file capability cannot authorize an edit after a same-length raw-byte rewrite.
 
 - Balanced approval permits routine Git reads and project scripts. Client-origin MCP startup retains separate process approval even when the interpreter is a known routine executable; trusted project/user startup registration and exact action binding stay authoritative.
 - Containment and sensitive-read fixtures select `sandbox.mode: "project"` explicitly. A host-profile control must choose a profile distinct from the captured default, and direct terminal fixtures inherit that captured profile.

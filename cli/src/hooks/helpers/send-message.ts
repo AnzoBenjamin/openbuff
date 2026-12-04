@@ -406,9 +406,7 @@ export const prepareUserMessage = async (params: {
     })
   }
   if (!params.reviewOnly) setLastMessageMode(agentMode)
-  setTimeout(() => {
-    if (params.isCurrent?.() !== false) scrollToLatest()
-  }, 0)
+  if (params.isCurrent?.() !== false) scrollToLatest()
 
   return {
     userMessageId,

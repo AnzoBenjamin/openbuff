@@ -1,4 +1,4 @@
-import type { ContentBlock } from '../../types/chat'
+import type { AgentContentBlock, ContentBlock } from '../../types/chat'
 import type { ChatTheme } from '../../types/theme-system'
 import type { ToolName } from '@openbuff/sdk'
 import type { ReactNode } from 'react'
@@ -12,6 +12,8 @@ export type ToolRenderOptions = {
   labelWidth: number
   /** Scoped output catalog identity; rendering without a transcript can omit it. */
   outputId?: string
+  compactSpawn?: boolean
+  spawnChildren?: readonly AgentContentBlock[]
   inspectSpawnChild?: (index: number, agentId?: string) => (() => void) | undefined
 }
 

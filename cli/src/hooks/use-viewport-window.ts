@@ -201,6 +201,7 @@ const estimateTextLines = (text: string, cols: number): number => {
 export const estimateMessageHeight = (
   message: ChatMessage,
   availableWidth: number,
+  compactAgents = false,
 ): number => {
   const contentWidth = Math.max(8, availableWidth - 4)
 
@@ -243,6 +244,10 @@ export const estimateMessageHeight = (
   let bodyHeight: number
   if (message.blocks && message.blocks.length > 0) {
     let sum = 0
+    const spawnReceipts = compactAgents
+      ? new Set(message.blocks.flatMap((block) => block.type === 'tool' &&
+        block.toolName === 'spawn_agents' && block.includeToolCall !== false ? [block.toolCallId] : []))
+      : undefined
     for (const block of message.blocks) {
       switch (block.type) {
         case 'text':
@@ -251,10 +256,17 @@ export const estimateMessageHeight = (
             contentWidth,
           )
           break
-        case 'tool':
-          sum += TOOL_BLOCK_HEIGHT
+        case 'tool': {
+          const agents = spawnReceipts?.has(block.toolCallId) && (block.input as { agents?: unknown } | undefined)?.agents
+          sum += TOOL_BLOCK_HEIGHT + (Array.isArray(agents) && !block.isCollapsed ? agents.length : 0)
           break
-        case 'agent':
+        }
+        case 'agent': {
+          const hasReceipt = block.spawnToolCallId !== undefined && block.spawnIndex !== undefined &&
+            spawnReceipts?.has(block.spawnToolCallId)
+          if (!hasReceipt) sum += compactAgents ? 1 : AGENT_BLOCK_HEIGHT
+          break
+        }
         case 'agent-list':
           sum += AGENT_BLOCK_HEIGHT
           break
@@ -332,12 +344,13 @@ export const resolveMessageHeight = (
   message: ChatMessage,
   measured: MeasuredHeight | undefined,
   availableWidth: number,
+  compactAgents = false,
 ): number => {
   if (measured !== undefined && measured.width === availableWidth &&
       (measured.revision === undefined || measured.revision === message)) {
     return measured.height
   }
-  return estimateMessageHeight(message, availableWidth)
+  return estimateMessageHeight(message, availableWidth, compactAgents)
 }
 
 /**
@@ -462,6 +475,7 @@ export interface ViewportWindowOptions {
   hasLoadPrevious: boolean
   /** Rows of trailing ghost (pending bash) content after the last message. */
   trailingHeight?: number
+  compactAgents?: boolean
   /** Overscan in messages above/below the window. */
   overscan?: number
   /** Explicit viewport height override (used by tests). */
@@ -596,6 +610,7 @@ export const useViewportWindow = ({
   headerHeight,
   hasLoadPrevious,
   trailingHeight = 0,
+  compactAgents = false,
   overscan = VIEWPORT_OVERSCAN,
   viewportHeightOverride,
   scrollTopOverride,
@@ -650,6 +665,8 @@ export const useViewportWindow = ({
     const unsubscribe = () => {
       if (subscribedBox && handleChange) {
         subscribedBox.verticalScrollBar.off('change', handleChange)
+        subscribedBox.viewport.off('resize', handleChange)
+        subscribedBox.content.off('resize', handleChange)
       }
       subscribedBox = null
       handleChange = null
@@ -664,6 +681,8 @@ export const useViewportWindow = ({
       handleChange = () => readState(scrollbox)
       subscribedBox = scrollbox
       scrollbox.verticalScrollBar.on('change', handleChange)
+      scrollbox.viewport.on('resize', handleChange)
+      scrollbox.content.on('resize', handleChange)
       readState(scrollbox)
     }
 
@@ -912,11 +931,12 @@ export const useViewportWindow = ({
           message,
           measuredHeightsRef.current.get(message.id),
           availableWidth,
+          compactAgents,
         ),
       ),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- heightsVersion
     // re-derives heights after a measurement burst lands.
-    [messages, availableWidth, heightsVersion],
+    [messages, availableWidth, heightsVersion, compactAgents],
   )
 
   const messageListHeight = useMemo(
@@ -1030,9 +1050,15 @@ export const useViewportWindow = ({
   }, [messages.length, heights, fixedTopHeight])
   const messageOffsets = useMemo(() => new Map(messageIds.map((id, index) => [id, offsets[index]])), [messageIds, offsets])
   const retainedIndex = retainedAnchor ? messageIds.indexOf(retainedAnchor.messageId) : -1
-  const windowScrollTop = retainedIndex >= 0
-    ? offsets[retainedIndex] + Math.max(0, Math.min(heights[retainedIndex] - 1, retainedAnchor!.rowWithinMessage))
-    : scrollTop
+  // During restore and early streaming, the native offset can still describe
+  // the previous frame. Mount the tail while following so that frame's offset
+  // cannot make the virtual window swap the newest messages for an old spacer.
+  const following = scrollTopOverride === undefined && isAtBottomNow?.()
+  const windowScrollTop = following
+    ? Math.max(0, totalHeight - viewportHeight)
+    : retainedIndex >= 0
+      ? offsets[retainedIndex] + Math.max(0, Math.min(heights[retainedIndex] - 1, retainedAnchor!.rowWithinMessage))
+      : scrollTop
 
   const overscanPx = useMemo(() => {
     if (messages.length === 0) return 0

@@ -19,9 +19,14 @@
 
 ## Worktree navigation and managed Lead sessions
 
-- Idle local launches restore a usable conversation and focus the composer, without sending a prompt or replaying work. Set `"landingView": "workspace"` in profile `settings.json` to prefer Workspace on launch. Explicit prompts, `--continue`, and `--attach` retain their own behavior. **F7** or `/workspace` opens Workspace; **F8** opens Activity and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.
+- Idle local launches restore a usable conversation and focus the composer, without sending a prompt or replaying work. Set `"landingView": "workspace"` in profile `settings.json` to prefer Workspace on launch. Explicit prompts, `--continue`, and `--attach` retain their own behavior. **F7** or `/workspace` opens Workspace; **F8** opens Agents and **F10** opens Jobs. Navigation and drafts stay scoped to their conversation.
 - In an attached Workspace, **R** reloads only the exact privately saved owner. `--attach --continue <client-chat-id>` never falls back to local history or provisions a substitute if the saved owner is unavailable.
 - **F7 → Set up Lead (L)** or the command-palette action designates the current local chat explicitly. **F7 → M** opens its named assignments, grants, and Worktrees. `managed-workspace-workers.ts` separates retained observations from live control and binds approvals to the exact Lead and worktree. Navigation cannot start work, take over a writer, or replay an approval. The tmux fixtures exercise live tool evidence, exact Back and approval return, and separate worktree receipts. See [local mode](../docs/local-mode.md#local-lead-and-managed-workers).
+
+## Transcript scrolling and Agents
+
+- Chat owns its scroll offset through `useChatScrollbox`. Native layout changes update the tail while following. User scrolling retains the reading position, and opening a workspace pauses writes without clearing the prior intent.
+- Spawn receipts link to exact turn and agent identities. F8 uses turn-grouped cards for navigation, with a separate selected-run view for the task brief, outcome, Markdown output, and expandable tool results. Older local turns load on demand. Attached evidence stays in the host’s bounded captures; a transcript-only fallback is labeled captured, and remote tool output does not enter local artifact recovery.
 
 ## Provider authentication warnings and compaction outcomes
 

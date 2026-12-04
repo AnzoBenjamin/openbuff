@@ -22,6 +22,10 @@ const basher: AgentDefinition = {
           type: 'string',
           description: 'The terminal command to run. This field is required.',
         },
+        evidence_request_id: {
+          type: 'string',
+          description: 'Exact runtime review evidence request ID provided by the parent gate for this finite command.',
+        },
         what_to_summarize: {
           type: 'string',
           description:
@@ -327,6 +331,9 @@ Do not use any tools! Only report the output of the command.`,
       ...terminalReceipt,
       command,
       executionStatus,
+      ...(typeof params?.evidence_request_id === 'string' && {
+        evidenceRequestId: params.evidence_request_id,
+      }),
       ...(record && { terminalReceipt }),
       ...(terminalReceipt.fullLogPath && terminalReceipt.logComplete === true
         ? { fullLogRetained: true }

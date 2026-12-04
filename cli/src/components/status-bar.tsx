@@ -119,6 +119,7 @@ interface StatusBarProps {
   indexStatus?: IndexStatusPeek
   onStop?: () => void
   onAgentActivity?: () => void
+  agentActivityLabel?: { full: string; compact: string }
   unreadCoordination?: boolean
 }
 
@@ -135,6 +136,7 @@ export const StatusBar = ({
   indexStatus,
   onStop,
   onAgentActivity,
+  agentActivityLabel,
   unreadCoordination = false,
   notice,
   runActive,
@@ -147,7 +149,15 @@ export const StatusBar = ({
   const kind = statusIndicatorState.kind
   const isActive = runActive ?? (kind === 'waiting' || kind === 'streaming')
   const showStop = Boolean(onStop && isActive)
-  const showAgents = Boolean(onAgentActivity && ((isActive && terminalWidth >= 80) || unreadCoordination))
+  const showAgents = Boolean(onAgentActivity)
+  const summary = terminalWidth >= 90
+    ? agentActivityLabel?.full
+    : terminalWidth >= 52 ? agentActivityLabel?.compact : undefined
+  const agentsLabel = [
+    'Agents (F8)',
+    summary,
+    unreadCoordination ? (terminalWidth >= 90 ? 'Inbox unread' : '•') : undefined,
+  ].filter(Boolean).join(' · ')
 
   // Show timer when actively working (streaming or waiting for response) or paused (ask_user)
   // This uses statusIndicatorState as the single source of truth for "is the LLM working?"
@@ -183,7 +193,7 @@ export const StatusBar = ({
 
   const { chips } = selectStatusBarChips({
     widthSize: width.size,
-    terminalWidth: terminalWidth - (showAgents ? 14 : 0),
+    terminalWidth: terminalWidth - (showAgents ? stringWidth(agentsLabel) + 3 : 0),
     contextWindowUsage,
     compactionNotice,
     sessionCostCents,
@@ -341,7 +351,7 @@ export const StatusBar = ({
         {!isAtBottom && <ScrollToBottomButton onClick={scrollToLatest} />}
         {showAgents && onAgentActivity && (
           <StatusActionButton id="chat-agents" onClick={onAgentActivity}>
-            {unreadCoordination ? 'Inbox (F8)' : 'Agents (F8)'}
+            {agentsLabel}
           </StatusActionButton>
         )}
         {showStop && onStop && (

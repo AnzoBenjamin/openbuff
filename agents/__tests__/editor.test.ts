@@ -1735,7 +1735,7 @@ describe('editor agent', () => {
           },
         }],
       })
-      const start = (preRead?: ReturnType<typeof read>) => {
+      const start = (preRead?: ReturnType<typeof read>, params = {}) => {
         let messages: unknown[] = []
         const handleSteps = new Function(
           `return (${editor.handleSteps!.toString()})`,
@@ -1744,7 +1744,7 @@ describe('editor agent', () => {
           agentState: createMockAgentState(),
           logger: noopLogger as any,
           prompt: `Requirements:\n- Set the limit to 2\n\nTarget files:\n- ${path}`,
-          params: {},
+          params,
         })
         const step = (stepsComplete: boolean, ...newMessages: unknown[]) => {
           messages = [...messages, ...newMessages]
@@ -1860,7 +1860,7 @@ describe('editor agent', () => {
         }]
         const result = step(true, {
           role: 'assistant',
-          content: [{ type: 'text', text: `<editor_noop>${JSON.stringify(evidence)}</editor_noop>` }],
+          content: [{ type: 'text', text: `Verified the live source.\n<editor_noop>${JSON.stringify(evidence)}</editor_noop>\nNo change is needed.` }],
         })
         expect(result).toMatchObject({
           toolName: 'set_output',
@@ -1868,6 +1868,22 @@ describe('editor agent', () => {
             ? { status: 'completed', completionKind: 'noop', changedFiles: [], evidence, unresolved: [] }
             : { status: 'blocked', failureStage: 'no_edit_transaction', changedFiles: [], unresolved: [path] },
           },
+        })
+      })
+
+      test('reports a source-backed already-satisfied finding separately from committed edits', () => {
+        const id = 'reviewer:source:limit'
+        const { step } = start(read(0), { handoff: { findings: [{ id, files: [path] }] } })
+        const evidence = [{ path, quote: source, reason: 'The requested limit is already set.', findingId: id }]
+        expect(step(true, {
+          role: 'assistant',
+          content: [{ type: 'text', text: `Verified. <editor_noop>${JSON.stringify(evidence)}</editor_noop>` }],
+        })).toMatchObject({
+          toolName: 'set_output',
+          input: { output: {
+            status: 'completed', completionKind: 'noop', evidence,
+            findingsAddressed: [], findingOutcomes: [{ id, status: 'already_satisfied' }],
+          } },
         })
       })
     })

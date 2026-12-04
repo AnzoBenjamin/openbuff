@@ -105,19 +105,26 @@ const rangeEdit = (readCapability: string) =>
     ],
   })
 
-function expectRejected(value: unknown, diagnostic: string) {
+function expectRejected(
+  value: unknown,
+  errorCode: 'fresh_read_required' | 'stale_capability',
+  diagnostic: string,
+) {
   const result = fileMutationResultV1Schema.parse(value)
-  // Native projection carries the rejection but collapses the underlying
-  // transaction failure/recovery details. The paired raw-byte control below
-  // distinguishes a stale basis from a generally unusable pre-compaction cap.
+  // Assert the recovery metadata clients see as well as the fail-closed
+  // result. A fresh-read rejection must never confer edit authority.
   expect(result).toMatchObject({
     outcome: 'unconfirmed',
     authorityTier: null,
     actions: [],
     freshCapabilities: [],
+    errorCode,
+    requiresFreshRead: true,
+    recovery: { requiresFreshRead: true, paths: [source], tool: 'read_files' },
     errors: [
       {
-        code: 'application_rejected',
+        code: 'stale_read',
+        requiresFreshRead: true,
         recovery: 'read_again',
         message: expect.stringContaining(diagnostic),
       },
@@ -270,7 +277,11 @@ test.each(['unchanged bytes', 'same-length external rewrite'] as const)(
                 })
               }
               case 4: {
-                expectRejected(previous(), 'strict read-before-edit is enabled')
+                expectRejected(
+                  previous(),
+                  'fresh_read_required',
+                  'strict read-before-edit is enabled',
+                )
                 expect(readFileSync(file)).toEqual(Buffer.from(before))
                 expect(statSync(file).ino).toBe(originalInode)
                 expect(mutations).toEqual([])
@@ -284,6 +295,7 @@ test.each(['unchanged bytes', 'same-length external rewrite'] as const)(
               case 5: {
                 expectRejected(
                   previous(),
+                  'stale_capability',
                   'aborted during preflight at edit 1 of 1',
                 )
                 expect(readFileSync(file)).toEqual(Buffer.from(rewritten))

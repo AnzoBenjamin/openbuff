@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { ScrollBoxRenderable } from '@opentui/core'
 
-import type { ChatMessage } from '../types/chat'
 import { getCliEnv } from '../utils/env'
 
 // Scroll detection threshold - how close to bottom to consider "at bottom"
@@ -22,8 +21,7 @@ export const computeIsNearBottom = (
 }
 
 /**
- * Decide the auto-scroll effect's write for one pass (see the messages effect
- * in useChatScrollbox): the scrollTop to write, or null for no write (clamp
+ * Decide the scroll write for one layout pass: the scrollTop to write, or null for no write (clamp
  * above maxScroll, pin to the bottom when following and not collapsing). The
  * position is read through the canonical scrollbar source, since scrollTop
  * transiently diverges after a programmatic write. Exported for direct unit
@@ -44,8 +42,7 @@ export const computeAutoScrollTarget = (
 }
 
 /**
- * Whether the auto-scroll effect may skip a non-null computeAutoScrollTarget
- * write (see the messages effect in useChatScrollbox): skip when the current
+ * Whether a layout pass may skip a non-null computeAutoScrollTarget write: skip when the current
  * position is already within `epsilon` of the target. computeAutoScrollTarget
  * only returns null on EXACT equality (position === maxScroll), but during
  * streaming the transient maxScroll can sit a fraction of a row above the
@@ -110,18 +107,6 @@ export const computePageScrollTarget = (
   if (direction === 'up') return Math.max(0, position - scrollAmount)
   return Math.min(maxScroll, position + scrollAmount)
 }
-
-// Delay before auto-scrolling after content changes
-const AUTO_SCROLL_DELAY_MS = 50
-
-// Poll interval while waiting for the scrollbox to mount (the scrollRef is
-// populated by the rendered scrollbox component, which can happen after this
-// hook's first effect run)
-const MOUNT_POLL_INTERVAL_MS = 50
-
-// Slower poll interval once a scrollbox is mounted, used only to detect a
-// remount (a new ScrollBoxRenderable instance replacing the subscribed one)
-const REMOUNT_POLL_INTERVAL_MS = 500
 
 // Deferred re-verification of a compensating anchor write (see adjustScrollTop):
 // the child layout producing the new maxScroll can land after the write, so
@@ -611,7 +596,7 @@ export const applyProgrammaticScrollTop = (
  */
 export const useChatScrollbox = (
   scrollRef: React.RefObject<ScrollBoxRenderable | null>,
-  messages: ChatMessage[],
+  mountedScrollbox: ScrollBoxRenderable | null,
   isUserCollapsing: () => boolean,
   readingPaused = false,
 ) => {
@@ -1048,56 +1033,33 @@ export const useChatScrollbox = (
     ],
   )
 
-  /**
-   * Re-pin to the bottom (the width-change re-pin path: the user's intent is
-   * "watch the latest"). The maxScroll read here can be stale — the
-   * re-wrapped child layout can land after this animation starts — so the
-   * animation defers verification of the SETTLED bottom, re-pinning to the
-   * settled maxScroll with the follow intent armed instead of letting a
-   * short final tick silently disable auto-follow.
-   */
-  const scrollToLatest = useCallback(
-    (options?: { immediate?: boolean }): void => {
-      if (readingPausedRef.current) return
-      scrollIntentRef.current++
-      const scrollbox = scrollRef.current
-      if (!scrollbox) return
+  const followLaidOutBottom = useCallback((box: ScrollBoxRenderable) => {
+    if (box !== scrollRef.current || readingPausedRef.current) return
+    const max = Math.max(0, box.scrollHeight - box.viewport.height)
+    const position = readCanonicalScrollPosition(box)
+    const following = autoScrollEnabledRef.current && !animationTokenRef.current
+    const target = computeAutoScrollTarget(box, max, following, isUserCollapsing())
+    if (target !== null && !shouldSkipAutoScrollWrite(position, target, max, ANCHOR_VERIFY_EPSILON))
+      applyProgrammaticWrite(box, target, following)
+    setIsAtBottom(following && computeIsNearBottom(readCanonicalScrollPosition(box), max))
+  }, [scrollRef, applyProgrammaticWrite, isUserCollapsing])
 
-      const maxScroll = Math.max(
-        0,
-        scrollbox.scrollHeight - scrollbox.viewport.height,
-      )
-      if (options?.immediate) {
-        cancelAnimation()
-        cancelAnchorVerify()
-        const before = scrollbox.verticalScrollBar.scrollPosition
-        autoScrollEnabledRef.current = true
-        applyProgrammaticWrite(scrollbox, maxScroll, true)
-        scheduleAnchorVerify(
-          scrollbox,
-          VERIFY_SETTLED_BOTTOM,
-          maxScroll,
-          before,
-          true,
-        )
-        return
-      }
-      animateScrollTo(
-        maxScroll,
-        DEFAULT_SCROLL_ANIMATION_DURATION_MS,
-        true,
-        true,
-      )
-    },
-    [
-      scrollRef,
-      animateScrollTo,
-      cancelAnimation,
-      cancelAnchorVerify,
-      applyProgrammaticWrite,
-      scheduleAnchorVerify,
-    ],
-  )
+  const scrollToLatest = useCallback((_options?: { immediate?: boolean }): void => {
+    if (readingPausedRef.current) return
+    const intent = ++scrollIntentRef.current
+    cancelAnimation()
+    cancelAnchorVerify()
+    autoScrollEnabledRef.current = true
+    programmaticFollowRef.current = true
+    const box = scrollRef.current
+    if (!box) return // The mount layout consumes the follow intent.
+    const max = Math.max(0, box.scrollHeight - box.viewport.height)
+    applyProgrammaticWrite(box, max, true)
+    setIsAtBottom(true)
+    box.afterLayout(() => {
+      if (scrollIntentRef.current === intent) followLaidOutBottom(box)
+    })
+  }, [scrollRef, cancelAnimation, cancelAnchorVerify, applyProgrammaticWrite, followLaidOutBottom])
 
   // Viewport-windowing scroll anchoring: shift scrollTop by `delta` so the
   // viewport keeps showing the same content when a message above it changes
@@ -1108,6 +1070,16 @@ export const useChatScrollbox = (
     (delta: number, opts?: { follow?: boolean }): void => {
       const scrollbox = scrollRef.current
       if (!scrollbox) return
+
+      // The bottom owns the viewport while following. Anchor correction is
+      // for reading earlier or for an explicit jump to a message.
+      if (opts?.follow === undefined && autoScrollEnabledRef.current) return
+      if (opts?.follow === false) {
+        autoScrollEnabledRef.current = false
+        programmaticFollowRef.current = false
+        cancelAnimation()
+        cancelAnchorVerify()
+      }
 
       // A compensating anchor that lands mid-animation folds into the
       // in-flight target instead of writing scrollTop, so the ease is nudged
@@ -1207,6 +1179,7 @@ export const useChatScrollbox = (
     [
       scrollRef,
       scheduleAnchorVerify,
+      cancelAnimation,
       cancelAnchorVerify,
       applyProgrammaticWrite,
     ],
@@ -1250,223 +1223,57 @@ export const useChatScrollbox = (
       maxScroll,
       'down',
     )
-    animateScrollTo(
-      targetScroll,
-      DEFAULT_SCROLL_ANIMATION_DURATION_MS,
-      targetScroll >= maxScroll,
-    )
-  }, [scrollRef, animateScrollTo])
+    if (targetScroll >= maxScroll) scrollToLatest()
+    else animateScrollTo(targetScroll)
+  }, [scrollRef, animateScrollTo, scrollToLatest])
 
-  useEffect(() => {
-    let handleScrollChange: (() => void) | null = null
-    let subscribedBox: ScrollBoxRenderable | null = null
-    let pollTimer: ReturnType<typeof setTimeout> | null = null
-
-    const unsubscribe = () => {
-      if (subscribedBox && handleScrollChange) {
-        subscribedBox.verticalScrollBar.off('change', handleScrollChange)
-        // The subscribed instance is going away (remount swap or unmount):
-        // cancel the pending deferred anchor-verify chain — it belongs to
-        // this instance, and a chain that outlives it could be coalesced
-        // with a new anchor scheduled against the replacement box. The
-        // per-pass instance guard and coalescing gate are backstops for the
-        // window before this change is observed; cancelling here is primary.
-        cancelAnchorVerify()
-      }
-      subscribedBox = null
-      handleScrollChange = null
+  useLayoutEffect(() => {
+    const box = mountedScrollbox
+    if (!box || box !== scrollRef.current) return
+    let previousMax = Math.max(0, box.scrollHeight - box.viewport.height)
+    let active = true
+    lastObservedScrollRef.current = readCanonicalScrollPosition(box)
+    programmaticScrollRef.current = false
+    const onGeometry = () => {
+      previousMax = Math.max(0, box.scrollHeight - box.viewport.height)
+      followLaidOutBottom(box)
     }
-
-    // Re-subscribe whenever the scrollbox instance changes: the effect deps
-    // are stable so the effect runs once, but a remount can swap in a new
-    // ScrollBoxRenderable — without re-subscription, isAtBottom/auto-scroll
-    // would track a dead instance and the old listener would leak.
-    const subscribe = (scrollbox: ScrollBoxRenderable) => {
-      if (scrollbox === subscribedBox) return
-      unsubscribe()
-      // A remount swapped in a new instance (or the first one attached):
-      // cancel any in-flight animation that captured the previous instance,
-      // so its pending frame cannot re-arm the programmatic flag against the
-      // new box after this subscription (the animate loop's instance guard
-      // is the mid-tick backstop).
+    const onOffset = () => {
+      const max = Math.max(0, box.scrollHeight - box.viewport.height)
+      const position = readCanonicalScrollPosition(box)
+      const previous = lastObservedScrollRef.current
+      lastObservedScrollRef.current = position
+      if (programmaticScrollRef.current) {
+        programmaticScrollRef.current = false
+        setIsAtBottom(autoScrollEnabledRef.current && computeIsNearBottom(position, max))
+        return
+      }
+      if (readingPausedRef.current || previous === null ||
+          classifyScrollChangeMovement(position, previous, ANCHOR_VERIFY_EPSILON) === 'geometry-only') return
+      // OpenTUI reports a layout clamp as an offset change before emitting
+      // resize. A clamp cannot pause following or turn following back on.
+      if (max < previousMax && previous > max && position === max) return
       cancelAnimation()
-      // A programmatic write that landed BEFORE this subscription had no
-      // 'change' listener to consume its flag (the mount poll can subscribe
-      // up to MOUNT_POLL_INTERVAL_MS after it armed), so clear the flag at
-      // subscription time — otherwise the next genuine user scroll would be
-      // misattributed as programmatic. Re-synchronize the follow intent with
-      // the live follow state too: that write also armed a follow intent no
-      // event consumed.
-      programmaticScrollRef.current = false
-      programmaticFollowRef.current = autoScrollEnabledRef.current
-      // Seed the movement guard with the LIVE position: the first post-
-      // subscribe 'change' event must be judged against the position the
-      // subscription attached at, not a stale default, or that first
-      // geometry-only event would be misread as user movement.
-      lastObservedScrollRef.current = scrollbox.verticalScrollBar.scrollPosition
-      handleScrollChange = () => {
-        const maxScroll = Math.max(
-          0,
-          scrollbox.scrollHeight - scrollbox.viewport.height,
-        )
-        const current = scrollbox.verticalScrollBar.scrollPosition
-        const isNearBottom = computeIsNearBottom(current, maxScroll)
-
-        if (programmaticScrollRef.current) {
-          programmaticScrollRef.current = false
-          autoScrollEnabledRef.current =
-            programmaticFollowRef.current && isNearBottom
-          setIsAtBottom(isNearBottom)
-          lastObservedScrollRef.current = current
-          return
-        }
-
-        // Movement guard: a 'change' event not preceded by a programmatic
-        // write is only a genuine user scroll when the position actually
-        // moved since the last observed event. During message-append reflow
-        // the geometry is transient — the position can momentarily sit within
-        // SCROLL_NEAR_BOTTOM_THRESHOLD of a transient maxScroll — so re-arming
-        // follow on a movement-less event would let the 50ms auto-scroll
-        // effect snap a scrolled-up user back to the bottom. A sub-row user
-        // scroll (<= epsilon) is indistinguishable from geometry-only; that
-        // is accepted.
-        const lastObserved = lastObservedScrollRef.current
-        if (
-          lastObserved !== null &&
-          classifyScrollChangeMovement(
-            current,
-            lastObserved,
-            ANCHOR_VERIFY_EPSILON,
-          ) === 'geometry-only'
-        ) {
-          lastObservedScrollRef.current = current
-          return
-        }
-        lastObservedScrollRef.current = current
-        cancelAnimation()
-        // A genuine user scroll is a newer scroll intent: cancel the pending
-        // anchor-verify chain alongside the animation — a surviving chain
-        // would classify a position inside its write span as
-        // 'partially-applied' and re-write the compensating position over the
-        // user's scroll intent. The chain's own corrective writes take the
-        // programmatic branch above, so this cancel fires only for genuine
-        // user scrolls.
-        cancelAnchorVerify()
-        autoScrollEnabledRef.current = isNearBottom
-        scrollIntentRef.current++
-        // Re-synchronize the follow intent with the live follow state after
-        // a user scroll, so no later reader can observe a leftover intent
-        // from an earlier programmatic write.
-        programmaticFollowRef.current = isNearBottom
-        setIsAtBottom((prev) => (prev === isNearBottom ? prev : isNearBottom))
-      }
-      subscribedBox = scrollbox
-      scrollbox.verticalScrollBar.on('change', handleScrollChange)
+      cancelAnchorVerify()
+      scrollIntentRef.current++
+      const atBottom = position === max
+      autoScrollEnabledRef.current = atBottom
+      programmaticFollowRef.current = atBottom
+      setIsAtBottom(atBottom)
     }
-
-    const pollForScrollbox = (): void => {
-      const current = scrollRef.current
-      if (current) {
-        // No-op while the same instance stays mounted; re-subscribes when a
-        // remount swaps in a new instance (or attaches the first one).
-        subscribe(current)
-      } else {
-        unsubscribe()
-      }
-      pollTimer = setTimeout(
-        pollForScrollbox,
-        subscribedBox ? REMOUNT_POLL_INTERVAL_MS : MOUNT_POLL_INTERVAL_MS,
-      )
-    }
-    pollForScrollbox()
-
+    box.verticalScrollBar.on('change', onOffset)
+    box.content.on('resize', onGeometry)
+    box.viewport.on('resize', onGeometry)
+    box.afterLayout(() => { if (active) onGeometry() })
     return () => {
-      if (pollTimer) clearTimeout(pollTimer)
-      unsubscribe()
+      active = false
+      box.verticalScrollBar.off('change', onOffset)
+      box.content.off('resize', onGeometry)
+      box.viewport.off('resize', onGeometry)
+      cancelAnimation()
+      cancelAnchorVerify()
     }
-    // All deps are stable (a ref object and []-dep useCallbacks), so the
-    // effect runs once; the poll keeps the subscription pinned to whichever
-    // scrollbox instance is currently mounted. The handler itself only reads
-    // refs and uses functional setState, so a stale closure is not a concern.
-  }, [scrollRef, cancelAnimation, cancelAnchorVerify])
-
-  useEffect(() => {
-    const scrollbox = scrollRef.current
-    if (scrollbox) {
-      const timeoutId = setTimeout(() => {
-        // A remount can swap in a new ScrollBoxRenderable while this timer is
-        // pending: writing to the captured dead instance would never be
-        // observed by the new box's subscription, and arming the programmatic
-        // flag would misattribute its first genuine user scroll. Abort
-        // instead; the next messages change re-runs this effect against the
-        // live instance.
-        if (scrollRef.current !== scrollbox) {
-          return
-        }
-        const maxScroll = Math.max(
-          0,
-          scrollbox.scrollHeight - scrollbox.viewport.height,
-        )
-
-        // Read the clamp/pin comparison position through the canonical
-        // scrollbar source, the same source the 'change' handler and every
-        // other scroll-position reader use: a scrollTop-based comparison
-        // inside the post-write divergence window would disagree with the
-        // canonical readers (e.g. clamping a position the scrollbar reports
-        // as mid-range, dragging the user off the spot they scrolled to).
-        const target = computeAutoScrollTarget(
-          scrollbox,
-          maxScroll,
-          autoScrollEnabledRef.current && !readingPausedRef.current,
-          isUserCollapsing(),
-        )
-        // Skip the write when the position is already within epsilon of
-        // the target (see shouldSkipAutoScrollWrite):
-        // computeAutoScrollTarget only returns null on exact equality, and
-        // re-writing the same visual position on every messages change pins
-        // the position to a TRANSIENT maxScroll — when the layout settles
-        // lower, the re-clamp snaps the viewport back up. The clamp path
-        // (position > maxScroll) is a legitimate safety write and is never
-        // skipped. Skipping also leaves the pending anchor-verify chain
-        // untouched, which is correct: its own pass handles any residual.
-        const position = scrollbox.verticalScrollBar.scrollPosition
-        if (
-          target !== null &&
-          !shouldSkipAutoScrollWrite(
-            position,
-            target,
-            maxScroll,
-            ANCHOR_VERIFY_EPSILON,
-          )
-        ) {
-          // The write helper keeps the flag armed only when the write moves
-          // the position: a no-op assignment emits no 'change' event, which
-          // would leave the flag armed and misattribute the next genuine user
-          // scroll as programmatic. The follow intent is resolved to the LIVE
-          // follow state inside the write helper: a pure clamp/pin does not
-          // change follow, and a stale intent here would silently disable
-          // auto-follow after a content-shrink clamp while the user was at
-          // the bottom.
-          const moved = applyProgrammaticWrite(scrollbox, target)
-          // A MOVED clamp/pin write is a newer scroll intent: cancel the
-          // pending anchor-verify chain so its corrective pass cannot re-write
-          // the compensating position over this write. A no-op write moves
-          // nothing, so a still-owed residual is left to its own chain.
-          if (moved) cancelAnchorVerify()
-        }
-      }, AUTO_SCROLL_DELAY_MS)
-
-      return () => clearTimeout(timeoutId)
-    }
-    return undefined
-  }, [
-    messages,
-    scrollToLatest,
-    scrollRef,
-    isUserCollapsing,
-    applyProgrammaticWrite,
-    cancelAnchorVerify,
-  ])
+  }, [mountedScrollbox, scrollRef, followLaidOutBottom, cancelAnimation, cancelAnchorVerify])
 
   useEffect(() => {
     return () => {
@@ -1474,16 +1281,16 @@ export const useChatScrollbox = (
       cancelAnchorVerify()
     }
   }, [cancelAnimation, cancelAnchorVerify])
-  useEffect(() => {
-    if (!readingPaused) return
-    cancelAnimation()
-    cancelAnchorVerify()
-    autoScrollEnabledRef.current = false
-    programmaticFollowRef.current = false
-    setIsAtBottom(false)
-  }, [readingPaused, cancelAnimation, cancelAnchorVerify])
+  useLayoutEffect(() => {
+    if (readingPaused) {
+      cancelAnimation()
+      cancelAnchorVerify()
+    } else if (mountedScrollbox) {
+      mountedScrollbox.afterLayout(() => followLaidOutBottom(mountedScrollbox))
+    }
+  }, [readingPaused, mountedScrollbox, followLaidOutBottom, cancelAnimation, cancelAnchorVerify])
   const isFollowing = useCallback(
-    () => autoScrollEnabledRef.current && !readingPausedRef.current,
+    () => autoScrollEnabledRef.current,
     [],
   )
   const pauseFollowing = useCallback(() => {

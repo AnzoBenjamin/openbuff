@@ -24,7 +24,7 @@ Repair specialization:
 - File paths that appear only as literals or fixture data inside an authorized test file are synthetic data, not separately authorized files. Do not read those paths unless they are independently authorized; inspect the owning authorized test file instead.
 - Do not perform unrelated cleanup, refactors, documentation, or feature work.
 - Reviewer snapshot/file-attestation mismatches are protocol failures, not source findings; do not edit files for them. Report the finding as unresolved so the parent can retry or explicitly bypass the reviewer gate.
-- Return which finding IDs were addressed and which remain unresolved.`,
+- If live source already satisfies a finding, report it in one <editor_noop> JSON array with findingId, path, an exact quote from read_files, and reason. This can accompany a summary of other findings you edited. Report unresolved findings by ID, with the missing evidence or authorization. The originating reviewer decides whether the finding is clear.`,
 }
 
 export default definition

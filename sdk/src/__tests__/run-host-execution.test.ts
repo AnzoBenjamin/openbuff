@@ -1470,13 +1470,13 @@ describe('repository intelligence before actor execution', () => {
 
 describe('host validation production and child gate reuse', () => {
   test.each([
-    [false, true],
-    [true, true],
-    [false, false],
-    [true, false],
+    { supervision: false, validate: true },
+    { supervision: true, validate: true },
+    { supervision: false, validate: false },
+    { supervision: true, validate: false },
   ])(
-    'native validation receipts cross actors without another check, supervision=%s, validation=%s',
-    async (supervision, validate) => {
+    'native validation receipts cross actors without another check (supervision=$supervision, validation=$validate)',
+    async ({ supervision, validate }) => {
       const f = fixture({
         fileChangeHooks: [
           { name: 'typecheck', command: 'tsc --noEmit -p .' },
@@ -1486,23 +1486,33 @@ describe('host validation production and child gate reuse', () => {
       f.environment.OPENBUFF_PROCESS_SUPERVISION = String(supervision)
       f.environment.OPENBUFF_PLAYBOOK_GATE = 'block'
       fs.mkdirSync(path.join(f.root, 'src'))
-      fs.mkdirSync(path.join(f.root, 'node_modules', '.bin'), {
-        recursive: true,
-      })
-      const tsc = path.resolve(
-        import.meta.dir,
-        '../../../node_modules/typescript/bin/tsc',
+      // This exercises real hook launches and receipt reuse, not the installed
+      // compiler. Keep cold tool/package hashing inside the receipt deadline on
+      // loaded runners by binding a tiny, fixture-owned toolchain.
+      const modules = path.join(f.root, 'node_modules')
+      const bin = path.join(modules, '.bin')
+      const compiler = path.join(modules, 'typescript')
+      fs.mkdirSync(bin, { recursive: true })
+      fs.mkdirSync(compiler)
+      fs.writeFileSync(
+        path.join(compiler, 'package.json'),
+        JSON.stringify({ name: 'typescript', version: '0.0.0', bin: { tsc: 'tsc' } }),
       )
-      fs.symlinkSync(tsc, path.join(f.root, 'node_modules', '.bin', 'tsc'))
-      const node = Bun.which('node')
-      if (!node) throw new Error('The validation fixture requires Node for tsc')
-      f.environment.PATH = [
-        path.join(f.root, 'node_modules', '.bin'),
-        path.dirname(process.execPath),
-        path.dirname(node),
-        '/usr/bin',
-        '/bin',
-      ].join(path.delimiter)
+      fs.writeFileSync(
+        path.join(compiler, 'tsc'),
+        '#!/bin/sh\n[ "$*" = "--noEmit -p ." ] && [ -r tsconfig.json ] && grep -qx "export const feature: number = 1" src/feature.ts\n',
+        { mode: 0o755 },
+      )
+      fs.symlinkSync('../typescript/tsc', path.join(bin, 'tsc'))
+      fs.writeFileSync(
+        path.join(bin, 'bun'),
+        '#!/bin/sh\n[ "$*" = "test --isolate" ] && [ -r feature.test.ts ]\n',
+        { mode: 0o755 },
+      )
+      fs.writeFileSync(path.join(bin, 'node'), '#!/bin/sh\nexit 1\n', {
+        mode: 0o755,
+      })
+      f.environment.PATH = [bin, '/usr/bin', '/bin'].join(path.delimiter)
       fs.writeFileSync(
         path.join(f.root, 'package.json'),
         JSON.stringify({
@@ -1649,12 +1659,14 @@ describe('host validation production and child gate reuse', () => {
           },
         })
         assertStructuredOutput(result)
-        expect(
-          spawnSync('git', ['log', '-1', '--format=%s'], {
-            cwd: f.root,
-            encoding: 'utf8',
-          }).stdout.trim(),
-        ).toBe(validate ? 'fix: receipt reuse' : '')
+        const gitLog = spawnSync('git', ['log', '-1', '--format=%s', '--all'], {
+          cwd: f.root,
+          encoding: 'utf8',
+        })
+        expect(gitLog.status, gitLog.stderr).toBe(0)
+        expect(gitLog.stdout.trim(), JSON.stringify(result.output)).toBe(
+          validate ? 'fix: receipt reuse' : '',
+        )
         expect(childSteps).toBe(2)
         expect(
           f.launches.filter((item) =>

@@ -177,10 +177,10 @@ terminalTest('an explicit local Lead starts, inspects, pauses and cancels exact 
     press('Escape')
     await wait(() => !/Receiving response|Waiting for provider|Cancelling|Esc Stop/.test(frame()), 'Lead turn stopped before navigation')
     const beforeNavigation = calls.length
-    press('F8'); await see('Current chat activity'); press('c'); await see('Role: Lead')
+    press('F8'); await see('Agents ·'); press('c'); await see('Role: Lead')
     press('m'); await see('Managed workers ·'); press('Tab'); await see('P Pause')
     press('v'); await see('Revoke grant?'); press('y'); await see('Revoked')
-    press('Escape'); await see('Role: Lead'); press('Escape'); await see('Current chat activity')
+    press('Escape'); await see('Role: Lead'); press('Escape'); await see('Agents ·')
     expect(calls).toHaveLength(beforeNavigation)
     expect(reservations()).toHaveLength(4)
     const evidence = process.env.OPENBUFF_MANAGED_TERMINAL_EVIDENCE

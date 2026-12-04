@@ -3,7 +3,7 @@
 ## Source of truth
 
 - Status: **Active** — implementation and scoped checks pass; exact scenario certification, saved-history recovery design, independent review and human/emulator acceptance remain open. [Current status](docs/design/cli-overhaul/README.md).
-- Last refreshed: 2026-11-13.
+- Last refreshed: 2026-12-03.
 - Primary product surfaces: Openbuff terminal CLI (React/OpenTUI), launch/setup/questions/sessions and command/install/update output, with embedded OAuth callback and SDK dashboard supporting surfaces.
 - User brief: a clean, understandable interface that makes large or complicated content readable and lets people navigate expanded output comfortably.
 - Current refinement: a compact wordmark/project header, terminal-native backgrounds with slate inset surfaces, bright green primary headings and task boundaries, restrained composer borders and caret, text-based mode selection, and grouped structured results. Prefer readable field labels and outcomes over JSON syntax and protocol metadata; keep Inspect available for captured evidence. Short tool summaries share a single row when their complete text fits. Saved sessions and review choices use the same left-aligned hierarchy. [OpenTUI 0.8 refinement](docs/design/cli-overhaul/REFINEMENT.md).
@@ -45,6 +45,14 @@
 - Reader: persistent identity/breadcrumb, content, position, local find, structural outline and return action.
 - Supporting destinations: Commands, Activity, Changes, Session details, Providers & models and saved sessions. Palette entrypoints can precede permanent navigation. Dashboard/replay share readable evidence patterns; command/install output remains readable plain text.
 - Failure and permission summaries remain visible even when their evidence is folded.
+
+### Agents and transcript navigation
+
+- Chat keeps compact spawn receipts in turn order. Each visible child links to its exact Agents entry. Agent timelines and full output use the existing workspace and reader.
+- Keep Agents available beside the composer after a turn ends. Show active and attention counts when they fit. Keep detached workers discoverable across turns.
+- F8 opens the Agents workspace. Group run cards by turn and show status, task or latest tool, and a short output preview as the run updates. Reuse the rounded frame from the original agent cards and the CLI’s semantic colors and slate insets.
+- Wide terminals show the run cards and selected activity side by side, with additional columns when cards have room to breathe. Narrow terminals use full-width cards and a separate full-width activity view. Keep run navigation and evidence shortcuts visible alongside scrollable content. Use cards for navigation only; details use a task brief, outcome, native Markdown, and expandable tool results with an exact-run reader.
+- On resume and send, follow the bottom as the native viewport lays out. An explicit scroll up keeps the reading position. Latest follows again immediately. Opening Agents preserves the draft and any earlier reading position.
 
 ## Design principles
 
@@ -130,7 +138,7 @@ Tradeoff: the reader introduces one deliberate transition for large content in e
 
 ## Implementation constraints
 
-- React 19 + OpenTUI 0.8.3; Bun 1.4.4 for development, CI and renderer verification, as documented in `docs/testing.md` and `cli/package.json`.
+- React 19 + OpenTUI 0.9.9; Bun 1.4.4 for development, CI and renderer verification, as documented in `docs/testing.md` and `cli/package.json`.
 - Native syntax resources belong to their renderer's scene. Cache per owner and palette; never reuse a style handle across renderers. Await renderer closure before exiting or reusing terminal streams.
 - Reuse native Markdown/diff and existing semantic themes. Do not revive the removed legacy Markdown renderer.
 - Preserve one scroll writer per viewport, width- and revision-aware message measurements, actual scrollbox chrome heights and user collapse intent. Restore logical anchors on resize and prevent queue activity from taking over paused reading.

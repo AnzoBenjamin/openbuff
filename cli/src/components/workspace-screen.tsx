@@ -125,7 +125,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     <box width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={theme.surface}>
       {line(`Workspace · ${projectLabel}`, true)}
       {line(`Needs your input ${attention.length} · Running ${running.length} · Recent ${recent.length}`)}
-      {line(`A Current chat activity · J Worktree jobs`)}
+      {line(`A Agents · J Worktree jobs`)}
       {line(`C Sessions & inbox${unread ? ` (${unread} unread)` : ''}${onManagedWorkers ? ' · M Managed workers' : ''}`)}
       {onNewChat || onHistory || onSetLead ? (
         <box flexDirection="row" gap={2}>

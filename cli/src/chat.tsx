@@ -13,6 +13,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 
 import { routeUserPrompt, addBashMessageToHistory } from './commands/router'
+import { AgentActivityLink, type AgentActivityTarget } from './components/agent-activity-link'
 import { AgentActivityScreen } from './components/agent-activity-screen'
 import { ChatHistoryScreen } from './components/chat-history-screen'
 import { WorkspaceJobsScreen } from './components/workspace-jobs-screen'
@@ -93,7 +94,7 @@ import { useFeedbackStore } from './state/feedback-store'
 import { useMessageBlockStore } from './state/message-block-store'
 import { usePublishStore } from './state/publish-store'
 import { getActiveTodoList } from './utils/active-todos'
-import { projectLocalActivity, type ActivityDrafts } from './utils/agent-activity'
+import { activityComposerSummary, activityTargetKey, findServedActivityTarget, isLocalActivityTurn, projectLocalActivity, type ActivityDrafts } from './utils/agent-activity'
 import { trackEvent } from './utils/analytics'
 import { showClipboardMessage } from './utils/clipboard'
 import { readClipboardImage } from './utils/clipboard-image'
@@ -176,7 +177,7 @@ import type {
   CompactionNotice,
   StatusBarContextUsage,
 } from './utils/sdk-event-handlers'
-import type { BoxRenderable, ScrollBoxRenderable } from '@opentui/core'
+import type { BoxRenderable } from '@opentui/core'
 import {
   setExitStreamSignal,
   setQueuedPromptDrain,
@@ -435,6 +436,7 @@ export const Chat = ({
   // Use extracted chat messages hook for message tree and pagination
   const {
     messageTree,
+    topLevelMessages,
     visibleTopLevelMessages,
     hiddenMessageCount,
     handleCollapseToggle,
@@ -447,6 +449,7 @@ export const Chat = ({
   // Use extracted UI hook for scroll, terminal dimensions, and theme
   const {
     scrollRef,
+    attachScrollbox,
     scrollToLatest,
     scrollUp,
     scrollDown,
@@ -466,7 +469,6 @@ export const Chat = ({
     theme,
     markdownPalette,
   } = useChatUI({
-    messages,
     isUserCollapsing,
     readingPaused:
       readerRequest !== null ||
@@ -958,6 +960,9 @@ export const Chat = ({
   }, [workspaceRoot, activityChatId, workspaceRestore])
   const workspaceViewScope = workspaceSelectionScope(workspaceScope ?? workspaceRoot, attachTarget?.socketPath)
   const activityScope = workspaceActivityScope(workspaceViewScope, activityChatId)
+  const [activityTarget, setActivityTarget] = useState<AgentActivityTarget>()
+  const [activityTurnLimit, setActivityTurnLimit] = useState<number>()
+  const [followActivityTarget, setFollowActivityTarget] = useState(false)
   const [activitySelection, setActivitySelection] = useState<{ scope: string; key: string | null }>()
   const readActivityDrafts = useCallback(() => workspaceNavigation.activityDrafts(activityScope), [activityScope])
   const activityDrafts = useSyncExternalStore(workspaceNavigation.subscribeActivityDrafts, readActivityDrafts)
@@ -989,8 +994,15 @@ export const Chat = ({
   const workspaceRunOutcome = useChatStore((state) => state.runState?.runOutcome?.termination)
   const workspaceAcceptance = useChatStore((state) => state.runState?.taskAcceptance?.status)
   const browsingWorkspace = activityRoutes.some(({ kind }) => kind === 'workspace')
+  const watchedAttachedTurn = useRef<string | undefined>(undefined)
+  const attachedRunInProgress = attachedBackend && isStreaming && getSteeringTurnId() !== null
+  useEffect(() => {
+    if (attachedRunInProgress) watchedAttachedTurn.current = activityScope
+  }, [activityScope, attachedRunInProgress])
   const servedActivity = useServedActivity(
-    attachedBackend && agentActivity !== null && (activityDestination === 'activity' || activityDestination === 'coordination') && sessionRestore === null,
+    attachedBackend && sessionRestore === null &&
+      (attachedRunInProgress || watchedAttachedTurn.current === activityScope ||
+        (agentActivity !== null && (activityDestination === 'activity' || activityDestination === 'coordination'))),
     true,
   )
   const [checkpointRefresh, refreshCheckpoint] = useState(0)
@@ -1028,13 +1040,36 @@ export const Chat = ({
     } catch { return { unavailable: 'The current workspace is unavailable.' } }
   }, [jobsRoot, attachTarget, activityChatId, browsingWorkspace])
   useEffect(() => () => { void workspaceJobs.release?.() }, [workspaceJobs])
-  const localActivity = useMemo(
-    () => agentActivity && !attachedBackend
-      ? projectLocalActivity(messages, getSteeringTurnId(), getDetachedTurns(), isStreaming)
-      : [],
-    [agentActivity, attachedBackend, messages, activityRevision, isStreaming, getSteeringTurnId, getDetachedTurns],
-  )
-  const activityRows = attachedBackend ? servedActivity.rows : localActivity
+  const localActivity = useMemo(() => {
+    if (attachedBackend && !activityTarget) return []
+    return projectLocalActivity(topLevelMessages, getSteeringTurnId(), getDetachedTurns(), isStreaming, {
+      legacyChildren: messageTree,
+      turnLimit: agentActivity ? activityTurnLimit : undefined,
+      revealTurnId: activityTarget?.turnId,
+    })
+  }, [agentActivity, attachedBackend, topLevelMessages, messageTree, activityRevision, isStreaming, getSteeringTurnId,
+    getDetachedTurns, activityTurnLimit, activityTarget])
+  const targetMatches = (row: (typeof localActivity)[number]) => row.turnId === activityTarget?.turnId &&
+    (row.agentId === activityTarget?.agentId || (activityTarget?.spawnToolCallId !== undefined &&
+      row.spawnToolCallId === activityTarget.spawnToolCallId && row.spawnIndex === activityTarget.spawnIndex))
+  const localTarget = activityTarget ? localActivity.find(targetMatches) : undefined
+  const servedTarget = attachedBackend && localTarget
+    ? findServedActivityTarget(servedActivity.rows, localTarget)
+    : undefined
+  const linkedRow = servedTarget ?? localTarget
+  const activityRows = attachedBackend
+    ? localTarget && !servedTarget
+      ? [...servedActivity.rows, ...localActivity.filter(({ turnId }) => turnId === localTarget.turnId &&
+        !servedActivity.rows.some((row) => row.turnId === turnId)).map((row) => ({ ...row, capturedOnly: true, steerable: false }))]
+      : servedActivity.rows
+    : localActivity
+  const agentStatus = activityComposerSummary(attachedBackend ? servedActivity.rows : localActivity)
+  const hasEarlierAgents = useMemo(() => {
+    if (attachedBackend || !agentActivity) return false
+    const shown = new Set(localActivity.map(({ turnId }) => turnId))
+    return topLevelMessages.some((message) => (isLocalActivityTurn(message) ||
+      (message.variant === 'ai' && messageTree.has(message.id))) && !shown.has(message.id))
+  }, [attachedBackend, agentActivity, localActivity, topLevelMessages, messageTree])
   const coordination = useCoordinationActivity({
     attached: attachedBackend,
     interested: isStreaming || (agentActivity !== null && (!attachedBackend ||
@@ -1137,12 +1172,26 @@ export const Chat = ({
   })
   const openActivityOverlay = useEvent((route: WorkspaceRoute) => {
     if (blockedOverlay() || useOutputReaderStore.getState().request || modeMenuOpenRef.current ||
-        attachmentManagerOpenRef.current || queueScreenOpen || feedbackMode) return
+        attachmentManagerOpenRef.current || queueScreenOpen || feedbackMode) return false
     setWorkspaceRecoveryNotice(undefined)
     setWorkspaceLeadNotice(undefined)
     updateActivityNavigation({ chatId: getCurrentChatId(), cwd: getProjectRoot(), attachment: getAttachTarget(), routes: [route] })
+    return true
   })
-  const openAgentActivity = useEvent(() => openActivityOverlay({ kind: 'activity' }))
+  const openAgentActivity = useEvent(() => {
+    if (!openActivityOverlay({ kind: 'activity' })) return
+    setActivityTarget(undefined)
+    setFollowActivityTarget(false)
+    setActivityTurnLimit(undefined)
+    setActivitySelection({ scope: activityScope, key: null })
+  })
+  const openAgentFromTranscript = useEvent((target: AgentActivityTarget) => {
+    if (!openActivityOverlay({ kind: 'activity' })) return
+    setActivityTarget(target)
+    setFollowActivityTarget(true)
+    setActivityTurnLimit(undefined)
+    setActivitySelection({ scope: activityScope, key: null })
+  })
   const openWorkspaceJobs = useEvent(() => openActivityOverlay({ kind: 'jobs' }))
   const openWorkspace = useEvent(() => openActivityOverlay({ kind: 'workspace' }))
   useEffect(() => {
@@ -1153,6 +1202,8 @@ export const Chat = ({
   const closeAgentActivity = useEvent(() => {
     recoveryRequest.current?.abort()
     updateActivityNavigation(null)
+    setActivityTarget(undefined)
+    setFollowActivityTarget(false)
   })
   const pushActivityRoute = useEvent((route: WorkspaceRoute) => {
     const nav = readActivityNavigation()
@@ -1182,6 +1233,12 @@ export const Chat = ({
     recoveryRequest.current?.abort()
     const routes = popWorkspaceRoute(nav.routes)
     updateActivityNavigation(routes.length ? { ...nav, routes } : null)
+    if (top.kind === 'activity') {
+      setActivityTarget(undefined)
+      setFollowActivityTarget(false)
+      setActivityTurnLimit(undefined)
+      setActivitySelection({ scope: activityScope, key: null })
+    }
   })
   const recoverFromWorkspace = useEvent(async (chatId: string) => {
     if (!attachTarget || !checkpointOpen || !workspaceScope || chatId !== agentActivity || recoveryRequest.current) return
@@ -1414,7 +1471,7 @@ export const Chat = ({
             '⚠️ Something went wrong while handling your message. Please try again.',
           ),
         ])
-        setTimeout(() => scrollToLatest(), 0)
+        scrollToLatest()
         if (options?.propagateError) throw error
         return undefined
       }
@@ -2542,6 +2599,8 @@ export const Chat = ({
     !feedbackMode &&
     (hasStatusIndicatorContent ||
       hasUnreadCoordination ||
+      agentStatus.hasWorkers ||
+      (!askUserState && terminalHeight >= 8) ||
       shouldShowQueuePreview ||
       shouldForceStatusLineForIndex(indexStatus) ||
       !isAtBottom)
@@ -2635,7 +2694,7 @@ export const Chat = ({
         onApplied={(message) => {
           setMessages((previous) => [...previous, getSystemMessage(message)])
           usePermissionsStore.getState().close()
-          if (!agentActivityOpenRef.current) setTimeout(() => scrollToLatest(), 0)
+          if (!agentActivityOpenRef.current) scrollToLatest()
         }}
       />
     </box>
@@ -2875,23 +2934,9 @@ export const Chat = ({
         minHeight: 0,
       }}
     >
-      {/* D47 Stage 1: OpenTUI 0.5's native stickyScroll/stickyStart is
-          deliberately NOT enabled here. With stickyScroll live, OpenTUI's
-          native code re-pins scrollTop to the bottom on every content
-          growth, so it would be a SECOND independent writer of scrollTop on
-          this scrollbox alongside use-scroll-management's auto-scroll
-          effect — two writers with no evidence they cooperate (e.g. a user
-          scrolling up during streaming: native stickyScroll re-pins on the
-          next content growth while the JS effect may also force
-          scrollTop = maxScroll, fighting the user's scroll intent or
-          resurrecting auto-follow after they deliberately scrolled away).
-          use-scroll-management remains the single validated scrollTop
-          writer: its auto-scroll effect follows new content only while the
-          user is at/near the bottom (autoScrollEnabledRef), and
-          scrollUp/scrollDown/scrollToLatest stay available for keyboard
-          paging and the jump-to-latest control. */}
+      {/* Follow and manual navigation share the chat scroll controller. */}
       <scrollbox
-        ref={scrollRef as React.Ref<ScrollBoxRenderable>}
+        ref={attachScrollbox}
         scrollX={false}
         scrollbarOptions={{ visible: false }}
         verticalScrollbarOptions={{
@@ -2959,18 +3004,20 @@ export const Chat = ({
             state survives the window moving as the user scrolls. The scroll
             subscription is confined to MessageListWindow so scrolling does not
             re-render the rest of the chat screen. */}
-        <MessageListWindow
-          messages={visibleTopLevelMessages}
-          scrollRef={scrollRef}
-          availableWidth={messageAvailableWidth}
-          hasLoadPrevious={hiddenMessageCount > 0}
-          headerRef={transcriptHeaderRef}
-          scrollTarget={transcriptTarget}
-          scrollIntentRef={scrollIntentRef}
-          adjustScrollTop={adjustScrollTop}
-          isAtBottomNow={isAtBottomNow}
-          scrollToLatest={scrollToLatest}
-        />
+        <AgentActivityLink.Provider value={openAgentFromTranscript}>
+          <MessageListWindow
+            messages={visibleTopLevelMessages}
+            scrollRef={scrollRef}
+            availableWidth={messageAvailableWidth}
+            hasLoadPrevious={hiddenMessageCount > 0}
+            headerRef={transcriptHeaderRef}
+            scrollTarget={transcriptTarget}
+            scrollIntentRef={scrollIntentRef}
+            adjustScrollTop={adjustScrollTop}
+            isAtBottomNow={isAtBottomNow}
+            scrollToLatest={scrollToLatest}
+          />
+        </AgentActivityLink.Provider>
         {/* Pending bash messages as ghost messages (only show those not already in history) */}
         {pendingBashMessages
           .filter((msg) => !msg.addedToHistory)
@@ -3016,6 +3063,7 @@ export const Chat = ({
             indexStatus={indexStatus}
             onStop={chatKeyboardHandlers.onInterruptStream}
             onAgentActivity={askUserState ? undefined : openAgentActivity}
+            agentActivityLabel={agentStatus}
             unreadCoordination={hasUnreadCoordination}
           />
         )}
@@ -3156,7 +3204,7 @@ export const Chat = ({
         const close = () => closeWorkspaceDestination(frame)
         const showBreadcrumb = index > 0 && terminalWidth >= 100 && terminalHeight >= 26
         const routeLabels: Record<WorkspaceRoute['kind'], string> = {
-          workspace: 'Workspace', activity: 'Activity', coordination: 'Sessions & inbox',
+          workspace: 'Workspace', activity: 'Agents', coordination: 'Sessions & inbox',
           jobs: 'Jobs', history: 'History', managed: 'Managed workers',
         }
         return (
@@ -3240,11 +3288,16 @@ export const Chat = ({
                 onNewChat={newWorkspaceChat} onCancel={close} />
             ) : (
               <AgentActivityScreen
-                activityAvailable={!attachedBackend || servedActivity.connection.status === 'live'}
+                activityAvailable={!attachedBackend || servedActivity.connection.status === 'live' || !!localTarget}
                 rows={activityRows}
                 omittedActors={attachedBackend && servedActivity.omittedActors}
-                selectedKey={activitySelection?.scope === activityScope ? activitySelection.key : workspaceNavigation.selection(activityScope)}
+                selectedKey={followActivityTarget && activityTarget
+                  ? activityTargetKey(linkedRow?.turnId ?? activityTarget.turnId, linkedRow?.agentId ?? activityTarget.agentId)
+                  : activitySelection?.scope === activityScope ? activitySelection.key : workspaceNavigation.selection(activityScope)}
+                detailOnOpen={followActivityTarget}
+                onLoadEarlier={hasEarlierAgents ? () => setActivityTurnLimit((limit) => (limit ?? 5) + 10) : undefined}
                 onSelectionChange={(key) => {
+                  setFollowActivityTarget(false)
                   workspaceNavigation.select(activityScope, key)
                   setActivitySelection({ scope: activityScope, key })
                 }}

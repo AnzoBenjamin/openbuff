@@ -24,12 +24,68 @@ import {
   isTestCoverageReviewerFinding,
   isTransientReviewerCrash,
   planGateReviewWaves,
+  partitionSpecialistReviewBlockers,
   recoverProseVerdictWithAttestation,
   recoverStructuredReviewerOutputs,
   shouldEscalateToFullContract,
   stripReviewerPreamble,
+  specialistFindingPaths,
   waveKey,
 } from '../base2/gate-reviewer'
+
+test('a structured clean verdict ignores historical blocker text in satisfied evidence', () => {
+  const value = {
+    verdict: 'LOOKS_GOOD',
+    findings: [],
+    requirementCoverage: [{ status: 'satisfied', requirement: 'BLOCKING: old issue', evidence: ['BLOCKING: old citation'] }],
+  }
+  expect(collectReviewerBlockers({ value, agentReceipt: { output: { value } } })).toEqual([])
+})
+
+test('folds a legacy performance benchmark into one runtime request and retains a source finding', () => {
+  const requirement = 'Runtime before/after performance evidence (p95 TTFB with cache warm)'
+  const value = {
+    verdict: 'BLOCKING',
+    findings: [
+      { id: 'performance-specialist:statistical_before_after_evidence:runtime', text: 'BLOCKING: requirement uncertain: ' + requirement },
+      { id: 'performance-specialist:statistical_before_after_evidence:duplicate', text: 'BLOCKING: statistical_before_after_evidence review dimension failed' },
+      { id: 'performance-specialist:hot_paths:loop', text: 'Loop runs per record at src/store.ts:21.' },
+    ],
+    dimensions: { statistical_before_after_evidence: 'block: no samples' },
+    requirementCoverage: [{ status: 'uncertain', requirement, evidence: [] }],
+  }
+  expect(partitionSpecialistReviewBlockers('performance-specialist', value)).toMatchObject({
+    requests: [{ id: 'warm-cache-p95-ttfb', description: requirement }],
+    blockers: ['BLOCKING: [performance-specialist:hot_paths:loop] Loop runs per record at src/store.ts:21.'],
+  })
+  expect(specialistFindingPaths({ evidence: ['src/store.ts:21', 'outside.ts:3'] }, '', ['src/store.ts', 'src/unrelated.ts'])).toEqual(['src/store.ts'])
+})
+
+test('specialist uncertainty is not repair fuel, but missing requirements and explicit findings remain actionable', () => {
+  const value = {
+    verdict: 'BLOCKING',
+    findings: ['requirement uncertain: A concrete finding with the same wording'],
+    requirementCoverage: [
+      { status: 'uncertain', requirement: 'Behavior after a CMS edit', evidence: [] },
+      { status: 'uncertain', requirement: 'A concrete finding with the same wording', evidence: [] },
+      { status: 'missing', requirement: 'Default content fallback', evidence: [] },
+    ],
+  }
+  expect(partitionSpecialistReviewBlockers('accessibility-reviewer', value)).toMatchObject({
+    uncertainRequirements: ['BLOCKING: requirement uncertain: Behavior after a CMS edit'],
+    blockers: [
+      'BLOCKING: requirement uncertain: A concrete finding with the same wording',
+      'BLOCKING: requirement missing: Default content fallback',
+    ],
+  })
+  expect(partitionSpecialistReviewBlockers('accessibility-reviewer', {
+    ...value, findings: [], requirementCoverage: [value.requirementCoverage[0]],
+  })).toMatchObject({
+    blockers: [],
+    uncertainRequirements: ['BLOCKING: requirement uncertain: Behavior after a CMS edit'],
+  })
+  expect(getReviewerFinalizationVerdict({ ...value, verdict: 'LOOKS_GOOD', findings: [] })).toBe('')
+})
 
 type ReviewerFinalizationVerdict = 'LOOKS_GOOD' | ''
 
