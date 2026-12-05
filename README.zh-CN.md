@@ -1,370 +1,225 @@
 # Openbuff
 
-[English](./README.md) | 简体中文
+[English](README.md) | 简体中文
 
-**Openbuff** 是一款开源、本地优先的智能编程 CLI，通过用户配置的 OpenAI 兼容或 Anthropic 兼容提供商，根据自然语言指令直接修改你的代码库。
+**Openbuff 是一款本地优先的编程 CLI 和 SDK，支持自选模型、专用智能体，以及交互式终端工作区。** 你可以用它理解代码库、规划改动、编辑代码、执行检查、审查差异，并查看每个智能体的工作过程。
 
-与那种"一个模型干所有事"的工具不同，Openbuff 会协调多个专业化的智能体（agent）协同工作，理解你的项目并做出精准的改动。
+智能体运行时和工具在你的机器上执行。模型请求直接发送到你配置的提供商，使用你自己的 API 密钥或受支持的 OAuth 连接。Openbuff 没有托管推理兜底服务，也没有积分系统。使用云端模型时，请求仍会携带完成任务所需的上下文；需要本地模型推理时，请配置本地提供商。
 
-> **兼容性说明：** Openbuff 保留了一些上游兼容别名，确保已有项目继续可用。SDK 包名为 `@openbuff/sdk`，主导出类是 `OpenbuffClient`，`CodebuffClient` 仍是兼容别名。环境变量 `CODEBUFF_API_KEY` 可作为 `OPENBUFF_API_KEY` 的回退。其他旧版 `CODEBUFF_*` 环境变量和 `codebuff.json` 配置路径已在 BYOK 重构中移除，不再受支持。新的文档和示例应优先使用 Openbuff 品牌以及 `openbuff` / `OPENBUFF_*` / `openbuff.json` 主名称，除非是在说明这些兼容别名。参见 [Openbuff 本地/BYOK 提供商模式](./docs/local-mode.md)。
+[CLI 使用指南](docs/cli-guide.zh-CN.md) · [快速入门](docs/getting-started.zh-CN.md) · [配置参考](docs/configuration.zh-CN.md) · [SDK](sdk/README.zh-CN.md) · [文档目录](docs/README.md)
 
-<div align="center">
-  <img src="./assets/codebuff-vs-claude-code.png" alt="Openbuff vs Claude Code" width="400">
-</div>
+<a id="installation"></a>
 
-Openbuff 的多智能体架构基于真实开源仓库的编码任务评测持续优化（[评测详情](evals/README.md)）。
+## 安装并连接模型
 
-## 工作原理
-
-当你让 Openbuff "给我的 API 加上身份验证"时，它可能会调用：
-
-1. **File Picker Agent** —— 扫描代码库、理解架构、找出相关文件
-2. **Planner Agent** —— 规划哪些文件需要改、按什么顺序改
-3. **Editor Agent** —— 执行精确的修改
-4. **Reviewer Agent** —— 校验改动是否正确
-
-<div align="center">
-  <img src="./assets/multi-agents.png" alt="Openbuff Multi-Agents" width="250">
-</div>
-
-这种多智能体方案能带来更准的上下文理解、更精确的修改，以及更少的错误。
-
-## CLI：装好就能写代码
-
-安装：
-
-```bash
+```sh
 npm install -g @openbuff/cli
-```
-
-运行：
-
-```bash
 cd your-project
 openbuff
 ```
 
-配置提供商：在 TUI 内运行 `/setup <preset>`（如 `/setup openai`）快速套用预设，或在 `openbuff.json` 中声明提供商和模型路由。然后导出提供商 `apiKeyEnv` 指定的 API key 环境变量（如 `export OPENAI_API_KEY="..."`），再告诉 Openbuff 你想做什么。
+npm 启动器会安装对应平台的二进制文件和运行资源。建议使用当前受支持的 Node.js 版本运行 npm；从源码开发则需要仓库固定的 Bun 版本。发布目标包括 Linux、macOS 的 x64/arm64，以及 Windows x64。部分原生审计、进程隔离和会话协作功能有更严格的平台要求，详见 [CLI 指南](docs/cli-guide.zh-CN.md)。
 
-完整流程——安装 → 提供商配置 → 模型路由 → 验证——见下文[快速上手](#快速上手)（英文原版见 [docs/getting-started.md](./docs/getting-started.md)）。
+macOS 至少需要 11 版本。Windows 终端工具需要 Bash：可安装 Git for Windows、在 WSL 内运行 Openbuff，或通过 `OPENBUFF_GIT_BASH_PATH` 指定自定义 Bash 路径。
 
-## 快速上手
-
-> 英文权威版本见 [docs/getting-started.md](./docs/getting-started.md)。
-
-Openbuff 是一款本地优先、自带密钥（BYOK）的智能编程 CLI：没有账号、没有积分、也没有托管推理——你为自己的提供商（OpenAI、Anthropic/Claude、OpenRouter、本地 Ollama，或任何 OpenAI 兼容端点）提供 API key，每次模型请求都在本地根据你的配置完成解析。本指南带你从安装一路走到可用的 CLI 会话。
-
-### 1. 安装
-
-```bash
-npm install -g @openbuff/cli
-```
-
-在你的项目目录中运行：
-
-```bash
-cd your-project
-openbuff
-```
-
-### 2. 配置提供商
-
-Openbuff 自身不运行任何模型——把它指向一个你有密钥的提供商即可。提供商配置按以下优先级从多个来源读取：
-
-1. `OPENBUFF_PROVIDER_CONFIG` —— 指向单个配置文件的环境变量
-2. `~/.config/openbuff/provider-config.json` —— 用户全局配置
-3. `~/.config/openbuff/openbuff.json` —— 用户全局配置（备用名称）
-4. 当前目录及其各级祖先目录（含 `$HOME`）中的 `openbuff.json` —— 项目本地配置
-
-多文件合并语义详见 [configuration.md](./docs/configuration.md)。
-
-有两条快速路径。
-
-#### 在 TUI 内（推荐）
-
-运行你提供商对应的预设命令：
+在终端界面中输入：
 
 ```text
-/setup openai   # 预设：openai, anthropic, codex, openrouter, ollama,
-                # glm, opencode-go, bedrock, freemodel
+/setup
 ```
 
-或使用交互式向导（包括自定义提供商）：
+选择提供商或自定义网关、连接凭据、选择模型，然后核对保存路径和作用范围。**Global** 用于跨项目配置，**This project** 用于当前仓库覆盖；通过环境变量明确指定的配置文件有独立的保存范围。
 
-```text
-/provider add
+- API 提供商使用 `apiKeyEnv` 指定的环境变量，例如 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`。请在启动 CLI 前导出该变量。
+- ChatGPT/Codex 订阅通过 `/provider connect codex` 连接，使用单独的 OAuth 凭据。OpenAI Platform API 密钥与 ChatGPT 订阅是两种不同的连接方式。
+- Ollama 等兼容本地服务需要先启动服务，并安装所选模型。
+
+只检查本地就绪状态、不发送推理请求：
+
+```sh
+openbuff provider doctor
 ```
 
-对于 ChatGPT/Codex 订阅，先连接 OAuth：
+在聊天中，`/provider status` 显示实际加载的配置和缺失凭据，`/models` 打开模型路由设置。模型和故障转移候选项由你的配置决定，Openbuff 不会悄悄切换到未配置的托管服务。
 
-```text
-/provider connect codex
+使用 npm 启动器时，`openbuff --check-update` 检查更新，`openbuff --update` 安装经过验证的更新。参见[连接与故障排查](docs/cli-guide.zh-CN.md#提供商与模型路由)。
+
+## 在终端中工作
+
+普通本地启动会恢复当前工作树中可用的会话，并聚焦输入框，不会自动发送提示词。也可以明确选择目录或携带初始任务：
+
+```sh
+openbuff --cwd /path/to/project
+openbuff "解释这个仓库的身份验证流程"
+openbuff --plan "规划迁移，并指出需要补充哪些测试"
+openbuff --continue
 ```
 
-#### 手动（`openbuff.json`）
+项目目录应通过 `--cwd` 指定；位置参数会被当作提示词。
 
-按照上面的搜索顺序，创建一个 `openbuff.json`（项目本地或用户全局），包含一个提供商和默认路由：
+| 界面 | 用途 |
+| --- | --- |
+| 聊天 | 提交任务、附加文件或图片、阅读 Markdown 回复、检查工具结果、排队后续任务。 |
+| Workspace — **F7**、`/workspace` | 当前工作、最近会话、已连接会话，以及 Jobs 和托管工作智能体入口。 |
+| Agents — **F8** | 当前轮次的智能体树、各自任务说明、活动记录、保留结果，以及对可引导智能体的补充指示。 |
+| Jobs — **F10**、`/jobs` | Openbuff 拥有的后台进程、已捕获日志，以及需要确认的停止请求。 |
+| 命令面板 — **Ctrl+P** | 命令、文件、已捕获输出、工作队列和会话详情。 |
+| 提示词历史 — **Ctrl+R** | 查找并复用以前的提示词。 |
+| Extensions — `/extensions` | 管理技能、MCP 服务器及其工具授权。 |
+| Models — `/models` | 选择已配置的提供商、模型和路由。 |
+| Permissions — `/permissions` | 检查或调整命令审批设置。 |
 
-```jsonc
-{
-  "providers": {
-    "openai": {
-      "type": "openai-compatible",
-      "baseURL": "https://api.openai.com/v1",
-      "apiKeyEnv": "OPENAI_API_KEY",
-      "models": ["gpt-5.5", "gpt-5.4-mini"]
-    }
-  },
-  "defaultModel": "openai/gpt-5.5",
-  "modes": { "default": "openai/gpt-5.5" }
-}
+**Enter** 提交消息；终端支持时，**Ctrl+J**、**Shift+Enter** 或 **Option+Enter** 插入换行。局部面板或编辑器未占用按键时，**Esc** 或 **Ctrl+C** 可中断正在生成的回复。**Ctrl+T** 折叠或展开智能体活动。`/help` 提供命令目录，[CLI 指南](docs/cli-guide.zh-CN.md) 说明不同界面的快捷键。
+
+### 查看每个智能体的结果
+
+Openbuff 可以将检索、推理、编辑、测试、审查等工作交给专用智能体。每个等待汇总的子智能体都会在自身结果确认后独立发布报告，较慢的同批任务不会阻塞已完成任务的结果。
+
+折叠卡片中的 **Result** 保留多行文本，较长报告可以通过 **Show more result** 直接展开。Agents 界面继续提供任务和工具细节。运行时或提供商有上报时，卡片及详情会显示该智能体实例的上下文用量、已观察到的输入/输出/缓存 token，以及记忆复用计数。缺失的数据保持未知。智能体运行完成、任务只完成一部分、验证关卡通过，是不同的状态。
+
+## 选择工作方式
+
+| 模式 | 适用流程 |
+| --- | --- |
+| **Default** | 根据已配置的智能体和审批策略，完成探索、实现、验证和审查。 |
+| **Plan** | 在受限工具权限下调查并制定计划。修改源码的工具会被拒绝，指定的计划产物仍可创建；子智能体执行终端命令需要受支持的原生隔离。 |
+| **Execute Plan** | 从选定的持久化计划推进实现，并维护执行进度。 |
+
+使用 `/mode:default`、`/mode:plan`、`/mode:execute_plan` 切换模式。选择会跨 New Chat 和重启保存。`--plan` 为本次启动明确请求兼容的 Plan 权限。
+
+持久化计划位于 `.agents/sessions/<slug>/`。`/plans` 浏览计划，`/plan-use`、`/resume-plan`、`/update-plan`、`/plan-status`、`/lessons`、`/plan-timeline` 连接规划与执行。未提供所需目标时，相关命令可以打开计划选择器。详见[规划与执行](docs/cli-guide.zh-CN.md#规划与执行)。
+
+## 代码理解、验证与记忆
+
+- **仓库检索：** 本地索引提供路径、符号、导入关系、关联文件和命令发现。智能体还可以读取具体文件、大纲和目录子树。索引命中是调查线索，不等于已经读过源码，也不等于验证过改动。
+- **代码编辑：** 结构化文件操作使用先读后改的证据，并区分已确认、失败和未确认的改动。多个智能体或进程共享工作树时，仍需通过当前检查。
+- **验证与审查：** 使用 `fileChangeHooks` 配置项目检查。`/review` 是静态建议性审查，与执行测试、强制的编辑后关卡分开。无界面运行的 `--require-gate` 要求本次运行的新验证和独立 Base2 审查。
+- **上下文与记忆：** `/context`、`/compact`、`/index`、`/usage`、`/memory` 分别展示不同的上下文和检索能力。`knowledge.md` 保存项目指导；持久化记忆保留关联源码的知识和决策。记忆复用计数不是模型记忆 token，也不保证内容正确。
+- **其他工具：** 网页检索、本地图片读取、浏览器流程、MCP，以及语言和工具链分析，取决于模型能力、智能体声明的工具、宿主能力与配置。
+
+详见 [CLI 指南](docs/cli-guide.zh-CN.md)、[智能体与工具参考](docs/agents-and-tools.zh-CN.md)、[仓库智能与记忆](docs/repository-intelligence.zh-CN.md)。
+
+## 在脚本或 CI 中运行
+
+`openbuff run` 是无交互界面的入口，使用已配置的提供商，也可以调用 CLI 打包的智能体：
+
+```sh
+openbuff run --timeout 120 -p "解释失败测试，先不要修改文件"
+printf '%s\n' '概述这个仓库' | openbuff run --json
+openbuff run --continue -p "继续检查 API 包"
+openbuff run --require-gate --timeout 600 -p "修复回归并验证改动"
 ```
 
-`apiKeyEnv` 指定存放 API key 的环境变量——在启动 Openbuff 之前先导出：
+`--json` 输出逐行 JSON 事件；`--model` 为本次运行及其子智能体选择已配置的主模型。`--output-schema <file>` 要求经过验证的 JSON 对象结果；未使用 `--json` 时，直接输出该对象。项目扩展和配置仍受信任策略约束，请在检查仓库后再使用 `--trust-project-agents`。
 
-```bash
-export OPENAI_API_KEY="..."
+Shell 命令还包括 `provider`、`init`、`serve`、`jobs`、`service`、`mcp`、`ext`、`review-runtime`、`dash`、`replay`。Shell 命令与聊天中的斜杠命令是不同接口。使用 `openbuff <command> --help` 或[命令目录](docs/cli-guide.zh-CN.md#shell-命令)查看用法。
+
+## 会话协作与后台工作
+
+普通子智能体派生属于一个任务内部。关联会话、托管工作智能体和后台进程任务使用不同的控制方式：
+
+- **Sessions & inbox：** 通过明确的 Observe、Message、Steer、Assign 授权连接本地会话。任务邀请不会自动启动另一位操作者的模型轮次。
+- **Lead 与托管工作智能体：** 在受支持的 Linux 宿主上，使用明确授权、本地分配、预算和结果凭据。工具集受限，不继承父智能体审批，也不是任意执行 Shell 的智能体。
+- **Worktrees：** 支持审阅后的工作树分配及手动集成流程。创建工作智能体或工作树不代表自动合并。
+- **命名服务：** 经过审批的调用者可以在同一工作树和配置档案中共享一个受管理的开发进程。
+- **`serve` / `--attach`：** 通过 ACP 连接本地服务会话。执行、信任和审批权限由服务宿主持有，Jobs 的远程访问需要宿主明确启用。
+
+支持平台和设置步骤见[工作区、会话与 Jobs](docs/cli-guide.zh-CN.md#工作区会话与-jobs)。
+
+## 自定义智能体、技能和工具
+
+无需打开 TUI，即可生成项目上下文和智能体类型：
+
+```sh
+openbuff init --cwd /path/to/project
 ```
 
-### 3. 路由你的模型
+项目智能体位于 `.agents/`，用户级智能体可放在 `~/.agents/`。例如，将以下内容保存为 `.agents/source-reader.md`：
 
-Openbuff 根据 `openbuff.json` 为每个智能体步骤路由模型：
-
-- `modes.default` 和 `modes.plan` 覆盖内置的根智能体。
-- `agents[agentId]` 覆盖子智能体及其他非 mode 智能体。
-- `defaultModel` 是上述都未匹配时的兜底。
-
-**没有硬编码的兜底模型。** 如果某个智能体没有配置模型，Openbuff 会报错：
-
-```text
-No model configured for agent '<id>'. Run /setup or set defaultModel ...
+```markdown
+---
+name: source-reader
+description: Explain a focused set of source files.
+tools: [read_files, read_outline, code_search]
+---
+回答前先读取相关源码。报告文件路径、发现，以及无法验证的部分。
+不要修改源码。
 ```
 
-用 `/models` 打开模型路由选择器，或用 `/models configure` 打开交互式路由向导。完整的解析顺序见 [local-mode.md](./docs/local-mode.md)。
+TypeScript 智能体还可以声明提示词、工具、可派生的智能体、结构化输出和 `handleSteps` 生成器。生成器工具调用使用 `{ toolName, input }`，参见[可运行示例](docs/cli-guide.zh-CN.md#自定义智能体技能与-mcp)。CLI 加载已受信任的项目定义后，可以在普通聊天中用 `@agent-id` 选择可用智能体。
 
-### 4. 验证
+技能位于 `.agents/skills/` 或 `~/.agents/skills/`。添加 MCP 服务器并不意味着授予所有工具：请在 `/extensions` 中检查授权。[配置参考](docs/configuration.zh-CN.md)说明了信任与作用范围。
 
-在 TUI 内：
+## 嵌入 SDK
 
-```text
-/provider status   # 已加载配置、提供商 URL、缺失环境变量
-/models            # 模型路由选择器
-```
-
-导出 API key 后，可选择性运行冒烟测试：
-
-```bash
-bun run smoke:openbuff
-```
-
-### 5. 故障排查
-
-- **`No model configured for agent '<id>'`** —— 该智能体没有路由到任何模型。运行 `/setup <preset>`，或在 `openbuff.json` 中设置 `defaultModel`（或 `agents['<id>']`）。
-- **缺少 API key 环境变量** —— 提供商的 `apiKeyEnv` 变量未导出。导出它（例如 `export OPENAI_API_KEY="..."`）后重启。`/provider status` 会列出每个提供商缺失的环境变量。
-- **`chatgpt-oauth` 提供商失败** —— ChatGPT/Codex OAuth 提供商需要先执行 `/provider connect codex` 才能提供服务。
-- **配置未生效** —— `/provider status` 会显示实际加载了哪个文件。检查第 2 节的优先级顺序；当多个文件匹配时，[configuration.md](./docs/configuration.md) 中的合并规则决定哪些值生效。
-
-## 创建自定义智能体
-
-要开始构建自己的智能体，先启动 Openbuff 然后执行 `/init`：
-
-```bash
-openbuff
-```
-
-进入 CLI 后：
-
-```
-/init
-```
-
-这会生成：
-
-```
-knowledge.md               # Openbuff 用的项目上下文
-.agents/
-└── types/                 # TypeScript 类型定义
-    ├── agent-definition.ts
-    ├── tools.ts
-    └── util-types.ts
-```
-
-通过编写智能体定义文件，你可以最大程度地控制智能体的行为。
-
-通过指定工具、可派生的子智能体和提示词来实现自己的工作流。我们还提供了 TypeScript 生成器，方便你以更程序化的方式控制流程。
-
-下面是一个 `git-committer` 智能体的例子，它会基于当前的 git 状态生成提交。注意它先跑 `git diff` 和 `git log` 分析改动，然后再把决策权交给 LLM，让它撰写有意义的 commit message 并完成实际提交。
-
-```typescript
-export default {
-  id: 'git-committer',
-  displayName: 'Git Committer',
-  model: 'openai/gpt-5.4-nano',
-  toolNames: ['read_files', 'run_terminal_command', 'end_turn'],
-
-  instructionsPrompt:
-    'You create meaningful git commits by analyzing changes, reading relevant files for context, and crafting clear commit messages that explain the "why" behind changes.',
-
-  async *handleSteps() {
-    // 分析改动
-    yield { tool: 'run_terminal_command', command: 'git diff' }
-    yield { tool: 'run_terminal_command', command: 'git log --oneline -5' }
-
-    // 暂存文件，并用合适的 message 生成提交
-    yield 'STEP_ALL'
-  },
-}
-```
-
-## SDK：在生产环境里跑智能体
-
-安装 [SDK 包](https://www.npmjs.com/package/@openbuff/sdk)。SDK 包名为 `@openbuff/sdk`，主导出类是 `OpenbuffClient`（`CodebuffClient` 仍为兼容别名）。
-
-```bash
+```sh
 npm install @openbuff/sdk
 ```
 
-引入 client，开始跑智能体：
+SDK 的宿主需要提供智能体定义，不会自动加载 CLI 的完整编程智能体注册表。以下完整示例使用一个仅回复文本的简单智能体，以及你配置的默认模型：
 
-```typescript
-import { OpenbuffClient } from '@openbuff/sdk'
+```ts
+import { OpenbuffClient, type AgentDefinition } from '@openbuff/sdk'
 
-// 1. 初始化 client
-const client = new OpenbuffClient({
-  cwd: '/path/to/your/project',
-  onError: (error) => console.error('Openbuff error:', error.message),
-})
-
-// 2. 跑一个编码任务……
-const result = await client.run({
-  agent: 'base', // Openbuff 默认的基础编码智能体
-  prompt: 'Add error handling to all API endpoints',
-  handleEvent: (event) => {
-    console.log('Progress', event)
-  },
-})
-
-// 3. 也可以跑自定义智能体！
-const myCustomAgent: AgentDefinition = {
+const greeter: AgentDefinition = {
   id: 'greeter',
   displayName: 'Greeter',
-  model: 'openai/gpt-5.5',
-  instructionsPrompt: 'Say hello!',
+  toolNames: [],
+  instructionsPrompt: '直接回答用户。',
 }
-await client.run({
-  agent: 'greeter',
-  agentDefinitions: [myCustomAgent],
-  prompt: 'My name is Bob.',
-  customToolDefinitions: [], // 也可以加自定义工具！
-  handleEvent: (event) => {
-    console.log('Progress', event)
-  },
+const client = new OpenbuffClient({ cwd: process.cwd() })
+const result = await client.run({
+  agent: greeter,
+  prompt: '用中文和英文问好。',
 })
+if (result.output.type === 'error') throw new Error(result.output.message)
+console.log(result.output)
 ```
 
-更多 SDK 用法请看[这里](https://www.npmjs.com/package/@openbuff/sdk)。
+[SDK README](sdk/README.zh-CN.md)提供明确的宿主配置、经过审阅的智能体定义、事件流、模型覆盖、JSON Schema 输出、继续会话和取消示例。`OpenbuffClient` 是主导出，`CodebuffClient` 保留为兼容别名。
 
-## 提供商配置
+## 开发与贡献
 
-刚接触 Openbuff？[快速上手](#快速上手)完整讲解了从安装、配置提供商、路由模型到验证的全流程。
+使用 `.bun-version` 固定的 **Bun 1.4.4**；CI 的 Node 版本记录在 `.node-version`。
 
-Openbuff 默认在本地/BYOK 模式下运行：不需要托管认证、积分或平台推理。在 `openbuff.json` 中配置 OpenAI 兼容或 Anthropic 兼容提供商和按智能体路由的模型。详情请见 [Openbuff 本地/BYOK 提供商模式](./docs/local-mode.md)。
-
-在 CLI 内：
-
-```text
-/setup opencode-go   # 或 openai, anthropic, codex, openrouter, ollama, glm
-/provider            # 打开交互式提供商选择器
-/provider add        # 交互式提供商向导，包括自定义提供商
-/provider status     # 显示已加载配置、提供商 URL、缺失环境变量
-/models             # 打开模型路由选择器
-/models configure   # 交互式模型路由向导
+```sh
+git clone https://github.com/AnzoBenjamin/openbuff.git
+cd openbuff
 ```
 
-从 shell：
+在克隆的仓库根目录执行：
 
-```bash
-export OPENCODE_GO_API_KEY="your_key"
-bun run smoke:openbuff
+```sh
+bun install
+bun run start-cli
 ```
 
-## 为什么选 Openbuff
+CLI 测试和类型检查应通过包脚本执行：
 
-**自定义工作流**：用 TypeScript 生成器把 AI 生成和程序化控制混着用。智能体可以派生子智能体、按条件分支、跑多步流程。
-
-**灵活的提供商**：与单提供商工具不同，Openbuff 可以将每个智能体路由到任何已配置的提供商：OpenAI API、Anthropic/Claude API、ChatGPT/Codex 订阅 OAuth、OpenRouter、opencode 网关、GLM/Z.ai、本地 Ollama/LM Studio，或其他 OpenAI 兼容或 Anthropic 兼容端点。
-
-**复用本地智能体**：组合打包的和项目本地 `.agents/`，无需依赖托管注册表。
-
-**SDK**：把 Openbuff 嵌进你自己的应用里。可以创建自定义工具、对接 CI/CD，或把编码能力内嵌进你的产品。
-
-## 进阶用法
-
-### 自定义智能体工作流
-
-用 `/init` 命令创建带专门工作流的智能体：
-
-```bash
-openbuff
-/init
-```
-
-这会在 `.agents/` 下生成一套可自定义的智能体结构。
-
-## 参与贡献
-
-我们 ❤️ 来自社区的贡献——无论是修 bug、调整智能体、还是改进文档。
-
-**想参与？** 看一眼[贡献指南](./CONTRIBUTING.md) 就能上手。
-
-### 运行测试
-
-跑测试套件：
-
-```bash
+```sh
 cd cli
-bun test
+bun run test
+bun run typecheck
 ```
 
-**交互式端到端测试**需要 tmux：
+测试脚本会设置所需的隔离、原生资源预加载和单元测试发现规则。安装 tmux 后，在仓库根目录使用 `(cd cli && bun run test:integration)` 执行终端集成测试。在仓库根目录构建：
 
-```bash
-# macOS
-brew install tmux
-
-# Ubuntu/Debian
-sudo apt-get install tmux
-
-# Windows（通过 WSL）
-wsl --install
-sudo apt-get install tmux
+```sh
+bun --no-env-file --no-install cli/scripts/build-binary.ts openbuff 1.0.0 --smoke-built-binary
 ```
 
-更完整的测试文档见 [cli/src/**tests**/README.md](cli/src/__tests__/README.md)。
+手动安装开发版本时，需要将二进制与构建生成的配套资源一同保留。详见[开发指南](docs/development.zh-CN.md)、[测试指南](docs/testing.zh-CN.md)、[CLI 包说明](cli/README.zh-CN.md)、[贡献指南](docs/contributing.zh-CN.md)。
 
-可以帮忙的方向：
+## 文档与支持
 
-- 🐛 **修 bug** 或新增功能
-- 🤖 **打造专用智能体**并分享可复用的本地模板
-- 📚 **完善文档**或撰写教程
-- 💡 **分享想法**：在 [GitHub Issues](https://github.com/AnzoBenjamin/openbuff/issues) 留言
+| 主题 | 指南 |
+| --- | --- |
+| CLI 日常使用 | [English](docs/cli-guide.md) · [简体中文](docs/cli-guide.zh-CN.md) |
+| 首次连接 | [快速入门](docs/getting-started.zh-CN.md) |
+| 提供商、路由、检查钩子与信任 | [配置参考](docs/configuration.zh-CN.md) · [本地模式](docs/local-mode.zh-CN.md) |
+| 智能体和工具契约 | [智能体与工具](docs/agents-and-tools.zh-CN.md) |
+| 记忆与仓库检索 | [仓库智能](docs/repository-intelligence.zh-CN.md) |
+| SDK | [SDK README](sdk/README.zh-CN.md) |
+| 开发与架构 | [文档目录](docs/README.md) |
 
-## 开始使用
-
-### 安装
-
-**CLI**：`npm install -g @openbuff/cli`
-
-**SDK**：`npm install @openbuff/sdk`
-
-### 资源
-
-**文档**：参见 [docs/](./docs) 目录和 [AGENTS.md](./AGENTS.md)
-
-**社区与支持**：[GitHub Issues](https://github.com/AnzoBenjamin/openbuff/issues)
-
-**贡献指南**：[CONTRIBUTING.md](./CONTRIBUTING.md) ——想贡献从这里开始！
-
-## Star 历史
-
-[![Star History Chart](https://api.star-history.com/svg?repos=AnzoBenjamin/openbuff&type=Date)](https://www.star-history.com/#AnzoBenjamin/openbuff&Date)
+通过 [GitHub Issues](https://github.com/AnzoBenjamin/openbuff/issues)报告问题或提出功能需求。新配置应使用 `openbuff`、`OPENBUFF_*`、`openbuff.json`。`CODEBUFF_API_KEY` 仍可作为 `OPENBUFF_API_KEY` 的兼容回退，但其他历史配置名称不应被视为仍受支持。

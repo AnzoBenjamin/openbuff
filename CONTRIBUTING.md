@@ -1,5 +1,7 @@
 # Contributing to Openbuff
 
+English | [简体中文](docs/contributing.zh-CN.md)
+
 Hey there! 👋 Thanks for contributing to Openbuff. Bug fixes, features, and documentation improvements are welcome.
 
 > **Openbuff is local-first and BYOK (Bring Your Own Key).** If you only want to use or develop the CLI with your own API keys, you do **not** need Docker, a database, GitHub OAuth credentials, or credits — just configure `openbuff.json` with your providers and run `bun start-cli`.
@@ -24,7 +26,10 @@ Before you begin, you'll need to install a few tools:
 
 2. **Configure local providers**:
 
-   Create or update `openbuff.json` in your project root with your provider API keys, or export provider-owned environment variables such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`.
+   Create or update `openbuff.json` with provider endpoints, model routes, and
+   `apiKeyEnv` variable names. Export the corresponding credential variables,
+   such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`.
+   Do not put API key values in configuration committed to the repository.
 
 > **Team members**: For shared secrets management, see the [Infisical Setup Guide](./INFISICAL_SETUP_GUIDE.md).
 
@@ -69,7 +74,7 @@ Not sure where to start? Here are some great ways to jump in:
 
 1. **Fork and branch** - Create a fork and a new branch
 2. **Follow style guidelines** - See below
-3. **Test** - Write tests for new features, run `bun test`
+3. **Test** - Add appropriate regression coverage and run the affected workspace's `bun run test` script
 4. **Type check** - Run `bun run typecheck`
 5. **CI-local early gates** - Run `bun run check:ci-local` (tool-definition drift vs git HEAD — staged changes included — plus memory-drift + config sync + full agents/common test suites). Optional: `bun run install:pre-push` installs a local-only pre-push hook. Each step can be capped with `OPENBUFF_CI_LOCAL_STEP_TIMEOUT_MS` (ms; unset/`0` = no timeout). If a run crashes and leaves `.openbuff/ci-local.lock` behind, the file records the holder PID (`ps -p <pid>` to verify) — delete it once no run is active.
 6. **Submit a PR** - Clear description of changes
@@ -91,11 +96,27 @@ We keep things consistent and readable:
 
 Testing is important! Here's how to run them:
 
+From the repository root:
+
 ```bash
-bun test                    # Run all tests
-bun test --watch           # Watch mode for active development
-bun test specific.test.ts  # Run just one test file
+bun run test
 ```
+
+For CLI unit tests, use the package runner so CI discovery, isolation, and
+native asset preparation apply:
+
+```bash
+cd cli
+bun run test
+```
+
+For one renderer suite from `cli/`:
+
+```bash
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate src/components/__tests__/subagent-card-layout.test.tsx
+```
+
+See [testing](./docs/testing.md) for other workspace and integration schedules.
 
 **Writing tests:** Use `spyOn()` for mocking functions (it's cleaner than `mock.module()`), and always clean up with `mock.restore()` in your `afterEach()` blocks.
 

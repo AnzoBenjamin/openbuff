@@ -1,5 +1,7 @@
 # CODEBUFF → OPENBUFF Migration Reference
 
+English | [简体中文](codebuff-to-openbuff-migration.zh-CN.md)
+
 > **Purpose:** This document catalogs every CODEBUFF→OPENBUFF transition point in the Openbuff codebase. Use it to gauge migration progress, identify remaining work, and avoid regressions when adding new features that should use the Openbuff brand.
 
 ## Overview
@@ -312,7 +314,7 @@ The system prompt infrastructure uses `CODEBUFF_*` placeholders that get substit
 
 ## 8. Removed Free-Mode Product Surfaces
 
-The upstream Freebuff/free-mode web product, waiting room, hosted auth, and instance metadata flow are removed from active Openbuff. Openbuff local/BYOK mode routes directly to the user's configured providers and does not require product admission, hosted sessions, or free-mode queue metadata.
+The upstream free-mode web product, waiting room, hosted auth, and instance metadata flow are removed from active Openbuff. Openbuff local/BYOK mode routes directly to the user's configured providers and does not require product admission, hosted sessions, or free-mode queue metadata.
 
 ---
 

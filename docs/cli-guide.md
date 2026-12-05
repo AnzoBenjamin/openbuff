@@ -1,0 +1,406 @@
+# Openbuff CLI guide
+
+English | [简体中文](./cli-guide.zh-CN.md)
+
+This guide covers the interactive CLI, agent results, providers, plans, memory, automation, and local coordination. Start with [Getting started](./getting-started.md) for your first connection, or the [project overview](../README.md) for installation and the SDK.
+
+## Contents
+
+- [Start and resume](#start-and-resume)
+- [Composer and navigation](#composer-and-navigation)
+- [Agents and results](#agents-and-results)
+- [Providers and model routing](#providers-and-model-routing)
+- [Planning and execution](#planning-and-execution)
+- [Checks, approvals, and project trust](#checks-approvals-and-project-trust)
+- [Context, indexing, and memory](#context-indexing-and-memory)
+- [Workspace, sessions, and Jobs](#workspace-sessions-and-jobs)
+- [Headless use](#headless-use)
+- [Custom agents, skills, and MCP](#custom-agents-skills-and-mcp)
+- [Command directory](#command-directory)
+- [Troubleshooting](#troubleshooting)
+
+## Start and resume
+
+Release prerequisites: macOS 11 or newer; on Windows, terminal tools require Bash (Git for Windows, Openbuff inside WSL, or `OPENBUFF_GIT_BASH_PATH` for a custom installation). Unix session linking and Linux-only native features are described separately below.
+
+```sh
+openbuff
+openbuff --cwd /path/to/project
+openbuff "Find the cause of the failing API tests"
+openbuff --plan "Investigate the migration before changing source"
+openbuff --continue
+openbuff --continue <conversation-id>
+```
+
+Run from the repository you want to work on, or pass `--cwd` for interactive launches. Positional arguments are prompt text, not a directory. A plain local launch restores a usable conversation for the worktree and leaves the composer idle. Explicit prompts start work; opening a conversation does not replay interrupted tool effects.
+
+`/new` starts a chat. `/history` browses saved local chats; Enter resumes the selected chat and Ctrl+O inspects it. `/prompts` or Ctrl+R searches previous prompts and fills the composer without sending. `/undo` and `/redo` change conversation messages; they are not filesystem rollback commands. Workspace snapshot commands `/undo-turn`, `/restore`, and `/bisect-turn` have separate preview/apply flows and require the relevant host capability.
+
+Set `"landingView": "workspace"` in the profile's `settings.json` if you prefer Workspace on a plain local launch. UI preferences, including the chosen agent mode, are separate from provider configuration. [Environment variables](./environment-variables.md) describes profile locations and overrides.
+
+## Composer and navigation
+
+| Key or action | Behavior in chat |
+| --- | --- |
+| Enter | Submit the message or accept the active suggestion. |
+| Ctrl+J / Shift+Enter / Option+Enter | Insert a newline when distinguishable by your terminal. Backslash followed by Enter is another multiline entry option. |
+| `@` | Find available agents or project files. A file selection also captures an attachment. |
+| `/` | Search slash commands and enabled skill commands. |
+| Tab / Shift+Tab | Navigate suggestions. Outside menus, Tab can complete a file before cycling modes; Shift+Tab cycles modes. |
+| Ctrl+V | Paste text, copied file paths, or images where clipboard support is available. Large text can become an attachment. |
+| Ctrl+P | Open the command palette, including Files, Output, Work queue, Attachments, and session details. |
+| Ctrl+R | Search prompt history. |
+| Ctrl+T | Fold or expand agent activity. |
+| Page Up / Page Down | Scroll the conversation. |
+| F6 | Enter or leave the conversation's visible controls; Tab moves among them. |
+| F7 | Workspace. |
+| F8 | Agents. |
+| F9 | Extensions in ordinary chat; the missing-provider setup surface can use it for setup. |
+| F10 | Jobs. |
+| Esc / Ctrl+C | Local panels/editors take priority. With no such owner, interrupt active work; Ctrl+C clears a nonempty draft first. |
+
+Shortcuts depend on the focused view. Use the view's footer or `?` where offered; do not assume an F-key has the same meaning inside a reader or dialog.
+
+### Attachments and queued work
+
+Use `@path`, the palette's file selector, clipboard content, or `/image` to include context. Inspect attachments before sending, especially when a paste has been converted to a text attachment. Images require a configured model with vision support.
+
+Messages submitted while busy enter the queue with their selected mode and attachments. **Ctrl+P → Work queue** lets you inspect, edit, reorder, pause, restore, or remove entries. Enter inspects an entry; E edits; M changes its mode; `[`/`]` reorders; P pauses/resumes. Clearing work uses the displayed review/confirmation controls.
+
+An interruption or refusal can park queued work. Use the displayed **Resume** action when ready; stopping a turn does not authorize automatic replay of uncertain effects. Do not treat Ctrl+C as a universal queue-resume shortcut.
+
+## Agents and results
+
+A task may delegate repository discovery, reasoning, editing, command execution, testing, or review to specialized agents. Available agents and tools depend on your mode, registry, and host. A role name does not grant tools the template or host withheld.
+
+Each child sends its settled result after its own receipt and artifact writes complete. Siblings can keep running. The inline card distinguishes **Complete**, **Partial**, **Failed**, and **Cancelled**; a partial task report can accompany completed model execution.
+
+Folded cards show a multiline **Result**, with **Show more result** / **Show less** for longer reports. Expanding activity reveals captured tool calls and reasoning when available. **Inspect agent** opens the retained evidence; Agents gives a focused activity view. Long or truncated output is labeled rather than silently treated as a complete capture.
+
+### Agents screen
+
+Press **F8**, then select a worker or follow an agent link from a spawn result. On narrow terminals, Enter opens details and Tab switches between roster and details.
+
+| Control | Action |
+| --- | --- |
+| I | Inspect captured output. |
+| T | Read the full captured task. |
+| Y | Read captured thinking when available. |
+| P | Navigate to the parent. |
+| S | Give guidance to an eligible live agent for a subsequent model step. |
+| Left / Right | Browse turns. |
+| L | Return to the current turn. |
+| H | Load earlier local turns when available. |
+| C | Sessions & inbox. |
+
+The inspector supports search with `/` or Ctrl+F, N/Shift+N for matches, G for a line/row, O for outline, W for wrapping, C for copy, E for export, and D for provenance. Its help lists controls available for the current document.
+
+### Context and usage per agent
+
+When observed, cards and Agents details show:
+
+- **Context:** current estimated context tokens and the active window.
+- **Tokens:** provider-reported input, output, cache-read, and cache-write subtotals for that exact instance.
+- **Memory:** reuse decisions, evidence served, remaining gaps, and recorded decisions.
+
+Missing counts are unknown; incomplete totals are labeled partial. Context size differs from cumulative provider usage. Memory counters do not measure memory tokens. `/usage` keeps conversation/process usage observations, but is not a provider billing statement. Child memory summaries stay with the child rather than being appended to the orchestrator's transcript.
+
+## Providers and model routing
+
+### Set up and inspect
+
+```text
+/setup
+/provider
+/provider status
+/provider connect codex
+/models
+```
+
+`/setup` reviews the provider, model, destination file, and active effect before saving. `/provider` opens provider management. `/models` selects configured models or named routes. For a custom service, select the compatible API it actually supports; service branding alone does not establish protocol compatibility.
+
+Supported provider types are `openai-compatible`, `anthropic-compatible`, and `chatgpt-oauth`. OpenAI-compatible providers can advertise Chat Completions and/or Responses. OAuth is a separate connection from an OpenAI API key. OpenCode Go's current preset uses `OPENCODE_API_KEY`; its legacy endpoint preset uses `OPENCODE_GO_API_KEY`.
+
+A complete user-global `openbuff.json` example is below. Replace the model with one your provider account can use, then export the named key variable before launch. Configuration files use strict JSON: no comments or trailing commas.
+
+```json
+{
+  "providers": {
+    "openai": {
+      "type": "openai-compatible",
+      "baseURL": "https://api.openai.com/v1",
+      "apiKeyEnv": "OPENAI_API_KEY",
+      "models": ["gpt-5.5"]
+    }
+  },
+  "defaultModel": "openai/gpt-5.5"
+}
+```
+
+For local inference, run a compatible server, install its model, and configure its endpoint and model ID. The SDK's [Ollama example](../sdk/README.md#configure-the-examples) shows a concrete configuration. Provider configuration enables routing; it does not install or download a model.
+
+### Configuration scopes and precedence
+
+- `OPENBUFF_PROVIDER_CONFIG` selects one configuration root plus its includes/fragments. It replaces normal discovery; it is not another overlay.
+- Otherwise, Openbuff loads the profile's `provider-config.json`, then `openbuff.json`, then eligible `openbuff.json` files walking from the current directory upward. Later declarations win, so a discovered ancestor can override an earlier project declaration, subject to trust checks.
+- Includes and alphabetically expanded fragments load before their declaring file. A provider definition replaces the earlier same-ID definition as a whole; routing maps merge by key.
+- `OPENBUFF_CONFIG_DIR` relocates the profile. Otherwise the user config directory follows the platform resolver (`APPDATA` on Windows, then XDG configuration, then `~/.config/openbuff`). `~/openbuff.json` found by ancestor discovery is not the same as the user-global profile file.
+
+Use `/provider status` or shell `openbuff provider status --json` to inspect effective sources. Do not infer effective configuration from the file you most recently edited. See [configuration](./configuration.md) for merge, origin, and trust details.
+
+### Modes, agents, accounts, and failover
+
+Without a per-run override, built-in roots use `modes.default`, `modes.plan`, or `modes.executePlan`; agent-specific routes use `agents[agentId]`, then `defaultModel` supplies otherwise-unconfigured work. Existing mode/agent routes can take precedence over a newly changed default.
+
+You can route every agent to one model, or select different models for discovery, editing, and review. Named routes (`route:<name>`) define ordered provider/model/account candidates. Adding a named account does not activate it: select that account in a route candidate. For example, after configuring the `openai` provider and exporting `OPENAI_WORK_KEY`:
+
+```sh
+openbuff provider account openai work --scope global --key-env OPENAI_WORK_KEY
+openbuff provider route work --scope global --candidate '{"provider":"openai","model":"gpt-5.5","account":"work"}' --set-default
+```
+
+Shell writes require `--scope global|project|explicit`; add `--dry-run` to preview. `--key-env` accepts the variable's name, not its value. [Named routes](./configuration.md#failover-routing) explains eligibility, shared quota, and why failure after visible output or tool dispatch is not replayed on another provider.
+
+Reasoning effort has separate defaults, mode, agent, and route settings. Supported effort names are `high`, `medium`, `low`, `minimal`, and `none`. Adaptive reasoning fills an unspecified effort; it does not select another model. An **Auto** label can therefore be correct even when another mode has an explicit effort.
+
+### Diagnostics and model discovery
+
+| Command | Network behavior |
+| --- | --- |
+| `openbuff provider doctor` | Local readiness only. |
+| `openbuff provider doctor --catalog openai` | Explicitly fetches a model catalog. |
+| `openbuff provider doctor --inference` | Sends a short fixed test prompt; may consume quota. Does not test tool support. |
+| `/provider models openai` | Shows cached discovery. |
+| `/provider models openai --refresh` | Previews a discovery request. |
+| `/provider models openai --refresh --confirm` | Authorizes the live discovery request. |
+
+Live discovery currently supports OpenAI-compatible providers. A discovered catalog is a cache, not an automatic provider-config rewrite. Review model additions and route selection separately.
+
+## Planning and execution
+
+Use `/mode:plan` or a local `--plan` launch for investigation and planning. Plan admission restricts source mutations and follows descendants. Designated plan-artifact operations are allowed; terminal work needs verified native read-only enforcement on a supported host. It is not a promise that arbitrary custom agents run in a universal OS sandbox.
+
+```text
+/mode:plan
+/interview
+/plans
+/plan-use migration
+/plan-status migration
+/resume-plan migration
+```
+
+`/interview` helps clarify requirements. Plans are stored under `.agents/sessions/<slug>/`; `/plan-artifact` opens a retained artifact, `/plan-timeline` shows its history, and `/lessons` requests plan lessons. `/update-plan` and `/resume-plan` accept a target plus an optional note; when no target is supplied, they can open a picker. `/resume-plan` selects Execute Plan. There is no standalone `/plan` command.
+
+Default, Plan, and Execute Plan preferences persist across New Chat and restart. A selected plan link is conversation-scoped; changing the active plan pointer does not silently retarget an existing conversation.
+
+## Checks, approvals, and project trust
+
+`/permissions` manages command approval mode. Shell launches accept `--approval-mode balanced`, `strict`, or `allow-all`. Approval policy and filesystem policy are different settings; an approved command is not proof that a change passed review.
+
+Filesystem tool access defaults to unrestricted. `sandbox.mode: "project"` enables project containment for supported tools, with trusted path exceptions configured separately. This is not equivalent to OS-level process/network isolation. Genuine credential paths remain protected in project mode; public certificates and example filenames are not blanket secrets. Native tools can be unavailable for filtered or virtual filesystem views that they cannot safely represent.
+
+Project agents, skills, MCP startup, provider definitions, and hooks follow the project's trust decision. Interactive setup explains what would be enabled. Headless `run` and `serve` remain untrusted unless explicitly granted. `--trust-project-agents` records a grant for reviewed project configuration; changes to relevant configuration can require trust again. Ancestor configuration and additional roots have separate checks.
+
+Configure `fileChangeHooks` with actual project commands and path patterns. Inferred hooks require the documented explicit opt-in. `/review` requests static advisory review; it does not run the full validation gate. `openbuff review-runtime --command '<trusted local check>'` executes a selected check and returns an observation receipt, without gate credit. Use headless `--require-gate` when automation must require fresh validation and independent Base2 review.
+
+## Context, indexing, and memory
+
+| Command | Purpose |
+| --- | --- |
+| `/context` | Inspect recorded context composition and budgets. |
+| `/compact [focus]` | Request context compaction. |
+| `/index` | Inspect indexing; its usage lists status, rebuild, explanation, and precise-index options. |
+| `/usage` | Inspect observed provider usage and attribution. |
+| `/memory` | Inspect project memory and available query/maintenance operations. |
+| `/memory operator` | Review exact supported local memory/knowledge changes through the operator workflow. |
+
+Source indexing combines paths, symbols, graph relationships, documentation, and commands. Cached or stale generations are labeled. Explicitly read source before relying on a retrieved hint, and inspect `/index` when expected files are missing.
+
+`knowledge.md` is editable project guidance. Durable knowledge, decisions, transcript recall, and procedures have different evidence and retention rules. Recording a decision does not verify its truth; reuse is distinct from fresh validation. Maintenance commands can change or delete records: read their displayed usage and preview/apply requirements. See [repository intelligence](./repository-intelligence.md) and [memory agent boundaries](./agents-and-tools.md#read-only-knowledge-and-memory-agents).
+
+## Workspace, sessions, and Jobs
+
+**F7** or `/workspace` groups work needing input, running work, and recent sessions. Enter acts on the selected row. When available: N starts a chat, H opens history, A opens Activity, J opens Jobs, C opens Sessions & inbox, L sets up this conversation as Lead, and M opens managed workers. Navigation alone does not launch work.
+
+### Linked sessions and managed workers
+
+**F8 → C** opens Sessions & inbox. On supported Unix hosts, sessions in the same profile can exchange invitations and explicit Observe, Message, Steer, and Assign grants. Each linked worker uses its own workspace, model, budget, and approvals. An assignment offer needs its operator's acceptance and start; messages do not automatically start inference.
+
+Managed workers are a separate opt-in local Linux feature requiring `/usr/bin/flock`. Explicit Lead setup, reviewed grants, budgets, and task delegation come first. Workers have a restricted tool set and cannot spawn more agents, run shell commands, or inherit approvals. Their Worktrees panel supports reviewed allocations and manual integration; validated native publication requires its own configured authority and receipts. Do not infer automatic merging from a completed worker.
+
+See [local coordination](./local-mode.md#coordinate-running-sessions) for invitations, recovery, platform limits, and the exact controls available on your host.
+
+### Background processes and shared services
+
+**F10** or `/jobs` shows owned worktree processes, captured logs, and receipt details. Enter opens logs; X reviews a stop request. Lost ownership or unconfirmed cleanup is not a stopped process. Shared views cover participating processes in the same profile; they are not a general operating-system process manager.
+
+Named services let approved callers share one owned process on Unix:
+
+```sh
+openbuff service approve dev --command 'npm run dev' --ready-line 'Ready on port 5173' --port 5173
+openbuff service use dev
+```
+
+Replace the command, port, and exact readiness line with your project's output. Approval does not start the service. `use` holds a foreground lease; releasing one lease does not stop a process still borrowed by others. [Named services](./local-mode.md#approved-named-services) documents lifecycle and stop behavior.
+
+### Serve and attach
+
+`openbuff serve` uses ACP stdio by default. For a socket attachment, create an owner-private directory on a Unix host and start:
+
+```sh
+openbuff serve --socket /path/to/private/openbuff.sock --workspace-jobs
+```
+
+The directory must exist with owner-private permissions (`0700`). The host reports a token on stderr if you do not supply one. In another terminal, set `OPENBUFF_SERVE_TOKEN` privately, then:
+
+```sh
+openbuff --attach --serve-socket /path/to/private/openbuff.sock
+openbuff jobs --serve-socket /path/to/private/openbuff.sock --cwd /path/to/project --json
+```
+
+Jobs access requires the host's `--workspace-jobs` opt-in. The host owns agent selection, execution, approvals, and trust; local mode/agent/approval overrides are refused on attachment. Reattachment uses the exact client chat ID shown in Workspace and its saved owner record; it does not substitute a new session when recovery is unavailable.
+
+## Headless use
+
+Run `openbuff run` from the intended project directory; it has no `--cwd` option.
+
+```sh
+openbuff run -p "Explain this package without changing files"
+printf '%s\n' 'Inspect the API' | openbuff run --json
+openbuff run --agent general-agent --timeout 120 -p "Inspect error handling"
+openbuff run --model openai/gpt-5.5 -p "Summarize the diff"
+openbuff run --continue -p "Now inspect the tests"
+```
+
+Headless continuation uses saved headless state, adds a new turn, and does not replay interrupted effects. Prefer `--continue -p "..."` to avoid confusing prompt text with an optional conversation ID.
+
+| Option | Meaning |
+| --- | --- |
+| `-p`, `--prompt` | Explicit prompt; omitted prompt or a lone `-` reads UTF-8 stdin. |
+| `--json` | NDJSON events on stdout; human diagnostics on stderr. |
+| `--agent` | Select a CLI agent ID. |
+| `--model` | Run-scoped configured primary for the root and descendants; configured failover still applies. |
+| `--timeout <seconds>` | Overall deadline. Omission adds no default deadline. |
+| `--output-schema <file>` | Require a bounded JSON Schema object result. |
+| `--require-gate` | Require fresh configured validation and independent Base2 review. |
+| `--approval-mode` | Select command approvals for the invocation. |
+| `--trust-project-agents` | Explicitly trust reviewed project configuration/extensions. |
+
+For structured output, save a schema such as `result-schema.json`:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "summary": { "type": "string" },
+    "files": { "type": "array", "items": { "type": "string" } }
+  },
+  "required": ["summary", "files"],
+  "additionalProperties": false
+}
+```
+
+```sh
+openbuff run --output-schema result-schema.json -p "Summarize the repository and list relevant files"
+```
+
+Without `--json`, schema mode prints the validated object. With `--json`, it emits events and a final validated result event. Unsupported schemas or unconfirmed results fail rather than being presented as valid JSON. Headless success exits 0; failure, timeout, or a missing required gate exits nonzero. Model completion alone is not task acceptance.
+
+## Custom agents, skills, and MCP
+
+`openbuff init` creates missing starter `knowledge.md` and `.agents/types/` files locally without a model request. The TUI `/init` follows a separate assistant-driven initialization flow. Existing files are retained.
+
+Project-local agent definitions take precedence over parent and home definitions when admitted. Markdown agents declare a name, description, tools, and instructions; TypeScript agents can also use generators. For example, save `.agents/package-summary.ts` after initialization:
+
+```ts
+import type { AgentDefinition } from './types/agent-definition'
+
+const agent: AgentDefinition = {
+  id: 'package-summary',
+  displayName: 'Package Summary',
+  toolNames: ['read_files', 'set_output'],
+  outputMode: 'structured_output',
+  handleSteps: function* () {
+    const read = yield {
+      toolName: 'read_files',
+      input: { paths: ['package.json'] },
+    }
+    yield {
+      toolName: 'set_output',
+      input: { packageRead: read.toolResult ?? [] },
+    }
+  },
+}
+export default agent
+```
+
+This example returns the actual read result, including a failure when the manifest is unavailable. Use `@package-summary` in normal chat once the project is trusted and the agent appears in the registry. The top-level interactive `--agent` has different loading semantics: it skips project-local overrides.
+
+A generator yields `{ toolName, input }`, `STEP`, or `STEP_ALL`; it does not use the old `{ tool, command }` shape. Tool permissions and spawn permissions remain declared explicitly.
+
+Skills are instructions, while MCP servers expose tools. Open `/extensions` (aliases `/skills`, `/mcp`) to manage them. Shell controls include:
+
+```sh
+openbuff ext list --json
+openbuff ext enable my-skill --skill
+openbuff ext grant my-server search
+```
+
+Project writes require trust; `--global` selects user settings. `openbuff ext probe my-server` starts the configured server, so use it only for a reviewed server. Adding an MCP server does not automatically grant every tool. Shell `openbuff mcp` instead serves Openbuff tools over stdio; its default surface is read-only, with mutations requiring explicit `--mutations`.
+
+See [agent definitions and tools](./agents-and-tools.md) for schemas, model-driven workflows, browser controls, and tool availability.
+
+## Command directory
+
+### Shell commands
+
+| Command | Purpose |
+| --- | --- |
+| `openbuff` | Interactive TUI. |
+| `openbuff init` | Local starter context and types. |
+| `openbuff provider` | Readiness, provider/account configuration, named routes. |
+| `openbuff run` | Headless model/agent work. |
+| `openbuff ext` | Skills and MCP settings. |
+| `openbuff serve` | ACP server over stdio or an explicitly selected socket. |
+| `openbuff jobs` | Read an opted-in host's authenticated worktree job snapshot. |
+| `openbuff service` | Approve, borrow, list, revoke, or stop named local services. |
+| `openbuff mcp` | Serve local tools through MCP. |
+| `openbuff review-runtime` | Run an explicit trusted check and emit its receipt. |
+| `openbuff replay` | Inspect recorded run evidence; does not rerun inference. |
+| `openbuff dash` | Local journal dashboard or static export. |
+
+Use `openbuff <command> --help` for exact flags. Wrapper-only `--check-update` / `--update` are distinct from the TUI's update view.
+
+### Slash commands
+
+| Area | Commands |
+| --- | --- |
+| Help and diagnostics | `/help`, `/info`, `/doctor` |
+| Providers | `/setup`, `/provider`, `/models`, `/connect` |
+| Navigation | `/workspace`, `/jobs`, `/extensions`, `/history`, `/prompts` |
+| Context and memory | `/context`, `/compact`, `/index`, `/usage`, `/memory` |
+| Modes and planning | `/mode:default`, `/mode:plan`, `/mode:execute_plan`, `/interview`, `/plans`, `/plan-use`, `/resume-plan`, `/update-plan`, `/plan-status`, `/plan-artifact`, `/plan-timeline`, `/lessons` |
+| Changes and review | `/diff`, `/changes`, `/review`, `/undo-turn`, `/restore`, `/bisect-turn` |
+| Local actions | `/permissions`, `/bash`, `/image`, `/init` |
+| Conversation and appearance | `/new`, `/undo`, `/redo`, `/theme:toggle`, `/attach`, `/detach`, `/exit` |
+| Agent shortcut | `/agent:general` inserts `@general-agent` into the composer. |
+| Feedback and updates | `/feedback`, `/update` |
+
+Enabled skills and detected project presets can add entries. `/help` and the palette show the active directory. A slash command does not imply a shell subcommand with the same name.
+
+## Troubleshooting
+
+| Symptom | Next step |
+| --- | --- |
+| No configured model | `/setup`, then inspect `/provider status` and the active mode/agent route. |
+| API-key variable missing | Export the exact `apiKeyEnv` name before launch; OAuth needs its own connection. |
+| Editing a config has no effect | Inspect effective sources; check explicit-file selection, ancestor overrides, mode/agent routes, and trust. |
+| Model appears in discovery but cannot be selected | Discovery cache and configured routing are separate; review model additions and route selection. |
+| A child completed but its task is partial | Inspect its final report, unresolved work, and receipts. Run completion does not prove coverage or acceptance. |
+| Expected index results are missing | Inspect `/index`, exclusions, freshness, and whether the host uses a custom filtered/virtual view. |
+| Plan terminal command is refused | Read the reported native-enforcement reason; file/search planning can remain available. |
+| An attached view is stale | Check its last-seen label and reconnect to the original owner; do not treat it as live or complete. |
+| A shortcut does something different | Check the focused panel's footer; menus and readers own keys before global chat actions. |
+| Binary/assets fail after a manual copy | Restore the matching binary and sibling assets or reinstall through the wrapper; see [development](./development.md#tree-sitter-release-assets). |
+
+For reproducible reports, include the version, OS/architecture, selected workflow, and redacted diagnostics. Do not include API keys, OAuth tokens, socket tokens, or private source without reviewing the capture.

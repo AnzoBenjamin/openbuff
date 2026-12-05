@@ -1,5 +1,7 @@
 # Openbuff Configuration
 
+English | [简体中文](configuration.zh-CN.md)
+
 Openbuff is local-first / BYOK: all model routing, provider credentials, and
 file-change hooks are declared in JSON config files. There is no hosted
 backend fallback — every request resolves to a provider you configure.
@@ -8,25 +10,43 @@ This document covers where config lives, how multiple config files combine,
 and how to wire up `fileChangeHooks` (the verification gate that runs after an
 agent edits files).
 
+For normal CLI workflows, start with the [English CLI guide](./cli-guide.md)
+or [简体中文使用指南](./cli-guide.zh-CN.md). Configuration files are parsed as
+strict JSON. Fences labeled `jsonc` below use comments or fragments for
+explanation; remove comments and trailing commas and assemble a complete JSON
+object before saving. Complete `json` examples can be copied directly after
+substituting your own routes and commands.
+
 ## Config file locations
 
-Openbuff loads provider config from the following sources, in order. Later
-sources override earlier ones (see [Merge semantics](#merge-semantics) for
-the exact rules):
+Openbuff uses the profile directory selected by `OPENBUFF_CONFIG_DIR`, or the
+platform default (`APPDATA/openbuff` on Windows, then
+`XDG_CONFIG_HOME/openbuff` when set, otherwise `~/.config/openbuff`). In the
+list below, `<configDir>` means that resolved profile directory.
 
-1. **`OPENBUFF_PROVIDER_CONFIG`** — explicit env var pointing at a single
-   config file. When set, Openbuff loads _only_ this path and its includes
-   and skips the global + ancestor search below.
-2. **`~/.config/openbuff/provider-config.json`** — user-global config.
-3. **`~/.config/openbuff/openbuff.json`** — user-global config (alternate
-   name).
-4. **`openbuff.json` in the current directory and each ancestor** up to (and
-   including) the user's home directory — project-local config. The ancestor
-   walk is bounded by `MAX_ANCESTOR_SCAN_DEPTH` (10) and never crosses above
-   `$HOME` unless `OPENBUFF_TRUST_ANCESTOR_CONFIG=1` is set.
+If **`OPENBUFF_PROVIDER_CONFIG`** is set, it selects one root file plus that
+file's includes and implicit fragments. Normal global and ancestor discovery
+is skipped. Relative selections resolve against the invocation/configuration
+working directory.
 
-> **Project trust.** Config from step 4 (and its `openbuff.d/` fragments) is
-> project scope. Until you trust the project it can only tighten policy:
+Otherwise, files load in this order. Later eligible declarations override
+earlier ones, subject to the trust/origin checks below:
+
+1. **`<configDir>/provider-config.json`** — user-global config.
+2. **`<configDir>/openbuff.json`** — user-global config (alternate name).
+3. **`openbuff.json` from the current directory upward through ancestors**.
+   The walk visits at most ten directories, stops on reaching the user's home
+   directory or filesystem root, and is unbounded by those home/depth limits
+   only when `OPENBUFF_TRUST_ANCESTOR_CONFIG=1`. It does not first require the
+   starting directory to be below home. Because the walk is upward, a later
+   eligible ancestor declaration can override a nearer project's value.
+
+A home-directory `~/openbuff.json` found during that walk has ancestor/project
+origin; it is not the same source as a file in the user-global profile.
+Inspect `/provider status` for effective values and source paths.
+
+> **Project trust.** Config from the current directory/ancestor walk (and its
+> `openbuff.d/` fragments) is project scope. Until you trust the project it can only tighten policy:
 > providers with `apiKeyEnv`, ChatGPT OAuth providers and redefinitions of
 > your own providers are ignored; `defaultModel`, `visionModel`, mode, agent,
 > failover and semantic-indexing routes are kept only when they resolve to a
@@ -41,8 +61,10 @@ the exact rules):
 > real path and a hash of its config files plus `.agents/mcp.json`; any change
 > to those files asks again. CI can set `OPENBUFF_TRUST_PROJECT_CONFIG=1`, and
 > SDK hosts pass `trustProjectConfig: true | false` to `run()` (omitted uses
-> the stored decision). Step 1 (`OPENBUFF_PROVIDER_CONFIG`) and the user
-> config dir are never gated.
+> the stored decision). Explicit root selection and user-global files have
+> their own trusted origins; included routing or credential declarations
+> outside authorized origins still face separate checks. Project trust does
+> not grant ancestor-config trust.
 
 > **Credentials:** Config can contain env variable names, not key values.
 > `openbuff provider account ... --key-stdin` stores a key in the local user
@@ -80,40 +102,47 @@ openbuff.d.example/
 
 ## What goes in a config
 
-```jsonc
+```json
 {
-  // Providers you have keys for.
   "providers": {
     "openai": {
       "type": "openai-compatible",
       "baseURL": "https://api.openai.com/v1",
       "apiKeyEnv": "OPENAI_API_KEY",
-      "models": ["gpt-5.5", "gpt-5.4-mini"],
-    },
+      "models": ["gpt-5.5", "gpt-5.4-mini"]
+    }
   },
-
-  // Routing — openbuff.json / routes.json is the single source of truth.
   "defaultModel": "openai/gpt-5.5",
-  "modes": { "default": "openai/gpt-5.5", "plan": "openai/gpt-5.5" },
-  "agents": { "thinker": "openai/gpt-5.5", "code-reviewer": "openai/gpt-5.5" },
-
-  // Verification gate — commands run after an agent edits files.
+  "modes": {
+    "default": "openai/gpt-5.5",
+    "plan": "openai/gpt-5.5",
+    "executePlan": "openai/gpt-5.5"
+  },
+  "agents": {
+    "thinker": "openai/gpt-5.5",
+    "code-reviewer": "openai/gpt-5.5"
+  },
   "fileChangeHooks": [
     {
       "name": "typecheck-sdk",
       "command": "cd sdk && bun run typecheck",
       "filePattern": "sdk/src/**/*.ts",
-      "timeoutSeconds": 240,
-    },
-  ],
+      "timeoutSeconds": 240
+    }
+  ]
 }
 ```
+
+Substitute models available to your account and commands that exist in your
+project. Setting `defaultModel` does not remove existing mode/agent overrides.
 
 ### Model routing resolution
 
 For each agent step, Openbuff resolves the model in this priority order:
 
-1. `modes[mode]` for the built-in root agents (`base`, `base2` in default mode; `base-plan`, `base2-plan` in plan mode).
+1. `modes[mode]` for the built-in root agents: `default` (`base`, `base2`),
+   `plan` (`base-plan`, `base2-plan`), and `executePlan`
+   (`base-execute-plan`, `base2-execute-plan`).
 2. `agents[agentId]` for subagents and non-mode agents.
 3. `defaultModel` for anything not matched above.
 4. An explicit `model` passed by the caller (last resort).
@@ -669,7 +698,7 @@ The other reductions retain their code defaults:
   prompt sections are replaced by `read_files` pointers to
   `agents/guides/*.md`.
 - **`progressiveToolDisclosure`** is an SDK/agent option on `createBase2`, not
-  a JSON config key. It defaults to `true`: Base2 starts with its core tool
+  a JSON config key. It defaults to `true`: base2 starts with its core tool
   surface. `tool_search` lists the purpose and aliases of matching tools without
   their schemas. An exact, unique name or alias (such as `run tests`) stages
   the matching tier for the next model step and reports `autoLoaded`, saving a
@@ -735,11 +764,14 @@ optional env or createBase2 caps remain available.
 
 ## Merge semantics
 
-When multiple config sources are loaded (global → ancestor → project, or
-parent → fragment), Openbuff merges them with **override wins** semantics.
+Configuration discovery loads user-global files before the current-directory
+and upward ancestor walk. Within an include tree, fragments load before the
+declaring parent. Later eligible declarations use **override wins** semantics;
+this is not a global → ancestor → nearest-project ordering.
 Most fields use shallow-record merge (`{ ...base, ...override }`): the
 override entry replaces the base entry for the same key. Providers, routes,
-modes, agents, and reasoning efforts all follow this rule.
+modes, agents, and reasoning efforts all follow this rule. A same-ID provider
+is replaced as a whole, rather than deep-merging its fields.
 The `execution` block replaces the earlier block as a whole; omitting it
 inherits the earlier declaration, including its declaring file.
 

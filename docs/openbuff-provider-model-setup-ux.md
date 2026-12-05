@@ -1,5 +1,7 @@
 # Openbuff Provider & Model Setup UX Proposal
 
+English | [简体中文](openbuff-provider-model-setup-ux.zh-CN.md)
+
 > **Quick verdict:** Yes, this is a viable and high-impact improvement. The biggest win is not "arrow keys instead of typing numbers" — it is making routing visible, editable in one place, and offering recommended presets that auto-configure everything after connecting a provider.
 
 ## Scope: Openbuff / BYOK only

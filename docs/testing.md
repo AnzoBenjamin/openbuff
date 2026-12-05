@@ -1,5 +1,7 @@
 # Testing
 
+English | [简体中文](testing.zh-CN.md)
+
 - Prefer dependency injection over module mocking; define contracts in `common/src/types/contracts/`.
 - Use `spyOn()` only for globals / legacy seams.
 - Avoid `mock.module()` for functions; use `@codebuff/common/testing/mock-modules.ts` helpers for constants only.

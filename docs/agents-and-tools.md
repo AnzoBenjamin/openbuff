@@ -1,5 +1,7 @@
 # Agents and Tools in Openbuff
 
+English | [简体中文](agents-and-tools.zh-CN.md)
+
 Openbuff operates as an orchestrator of specialized, local-first agents. Instead of running model orchestration on a hosted backend, all agent loops, prompt generation, tool calls, and model routing are processed locally on your machine via the `agent-runtime` and `sdk` packages, utilizing your Bring Your Own Key (BYOK) providers.
 
 ## Agents

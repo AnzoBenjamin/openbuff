@@ -1,5 +1,7 @@
 # Memory V1 Removal Readiness Plan
 
+English | [简体中文](memory-v1-removal-readiness.zh-CN.md)
+
 ## Non-claims and current status
 
 This is the canonical readiness plan for a later Memory V1 removal decision. It is not removal approval.
