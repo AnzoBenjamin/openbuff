@@ -941,7 +941,9 @@ describe('editor / repair-editor / test-writer cohesion', () => {
       'You cannot observe results from parallel agents unless the prompt explicitly includes those completed results',
     )
     expect(reviewer.spawnableAgents).toEqual([])
-    expect(reviewer.toolNames).toEqual(['read_files', 'code_search', 'set_output'])
+    expect(reviewer.toolNames).toEqual([
+      'read_files', 'code_search', 'get_change_review_bundle', 'set_output',
+    ])
   })
 
   test('createSpecialist agents never spawn editor/repair-editor/test-writer children', () => {

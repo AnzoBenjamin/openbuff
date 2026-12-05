@@ -65,7 +65,9 @@ describe('code-reviewer prompt isolation', () => {
     const reviewer = createReviewer('anthropic/claude-opus-4.7')
 
     expect(reviewer.inheritParentSystemPrompt).toBe(false)
-    expect(reviewer.toolNames).toEqual(['read_files', 'code_search', 'set_output'])
+    expect(reviewer.toolNames).toEqual([
+      'read_files', 'code_search', 'get_change_review_bundle', 'set_output',
+    ])
     expect(reviewer.spawnableAgents).toEqual([])
     expect(reviewer.handleSteps).toBeUndefined()
   })
