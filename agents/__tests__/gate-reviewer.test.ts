@@ -17,6 +17,7 @@ import {
   detectReviewerCrash,
   diagnoseReviewerVerdictRejection,
   getReviewerFinalizationVerdict,
+  getSpecialistSourceVerdict,
   getSecurityReviewerFinalizationVerdict,
   isLightweightReceiptEligible,
   isParentOwnedOrOutOfScopeRequirement,
@@ -32,6 +33,33 @@ import {
   specialistFindingPaths,
   waveKey,
 } from '../base2/gate-reviewer'
+
+test('a clean verdict with a source finding cannot attest or finalize', () => {
+  const fingerprint = `v3:${'a'.repeat(64)}`
+  const receipt = { schemaVersion: 1, verdict: 'LOOKS_GOOD', snapshotFingerprint: fingerprint,
+    reviewedFiles: ['src/math.ts'], findings: ['Incorrect rounding for positive fractions.'] }
+  expect(collectReviewerAttestationIssues(receipt, fingerprint, ['src/math.ts'])).toEqual([
+    'BLOCKING: reviewer labeled a receipt LOOKS_GOOD while reporting actionable findings',
+  ])
+  expect(getReviewerFinalizationVerdict(receipt)).toBe('')
+  expect(getSpecialistSourceVerdict(receipt)).toBe('')
+})
+
+test('assigned source criteria need separate evidence on the matching receipt', () => {
+  const fingerprint = `v3:${'b'.repeat(64)}`
+  const first = { requirementId: 'R1', requirement: 'Keep behavior', status: 'satisfied', evidence: ['src/a.ts:1'] }
+  const receipt = { schemaVersion: 1, verdict: 'LOOKS_GOOD', snapshotFingerprint: fingerprint,
+    reviewedFiles: ['src/a.ts'], findings: [], dimensions: Object.fromEntries(
+      ['correctness', 'security', 'tests', 'apiCompatibility', 'performance'].map(dimension => [dimension, 'pass']),
+    ), requirementCoverage: [first] }
+  const options = { requireFullEvidence: true, requiredCriteria: [
+    { id: 'R1', requirement: first.requirement }, { id: 'R2', requirement: 'Retain the public name' },
+  ] }
+  const issues = () => collectReviewerAttestationIssues(receipt, fingerprint, ['src/a.ts'], [], options)
+  expect(issues()).toContain('BLOCKING: reviewer must assess assigned requirement R2 exactly once using its original text')
+  receipt.requirementCoverage.push({ ...first, requirementId: 'R2', requirement: 'Retain the public name' })
+  expect(issues()).toEqual([])
+})
 
 test('a structured clean verdict ignores historical blocker text in satisfied evidence', () => {
   const value = {

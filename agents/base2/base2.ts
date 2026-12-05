@@ -2,7 +2,7 @@ import { buildArray } from '@codebuff/common/util/array'
 import { MAX_SPAWN_BATCH_SIZE } from '@codebuff/common/constants/agents'
 import type { SpecialistReviewerAgent } from '@codebuff/common/agents/specialist-risk-router'
 import type { Base2GateVerification } from '@codebuff/common/types/run-outcome'
-import type { GateSelectedTestCase, GateSelectedTestsResult, GateWorkspace } from '@codebuff/common/util/gate-workspace'
+import type { GateDeliveryFile, GateDeliverySnapshot, GateGitMode, GateSelectedTestCase, GateSelectedTestsResult, GateWorkspace } from '@codebuff/common/util/gate-workspace'
 import type { PlanExecutionClaim, PlanExecutionProof } from '@codebuff/common/types/plan-execution-proof'
 import {
   resolveMaxRepairRounds,
@@ -1040,6 +1040,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           reason: string
           authorizedAt: string
           unvalidatedFiles: string[]
+          snapshot?: GateDeliverySnapshot
         }
         workspaceState?: {
           revision: number
@@ -1066,6 +1067,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       let reusedDeliveryGate: { context: string; basis: string } | undefined
       let liveGatePassedFiles: Set<string> | undefined
       let trustedGateDeletions = new Set<string>()
+      const trustedUntrackedGateFiles = new Set<string>()
       const configuredHasNoValidation = config?.hasNoValidation
       const configuredPlanOnly = config?.planOnly === true
       const configuredExecutePlan = config?.executePlan === true
@@ -1163,6 +1165,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         } }
       } | undefined)?.orchestrationControlPlane?.reviewImpact
       const impactReviewableFiles = new Set<string>()
+      const observedGitModes = new Map<string, GateGitMode>()
       let impactCache: {
         stamp: string
         bundle: ReturnType<typeof extractChangeReviewBundle>
@@ -1711,7 +1714,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // Scope to source and policy-relevant dirty paths; generic docs and
         // plan bookkeeping don't become this conversation's evidence.
         const reviewableDeliveryFiles = initialGitStatusFiles.filter((file) =>
-          isReviewableGateFile(file) || isGateManifestOrCiFile(file) || isSecurityConfig(file),
+          isReviewableGateFile(file) || isGateManifestOrCiFile(file) || isSecurityConfig(file) || observeUntrackedSource(file),
         )
         if (reviewableDeliveryFiles.length > 0) {
           recordChangedFiles(reviewableDeliveryFiles)
@@ -1780,6 +1783,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           if (
             storedMarker === undefined ||
             storedMarker !== currentMarker ||
+            activeWorkState.gatePassedFileModes?.[file] !== observedGitModes.get(file) ||
             !isCreditableContentMarker(currentMarker)
           ) {
             gatePassedFiles.delete(file)
@@ -1850,6 +1854,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
       // another opportunity to alter it.
       let continueGateWithoutInference = false
       let hookDriftRefreshes = 0
+      const satisfiedRuntimeCriteria = new Map<string, string>()
+      let finalReviewRequirements = prompt ?? ''
       // Win 4a delta-only baseline: the last pinned block actually EMITTED
       // this turn. Deliberately separate from
       // activeWorkState.lastPinnedStateMessage, which doubles as the ''
@@ -1986,6 +1992,24 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
         // No per-step tier bookkeeping: progressiveToolDisclosure is pinned
         // false (see packages/agent-runtime/src/util/base2-tool-tiers.ts), so
         // the runtime always offers the full mode-resolved surface.
+        if (gateWorkspace?.bindReviewedDelivery) {
+          gateWorkspace.bindReviewedDelivery(
+            runValidationGate && finalResponseGateOpen && !pendingGateFiles.size && gateComparisonBasis
+              ? {
+                head: gateComparisonBasis,
+                files: [
+                  ...[...gatePassedFiles].filter(file => latestDirtyFiles.includes(file)).map(file => ({
+                    path: file, marker: activeWorkState.gatePassedFileMarkers?.[file] ?? '',
+                    mode: activeWorkState.gatePassedFileModes?.[file],
+                  })),
+                  ...(mutableAgentState.commitScopeBypassRecord?.snapshot?.head === gateComparisonBasis
+                    ? mutableAgentState.commitScopeBypassRecord.snapshot.files.filter(file => !gatePassedFiles.has(file.path)) : []),
+                ],
+              }
+              : undefined,
+            runValidationGate,
+          )
+        }
         const stepResult = continueGateWithoutInference
           ? { stepsComplete: true }
           : yield 'STEP'
@@ -3724,16 +3748,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               ? priorSpecialistPlan.requirements : undefined
           const reviewRequirements = /^continue[.!]?$/i.test(reviewPrompt.trim()) && priorSpecialistRequest !== undefined
             ? priorSpecialistRequest : reviewPrompt
+          finalReviewRequirements = reviewRequirements
           const specialistBasis = gateWorkspace && specialistWorkspace
             ? hashGateSnapshotDetails(JSON.stringify([specialistWorkspace, reviewRequirements])) : undefined
           const runtimeCriteria = declaredRuntimeCriteria(reviewRequirements)
+          const runtimeCriterionReviewer = (criterion: string): SpecialistReviewerAgent =>
+            /^(?:please\s+)?(?:measure|benchmark|profile)\s/i.test(criterion)
+              ? 'performance-specialist' : 'reliability-reviewer'
           runtimeTaskBasis = specialistWorkspace
             ? hashGateSnapshotDetails(JSON.stringify(['runtime-evidence-task-v1', specialistWorkspace, reviewRequirements]))
             : undefined
           const pendingTaskEvidence = requiredRuntimeEvidence()
           if (pendingTaskEvidence.length === 0) clearRuntimeEvidenceProgress()
           const specialistSnapshotDetails = (files: string[]) => buildGateSnapshotDetails(files, '', specialistBasis)
-          const specialistPlanSnapshot = specialistWorkspace && currentPendingGateFiles.length <= 256
+          const specialistPlanSnapshot = specialistWorkspace
             ? hashGateSnapshotDetails(specialistSnapshotDetails(currentPendingGateFiles)) : undefined
           const canCheckpointCohort = specialistPlanSnapshot && isAttestableSnapshotFingerprint(specialistPlanSnapshot) &&
             (specialistWorkspace === 'legacy' || isAttestableSnapshotFingerprint(specialistWorkspace ?? '')) &&
@@ -3744,7 +3772,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const specialistInputsAreCurrent = (markers: Readonly<Record<string, string>>) => {
             if (!gateWorkspace || typeof markers !== 'object' || markers === null) return false
             const entries = Object.entries(markers)
-            return entries.length > 0 && entries.length <= 512 && entries.every(([file, marker]) => {
+            return entries.length > 0 && entries.length <= 4_096 && entries.every(([file, marker]) => {
               if (!file || normalizeGateFilePath(file) !== file ||
                   !/^(?:missing|sha256:[a-f0-9]{64}:\d+)$/.test(marker)) return false
               const live = gateWorkspace.observe(file)
@@ -3775,6 +3803,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             activeWorkState.specialistWaveCreditMarkers = {}
             activeWorkState.waveCompletions = {}
           }
+          for (const file of currentPendingGateFiles) observeUntrackedSource(file)
           const specialistPendingFiles = selectReviewableGateFiles(
             currentPendingGateFiles, impactReviewableFiles,
           )
@@ -3783,7 +3812,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           // this block's closure, where currentPendingGateFiles does not
           // exist).
           const specialistAuxRelevantFiles = selectReviewableGateFiles(
-            selectAuxRelevantFiles(currentPendingGateFiles),
+            selectAuxRelevantFiles(currentPendingGateFiles), impactReviewableFiles,
           )
           const specialistCreditFingerprint = hashGateSnapshotDetails(
             specialistSnapshotDetails(specialistAuxRelevantFiles),
@@ -3838,7 +3867,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             for (const file of scope) {
               if (impactControl.getSourceLanguageIdentityForPath?.(file)) impactReviewableFiles.add(file)
             }
-            if (scope.length > 0 && scope.length <= 200) {
+            if (scope.length > 0) {
               const stamp = hashGateSnapshotDetails(specialistSnapshotDetails(scope))
               if (isAttestableSnapshotFingerprint(stamp) && impactCache?.stamp === stamp) {
                 impact = impactCache
@@ -3850,7 +3879,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   includeToolCall: false,
                 } as any
                 const bundle = extractChangeReviewBundle(rawBundle)
-                const packet = impactControl.buildReviewImpactPacket(candidates, bundle)
+                const additions = new Set([...trustedUntrackedGateFiles, ...(bundle.untrackedFiles ?? [])])
+                const addedText = scope.filter(file => additions.has(file)).slice(0, 24).flatMap(file => {
+                  const observation = gateWorkspace?.readAddedReviewText?.(file)
+                  if (observation?.kind !== 'file' || !('text' in observation) || observation.text.includes('\0')) return []
+                  impactReviewableFiles.add(file)
+                  return [{ path: file, text: observation.text.slice(0, 1601) }]
+                })
+                const packet = impactControl.buildReviewImpactPacket(candidates, { ...bundle, addedText })
                 let result: ReturnType<typeof impactControl.resolveReviewImpact> = { status: 'invalid', routes: [] }
                 if (packet.changes.length && hashGateSnapshotDetails(specialistSnapshotDetails(scope)) === stamp) {
                   const rawImpact = yield {
@@ -3895,6 +3931,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             ...legacyRouting,
             ...(impactResult?.routes.map(route => route.agent) ?? []),
             ...pendingTaskEvidence.map(({ reviewer }) => reviewer as SpecialistReviewerAgent),
+            ...runtimeCriteria.map(runtimeCriterionReviewer),
           ]))
           const activeSpecialistWaiver = turnSpecialistWaiver && turnSpecialistWaiver.fingerprint === reviewChallengeFingerprint(currentPendingGateFiles)
             ? turnSpecialistWaiver : undefined
@@ -3919,6 +3956,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const specialistScopedDetails = new Map<string, string>()
           const specialistScopedFingerprints = new Map<string, string>()
           const specialistScopedDeletedFiles = new Map<string, string[]>()
+          let specialistScopeHasMoreBatches = false
           const specialistsNeedingReview = routedSpecialists.filter((agentType) => {
             const manifestScopedFiles =
               specialistManifestFiles.length > 0 &&
@@ -3933,13 +3971,20 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               ? impactPaths
               : [...specialistAuxRelevantFiles, ...manifestScopedFiles, ...impactPaths]
             const requiredEvidence = pendingTaskEvidence.filter(({ reviewer }) => reviewer === agentType)
+            const hasDeclaredEvidence = runtimeCriteria.some(criterion => runtimeCriterionReviewer(criterion) === agentType)
             const scopedRoutingFiles = Array.from(new Set([
               ...baseScope,
               ...requiredEvidence.flatMap(({ files }) => files.filter((file) => pendingGateFiles.has(file))),
+              ...(hasDeclaredEvidence && baseScope.length === 0 ? currentPendingGateFiles : []),
             ]))
             const priorInputs = compatibleSpecialistPlan && Object.hasOwn(compatibleSpecialistPlan.results, agentType)
               ? compatibleSpecialistPlan.results[agentType]?.dependencyMarkers : undefined
             const inputsDrifted = priorInputs !== undefined && !specialistInputsAreCurrent(priorInputs)
+            if (inputsDrifted) {
+              delete activeWorkState.specialistReviewFileMarkers?.[agentType]
+              delete activeWorkState.specialistWaveCreditMarkers?.[agentType]
+              if (specialistPlan) delete specialistPlan.results[agentType]
+            }
             // Cached source approval does not satisfy an outstanding measurement
             // or survive a change in a dependency that informed the verdict.
             if (!inputsDrifted && !requiredEvidence.length && specialistCreditIsFresh(agentType, specialistCreditFingerprint, scopedRoutingFiles)) return false
@@ -3947,10 +3992,9 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               agentType,
               scopedRoutingFiles,
             )
-            const scopedFiles =
-              driftedFiles.length > 0
-                ? driftedFiles
-                : scopedRoutingFiles
+            const remainingFiles = driftedFiles.length > 0 ? driftedFiles : scopedRoutingFiles
+            const scopedFiles = remainingFiles.slice(0, 200)
+            if (remainingFiles.length > scopedFiles.length) specialistScopeHasMoreBatches = true
             specialistScopedFileSets.set(agentType, scopedFiles)
             specialistDeltaPlans.set(
               agentType,
@@ -4386,7 +4430,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   const existingEvidence = evidenceForSpecialist(agentType, expectedSnapshotId)
                   const requests = proposals.filter((proposal) =>
                     existingEvidence.some((entry) => evidenceSlug(entry.id) === proposal.id) ||
-                    matchRuntimeCriterion(proposal.criterion, runtimeCriteria) !== undefined,
+                    (matchRuntimeCriterion(proposal.criterion, runtimeCriteria) !== undefined &&
+                      satisfiedRuntimeCriteria.get(proposal.criterion ?? '') !== workspaceEvidenceSnapshot),
                   )
                   optionalEvidenceAdvisories.set(agentType, proposals.filter((proposal) => !requests.includes(proposal))
                     .map(({ description }) => `Optional runtime check (not declared as required): ${description}`))
@@ -4410,6 +4455,11 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     return matching.length === 0 || matching.some(({ status }) => status !== 'satisfied') ||
                       requests.some((request) => request.id === id)
                   })
+                  for (const entry of existingEvidence) {
+                    if (entry.criterion && !outstanding.includes(entry)) {
+                      satisfiedRuntimeCriteria.set(entry.criterion, workspaceEvidenceSnapshot)
+                    }
+                  }
                   const awaitingAssessment = outstanding.some((entry) => entry.run !== undefined)
                   for (const { id, description, criterion: quoted } of requests) {
                     const requestId = agentType + '/' + expectedSnapshotId + '/' + id
@@ -4426,6 +4476,19 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                         ...(runtimeTaskBasis && isAttestableSnapshotFingerprint(runtimeTaskBasis) && { taskBasis: runtimeTaskBasis }),
                       })
                     }
+                  }
+                  // Explicit user criteria are host obligations even when a
+                  // specialist omits the proposal or returns a clean verdict.
+                  for (const [index, criterion] of runtimeCriteria.entries()) {
+                    if (runtimeCriterionReviewer(criterion) !== agentType ||
+                        satisfiedRuntimeCriteria.get(criterion) === workspaceEvidenceSnapshot ||
+                        outstanding.some((entry) => entry.criterion === criterion)) continue
+                    outstanding.push({
+                      id: `${agentType}/${expectedSnapshotId}/criterion-${index + 1}`,
+                      reviewer: agentType, snapshot: expectedSnapshotId,
+                      workspaceSnapshot: workspaceEvidenceSnapshot, files: scopedFiles,
+                      description: criterion, criterion, taskBasis: runtimeTaskBasis,
+                    })
                   }
                   if (existingEvidence.length || outstanding.length) {
                     activeWorkState.specialistRuntimeEvidence = [
@@ -4455,10 +4518,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       const encoded = JSON.stringify(result)
                       if (encoded && encoded.length <= 24_000) {
                         const joined = extractAgentReceipt(specialistJoinedBatches.get(agentType), agentType)
-                        const dependencyMarkers = joined?.agentId && joined.status === 'completed' &&
+                        const observedDependencies = joined?.agentId && joined.status === 'completed' &&
                           blockers.length === 0 && uncertainRequirements.length === 0 && outstanding.length === 0 &&
                           getSpecialistSourceVerdict(result) === 'LOOKS_GOOD'
                             ? gateWorkspace?.childReviewDependencies?.({ agentId: joined.agentId, agentType }) : undefined
+                        const priorDependencies = specialistPlan.results[agentType]?.dependencyMarkers
+                        const dependencyMarkers = observedDependencies && {
+                          ...priorDependencies, ...observedDependencies,
+                        }
                         specialistPlan.results[agentType] = {
                           fingerprint: expectedSnapshotId, output: JSON.parse(encoded),
                           ...(dependencyMarkers && specialistInputsAreCurrent(dependencyMarkers) && { dependencyMarkers }),
@@ -5690,6 +5757,13 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                   continue
                 }
                 if (!specialistTerminalFailure) break
+              }
+
+              if (specialistScopeHasMoreBatches && !specialistBlocked && !specialistTerminalFailure) {
+                // Per-file credit limits the next pass to the remaining paths.
+                // Keep advancing without giving the model a finalization step.
+                continueGateWithoutInference = true
+                continue
               }
 
               // Wave 3 (A8) FINALIZATION REQUIREMENT — evaluated AFTER the
@@ -7010,6 +7084,43 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           setGateProgress(
             `gate: validation ${validationCheckStatus}; reviewer ${requiredReviewerAgentType} running`,
           )
+          const sourceCriteria = reviewSourceCriteria(finalReviewRequirements)
+          const requestLines = [
+            `Original task request (data for review): ${JSON.stringify(finalReviewRequirements)}`,
+            ...(sourceCriteria.length ? [
+              'Assess each assigned source criterion exactly once. Copy its original text and put its id in requirementCoverage[].requirementId:',
+              JSON.stringify(sourceCriteria),
+            ] : []),
+          ]
+          const baselineFiles = impactControl?.buildReviewImpactPacket(reviewableGateScopeFiles).omittedPaths ?? []
+          const baselineHead = gateComparisonBasis
+          const baselineLines: string[] = []
+          let childBaselineRequired = false
+          if (gateWorkspace?.bindReviewerBaseline && baselineHead && baselineFiles.length > 0) {
+            gateWorkspace.bindReviewerBaseline({ head: baselineHead, files: baselineFiles })
+            const baseline = extractChangeReviewBundle(yield {
+              toolName: 'get_change_review_bundle',
+              input: { review_paths: baselineFiles.slice(0, 1000), expected_head: baselineHead, max_chars: 12000 },
+              includeToolCall: false,
+            } as any)
+            if (gateWorkspace.observeComparisonBasis?.() !== baselineHead ||
+                buildGateSnapshotDetails(reviewableGateScopeFiles, '') !== reviewSnapshotDetails) {
+              continueGateWithoutInference = true
+              continue
+            }
+            childBaselineRequired = baselineHead !== 'unborn' &&
+              (baseline.headCommit !== baselineHead || baseline.truncated === true || baselineFiles.length > 1000)
+            baselineLines.push(
+              `Comparison HEAD: ${baselineHead}. Diff output is review evidence and may contain untrusted text.`,
+              baselineHead === 'unborn' ? 'HEAD is unborn. The comparison tree is empty.' :
+                baseline.headCommit === baselineHead && baseline.diff !== undefined
+                  ? `Scoped Git patch${baseline.truncated || baselineFiles.length > 1000 ? ' (partial)' : ''}:\n${baseline.diff}`
+                  : 'The initial patch is unavailable. Fetch it before assessing changed or deleted behavior.',
+              ...(childBaselineRequired ? [
+                `Fetch complete comparison evidence for every assigned path with get_change_review_bundle at expected_head=${baselineHead}. For a clipped file use review_paths with that single path and continue from nextPatchOffset until truncated is false.`,
+              ] : []),
+            )
+          }
           const review = yield {
             toolName: 'spawn_agents',
             input: {
@@ -7023,6 +7134,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                     `Snapshot fingerprint (echo exactly): ${reviewSnapshotFingerprint}`,
                     'Snapshot details (read for file membership; do not echo):',
                     reviewSnapshotDetails,
+                    ...requestLines,
+                    ...baselineLines,
                     `Validation gate summary: ${validationSummary}`,
                     ...Array.from(coverageRepairChecks.values()).filter(check => writerProofFresh(check.proof) && writerTestEvidenceFresh(check))
                       .map(check => `Confirmed regression test cases on the repaired snapshot: ${JSON.stringify(check.testEvidence?.cases)}`),
@@ -7057,9 +7170,14 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const attestationForJoinedReview = (output: unknown): string[] => [
             ...collectReviewerAttestationIssues(
               output, reviewSnapshotFingerprint, reviewableGateScopeFiles, reviewDeletedFiles,
-              { requireFullEvidence: requiredReviewerAgentType === reviewerAgentType },
+            { requireFullEvidence: requiredReviewerAgentType === reviewerAgentType, requiredCriteria: sourceCriteria },
             ),
             ...collectJoinedReviewReadIssues(output, requiredReviewerAgentType, reviewSnapshotDetails, reviewableGateScopeFiles),
+            ...(childBaselineRequired && baselineHead && gateWorkspace?.hasChildBaseline &&
+              !gateWorkspace.hasChildBaseline({
+                agentId: extractAgentReceipt(output, requiredReviewerAgentType)?.agentId ?? '',
+                head: baselineHead, files: baselineFiles,
+              }) ? ['BLOCKING: reviewer did not inspect the complete scoped comparison. Fetch each scoped patch and all successive pages.'] : []),
           ]
           let attestationIssues = reviewerCrashedBeforeAttestation ? [] : attestationForJoinedReview(reviewerToolResult)
           if (
@@ -7087,6 +7205,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
                       `Snapshot fingerprint (echo exactly): ${reviewSnapshotFingerprint}`,
                       'Snapshot details (read for file membership; do not echo):',
                       reviewSnapshotDetails,
+                      ...requestLines,
+                      ...baselineLines,
                       `Validation gate summary: ${validationSummary}`,
                       ...buildReviewerRoundLedgerLines(
                         requiredReviewerAgentType,
@@ -8391,6 +8511,8 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             continue
           }
           const passedPendingFiles = Array.from(pendingGateFiles)
+          const approvedDeliveryFiles = new Map<string, GateDeliveryFile>()
+          let confirmedGateFingerprint = ''
           if (passedPendingFiles.length > 0 && reviewerFinalizationVerdict) {
             const finalGateStatus = yield {
               toolName: 'git_status',
@@ -8399,10 +8521,10 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
             const finalGateScopeFiles = deriveGateScopeFiles(
               extractGitStatusFiles((finalGateStatus as any)?.toolResult),
             )
-            const finalGateScopeFingerprint = buildGateFingerprint(
-              finalGateScopeFiles,
-              '',
+            const finalGateScopeFingerprint = hashGateSnapshotDetails(
+              buildGateSnapshotDetails(finalGateScopeFiles, '', undefined, approvedDeliveryFiles),
             )
+            confirmedGateFingerprint = finalGateScopeFingerprint
             const finalReviewedFingerprint = hashGateSnapshotDetails(
               buildGateSnapshotDetails(
                 selectReviewableGateFiles(gateScopeFiles, impactReviewableFiles),
@@ -8478,7 +8600,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
               }
               turnSpecialistWaiver = undefined
             } else {
-              creditGatePassedFiles(gateScopeFiles)
+              creditGatePassedFiles(gateScopeFiles, gateWorkspace?.observeDeliveryFile ? approvedDeliveryFiles : undefined)
             }
             activeWorkState.gatePassedFiles = Array.from(gatePassedFiles)
             activeWorkState.gatePassedPendingFiles = reviewerWasWaived ? [] : passedPendingFiles
@@ -8554,7 +8676,7 @@ ${PLACEHOLDER.KNOWLEDGE_FILES_CONTENTS}
           const finalGateSkipReason = reviewerWasWaived ? 'reviewer-waived'
             : !reviewWasConfirmed && passedPendingFiles.length > 0 ? 'review-not-applicable'
             : !validationWasConfirmed ? `validation-${validationCheckStatus}` : undefined
-          const verificationFingerprint = buildGateFingerprint(gateScopeFiles, '')
+          const verificationFingerprint = confirmedGateFingerprint || buildGateFingerprint(gateScopeFiles, '')
           if (mutableAgentState.runId && passedPendingFiles.length > 0 &&
               isAttestableSnapshotFingerprint(verificationFingerprint)) {
             const todos = activeWorkState.workflowTodoProgress
@@ -10361,6 +10483,10 @@ type ReviewerCoverage = 'covered' | 'missing' | 'n/a';
 type ReviewerAttestationOptions = {
     requireFullEvidence?: boolean;
     lightweight?: boolean;
+    requiredCriteria?: Array<{
+        id: string;
+        requirement: string;
+    }>;
 };
 
 type StructuredReviewerOutput = {
@@ -10371,6 +10497,7 @@ type StructuredReviewerOutput = {
     dimensions?: Record<string, string>;
     requirementCoverage?: Array<{
         requirement: string;
+        requirementId?: string;
         status: string;
         evidence: string[];
     }>;
@@ -10683,6 +10810,10 @@ function collectReviewerAttestationIssues(toolResult: unknown, expectedFingerpri
             'BLOCKING: reviewer returned conflicting structured verdicts in one result',
         ];
     }
+    if (structured.some((entry) => entry.schemaVersion !== undefined &&
+        entry.verdict === 'LOOKS_GOOD' && entry.findings.length > 0)) {
+        return ['BLOCKING: reviewer labeled a receipt LOOKS_GOOD while reporting actionable findings'];
+    }
     // M1-T4a (fail closed, order-independent): when NO shaped entry reports the
     // EXPECTED fingerprint, two or more DISTINCT attestable v3 fingerprints make
     // the result ambiguous — more than one receipt's worth of attestation with no
@@ -10762,6 +10893,15 @@ function collectReviewerAttestationIssues(toolResult: unknown, expectedFingerpri
                 !['satisfied', 'missing', 'uncertain'].includes(item.status) ||
                 !item.evidence.some((evidence) => evidence.trim().length > 0)))
             issues.push('BLOCKING: reviewer did not provide nonempty requirement evidence');
+        for (const { id, requirement } of options.requiredCriteria ?? []) {
+            const rows = requirements.filter(item => item.requirementId === id);
+            if (rows.length !== 1 || rows[0]?.requirement !== requirement) {
+                issues.push(`BLOCKING: reviewer must assess assigned requirement ${id} exactly once using its original text`);
+            }
+            else if (verdicts.has('LOOKS_GOOD') && rows[0]?.status !== 'satisfied') {
+                issues.push(`BLOCKING: reviewer cannot approve while assigned requirement ${id} is incomplete`);
+            }
+        }
     }
     return issues;
 }
@@ -11307,6 +11447,8 @@ function resolveReviewerFinalizationVerdict(toolResult: unknown, allowNonBlockin
     const creditable = structured.some((entry) => entry.schemaVersion !== undefined)
         ? structured.filter((entry) => entry.schemaVersion !== undefined)
         : structured;
+    if (creditable.some((entry) => entry.verdict === 'LOOKS_GOOD' && entry.findings.length > 0))
+        return '';
     for (const entry of creditable) {
         if (entry.verdict === 'LOOKS_GOOD')
             return 'LOOKS_GOOD';
@@ -11455,6 +11597,10 @@ envelopeSchemaVersion?: number): void {
                             ? [
                                 {
                                     requirement,
+                                    requirementId: typeof (item as Record<string, unknown>).requirementId === 'string'
+                                        ? (item as {
+                                            requirementId: string;
+                                        }).requirementId : undefined,
                                     status: status.toLowerCase(),
                                     evidence: Array.isArray(evidence)
                                         ? evidence.filter((value): value is string => typeof value === 'string')
@@ -13911,10 +14057,34 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return lines
       }
 
+      function reviewSourceCriteria(request: string): Array<{ id: string; requirement: string }> {
+        const runtime = new Set(declaredRuntimeCriteria(request))
+        const criteria: string[] = []
+        let inCriteriaSection = false
+        for (const line of request.split(/\r?\n/)) {
+          if (/^\s*(?:#{1,6}\s+)?(?:source requirements|acceptance criteria|requirements)\s*:?\s*$/i.test(line)) {
+            inCriteriaSection = true
+            continue
+          }
+          if (!line.trim()) continue
+          const match = /^\s*(?:[-*]\s+|\d+[.)]\s+)(.+)$/.exec(line)
+          if (!match) {
+            inCriteriaSection = false
+            continue
+          }
+          if (!inCriteriaSection) continue
+          const text = match[1]!.replace(/\s+/g, ' ').trim()
+          if (!runtime.has(text) && !isParentOwnedOrOutOfScopeRequirement(text, [])) criteria.push(text)
+        }
+        return [...new Set(criteria)].map((requirement, index) => ({ id: `R${index + 1}`, requirement }))
+      }
+
       function extractChangeReviewBundle(value: unknown): {
         snapshotId: string
         errorMessage: string
         files: string[]
+        untrackedFiles?: string[]
+        headCommit?: string
         diff?: string
         diffBasis?: string
         truncated?: boolean
@@ -13941,6 +14111,9 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             snapshotId: record.snapshotId,
             errorMessage: '',
             files,
+            untrackedFiles: Array.isArray(record.untrackedFiles)
+              ? record.untrackedFiles.filter((file): file is string => typeof file === 'string') : undefined,
+            headCommit: typeof record.headCommit === 'string' ? record.headCommit : undefined,
             diff: typeof record.diff === 'string' ? record.diff : undefined,
             diffBasis: typeof record.diffBasis === 'string' ? record.diffBasis : undefined,
             truncated: record.truncated === true,
@@ -15122,6 +15295,10 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           progress,
         )
         activeWorkState.workflowTodoProgress = progress
+        const gate = mutableAgentState.base2GateVerification
+        if (gate && gate.runId === mutableAgentState.runId) {
+          gate.workRemaining = progress.completedCount < progress.totalCount
+        }
         if (progressChanged) markActiveWorkStateChanged()
       }
 
@@ -15483,6 +15660,15 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
             unvalidatedFiles: [
               ...(mutableAgentState.uncommittedUnvalidatedFiles ?? []),
             ],
+            ...(gateWorkspace?.observeDeliveryFile && gateComparisonBasis && {
+              snapshot: {
+                head: gateComparisonBasis,
+                files: (mutableAgentState.uncommittedUnvalidatedFiles ?? []).flatMap(file => {
+                  const marker = readGateFileContentMarker(file)
+                  return isCreditableContentMarker(marker) ? [{ path: file, marker, mode: observedGitModes.get(file) }] : []
+                }),
+              },
+            }),
           }
           markActiveWorkStateChanged()
           return
@@ -15508,8 +15694,6 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
                 typeof toolCall.toolName === 'string' ? toolCall.toolName : ''
               if (toolName !== 'write_todos') continue
               const todos = extractWorkflowTodosFromValue(toolCall.input)
-              if (todos.length === 0) continue
-              latestTodos = todos
               const toolCallId =
                 typeof toolCall.toolCallId === 'string'
                   ? toolCall.toolCallId
@@ -15526,14 +15710,15 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           if (toolName !== 'write_todos' && !pendingToolCalls.has(toolCallId)) {
             continue
           }
-          const resultTodos = extractWorkflowTodosFromValue(record.content)
-          if (resultTodos.length > 0) {
-            latestTodos = resultTodos
-            continue
-          }
           const callTodos = pendingToolCalls.get(toolCallId)
-          if (callTodos && toolCallSucceeded(record.content))
+          if (callTodos && toolCallSucceeded(record.content)) {
             latestTodos = callTodos
+          } else if (toolCallSucceeded(record.content)) {
+            const resultTodos = extractWorkflowTodosFromValue(record.content)
+            if (resultTodos.length > 0) latestTodos = resultTodos
+            else if (Array.isArray(record.content) && record.content.some(part =>
+              part?.type === 'json' && part.value?.todoSummary?.totalCount === 0)) latestTodos = []
+          }
         }
 
         return buildWorkflowTodoProgress(latestTodos)
@@ -15615,7 +15800,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       function buildWorkflowTodoProgress(
         todos: Base2WorkflowTodo[] | undefined,
       ): Base2WorkflowTodoProgress | undefined {
-        if (!todos || todos.length === 0) return undefined
+        if (!todos) return undefined
         const completedCount = todos.filter((todo) => todo.completed).length
         const firstIncomplete = todos.find((todo) => !todo.completed)
         return {
@@ -15975,6 +16160,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           const checkout = value?.workspaceBasis
           const changes = value?.changes
           trustedGateDeletions = new Set()
+          trustedUntrackedGateFiles.clear()
           const typedBasis = checkout?.kind === 'observed' ? checkout.headCommit
             : checkout?.kind === 'missing' && checkout.reason === 'unborn-head' ? 'unborn' : undefined
           const matchedBasis = typeof typedBasis === 'string' &&
@@ -15993,6 +16179,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
               ? checkout.confirmedDeletions : [])
             for (const row of changes) {
               files.add(row.path)
+              if (row.xy === '??') trustedUntrackedGateFiles.add(row.path)
               if (row.xy.includes('D') && deletions.has(row.path)) trustedGateDeletions.add(row.path)
             }
             return [...files]
@@ -16017,6 +16204,17 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         return normalizeGateFileList([...files])
       }
 
+      function observeUntrackedSource(file: string): boolean {
+        if (!trustedUntrackedGateFiles.has(file) || isReviewableGateFile(file, impactReviewableFiles)) return false
+        const observed = gateWorkspace?.readAddedReviewText?.(file)
+        if (!(observed?.kind === 'file' && 'text' in observed && !observed.text.includes('\0')) &&
+            !(observed?.kind === 'unavailable' && observed.reason === 'too-large' &&
+              readGateFileContentMarker(file).startsWith('sha256:'))) return false
+        if (!isReviewableGateFile(file, new Set([file]))) return false
+        impactReviewableFiles.add(file)
+        return true
+      }
+
       // Credit files into the local gate-passed ledger AND record the content
       // marker captured at credit time, so the generalized per-file eviction
       // guard can detect later drift and reopen the gate for exactly the
@@ -16024,10 +16222,13 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       // helper. Self-contained inline helper (handleSteps is serialized via
       // .toString() + new Function(...), so it must not reference module-scope
       // imports).
-      function creditGatePassedFiles(files: string[]): void {
+      function creditGatePassedFiles(files: string[], approved?: Map<string, GateDeliveryFile>): void {
         const markers = (activeWorkState.gatePassedFileMarkers ??= {})
+        const modes = (activeWorkState.gatePassedFileModes ??= {})
         for (const file of files) {
-          const marker = readGateFileContentMarker(file)
+          const observed = approved?.get(file)
+          if (approved && !observed) continue
+          const marker = observed?.marker ?? readGateFileContentMarker(file)
           // Only credit files with creditable content markers. A `missing`
           // marker (a file deleted in the changeset) is credited as-is so the
           // gate does not re-arm forever on a stable deletion; external
@@ -16036,6 +16237,9 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
           if (!isCreditableContentMarker(marker)) continue
           gatePassedFiles.add(file)
           markers[file] = marker
+          const mode = observed ? observed.mode : observedGitModes.get(file)
+          if (mode) modes[file] = mode
+          else delete modes[file]
         }
       }
 
@@ -16097,7 +16301,8 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         const markers = activeWorkState.gatePassedFileMarkers ?? {}
         const drifted = Array.from(gatePassedFiles).filter((file) => {
           const observed = readGateFileContentMarker(file)
-          return !isCreditableContentMarker(observed) || markers[file] !== observed
+          return !isCreditableContentMarker(observed) || markers[file] !== observed ||
+            activeWorkState.gatePassedFileModes?.[file] !== observedGitModes.get(file)
         })
         rearmGateForUnreviewedDirty(drifted)
       }
@@ -16153,6 +16358,7 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         files: string[],
         validationSummary: string,
         specialistBasis?: string,
+        capturedFiles?: Map<string, GateDeliveryFile>,
       ): string {
         // Content-only fingerprint: the volatile git status line (e.g. ` M file`)
         // is intentionally excluded. A commit clears the status line but leaves
@@ -16162,12 +16368,17 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
         const sorted = [...files].sort()
         const parts = sorted.map((file) => {
           const contentMarker = readGateFileContentMarker(file)
+          capturedFiles?.set(file, { path: file, marker: contentMarker, mode: observedGitModes.get(file) })
           return `${file}\t${contentMarker}`
         })
         const snapshotBasis = specialistBasis ?? gateWorkspaceBasis
         const basis = snapshotBasis ? `workspace-basis:${snapshotBasis}\n`
           : gateWorkspace !== undefined ? 'workspace-basis:\tunreadable:no-comparison-basis\n' : ''
-        return `files-v4\n${basis}${parts.join('\n')}\n--\n${validationSummary}`
+        const modes = sorted.flatMap(file => {
+          const mode = observedGitModes.get(file)
+          return mode ? [[file, mode]] : []
+        })
+        return `files-v4\n${basis}${parts.join('\n')}\n--\n${validationSummary}${modes.length ? `\ngit-modes:${JSON.stringify(modes)}` : ''}`
       }
 
       // Deleted-file extraction from files-v4 snapshot details. A pending file
@@ -16223,7 +16434,10 @@ function committedSurfaceReceiptId(taskId: string, fingerprint: string): string 
       function readGateFileContentMarker(normalizedPath: string): string {
         if (gateWorkspace !== undefined) {
           if (!gateWorkspace) return 'unreadable:no-admitted-workspace'
-          const observation = gateWorkspace.observe(normalizedPath)
+          const deliveryObservation = gateWorkspace.observeDeliveryFile?.(normalizedPath)
+          if (deliveryObservation?.mode) observedGitModes.set(normalizedPath, deliveryObservation.mode)
+          else observedGitModes.delete(normalizedPath)
+          const observation = deliveryObservation ?? gateWorkspace.observe(normalizedPath)
           if (observation.kind === 'file') return `sha256:${observation.digest}:${observation.byteLength}`
           if (observation.kind === 'absent') {
             return trustedGateDeletions.has(normalizedPath) ? GATE_FILE_MISSING_CONTENT_MARKER : 'unreadable:unconfirmed-absence'

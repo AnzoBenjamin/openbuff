@@ -113,6 +113,7 @@
 - The cooperative mutation broker refuses ambiguous stale ownership and retains recovery-needed records. Native crash reclamation and descendant cleanup remain pending. Terminal approvals bind the captured command, environment, path and one-shot identity.
 - Provider configuration preserves the selected route and shared retry/error metadata. Evaluator workers use an explicitly declared environment-isolation tier, with recorded failures and artifact coverage retained separately from task acceptance.
 - The SDK extension manager lists effective skills and MCP servers, persists settings at the selected scope, and probes an MCP server on explicit request. See [agents and tools](../docs/agents-and-tools.md).
+- Scoped Git delivery binds the approved worktree, branch, bytes, and executable modes. It prepares and checks a private index, publishes the exact tree against the expected ref, and preserves unrelated staging. Git sub-operations inherit the admitted delivery action's scope.
 
 ## Dashboard capture and request ownership
 

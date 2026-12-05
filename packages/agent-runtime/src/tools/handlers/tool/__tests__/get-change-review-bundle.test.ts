@@ -3,19 +3,21 @@ import { describe, expect, test } from 'bun:test'
 import { handleGetChangeReviewBundle } from '../get-change-review-bundle'
 
 describe('handleGetChangeReviewBundle', () => {
-  test('proxies the requested diff bound and Git-only option', async () => {
+  test('proxies comparison scope, page and Git-only options', async () => {
+    const input = { max_chars: 12_000, include_status: false, skip_security_scan: true,
+      review_paths: ['src/fixture.ts'], expected_head: 'a'.repeat(40), patch_offset: 8_000 }
     const result = await handleGetChangeReviewBundle({
       previousToolCallFinished: Promise.resolve(),
       toolCall: {
         toolName: 'get_change_review_bundle',
         toolCallId: 'review-tool',
-        input: { max_chars: 12_000, skip_security_scan: true },
+        input,
       },
       requestClientToolCall: async (call: unknown) => {
         expect(call).toMatchObject({
           toolName: 'get_change_review_bundle',
           toolCallId: 'review-tool',
-          input: { max_chars: 12_000, skip_security_scan: true },
+          input,
         })
         return [
           {

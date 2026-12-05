@@ -613,6 +613,12 @@ export interface GetChangeReviewBundleParams {
   include_status?: boolean
   /** Return Git evidence without running the optional static analyzer. */
   skip_security_scan?: boolean
+  /** Return a patch limited to these exact project-relative files. Requires expected_head. */
+  review_paths?: string[]
+  /** Comparison HEAD supplied by the review gate. */
+  expected_head?: string
+  /** Byte offset for an additional scoped patch page. Use one exact file path when paging. */
+  patch_offset?: number
 }
 
 /**

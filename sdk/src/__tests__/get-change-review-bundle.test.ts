@@ -1539,6 +1539,38 @@ describe('getChangeReviewBundle', () => {
     expect(bundle.truncated).toBe(false)
   })
 
+  test('pages one exact baseline patch beyond the 200k display limit without exposing adjacent files', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-review-pages-'))
+    temporaryRoots.push(cwd)
+    const git = (...args: string[]) => spawnSync('git', args, { cwd, encoding: 'utf8' })
+    expect(git('init', '-q', '--template=').status).toBe(0)
+    fs.writeFileSync(path.join(cwd, 'owned.ts'), `${'é'.repeat(70_003)}\n`)
+    fs.writeFileSync(path.join(cwd, 'other.ts'), 'unrelated old\n')
+    expect(git('add', '--', 'owned.ts', 'other.ts').status).toBe(0)
+    expect(git('-c', 'user.email=fixture@example.invalid', '-c', 'user.name=Fixture', 'commit', '-qm', 'Initialize fixture').status).toBe(0)
+    const expectedHead = git('rev-parse', 'HEAD').stdout.trim()
+    fs.writeFileSync(path.join(cwd, 'owned.ts'), `${'β'.repeat(70_003)}\n`)
+    fs.writeFileSync(path.join(cwd, 'other.ts'), 'unrelated new\n')
+    let reconstruction = ''
+    let offset = 0
+    const digests = new Set<string>()
+    for (let page = 0; page < 4; page++) {
+      const result = await getMediatedBundle({ cwd, expectedHead, reviewPaths: ['owned.ts'], patchOffset: offset, max_chars: 99_999 })
+      const value = result[0]!.value
+      expect(value).toHaveProperty('snapshotId')
+      if (!('snapshotId' in value)) throw new Error(value.errorMessage)
+      expect(value.patchOffset).toBe(offset)
+      expect(value.files).toEqual(['owned.ts'])
+      reconstruction += value.diff
+      digests.add(value.snapshotId)
+      if (!value.truncated) break
+      expect(value.nextPatchOffset).toBeGreaterThan(offset)
+      offset = value.nextPatchOffset!
+    }
+    expect(reconstruction).toBe(git('diff', '--no-renames', expectedHead, '--', 'owned.ts').stdout)
+    expect(digests.size).toBe(1)
+  })
+
   test('marks a clipped diff with a self-describing, resumable elision marker', async () => {
     // When the diff IS still clipped, the marker must state the resume offset
     // and total so the orchestrator can request the rest, and the truncation

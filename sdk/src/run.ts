@@ -10,7 +10,7 @@ import {
   createVirtualRepositoryIntelligenceSource,
 } from './services/repository-intelligence'
 import type { RepositoryIntelligenceSource } from '@codebuff/common/types/contracts/repository-intelligence'
-import { classifyTerminalProcedureActions } from './services/harness-enforcement'
+import { classifyTerminalHarnessAction, classifyTerminalProcedureActions } from './services/harness-enforcement'
 import path from 'path'
 import { createHash } from 'node:crypto'
 import { realpath as canonicalRepositoryPath } from 'node:fs/promises'
@@ -123,7 +123,8 @@ import {
   hasGuardedProjectReads,
   isStrictProjectReadToolSupported,
 } from './services/host-filesystem'
-import { captureGateWorkspace, type GateWorkspace } from '@codebuff/common/util/gate-workspace'
+import { captureGateWorkspace, type CapturedGateWorkspace, type GateDeliverySnapshot, type GateWorkspace } from '@codebuff/common/util/gate-workspace'
+import { observeDeliveryFile, type ReviewedGitPublication } from './services/reviewed-git-commit'
 import { createGateReadEvidence } from './services/gate-read-evidence'
 import { createGateReviewedContent } from './services/gate-reviewed-content'
 import { spansForLineRanges } from '@codebuff/common/util/gate-line-spans'
@@ -2755,6 +2756,13 @@ async function runOnce(
   let capturedGateWorkspace: GateWorkspace | null | undefined
   const selectedTestReceipts = new Map<string, string>()
   const gateReadEvidence = createGateReadEvidence()
+  let boundReviewerBaseline: { head: string; files: Set<string> } | undefined
+  const reviewerBaselinePages = new Map<string, Map<string, { digest: string; end?: number }>>()
+  let boundGitDelivery: GateDeliverySnapshot | undefined
+  let gateDeliveryRequired = rootTemplate?.programmaticConfig?.base2TurnContext === true
+  let readGateDeliveryBytes: CapturedGateWorkspace['readDeliveryBytes'] | undefined
+  const publishedDelivery = new Map<string, ReviewedGitPublication>()
+  const approvedDeliveryBranches = new Map<string, { from?: string; to: string; head: string }>()
   const reviewActorsWithOpaqueInputs = new Set<string>()
   const reviewActorsWithPendingReads = new Map<string, Set<string>>()
   // Approved specialist content, retained in memory for this run only so a
@@ -2782,7 +2790,7 @@ async function runOnce(
     return actor?.ancestors.length === 1 && actor.parentActor?.runId === identity.rootRunId &&
       start?.toolName === 'read_files' ? start.identity : undefined
   }
-  const readerFamily = (agentType: string) => agentType.replace(/@[^/]+$/, '').split('/').at(-1)
+  const readerFamily = (agentType: string) => agentType.replace(/@[^/]+$/, '').split('/').at(-1)?.replaceAll('_', '-')
   const resolveGateWorkspace: NonNullable<AgentRuntimeDeps['resolveGateWorkspace']> = ({ actor, userInputId }) => {
     const registered = registeredActors.get(actorKey(actor))
     // The gate hashes the native checkout. A substituted filesystem or exact
@@ -2794,14 +2802,35 @@ async function runOnce(
     if (path.resolve(cwd) !== admitted.projectRoot) return null
     if (capturedGateWorkspace === undefined) {
       const captured = captureGateWorkspace(admitted.realProjectRoot, runSignal)
-      let workspace: Omit<NonNullable<typeof captured>, 'readReviewedText'> | undefined
+      let workspace: GateWorkspace | undefined
       if (captured) {
-        const { readReviewedText, ...exposed } = captured
+        const { readReviewedText, readDeliveryBytes, ...exposed } = captured
         readReviewedGateText = readReviewedText
+        readGateDeliveryBytes = readDeliveryBytes
         workspace = exposed
       }
       capturedGateWorkspace = workspace ? Object.freeze({
         ...workspace,
+        readAddedReviewText: readReviewedGateText,
+        bindReviewerBaseline({ head, files }: { head: string; files: string[] }) {
+          reviewerBaselinePages.clear()
+          boundReviewerBaseline = head === workspace.observeComparisonBasis?.()
+            ? { head, files: new Set(files) } : undefined
+        },
+        hasChildBaseline({ agentId, head, files }) {
+          const child = actorsByInstanceId.get(agentId)
+          const reader = child && registeredActors.get(actorKey(child))
+          const pages = reviewerBaselinePages.get(agentId)
+          return !runSignal.aborted && head === boundReviewerBaseline?.head && !!reader?.parentActor &&
+            actorKey(reader.parentActor) === actorKey(actor) && readerFamily(reader.agentType ?? '') === 'code-reviewer' &&
+            files.every(file => pages?.has(file) && pages.get(file)?.end === undefined)
+        },
+        bindReviewedDelivery(snapshot: GateDeliverySnapshot | undefined, required: boolean) {
+          gateDeliveryRequired = required
+          const native = workspace.observeGitHead?.()
+          boundGitDelivery = snapshot && snapshot.head === native?.head
+            ? structuredClone({ ...snapshot, ref: native.ref }) : undefined
+        },
         ...(!registered.planOnly && !mainPlanOnly && !managedWorker && !reviewBinding && !host.readPlan &&
           !projectFiles && !fileFilter && !filesystemPolicy && !overrideTools?.run_terminal_command && !overrideTools?.get_build_targets &&
           !overrideTools?.get_affected_tests && !isProjectOnlyReadPolicy(registered.readPolicy) ? {
@@ -4167,6 +4196,10 @@ async function runOnce(
           }
         }
         const actorEntry = executionIdentity && registeredActors.get(actorKey(executionIdentity))
+        const terminalClassification = gateDeliveryRequired && toolName === 'run_terminal_command' && typeof toolInput.command === 'string'
+          ? classifyTerminalHarnessAction(toolInput.command) : undefined
+        const containsGitCommit = terminalClassification?.action === 'commit' ||
+          terminalClassification?.effects?.some(effect => effect.action === 'commit') === true
         const writerMutation = getScopedWriterMutationConstraint()
         if (actorEntry?.scopedWriter || writerMutation) {
           if (capturedExternalAlias || !isScopedWriterTool(toolName) ||
@@ -4565,6 +4598,61 @@ async function runOnce(
               }).catch((error) => logger?.debug({ error }, 'Terminal output status observer failed'))
             },
             getTerminalLaunchMetadata: hostServices.getTerminalLaunchMetadata,
+            reviewerBaseline: actorEntry?.parentActor && actorEntry.agentType && executionIdentity &&
+              readerFamily(actorEntry.agentType) === 'code-reviewer' ? {
+                scope: boundReviewerBaseline,
+                record(page) {
+                  const scope = boundReviewerBaseline
+                  if (!scope || page.headCommit !== scope.head || !page.files.every(file => scope.files.has(file))) return
+                  const pages = reviewerBaselinePages.get(executionIdentity.agentId) ?? new Map()
+                  reviewerBaselinePages.set(executionIdentity.agentId, pages)
+                  if (page.files.length > 1 && (page.patchOffset !== 0 || page.nextPatchOffset !== undefined)) return
+                  for (const file of page.files) {
+                    const prior = pages.get(file)
+                    if (page.patchOffset === 0 || (prior?.digest === page.snapshotId && prior.end !== undefined && page.patchOffset <= prior.end)) {
+                      pages.set(file, { digest: page.snapshotId, end: page.nextPatchOffset })
+                    }
+                  }
+                },
+              } : undefined,
+            prepareReviewedGitStep: hostServices.prepareReviewedGitStep,
+            reviewedDelivery: executionIdentity && actorEntry &&
+              ((toolName === 'run_terminal_command' && toolInput.permission_profile === 'git-commit') ||
+                containsGitCommit ||
+                (actorEntry.agentType && readerFamily(actorEntry.agentType) === 'git-committer')) ? {
+              async resolve(paths) {
+                if (overrideTools?.run_terminal_command || !cwd || !actorEntry.fileSystem.hostProcessView) return undefined
+                if (gateDeliveryRequired) {
+                  if (!capturedGateWorkspace || !boundGitDelivery || !readGateDeliveryBytes) return undefined
+                  const branch = approvedDeliveryBranches.get(actorKey(executionIdentity))
+                  const snapshot = branch?.head === boundGitDelivery.head && branch.from === boundGitDelivery.ref
+                    ? { ...boundGitDelivery, ref: branch.to } : boundGitDelivery
+                  return { workspace: capturedGateWorkspace, snapshot, readDeliveryBytes: readGateDeliveryBytes }
+                }
+                const workspace = captureGateWorkspace(cwd, processSignal, { standaloneDelivery: true })
+                const basis = workspace?.observeGitHead?.()
+                if (!workspace || !basis) return undefined
+                const status = (await gitStatus({ cwd, capture_basis: true, include_diff: false,
+                  signal: processSignal, executionContext }))[0]?.value
+                if (!status || !('changes' in status) || !status.changes) return undefined
+                const scopes = paths.map(file => file.replace(/^\.\//, '').replace(/\/$/, ''))
+                const selected = status.changes.map(change => change.path).filter(file =>
+                  scopes.some(scope => file === scope || file.startsWith(`${scope}/`)))
+                const files = selected.map(file => observeDeliveryFile(workspace, file)).filter(entry => entry !== undefined)
+                return files.length === selected.length ? { workspace, snapshot: { ...basis, files }, readDeliveryBytes: workspace.readDeliveryBytes } : undefined
+              },
+              recordBranch(result) {
+                const native = capturedGateWorkspace?.observeGitHead?.()
+                const previousRef = result.previousBranch && result.previousBranch !== 'HEAD'
+                  ? `refs/heads/${result.previousBranch}` : undefined
+                if (boundGitDelivery && native?.head === boundGitDelivery.head && native.ref === `refs/heads/${result.branch}` &&
+                    result.previousBranch && boundGitDelivery.ref === previousRef) {
+                  approvedDeliveryBranches.set(actorKey(executionIdentity), { from: boundGitDelivery.ref, to: native.ref, head: native.head })
+                }
+              },
+              record: commit => { publishedDelivery.set(actorKey(executionIdentity), commit) },
+              publishedCommit: () => publishedDelivery.get(actorKey(executionIdentity)),
+            } : undefined,
             prepareTransferredLaunch: (target) =>
               backgroundReceiver.value.prepareLaunch(executionContext, target),
             resolveMcpRequest: (config) =>
@@ -5775,6 +5863,9 @@ export async function handleToolCall({
   terminalShell,
   onTerminalOutputStatus,
   getTerminalLaunchMetadata,
+  reviewerBaseline,
+  reviewedDelivery,
+  prepareReviewedGitStep,
   prepareTransferredLaunch,
   resolveMcpRequest,
   getBrowserExecution,
@@ -5857,6 +5948,12 @@ export async function handleToolCall({
   terminalShell?: Parameters<typeof runTerminalCommand>[0]['terminalShell']
   onTerminalOutputStatus?: (idleMs: number | null) => void
   targetedValidationHostReadPolicy?: Parameters<typeof runTargetedValidation>[0]['hostReadPolicy']
+  reviewerBaseline?: {
+    scope?: { head: string; files: Set<string> }
+    record(page: { headCommit: string; files: string[]; snapshotId: string; patchOffset: number; nextPatchOffset?: number }): void
+  }
+  reviewedDelivery?: Parameters<typeof runTerminalCommand>[0]['reviewedDelivery']
+  prepareReviewedGitStep?: Parameters<typeof runTerminalCommand>[0]['prepareReviewedGitStep']
   getTerminalLaunchMetadata?: Parameters<
     typeof runTerminalCommand
   >[0]['getTerminalLaunchMetadata']
@@ -6547,6 +6644,8 @@ export async function handleToolCall({
             onOutputResumed: () => onTerminalOutputStatus(null),
           }),
           getTerminalLaunchMetadata,
+          reviewedDelivery,
+          prepareReviewedGitStep,
           prepareTransferredLaunch,
         }))
       if (planMode) {
@@ -6811,16 +6910,29 @@ export async function handleToolCall({
         session: (input as { session?: string }).session,
       })
     } else if (toolName === 'get_change_review_bundle') {
-      result = await getChangeReviewBundle({
+      const bundleInput = input as { review_paths?: string[]; expected_head?: string; patch_offset?: number; max_chars?: number; include_status?: boolean; skip_security_scan?: boolean }
+      const scope = reviewerBaseline?.scope
+      const bundleResult: Awaited<ReturnType<typeof getChangeReviewBundle>> = reviewerBaseline && (!scope || bundleInput.expected_head !== scope.head ||
+        !bundleInput.review_paths?.every(file => scope.files.has(file))) ? [{
+          type: 'json', value: { errorMessage: 'Request only exact assigned review paths at the gate-supplied HEAD.' },
+        }] : await getChangeReviewBundle({
         cwd: requireCwd(cwd, 'get_change_review_bundle'),
-        max_chars: (input as { max_chars?: number }).max_chars,
-        includeStatus: (input as { include_status?: boolean }).include_status,
-        skipSecurityScan: (input as { skip_security_scan?: boolean }).skip_security_scan,
+        max_chars: bundleInput.max_chars,
+        includeStatus: bundleInput.include_status,
+        skipSecurityScan: bundleInput.skip_security_scan,
+        reviewPaths: bundleInput.review_paths,
+        expectedHead: bundleInput.expected_head,
+        patchOffset: bundleInput.patch_offset,
         stateDir: harnessStateDir,
         workspaceState: getWorkspaceState(),
         signal,
         executionContext,
       })
+      const page = bundleResult[0]?.value
+      if (page && 'snapshotId' in page && typeof page.patchOffset === 'number') {
+        reviewerBaseline?.record({ ...page, patchOffset: page.patchOffset })
+      }
+      result = bundleResult
     } else if (toolName === 'run_targeted_validation') {
       const validationInput = input as {
         snapshot_id: string
@@ -7011,6 +7123,7 @@ export async function handleToolCall({
         signal,
         executionContext,
       })
+      if (branchResult.created && branchResult.switched) reviewedDelivery?.recordBranch?.(branchResult)
       // gitBranch returns a single GitBranchResult object; the dispatcher
       // expects a ToolResultOutput[] (array of { type: 'json', value }).
       // Mirror the shape gitStatus returns by wrapping the value in a tuple.

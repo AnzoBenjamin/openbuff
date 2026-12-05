@@ -111,6 +111,7 @@ export function buildReviewImpactPacket(
     diff?: string
     diffBasis?: string
     truncated?: boolean
+    addedText?: ReadonlyArray<{ path: string; text: string }>
   },
 ): ReviewImpactPacket {
   const scope = new Set(files.filter(isScopedPath))
@@ -204,6 +205,13 @@ export function buildReviewImpactPacket(
       byPath.set(path, hunks)
       totalHunks++
     }
+  }
+  for (const { path, text } of bundle?.addedText ?? []) {
+    if (!scope.has(path) || byPath.has(path) || !text || text.includes('\0')) continue
+    const clipped = text.slice(0, MAX_HUNK_TEXT)
+    const patch = clipped.split('\n').map((line) => `+${line}`).join('\n')
+    if (text !== clipped || patch.length > MAX_HUNK_TEXT) truncated = true
+    byPath.set(path, [{ path, oldLine: 0, newLine: 1, patch: patch.slice(0, MAX_HUNK_TEXT) }])
   }
   // Cover distinct files before sampling a second hunk from any file.
   const changes: ReviewImpactPacket['changes'] = []

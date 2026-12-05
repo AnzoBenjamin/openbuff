@@ -74,6 +74,7 @@ export type RunHostServices = Readonly<{
   hasObservedTargetStart(port: ActionExecutionPort): boolean
   /** Prepare the runtime's exact self-exec launch without approving child tool effects. */
   prepareSupervisedSelfExec(context: ExecutionAdapterContext, target: TargetDescription): Result<PreparedLaunch>
+  prepareReviewedGitStep(outerLaunchId: string, context: ExecutionAdapterContext, target: TargetDescription): Result<PreparedLaunch>
   terminalShell?: Readonly<{ executable: string; args: readonly string[] }>
   registerRun(owner: JobOwner, parent?: ExecutionAdapterContext): Result<ExecutionScope>
   createBackgroundReceiver(clientSessionId: string): Result<Readonly<{
@@ -134,6 +135,8 @@ export function createHostExecutionServices(options: HostExecutionOptions): Resu
     const startedCorrelations = new Set<string>()
     const contextCorrelations = new WeakMap<ActionExecutionPort, string>()
     const supervisedSelfExecLaunches = new Set<string>()
+    const reviewedGitLaunches = new Set<string>()
+    const admittedGitDeliveries = new Map<string, Pick<PolicyInput, 'facts' | 'target'> & { action: 'commit' | 'push' }>()
     const metadata = new Map<string, CapturedTerminalLaunchMetadata>()
     const runScopes = new Map<string, ExecutionScope>()
     const runParentPorts = new Map<string, ActionExecutionPort | undefined>()
@@ -159,7 +162,7 @@ export function createHostExecutionServices(options: HostExecutionOptions): Resu
       const effects = input.classification.effects
       const first = effects[0]
       if (input.target.mode === 'user') return { allowed: true as const, approvalRequired: false as const }
-      if (supervisedSelfExecLaunches.has(input.facts.launchId))
+      if (supervisedSelfExecLaunches.has(input.facts.launchId) || reviewedGitLaunches.delete(input.facts.launchId))
         return { allowed: true as const, approvalRequired: false as const }
       if (registeredStartupResources.has(input.facts.resourceId) && input.classification.parseStatus !== 'malformed' &&
         effects.every(effect => effect.action === 'arbitrary-code'))
@@ -185,7 +188,7 @@ export function createHostExecutionServices(options: HostExecutionOptions): Resu
         harnessParseStatus: input.classification.parseStatus, executionBindingVersion: 2, executionBindingDigest: input.bindingDigest,
       }))
     }
-    const authorizeAsync = async (input: PolicyInput): Promise<AsyncDecision> => {
+    const authorizeCaptured = async (input: PolicyInput): Promise<AsyncDecision> => {
       const refusal = bootstrapRefusal(input)
       if (refusal) return refusal
       captureMetadata(input)
@@ -228,6 +231,16 @@ export function createHostExecutionServices(options: HostExecutionOptions): Resu
       const receipt = authority.service.consume({ ...scope, ...requested, approvalId: grant.id })
       captureMetadata(input, receipt.id)
       return { ok: true, basis: 'exact-action-approval', decisionId: receipt.id }
+    }
+    const authorizeAsync = async (input: PolicyInput): Promise<AsyncDecision> => {
+      const decision = await authorizeCaptured(input)
+      const effect = input.classification.effects[0]?.action
+      if (decision.ok && input.facts.correlation.kind === 'action' && input.target.shellCommandBytes &&
+          input.classification.parseStatus === 'complete' && input.classification.effects.length === 1 &&
+          (effect === 'commit' || effect === 'push')) {
+        admittedGitDeliveries.set(input.facts.launchId, { facts: input.facts, target: input.target, action: effect })
+      }
+      return decision
     }
     const authorizeSync = (input: PolicyInput): SyncDecision => {
       const refusal = bootstrapRefusal(input)
@@ -452,6 +465,19 @@ export function createHostExecutionServices(options: HostExecutionOptions): Resu
           return { ok: false, reason: 'denied', cause: 'Supervised self-exec requires the exact runtime-authored child invocation' }
         const prepared = context.execution.prepareTarget({ target: captured })
         if (prepared.ok) supervisedSelfExecLaunches.add(prepared.value.facts().launchId)
+        return prepared
+      },
+      prepareReviewedGitStep(outerLaunchId, context, target) {
+        const outer = admittedGitDeliveries.get(outerLaunchId)
+        const action = execution.actionRegistration(context.execution)
+        if (!outer || !action.ok || JSON.stringify(action.value.correlation) !== JSON.stringify(outer.facts.correlation) ||
+            target.executable !== 'git' || target.cwd !== outer.target.cwd || target.projectRoot !== outer.target.projectRoot ||
+            target.mode !== 'assistant' || target.processType !== 'SYNC' || target.shellCommandBytes !== undefined ||
+            target.adapterOptions.shell !== false || !target.branchId.startsWith(`terminal.reviewed-${outer.action}.`)) {
+          return { ok: false, reason: 'denied', cause: 'Reviewed Git operations require the exact admitted delivery action.' }
+        }
+        const prepared = context.execution.prepareTarget({ target })
+        if (prepared.ok) reviewedGitLaunches.add(prepared.value.facts().launchId)
         return prepared
       },
       terminalShell: snapshot.inputs.platform === 'win32'

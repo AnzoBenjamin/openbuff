@@ -21,6 +21,7 @@ import { resolveFilePathWithinProject } from './path-utils'
 import type { CodebuffToolOutput } from '../../../common/src/tools/list'
 import type { GitStatusWorkspaceBasis } from '@codebuff/common/tools/params/tool/git-status'
 import type { ExecutionAdapterContext, Refusal } from '@codebuff/common/types/contracts/execution-context'
+import type { NodeLaunchPreparer } from '../services/execution-launch'
 
 const DEFAULT_MAX_CHARS = 40_000
 const MAX_STATUS_BYTES = 8 * 1024 * 1024
@@ -37,21 +38,37 @@ class BoundedOutputCollector {
   total = 0
   private hash = createHash('sha256')
 
-  constructor(private readonly cap: number) {}
+  constructor(private readonly cap: number, private readonly offset = 0) {}
 
   push(chunk: Buffer): void {
+    const skip = Math.max(0, this.offset - this.total)
     this.total += chunk.length
     this.hash.update(chunk)
     const remaining = this.cap - this.retained
-    if (remaining <= 0) return
-    const take = Math.min(remaining, chunk.length)
+    if (remaining <= 0 || skip >= chunk.length) return
+    const take = Math.min(remaining, chunk.length - skip)
     // Copy a partial chunk so its unseen tail cannot stay retained by a view.
-    this.chunks.push(Buffer.from(chunk.subarray(0, take)))
+    this.chunks.push(Buffer.from(chunk.subarray(skip, skip + take)))
     this.retained += take
   }
 
   text(): string {
     return Buffer.concat(this.chunks).toString('utf8')
+  }
+
+  page(): { text: string; end: number } {
+    const bytes = Buffer.concat(this.chunks)
+    let end = bytes.length
+    if (this.total > this.offset + this.retained) {
+      for (let index = end - 1; index >= Math.max(0, end - 4); index--) {
+        const byte = bytes[index]!
+        if ((byte & 0xc0) === 0x80) continue
+        const width = byte < 0xc0 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4
+        if (index + width > end) end = index
+        break
+      }
+    }
+    return { text: bytes.subarray(0, end).toString('utf8'), end: this.offset + end }
   }
 
   digest(): string {
@@ -69,6 +86,8 @@ export type GitExecutionOptions = {
   sigtermGraceMs?: number
   /** Effectful callers wait for snapshot-process cleanup before returning. */
   joinCancellation?: boolean
+  prepareLaunch?: NodeLaunchPreparer
+  stdoutOffset?: number
 }
 
 export type GitBoundedResult = {
@@ -79,6 +98,7 @@ export type GitBoundedResult = {
   stdoutSha256: string
   stdoutComplete: boolean
   stdoutTruncated: boolean
+  stdoutWindowEnd?: number
   executionRefusal?: Refusal
 }
 
@@ -109,6 +129,9 @@ async function executeGit(
   if (!Number.isSafeInteger(captured.maxOutputBytes) || captured.maxOutputBytes < 0) {
     return refusedGit(executionRefusal('invalid-context', 'Git output bound is invalid'))
   }
+  if (captured.stdoutOffset !== undefined && (!Number.isSafeInteger(captured.stdoutOffset) || captured.stdoutOffset < 0)) {
+    return refusedGit(executionRefusal('invalid-context', 'Git output offset is invalid'))
+  }
   const graceMs = captured.sigtermGraceMs ?? SIGTERM_GRACE_MS
   if (!Number.isSafeInteger(graceMs) || graceMs < 0) {
     return refusedGit(executionRefusal('invalid-context', 'Git termination grace is invalid'))
@@ -125,7 +148,7 @@ async function executeGit(
       windowsHide: false, sigtermGraceMs: graceMs,
       phase: captured.phase ?? 'direct',
     },
-  })
+  }, captured.prepareLaunch)
   if (!launch.ok) return refusedGit(launch)
   const hostSignal = context.value.signal
   const admission = admitNodeLaunch(launch.value, hostSignal ?? signal)
@@ -155,7 +178,7 @@ async function executeGit(
   const child = node.child
   const resourceSignal = node.input.resourceSignal
   return await new Promise((resolve) => {
-    const stdoutCollector = new BoundedOutputCollector(captured.maxOutputBytes)
+    const stdoutCollector = new BoundedOutputCollector(captured.maxOutputBytes, captured.stdoutOffset)
     const stderrCollector = new BoundedOutputCollector(captured.maxOutputBytes)
     let settled = false
     let stopping = false
@@ -169,14 +192,16 @@ async function executeGit(
       const observed = node.observation()
       const refusal = result.refusal ?? node.resourceRefusal() ?? (!observed.ok ? observed : undefined)
       const exitCode = refusal ? -1 : result.exitCode
+      const page = captured.stdoutOffset !== undefined ? stdoutCollector.page() : undefined
       resolve({
-        stdout: stdoutCollector.text(),
+        stdout: page?.text ?? stdoutCollector.text(),
         stderr: stderrCollector.text() + (refusal?.cause ?? result.stderrNote ?? ''),
         exitCode,
         stdoutTotalBytes: stdoutCollector.total,
         stdoutSha256: stdoutCollector.digest(),
         stdoutComplete: !refusal && (exitCode === 0 || exitCode === 1),
-        stdoutTruncated: stdoutCollector.total > captured.maxOutputBytes,
+        stdoutTruncated: stdoutCollector.total > (captured.stdoutOffset ?? 0) + captured.maxOutputBytes,
+        ...(page && { stdoutWindowEnd: page.end }),
         ...(refusal ? { executionRefusal: refusal } : {}),
       })
     }
@@ -304,7 +329,7 @@ function parseGateStatus(output: string) {
 
 // Do not pair the requested physical checkout with a different repository,
 // index or object view injected by the captured process environment.
-const gateGitEnvironment = Object.freeze({
+export const gateGitEnvironment = Object.freeze({
   GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined,
   GIT_IMPLICIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_NAMESPACE: undefined,
   GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined,

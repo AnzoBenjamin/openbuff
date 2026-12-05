@@ -28,6 +28,7 @@ type ReviewerCoverage = 'covered' | 'missing' | 'n/a'
 type ReviewerAttestationOptions = {
   requireFullEvidence?: boolean
   lightweight?: boolean
+  requiredCriteria?: Array<{ id: string; requirement: string }>
 }
 
 type StructuredReviewerOutput = {
@@ -38,6 +39,7 @@ type StructuredReviewerOutput = {
   dimensions?: Record<string, string>
   requirementCoverage?: Array<{
     requirement: string
+    requirementId?: string
     status: string
     evidence: string[]
   }>
@@ -371,6 +373,10 @@ export function collectReviewerAttestationIssues(
       'BLOCKING: reviewer returned conflicting structured verdicts in one result',
     ]
   }
+  if (structured.some((entry) => entry.schemaVersion !== undefined &&
+    entry.verdict === 'LOOKS_GOOD' && entry.findings.length > 0)) {
+    return ['BLOCKING: reviewer labeled a receipt LOOKS_GOOD while reporting actionable findings']
+  }
   // M1-T4a (fail closed, order-independent): when NO shaped entry reports the
   // EXPECTED fingerprint, two or more DISTINCT attestable v3 fingerprints make
   // the result ambiguous — more than one receipt's worth of attestation with no
@@ -480,6 +486,14 @@ export function collectReviewerAttestationIssues(
       issues.push(
         'BLOCKING: reviewer did not provide nonempty requirement evidence',
       )
+    for (const { id, requirement } of options.requiredCriteria ?? []) {
+      const rows = requirements.filter(item => item.requirementId === id)
+      if (rows.length !== 1 || rows[0]?.requirement !== requirement) {
+        issues.push(`BLOCKING: reviewer must assess assigned requirement ${id} exactly once using its original text`)
+      } else if (verdicts.has('LOOKS_GOOD') && rows[0]?.status !== 'satisfied') {
+        issues.push(`BLOCKING: reviewer cannot approve while assigned requirement ${id} is incomplete`)
+      }
+    }
   }
   return issues
 }
@@ -1103,6 +1117,7 @@ function resolveReviewerFinalizationVerdict(
   )
     ? structured.filter((entry) => entry.schemaVersion !== undefined)
     : structured
+  if (creditable.some((entry) => entry.verdict === 'LOOKS_GOOD' && entry.findings.length > 0)) return ''
   for (const entry of creditable) {
     if (entry.verdict === 'LOOKS_GOOD') return 'LOOKS_GOOD'
     // Security-reviewer family: NON_BLOCKING is its clean verdict (see the
@@ -1267,6 +1282,8 @@ function visitForStructuredVerdict(
                 ? [
                     {
                       requirement,
+                      requirementId: typeof (item as Record<string, unknown>).requirementId === 'string'
+                        ? (item as { requirementId: string }).requirementId : undefined,
                       status: status.toLowerCase(),
                       evidence: Array.isArray(evidence)
                         ? evidence.filter(

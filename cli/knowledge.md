@@ -56,6 +56,7 @@
 - The shipped `knowledge-retriever`, `knowledge-reviewer` and `memory-manager` return evidence-backed proposals only. Their authenticated strict reads require the guarded Linux descriptor backend; raw index/archive/control readers and disk skill bootstrap are withheld. Ordinary unrestricted defaults are unchanged. See [agent boundaries](../docs/agents-and-tools.md#read-only-knowledge-and-memory-agents).
 - Plan artifact prefix/page/resume reads validate held no-follow regular single-link targets; command discovery/menu/help share static metadata. Queue admission checks live turn and backlog ownership, not the last render. Interrupt and refusal park work until explicit Resume; only a started revision is removed, and late preparation cannot discard a newer draft or its context.
 - `/extensions` opens the skills and MCP settings screen. `openbuff ext` exposes the same settings to scripts. The project trust decision applies to project extension settings and configuration.
+- Headless `--require-gate` uses the same run's fresh validation and review receipt. Successful todo updates after review refresh the receipt's final `workRemaining` value.
 - `/resume-plan` carries the selected plan slug with the admitted prompt, including via the queue. `plan-compaction-recovery.ts` reads the linked plan through guarded artifact readers; the global `/plan-use` pointer does not retarget an existing conversation link.
 
 ## Release smoke checks

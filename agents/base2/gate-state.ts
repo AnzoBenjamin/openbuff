@@ -259,6 +259,7 @@ export type Base2GateState = {
    * JSON-serializable record (never a Map/Set).
    */
   gatePassedFileMarkers?: Record<string, string>
+  gatePassedFileModes?: Record<string, import('@codebuff/common/util/gate-workspace').GateGitMode>
   lastReviewerGateSkipReason: string
   /**
    * Durable one-line mid-turn gate-progress note (e.g. "gate: validation

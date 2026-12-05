@@ -999,6 +999,24 @@ function tokenizeTmuxShellWords(segment: string): TmuxShellWord[] | undefined {
   return tokens
 }
 
+/** Decode the commit-message-only invocation accepted for scoped delivery. */
+export function reviewedCommitMessages(command: string): string[] | undefined {
+  const words = tokenizeTmuxShellWords(command)?.map(({ value }) => value)
+  if (!words || words[0] !== 'git' || words[1] !== 'commit') return undefined
+  const messages: string[] = []
+  for (let index = 2; index < words.length; index++) {
+    const word = words[index]!
+    if (word === '-m' || word === '--message') {
+      const message = words[++index]
+      if (!message?.trim()) return undefined
+      messages.push(message)
+    } else if (word.startsWith('--message=') && word.slice(10).trim()) {
+      messages.push(word.slice(10))
+    } else return undefined
+  }
+  return messages.length ? messages : undefined
+}
+
 /**
  * Resolves the executable at the start of a shell segment after consuming
  * leading POSIX assignment words and unwrapping `env` assignments/options and

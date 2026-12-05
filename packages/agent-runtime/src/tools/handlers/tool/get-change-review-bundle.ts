@@ -23,7 +23,11 @@ export const handleGetChangeReviewBundle = (async ({
     toolCallId: toolCall.toolCallId,
     input: {
       max_chars: toolCall.input.max_chars,
+      include_status: toolCall.input.include_status,
       skip_security_scan: toolCall.input.skip_security_scan,
+      review_paths: toolCall.input.review_paths,
+      expected_head: toolCall.input.expected_head,
+      patch_offset: toolCall.input.patch_offset,
     },
   }
   await previousToolCallFinished

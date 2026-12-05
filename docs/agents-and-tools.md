@@ -252,7 +252,8 @@ original bounded stdout/stderr remains available for recovery.
 For headless automation, `openbuff run --require-gate` exits non-zero unless
 this run records fresh configured validation and an independent Base2 review
 of its changed source, without waived, skipped, previously reused, or unfinished
-work. Missing evidence does not change the underlying run's termination reason.
+work. The final confirmed todo list determines whether any work remains.
+Missing evidence does not change the underlying run's termination reason.
 This option checks the configured gate; a typecheck-only hook is not proof that
 a test suite ran. The default headless exit-code behavior is unchanged.
 

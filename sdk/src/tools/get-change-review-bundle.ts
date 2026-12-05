@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
 import { lstat, open, readlink } from 'node:fs/promises'
 import path from 'node:path'
+import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
 import { LocalHarnessStore } from '../services/local-harness-store'
 import { resolveWorkspaceIdentity } from '../services/repository-identity'
 import { runSemgrepBaseline } from '../services/semgrep-baseline'
 import { ExecutionRefusalError, isExecutionRefusalError, scheduleNodeDeadline } from '../services/execution-launch'
-import { gitStatus, runGitBounded } from './git-status'
+import { gateGitEnvironment, gitStatus, runGitBounded } from './git-status'
 
 import type { CodebuffToolOutput } from '../../../common/src/tools/list'
 import type { WorkspaceStateV1 } from '@codebuff/common/types/workspace-state'
@@ -747,6 +748,9 @@ export async function getChangeReviewBundle(params: {
   max_chars?: number
   /** Omit the display-only status scan while retaining exact Git membership. */
   includeStatus?: boolean
+  reviewPaths?: string[]
+  expectedHead?: string
+  patchOffset?: number
   workspaceState?: WorkspaceStateV1
   signal?: AbortSignal
   securityScanRunner?: SemgrepRunner
@@ -759,6 +763,50 @@ export async function getChangeReviewBundle(params: {
   skipSecurityScan?: boolean
 }): Promise<CodebuffToolOutput<'get_change_review_bundle'>> {
   params = { ...params }
+  if (params.reviewPaths || params.expectedHead || params.patchOffset !== undefined) {
+    const { cwd, executionContext, signal, expectedHead } = params
+    const paths = [...new Set(params.reviewPaths)]
+    const offset = params.patchOffset ?? 0
+    const reject = (errorMessage: string): CodebuffToolOutput<'get_change_review_bundle'> =>
+      [{ type: 'json', value: { errorMessage } }]
+    if (!expectedHead || !/^(?:unborn|[a-f0-9]{40}|[a-f0-9]{64})$/.test(expectedHead) ||
+        !paths.length || paths.length > 1000 || !Number.isSafeInteger(offset) || offset < 0 ||
+        (offset > 0 && paths.length !== 1) || paths.some(file =>
+          !file || file.length > 1000 || /[\\:\x00-\x1f\x7f]/.test(file) ||
+          file.split('/').some(part => !part || ['.', '..', '.git', '.openbuff'].includes(part)) ||
+          isSessionArtifactPath(file) || isMandatorySensitiveReadPath(file))) {
+      return reject('A scoped baseline requires an expected HEAD and exact readable file paths.')
+    }
+    const git = (args: string[], branchId: string, maxOutputBytes: number, stdoutOffset?: number) => runGitBounded(args, cwd, signal, {
+      timeoutMs: SNAPSHOT_ID_GIT_TIMEOUT_MS, maxOutputBytes, executionContext,
+      environmentOverlay: gateGitEnvironment, branchId, phase: 'bundle', stdoutOffset,
+    })
+    const matchesHead = async () => {
+      const head = await git(['rev-parse', '--verify', 'HEAD'], 'bundle.scoped-head', 4096)
+      if (expectedHead !== 'unborn') return head.exitCode === 0 && head.stdout.trim() === expectedHead
+      if (head.exitCode <= 0 || head.executionRefusal) return false
+      const root = await git(['rev-parse', '--show-toplevel'], 'bundle.scoped-root', 4096)
+      return root.exitCode === 0 && path.resolve(root.stdout.trim()) === path.resolve(cwd)
+    }
+    if (!await matchesHead()) return reject('The scoped review comparison no longer matches HEAD.')
+    const maxChars = params.max_chars ?? 40_000
+    const patch = expectedHead === 'unborn' ? undefined : await git([
+      'diff', '--no-renames', expectedHead, '--', ...paths.map(file => `:(literal)${file}`),
+    ], 'bundle.scoped-diff', maxChars, offset)
+    if (patch && patch.exitCode !== 0) return reject(patch.stderr.trim() || 'The scoped Git patch is unavailable.')
+    const workspace = await resolveWorkspaceIdentity({ cwd, signal, executionContext, phase: 'bundle', timeoutMs: SNAPSHOT_ID_GIT_TIMEOUT_MS })
+    if (!await matchesHead()) return reject('HEAD changed while reading the scoped review comparison.')
+    if (offset > (patch?.stdoutTotalBytes ?? 0)) return reject('The requested patch offset is past the end of the current comparison.')
+    const truncated = patch?.stdoutTruncated === true
+    return [{ type: 'json', value: {
+      snapshotId: createHash('sha256').update(JSON.stringify([expectedHead, paths, patch?.stdoutSha256])).digest('hex'),
+      repositoryId: workspace.repositoryId, workspaceId: workspace.workspaceId,
+      files: paths, headCommit: expectedHead, diff: patch?.stdout ?? '',
+      diffBasis: 'worktree-vs-head', truncated, patchOffset: offset,
+      ...(truncated && { nextPatchOffset: patch?.stdoutWindowEnd ?? offset + maxChars }), ownership: [], validation: [], findings: [],
+      snapshotIdUsage: 'Scoped diff evidence only. Use the gate-assigned fingerprint for review attestation.',
+    } }]
+  }
   // (reliability: bundle-rev-parse-head-unbounded) the ENTIRE prelude runs
   // under the identity deadline: gitStatus threads its timeoutMs, HEAD
   // resolves through runGitBounded (a timeout resolves exitCode -1, which

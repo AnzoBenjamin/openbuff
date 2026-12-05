@@ -384,8 +384,12 @@ exposes a stable structured contract to the user:
 - The user-visible contract is a structured `<gate-state>` block. Tooling
   and downstream agents should parse that block rather than scraping
   surrounding prose.
-- File contents themselves are not logged into gate state or transcripts;
-  only the hash/byte-length marker and pass/fail status are recorded.
+- Gate state retains file markers, executable modes, and verdicts. Review
+  handoffs include a scoped patch against the exact comparison HEAD. When the
+  initial patch is clipped, the reviewer uses `get_change_review_bundle` with
+  exact `review_paths`, `expected_head`, and successive `patch_offset` values.
+  The gate checks those reads before accepting a verdict. A linked worktree
+  resolves its local HEAD and the repository's shared refs.
 - Versioned reviewer results must attest to every pending file and echo the
   exact fingerprint supplied for that review's file scope. Missing files,
   unsupported schemas, and missing or mismatched fingerprints block credit.
@@ -393,8 +397,13 @@ exposes a stable structured contract to the user:
   A protocol failure gets one reviewer-only retry, then remains blocked;
   neither `LOOKS_GOOD`, parent-owned requirements, nor a spent retry budget
   grants credit without attestation. Ordinary reviews require all five review
-  dimensions and nonempty requirement evidence. Eligible reduced reviews keep
-  their explicit smaller contract.
+  dimensions and nonempty requirement evidence. Explicit source criteria carry
+  IDs into each review, including after `Continue`. A `LOOKS_GOOD` receipt
+  with an actionable finding triggers a protocol retry.
+- Triage can use bounded text from task-owned untracked files. Specialists
+  review at most 200 assigned paths per dispatch, each with its own snapshot
+  fingerprint. Explicit runtime criteria remain open until their assigned
+  specialist assesses the measured evidence.
 - Missing hooks or hooks that match no changed files are surfaced as
   `REDUCED_ASSURANCE`. The progress message reports validation as skipped,
   not passed, even if source review can proceed. A confirmed hook skip or
@@ -418,9 +427,12 @@ terminal `touchedPaths`), see
 
 ### Git-committer commit guard and COMMIT ANYWAY bypass
 
-Git-committer runs terminal calls in order, admitting each call after the
-previous call settles. A failed staging or inspection preflight returns a
-blocked delivery receipt with the specific reason.
+Git-committer inspects the owned worktree changes and supplies the commit
+message. The SDK prepares a private index from the approved HEAD, verifies
+the file bytes and modes, runs commit checks, and publishes the exact Git tree
+against the expected branch tip. Unrelated staged changes remain in the
+caller's index. Existing partial staging in an owned file blocks delivery.
+An authorized push uses the published commit ID and its feature branch.
 
 When the gate system is active (`canSuggestFollowups !== undefined`), the
 tool executor (`packages/agent-runtime/src/tools/tool-executor.ts`) runs two
