@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { buildRuntimeAgentReceipt } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-utils'
 
 import { createGeneralAgent } from '../general-agent/general-agent'
 
@@ -195,6 +196,32 @@ describe('general-agent programmatic tools', () => {
         },
       },
     })
+  })
+
+  test('a completed generated answer retains bootstrap omissions without a partial agent receipt', () => {
+    const generator = createGeneralAgent({ model: 'opus' }).handleSteps!({
+      params: { directoryPaths: ['src'] },
+    } as any)
+    expect(generator.next().value).toMatchObject({ toolName: 'read_subtree' })
+    expect(generator.next({ toolResult: [] } as any).value).toMatchObject({ toolName: 'add_message' })
+    expect(generator.next({} as any).value).toMatchObject({ toolName: 'spawn_agent_inline' })
+    expect(generator.next({} as any).value).toBe('STEP')
+    const published = generator.next({
+      stepsComplete: true,
+      agentState: { output: { summary: 'Inspected the source separately and returned the findings.' } },
+    } as any).value
+    expect(published).toMatchObject({
+      toolName: 'set_output',
+      input: { preRead: { status: 'partial' } },
+    })
+    if (!published || typeof published !== 'object' || !('input' in published))
+      throw new Error('Expected generated final output')
+    const receipt = buildRuntimeAgentReceipt({
+      agentType: 'general-agent', agentId: 'general-bootstrap-complete',
+      output: { type: 'structuredOutput', value: published.input },
+    })
+    expect(receipt.status).toBe('completed')
+    expect(receipt.errors).toEqual([])
   })
 
   test('caps bootstrap attempts at 16 and reports each over-budget path', () => {

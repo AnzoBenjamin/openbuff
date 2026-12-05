@@ -64,7 +64,6 @@ import {
   destinationFromChunkEvent,
   processTextChunk,
 } from './stream-chunk-processor'
-import { computeCompletionSummary } from './completion-summary'
 import { CLI_LIVE_SESSION_ID, LIVE_RENDER_UI_COMMIT, LIVE_TERMINAL_IDLE_MS } from '../types/chat'
 import type { RenderUIDelivery } from '@codebuff/common/types/contracts/agent-runtime'
 
@@ -2038,17 +2037,9 @@ const handleFinish = (state: EventHandlerState, event: PrintModeFinish) => {
     const rootBlocks = dropTransientCompactionBlocks(
       markPendingCompactionInterrupted(blocks),
     )
-    const settledBlocks = settleOrphanedForegroundAgents(rootBlocks, settledIds)
-    const summary = computeCompletionSummary(settledBlocks)
-    if (!summary) return settledBlocks
-
-    return [
-      ...settledBlocks,
-      {
-        type: 'completion-summary' as const,
-        summary,
-      },
-    ]
+    // The final answer closes the turn. Keep lifecycle cleanup here; pending
+    // validation/review notices are added separately when the run settles.
+    return settleOrphanedForegroundAgents(rootBlocks, settledIds)
   })
   for (const id of settledIds) {
     updateStreamingAgents(state, { remove: id })

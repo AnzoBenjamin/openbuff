@@ -1,3 +1,4 @@
+import { closeIndexStorage } from '@codebuff/indexer'
 import { getProjectRoot } from '../project-files'
 import { base2GateVerificationSchema, runFailureMessage } from '@codebuff/common/types/run-outcome'
 import { captureRunDeadline, projectRunOutcomes } from '@openbuff/sdk'
@@ -73,6 +74,8 @@ export type RunHeadlessDeps = {
     model?: string
   }) => { ok: true } | { ok: false; message: string }
   sessionStore?: HeadlessSessionStore
+  /** Release command-owned index connections after the session and journal settle. */
+  closeIndexStorage?: (projectRoot: string) => Promise<void>
   /**
    * P2-T7: how to open the run journal for this run. Fail-open by contract:
    * returning undefined runs WITHOUT journaling instead of failing the run.
@@ -499,6 +502,15 @@ export async function runHeadlessCommand(
               ? closeError.message
               : String(closeError)
           }`,
+        )
+      }
+    }
+    if (!deps?.getClient || deps.closeIndexStorage) {
+      try {
+        await (deps?.closeIndexStorage ?? closeIndexStorage)(projectRoot)
+      } catch (error) {
+        writeStderr(
+          `openbuff run: index release failed: ${error instanceof Error ? error.message : String(error)}`,
         )
       }
     }

@@ -26,6 +26,20 @@ function makeEditBlock(
 }
 
 describe('computeCompletionSummary', () => {
+  test.each(['blocked', 'awaiting_validation', 'awaiting_review'])(
+    'keeps unfinished-work notices without an automatic summary: %s',
+    (currentPhase) => {
+      const reason = incompleteGateReason({ base2ActiveWork: {
+        currentPhase, pendingGateFiles: ['src/app.ts'], latestWorkSummary: 'Validation needs attention.',
+      } })
+      expect(reason).toBeDefined()
+      if (!reason) throw new Error('Expected unfinished-work notice')
+      const answer: ContentBlock = { type: 'text', content: 'The change is ready for validation.' }
+      const blocks = markIncompleteGate([answer], reason)
+      expect(blocks).toEqual([answer, { type: 'text', textType: 'status', content: reason }])
+    },
+  )
+
   test('does not promote a child verdict to a pass while Base2 is blocked', () => {
     const reason = incompleteGateReason({ base2ActiveWork: {
       currentPhase: 'blocked', pendingGateFiles: ['src/app.ts'], latestWorkSummary: 'Repair did not submit an edit.',

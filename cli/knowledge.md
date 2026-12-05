@@ -8,6 +8,11 @@
 
 ## Agent and tool reliability
 
+- Completed turns end with the final answer, without an automatically appended activity-count summary. Explicit blocked/pending validation or review notices still appear when the run settles; historical summary blocks remain readable.
+- Agent completion comes from the final report's own status and runtime outcome. A nested bootstrap inventory, inspected-system finding, or child result cannot set the parent agent's status. Bootstrap omissions remain in `preRead`; explicit partial/blocked reports, exhausted runs and missing scoped audit evidence retain their existing handling.
+- Headless `run` releases its index storage after the session and run journal close; an idle native service connection must not keep a completed command alive. Injected SDK clients retain ownership unless a cleanup seam is supplied.
+- Ordinary unrestricted CLI runs use the native disk view without a redundant `fileFilter`, preserving native audit, index retrieval (including children), graph-assisted affected-test discovery, and selected-test verification. Project-mode filters use the SDK sensitive-path policy and retain the existing Yarn authentication-config exclusions; arbitrary filtered/virtual views still refuse unfiltered native audit and index access.
+
 - PLAN is selected at host admission; the TUI displays admitted rather than requested authority. The local `@` menu uses the admitted roster and redacted readiness. A refused or unconfigured child does not inherit the root's model route.
 - Headless `run --require-gate` requires fresh configured validation and independent review; command exit, ordinary run completion and waivers are not gate success. `/review` remains a separate static advisory lane.
 - The Managed Workers Worktrees panel binds detached allocations to the approved local commit and keeps aggregation manual. `/memory operator` supports exact approved local changes and restart verification without replaying consent. See the [remediation evidence](../.agents/sessions/agent-tool-reliability-remediation/PLAN.md).

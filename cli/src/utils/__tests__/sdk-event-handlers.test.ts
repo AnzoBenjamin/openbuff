@@ -1243,6 +1243,28 @@ describe('sdk-event-handlers', () => {
     expect(blocks.filter((block) => block.type === 'agent')).toHaveLength(1)
   }, 12_000)
 
+  test('root finish leaves the final answer last without an automatic run summary', () => {
+    const { ctx, getMessages } = createTestContext()
+    const handleEvent = createEventHandler(ctx)
+    ctx.message.updater.updateAiMessageBlocks(() => [
+      {
+        type: 'tool', toolName: 'str_replace', toolCallId: 'edit-app',
+        input: { path: 'src/app.ts' }, lifecycle: 'succeeded',
+        outputRaw: [{ type: 'json', value: { message: 'String replace applied successfully.' } }],
+      },
+      { type: 'text', content: 'Updated the app and verified the change.' },
+    ])
+    dispatchValidEvent(handleEvent, {
+      type: 'finish', totalCost: 0,
+      runOutcome: { termination: 'completed' }, taskAcceptance: { status: 'unknown' },
+    })
+    const message = getMessages()[0]
+    expect(message.blocks).toHaveLength(2)
+    expect(message.blocks?.at(-1)).toEqual({ type: 'text', content: 'Updated the app and verified the change.' })
+    expect(message.runOutcome).toEqual({ termination: 'completed' })
+    expect(message.taskAcceptance).toEqual({ status: 'unknown' })
+  })
+
   test('root finish settles orphaned foreground agent cards', () => {
     const { ctx, getMessages } = createTestContext()
     const handleEvent = createEventHandler(ctx)
