@@ -27,7 +27,7 @@ const DEFAULT_EXCLUDE_DIRS = new Set([
 const MAX_FILE_SIZE = 500_000 // 500KB for text parsing
 const DEFAULT_MAX_FILES = 20_000
 
-function isGeneratedOperationalArtifact(relativePath: string): boolean {
+export function isGeneratedOperationalArtifact(relativePath: string): boolean {
   return (
     relativePath === '.agents/sessions' ||
     relativePath.startsWith('.agents/sessions/') ||

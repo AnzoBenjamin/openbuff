@@ -222,6 +222,36 @@ export class IndexManager {
     })
   }
 
+  /** Refresh due or dirty snapshots during host-owned idle maintenance. */
+  refreshIfNeeded(): void {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) {
+      this.forwardPendingMutationsTo(registered)
+      registered.refreshIfNeeded()
+      return
+    }
+    // Unlike an explicit query, maintenance must not bypass retry backoff
+    // for queued mutations or a lost publication race.
+    if (
+      this.config.enabled === false ||
+      this.buildPromise ||
+      Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS ||
+      (!this.forceRefresh && this.lastBuildError?.retryable === false)
+    ) {
+      return
+    }
+    const due =
+      this.forceRefresh ||
+      this.lastBuildError?.retryable ||
+      (this.index &&
+        (isIndexStale(this.index) ||
+          this.index.freshness === 'dirty' ||
+          this.index.freshness === 'unverified'))
+    if (!due) return
+    this.forceRefresh = true
+    this.ensureBuilt()
+  }
+
   /**
    * Monotonic in-process epoch incremented on every filesystem-mutation
    * signal ({@link markStale} / {@link markPathsChanged}). Readonly and never
@@ -1305,6 +1335,23 @@ export class IndexManager {
     const waitTimeoutNotice = this.waitTimedOut
       ? ' Timed out waiting for index build.'
       : ''
+    const statusMessage = this.index?.freshness === 'unverified'
+      ? 'Serving a previously valid discovery snapshot; source freshness is unverified.'
+      : state === 'ready'
+        ? 'Index ready.'
+        : state === 'stale'
+          ? refreshing
+            ? 'Serving a stale snapshot while refreshing.'
+            : 'Index refresh pending; serving a stale snapshot.'
+          : state === 'degraded'
+            ? 'Index ready with partial coverage or diagnostics.'
+            : state === 'failed'
+              ? 'Index build failed.'
+              : state === 'building'
+                ? 'Index is building.'
+                : state === 'disabled'
+                  ? 'Indexing is disabled.'
+                  : 'Index is empty or unavailable.'
     return {
       state,
       ready: Boolean(this.index),
@@ -1321,7 +1368,7 @@ export class IndexManager {
       ...(this.semanticSkippedCount > 0
         ? { semanticSkippedFiles: this.semanticSkippedCount }
         : {}),
-      message: `${this.index?.freshness === 'unverified' ? 'Serving a previously valid discovery snapshot; source freshness is unverified.' : state === 'ready' ? 'Index ready.' : state === 'stale' ? 'Serving a stale snapshot while refreshing.' : state === 'degraded' ? 'Index ready with partial coverage or diagnostics.' : state === 'failed' ? 'Index build failed.' : state === 'building' ? 'Index is building.' : state === 'disabled' ? 'Indexing is disabled.' : 'Index is empty or unavailable.'}${coverageNotice}${errorNotice}${semanticSkippedNotice}${waitTimeoutNotice}`,
+      message: `${statusMessage}${coverageNotice}${errorNotice}${semanticSkippedNotice}${waitTimeoutNotice}`,
     }
   }
 

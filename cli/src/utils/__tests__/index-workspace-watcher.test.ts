@@ -29,6 +29,32 @@ import type {
 } from '../index-dir-watch-worker'
 
 describe('index workspace watcher classification', () => {
+  test('ignores generated operational paths while retaining agent definitions and skills', () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-watch-operational-'))
+    try {
+      for (const fileName of [
+        '.agents/sessions', '.agents/sessions/task/STATE.json',
+        '.openbuff/artifacts', '.openbuff/artifacts/review/result.json',
+        'evals/buffbench/case-base2-lite-error-123.json',
+      ]) {
+        expect(classifyIndexWatchPath({ projectRoot, fileName })).toEqual({ kind: 'ignore' })
+      }
+      fs.mkdirSync(path.join(projectRoot, '.agents', 'skills', 'example'), { recursive: true })
+      for (const fileName of ['.agents/editor.ts', '.agents/skills/example/SKILL.md']) {
+        fs.writeFileSync(path.join(projectRoot, fileName), 'Source guidance\n')
+        expect(classifyIndexWatchPath({ projectRoot, fileName })).toEqual({ kind: 'changed', path: fileName })
+      }
+      fs.mkdirSync(path.join(projectRoot, '.agents', 'sessions', 'task'), { recursive: true })
+      fs.mkdirSync(path.join(projectRoot, '.openbuff', 'artifacts', 'review'), { recursive: true })
+      const dirs = collectWatchableDirectories(projectRoot)
+      expect(dirs).toContain(path.join(projectRoot, '.agents', 'skills', 'example'))
+      expect(dirs).not.toContain(path.join(projectRoot, '.agents', 'sessions'))
+      expect(dirs).not.toContain(path.join(projectRoot, '.openbuff', 'artifacts'))
+    } finally {
+      fs.rmSync(projectRoot, { recursive: true, force: true })
+    }
+  })
+
   test('disables recursive watching for Bun on Linux to prevent descriptor exhaustion', () => {
     expect(
       supportsRecursiveIndexWorkspaceWatcher({

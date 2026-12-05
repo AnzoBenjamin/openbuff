@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 import { MAX_PAST_MESSAGE_SNAPSHOTS, useChatStore } from '../chat-store'
 
@@ -17,6 +20,46 @@ const makeMessage = (id: string, runState?: unknown): ChatMessage => ({
 const setMessages = (messages: ChatMessage[]): void => {
   useChatStore.getState().setMessages(messages)
 }
+
+describe('chat-store mode preference', () => {
+  for (const savedMode of ['PLAN', 'EXECUTE_PLAN']) {
+    test(`respects saved ${savedMode} and keeps a later DEFAULT choice across new chats`, () => {
+      const profile = mkdtempSync(join(tmpdir(), 'openbuff-startup-mode-'))
+      const file = join(profile, 'settings.json')
+      const saved = JSON.stringify({ mode: savedMode, landingView: 'workspace' })
+      writeFileSync(file, saved)
+      try {
+        const modulePath = resolve(import.meta.dir, '../chat-store.ts')
+        const child = Bun.spawnSync([
+          process.execPath, '--no-env-file', '--no-install', '-e', `
+            const { useChatStore } = await import(${JSON.stringify(modulePath)})
+            const modes = [useChatStore.getState().agentMode]
+            useChatStore.getState().setAgentMode('DEFAULT')
+            modes.push(useChatStore.getState().agentMode)
+            useChatStore.getState().reset()
+            modes.push(useChatStore.getState().agentMode)
+            useChatStore.getState().toggleAgentMode()
+            modes.push(useChatStore.getState().agentMode)
+            useChatStore.getState().reset()
+            modes.push(useChatStore.getState().agentMode)
+            useChatStore.getState().setAgentMode('EXECUTE_PLAN')
+            useChatStore.getState().reset()
+            modes.push(useChatStore.getState().agentMode)
+            useChatStore.getState().setAgentMode('DEFAULT')
+            process.stdout.write('SAVED_MODES:' + JSON.stringify(modes))
+          `,
+        ], { env: { ...process.env, OPENBUFF_CONFIG_DIR: profile } })
+        expect(child.exitCode, child.stderr.toString()).toBe(0)
+        expect(child.stdout.toString()).toContain(
+          'SAVED_MODES:' + JSON.stringify([savedMode, 'DEFAULT', 'DEFAULT', 'PLAN', 'PLAN', 'EXECUTE_PLAN']),
+        )
+        expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ mode: 'DEFAULT', landingView: 'workspace' })
+      } finally {
+        rmSync(profile, { recursive: true, force: true })
+      }
+    })
+  }
+})
 
 describe('chat-store pastMessageSnapshots', () => {
   beforeEach(() => {

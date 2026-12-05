@@ -43,7 +43,15 @@ export async function mountRealSend(
   enableMapSet()
   spyOn(registries, 'whenRegistriesReady').mockResolvedValue(undefined)
   const getClient = spyOn(clients, 'getCodebuffClient').mockResolvedValue({ run } as Client)
-  spyOn(agents, 'loadAgentDefinitions').mockReturnValue([])
+  // Queue scenarios submit PLAN turns through the real admission check.
+  // Supply a compatible read-only root so those turns reach the SDK stub.
+  spyOn(agents, 'loadAgentDefinitions').mockReturnValue([{
+    id: 'base2-plan',
+    displayName: 'Queue plan fixture',
+    programmaticConfig: { planOnly: true },
+    toolNames: ['read_files'],
+    terminalPermissionProfile: 'read-only',
+  }])
   spyOn(providers, 'getOpenbuffProviderReadiness').mockReturnValue({ ok: true })
   spyOn(project, 'getProjectRoot').mockReturnValue(projectRoot)
   spyOn(runConfigs, 'createRunConfig').mockImplementation(

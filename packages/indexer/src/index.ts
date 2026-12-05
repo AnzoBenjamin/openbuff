@@ -80,7 +80,7 @@ export type {
 } from './repo-map'
 export { getPageRankAdjacency, personalizedPageRank } from './pagerank'
 export type { PageRankEdge, PersonalizedPageRankParams } from './pagerank'
-export { walkProject } from './file-walker'
+export { walkProject, isGeneratedOperationalArtifact } from './file-walker'
 export type { WalkedFile } from './file-walker'
 export { extractAssetRefs, extractGodotScriptRefs } from './asset-refs'
 export type { AssetRef } from './asset-refs'
