@@ -58,6 +58,80 @@ afterAll(() => {
   }
 })
 
+describe('IndexManager idle maintenance', () => {
+  test('refreshes an expired snapshot without a query and leaves healthy ticks idle', async () => {
+    const root = makeProject()
+    const mgr = IndexManager.getInstance(root, {})
+    await mgr.waitUntilReady(10_000, true)
+    const internal = mgr as unknown as {
+      index: MetadataIndex
+      lastBuildAttempt: number
+      buildPromise: Promise<void> | null
+    }
+    const fresh = internal.index
+    mgr.refreshIfNeeded()
+    expect(internal.buildPromise).toBeNull()
+    expect(internal.index).toBe(fresh)
+
+    const expiredAt = Date.now() - MAX_INDEX_AGE_MS - 1
+    internal.index = { ...internal.index, builtAt: expiredAt, lastFullReconciliationAt: expiredAt }
+    internal.lastBuildAttempt = 0
+    writeFileSync(join(root, 'src', 'auth.ts'), 'export function refreshedLogin() {}\n')
+    expect(mgr.getStatus()).toMatchObject({ state: 'stale', refreshing: false })
+    expect(mgr.getStatus().message).not.toContain('while refreshing')
+    expect(internal.buildPromise).toBeNull()
+
+    mgr.refreshIfNeeded()
+    const refresh = internal.buildPromise
+    expect(refresh).not.toBeNull()
+    mgr.refreshIfNeeded()
+    expect(internal.buildPromise).toBe(refresh)
+    await refresh
+    expect(mgr.getStatus()).toMatchObject({ state: 'ready', refreshing: false })
+    expect(internal.index.files['src/auth.ts']?.symbols).toContain('refreshedLogin')
+
+    internal.lastBuildAttempt = 0
+    const reconciled = internal.index
+    mgr.refreshIfNeeded()
+    expect(internal.buildPromise).toBeNull()
+    expect(internal.index).toBe(reconciled)
+  })
+
+  test('reconciles pending mutations after backoff without overlapping builds', async () => {
+    const root = makeProject()
+    const mgr = IndexManager.getInstance(root, {})
+    await mgr.waitUntilReady(10_000, true)
+    const internal = mgr as unknown as {
+      index: MetadataIndex
+      lastBuildAttempt: number
+      buildPromise: Promise<void> | null
+    }
+    writeFileSync(join(root, 'src', 'added.ts'), 'export const added = true\n')
+    mgr.markPathsChanged({ changedPaths: ['src/added.ts'], complete: true })
+    internal.lastBuildAttempt = Date.now()
+    mgr.refreshIfNeeded()
+    expect(internal.buildPromise).toBeNull()
+    expect(mgr.getStatus()).toMatchObject({ state: 'stale', refreshing: false })
+
+    internal.lastBuildAttempt = 0
+    mgr.refreshIfNeeded()
+    const refresh = internal.buildPromise
+    expect(refresh).not.toBeNull()
+    mgr.refreshIfNeeded()
+    expect(internal.buildPromise).toBe(refresh)
+    await refresh
+    expect(mgr.getStatus().state).toBe('ready')
+    expect(internal.index.files['src/added.ts']).toBeDefined()
+  })
+
+  test('leaves disabled indexes idle', () => {
+    const mgr = IndexManager.getInstance(makeProject(), { enabled: false })
+    mgr.markStale()
+    mgr.refreshIfNeeded()
+    expect(mgr.getStatus()).toMatchObject({ state: 'disabled', refreshing: false })
+  })
+})
+
 describe('IndexManager.markStale', () => {
   test('exposes markStale without throwing and is idempotent', () => {
     // Disabled config keeps this hermetic (no filesystem walk/build).

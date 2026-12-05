@@ -2209,6 +2209,15 @@ export async function* promptAiSdkStream(
                   type: 'usage',
                   runId: params.runId,
                   agentId: params.agentId,
+                  agentInstanceId: params.extraCodebuffMetadata?.agent_instance_id,
+                  ancestorRunIds: (() => {
+                    try {
+                      const ancestors: unknown = JSON.parse(params.extraCodebuffMetadata?.ancestor_run_ids ?? 'null')
+                      return Array.isArray(ancestors) && ancestors.every((id) => typeof id === 'string')
+                        ? ancestors as string[] : undefined
+                    } catch { return undefined }
+                  })(),
+                  requestId: scope.id,
                   model: attemptModel,
                   ...(reportedProvider ? { providerId: reportedProvider } : {}),
                   ...(modelResult.apiProtocol ? { apiProtocol: modelResult.apiProtocol } : {}),

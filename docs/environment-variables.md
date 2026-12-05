@@ -1,5 +1,7 @@
 # Environment Variables
 
+English | [简体中文](environment-variables.zh-CN.md)
+
 ## Quick Rules
 
 - Public client env: `NEXT_PUBLIC_*` only, validated in `common/src/env-schema.ts` (used via `@codebuff/common/env`).

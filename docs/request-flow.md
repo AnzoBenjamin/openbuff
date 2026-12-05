@@ -1,5 +1,7 @@
 # Request Flow: CLI → Local SDK → User-Configured Provider
 
+English | [简体中文](request-flow.zh-CN.md)
+
 This document traces the path a user prompt takes through Openbuff. Openbuff
 is local-first and BYOK: there is no hosted backend, credit ledger, or
 server-side proxy in the primary flow. The CLI/TUI talks to the SDK, the SDK

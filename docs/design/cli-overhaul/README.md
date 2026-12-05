@@ -1,5 +1,7 @@
 # CLI UI/UX overhaul
 
+English | [简体中文](README.zh-CN.md)
+
 The CLI uses outcome summaries, bounded inline previews and a focused reader for retained content. The reader provides local find, logical/source locations, outlines, row details and Back while preserving the conversation and draft. Setup, questions, queues, saved sessions, diagnostics and supporting command output use the same recovery and availability rules.
 
 [Design contract](../../../DESIGN.md) · [Plan](PLAN.md) · [Acceptance record](ACCEPTANCE.json) · [Research](RESEARCH.md) · [Wireframes](WIREFRAMES.md) · [Human testing](HUMAN-TESTING.md).

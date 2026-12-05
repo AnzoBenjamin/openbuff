@@ -9,6 +9,7 @@ import { wrapTextPreservingNewlines } from '../../utils/text-layout'
 import { BORDER_CHARS } from '../../utils/ui-constants'
 import { Button } from '../button'
 import { InspectAction } from '../inspect-action'
+import { AgentInlineResult } from './agent-inline-result'
 import { ContentWithMarkdown } from './content-with-markdown'
 import { createMarkdownPalette } from '../../utils/theme-system'
 import { hasMarkdown } from '../../utils/markdown-renderer'
@@ -57,6 +58,9 @@ interface AgentBranchItemProps {
   isStreaming: boolean
   /** Preview text shown when collapsed (empty string = no preview) */
   preview: string
+  /** Final output remains visible when activity is folded. */
+  finalResult?: string
+  telemetry?: ReactNode
   statusLabel?: string
   statusColor?: string
   statusIndicator?: string
@@ -81,6 +85,8 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
     isCollapsed,
     isStreaming,
     preview,
+    finalResult,
+    telemetry,
     statusLabel,
     statusColor,
     statusIndicator = '●',
@@ -290,7 +296,11 @@ export const AgentBranchItem = memo((props: AgentBranchItemProps) => {
           </text>
         </Button>
 
+        {telemetry}
         {onInspectAgent && <InspectAction label="Inspect agent" onClick={onInspectAgent} />}
+        {isCollapsed && finalResult && (
+          <AgentInlineResult text={finalResult} width={innerColWidth} onInspect={onInspectAgent} />
+        )}
         {isCollapsed ? (
           showCollapsedPreview ? (
             <Button

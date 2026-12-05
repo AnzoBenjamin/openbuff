@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { isGeneratedOperationalArtifact } from '@codebuff/indexer'
 import { directoryWatchWorkerSource } from './index-dir-watch-worker'
 
 import type { Dirent } from 'node:fs'
@@ -113,6 +114,7 @@ export function collectWatchableDirectories(
       }
       const childRelative = path.relative(root, child).replace(/\\/g, '/')
       if (
+        isGeneratedOperationalArtifact(childRelative) ||
         childRelative === cacheDir ||
         childRelative.startsWith(`${cacheDir}/`)
       ) {

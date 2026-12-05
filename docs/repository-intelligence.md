@@ -1,5 +1,7 @@
 # Repository intelligence and durable records
 
+English | [简体中文](repository-intelligence.zh-CN.md)
+
 The host prepares source discovery, remembered knowledge, applicable procedures,
 and validation evidence for each registered actor before execution. Prompt agents
 receive the packet in their first model request and after request reconstruction;

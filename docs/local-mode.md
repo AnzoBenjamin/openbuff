@@ -1,5 +1,9 @@
 # Openbuff Local/BYOK Provider Mode
 
+English | [简体中文](local-mode.zh-CN.md)
+
+[English CLI guide](./cli-guide.md) · [简体中文使用指南](./cli-guide.zh-CN.md)
+
 Openbuff is local-first software focused entirely on local/BYOK operation with no backend fallback, credits, or Openbuff subscription. You provide your own keys for user-configured providers (such as OpenAI, Anthropic/Claude, OpenRouter, or local models). Openbuff does not require hosted authentication, credits, run tracking, or hosted model inference.
 
 There is absolutely no backend fallback. Every LLM request must resolve to either:
@@ -524,7 +528,9 @@ still applies; an invalid/unconfigured explicit override fails instead of
 silently selecting the configured primary. Without that override, each agent
 step resolves the model in this priority order:
 
-1. `modes.default` or `modes.plan` overrides the built-in root agents (`base`, `base2` in default mode; `base-plan`, `base2-plan` in plan mode).
+1. `modes.default`, `modes.plan`, or `modes.executePlan` overrides the built-in
+   root agents (`base`/`base2`, `base-plan`/`base2-plan`, and
+   `base-execute-plan`/`base2-execute-plan`, respectively).
 2. `agents[agentId]` overrides subagents and other non-mode agents when present.
 3. `defaultModel` overrides every remaining agent when present.
 4. An explicit `model` passed by the caller is a last-resort fallback.

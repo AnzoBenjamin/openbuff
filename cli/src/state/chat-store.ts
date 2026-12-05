@@ -712,7 +712,9 @@ export const useChatStore = create<ChatStore>()(
         state.isChainInProgress = initialState.isChainInProgress
         state.slashSelectedIndex = initialState.slashSelectedIndex
         state.agentSelectedIndex = initialState.agentSelectedIndex
-        state.agentMode = initialState.agentMode
+        // Mode can change after module initialization; New Chat uses the
+        // current saved preference rather than the process-start snapshot.
+        state.agentMode = loadModePreference()
         state.hasReceivedPlanResponse = initialState.hasReceivedPlanResponse
         state.lastMessageMode = initialState.lastMessageMode
         state.runState = initialState.runState

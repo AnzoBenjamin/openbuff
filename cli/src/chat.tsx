@@ -877,8 +877,8 @@ export const Chat = ({
     }
   }, [isStreaming])
 
-  // Peek index status from the existing singleton (~2s). getStatus() may
-  // schedule an age-stale refresh; do not call ensureBuilt() from the UI.
+  // Peek index status from the existing singleton (~2s). Background
+  // maintenance owns refresh scheduling; UI status reads stay read-only.
   // Pause polling while streaming to avoid unnecessary work on the hot path.
   useEffect(() => {
     if (isStreaming) return

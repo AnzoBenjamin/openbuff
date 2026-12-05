@@ -2,6 +2,7 @@ import { describe, test, expect } from 'bun:test'
 
 import {
   buildHarnessApprovalPrompt,
+  createCliFileFilter,
   isSensitiveFile,
   isEnvTemplateFile,
 } from '../../utils/create-run-config'
@@ -80,7 +81,8 @@ describe('isSensitiveFile', () => {
     ['server.key', true],
     ['cert.p12', true],
     ['app.keystore', true],
-    ['server.crt', true],
+    ['server.crt', false],
+    ['server.cer', false],
 
     // Sensitive basenames
     ['.htpasswd', true],
@@ -90,6 +92,7 @@ describe('isSensitiveFile', () => {
     ['.npmrc', true],
     ['.NPMRC', true],
     ['.yarnrc.yml', true],
+    ['.yarnrc', true],
     ['auth.json', true],
     ['terraform.tfvars', true],
 
@@ -105,7 +108,9 @@ describe('isSensitiveFile', () => {
 
     // Substring patterns
     ['kubeconfig', true],
-    ['my-kubeconfig.yaml', true],
+    ['my-kubeconfig.yaml', false],
+    ['kubeconfig-example.yaml', false],
+    ['terraform.tfstate.example', false],
     ['terraform.tfstate', true],
     ['prod.tfstate.backup', true],
 
@@ -113,12 +118,33 @@ describe('isSensitiveFile', () => {
     ['package.json', false],
     ['README.md', false],
     ['src/index.ts', false],
-    ['.envrc', false],
+    ['.envrc', true],
+    ['.ENV.LOCAL', true],
+    ['.aws/config', true],
+    ['.docker/config.json', true],
+    ['config\\\\.kube\\\\config', true],
+    ['gcloud_credentials.json', true],
     ['credentials.ts', false],
     ['terraform.tf', false],
     ['kube-config.ts', false],
   ])('%s → %s', (file, expected) => {
     expect(isSensitiveFile(file)).toBe(expected)
+  })
+})
+
+describe('CLI file view admission', () => {
+  test('unrestricted disk reads have no custom filter to disable native tools', () => {
+    expect(createCliFileFilter('unrestricted')).toBeUndefined()
+  })
+
+  test('project reads retain credential restrictions and permit public source and examples', () => {
+    const filter = createCliFileFilter('project')!
+    for (const file of ['.env', '.ENV.LOCAL', '.aws/config', '.docker/config.json', 'private.key', '.yarnrc', 'config/.YARNRC.YML'])
+      expect(filter(file)).toEqual({ status: 'blocked' })
+    for (const file of ['server.crt', 'kubeconfig-example.yaml', 'terraform.tfstate.example'])
+      expect(filter(file)).toEqual({ status: 'allow' })
+    expect(filter('config/.env.example')).toEqual({ status: 'allow-example' })
+    expect(filter('config\\\\.ENV.EXAMPLE')).toEqual({ status: 'allow-example' })
   })
 })
 

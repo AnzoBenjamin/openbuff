@@ -12,12 +12,17 @@ import { enableMapSet } from 'immer'
 import { initializeThemeStore } from '../hooks/use-theme'
 import { setProjectRoot } from '../project-files'
 import { initTimestampFormatter } from '../utils/helpers'
+import { startIndexMaintenance } from '../utils/index-maintenance'
 import { enableManualThemeRefresh } from '../utils/theme-system'
 import { initAnalytics } from '../utils/analytics'
 import { getFingerprintId } from '../utils/fingerprint'
 import { initializeDirenv } from './init-direnv'
 
+let stopIndexMaintenance: (() => void) | undefined
+
 function startProjectIndex(baseCwd: string): void {
+  stopIndexMaintenance?.()
+  stopIndexMaintenance = undefined
   try {
     const indexingConfig = loadProviderConfigSync().config.indexing
     if (indexingConfig.enabled === false) return
@@ -25,7 +30,9 @@ function startProjectIndex(baseCwd: string): void {
       indexingConfig.semantic?.enabled && indexingConfig.semantic.model
         ? (createConfiguredEmbedder(indexingConfig.semantic.model) ?? undefined)
         : undefined
-    IndexManager.getInstance(baseCwd, indexingConfig, embedder).ensureBuilt()
+    const manager = IndexManager.getInstance(baseCwd, indexingConfig, embedder)
+    manager.ensureBuilt()
+    stopIndexMaintenance = startIndexMaintenance(manager)
   } catch (error) {
     console.debug('Failed to start codebase index:', error)
   }

@@ -23,6 +23,8 @@
 
 ## Cooperative supervised child settlement
 
+- `types/print-mode.ts` exposes `subagent_result` with each child's reconciled, artifact-settled `AgentReceipt` before its joined siblings finish. Context and memory events optionally carry `runId`, `agentInstanceId`, and ancestry; usage retains routing `agentId` and adds instance/request identity. These fields support per-agent presentation without changing receipt authority or treating missing token counts as zero.
+
 - `PreparedLaunch.admit` can observe extra host-owned cancellation. The extra signal may retire a pending admission, but never grants policy permission or widens the captured request or resource lifetime. A late approval cannot dispatch a cancelled job.
 - Supervised worker requests disclose a journal capability only when the parent has the authenticated durable sink. The host-observed `childRunId` identifies the registered run; it is not supplied by an untrusted receipt. `whenCleanupConfirmed` is an in-process join: unconfirmed cleanup does not release the owned path lease or journal generation.
 - `AgentRuntimeDeps` separates a retained detached-agent settlement from an unsupported detach. A process-bound worker without an independent owner refuses a nested detached batch before launch. Ordinary child observations do not make a generic run replayable.

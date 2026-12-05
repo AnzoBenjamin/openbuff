@@ -1323,6 +1323,13 @@ export const runAgentStep = async (
     // prevents openbuff.json overrides for generated runtime instance ids from matching.
     agentId: agentState.agentType ?? agentTemplate.id,
     requestScope: agentState.ancestorRunIds.length ? 'subagent' : 'root',
+    // Plain metadata survives the supervised provider bridge; routing still
+    // uses agentId above. These are runtime-owned telemetry identifiers.
+    extraCodebuffMetadata: {
+      ...params.extraCodebuffMetadata,
+      agent_instance_id: agentState.agentId,
+      ancestor_run_ids: JSON.stringify(agentState.ancestorRunIds),
+    },
     costMode: params.costMode,
     cacheDebugCorrelation: cacheDebugCorrelation
       ? serializeCacheDebugCorrelation(cacheDebugCorrelation)
@@ -3730,6 +3737,9 @@ export async function loopAgentSteps(
 
       onResponseChunk({
         type: 'context_window',
+        runId,
+        agentInstanceId: currentAgentState.agentId,
+        ancestorRunIds: [...currentAgentState.ancestorRunIds],
         used: currentAgentState.contextTokenCount,
         max: activeContextWindowForStatus,
         // Reuses the single hoisted `semanticBudget` for this iteration (see
@@ -4509,12 +4519,10 @@ export async function loopAgentSteps(
       currentParams = undefined
     }
 
-    // Emit exactly one deterministic per-turn memory reuse receipt for the
-    // ROOT run only (subagents/inline agents have a parentId). Carried on the
-    // live turn stream, never persisted to the memory-v2 event store. Fires
-    // once here on the completed finish path after the loop exits. Mirrors
-    // the existing `context_window` chunk emission.
-    if (!currentAgentState.parentId && currentAgentState.memoryReuse) {
+    // Each run publishes its own observed memory receipt. Instance identity
+    // keeps child receipts on their cards instead of the root transcript.
+    // The receipt travels on the live stream, not the memory-v2 event store.
+    if (currentAgentState.memoryReuse) {
       const receipt = currentAgentState.memoryReuse
       // conceptExpanded producer (P8): count the advisory concept-expansion
       // entries this turn's retrieval served, derived from the turn's
@@ -4535,7 +4543,13 @@ export async function loopAgentSteps(
           a.tool < b.tool ? -1 : a.tool > b.tool ? 1 : 0,
         )
       }
-      onResponseChunk({ type: 'memory_reuse', receipt })
+      onResponseChunk({
+        type: 'memory_reuse',
+        runId,
+        agentInstanceId: currentAgentState.agentId,
+        ancestorRunIds: [...currentAgentState.ancestorRunIds],
+        receipt,
+      })
       // Hand the stamped receipt to the SDK coordinator (finishTurn reads it
       // for usage correlation) instead of dropping it.
       currentAgentState.memoryUsageTurn = receipt

@@ -1388,12 +1388,15 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
       toolCallId: 'audit-write-call',
       content: jsonToolResult(value),
     })
-    const buildAuditReceipt = (toolMessage: ToolMessage) =>
+    const buildAuditReceipt = (toolMessage: ToolMessage, structured = false) =>
       buildRuntimeAgentReceipt({
         agentType: 'general-agent',
         agentId: 'general-audit-child',
         spawnParams,
-        output: {
+        output: structured ? {
+          type: 'structuredOutput',
+          value: { summary: 'Audit complete.', preRead: { status: 'partial' } },
+        } : {
           type: 'lastMessage',
           value: [{
             role: 'assistant',
@@ -1408,6 +1411,17 @@ describe('spawn_agent_inline onResponseChunk parentAgentId nesting', () => {
       expect(receipt.status).toBe('completed')
       expect(receipt.artifacts).toEqual([artifactPath])
       expect(receipt.errors).toEqual([])
+    })
+
+    it('completes a scoped audit despite a partial bootstrap inventory', () => {
+      const receipt = buildAuditReceipt(auditToolMessage(acknowledgment), true)
+      expect(receipt.status).toBe('completed')
+      expect(receipt.errors).toEqual([])
+      const refused = buildAuditReceipt(auditToolMessage(collision), true)
+      expect(refused.status).toBe('partial')
+      expect(refused.errors).toEqual([expect.objectContaining({
+        message: expect.stringContaining('write_audit_findings structuralReceipt'),
+      })])
     })
 
     it.each([

@@ -1693,6 +1693,41 @@ describe('reviewer receipt survives the degenerate ACK-echo retry (end-to-end se
  * structuralReceipt.
  */
 describe('buildRuntimeAgentReceipt general-agent completion contract', async () => {
+  test.each(['partial', 'blocked', 'failed', 'cancelled'] as const)(
+    'does not promote nested bootstrap/source status %s into the agent status',
+    (status) => {
+      const receipt = buildRuntimeAgentReceipt({
+        agentType: 'general-agent',
+        agentId: 'ga-bootstrap-status',
+        output: { type: 'structuredOutput', value: {
+          summary: 'Finished inspecting the requested source and returned findings.',
+          preRead: { status, entries: [{ path: 'src', status, reason: 'stale_inventory' }] },
+          findings: [{ status, summary: 'Status of the inspected system, not this agent.' }],
+        } },
+        agentState: { runOutcome: { termination: 'completed' }, messageHistory: [] } as any,
+      })
+      expect(receipt.status).toBe('completed')
+      expect(receipt.runOutcome?.termination).toBe('completed')
+      expect(receipt.outcome).toBe('ok')
+      expect(receipt.errors).toEqual([])
+      expect(JSON.stringify(receipt.output)).toContain('stale_inventory')
+    },
+  )
+
+  test.each(['completed', 'partial', 'blocked', 'failed', 'cancelled'] as const)(
+    'preserves the explicit final agent status %s',
+    (status) => {
+      for (const wrapped of [false, true]) {
+        const value = { summary: 'Final report.', status, preRead: { status: 'failed' } }
+        const receipt = buildRuntimeAgentReceipt({
+          agentType: 'general-agent', agentId: 'ga-explicit-status',
+          output: wrapped ? { type: 'structuredOutput', value } : value,
+        })
+        expect(receipt.status).toBe(status)
+      }
+    },
+  )
+
   test('credits a general-agent final assistant answer without task_completed', async () => {
     const receipt = buildRuntimeAgentReceipt({
       agentType: 'general-agent',

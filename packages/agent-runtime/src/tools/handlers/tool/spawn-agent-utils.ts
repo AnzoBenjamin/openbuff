@@ -2234,29 +2234,18 @@ function extractActionOutcomeConfirmedPaths(
 function findReceiptStatus(
   output: unknown,
 ): AgentReceipt['status'] | undefined {
-  let status: AgentReceipt['status'] | undefined
-  const visit = (value: unknown, depth = 0): void => {
-    if (status || !value || depth > 8) return
-    if (Array.isArray(value)) {
-      for (const item of value) visit(item, depth + 1)
-      return
-    }
-    if (typeof value !== 'object') return
-    const record = value as Record<string, unknown>
-    if (
-      record.status === 'completed' ||
-      record.status === 'partial' ||
-      record.status === 'blocked' ||
-      record.status === 'failed' ||
-      record.status === 'cancelled'
-    ) {
-      status = record.status
-      return
-    }
-    for (const nested of Object.values(record)) visit(nested, depth + 1)
-  }
-  visit(output)
-  return status
+  if (!output || typeof output !== 'object' || Array.isArray(output))
+    return undefined
+  const envelope = output as Record<string, unknown>
+  // Only the final report owns the agent's status. Bootstrap inventories,
+  // inspected-system findings and nested child results carry independent
+  // statuses; recursively scanning those mislabels completed work as partial.
+  const payload = envelope.type === 'structuredOutput' ? envelope.value : envelope
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload))
+    return undefined
+  const status = (payload as Record<string, unknown>).status
+  return status === 'completed' || status === 'partial' || status === 'blocked' ||
+    status === 'failed' || status === 'cancelled' ? status : undefined
 }
 
 function containsToolCall(value: unknown, toolName: string): boolean {

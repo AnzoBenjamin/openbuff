@@ -1,5 +1,7 @@
 import { useChatStore } from '../state/chat-store'
 import { recordUsageObservation } from './usage-observations'
+import { createAgentTelemetryStore, isChildTelemetry } from './agent-telemetry'
+import type { AgentTelemetryStore } from './agent-telemetry'
 import {
   applyBackgroundAgentObservation,
   backgroundAgentPoll,
@@ -64,7 +66,6 @@ import {
   destinationFromChunkEvent,
   processTextChunk,
 } from './stream-chunk-processor'
-import { computeCompletionSummary } from './completion-summary'
 import { CLI_LIVE_SESSION_ID, LIVE_RENDER_UI_COMMIT, LIVE_TERMINAL_IDLE_MS } from '../types/chat'
 import type { RenderUIDelivery } from '@codebuff/common/types/contracts/agent-runtime'
 
@@ -94,6 +95,7 @@ import type {
   PrintModeFinish,
   PrintModePhase,
   PrintModeSubagentFinish,
+  PrintModeSubagentResult,
   PrintModeSubagentStart,
   PrintModeToolCall,
   PrintModeToolResult,
@@ -190,6 +192,8 @@ export type EventHandlerState = {
   logger: Logger
   setIsRetrying: (retrying: boolean) => void
   onTotalCost?: (cost: number) => void
+  /** Hydrate pending telemetry after lifecycle handlers create the instance card. */
+  agentTelemetry?: AgentTelemetryStore
 }
 
 type TextDelta = { type: 'text' | 'reasoning'; text: string }
@@ -314,11 +318,49 @@ const handleSubagentStart = (
         ? spawnPromptText.slice(0, 200) + '\u2026' : spawnPromptText
       next = appendTextToAgentBlock(next, agentId, snippet, correlated ? 'reasoning' : 'text')
     }
-    return finished ? applySubagentFinish(next, finished, new Set()) : next
+    const finalized = finished ? applySubagentFinish(next, finished, new Set()) : next
+    return state.agentTelemetry?.hydrate(finalized) ?? finalized
   })
 
   if (tempId) state.streaming.streamRefs.setters.removeSpawnAgentInfo(tempId)
   updateStreamingAgents(state, { remove: tempId, add: finished || alreadyReported ? undefined : agentId })
+}
+
+const handleSubagentResult = (
+  state: EventHandlerState,
+  event: PrintModeSubagentResult,
+  spawns: SpawnObservations,
+) => {
+  if (shouldHideAgent(event.agentType) || spawns.reported.has(event.agentId)) return
+  const { agentId, agentType, parentAgentId, spawnToolCallId, spawnIndex } = event
+  const correlated = spawnToolCallId !== undefined && spawnIndex !== undefined
+  state.message.updater.updateAiMessageBlocks((blocks) => {
+    const slot = correlated ? findSpawnSlot(blocks, spawnToolCallId, spawnIndex, parentAgentId) : undefined
+    const actual = findUniqueAgentBlock(blocks, (block) => block.agentId === agentId)
+    if (slot && slot.agentId !== spawnSlotId(spawnToolCallId!, spawnIndex!) && slot.agentId !== agentId) return blocks
+    if (slot && actual && slot !== actual) return blocks
+    if (actual?.parentAgentId && parentAgentId && actual.parentAgentId !== parentAgentId) return blocks
+    if (actual?.spawnToolCallId && correlated &&
+        (actual.spawnToolCallId !== spawnToolCallId || actual.spawnIndex !== spawnIndex)) return blocks
+    const existing = slot ?? actual
+    const caller = parentAgentId ?? existing?.parentAgentId
+    const agent = applySpawnAgentResultToBlock({
+      ...(existing ?? createAgentBlock({ agentId, agentType })),
+      agentId, agentType, agentName: event.displayName,
+      parentAgentId: caller,
+      ...(correlated ? { spawnToolCallId, spawnIndex } : {}),
+    }, { value: event.agentReceipt.output, agentReceipt: event.agentReceipt })
+    spawns.reported.add(agentId)
+    const next = existing
+      ? updateBlocksRecursively(blocks, existing.agentId, (block) => block === existing ? agent : block)
+      : appendBlocksToCaller(blocks, caller, [agent])
+    const adopted = adoptRootAgentBlocks(next, agentId)
+    return state.agentTelemetry?.hydrate(adopted) ?? adopted
+  })
+  state.subagents.removeActiveSubagent(agentId)
+  state.streaming.streamRefs.setters.removeAgentAccumulator(agentId)
+  updateStreamingAgents(state, { remove: agentId })
+  if (correlated) updateStreamingAgents(state, { remove: spawnSlotId(spawnToolCallId, spawnIndex) })
 }
 
 const handleSubagentFinish = (
@@ -848,25 +890,13 @@ const applySpawnAgentResultToBlock = (
     if (!finalBlocks.some((entry) => entry.type === 'text' && entry.content === summary)) {
       finalBlocks = setAgentEvidence(finalBlocks, 'final-result', summary)
     }
-  } else if (nextStatus === 'partial' && receipt.errorMessage) {
-    const truncated = receipt.errorMessage.split('\n').slice(0, 6).join('\n')
-    const firstLine = truncated.split('\n')[0] ?? truncated
-    const alreadyHasErrorText = finalBlocks.some(
-      (b) =>
-        b.type === 'text' &&
-        b.textType === 'text' &&
-        b.content.includes(firstLine),
-    )
-    if (!alreadyHasErrorText) {
-      finalBlocks = [
-        ...finalBlocks,
-        {
-          type: 'text' as const,
-          textType: 'text' as const,
-          content: truncated,
-        },
-      ]
-    }
+  } else if ((nextStatus === 'partial' || nextStatus === 'failed' || nextStatus === 'cancelled') &&
+      (receipt.errorMessage || runFailureMessage(receipt))) {
+    const diagnostic = (receipt.errorMessage ?? runFailureMessage(receipt)!).split('\n').slice(0, 6).join('\n')
+    // Keep the failure beside the retained answer in the folded Result too.
+    // Reapplying the joined receipt replaces this same semantic slot.
+    finalBlocks = setAgentEvidence(finalBlocks, 'final-result',
+      content && !content.includes(diagnostic) ? `${content}\n\n${diagnostic}` : content || diagnostic)
   }
 
   // Apply when we have content/error, a receipt status to honor, or a background job.
@@ -1320,6 +1350,8 @@ const handleContextWindow = (
   state: EventHandlerState,
   event: PrintModeContextWindow,
 ) => {
+  // Correlated children update their own card, never the root status/eviction rail.
+  if (isChildTelemetry(event)) return
   // Context-window events carry the current token usage and max so the
   // CLI status bar can display how full the context window is, plus the
   // model-aware compaction budget so the chip can also show where compaction
@@ -1973,6 +2005,7 @@ const handleMemoryReuse = (
   state: EventHandlerState,
   event: PrintModeMemoryReuse,
 ) => {
+  if (isChildTelemetry(event)) return
   const r = event.receipt
   const line = `memory: ${r.skip} skip / ${r.narrow} narrow / ${r.full} full · reused ${r.recordsServed} evidence · gaps ${r.gapsRemaining} · recorded ${r.recordedDecisions} decisions${r.conceptExpanded ? ` · concept +${r.conceptExpanded}` : ''}`
   const explanations = [
@@ -2038,17 +2071,9 @@ const handleFinish = (state: EventHandlerState, event: PrintModeFinish) => {
     const rootBlocks = dropTransientCompactionBlocks(
       markPendingCompactionInterrupted(blocks),
     )
-    const settledBlocks = settleOrphanedForegroundAgents(rootBlocks, settledIds)
-    const summary = computeCompletionSummary(settledBlocks)
-    if (!summary) return settledBlocks
-
-    return [
-      ...settledBlocks,
-      {
-        type: 'completion-summary' as const,
-        summary,
-      },
-    ]
+    // The final answer closes the turn. Keep lifecycle cleanup here; pending
+    // validation/review notices are added separately when the run settles.
+    return settleOrphanedForegroundAgents(rootBlocks, settledIds)
   })
   for (const id of settledIds) {
     updateStreamingAgents(state, { remove: id })
@@ -2226,14 +2251,25 @@ export const createEventHandler = (
   renderUICommits?: WeakMap<Readonly<PrintModeToolCall>, () => void>,
 ) => {
     const usageSessionId = useChatStore.getState().chatSessionId
+    const telemetry = createAgentTelemetryStore()
+    state.agentTelemetry = telemetry
+    const projectTelemetry = (event: import('./agent-telemetry').AgentTelemetryEvent) => {
+      if (telemetry.observe(event)) {
+        state.message.updater.updateAiMessageBlocks(telemetry.hydrate)
+      }
+    }
     const earlyUpdates: EarlyBackgroundUpdates = new Map()
     const spawns: SpawnObservations = {
       called: new Map(), settled: new Set(), started: new Set(), reported: new Set(), finished: new Map(),
     }
     return (event: SDKEvent) => match(event)
-      .with({ type: 'usage' }, event => recordUsageObservation(usageSessionId, state.message.aiMessageId, event))
+      .with({ type: 'usage' }, event => {
+        recordUsageObservation(usageSessionId, state.message.aiMessageId, event)
+        projectTelemetry(event)
+      })
       .with({ type: 'subagent_start' }, (e) => handleSubagentStart(state, e, spawns))
       .with({ type: 'subagent_finish' }, (e) => handleSubagentFinish(state, e, spawns))
+      .with({ type: 'subagent_result' }, (e) => handleSubagentResult(state, e, spawns))
       .with({ type: 'tool_call' }, (e) => {
         const onCommitted = renderUICommits?.get(e)
         renderUICommits?.delete(e)
@@ -2246,7 +2282,10 @@ export const createEventHandler = (
       .with({ type: 'error' }, (e) => handleRuntimeError(state, e))
       .with({ type: 'provider_status' }, (e) => handleProviderStatus(state, e))
       .with({ type: 'phase' }, (e) => handlePhase(state, e))
-      .with({ type: 'context_window' }, (e) => handleContextWindow(state, e))
+      .with({ type: 'context_window' }, (e) => {
+        projectTelemetry(e)
+        handleContextWindow(state, e)
+      })
       .with({ type: 'context_compaction' }, (e) =>
         handleContextCompaction(state, e),
       )
@@ -2260,7 +2299,10 @@ export const createEventHandler = (
         handleContextRequestTrim(state, e),
       )
       .with({ type: 'job_update' }, (e) => handleJobUpdate(state, e, earlyUpdates))
-      .with({ type: 'memory_reuse' }, (e) => handleMemoryReuse(state, e))
+      .with({ type: 'memory_reuse' }, (e) => {
+        projectTelemetry(e)
+        handleMemoryReuse(state, e)
+      })
       .otherwise(() => undefined)
 }
 

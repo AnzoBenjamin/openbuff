@@ -1,8 +1,12 @@
 # Authentication Flow (Legacy Codebuff Cloud)
 
+English | [简体中文](authentication.zh-CN.md)
+
 > **⚠️ Legacy documentation only.** This document describes the upstream Codebuff
 > cloud authentication flow. **Openbuff's local/BYOK mode does not require any
-> Codebuff cloud authentication, Codebuff API key, login, or browser-based OAuth.**
+> Codebuff cloud authentication, Codebuff API key, or hosted Codebuff login.**
+> Optional ChatGPT/Codex provider OAuth is a separate current connection; it is
+> not the historical hosted flow described below.
 > Provider API keys are supplied by you and used locally for your configured
 > OpenAI-compatible or Anthropic-compatible providers (see [Local/BYOK Provider Mode](./local-mode.md)). The flow below is
 > preserved for reference and for users who may still interact with the upstream
@@ -105,5 +109,6 @@ sequenceDiagram
 
 > **Openbuff note:** None of the above database tables, sessions, fingerprints,
 > or OAuth flows are used when Openbuff runs in local/BYOK mode. The Openbuff
-> CLI skips authentication entirely and communicates directly with your
-> configured providers via `openbuff.json`.
+> CLI skips this hosted authentication flow and communicates directly with
+> configured providers via `openbuff.json`. Provider-specific credentials,
+> including optional ChatGPT/Codex OAuth, are configured separately.

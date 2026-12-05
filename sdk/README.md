@@ -1,5 +1,7 @@
 # Openbuff SDK
 
+English | [简体中文](README.zh-CN.md)
+
 Openbuff is a local-first, BYOK coding-agent SDK: tools run locally and model
 requests go directly to your configured provider. There is **no hosted
 Openbuff backend or inference fallback**. Configure a provider first, then

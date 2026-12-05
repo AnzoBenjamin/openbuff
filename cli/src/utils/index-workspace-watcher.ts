@@ -1,7 +1,7 @@
 import { existsSync, statSync, watch } from 'node:fs'
 import path from 'node:path'
 
-import type { IndexManager, IndexingConfig } from '@codebuff/indexer'
+import { isGeneratedOperationalArtifact, type IndexManager, type IndexingConfig } from '@codebuff/indexer'
 
 import { startDirectoryIndexWatch } from './index-dir-watch'
 
@@ -56,6 +56,7 @@ export function classifyIndexWatchPath(params: {
     .replace(/\/$/, '')
   if (
     IGNORED_TOP_LEVEL.has(topLevel) ||
+    isGeneratedOperationalArtifact(relativePath) ||
     relativePath === cacheDir ||
     relativePath.startsWith(`${cacheDir}/`)
   ) {

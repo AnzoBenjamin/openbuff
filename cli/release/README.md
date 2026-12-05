@@ -1,117 +1,87 @@
-# Openbuff — The most powerful coding agent
+# Openbuff
 
-Openbuff is an open-source, **local-first** agentic coding CLI that edits your codebase through natural language instructions using your configured OpenAI-compatible or Anthropic-compatible providers. No backend fallback, no credits, no subscription — bring your own keys (BYOK).
+A local-first coding CLI with configurable models, specialized agents, and an interactive terminal workspace.
 
-Instead of using one model for everything, Openbuff coordinates **specialized agents** that work together to understand your project and make precise changes.
+[English overview](https://github.com/AnzoBenjamin/openbuff/blob/main/README.md) · [简体中文](https://github.com/AnzoBenjamin/openbuff/blob/main/README.zh-CN.md) · [CLI guide](https://github.com/AnzoBenjamin/openbuff/blob/main/docs/cli-guide.md) · [中文使用指南](https://github.com/AnzoBenjamin/openbuff/blob/main/docs/cli-guide.zh-CN.md)
 
-1. Run `openbuff` from your project directory
-2. Tell it what to do
-3. It will read and write to files and run commands to produce the code you want
+## Install and connect
 
-Note: Openbuff will run commands in your terminal as it deems necessary to fulfill your request.
-
-## Installation
-
-To install Openbuff, run:
-
-```bash
+```sh
 npm install -g @openbuff/cli
+cd your-project
+openbuff
 ```
 
-(Use `sudo` if you get a permission error.)
+The npm wrapper downloads the platform binary and matching runtime assets. Release targets include Linux/macOS x64 and arm64, and Windows x64. macOS requires version 11 or newer. Windows terminal tools need Bash through Git for Windows, a custom `OPENBUFF_GIT_BASH_PATH`, or running Openbuff inside WSL. Specialized native tools and coordination capabilities have their own platform requirements.
 
-## Usage
+In the TUI, run `/setup` to choose a provider or custom gateway, connect credentials, select a model, and review the save scope. Use **Global** for cross-project configuration. API keys come from the environment variable named by the provider, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`; export it before launching. ChatGPT/Codex subscription access uses `/provider connect codex`. Local inference requires a running compatible server with the model already installed.
 
-After installation, you can start Openbuff by running:
+```sh
+openbuff provider doctor
+```
 
-```bash
+This checks local readiness without sending an inference request. In chat, `/provider status` shows effective configuration and `/models` opens routing. Openbuff has no hosted inference fallback or credit system; cloud providers still receive the context sent in model requests.
+
+## Work in the CLI
+
+```sh
 openbuff --cwd /path/to/project
+openbuff "Explain the API and its tests"
+openbuff --plan "Plan a migration before changing source"
+openbuff --continue
 ```
 
-If `--cwd` is omitted, Openbuff uses the current directory. Positional
-arguments are treated as the initial coding prompt, not as a project path.
+`--cwd` selects the interactive project directory; positional text is a prompt. A plain local launch restores a usable conversation without sending work.
 
-Once running, simply chat with Openbuff to say what coding task you want done.
+| Surface | Use |
+| --- | --- |
+| F7 / `/workspace` | Current work, recent chats, and session navigation. |
+| F8 / Agents | Tasks, captured activity, results, and guidance for live agents. |
+| F10 / `/jobs` | Owned background processes, captured logs, and reviewed stops. |
+| Ctrl+P | Command palette, files, output, work queue, and attachments. |
+| Ctrl+R | Prompt history search. |
+| `/extensions` | Skills and MCP tool grants. |
+| `/context`, `/index`, `/usage`, `/memory` | Context, retrieval, observed token usage, and durable memory. |
 
-## Features
+Finished agent cards show multiline results with inline expansion. Each joined child publishes its settled result independently of slower siblings. Context, provider token subtotals, and memory reuse counters are attached to the owning instance when observed; missing counts remain unknown.
 
-- Understands your whole codebase
-- Creates and edits multiple files based on your request
-- Can run your tests or type checker or linter; can install packages
-- It's powerful: ask Openbuff to keep working until it reaches a condition and it will
-- **Multi-agent orchestration** — a File Picker Agent, Planner Agent, Editor Agent, and Reviewer Agent work together so each step gets the right specialist
-- **Provider-flexible (BYOK)** — route each agent to OpenAI, Anthropic/Claude, ChatGPT/Codex OAuth, OpenRouter, opencode gateways, GLM/Z.ai, or local Ollama/LM Studio
-- **Custom agents** — run the `/init` command to create your own `.agents/` with TypeScript generators for programmatic control
+Use `/mode:default`, `/mode:plan`, and `/mode:execute_plan` for normal coding, restricted planning, and durable-plan execution. `/plans`, `/resume-plan`, and `/plan-status` connect plan artifacts to work. `/review` requests static advisory review; configured checks and the enforced validation gate are separate.
 
-Our users regularly use Openbuff to implement new features, write unit tests, refactor code, write scripts, or give advice.
+Esc/Ctrl+C interrupts active work when a local panel does not own the key; Ctrl+C clears a nonempty draft first. Ctrl+T folds/expands agent activity. `/undo` and `/redo` affect conversation messages, not filesystem changes. Consult `/help` for the active command directory.
 
-## Knowledge Files
+## Scripts and integration
 
-To unlock the full benefits of modern LLMs, we recommend storing knowledge alongside your code. Add a `knowledge.md` file anywhere in your project to provide helpful context, guidance, and tips for the LLM as it performs tasks for you.
-
-Openbuff can fluently read and write files, so it will add knowledge as it goes. You don't need to write knowledge manually!
-
-Some have said every change should be paired with a unit test. In 2024, every change should come with a knowledge update!
-
-## Tips
-
-1. Type `/help` or just `/` to see available commands.
-2. Create a `knowledge.md` file and collect specific points of advice. The assistant will use this knowledge to improve its responses.
-3. Type `undo` or `redo` to revert or reapply file changes from the conversation.
-4. Press `Esc` or `Ctrl+C` while Openbuff is generating a response to stop it.
-5. Run `/setup opencode-go` (or `openai`, `anthropic`, `codex`, `openrouter`, `ollama`, `glm`) to configure a provider, then `/provider` to manage config and `/models` to route individual agents.
-
-## Troubleshooting
-
-### Permission Errors
-
-If you are getting permission errors during installation, try using `sudo`:
-
-```
-sudo npm install -g @openbuff/cli
+```sh
+openbuff run --timeout 120 -p "Inspect the failing tests without editing files"
+printf '%s\n' 'Summarize the repository' | openbuff run --json
+openbuff run --continue -p "Now inspect the API tests"
 ```
 
-If you still have errors, it's a good idea to [reinstall Node](https://nodejs.org/en/download).
+Run headless commands from the target directory; `run` has no `--cwd`. `--json` produces NDJSON events, `--output-schema` requires a validated JSON object, and `--require-gate` requires fresh validation and independent Base2 review. `--model` selects a configured primary for this run and descendants.
 
-### Corporate Proxy / Firewall
+`serve` and `--attach` support ACP clients. `jobs`, `service`, `ext`, `mcp`, `review-runtime`, `dash`, and `replay` provide additional local integrations. See `openbuff <command> --help`. Linked sessions, managed workers, and worktree integration are explicit workflows; they do not automatically merge changes or inherit approvals.
 
-If you see `Failed to download openbuff: Request timeout` or `Failed to determine latest version`, you may be behind a corporate proxy or firewall.
+## Customize
 
-Openbuff respects standard proxy environment variables. Set `HTTPS_PROXY` to route traffic through your proxy:
-
-**Linux / macOS (bash/zsh):**
-
-```bash
-export HTTPS_PROXY=http://your-proxy-server:port
-openbuff
+```sh
+openbuff init --cwd /path/to/project
 ```
 
-**Windows (PowerShell):**
+Creates missing project knowledge and starter agent types without inference. Trusted local agents live in `.agents/`, skills in `.agents/skills/`; user definitions can live in `~/.agents/`. MCP servers need explicit tool grants. See the [agent/tool guide](https://github.com/AnzoBenjamin/openbuff/blob/main/docs/agents-and-tools.md) for Markdown/TypeScript definitions and generator calls using `{ toolName, input }`.
 
-```powershell
-$env:HTTPS_PROXY = "http://your-proxy-server:port"
-openbuff
+## Updates and troubleshooting
+
+```sh
+openbuff --check-update
+openbuff --update
 ```
 
-**Windows (CMD):**
+These are npm-wrapper actions. Keep the binary with matching parser grammars, queries, and manifests when installing manually.
 
-```cmd
-set HTTPS_PROXY=http://your-proxy-server:port
-openbuff
-```
+- No model or credential: inspect `/provider status` and run `/setup`.
+- Config changes not active: inspect loaded sources, mode/agent overrides, explicit config selection, and project trust.
+- Installation permissions: use a user-writable npm prefix or a Node version manager.
+- Download/proxy problems: the wrapper supports `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` (also lowercase forms). These settings describe wrapper downloads; provider connectivity has its own diagnostics.
+- Partial or failed work: inspect the individual result and receipts; model completion is not task acceptance.
 
-To make it permanent, add the `export` or `set` line to your shell profile (e.g. `~/.bashrc`, `~/.zshrc`, or Windows System Environment Variables).
-
-**Supported environment variables:**
-
-| Variable                      | Purpose                                                                           |
-| ----------------------------- | --------------------------------------------------------------------------------- |
-| `HTTPS_PROXY` / `https_proxy` | Proxy for HTTPS requests (recommended)                                            |
-| `HTTP_PROXY` / `http_proxy`   | Fallback proxy for HTTP requests                                                  |
-| `NO_PROXY` / `no_proxy`       | Comma-separated list of hostnames to bypass the proxy (port suffixes are ignored) |
-
-Both `http://` and `https://` proxy URLs are supported. Proxy authentication is supported via URL credentials (e.g. `http://user:password@proxy:port`).
-
-## Feedback
-
-We value your input! Please open a [GitHub issue](https://github.com/AnzoBenjamin/openbuff/issues) with your feedback. Thank you for using Openbuff!
+[Getting started](https://github.com/AnzoBenjamin/openbuff/blob/main/docs/getting-started.md) · [Configuration](https://github.com/AnzoBenjamin/openbuff/blob/main/docs/configuration.md) · [Documentation](https://github.com/AnzoBenjamin/openbuff/blob/main/docs/README.md) · [Report an issue](https://github.com/AnzoBenjamin/openbuff/issues)

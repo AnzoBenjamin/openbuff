@@ -1438,6 +1438,9 @@ describe('loopAgentSteps', () => {
     })
     expect(events).toContainEqual({
       type: 'context_window',
+      runId: expect.any(String),
+      agentInstanceId: agentState.agentId,
+      ancestorRunIds: agentState.ancestorRunIds,
       used: expect.any(Number),
       max: 32_000,
       // Model-aware semantic-compaction budget for this window, published so
@@ -1622,6 +1625,9 @@ describe('loopAgentSteps', () => {
     // together must clamp or suppress it itself.
     expect(events).toContainEqual({
       type: 'context_window',
+      runId: expect.any(String),
+      agentInstanceId: agentState.agentId,
+      ancestorRunIds: agentState.ancestorRunIds,
       used: expect.any(Number),
       max: 50_000,
       compactionTriggerTokens: 156_000,

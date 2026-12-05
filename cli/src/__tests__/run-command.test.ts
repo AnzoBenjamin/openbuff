@@ -58,6 +58,37 @@ function makeHarness(options?: {
 }
 
 describe('runHeadlessCommand', () => {
+  test.each([undefined, 'fixture run failed'])('awaits index release on success and failure: %s', async (throwMessage) => {
+    let release: (() => void) | undefined
+    const releasing = new Promise<void>((resolve) => { release = resolve })
+    let openedRelease: (() => void) | undefined
+    const entered = new Promise<void>((resolve) => { openedRelease = resolve })
+    const roots: string[] = []
+    const h = makeHarness({ throwMessage, deps: {
+      closeIndexStorage: async (root) => {
+        roots.push(root)
+        openedRelease!()
+        await releasing
+      },
+    } })
+    let returned = false
+    const running = runHeadlessCommand(h.args, h.deps).then((code) => {
+      returned = true
+      return code
+    })
+    await entered
+    expect(roots).toEqual(['/injected/project'])
+    expect(returned).toBe(false)
+    release!()
+    expect(await running).toBe(throwMessage ? 1 : 0)
+  })
+
+  test('reports index cleanup failure without replacing a delivered success', async () => {
+    const h = makeHarness({ deps: { closeIndexStorage: async () => { throw new Error('close failed') } } })
+    expect(await runHeadlessCommand(h.args, h.deps)).toBe(0)
+    expect(h.stderrLines).toContain('openbuff run: index release failed: close failed')
+  })
+
   test.each(['fresh', 'waived', 'skipped', 'stale', 'reused', 'unfinished', 'missing'] as const)(
     '--require-gate accepts only fresh completed evidence: %s',
     async (scenario) => {

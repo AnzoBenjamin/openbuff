@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   getAgentDisplayPrompt,
+  getAgentFinalResult,
   getBasherFinishedOutputPreview,
   truncateToSingleLinePreview,
 } from '../agent-display'
@@ -20,6 +21,28 @@ const createAgentBlock = (
   blocks: [],
   initialPrompt: '',
   ...overrides,
+})
+
+describe('getAgentFinalResult', () => {
+  test('preserves final paragraphs and prioritizes settled result evidence over streamed text', () => {
+    const result = 'Reviewed the API.\n\nTwo findings:\n1. Missing validation.\n2. Retry behavior needs coverage.'
+    const block = createAgentBlock({ status: 'complete', content: 'Earlier progress', blocks: [
+      { type: 'text', content: result, agentEvidence: 'final-result' },
+      { type: 'text', content: 'Some diagnostic', textType: 'status' },
+    ] })
+    expect(getAgentFinalResult(block)).toBe(result)
+    expect(getAgentFinalResult({ ...block, status: 'running' })).toBeUndefined()
+  })
+
+  test('uses an accepted set_output summary but ignores a rejected proposal', () => {
+    const block = createAgentBlock({ status: 'partial', blocks: [{
+      type: 'tool', toolName: 'set_output', toolCallId: 'final',
+      lifecycle: 'succeeded', input: { summary: 'Completed the API checks.\nDatabase checks remain.' },
+      outputRaw: [{ type: 'json', value: { message: 'Output set' } }],
+    }] })
+    expect(getAgentFinalResult(block)).toBe('Completed the API checks.\nDatabase checks remain.')
+    expect(getAgentFinalResult({ ...block, blocks: [{ ...block.blocks![0], lifecycle: 'failed' } as any] })).toBeUndefined()
+  })
 })
 
 describe('getAgentDisplayPrompt', () => {

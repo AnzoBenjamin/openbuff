@@ -205,6 +205,31 @@ export function getAgentOutcomePreview(
   )
 }
 
+/** Final prose stays readable independently of the folded activity preview. */
+export function getAgentFinalResult(agent: AgentContentBlock): string | undefined {
+  if (!['complete', 'partial', 'failed', 'cancelled'].includes(agent.status)) return
+  const blocks = agent.blocks ?? []
+  const final = blocks.findLast((block) => block.type === 'text' && block.agentEvidence === 'final-result')
+  if (final?.type === 'text' && final.content.trim()) return final.content.trim()
+  for (let index = blocks.length - 1; index >= Math.max(0, blocks.length - 1000); index--) {
+    const block = blocks[index]
+    if (block.type !== 'tool' || block.toolName !== 'set_output' ||
+        block.lifecycle === 'failed' || block.lifecycle === 'cancelled' ||
+        block.lifecycle === 'queued' || block.lifecycle === 'running' || block.outputRaw === undefined) continue
+    const record = getToolOutputRecords(block.outputRaw)[0]
+    if (record?.salvaged === true || record?.status === 'ignored') continue
+    const value = submittedReceiptValue(block.input)
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue
+    const report = value as Record<string, unknown>
+    const text = report.summary ?? report.message
+    if (typeof text === 'string' && text.trim()) return text.trim()
+  }
+  if (agent.content?.trim()) return agent.content.trim()
+  const prose = blocks.findLast((block) => block.type === 'text' && block.textType !== 'reasoning' && block.content.trim())
+  if (prose?.type === 'text') return prose.content.trim()
+  return undefined
+}
+
 export function getAgentOutcomeVerdict(
   agent: AgentContentBlock,
 ): string | null {

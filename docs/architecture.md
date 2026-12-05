@@ -1,5 +1,7 @@
 # Architecture Overview
 
+English | [简体中文](architecture.zh-CN.md)
+
 Openbuff is an independent, local-first, and Bring Your Own Key (BYOK) fork of Codebuff. It is a TypeScript monorepo (Bun workspaces) that provides an AI-powered coding assistant via a CLI and SDK. Openbuff is designed to run entirely on the user's local machine, routing all LLM inference to user-configured OpenAI-compatible or Anthropic-compatible providers with no hosted backend, subscription, or credit requirements.
 
 ## Monorepo Package Structure

@@ -1,5 +1,7 @@
 # Deterministic Edit System
 
+English | [简体中文](deterministic-edit-system.zh-CN.md)
+
 This document records usage guidance for deterministic harness tools that should be consistently registered before agent prompts recommend them.
 
 ## Search before editing

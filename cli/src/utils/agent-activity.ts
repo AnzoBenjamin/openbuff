@@ -44,6 +44,7 @@ export type AgentActivityRow = Readonly<{
   background?: boolean
   capturedOnly?: boolean
   outcomeDetail?: string
+  telemetry?: import('./agent-telemetry').AgentTelemetry
   toolsOmitted?: boolean
   spawnToolCallId?: string
   spawnIndex?: number
@@ -246,6 +247,7 @@ export function projectAgentActivity(
               : 'Last seen running'
             : statuses[block.status] ?? 'Unknown',
         outcomeDetail: block.runOutcome?.cause?.message,
+        telemetry: block.telemetry,
         steerable: running && block.status === 'running' && !starting,
         background: block.backgroundJobId !== undefined,
         spawnToolCallId: block.spawnToolCallId,

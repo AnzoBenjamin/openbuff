@@ -1,5 +1,7 @@
 # Development Guide
 
+English | [简体中文](development.zh-CN.md)
+
 As a Bring Your Own Key (BYOK), local-first fork, developing Openbuff is highly streamlined. Since there is no required hosted backend or remote credit system, most development tasks center around the CLI and SDK running locally on your machine with your own configured LLM keys.
 
 ## Getting Started (CLI & SDK Development)

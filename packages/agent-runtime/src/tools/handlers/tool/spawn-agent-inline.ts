@@ -334,9 +334,8 @@ export const handleSpawnAgentInline = (async (
           if (chunk.type === 'text') {
             if (chunk.text) {
               writeToClient({
-                type: 'text',
+                ...chunk,
                 agentId: chunk.agentId ?? childAgentState.agentId,
-                text: chunk.text,
               })
             }
             return
@@ -346,7 +345,8 @@ export const handleSpawnAgentInline = (async (
           const ensureParentAgentId = (): string | undefined => {
             if (
               chunk.type === 'subagent_start' ||
-              chunk.type === 'subagent_finish'
+              chunk.type === 'subagent_finish' ||
+              chunk.type === 'subagent_result'
             ) {
               return chunk.parentAgentId ?? parentAgentState.agentId
             }
@@ -365,6 +365,7 @@ export const handleSpawnAgentInline = (async (
             parentAgentId !== undefined &&
             (chunk.type === 'subagent_start' ||
               chunk.type === 'subagent_finish' ||
+              chunk.type === 'subagent_result' ||
               chunk.type === 'tool_call' ||
               chunk.type === 'tool_result')
           ) {
@@ -458,6 +459,19 @@ export const handleSpawnAgentInline = (async (
       spawnId: childAgentState.agentId,
     })
     receiptReconciled = true
+
+    if (!isContextPruner) {
+      writeToClient({
+        type: 'subagent_result',
+        agentId: childAgentState.agentId,
+        agentType,
+        displayName: agentTemplate.displayName,
+        parentAgentId: parentAgentState.agentId,
+        spawnToolCallId: toolCall.toolCallId,
+        spawnIndex: 0,
+        agentReceipt: receipt,
+      })
+    }
 
     return {
       output: [
