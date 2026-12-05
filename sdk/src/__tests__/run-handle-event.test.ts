@@ -149,7 +149,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     expect(fallbackInvalidations).toBe(0)
   })
 
-  it('requests approval and resumes a strict-mode terminal command', async () => {
+  it('requests approval and publishes the scoped commit in strict mode', async () => {
     spyOn(databaseModule, 'getUserInfoFromApiKey').mockResolvedValue({
       id: 'user-123',
       email: 'test@example.com',
@@ -167,7 +167,20 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
       path.join(os.tmpdir(), 'openbuff-approval-project-'),
     )
     harnessStateDirs.push(projectRoot)
-    execFileSync('git', ['init', '--quiet'], { cwd: projectRoot })
+    const git = (...args: string[]) => execFileSync('git', args, {
+      cwd: projectRoot,
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    })
+    git('init', '--quiet', '--template=')
+    git('config', 'user.name', 'Fixture')
+    git('config', 'user.email', 'fixture@example.invalid')
+    git('config', 'commit.gpgsign', 'false')
+    git('commit', '--quiet', '--allow-empty', '-m', 'Baseline')
+    const baseline = git('rev-parse', 'HEAD')
+    const ownedPath = 'approval.txt'
+    const content = 'Commit only after approval.\n'
+    nodeFs.writeFileSync(path.join(projectRoot, ownedPath), content)
 
     let terminalResult: ToolResultOutput[] | undefined
     spyOn(mainPromptModule, 'callMainPrompt').mockImplementation(
@@ -181,9 +194,10 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
             userInputId: promptId,
             toolName: 'run_terminal_command',
             input: {
-              command: 'git commit --dry-run --allow-empty -m approval-test',
+              command: 'git commit -m approval-test',
               mode: 'assistant',
               permission_profile: 'git-commit',
+              allowed_paths: [ownedPath],
               process_type: 'SYNC',
               owner: {
                 clientSessionId: promptId,
@@ -220,6 +234,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
       ),
       approvalMode: 'strict',
       requestApproval: async (request) => {
+        if (request.action === 'commit') expect(git('rev-parse', 'HEAD')).toBe(baseline)
         approvalRequests.push(request)
         return true
       },
@@ -228,7 +243,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
 
     const result = await client.run({
       agent: 'base2',
-      prompt: 'dry-run a commit',
+      prompt: 'Commit approval.txt with the message approval-test.',
     })
 
     expect(result.output.type).toBe('lastMessage')
@@ -246,7 +261,10 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     ).toMatchObject({
       harnessAction: 'commit',
       approvalReceiptId: expect.any(String),
+      exitCode: 0,
     })
+    expect(git('log', '-1', '--format=%s').trim()).toBe('approval-test')
+    expect(git('show', `HEAD:${ownedPath}`)).toBe(content)
   })
 
   it('validates overridden native client tool inputs before calling the override', async () => {
