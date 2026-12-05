@@ -1,5 +1,6 @@
 import z from 'zod/v4'
 
+import { agentReceiptSchema } from './agent-handoff'
 import { browserEvidenceSchema } from './browser-evidence'
 import { ContextPlanReceiptSchema } from './context-planner'
 import { toolResultOutputSchema } from './messages/content-part'
@@ -146,6 +147,11 @@ export type CachePrefixObservation = z.infer<typeof cachePrefixObservationSchema
 export const printModeUsageSchema = z.object({
   type: z.literal('usage'),
   runId: z.string(),
+  /** Actual runtime instance; agentId remains the provider routing/template ID. */
+  agentInstanceId: z.string().optional(),
+  ancestorRunIds: z.array(z.string()).optional(),
+  /** One observed provider attempt, for bounded consumer deduplication. */
+  requestId: z.string().optional(),
   agentId: z.string().optional(),
   model: z.string().optional(),
   providerId: z.string().min(1).max(128).optional(),
@@ -223,6 +229,19 @@ export type PrintModeSubagentFinish = z.infer<
   typeof printModeSubagentFinishSchema
 >
 
+/** Each child publishes its artifact-settled receipt before the joined batch completes. */
+export const printModeSubagentResultSchema = z.object({
+  type: z.literal('subagent_result'),
+  agentId: z.string(),
+  agentType: z.string(),
+  displayName: z.string(),
+  parentAgentId: z.string().optional(),
+  spawnToolCallId: z.string().optional(),
+  spawnIndex: z.number().int().nonnegative().optional(),
+  agentReceipt: agentReceiptSchema,
+})
+export type PrintModeSubagentResult = z.infer<typeof printModeSubagentResultSchema>
+
 export const printModeReasoningDeltaSchema = z.object({
   type: z.literal('reasoning_delta'),
   text: z.string(),
@@ -286,6 +305,9 @@ export type PrintModePhase = z.infer<typeof printModePhaseSchema>
  */
 export const printModeContextWindowSchema = z.object({
   type: z.literal('context_window'),
+  runId: z.string().optional(),
+  agentInstanceId: z.string().optional(),
+  ancestorRunIds: z.array(z.string()).optional(),
   used: z.number(),
   max: z.number(),
   compactionTriggerTokens: z.number().optional(),
@@ -315,6 +337,9 @@ export type PrintModeContextWindow = z.infer<
  */
 export const printModeMemoryReuseSchema = z.object({
   type: z.literal('memory_reuse'),
+  runId: z.string().optional(),
+  agentInstanceId: z.string().optional(),
+  ancestorRunIds: z.array(z.string()).optional(),
   receipt: MemoryReuseReceiptV1Schema,
 })
 export type PrintModeMemoryReuse = z.infer<typeof printModeMemoryReuseSchema>
@@ -722,6 +747,7 @@ export const printModeEventSchema = z.discriminatedUnion('type', [
   printModeProviderStatusSchema,
   printModeStartSchema,
   printModeSubagentFinishSchema,
+  printModeSubagentResultSchema,
   printModeSubagentStartSchema,
   printModeTextSchema,
   printModeToolCallSchema,

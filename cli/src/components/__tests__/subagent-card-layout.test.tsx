@@ -55,6 +55,48 @@ describe('subagent card width containment', () => {
     )
   })
 
+  test('a folded agent shows the final report as paragraphs outside the activity preview', () => {
+    const report = 'API inspection finished.\n\nThe first finding concerns validation.\nThe second finding concerns retries.'
+    const markup = renderToStaticMarkup(<AgentBranchItem
+      name="General Agent" isCollapsed isStreaming={false} preview="" finalResult={report} availableWidth={80}
+    />).replace(/<[^>]+>/g, '')
+    expect(markup).toContain('Result')
+    expect(markup).toContain(report)
+    expect(markup).not.toContain('...')
+  })
+
+  test('long results offer inline expansion and preserve terminal width', () => {
+    const report = Array.from({ length: 16 }, (_, i) => `Result line ${i + 1}`).join('\n')
+    const markup = renderToStaticMarkup(<AgentBranchItem
+      name="General Agent" isCollapsed isStreaming={false} preview="" finalResult={report} availableWidth={40}
+    />).replace(/<[^>]+>/g, '')
+    expect(markup).toContain('Result line 12')
+    expect(markup).not.toContain('Result line 13')
+    expect(markup).toContain('Show more result')
+  })
+
+  test.skipIf(process.env.NODE_ENV === 'production')('expands the final result inline with the real terminal renderer', async () => {
+    const { testRender } = await import('@opentui/react/test-utils')
+    const report = Array.from({ length: 16 }, (_, i) => `Report line ${i + 1}`).join('\n')
+    const setup = await testRender(<AgentBranchItem
+      name="General Agent" isCollapsed isStreaming={false} preview="" finalResult={report} availableWidth={42}
+    />, { width: 44, height: 30 })
+    try {
+      await setup.renderOnce()
+      const lines = setup.captureCharFrame().split('\n')
+      expect(lines.join('\n')).toContain('Report line 12')
+      expect(lines.join('\n')).not.toContain('Report line 16')
+      const row = lines.findIndex((line) => line.includes('Show more result'))
+      expect(row).toBeGreaterThanOrEqual(0)
+      await React.act(async () => setup.mockMouse.click(lines[row].indexOf('Show more result') + 1, row))
+      await setup.renderOnce()
+      expect(setup.captureCharFrame()).toContain('Report line 16')
+      expect(setup.captureCharFrame()).toContain('Show less')
+    } finally {
+      await React.act(async () => setup.renderer.destroy())
+    }
+  })
+
   test('wraps collapsed agent preview to the card content width', () => {
     const markup = renderToStaticMarkup(
       <AgentBranchItem

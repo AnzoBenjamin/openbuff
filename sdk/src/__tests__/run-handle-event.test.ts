@@ -1,6 +1,7 @@
 import * as mainPromptModule from '@codebuff/agent-runtime/main-prompt'
 import * as mcpClientModule from '@codebuff/common/mcp/client'
 import { createMockFs } from '@codebuff/common/testing/mocks/filesystem'
+import { buildRuntimeAgentReceipt } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-utils'
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import nodeFs from 'node:fs'
@@ -908,6 +909,13 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
           },
         })
 
+        await sendAction({ action: { type: 'response-chunk', userInputId: promptId, chunk: {
+          type: 'subagent_result', agentId: 'sub-1', agentType: 'commander', displayName: 'Commander',
+          parentAgentId: 'main-agent', spawnToolCallId: 'spawn-fixture', spawnIndex: 0,
+          agentReceipt: buildRuntimeAgentReceipt({ agentType: 'commander', agentId: 'sub-1',
+            output: { type: 'structuredOutput', value: { summary: 'Final child report.\n\nMultiline details.' } } }),
+        } } })
+
         await sendAction({
           action: {
             type: 'prompt-response',
@@ -985,7 +993,13 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
       'chunk:end',
       'event:subagent_finish:start',
       'event:subagent_finish:end',
+      'event:subagent_result:start',
+      'event:subagent_result:end',
     ])
+    expect(events.find((e) => e.type === 'subagent_result')).toMatchObject({
+      agentId: 'sub-1', spawnToolCallId: 'spawn-fixture', spawnIndex: 0,
+      agentReceipt: { status: 'completed', output: { type: 'structuredOutput', value: { summary: 'Final child report.\n\nMultiline details.' } } },
+    })
   })
 
   it('forwards subagent reasoning chunks as reasoning_chunk events (and keeps plain chunks as subagent_chunk)', async () => {

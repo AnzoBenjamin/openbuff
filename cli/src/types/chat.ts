@@ -102,6 +102,8 @@ export type ToolContentBlock = {
 export type AgentContentBlock = {
   type: 'agent'
   agentId: string
+  /** Observed telemetry for this exact runtime instance, scoped to this turn. */
+  telemetry?: import('../utils/agent-telemetry').AgentTelemetry
   agentName: string
   agentType: string
   content: string

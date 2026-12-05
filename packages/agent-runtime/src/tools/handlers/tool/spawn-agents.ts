@@ -1112,8 +1112,9 @@ export const handleSpawnAgents = (async (
   const foregroundAgents = validatedAgents.filter(
     (entry) => !entry.input.background,
   )
-  const results = await Promise.allSettled(
-    foregroundAgents.map(
+  // Normalize each execution independently so its receipt can settle while
+  // siblings are still running, including when this execution rejects.
+  const executionPromises = foregroundAgents.map(
       async ({
         input,
         agentTemplate,
@@ -1163,9 +1164,8 @@ export const handleSpawnAgents = (async (
             if (chunk.type === 'text') {
               if (chunk.text) {
                 writeToClient({
-                  type: 'text' as const,
-                  agentId: subAgentState.agentId,
-                  text: chunk.text,
+                  ...chunk,
+                  agentId: chunk.agentId ?? subAgentState.agentId,
                 })
               }
               return
@@ -1175,7 +1175,8 @@ export const handleSpawnAgents = (async (
             const ensureParentAgentId = () => {
               if (
                 chunk.type === 'subagent_start' ||
-                chunk.type === 'subagent_finish'
+                chunk.type === 'subagent_finish' ||
+                chunk.type === 'subagent_result'
               ) {
                 return (
                   chunk.parentAgentId ??
@@ -1194,6 +1195,7 @@ export const handleSpawnAgents = (async (
               parentAgentId !== undefined &&
               (chunk.type === 'subagent_start' ||
                 chunk.type === 'subagent_finish' ||
+                chunk.type === 'subagent_result' ||
                 chunk.type === 'tool_call' ||
                 chunk.type === 'tool_result')
             ) {
@@ -1203,18 +1205,25 @@ export const handleSpawnAgents = (async (
 
             const eventWithAgent = {
               ...chunk,
-              agentId: subAgentState.agentId,
+              agentId: ('agentId' in chunk ? chunk.agentId : undefined) ?? subAgentState.agentId,
             }
             writeToClient(eventWithAgent)
           },
         })
         return { ...result, agentType, agentName: agentTemplate.displayName }
       },
-    ),
-  )
+    ).map((execution): Promise<PromiseSettledResult<Awaited<typeof execution>>> =>
+      execution.then(
+        (value) => ({ status: 'fulfilled', value }),
+        (reason) => ({ status: 'rejected', reason }),
+      ),
+    )
+  const results: Awaited<(typeof executionPromises)[number]>[] = []
 
   const foregroundSettlements = await Promise.allSettled(
-    results.map(async (result, index): Promise<void> => {
+    executionPromises.map(async (execution, index): Promise<void> => {
+      const result = await execution
+      results[index] = result
       // Exception-safe foreground settle chain (mirrors the background settle
       // handlers and the inline handler): every settle step runs inside one
       // try whose finally guarantees the lease release and the discovery-shard
@@ -1229,13 +1238,14 @@ export const handleSpawnAgents = (async (
       let settleSucceeded = false
       let childSucceeded = false
       try {
+        let receipt: AgentReceipt
         if (result.status === 'fulfilled') {
           const { output, agentType, agentName, agentState } = result.value
           const handoff = validated.handoff
           // P2-T8: prefer a supervised spawn's own validated receipt
           // verbatim (see the background settle comment); the in-process
           // path keeps building the receipt here exactly as before.
-          const receipt =
+          receipt =
             result.value.supervisedReceipt ??
             (await buildRuntimeAgentReceiptWithArtifacts({
               agentType,
@@ -1280,7 +1290,7 @@ export const handleSpawnAgents = (async (
         } else {
           const agentTypeStr = validated.input.agent_type
           const handoff = validated.handoff
-          const receipt = await buildRuntimeAgentReceiptWithArtifacts({
+          receipt = await buildRuntimeAgentReceiptWithArtifacts({
             agentType: agentTypeStr,
             agentId: validated.subAgentState.agentId,
             handoff,
@@ -1314,6 +1324,19 @@ export const handleSpawnAgents = (async (
             schedulingReasons: validated.schedulingReasons,
           }
         }
+        // Publish only the reconciled, artifact-settled receipt. The event
+        // uses the parent's child identity even if a supervised receipt names
+        // the worker's own id; the joined report reuses this same receipt.
+        writeToClient({
+          type: 'subagent_result',
+          agentId: validated.subAgentState.agentId,
+          agentType: validated.agentType,
+          displayName: validated.agentTemplate.displayName,
+          parentAgentId: parentAgentState.agentId,
+          spawnToolCallId: toolCall.toolCallId,
+          spawnIndex,
+          agentReceipt: receipt,
+        })
         if (result.status === 'fulfilled' && childSucceeded) {
           parentAgentState.discoveryCoverage = recordDiscoveryResult({
             existing: parentAgentState.discoveryCoverage,

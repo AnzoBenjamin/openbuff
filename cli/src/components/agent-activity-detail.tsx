@@ -22,6 +22,7 @@ import {
   type ActivitySnapshotState,
   type ActivityTimelineEntry,
 } from '../utils/agent-activity'
+import { formatAgentTelemetryLines } from '../utils/agent-telemetry'
 import { boundedFallbackOutput } from '../utils/fallback-input-summary'
 import { hasMarkdown } from '../utils/markdown-renderer'
 import { capturedArtifacts } from '../utils/output-artifact'
@@ -252,6 +253,14 @@ export function AgentActivityDetail({
       <scrollbox ref={scrollRef} key={scope} flexBasis={0} flexGrow={1} minHeight={0} scrollX={false}
         horizontalScrollbarOptions={{ visible: false }}>
         <box flexDirection="column" paddingX={inset} gap={1}>
+          {row.telemetry && (
+            <box flexDirection="column">
+              <text fg={theme.foreground} attributes={TextAttributes.BOLD}>Usage</text>
+              {formatAgentTelemetryLines(row.telemetry).map((line) => (
+                <text key={line} fg={theme.muted} wrapMode="word">{line}</text>
+              ))}
+            </box>
+          )}
           {task?.text && (
             <box flexDirection="column">
               <box flexDirection="row" columnGap={2} flexWrap="wrap">

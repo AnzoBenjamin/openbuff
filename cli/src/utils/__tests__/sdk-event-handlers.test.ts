@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { buildRuntimeAgentReceipt } from '@codebuff/agent-runtime/tools/handlers/tool/spawn-agent-utils'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { committedMutationFixture } from '@codebuff/common/testing/fixtures/file-mutation'
@@ -1242,6 +1243,81 @@ describe('sdk-event-handlers', () => {
     expect(JSON.stringify(batchReceipt.outputRaw)).toContain('schedulingReasons')
     expect(blocks.filter((block) => block.type === 'agent')).toHaveLength(1)
   }, 12_000)
+
+  test.each(['completed', 'partial', 'failed', 'cancelled'] as const)(
+    'shows each child result before the joined batch settles: %s',
+    (status) => {
+      const { ctx, getMessages } = createTestContext()
+      const handle = createEventHandler(ctx)
+      const summary = 'API inspection finished.\n\nDetails are visible while the other agent runs.'
+      const receipt = buildRuntimeAgentReceipt({
+        agentType: 'general-agent', agentId: 'fast-child', status,
+        output: { type: 'structuredOutput', value: { summary } },
+      })
+      dispatchValidEvent(handle, { type: 'tool_call', toolName: 'spawn_agents', toolCallId: 'joined',
+        input: { agents: [{ agent_type: 'general-agent' }, { agent_type: 'general-agent' }] } })
+      for (const [spawnIndex, agentId] of ['fast-child', 'slow-child'].entries())
+        dispatchValidEvent(handle, { type: 'subagent_start', agentId, agentType: 'general-agent',
+          displayName: 'General Agent', onlyChild: false, parentAgentId: 'main-agent', spawnToolCallId: 'joined', spawnIndex })
+      const event = { type: 'subagent_result' as const, agentId: 'fast-child', agentType: 'general-agent',
+        displayName: 'General Agent', parentAgentId: 'main-agent', spawnToolCallId: 'joined', spawnIndex: 0, agentReceipt: receipt }
+      dispatchValidEvent(handle, event)
+      const blocks = getMessages()[0].blocks ?? []
+      expect(blocks.find((b) => b.type === 'tool' && b.toolCallId === 'joined')).toMatchObject({ lifecycle: 'running' })
+      expect(blocks.find((b) => b.type === 'agent' && b.agentId === 'slow-child')).toMatchObject({ status: 'running' })
+      const fast = blocks.find((b) => b.type === 'agent' && b.agentId === 'fast-child')
+      expect(fast).toMatchObject({ status: status === 'completed' ? 'complete' : status })
+      expect(fast?.type === 'agent' && fast.blocks).toContainEqual(expect.objectContaining({ agentEvidence: 'final-result', content: summary }))
+      dispatchValidEvent(handle, event)
+      dispatchValidEvent(handle, { type: 'tool_result', toolName: 'spawn_agents', toolCallId: 'joined', output: [{ type: 'json', value: [{
+        agentId: 'fast-child', agentType: 'general-agent', spawnIndex: 0,
+        value: receipt.output, agentReceipt: receipt,
+      }] }] })
+      const final = getMessages()[0].blocks?.find((b) => b.type === 'agent' && b.agentId === 'fast-child')
+      expect(final?.type === 'agent' && final.blocks?.filter((b) => b.type === 'text' && b.agentEvidence === 'final-result')).toHaveLength(1)
+    },
+  )
+
+  test('batched early results retain their failure details through a later start and finish', () => {
+    const { ctx, getMessages } = createTestContext()
+    let messages = getMessages()
+    const updater = createBatchedMessageUpdater('ai-1', (update) => { messages = update(messages) })
+    ctx.message.updater = updater
+    const handle = createEventHandler(ctx)
+    const receipt = buildRuntimeAgentReceipt({ agentType: 'general-agent', agentId: 'early-failed',
+      output: { type: 'structuredOutput', value: { summary: 'Retained analysis before failure.' } },
+      error: new Error('Provider connection closed.'),
+    })
+    const result = { type: 'subagent_result' as const, agentId: 'early-failed', agentType: 'general-agent',
+      displayName: 'General Agent', parentAgentId: 'main-agent', spawnToolCallId: 'failed-spawn', spawnIndex: 0, agentReceipt: receipt }
+    dispatchValidEvent(handle, result)
+    dispatchValidEvent(handle, result)
+    dispatchValidEvent(handle, { type: 'subagent_start', agentId: 'early-failed', agentType: 'general-agent',
+      displayName: 'General Agent', onlyChild: true, parentAgentId: 'main-agent', spawnToolCallId: 'failed-spawn', spawnIndex: 0 })
+    dispatchValidEvent(handle, { type: 'subagent_finish', agentId: 'early-failed', agentType: 'general-agent', displayName: 'General Agent', onlyChild: true })
+    updater.flush()
+    const agent = messages[0].blocks?.find((b) => b.type === 'agent')
+    expect(agent).toMatchObject({ status: 'failed' })
+    const finals = agent?.type === 'agent' ? agent.blocks?.filter((b) => b.type === 'text' && b.agentEvidence === 'final-result') : []
+    expect(finals).toHaveLength(1)
+    expect(JSON.stringify(finals)).toContain('Provider connection closed.')
+    expect(JSON.stringify(finals)).toContain('Retained analysis before failure.')
+    updater.dispose()
+  })
+
+  test('an early child result is adopted by its later start without losing the final report', () => {
+    const { ctx, getMessages } = createTestContext()
+    const handle = createEventHandler(ctx)
+    const receipt = buildRuntimeAgentReceipt({ agentType: 'general-agent', agentId: 'early-child',
+      output: { type: 'structuredOutput', value: { summary: 'Early retained result.' } } })
+    dispatchValidEvent(handle, { type: 'subagent_result', agentId: 'early-child', agentType: 'general-agent',
+      displayName: 'General Agent', parentAgentId: 'main-agent', spawnToolCallId: 'early-spawn', spawnIndex: 0, agentReceipt: receipt })
+    dispatchValidEvent(handle, { type: 'subagent_start', agentId: 'early-child', agentType: 'general-agent',
+      displayName: 'General Agent', onlyChild: true, parentAgentId: 'main-agent', spawnToolCallId: 'early-spawn', spawnIndex: 0 })
+    const agents = getMessages()[0].blocks?.filter((b) => b.type === 'agent')
+    expect(agents).toHaveLength(1)
+    expect(agents?.[0]).toMatchObject({ status: 'complete', blocks: [expect.objectContaining({ content: 'Early retained result.' })] })
+  })
 
   test('root finish leaves the final answer last without an automatic run summary', () => {
     const { ctx, getMessages } = createTestContext()

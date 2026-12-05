@@ -25,12 +25,14 @@ import { documentForAgent, outputBlockScope, outputScopeId, type OutputScope } f
 import { isTextBlock, LIVE_BACKGROUND_AGENT_TURN } from '../../types/chat'
 import {
   getAgentDisplayPrompt,
+  getAgentFinalResult,
   getAgentOutcomePreview,
   getAgentOutcomeVerdict,
   getAgentStateLabel,
   getRetainedAgentBlocks,
   getReviewTriageEvidence,
 } from '../../utils/agent-display'
+import { formatAgentTelemetryLines } from '../../utils/agent-telemetry'
 import { getAgentStatusInfo } from '../../utils/agent-helpers'
 import { classifyOutputOutcome } from '../../utils/output-outcome'
 import { withAnnotationDisclosure } from './annotation-disclosure'
@@ -531,7 +533,8 @@ export const AgentBranchWrapper = memo(
     const evidenceScope = outputBlockScope(outputScope ?? { messageId: keyPrefix, path: [] }, siblingBlocks ?? [agentBlock], agentBlock)
 
     const triageEvidence = getReviewTriageEvidence(agentBlock)
-    const preview = getCollapsedPreview(
+    const finalResult = getAgentFinalResult(agentBlock)
+    const preview = finalResult ? '' : getCollapsedPreview(
       agentBlock,
       isStreaming,
       isCollapsed,
@@ -583,6 +586,14 @@ export const AgentBranchWrapper = memo(
           isCollapsed={isCollapsed}
           isStreaming={isStreaming}
           preview={preview}
+          finalResult={finalResult}
+          telemetry={agentBlock.telemetry ? (
+            <box flexDirection="column" paddingLeft={1} paddingRight={1} minWidth={0}>
+              {formatAgentTelemetryLines(agentBlock.telemetry).map((line) => (
+                <text key={line} fg={theme.muted} wrapMode="word">{line}</text>
+              ))}
+            </box>
+          ) : undefined}
           statusLabel={stateLabel.startsWith('Last captured') || stateLabel === 'Outcome unknown'
             ? [stateLabel, verdict].filter(Boolean).join(' · ') : verdict ?? statusLabel ?? stateLabel}
           statusColor={

@@ -8,6 +8,8 @@
 
 ## Agent and tool reliability
 
+- Joined children publish `subagent_result` after their own receipt/artifact settlement, without waiting for siblings. Folded cards retain multiline final results with inline expansion; the Agents detail view remains available for captured activity. Context, observed token subtotals, and memory reuse counters attach to the exact agent instance; child telemetry cannot replace root context or append a root memory summary.
+
 - Completed turns end with the final answer, without an automatically appended activity-count summary. Explicit blocked/pending validation or review notices still appear when the run settles; historical summary blocks remain readable.
 - Agent completion comes from the final report's own status and runtime outcome. A nested bootstrap inventory, inspected-system finding, or child result cannot set the parent agent's status. Bootstrap omissions remain in `preRead`; explicit partial/blocked reports, exhausted runs and missing scoped audit evidence retain their existing handling.
 - Headless `run` releases its index storage after the session and run journal close; an idle native service connection must not keep a completed command alive. Injected SDK clients retain ownership unless a cleanup seam is supplied.
