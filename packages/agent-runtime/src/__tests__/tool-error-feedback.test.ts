@@ -12,14 +12,19 @@ describe('selectorless read_files feedback', () => {
     })
     expect(parsed).toHaveProperty('error')
     const error = (parsed as { error: string }).error
-    expect(error).toContain('This call named no files, so nothing was read')
+    expect(error).toContain('No files were read.')
+    expect(error).toContain('Each scoped selector needs its exact path')
+    expect(error).toContain('{"paths":["src/file.ts"]}')
   })
 
-  test('a read with a malformed explicit selector does not get the empty-read hint', () => {
+  test('shows the matching selector shape for a malformed explicit selector', () => {
     const parsed = parseRawToolCall({
       rawToolCall: { toolName: 'read_files', toolCallId: 'bad-around', input: { around: ['oops'] } },
     })
-    expect((parsed as { error?: string }).error ?? '').not.toContain('named no files')
+    expect(parsed).toHaveProperty('error')
+    const error = (parsed as { error: string }).error
+    expect(error).toContain('{"around":[{"path":"src/file.ts","match":"export function run"}]}')
+    expect(error).not.toContain('{"paths":["src/file.ts"]}')
   })
 })
 

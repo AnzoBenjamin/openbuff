@@ -36,6 +36,8 @@ bwrap --unshare-user --unshare-net --unshare-pid --die-with-parent --new-session
       echo "Network namespace does not have exactly one active interface (lo)" >&2; exit 2;
     }
     bun --no-env-file --no-install test --isolate ./sdk/src/__tests__/shipped-base2-contract.test.ts 2>&1 | tee /tmp/lifecycle-test.log
+    # The shipped contract suite runs 20 scenarios and one concurrent control.
+    required_cases=21
     passed= pass_summaries=0 invalid_counts=0
     while IFS= read -r line || [[ -n $line ]]; do
       if [[ $line =~ ^[[:space:]]*([0-9]+)[[:space:]]+(pass|skip|todo|fail)[[:space:]]*$ ]]; then
@@ -47,8 +49,8 @@ bwrap --unshare-user --unshare-net --unshare-pid --die-with-parent --new-session
         esac
       fi
     done < /tmp/lifecycle-test.log
-    [[ $pass_summaries -eq 1 && $passed == 18 && $invalid_counts -eq 0 ]] || {
-      echo "Lifecycle did not execute all 18 required cases without skips" >&2; exit 1;
+    [[ $pass_summaries -eq 1 && $passed == "$required_cases" && $invalid_counts -eq 0 ]] || {
+      echo "Lifecycle did not execute all $required_cases required cases without skips (pass count: ${passed:-missing})" >&2; exit 1;
     }
   ' openbuff-lifecycle "$net"
 printf 'P74_LIFECYCLE scope=%s platform=%s agent_bundle_sha256=%s sdk_entry_sha256=%s network=isolated-loopback\n' \

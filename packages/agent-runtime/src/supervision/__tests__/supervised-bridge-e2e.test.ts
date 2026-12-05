@@ -282,9 +282,10 @@ describe('supervised bridge e2e (P2-T8b, real child, linux-only)', () => {
       }
       deps.promptAiSdkStream = async function* ({ tools, messages }) {
         attempts++
-        if (attempts <= 3) {
+        if (attempts <= 2) {
+          expect(Object.hasOwn(tools ?? {}, 'read_files')).toBe(true)
           yield { type: 'tool-call', toolCallId: `empty-${attempts}`, toolName: 'read_files', input: { paths: [] } }
-        } else if (attempts === 4) {
+        } else if (attempts === 3) {
           expect(Object.keys(tools ?? {})).toEqual([])
           expect(JSON.stringify(messages)).toContain('READ_PLAN_RECOVERY')
           yield { type: 'text', text: '{"paths":' }
@@ -303,7 +304,7 @@ describe('supervised bridge e2e (P2-T8b, real child, linux-only)', () => {
         },
       }))
       expect(starts).toBe(1)
-      expect(attempts).toBe(5)
+      expect(attempts).toBe(4)
       expect(observedReads).toEqual(paths)
       expect(result.receipt).toMatchObject({ status: 'completed', runOutcome: { termination: 'completed' } })
     },
