@@ -241,12 +241,14 @@ export const handleReadFiles = (async (
     }
   }
 
-  const fileReadResult = await getFileReadingUpdates({
-    ...params,
-    requestedFiles: paths,
-    ranges,
-    capabilityIssuer,
-  })
+  const fileReadResult = paths.length || ranges.length
+    ? await getFileReadingUpdates({
+        ...params,
+        requestedFiles: paths,
+        ranges,
+        capabilityIssuer,
+      })
+    : buildReadFilesResultV1([])
   assertReadActive()
   const fileResults = fileReadResult.results.map((result) => {
     if (result.status === 'error') return result
@@ -297,10 +299,20 @@ export const handleReadFiles = (async (
   // still clear other reread reasons (failed_edit gates) but must not drop
   // context_compacted.
   const wholeFileGrantPaths = new Set<string>()
+  // Only a complete authenticated whole result from this call can seed a
+  // structural selector. Do not carry source into subsequent calls, even
+  // within one run: the adapter view or external bytes may have changed.
+  const observedWholeReads = new Map<
+    string,
+    NonNullable<ReturnType<typeof captureAuthenticatedWholeRead>>
+  >()
 
   for (const result of fileResults) {
     const verified = captureAuthenticatedWholeRead(result, capabilityIssuer)
     if (!verified) continue
+    if (paths.indexOf(result.path) === paths.lastIndexOf(result.path)) {
+      observedWholeReads.set(result.path, verified)
+    }
     if (
       !grantWholeFileReadAuthorization(
         fileProcessingState,
@@ -381,6 +393,14 @@ export const handleReadFiles = (async (
     if (!cached) {
       cached = (async () => {
         try {
+          const observed = observedWholeReads.get(path)
+          if (observed) {
+            blockDocumentsByPath.set(path, observed.document)
+            return {
+              content: observed.document.rawText,
+              sourceReadCapability: observed.anchor.readCapability,
+            }
+          }
           const read = await getFileReadingUpdates({
             requestFiles: params.requestFiles,
             requestedFiles: [path],

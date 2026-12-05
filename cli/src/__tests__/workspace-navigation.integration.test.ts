@@ -108,6 +108,10 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await waitFor(() => existsSync(endpoint), Boolean, 'the relay endpoint')
     start(112, 26, '--continue', 'alpha')
     await see(alphaTail, isWorkspace)
+    // The restored follow-to-bottom animation is asynchronous; wait for it
+    // to settle before sending a manual paging key so CI cannot race the
+    // initial follow intent.
+    await Bun.sleep(250)
     press('PageUp')
     await see('Latest', alphaTail)
     press('F8')

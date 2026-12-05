@@ -17,6 +17,16 @@ import { AgentActivityLink, type AgentActivityTarget } from './components/agent-
 import { AgentActivityScreen } from './components/agent-activity-screen'
 import { ChatHistoryScreen } from './components/chat-history-screen'
 import { WorkspaceJobsScreen } from './components/workspace-jobs-screen'
+import { ExtensionsScreen } from './components/extensions-screen'
+import { getProjectRoot as getExtensionsRoot } from './project-files'
+import {
+  getProjectAgentTrustStatus as getExtensionsAgentTrust,
+  initializeAgentRegistry as reloadAgentRegistryForExtensions,
+} from './utils/local-agent-registry'
+import {
+  getProjectSkillTrustStatus as getExtensionsSkillTrust,
+  initializeSkillRegistry as reloadSkillRegistryForExtensions,
+} from './utils/skill-registry'
 import { WorkspaceScreen } from './components/workspace-screen'
 import { ManagedWorkersScreen, type ManagedWorkersScreenProps } from './components/managed-workers-screen'
 import { useManagedWorkspaceWorkers } from './hooks/use-managed-workspace-workers'
@@ -1193,6 +1203,11 @@ export const Chat = ({
     setActivitySelection({ scope: activityScope, key: null })
   })
   const openWorkspaceJobs = useEvent(() => openActivityOverlay({ kind: 'jobs' }))
+  const openExtensions = useEvent(() => openActivityOverlay({ kind: 'extensions' }))
+  const reloadExtensionRegistries = useEvent(() => {
+    void reloadAgentRegistryForExtensions({ trustProjectAgents: getExtensionsAgentTrust() })
+    void reloadSkillRegistryForExtensions({ trustProjectSkills: getExtensionsSkillTrust() })
+  })
   const openWorkspace = useEvent(() => openActivityOverlay({ kind: 'workspace' }))
   useEffect(() => {
     // The restore effect starts first. Check the live store on the initial commit.
@@ -1728,6 +1743,7 @@ export const Chat = ({
 
       if (result.openProviderPicker) setProviderPickerOpen(true)
       if (result.openWorkspaceJobs) openWorkspaceJobs()
+      if (result.openExtensions) openExtensions()
       if (result.openWorkspace) openWorkspace()
       if (result.providerEdit) setProviderEdit(result.providerEdit)
       if (result.providerSetup) {
@@ -1754,6 +1770,7 @@ export const Chat = ({
       beginPresetSetup,
       openHistory,
       openWorkspaceJobs,
+      openExtensions,
       openWorkspace,
       setMessages,
     ],
@@ -2335,6 +2352,7 @@ export const Chat = ({
       onToggleCommandPalette: () => setCommandPaletteOpen((prev) => !prev),
       onOpenAgentActivity: openAgentActivity,
       onOpenWorkspaceJobs: openWorkspaceJobs,
+      onOpenExtensions: openExtensions,
       onOpenWorkspace: openWorkspace,
       onTogglePromptHistory: () => setPromptHistoryOpen((prev) => !prev),
     }),
@@ -2377,6 +2395,7 @@ export const Chat = ({
       setPromptHistoryOpen,
       openAgentActivity,
       openWorkspaceJobs,
+      openExtensions,
       openWorkspace,
     ],
   )
@@ -3206,6 +3225,7 @@ export const Chat = ({
         const routeLabels: Record<WorkspaceRoute['kind'], string> = {
           workspace: 'Workspace', activity: 'Agents', coordination: 'Sessions & inbox',
           jobs: 'Jobs', history: 'History', managed: 'Managed workers',
+          extensions: 'Extensions',
         }
         return (
           <box key={workspaceRouteKey(frame)} visible={!suspended} style={{
@@ -3279,6 +3299,9 @@ export const Chat = ({
                     rows={activityRows} activityAvailable={!attachedBackend || servedActivity.connection.status === 'live'} connection={attachedBackend ? servedActivity.connection : undefined} initialPeerId={frame.peerId} suspended={suspended} onClose={close} />
                 </box>
               </box>
+            ) : frame.kind === 'extensions' ? (
+              <ExtensionsScreen cwd={getExtensionsRoot() || process.cwd()} trustProject={getExtensionsAgentTrust()}
+                suspended={suspended} onChanged={reloadExtensionRegistries} onClose={close} />
             ) : frame.kind === 'jobs' ? (
               <WorkspaceJobsScreen {...workspaceJobs} suspended={suspended} navigationScope={attachedBackend ? activityScope : workspaceViewScope}
                 canOpenSession={canOpenJobSession} onOpenSession={openJobSession} onClose={close} />

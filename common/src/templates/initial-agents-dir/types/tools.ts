@@ -609,8 +609,16 @@ export interface GetTaskParams {
  */
 export interface GetChangeReviewBundleParams {
   max_chars?: number
+  /** Include the human-readable Git status. Defaults to true. The bundle always captures exact changed-file membership. */
+  include_status?: boolean
   /** Return Git evidence without running the optional static analyzer. */
   skip_security_scan?: boolean
+  /** Return a patch limited to these exact project-relative files. Requires expected_head. */
+  review_paths?: string[]
+  /** Comparison HEAD supplied by the review gate. */
+  expected_head?: string
+  /** Byte offset for an additional scoped patch page. Use one exact file path when paging. */
+  patch_offset?: number
 }
 
 /**
@@ -1065,6 +1073,8 @@ export interface RunTerminalCommandParams {
   cwd?: string
   /** For SYNC commands, request a host-owned output log even when the inline output fits. Logging does not change the command or its exit code. Use only a returned, verified path. */
   save_full_log?: boolean
+  /** Accept a matching successful validation receipt if the host can confirm the current inputs. Base2 defaults to reuse for recognized local checks. Set false when a fresh execution is requested. */
+  reuse_validation?: boolean
   /** Wall-clock bound in seconds, including startup and approval waits. Omitted or -1 adds no local timeout unless the host explicitly configures a default or cap. Cancellation and any finite parent/run deadline always apply. */
   timeout_seconds?: number
   /** Runtime-managed background job owner; agents must omit. */

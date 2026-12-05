@@ -55,6 +55,7 @@ import {
 import {
   getAgentRegistryDiagnostics,
   getLoadedMCPServers,
+  getMcpExtensionDiagnostics,
   getProjectAgentTrustStatus,
 } from '../utils/local-agent-registry'
 import { AGENT_MODES, ATTACHED_MODE_UNAVAILABLE } from '../utils/constants'
@@ -175,6 +176,7 @@ export type CommandResult =
       openModelRoutePicker?: boolean
       openProviderPicker?: boolean
       openWorkspaceJobs?: boolean
+      openExtensions?: boolean
       openWorkspace?: boolean
       providerSetup?: ReturnType<typeof parseOpenbuffSetupArgs>
       providerEdit?: ReturnType<typeof parseOpenbuffModelEdit>
@@ -1292,6 +1294,14 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       return { openWorkspaceJobs: true }
     },
   }),
+  defineCommand({
+    name: 'extensions',
+    handler: (params) => {
+      params.saveToHistory(params.inputValue.trim())
+      clearInput(params)
+      return { openExtensions: true }
+    },
+  }),
   defineCommandWithArgs({
     // N08: `/compact [focus]` reaches the runtime's manual compaction handler
     // (run-agent-step parseCompactCommand) with the focus text intact. While
@@ -1341,6 +1351,7 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
         skillsTrusted: getProjectSkillTrustStatus(),
         skillCount: getSkillCount(),
         mcpCount: Object.keys(getLoadedMCPServers()).length,
+        mcpGrantNeeded: getMcpExtensionDiagnostics().filter((d) => d.code === 'grant_needed').length,
         diagnostics: diagnostics.slice(0, 1000).map((diagnostic) => ({
           filePath: diagnostic.filePath,
           agentId: diagnostic.agentId,

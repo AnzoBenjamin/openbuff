@@ -1130,9 +1130,8 @@ describe('codeSearch', () => {
       const result = await searchPromise
       const value = asCodeSearchResult(result[0])
 
-      // Should have timed out with an error message
-      expect(value.errorMessage).toBeDefined()
-      expect(value.errorMessage).toContain('timed out')
+      expect(value.errorMessage).toMatch(/timed out after 1 second/i)
+      expect(value).not.toHaveProperty('executionRefusal')
     })
   })
 

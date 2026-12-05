@@ -2047,13 +2047,8 @@ describe('tool validation error handling', () => {
 
     expect('error' in result).toBe(true)
     if ('error' in result) {
-      // The base hint is always present; the around-specific hint appends.
-      expect(result.error).toContain('combinable selectors `paths`')
-      expect(result.error).toContain('`around` is an array of objects')
-      expect(result.error).toContain('`match` is the literal anchor string')
-      expect(result.error).toContain(
-        'Example: { "paths": ["src/file.ts"], "around": [{ "match": "function handleSpawnAgents" }] }',
-      )
+      expect(result.error).toContain('No files were read')
+      expect(result.error).toContain(JSON.stringify({ around: [{ path: 'src/file.ts', match: 'export function run' }] }))
     }
   })
 
@@ -2068,13 +2063,7 @@ describe('tool validation error handling', () => {
 
     expect('error' in result).toBe(true)
     if ('error' in result) {
-      expect(result.error).toContain(
-        '`symbols` entries are objects { "path": string, "names": string[] }',
-      )
-      expect(result.error).toContain('never bare strings')
-      expect(result.error).toContain(
-        'Example: { "symbols": [{ "path": "src/file.ts", "names": ["parseToolCallContent"] }] }',
-      )
+      expect(result.error).toContain(JSON.stringify({ symbols: [{ path: 'src/file.ts', names: ['run'] }] }))
     }
   })
 
@@ -2090,11 +2079,8 @@ describe('tool validation error handling', () => {
 
     expect('error' in result).toBe(true)
     if ('error' in result) {
-      expect(result.error).toContain(
-        '`windows` entries are objects { "path": string, "windowSize"?: number, "window"?: number }',
-      )
       expect(result.error).toContain('1-indexed')
-      expect(result.error).toContain('the first window is 1, not 0')
+      expect(result.error).toContain(JSON.stringify({ windows: [{ path: 'src/file.ts', window: 1 }] }))
     }
   })
 

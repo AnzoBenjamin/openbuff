@@ -6,7 +6,7 @@ import type { ChatHistoryEntry } from './chat-history'
 import type { InputValue, PendingAttachment } from '../types/store'
 
 export type WorkspaceRoute =
-  | { readonly kind: 'workspace' | 'activity' | 'jobs' }
+  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' }
   | { readonly kind: 'history'; readonly chatId?: string }
   | { readonly kind: 'coordination'; readonly peerId?: string }
   | { readonly kind: 'managed'; readonly workerId?: string; readonly runId?: string }

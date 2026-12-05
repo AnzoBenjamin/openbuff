@@ -28,6 +28,7 @@ type ReviewerCoverage = 'covered' | 'missing' | 'n/a'
 type ReviewerAttestationOptions = {
   requireFullEvidence?: boolean
   lightweight?: boolean
+  requiredCriteria?: Array<{ id: string; requirement: string }>
 }
 
 type StructuredReviewerOutput = {
@@ -38,6 +39,7 @@ type StructuredReviewerOutput = {
   dimensions?: Record<string, string>
   requirementCoverage?: Array<{
     requirement: string
+    requirementId?: string
     status: string
     evidence: string[]
   }>
@@ -46,11 +48,42 @@ type StructuredReviewerOutput = {
   schemaVersion?: number
   findingRecords?: ReviewerFindingRecord[]
   runtimeEvidenceRequests?: ReviewerRuntimeEvidenceRequest[]
+  runtimeEvidenceAssessments?: Array<{
+    id: string
+    receiptId: string
+    status: 'satisfied' | 'insufficient'
+  }>
 }
 
 type ReviewerRuntimeEvidenceRequest = {
   id: string
   description: string
+  criterion?: string
+}
+
+/** Triage and reviewer proposals cannot add mandatory acceptance criteria. */
+export function declaredRuntimeCriteria(requirements: string): string[] {
+  return requirements.slice(0, 16_000).split(/[\r\n;]+|(?<=[.!?])\s+/)
+    .map(normalizeRuntimeCriterion)
+    .filter((text) => text.length <= 500 && !/\b(?:optional|if convenient|if useful|not required|do not|don't|no need)\b/i.test(text))
+    .filter((text) => /^(?:required )?runtime evidence:\s*\S/i.test(text) ||
+      /^(?:please\s+)?(?:measure|benchmark|profile)\s+\S/i.test(text) ||
+      /^(?:please\s+)?(?:verify|confirm)\s+(?:at runtime\b|in a (?:local|test|staging) (?:instance|environment|server)\b)/i.test(text))
+    .slice(0, 20)
+}
+
+function normalizeRuntimeCriterion(text: string): string {
+  return text.trim().replace(/^(?:[-*]\s+|\d+[.)]\s+)/, '').replace(/\s+/g, ' ')
+}
+
+export function matchRuntimeCriterion(criterion: string | undefined, declared: string[]): string | undefined {
+  return criterion === undefined ? undefined : declared.find((text) => text === normalizeRuntimeCriterion(criterion))
+}
+
+/** Runtime requirements are adjudicated by the specialist evidence ledger. */
+export function getSpecialistSourceVerdict(toolResult: unknown): ReviewerFinalizationVerdict {
+  const verdict = resolveReviewerFinalizationVerdict(toolResult, false, true)
+  return verdict === 'NON_BLOCKING' ? '' : verdict
 }
 
 export function partitionSpecialistReviewBlockers(
@@ -340,6 +373,10 @@ export function collectReviewerAttestationIssues(
       'BLOCKING: reviewer returned conflicting structured verdicts in one result',
     ]
   }
+  if (structured.some((entry) => entry.schemaVersion !== undefined &&
+    entry.verdict === 'LOOKS_GOOD' && entry.findings.length > 0)) {
+    return ['BLOCKING: reviewer labeled a receipt LOOKS_GOOD while reporting actionable findings']
+  }
   // M1-T4a (fail closed, order-independent): when NO shaped entry reports the
   // EXPECTED fingerprint, two or more DISTINCT attestable v3 fingerprints make
   // the result ambiguous — more than one receipt's worth of attestation with no
@@ -449,6 +486,14 @@ export function collectReviewerAttestationIssues(
       issues.push(
         'BLOCKING: reviewer did not provide nonempty requirement evidence',
       )
+    for (const { id, requirement } of options.requiredCriteria ?? []) {
+      const rows = requirements.filter(item => item.requirementId === id)
+      if (rows.length !== 1 || rows[0]?.requirement !== requirement) {
+        issues.push(`BLOCKING: reviewer must assess assigned requirement ${id} exactly once using its original text`)
+      } else if (verdicts.has('LOOKS_GOOD') && rows[0]?.status !== 'satisfied') {
+        issues.push(`BLOCKING: reviewer cannot approve while assigned requirement ${id} is incomplete`)
+      }
+    }
   }
   return issues
 }
@@ -1016,13 +1061,14 @@ export function getSecurityReviewerFinalizationVerdict(
 function resolveReviewerFinalizationVerdict(
   toolResult: unknown,
   allowNonBlocking: boolean,
+  sourceOnly = false,
 ): 'LOOKS_GOOD' | 'NON_BLOCKING' | '' {
   // Automated gates accept only schema-backed structured reviewer output.
   const structured = collectStructuredReviewerOutputs(toolResult)
   // Coverage-adequacy contract (M6.3): missing coverage blocks finalization
   // even if the text verdict is LOOKS_GOOD / NON_BLOCKING.
   if (structured.some((entry) =>
-    entry.coverage === 'missing' || (entry.runtimeEvidenceRequests?.length ?? 0) > 0,
+    entry.coverage === 'missing' || (!sourceOnly && (entry.runtimeEvidenceRequests?.length ?? 0) > 0),
   )) {
     return ''
   }
@@ -1071,6 +1117,7 @@ function resolveReviewerFinalizationVerdict(
   )
     ? structured.filter((entry) => entry.schemaVersion !== undefined)
     : structured
+  if (creditable.some((entry) => entry.verdict === 'LOOKS_GOOD' && entry.findings.length > 0)) return ''
   for (const entry of creditable) {
     if (entry.verdict === 'LOOKS_GOOD') return 'LOOKS_GOOD'
     // Security-reviewer family: NON_BLOCKING is its clean verdict (see the
@@ -1235,6 +1282,8 @@ function visitForStructuredVerdict(
                 ? [
                     {
                       requirement,
+                      requirementId: typeof (item as Record<string, unknown>).requirementId === 'string'
+                        ? (item as { requirementId: string }).requirementId : undefined,
                       status: status.toLowerCase(),
                       evidence: Array.isArray(evidence)
                         ? evidence.filter(
@@ -1288,13 +1337,25 @@ function visitForStructuredVerdict(
               ]
             })
           : undefined,
+        runtimeEvidenceAssessments: Array.isArray(record.runtimeEvidenceAssessments)
+          ? record.runtimeEvidenceAssessments.slice(0, 4).flatMap((item) => {
+              if (!item || typeof item !== 'object') return []
+              const { id, receiptId, status } = item as Record<string, unknown>
+              if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
+                typeof receiptId !== 'string' || !receiptId || receiptId.length > 240 ||
+                (status !== 'satisfied' && status !== 'insufficient')) return []
+              return [{ id, receiptId, status }]
+            })
+          : undefined,
         runtimeEvidenceRequests: Array.isArray(record.runtimeEvidenceRequests)
           ? record.runtimeEvidenceRequests.slice(0, 4).flatMap((item) => {
               if (!item || typeof item !== 'object') return []
-              const { id, description } = item as Record<string, unknown>
+              const { id, description, criterion } = item as Record<string, unknown>
               if (typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id) ||
                 typeof description !== 'string' || !description.trim() || description.length > 1000) return []
-              return [{ id, description: description.trim() }]
+              return [{ id, description: description.trim(),
+                ...(typeof criterion === 'string' && criterion.length <= 500 && { criterion }),
+              }]
             })
           : undefined,
       })

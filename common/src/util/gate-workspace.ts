@@ -11,6 +11,10 @@ export type GateFileObservation =
   | { kind: 'absent' }
   | { kind: 'unavailable'; reason: 'unsupported' | 'protected' | 'unsafe-path' | 'changed' | 'read-failed' | 'too-large' | 'cancelled' }
 
+export type GateGitMode = '100644' | '100755'
+export type GateDeliveryFile = { path: string; marker: string; mode?: GateGitMode }
+export type GateDeliverySnapshot = { head: string; ref?: string; files: GateDeliveryFile[] }
+
 export const CHECK_SELECTED_TESTS = 'openbuff_check_selected_tests'
 
 /** Internal generator operation. Inputs identify evidence, never executable or argv. */
@@ -65,6 +69,12 @@ export type GateWorkspace = Readonly<{
   observe(path: string): GateFileObservation
   matchesCheckout(canonicalRoot: string): boolean
   observeComparisonBasis?(): string | undefined
+  observeGitHead?(): { head: string; ref?: string } | undefined
+  readAddedReviewText?(path: string): GateReviewedText
+  bindReviewerBaseline?(scope: { head: string; files: string[] }): void
+  hasChildBaseline?(input: { agentId: string; head: string; files: string[] }): boolean
+  observeDeliveryFile?(path: string): GateFileObservation & { mode?: GateGitMode }
+  bindReviewedDelivery?(snapshot: GateDeliverySnapshot | undefined, required: boolean): void
   checkSelectedTests?(input: unknown, signal: AbortSignal): Promise<GateSelectedTestsResult>
   /** Live receipts belong to this host/run, not restored session JSON. */
   hasSelectedTestsReceipt?(evidence: GateSelectedTestsResult): boolean
@@ -72,6 +82,10 @@ export type GateWorkspace = Readonly<{
   requestFingerprint?: string
   /** Input authority other than the prompt; a bare Continue may keep specialist review work. */
   specialistContinuationContext?: string
+  /** Host-captured validation policy and non-prompt authority for delivery-only reuse. */
+  deliveryContinuationContext?: string
+  /** Complete, host-observed source inputs for a joined direct reviewer, or unavailable for opaque discovery. */
+  childReviewDependencies?(input: { agentId: string; agentType: string }): Readonly<Record<string, string>> | undefined
   /** Verify a direct child's completed native read against the gate's snapshot marker. */
   hasChildRead?(input: {
     agentId: string
@@ -114,6 +128,7 @@ export type GateReviewedText =
 /** Host-side capture result; `readReviewedText` stays with the host. */
 export type CapturedGateWorkspace = GateWorkspace & {
   readReviewedText(path: string): GateReviewedText
+  readDeliveryBytes(path: string): (GateFileObservation & { mode?: GateGitMode; bytes?: Buffer })
 }
 
 const MAX_GATE_FILE_BYTES = 128 * 1024 * 1024
@@ -127,10 +142,10 @@ const sameGeneration = (a: BigIntStats, b: BigIntStats) =>
   sameIdentity(a, b) && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size && a.mode === b.mode
 
 /** Capture the admitted physical worktree once; do not recapture after replacement. */
-export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal): CapturedGateWorkspace | undefined {
-  if (!path.isAbsolute(projectRoot) || process.platform !== 'linux' ||
-      !fs.existsSync('/proc/self/fd') || !fs.constants.O_NOFOLLOW ||
-      !fs.constants.O_DIRECTORY || !fs.constants.O_NONBLOCK) return undefined
+export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal, options?: { standaloneDelivery?: boolean }): CapturedGateWorkspace | undefined {
+  const descriptorWalk = process.platform === 'linux' && fs.existsSync('/proc/self/fd') &&
+    !!fs.constants.O_NOFOLLOW && !!fs.constants.O_DIRECTORY && !!fs.constants.O_NONBLOCK
+  if (!path.isAbsolute(projectRoot) || (!descriptorWalk && !options?.standaloneDelivery)) return undefined
   let root: string
   let initial: BigIntStats
   try {
@@ -143,15 +158,16 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
   const identity = createHash('sha256')
     .update(JSON.stringify([root, String(initial.dev), String(initial.ino)]))
     .digest('hex')
-  const readFlags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK
+  const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
   const dirFlags = readFlags | fs.constants.O_DIRECTORY
 
-  type CapturedFile = GateReviewedText
+  type CapturedFile = GateReviewedText & { mode?: GateGitMode; bytes?: Buffer }
   // 'comparison' reads fixed git metadata (no sensitive-path refusal);
   // 'reviewed' reads a review target's text and keeps every refusal.
-  type ObserveMode = 'digest' | 'comparison' | 'reviewed'
-  function observe(relativePath: string, mode: ObserveMode = 'digest'): CapturedFile {
-      const captureComparisonText = mode !== 'digest'
+  type ObserveMode = 'digest' | 'comparison' | 'reviewed' | 'delivery' | 'delivery-bytes'
+  function observe(relativePath: string, mode: ObserveMode = 'digest',
+    directory = root, directoryIdentity = initial): CapturedFile {
+      const captureComparisonText = mode === 'comparison' || mode === 'reviewed'
       if (signal?.aborted) return unavailable('cancelled')
       const parts = relativePath.split('/')
       if (/[\\:\x00-\x1f\x7f]/.test(relativePath) ||
@@ -159,6 +175,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
         if (mode !== 'comparison' && (isMandatorySensitiveReadPath(relativePath) ||
           isMandatorySensitiveReadPath(path.join(root, relativePath)))) return unavailable('protected')
       const held: Array<{ fd: number; entry: string; absolute: string; stat: BigIntStats }> = []
+      const ancestors: Array<{ absolute: string; stat: BigIntStats }> = []
       const open = (entry: string, absolute: string, flags: number) => {
         const fd = fs.openSync(entry, flags)
         try {
@@ -171,21 +188,38 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
           throw error
         }
       }
-      const attached = () => held.every(target => {
+      const attached = () => ancestors.every(target => {
+        const current = fs.lstatSync(target.absolute, { bigint: true })
+        return current.isDirectory() && sameIdentity(target.stat, current) && fs.realpathSync(target.absolute) === target.absolute
+      }) && held.every(target => {
         const current = fs.lstatSync(target.entry, { bigint: true })
-        return fs.realpathSync(procFd(target.fd)) === target.absolute &&
+        return fs.realpathSync(descriptorWalk ? procFd(target.fd) : target.entry) === target.absolute &&
           (target.stat.isDirectory()
             ? current.isDirectory() && sameIdentity(target.stat, current)
             : current.isFile() && current.nlink === 1n && sameGeneration(target.stat, current))
       })
       try {
-        let current = open(root, root, dirFlags)
-        if (!sameIdentity(current.stat, initial)) return unavailable('changed')
+        let current = descriptorWalk ? open(directory, directory, dirFlags) : undefined
+        if (current && !sameIdentity(current.stat, directoryIdentity)) return unavailable('changed')
+        if (!descriptorWalk) ancestors.push({ absolute: directory, stat: directoryIdentity })
         for (let i = 0; i < parts.length; i++) {
           const part = parts[i]!
+          const absolute = path.join(current?.absolute ?? ancestors.at(-1)!.absolute, part)
           try {
-            current = open(path.join(procFd(current.fd), part), path.join(current.absolute, part),
-              i < parts.length - 1 ? dirFlags : readFlags)
+            if (descriptorWalk) {
+              current = open(path.join(procFd(current!.fd), part), absolute, i < parts.length - 1 ? dirFlags : readFlags)
+            } else {
+              const before = fs.lstatSync(absolute, { bigint: true })
+              if (fs.realpathSync(absolute) !== absolute) return unavailable('unsafe-path')
+              if (i < parts.length - 1) {
+                if (!before.isDirectory()) return unavailable('unsafe-path')
+                ancestors.push({ absolute, stat: before })
+              } else {
+                if (!before.isFile() || before.nlink !== 1n) return unavailable('unsafe-path')
+                current = open(absolute, absolute, readFlags)
+                if (!sameGeneration(before, current.stat)) return unavailable('changed')
+              }
+            }
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
               return attached() ? { kind: 'absent' } : unavailable('changed')
@@ -193,7 +227,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
             return unavailable('unsafe-path')
           }
         }
-        if (!current.stat.isFile() || current.stat.nlink !== 1n) return unavailable('unsafe-path')
+        if (!current?.stat.isFile() || current.stat.nlink !== 1n) return unavailable('unsafe-path')
         const sizeLimit = mode === 'comparison'
           ? MAX_COMPARISON_TEXT_BYTES
           : mode === 'reviewed' ? MAX_REVIEWED_TEXT_BYTES : MAX_GATE_FILE_BYTES
@@ -202,7 +236,7 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
         const length = Number(current.stat.size)
         const bytes = Buffer.allocUnsafe(64 * 1024)
         const hash = createHash('sha256')
-        const content = captureComparisonText ? Buffer.alloc(length) : undefined
+        const content = captureComparisonText || mode === 'delivery-bytes' ? Buffer.alloc(length) : undefined
         let position = 0
         while (position < length) {
           if (signal?.aborted) return unavailable('cancelled')
@@ -217,9 +251,11 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
         const digest = hash.digest('hex')
         // Reviewed text keeps a leading BOM so line byte offsets match the
         // raw document `read_files` reports.
-        return content
+        return content && captureComparisonText
           ? { kind: 'file', digest, byteLength: length, text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: mode === 'reviewed' }).decode(content) }
-          : { kind: 'file', digest, byteLength: length }
+          : { kind: 'file', digest, byteLength: length, ...((mode === 'delivery' || mode === 'delivery-bytes') && {
+            mode: (current.stat.mode & 0o100n) !== 0n ? '100755' : '100644',
+          }), ...(mode === 'delivery-bytes' && { bytes: content }) }
       } catch {
         return unavailable('read-failed')
       } finally {
@@ -230,25 +266,64 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
   }
 
   const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
-  const readHead = (): string | undefined => {
-    const head = observe('.git/HEAD', 'comparison')
+  // A linked worktree stores HEAD separately from its shared branch refs.
+  // Follow only Git's worktrees/<name> layout with a reciprocal gitdir file.
+  function gitMetadata() {
+    const marker = observe('.git', 'comparison')
+    if (marker.kind !== 'file' || !('text' in marker)) {
+      const read = (name: string) => observe(`.git/${name}`, 'comparison')
+      return { readLocal: read, readCommon: read }
+    }
+    const redirect = /^gitdir: ([^\r\n\x00]+)\r?\n?$/.exec(marker.text)?.[1]
+    if (!redirect) return undefined
+    try {
+      const gitDir = path.resolve(root, redirect)
+      if (path.basename(path.dirname(gitDir)) !== 'worktrees' || fs.realpathSync(gitDir) !== gitDir) return undefined
+      const commonDir = path.dirname(path.dirname(gitDir))
+      const localIdentity = fs.lstatSync(gitDir, { bigint: true })
+      const commonIdentity = fs.lstatSync(commonDir, { bigint: true })
+      if (!localIdentity.isDirectory() || !commonIdentity.isDirectory()) return undefined
+      const readLocal = (name: string) => observe(name, 'comparison', gitDir, localIdentity)
+      const readCommon = (name: string) => observe(name, 'comparison', commonDir, commonIdentity)
+      const backlink = readLocal('gitdir')
+      const shared = readLocal('commondir')
+      if (backlink.kind !== 'file' || !('text' in backlink) ||
+          path.resolve(gitDir, backlink.text.trim()) !== path.join(root, '.git') ||
+          shared.kind !== 'file' || !('text' in shared) ||
+          path.resolve(gitDir, shared.text.trim()) !== commonDir) return undefined
+      return { readLocal, readCommon }
+    } catch {
+      return undefined
+    }
+  }
+
+  const readHead = (): { head: string; ref?: string } | undefined => {
+    const metadata = gitMetadata()
+    if (!metadata) return undefined
+    const head = metadata.readLocal('HEAD')
     if (head.kind !== 'file' || !('text' in head)) return undefined
     const value = head.text.trim()
-    if (oid.test(value)) return value
-    const ref = value.match(/^ref: (refs\/heads\/[a-zA-Z0-9._/-]+)$/)?.[1]
+    if (oid.test(value)) return { head: value }
+    const ref = value.match(/^ref: (refs\/heads\/[^\x00-\x20\x7f~^:?*\[\\]+)$/u)?.[1]
     if (!ref || ref.split('/').some(part => !part || part === '.' || part === '..')) return undefined
-    const loose = observe(`.git/${ref}`, 'comparison')
-    if (loose.kind === 'file' && 'text' in loose) return oid.test(loose.text.trim()) ? loose.text.trim() : undefined
+    const loose = metadata.readCommon(ref)
+    if (loose.kind === 'file' && 'text' in loose) return oid.test(loose.text.trim()) ? { head: loose.text.trim(), ref } : undefined
     if (loose.kind !== 'absent') return undefined
-    const packed = observe('.git/packed-refs', 'comparison')
-    if (packed.kind === 'absent') return 'unborn'
+    const packed = metadata.readCommon('packed-refs')
+    if (packed.kind === 'absent') return { head: 'unborn', ref }
     if (packed.kind !== 'file' || !('text' in packed)) return undefined
     const matches = packed.text.split('\n').flatMap(line => {
       const separator = line.indexOf(' ')
       return separator > 0 && line.slice(separator + 1) === ref ? [line.slice(0, separator)] : []
     })
-    if (!matches.length) return 'unborn'
-    return matches.length === 1 && oid.test(matches[0]!) ? matches[0] : undefined
+    if (!matches.length) return { head: 'unborn', ref }
+    return matches.length === 1 && oid.test(matches[0]!) ? { head: matches[0]!, ref } : undefined
+  }
+
+  function observeGitHead() {
+    const first = readHead()
+    const second = first && readHead()
+    return first && second?.head === first.head && second.ref === first.ref ? first : undefined
   }
 
   return Object.freeze({
@@ -263,12 +338,12 @@ export function captureGateWorkspace(projectRoot: string, signal?: AbortSignal):
       }
     },
     observe: (file: string) => observe(file),
+    observeDeliveryFile: (file: string) => observe(file, 'delivery'),
+    readDeliveryBytes: (file: string) => observe(file, 'delivery-bytes'),
     readReviewedText: (file: string) => observe(file, 'reviewed'),
-    // Only fixed HEAD/ref metadata is read here, never config or worktree
-    // gitdir redirects. Repeat to catch a concurrent reference replacement.
-    observeComparisonBasis() {
-      const first = readHead()
-      return first && first === readHead() ? first : undefined
-    },
+    // Only fixed HEAD/ref metadata is read here. Repeat to catch concurrent
+    // changes to the worktree binding or reference.
+    observeGitHead,
+    observeComparisonBasis: () => observeGitHead()?.head,
   })
 }

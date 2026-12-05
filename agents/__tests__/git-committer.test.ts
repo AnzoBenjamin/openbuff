@@ -66,7 +66,8 @@ describe('git-committer (M5.2 resurrected)', () => {
     expect(tools).toContain('read_files')
     expect(tools).toContain('run_terminal_command')
     expect(tools).toContain('git_status')
-    expect(tools).toContain('git_branch')
+    expect(gitCommitter.programmaticToolNames).toContain('git_branch')
+    expect(tools).not.toContain('git_branch')
   })
 
   test('does not expose write/edit tools (commit only, no code changes)', () => {
@@ -151,7 +152,7 @@ describe('git-committer (M5.2 resurrected)', () => {
       input: { command: 'git status --short --branch' },
     })
     const branchStep = gen.next({
-      toolResult: [{ type: 'json', value: { stdout: '' } }],
+      toolResult: [{ type: 'json', value: { stdout: '', exitCode: 0 } }],
     } as any).value
     expect(branchStep).toMatchObject({
       toolName: 'git_branch',
@@ -215,89 +216,17 @@ describe('git-committer (M5.2 resurrected)', () => {
   const shellQuotePosix = (value: string) =>
     `'${value.replace(/'/g, "'\\''")}'`
 
-  // Drive the deterministic handleSteps prelude (status, branch/diff
-  // inspection, git add of owned paths, whitespace check) through the staged
-  // listing, feeding `stagedStdout` as the `git diff --cached --name-only`
-  // output, and return the next yielded step.
-  const advancePastStagedListing = (
-    gen: CommitterSteps,
-    ownedPaths: string[],
-    stagedStdout: string,
-  ): unknown => {
-    expect(gen.next().value).toMatchObject({
-      toolName: 'run_terminal_command',
-      input: { command: 'git status --short --branch' },
-    })
-    let step = gen.next(feedJson({ stdout: '', exitCode: 0 })).value
-    const expectedCommands = [
-      'git rev-parse --show-toplevel',
-      'git rev-parse --git-common-dir',
-      'git branch --show-current',
-      'git rev-parse --abbrev-ref --symbolic-full-name @{upstream}',
-      'git diff HEAD',
-      'git log --oneline -10',
-      `git add -- ${ownedPaths.map((path) => shellQuotePosix(path)).join(' ')}`,
-      'git diff --cached --check',
-      'git diff --cached --name-only',
-    ]
-    for (const command of expectedCommands) {
-      expect(step).toMatchObject({
-        toolName: 'run_terminal_command',
-        input: { command },
-      })
-      step = gen.next(
-        feedJson({
-          stdout:
-            command === 'git diff --cached --name-only' ? stagedStdout : '',
-          exitCode: 0,
-        }),
-      ).value
+  test('explicit scope uses a worktree preview and leaves staging to the host', () => {
+    const gen = gitCommitter.handleSteps!({ params: { owned_paths: ['src/'] } } as any)
+    const commands: string[] = []
+    let next = gen.next()
+    while (!next.done && typeof next.value !== 'string') {
+      commands.push((next.value as { input: { command: string } }).input.command)
+      next = gen.next(feedJson({ stdout: '', exitCode: 0 }))
     }
-    return step
-  }
-
-  test('handleSteps unstages offending staged paths and stops instead of committing', () => {
-    if (!gitCommitter.handleSteps) return
-    const gen = gitCommitter.handleSteps({
-      params: { owned_paths: ['src/a.ts'] },
-    } as unknown as Parameters<NonNullable<typeof gitCommitter.handleSteps>>[0])
-    // src/a.ts is owned; src/a.ts.bak is a sibling prefix collision (not
-    // under an owned directory) and src/evil.ts is unrelated.
-    let step = advancePastStagedListing(
-      gen,
-      ['src/a.ts'],
-      'src/a.ts\nsrc/a.ts.bak\nsrc/evil.ts\n',
-    )
-    expect(step).toMatchObject({
-      toolName: 'run_terminal_command',
-      input: { command: 'git restore --staged src/a.ts.bak src/evil.ts' },
-    })
-    step = gen.next(feedJson({ stdout: '', exitCode: 0 })).value
-    expect(step).toMatchObject({ type: 'STEP_TEXT' })
-    const report = JSON.stringify(step)
-    expect(report).toContain('src/a.ts.bak')
-    expect(report).toContain('src/evil.ts')
-    expect(report).toContain('src/a.ts')
-    expect(gen.next().done).toBe(true)
-  })
-
-  test('handleSteps proceeds when every staged path is owned (directory prefix match)', () => {
-    if (!gitCommitter.handleSteps) return
-    const gen = gitCommitter.handleSteps({
-      params: { owned_paths: ['src/'] },
-    } as unknown as Parameters<NonNullable<typeof gitCommitter.handleSteps>>[0])
-    let step = advancePastStagedListing(
-      gen,
-      ['src/'],
-      'src/a.ts\nsrc/nested/b.ts\n',
-    )
-    expect(step).toMatchObject({
-      toolName: 'run_terminal_command',
-      input: { command: 'git diff --cached -U0' },
-    })
-    step = gen.next(feedJson({ stdout: '', exitCode: 0 })).value
-    expect(step).toBe('STEP_ALL')
-    expect(gen.next().done).toBe(true)
+    expect(commands.at(-1)).toBe("git diff HEAD -- 'src/'")
+    expect(commands.every(command => !/^git (add|restore|commit)\b/.test(command))).toBe(true)
+    expect(next.value).toBe('STEP_ALL')
   })
 
   // Dirty-worktree branch-switch guard: `git status --short --branch` lines
@@ -350,7 +279,7 @@ describe('git-committer (M5.2 resurrected)', () => {
     })
     // The override must not abort the run: the next step is the inspection
     // prelude, not a STEP_TEXT refusal.
-    const nextStep = gen.next(feedJson({ stdout: '', exitCode: 0 })).value
+    const nextStep = gen.next(feedJson({ created: true, switched: true })).value
     expect(nextStep).toMatchObject({
       toolName: 'run_terminal_command',
       input: { command: 'git rev-parse --show-toplevel' },
@@ -377,7 +306,7 @@ describe('git-committer (M5.2 resurrected)', () => {
     })
   })
 
-  const firstStagingCommand = (ownedPaths: string[]): string => {
+  const firstScopedDiffCommand = (ownedPaths: string[]): string => {
     if (!gitCommitter.handleSteps) throw new Error('handleSteps missing')
     const gen = gitCommitter.handleSteps({
       params: { owned_paths: ownedPaths },
@@ -392,7 +321,6 @@ describe('git-committer (M5.2 resurrected)', () => {
       'git rev-parse --git-common-dir',
       'git branch --show-current',
       'git rev-parse --abbrev-ref --symbolic-full-name @{upstream}',
-      'git diff HEAD',
       'git log --oneline -10',
     ]) {
       expect(step).toMatchObject({
@@ -405,7 +333,7 @@ describe('git-committer (M5.2 resurrected)', () => {
     return (step as { input: { command: string } }).input.command
   }
 
-  const hostileStagingPaths = [
+  const hostilePreviewPaths = [
     'path with spaces.ts',
     "o'neill-single-quote.ts",
     'double"quote.ts',
@@ -415,23 +343,23 @@ describe('git-committer (M5.2 resurrected)', () => {
     'unicode/路径-🦄.ts',
   ]
 
-  test('staging commands use POSIX single-quote escaping, not JSON wrapping', () => {
-    const command = firstStagingCommand(['src/a.ts'])
-    expect(command).toBe(`git add -- ${shellQuotePosix('src/a.ts')}`)
+  test('scoped previews use POSIX single-quote escaping, not JSON wrapping', () => {
+    const command = firstScopedDiffCommand(['src/a.ts'])
+    expect(command).toBe(`git diff HEAD -- ${shellQuotePosix('src/a.ts')}`)
   })
 
   test('multiple owned paths are each individually single-quoted', () => {
-    const command = firstStagingCommand(['src/a.ts', 'my dir/b.ts'])
+    const command = firstScopedDiffCommand(['src/a.ts', 'my dir/b.ts'])
     expect(command).toBe(
-      `git add -- ${shellQuotePosix('src/a.ts')} ${shellQuotePosix('my dir/b.ts')}`,
+      `git diff HEAD -- ${shellQuotePosix('src/a.ts')} ${shellQuotePosix('my dir/b.ts')}`,
     )
   })
 
-  for (const hostile of hostileStagingPaths) {
+  for (const hostile of hostilePreviewPaths) {
     test(`hostile owned path is inert under sh -c: ${hostile}`, () => {
-      const command = firstStagingCommand([hostile])
-      expect(command.startsWith('git add -- ')).toBe(true)
-      const segment = command.slice('git add -- '.length)
+      const command = firstScopedDiffCommand([hostile])
+      expect(command.startsWith('git diff HEAD -- ')).toBe(true)
+      const segment = command.slice('git diff HEAD -- '.length)
       // Fully wrapped in a single-quoted POSIX token (with the canonical
       // '\'' escape for embedded quotes), so $(), backticks and $VAR are inert.
       expect(segment).toBe(shellQuotePosix(hostile))
@@ -456,7 +384,7 @@ describe('git-committer (M5.2 resurrected)', () => {
   } => {
     if (!gitCommitter.handleSteps) throw new Error('handleSteps missing')
     const gen = gitCommitter.handleSteps({
-      params: { owned_paths: [], push: true },
+      params: { owned_paths: ['src/a.ts'], push: true },
     } as unknown as Parameters<NonNullable<typeof gitCommitter.handleSteps>>[0])
     expect(gen.next().value).toMatchObject({
       toolName: 'run_terminal_command',
@@ -468,8 +396,8 @@ describe('git-committer (M5.2 resurrected)', () => {
       'git rev-parse --git-common-dir',
       'git branch --show-current',
       'git rev-parse --abbrev-ref --symbolic-full-name @{upstream}',
-      'git diff HEAD',
       'git log --oneline -10',
+      "git diff HEAD -- 'src/a.ts'",
     ]) {
       expect(step).toMatchObject({
         toolName: 'run_terminal_command',

@@ -58,6 +58,9 @@ export const handleRunTerminalCommand = (async ({
       ...(toolCall.input.save_full_log !== undefined && {
         save_full_log: toolCall.input.save_full_log,
       }),
+      ...(toolCall.input.reuse_validation !== undefined && {
+        reuse_validation: toolCall.input.reuse_validation,
+      }),
       cwd: toolCall.input.cwd,
       owner: resolveRuntimeJobOwner({ clientSessionId, agentState }),
       approval_receipt_id:

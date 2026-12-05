@@ -367,6 +367,10 @@ exposes a stable structured contract to the user:
   reviewed snapshot and the live file.
 - Durable pass freshness is keyed on that same marker: a previously
   recorded pass is only honored if the current file's marker still matches.
+  If a credited file drifts, or a change of HEAD invalidates credit for paths
+  that are still dirty, the gate reopens instead of finalizing on stale credit.
+  A commit-only request can reuse a completed pass on the same checkout, HEAD,
+  validation policy, and approved file contents.
 - A file **deleted in the changeset** is recorded with the stable marker
   `missing`, which is creditable: the reviewer attests-by-absence, and a
   stable `missing` marker stays credited instead of re-arming the gate on
@@ -380,8 +384,12 @@ exposes a stable structured contract to the user:
 - The user-visible contract is a structured `<gate-state>` block. Tooling
   and downstream agents should parse that block rather than scraping
   surrounding prose.
-- File contents themselves are not logged into gate state or transcripts;
-  only the hash/byte-length marker and pass/fail status are recorded.
+- Gate state retains file markers, executable modes, and verdicts. Review
+  handoffs include a scoped patch against the exact comparison HEAD. When the
+  initial patch is clipped, the reviewer uses `get_change_review_bundle` with
+  exact `review_paths`, `expected_head`, and successive `patch_offset` values.
+  The gate checks those reads before accepting a verdict. A linked worktree
+  resolves its local HEAD and the repository's shared refs.
 - Versioned reviewer results must attest to every pending file and echo the
   exact fingerprint supplied for that review's file scope. Missing files,
   unsupported schemas, and missing or mismatched fingerprints block credit.
@@ -389,10 +397,27 @@ exposes a stable structured contract to the user:
   A protocol failure gets one reviewer-only retry, then remains blocked;
   neither `LOOKS_GOOD`, parent-owned requirements, nor a spent retry budget
   grants credit without attestation. Ordinary reviews require all five review
-  dimensions and nonempty requirement evidence. Eligible reduced reviews keep
-  their explicit smaller contract.
+  dimensions and nonempty requirement evidence. Explicit source criteria carry
+  IDs into each review, including after `Continue`. A `LOOKS_GOOD` receipt
+  with an actionable finding triggers a protocol retry.
+- Triage can use bounded text from task-owned untracked files. Specialists
+  review at most 200 assigned paths per dispatch, each with its own snapshot
+  fingerprint. Explicit runtime criteria remain open until their assigned
+  specialist assesses the measured evidence.
 - Missing hooks or hooks that match no changed files are surfaced as
-  `REDUCED_ASSURANCE`, not ordinary validation success.
+  `REDUCED_ASSURANCE`. The progress message reports validation as skipped,
+  not passed, even if source review can proceed. A confirmed hook skip or
+  exact receipt reuse needs no extra status scan while HEAD is unchanged;
+  the gate still compares the approved bytes and rechecks the dirty scope
+  before granting credit. View the diff on demand with `/diff`.
+- Mixed source and test-coverage findings run through separate repair handoffs.
+  The source repair lands first. The test writer gets exact test targets and
+  identifies the new cases for the host to run. The coverage findings stay open
+  for the matching reviewer, and a resumed gate checks retained case selections
+  before granting credit.
+- Base2 reuses recognized validation commands within the same run when the
+  command, checkout, HEAD, execution profile, and captured inputs match a
+  successful receipt. `reuse_validation: false` requests a fresh execution.
 - Explicit reviewer bypasses retain the reason, authorization timestamp,
   pending files, fingerprint, and completed validation summary.
 
@@ -401,6 +426,13 @@ terminal `touchedPaths`), see
 [Concurrent gate isolation](./agents-and-tools.md#concurrent-gate-isolation-selfmutatedpaths).
 
 ### Git-committer commit guard and COMMIT ANYWAY bypass
+
+Git-committer inspects the owned worktree changes and supplies the commit
+message. The SDK prepares a private index from the approved HEAD, verifies
+the file bytes and modes, runs commit checks, and publishes the exact Git tree
+against the expected branch tip. Unrelated staged changes remain in the
+caller's index. Existing partial staging in an owned file blocks delivery.
+An authorized push uses the published commit ID and its feature branch.
 
 When the gate system is active (`canSuggestFollowups !== undefined`), the
 tool executor (`packages/agent-runtime/src/tools/tool-executor.ts`) runs two

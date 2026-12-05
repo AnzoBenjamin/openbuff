@@ -102,6 +102,9 @@ function assertNamedBunCase(launches: Array<{ exitCode?: number | null; report?:
 // Exercises the exact serialized definitions installed by the CLI prebuild,
 // not a test root/child or a generator driven with fake tool results.
 const scenarios = [
+  'reviewed-git-delivery',
+  'reviewed-git-push',
+  'reviewer-paged-baseline',
   'test-writer', 'test-writer-unexecuted', 'test-writer-wrong-case', 'test-writer-no-assertions',
   'coverage-repair', 'doc-writer', 'partial-doc-writer',
   'doc-noop', 'unread-doc-noop', 'blind-review', 'wrong-byte-review', 'paged-review', 'execute-plan', 'execute-plan-with-tests',
@@ -132,6 +135,11 @@ function bindLoopbackFetch(endpoint: string, handler: FetchHandler) {
 type ArrivedEditor = { cwd: string; agentId: string; actionRunId: string; attemptId: string; cancel(): void }
 type Overlap = { cancelExpected: boolean; hold(editor: ArrivedEditor): Promise<void>; otherSettled?: Promise<void> }
 async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap?: Overlap) {
+  const pushDelivery = scenario === 'reviewed-git-push'
+  const deliver = pushDelivery || scenario === 'reviewed-git-delivery'
+  const pagedBaseline = scenario === 'reviewer-paged-baseline'
+  const originalSource = pagedBaseline ? `${before}// ${'old fixture text '.repeat(900).trimEnd()}\n` : before
+  let deliveryRequested = false
   const noOp = scenario === 'doc-noop' || scenario === 'unread-doc-noop'
   const unreadNoOp = scenario === 'unread-doc-noop'
   const blindReview = scenario === 'blind-review'
@@ -166,7 +174,8 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
   const reviewFiles = writingDocs || (planExecution && !planWithTests) ? [source] : [source, testFile]
   const prompt = planExecution ? `Execute P1.1 and change ${source} to export fixture = 2.${planWithTests ? ' Add tests for that behavior.' : ''}` : writingDocs
     ? `Change ${source} to export fixture = 2 and update ${docFile} to document the result.`
-    : coverageRepair ? `Change ${source} to export fixture = 2.` : testPrompt
+    : coverageRepair ? `Change ${source} to export fixture = 2.` : deliver
+      ? `${testPrompt} Commit the reviewed change.${pushDelivery ? ' Push the feature branch to origin.' : ''}` : testPrompt
   const temp = realpathSync(
     mkdtempSync(path.join(tmpdir(), 'openbuff-shipped-root-')),
   )
@@ -251,7 +260,7 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
                 type: 'str_replace',
                 path: source,
                 replacements: [
-                  { oldString: before.trim(), newString: after.trim() },
+                  { oldString: originalSource.trim(), newString: after.trim() },
                 ],
               },
             ],
@@ -397,6 +406,11 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
         const thisReviewFiles = initialCoverageReview ? [source] : reviewFiles
         if (model === 'code-reviewer' && !blindReview &&
             (step === 0 || ((coverageRepair || wrongByteReview) && step === 2))) {
+          if (deliver) {
+            expect(userContext).toContain('Comparison HEAD:')
+            expect(userContext).toContain('-export const fixture = 1')
+            expect(userContext).toContain('+export const fixture = 2')
+          }
           reviewedScope = userContext.match(/Gate-scope changed files: ([^\\\n]+)/)?.[1]?.trim().split(', ')
           reviewedPostimages = (writingDocs || initialCoverageReview || (planExecution && !planWithTests) ? [after] : [after, testBytes]).every((text) =>
             userContext.includes(createHash('sha256').update(text).digest('hex')),
@@ -409,10 +423,26 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
         if (model === 'code-reviewer' && pagedReview && step === 1) {
           return tool('read_files', { windows: [{ path: testFile, window: 2, windowSize: 2 }] })
         }
+        if (model === 'code-reviewer' && pagedBaseline && step >= 1 && step <= 3) {
+          const head = userContext.match(/Comparison HEAD: ([a-f0-9]{40})/)?.[1]
+          if (!head) throw new Error('The reviewer did not receive a comparison HEAD.')
+          return tool('get_change_review_bundle', {
+            expected_head: head, review_paths: [step === 3 ? testFile : source],
+            max_chars: 8_000, patch_offset: step === 2 ? 8_000 : 0,
+          })
+        }
+        if (model === 'git-committer' && deliver) {
+          if (step === 0) return tool('run_terminal_command', { command: "git commit -m 'Change the fixture export'" })
+          if (!toolEvidence.includes('Committed ')) {
+            const last = JSON.parse(String(messages.findLast(({ role }) => role === 'tool')?.content ?? '{}'))
+            throw new Error(`Scoped commit did not publish: ${String(last.errorMessage ?? last.stderr ?? last.stdout).slice(0, 700)}`)
+          }
+          return { text: 'The verified fixture tree was committed.' }
+        }
         if (
           model === 'code-reviewer' &&
           (blindReview ? step < 2 :
-            (step === (pagedReview ? 2 : 1) || ((coverageRepair || wrongByteReview) && step === 3)) &&
+            (step === (pagedBaseline ? 4 : pagedReview ? 2 : 1) || ((coverageRepair || wrongByteReview) && step === 3)) &&
             toolEvidence.includes((wrongByteReview ? wrongPostimage : after).trim()) &&
             (writingDocs || initialCoverageReview || (planExecution && !planWithTests) || toolEvidence.includes('toBe(2)')))
         ) {
@@ -456,13 +486,20 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
             'reviewer gate passed with LOOKS_GOOD for pending files:',
           )
         ) {
+          if (deliver && !deliveryRequested) {
+            deliveryRequested = true
+            return tool('spawn_agents', { agents: [{ agent_type: 'git-committer',
+              prompt: 'Commit the reviewed fixture source and its test.', params: { owned_paths: reviewFiles, push: pushDelivery },
+            }] })
+          }
           return { text: finalText }
         }
         // A joined editor spawn ends the SDK step, not the Base2 turn. Yield
         // no additional effects while the programmatic gate does its work.
         if (model === 'root' && step >= 1 && step <= 3)
           return { text: 'Awaiting the gate result.' }
-        throw new Error('Unexpected step or missing preceding tool evidence')
+        throw new Error(`Unexpected step or missing preceding tool evidence${pagedBaseline && model === 'code-reviewer'
+          ? ` (${userContext.slice(-1500)})` : ''}`)
       }
       try {
         if (requestPath !== '/v1/chat/completions')
@@ -512,7 +549,7 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       DO_NOT_TRACK: '1',
     }
     mkdirSync(path.join(cwd, 'src'), { recursive: true })
-    writeFileSync(path.join(cwd, source), before)
+    writeFileSync(path.join(cwd, source), originalSource)
     writeFileSync(
       path.join(cwd, 'package.json'),
       JSON.stringify({
@@ -525,6 +562,10 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
     const git = (...args: string[]) =>
       execFileSync('git', args, { cwd, env: environment, encoding: 'utf8' })
     git('init', '--quiet', '--template=')
+    if (deliver) {
+      git('config', 'user.name', 'Fixture')
+      git('config', 'user.email', 'fixture@example.invalid')
+    }
     git('add', source, 'package.json')
     if (coverageRepair) {
       const baselineTest = 'src/smoke.test.ts'
@@ -567,6 +608,17 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       'fixture baseline',
     )
     expect(git('status', '--porcelain')).toBe('')
+    const remote = path.join(temp, 'remote')
+    const feature = 'feat/reviewed-fixture'
+    if (pushDelivery) {
+      git('branch', '-M', 'main')
+      git('init', '--bare', '-q', '-b', 'main', remote)
+      git('remote', 'add', 'origin', remote)
+      git('push', '-u', 'origin', 'main')
+      git('remote', 'set-head', 'origin', 'main')
+      git('switch', '-qc', feature)
+      git('push', '-u', 'origin', feature)
+    }
     expect(existsSync(path.join(cwd, testFile))).toBe(writingDocs || (planExecution && !planWithTests))
 
     const agents = {
@@ -579,6 +631,7 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       'review-triage': 'review-triage',
       'compatibility-reviewer': 'compatibility-reviewer',
       'product-reviewer': 'product-reviewer',
+      ...(deliver && { 'git-committer': 'git-committer' }),
     }
     const config = path.join(temp, 'config.json')
     writeFileSync(
@@ -646,6 +699,10 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
       knowledgeFiles: {},
       userKnowledgeFiles: {},
       harnessStateDir: path.join(temp, 'harness'),
+      ...(deliver && { approvalMode: 'balanced' as const, requestApproval: async ({ action }) => {
+        if (pushDelivery && action === 'push') return true
+        throw new Error('Reviewed delivery should reuse the normal balanced-mode commit admission.')
+      } }),
       logger: silentLogger,
       handleEvent: (event) => {
         events.push(event)
@@ -671,6 +728,20 @@ async function exerciseShippedCase(scenario: (typeof scenarios)[number], overlap
     } : {}
     const agent = planExecution ? 'base2-execute-plan' : 'base2'
     const result = await makeClient().run({ agent, prompt, signal: abort.signal, ...selectedPlan })
+    if (deliver) {
+      expect(scriptErrors).toEqual([])
+      expect(git('log', '-1', '--format=%s').trim()).toBe('Change the fixture export')
+      expect(git('show', `HEAD:${source}`)).toBe(after)
+      expect(git('show', `HEAD:${testFile}`)).toBe(testBytes)
+      expect(git('diff', '--cached', '--name-only')).toBe('')
+      if (pushDelivery) {
+        const terminal = events.flatMap(event => event.type === 'tool_result' && event.toolName === 'run_terminal_command'
+          ? event.output.flatMap(part => part.type === 'json' && part.value && typeof part.value === 'object'
+            ? [JSON.stringify(part.value).slice(0, 700)] : []) : [])
+        expect(git('--git-dir', remote, 'rev-parse', feature), terminal.slice(-8).join('\n')).toBe(git('rev-parse', 'HEAD'))
+        expect(git('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}').trim()).toBe(`origin/${feature}`)
+      }
+    }
 
     if (overlap?.cancelExpected) {
       // Observe the cancelled tree again after the other real root has

@@ -1,10 +1,12 @@
 import { Command, InvalidArgumentError, Option } from 'commander'
+import { parseExtArgs } from './commands/ext-command-args'
 import { parseProviderCommandArgs } from './commands/provider-command-args'
 import { parseWorkspaceServiceCommandArgs, type WorkspaceServiceCommandArgs } from './commands/workspace-service-args'
 import { COMMAND_APPROVAL_MODES } from './utils/command-approvals'
 import { AGENT_MODE_TO_ID } from './utils/constants'
 import { isHeadlessSessionId } from './utils/headless-sessions'
 
+import type { ExtCommandArgs } from './commands/ext-command-args'
 import type { ProviderCommandArgs } from './commands/provider-command-args'
 import type { AgentMode } from './utils/constants'
 import type { HarnessApprovalMode } from '@openbuff/sdk'
@@ -21,6 +23,8 @@ export type ParsedArgs = {
   approvalMode?: HarnessApprovalMode
   tmuxPlaybackExecutable?: string
   init?: { cwd?: string }
+  /** `openbuff ext …`: manage skills and MCP servers (non-renderer). */
+  ext?: { args: ExtCommandArgs; global: boolean }
   provider?: ProviderCommandArgs
   jobs?: { socketPath: string; token?: string; cwd?: string; json: boolean }
   service?: WorkspaceServiceCommandArgs
@@ -130,6 +134,7 @@ export function isRendererCommand(args: ParsedArgs): boolean {
     !args.jobs &&
     !args.service &&
     !args.mcp &&
+    !args.ext &&
     !args.run &&
     !args.reviewRuntime &&
     !args.replay &&
@@ -157,7 +162,7 @@ export function getCliUserArgs(argv: string[]): string[] {
 
 /** Early diagnostic routing must agree with the parser before SDK imports run. */
 export function isNonRendererCommandArgv(argv: string[]): boolean {
-  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'replay', 'dash', 'jobs', 'service'].includes(
+  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'ext', 'replay', 'dash', 'jobs', 'service'].includes(
     getCliUserArgs(argv)[0],
   )
 }
@@ -349,6 +354,19 @@ export function parseCliArgs(
         ? { approvalMode: serveOpts.approvalMode }
         : {}),
       serve,
+    }
+  }
+
+  if (userArgs[0] === 'ext') {
+    // Hand-parsed like `mcp`/`serve` so positional prompts keep working.
+    const parsed = parseExtArgs(userArgs.slice(1))
+    return {
+      initialPrompt: null,
+      clearLogs: false,
+      continue: false,
+      continueId: null,
+      trustProjectAgents: parsed.trust,
+      ext: { args: parsed.args, global: parsed.global },
     }
   }
 

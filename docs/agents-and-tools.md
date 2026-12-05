@@ -252,7 +252,8 @@ original bounded stdout/stderr remains available for recovery.
 For headless automation, `openbuff run --require-gate` exits non-zero unless
 this run records fresh configured validation and an independent Base2 review
 of its changed source, without waived, skipped, previously reused, or unfinished
-work. Missing evidence does not change the underlying run's termination reason.
+work. The final confirmed todo list determines whether any work remains.
+Missing evidence does not change the underlying run's termination reason.
 This option checks the configured gate; a typecheck-only hook is not proof that
 a test suite ran. The default headless exit-code behavior is unchanged.
 
@@ -734,11 +735,16 @@ contents to `HEAD` (including staged-only edits). Untracked paths need separate
 source reads. A clean worktree may yield a last-commit diff; this is not a
 substitute for a requested branch comparison or an empty uncommitted scope.
 
-During a post-edit specialist gate, a required runtime measurement appears as
-a runtime evidence request. Base2 can run an in-scope check through basher and
-return the successful, snapshot-bound command receipt to the requesting
-specialist. The specialist still has to evaluate the result before the gate
-can pass. Source findings go to repair-editor with their cited paths.
+During a post-edit specialist gate, an additional runtime measurement can block
+only when the review quotes a runtime criterion explicitly declared by the user.
+For example: `Required runtime evidence: measure p95 retry latency under the
+reconnect workload.` Other specialist proposals remain advisories; this does
+not make failing configured hooks or source findings optional. Base2 can run an
+in-scope check through basher. The originating specialist must accept the exact
+request and command receipt before the requirement clears. When the reviewed
+files change within the same task, the requirement stays open but its old
+measurement no longer counts. Source findings go to repair-editor with their
+cited paths.
 
 Select a specific local functional test, smoke check, or benchmark for runtime
 review:
@@ -2254,7 +2260,7 @@ usage hint or description. For example, `/plu` can find `/plan-use`.
 | Agent shortcut | `/agent:general` (inserts `@general-agent `) |
 | Feedback and media | `/feedback` (`/bug`, `/report`), `/image` (`/img`) |
 | Mode switching | `/mode:default` (`/model:default`), `/mode:plan` (`/model:plan`), `/mode:execute_plan` (`/model:execute_plan`) |
-| Workspace navigation | `/workspace`, `/jobs` |
+| Workspace navigation | `/workspace`, `/jobs`, `/extensions` (`/skills`, `/mcp`) |
 | Workspace snapshots | `/undo-turn`, `/restore`, `/bisect-turn` |
 | Session and appearance | `/detach`, `/attach`, `/theme:toggle`, `/exit` (`/quit`, `/q`) |
 | Updates | `/update` (`/upgrade`, `/check-update`) |
@@ -2264,8 +2270,16 @@ To initialize an existing directory without launching the TUI, use
 `openbuff init [--cwd <directory>]`.
 
 **F7** or `/workspace` opens a worktree view of the current conversation,
-saved local chats, and linked presence. **F8** opens Agents and **F10** or
-`/jobs` opens Jobs. Browsing these views does not start a model turn. A linked
+saved local chats, and linked presence. **F8** opens Agents, **F9** or
+`/extensions` opens Extensions (skills and MCP servers; MCP servers expose
+no tools until granted there or in `.agents/extensions.json`), and **F10** or
+`/jobs` opens Jobs. The same settings are scriptable without the TUI:
+`openbuff ext list [--json]`, `openbuff ext enable|disable <name> [--skill|--mcp]`,
+`openbuff ext grant <server> <tool...>|--all`, `openbuff ext revoke <server> [tool...]`
+and `openbuff ext probe <server>` (runs the server command). Writes go to
+`.agents/extensions.json` when the project is trusted, or to
+`~/.agents/extensions.json` with `--global`. `probe` exits 1 when the server is
+unhealthy; usage errors exit 2. Browsing these views does not start a model turn. A linked
 session is not a local transcript, and an attached client does not browse
 local saved chats through Workspace. Jobs shows the owning session when the
 host reports it; consumer session identities are not reported.

@@ -12,15 +12,18 @@ import {
   startBackgroundJob,
 } from './background-jobs'
 import { resolveFilePathForOperation } from './path-utils'
-import { runGit } from './git-status'
+import { gateGitEnvironment, runGit, runGitBounded } from './git-status'
 import { prepareHarnessGitReadArgv } from '../services/harness-enforcement'
 import { SIGTERM_GRACE_MS } from '../services/semgrep-baseline'
 import { MAX_TERMINAL_SPOOL_BYTES, TerminalOutputSpool } from './terminal-output-spool'
 import { processCleanupSchema } from '@codebuff/common/tools/params/process-cleanup'
+import { captureGateWorkspace } from '@codebuff/common/util/gate-workspace'
 import { registerPreparedNativeLaunch } from '../services/native-host-execution'
 import { registerNodeLaunchClock } from '../services/node-scope-clock'
+import { commitReviewedGitTree, type ReviewedGitCommit, type ReviewedGitPublication } from '../services/reviewed-git-commit'
 import {
   evaluateTerminalCommandPolicy,
+  reviewedCommitMessages,
   type TerminalPermissionProfile,
 } from './terminal-command-policy'
 import {
@@ -1345,6 +1348,8 @@ export async function runTerminalCommand({
   executionContext,
   terminalShell,
   getTerminalLaunchMetadata,
+  reviewedDelivery,
+  prepareReviewedGitStep,
   prepareTransferredLaunch,
   executionFamily,
   executionBranchId,
@@ -1393,6 +1398,13 @@ export async function runTerminalCommand({
   executionContext?: ExecutionAdapterContext
   terminalShell?: Readonly<{ executable: string; args: readonly string[] }>
   getTerminalLaunchMetadata?: (launchId: string) => CapturedTerminalLaunchMetadata | undefined
+  reviewedDelivery?: {
+    resolve(paths: string[]): ReviewedGitCommit | undefined | Promise<ReviewedGitCommit | undefined>
+    recordBranch?(result: { branch: string; previousBranch?: string }): void
+    record(publication: ReviewedGitPublication): void
+    publishedCommit(): ReviewedGitPublication | undefined
+  }
+  prepareReviewedGitStep?: (outerLaunchId: string, context: ExecutionAdapterContext, target: TargetDescription) => Result<PreparedLaunch>
   prepareTransferredLaunch?: (target: TargetDescription) => Result<PreparedLaunch>
   /** SDK-only hook attribution; never accepted from model tool payloads. */
   executionFamily?: Family
@@ -1463,6 +1475,20 @@ export async function runTerminalCommand({
   if (!policy.allowed) {
     return refused(executionRefusal('denied', `Command denied by ${permission_profile} terminal policy: ${policy.reason}`))
   }
+  const commitMessages = reviewedDelivery ? reviewedCommitMessages(command) : undefined
+  const requestedPush = reviewedDelivery && /^git\s+push\s+(-u\s+)?([A-Za-z0-9][A-Za-z0-9_.-]*)\s+([A-Za-z0-9][A-Za-z0-9._/-]*)$/.exec(command.trim())
+  const publication = requestedPush && reviewedDelivery?.publishedCommit()
+  const approvedPush = requestedPush && publication && publication.ref === `refs/heads/${requestedPush[3]}` ? publication : undefined
+  if (reviewedDelivery) {
+    const read = evaluateTerminalCommandPolicy({
+      command, mode, permissionProfile: 'read-only',
+      projectRoot: effectiveProjectRoot, cwd: containedCwd,
+    })
+    const fetch = /^git\s+fetch(?:\s|$)/.test(command.trim())
+    if (process_type !== 'SYNC' || (!commitMessages && !read.allowed && !approvedPush && !fetch)) {
+      return refused(executionRefusal('denied', 'Scoped delivery uses a verified private index. Use git commit with message flags only.'))
+    }
+  }
   if (detach && process_type !== 'BACKGROUND') {
     return refused(executionRefusal('invalid-context', 'Ownership transfer applies only to background commands'))
   }
@@ -1514,6 +1540,9 @@ export async function runTerminalCommand({
   if (mode === 'assistant' && permission_profile === 'git-commit' && !metadata) {
     return refused(executionRefusal('unavailable', 'Captured commit classification is unavailable'))
   }
+  if (reviewedDelivery && commitMessages && metadata?.requiresCommitSafety !== true) {
+    return refused(executionRefusal('denied', 'Unable to bind the command to the scoped commit safety check.'))
+  }
   const {
     requiresCommitSafety: _privateCommitSafety,
     harnessEffects: capturedEffects,
@@ -1537,6 +1566,34 @@ export async function runTerminalCommand({
       executionBindingDigest: preparedLaunch.facts().executionBindingDigest,
     } }]
   }
+  if (requestedPush && approvedPush && approvedPush.ref) {
+    if (!prepareReviewedGitStep || metadata?.harnessAction !== 'push') {
+      return refused(executionRefusal('denied', 'Could not bind this push to the published commit.'))
+    }
+    const [, upstream, remote, branch] = requestedPush
+    const git = (args: string[], phase: string) => runGitBounded(args, containedCwd, signal, {
+      executionContext: context.value, environmentOverlay: gateGitEnvironment,
+      branchId: `terminal.reviewed-push.${phase}`,
+      timeoutMs: limit.value.kind === 'finite' ? limit.value.durationMs : -1,
+      maxOutputBytes: 50_000, joinCancellation: true,
+      prepareLaunch: (derived, target) => prepareReviewedGitStep(launchFacts.launchId, derived, target),
+    })
+    const current = captureGateWorkspace(containedCwd, signal, { standaloneDelivery: true })?.observeGitHead?.()
+    if (current?.head !== approvedPush.commit || current.ref !== approvedPush.ref) {
+      return refused(executionRefusal('denied', 'The branch advanced after reviewed delivery. Refresh approval before pushing.'))
+    }
+    const push = await git(['push', '--', remote!, `${approvedPush.commit}:${approvedPush.ref}`], 'publish')
+    if (push.executionRefusal) return refused(push.executionRefusal)
+    let stderr = push.stderr
+    if (push.exitCode === 0 && upstream) {
+      const tracking = await git(['branch', `--set-upstream-to=${remote}/${branch}`, branch!], 'tracking')
+      if (tracking.exitCode !== 0) stderr += `\nPush succeeded. Upstream tracking could not be set: ${tracking.stderr}`
+    }
+    return finalizeHarnessMetadata(Promise.resolve([{ type: 'json', value: {
+      command, exitCode: push.exitCode, stdout: push.stdout, stderr,
+      executionStatus: { version: 1, kind: 'exited', exitCode: push.exitCode, source: 'host' },
+    } }]))
+  }
   let dirtyObservationRefusal: Refusal | undefined
   let dirtyObservationCleanupFailed = false
   const observeDirty = async (dirtyBranchId: string) => {
@@ -1552,9 +1609,33 @@ export async function runTerminalCommand({
 
   if (
     mode === 'assistant' &&
-    permission_profile === 'git-commit' &&
+    (permission_profile === 'git-commit' || reviewedDelivery) &&
     metadata?.requiresCommitSafety === true
   ) {
+    if (reviewedDelivery) {
+      const binding = commitMessages && await reviewedDelivery.resolve(allowed_paths)
+      if (!binding || !commitMessages) {
+        return refused(executionRefusal('denied', 'No current delivery approval covers the requested Git commit.'))
+      }
+      try {
+        const delivered = await commitReviewedGitTree({
+          cwd: containedCwd, binding, ownedPaths: allowed_paths, messages: commitMessages,
+          executionContext: context.value, signal,
+          prepareLaunch: prepareReviewedGitStep && ((derived, target) => prepareReviewedGitStep(launchFacts.launchId, derived, target)),
+          checkIndex: async (overlay) => (await validateStagedCommit(containedCwd, signal,
+            { ...env, ...overlay }, context.value))?.detail,
+        })
+        reviewedDelivery.record({ commit: delivered.commit, ref: delivered.ref })
+        return finalizeHarnessMetadata(Promise.resolve([{ type: 'json', value: {
+          command, exitCode: 0, executionStatus: { version: 1, kind: 'exited', exitCode: 0, source: 'host' },
+          stdout: `Committed ${delivered.commit} (tree ${delivered.tree})\n${delivered.paths.join('\n')}`,
+          stderr: delivered.warning ?? '',
+        } }]))
+      } catch (error) {
+        return refused(executionRefusal(signal?.aborted ? 'cancelled' : 'denied',
+          `Scoped Git delivery stopped: ${error instanceof Error ? error.message : String(error)}`))
+      }
+    }
     const safety = await validateStagedCommit(containedCwd, requestedSignal ?? signal, env, context.value)
     if (safety?.kind === 'blocked') {
       return finalizeHarnessMetadata(

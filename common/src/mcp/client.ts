@@ -294,6 +294,15 @@ function clearClientToolCaches(key: string): void {
   catalogCache.delete(key)
 }
 
+/**
+ * Drop cached pages and the catalog for one client so the next
+ * listMCPToolCatalog call re-runs full discovery (Extensions UI "re-discover").
+ * Other clients' caches are untouched.
+ */
+export function refreshMCPToolCatalog(clientId: string): void {
+  clearClientToolCaches(clientId)
+}
+
 function invalidateClientState(key: string, state: ClientState): void {
   if (clientStates.get(key) === state) clearClientToolCaches(key)
   state.generation = ++nextClientGeneration

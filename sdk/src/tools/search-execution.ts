@@ -34,6 +34,37 @@ type SearchExecutionFields = {
   nativeWrapperSignal?: number
 }
 
+type SearchDeadline = {
+  label: string
+  timeoutSeconds: number
+  executionContext?: ExecutionAdapterContext
+  callerSignal?: AbortSignal
+}
+
+/** Only expiry of the search's own budget is a recoverable tool error. */
+export function reportSearchDeadline<T extends { errorMessage?: string; executionRefusal?: Refusal }>(
+  result: T,
+  { label, timeoutSeconds, executionContext, callerSignal }: SearchDeadline,
+): T {
+  if (
+    result.executionRefusal?.reason !== 'deadline-exhausted' ||
+    timeoutSeconds <= 0 ||
+    !executionContext ||
+    executionContext.signal?.aborted ||
+    executionContext.execution.signal?.aborted ||
+    callerSignal?.aborted
+  ) return result
+
+  // Do not send an executionRefusal to the agent runtime: that envelope is
+  // terminal. The owning action is still live; only this search expired.
+  const partial = {
+    ...result,
+    errorMessage: `${label} timed out after ${timeoutSeconds} seconds. Try narrowing the paths or using a more specific pattern.`,
+  }
+  delete partial.executionRefusal
+  return partial
+}
+
 /** Searches share the host's captured authority and original resource deadline. */
 export async function launchSearchProcess(input: {
   executionContext?: ExecutionAdapterContext

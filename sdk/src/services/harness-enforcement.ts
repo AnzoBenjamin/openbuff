@@ -1197,6 +1197,8 @@ function gitReadQueryKind(args: readonly string[]): GitReadQueryKind | undefined
     ['diff'], ['diff', '--no-color'], ['diff', '--binary', 'HEAD'],
   ]
   if (workingTreeQueries.some(expected => exactArgv(query, expected))) return 'working-tree'
+  if (query.length === 3 && query[0] === 'diff' && query[1] === '--no-renames' &&
+      /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(query[2]!)) return 'working-tree'
   const queries = [
     ['diff', '--cached'],
     ['diff', '--staged', '--no-color'], ['diff', '--cached', '--check'],

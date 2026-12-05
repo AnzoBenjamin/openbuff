@@ -75,7 +75,8 @@
 - Temporary-path containment rejects every configured root entry, including a root nested under the POSIX `/tmp` fallback. Descendants still undergo containment, realpath and sensitive-path checks.
 - `common/src/types/run-outcome.ts` distinguishes run settlement, task acceptance and action outcome. Consumers retain failed actions after successful recovery and never infer task acceptance from run completion alone.
 - `common/src/tools/results/filesystem.ts` selects confirmed mutations from observed forward effects. An `acknowledgement_pending` transaction is `unconfirmed` with `recovery_required`, even when its `forward_verified` actions have matching final observations and can be reported as applied individually. A move needs matching source and destination observations. Pending acknowledgement creates no fresh edit authority and does not claim rollback; conflicts and uncertain effects remain visible. SDK, runtime, and CLI consumers use the same proof selection.
-- Shared tool types include audit maturity/status fields and hook configuration. The [body checkpoint](../docs/execution/body-roadmap/STATE.md) records their accepted source scope and remaining byte/read and execution-context work.
+- Shared tool types include audit maturity/status fields and hook configuration. Extension settings resolve skill overrides and MCP tool grants from user and trusted project layers.
+- Scoped review patches take exact `review_paths` and `expected_head`. `patch_offset` pages their UTF-8 bytes, and `nextPatchOffset` gives the next valid boundary. Native gate observation resolves linked worktree HEAD files with the shared ref store.
 
 ## UI-facing state and question contracts
 

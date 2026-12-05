@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -21,6 +22,21 @@ const withWorktrees = (run: (left: string, right: string) => void) => {
 }
 
 const linuxTest = process.platform === 'linux' ? test : test.skip
+
+linuxTest('a linked Git worktree resolves its own HEAD and shared packed refs', () => withWorktrees((left, right) => {
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  git(left, 'init', '-q', '--template=')
+  git(left, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'Initialize fixture')
+  git(left, 'worktree', 'add', '-q', '-b', 'linked-fixturé', right)
+  const linked = captureGateWorkspace(right)!
+  expect(linked.observeComparisonBasis?.()).toBe(git(right, 'rev-parse', 'HEAD'))
+  expect(linked.observeGitHead?.()?.ref).toBe('refs/heads/linked-fixturé')
+  git(left, 'pack-refs', '--all')
+  expect(linked.observeComparisonBasis?.()).toBe(git(right, 'rev-parse', 'HEAD'))
+  git(right, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'Advance linked fixture')
+  expect(linked.observeComparisonBasis?.()).toBe(git(right, 'rev-parse', 'HEAD'))
+  expect(linked.observeComparisonBasis?.()).not.toBe(captureGateWorkspace(left)?.observeComparisonBasis?.())
+}))
 
 linuxTest('same relative path and bytes in separate worktrees never share a workspace identity', () => withWorktrees((left, right) => {
   const exact = Buffer.from('line\r\n😀\n')

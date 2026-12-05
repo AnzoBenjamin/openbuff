@@ -132,11 +132,14 @@ export function captureNodeTarget(input: NodeTargetInput): Result<TargetDescript
   }
 }
 
-export function prepareNodeLaunch(input: NodeTargetInput): Result<PreparedLaunch> {
+export type NodeLaunchPreparer = (context: ExecutionAdapterContext, target: TargetDescription) => Result<PreparedLaunch>
+
+export function prepareNodeLaunch(input: NodeTargetInput, prepare?: NodeLaunchPreparer): Result<PreparedLaunch> {
   const target = captureNodeTarget(input)
   if (!target.ok) return target
   try {
-    const prepared = input.executionContext!.execution.prepareTarget({ target: target.value })
+    const context = input.executionContext!
+    const prepared = prepare ? prepare(context, target.value) : context.execution.prepareTarget({ target: target.value })
     if (prepared.ok) {
       registerPreparedNativeLaunch(input.executionContext!.execution, target.value, prepared.value)
       registerNodeLaunchClock(input.executionContext!.execution, prepared.value)

@@ -384,17 +384,13 @@ describe('base2 deterministic gate lifecycle e2e', () => {
     // Use the inline success once when scope and bytes match, but never let
     // it cover a subsequent same-path rewrite before independent review.
     if (postCheckDrift) writeFileSync(LIFECYCLE_FILE, 'export const lifecycle = "drift"\n')
-    const resumedGate = gen.next(feedJson({ status: ` M ${LIFECYCLE_FILE}` }))
+    let finalReviewerSpawn = gen.next(feedJson({ status: ` M ${LIFECYCLE_FILE}` }))
     if (postCheckDrift) {
-      expect(resumedGate.value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [LIFECYCLE_FILE] } })
+      expect(finalReviewerSpawn.value).toMatchObject({ toolName: 'run_file_change_hooks', input: { files: [LIFECYCLE_FILE] } })
       expect(gen.next(feedJson([{ hookName: 'typecheck', exitCode: 0, stdout: 'new snapshot' }])).value)
         .toMatchObject({ toolName: 'git_status' })
-    } else {
-      expect(resumedGate.value).toMatchObject({ toolName: 'git_status', input: {} })
+      finalReviewerSpawn = gen.next(feedJson({ status: ` M ${LIFECYCLE_FILE}` }))
     }
-    const finalReviewerSpawn = gen.next(
-      feedJson({ status: ` M ${LIFECYCLE_FILE}` }),
-    )
     expect(finalReviewerSpawn.value).toMatchObject({
       toolName: 'spawn_agents',
       input: { agents: [{ agent_type: 'code-reviewer' }] },
@@ -567,8 +563,6 @@ describe('base2 deterministic gate lifecycle e2e', () => {
     expect(gen.next(finishStepWithToolResult({})).value).toMatchObject({
       toolName: 'git_status',
     })
-    expect(gen.next(feedJson({ status: ` M ${CONDONE_COVERAGE_FILE}` })).value)
-      .toMatchObject({ toolName: 'git_status', input: {} })
     const secondReviewerSpawn = gen.next(
       feedJson({ status: ` M ${CONDONE_COVERAGE_FILE}` }),
     )
@@ -708,16 +702,11 @@ describe('base2 deterministic gate lifecycle e2e', () => {
       gatePassedPendingFiles: [MULTI_BATCH_FILE_B],
       currentPhase: 'final_response_allowed',
     })
-    expect(activeWork.gatePassedFileMarkers).toMatchObject({
-      [MULTI_BATCH_FILE_A]: expect.any(String),
-      [MULTI_BATCH_FILE_B]: expect.any(String),
-    })
+    for (const file of [MULTI_BATCH_FILE_A, MULTI_BATCH_FILE_B]) {
+      expect(activeWork.gatePassedFileMarkers[file]).toMatch(/^sha256:[a-f0-9]{64}:\d+$/)
+    }
 
     expect(gen.next().value).toMatchObject({
-      toolName: 'git_status',
-      input: { include_diff: true },
-    })
-    expect(gen.next(feedJson({ status: dirtyStatus })).value).toMatchObject({
       toolName: 'spawn_agent_inline',
       input: { agent_type: 'context-pruner' },
     })

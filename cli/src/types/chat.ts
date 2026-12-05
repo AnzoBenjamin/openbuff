@@ -593,6 +593,8 @@ export type DoctorContentBlock = {
   skillsTrusted: boolean
   skillCount: number
   mcpCount: number
+  /** Enabled MCP servers attached with no tool grant in extensions.json. */
+  mcpGrantNeeded?: number
   diagnostics: Array<{ filePath?: string; agentId?: string; message: string }>
   providerStatus: string
   /**

@@ -1,4 +1,9 @@
-import { loadSkills as sdkLoadSkills } from '@openbuff/sdk'
+import {
+  loadExtensionsSettings as sdkLoadExtensionsSettings,
+  loadSkills as sdkLoadSkills,
+} from '@openbuff/sdk'
+
+import type { ExtensionDiagnostic } from '@codebuff/common/extensions/types'
 
 import { getProjectRoot } from '../project-files'
 import { logger } from './logger'
@@ -13,14 +18,19 @@ let skillsCache: SkillsMap = {}
 let projectSkillsTrusted = true
 let registryRoot: string | null = null
 let loadGeneration = 0
+// Skills hidden by extensions.json (kept for the Extensions UI) + settings problems.
+let disabledSkillsCache: SkillsMap = {}
+let skillSettingsDiagnostics: ExtensionDiagnostic[] = []
 
 interface SkillRegistryLoadDeps {
   getRoot: () => string
   loadSkills: typeof sdkLoadSkills
+  loadSettings: typeof sdkLoadExtensionsSettings
 }
 const defaultLoadDeps: SkillRegistryLoadDeps = {
   getRoot: () => getProjectRoot() || process.cwd(),
   loadSkills: sdkLoadSkills,
+  loadSettings: sdkLoadExtensionsSettings,
 }
 
 export function invalidateSkillRegistryLoads(): void {
@@ -59,11 +69,43 @@ export async function initializeSkillRegistry(
       includeProjectSkills: trustProjectSkills,
       verbose: false,
     })
-    if (ownsLoad()) skillsCache = loaded
+    let settings: Awaited<ReturnType<typeof sdkLoadExtensionsSettings>> | null = null
+    try {
+      settings = await deps.loadSettings({
+        cwd,
+        includeProjectSettings: trustProjectSkills,
+      })
+    } catch (error) {
+      logger.warn({ error }, 'Failed to load extensions.json')
+    }
+    if (!ownsLoad()) return
+    const enabled: SkillsMap = {}
+    const disabled: SkillsMap = {}
+    const table = settings?.settings.skills ?? {}
+    for (const [name, skill] of Object.entries(loaded)) {
+      if (table[name]?.enabled === false) disabled[name] = skill
+      else enabled[name] = skill
+    }
+    const diagnostics: ExtensionDiagnostic[] = [...(settings?.diagnostics ?? [])]
+    for (const name of Object.keys(table)) {
+      if (!Object.hasOwn(loaded, name))
+        diagnostics.push({
+          code: 'invalid_name',
+          severity: 'warning',
+          id: name,
+          sourcePath: settings?.sources.at(-1) ?? 'extensions.json',
+          message: `Skill '${name}' in extensions.json was not found`,
+        })
+    }
+    skillsCache = enabled
+    disabledSkillsCache = disabled
+    skillSettingsDiagnostics = diagnostics
   } catch (error) {
     if (!ownsLoad()) return
     logger.warn({ error }, 'Failed to load skills')
     skillsCache = {}
+    disabledSkillsCache = {}
+    skillSettingsDiagnostics = []
   }
 }
 
@@ -93,6 +135,14 @@ export function getSkillCount(): number {
 }
 
 export const getProjectSkillTrustStatus = (): boolean => projectSkillsTrusted
+
+/** Skills present on disk but disabled in extensions.json. */
+export const getDisabledSkills = (): SkillsMap => disabledSkillsCache
+
+/** extensions.json problems affecting skills (invalid file, unknown names). */
+export const getSkillSettingsDiagnostics = (): ExtensionDiagnostic[] => [
+  ...skillSettingsDiagnostics,
+]
 
 // ============================================================================
 // UI/Display utilities
@@ -130,5 +180,7 @@ export function __resetSkillRegistryForTests(): void {
   invalidateSkillRegistryLoads()
   registryRoot = null
   skillsCache = {}
+  disabledSkillsCache = {}
+  skillSettingsDiagnostics = []
   projectSkillsTrusted = true
 }

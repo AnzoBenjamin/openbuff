@@ -96,7 +96,7 @@ import {
   type ValidationIssue,
 } from '../util/format-validation-issues'
 import { formatValueForError } from '../util/format-value'
-import { isSelectorlessRead } from './read-files-recovery'
+import { buildReadFilesArgumentRecovery } from './read-files-recovery'
 import { lifecycleTagsForToolResult } from '../util/tool-result-lifecycle'
 import { codebuffToolHandlers } from './handlers/list'
 import { getAvailableToolTiers } from './handlers/tool/base2-tool-disclosure'
@@ -2003,50 +2003,8 @@ function getToolValidationHint(
     ].join('\n')
   }
   if (toolName === 'read_files') {
-    const fieldNames = new Set(
-      (issues ?? []).flatMap(
-        (issue) => issue.path?.map((segment) => String(segment)) ?? [],
-      ),
-    )
-    const base = [
-      'Provide at least one of the combinable selectors `paths`, `ranges`, `windows`, `around`, `symbol`, `symbols`. Simplest example: { "paths": ["src/file.ts"] }.',
-      'Selector entries are objects, and `window`/`occurrence` are 1-indexed. A sole `paths` entry infers the path for selector entries that omit `path`.',
-    ].join('\n')
-    const targetedHints: string[] = []
-    if (isSelectorlessRead(input)) {
-      // Observed: a model announced a read, sent { "paths": [] }, then edited
-      // as if the read had happened. Say plainly that nothing was read.
-      targetedHints.push(
-        'This call named no files, so nothing was read: do not rely on it. Resend it with the exact path(s) you meant, and put any `ranges`/`windows`/`around`/`symbols` selector in the same call.',
-      )
-    }
-    if (fieldNames.has('around')) {
-      targetedHints.push(
-        [
-          '`around` is an array of objects { "path": string, "match": string, "occurrence"?: number, "contextLines"?: number }; `match` is the literal anchor string, so a bare string is not accepted.',
-          'Example: { "paths": ["src/file.ts"], "around": [{ "match": "function handleSpawnAgents" }] } — the sole `paths` entry infers the selector path.',
-        ].join('\n'),
-      )
-    }
-    if (fieldNames.has('symbols') || fieldNames.has('symbol')) {
-      targetedHints.push(
-        [
-          '`symbols` entries are objects { "path": string, "names": string[] } and singular `symbol` entries are { "path": string, "name": string } — never bare strings.',
-          'Example: { "symbols": [{ "path": "src/file.ts", "names": ["parseToolCallContent"] }] }.',
-        ].join('\n'),
-      )
-    }
-    if (fieldNames.has('windows')) {
-      targetedHints.push(
-        [
-          '`windows` entries are objects { "path": string, "windowSize"?: number, "window"?: number }.',
-          '`window` is 1-indexed: the first window is 1, not 0. Omit it to get the window manifest plus the first window.',
-        ].join('\n'),
-      )
-    }
-    return targetedHints.length > 0
-      ? [base, ...targetedHints].join('\n\n')
-      : base
+    const { guidance, examples } = buildReadFilesArgumentRecovery(input, issues)
+    return [guidance, ...examples.map(example => JSON.stringify(example))].join('\n')
   }
   if (toolName === 'spawn_agents') {
     const base = [
@@ -3457,6 +3415,10 @@ async function executeNativeToolCall<T extends ToolName>(
         errorCode: 'invalid_tool_arguments',
         errorMessage: malformedToolCallUserMessage(toolName),
         ...(toolCall.validationIssues && { validationIssues: toolCall.validationIssues }),
+        ...(toolName === 'read_files' && {
+          retryable: true,
+          recovery: buildReadFilesArgumentRecovery(input, toolCall.validationIssues),
+        }),
       }))
     }
     return abortablePreviousToolCallFinished

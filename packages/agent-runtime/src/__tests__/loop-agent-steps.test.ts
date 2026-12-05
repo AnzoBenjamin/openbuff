@@ -332,6 +332,51 @@ describe('loopAgentSteps', () => {
     expect(effect).not.toHaveBeenCalled()
   })
 
+  it('admits each git-committer terminal call after the previous call settles', async () => {
+    setup()
+    const { createInitialWorkspaceState, advanceWorkspaceState } = await import('@codebuff/common/types/workspace-state')
+    let workspace = createInitialWorkspaceState(1)
+    const initialRevision = workspace.revision
+    const revisions: Array<number | undefined> = []
+    const reuseRequests: unknown[] = []
+    const template = { ...agentTemplate, id: 'git-committer', handleSteps: undefined,
+      toolNames: ['run_terminal_command', 'end_turn'] as AgentTemplate['toolNames'] }
+    const requestToolCall: typeof baseParams.requestToolCall = async ({ executionIdentity, input }) => {
+      revisions.push(executionIdentity?.basis.workspaceRevision)
+      reuseRequests.push((input as { reuse_validation?: boolean }).reuse_validation)
+      if (executionIdentity?.basis.workspaceRevision !== workspace.revision) throw new Error('stale command basis')
+      workspace = advanceWorkspaceState(workspace, { source: 'fixture', actions: [{ action: 'unknown' }], occurredAt: 2 })
+      return { workspaceState: workspace, output: [{ type: 'json', value: { stdout: '', exitCode: 0 } }] }
+    }
+    const result = await loopAgentSteps({
+      ...baseParams, agentTemplate: template, agentType: template.id,
+      localAgentTemplates: { [template.id]: template }, requestToolCall,
+      synchronizeWorkspace: () => workspace,
+      promptAiSdkStream: async function* () {
+        yield createToolCallChunk('run_terminal_command', { command: 'git status --short', reuse_validation: false })
+        yield createToolCallChunk('run_terminal_command', { command: 'git diff --cached --name-only' })
+        yield createToolCallChunk('end_turn', {})
+        return promptSuccess('committer-inspection')
+      },
+    })
+    expect(revisions).toEqual([initialRevision, initialRevision + 1])
+    expect(reuseRequests).toEqual([false, undefined])
+    expect(result.agentState.runOutcome).toMatchObject({ termination: 'completed' })
+  })
+
+  it('retains a typed programmatic preflight stop without starting inference', async () => {
+    setup()
+    agentTemplate.handleSteps = function* () {
+      yield { type: 'STEP_TEXT', text: 'Trailing whitespace in the staged diff.', blocked: {
+        code: 'commit_whitespace_check_failed', message: 'Trailing whitespace in the staged diff.',
+      } }
+    }
+    const stream = mock(async function* () { return promptSuccess('unexpected') })
+    const result = await loopAgentSteps({ ...baseParams, promptAiSdkStream: stream })
+    expect(stream).not.toHaveBeenCalled()
+    expect(result.agentState.runOutcome).toMatchObject({ termination: 'paused', cause: { code: 'commit_whitespace_check_failed' } })
+  })
+
   it('B15 binds and orders real programmatic observations without declaring replay eligible', async () => {
     setup()
     const journal = createRunJournal({ path: ':memory:', captureProgrammaticReplay: true,
@@ -801,7 +846,7 @@ describe('loopAgentSteps', () => {
     let attempts = 0
     const stream = mock(async function* ({ tools }) {
       attempts++
-      if (attempts === 4) expect(Object.keys(tools ?? {})).toEqual([])
+      if (attempts === 3) expect(Object.keys(tools ?? {})).toEqual([])
       yield createToolCallChunk('read_files', {})
       return promptSuccess(`attempt-${attempts}`)
     })
@@ -809,7 +854,7 @@ describe('loopAgentSteps', () => {
       ...baseParams,
       promptAiSdkStream: stream,
     })
-    expect(attempts).toBe(steps === 3 ? 3 : 4)
+    expect(attempts).toBe(3)
     expect(result.agentState.runOutcome).toMatchObject({
       termination: 'paused',
       cause: { code: 'invalid_tool_calls_repeated' },
@@ -823,7 +868,7 @@ describe('loopAgentSteps', () => {
     expect(result.output).toMatchObject({
       type: 'error',
       message: expect.stringContaining(
-        'three consecutive identical invalid tool calls',
+        'repeated file reads without selectors',
       ),
     })
   })
@@ -843,7 +888,7 @@ describe('loopAgentSteps', () => {
         attempts++
         if (attempts === 1) {
           yield createToolCallChunk('run_terminal_command', { command: 'fixture', mode: 'SYNC' })
-        } else if (attempts === 5) {
+        } else if (attempts === 4) {
           expect(Object.keys(tools ?? {})).toEqual([])
           yield createToolCallChunk('run_terminal_command', { command: 'must-not-run', mode: 'SYNC' })
           yield { type: 'text' as const, text: '{"paths":["safe.ts"]}' }
@@ -853,7 +898,7 @@ describe('loopAgentSteps', () => {
         return promptSuccess(`attempt-${attempts}`)
       }),
     })
-    expect(attempts).toBe(5)
+    expect(attempts).toBe(4)
     expect(requestToolCall).toHaveBeenCalledTimes(1)
     expect(result.agentState.actionOutcomes?.some(action => action.toolName === 'read_files' && action.outcome === 'succeeded')).toBe(false)
     expect(result.agentState.actionOutcomes?.[0]).toMatchObject({ toolName: 'run_terminal_command', outcome: 'succeeded' })
@@ -887,7 +932,7 @@ describe('loopAgentSteps', () => {
         ...agentTemplate,
         toolNames: [...agentTemplate.toolNames, 'run_terminal_command'],
         ...(programmatic && { handleSteps: function* () {
-          for (let step = 0; step < 6; step++) yield 'STEP'
+          for (let step = 0; step < 5; step++) yield 'STEP'
         } }),
       },
       journalWriter: { append: (_, event) => {
@@ -897,9 +942,9 @@ describe('loopAgentSteps', () => {
         attempts++
         if (attempts === 1) {
           yield createToolCallChunk('run_terminal_command', { command: 'fixture', mode: 'SYNC' })
-        } else if (attempts <= 4) {
+        } else if (attempts <= 3) {
           yield createToolCallChunk('read_files', { paths: [] })
-        } else if (attempts === 5) {
+        } else if (attempts === 4) {
           expect(Object.keys(tools ?? {})).toEqual([])
           expect(JSON.stringify(messages)).toContain('READ_PLAN_RECOVERY')
           yield { type: 'text' as const, text: JSON.stringify({ ranges: [
@@ -914,7 +959,7 @@ describe('loopAgentSteps', () => {
       }),
     })
     expect(result.agentState.runOutcome?.termination).toBe('completed')
-    expect(attempts).toBe(6)
+    expect(attempts).toBe(5)
     expect(requestToolCall).toHaveBeenCalledTimes(1)
     expect(journaled).toContainEqual(expect.objectContaining({ toolName: 'read_files', input: { ranges: [
       { path: pathA, startLine: 2, endLine: 2 }, { path: pathB, startLine: 9, endLine: 9 },
@@ -1097,7 +1142,7 @@ describe('loopAgentSteps', () => {
     let attempts = 0
     const stream = mock(async function* () {
       attempts++
-      if (attempts <= 2) yield createToolCallChunk('read_files', {})
+      if (attempts === 1) yield createToolCallChunk('read_files', {})
       else yield createToolCallChunk('end_turn', {})
       return promptSuccess(`attempt-${attempts}`)
     })
@@ -1105,8 +1150,60 @@ describe('loopAgentSteps', () => {
       ...baseParams,
       promptAiSdkStream: stream,
     })
-    expect(attempts).toBe(3)
+    expect(attempts).toBe(2)
     expect(result.output.type).not.toBe('error')
+  })
+
+  it('rejects a malformed explicit read with selector-specific recovery, then executes only the corrected range', async () => {
+    setup()
+    const path = 'src/recovery.ts'
+    const corrected = { ranges: [{ path, startLine: 2, endLine: 3 }] }
+    const requestFiles = mock(async (input: Parameters<typeof baseParams.requestFiles>[0]) =>
+      buildReadFilesResultV1((input.ranges ?? []).map(range =>
+        buildRangeReadItemV1({ path: range.path, rawContent: 'zero\none\ntwo\nthree\n',
+          startLine: range.startLine!, endLine: range.endLine!, requestIndex: 0, scope: input.capabilityIssuer }),
+      )),
+    )
+    const journaled: unknown[] = []
+    let correctionContext = ''
+    let readsBeforeCorrection = -1
+    let attempts = 0
+    const outcome = await loopAgentSteps({
+      ...baseParams,
+      requestFiles,
+      journalWriter: { append: (_, event) => {
+        if (event.eventType === 'tool_result') journaled.push(event.payload)
+      } },
+      promptAiSdkStream: mock(async function* ({ messages }) {
+        attempts++
+        if (attempts === 1) {
+          yield createToolCallChunk('read_files', { ranges: [{ path, startLine: 'not-a-line', endLine: 3 }] })
+        } else if (attempts === 2) {
+          readsBeforeCorrection = requestFiles.mock.calls.length
+          correctionContext = JSON.stringify(messages)
+          yield createToolCallChunk('read_files', corrected)
+        } else {
+          yield createToolCallChunk('end_turn', {})
+        }
+        return promptSuccess(`range-recovery-${attempts}`)
+      }),
+    })
+    expect(outcome.agentState.runOutcome?.termination).toBe('completed')
+    expect(readsBeforeCorrection).toBe(0)
+    expect(correctionContext).toContain('No files were read')
+    expect(attempts).toBe(3)
+    expect(requestFiles).toHaveBeenCalledTimes(1)
+    expect(requestFiles.mock.calls[0]?.[0]).toMatchObject({ filePaths: [], ...corrected })
+    expect(journaled).toContainEqual(expect.objectContaining({ toolName: 'read_files', result: [
+      { type: 'json', value: expect.objectContaining({
+        errorCode: 'invalid_tool_arguments',
+        validationIssues: [{ code: 'invalid_type', path: ['ranges', 0, 'startLine'] }],
+        recovery: expect.objectContaining({
+          reason: 'invalid_selector',
+          examples: [{ ranges: [{ path: 'src/file.ts', startLine: 20, endLine: 45 }] }],
+        }),
+      }) },
+    ] }))
   })
 
   it('resets the error streak when invalid arguments change', async () => {
@@ -1114,9 +1211,8 @@ describe('loopAgentSteps', () => {
     let attempts = 0
     const stream = mock(async function* () {
       attempts++
-      if (attempts <= 2) yield createToolCallChunk('read_files', {})
-      else if (attempts <= 4)
-        yield createToolCallChunk('read_files', { paths: [] })
+      if (attempts <= 4)
+        yield createToolCallChunk('read_files', attempts % 2 ? {} : { paths: [] })
       else yield createToolCallChunk('end_turn', {})
       return promptSuccess(`attempt-${attempts}`)
     })
@@ -2447,22 +2543,30 @@ describe('loopAgentSteps', () => {
   ]
 
   it.each([
-    { parentWindow: 200_000, prunerWindow: 32_000, historyTokens: 30_000, prunes: false },
-    { parentWindow: 32_000, prunerWindow: 200_000, historyTokens: 20_000, prunes: true },
-  ])('lets the parent window ($parentWindow), not the pruner window ($prunerWindow), govern the inline pass', async ({ parentWindow, prunerWindow, historyTokens, prunes }) => {
+    { parentWindow: 200_000, prunerWindow: 32_000, historyTokens: 30_000, prunes: false, base2TurnContext: true },
+    { parentWindow: 32_000, prunerWindow: 200_000, historyTokens: 20_000, prunes: true, base2TurnContext: true },
+    { parentWindow: 200_000, prunerWindow: 32_000, historyTokens: 30_000, prunes: false, base2TurnContext: false },
+  ])('governs inline pruner dispatch by the parent window ($parentWindow, Base2: $base2TurnContext)', async ({ parentWindow, prunerWindow, historyTokens, prunes, base2TurnContext }) => {
     setup()
     const before = 'ORIGINAL_ARCHIVE_FACT ' + 'evidence '.repeat(historyTokens)
     agentState.messageHistory = [userMessage(before)]
     agentTemplate.spawnableAgents = ['context-pruner']
     agentTemplate.programmaticToolNames = ['spawn_agent_inline']
-    agentTemplate.handleSteps = function* () {
-      yield {
-        toolName: 'spawn_agent_inline',
-        input: { agent_type: 'context-pruner', params: { maxContextLength: 100 } },
-        includeToolCall: false,
+    if (base2TurnContext) agentTemplate.programmaticConfig = { base2TurnContext: true }
+    const generatorResults: unknown[] = []
+    agentTemplate.handleSteps = function* (): StepGenerator {
+      // The second yield in the same iteration must see the consumed permit,
+      // not merely the original decision to announce a pass.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { toolResult } = yield {
+          toolName: 'spawn_agent_inline',
+          input: { agent_type: 'context-pruner', params: { maxContextLength: 100 } },
+          includeToolCall: false,
+        } as any // Runtime-only generator tool, not a public model selector.
+        generatorResults.push(toolResult)
       }
       yield 'STEP'
-    } as () => StepGenerator
+    }
     const budgets: Array<{ resolvedContextWindowTokens?: number }> = []
     const pruner = buildPrunerStub(function* ({ params }) {
       budgets.push(params?.semanticBudget)
@@ -2470,6 +2574,7 @@ describe('loopAgentSteps', () => {
     } as AgentTemplate['handleSteps'])
     const events: Array<string | PrintModeEvent> = []
     const checkpoints: string[] = []
+    const journaledPrunerEvents: string[] = []
     let run = 0
     const result = await loopAgentSteps({
       ...baseParams,
@@ -2478,8 +2583,24 @@ describe('loopAgentSteps', () => {
       localAgentTemplates: { 'test-agent': agentTemplate, 'context-pruner': pruner },
       onResponseChunk: (event) => events.push(event),
       onCheckpoint: (state) => checkpoints.push(JSON.stringify(state.compactionArchive)),
+      journalWriter: { append: (_, event) => {
+        if ((event.payload as { toolName?: string } | undefined)?.toolName === 'spawn_agent_inline') journaledPrunerEvents.push(event.eventType)
+      } },
     })
     expect(budgets).toHaveLength(prunes ? 1 : 0)
+    const dispatches = base2TurnContext ? (prunes ? 1 : 0) : 2
+    expect(journaledPrunerEvents).toEqual(Array.from({ length: dispatches }, () => ['tool_call', 'tool_result']).flat())
+    expect(events.filter((event) => typeof event !== 'string' && event.type === 'tool_call' && event.toolName === 'spawn_agent_inline')).toHaveLength(dispatches)
+    const observedStatus = prunes ? 'completed' : 'cancelled'
+    const receipt = [{ type: 'json', value: { agentReceipt: { status: observedStatus } } }]
+    if (base2TurnContext) {
+      if (prunes) expect(generatorResults[0]).toMatchObject(receipt)
+      else expect(generatorResults[0]).toEqual([])
+      expect(generatorResults[1]).toEqual([])
+    } else {
+      // Custom generators still receive the handler's cancellation envelope.
+      expect(generatorResults).toMatchObject([receipt, receipt])
+    }
     const compactions = events.filter((event) => typeof event !== 'string' && event.type === 'context_compaction')
     expect(compactions).toHaveLength(prunes ? 1 : 0)
     if (prunes) {
@@ -4245,7 +4366,7 @@ describe('loopAgentSteps', () => {
     agentTemplate = {
       ...agentTemplate,
       id: 'accessibility-reviewer',
-      toolNames: ['read_files', 'set_output'],
+      toolNames: ['read_files', 'set_output', 'get_change_review_bundle'],
       programmaticConfig: { nativeReviewerOutput: true },
       outputSchema: z.object({
         schemaVersion: z.literal(1), family: z.literal('reviewer'),
@@ -4258,7 +4379,9 @@ describe('loopAgentSteps', () => {
     const checkSpecialistReadGaps = mock(() => ({
       missingFiles: ++coverageChecks === 1 ? ['src/dialog.tsx'] : [], absentFiles: [], unavailableFiles: [],
     }))
-    const stream = mock(async function* () {
+    const advertisedBundles: boolean[] = []
+    const stream = mock(async function* ({ tools }: Parameters<typeof baseParams.promptAiSdkStream>[0]) {
+      advertisedBundles.push(Object.hasOwn(tools ?? {}, 'get_change_review_bundle'))
       yield createToolCallChunk('set_output', {
         family: 'reviewer', verdict: 'LOOKS_GOOD', snapshotFingerprint: snapshot_id,
         reviewedFiles: ['src/dialog.tsx'],
@@ -4273,6 +4396,7 @@ describe('loopAgentSteps', () => {
       checkSpecialistReadGaps, promptAiSdkStream: stream,
     })
     expect(stream).toHaveBeenCalledTimes(2)
+    expect(advertisedBundles).toEqual([false, false])
     expect(checkSpecialistReadGaps).toHaveBeenCalledTimes(2)
     expect(JSON.stringify(result.agentState.messageHistory)).toContain('Missing paths:')
     expect(result.agentState.output).toMatchObject({ schemaVersion: 1, snapshotFingerprint: snapshot_id })

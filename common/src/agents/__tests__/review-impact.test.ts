@@ -3,6 +3,20 @@ import { describe, expect, test } from 'bun:test'
 import { buildReviewImpactPacket, resolveReviewImpact } from '../review-impact'
 import { selectSpecialistReviewers } from '../specialist-risk-router'
 
+test('host-observed untracked text participates in triage without exposing other paths', () => {
+  const packet = buildReviewImpactPacket(['bin/retry', '.env'], { addedText: [
+    { path: 'bin/retry', text: '#!/bin/sh\nretry_until_success\n' },
+    { path: '.env', text: 'PRIVATE=fixture\n' },
+    { path: 'foreign.ts', text: 'foreign fixture' },
+  ] })
+  expect(packet.changes).toEqual([{
+    id: 'C1', path: 'bin/retry', oldLine: 0, newLine: 1, patch: '+#!/bin/sh\n+retry_until_success\n+',
+  }])
+  expect(resolveReviewImpact(packet, report([cite('reliability')])).routes).toMatchObject([
+    { path: 'bin/retry', agent: 'reliability-reviewer' },
+  ])
+})
+
 const diff = (path: string, removed: string, added: string) =>
   `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -7 +7 @@\n-${removed}\n+${added}\n`
 const packet = (files: string[], patch: string, truncated = false) =>

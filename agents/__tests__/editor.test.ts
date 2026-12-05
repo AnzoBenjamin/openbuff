@@ -1458,17 +1458,28 @@ describe('editor agent', () => {
       ])
     })
 
-    test('repair-editor attests its handoff findings after a committed repair', () => {
+    test.each(['complete', 'unresolved sibling', 'pending recovery'] as const)('repair-editor measures completion by findings, not every cited file (%s)', (scenario) => {
+      const hasUnresolvedSibling = scenario === 'unresolved sibling'
+      const hasPendingRecovery = scenario === 'pending recovery'
+      const pendingPaths = hasUnresolvedSibling ? ['src/other.ts']
+        : hasPendingRecovery ? ['src/supporting.ts'] : []
       const generator = repairEditor.handleSteps!({
         agentState: createMockAgentState([]),
         logger: noopLogger as any,
+        prompt: 'Repair the reviewer findings.\n\nTarget files\n- src/repaired.ts\n- src/supporting.ts',
         params: {
           handoff: {
-            findings: [{ id: 'repair-finding', files: ['src/repaired.ts'] }],
+            role: 'repair-editor',
+            findings: [
+              { id: 'repair-finding', files: ['src/repaired.ts', 'src/supporting.ts'] },
+              ...(hasUnresolvedSibling ? [{ id: 'other-finding', files: ['src/other.ts'] }] : []),
+            ],
           },
         },
       } as any)
-      generator.next()
+      // A selective repair should let the model choose exact diagnostic reads,
+      // rather than automatically reading every cited or writable companion.
+      expect(generator.next().value).toBe('STEP')
 
       const result = generator.next({
         agentState: createMockAgentState([
@@ -1500,14 +1511,35 @@ describe('editor agent', () => {
               },
             ],
           },
+          ...(hasPendingRecovery ? [{
+            role: 'tool',
+            toolName: 'edit_transaction',
+            content: [{ type: 'json', value: {
+              requiresFreshRead: true,
+              errorCode: 'no_match',
+              recovery: { paths: ['src/supporting.ts'] },
+            } }],
+          }] : []),
         ]),
         toolResult: undefined,
         stepsComplete: true,
+        hitStepCap: hasPendingRecovery,
       })
 
-      expect((result.value as any).input.output.findingsAddressed).toEqual([
-        'repair-finding',
-      ])
+      expect(result.value).toMatchObject({
+        toolName: 'set_output',
+        input: { output: {
+          status: scenario === 'complete' ? 'completed' : 'partial',
+          changedFiles: ['src/repaired.ts'],
+          findingsAddressed: ['repair-finding'],
+          findingOutcomes: [
+            { id: 'repair-finding', status: 'edited' },
+            ...(hasUnresolvedSibling ? [{ id: 'other-finding', status: 'unresolved' }] : []),
+          ],
+          unresolved: pendingPaths,
+          targetFileProgress: { pendingTargetFiles: pendingPaths },
+        } },
+      })
       expect((result.value as any).input.output.mutationReceipts).toEqual([
         {
           operationId: 'repair-finding',
@@ -1735,7 +1767,7 @@ describe('editor agent', () => {
           },
         }],
       })
-      const start = (preRead?: ReturnType<typeof read>, params = {}) => {
+      const start = (preRead?: ReturnType<typeof read>, params = {}, additionalTarget?: string) => {
         let messages: unknown[] = []
         const handleSteps = new Function(
           `return (${editor.handleSteps!.toString()})`,
@@ -1743,7 +1775,7 @@ describe('editor agent', () => {
         const generator = handleSteps({
           agentState: createMockAgentState(),
           logger: noopLogger as any,
-          prompt: `Requirements:\n- Set the limit to 2\n\nTarget files:\n- ${path}`,
+          prompt: `Requirements:\n- Set the limit to 2\n\nTarget files:\n- ${path}${additionalTarget ? `\n- ${additionalTarget}` : ''}`,
           params,
         })
         const step = (stepsComplete: boolean, ...newMessages: unknown[]) => {
@@ -1754,12 +1786,17 @@ describe('editor agent', () => {
             stepsComplete,
           }).value
         }
-        expect(generator.next().value).toMatchObject({ toolName: 'read_files' })
-        expect(generator.next({
-          agentState: createMockAgentState(messages),
-          toolResult: preRead?.content,
-          stepsComplete: false,
-        }).value).toBe('STEP')
+        const first = generator.next().value
+        if (preRead || !('handoff' in params)) {
+          expect(first).toMatchObject({ toolName: 'read_files' })
+          expect(generator.next({
+            agentState: createMockAgentState(messages),
+            toolResult: preRead?.content,
+            stepsComplete: false,
+          }).value).toBe('STEP')
+        } else {
+          expect(first).toBe('STEP')
+        }
         const resume = (directive: unknown) => {
           expect(directive).toMatchObject({ toolName: 'add_message' })
           const { input } = directive as { input: { content: string } }
@@ -1873,7 +1910,10 @@ describe('editor agent', () => {
 
       test('reports a source-backed already-satisfied finding separately from committed edits', () => {
         const id = 'reviewer:source:limit'
-        const { step } = start(read(0), { handoff: { findings: [{ id, files: [path] }] } })
+        const { step } = start(undefined, {
+          handoff: { role: 'repair-editor', findings: [{ id, files: [path] }] },
+        }, 'src/optional-companion.ts')
+        expect(step(false, read(1))).toBe('STEP')
         const evidence = [{ path, quote: source, reason: 'The requested limit is already set.', findingId: id }]
         expect(step(true, {
           role: 'assistant',
@@ -1881,7 +1921,7 @@ describe('editor agent', () => {
         })).toMatchObject({
           toolName: 'set_output',
           input: { output: {
-            status: 'completed', completionKind: 'noop', evidence,
+            status: 'completed', completionKind: 'noop', evidence, unresolved: [],
             findingsAddressed: [], findingOutcomes: [{ id, status: 'already_satisfied' }],
           } },
         })

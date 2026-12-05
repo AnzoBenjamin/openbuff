@@ -22,7 +22,7 @@ export const createReviewer = (
   },
   outputMode: 'structured_output',
   // Static review resolves adjacent callers/tests without granting a shell.
-  toolNames: ['read_files', 'code_search', 'set_output'],
+  toolNames: ['read_files', 'code_search', 'get_change_review_bundle', 'set_output'],
   spawnableAgents: [],
 
   // Reviewer agents intentionally do not inherit the parent system prompt. The
@@ -134,6 +134,7 @@ export const createReviewer = (
           type: 'object',
           properties: {
             requirement: { type: 'string', minLength: 1 },
+            requirementId: { type: 'string', description: 'Echo the assigned criterion ID when the parent supplies one.' },
             status: {
               type: 'string',
               enum: ['satisfied', 'missing', 'uncertain'],

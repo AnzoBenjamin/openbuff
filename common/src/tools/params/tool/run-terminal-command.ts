@@ -137,6 +137,7 @@ export const terminalCommandOutputSchema = z.union([
     command: z.string(),
     startingCwd: z.string().optional(),
     message: z.string().optional(),
+    reusedValidationReceiptId: z.string().optional(),
     stderr: z.string().optional(),
     stdout: z.string().optional(),
     exitCode: z.number().optional(),
@@ -183,6 +184,9 @@ const inputSchema = z
     save_full_log: z.boolean().optional().describe(
       'For SYNC commands, request a host-owned output log even when the inline output fits. Logging does not change the command or its exit code. Use only a returned, verified path.',
     ),
+    reuse_validation: z.boolean().optional().describe(
+      'Accept a matching successful validation receipt if the host can confirm the current inputs. Base2 defaults to reuse for recognized local checks. Set false when a fresh execution is requested.',
+    ),
     timeout_seconds: z
       .number()
       .optional()
@@ -225,6 +229,7 @@ Do:
 Notes:
 - If the user references a specific file, it could be either from their cwd or from the project root. You **must** determine which they are referring to (either infer or ask). Then, you must specify the path relative to the project root (or use the cwd parameter)
 - Commands can succeed without giving any output, e.g. if no type errors were found.
+- A reused validation receipt reports an earlier successful check on matching inputs. Set reuse_validation to false when the task calls for a new execution.
 - Use SYNC for finite commands. For long-running or never-exiting commands (dev servers, watchers, \`tail -f\`), set process_type: BACKGROUND — fire-and-forget start that returns a jobId immediately. Live job_update streams progress to the user; call check_job only when you need agent-side readiness/exitCode/join (e.g. wait_for a pattern), not to poll solely for user progress.
 - When a SYNC command's output is truncated, the result includes fullLogPath — read the full output with read_logs (it accepts a path) instead of re-running the command.
 

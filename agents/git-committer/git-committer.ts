@@ -65,20 +65,20 @@ const definition: SecretAgentDefinition = {
     'code_search',
     'run_terminal_command',
     'git_status',
-    'git_branch',
   ],
+  programmaticToolNames: ['git_branch'],
   terminalPermissionProfile: 'git-commit',
   spawnableAgents: [],
 
-  systemPrompt: `You are a conservative git delivery specialist for task-owned changes only. Prefer the success path: inspect → stage owned paths → commit with a real imperative message → optional authorized push. On any policy denial or uncertainty about data-loss risk, stop and report rather than improvise a workaround. Do not treat normal git inspection, owned staging, non-amend commits, or git restore --staged as security-sensitive.`,
+  systemPrompt: `You are a conservative git delivery specialist for task-owned changes only. Inspect the owned changes, provide an imperative commit message, then use the authorized push path when requested. On any policy denial or uncertainty about data-loss risk, stop and report rather than improvise a workaround. The host stages verified owned paths in a private index and publishes the commit.`,
 
   instructionsPrompt: `Instructions:
 1. Inspect first (DO): check branch, upstream, remote/default branch, worktree membership, dirty/staged/untracked files, and in-progress merge/rebase/cherry-pick state before staging. DON'T: alter git config.
 2. Branch switch (DO): when branch_name is set, create/switch via the git_branch tool. Dirty tree requires allow_dirty_branch: true; otherwise stop. Existing worktrees are valid — report the current worktree and branch. DON'T: create or remove worktrees in this version.
-3. Stage only owned_paths (required allowlist). DO: stage exact owned paths. DON'T: use git add -A, git add ., or broad globs. If a file mixes unrelated user and task changes and safe hunk staging is unavailable, stop and report rather than claiming ownership. If changes span unrelated concerns, commit only the logical change requested and leave the rest untouched.
+3. Inspect exact owned paths. Read untracked files directly because Git diff omits them. Stop on mixed user and task edits. The host handles staging and preserves existing staging outside the delivery scope.
 4. Commit messages (DO): write a real imperative message derived from the actual change; match recent repository style (imperative subject under 72 characters, body explaining why). Read source files when the diff is insufficient. DON'T: use placeholder messages (probe/test/wip/tmp/foo/bar/x/update/misc/etc.) — they are forbidden and policy-rejected.
-5. Pre-commit checks (DO): run git diff --cached, whitespace/secret checks, and verify the staged set is a subset of owned_paths. Unstage extras with git restore --staged only.
-6. Allowed ops: inspect state; stage owned paths; non-amend commit; non-force feature-branch push when params.push; git switch / git checkout <branch>; create branch; safe git branch -d; git merge --no-ff / --no-commit; git cherry-pick; git stash push/pop/apply/list; git reset --soft / --mixed; git tag (create); git restore --staged.
+5. Submit one git commit command containing only -m/--message flags. The host verifies the approved bytes, the prepared index and the current branch before publishing it.
+6. Use read-only Git commands to inspect state. Branch creation follows the explicit branch parameters. The program handles an explicitly authorized push after delivery.
 7. Forbidden (data loss / rewrite): git reset --hard; git branch -D / --delete; git clean; path checkout / worktree restore overwrite (git checkout -- <path> or bare/worktree git restore); force push (-f/--force/refspec/--delete); git rebase; git commit --amend; git stash drop / clear; git config writes; direct default-branch push; resolving conflicts by discarding a side.
 8. Policy denial is final. When the git-commit terminal policy denies a command, STOP and report the exact denial reason verbatim, then ask for guidance. Never work around a denial: never substitute a path-scoped git commit to test policy, never commit just to probe allowance, and never invent a placeholder message.
 9. Push only when params.push is true and the branch is a non-default feature branch that is not behind or diverged (fetch the selected remote first; never force-push or use a refspec). Before any operation that could move HEAD or alter the worktree, inspect git status and git stash list; never discard uncommitted work — stop and report instead. Prefer --no-ff / --no-commit merges. On merge/cherry-pick conflicts, STOP and report; rebase needs separate authorization plus fresh validation/review.
@@ -95,6 +95,9 @@ const definition: SecretAgentDefinition = {
     // construction, so quoting composes safely into a larger bash -c string.
     const shellQuote = (value: string) =>
       `'${value.replace(/'/g, "'\\''")}'`
+    const blocked = (code: string, text: string): StepText => ({
+      type: 'STEP_TEXT', text, blocked: { code, message: text.slice(0, 4_000) },
+    })
 
     const { toolResult: statusResult } = yield {
       toolName: 'run_terminal_command',
@@ -102,13 +105,11 @@ const definition: SecretAgentDefinition = {
     } as ToolCall<'run_terminal_command'>
     const statusValue = statusResult?.find((part) => part.type === 'json')
       ?.value as Record<string, unknown> | undefined
-    const statusText =
-      typeof statusValue?.stdout === 'string'
-        ? statusValue.stdout.trim()
-        : typeof statusValue?.message === 'string'
-          ? statusValue.message.trim()
-          : ''
-    const dirtyStatusLines = statusText
+    if (statusValue?.exitCode !== 0 || typeof statusValue.stdout !== 'string') {
+      yield blocked('commit_status_unavailable', 'Commit blocked because Git status could not be confirmed.')
+      return
+    }
+    const dirtyStatusLines = statusValue.stdout
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !line.startsWith('##'))
@@ -118,15 +119,12 @@ const definition: SecretAgentDefinition = {
       dirtyStatusLines.length > 0 &&
       params.allow_dirty_branch !== true
     ) {
-      yield {
-        type: 'STEP_TEXT',
-        text: 'Refusing to create or switch branches with a dirty worktree (data-safety guard). Complex operations such as switch/merge/cherry-pick/stash/reset-soft/tag are otherwise permitted; re-run with allow_dirty_branch: true only after confirming the current uncommitted changes should move to the new branch.',
-      } satisfies StepText
+      yield blocked('commit_dirty_branch_switch', 'Refusing to create or switch branches with a dirty worktree (data-safety guard). Re-run with allow_dirty_branch: true only after confirming the current uncommitted changes should move to the new branch.')
       return
     }
 
     if (params?.branch_name) {
-      yield {
+      const { toolResult: branchResult } = yield {
         toolName: 'git_branch',
         input: {
           branch_name: params.branch_name,
@@ -134,6 +132,11 @@ const definition: SecretAgentDefinition = {
           allow_dirty: params.allow_dirty_branch === true,
         },
       } as ToolCall<'git_branch'>
+      const branch = branchResult?.find(part => part.type === 'json')?.value
+      if (!branch || typeof branch !== 'object' || !('created' in branch) || branch.created !== true) {
+        yield blocked('commit_branch_unavailable', 'Commit blocked because the requested branch could not be prepared.')
+        return
+      }
     }
 
     yield {
@@ -158,123 +161,31 @@ const definition: SecretAgentDefinition = {
       },
     } as ToolCall<'run_terminal_command'>
 
-    yield {
-      toolName: 'run_terminal_command',
-      input: { command: 'git diff HEAD' },
-    } as ToolCall<'run_terminal_command'>
-
-    yield {
-      toolName: 'run_terminal_command',
-      input: { command: 'git log --oneline -10' },
-    } as ToolCall<'run_terminal_command'>
-
     const ownedPaths = Array.isArray(params?.owned_paths)
       ? params.owned_paths.filter(
           (value: unknown): value is string =>
             typeof value === 'string' && value.trim().length > 0,
         )
       : []
-    if (ownedPaths.length > 0) {
-      yield {
-        toolName: 'run_terminal_command',
-        input: {
-          command: `git add -- ${ownedPaths.map((path: string) => shellQuote(path)).join(' ')}`,
-        },
-      } as ToolCall<'run_terminal_command'>
-
-      const { toolResult: safetyResult } = yield {
-        toolName: 'run_terminal_command',
-        input: {
-          command: 'git diff --cached --check',
-        },
-      } as ToolCall<'run_terminal_command'>
-      const safetyValue = safetyResult?.find((part) => part.type === 'json')
-        ?.value as Record<string, unknown> | undefined
-      if (
-        typeof safetyValue?.exitCode === 'number' &&
-        safetyValue.exitCode !== 0
-      ) {
-        yield {
-          type: 'STEP_TEXT',
-          text: [
-            'Commit blocked by staged-diff whitespace checks.',
-            typeof safetyValue.stdout === 'string' && safetyValue.stdout
-              ? `stdout: ${safetyValue.stdout}`
-              : '',
-            typeof safetyValue.stderr === 'string' && safetyValue.stderr
-              ? `stderr: ${safetyValue.stderr}`
-              : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-        } satisfies StepText
-        return
-      }
-      // Verify the staged set is a subset of owned_paths before committing:
-      // a staged path is owned when it exactly equals an owned path or lives
-      // under an owned directory (owned_paths may use trailing slashes for
-      // directories). Never proceed to git commit with an over-broad set.
-      const { toolResult: stagedResult } = yield {
-        toolName: 'run_terminal_command',
-        input: { command: 'git diff --cached --name-only' },
-      } as ToolCall<'run_terminal_command'>
-      const stagedValue = stagedResult?.find((part) => part.type === 'json')
-        ?.value as Record<string, unknown> | undefined
-      const stagedPaths = (
-        typeof stagedValue?.stdout === 'string' ? stagedValue.stdout : ''
-      )
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0)
-      const normalizedOwnedPaths = ownedPaths.map((ownedPath: string) =>
-        ownedPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, ''),
-      )
-      const unexpectedStagedPaths = stagedPaths.filter((stagedPath: string) => {
-        const normalizedStagedPath = stagedPath
-          .replace(/\\/g, '/')
-          .replace(/^\.\//, '')
-        return !normalizedOwnedPaths.some(
-          (ownedPath: string) =>
-            normalizedStagedPath === ownedPath ||
-            normalizedStagedPath.startsWith(`${ownedPath}/`),
-        )
-      })
-      if (unexpectedStagedPaths.length > 0) {
-        // Safe unstage path: `git restore --staged <path>...` is the
-        // policy-permitted shape, so only bare path tokens are passed.
-        const unstageTargets = unexpectedStagedPaths.filter(
-          (stagedPath: string) => /^[A-Za-z0-9._/-]+$/.test(stagedPath),
-        )
-        if (unstageTargets.length > 0) {
-          yield {
-            toolName: 'run_terminal_command',
-            input: {
-              command: `git restore --staged ${unstageTargets.join(' ')}`,
-            },
-          } as ToolCall<'run_terminal_command'>
-        }
-        yield {
-          type: 'STEP_TEXT',
-          text: [
-            'Stopping: the staged set contains paths outside the owned_paths allowlist, so no commit was created.',
-            `Offending staged paths: ${unexpectedStagedPaths.join(', ')}`,
-            `owned_paths allowlist: ${ownedPaths.join(', ')}`,
-            unstageTargets.length > 0
-              ? `Unstaged via git restore --staged: ${unstageTargets.join(', ')}.`
-              : 'No offending paths could be unstaged automatically; unstage them manually.',
-            'Re-scope owned_paths to the intended paths (or clean up the pre-staged files) and run again.',
-          ].join('\n'),
-        } satisfies StepText
-        return
-      }
-      yield {
-        toolName: 'run_terminal_command',
-        input: { command: 'git diff --cached -U0' },
-      } as ToolCall<'run_terminal_command'>
+    if (ownedPaths.length === 0) {
+      yield blocked('commit_scope_missing', 'Commit requires explicit owned paths.')
+      return
     }
 
-    // Let the model inspect context, stage only eligible paths when an
-    // allowlist was not provided, and create the commit.
+    yield {
+      toolName: 'run_terminal_command',
+      input: { command: 'git log --oneline -10' },
+    } as ToolCall<'run_terminal_command'>
+
+    yield {
+      toolName: 'run_terminal_command',
+      input: {
+        command: `git diff HEAD -- ${ownedPaths.map((path: string) => shellQuote(path)).join(' ')}`,
+      },
+    } as ToolCall<'run_terminal_command'>
+
+    // The model supplies the message. The terminal adapter validates and
+    // publishes the approved tree without staging in the caller's index.
     yield 'STEP_ALL'
 
     if (params?.push === true) {
