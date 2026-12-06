@@ -1,5 +1,5 @@
 import { useKeyboard } from '@opentui/react'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useLayoutEffect, useRef, useState } from 'react'
 
 import { useTheme } from '../../hooks/use-theme'
 import { cleanActivityText } from '../../utils/agent-activity'
@@ -23,7 +23,10 @@ export function WorkspaceGitIndexPanel({ port, entry, width, height, active, onA
   active(): boolean; onApplied(): void; onClose(): void
 }) {
   const theme = useTheme()
-  const alive = useRef(true), pending = useRef<AbortController | undefined>(undefined)
+  const alive = useRef(false), pending = useRef<AbortController | undefined>(undefined)
+  const liveActive = useRef(active)
+  liveActive.current = active
+  const approval = useRef<Ready | undefined>(undefined)
   const [base, setBase] = useState<Ready>(), [ready, setReady] = useState<Ready>()
   const [notice, setNotice] = useState('Preparing exact file preview…')
   const [cursor, setCursor] = useState(0), [offset, setOffset] = useState(0)
@@ -33,12 +36,14 @@ export function WorkspaceGitIndexPanel({ port, entry, width, height, active, onA
   const lines = base?.hunks.flatMap(hunk => hunk.lines.map(line => ({ hunk, line }))) ?? []
   const selected = lines[cursor]
   const page = Math.max(1, height - 7)
-  const [confirmedPreview, setConfirmedPreview] = useState(false)
   const fit = (text: string) => sliceTextCells(cleanActivityText(text.replace(/\r/g, '␍').replace(/\n/g, ''))
     .replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' '), 0, Math.max(1, width - 2))
 
+  // Check both the starting modal's identity and the newest input state.
+  const ownsInput = () => alive.current && active() && liveActive.current()
+  const ownsRequest = (controller: AbortController) => alive.current && pending.current === controller
   const begin = () => {
-    if (!active() || pending.current) return undefined
+    if (!ownsInput() || pending.current) return undefined
     const controller = new AbortController()
     pending.current = controller; setBusy(true)
     return controller
@@ -49,40 +54,66 @@ export function WorkspaceGitIndexPanel({ port, entry, width, height, active, onA
   async function preview(selection: WorkspaceGitIndexSelection) {
     const controller = begin()
     if (!controller) return
-    setReady(undefined); setConfirmedPreview(false); setNotice('Preparing exact index preview…')
+    approval.current = undefined
+    setReady(undefined); setNotice('Preparing exact index preview…')
     try {
       const result = await port.preview(entry, selection, controller.signal)
-      if (controller.signal.aborted || !alive.current) return
-      if (!active()) { setNotice('Preview interrupted. Press F to build a new file preview.'); return }
+      if (!ownsRequest(controller)) return
+      if (controller.signal.aborted || !ownsInput()) { setNotice('Preview interrupted. Press F to build a new file preview.'); return }
       if (result.kind === 'unavailable') { setNotice(result.notice); return }
       if (selection.kind === 'file') { setBase(result); setChosen(new Set()); setCursor(0) }
-      setReady(result); setConfirmedPreview(true)
+      approval.current = result; setReady(result)
       setNotice(`${result.selection} · ${result.action} ${result.path} · Tab Inspect exact index content · Y Apply`)
-    } catch (error) { if (alive.current && !controller.signal.aborted) setNotice(String(error)) }
-    finally { finish(controller) }
+    } catch (error) {
+      if (ownsRequest(controller)) setNotice(controller.signal.aborted ? 'Preview interrupted. Press F to build a new file preview.' : String(error))
+    } finally { finish(controller) }
   }
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true
+    setBase(undefined); setReady(undefined); setBusy(false)
+    setNotice('Press F to build a new file preview.')
     void preview({ kind: 'file' })
-    return () => { alive.current = false; pending.current?.abort(); pending.current = undefined }
+    return () => {
+      alive.current = false; approval.current = undefined
+      pending.current?.abort(); pending.current = undefined
+    }
   }, [port, entry])
+  useLayoutEffect(() => {
+    // Revoke a pending request on a committed loss of input, even if the
+    // modal resumes before the Git operation reaches its next consent check.
+    if (!ownsInput()) pending.current?.abort()
+  })
   const apply = async () => {
-    if (!ready || !confirmedPreview) return
+    if (!ready || approval.current !== ready) return
     const controller = begin()
     if (!controller) return
-    setConfirmedPreview(false); setNotice('Revalidating and acquiring the real index lock…')
+    approval.current = undefined
+    setNotice('Revalidating and acquiring the real index lock…')
     try {
-      const result = await port.apply(ready.token, controller.signal)
-      if (!alive.current) return
-      if (result.kind === 'applied') onApplied()
-      else setNotice(result.notice)
-    } catch (error) { if (alive.current) setNotice(`Index update not acknowledged: ${String(error)}. Refresh before retrying.`) }
-    finally { finish(controller) }
+      const stillOwned = () => ownsRequest(controller) && !controller.signal.aborted && ownsInput()
+      const result = await port.apply(ready.token, controller.signal, stillOwned)
+      if (!ownsRequest(controller)) return
+      if (result.kind === 'applied') {
+        if (ownsInput()) onApplied()
+        else setNotice('Index updated. Refresh live Changes before retrying.')
+      } else setNotice(result.notice)
+    } catch (error) {
+      if (ownsRequest(controller)) setNotice(`Index update not acknowledged: ${String(error)}. Refresh before retrying.`)
+    } finally { finish(controller) }
   }
-  const close = () => { if (active() && !pending.current) onClose() }
+  const close = () => {
+    if (!ownsInput()) return
+    if (pending.current) {
+      pending.current.abort()
+      setNotice('Cancellation requested. Waiting for the operation outcome…')
+      return
+    }
+    alive.current = false; approval.current = undefined
+    onClose()
+  }
   const beforeAfter = view !== 'operations' && ready ? textLines(view === 'before' ? ready.staged : ready.nextStaged) : []
   useKeyboard(event => {
-    if (!active() || event.defaultPrevented || event.ctrl || event.meta || event.option) return
+    if (!ownsInput() || event.defaultPrevented || event.ctrl || event.meta || event.option) return
     const key = event.name
     if (key === 'escape') close()
     else if (!pending.current) {
@@ -102,7 +133,7 @@ export function WorkspaceGitIndexPanel({ port, entry, width, height, active, onA
           for (const { line } of lines) if (line.atomId === atom) { if (remove) next.delete(line.id); else next.add(line.id) }
           return next
         })
-        setConfirmedPreview(false); setNotice('Line selection changed. Enter Preview selected lines, then Y Apply.')
+        approval.current = undefined; setNotice('Line selection changed. Enter Preview selected lines, then Y Apply.')
       } else if ((key === 'enter' || key === 'return') && base && chosen.size) {
         void preview({ kind: 'lines', version: base.version, lineIds: [...chosen] })
       } else return
@@ -112,7 +143,7 @@ export function WorkspaceGitIndexPanel({ port, entry, width, height, active, onA
   const start = Math.max(0, Math.min(cursor - Math.floor(page / 2), lines.length - page))
   return <box width="100%" height="100%" paddingLeft={1} paddingRight={1} flexDirection="column" backgroundColor={theme.surface}>
     <text fg={theme.primary} wrapMode="none">{fit(`Index only · ${entry.path} · worktree is never written`)}</text>
-    <text fg={theme.muted} wrapMode="none">{fit('F File · H Hunk · Space Mark edit · Enter Preview · Tab Contents · Y Apply · Esc Back')}</text>
+    <text fg={theme.muted} wrapMode="none">{fit(busy ? 'Esc Cancel request' : 'F File · H Hunk · Space Mark edit · Enter Preview · Tab Contents · Y Apply · Esc Back')}</text>
     <text fg={theme.warning} wrapMode="none">{fit(notice)}</text>
     {!!base?.capabilities.precisionReason && <text fg={theme.muted} wrapMode="none">{fit(base.capabilities.precisionReason)}</text>}
     {view === 'operations' ? lines.slice(start, start + page).map(({ hunk, line }, i) =>
@@ -121,6 +152,6 @@ export function WorkspaceGitIndexPanel({ port, entry, width, height, active, onA
       <text fg={theme.primary}>{view === 'before' ? 'Current index' : 'Proposed index'} · {offset + 1}/{beforeAfter.length}</text>
       {beforeAfter.slice(offset, offset + page - 1).map((line, i) => <text key={i} wrapMode="none">{fit(`${offset + i + 1} ${line}`)}</text>)}
     </>}
-    {confirmedPreview && !busy && <Button focusable={false} onClick={() => { void apply() }}><text>Apply exact index preview · Y</text></Button>}
+    {ready && approval.current === ready && !busy && <Button focusable={false} isInputActive={ownsInput} onClick={() => { void apply() }}><text>Apply exact index preview · Y</text></Button>}
   </box>
 }

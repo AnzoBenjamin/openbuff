@@ -20,17 +20,39 @@ const generation = (s: WorkspaceReadStat) => `${s.dev}:${s.ino}:${s.size}:${s.mo
 const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT'
 
+type ObserveOptions = {
+  capture?: boolean | 'full'
+  rejectSymlink?: boolean
+  budget?: { remaining: number }
+  objectFormat?: 'sha1' | 'sha256'
+  combined?: boolean
+  rejectNestedCheckout?: boolean
+}
+interface ObservedWorktree {
+  basis: WorkspaceGitWorktreeBasis
+  bytes?: Buffer
+  truncated?: boolean
+  oid?: string
+}
+
+const blobHash = (format: ObserveOptions['objectFormat'], length: number) =>
+  format && createHash(format).update(`blob ${length}\0`)
+
 /** Git only reads a symlink leaf's link text; it must not read through an ancestor. */
-async function inspect(cwd: string, path: string): Promise<BigIntStats | undefined> {
+async function inspect(cwd: string, path: string, { combined, rejectNestedCheckout }: ObserveOptions): Promise<BigIntStats | undefined> {
   const parts = path.split('/')
   for (let i = 1; i <= parts.length; i++) {
     const absolute = resolve(cwd, ...parts.slice(0, i))
     const s = await lstat(absolute, { bigint: true }).catch(error => { if (!missing(error)) throw error })
     if (!s) return undefined
     if (i < parts.length) {
+      if (combined && s.isFile()) return undefined
       if (!s.isDirectory() || await realpath(absolute) !== absolute)
         throw new Error('Symlink traversal is refused in Git previews.')
+      if (rejectNestedCheckout && await lstat(join(absolute, '.git')).catch(error => { if (!missing(error)) throw error }))
+        throw new Error('Nested checkouts are unsupported in Combined Changes.')
     } else {
+      if (combined && s.isDirectory()) return undefined
       if (!s.isSymbolicLink() && (!s.isFile() || s.nlink !== 1n))
         throw new Error('Git previews require regular single-link files; submodule previews are unsupported.')
       return s
@@ -40,8 +62,8 @@ async function inspect(cwd: string, path: string): Promise<BigIntStats | undefin
 }
 
 async function hashFile(file: WorkspaceReadHandle, before: WorkspaceReadStat, signal: AbortSignal | undefined,
-  options: { capture?: boolean; budget?: { remaining: number } }, verify: () => Promise<void>,
-): Promise<{ basis: WorkspaceGitWorktreeBasis; bytes?: Buffer; truncated?: boolean }> {
+  options: ObserveOptions, verify: () => Promise<void>,
+): Promise<ObservedWorktree> {
   if (before.size > MAX_FILE_BYTES) throw new Error('File exceeded the 16 MiB exact Git observation limit.')
   const length = Number(before.size)
   if (options.budget && length > options.budget.remaining)
@@ -50,13 +72,16 @@ async function hashFile(file: WorkspaceReadHandle, before: WorkspaceReadStat, si
   await verify()
   const identity = generation(before)
   const hash = createHash('sha256')
+  const objectId = blobHash(options.objectFormat, length)
   const scratch = Buffer.allocUnsafe(Math.min(64 * 1024, length))
-  const prefix = options.capture ? Buffer.allocUnsafe(Math.min(PREVIEW_BYTES, length)) : undefined
+  const prefix = options.capture ? Buffer.allocUnsafe(options.capture === 'full' ? length : Math.min(PREVIEW_BYTES, length)) : undefined
   for (let offset = 0; offset < length;) {
     checkAbort(signal)
     const { bytesRead } = await file.read(scratch, 0, Math.min(scratch.length, length - offset), offset)
     if (!bytesRead) throw stale()
-    hash.update(scratch.subarray(0, bytesRead))
+    const chunk = scratch.subarray(0, bytesRead)
+    hash.update(chunk)
+    objectId?.update(chunk)
     if (prefix && offset < prefix.length) scratch.copy(prefix, offset, 0, Math.min(bytesRead, prefix.length - offset))
     offset += bytesRead
   }
@@ -66,6 +91,7 @@ async function hashFile(file: WorkspaceReadHandle, before: WorkspaceReadStat, si
     basis: { kind: 'file', mode: process.platform !== 'win32' && before.mode & 0o100n ? '100755' : '100644',
       sha256: hash.digest('hex'), generation: identity },
     ...(prefix ? { bytes: prefix, truncated: length > prefix.length } : {}),
+    ...(objectId ? { oid: objectId.digest('hex') } : {}),
   }
 }
 
@@ -100,16 +126,16 @@ async function withParent<T>(cwd: string, path: string, verify: () => Promise<vo
 }
 
 export async function observeWorktree(cwd: string, path: string, signal?: AbortSignal,
-  options: { capture?: boolean; rejectSymlink?: boolean; budget?: { remaining: number } } = {},
-): Promise<{ basis: WorkspaceGitWorktreeBasis; bytes?: Buffer; truncated?: boolean }> {
+  options: ObserveOptions = {},
+): Promise<ObservedWorktree> {
   checkAbort(signal)
   requireGitPath(cwd, path)
-  const before = await inspect(cwd, path)
+  const before = await inspect(cwd, path, options)
   if (!before) return { basis: { kind: 'missing' } }
   const identity = generation(before)
   const assertUnchanged = async () => {
     checkAbort(signal)
-    const after = await inspect(cwd, path)
+    const after = await inspect(cwd, path, options)
     if (!after || generation(after) !== identity) throw stale()
   }
   if (before.isSymbolicLink()) {
@@ -117,7 +143,10 @@ export async function observeWorktree(cwd: string, path: string, signal?: AbortS
     return withParent(cwd, path, assertUnchanged, async (leaf, verify) => {
       const bytes = await readlink(leaf, { encoding: 'buffer' })
       await verify()
-      return { basis: { kind: 'symlink', mode: '120000', sha256: createHash('sha256').update(bytes).digest('hex'), generation: identity } }
+      const oid = blobHash(options.objectFormat, bytes.length)?.update(bytes).digest('hex')
+      return { basis: { kind: 'symlink', mode: '120000', sha256: createHash('sha256').update(bytes).digest('hex'), generation: identity },
+        ...(options.capture ? { bytes } : {}), ...(oid ? { oid } : {}),
+      }
     })
   }
   if (process.platform === 'win32') {

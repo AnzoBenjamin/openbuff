@@ -5,7 +5,12 @@ import { useTheme } from '../../hooks/use-theme'
 import { cleanActivityText } from '../../utils/agent-activity'
 import { createTextPasteHandler } from '../../utils/strings'
 import { sliceTextCells } from '../../utils/text-boundaries'
-import type { WorkspaceReviewNote, WorkspaceReviewPort } from '../../workspace/workspace-review'
+import type { OutputDocument } from '../../utils/output-document'
+import {
+  createReviewExport, filterReviewNotes, MAX_WORKSPACE_REVIEW_MESSAGE_BYTES, MAX_WORKSPACE_REVIEW_REPLIES,
+  reanchorReviewNote, reviewLiveStatus, reviewSide, type WorkspaceReviewCapture, type WorkspaceReviewExportFormat,
+  type WorkspaceReviewFilter, type WorkspaceReviewNote, type WorkspaceReviewPort,
+} from '../../workspace/workspace-review'
 import { Button } from '../button'
 import { MultilineInput } from '../multiline-input'
 
@@ -33,7 +38,7 @@ export function WorkspaceReviewInput({ title, placeholder, initial = '', active,
   const close = () => { if (active() && !pending.current) onClose() }
   const enabled = () => active() && !pending.current
   const change = (next: typeof input) => {
-    if (!enabled() || Buffer.byteLength(next.text) > 2048) return
+    if (!enabled() || Buffer.byteLength(next.text) > MAX_WORKSPACE_REVIEW_MESSAGE_BYTES) return
     value.current = next.text; setInput(next)
   }
   return <box paddingLeft={1} paddingRight={1} flexDirection="column" width="100%" height="100%" backgroundColor={theme.surface}>
@@ -50,70 +55,138 @@ export function WorkspaceReviewInput({ title, placeholder, initial = '', active,
   </box>
 }
 
-export function WorkspaceReviewNotes({ store, width, height, revision, active, onAttach, onClose }: {
-  store: WorkspaceReviewPort; width: number; height: number; revision(note: WorkspaceReviewNote): string | undefined
+export function WorkspaceReviewNotes({ store, width, height, revision, currentCapture, active, onAttach, onClose, onInspectExport, onInspectRuns }: {
+  store: WorkspaceReviewPort; width: number; height: number
+  /** Return undefined when there is no unambiguous live revision for the note. */
+  revision(note: WorkspaceReviewNote): string | undefined
+  /** Optional already-loaded capture of the same review scope. Never read on demand. */
+  currentCapture?: WorkspaceReviewCapture
   active(): boolean; onAttach(note: WorkspaceReviewNote): void; onClose(): void
+  onInspectExport?: (document: OutputDocument) => void
+  onInspectRuns?: (note: WorkspaceReviewNote) => Promise<void>
 }) {
   const theme = useTheme()
   const [notes, setNotes] = useState<WorkspaceReviewNote[]>([])
-  const [index, setIndex] = useState(0)
+  const [selectedId, setSelectedId] = useState<string>()
+  const [filter, setFilter] = useState<WorkspaceReviewFilter>('unresolved')
+  const [loaded, setLoaded] = useState(false)
   const [message, setMessage] = useState('Loading retained notes…')
-  const [inspecting, setInspecting] = useState(false)
+  const [inspectingId, setInspectingId] = useState<string>()
   const [offset, setOffset] = useState(0)
-  const [confirm, setConfirm] = useState<string>()
-  const busy = useRef(false), alive = useRef(true)
-  const current = notes[index]
-  const heightLimit = Math.max(1, height - 6)
-  function refresh() {
+  const [replying, setReplying] = useState<WorkspaceReviewNote>()
+  const replyId = useRef<string | undefined>(undefined)
+  const confirm = useRef<string | undefined>(undefined)
+  const busy = useRef(false), epoch = useRef(0)
+  const visible = filterReviewNotes(notes, filter)
+  const index = Math.max(0, visible.findIndex(note => note.id === selectedId))
+  const current = visible[index]
+  const inspecting = current !== undefined && inspectingId === current.id
+  const detail = inspecting ? [
+    ...current.message.split('\n'), current.overview ? 'Retained review inventory:' : 'Retained patch excerpt:', ...current.patch.split('\n'),
+    ...(current.replies ?? []).flatMap((reply, i) => [`Reply ${i + 1}:`, ...reply.message.split('\n')]),
+  ] : []
+  const view = (note: WorkspaceReviewNote) => {
+    const live = revision(note)
+    return {
+      status: reviewLiveStatus(note, live),
+      candidate: currentCapture && currentCapture.revision === live ? reanchorReviewNote(note, currentCapture) : undefined,
+    }
+  }
+  const detailView = inspecting ? view(current) : undefined
+  const mapped = detailView?.candidate
+  const heightLimit = Math.max(1, height - (inspecting ? 6 : 4) - Number(!!message) - (mapped ? 2 : 0))
+  function work<T>(operation: () => Promise<T>, complete: (value: T) => void) {
     if (busy.current) return
     busy.current = true
-    void store.list().then(items => {
-      if (!alive.current) return
-      setNotes(items); setIndex(i => Math.min(i, Math.max(0, items.length - 1)))
-      setMessage(items.length ? '' : 'No review notes yet.')
-    }, error => { if (alive.current) setMessage(String(error)) }).finally(() => { busy.current = false })
+    const generation = epoch.current
+    void Promise.resolve().then(operation).then(result => {
+      if (generation === epoch.current) complete(result)
+    }, error => { if (generation === epoch.current) setMessage(String(error)) }).finally(() => {
+      if (generation === epoch.current) busy.current = false
+    })
   }
-  useEffect(() => { alive.current = true; refresh(); return () => { alive.current = false } }, [store])
+  const refresh = () => work(() => store.list(), items => { setNotes(items); setLoaded(true); setMessage('') })
+  useEffect(() => {
+    busy.current = false; confirm.current = undefined; replyId.current = undefined
+    setNotes([]); setSelectedId(undefined); setInspectingId(undefined); setReplying(undefined)
+    setLoaded(false); setMessage('Loading retained notes…')
+    refresh()
+    return () => { epoch.current++ }
+  }, [store])
   const fit = (value: string) => sliceTextCells(clean(value), 0, Math.max(1, width - 3))
-  const status = (note: WorkspaceReviewNote) => {
-    const currentRevision = revision(note)
-    return currentRevision === undefined ? 'retained' : currentRevision === note.revision ? 'current' : 'outdated'
-  }
-  const attach = () => { if (active() && !busy.current && current && !current.resolved) onAttach(current) }
+  const update = (updated: WorkspaceReviewNote) => setNotes(items => items.map(item => item.id === updated.id ? updated : item))
+  const attach = () => { if (!busy.current && current && !current.resolved) onAttach(current) }
   const resolve = () => {
-    if (!active() || busy.current || !current || current.resolved) return
-    if (confirm !== current.id) { setConfirm(current.id); setMessage('Press X again to mark this exact note resolved.'); return }
-    busy.current = true
-    void store.resolve(current.id).then(updated => {
-      if (!alive.current) return
-      setNotes(items => items.map(item => item.id === updated.id ? updated : item))
+    if (busy.current || !current || current.resolved) return
+    if (confirm.current !== current.id) {
+      confirm.current = current.id; setMessage('Press X again to mark this exact note resolved.'); return
+    }
+    confirm.current = undefined
+    work(() => store.resolve(current.id), updated => {
+      update(updated)
+      if (filter === 'unresolved') { setInspectingId(undefined); setOffset(0) }
       setMessage('Review note resolved. No prompt or Git command was run.')
-    }, error => { if (alive.current) setMessage(String(error)) }).finally(() => { busy.current = false; if (alive.current) setConfirm(undefined) })
+    })
   }
-  const close = () => { if (active()) onClose() }
+  const beginReply = () => {
+    if (busy.current || !store.reply || !current) return
+    if ((current.replies?.length ?? 0) >= MAX_WORKSPACE_REVIEW_REPLIES) { setMessage('Review reply limit reached.'); return }
+    replyId.current = current.id; setReplying(current); setMessage('')
+  }
+  const closeReply = () => { replyId.current = undefined; setReplying(undefined) }
+  const exportNotes = (format: WorkspaceReviewExportFormat) => {
+    if (busy.current || !loaded || !onInspectExport) return
+    try { onInspectExport(createReviewExport(notes, revision, format, filter, currentCapture)) }
+    catch (error) { setMessage(String(error)) }
+  }
   useKeyboard(event => {
-    if (!active() || event.defaultPrevented || event.ctrl || event.meta || event.option) return
-    if (event.name === 'escape') { if (inspecting) setInspecting(false); else close() }
+    if (!active() || replyId.current !== undefined || event.defaultPrevented || event.ctrl || event.meta || event.option) return
+    if (event.name !== 'x' && confirm.current !== undefined) { confirm.current = undefined; setMessage('') }
+    if (event.name === 'escape') { if (inspecting) setInspectingId(undefined); else onClose() }
     else if (event.name === 'up' || event.name === 'down') {
       const delta = event.name === 'up' ? -1 : 1
-      if (inspecting) setOffset(i => Math.max(0, Math.min((current?.patch.split('\n').length ?? 1) - 1, i + delta)))
-      else { setIndex(i => Math.max(0, Math.min(notes.length - 1, i + delta))); setConfirm(undefined) }
-    } else if ((event.name === 'return' || event.name === 'enter') && current) { setInspecting(!inspecting); setOffset(0) }
+      if (inspecting) setOffset(i => Math.max(0, Math.min(detail.length - heightLimit, i + delta)))
+      else setSelectedId(visible[Math.max(0, Math.min(visible.length - 1, index + delta))]?.id)
+    } else if ((event.name === 'return' || event.name === 'enter') && current) { setInspectingId(inspecting ? undefined : current.id); setOffset(0) }
     else if (event.name === 'a') attach()
     else if (event.name === 'x') resolve()
     else if (event.name === 'r') refresh()
+    else if (event.name === 'f') {
+      setFilter(value => value === 'unresolved' ? 'all' : 'unresolved')
+      setSelectedId(current?.id); setInspectingId(undefined); setOffset(0)
+    } else if (event.name === 'p' && store.reply) beginReply()
+    else if (event.name === 'm' && onInspectExport) exportNotes('markdown')
+    else if (event.name === 'l' && onInspectRuns && current) work(() => onInspectRuns(current), () => {})
+    else if (event.name === 'j' && onInspectExport) exportNotes('json')
     else return
     event.preventDefault()
   })
-  const start = Math.max(0, Math.min(index - Math.floor(heightLimit / 2), notes.length - heightLimit))
+  if (replying && store.reply) return <WorkspaceReviewInput title={`Reply to review note · ${replying.path}`} placeholder="Add a private reply"
+    active={() => active() && replyId.current === replying.id} onClose={closeReply} onSubmit={async text => {
+      const generation = epoch.current
+      const updated = await store.reply!(replying.id, text)
+      if (generation === epoch.current && replyId.current === replying.id) { update(updated); closeReply() }
+    }} />
+  const start = Math.max(0, Math.min(index - Math.floor(heightLimit / 2), visible.length - heightLimit))
+  const detailStart = Math.max(0, Math.min(detail.length - heightLimit, offset))
   return <box width="100%" height="100%" paddingLeft={1} paddingRight={1} flexDirection="column" backgroundColor={theme.surface}>
-    <text wrapMode="none" fg={theme.primary}>Review notes · retained diff excerpts</text>
-    <text wrapMode="none" fg={theme.muted}>{fit('↑↓ Select · Enter Inspect · A Add to composer · X Resolve · Esc Back')}</text>
+    <text wrapMode="none" fg={theme.primary}>{fit(`Review notes · ${filter === 'unresolved' ? 'Unresolved' : 'All'} (${visible.length})`)}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit('↑↓ Select · Enter Inspect · A Attach · X Resolve · Esc Back')}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(['F Filter', ...(store.reply ? ['P Reply'] : []), ...(onInspectRuns ? ['L Run evidence'] : []), ...(onInspectExport ? ['M Export MD', 'J Export JSON'] : []), 'R Refresh'].join(' · '))}</text>
     {!!message && <text wrapMode="none" fg={theme.warning}>{fit(message)}</text>}
-    {inspecting && current ? <>
-      <text wrapMode="none" fg={theme.primary}>{fit(`${current.path} · ${status(current)} · ${current.revision}`)}</text>
-      <text wrapMode="none">{fit(current.message)}</text>
-      {current.patch.split('\n').slice(offset, offset + heightLimit).map((line, i) => <text key={i} wrapMode="none">{fit(line)}</text>)}
-    </> : notes.slice(start, start + heightLimit).map((note, i) => <text key={note.id} wrapMode="none" fg={start + i === index ? theme.primary : theme.foreground}>{fit(`${start + i === index ? '›' : ' '} ${note.resolved ? 'resolved' : status(note)} · ${note.path}:${note.newLine ?? note.oldLine ?? note.startLine} · ${note.message}`)}</text>)}
+    {!visible.length && loaded && <text wrapMode="none" fg={theme.muted}>{fit(filter === 'unresolved' ? 'No unresolved review notes.' : 'No review notes yet.')}</text>}
+    {inspecting ? <>
+      <text wrapMode="none" fg={theme.primary}>{fit(`${current.path} · ${current.resolved ? 'resolved · ' : ''}${detailView?.status} · ${reviewSide(current.patch)} · ${current.revision}`)}</text>
+      <text wrapMode="none" fg={theme.muted}>{fit(current.overview ? 'Review-wide snapshot · all captured paths' : `Captured diff lines ${current.startLine}–${current.endLine} · old ${current.oldLine ?? '—'} · new ${current.newLine ?? '—'}`)}</text>
+      {mapped && <>
+        <text wrapMode="none" fg={theme.primary}>{fit(`Mapped candidate · diff lines ${mapped.startLine}–${mapped.endLine} · old ${mapped.oldLine ?? '—'} · new ${mapped.newLine ?? '—'}`)}</text>
+        <text wrapMode="none" fg={theme.muted}>{fit(`Live revision: ${mapped.revision}`)}</text>
+      </>}
+      {detail.slice(detailStart, detailStart + heightLimit).map((line, i) => <text key={detailStart + i} wrapMode="none">{fit(line)}</text>)}
+    </> : visible.slice(start, start + heightLimit).map((note, i) => {
+      const { status, candidate } = view(note)
+      const selected = start + i === index
+      return <text key={note.id} wrapMode="none" fg={selected ? theme.primary : theme.foreground}>{fit(`${selected ? '›' : ' '} ${note.resolved ? 'resolved · ' : ''}${status}${candidate ? ' · mapped' : ''} · ${note.path}:${note.newLine ?? note.oldLine ?? note.startLine} · ${note.replies?.length ? `[${note.replies.length}] ` : ''}${note.message}`)}</text>
+    })}
   </box>
 }

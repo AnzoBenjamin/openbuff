@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
 
-import { createWorkspaceSelectionAttachment, MAX_WORKSPACE_SELECTION_BYTES } from '../source-selection'
+import { createWorkspaceSelectionAttachment, MAX_WORKSPACE_SELECTION_BYTES, verifiedWorkspaceReviewProvenance } from '../source-selection'
 
 const selection = {
   root: '/repo/worktree',
@@ -38,6 +40,25 @@ describe('workspace source selection attachment', () => {
     const attachment = createWorkspaceSelectionAttachment({ ...selection, truncated: true }, 'limited')
     expect(attachment?.content).toContain('Capture note: the underlying preview was bounded; more source may exist.')
     expect(attachment?.content).toContain(selection.text)
+  })
+
+  test('binds saved review provenance to exact attachment bytes, not prompt metadata', () => {
+    const savedSelection = { ...selection, root: resolve(selection.root), kind: 'changes' as const }
+    const noteId = 'a11ce000-0000-0000-0000-000000000000'
+    const review = { noteId, revision: savedSelection.revision, root: savedSelection.root }
+    const attachment = createWorkspaceSelectionAttachment(savedSelection, 'saved-review', review)!
+    expect(attachment.reviewProvenance).toEqual({ ...review,
+      contentDigest: createHash('sha256').update(attachment.content).digest('hex'),
+    })
+    expect(attachment.content).toBe(createWorkspaceSelectionAttachment(savedSelection, 'plain')?.content ?? '')
+    expect(attachment.content).not.toContain(noteId)
+    expect(verifiedWorkspaceReviewProvenance({ ...attachment }, savedSelection.root)).toEqual(attachment.reviewProvenance)
+    expect(verifiedWorkspaceReviewProvenance({ ...attachment, content: `${attachment.content}\n` }, savedSelection.root)).toBeUndefined()
+    expect(verifiedWorkspaceReviewProvenance(attachment, resolve('/another-checkout'))).toBeUndefined()
+    expect(createWorkspaceSelectionAttachment(savedSelection, 'invalid', { ...review, revision: 'different' })).toBeUndefined()
+    expect(createWorkspaceSelectionAttachment(savedSelection, 'invalid', { ...review, root: resolve('/another-checkout') })).toBeUndefined()
+    expect(createWorkspaceSelectionAttachment(savedSelection, 'invalid', { ...review, noteId: '../not-a-note' })).toBeUndefined()
+    expect(createWorkspaceSelectionAttachment({ ...savedSelection, truncated: true }, 'invalid', review)).toBeUndefined()
   })
 
   test('rejects a selection when provenance plus source would exceed 32 KiB', () => {

@@ -80,6 +80,7 @@ export async function beginSdkCallback(params: SdkCallbackParams) {
     ...params,
     agentId: params.action.agentId,
     agentState,
+    userInputId: params.promptId,
     ancestorRunIds: [],
   }
   const runId = await params.startAgentRun(registration)

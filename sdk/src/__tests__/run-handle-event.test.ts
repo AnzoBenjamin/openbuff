@@ -47,11 +47,21 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     spyOn(databaseModule, 'addAgentStep').mockResolvedValue('step-1')
 
     let createPlanResult: ToolResultOutput[] | undefined
+    const registrations: string[] = []
 
     spyOn(mainPromptModule, 'callMainPrompt').mockImplementation(
       async (params: Parameters<typeof mainPromptModule.callMainPrompt>[0]) => {
         const { sendAction, promptId } = params
+        // A retained agent state is not evidence that this invocation started.
+        params.action.sessionState.mainAgentState.runId = 'previous-turn'
+        expect(registrations).toEqual([])
+        await expect(params.startAgentRun({ ...params, agentId: 'base2',
+          ancestorRunIds: [], agentState: params.action.sessionState.mainAgentState,
+          userInputId: 'foreign-prompt',
+        } as Parameters<typeof params.startAgentRun>[0])).rejects.toThrow('does not match')
+        expect(registrations).toEqual([])
         const callback = await beginSdkCallback(params)
+        expect(registrations).toEqual([callback.runId])
         const sessionState = callback.sessionState
 
         createPlanResult = (
@@ -112,7 +122,11 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     const result = await client.run({
       agent: 'base2',
       prompt: 'create a plan',
+      onRootRunRegistered: id => { registrations.push(id); throw new Error('observer unavailable') },
     })
+
+    expect(registrations).toEqual([result.sessionState?.mainAgentState.runId!])
+    expect(registrations[0]).toMatch(/^local-run-/)
 
     expect(result.output.type).toBe('lastMessage')
     expect(
@@ -138,6 +152,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     ).toBe('# Plan\n\n- Write the plan artifact\n')
     expect(mutationEvents).toEqual([
       expect.objectContaining({
+        owner: { rootRunId: registrations[0], runId: registrations[0] },
         workspaceRevision: 1,
         actions: [
           expect.objectContaining({

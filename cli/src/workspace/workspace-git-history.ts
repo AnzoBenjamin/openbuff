@@ -1,7 +1,9 @@
-import { decodeGit, diffFlags, gitLine, nulRecords, oidPattern, PREVIEW_BYTES, requireGitPath } from './workspace-git-observe'
+import { createHash } from 'node:crypto'
+
+import { decodeGit, diffFlags, fail, gitLine, nulRecords, oidPattern, PREVIEW_BYTES, requireGitPath } from './workspace-git-observe'
 
 import type { GitCheckout } from './workspace-git-observe'
-import type { WorkspaceGitTextSnapshot } from './workspace-git'
+import type { WorkspaceGitComparison, WorkspaceGitTextSnapshot } from './workspace-git'
 
 const MAX_HISTORY = 100
 const MAX_BLAME_LINES = 2000
@@ -11,6 +13,84 @@ export async function resolveCommit(git: GitCheckout, ref: string, signal?: Abor
   const oid = gitLine(await git.run(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], 1024, signal), 'commit')
   if (!oidPattern.test(oid)) throw new Error('Resolved Git commit is unavailable.')
   return oid
+}
+
+export async function resolveCommitPreview(git: GitCheckout, ref: string, signal?: AbortSignal, parent?: number): Promise<WorkspaceGitComparison> {
+  if (!ref || ref.startsWith('-') || Buffer.byteLength(ref) > 1024 || /[\x00-\x20\x7f]/.test(ref))
+    throw new Error('Commit preview requires an explicit Git ref or full commit ID.')
+  let name = ref
+  if (!oidPattern.test(ref) && ref !== 'HEAD') {
+    try {
+      await git.run(['check-ref-format', '--allow-onelevel', ref], 1024, signal)
+      // With ambiguity checks enabled, Git emits no symbolic name for a branch/tag collision.
+      const symbolic = await git.run([
+        '-c', 'core.warnAmbiguousRefs=true', 'rev-parse', '--symbolic-full-name', '--verify', '--end-of-options', ref,
+      ], 4096, signal)
+      name = !symbolic.truncated && !symbolic.bytes.length ? '' : gitLine(symbolic, 'commit ref')
+    } catch (error) {
+      if (!fail(error).startsWith('Git observation failed')) throw error
+      throw new Error('Commit preview ref is invalid or unavailable locally.')
+    }
+    if (!name.startsWith('refs/')) throw new Error('Commit preview requires an unambiguous Git ref or full commit ID.')
+  }
+  let target: string
+  try { target = await resolveCommit(git, name, signal) }
+  catch (error) {
+    if (name === 'HEAD' && fail(error).startsWith('Git observation failed')) {
+      const head = await git.run(['rev-parse', '--quiet', '--verify', '--end-of-options', 'HEAD'], 1024, signal, 1)
+      const symbolic = await git.run(['symbolic-ref', '--quiet', 'HEAD'], 4096, signal, 1)
+      if (!head.bytes.length && !head.truncated && !symbolic.truncated && symbolic.bytes.toString('latin1').startsWith('refs/heads/'))
+        throw new Error('Commit preview is unavailable: HEAD is unborn.')
+    }
+    if (!fail(error).startsWith('Git observation failed')) throw error
+    throw new Error('Commit preview target is unavailable locally.')
+  }
+  const base = await readCommitBaseline(git, target, parent, signal)
+  return Object.freeze({ kind: 'commit', ref, refRevision: target, base, target,
+    ...(parent !== undefined ? { parent } : {}),
+  })
+}
+
+const objectHash = (oid: string) => createHash(oid.length === 40 ? 'sha1' : 'sha256')
+
+/** Git resolves the canonical empty tree even when it was never written to the object store. */
+export function gitComparisonEndpoints({ base, target }: WorkspaceGitComparison) {
+  return [base === 'empty-tree' ? objectHash(target).update('tree 0\0').digest('hex') : base, target] as const
+}
+
+/** Read stored parents, not a revision walk which can hide shallow or grafted parents. */
+export async function readCommitBaseline(git: GitCheckout, target: string, parent?: number, signal?: AbortSignal) {
+  if (parent !== undefined && (!Number.isSafeInteger(parent) || parent < 1))
+    throw new Error('Commit preview parent number must be a positive 1-based integer.')
+  if (!oidPattern.test(target)) throw new Error('Commit preview target is unavailable.')
+  const complete = await git.run(['cat-file', 'commit', target], PREVIEW_BYTES, signal)
+  if (complete.truncated) throw new Error('Commit preview metadata exceeded the observation limit.')
+  const sha = objectHash(target).update(`commit ${complete.bytes.length}\0`).update(complete.bytes)
+  const end = complete.bytes.indexOf('\n\n')
+  const headers = complete.bytes.subarray(0, end).toString('latin1').split('\n')
+  const tree = /^tree ([0-9a-f]+)$/.exec(headers[0] ?? '')?.[1]
+  if (end < 0 || sha.digest('hex') !== target || tree?.length !== target.length)
+    throw new Error('Commit preview metadata is unavailable.')
+  const parents = headers.filter(line => line.startsWith('parent ')).map(line => line.slice(7))
+  if (parents.some(parent => !oidPattern.test(parent) || parent.length !== target.length))
+    throw new Error('Commit preview parent metadata is invalid.')
+  if (!parents.length) {
+    if (parent !== undefined) throw new Error('A root commit has no parent; omit the parent number.')
+    return 'empty-tree'
+  }
+  const range = parents.length === 1 ? '1' : `1–${parents.length}`
+  if (parents.length > 1 && parent === undefined)
+    throw new Error(`Commit preview requires an explicit parent number (${range}) for a merge commit.`)
+  const base = parents[(parent ?? 1) - 1]
+  if (!base) throw new Error(`Commit preview parent number is out of range; choose ${range}.`)
+  try {
+    const type = gitLine(await git.run(['cat-file', '-t', base], 1024, signal), 'commit parent type')
+    if (type !== 'commit') throw new Error('Commit preview parent is not a commit.')
+  } catch (error) {
+    if (!fail(error).startsWith('Git observation failed')) throw error
+    throw new Error('Commit preview parent is unavailable locally.')
+  }
+  return base
 }
 
 export async function isShallow(git: GitCheckout, signal?: AbortSignal) {

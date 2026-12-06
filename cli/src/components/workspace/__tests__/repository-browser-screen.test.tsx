@@ -47,7 +47,7 @@ async function render(overrides: Partial<RepositoryBrowserScreenProps> = {}, wid
   let props: RepositoryBrowserScreenProps = { root: '/fixture', mode: 'files', files,
     observation: { subscribe: () => () => {}, dispose: () => {} },
     onClose: () => actions.push('chat'), onModeChange: (mode) => actions.push(mode),
-    onInspect: (document) => documents.push(document), onAttachSelection: (selection) => selections.push(selection), ...overrides }
+    onInspect: (document) => documents.push(document), onAttachSelection: (selection) => { selections.push(selection) }, ...overrides }
   let updateProps!: (props: RepositoryBrowserScreenProps) => void
   function Harness() {
     const [value, setValue] = React.useState(props)
@@ -575,6 +575,65 @@ renderTest('Changes compares an explicit ref and adds a revision-bound review no
     expect(screen.selections).toMatchObject([{ revision: 'exact-diff-version', path: 'a.ts' }])
     expect(screen.selections[0]?.text).toContain('Please revise this.')
     expect(screen.selections[0]?.text).toContain('-previous\n+replacement')
+  } finally { await screen.close() }
+})
+
+renderTest('Changes opens read-only Combined and Commit scopes without offering writes', async () => {
+  const calls: string[] = []
+  const git: WorkspaceGitPort = {
+    status: async () => ({ entries: [change('live.ts')], observedAt: 1 }),
+    combined: async () => {
+      calls.push('combined')
+      return { entries: [{ ...change('combined.ts'), group: 'combined' }], observedAt: 2 }
+    },
+    commit: async ref => {
+      calls.push(ref)
+      return { entries: [{ ...change('history.ts'), group: 'comparison' }], observedAt: 3 }
+    },
+    diff: async row => ({ text: `@@ -1 +1 @@\n-old\n+${row.path} review`, truncated: false }),
+  }
+  const refuse = () => { throw new Error('Read-only scopes cannot invoke mutations') }
+  const screen = await render({ mode: 'changes', git, gitCommit: { preview: refuse, apply: refuse },
+    gitIndex: { preview: refuse, apply: refuse } }, 125, 30)
+  try {
+    expect(await screen.press('z')).toContain('Combined Changes')
+    expect(await screen.frame()).not.toContain('live.ts')
+    expect(await screen.press('enter')).toContain('combined.ts review')
+    await screen.press('p', 'g')
+    expect(await screen.frame()).not.toContain('Commit the complete staged tree')
+    expect(await screen.press('e')).toContain('Review one commit')
+    await React.act(async () => screen.mockInput.typeText('HEAD'))
+    expect(await screen.press('enter')).toContain('Review commit HEAD')
+    expect(await screen.press('enter')).toContain('history.ts review')
+    expect(await screen.press('s')).toContain('live.ts')
+    expect(calls).toEqual(['combined', 'HEAD'])
+  } finally { await screen.close() }
+})
+
+renderTest('viewed state is bound to the captured revision and stays historical after a refresh', async () => {
+  let revision = 'revision-one'
+  const marks: string[] = []
+  const reviewStore: WorkspaceReviewPort = {
+    list: async () => [], add: async () => { throw new Error('unused') }, resolve: async () => { throw new Error('unused') },
+    markViewed: async (_, token) => { marks.push(token) }, isViewed: async (_, token) => marks.includes(token),
+  }
+  const git: WorkspaceGitPort = {
+    status: async () => ({ observedAt: 1, entries: [{ ...change('a.ts'), basis: {
+      kind: 'live', revision, checkout: 'git-root', head: 'head', headEntry: null, index: [],
+    } }] }),
+    diff: async row => ({ text: '@@ -1 +1 @@\n-old\n+new', revision: row.basis?.revision, truncated: false }),
+  }
+  const screen = await render({ mode: 'changes', git, reviewStore }, 125, 30)
+  try {
+    await screen.press('enter')
+    expect(await screen.press('k')).toContain('Viewed ·')
+    revision = 'revision-two'
+    expect(await screen.press('r')).toContain('Historical capture')
+    expect(await screen.press('k')).toContain('Reopen it before marking it viewed')
+    expect(marks).toEqual(['revision-one'])
+    expect(await screen.press('enter')).not.toContain('Viewed ·')
+    expect(await screen.press('k')).toContain('Viewed ·')
+    expect(marks).toEqual(['revision-one', 'revision-two'])
   } finally { await screen.close() }
 })
 

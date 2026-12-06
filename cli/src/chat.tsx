@@ -46,6 +46,7 @@ import { createLocalWorkspaceGitIndex } from './workspace/workspace-git-index'
 import { createLocalWorkspaceGitCommit } from './workspace/workspace-git-commit'
 import { createLocalWorkspaceGitDiscard } from './workspace/workspace-git-discard'
 import { createWorkspaceReviewStore } from './workspace/workspace-review'
+import { createWorkspaceReviewRunStore, workspaceReviewRunStateDir } from './workspace/workspace-review-run-links'
 import { ManagedWorkersScreen, type ManagedWorkersScreenProps } from './components/managed-workers-screen'
 import { useManagedWorkspaceWorkers } from './hooks/use-managed-workspace-workers'
 import type { ManagedWorkerControlTarget } from './utils/managed-workspace-workers'
@@ -1346,6 +1347,8 @@ export const Chat = ({
   const repositoryCommit = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGitCommit(workspaceRoot), [attachedBackend, workspaceRoot])
   const repositoryReview = useMemo(() => attachedBackend ? undefined : createWorkspaceReviewStore(workspaceRoot,
     joinEditorPath(getConfigDir(), 'state', 'review-notes')), [attachedBackend, workspaceRoot])
+  const repositoryReviewRuns = useMemo(() => attachedBackend ? undefined : createWorkspaceReviewRunStore(workspaceRoot,
+    workspaceReviewRunStateDir(getConfigDir())), [attachedBackend, workspaceRoot])
   const repositoryEditor = useMemo(() => {
     if (attachedBackend) return undefined
     const stateDir = joinEditorPath(getConfigDir(), 'state', 'editor')
@@ -3157,20 +3160,21 @@ export const Chat = ({
             {repositoryFrame ? (
               <RepositoryBrowserScreen
                 embedded manageScope editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
-                gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} reviewStore={repositoryReview}
+                gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} reviewStore={repositoryReview} reviewRuns={repositoryReviewRuns}
                 unavailable={attachedBackend ? 'Files and live Changes are not available from this attached host. No client-side files are read.' : undefined}
                 suspended={suspended} onClose={close} onModeChange={openRepositoryBrowser} onEditorDirtyChange={onEditorDirtyChange}
                 isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation()?.routes.at(-1)?.kind === frame.kind && !blockedOverlay() && !useOutputReaderStore.getState().request}
                 onInspect={(document) => { if (workspaceFocusRef.current === 'content' && !blockedOverlay()) useOutputReaderStore.getState().open({ document }) }}
-                onAttachSelection={!attachedBackend ? (selection) => {
-                  if (workspaceFocusRef.current !== 'content' || blockedOverlay() || useOutputReaderStore.getState().request || readActivityNavigation()?.routes.at(-1)?.kind !== frame.kind) return
-                  const attachment = createWorkspaceSelectionAttachment(selection, crypto.randomUUID())
+                onAttachSelection={!attachedBackend ? (selection, review) => {
+                  if (workspaceFocusRef.current !== 'content' || blockedOverlay() || useOutputReaderStore.getState().request || readActivityNavigation()?.routes.at(-1)?.kind !== frame.kind) return false
+                  const attachment = createWorkspaceSelectionAttachment(selection, crypto.randomUUID(), review)
                   if (!attachment) {
-                    showClipboardMessage('That selection exceeds 32 KiB. Narrow the range and try again.')
-                    return
+                    showClipboardMessage('That selection could not be attached. Check its revision and 32 KiB limit.')
+                    return false
                   }
                   useChatStore.getState().addPendingAttachment(attachment)
                   showClipboardMessage(`Added ${selection.path} lines ${selection.startLine}–${selection.endLine} to composer context. Nothing was sent.`)
+                  return true
                 } : undefined}
               />
             ) : frame.kind === 'workspace' ? (

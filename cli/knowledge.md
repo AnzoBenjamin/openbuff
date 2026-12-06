@@ -24,6 +24,8 @@
 
 - The persistent workspace header presents checkout identity once. The focused workspace pane owns its fitted action strip and F6 menu; retained panes clip to their allocated cells, and source rows are not rewrapped by native code rendering. Files expands folders inline with bounded per-directory pages; visible Hidden and Ignored controls share the existing search scope without changing protected-path policies.
 
+- The review closeout keeps root and explicit merge-parent comparisons read-only, preserves raw patch positions through display transformations, and binds review-note provenance to the queued attachment bytes. Only a committed local submission and verified SDK actor registration add run links; observed receipts are separate from resolution.
+
 ## Daemon-backed worktree publication
 
 - The managed Worktrees panel requires an explicit selection and confirmation before running the host-configured lane validation command. Successful receipts bind each checkout and the reviewed tree before publication to `refs/openbuff/landings/`.

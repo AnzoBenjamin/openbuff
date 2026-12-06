@@ -142,7 +142,9 @@ const directoryKey = async (path: string) => {
 
 export interface GitCheckout {
   cwd: string
+  gitDir: string
   identity: string
+  configRevision: string
   run(args: readonly string[], cap: number, signal?: AbortSignal, absentCode?: number): Promise<GitOutput>
   verify(signal?: AbortSignal): Promise<void>
 }
@@ -186,7 +188,7 @@ export function createGitCheckout(root: string) {
         throw new Error('Git configuration changed during observation; refresh Changes.')
     }
     return {
-      cwd, identity, verify,
+      cwd, gitDir, identity, configRevision: config.revision, verify,
       run: (args, cap, signal, absentCode) => runGitRaw(cwd, [
         `--git-dir=${gitDir}`, `--work-tree=${cwd}`, ...config.overrides, ...args,
       ], cap, signal, absentCode),

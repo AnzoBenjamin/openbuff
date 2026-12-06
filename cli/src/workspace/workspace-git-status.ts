@@ -3,7 +3,7 @@ import { decodeGit, nulRecords, oidPattern, safeGitPath } from './workspace-git-
 import type { WorkspaceChangeEntry, WorkspaceGitIndexEntry, WorkspaceGitObject } from './workspace-git'
 
 export type LiveRow = Omit<WorkspaceChangeEntry, 'group' | 'basis'> & {
-  group: Exclude<WorkspaceChangeEntry['group'], 'comparison'>
+  group: Exclude<WorkspaceChangeEntry['group'], 'comparison' | 'combined'>
   headEntry: WorkspaceGitObject | null
   index: readonly WorkspaceGitIndexEntry[]
   submodule?: boolean

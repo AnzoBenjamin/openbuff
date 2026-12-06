@@ -57,13 +57,23 @@ export type PendingImageAttachment = {
   }
 }
 
-/** Text attachment (large pasted text) */
+export type WorkspaceReviewAttachmentProvenance = Readonly<{
+  noteId: string
+  revision: string
+  root: string
+  /** SHA-256 of the exact UTF-8 attachment content sent by the composer. */
+  contentDigest: string
+}>
+
+/** Text attachment (large pasted text or an explicit workspace capture) */
 export type PendingTextAttachment = {
   kind: 'text'
   id: string
   content: string
   preview: string // First ~100 chars for display
   charCount: number
+  /** Private composer metadata. Never included in the prompt or transcript. */
+  reviewProvenance?: WorkspaceReviewAttachmentProvenance
 }
 
 /** File or folder attachment (dragged or copied from file manager) */

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -84,6 +85,18 @@ export async function verifyGitPlatform(evidence: string) {
     requireFact(await readFile(lock, 'utf8') === 'other Git writer', 'Another writer’s lock was modified')
     await rm(lock)
     checks.push('stale-preview-and-foreign-index-lock')
+
+    const preempted = await index.preview(await row('unstaged'), { kind: 'file' })
+    requireFact(preempted.kind === 'ready', `Confirmation ownership preview: ${JSON.stringify(preempted)}`)
+    let checkedUnderLock = false
+    const blocked = await index.apply(preempted.token, undefined, () => {
+      if (!existsSync(lock)) return true
+      checkedUnderLock = true
+      return false
+    })
+    requireFact(checkedUnderLock && blocked.kind === 'refused' && !existsSync(lock) && (await readFile(indexFile)).equals(initialIndex),
+      'A preempted confirmation must refuse under the index lock and preserve exact index bytes')
+    checks.push('preempted-confirmation-refuses-under-index-lock')
 
     const whole = await index.preview(await row('unstaged'), { kind: 'file' })
     requireFact(whole.kind === 'ready', `Whole-file stage preview: ${JSON.stringify(whole)}`)

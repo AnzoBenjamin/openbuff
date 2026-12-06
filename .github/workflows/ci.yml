@@ -213,10 +213,12 @@ jobs:
         run: >-
           bun --no-env-file --no-install test --isolate
           src/workspace/__tests__/workspace-git-exact-patch.test.ts
+          src/workspace/__tests__/workspace-git-scopes.test.ts
           src/workspace/__tests__/workspace-git-index-io.test.ts
           src/workspace/__tests__/workspace-git-index.test.ts
           src/workspace/__tests__/workspace-git-commit.test.ts
           src/workspace/__tests__/workspace-git-discard.test.ts
+          src/workspace/__tests__/workspace-review.test.ts
 
       - name: Verify Git actions on the actual runner OS
         id: git_platform
@@ -243,6 +245,9 @@ jobs:
           src/components/workspace/__tests__/file-search-screen.test.tsx
           src/components/workspace/__tests__/repository-browser-screen.test.tsx
           src/components/workspace/__tests__/workspace-git-action-panel.test.tsx
+          src/components/workspace/__tests__/workspace-git-index-panel.test.tsx
+          src/components/workspace/__tests__/workspace-diff-review.test.tsx
+          src/components/workspace/__tests__/workspace-review-panel.test.tsx
           src/components/workspace/__tests__/workspace-replace-screen.test.tsx
           src/components/workspace/__tests__/editor-file-actions.test.tsx
           src/__tests__/workspace-shell-chat.test.tsx

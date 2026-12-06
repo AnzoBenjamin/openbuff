@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { watch } from 'node:fs'
+import { existsSync, readFileSync, watch } from 'node:fs'
 import { chmod, link, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { devNull, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -218,6 +218,49 @@ describe('local Git index previews', () => {
     expect(blob(root).toString()).toBe('original\n')
     await expect(readFile(lock)).rejects.toThrow(/ENOENT/)
     expect((await service.preview(entry, { kind: 'file' }, AbortSignal.abort())).kind).toBe('unavailable')
+  }, 20_000)
+
+  test('requires live confirmation ownership while holding the real index lock', async () => {
+    const root = await fixture()
+    const disk = Buffer.from('new worktree bytes\n')
+    await writeFile(join(root, path), disk)
+    const service = createLocalWorkspaceGitIndex(root)
+    const entry = row('unstaged', 'M')
+    const lock = join(root, '.git/index.lock')
+    const indexPath = join(root, '.git/index')
+    const before = await index(root)
+    const oid = git(root, 'hash-object', '--', path).toString().trim()
+    const object = join(root, '.git/objects', oid.slice(0, 2), oid.slice(2))
+    const signal = new AbortController().signal
+    const preview = ready(await service.preview(entry, { kind: 'file' }))
+    expect(existsSync(object)).toBe(false)
+    let lostOwner = false
+    expect(await service.apply(preview.token, signal, () => {
+      // Keep consent until confirmation actually holds the lock and finishes
+      // writing its new blob. The signal itself stays live throughout.
+      if (existsSync(lock) && existsSync(object)) lostOwner = true
+      return !lostOwner
+    })).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/no longer owns/) })
+    expect(lostOwner).toBe(true)
+    expect(signal.aborted).toBe(false)
+    expect(await index(root)).toEqual(before)
+    expect(blob(root).toString()).toBe('original\n')
+    expect(await readFile(join(root, path))).toEqual(disk)
+    await expect(readFile(lock)).rejects.toThrow(/ENOENT/)
+    expect((await service.apply(preview.token, signal, () => true)).kind).toBe('refused')
+
+    const locked = ready(await service.preview(entry, { kind: 'file' }))
+    await writeFile(lock, 'foreign index lock', { flag: 'wx' })
+    expect(await service.apply(locked.token, signal, () => true)).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/locked/) })
+    expect(await readFile(lock, 'utf8')).toBe('foreign index lock')
+    expect(await index(root)).toEqual(before)
+    await rm(lock)
+
+    const retry = ready(await service.preview(entry, { kind: 'file' }))
+    const ownsUntilPublication = () => readFileSync(indexPath).equals(before)
+    expect(await service.apply(retry.token, signal, ownsUntilPublication)).toEqual({ kind: 'applied', oid })
+    expect(ownsUntilPublication()).toBe(false)
+    expect(blob(root)).toEqual(disk)
   }, 20_000)
 
   test('refuses attributes, filters, ignored paths, sparse and split configurations; never runs hooks', async () => {
