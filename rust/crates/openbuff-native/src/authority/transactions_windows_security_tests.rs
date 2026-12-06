@@ -117,7 +117,21 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
     fs::write(h.root.join("inherited"), b"before").unwrap();
     {
         let parent = HeldParent::open(&h.authority().root, "inherited", false).unwrap();
-        let (snapshot, _) = parent.open_image().unwrap().unwrap();
+        let (snapshot, basis) = parent.open_image().unwrap().unwrap();
+        let path = parent.directory.path().join(&parent.name);
+        // The basis snapshot has DELETE access but lacks WRITE_DAC. Retain its
+        // exact identity through a metadata handle before releasing it: a new
+        // share-3 handle cannot coexist with the snapshot's DELETE access.
+        let held = native::open_checked(&path, 0x20000 | 0x80, 7).unwrap();
+        assert_eq!(native::identity(&held).unwrap(), basis.identity);
+        drop(snapshot);
+        let security_file = native::open_checked(
+            &path,
+            0x20000 | 0x40000 | 0x80, // READ_CONTROL | WRITE_DAC | READ_ATTRIBUTES
+            3,                        // FILE_SHARE_READ | FILE_SHARE_WRITE
+        )
+        .unwrap();
+        assert_eq!(native::identity(&security_file).unwrap(), basis.identity);
         // SetSecurityInfo with UNPROTECTED_DACL_SECURITY_INFORMATION enables
         // parent inheritance. Supply a non-NULL empty explicit ACL so the
         // parent's OICI current-user grant supplies the actual inherited ACEs;
@@ -132,7 +146,7 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
         );
         let status = unsafe {
             SetSecurityInfo(
-                snapshot.file.as_raw_handle(),
+                security_file.as_raw_handle(),
                 1,              // SE_FILE_OBJECT
                 4 | 0x20000000, // DACL | UNPROTECTED_DACL
                 null_mut(),
@@ -147,7 +161,9 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
             "cannot recompute source inheritance: {}",
             std::io::Error::from_raw_os_error(status as i32)
         );
-        // Discard the stale snapshot and reobserve the installed descriptor.
+        assert_eq!(native::identity(&security_file).unwrap(), basis.identity);
+        assert_eq!(native::identity(&held).unwrap(), basis.identity);
+        // Release the setup handles and reobserve the installed descriptor.
     }
     let source = source_descriptor(&h, "inherited");
     // Inherited ACE flags below establish inheritance. SE_DACL_AUTO_INHERITED

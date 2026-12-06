@@ -130,7 +130,16 @@ renderTest('dirty editor close uses Cancel and Keep recovery without writing sou
   const screen = await fixture(100, 30)
   try {
     await screen.selectFile()
-    await screen.press('e'); await screen.press('X'); await screen.press('escape')
+    // Recovery initializes asynchronously on the real host. Enter edit mode
+    // only once its capability is ready, before sending any source keystrokes.
+    let output = ''
+    for (let attempt = 0; attempt < 160; attempt++) {
+      output = await screen.press('e')
+      if (output.includes('Editing ·')) break
+      if (output.includes('Recovery unavailable;')) throw new Error(output)
+    }
+    expect(output).toContain('Editing ·')
+    await screen.press('X'); await screen.press('escape')
     expect(await screen.see('Modified')).toContain('fixture.ts*')
     await screen.press('\x17')
     await screen.see('Modified editor buffers')

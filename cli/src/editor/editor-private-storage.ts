@@ -4,8 +4,6 @@ import { dlopen, read as ffiRead, toArrayBuffer, type Pointer } from 'bun:ffi'
 import { lstat, mkdir, open, realpath, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 
-import { getCliEnv } from '../utils/env'
-
 export interface WindowsPrivateAcl {
   verifyNoReparse(pathname: string): void
   provisionDirectory(directory: string): void
@@ -46,65 +44,6 @@ export interface EditorPrivateStorageOptions {
   macAcl?: MacPrivateAcl
 }
 
-const windowsAclScript = String.raw`
-$ErrorActionPreference = 'Stop'
-$p = $env:OPENBUFF_PRIVATE_ACL_PATH
-$operation = $env:OPENBUFF_PRIVATE_ACL_OPERATION
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$sid = $identity.User.Value
-$item = Get-Item -LiteralPath $p -Force
-if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Reparse point refused' }
-$acl = Get-Acl -LiteralPath $p
-$ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-if ($operation -eq 'provision') {
-  if ($ownerSid -ne $sid) { throw 'Private directory has a different owner' }
-  $acl.SetAccessRuleProtection($true, $false)
-  foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRuleAll($rule) }
-  $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-  $propagation = [Security.AccessControl.PropagationFlags]::None
-  $allow = [Security.AccessControl.AccessControlType]::Allow
-  $full = [Security.AccessControl.FileSystemRights]::FullControl
-  $acl.AddAccessRule((New-Object -TypeName Security.AccessControl.FileSystemAccessRule -ArgumentList @([Security.Principal.SecurityIdentifier]$sid, $full, $inherit, $propagation, $allow)))
-  $acl.AddAccessRule((New-Object -TypeName Security.AccessControl.FileSystemAccessRule -ArgumentList @([Security.Principal.SecurityIdentifier]'S-1-5-18', $full, $inherit, $propagation, $allow)))
-  $acl.SetOwner([Security.Principal.SecurityIdentifier]$sid)
-  Set-Acl -LiteralPath $p -AclObject $acl
-  $acl = Get-Acl -LiteralPath $p
-  $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-}
-$directory = $item.PSIsContainer
-$protected = $acl.AreAccessRulesProtected
-$rules = @()
-foreach ($rule in @($acl.Access)) {
-  $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-  $rules += [pscustomobject]@{ sid = $ruleSid; allow = ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow); full = ($rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl) }
-}
-[pscustomobject]@{ sid = $sid; owner = $ownerSid; directory = $directory; protected = $protected; rules = $rules } | ConvertTo-Json -Compress -Depth 4
-`
-
-function powershellAcl(pathname: string, operation: 'provision' | 'verify'): {
-  sid: string; owner: string; directory: boolean; protected: boolean
-  rules: Array<{ sid: string; allow: boolean; full: boolean }>
-} {
-  const env = getCliEnv()
-  const systemRoot = env.SystemRoot ?? env.WINDIR
-  if (!systemRoot) throw new Error('Windows private ACL capability is unavailable')
-  const executable = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const childEnv: NodeJS.ProcessEnv = {}
-  for (const name of ['SystemRoot', 'WINDIR', 'PATH', 'TEMP', 'TMP', 'USERPROFILE'] as const) {
-    const value = env[name]
-    if (value !== undefined) childEnv[name] = value
-  }
-  childEnv.OPENBUFF_PRIVATE_ACL_PATH = pathname
-  childEnv.OPENBUFF_PRIVATE_ACL_OPERATION = operation
-  const result = spawnSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', windowsAclScript], {
-    encoding: 'utf8', env: childEnv, timeout: 5_000, windowsHide: true,
-  })
-  if (result.error || result.status !== 0 || !result.stdout?.trim()) {
-    throw new Error(`Owner-private Windows ACL verification failed: ${result.error?.message ?? result.stderr?.trim() ?? 'PowerShell ACL operation failed'}`)
-  }
-  try { return JSON.parse(result.stdout.trim()) } catch { throw new Error('Windows ACL verifier returned malformed output') }
-}
-
 /** Load DLLs only on the native host. No subprocess or cached permission verdict
  * participates in verification; every call reads current attributes/owner/DACL.
  * Provisioning changes only the DACL, preserving existing SACL/audit metadata. */
@@ -116,11 +55,20 @@ function windowsVerifier() {
     CloseHandle: { args: ['ptr'], returns: 'i32' },
     LocalFree: { args: ['ptr'], returns: 'ptr' },
     GetFileAttributesW: { args: ['ptr'], returns: 'u32' },
+    CreateFileW: { args: ['ptr', 'u32', 'u32', 'ptr', 'u32', 'u32', 'ptr'], returns: 'u64' },
+    GetFileInformationByHandleEx: { args: ['ptr', 'u32', 'ptr', 'u32'], returns: 'i32' },
+    GetFileType: { args: ['ptr'], returns: 'u32' },
+    GetFinalPathNameByHandleW: { args: ['ptr', 'ptr', 'u32', 'u32'], returns: 'u32' },
+    GetLastError: { args: [], returns: 'u32' },
   })
   const { symbols: security } = dlopen('advapi32.dll', {
     OpenProcessToken: { args: ['u64', 'u32', 'ptr'], returns: 'i32' },
     GetTokenInformation: { args: ['ptr', 'u32', 'ptr', 'u32', 'ptr'], returns: 'i32' },
     GetNamedSecurityInfoW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
+    GetSecurityInfo: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
+    SetSecurityInfo: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ['ptr', 'u32', 'ptr', 'ptr'], returns: 'i32' },
+    GetSecurityDescriptorDacl: { args: ['ptr', 'ptr', 'ptr', 'ptr'], returns: 'i32' },
     ConvertSidToStringSidW: { args: ['ptr', 'ptr'], returns: 'i32' },
     GetSecurityDescriptorControl: { args: ['ptr', 'ptr', 'ptr'], returns: 'i32' },
     GetAclInformation: { args: ['ptr', 'ptr', 'u32', 'u32'], returns: 'i32' },
@@ -150,6 +98,10 @@ function windowsVerifier() {
     if (!security.GetTokenInformation(pointer(token), 1, user, user.length, length)) fail()
     userSid = sidString(pointer(user))
   } finally { kernel.CloseHandle(pointer(token)) }
+  const wide = (value: string) => Buffer.from(`${value}\0`, 'utf16le')
+  const nativeError = (operation: string, code = kernel.GetLastError()): never => {
+    throw new Error(`Windows private ACL ${operation} failed (Win32 ${code})`)
+  }
   const attributes = (pathname: string) => {
     const value = kernel.GetFileAttributesW(Buffer.from(`${path.toNamespacedPath(pathname)}\0`, 'utf16le'))
     if (value === 0xffffffff || (value & 0x440)) fail() // invalid, reparse or device
@@ -157,11 +109,74 @@ function windowsVerifier() {
   }
   return {
     noReparse(pathname: string) { if (!(attributes(pathname) & 0x10)) fail() },
-    verify(pathname: string, directory: boolean) {
+    provision(pathname: string) {
+      // Hold every physical ancestor without FILE_SHARE_DELETE. OPEN_REPARSE_POINT
+      // inspects the named object; final-path equality refuses short names and
+      // aliases here (the caller already canonicalized the trusted ancestry).
+      if (!/^[a-z]:[\\/]/i.test(pathname)) fail()
+      const absolute = path.win32.normalize(pathname)
+      const volume = path.win32.parse(absolute).root
+      const parts = path.win32.relative(volume, absolute).split('\\').filter(Boolean)
+      if (!parts.length) fail()
+      const held: Pointer[] = []
+      try {
+        let current = volume
+        for (let index = 0; index <= parts.length; index++) {
+          if (index) current = path.win32.join(current, parts[index - 1]!)
+          const target = index === parts.length
+          // READ_CONTROL|WRITE_DAC only for target; no WRITE_OWNER or SACL access.
+          const raw = kernel.CreateFileW(wide(path.toNamespacedPath(current)),
+            target ? 0x60080 : 0x80, 3, null, 3, 0x02200000, null)
+          if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('open directory')
+          const handle = Number(raw) as Pointer
+          held.push(handle)
+          const info = Buffer.alloc(8) // FileAttributeTagInfo
+          if (!kernel.GetFileInformationByHandleEx(handle, 9, info, info.length)) nativeError('read directory attributes')
+          if (kernel.GetFileType(handle) !== 1 || !(info.readUInt32LE() & 0x10) || (info.readUInt32LE() & 0x440)) fail()
+          const output = Buffer.alloc(32768 * 2)
+          const count = kernel.GetFinalPathNameByHandleW(handle, output, 32768, 0)
+          if (!count || count >= 32768) nativeError('read directory final path')
+          if (normalizedWindowsPath(output.toString('utf16le', 0, count * 2)) !== normalizedWindowsPath(current)) fail()
+        }
+        const handle = held.at(-1)!
+        const owner = Buffer.alloc(8), original = Buffer.alloc(8)
+        const ownerResult = security.GetSecurityInfo(handle, 1, 1, owner, null, null, null, original)
+        if (ownerResult !== 0) nativeError('read directory owner', ownerResult)
+        try {
+          if (sidString(pointer(owner)) !== userSid) throw new Error('Private directory has a different owner')
+        } finally { kernel.LocalFree(pointer(original)) }
+
+        const descriptor = Buffer.alloc(8), dacl = Buffer.alloc(8)
+        const present = Buffer.alloc(4), defaulted = Buffer.alloc(4)
+        // Protected DACL, full control for current user and SYSTEM, inherited by
+        // both child files and directories. No owner/group/SACL is selected.
+        if (!security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          wide(`D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)`), 1, descriptor, null)) nativeError('build directory DACL')
+        try {
+          if (!security.GetSecurityDescriptorDacl(pointer(descriptor), present, dacl, defaulted) ||
+            !present.readUInt32LE() || !pointer(dacl)) nativeError('read provisioned DACL')
+          const result = security.SetSecurityInfo(handle, 1, 0x80000004, null, null, pointer(dacl), null)
+          if (result !== 0) nativeError('set protected directory DACL', result)
+          // Fresh permission and path checks while the admitted ancestry remains
+          // held. The caller revalidates its pinned identities again afterwards.
+          this.verify(pathname, true, handle)
+        } finally { kernel.LocalFree(pointer(descriptor)) }
+      } finally {
+        let closeError: Error | undefined
+        for (const handle of held.reverse()) {
+          if (!kernel.CloseHandle(handle)) closeError ??= new Error(`Windows private ACL close failed (Win32 ${kernel.GetLastError()})`)
+        }
+        if (closeError) throw closeError
+      }
+    },
+    verify(pathname: string, directory: boolean, handle?: Pointer) {
       if (!!(attributes(pathname) & 0x10) !== directory) fail()
       const owner = Buffer.alloc(8), dacl = Buffer.alloc(8), descriptor = Buffer.alloc(8)
-      const result = security.GetNamedSecurityInfoW(Buffer.from(`${path.toNamespacedPath(pathname)}\0`, 'utf16le'),
-        1, 5, owner, null, dacl, null, descriptor) // SE_FILE_OBJECT, OWNER|DACL; never request/alter SACL
+      // SE_FILE_OBJECT, OWNER|DACL; never request/alter SACL. Provisioning
+      // rechecks security on its exact held object rather than reopening a name.
+      const result = handle === undefined
+        ? security.GetNamedSecurityInfoW(wide(path.toNamespacedPath(pathname)), 1, 5, owner, null, dacl, null, descriptor)
+        : security.GetSecurityInfo(handle, 1, 5, owner, null, dacl, null, descriptor)
       if (result !== 0) fail()
       try {
         if (sidString(pointer(owner)) !== userSid || !pointer(dacl)) fail()
@@ -192,10 +207,7 @@ const winVerifier = () => nativeVerifier ??= windowsVerifier()
 
 export const nativeWindowsPrivateAcl: WindowsPrivateAcl = {
   verifyNoReparse(directory) { winVerifier().noReparse(directory) },
-  provisionDirectory(directory) {
-    verifyWindowsAcl(powershellAcl(directory, 'provision'), true, true)
-    winVerifier().verify(directory, true)
-  },
+  provisionDirectory(directory) { winVerifier().provision(directory) },
   verifyDirectory(directory) { winVerifier().verify(directory, true) },
   verifyFile(file) { winVerifier().verify(file, false) },
   syncDirectory(directory) {
@@ -236,22 +248,14 @@ function verifyNoMacAcl(item: string): void {
   }
 }
 
-function verifyWindowsAcl(result: ReturnType<typeof powershellAcl>, directory: boolean, protectedDacl: boolean): void {
-  const allowedSids = new Set([result.sid, 'S-1-5-18'])
-  if (result.owner !== result.sid || result.directory !== directory ||
-    (protectedDacl && !result.protected) || !Array.isArray(result.rules) ||
-    !result.rules.some(rule => rule.sid === result.sid) ||
-    result.rules.some(rule => !allowedSids.has(rule.sid) || !rule.allow || !rule.full)) {
-    throw new Error('Recovery path does not have an owner-private Windows ACL')
-  }
-}
-
 function sameHeldNode(held: HeldDirectory, stat: Awaited<ReturnType<FileHandle['stat']>>): boolean {
   return stat.isDirectory() && BigInt(stat.dev) === held.dev && BigInt(stat.ino) === held.ino
 }
 
 function normalizedWindowsPath(value: string): string {
-  return path.resolve(value).replace(/^\\\\\?\\/, '').replaceAll('/', '\\').replace(/[\\]+$/, '').toLowerCase()
+  const dos = value.replace(/^\\\\\?\\/, '')
+  const rooted = /^[a-z]:$/i.test(dos) ? `${dos}\\` : dos
+  return path.resolve(rooted).replaceAll('/', '\\').replace(/[\\]+$/, '').toLowerCase()
 }
 
 /**

@@ -239,16 +239,71 @@ test('SQLite FULL setup failures never advertise recovery or acknowledge an edit
   } finally { spy.mockRestore() }
 })
 
-test.skipIf(process.platform !== 'win32')('native Windows ACL verification observes changed DACLs without PowerShell per ancestor', async () => {
+// Native fixture setup avoids making ACL tests depend on PowerShell startup.
+async function windowsAclFixture() {
+  const { dlopen, toArrayBuffer } = await import('bun:ffi')
+  const kernel = dlopen('kernel32.dll', {
+    LocalFree: { args: ['ptr'], returns: 'ptr' },
+  })
+  const security = dlopen('advapi32.dll', {
+    ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ['ptr', 'u32', 'ptr', 'ptr'], returns: 'i32' },
+    ConvertSecurityDescriptorToStringSecurityDescriptorW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr'], returns: 'i32' },
+    GetSecurityDescriptorDacl: { args: ['ptr', 'ptr', 'ptr', 'ptr'], returns: 'i32' },
+    SetNamedSecurityInfoW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
+    GetNamedSecurityInfoW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
+  })
+  const pointer = (buffer: Buffer) => Number(buffer.readBigUInt64LE()) as import('bun:ffi').Pointer
+  const wide = (text: string) => Buffer.from(`${text}\0`, 'utf16le')
+  return {
+    setDacl(item: string, sddl: string) {
+      const descriptor = Buffer.alloc(8), dacl = Buffer.alloc(8), present = Buffer.alloc(4), defaulted = Buffer.alloc(4)
+      expect(security.symbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl), 1, descriptor, null)).toBe(1)
+      try {
+        expect(security.symbols.GetSecurityDescriptorDacl(pointer(descriptor), present, dacl, defaulted)).toBe(1)
+        expect(present.readUInt32LE()).toBe(1)
+        expect(security.symbols.SetNamedSecurityInfoW(wide(path.toNamespacedPath(item)), 1, 0x80000004,
+          null, null, pointer(dacl), null)).toBe(0)
+      } finally { kernel.symbols.LocalFree(pointer(descriptor)) }
+    },
+    inspect(item: string, information = 7): string {
+      const descriptor = Buffer.alloc(8), output = Buffer.alloc(8), length = Buffer.alloc(4)
+      expect(security.symbols.GetNamedSecurityInfoW(wide(path.toNamespacedPath(item)), 1, information,
+        null, null, null, null, descriptor)).toBe(0)
+      try {
+        expect(security.symbols.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer(descriptor), 1,
+          information, output, length)).toBe(1)
+        try { return Buffer.from(toArrayBuffer(pointer(output), 0, (length.readUInt32LE() - 1) * 2)).toString('utf16le') }
+        finally { kernel.symbols.LocalFree(pointer(output)) }
+      } finally { kernel.symbols.LocalFree(pointer(descriptor)) }
+    },
+    close() { security.close(); kernel.close() },
+  }
+}
+
+test.skipIf(process.platform !== 'win32')('native Windows provisions protected inheritable DACLs and verifies without subprocesses', async () => {
   const f = await fixture()
-  const directory = path.join(f.temp, 'acl-private')
+  const directory = path.join(await realpath(f.temp), 'acl-private')
   await mkdir(directory)
-  nativeWindowsPrivateAcl.provisionDirectory(directory)
-  nativeWindowsPrivateAcl.verifyDirectory(directory)
+  const native = await windowsAclFixture()
+  cleanup.push(async () => native.close())
+  const ownerGroup = native.inspect(directory, 3)
+  // LABEL_SECURITY_INFORMATION reads the integrity label without requesting the
+  // privileged audit SACL. DACL provisioning must preserve it as well.
+  const label = native.inspect(directory, 0x10)
   const file = path.join(directory, 'draft')
-  await writeFile(file, 'private')
-  const launches = spyOn(childProcess, 'spawnSync')
+  const launches = spyOn(childProcess, 'spawnSync').mockImplementation(() => { throw new Error('Unexpected ACL subprocess') })
   try {
+    nativeWindowsPrivateAcl.provisionDirectory(directory)
+    expect(native.inspect(directory, 3)).toBe(ownerGroup)
+    expect(native.inspect(directory, 0x10)).toBe(label)
+    const dacl = native.inspect(directory, 4)
+    expect(dacl).toContain('D:P')
+    expect(dacl.match(/\(A;OICI;FA;;;/g)).toHaveLength(2)
+    await writeFile(file, 'private')
+    const child = path.join(directory, 'child')
+    await mkdir(child)
+    await writeFile(path.join(child, 'draft'), 'inherited')
+    nativeWindowsPrivateAcl.verifyFile(path.join(child, 'draft'))
     for (let repeat = 0; repeat < 10; repeat++) {
       nativeWindowsPrivateAcl.verifyNoReparse(directory)
       nativeWindowsPrivateAcl.verifyDirectory(directory)
@@ -257,22 +312,28 @@ test.skipIf(process.platform !== 'win32')('native Windows ACL verification obser
     }
     expect(launches).not.toHaveBeenCalled()
   } finally { launches.mockRestore() }
-  const junction = path.join(f.temp, 'junction')
+  const junction = path.join(await realpath(f.temp), 'junction')
   await symlink(directory, junction, 'junction')
+  const before = native.inspect(directory)
+  expect(() => nativeWindowsPrivateAcl.provisionDirectory(junction)).toThrow()
+  expect(native.inspect(directory)).toBe(before)
   expect(() => nativeWindowsPrivateAcl.verifyNoReparse(junction)).toThrow()
   const storage = createEditorPrivateStorage(f.root, path.join(junction, 'state'))
   await expect(storage.openRecoveryDirectory(hash('root'), true)).rejects.toThrow('owner-private Windows ACL')
-  // Add a foreign read grant without changing ownership; each verification
-  // must reread the DACL. Provisioning preserves the object's existing SACL.
-  const script = `$ErrorActionPreference='Stop'; $p=$env:OPENBUFF_TEST_ACL_PATH; $acl=Get-Acl -LiteralPath $p; ` +
-    `$sid=[Security.Principal.SecurityIdentifier]'S-1-1-0'; ` +
-    `$rule=New-Object Security.AccessControl.FileSystemAccessRule($sid,'Read','Allow'); ` +
-    `$acl.AddAccessRule($rule); Set-Acl -LiteralPath $p -AclObject $acl`
-  const result = childProcess.spawnSync(path.join(process.env.SystemRoot!, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-    ['-NoProfile', '-NonInteractive', '-Command', script], {
-      env: { ...process.env, OPENBUFF_TEST_ACL_PATH: file }, encoding: 'utf8', timeout: 5000,
-    })
-  expect(result.error).toBeUndefined()
-  expect(result.status).toBe(0)
+  native.setDacl(file, 'D:P(A;;FA;;;WD)')
   expect(() => nativeWindowsPrivateAcl.verifyFile(file)).toThrow('owner-private Windows ACL')
-}, 15_000)
+})
+
+test.skipIf(process.platform !== 'win32')('native Windows refuses existing broad private state without rewriting its DACL', async () => {
+  const f = await fixture()
+  await mkdir(f.state, { recursive: true })
+  const directory = await realpath(f.state)
+  const native = await windowsAclFixture()
+  cleanup.push(async () => native.close())
+  native.setDacl(directory, 'D:P(A;OICI;FA;;;WD)')
+  const before = native.inspect(directory)
+  expect(() => nativeWindowsPrivateAcl.verifyDirectory(directory)).toThrow('owner-private Windows ACL')
+  const storage = createEditorPrivateStorage(f.root, f.state)
+  await expect(storage.openRecoveryDirectory(hash('root'), true)).rejects.toThrow('owner-private Windows ACL')
+  expect(native.inspect(directory)).toBe(before)
+})

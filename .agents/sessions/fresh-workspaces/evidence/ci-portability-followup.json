@@ -30,6 +30,13 @@
     "windowsRust": { "passed": 40, "failed": 1, "failure": "new fixture assumed SE_DACL_AUTO_INHERITED; fails before mutation", "previousSixFailures": "passed" },
     "followup": "assert actual inherited ACE, present unprotected DACL and absent SACL; keep exact postmutation descriptor comparisons"
   },
+  "latestFollowup": {
+    "base": "72b60fb9b2b5264e498d8d327b97da8316f49901",
+    "windowsPrivateAcl": "native handle-based owner check and protected DACL provisioning replaces PowerShell startup",
+    "macMountedFixture": "wait for asynchronous recovery readiness before sending source keystrokes",
+    "inheritedAclFixture": "identity-checked WRITE_DAC handle performs setup; unchanged exact postmutation/restart assertions",
+    "local": { "storageCasesPassed": 47, "nativeHostSkips": 4, "mountedShellCasesPassed": 6, "cliTypecheck": "passed", "windowsRustTests": "linked, not executed" }
+  },
   "corrections": [
     "Generate CLI agents before mounted workspace tests; separate headless and mounted test processes",
     "Pin canonical trusted recovery ancestors; retain strict private descendant and Windows reparse checks",

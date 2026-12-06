@@ -282,6 +282,8 @@ The second correction fixes the generator's Windows file-URL conversion (`D:\\D:
 
 The second correction push (`6de54da26`) passes normal pre-push checks. Windows native Rust passes **40 tests** with **one new fixture-precondition failure**: a child inherited an ACE without `SE_DACL_AUTO_INHERITED`. All six previous transaction/security failures now pass. The follow-up requires the actual inherited ACE, present/unprotected DACL and absent SACL without assuming the optional control bit; exact source security comparison after replacement and rollback is unchanged. Main editor jobs are still being collected.
 
+Latest follow-up after `72b60fb9b`: Windows recovery provisioning hit repeated PowerShell startup timeouts, so provisioning now uses native owner checks and protected-DACL installation through held directory/ancestor handles, preserving owner/group/SACL. The mounted shell fixture waits for asynchronous recovery readiness before typing. macOS headless checks already pass **198 / 10 skips**; its prior UI result was **53 passed / 1 readiness failure**. The inherited Rust ACL fixture uses an exact-identity WRITE_DAC handle for setup, since the normal basis handle deliberately lacks that access. Local checks pass **47 storage/persistence/lifecycle / 4 native-host skips**, six mounted-shell cases, CLI typecheck, Windows Rust test compilation/linking. New native execution remains required.
+
 ## P4–P7 implementation checklist
 
 - First land consistent read-only status/diff and exact representation tests, then review thread lifecycle and agent handoff.
