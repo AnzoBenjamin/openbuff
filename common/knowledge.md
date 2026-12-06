@@ -2,6 +2,9 @@
 
 ## Repository authority protocol
 
+- Authority endpoints are validated by `util/repository-authority-endpoint.ts`: absolute Unix sockets or the local Windows `\\\\.\\pipe\\openbuff-authority-<name>` namespace. Remote pipes, nested names and relative endpoints are refused before connection; transport failure never selects another writer.
+- `NativeTransactionChange.securityFrom` is a Windows move capability: the destination can copy complete security only from an exact leased deletion in the same group. Linux refuses this field explicitly. The common package also exposes its existing ignore dependency through `util/workspace-ignore.ts` for shared explorer/search scope.
+
 - `common/src/util/repository-authority-client.ts` supplies the shared versioned daemon client for the SDK, indexer, and CLI. A bound workspace verifies the physical root and selected epoch. Refusals carry stable codes, and dropped connections surface as authority unavailability.
 - Child process monitor credentials stay distinct from cancellation credentials. A cancellation owner can transfer while the original process monitor continues to report liveness and confirm cleanup.
 

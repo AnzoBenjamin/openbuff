@@ -2,6 +2,9 @@
 
 ## Native repository cutover
 
+- `NativeRepositoryWriter` and migration accept validated local Windows named pipes as well as Unix sockets. Windows grouped create/replace/delete and restart reconciliation use the same epoch/ticket/lease protocol. Native Windows mutations require an assigned `SeSecurityPrivilege` to preserve full owner/group/DACL/SACL metadata; missing capability refuses before publication. Actual Windows acceptance belongs to the native CI runner.
+- `createEditorLanguageService` owns a separate lazy versioned document stream for dirty editor text. Symbols, navigation, diagnostics, completion, formatting, rename and text-only code actions reject stale captures; language analysis never saves a buffer. The public SDK exports this service and the native writer/action boundary for the CLI.
+
 - `migrateRepositoryAuthority` quiesces the repository, stages exact legacy transaction and child evidence, and activates the selected daemon epoch. Recovery retains the original intent log and fences paths whose ownership remains unresolved.
 - The selected native daemon publishes file transactions, workspace checkpoints, run journal events, and normalized index generations. A lost write response leaves the result unconfirmed until reconciliation.
 - Managed worktree landing requires completed workers and exact validation receipts for the selected checkouts. Publication uses a dedicated Git ref and preserves the source branch and checkout contents.
