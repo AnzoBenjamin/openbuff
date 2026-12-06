@@ -292,6 +292,8 @@ Inherited-DACL preparation now uses the automatic-inheritance security API for p
 
 Windows Rust native execution is now successful at `4756d2d99`, run `47637728782`, job `146044695895`: **43 native library tests**, **4 intelligence tests**, **1 workspace harness test**, all passed. This includes inherited-DACL replacement and restart rollback with exact descriptor comparisons, distinct-parent-grant refusal, audit/low-label preservation and short-name rename. Windows editor recovery still requires explicit-owner creation confirmation. Native exclusive directory/file creation now supplies owner plus protected DACL at creation, covering SQLite databases/journals, lock files and temporary JSON; existing foreign-owned/colliding objects are never repaired. Local recovery suites pass after the final test-helper refinement.
 
+Fresh recovery databases now receive a valid flushed SQLite bootstrap image through their exclusive private creation descriptor before disk SQLite opens. This prevents SQLite's empty-database cleanup from deleting and recreating the preowned first journal. Existing empty/partial files are preserved and fail closed. Bootstrap ordering, concurrent retry, incomplete-file preservation and first-schema journal identity are covered; **51 recovery tests passed / 6 host-only skips**, CLI typecheck passed. Native Windows execution remains pending.
+
 ## P4–P7 implementation checklist
 
 - First land consistent read-only status/diff and exact representation tests, then review thread lifecycle and agent handoff.

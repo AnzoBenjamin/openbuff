@@ -129,6 +129,47 @@ export function createEditorPersistence(root: string, stateDir: string,
     } finally { await fd.close() }
   }
 
+  async function ensureRecoveryDatabase(location: string): Promise<void> {
+    let created: FileHandle | undefined
+    try { created = await privateStorage.createPrivateFile(location) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    if (created) {
+      try {
+        // A zero-page disk database makes SQLite's hasHotJournal delete even a
+        // correctly precreated journal. Materialize page 1 entirely in memory,
+        // then flush it through only this call's exclusive creation descriptor.
+        // A concurrent factory or a restart must never repair an existing empty
+        // file: the creator may still be writing, or may have crashed mid-image.
+        const seed = new Database(':memory:')
+        let image: Buffer
+        try {
+          seed.run('PRAGMA user_version = 0')
+          image = seed.serialize()
+        } finally { seed.close() }
+        if (image.length < 512 || image.toString('ascii', 0, 16) !== 'SQLite format 3\0')
+          throw new Error('Could not bootstrap private SQLite database')
+        await created.writeFile(image)
+        await created.sync()
+      } finally { await created.close() }
+    }
+    await privateStorage.verifyPrivateFile(location)
+    const stat = await lstat(location, { bigint: true })
+    const incomplete = () => new Error('Private SQLite database bootstrap is incomplete; existing bytes were preserved')
+    if (stat.size < 512n) throw incomplete()
+    const file = await open(location, privateStorage.platform === 'win32' ? constants.O_RDONLY
+      : constants.O_RDONLY | constants.O_NOFOLLOW)
+    try {
+      const held = await file.stat({ bigint: true }), header = Buffer.alloc(100)
+      if (held.dev !== stat.dev || held.ino !== stat.ino) throw incomplete()
+      const { bytesRead } = await file.read(header, 0, header.length, 0)
+      const encoded = header.readUInt16BE(16), pageSize = encoded === 1 ? 65536 : encoded
+      if (bytesRead !== header.length || header.toString('ascii', 0, 16) !== 'SQLite format 3\0' ||
+        pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0 ||
+        held.size < BigInt(pageSize) || held.size % BigInt(pageSize) !== 0n) throw incomplete()
+    } finally { await file.close() }
+  }
+
   function createRecoveryQueue(location: string) {
     // SQLite's Windows VFS otherwise uses TokenDefaultOwner for each new
     // rollback journal (Administrators for an elevated token). Precreate it
@@ -171,10 +212,7 @@ export function createEditorPersistence(root: string, stateDir: string,
     const lockPath = `${directory.location}/authority.sqlite`
     // The persistent inode is never unlinked. SQLite's OS lock disappears on
     // process death, so a crashed recovery write cannot strand the next editor.
-    try { await (await privateStorage.createPrivateFile(lockPath)).close() } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-    }
-    await privateStorage.verifyPrivateFile(lockPath)
+    await ensureRecoveryDatabase(lockPath)
     privateStorage.prepareSqliteJournal(lockPath)
     const lock = new Database(lockPath)
     try {
@@ -199,10 +237,7 @@ export function createEditorPersistence(root: string, stateDir: string,
         directory = await recoveryDirectory(true)
         const location = `${directory.location}/drafts.sqlite`
         await directory.verify()
-        try { await (await privateStorage.createPrivateFile(location)).close() } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-        }
-        await privateStorage.verifyPrivateFile(location)
+        await ensureRecoveryDatabase(location)
         // EditorRecoveryQueue sets synchronous=FULL on its own connection and
         // never changes journal mode. Require rollback journaling before opening
         // it: OFF/MEMORY cannot acknowledge durable edits, and WAL needs a

@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import * as childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, mkdirSync, openSync } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -283,6 +283,108 @@ test('Windows journal preparation preserves multiple pending snapshots and rejec
   } finally { competing.close() }
 })
 
+test('fresh Windows SQLite bootstrap retains the explicitly created journal through the initial schema commit', async () => {
+  const f = await fixture()
+  let journal = '', schemaCommits = 0
+  const windowsAcl: WindowsPrivateAcl = {
+    ...testWindowsAcl,
+    createFile(file) {
+      if (file.endsWith('-journal')) {
+        const image = readFileSync(file.slice(0, -8))
+        expect(image.toString('ascii', 0, 16)).toBe('SQLite format 3\0')
+        expect(image.length).toBeGreaterThanOrEqual(512)
+        journal = file
+      }
+      testCreation.createFile(file)
+    },
+  }
+  const original = Database.prototype.run
+  const spy = spyOn(Database.prototype, 'run').mockImplementation(function (this: Database, sql, ...bindings) {
+    if (!sql.startsWith('CREATE TABLE IF NOT EXISTS drafts')) return original.call(this, sql, ...bindings)
+    const held = openSync(journal, 'r'), before = fstatSync(held, { bigint: true })
+    try {
+      // Retain the journal after the real commit so its identity can be checked.
+      // Reading schema still executes hasHotJournal, including its zero-page
+      // deletion rule. The held inode cannot be reused after an unlink.
+      expect(this.query('PRAGMA journal_mode = PERSIST').get()).toEqual({ journal_mode: 'persist' })
+      const result = original.call(this, sql, ...bindings)
+      const after = lstatSync(journal, { bigint: true })
+      expect([after.dev, after.ino]).toEqual([before.dev, before.ino])
+      expect(after.size).toBeGreaterThan(0n)
+      expect(this.query('PRAGMA synchronous').get()).toEqual({ synchronous: 2 })
+      expect(this.query('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' })
+      schemaCommits++
+      return result
+    } finally { closeSync(held) }
+  })
+  const persistence = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl })
+  cleanup.push(() => persistence.dispose())
+  try {
+    await persistence.initializeRecovery()
+    expect(schemaCommits).toBe(1)
+    persistence.enqueueRecovery({ ...snapshot(), dirty: true })
+    expect(await persistence.listRecovery()).toEqual([snapshot()])
+    await persistence.writeRecovery(snapshot('legacy')) // also bootstraps authority.sqlite
+  } finally { spy.mockRestore() }
+})
+
+test('a concurrent initializer refuses an in-progress zero-byte bootstrap and retries after its exclusive creator finishes', async () => {
+  const f = await fixture()
+  const handle = await open(path.join(f.root, 'source.ts'), 'r'), prototype = Object.getPrototypeOf(handle)
+  await handle.close()
+  const original = prototype.writeFile
+  let enter!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { enter = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const spy = spyOn(prototype, 'writeFile').mockImplementation(async function (this: typeof handle, ...args: Parameters<typeof handle.writeFile>) {
+    if (Buffer.isBuffer(args[0]) && args[0].toString('ascii', 0, 16) === 'SQLite format 3\0') {
+      enter()
+      await gate
+    }
+    return original.apply(this, args)
+  })
+  const first = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl: testWindowsAcl })
+  const second = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl: testWindowsAcl })
+  cleanup.push(() => first.dispose(), () => second.dispose())
+  const initializing = first.initializeRecovery()
+  try {
+    await entered
+    await expect(second.initializeRecovery()).rejects.toThrow('bootstrap is incomplete')
+    expect(second.capabilities.recovery).toBe(false)
+    release()
+    await initializing
+    await second.initializeRecovery()
+    first.enqueueRecovery({ ...snapshot('first owner'), dirty: true })
+    second.enqueueRecovery({ ...snapshot('second owner'), dirty: true })
+    expect((await first.listRecovery()).map(s => s.text).sort()).toEqual(['first owner', 'second owner'])
+  } finally { release(); await initializing; spy.mockRestore() }
+})
+
+test('existing empty or partial SQLite databases and hot journals are never repaired', async () => {
+  const f = await fixture()
+  const storage = createEditorPrivateStorage(f.root, f.state, { platform: 'win32', windowsAcl: testWindowsAcl })
+  // Obtain the actual workspace identity without accepting a draft.
+  const creator = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl: testWindowsAcl })
+  await creator.initializeRecovery()
+  await creator.dispose()
+  const { readdir } = await import('node:fs/promises')
+  const [identity] = await readdir(path.join(f.state, 'editor-recovery'))
+  const directory = await storage.openRecoveryDirectory(identity!, false)
+  try {
+    for (const image of [Buffer.alloc(0), Buffer.from('partial bootstrap')]) {
+      const database = path.join(directory.location, 'drafts.sqlite'), journal = `${database}-journal`
+      await writeFile(database, image)
+      await writeFile(journal, 'retained hot journal bytes', { mode: 0o600 })
+      const persistence = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl: testWindowsAcl })
+      cleanup.push(() => persistence.dispose())
+      await expect(persistence.initializeRecovery()).rejects.toThrow('bootstrap is incomplete')
+      expect(await Bun.file(database).bytes()).toEqual(new Uint8Array(image))
+      expect(await Bun.file(journal).text()).toBe('retained hot journal bytes')
+      expect(() => persistence.enqueueRecovery({ ...snapshot(), dirty: true })).toThrow('Initialize durable recovery')
+    }
+  } finally { await directory.close() }
+})
+
 // Native fixture setup avoids making ACL tests depend on PowerShell startup.
 async function windowsAclFixture() {
   const { dlopen, read: ffiRead, toArrayBuffer } = await import('bun:ffi')
@@ -452,15 +554,41 @@ test.skipIf(process.platform !== 'win32')('native Windows creates current-user S
   cleanup.push(async () => native.close())
   const created: string[] = [], original = nativeWindowsPrivateAcl.createFile
   const spy = spyOn(nativeWindowsPrivateAcl, 'createFile').mockImplementation(file => {
+    if (file.endsWith('-journal')) {
+      const image = readFileSync(file.slice(0, -8))
+      expect(image.toString('ascii', 0, 16)).toBe('SQLite format 3\0')
+      const encoded = image.readUInt16BE(16), pageSize = encoded === 1 ? 65536 : encoded
+      expect(image.length).toBeGreaterThanOrEqual(pageSize)
+    }
     original.call(nativeWindowsPrivateAcl, file)
     expect(native.inspect(file, 1)).toBe(`O:${native.userSid}`)
     nativeWindowsPrivateAcl.verifyFile(file)
     created.push(path.basename(file))
   })
+  let schemaCommits = 0
+  const run = Database.prototype.run
+  const schema = spyOn(Database.prototype, 'run').mockImplementation(function (this: Database, sql, ...bindings) {
+    if (!sql.startsWith('CREATE TABLE IF NOT EXISTS drafts')) return run.call(this, sql, ...bindings)
+    const journal = `${this.filename}-journal`, held = openSync(journal, 'r')
+    const before = fstatSync(held, { bigint: true })
+    try {
+      expect(this.query('PRAGMA journal_mode = PERSIST').get()).toEqual({ journal_mode: 'persist' })
+      const result = run.call(this, sql, ...bindings)
+      const after = lstatSync(journal, { bigint: true })
+      expect([after.dev, after.ino]).toEqual([before.dev, before.ino])
+      expect(native.inspect(journal, 1)).toBe(`O:${native.userSid}`)
+      nativeWindowsPrivateAcl.verifyFile(journal)
+      expect(this.query('PRAGMA synchronous').get()).toEqual({ synchronous: 2 })
+      expect(this.query('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' })
+      schemaCommits++
+      return result
+    } finally { closeSync(held) }
+  })
   const persistence = createEditorPersistence(f.root, f.state)
   cleanup.push(() => persistence.dispose())
   try {
     await persistence.initializeRecovery()
+    expect(schemaCommits).toBe(1)
     persistence.enqueueRecovery({ ...snapshot('first'), dirty: true })
     persistence.enqueueRecovery({ ...snapshot('second'), dirty: true })
     expect(await persistence.listRecovery()).toEqual([snapshot('second')])
@@ -470,7 +598,7 @@ test.skipIf(process.platform !== 'win32')('native Windows creates current-user S
     expect(created).toContain('authority.sqlite')
     expect(created.filter(name => name === 'drafts.sqlite-journal').length).toBeGreaterThanOrEqual(3)
     expect(created.some(name => name.endsWith('.tmp'))).toBe(true)
-  } finally { spy.mockRestore() }
+  } finally { schema.mockRestore(); spy.mockRestore() }
 })
 
 test.skipIf(process.platform !== 'win32')('native Windows refuses existing broad private state without rewriting its DACL', async () => {
