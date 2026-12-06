@@ -242,6 +242,8 @@ impl Authority {
         );
         let conn = Connection::open(state_dir.join("authority.db"))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        #[cfg(windows)]
+        platform::prepare_sqlite_wal(&conn, state_dir)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;

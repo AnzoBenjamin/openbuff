@@ -341,11 +341,11 @@ fn verify_handle(handle: RawHandle, protected: bool) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     let result = (|| {
-        if owner.is_null() || unsafe { EqualSid(owner, sid.as_ptr().cast()) } == 0 || dacl.is_null()
-        {
-            return Err(denied(
-                "private object owner/DACL differs from the current user",
-            ));
+        if owner.is_null() || unsafe { EqualSid(owner, sid.as_ptr().cast()) } == 0 {
+            return Err(denied("private object owner differs from the current user"));
+        }
+        if dacl.is_null() {
+            return Err(denied("private object DACL is NULL"));
         }
         let mut control = 0;
         let mut revision = 0;

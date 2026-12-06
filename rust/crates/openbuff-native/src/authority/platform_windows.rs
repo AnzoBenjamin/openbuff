@@ -44,20 +44,22 @@ pub(in super::super) fn validate_root(root: &Path, held: &File) -> R<()> {
     Ok(())
 }
 
-fn private_error(error: std::io::Error) -> Refusal {
-    Refusal::new("store-binding-mismatch", error.to_string())
+fn private_error(role: &str, error: std::io::Error) -> Refusal {
+    Refusal::new("store-binding-mismatch", format!("{role}: {error}"))
+        .with(json!({"objectRole": role}))
 }
 fn exclusive_gate(path: &Path) -> R<File> {
     windows_security::private_file(path, false).map_err(|error| {
         if matches!(error.raw_os_error(), Some(32) | Some(33)) {
             Refusal::new("authority-already-held", "another process holds this physical repository's authority gate")
-        } else { private_error(error) }
+        } else { private_error(path.file_name().and_then(|name| name.to_str()).unwrap_or("gate"), error) }
     })
 }
 
 pub(in super::super) fn open_repository_gate(root: &Path) -> R<(File, windows_fs::Parent)> {
     let parent = root.join(".openbuff");
-    windows_security::provision_private_directory(&parent).map_err(private_error)?;
+    windows_security::provision_private_directory(&parent)
+        .map_err(|error| private_error("repository-metadata-directory", error))?;
     let gate_path = parent.join("repository-authority-gate.lock");
     let held = windows_fs::hold_parent(&gate_path)?;
     let gate = exclusive_gate(&gate_path)?;
@@ -65,26 +67,68 @@ pub(in super::super) fn open_repository_gate(root: &Path) -> R<(File, windows_fs
 }
 
 pub(in super::super) fn open_store(state_dir: &Path) -> R<File> {
-    windows_security::provision_private_directory(state_dir).map_err(private_error)?;
+    windows_security::provision_private_directory(state_dir)
+        .map_err(|error| private_error("state-directory", error))?;
     let gate = exclusive_gate(&state_dir.join("gate.lock"))?;
-    // Pre-create the database with an explicit DACL. SQLite sidecars inherit
-    // the protected private state directory. Refuse existing unsafe sidecars.
+    // The database has an explicit owner as well as a private DACL. SQLite's
+    // default security attributes inherit a DACL but use the token default
+    // owner (which can be Administrators under elevation).
     let database = state_dir.join("authority.db");
     if !database.try_exists()? {
-        drop(windows_security::private_file(&database, true).map_err(private_error)?);
+        drop(windows_security::private_file(&database, true)
+            .map_err(|error| private_error("authority.db", error))?);
     }
     for name in ["authority.db", "authority.db-wal", "authority.db-shm", "authority.db-journal"] {
         let path = state_dir.join(name);
         if path.try_exists()? { drop(private_regular_file(&path, 0)?); }
     }
+    // A nonempty database may open its WAL while reading its header, before
+    // PRAGMA journal_mode returns. Provision missing WAL/SHM first in that case.
+    if fs::metadata(&database)?.len() != 0 {
+        prepare_sqlite_sidecars(state_dir)?;
+    }
     Ok(gate)
+}
+
+fn prepare_sqlite_sidecars(state_dir: &Path) -> R<()> {
+    for name in ["authority.db-wal", "authority.db-shm"] {
+        let path = state_dir.join(name);
+        if !path.try_exists()? {
+            // CREATE_NEW never adopts or repairs an object that won this name.
+            drop(windows_security::private_file(&path, true)
+                .map_err(|error| private_error(name, error))?);
+        }
+        drop(private_regular_file(&path, 0)?);
+    }
+    Ok(())
+}
+
+pub(in super::super) fn prepare_sqlite_wal(conn: &Connection, state_dir: &Path) -> R<()> {
+    // SQLite deletes a pre-existing WAL when the main database is empty
+    // (pagerOpenWalIfPresent). On first creation, wait until the WAL-mode header
+    // transaction is complete, then create both sidecars before schema writes.
+    prepare_sqlite_sidecars(state_dir)?;
+    let mut persist: std::ffi::c_int = 1;
+    let status = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(), c"main".as_ptr(), rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&mut persist as *mut std::ffi::c_int).cast(),
+        )
+    };
+    if status != rusqlite::ffi::SQLITE_OK {
+        return Err(Refusal::new("store-error", format!("cannot retain private SQLite WAL/SHM: {status}")));
+    }
+    // PERSIST_WAL retains these exact owned files on close; a crash leaves them
+    // too. Existing foreign owners or ACLs always fail admission above.
+    Ok(())
 }
 
 fn private_regular_file(path: &Path, access: u32) -> R<File> {
     let share = if access & GENERIC_READ != 0 { 1 } else { 3 };
+    let role = path.file_name().and_then(|name| name.to_str()).unwrap_or("private-file");
     let file = windows_fs::open_checked(path, access | READ_CONTROL | FILE_READ_ATTRIBUTES, share)
-        .map_err(private_error)?;
-    windows_security::verify_private_handle(&file).map_err(private_error)?;
+        .map_err(|error| private_error(role, error))?;
+    windows_security::verify_private_handle(&file).map_err(|error| private_error(role, error))?;
     if !file.metadata()?.is_file() {
         return Err(Refusal::new("store-binding-mismatch", "private state object is not a regular file"));
     }
@@ -92,7 +136,8 @@ fn private_regular_file(path: &Path, access: u32) -> R<File> {
 }
 
 pub(in super::super) fn store_identity(state_dir: &Path) -> R<Value> {
-    windows_security::verify_private_path(state_dir).map_err(private_error)?;
+    windows_security::verify_private_path(state_dir)
+        .map_err(|error| private_error("state-directory", error))?;
     let file = private_regular_file(&state_dir.join("authority.db"), 0)?;
     Ok(json!({"schemaVersion": 1, "stateDir": fs::canonicalize(state_dir)?,
         "databaseIdentity": handle_identity(&file)?}))
@@ -100,10 +145,11 @@ pub(in super::super) fn store_identity(state_dir: &Path) -> R<Value> {
 
 pub(in super::super) fn read_store_binding(root: &Path) -> R<Option<Value>> {
     let path = root.join(STORE_BINDING);
-    windows_security::verify_private_path(path.parent().unwrap()).map_err(private_error)?;
+    windows_security::verify_private_path(path.parent().unwrap())
+        .map_err(|error| private_error("repository-metadata-directory", error))?;
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(private_error(error)),
+        Err(error) => return Err(private_error("repository-authority-store.json", error)),
         Ok(_) => {}
     }
     let mut file = private_regular_file(&path, GENERIC_READ)?;
@@ -121,8 +167,10 @@ pub(in super::super) fn read_store_binding(root: &Path) -> R<Option<Value>> {
 
 pub(in super::super) fn publish_store_binding(root: &Path, value: &Value) -> R<()> {
     let path = root.join(STORE_BINDING);
-    windows_security::verify_private_path(path.parent().unwrap()).map_err(private_error)?;
-    let mut file = windows_security::private_file(&path, true).map_err(private_error)?;
+    windows_security::verify_private_path(path.parent().unwrap())
+        .map_err(|error| private_error("repository-metadata-directory", error))?;
+    let mut file = windows_security::private_file(&path, true)
+        .map_err(|error| private_error("repository-authority-store.json", error))?;
     file.write_all(value.to_string().as_bytes())?;
     file.sync_all()?;
     Ok(())
@@ -304,6 +352,134 @@ mod tests {
         assert!(!same_windows_name("", "name").unwrap());
         assert!(same_windows_name("Folder/Ä.txt", "folder/ä.TXT").unwrap());
         assert!(!same_windows_name("a/file", "b/file").unwrap());
+    }
+
+    #[test]
+    fn windows_crash_store_child() {
+        let Some(base) = std::env::var_os("OPENBUFF_WINDOWS_CRASH_STORE_FIXTURE") else { return; };
+        windows_security::enable_security_privilege().unwrap();
+        let base = PathBuf::from(base);
+        let root = base.join("repo");
+        let state = base.join("authority/state");
+        let mut authority = Authority::open(&root, &state, system_clock()).unwrap();
+        let (epoch, ticket) = activate(&mut authority);
+        let mut changes = Vec::new();
+        for (scope, before, after) in [
+            ("first.txt", Some(&b"before"[..]), Some(&b"after"[..])),
+            ("created.txt", None, Some(&b"created"[..])),
+            ("second.txt", Some(&b"second"[..]), None),
+        ] {
+            let leased = lease(&mut authority, epoch, &ticket, scope);
+            assert_eq!(leased["ok"], true, "{leased}");
+            changes.push(json!({"scope":scope,"generation":leased["generation"],
+                "basis":before.map(sha256_label),"contentHex":after.map(hex_encode),"requireParent":true}));
+        }
+        let request = json!({"op":"commit-transaction","epoch":epoch,"ticket":ticket,
+            "transactionId":"ordinary-root-group","changes":changes});
+        let result = call(&mut authority, request.clone());
+        assert_eq!(result["status"], "committed", "{result}");
+        let mut stale = request;
+        stale["transactionId"] = json!("stale-group");
+        let rejected = call(&mut authority, stale);
+        assert_eq!(rejected["error"], "basis-conflict", "{rejected}");
+        assert_eq!(fs::read(root.join("created.txt")).unwrap(), b"created");
+        // Check while SQLite is live: graceful close used to delete the only
+        // evidence of default-owner sidecars and let the Rust tests pass.
+        for name in ["authority.db", "authority.db-wal", "authority.db-shm"] {
+            drop(private_regular_file(&state.join(name), 0).unwrap());
+        }
+        drop(private_regular_file(&root.join(STORE_BINDING), 0).unwrap());
+        let mut receipt = windows_security::private_file(&base.join("receipt"), true).unwrap();
+        receipt.write_all(authority.record().unwrap().repository_id.as_bytes()).unwrap();
+        receipt.sync_all().unwrap();
+        // Process exit closes OS handles without sqlite3_close/checkpoint or
+        // Rust destructors, as in the SDK's SIGKILL/TerminateProcess stop.
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn windows_ordinary_root_group_survives_process_exit_with_private_sidecars() {
+        let base = std::env::temp_dir().join(format!("openbuff-crash-store-{}", random_hex(12).unwrap()));
+        let fixture = Fixture { root: base.join("repo"), state: base.join("authority/state"), base };
+        // Match Node mkdtemp/mkdir: no private OICI grants on the workspace or
+        // outer state parent. On an elevated runner, default owner can be BA.
+        fs::create_dir_all(&fixture.root).unwrap();
+        fs::create_dir(fixture.base.join("authority")).unwrap();
+        fs::write(fixture.root.join("first.txt"), b"before").unwrap();
+        fs::write(fixture.root.join("second.txt"), b"second").unwrap();
+        // libtest names omit the crate prefix included by module_path!().
+        let child_test = format!("{}::windows_crash_store_child", module_path!().split_once("::").unwrap().1);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &child_test, "--nocapture"])
+            .env("OPENBUFF_WINDOWS_CRASH_STORE_FIXTURE", &fixture.base)
+            .output().unwrap();
+        assert!(child.status.success(), "child failed: {}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        let repository = fs::read_to_string(fixture.base.join("receipt")).unwrap();
+        for name in ["authority.db", "authority.db-wal", "authority.db-shm"] {
+            drop(private_regular_file(&fixture.state.join(name), 0).unwrap());
+        }
+        let identity = store_identity(&fixture.state).unwrap();
+        let mut authority = fixture.open();
+        assert_eq!(authority.record().unwrap().repository_id, repository);
+        assert_eq!(authority.record().unwrap().epoch, 2);
+        assert_eq!(fs::read(fixture.root.join("first.txt")).unwrap(), b"after");
+        assert_eq!(fs::read(fixture.root.join("created.txt")).unwrap(), b"created");
+        assert!(!fixture.root.join("second.txt").exists());
+        assert_eq!(call(&mut authority, json!({"op":"recover-transactions","epoch":2}))["ok"], true);
+        drop(authority);
+        // Clean close must retain the explicit owner too, and the database ID
+        // in the immutable repository binding must stay unchanged.
+        for name in ["authority.db-wal", "authority.db-shm"] {
+            drop(private_regular_file(&fixture.state.join(name), 0).unwrap());
+        }
+        assert_eq!(store_identity(&fixture.state).unwrap(), identity);
+        let authority = fixture.open();
+        assert_eq!(authority.record().unwrap().repository_id, repository);
+        drop(authority);
+        // Simulate a clean SQLite client that removed its auxiliary files.
+        // Admission must recreate missing sidecars before reading a WAL header.
+        for name in ["authority.db-wal", "authority.db-shm"] {
+            fs::remove_file(fixture.state.join(name)).unwrap();
+        }
+        let authority = fixture.open();
+        for name in ["authority.db-wal", "authority.db-shm"] {
+            drop(private_regular_file(&fixture.state.join(name), 0).unwrap());
+        }
+        drop(authority);
+    }
+
+    #[test]
+    fn windows_foreign_sidecar_acl_is_named_and_never_repaired() {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(text: *const u16, revision: u32,
+                descriptor: *mut *mut c_void, length: *mut u32) -> i32;
+            fn SetKernelObjectSecurity(handle: *mut c_void, information: u32, descriptor: *const c_void) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" { fn LocalFree(memory: *mut c_void) -> *mut c_void; }
+        for name in ["authority.db-wal", "authority.db-shm", "authority.db-journal"] {
+            let fixture = Fixture::new();
+            drop(fixture.open());
+            let path = fixture.state.join(name);
+            if !path.exists() { drop(windows_security::private_file(&path, true).unwrap()); }
+            let file = windows_fs::open_checked(&path, 0x60080, 3).unwrap();
+            let sid = windows_security::current_sid_string().unwrap();
+            let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid})(A;;FR;;;WD)").encode_utf16().chain(Some(0)).collect();
+            let mut sd = std::ptr::null_mut();
+            assert_ne!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) }, 0);
+            let status = unsafe { SetKernelObjectSecurity(file.as_raw_handle(), 4 | 0x80000000, sd) };
+            unsafe { LocalFree(sd); }
+            assert_ne!(status, 0);
+            let before = windows_security::security_descriptor_bytes(&file).unwrap();
+            let error = Authority::open(&fixture.root, &fixture.state, system_clock()).err().unwrap();
+            assert_eq!(error.code, "store-binding-mismatch", "{error:?}");
+            assert_eq!(error.extra.unwrap()["objectRole"], name);
+            assert!(error.message.contains("outside the current user"), "{}", error.message);
+            assert_eq!(windows_security::security_descriptor_bytes(&file).unwrap(), before);
+        }
     }
 
     #[test]
