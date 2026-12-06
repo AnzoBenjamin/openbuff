@@ -28,7 +28,7 @@ async function fixture(commit = true, format: 'sha1' | 'sha256' = 'sha1') {
   return { root, port: createLocalWorkspaceGit(root) }
 }
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })))
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 3 })))
 })
 
 test('Combined compares HEAD to captured disk once per literal path, not index to disk', async () => {
@@ -72,7 +72,7 @@ test('Combined compares HEAD to captured disk once per literal path, not index t
   expect((await port.diff(rows.get('recreated')!)).text).toContain('+recreated on disk')
   expect(await readFile(join(root, '.git/index'))).toEqual(before)
   expect(git(root, 'rev-parse', 'HEAD')).toBe(head)
-})
+}, 20_000) // Multiple full Git observations and previews on native runners.
 
 test('Combined binds exact worktree tail, HEAD, index and configuration even when status is unchanged', async () => {
   const { root, port } = await fixture()
@@ -98,7 +98,7 @@ test('Combined binds exact worktree tail, HEAD, index and configuration even whe
   const fourth = await observe()
   git(root, 'commit', '--quiet', '--allow-empty', '-m', 'same tree, now a different HEAD')
   await expectStale(fourth)
-})
+}, 20_000)
 
 test('Combined uses raw content and mode, not Git filters, ignore-stat flags or inherited Git settings', async () => {
   const { root, port } = await fixture()

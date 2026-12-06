@@ -24,7 +24,7 @@
 
 - The persistent workspace header presents checkout identity once. The focused workspace pane owns its fitted action strip and F6 menu; retained panes clip to their allocated cells, and source rows are not rewrapped by native code rendering. Files expands folders inline with bounded per-directory pages; visible Hidden and Ignored controls share the existing search scope without changing protected-path policies.
 
-- The review closeout keeps root and explicit merge-parent comparisons read-only, preserves raw patch positions through display transformations, and binds review-note provenance to the queued attachment bytes. Only a committed local submission and verified SDK actor registration add run links; observed receipts are separate from resolution.
+- The review closeout keeps root and explicit merge-parent comparisons read-only, preserves raw patch positions through display transformations, and binds review-note provenance to the queued attachment bytes. Only a committed local submission and verified SDK actor registration add run links; observed receipts are separate from resolution. The multi-observation Combined fixtures have a finite test budget above native Windows Git launch cost; the production deadlines are unchanged.
 
 ## Daemon-backed worktree publication
 
