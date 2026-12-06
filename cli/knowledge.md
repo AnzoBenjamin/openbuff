@@ -18,7 +18,7 @@
 
 ## Reviewed Changes and editor safeguards
 
-- Changes keeps selection keys separate from immutable Git bases. Review notes attach retained patch bytes to the composer, without sending or relocating stale anchors. On supported Linux checkouts, separate previews authorize exact index changes, worktree discard with private recovery, or commit of the complete staged tree; incomplete captures and unsupported policies refuse.
+- Changes keeps selection keys separate from immutable Git bases. Review notes attach retained patch bytes to the composer, without sending or relocating stale anchors. On supported Linux checkouts, separate previews authorize exact index changes, worktree discard with private recovery, or commit of the complete staged tree; incomplete captures and unsupported policies refuse. Git plumbing uses a CLI-owned allowlist of OS and identity variables rather than inheriting arbitrary environment overrides.
 - Editor saves and file operations bind the opened file identity. Deliberately kept drafts are separate from live dirty buffers, and Project Replace journals the entire proposed batch before publishing it. Questions and approvals own input ahead of retained panels; directory refresh cannot cancel an accepted Quick Open request.
 
 ## Daemon-backed worktree publication

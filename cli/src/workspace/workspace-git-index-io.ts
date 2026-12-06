@@ -5,6 +5,8 @@ import { link, lstat, mkdir, open, realpath, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { deflateSync, inflateSync } from 'node:zlib'
 
+import { getGitCliEnvironment } from '../utils/env'
+
 import type { BigIntStats } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 
@@ -21,8 +23,7 @@ export async function gitIndexCommand(root: string, args: string[], options: {
 } = {}): Promise<{ output: Buffer; absent: boolean }> {
   const { index, input, max = 128 * 1024, acceptOne, literalPaths = true, signal } = options
   checkGitIndexCancellation(signal)
-  const env = { ...process.env }
-  for (const key of Object.keys(env)) if (key.toUpperCase().startsWith('GIT_')) delete env[key]
+  const env: NodeJS.ProcessEnv = { ...getGitCliEnvironment().childEnv }
   Object.assign(env, { GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1',
     GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', GIT_PROTOCOL_FROM_USER: '0',
     GIT_LITERAL_PATHSPECS: literalPaths ? '1' : '0', LC_ALL: 'C' })

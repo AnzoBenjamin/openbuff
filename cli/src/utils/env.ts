@@ -95,6 +95,19 @@ export const getCliEnv = (): CliEnv => ({
   OPENBUFF_DASH_TOKEN: process.env.OPENBUFF_DASH_TOKEN,
 })
 
+/** Git plumbing inherits OS/config lookup and identity variables, not provider
+ * credentials or arbitrary process overrides. Commit observes only the names
+ * of inherited Git overrides so it can refuse instead of silently ignoring them. */
+export function getGitCliEnvironment() {
+  const { HOME, PATH, USERPROFILE, APPDATA, XDG_CONFIG_HOME, SystemRoot, WINDIR, TEMP, TMP } = getCliEnv()
+  const { EMAIL, USER, LOGNAME } = process.env
+  return {
+    childEnv: { HOME, PATH, USERPROFILE, APPDATA, XDG_CONFIG_HOME, SystemRoot, WINDIR, TEMP, TMP, EMAIL, USER, LOGNAME },
+    hasCommitOverrides: Object.keys(process.env).some(name =>
+      /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CONFIG(?:_.*)?|AUTHOR_.*|COMMITTER_.*|GRAFT_FILE|SHALLOW_FILE|ATTR_SOURCE|QUARANTINE_PATH|IMPLICIT_WORK_TREE)$/i.test(name)),
+  }
+}
+
 export type MemoryAuthoritySelection = {
   requested: string
   effective: 'json-v1' | 'shadow-v2' | 'sqlite-v2-opt-in'

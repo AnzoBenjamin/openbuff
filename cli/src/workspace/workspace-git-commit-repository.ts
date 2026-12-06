@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
+import { getGitCliEnvironment } from '../utils/env'
 import { parseWorkspaceGitIndex } from './workspace-git-index-format'
 import { fdPath, GIT_INDEX_LIMIT, holdGitDirectory, identity, readGitIndexFile, statOrMissing } from './workspace-git-index-io'
 
@@ -48,8 +49,8 @@ export const safeGitOptions = [
   '-c', 'core.fsmonitor=false', '-c', 'core.attributesFile=/dev/null', '-c', 'protocol.allow=never', '-c', 'gc.auto=0',
 ]
 
-async function findGit(root: string) {
-  for (const dir of (process.env.PATH ?? '/usr/bin:/bin').split(':')) {
+async function findGit(root: string, hostPath: string | undefined) {
+  for (const dir of (hostPath ?? '/usr/bin:/bin').split(':')) {
     if (!isAbsolute(dir)) continue
     const candidate = join(dir, 'git')
     try {
@@ -64,14 +65,10 @@ async function findGit(root: string) {
   throw new Error('No trusted Git executable was found outside the checkout.')
 }
 
-function gitEnvironment() {
-  for (const name of Object.keys(process.env)) {
-    if (/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CONFIG(?:_.*)?|AUTHOR_.*|COMMITTER_.*|GRAFT_FILE|SHALLOW_FILE|ATTR_SOURCE|QUARANTINE_PATH|IMPLICIT_WORK_TREE)$/i.test(name))
-      throw failPolicy('Inherited Git configuration, checkout or identity overrides')
-  }
+function gitEnvironment({ childEnv: { HOME, XDG_CONFIG_HOME, EMAIL, USER, LOGNAME }, hasCommitOverrides }: ReturnType<typeof getGitCliEnvironment>) {
+  if (hasCommitOverrides) throw failPolicy('Inherited Git configuration, checkout or identity overrides')
   return {
-    HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, EMAIL: process.env.EMAIL,
-    USER: process.env.USER, LOGNAME: process.env.LOGNAME, PATH: '/usr/bin:/bin', LC_ALL: 'C',
+    HOME, XDG_CONFIG_HOME, EMAIL, USER, LOGNAME, PATH: '/usr/bin:/bin', LC_ALL: 'C',
     GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
     GIT_TERMINAL_PROMPT: '0', GIT_PROTOCOL_FROM_USER: '0', GIT_ATTR_NOSYSTEM: '1',
   }
@@ -106,7 +103,8 @@ export interface CommitCheckout {
 export async function withCommitCheckout<T>(requested: string, signal: AbortSignal, run: (checkout: CommitCheckout) => Promise<T>): Promise<T> {
   checkCommitSignal(signal)
   if (process.platform !== 'linux') throw new Error('Guarded staged commit is unavailable on this platform.')
-  const env = gitEnvironment()
+  const environment = getGitCliEnvironment()
+  const env = gitEnvironment(environment)
   const root = await realpath(requested)
   const rootDir = await holdGitDirectory(root)
   try {
@@ -118,7 +116,7 @@ export async function withCommitCheckout<T>(requested: string, signal: AbortSign
       const objects = await holdGitDirectory(objectsPath)
       try {
         const ids = await Promise.all([rootDir, git, objects].map(async fd => identity(await fd.stat({ bigint: true }))))
-        const executable = await findGit(root)
+        const executable = await findGit(root, environment.childEnv.PATH)
         const verify = async () => {
           if (await realpath(requested) !== root) throw inaccessible()
           const paths = await Promise.all([root, gitPath, objectsPath].map(statOrMissing))
