@@ -16,6 +16,11 @@
 - Recovery directory handles enter cleanup ownership immediately after open, before metadata or canonical-path awaits. Disposal blocks new recovery admission synchronously, aborts pending initialization, waits for settlement and closes every retained resource; cleanup errors propagate after all closes are attempted.
 - Native transaction fixtures advertise physical roots even when the editor opens a lexical alias. Recovery cap checks exercise all 64 records with a host-appropriate correctness deadline; macOS permission checks stay fresh per operation.
 
+## Reviewed Changes and editor safeguards
+
+- Changes keeps selection keys separate from immutable Git bases. Review notes attach retained patch bytes to the composer, without sending or relocating stale anchors. On supported Linux checkouts, separate previews authorize exact index changes, worktree discard with private recovery, or commit of the complete staged tree; incomplete captures and unsupported policies refuse.
+- Editor saves and file operations bind the opened file identity. Deliberately kept drafts are separate from live dirty buffers, and Project Replace journals the entire proposed batch before publishing it. Questions and approvals own input ahead of retained panels; directory refresh cannot cancel an accepted Quick Open request.
+
 ## Daemon-backed worktree publication
 
 - The managed Worktrees panel requires an explicit selection and confirmation before running the host-configured lane validation command. Successful receipts bind each checkout and the reviewed tree before publication to `refs/openbuff/landings/`.
