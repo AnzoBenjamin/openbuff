@@ -219,9 +219,9 @@ describe('exact local staged commit', () => {
     const preview = ready(await service.preview())
     // If the host prevented the competitor, withdraw confirmation before
     // publication so we can inspect the repository without committing.
-    const result = await service.apply(preview.token, 'never follow new branch', undefined, () => !windows || !retarget)
+    const result = await service.apply(preview.token, 'never follow new branch', undefined, () => !retarget || retarget.status === 0)
     expect(retarget?.error).toBeUndefined()
-    if (windows) {
+    if (windows && retarget?.status !== 0) {
       expect(retarget?.status).toBeGreaterThan(0)
       expect(retarget?.stderr).toMatch(/couldn't set 'HEAD'/)
       expect(result).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/no longer owns/) })
@@ -431,9 +431,9 @@ describe('exact local staged commit', () => {
       return start()
     }))
     const preview = ready(await service.preview())
-    const result = await service.apply(preview.token, 'refuse replaced lock', undefined, () => !windows || !renameAttempted)
+    const result = await service.apply(preview.token, 'refuse replaced lock', undefined, () => !renameAttempted || !renameError)
     expect(renameAttempted).toBe(true)
-    if (windows) {
+    if (windows && renameError) {
       expect(renameError?.code).toBe('EBUSY')
       expect(result).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/no longer owns/) })
       expect(existsSync(movedLock)).toBe(false)

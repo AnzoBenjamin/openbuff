@@ -180,7 +180,7 @@ export function createWindowsWorkspaceReader(configuredRoot: string,
 }
 
 /** Lazy import keeps non-Windows builds/tests independent of DLL/FFI initialization. */
-export async function loadWindowsWorkspaceNative(options: { physicalVolumeOnly?: boolean } = {}): Promise<WindowsWorkspaceNative> {
+export async function loadWindowsWorkspaceNative(options: { physicalVolumeOnly?: boolean; gitDirectoryPins?: boolean } = {}): Promise<WindowsWorkspaceNative> {
   if (process.platform !== 'win32') throw new Error('Windows handle reads are unavailable on this host')
   const { dlopen } = await import('bun:ffi')
   const { symbols: win } = dlopen('kernel32.dll', {
@@ -228,9 +228,13 @@ export async function loadWindowsWorkspaceNative(options: { physicalVolumeOnly?:
     open(absolute, directory) {
       // Extended DOS spelling avoids MAX_PATH and Win32 name rewriting. All
       // caller names were validated before adding this trusted namespace prefix.
+      // Match the native authority's directory pin for Git publication: allow
+      // updates to children, but deny deletion/rename of the pinned directory.
+      // The read-only workspace and every held file keep their stronger sharing.
+      const gitPin = directory && options.gitDirectoryPins
       const handle = win.CreateFileW(wide(`\\\\?\\${absolute}`),
-        directory ? 0x81 : 0x80000000, // LIST_DIRECTORY|READ_ATTRIBUTES / GENERIC_READ
-        1, null, 3, 0x00200000 | 0x02000000, null) // SHARE_READ, OPEN_EXISTING, REPARSE|BACKUP
+        gitPin ? 0x20080 : directory ? 0x81 : 0x80000000, // READ_CONTROL|READ_ATTRIBUTES / LIST_DIRECTORY|READ_ATTRIBUTES / GENERIC_READ
+        gitPin ? 3 : 1, null, 3, 0x00200000 | 0x02000000, null) // SHARE_READ[|WRITE], never SHARE_DELETE
       if (handle === 0n || handle === 0xffffffffffffffffn) error('open')
       return handle
     },

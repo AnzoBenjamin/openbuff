@@ -92,7 +92,7 @@ export async function holdWindowsGitPath(absolute: string, directory: boolean): 
   validateWindowsWorkspaceRelative(parts.join('/'))
   if (!directory && !parts.length) throw new Error('Guarded Git requires a regular single-link file.')
 
-  native ??= loadWindowsWorkspaceNative({ physicalVolumeOnly: true }).catch(error => { native = undefined; throw error })
+  native ??= loadWindowsWorkspaceNative({ physicalVolumeOnly: true, gitDirectoryPins: true }).catch(error => { native = undefined; throw error })
   const api = await native
   if (!api.localVolume(volume)) throw new Error('Guarded Git requires a physical local NTFS or ReFS drive.')
   const held: { raw: unknown; path: string; directory: boolean; id: string }[] = []
