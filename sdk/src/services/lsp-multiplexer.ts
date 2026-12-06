@@ -3,13 +3,14 @@ import { raceAbort, throwIfAborted } from '../tools/concurrency'
 import type { ActionExecutionPort, PreparedLaunch, Result, TargetPermit } from '@codebuff/common/types/contracts/execution-context'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import { getLanguageToolSpecs } from '@codebuff/common/util/language-capabilities'
 import { getSourceLanguageIdentityForPath } from '@codebuff/common/util/language-profiles'
 
 import { lspInstallHint } from './lsp-install-hints'
 import { captureTextDocument } from '@codebuff/common/util/byte-text'
-import { compileVersionedSemanticEdit, convertSemanticPosition } from './semantic-workspace-text'
+import { compileVersionedSemanticEdit, convertSemanticPosition, spliceSemanticText } from './semantic-workspace-text'
 import type { SemanticDocumentBasis, VersionedSemanticOperation } from './semantic-workspace-text'
 
 import type { ChildProcess } from 'node:child_process'
@@ -148,6 +149,8 @@ export type LspServerFailureReason =
   | 'pending-limit'
   | 'stopped'
   | 'disposed'
+  | 'unsupported-resource-operation'
+  | 'unsynchronized-document'
 
 export class LspServerUnavailableError extends Error {
   readonly reason: LspServerUnavailableReason
@@ -394,6 +397,47 @@ function annotateReadOnlyRanges(method: string, raw: unknown, encoding: LspPosit
   }
 }
 
+function editorTextEdits(raw: unknown, text: string, encoding: LspPositionEncoding | null): LspTextEdit[] {
+  if (!encoding || !Array.isArray(raw) || raw.length > MAX_EDITOR_EDITS) throw new Error('Invalid editor text edits')
+  let bytes = 0
+  const edits = raw.map(edit => {
+    if (!isRecord(edit) || !isRecord(edit.range) || typeof edit.newText !== 'string' || 'annotationId' in edit)
+      throw new Error('Unsupported editor text edit')
+    bytes += 16 + Buffer.byteLength(edit.newText)
+    if (bytes > MAX_EDITOR_PROPOSAL_BYTES) throw new Error('Editor edit byte limit')
+    captureTextDocument(edit.newText) // Refuse malformed Unicode before it becomes replacement text.
+    return { newText: edit.newText, range: {
+      start: convertSemanticPosition(text, edit.range.start, encoding, 'utf-16'),
+      end: convertSemanticPosition(text, edit.range.end, encoding, 'utf-16'),
+    } }
+  })
+  const starts = new Set<string>()
+  for (const edit of edits) {
+    const key = `${edit.range.start.line}:${edit.range.start.character}`
+    if (starts.has(key)) throw new Error('Ambiguous co-located editor edits')
+    starts.add(key)
+  }
+  const after = spliceSemanticText(text, edits, 'utf-16')
+  if (Buffer.byteLength(after) > MAX_SEMANTIC_DOCUMENT_BYTES) throw new Error('Editor result exceeds 1 MiB')
+  return edits
+}
+
+function editorDiagnosticItems(raw: unknown, text: string, encoding: LspPositionEncoding): LspEditorDiagnostic[] {
+  if (!Array.isArray(raw)) throw new Error('Invalid diagnostics')
+  let bytes = 0
+  return raw.slice(0, MAX_EDITOR_ITEMS).map(item => {
+    if (!isRecord(item) || typeof item.message !== 'string' || !isRecord(item.range)) throw new Error('Malformed diagnostic')
+    bytes += Buffer.byteLength(item.message.slice(0, 8192)) + 128
+    if (bytes > 64 * 1024) throw new Error('Diagnostic byte limit')
+    const [edit] = editorTextEdits([{ range: item.range, newText: '' }], text, encoding)
+    return { range: edit!.range, message: item.message.slice(0, 8192),
+      ...(Number.isInteger(item.severity) && Number(item.severity) >= 1 && Number(item.severity) <= 4 ? { severity: Number(item.severity) } : {}),
+      ...(typeof item.code === 'string' || typeof item.code === 'number' ? { code: typeof item.code === 'string' ? item.code.slice(0, 256) : item.code } : {}),
+      ...(typeof item.source === 'string' ? { source: item.source.slice(0, 256) } : {}),
+    }
+  })
+}
+
 /**
  * One warm language-server connection: owns the framed transport, the
  * initialize handshake, per-request correlation/timeouts, and the document
@@ -407,6 +451,9 @@ class LspServerConnection {
   private running = false
   private readonly opened = new Map<string, number>()
   private readonly semanticBasis = new Map<string, SemanticDocumentBasis>()
+  private readonly editorDocuments = new Map<string, EditorDocument>()
+  private readonly editorDiagnostics = new Map<string, { wireVersion: number; items: LspEditorDiagnostic[] }>()
+  private pullDiagnostics = false
   private semanticBasisBytes = 0
   private semanticEditPending = false
   private encoding: LspPositionEncoding | null = 'utf-16'
@@ -515,6 +562,9 @@ class LspServerConnection {
             } },
             textDocument: {
               synchronization: { didSave: false, dynamicRegistration: false },
+              publishDiagnostics: { versionSupport: true },
+              diagnostic: { dynamicRegistration: false },
+              completion: { completionItem: { snippetSupport: true, insertReplaceSupport: true } },
               definition: { dynamicRegistration: false },
               references: { dynamicRegistration: false },
               hover: { dynamicRegistration: false },
@@ -538,6 +588,7 @@ class LspServerConnection {
             cause: error,
           })
     })
+    this.pullDiagnostics = isRecord(initialization) && isRecord(initialization.capabilities) && !!initialization.capabilities.diagnosticProvider
     const encoding =
       isRecord(initialization) && isRecord(initialization.capabilities)
         ? initialization.capabilities.positionEncoding
@@ -547,7 +598,8 @@ class LspServerConnection {
     this.running = true
   }
 
-  async request(method: string, params: unknown): Promise<unknown> {
+  async request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+    throwIfAborted(signal)
     if (!this.running || !this.child) {
       throw new LspServerError(
         `LSP server is not running; '${method}' rejected.`,
@@ -568,6 +620,7 @@ class LspServerConnection {
       { jsonrpc: '2.0', id, method, params },
       method,
       this.requestTimeoutMs,
+      signal,
     )
   }
 
@@ -627,6 +680,8 @@ class LspServerConnection {
     version: number,
     text: string,
   ): void {
+    this.editorDocuments.delete(uri)
+    this.editorDiagnostics.delete(uri)
     const previous = this.opened.get(uri)
     const sent = this.notify('textDocument/didOpen', {
       textDocument: { uri, languageId, version, text },
@@ -636,6 +691,8 @@ class LspServerConnection {
   }
 
   didChange(uri: string, version: number, text: string): void {
+    this.editorDocuments.delete(uri)
+    this.editorDiagnostics.delete(uri)
     const previous = this.opened.get(uri)
     const sent = this.notify('textDocument/didChange', {
       textDocument: { uri, version },
@@ -647,6 +704,8 @@ class LspServerConnection {
   }
 
   didClose(uri: string): void {
+    this.editorDocuments.delete(uri)
+    this.editorDiagnostics.delete(uri)
     this.opened.delete(uri)
     this.forgetSemanticBasis(uri)
     this.notify('textDocument/didClose', { textDocument: { uri } })
@@ -747,8 +806,101 @@ class LspServerConnection {
     }
   }
 
+  editorDocument(uri: string): EditorDocument | undefined {
+    const document = this.editorDocuments.get(uri)
+    return document && this.versionOf(uri) === document.wireVersion && this.hasEditorText(uri, document.text) ? document : undefined
+  }
+
+  rememberEditorDocument(uri: string, version: number, text: string): void {
+    const wireVersion = this.versionOf(uri)
+    if (wireVersion === undefined || !this.hasEditorText(uri, text))
+      throw new LspServerError('Editor sync basis unavailable.', { reason: 'stopped' })
+    this.editorDocuments.set(uri, { version, wireVersion, text })
+    while (this.editorDocuments.size > MAX_SEMANTIC_BASIS_DOCUMENTS)
+      this.editorDocuments.delete(this.editorDocuments.keys().next().value!)
+  }
+
+  captureEditorDocuments(): Map<string, EditorDocument> {
+    return new Map([...this.editorDocuments].filter(([uri]) => this.editorDocument(uri)))
+  }
+
+  assertEditorDocuments(captured: Map<string, EditorDocument>, uris: readonly string[]): void {
+    if (!this.isRunning || uris.some(uri => !captured.has(uri) || this.editorDocument(uri) !== captured.get(uri)))
+      throw new LspServerError('Editor proposal has a stale document basis.', { reason: 'stopped' })
+  }
+
+  editorEdit(raw: unknown, captured: Map<string, EditorDocument>): LspEditorWorkspaceEdit {
+    if (!isRecord(raw) || Array.isArray(raw) || raw.changeAnnotations !== undefined)
+      throw new LspServerError('Unsupported editor WorkspaceEdit or annotations.', { reason: 'protocol' })
+    const entries: Array<{ uri: string; version?: unknown; edits: unknown }> = []
+    if (raw.changes !== undefined && raw.documentChanges !== undefined)
+      throw new LspServerError('Ambiguous editor WorkspaceEdit.', { reason: 'protocol' })
+    if (raw.changes !== undefined) {
+      if (!isRecord(raw.changes) || Array.isArray(raw.changes)) throw new Error('Malformed WorkspaceEdit changes')
+      for (const [uri, edits] of Object.entries(raw.changes)) entries.push({ uri, edits })
+    } else if (raw.documentChanges !== undefined) {
+      if (!Array.isArray(raw.documentChanges)) throw new Error('Malformed documentChanges')
+      for (const item of raw.documentChanges) {
+        if (!isRecord(item) || 'kind' in item || !isRecord(item.textDocument) || typeof item.textDocument.uri !== 'string')
+          throw new LspServerError('File create/delete/rename and other resource operations are unsupported in the editor.', { reason: 'unsupported-resource-operation' })
+        entries.push({ uri: item.textDocument.uri, version: item.textDocument.version, edits: item.edits })
+      }
+    } else throw new Error('Missing WorkspaceEdit changes')
+    if (entries.length > 32) throw new Error('WorkspaceEdit document limit')
+    const seen = new Set<string>()
+    let bytes = 0, count = 0
+    const documents = entries.map(({ uri, version, edits }) => {
+      const document = captured.get(uri)
+      const file = fileURLToPath(uri)
+      const relative = path.relative(this.spawnSpec.cwd, file)
+      if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
+        throw new Error('WorkspaceEdit outside workspace')
+      if (!document) throw new LspServerError('WorkspaceEdit requires a synchronized editor document.', { reason: 'unsynchronized-document' })
+      if (seen.has(uri)) throw new Error('WorkspaceEdit repeats an editor document')
+      seen.add(uri)
+      if (version !== undefined && version !== null && version !== document.wireVersion) throw new Error('WorkspaceEdit stale document version')
+      const normalized = editorTextEdits(edits, document.text, this.encoding)
+      count += normalized.length
+      bytes += normalized.reduce((n, edit) => n + 16 + Buffer.byteLength(edit.newText), 0)
+      if (count > MAX_EDITOR_EDITS || bytes > MAX_EDITOR_PROPOSAL_BYTES) throw new Error('WorkspaceEdit proposal limit')
+      return { uri, version: document.version, edits: normalized }
+    })
+    this.assertEditorDocuments(captured, documents.map(document => document.uri))
+    return { documents }
+  }
+
+  private acceptEditorDiagnostics(raw: unknown): void {
+    if (!isRecord(raw) || typeof raw.uri !== 'string') return
+    const basis = this.semanticBasis.get(raw.uri)
+    // Unversioned push diagnostics cannot distinguish an old dirty buffer.
+    if (!basis || raw.version !== basis.version || !this.encoding) return
+    try {
+      this.editorDiagnostics.set(raw.uri, { wireVersion: basis.version,
+        items: editorDiagnosticItems(raw.diagnostics, basis.rawText, this.encoding) })
+    } catch { this.editorDiagnostics.delete(raw.uri) }
+  }
+
+  async diagnostics(uri: string, signal?: AbortSignal): Promise<LspEditorDiagnostics> {
+    const basis = this.semanticBasis.get(uri)
+    if (!basis || !this.encoding) throw new LspServerError('Diagnostics basis unavailable.', { reason: 'stopped' })
+    if (!this.pullDiagnostics) {
+      const cached = this.editorDiagnostics.get(uri)
+      return cached?.wireVersion === basis.version ? { items: cached.items } : { items: [], pending: true }
+    }
+    const raw = await this.request('textDocument/diagnostic', { textDocument: { uri } }, signal)
+    if (this.semanticBasis.get(uri) !== basis) throw new LspServerError('Stale diagnostics.', { reason: 'stopped' })
+    if (!isRecord(raw) || raw.kind !== 'full') throw new LspServerError('Unsupported diagnostic report.', { reason: 'protocol' })
+    const items = editorDiagnosticItems(raw.items, basis.rawText, this.encoding)
+    this.editorDiagnostics.set(uri, { wireVersion: basis.version, items })
+    return { items }
+  }
+
   versionOf(uri: string): number | undefined {
     return this.opened.get(uri)
+  }
+
+  hasEditorText(uri: string, text: string): boolean {
+    return this.semanticBasis.get(uri)?.rawText === text
   }
 
   async stop(): Promise<void> {
@@ -769,6 +921,8 @@ class LspServerConnection {
     await this.killChild()
     this.frameBuffer = Buffer.alloc(0)
     this.opened.clear()
+    this.editorDocuments.clear()
+    this.editorDiagnostics.clear()
     this.semanticBasis.clear()
     this.semanticBasisBytes = 0
   }
@@ -778,6 +932,7 @@ class LspServerConnection {
     message: Record<string, unknown>,
     method: string,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     return new Promise<unknown>((resolve, reject) => {
       const child = this.child
@@ -789,8 +944,18 @@ class LspServerConnection {
         )
         return
       }
+      const cancel = () => {
+        if (!this.pending.has(id)) return
+        this.pending.delete(id)
+        this.notify('$/cancelRequest', { id })
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', cancel)
+        reject(new LspServerError('LSP request cancelled.', { reason: 'stopped' }))
+      }
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        signal?.removeEventListener('abort', cancel)
+        this.notify('$/cancelRequest', { id })
         reject(
           new LspServerError(
             `LSP request '${method}' timed out after ${timeoutMs}ms.`,
@@ -802,17 +967,22 @@ class LspServerConnection {
       this.pending.set(id, {
         method,
         resolve: (value) => {
+          signal?.removeEventListener('abort', cancel)
           clearTimeout(timer)
           resolve(value)
         },
         reject: (error) => {
+          signal?.removeEventListener('abort', cancel)
           clearTimeout(timer)
           reject(error)
         },
       })
+      signal?.addEventListener('abort', cancel, { once: true })
+      if (signal?.aborted) { cancel(); return }
       try {
         this.write(child, message)
       } catch (error) {
+        signal?.removeEventListener('abort', cancel)
         this.pending.delete(id)
         clearTimeout(timer)
         reject(
@@ -905,6 +1075,8 @@ class LspServerConnection {
     // reject pending work) against it. A request (it carries an id) must be
     // answered or the server stalls waiting on its client.
     if (typeof message['method'] === 'string') {
+      if (message.method === 'textDocument/publishDiagnostics' && message.id === undefined)
+        this.acceptEditorDiagnostics(message.params)
       const requestId = message['id']
       if (typeof requestId === 'number' || typeof requestId === 'string') {
         this.replyToServerRequest(
@@ -1132,7 +1304,84 @@ export function defaultRootResolver(params: {
  * extending a factory-created object rather than implementing this type
  * directly.
  */
+export type LspEditorWorkspaceEdit = { documents: Array<{ uri: string; version: number; edits: LspTextEdit[] }> }
+export type LspEditorCompletion = { label: string; edits: LspTextEdit[] }
+export type LspEditorDiagnostic = { range: LspRange; message: string; severity?: number; code?: string | number; source?: string }
+export type LspEditorDiagnostics = { items: LspEditorDiagnostic[]; pending?: true }
+export type LspEditorCodeAction = { title: string; edit?: LspEditorWorkspaceEdit; unavailable?: string }
+type EditorDocument = { version: number; wireVersion: number; text: string }
+
+const MAX_EDITOR_ITEMS = 256
+const MAX_EDITOR_EDITS = 4096
+const MAX_EDITOR_PROPOSAL_BYTES = 1024 * 1024
+
+/** Flatten tabstops/defaults/choices to literal text. Never evaluate variables,
+ * transforms or commands. Unsupported syntax refuses this completion only. */
+export function editorSnippetText(source: string): string {
+  if (source.length > MAX_EDITOR_PROPOSAL_BYTES) throw new Error('snippet-too-large')
+  const values = new Map<string, string>()
+  let at = 0
+  const parse = (nested: boolean, depth: number): string => {
+    if (depth > 8) throw new Error('snippet-depth')
+    let output = ''
+    while (at < source.length) {
+      const char = source[at++]!
+      if (char === '}' && nested) return output
+      if (char === '\\') {
+        const escaped = source[at++]
+        if (!escaped || !['$', '}', '\\', ',', '|'].includes(escaped)) throw new Error('snippet-escape')
+        output += escaped
+      } else if (char !== '$') output += char
+      else {
+        const braced = source[at] === '{'
+        if (braced) at++
+        const number = /^\d+/.exec(source.slice(at))?.[0]
+        if (!number) throw new Error('snippet-variable-or-transform')
+        at += number.length
+        let value = values.get(number) ?? ''
+        if (braced) {
+          const delimiter = source[at++]
+          if (delimiter === ':') value = parse(true, depth + 1)
+          else if (delimiter === '|') {
+            let first = '', selected = false, closed = false
+            while (at < source.length) {
+              const next = source[at++]!
+              if (next === '|' && source[at] === '}') { at++; closed = true; break }
+              if (next === ',') { selected = true; continue }
+              if (next === '\\') {
+                const escaped = source[at++]
+                if (!escaped || !['\\', ',', '|'].includes(escaped)) throw new Error('snippet-choice')
+                if (!selected) first += escaped
+              } else if (!selected) first += next
+            }
+            if (!closed) throw new Error('snippet-choice')
+            value = first
+          } else if (delimiter !== '}') throw new Error('snippet-transform')
+        }
+        values.set(number, value)
+        output += value
+      }
+      if (output.length > MAX_EDITOR_PROPOSAL_BYTES) throw new Error('snippet-too-large')
+    }
+    if (nested) throw new Error('snippet-unclosed')
+    return output
+  }
+  return parse(false, 0)
+}
+
+export type LspEditorRequest = {
+  filePath: string
+  text: string
+  version: number
+  action: 'symbols' | 'definition' | 'references' | 'hover' | 'completion' | 'format' | 'diagnostics' | 'rename' | 'codeActions'
+  position?: LspPosition
+  newName?: string
+  documents?: { filePath: string; text: string; version: number }[]
+}
+
 export type LspMultiplexer = {
+  /** Human editor queries only; dirty text stays inside this owned session. */
+  editorRequest?(params: LspEditorRequest, context?: LspRequestContext): Promise<unknown>
   definition(
     params: {
       filePath: string
@@ -1860,6 +2109,154 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
   }
 
   return {
+    async editorRequest(input, context) {
+      const methods = {
+        symbols: 'textDocument/documentSymbol', definition: 'textDocument/definition',
+        references: 'textDocument/references', hover: 'textDocument/hover',
+        completion: 'textDocument/completion', format: 'textDocument/formatting',
+        diagnostics: 'textDocument/diagnostic', rename: 'textDocument/rename', codeActions: 'textDocument/codeAction',
+      } as const
+      if (!Object.prototype.hasOwnProperty.call(methods, input.action))
+        throw new LspServerError('Unsupported editor action.', { reason: 'unavailable' })
+      if (!Number.isSafeInteger(input.version) || input.version < 0 || typeof input.text !== 'string' || Buffer.byteLength(input.text) > MAX_SEMANTIC_DOCUMENT_BYTES)
+        throw new LspServerError('Invalid editor document/version or document exceeds 1 MiB.', { reason: 'unavailable' })
+      captureTextDocument(input.text)
+      if (['definition', 'references', 'hover', 'completion', 'rename', 'codeActions'].includes(input.action))
+        convertSemanticPosition(input.text, input.position, 'utf-16', 'utf-16')
+      if (input.action === 'rename' && (typeof input.newName !== 'string' || !input.newName.trim() ||
+          Buffer.byteLength(input.newName) > 1024 || /[\x00-\x1f\x7f]/.test(input.newName)))
+        throw new LspServerError('Invalid rename name.', { reason: 'unavailable' })
+      // Editor sessions are independently owned; never load disk to fill a dirty
+      // basis. Repeated actions on the same version do not invalidate diagnostics.
+      const entry = await raceAbort(acquire(input.filePath, context), context?.signal)
+      const connection = entry.connection
+      const uri = filePathToUri(input.filePath)
+      const captures = new Map<string, { filePath: string; text: string; version: number }>()
+      if (input.documents !== undefined && (!Array.isArray(input.documents) || input.documents.length > MAX_SEMANTIC_BASIS_DOCUMENTS))
+        throw new LspServerError('Editor document capture limit.', { reason: 'pending-limit' })
+      for (const document of [...(input.documents ?? []), input]) {
+        if (!document || typeof document.filePath !== 'string' || typeof document.text !== 'string' ||
+            !Number.isSafeInteger(document.version) || document.version < 0 || Buffer.byteLength(document.text) > MAX_SEMANTIC_DOCUMENT_BYTES)
+          throw new LspServerError('Invalid captured editor document.', { reason: 'protocol' })
+        captureTextDocument(document.text)
+        const targetUri = filePathToUri(document.filePath)
+        const duplicate = captures.get(targetUri)
+        if (duplicate && (duplicate.text !== document.text || duplicate.version !== document.version))
+          throw new LspServerError('Conflicting captured editor document.', { reason: 'protocol' })
+        captures.set(targetUri, { filePath: document.filePath, text: document.text, version: document.version })
+      }
+      if (captures.size > MAX_SEMANTIC_BASIS_DOCUMENTS || [...captures.values()].reduce((n, doc) => n + Buffer.byteLength(doc.text), 0) > MAX_SEMANTIC_BASIS_BYTES)
+        throw new LspServerError('Editor capture byte/document limit.', { reason: 'pending-limit' })
+      for (const [targetUri, document] of captures) {
+        const previous = connection.editorDocument(targetUri)
+        if (previous && (document.version < previous.version || document.version === previous.version && document.text !== previous.text))
+          throw new LspServerError('Stale editor version.', { reason: 'stopped' })
+      }
+      for (const [targetUri, document] of captures) {
+        // A refactor in one language cannot gain authority from another
+        // language stream, nor start unrelated servers for retained tabs.
+        const source = getSourceLanguageIdentityForPath(document.filePath)
+        if (!source || source.profileId !== entry.languageId) continue
+        const previous = connection.editorDocument(targetUri)
+        if (!previous || previous.version !== document.version) {
+          await this.syncFile(document, context)
+          if (entry.connection !== connection || !connection.isRunning)
+            throw new LspServerError('Editor server generation changed during sync.', { reason: 'stopped' })
+          // Only this connection's exact synchronized documents can become
+          // targets in the resulting workspace proposal.
+          if (connection.versionOf(targetUri) !== undefined && connection.hasEditorText(targetUri, document.text))
+            connection.rememberEditorDocument(targetUri, document.version, document.text)
+        }
+      }
+      const captured = connection.captureEditorDocuments()
+      const assertCurrent = () => {
+        if (entry.connection !== connection) throw new LspServerError('Editor server generation changed.', { reason: 'stopped' })
+        connection.assertEditorDocuments(captured, [uri])
+      }
+      const method = methods[input.action]
+      const params = {
+        textDocument: { uri },
+        ...(input.position ? { position: input.position } : {}),
+        ...(input.action === 'rename' ? { newName: input.newName } : {}),
+        ...(input.action === 'codeActions' ? { range: { start: input.position, end: input.position }, context: { diagnostics: [] } } : {}),
+        ...(input.action === 'references' ? { context: { includeDeclaration: true } } : {}),
+        ...(input.action === 'format' ? { options: { tabSize: 2, insertSpaces: true } } : {}),
+      }
+      const wire = connection.preparePositionedRequest(params)
+      const result = await withResourceUse(entry, context, method, wire.params, () => {
+        assertCurrent()
+        wire.assertBasisCurrent()
+        return input.action === 'diagnostics' ? connection.diagnostics(uri, context?.signal) : connection.request(method, wire.params, context?.signal)
+      })
+      assertCurrent()
+      if (input.action === 'diagnostics') return result
+      if (input.action === 'rename') return connection.editorEdit(result, captured)
+      if (input.action === 'codeActions') {
+        if (result == null) return []
+        if (!Array.isArray(result)) throw new LspServerError('Invalid code actions.', { reason: 'protocol' })
+        let bytes = 0
+        return result.slice(0, MAX_EDITOR_ITEMS).flatMap((item): LspEditorCodeAction[] => {
+          if (!isRecord(item) || typeof item.title !== 'string') return []
+          const title = item.title.slice(0, 1024)
+          if (item.disabled) return [{ title, unavailable: isRecord(item.disabled) && typeof item.disabled.reason === 'string' ? item.disabled.reason.slice(0, 1024) : 'disabled' }]
+          if ('command' in item) return [{ title, unavailable: 'command-bearing-actions-unsupported' }]
+          if (!item.edit) return [{ title, unavailable: 'unresolved-actions-unsupported' }]
+          try {
+            const edit = connection.editorEdit(item.edit, captured)
+            bytes += Buffer.byteLength(JSON.stringify(edit))
+            if (bytes > MAX_EDITOR_PROPOSAL_BYTES) return [{ title, unavailable: 'proposal-limit' }]
+            return [{ title, edit }]
+          } catch (error) { return [{ title, unavailable: error instanceof Error ? error.message : 'unsupported-edit' }] }
+        })
+      }
+      if (input.action === 'format') return result == null ? [] : editorTextEdits(result, input.text, connection.positionEncoding)
+      if (input.action !== 'completion') {
+        annotateReadOnlyRanges(method, result, connection.positionEncoding)
+        return result
+      }
+      const items = Array.isArray(result) ? result : isRecord(result) ? result.items : []
+      if (!Array.isArray(items)) throw new LspServerError('Invalid completions.', { reason: 'protocol' })
+      if (isRecord(result) && result.itemDefaults)
+        throw new LspServerError('Completion item defaults are unsupported.', { reason: 'unavailable' })
+      let bytes = 0
+      return items.slice(0, MAX_EDITOR_ITEMS).flatMap((raw): LspEditorCompletion[] => {
+        const item = typeof raw === 'string' ? { label: raw } : raw
+        if (!isRecord(item) || typeof item.label !== 'string' || item.insertTextMode === 2 ||
+            (item.insertTextFormat !== undefined && item.insertTextFormat !== 1 && item.insertTextFormat !== 2)) return []
+        try {
+          const encoding = connection.positionEncoding
+          if (!encoding || !input.position) return []
+          const cursor = convertSemanticPosition(input.text, input.position, 'utf-16', encoding)
+          let primary: unknown = item.textEdit
+          if (primary !== undefined) {
+            if (!isRecord(primary) || typeof primary.newText !== 'string') return []
+            if ('insert' in primary || 'replace' in primary) {
+              if ('range' in primary || !isRecord(primary.insert) || !isRecord(primary.replace)) return []
+              const insert = primary.insert, replace = primary.replace
+              const [i] = editorTextEdits([{ range: insert, newText: '' }], input.text, encoding)
+              const [r] = editorTextEdits([{ range: replace, newText: '' }], input.text, encoding)
+              if (i!.range.start.line !== i!.range.end.line || r!.range.start.line !== r!.range.end.line ||
+                  i!.range.start.line !== r!.range.start.line || i!.range.start.character !== r!.range.start.character ||
+                  i!.range.end.character > r!.range.end.character || input.position.line !== i!.range.start.line ||
+                  input.position.character < i!.range.start.character || input.position.character > i!.range.end.character) return []
+              // Explicit replace semantics, never confuse the two alternative ranges.
+              primary = { range: replace, newText: primary.newText }
+            }
+          } else {
+            const text = item.insertText ?? item.label
+            if (typeof text !== 'string') return []
+            primary = { range: { start: cursor, end: cursor }, newText: text }
+          }
+          if (!isRecord(primary) || typeof primary.newText !== 'string') return []
+          if (item.insertTextFormat === 2) primary = { ...primary, newText: editorSnippetText(primary.newText) }
+          if (item.additionalTextEdits !== undefined && !Array.isArray(item.additionalTextEdits)) return []
+          const edits = editorTextEdits([primary, ...(item.additionalTextEdits as unknown[] ?? [])], input.text, encoding)
+          bytes += Buffer.byteLength(JSON.stringify(edits)) + Buffer.byteLength(item.label)
+          if (bytes > MAX_EDITOR_PROPOSAL_BYTES) return []
+          return [{ label: item.label.slice(0, 1024), edits }]
+        } catch { return [] }
+      })
+    },
     definition: ({ filePath, position }, executionContext) =>
       withServer<LspLocation | LspLocation[]>(
         filePath,

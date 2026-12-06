@@ -1,0 +1,204 @@
+import { expect, spyOn, test } from 'bun:test'
+import React from 'react'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { enableMapSet } from 'immer'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+
+import { Chat } from '../chat'
+import { initializeThemeStore } from '../hooks/use-theme'
+import { getCurrentChatId, getProjectRoot, setCurrentChatId, setProjectRoot } from '../project-files'
+import { useChatStore } from '../state/chat-store'
+import { usePermissionsStore } from '../state/permissions-store'
+import { useOutputReaderStore } from '../state/output-reader-store'
+import * as clients from '../utils/codebuff-client'
+import * as readiness from '../utils/openbuff-provider'
+import { drainPersistenceQueue } from '../utils/persistence-queue'
+import { computeWorkspaceShellLayout } from '../components/workspace/workspace-shell'
+import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
+import { buildHarnessApprovalPrompt } from '../utils/create-run-config'
+
+enableMapSet()
+initializeThemeStore()
+const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
+const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f8: '\x1b[19~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
+
+async function fixture(width = 160, height = 40) {
+  const temp = realpathSync(mkdtempSync(path.join(tmpdir(), 'ob-p0-shell-')))
+  const root = path.join(temp, 'project')
+  const config = path.join(temp, 'config')
+  mkdirSync(root); mkdirSync(config)
+  const configFile = path.join(config, 'openbuff.json')
+  writeFileSync(configFile, JSON.stringify({ indexing: { enabled: false }, defaultModel: 'fixture/test',
+    providers: { fixture: { type: 'openai-compatible', models: ['test'], baseURL: 'http://127.0.0.1:1/v1' } } }))
+  writeFileSync(path.join(root, 'fixture.ts'), 'alpha source\nbeta source\ngamma source\n')
+  const previousConfig = process.env.OPENBUFF_CONFIG_DIR
+  const previousProvider = process.env.OPENBUFF_PROVIDER_CONFIG
+  const previousChat = getCurrentChatId()
+  let previousRoot: string | undefined
+  try { previousRoot = getProjectRoot() } catch { /* No project initialized. */ }
+  const previousAttach = clients.getAttachTarget()
+  process.env.OPENBUFF_CONFIG_DIR = config
+  process.env.OPENBUFF_PROVIDER_CONFIG = configFile
+  setProjectRoot(root); setCurrentChatId('p0-fixture')
+  clients.setAttachTarget(undefined)
+  useChatStore.getState().reset()
+  useChatStore.setState({ agentMode: 'DEFAULT' })
+  usePermissionsStore.getState().close()
+  let clientCalls = 0
+  const client = spyOn(clients, 'getCodebuffClient').mockImplementation(async () => { clientCalls++; throw new Error('Navigation must not send') })
+  const ready = spyOn(readiness, 'getOpenbuffProviderReadiness').mockReturnValue({ ok: true })
+  const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const { testRender } = await import('@opentui/react/test-utils')
+  let setup!: Awaited<ReturnType<typeof testRender>>
+  await React.act(async () => {
+    setup = await testRender(<QueryClientProvider client={query}><Chat authStatus="ok" continueChat={false}
+      fileTree={[]} initialPrompt={null} inputRef={{ current: null }} headerContent={null} /></QueryClientProvider>, { width, height })
+  })
+  const frame = async () => {
+    await React.act(async () => { await Bun.sleep(20); await setup.renderOnce() })
+    return setup.captureCharFrame()
+  }
+  const press = async (...names: string[]) => {
+    await React.act(async () => {
+      for (const name of names) setup.mockInput.pressKey(keys[name] ?? name)
+      await Bun.sleep(names.includes('escape') ? 50 : 10)
+    })
+    return frame()
+  }
+  const see = async (text: string) => {
+    let output = ''
+    for (let attempt = 0; attempt < 80; attempt++) { output = await frame(); if (output.includes(text)) return output }
+    throw new Error(`Missing ${text}:\n${output}`)
+  }
+  const selectFile = async () => {
+    await press('f2'); await see('fixture.ts')
+    // Startup can create bounded index/log directories; selection is deliberate.
+    for (let i = 0; i < 12 && !(await frame()).includes('› fixture.ts'); i++) await press('down')
+    await press('enter'); await see('alpha source')
+  }
+  return { root, frame, press, see, selectFile, setup, calls: () => clientCalls,
+    close: async () => {
+      await React.act(async () => setup.renderer.destroy())
+      query.clear(); await drainPersistenceQueue()
+      client.mockRestore(); ready.mockRestore(); clients.setAttachTarget(previousAttach)
+      AskUserBridge.cancelAll()
+      usePermissionsStore.getState().close(); useChatStore.getState().reset()
+      if (previousRoot) setProjectRoot(previousRoot)
+      setCurrentChatId(previousChat)
+      if (previousConfig === undefined) delete process.env.OPENBUFF_CONFIG_DIR
+      else process.env.OPENBUFF_CONFIG_DIR = previousConfig
+      if (previousProvider === undefined) delete process.env.OPENBUFF_PROVIDER_CONFIG
+      else process.env.OPENBUFF_PROVIDER_CONFIG = previousProvider
+      rmSync(temp, { recursive: true, force: true })
+    },
+  }
+}
+
+renderTest.each([[60, 18], [80, 24], [100, 30], [160, 40]])('P0 keeps one chat and exact draft through Files / Changes at %ix%i', async (width, height) => {
+  const screen = await fixture(width!, height!)
+  try {
+    await React.act(async () => {
+      useChatStore.getState().setInputValue({ text: 'before AFTER', cursorPosition: 7, lastEditDueToNav: false })
+      useChatStore.getState().addPendingAttachment({ kind: 'text', id: 'kept', content: 'immutable evidence', preview: 'kept', charCount: 18 })
+    })
+    const session = useChatStore.getState().chatSessionId
+    await screen.selectFile()
+    await screen.press('v', 'down')
+    expect(await screen.frame()).toContain('Selecting lines 1–2')
+    await screen.press('f3'); await screen.see('Local Changes')
+    await screen.press('f2')
+    expect(await screen.frame()).toContain('Selecting lines 1–2')
+    await screen.press('f4')
+    expect(useChatStore.getState()).toMatchObject({ inputValue: 'before AFTER', cursorPosition: 7, chatSessionId: session })
+    expect(useChatStore.getState().pendingAttachments.map(a => a.id)).toEqual(['kept'])
+    await screen.press('X')
+    expect(useChatStore.getState().inputValue).toBe('before XAFTER')
+    await screen.press('f2')
+    expect(await screen.frame()).toContain('Selecting lines 1–2')
+    await screen.press('f8')
+    await screen.see('Agents ·')
+    await screen.press('escape')
+    expect(await screen.frame()).toContain('Selecting lines 1–2')
+    expect(screen.calls()).toBe(0)
+    expect(computeWorkspaceShellLayout(width!, height!, 'files').docked).toBe(width === 160)
+  } finally { await screen.close() }
+}, 15_000)
+
+renderTest('dirty editor close uses Cancel and Keep recovery without writing source or sending a prompt', async () => {
+  const screen = await fixture(100, 30)
+  try {
+    await screen.selectFile()
+    await screen.press('e'); await screen.press('X'); await screen.press('escape')
+    expect(await screen.see('Modified')).toContain('fixture.ts*')
+    await screen.press('\x17')
+    await screen.see('Modified editor buffers')
+    await screen.press('c')
+    expect(await screen.see('Read-only · fixture.ts')).toContain('Xalpha source')
+    await screen.press('\x17')
+    await screen.see('Modified editor buffers')
+    await screen.press('k')
+    await screen.see('No open files')
+    expect(screen.calls()).toBe(0)
+    const { readFileSync } = await import('node:fs')
+    expect(readFileSync(path.join(screen.root, 'fixture.ts'), 'utf8')).toBe('alpha source\nbeta source\ngamma source\n')
+  } finally { await screen.close() }
+}, 15_000)
+
+renderTest('P0 approval/question preemption and resize restore the exact source selection and dock focus', async () => {
+  const screen = await fixture()
+  try {
+    await React.act(async () => useChatStore.getState().setInputValue({ text: 'retained draft', cursorPosition: 3, lastEditDueToNav: false }))
+    await screen.selectFile(); await screen.press('v', 'down')
+    for (const decision of ['question', 'approval', 'permissions'] as const) {
+      const approvalRequest = { action: 'arbitrary-code' as const, target: 'P0 exact command', commandHash: 'fixture', risk: 'high' as const, reason: 'P0 approval fixture' }
+      let approval: Promise<unknown> | undefined
+      if (decision === 'question') await screen.press('i')
+      const retainedReader = useOutputReaderStore.getState().request
+      await React.act(async () => {
+        if (decision === 'question') useChatStore.getState().setAskUserState({ toolCallId: 'exact-question',
+          questions: [{ question: 'P0 exact question', options: ['Yes', 'No'] }], selectedAnswers: [-1], otherTexts: [''] })
+        else if (decision === 'approval') approval = AskUserBridge.request('harness-approval', [buildHarnessApprovalPrompt(approvalRequest)])
+        else usePermissionsStore.getState().open()
+      })
+      await screen.see(decision === 'question' ? 'P0 exact question' : decision === 'approval' ? 'P0 exact command' : 'Permissions')
+      await screen.press('f3', 'f4') // A decision owns these keys; no route mutation.
+      await React.act(async () => {
+        if (decision === 'question') useChatStore.getState().setAskUserState(null)
+        else if (decision === 'approval') AskUserBridge.submit({ answers: [{ selectedOption: 'Deny' }] }, AskUserBridge.getPendingRequest()?.requestId)
+        else usePermissionsStore.getState().close()
+      })
+      if (approval) expect(await approval).toEqual({ answers: [{ selectedOption: 'Deny' }] })
+      if (retainedReader) {
+        expect(useOutputReaderStore.getState().request).toBe(retainedReader)
+        await screen.press('escape')
+      }
+      expect(await screen.frame()).toContain('Selecting lines 1–2')
+    }
+    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [160, 40]]) {
+      await React.act(async () => screen.setup.resize(width!, height!))
+      expect(await screen.frame()).toContain('Selecting lines 1–2')
+    }
+    await screen.press('f5')
+    await React.act(async () => {
+      useChatStore.getState().setAskUserState({ toolCallId: 'same-frame-question',
+        questions: [{ question: 'Same-frame P0 decision', options: ['Yes', 'No'] }], selectedAnswers: [-1], otherTexts: [''] })
+      screen.setup.mockInput.pressEnter()
+    })
+    await screen.see('Same-frame P0 decision')
+    expect(screen.calls()).toBe(0)
+    expect(useChatStore.getState().inputValue).toBe('retained draft')
+    await React.act(async () => useChatStore.getState().setAskUserState(null))
+    await screen.press('Z')
+    expect(useChatStore.getState().inputValue).toBe('retZained draft')
+    await screen.press('\x10')
+    await screen.see('Search commands or files')
+    await screen.press('escape')
+    expect(await screen.frame()).toContain('Selecting lines 1–2')
+    expect(useChatStore.getState().inputValue).toBe('retZained draft')
+    await screen.press('f5', 'a')
+    expect(useChatStore.getState().pendingAttachments).toHaveLength(1)
+    expect(screen.calls()).toBe(0)
+  } finally { await screen.close() }
+}, 15_000)

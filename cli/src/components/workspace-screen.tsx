@@ -18,7 +18,7 @@ function section(row: WorkspaceSessionRow) {
 
 export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
   recoveryNotice, suspended = false, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
-  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead,
+  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges,
 }: {
   scope: string
   projectLabel: string
@@ -40,6 +40,8 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   onNewChat?(): boolean
   onHistory?(chatId?: string): void
   onSetLead?(): void
+  onFiles?(): void
+  onChanges?(): void
 }) {
   const theme = useTheme()
   const attention = inputRows.filter((row) => section(row) === 'attention')
@@ -55,7 +57,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   const indexFor = (key: string | undefined) => key === undefined ? 0 : rows.findIndex((row) => row.key === key)
   const index = indexFor(selectedKey)
   const selected = rows[index]
-  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10))
+  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10) - (onFiles || onChanges ? 1 : 0))
   const offset = Math.max(0, Math.min(Math.max(0, index) - Math.floor(page / 2), rows.length - page))
   const select = (row: WorkspaceSessionRow) => {
     if (suspended) return
@@ -97,6 +99,8 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     const index = indexFor(selectionRef.current)
     const target = rows[index]
     if (key === 'escape' || key === 'f7') onClose()
+    else if (key === 'f' && onFiles) onFiles()
+    else if (key === 'g' && onChanges) onChanges()
     else if (key === 'a' || key === 'f8') onActivity()
     else if (key === 'j' || key === 'f10') onJobs()
     else if (key === 'm' && onManagedWorkers) onManagedWorkers()
@@ -135,6 +139,10 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
           {onSetLead && <Button onClick={() => { if (!suspended) onSetLead() }}><text fg={theme.link}>L Set up Lead</text></Button>}
         </box>
       ) : null}
+      {(onFiles || onChanges) && <box flexDirection="row" gap={2}>
+        {onFiles && <Button onClick={() => { if (!suspended) onFiles() }}><text fg={theme.link}>F Files</text></Button>}
+        {onChanges && <Button onClick={() => { if (!suspended) onChanges() }}><text fg={theme.link}>G Changes</text></Button>}
+      </box>}
       {line('↑↓ Select · Enter Open · Esc Chat')}
       {onRecoverSession && <text fg={theme.foreground} wrapMode="word">Attached worktree allocation is unavailable. Use a manually prepared local worktree.</text>}
       {rows.slice(offset, offset + page).map((row) => (

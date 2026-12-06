@@ -273,6 +273,93 @@ when retaining structured receipts and narrow/wide terminal captures. The
 fixture refuses to overwrite it. These checks do not validate supported
 platforms other than the Linux test host and do not replay managed work.
 
+## Editor workspace acceptance
+
+The Files editor has a separate bounded text engine, ranged read-only documents,
+versioned language adapter, multi-file buffer proposals, and private recovery.
+Run focused checks with the native preload:
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  src/editor src/workspace src/components/workspace src/__tests__/workspace-shell-chat.test.tsx
+```
+
+The ordinary schedule skips the real native-daemon integration unless its
+binary is explicitly selected. Build the current service before selecting it:
+
+```bash
+(cd rust && cargo build --release -p openbuff-native)
+OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
+bun --no-env-file --no-install test --isolate \
+  cli/src/editor/__tests__/editor-native-authority.integration.test.ts
+```
+
+This uses owned temporary files and checks actual source bytes/mode, stale-save
+refusal and separate create/move/delete operations. A protocol fixture alone is
+not real-daemon credit. Recovery crash tests kill an owned child after its
+synchronous acknowledgement and enumerate the retained draft after restart.
+The platform CI matrix runs these focused boundaries and the actual-host receipt
+on Linux, macOS and Windows. The verifier checks its expected host identity and
+fails on platform mismatch; a receipt from Linux cannot stand in for a different
+runner. Current implementation uses descriptor-backed Linux recovery, verified
+POSIX permissions/no-follow paths on macOS, owner-private Windows DACLs and
+local NTFS/ReFS handle-based workspace reads. Windows UNC/network reads are
+refused. The Rust repository daemon supports local Windows named pipes under
+`\\.\pipe\openbuff-authority-<name>` with a protected current-user DACL and
+client-SID checks. It uses Windows file IDs, retained parent handles, exact
+content bases and journaled create/replace/delete sequences. Mutating file
+snapshots include the full owner/group/DACL/SACL descriptor and integrity/audit
+metadata; moves copy that metadata from the exact leased source deletion in the
+same group. The current native mutation capability requires `SeSecurityPrivilege`
+already assigned to the process token. It enables that existing privilege without
+elevation and refuses before publication when complete security cannot be read
+or preserved. Windows mutation tests require this capability and fail if absent,
+rather than returning early and claiming execution credit. Restart rollback
+only touches owned postimages; foreign replacements remain unresolved. These
+are recoverable groups, with no atomic multi-file or power-loss namespace
+claim. Windows Git landing/snapshot publication and nonempty POSIX transaction
+imports remain explicitly unavailable. macOS native grouped transactions are
+still unavailable; selecting an unsupported authority operation never falls
+back to a different writer. Check
+CI's per-platform evidence artifacts before claiming platform parity. Local
+Linux evidence does not certify hosted macOS/Windows execution.
+
+To reproduce the Linux platform receipt locally, use a new evidence path:
+
+```bash
+bun --no-env-file --no-install cli/scripts/verify-editor-platform.ts \
+  /tmp/editor-platform-linux.json
+```
+
+The hosted job also runs the selected editor/workspace/native fake-server test
+list on each OS after installing pinned Bun/Node and building the SDK. The
+actual macOS and Windows outcomes are only established by those runner receipts;
+configuration of a CI matrix alone is not acceptance evidence.
+
+The Linux and Windows editor-platform jobs also build `openbuff-native`, run
+its OS-specific Rust library tests, and execute the real daemon through the
+SDK and editor. To reproduce against a current Linux binary:
+
+```bash
+OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
+bun --no-env-file --no-install test --isolate \
+  common/src/util/__tests__/repository-authority-endpoint.test.ts \
+  sdk/src/__tests__/native-authority-platform.integration.test.ts \
+  cli/src/editor/__tests__/editor-native-authority.integration.test.ts
+```
+
+Use the native `.exe` on Windows. The fixture selects a fresh local named pipe
+there, and verifies protocol refusal, duplicate owner refusal, grouped bytes,
+stale-basis rejection, daemon loss and restart. A Windows target compile check
+on Linux establishes compilation only; the Windows job must execute these cases.
+
+Reproduce independent real-file memory/latency measurements with
+`bun cli/scripts/benchmark-workspace-documents.ts`; inspect its flags before
+selecting fixture cells. Checked-in receipts under
+`.agents/sessions/fresh-workspaces/evidence/` describe fixture allocation,
+cache budgets, timings and measurement limitations.
+
 ## Coding harness experiments
 
 - `bun run --cwd scripts harness:lsp -- <diagnostic-command> <file...>` runs an

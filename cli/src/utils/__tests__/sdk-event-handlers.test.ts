@@ -1266,7 +1266,7 @@ describe('sdk-event-handlers', () => {
       expect(blocks.find((b) => b.type === 'tool' && b.toolCallId === 'joined')).toMatchObject({ lifecycle: 'running' })
       expect(blocks.find((b) => b.type === 'agent' && b.agentId === 'slow-child')).toMatchObject({ status: 'running' })
       const fast = blocks.find((b) => b.type === 'agent' && b.agentId === 'fast-child')
-      expect(fast).toMatchObject({ status: status === 'completed' ? 'complete' : status })
+      expect(fast).toMatchObject({ status: status === 'completed' ? 'complete' : status, isCollapsed: true })
       expect(fast?.type === 'agent' && fast.blocks).toContainEqual(expect.objectContaining({ agentEvidence: 'final-result', content: summary }))
       dispatchValidEvent(handle, event)
       dispatchValidEvent(handle, { type: 'tool_result', toolName: 'spawn_agents', toolCallId: 'joined', output: [{ type: 'json', value: [{
@@ -1277,6 +1277,27 @@ describe('sdk-event-handlers', () => {
       expect(final?.type === 'agent' && final.blocks?.filter((b) => b.type === 'text' && b.agentEvidence === 'final-result')).toHaveLength(1)
     },
   )
+
+  test('does not fold a child the user explicitly opened before its result arrived', () => {
+    const { ctx, getMessages } = createTestContext()
+    const handle = createEventHandler(ctx)
+    dispatchValidEvent(handle, { type: 'tool_call', toolName: 'spawn_agents', toolCallId: 'open-child',
+      input: { agents: [{ agent_type: 'general-agent' }] } })
+    dispatchValidEvent(handle, { type: 'subagent_start', agentId: 'opened-child', agentType: 'general-agent',
+      displayName: 'General Agent', onlyChild: true, parentAgentId: 'main-agent', spawnToolCallId: 'open-child', spawnIndex: 0 })
+    ctx.message.updater.updateAiMessageBlocks((blocks) => blocks.map((block) =>
+      block.type === 'agent' && block.agentId === 'opened-child'
+        ? { ...block, isCollapsed: false, userOpened: true }
+        : block,
+    ))
+    const receipt = buildRuntimeAgentReceipt({ agentType: 'general-agent', agentId: 'opened-child',
+      output: { type: 'structuredOutput', value: { summary: 'Keep this open.' } },
+    })
+    dispatchValidEvent(handle, { type: 'subagent_result', agentId: 'opened-child', agentType: 'general-agent',
+      displayName: 'General Agent', parentAgentId: 'main-agent', spawnToolCallId: 'open-child', spawnIndex: 0, agentReceipt: receipt })
+    expect(getMessages()[0].blocks?.find((block) => block.type === 'agent' && block.agentId === 'opened-child'))
+      .toMatchObject({ status: 'complete', isCollapsed: false, userOpened: true })
+  })
 
   test('batched early results retain their failure details through a later start and finish', () => {
     const { ctx, getMessages } = createTestContext()

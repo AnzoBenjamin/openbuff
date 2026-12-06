@@ -113,6 +113,47 @@ test('the fuzzy plan-use suggestion opens the local picker without sending a pro
   expect(harness.queued).toEqual([])
 })
 
+describe('repository browser navigation', () => {
+  test('captured changes opens historical evidence without sending or consuming a palette draft', async () => {
+    const harness = createHarness('Keep this draft')
+    harness.params.inputValue = '/captured-changes'
+    harness.params.preserveInputValue = true
+    harness.params.isStreaming = true
+    expect(await routeUserPrompt(harness.params)).toEqual({ openCapturedChanges: true })
+    expect(harness.input.text).toBe('Keep this draft')
+    expect(harness.sent).toEqual([])
+    expect(harness.queued).toEqual([])
+  })
+  test.each(['files', 'changes'] as const)('/%s opens locally while busy without sending, queueing or consuming context', async (mode) => {
+    const attachment: PendingAttachment = {
+      kind: 'text', id: 'kept-context', content: 'captured source', preview: 'captured source', charCount: 15,
+    }
+    useChatStore.getState().addPendingAttachment(attachment)
+    const harness = createHarness(`/${mode}`)
+    harness.params.isStreaming = true
+    expect(await routeUserPrompt(harness.params)).toEqual({ openRepositoryBrowser: mode })
+    expect(harness.sent).toEqual([])
+    expect(harness.queued).toEqual([])
+    expect(harness.input.text).toBe('')
+    expect(useChatStore.getState().pendingAttachments).toEqual([attachment])
+  })
+
+  test.each(['files', 'changes'] as const)('palette /%s retains the unrelated draft, cursor and pending attachment', async (mode) => {
+    const harness = createHarness('Unsent task')
+    const attachment: PendingAttachment = {
+      kind: 'text', id: 'draft-context', content: 'retained', preview: 'retained', charCount: 8,
+    }
+    useChatStore.getState().addPendingAttachment(attachment)
+    harness.params.inputValue = `/${mode}`
+    harness.params.preserveInputValue = true
+    expect(await routeUserPrompt(harness.params)).toEqual({ openRepositoryBrowser: mode })
+    expect(harness.input).toEqual({ text: 'Unsent task', cursorPosition: 11, lastEditDueToNav: false })
+    expect(useChatStore.getState().pendingAttachments).toEqual([attachment])
+    expect(harness.sent).toEqual([])
+    expect(harness.queued).toEqual([])
+  })
+})
+
 describe('prompt-producing command dispatch', () => {
   test.each(['slash', 'picker'] as const)('%s review dispatches without touching an unrelated processing attachment', async (entry) => {
     const attachment = { kind: 'image', path: '/fixture/pending.png', filename: 'pending.png', status: 'processing' } as const

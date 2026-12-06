@@ -27,6 +27,16 @@ test('drills through Activity and Coordination and unwinds to the exact parent',
     .not.toBe(workspaceRouteKey({ kind: 'managed', workerId: 'worker-1', runId: 'run-2' }))
 })
 
+test('Files and Changes are stable destinations that unwind to their exact origin', () => {
+  const workspace = pushWorkspaceRoute([], { kind: 'workspace' })
+  const files = pushWorkspaceRoute(workspace, { kind: 'files' })
+  const changes = pushWorkspaceRoute(files, { kind: 'changes' })
+  expect(popWorkspaceRoute(changes)).toEqual(files)
+  expect(popWorkspaceRoute(files)).toEqual(workspace)
+  expect(pushWorkspaceRoute(changes, { kind: 'files' })).toEqual(files)
+  expect(workspaceRouteKey({ kind: 'files' })).not.toBe(workspaceRouteKey({ kind: 'changes' }))
+})
+
 test('prioritizes authoritative current lifecycle without inferring it from history', () => {
   expect(currentWorkspaceStatus({ ...current, active: true })).toBe('Active')
   expect(currentWorkspaceStatus({ ...current, active: true, waitingForInput: true })).toBe('Waiting for input')

@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { flushEditorRecovery, requestEditorTransition } from '../editor/editor-lifecycle'
 
 import { CHATGPT_OAUTH_ENABLED } from '@codebuff/common/constants/chatgpt-oauth'
 import { isValidPlanSlug } from '@codebuff/common/util/plan-artifacts'
@@ -178,6 +179,8 @@ export type CommandResult =
       openWorkspaceJobs?: boolean
       openExtensions?: boolean
       openWorkspace?: boolean
+      openRepositoryBrowser?: 'files' | 'changes'
+      openCapturedChanges?: boolean
       providerSetup?: ReturnType<typeof parseOpenbuffSetupArgs>
       providerEdit?: ReturnType<typeof parseOpenbuffModelEdit>
       openPlanSessionPicker?: string
@@ -252,6 +255,12 @@ export function defineCommand(config: CommandConfig): CommandDefinition {
           params,
           `/${config.name} does not accept arguments; executing /${config.name} without ${JSON.stringify(args.trim())}. Use /help for supported forms.`,
         )
+      if (['exit', 'attach', 'detach'].includes(config.name)) {
+        let result: ReturnType<CommandHandlerNoArgs> = undefined
+        if (!requestEditorTransition(`/${config.name}`, () => { result = config.handler(params); return result }))
+          return { status: 'not-started', reason: 'editor-disposition-pending' }
+        return result
+      }
       return config.handler(params)
     },
   }
@@ -272,7 +281,12 @@ export function defineCommandWithArgs(
       typeof config.producesPrompt === 'function'
         ? config.producesPrompt(args)
         : config.producesPrompt === true,
-    handler: config.handler,
+    handler: config.name === 'new' ? (params, args) => {
+      let result: ReturnType<CommandHandlerWithArgs> = undefined
+      if (!requestEditorTransition('/new', () => { result = config.handler(params, args); return result }))
+        return { status: 'not-started', reason: 'editor-disposition-pending' }
+      return result
+    } : config.handler,
   }
 }
 
@@ -313,12 +327,12 @@ const exitWithAnalyticsFlush = (
         () => undefined,
       )
     : undefined
-  const exitChain = boundedBeforeExit
+  const exitChain = Promise.resolve(boundedBeforeExit
     ? Promise.all([flush, boundedBeforeExit])
-    : flush
-  exitChain.finally(() => {
+    : flush).catch(() => undefined)
+  void flushEditorRecovery().then(async () => { await exitChain }).then(() => {
     process.exit(0)
-  })
+  }).catch(() => undefined)
 }
 
 function getPromptTurnState(params: RouterParams): 'busy' | 'backlog' | 'idle' {
@@ -778,12 +792,38 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       }
     },
   }),
+  defineCommand({
+    name: 'files',
+    handler: (params) => {
+      params.saveToHistory(params.inputValue.trim())
+      clearInput(params)
+      return { openRepositoryBrowser: 'files' }
+    },
+  }),
+  defineCommand({
+    name: 'captured-changes',
+    handler: (params) => {
+      params.saveToHistory(params.inputValue.trim())
+      clearInput(params)
+      return { openCapturedChanges: true }
+    },
+  }),
+  defineCommandWithArgs({
+    name: 'git-status',
+    handler: (params, args) => {
+      params.saveToHistory(params.inputValue.trim())
+      clearInput(params)
+      try { void runBashCommand(buildSafeGitCommand('status', args.trim(), ['--short'])) }
+      catch (error) { appendLocalMessage(params, `/git-status: ${error instanceof Error ? error.message : String(error)}`) }
+    },
+  }),
   defineCommandWithArgs({
     name: 'changes',
     handler: (params, args) => {
       const trimmedArgs = args.trim()
       params.saveToHistory(params.inputValue.trim())
       clearInput(params)
+      if (!trimmedArgs) return { openRepositoryBrowser: 'changes' }
       try {
         void runBashCommand(
           buildSafeGitCommand('status', trimmedArgs, ['--short']),
@@ -794,6 +834,7 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
           `/changes: ${error instanceof Error ? error.message : String(error)}`,
         )
       }
+      return
     },
   }),
   defineCommand({

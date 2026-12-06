@@ -15,7 +15,7 @@ import { useMessageBlockStore } from '../../state/message-block-store'
 import { useOutputReaderStore } from '../../state/output-reader-store'
 import { chatThemes, createMarkdownPalette } from '../../utils/theme-system'
 import { legacyAgentDescendantDocument } from '../../utils/legacy-agent-document'
-import type { ChatMessage } from '../../types/chat'
+import type { ChatMessage, ContentBlock } from '../../types/chat'
 
 initializeThemeStore()
 afterEach(() => {
@@ -24,6 +24,77 @@ afterEach(() => {
   useOutputReaderStore.setState({ views: {}, request: null })
 })
 const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
+
+nativeTest('historical settled agents show their retained report inline by default', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const report = 'Historical child report.\n\nThe second paragraph remains readable.'
+  const setup = await testRender(<AgentBranchWrapper
+    agentBlock={{
+      type: 'agent', agentId: 'legacy-child', agentName: 'General Agent', agentType: 'general-agent',
+      status: 'complete', content: report,
+      blocks: [{ type: 'text', content: report }],
+      // Old serialized cards have no isCollapsed/userOpened fields.
+    }}
+    availableWidth={60}
+    keyPrefix="legacy-child"
+    markdownPalette={createMarkdownPalette(chatThemes.dark)}
+    onToggleCollapsed={() => {}}
+    onBuildFast={() => {}}
+    onInsertCommand={() => {}}
+  />, { width: 60, height: 20 })
+  try {
+    await setup.renderOnce()
+    const frame = setup.captureCharFrame()
+    expect(frame).toContain('Result')
+    expect(frame).toContain('Historical child report.')
+    expect(frame).toContain('The second paragraph remains readable.')
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
+})
+
+nativeTest('historical run summaries hide activity counters but retain incomplete-work notices', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const summary = {
+    type: 'completion-summary' as const,
+    summary: {
+      filesEdited: 3, filesFailed: 0, filesUnconfirmed: 0, filesRolledBack: 0,
+      rollbackIncomplete: 0, reviewVerdict: 'LOOKS_GOOD', testPassed: 12, testFailed: 0,
+      hooksPassed: 1, hooksFailed: 0, hooksSkipped: 0, auxiliaryCompleted: 2,
+      auxiliaryFailed: 0, errors: 0,
+    },
+  }
+  const render = async (block: ContentBlock) => {
+    const setup = await testRender(<BlocksRenderer
+      sourceBlocks={[block]}
+      messageId="historical-summary"
+      isLoading={false}
+      isComplete
+      isUser={false}
+      textColor={chatThemes.dark.foreground}
+      availableWidth={60}
+      markdownPalette={createMarkdownPalette(chatThemes.dark)}
+      onToggleCollapsed={() => {}}
+      onBuildFast={() => {}}
+      onInsertCommand={() => {}}
+    />, { width: 60, height: 16 })
+    try {
+      await setup.renderOnce()
+      return setup.captureCharFrame()
+    } finally {
+      await React.act(async () => setup.renderer.destroy())
+    }
+  }
+  const oldSummary = await render(summary)
+  expect(oldSummary).not.toContain('Run summary')
+  expect(oldSummary).not.toContain('Files')
+  const incomplete = await render({
+    ...summary,
+    summary: { ...summary.summary, gateIncomplete: 'Work remains: validation is still pending.' },
+  })
+  expect(incomplete).not.toContain('Run summary')
+  expect(incomplete).toContain('Work remains: validation is still pending.')
+})
 
 nativeTest('review triage keeps the diff in the task evidence inspector', async () => {
   const { testRender } = await import('@opentui/react/test-utils')

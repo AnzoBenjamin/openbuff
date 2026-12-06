@@ -899,12 +899,18 @@ const applySpawnAgentResultToBlock = (
       content && !content.includes(diagnostic) ? `${content}\n\n${diagnostic}` : content || diagnostic)
   }
 
-  // Apply when we have content/error, a receipt status to honor, or a background job.
-  // This also allows downgrading complete → partial when receipt arrives after
-  // subagent_finish marked the block complete.
+  const hasTerminalResult =
+    !backgroundJobId &&
+    (nextStatus === 'complete' || nextStatus === 'partial' ||
+      nextStatus === 'failed' || nextStatus === 'cancelled')
+
+  // The inline Result panel is shown on folded cards. Fold newly settled
+  // children immediately unless the user explicitly opened the card, rather
+  // than waiting until a later turn collapses previous messages.
   if (hasError || finalBlocks.length > 0 || hasReceipt || backgroundJobId) {
     return {
       ...block,
+      ...(hasTerminalResult && !block.userOpened ? { isCollapsed: true } : {}),
       blocks: finalBlocks,
       ...(backgroundJobId ? { backgroundJobId } : {}),
       status: block.backgroundJobId ? block.status

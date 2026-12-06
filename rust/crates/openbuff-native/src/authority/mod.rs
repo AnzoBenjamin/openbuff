@@ -11,9 +11,17 @@ mod lanes;
 mod migration;
 mod run_journal;
 mod transactions;
+mod platform;
+#[cfg(windows)]
+mod windows_fs;
+#[cfg(windows)]
+mod windows_security;
+
+use platform::*;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -130,6 +138,10 @@ pub struct Authority {
     // Held for the daemon's life: the OS releases it when the process dies.
     _gate: File,
     _root_gate: File,
+    #[cfg(windows)]
+    _physical_gate: (File, windows_fs::Parent),
+    #[cfg(windows)]
+    _storage_pins: (windows_fs::Parent, File, File),
 }
 
 const SCHEMA: &str = "
@@ -194,119 +206,40 @@ fn int_field(request: &Value, name: &str) -> R<i64> {
         .ok_or_else(|| Refusal::new("bad-request", format!("`{name}` must be an integer")))
 }
 
-fn random_hex(bytes: usize) -> R<String> {
-    let mut buffer = vec![0u8; bytes];
-    File::open("/dev/urandom")?.read_exact(&mut buffer)?;
-    Ok(hex_encode(&buffer))
-}
-
-fn root_identity(root: &Path) -> R<String> {
-    let meta = fs::metadata(root)?;
-    Ok(format!("{}:{}", meta.dev(), meta.ino()))
-}
-
 const STORE_BINDING: &str = ".openbuff/repository-authority-store.json";
-
-fn store_identity(state_dir: &Path) -> R<Value> {
-    let database = state_dir.join("authority.db");
-    let info = fs::symlink_metadata(&database)?;
-    if !info.is_file() || info.nlink() != 1 {
-        return Err(Refusal::new("store-binding-mismatch", "repository authority database is not a private regular file"));
-    }
-    Ok(json!({
-        "schemaVersion": 1,
-        "stateDir": fs::canonicalize(state_dir)?,
-        "databaseIdentity": format!("{}:{}", info.dev(), info.ino()),
-    }))
-}
-
-fn read_store_binding(root: &Path) -> R<Option<Value>> {
-    let binding = root.join(STORE_BINDING);
-    let metadata_dir = binding.parent().unwrap();
-    match fs::symlink_metadata(metadata_dir) {
-        Ok(info) if info.is_dir() && info.uid() == fs::metadata(root)?.uid() => {}
-        Ok(_) => return Err(Refusal::new("store-binding-mismatch", "repository authority metadata directory was replaced")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    let info = match fs::symlink_metadata(&binding) {
-        Ok(info) => info,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !info.is_file() || info.nlink() != 1 || info.mode() & 0o077 != 0
-        || info.uid() != fs::metadata(root)?.uid() || info.len() > 8192
-    {
-        return Err(Refusal::new("store-binding-mismatch", "repository authority store binding is not private"));
-    }
-    Ok(Some(serde_json::from_slice(&fs::read(binding)?)
-        .map_err(|error| Refusal::new("store-binding-mismatch", error.to_string()))?))
-}
-
-fn publish_store_binding(root: &Path, value: &Value) -> R<()> {
-    let binding = root.join(STORE_BINDING);
-    let parent = binding.parent().unwrap();
-    if !parent.exists() {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(parent)?;
-        File::open(root)?.sync_all()?;
-    }
-    // The physical root lock serializes publishers. An incomplete marker
-    // after a crash conservatively requires operator reconciliation.
-    let mut file = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&binding)?;
-    file.write_all(value.to_string().as_bytes())?;
-    file.sync_all()?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
 
 impl Authority {
     pub fn open(root: &Path, state_dir: &Path, clock: Clock) -> R<Authority> {
+        #[cfg(windows)]
+        let admission_parents = windows_fs::hold_parent(root)?;
+        #[cfg(windows)]
+        let admission_root = platform::open_root(root)?;
         let root = fs::canonicalize(root)
             .map_err(|e| Refusal::new("root-unavailable", format!("{}: {e}", root.display())))?;
-        let root_gate = File::open(&root)?;
-        let held_root = root_gate.metadata()?;
-        let named_root = fs::symlink_metadata(&root)?;
-        if !named_root.is_dir()
-            || (held_root.dev(), held_root.ino()) != (named_root.dev(), named_root.ino())
-        {
-            return Err(Refusal::new("root-mismatch", "repository root changed during admission"));
-        }
-        match root_gate.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(Refusal::new(
-                    "authority-already-held",
-                    "another process holds this physical repository's authority gate",
-                ))
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
+        let root_gate = platform::open_root(&root)?;
+        #[cfg(windows)]
+        drop((admission_root, admission_parents));
+        #[cfg(windows)]
+        let physical_gate = platform::open_repository_gate(&root)?;
         let binding = read_store_binding(&root)?;
         if let Some(expected) = &binding {
-            if store_identity(state_dir).ok().as_ref() != Some(expected) {
+            #[cfg(windows)]
+            let matches = store_identity(state_dir).map_err(|error| {
+                Refusal::new("store-binding-mismatch", format!("cannot validate the bound authority store: {}", error.message))
+            })?.eq(expected);
+            #[cfg(unix)]
+            let matches = store_identity(state_dir).ok().as_ref() == Some(expected);
+            if !matches {
                 return Err(Refusal::new("store-binding-mismatch", "this repository is already bound to a different authority store"));
             }
         }
-        fs::create_dir_all(state_dir)?;
-        fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700))?;
-        let gate = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(state_dir.join("gate.lock"))?;
-        match gate.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(Refusal::new(
-                    "authority-already-held",
-                    "another process holds this repository's authority gate",
-                ))
-            }
-            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
-        }
+        let gate = platform::open_store(state_dir)?;
+        #[cfg(windows)]
+        let storage_pins = (
+            windows_fs::hold_parent(state_dir)?,
+            windows_fs::open_checked(state_dir, 0x0002_0080, 3)?,
+            windows_fs::open_checked(&root.join(".openbuff"), 0x0002_0080, 3)?,
+        );
         let conn = Connection::open(state_dir.join("authority.db"))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -318,7 +251,12 @@ impl Authority {
         conn.execute_batch(lanes::SCHEMA)?;
         conn.execute_batch(index_storage::SCHEMA)?;
         conn.execute_batch(run_journal::SCHEMA)?;
-        let mut authority = Authority { conn, root, state_dir: fs::canonicalize(state_dir)?, clock, _gate: gate, _root_gate: root_gate };
+        let mut authority = Authority { conn, root, state_dir: fs::canonicalize(state_dir)?, clock, _gate: gate, _root_gate: root_gate,
+            #[cfg(windows)]
+            _physical_gate: physical_gate,
+            #[cfg(windows)]
+            _storage_pins: storage_pins,
+        };
         authority.ensure_record()?;
         if binding.is_none() {
             publish_store_binding(&authority.root, &store_identity(state_dir)?)?;
@@ -400,7 +338,7 @@ impl Authority {
         let record = self.record()?;
         Ok(json!({
             "repositoryId": record.repository_id,
-            "root": self.root,
+            "root": platform::wire_root(&self.root),
             "backend": record.backend,
             "epoch": record.epoch,
             "phase": record.phase,
@@ -477,12 +415,9 @@ impl Authority {
     }
 
     /// Validate the physical repository and require one spelling per fenced path.
+    #[cfg(unix)]
     fn resolve(&self, scope: &str) -> R<PathBuf> {
-        let held = self._root_gate.metadata()?;
-        let named = fs::symlink_metadata(&self.root)?;
-        if !named.is_dir() || (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-            return Err(Refusal::new("root-mismatch", "the physical repository root changed"));
-        }
+        platform::validate_root(&self.root, &self._root_gate)?;
         let relative = Path::new(scope);
         if scope == STORE_BINDING || relative.starts_with(".git") {
             return Err(Refusal::new("bad-scope", "scope points to repository authority metadata"));
@@ -515,6 +450,7 @@ impl Authority {
         Ok(candidate)
     }
 
+    #[cfg(unix)]
     fn observe(&self, scope: &str) -> R<Option<String>> {
         let path = self.resolve(scope)?;
         match fs::read(&path) {
@@ -897,6 +833,8 @@ impl Authority {
     }
 
     fn check_lease(&self, ticket: &str, scope: &str, generation: i64) -> R<i64> {
+        #[cfg(windows)]
+        self.resolve(scope)?;
         let now = self.now();
         let current: Option<(String, i64, i64, i64)> = self
             .conn
@@ -952,6 +890,7 @@ impl Authority {
 
     /// Phase one of a commit: validate the fence and make the intent durable.
     /// Returns the intent sequence. Split out so recovery can be exercised.
+    #[cfg(unix)]
     fn begin_commit(&mut self, request: &Value) -> R<(i64, Record, String, String, Vec<u8>, Option<String>, String)> {
         let record = self.require_native(request)?;
         let ticket = text_field(request, "ticket")?.to_string();
@@ -991,6 +930,7 @@ impl Authority {
         Ok((seq, record, ticket, scope, content, basis, after))
     }
 
+    #[cfg(unix)]
     fn commit(&mut self, request: &Value) -> R<Value> {
         let (seq, record, ticket, scope, content, basis, after) = self.begin_commit(request)?;
         let observed = self.observe(&scope)?;
@@ -1040,6 +980,7 @@ impl Authority {
         Ok(json!({"seq": outcome, "intentSeq": seq, "scope": scope, "afterHash": after, "epoch": record.epoch}))
     }
 
+    #[cfg(unix)]
     fn write_atomic(&self, scope: &str, content: &[u8], seq: i64, create_only: bool) -> R<()> {
         let target = self.resolve(scope)?;
         let parent = target.parent().unwrap_or(&self.root).to_path_buf();
@@ -1105,5 +1046,5 @@ impl Authority {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

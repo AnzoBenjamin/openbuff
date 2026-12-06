@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS file_transaction_paths(
 CREATE INDEX IF NOT EXISTS file_transaction_path_scope ON file_transaction_paths(scope);
 ";
 
+#[cfg(windows)]
+#[path = "transactions_windows.rs"]
+mod windows;
+
+#[cfg(not(windows))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct FileIdentity {
     pub(super) dev: u64,
@@ -23,12 +28,14 @@ pub(super) struct FileIdentity {
     pub(super) hash: String,
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct DirectoryIdentity {
     pub(super) dev: u64,
     pub(super) ino: u64,
 }
 
+#[cfg(not(windows))]
 #[derive(Debug, Deserialize, Serialize)]
 struct Stage {
     scope: String,
@@ -38,6 +45,7 @@ struct Stage {
     after: Option<FileIdentity>,
 }
 
+#[cfg(not(windows))]
 struct Prepared {
     stage: Stage,
     content: Option<Vec<u8>>,
@@ -51,12 +59,13 @@ pub(super) fn anchored(directory: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 pub(super) fn anchored(directory: &File) -> PathBuf {
     use std::os::fd::AsRawFd;
     PathBuf::from(format!("/dev/fd/{}", directory.as_raw_fd()))
 }
 
+#[cfg(not(windows))]
 pub(super) fn directory_identity(directory: &File) -> R<DirectoryIdentity> {
     let metadata = directory.metadata()?;
     if !metadata.is_dir() {
@@ -71,6 +80,7 @@ pub(super) fn directory_identity(directory: &File) -> R<DirectoryIdentity> {
     })
 }
 
+#[cfg(not(windows))]
 pub(super) fn file_identity(path: &Path) -> R<Option<FileIdentity>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(value) => value,
@@ -129,6 +139,7 @@ pub(super) fn file_identity(path: &Path) -> R<Option<FileIdentity>> {
     }))
 }
 
+#[cfg(not(windows))]
 fn remove_if_owned(path: &Path, expected: Option<&FileIdentity>) -> R<()> {
     if let Some(expected) = expected {
         if file_identity(path)?.as_ref() == Some(expected) {
@@ -165,7 +176,7 @@ pub(super) fn rename_no_replace(from: &Path, to: &Path) -> R<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 pub(super) fn rename_no_replace(_from: &Path, _to: &Path) -> R<()> {
     Err(Refusal::new(
         "unsupported-platform",
@@ -173,6 +184,7 @@ pub(super) fn rename_no_replace(_from: &Path, _to: &Path) -> R<()> {
     ))
 }
 
+#[cfg(not(windows))]
 impl Authority {
     pub(super) fn transaction_parent(&self, scope: &str, create: bool) -> R<(File, PathBuf)> {
         let target = self.resolve(scope)?;
@@ -303,6 +315,12 @@ impl Authority {
         let mut data = Vec::with_capacity(rows.len());
         let mut left = MAX_CONTENT_BYTES;
         for row in rows {
+            if row.get("securityFrom").is_some() {
+                return Err(Refusal::new(
+                    "unsupported-security-operation",
+                    "securityFrom is a Windows file-group capability",
+                ));
+            }
             let scope = text_field(row, "scope")?;
             if scope.len() > 1024 || !seen.insert(scope) {
                 return Err(Refusal::new(
@@ -446,7 +464,10 @@ impl Authority {
                 let staged = anchored(&directory).join(&stage.tag);
                 if let Some(expected) = &stage.after {
                     if file_identity(&staged)?.as_ref() != Some(expected) {
-                        return Err(Refusal::new("basis-conflict", "the prepared postimage was replaced"));
+                        return Err(Refusal::new(
+                            "basis-conflict",
+                            "the prepared postimage was replaced",
+                        ));
                     }
                 }
                 match (&stage.before, &stage.after) {

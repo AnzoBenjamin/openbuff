@@ -3,6 +3,8 @@ import net from 'node:net'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { lstat, realpath } from 'node:fs/promises'
+import { isRepositoryAuthorityEndpoint } from './repository-authority-endpoint'
+export { isRepositoryAuthorityEndpoint } from './repository-authority-endpoint'
 
 /**
  * Client for the native repository authority daemon (`openbuff-native daemon`).
@@ -99,7 +101,7 @@ export async function withTsRepositoryWriter<T>(options: {
       throw new RepositoryAuthorityUnavailable('the repository is bound to a daemon; select its trusted socket')
     return operation()
   }
-  if (!path.isAbsolute(socketPath)) throw new RepositoryAuthorityUnavailable('the daemon socket path must be absolute')
+  if (!isRepositoryAuthorityEndpoint(socketPath)) throw new RepositoryAuthorityUnavailable('select an absolute Unix socket or local Windows authority named pipe')
   const { client, record } = await RepositoryAuthorityClient.connect({ socketPath })
   try {
     if (record.root !== root) throw new RepositoryAuthorityUnavailable('daemon and writer refer to different repositories')
@@ -170,6 +172,8 @@ export type LegacyTransactionSnapshot = {
 }
 
 export type NativeTransactionChange = {
+  /** Windows move: copy security from an exact leased deletion in this group. */
+  securityFrom?: string
   scope: string
   basis: string | null
   contentHex: string | null
@@ -270,6 +274,8 @@ export class RepositoryAuthorityClient {
     timeoutMs?: number
     protocol?: number
   }): Promise<{ client: RepositoryAuthorityClient; record: AuthorityRecord }> {
+    if (!isRepositoryAuthorityEndpoint(options.socketPath))
+      throw new RepositoryAuthorityUnavailable('select an absolute Unix socket or local Windows authority named pipe')
     const timeoutMs = options.timeoutMs ?? 5000
     const socket = await new Promise<net.Socket>((resolve, reject) => {
       const attempt = net.createConnection(options.socketPath)

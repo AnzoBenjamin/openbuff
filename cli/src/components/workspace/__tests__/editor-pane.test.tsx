@@ -1,0 +1,456 @@
+import { expect, test } from 'bun:test'
+import React from 'react'
+import { createHash } from 'node:crypto'
+import { initializeThemeStore } from '../../../hooks/use-theme'
+import { EditorPane, type EditorServices, type EditorLanguagePort } from '../editor-pane'
+import { EditorTabs } from '../../../editor/editor-tabs'
+import { EditorLifecycle } from '../../../editor/editor-lifecycle'
+import { prepareWorkspaceEdits } from '../../../editor/editor-workspace-edits'
+import type { WorkspaceFilesPort, WorkspaceFileSnapshot } from '../../../workspace/workspace-files'
+
+initializeThemeStore()
+const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
+const hash = (text: string) => createHash('sha256').update(text).digest('hex')
+const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
+const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
+async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle = false) {
+  const saves: { path: string; text: string; beforeHash: string }[] = []
+  const recovery: unknown[] = []
+  const cleared: string[] = []
+  const selections: unknown[] = []
+  let leave = 0
+  const tabs = new EditorTabs()
+  const lifecycle = withLifecycle ? new EditorLifecycle({
+    initializeRecovery: async () => {}, enqueueRecovery: state => { recovery.push(state) },
+    flushRecovery: async () => {}, listRecovery: async () => [],
+  }) : undefined
+  await lifecycle?.ready
+  const files: WorkspaceFilesPort = rangedFiles ?? { listDirectory: async () => ({ path: '', entries: [], truncated: false }), readFile: async path => snapshot(path, saves.findLast(value => value.path === path)?.text ?? source) }
+  const services: EditorServices = { persistence: {
+    save: async input => { saves.push(input); return { status: 'saved', revision: hash(input.text), receiptId: 'fixture-receipt' } },
+    writeRecovery: async input => { recovery.push(input) }, readRecovery: async path => path === recovered?.path ? recovered : undefined, clearRecovery: async path => { cleared.push(path) },
+  }, ...(language ? { language } : {}), ...(lifecycle ? { lifecycle } : {}) }
+  let change!: (value: WorkspaceFileSnapshot) => void
+  let previewChange!: (value: boolean) => void
+  let activate!: (value: boolean) => void
+  let refreshTabs!: () => void
+  function Harness() {
+    const [value, update] = React.useState(initialSnapshot ?? snapshot('one.ts'))
+    const [active, setActive] = React.useState(true)
+    const [preview, setPreview] = React.useState(initialPreview)
+    const [tabsRevision, setTabsRevision] = React.useState(0)
+    change = update; activate = setActive; previewChange = setPreview
+    refreshTabs = () => setTabsRevision(revision => revision + 1)
+    return <EditorPane root="/fixture" editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} active={active} onLeave={() => leave++} onAttach={value => selections.push(value)} />
+  }
+  const { testRender } = await import('@opentui/react/test-utils')
+  let screen!: Awaited<ReturnType<typeof testRender>>
+  await React.act(async () => { screen = await testRender(<Harness />, { width: 100, height: 30 }) })
+  const frame = async () => { await React.act(async () => { await Bun.sleep(10); await screen.renderOnce() }); return screen.captureCharFrame() }
+  const press = async (...keys: string[]) => {
+    await React.act(async () => { for (const key of keys) { if (key === 'enter') screen.mockInput.pressEnter(); else screen.mockInput.pressKey(({ esc: '\x1b', down: '\x1b[B', save: '\x13', undo: '\x1a', redo: '\x19', tab: '\x09', back: '\x1b[1;3D', forward: '\x1b[1;3C' } as Record<string, string>)[key] ?? key) }; await Bun.sleep(keys.includes('esc') ? 50 : 10) })
+    return frame()
+  }
+  await frame()
+  return { saves, recovery, cleared, selections, tabs, lifecycle, press, frame, leave: () => leave,
+    refreshTabs: async () => { await React.act(async () => refreshTabs()); return frame() },
+    change: async (value: WorkspaceFileSnapshot, preview = initialPreview) => { await React.act(async () => { change(value); previewChange(preview) }); return frame() },
+    active: async (value: boolean) => { await React.act(async () => activate(value)); return frame() },
+    close: () => React.act(async () => screen.renderer.destroy()),
+  }
+}
+
+nativeTest('Keep closes the requested tab when a delayed snapshot activates another dirty tab', async () => {
+  const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, true)
+  const lifecycle = editor.lifecycle!
+  let resolveSnapshot!: (value: WorkspaceFileSnapshot) => void
+  const pendingSnapshot = new Promise<WorkspaceFileSnapshot>(resolve => { resolveSnapshot = resolve })
+  try {
+    await editor.press('e')
+    await editor.press('X')
+    await editor.press('esc')
+    const original = editor.tabs.entries.get('one.ts')!
+    const other = editor.tabs.open(snapshot('two.ts')).tab!
+    expect(other.buffer.insert('OTHER ')).toBe(true)
+    const otherState = other.buffer.snapshot()
+    const delivery = pendingSnapshot.then(value => editor.change(value))
+
+    await editor.press('\x17')
+    expect(lifecycle.getSnapshot()).toMatchObject({ label: 'Close one.ts', paths: ['one.ts'] })
+    resolveSnapshot(snapshot('two.ts'))
+    expect(await delivery).toContain('Read-only · two.ts')
+    expect(editor.tabs.entries.get('one.ts')).toBe(original)
+
+    await React.act(async () => lifecycle.choose('keep'))
+    expect(editor.tabs.entries.has('one.ts')).toBe(false)
+    expect(editor.tabs.entries.get('two.ts')).toBe(other)
+    expect(other.buffer.snapshot()).toEqual(otherState)
+    expect(await editor.frame()).toContain('Read-only · two.ts')
+    expect(lifecycle.getSnapshot().label).toBeUndefined()
+    expect(editor.recovery).toContainEqual(expect.objectContaining({ path: 'one.ts', text: `X${source}`, dirty: true }))
+    expect(editor.saves).toEqual([])
+    expect(editor.leave()).toBe(0)
+  } finally { await editor.close() }
+})
+
+nativeTest('tabsRevision registers newly shared replacement buffers for lifecycle Save without switching tabs', async () => {
+  const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, true)
+  const lifecycle = editor.lifecycle!
+  try {
+    const added = ['two.ts', 'three.ts'].map(path => editor.tabs.open(snapshot(path)).tab!)
+    const plan = prepareWorkspaceEdits(added.map(tab => ({
+      path: tab.snapshot.path, buffer: tab.buffer, expectedVersion: tab.buffer.currentVersion,
+      edits: [{ start: 0, end: 5, text: 'omega' }],
+    })))!
+    expect(plan.apply()).toBe(true)
+    // Match project-replacement notification: track the new dirty tabs and
+    // advance only the registry revision, not the pane's active snapshot.
+    for (const tab of added) lifecycle.track(tab.buffer.snapshot())
+    expect(await editor.refreshTabs()).toContain('Read-only · one.ts')
+    let proceeded = false
+    await React.act(async () => {
+      expect(lifecycle.request('Exit', () => { proceeded = true })).toBe(false)
+    })
+    expect(lifecycle.getSnapshot().paths).toEqual(['two.ts', 'three.ts'])
+    await React.act(async () => lifecycle.choose('save'))
+
+    expect(proceeded).toBe(true)
+    expect(lifecycle.getSnapshot()).toMatchObject({ label: undefined, error: undefined, busy: false })
+    expect(editor.saves).toEqual(['two.ts', 'three.ts'].map(path => ({ path, text: source.replace('alpha', 'omega'), beforeHash: hash(source) })))
+    for (const tab of added) expect(tab.buffer.snapshot().dirty).toBe(false)
+    expect(lifecycle.hasDirty()).toBe(false)
+    expect(await editor.frame()).toContain('Read-only · one.ts')
+  } finally { await editor.close() }
+})
+
+nativeTest('large-file search line opens the matching bounded read-only window', async () => {
+  let page = 0
+  const firstPage = ['line1', 'line2', 'line3', ''].join(String.fromCharCode(10))
+  const secondPage = ['line4', 'targetSymbol', 'next'].join(String.fromCharCode(10))
+  const files: WorkspaceFilesPort = {
+    listDirectory: async () => ({ path: '', entries: [], truncated: false }),
+    readFile: async () => ({ ...snapshot('one.ts', firstPage), truncated: true, byteLength: 100_000, fileVersion: 'v1' }),
+    readRange: async (path, options) => {
+      expect(options.version === undefined || options.version === 'v1').toBe(true)
+      page++
+      const text = page === 1 ? firstPage : secondPage
+      return { path, text, kind: 'text', byteLength: 100_000, offset: options.offset,
+        nextOffset: options.offset + Buffer.byteLength(text), version: 'v1', truncated: page === 1 }
+    },
+  }
+  const editor = await fixture(undefined, 4, { ...snapshot('one.ts', firstPage), truncated: true, byteLength: 100_000, fileVersion: 'v1' }, files)
+  try {
+    expect(await editor.frame()).toContain('Read-only byte window')
+    expect(await editor.frame()).toContain('line4')
+    expect(await editor.frame()).toContain('targetSymbol')
+    expect(await editor.frame()).toContain('5    targetSymbol')
+    expect(page).toBe(2)
+  } finally { await editor.close() }
+})
+
+nativeTest('formatting shows a bounded before/after preview and applies only after explicit Y', async () => {
+  const editor = await fixture({ request: async input => ({ version: input.version, result: input.action === 'format' ? [
+    { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: 'omega' },
+  ] : [] }), dispose: async () => {} })
+  try {
+    const preview = await editor.press('f')
+    expect(preview).toContain('Formatting preview · Y apply to buffer')
+    expect(preview).toContain('- alpha = 1')
+    expect(preview).toContain('+ omega = 1')
+    expect(editor.saves).toEqual([])
+    const applied = await editor.press('y')
+    expect(applied).toContain('omega = 1')
+    expect(applied).not.toContain('alpha = 1')
+    expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('formatting cannot apply to another tab and language versions survive reopening a tab', async () => {
+  const versions: number[] = []
+  const editor = await fixture({ request: async input => {
+    if (input.path === 'one.ts') versions.push(input.version)
+    return { version: input.version, result: input.action === 'format' ? [
+      { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: 'omega' },
+    ] : [] }
+  }, dispose: async () => {} })
+  try {
+    await editor.press('f')
+    await editor.change(snapshot('two.ts', 'second tab'))
+    await editor.press('y', 'save')
+    expect(editor.saves[0]?.text).toBe('second tab')
+    await editor.change(snapshot('one.ts'))
+    await editor.press('\x17') // Ctrl+W closes the clean first tab.
+    await editor.change(snapshot('one.ts'))
+    await editor.press('s')
+    expect(versions).toHaveLength(2)
+    expect(versions[1]!).toBeGreaterThan(versions[0]!)
+    expect(await editor.frame()).not.toContain('omega')
+  } finally { await editor.close() }
+})
+
+nativeTest('word selections replace exact text and bounded captures refuse block editing and language requests', async () => {
+  const editor = await fixture()
+  try {
+    await editor.press('e')
+    await editor.press('\x04')
+    await editor.press('X')
+    await editor.press('save')
+    expect(editor.saves[0]?.text).toBe(source.replace('alpha', 'X'))
+  } finally { await editor.close() }
+  let requests = 0
+  const limited = await fixture({ request: async input => { requests++; return { version: input.version } }, dispose: async () => {} }, undefined, { ...snapshot('one.ts'), truncated: true })
+  try {
+    expect(await limited.press('b')).toContain('read-only')
+    expect(await limited.press('s')).toContain('require a complete file')
+    await limited.press('e', 'Z', 'save')
+    expect(requests).toBe(0)
+    expect(limited.saves).toEqual([])
+    expect(limited.recovery).toEqual([])
+  } finally { await limited.close() }
+})
+
+nativeTest('editor symbols navigate to the selected source line in the current buffer', async () => {
+  const editor = await fixture({ request: async input => ({ version: input.version, result: [
+    { name: 'firstSymbol', selectionRange: { start: { line: 0, character: 0 } } },
+    { name: 'targetSymbol', selectionRange: { start: { line: 2, character: 0 } } },
+  ] }), dispose: async () => {} })
+  try {
+    expect(await editor.press('s')).toContain('firstSymbol · 1')
+    expect(await editor.press('down')).toContain('targetSymbol · 3')
+    expect(await editor.press('enter')).toContain('At targetSymbol · line 3')
+    expect(await editor.frame()).toContain('  3    gamma = 3')
+  } finally { await editor.close() }
+})
+
+nativeTest('editor types and explicitly saves exact local bytes through its persistence port; undo stays local', async () => {
+  const editor = await fixture()
+  try {
+    expect(await editor.press('e')).toContain('Editing')
+    await editor.press('X')
+    await editor.press('save')
+    expect(editor.saves).toEqual([{ path: 'one.ts', beforeHash: hash(source), text: `X${source}` }])
+    expect(editor.recovery.length).toBeGreaterThan(0)
+    await editor.press('undo')
+    await editor.press('esc')
+    expect(await editor.frame()).toContain('Modified')
+    expect(editor.saves).toHaveLength(1)
+    await editor.press('save')
+    expect(editor.saves[1]).toEqual({ path: 'one.ts', beforeHash: hash(`X${source}`), text: source })
+  } finally { await editor.close() }
+})
+
+nativeTest('conflicted editing keeps ordinary i keystrokes in the local draft', async () => {
+  const editor = await fixture()
+  try {
+    await editor.press('e')
+    await editor.press('X')
+    await editor.press('esc')
+    await editor.change(snapshot('one.ts', 'external disk revision'))
+    expect(await editor.frame()).toContain('Disk changed')
+    await editor.press('e')
+    await editor.press('i')
+    await editor.press('save')
+    expect(editor.saves[0]?.text).toBe(`Xi${source}`)
+  } finally { await editor.close() }
+})
+
+nativeTest('dirty buffers survive an oversized disk revision and undo clears the obsolete recovery draft', async () => {
+  const editor = await fixture()
+  try {
+    await editor.press('e')
+    await editor.press('Z')
+    await editor.press('esc')
+    await editor.change({ ...snapshot('one.ts', 'huge disk prefix'), truncated: true, byteLength: 999_999 })
+    expect(await editor.frame()).toContain('Zalpha')
+    expect(await editor.frame()).toContain('local draft and undo retained')
+    expect(editor.cleared).toEqual([])
+    await editor.press('undo')
+    expect(await editor.frame()).toContain('alpha = 1')
+    expect(await editor.frame()).not.toContain('Zalpha')
+    expect(editor.cleared).toEqual(['one.ts'])
+    expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('dirty tabs survive opening another file, captured range is source text, and hidden editing cannot mutate', async () => {
+  const editor = await fixture()
+  try {
+    await editor.press('v', 'down', 'a')
+    expect(editor.selections).toMatchObject([{ path: 'one.ts', startLine: 1, endLine: 2, text: 'alpha = 1\nbeta = 2' }])
+    await editor.press('esc')
+    await editor.press('e')
+    await editor.press('Z')
+    await editor.press('esc')
+    await editor.change(snapshot('two.ts', 'second tab'))
+    expect(await editor.frame()).toContain('one.ts*')
+    await editor.active(false)
+    await editor.press('e', 'Q', 'save')
+    expect(editor.saves).toHaveLength(0)
+    await editor.active(true)
+    await editor.change(snapshot('one.ts'))
+    expect(await editor.frame()).toContain('Modified')
+    expect(await editor.frame()).toContain('Zalpha')
+    expect(editor.leave()).toBe(0)
+  } finally { await editor.close() }
+})
+
+nativeTest('previews replace without losing pinned or edited tabs; Enter pins', async () => {
+  const editor = await fixture(undefined, undefined, undefined, undefined, true)
+  try {
+    expect(await editor.frame()).toContain('one.ts [preview]')
+    const replaced = await editor.change(snapshot('two.ts', 'second tab'), true)
+    expect(replaced).toContain('two.ts [preview]')
+    expect(replaced).not.toContain('one.ts')
+    expect(await editor.press('enter')).not.toContain('[preview]')
+    await editor.change(snapshot('three.ts'), true)
+    await editor.press('e')
+    await editor.press('X')
+    await editor.press('esc')
+    await editor.change(snapshot('four.ts'), true)
+    expect(await editor.frame()).toContain('two.ts')
+    expect(await editor.frame()).toContain('three.ts*')
+    expect(await editor.frame()).toContain('four.ts [preview]')
+    await editor.press('back')
+    expect(await editor.frame()).toContain('Xalpha')
+    expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('an offered recovery draft pins its preview until explicitly closed', async () => {
+  const editor = await fixture(undefined, undefined, undefined, undefined, true, { path: 'one.ts', baseHash: hash(source), baseText: source, text: `RECOVERED ${source}`, version: 1 })
+  try {
+    expect(await editor.frame()).toContain('Recovered draft available')
+    expect(await editor.frame()).not.toContain('[preview]')
+    await editor.change(snapshot('two.ts'), true)
+    expect(await editor.frame()).toContain('one.ts')
+    await editor.press('back')
+    await editor.press('u')
+    expect(await editor.frame()).toContain('RECOVERED alpha')
+    expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('Back/Forward reopens replaced previews at their source position and a new open truncates forward history', async () => {
+  const reads: string[] = []
+  const files: WorkspaceFilesPort = { listDirectory: async () => ({ path: '', entries: [], truncated: false }), readFile: async path => { reads.push(path); return snapshot(path) } }
+  const editor = await fixture(undefined, undefined, undefined, files, true)
+  try {
+    await editor.press('down', 'down')
+    await editor.change(snapshot('two.ts', 'second tab'), true)
+    const back = await editor.press('back')
+    expect(back).toContain('Read-only · one.ts')
+    expect(back).toContain('3    gamma = 3')
+    expect(reads).toEqual(['one.ts'])
+    expect(await editor.press('forward')).toContain('Read-only · two.ts')
+    expect(reads).toEqual(['one.ts', 'two.ts'])
+    await editor.press('back')
+    await editor.change(snapshot('three.ts', 'new branch'), true)
+    expect(await editor.press('forward')).toContain('Read-only · three.ts')
+    expect(reads).toEqual(['one.ts', 'two.ts', 'one.ts'])
+    expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('completion results preview exact edits and apply only to the requested buffer version', async () => {
+  const editor = await fixture({ request: async input => ({ version: input.version, result: input.action === 'completion' ? [{ label: 'omega', textEdit: { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: 'omega' } }] : [] }), dispose: async () => {} })
+  try {
+    expect(await editor.press('c')).toContain('omega')
+    expect(await editor.press('enter')).toContain('Completion: omega preview')
+    expect(editor.saves).toEqual([])
+    expect(await editor.press('y')).toContain('omega = 1')
+    expect(editor.saves).toEqual([])
+    await editor.press('undo')
+    expect(await editor.frame()).toContain('alpha = 1')
+  } finally { await editor.close() }
+})
+
+nativeTest('diagnostics jump to exact source and rename stages a version-bound buffer preview', async () => {
+  const editor = await fixture({ request: async input => ({ version: input.version, result: input.action === 'diagnostics' ? { items: [{ message: 'use another name', severity: 2, range: { start: { line: 2, character: 0 }, end: { line: 2, character: 5 } } }] } : input.action === 'rename' ? { documents: [{ uri: 'file:///fixture/one.ts', version: input.version, edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: input.newName }] }] } : [] }), dispose: async () => {} })
+  try {
+    expect(await editor.press('l')).toContain('use another name')
+    expect(await editor.press('enter')).toContain('3    gamma = 3')
+    await editor.press('z')
+    await editor.press('renamed')
+    expect(await editor.press('enter')).toContain('Rename preview')
+    expect(await editor.press('y')).toContain('Language edits applied')
+    await editor.press('back')
+    expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('same-file line jumps and ranged-window history restore exact source positions', async () => {
+  const editor = await fixture()
+  try {
+    await editor.press('g')
+    await editor.press('3')
+    expect(await editor.press('enter')).toContain('3    gamma = 3')
+    expect(await editor.press('back')).toContain('1    alpha = 1')
+    expect(await editor.press('forward')).toContain('3    gamma = 3')
+  } finally { await editor.close() }
+  const text = 'first\nsecond\nthird\nfourth\n'
+  const disk = { ...snapshot('large.ts', text), truncated: true, fileVersion: 'range-v1', byteLength: 900_000 }
+  let unavailable = false
+  const files: WorkspaceFilesPort = {
+    listDirectory: async () => ({ path: '', entries: [], truncated: false }), readFile: async path => path === 'large.ts' ? disk : snapshot(path),
+    readRange: async (path, options) => {
+      if (unavailable) throw new Error('range unavailable')
+      return { path, text, kind: 'text', byteLength: 900_000, offset: options.offset, nextOffset: Buffer.byteLength(text), version: 'range-v1', truncated: true }
+    },
+  }
+  const ranged = await fixture(undefined, 3, disk, files, true)
+  try {
+    expect(await ranged.frame()).toContain('3    third')
+    await ranged.change(snapshot('other.ts', 'current document'), true)
+    unavailable = true
+    expect(await ranged.press('back')).toContain('range unavailable')
+    expect(await ranged.frame()).toContain('Read-only · other.ts')
+    unavailable = false
+    const restored = await ranged.press('back')
+    expect(restored).toContain('Read-only · large.ts')
+    expect(restored).toContain('3    third')
+    expect(ranged.saves).toEqual([])
+  } finally { await ranged.close() }
+})
+
+nativeTest('failed and superseded history reads cannot retarget the editor or advance its history', async () => {
+  let reject = true
+  let resolve!: (value: WorkspaceFileSnapshot) => void
+  let signal: AbortSignal | undefined
+  const files: WorkspaceFilesPort = { listDirectory: async () => ({ path: '', entries: [], truncated: false }), readFile: async (path, abort) => {
+    if (reject) throw new Error('file deleted')
+    signal = abort
+    return new Promise<WorkspaceFileSnapshot>(yes => { resolve = yes })
+  } }
+  const editor = await fixture(undefined, undefined, undefined, files, true)
+  try {
+    await editor.change(snapshot('two.ts', 'current'), true)
+    expect(await editor.press('back')).toContain('Cannot reopen one.ts: file deleted')
+    expect(await editor.frame()).toContain('Read-only · two.ts')
+    reject = false
+    await editor.press('back')
+    await editor.change(snapshot('three.ts', 'newest'), true)
+    expect(signal?.aborted).toBe(true)
+    await React.act(async () => resolve(snapshot('one.ts', 'STALE HISTORY')))
+    expect(await editor.frame()).toContain('Read-only · three.ts')
+    expect(await editor.frame()).not.toContain('STALE HISTORY')
+  } finally { await editor.close() }
+})
+
+nativeTest('Alt arrows keep word movement in edit mode; closing the final clean tab really closes it', async () => {
+  const editor = await fixture()
+  try {
+    await editor.change(snapshot('two.ts', 'second word'))
+    await editor.press('e')
+    await editor.press('\x1b[F', 'back')
+    await editor.press('X')
+    await editor.press('save')
+    expect(editor.saves[0]?.path).toBe('two.ts')
+    expect(editor.saves[0]?.text).toBe('second Xword')
+    await editor.press('esc', '\x17')
+    expect(await editor.frame()).toContain('Read-only · one.ts')
+    expect(await editor.press('\x17')).toContain('No open files')
+    expect(editor.leave()).toBe(1)
+    expect(await editor.press('back')).toContain('Read-only · two.ts')
+    expect(await editor.frame()).toContain('second Xword')
+  } finally { await editor.close() }
+})

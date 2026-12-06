@@ -529,11 +529,15 @@ export const AgentBranchWrapper = memo(
       )
     }
 
-    const isCollapsed = agentBlock.isCollapsed ?? false
+    const finalResult = getAgentFinalResult(agentBlock)
+    const isCollapsed = agentBlock.isCollapsed ?? (
+      finalResult !== undefined &&
+      ['complete', 'partial', 'failed', 'cancelled'].includes(agentBlock.status) &&
+      !agentBlock.userOpened
+    )
     const evidenceScope = outputBlockScope(outputScope ?? { messageId: keyPrefix, path: [] }, siblingBlocks ?? [agentBlock], agentBlock)
 
     const triageEvidence = getReviewTriageEvidence(agentBlock)
-    const finalResult = getAgentFinalResult(agentBlock)
     const preview = finalResult ? '' : getCollapsedPreview(
       agentBlock,
       isStreaming,

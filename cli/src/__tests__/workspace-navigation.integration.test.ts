@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -114,6 +114,17 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await Bun.sleep(250)
     press('PageUp')
     await see('Latest', alphaTail)
+    await Bun.sleep(250) // Capture the settled manual-scroll anchor, not an animation frame.
+    const reading = await see('Latest', alphaTail)
+    const readingLines = reading.match(/Older saved line \d+/g)
+    expect(readingLines?.length).toBeGreaterThan(0)
+    press('F2')
+    await see('Backspace Parent')
+    press('F3')
+    await see('Local Changes')
+    press('F4')
+    const returnedReading = await see('Latest', alphaTail)
+    expect(returnedReading.match(/Older saved line \d+/g)).toEqual(readingLines)
     press('F8')
     await see('Agents ·')
     press('Escape')
@@ -123,6 +134,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await see(alphaTail, isWorkspace)
     tmuxCommand(['send-keys', '-l', '-t', pane, '/workspace'])
     await see('/workspace')
+    await Bun.sleep(120)
     press('Enter')
     await see(isWorkspace)
     expect(await see(second)).not.toContain(foreign)
@@ -130,6 +142,104 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await see(alphaTail, isWorkspace)
     tmuxCommand(['send-keys', '-l', '-t', pane, draft])
     await see(draft)
+    press('Left', 'Left', 'Left', 'Left', 'Left')
+    // Exercise the new repository destinations with an unrelated draft intact.
+    // Files opens one captured source and returns through the exact parent.
+    writeFileSync(join(cwd, 'browse-me.ts'), 'export const WORKSPACE_SOURCE = 42\n')
+    const initGit = Bun.spawnSync(['git', 'init', '--quiet', '--template='], { cwd })
+    expect(initGit.exitCode).toBe(0)
+    press('F7')
+    await see(isWorkspace)
+    press('f')
+    await see('Backspace Parent')
+    press('r') // The earlier Files visit is retained; observation refresh is explicit.
+    await see('browse-me.ts')
+    for (let attempt = 0; attempt < 12 && !capture().includes('› browse-me.ts'); attempt++) {
+      press('Down')
+      await Bun.sleep(50)
+    }
+    expect(capture()).toContain('› browse-me.ts')
+    press('Enter')
+    await see('WORKSPACE_SOURCE')
+    press('v')
+    await see('Selecting lines 1–1')
+    press('a')
+    press('Escape') // Cancel selection without dropping the captured attachment.
+    await Bun.sleep(160)
+    press('e')
+    await see('Editing · browse-me.ts')
+    tmuxCommand(['send-keys', '-l', '-t', pane, 'X'])
+    await see('Modified')
+    expect(readFileSync(join(cwd, 'browse-me.ts'), 'utf8')).toBe('export const WORKSPACE_SOURCE = 42\n')
+    press('C-s')
+    await waitFor(() => readFileSync(join(cwd, 'browse-me.ts'), 'utf8'), text => text === 'Xexport const WORKSPACE_SOURCE = 42\n', 'saved edited disk bytes')
+    await see('Saved · exact disk basis verified')
+    expect(readFileSync(join(cwd, 'browse-me.ts'), 'utf8')).toBe('Xexport const WORKSPACE_SOURCE = 42\n')
+    press('C-z')
+    await see('Modified')
+    expect(readFileSync(join(cwd, 'browse-me.ts'), 'utf8')).toBe('Xexport const WORKSPACE_SOURCE = 42\n')
+    press('C-s')
+    await waitFor(() => readFileSync(join(cwd, 'browse-me.ts'), 'utf8'), text => text === 'export const WORKSPACE_SOURCE = 42\n', 'saved undo disk bytes')
+    await see('Saved · exact disk basis verified')
+    expect(readFileSync(join(cwd, 'browse-me.ts'), 'utf8')).toBe('export const WORKSPACE_SOURCE = 42\n')
+    press('Escape') // Edit → read.
+    await see('Read-only · browse-me.ts')
+    // Search opens a retained tab; real terminal Alt-arrows restore exact file history.
+    writeFileSync(join(cwd, 'history-next.ts'), 'export const HISTORY_NEXT = 7\n')
+    press('Tab', 'q')
+    await see('Quick Open')
+    await see('Scanned') // Wait for the focused query input and initial inventory to settle.
+    await Bun.sleep(120)
+    tmuxCommand(['send-keys', '-l', '-t', pane, 'history-next.ts'])
+    await see('› history-next.ts')
+    press('Enter')
+    await see('Read-only · history-next.ts')
+    press('M-Left')
+    await see('Read-only · browse-me.ts')
+    press('M-Right')
+    await see('Read-only · history-next.ts')
+    press('C-w')
+    await see('Read-only · browse-me.ts')
+    press('Escape') // Detail → list.
+    await Bun.sleep(160)
+    press('Escape') // Files → Workspace.
+    await see(isWorkspace)
+    press('g')
+    await see('Local Changes')
+    press('r')
+    await see('untracked · ? · browse-me.ts')
+    for (let attempt = 0; attempt < 16 && !capture().includes('› untracked · ? · browse-me.ts'); attempt++) {
+      press('Down')
+      await Bun.sleep(50)
+    }
+    expect(capture()).toContain('› untracked · ? · browse-me.ts')
+    press('Enter')
+    await see('WORKSPACE_SOURCE')
+    press('Escape')
+    await Bun.sleep(160)
+    press('Escape')
+    await see(isWorkspace)
+    press('Escape')
+    await see(draft, isWorkspace)
+    await see('1 attachments')
+    tmuxCommand(['send-keys', '-l', '-t', pane, 'X'])
+    await see(`${draft.slice(0, -5)}X${draft.slice(-5)}`)
+    press('BSpace', 'End')
+    await see(draft)
+    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [160, 40]]) {
+      tmuxCommand(['resize-window', '-t', 'workspace:0', '-x', String(width), '-y', String(height)])
+      press('F2')
+      await see('browse-me.ts')
+      if (width === 160) {
+        await see('F5 Focus chat')
+        press('F5')
+        await see('F5 Focus files')
+      }
+      press('F4')
+      await see(draft)
+      await see('1 attachments')
+    }
+    tmuxCommand(['resize-window', '-t', 'workspace:0', '-x', '112', '-y', '26'])
     press('F7')
     await see(isWorkspace)
     await see(second)
@@ -202,7 +312,7 @@ test.skipIf(process.platform !== 'linux' || tmux === null || !process.geteuid)(
     const otherChatId = 'other-chat'
     const decoys = ['Wrong local transcript', 'Wrong other transcript']
     const draft = 'Unsent attached draft'
-    const draftInComposer = new RegExp(`^\\s*│ ${draft}(?:[▍█▏│ ]|$)`, 'm')
+    const draftInComposer = new RegExp(`^\\s*(?:│ )?${draft}(?:[▍█▏│ ]|$)`, 'm')
     const workspace = 'Workspace ·'
     const reattached = 'Reattached to the saved session.'
     const env = {

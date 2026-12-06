@@ -17,7 +17,6 @@ import {
   type MarkdownPalette,
 } from '../../utils/markdown-renderer'
 import { CompactionBox } from '../renderers/compaction-box'
-import { CompletionSummaryBox } from '../renderers/completion-summary-box'
 import { ContextBox } from '../renderers/context-box'
 import { DoctorBox } from '../renderers/doctor-box'
 import { GateStateBox } from '../renderers/gate-state-box'
@@ -182,14 +181,17 @@ const SingleBlockContent = memo(
       }
 
       case 'completion-summary': {
-        return (
-          <box
+        // Historical transcripts retain this legacy activity-count block, but
+        // it is redundant with the tool/agent transcript. Preserve the only
+        // actionable signal it could carry: unfinished validation/review work.
+        return block.summary.gateIncomplete ? (
+          <text
             key={`${messageId}-completion-summary-${idx}`}
-            style={{ width: '100%' }}
+            style={{ wrapMode: 'word', fg: theme.warning }}
           >
-            <CompletionSummaryBox block={block} />
-          </box>
-        )
+            {block.summary.gateIncomplete}
+          </text>
+        ) : null
       }
 
       case 'compaction': {

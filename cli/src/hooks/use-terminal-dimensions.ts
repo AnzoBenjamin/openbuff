@@ -1,5 +1,8 @@
 import { useRenderer } from '@opentui/react'
-import { useMemo, useSyncExternalStore } from 'react'
+import { createContext, useContext, useMemo, useSyncExternalStore } from 'react'
+
+/** Allocated pane geometry; native renderer subscriptions remain shared. */
+export const TerminalViewport = createContext<{ width: number; height: number } | null>(null)
 
 type Renderer = ReturnType<typeof useRenderer>
 
@@ -42,6 +45,7 @@ function createDimensionStore(renderer: Renderer) {
 
 export const useTerminalDimensions = () => {
   const renderer = useRenderer()
+  const viewport = useContext(TerminalViewport)
   let store = dimensionStores.get(renderer)
   if (!store) {
     store = createDimensionStore(renderer)
@@ -77,8 +81,8 @@ export const useTerminalDimensions = () => {
     [measuredHeight, renderer?.height],
   )
 
-  const terminalWidth = resolvedTerminalWidth
-  const terminalHeight = resolvedTerminalHeight
+  const terminalWidth = viewport?.width ?? resolvedTerminalWidth
+  const terminalHeight = viewport?.height ?? resolvedTerminalHeight
   const separatorWidth = useMemo(
     () => Math.max(1, Math.floor(terminalWidth) - 2),
     [terminalWidth],

@@ -100,6 +100,31 @@ renderTest('Workspace offers direct work actions without opening another row or 
   } finally { await React.act(async () => setup.renderer.destroy()) }
 })
 
+renderTest('Workspace opens Files and Changes as navigation and suspends their controls under a decision', async () => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const actions: string[] = []
+  const props = { scope: 'repository-actions', projectLabel: 'fixture', rows, unread: 0,
+    onClose: () => {}, onJobs: () => {}, onActivity: () => {}, onCoordination: () => {}, onSelectSession: () => false,
+    onFiles: () => { actions.push('files') }, onChanges: () => { actions.push('changes') } }
+  let suspend = () => {}
+  function Fixture() {
+    const [suspended, setSuspended] = React.useState(false)
+    suspend = () => setSuspended(true)
+    return <WorkspaceScreen {...props} suspended={suspended} />
+  }
+  const setup = await testRender(<Fixture />, { width: 60, height: 18 })
+  try {
+    await setup.renderOnce()
+    expect(setup.captureCharFrame()).toContain('F Files')
+    expect(setup.captureCharFrame()).toContain('G Changes')
+    await React.act(async () => { setup.mockInput.pressKey('f'); setup.mockInput.pressKey('g') })
+    expect(actions).toEqual(['files', 'changes'])
+    await React.act(async () => { suspend() })
+    await React.act(async () => { setup.mockInput.pressKey('f'); setup.mockInput.pressKey('g') })
+    expect(actions).toEqual(['files', 'changes'])
+  } finally { await React.act(async () => setup.renderer.destroy()) }
+})
+
 renderTest('workspace never retargets a vanished selection or switches a busy chat', async () => {
   workspaceNavigation.select('no-retarget', 'linked:vanished')
   const screen = await render('no-retarget', 'Finish the current turn before switching sessions.')

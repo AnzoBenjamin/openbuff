@@ -141,6 +141,122 @@ jobs:
       #   uses: mxschmitt/action-tmate@v3
       #   timeout-minutes: 15 # optional guard
 
+  editor-platform:
+    needs: [build-and-check]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            platform: linux
+          - os: macos-15-intel
+            platform: darwin
+          - os: windows-latest
+            platform: win32
+    name: editor-platform-${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.4'
+
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build SDK
+        working-directory: sdk
+        run: bun run build
+
+      - name: Typecheck CLI on the native OS
+        working-directory: cli
+        run: bun run typecheck
+
+      - name: Run editor and workspace boundary tests on the native OS
+        working-directory: cli
+        run: >-
+          bun --no-env-file --no-install test
+          --preload ./scripts/preload-opentui.ts --isolate
+          src/editor/__tests__/editor-buffer.test.ts
+          src/editor/__tests__/editor-text-store.test.ts
+          src/editor/__tests__/editor-persistence.test.ts
+          src/editor/__tests__/editor-private-storage.test.ts
+          src/editor/__tests__/editor-lifecycle.test.ts
+          src/editor/__tests__/editor-project-edits.test.ts
+          src/editor/__tests__/editor-workspace-edits.test.ts
+          src/workspace/__tests__/workspace-files.test.ts
+          src/workspace/__tests__/workspace-files-windows-cases.test.ts
+          src/workspace/__tests__/workspace-document.test.ts
+          src/workspace/__tests__/workspace-lines.test.ts
+          src/workspace/__tests__/workspace-scope.test.ts
+          src/workspace/__tests__/workspace-search.test.ts
+          src/workspace/__tests__/workspace-observation.test.ts
+          src/workspace/__tests__/workspace-controller.test.ts
+          src/workspace/__tests__/workspace-git.test.ts
+          src/components/workspace/__tests__/editor-pane.test.tsx
+          src/components/workspace/__tests__/editor-reading.test.tsx
+          src/components/workspace/__tests__/file-search-screen.test.tsx
+          src/components/workspace/__tests__/repository-browser-screen.test.tsx
+          src/components/workspace/__tests__/workspace-replace-screen.test.tsx
+          src/components/workspace/__tests__/editor-file-actions.test.tsx
+          src/__tests__/workspace-shell-chat.test.tsx
+
+      - name: Run editor language fake-server tests on the native OS
+        run: >-
+          bun --no-env-file --no-install test --isolate
+          sdk/src/__tests__/editor-language.test.ts
+          sdk/src/__tests__/editor-language-process.test.ts
+
+      - name: Set up Rust for the native authority
+        if: runner.os != 'macOS'
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Build the native authority for the actual runner OS
+        if: runner.os != 'macOS'
+        working-directory: rust
+        run: cargo build --release --locked -p openbuff-native
+
+      - name: Run native authority OS tests
+        if: runner.os != 'macOS'
+        working-directory: rust
+        run: cargo test --locked -p openbuff-native --lib -- --test-threads=1
+
+      - name: Execute native daemon through SDK and editor
+        if: runner.os != 'macOS'
+        run: >-
+          bun --no-env-file --no-install -e '
+          const path = await import("node:path");
+          const binary = path.join(process.cwd(), "rust", "target", "release", process.platform === "win32" ? "openbuff-native.exe" : "openbuff-native");
+          const result = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", "test", "--isolate",
+          "common/src/util/__tests__/repository-authority-endpoint.test.ts",
+          "sdk/src/__tests__/native-authority-platform.integration.test.ts",
+          "cli/src/editor/__tests__/editor-native-authority.integration.test.ts"],
+          {env: {...process.env, OPENBUFF_TEST_AUTHORITY_BINARY: binary}, stdout: "inherit", stderr: "inherit"});
+          process.exit(result.exitCode);'
+
+      - name: Verify editor workspace on the actual runner OS
+        env:
+          OPENBUFF_EDITOR_PLATFORM_EVIDENCE: ${{ runner.temp }}/editor-platform.json
+          OPENBUFF_EDITOR_EXPECT_PLATFORM: ${{ matrix.platform }}
+        run: bun --no-env-file --no-install cli/scripts/verify-editor-platform.ts
+
+      - name: Upload platform receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: editor-platform-${{ matrix.platform }}
+          path: ${{ runner.temp }}/editor-platform.json
+          if-no-files-found: error
+
   # Template for test jobs
   test:
     needs: [build-and-check]

@@ -17,6 +17,7 @@ import {
   RepositoryAuthorityClient,
   RepositoryAuthorityRefusal,
   RepositoryAuthorityUnavailable,
+  isRepositoryAuthorityEndpoint,
 } from './repository-authority-client'
 
 const action = new AsyncLocalStorage<AuthorityIdentity>()
@@ -43,7 +44,7 @@ export class NativeCommitUnconfirmed extends Error {
 
 export class NativeRepositoryWriter {
   static async select(cwd: string, socketPath: string): Promise<NativeRepositoryWriter | undefined> {
-    if (!path.isAbsolute(socketPath)) throw new RepositoryAuthorityUnavailable('the daemon socket path must be absolute')
+    if (!isRepositoryAuthorityEndpoint(socketPath)) throw new RepositoryAuthorityUnavailable('select an absolute Unix socket or local Windows authority named pipe')
     const root = await realpath(cwd)
     const { client, record } = await RepositoryAuthorityClient.connect({ socketPath })
     try {

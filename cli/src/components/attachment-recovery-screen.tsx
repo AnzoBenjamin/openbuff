@@ -16,6 +16,7 @@ import type { PendingAttachment } from '../types/store'
 import type { OutputDocument } from '../utils/output-document'
 
 interface AttachmentRecoveryScreenProps {
+  suspended?: boolean
   onClose: () => void
   loadAttachment?: typeof retryPendingAttachment
 }
@@ -28,6 +29,7 @@ type ReadOperation = {
 
 /** Composer attachment operations never touch the conversation draft or queued removal history. */
 export function AttachmentRecoveryScreen({
+  suspended = false,
   onClose,
   loadAttachment = retryPendingAttachment,
 }: AttachmentRecoveryScreenProps) {
@@ -189,6 +191,7 @@ export function AttachmentRecoveryScreen({
     setNotice('Attachment restored · original capture and source retained')
   }
   useKeyboard((key) => {
+    if (suspended || key.defaultPrevented) return
     if (inspection) return
     const index = Math.min(
       selectedRef.current,
@@ -220,6 +223,7 @@ export function AttachmentRecoveryScreen({
   if (inspection)
     return (
       <OutputReaderScreen
+        suspended={suspended}
         messages={[]}
         initialDocument={inspection}
         onClose={() => setInspection(null)}

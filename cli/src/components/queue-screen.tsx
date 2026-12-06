@@ -36,6 +36,7 @@ export interface QueueScreenProps extends Pick<
   | 'pauseQueue'
   | 'resumeQueue'
 > {
+  suspended?: boolean
   onClose: () => void
   onRestore: (message: QueuedMessage) => boolean
   attachmentRemovalCount?: number
@@ -270,7 +271,7 @@ export function QueueScreen(props: QueueScreenProps) {
     }
   }
   useKeyboard((key) => {
-    if (editing || inspection) return
+    if (props.suspended || key.defaultPrevented || editing || inspection) return
     if (attachmentTarget) {
       const message = props.queuedMessages.find(
         (item) => item.id === attachmentTarget,
@@ -483,6 +484,7 @@ export function QueueScreen(props: QueueScreenProps) {
   if (inspection)
     return (
       <OutputReaderScreen
+        suspended={props.suspended}
         messages={[]}
         initialDocument={inspection}
         onClose={() => setInspection(null)}
@@ -692,7 +694,8 @@ export function QueueScreen(props: QueueScreenProps) {
         <MultilineInput
           value={text}
           cursorPosition={cursor}
-          focused={true}
+          focused={!props.suspended}
+          pasteEnabled={!props.suspended}
           minHeight={3}
           maxHeight={Math.max(3, bodyHeight)}
           onChange={({ text, cursorPosition }) => {
