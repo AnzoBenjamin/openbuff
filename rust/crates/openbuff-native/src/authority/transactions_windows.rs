@@ -731,6 +731,21 @@ unsafe extern "system" {
         information: u32,
         descriptor: *const c_void,
     ) -> i32;
+    fn SetSecurityInfo(
+        handle: *mut c_void,
+        object_type: u32,
+        information: u32,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> u32;
+    fn GetSecurityDescriptorDacl(
+        descriptor: *const c_void,
+        present: *mut i32,
+        acl: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
     fn GetSecurityDescriptorControl(
         descriptor: *const c_void,
         control: *mut u16,
@@ -769,6 +784,7 @@ impl Descriptor {
             )
         };
         let mut components = serde_json::Map::new();
+        let mut acl_content_hashes = serde_json::Map::new();
         for (name, offset, mask) in [
             ("owner", 4, 0x0001),
             ("group", 8, 0x0002),
@@ -786,11 +802,22 @@ impl Descriptor {
                 super::super::windows_security::canonical_security_descriptor(&projected)
                     .map_err(security_refusal)?;
             components.insert(name.to_owned(), json!(sha256_label(&semantic)));
+            if offset == 16 || offset == 12 {
+                // Diagnostic only: separate ACL presence/content/order/ACE flags
+                // from descriptor-level controls. Equality still uses the full key.
+                let present = if offset == 16 { 0x0004 } else { 0x0010 };
+                projected[2..4].copy_from_slice(&(0x8000 | (control & present)).to_le_bytes());
+                let content =
+                    super::super::windows_security::canonical_security_descriptor(&projected)
+                        .map_err(security_refusal)?;
+                acl_content_hashes.insert(name.to_owned(), json!(sha256_label(&content)));
+            }
         }
         Ok(json!({
             "control": format!("{control:#06x}"),
             "semanticHash": sha256_label(&self.canonical),
             "components": components,
+            "aclContentHashes": acl_content_hashes,
         }))
     }
 }
@@ -923,6 +950,53 @@ fn create_postimage(
                 ),
             ));
         }
+        let auto_dacl_information = if control & 0x1404 == 0x0404 {
+            // SetKernelObjectSecurity uses the legacy inheritance model and can
+            // clear SE_DACL_AUTO_INHERITED. SetSecurityInfo supports automatic
+            // inheritance and keeps allow/deny ordering (Microsoft's "Automatic
+            // Propagation of Inheritable ACEs" and SetSecurityInfo contracts).
+            // Reapply only this present, unprotected, auto-inherited DACL. The
+            // staging parent can contribute different ACEs; exact readback below
+            // must reject any changed grant, order, presence or control bit.
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut dacl = null_mut();
+            if unsafe {
+                GetSecurityDescriptorDacl(
+                    descriptor.storage.as_ptr().cast(),
+                    &mut present,
+                    &mut dacl,
+                    &mut defaulted,
+                )
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let auto_information = 4 | 0x20000000; // DACL | UNPROTECTED_DACL
+            let status = unsafe {
+                SetSecurityInfo(
+                    file.as_raw_handle(),
+                    1, // SE_FILE_OBJECT; this is a new regular file, with no children.
+                    auto_information,
+                    null_mut(),
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                )
+            };
+            if status != 0 {
+                return Err(Refusal::new(
+                    "security-unavailable",
+                    format!(
+                        "cannot restore source DACL automatic inheritance before publication: {}",
+                        std::io::Error::from_raw_os_error(status as i32),
+                    ),
+                ));
+            }
+            Some(auto_information)
+        } else {
+            None
+        };
         let actual = self::descriptor(&file)?;
         if actual.canonical != descriptor.canonical {
             return Err(Refusal::new(
@@ -931,6 +1005,7 @@ fn create_postimage(
             )
             .with(json!({
                 "securityInformation": format!("{information:#010x}"),
+                "autoDaclSecurityInformation": auto_dacl_information.map(|mask| format!("{mask:#010x}")),
                 "expected": descriptor.diagnostics()?,
                 "actual": actual.diagnostics()?,
             })));

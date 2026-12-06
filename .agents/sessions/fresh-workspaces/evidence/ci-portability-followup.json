@@ -37,6 +37,14 @@
     "inheritedAclFixture": "identity-checked WRITE_DAC handle performs setup; unchanged exact postmutation/restart assertions",
     "local": { "storageCasesPassed": 47, "nativeHostSkips": 4, "mountedShellCasesPassed": 6, "cliTypecheck": "passed", "windowsRustTests": "linked, not executed" }
   },
+  "nativeProvisioningRun": {
+    "head": "af87a6e913b1067ec0302ee01c6d07135a8a8584",
+    "mainCi": 47636039714,
+    "rustPr": 47636039858,
+    "pushHook": "passed",
+    "windowsRust": { "passed": 40, "failed": 1, "failure": "valid inherited-DACL source reaches replacement; legacy security setter loses AUTO_INHERITED", "expectedControl": "0x8c04", "actualControl": "0x8804", "publication": "refused before commit" },
+    "editorResults": { "linux": "passed all steps", "darwin": { "headlessPassed": 198, "headlessSkipped": 11, "uiPassed": 54, "languagePassed": 20, "receiptPassed": true, "receipt": "/tmp/openbuff-ci-47636039714-receipts/editor-platform-darwin/editor-platform.json", "nativeDaemon": "excluded by workflow" }, "win32": { "headlessPassed": 174, "headlessSkipped": 8, "headlessFailed": 24, "blocker": "new directories use a different default owner; strict current-user owner check refuses" } }
+  },
   "corrections": [
     "Generate CLI agents before mounted workspace tests; separate headless and mounted test processes",
     "Pin canonical trusted recovery ancestors; retain strict private descendant and Windows reparse checks",

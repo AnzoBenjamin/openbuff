@@ -10,22 +10,7 @@ unsafe extern "system" {
         descriptor: *mut *mut c_void,
         length: *mut u32,
     ) -> i32;
-    fn GetSecurityDescriptorDacl(
-        descriptor: *const c_void,
-        present: *mut i32,
-        acl: *mut *mut c_void,
-        defaulted: *mut i32,
-    ) -> i32;
     fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
-    fn SetSecurityInfo(
-        handle: *mut c_void,
-        object_type: u32,
-        information: u32,
-        owner: *mut c_void,
-        group: *mut c_void,
-        dacl: *mut c_void,
-        sacl: *mut c_void,
-    ) -> u32;
     fn GetAclInformation(
         acl: *const c_void,
         information: *mut c_void,
@@ -110,67 +95,62 @@ fn source_descriptor(h: &Harness, name: &str) -> Descriptor {
     descriptor(&snapshot.file).unwrap()
 }
 
-#[test]
-fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
-    mutation_security_available();
-    let mut h = Harness::new();
-    fs::write(h.root.join("inherited"), b"before").unwrap();
-    {
-        let parent = HeldParent::open(&h.authority().root, "inherited", false).unwrap();
-        let (snapshot, basis) = parent.open_image().unwrap().unwrap();
-        let path = parent.directory.path().join(&parent.name);
-        // The basis snapshot has DELETE access but lacks WRITE_DAC. Retain its
-        // exact identity through a metadata handle before releasing it: a new
-        // share-3 handle cannot coexist with the snapshot's DELETE access.
-        let held = native::open_checked(&path, 0x20000 | 0x80, 7).unwrap();
-        assert_eq!(native::identity(&held).unwrap(), basis.identity);
-        drop(snapshot);
-        let security_file = native::open_checked(
-            &path,
-            0x20000 | 0x40000 | 0x80, // READ_CONTROL | WRITE_DAC | READ_ATTRIBUTES
-            3,                        // FILE_SHARE_READ | FILE_SHARE_WRITE
+fn inherit_parent_dacl(h: &Harness, name: &str) {
+    let parent = HeldParent::open(&h.authority().root, name, false).unwrap();
+    let (snapshot, basis) = parent.open_image().unwrap().unwrap();
+    let path = parent.directory.path().join(&parent.name);
+    // The basis snapshot has DELETE access but lacks WRITE_DAC. Retain its
+    // exact identity through a metadata handle before releasing it: a new
+    // share-3 handle cannot coexist with the snapshot's DELETE access.
+    let held = native::open_checked(&path, 0x20000 | 0x80, 7).unwrap();
+    assert_eq!(native::identity(&held).unwrap(), basis.identity);
+    drop(snapshot);
+    let security_file = native::open_checked(
+        &path,
+        0x20000 | 0x40000 | 0x80, // READ_CONTROL | WRITE_DAC | READ_ATTRIBUTES
+        3,                        // FILE_SHARE_READ | FILE_SHARE_WRITE
+    )
+    .unwrap();
+    assert_eq!(native::identity(&security_file).unwrap(), basis.identity);
+    // SetSecurityInfo with UNPROTECTED_DACL_SECURITY_INFORMATION enables
+    // parent inheritance. Supply a non-NULL empty explicit ACL so the
+    // parent's OICI current-user grant supplies the actual inherited ACEs;
+    // ordinary CreateFile/default-descriptor behavior need not mark them ID.
+    // The ACL header is 8 bytes and requires DWORD alignment (winnt.h).
+    let mut empty_acl = [0u32; 2];
+    assert_ne!(
+        unsafe { InitializeAcl(empty_acl.as_mut_ptr().cast(), 8, 2) },
+        0,
+        "cannot initialize inheritance fixture ACL: {}",
+        std::io::Error::last_os_error()
+    );
+    let status = unsafe {
+        SetSecurityInfo(
+            security_file.as_raw_handle(),
+            1,              // SE_FILE_OBJECT
+            4 | 0x20000000, // DACL | UNPROTECTED_DACL
+            null_mut(),
+            null_mut(),
+            empty_acl.as_mut_ptr().cast(),
+            null_mut(),
         )
-        .unwrap();
-        assert_eq!(native::identity(&security_file).unwrap(), basis.identity);
-        // SetSecurityInfo with UNPROTECTED_DACL_SECURITY_INFORMATION enables
-        // parent inheritance. Supply a non-NULL empty explicit ACL so the
-        // parent's OICI current-user grant supplies the actual inherited ACEs;
-        // ordinary CreateFile/default-descriptor behavior need not mark them ID.
-        // The ACL header is 8 bytes and requires DWORD alignment (winnt.h).
-        let mut empty_acl = [0u32; 2];
-        assert_ne!(
-            unsafe { InitializeAcl(empty_acl.as_mut_ptr().cast(), 8, 2) },
-            0,
-            "cannot initialize inheritance fixture ACL: {}",
-            std::io::Error::last_os_error()
-        );
-        let status = unsafe {
-            SetSecurityInfo(
-                security_file.as_raw_handle(),
-                1,              // SE_FILE_OBJECT
-                4 | 0x20000000, // DACL | UNPROTECTED_DACL
-                null_mut(),
-                null_mut(),
-                empty_acl.as_mut_ptr().cast(),
-                null_mut(),
-            )
-        };
-        assert_eq!(
-            status,
-            0,
-            "cannot recompute source inheritance: {}",
-            std::io::Error::from_raw_os_error(status as i32)
-        );
-        assert_eq!(native::identity(&security_file).unwrap(), basis.identity);
-        assert_eq!(native::identity(&held).unwrap(), basis.identity);
-        // Release the setup handles and reobserve the installed descriptor.
-    }
-    let source = source_descriptor(&h, "inherited");
-    // Inherited ACE flags below establish inheritance. SE_DACL_AUTO_INHERITED
-    // is separate propagation bookkeeping and need not be set on this child.
-    // Require a present, unprotected DACL and absent SACL; preserve all actual
-    // control bits in the canonical comparisons after replacement and rollback.
-    assert_eq!(source.control().unwrap() & 0x1014, 0x0004);
+    };
+    assert_eq!(
+        status,
+        0,
+        "cannot recompute source inheritance: {}",
+        std::io::Error::from_raw_os_error(status as i32)
+    );
+    assert_eq!(native::identity(&security_file).unwrap(), basis.identity);
+    assert_eq!(native::identity(&held).unwrap(), basis.identity);
+    // Release the setup handles and reobserve the installed descriptor.
+}
+
+fn require_inherited_dacl_without_sacl(source: &Descriptor) {
+    // The explicit SetSecurityInfo setup must establish both an inherited ACE
+    // and the modern inheritance control, a present/unprotected DACL and absent
+    // SACL. Preserve every actual bit in the later full canonical comparisons.
+    assert_eq!(source.control().unwrap() & 0x1414, 0x0404);
     let mut present = 0;
     let mut defaulted = 0;
     let mut acl = null_mut();
@@ -214,6 +194,16 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
         acl_size[0],
         source.control().unwrap()
     );
+}
+
+#[test]
+fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
+    mutation_security_available();
+    let mut h = Harness::new();
+    fs::write(h.root.join("inherited"), b"before").unwrap();
+    inherit_parent_dacl(&h, "inherited");
+    let source = source_descriptor(&h, "inherited");
+    require_inherited_dacl_without_sacl(&source);
 
     let change = h.change("inherited", Some(b"before"), Some(b"after"));
     let result = h.ok(h.request("inherited-replace", vec![change]));
@@ -233,6 +223,185 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
         source_descriptor(&h, "inherited").canonical,
         source.canonical
     );
+}
+
+#[test]
+fn acl_content_diagnostics_separate_inheritance_controls_from_ace_semantics() {
+    let text: Vec<u16> = "D:AI(A;ID;FR;;;BU)".encode_utf16().chain(Some(0)).collect();
+    let mut sd = null_mut();
+    let mut length = 0;
+    assert_ne!(
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut sd,
+                &mut length,
+            )
+        },
+        0
+    );
+    let bytes = unsafe { std::slice::from_raw_parts(sd.cast::<u8>(), length as usize) };
+    let canonical =
+        super::super::super::super::windows_security::canonical_security_descriptor(bytes).unwrap();
+    let mut source = Descriptor {
+        storage: vec![0; bytes.len().div_ceil(std::mem::size_of::<usize>())],
+        canonical,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            source.storage.as_mut_ptr().cast(),
+            bytes.len(),
+        );
+        LocalFree(sd);
+    }
+    let expected = source.diagnostics().unwrap();
+    let control = source.control().unwrap();
+    let changed = unsafe {
+        std::slice::from_raw_parts_mut(source.storage.as_mut_ptr().cast::<u8>(), length as usize)
+    };
+    changed[2..4].copy_from_slice(&(control ^ 0x0400).to_le_bytes());
+    source.canonical =
+        super::super::super::super::windows_security::canonical_security_descriptor(changed)
+            .unwrap();
+    let actual = source.diagnostics().unwrap();
+    assert_ne!(source.control().unwrap(), control);
+    assert_ne!(expected["semanticHash"], actual["semanticHash"]);
+    assert_ne!(expected["components"]["dacl"], actual["components"]["dacl"]);
+    assert_eq!(expected["aclContentHashes"], actual["aclContentHashes"]);
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl = null_mut();
+    assert_ne!(
+        unsafe {
+            GetSecurityDescriptorDacl(
+                source.storage.as_ptr().cast(),
+                &mut present,
+                &mut dacl,
+                &mut defaulted,
+            )
+        },
+        0
+    );
+    let mut ace = null_mut();
+    assert_ne!(unsafe { GetAce(dacl, 0, &mut ace) }, 0);
+    unsafe {
+        *ace.cast::<u8>().add(1) ^= 0x08;
+    } // INHERIT_ONLY changes access semantics.
+    let changed = unsafe {
+        std::slice::from_raw_parts(source.storage.as_ptr().cast::<u8>(), length as usize)
+    };
+    source.canonical =
+        super::super::super::super::windows_security::canonical_security_descriptor(changed)
+            .unwrap();
+    assert_ne!(
+        actual["aclContentHashes"]["dacl"],
+        source.diagnostics().unwrap()["aclContentHashes"]["dacl"]
+    );
+}
+
+#[test]
+fn distinct_parent_inherited_grants_are_exact_or_refused_before_publication() {
+    mutation_security_available();
+    let mut h = Harness::new();
+    fs::create_dir(h.root.join("distinct")).unwrap();
+    {
+        // The source parent deliberately differs from the private staging
+        // parent's sole user grant. Preserve this inherited read grant too;
+        // recomputing from staging must never silently replace source policy.
+        let sid = super::super::super::super::windows_security::current_sid_string().unwrap();
+        let sddl: Vec<u16> = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FR;;;BU)")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut sd = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    1,
+                    &mut sd,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let parent = HeldParent::open(&h.authority().root, "distinct/source", false).unwrap();
+        let directory = native::open_checked(parent.directory.path(), 0x60080, 3).unwrap();
+        assert_eq!(
+            native::identity(&directory).unwrap(),
+            parent.directory.identity().unwrap()
+        );
+        let status =
+            unsafe { SetKernelObjectSecurity(directory.as_raw_handle(), 4 | 0x80000000, sd) };
+        unsafe {
+            LocalFree(sd);
+        }
+        assert_ne!(
+            status,
+            0,
+            "cannot install distinct parent DACL: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    fs::write(h.root.join("distinct/source"), b"before").unwrap();
+    inherit_parent_dacl(&h, "distinct/source");
+    let source = source_descriptor(&h, "distinct/source");
+    require_inherited_dacl_without_sacl(&source);
+    let before = h.observed("distinct/source").unwrap();
+    assert_eq!(before.security, hex_encode(&source.canonical));
+
+    // Prove the installed source policy has an ACE absent from staging. Check
+    // actual inherited ACE types, flags, masks and SIDs by their semantic hash.
+    fs::write(h.root.join("ordinary"), b"ordinary").unwrap();
+    inherit_parent_dacl(&h, "ordinary");
+    let ordinary = source_descriptor(&h, "ordinary");
+    assert_ne!(
+        source.diagnostics().unwrap()["aclContentHashes"]["dacl"],
+        ordinary.diagnostics().unwrap()["aclContentHashes"]["dacl"]
+    );
+    let companion = h.change("companion", None, Some(b"created"));
+    let replace = h.change("distinct/source", Some(b"before"), Some(b"after"));
+    let result = h.call(h.request("distinct-inheritance", vec![companion, replace]));
+    if result["ok"] == true {
+        assert_eq!(result["status"], "committed", "{result}");
+        assert_eq!(fs::read(h.root.join("distinct/source")).unwrap(), b"after");
+        assert_eq!(
+            source_descriptor(&h, "distinct/source").canonical,
+            source.canonical
+        );
+        let stage = h.prepare("distinct/source", Some(b"interrupted"));
+        h.plant("distinct-restart", std::slice::from_ref(&stage), 1);
+        h.publish(&stage, false);
+        h.restart();
+        assert_eq!(h.outcome("distinct-restart")["status"], "rolled-back");
+        assert_eq!(h.observed("distinct/source"), stage.before);
+        assert_eq!(
+            source_descriptor(&h, "distinct/source").canonical,
+            source.canonical
+        );
+    } else {
+        assert_eq!(result["error"], "security-conflict", "{result}");
+        assert_eq!(
+            result["detail"]["autoDaclSecurityInformation"],
+            "0x20000004"
+        );
+        assert_eq!(h.observed("distinct/source"), Some(before));
+        assert_eq!(fs::read(h.root.join("distinct/source")).unwrap(), b"before");
+        assert!(!h.root.join("companion").exists());
+        let (phase, attempted): (String, i64) = h
+            .authority()
+            .conn
+            .query_row(
+                "SELECT phase,attempted FROM file_transactions WHERE id='distinct-inheritance'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(phase, "aborted");
+        assert_eq!(attempted, 0);
+    }
 }
 
 #[test]
