@@ -16,6 +16,22 @@ unsafe extern "system" {
         acl: *mut *mut c_void,
         defaulted: *mut i32,
     ) -> i32;
+    fn InitializeAcl(acl: *mut c_void, length: u32, revision: u32) -> i32;
+    fn SetSecurityInfo(
+        handle: *mut c_void,
+        object_type: u32,
+        information: u32,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> u32;
+    fn GetAclInformation(
+        acl: *const c_void,
+        information: *mut c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
     fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
     fn ImpersonateSelf(level: u32) -> i32;
     fn RevertToSelf() -> i32;
@@ -98,9 +114,41 @@ fn source_descriptor(h: &Harness, name: &str) -> Descriptor {
 fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
     mutation_security_available();
     let mut h = Harness::new();
-    // The private root grants OICI full access to the current user. A normal
-    // child must inherit that ACE and remain unprotected, with no SACL.
     fs::write(h.root.join("inherited"), b"before").unwrap();
+    {
+        let parent = HeldParent::open(&h.authority().root, "inherited", false).unwrap();
+        let (snapshot, _) = parent.open_image().unwrap().unwrap();
+        // SetSecurityInfo with UNPROTECTED_DACL_SECURITY_INFORMATION enables
+        // parent inheritance. Supply a non-NULL empty explicit ACL so the
+        // parent's OICI current-user grant supplies the actual inherited ACEs;
+        // ordinary CreateFile/default-descriptor behavior need not mark them ID.
+        // The ACL header is 8 bytes and requires DWORD alignment (winnt.h).
+        let mut empty_acl = [0u32; 2];
+        assert_ne!(
+            unsafe { InitializeAcl(empty_acl.as_mut_ptr().cast(), 8, 2) },
+            0,
+            "cannot initialize inheritance fixture ACL: {}",
+            std::io::Error::last_os_error()
+        );
+        let status = unsafe {
+            SetSecurityInfo(
+                snapshot.file.as_raw_handle(),
+                1,              // SE_FILE_OBJECT
+                4 | 0x20000000, // DACL | UNPROTECTED_DACL
+                null_mut(),
+                null_mut(),
+                empty_acl.as_mut_ptr().cast(),
+                null_mut(),
+            )
+        };
+        assert_eq!(
+            status,
+            0,
+            "cannot recompute source inheritance: {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        );
+        // Discard the stale snapshot and reobserve the installed descriptor.
+    }
     let source = source_descriptor(&h, "inherited");
     // Inherited ACE flags below establish inheritance. SE_DACL_AUTO_INHERITED
     // is separate propagation bookkeeping and need not be set on this child.
@@ -123,9 +171,33 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
     );
     assert_ne!(present, 0);
     assert!(!acl.is_null());
-    let mut ace = null_mut();
-    assert_ne!(unsafe { GetAce(acl, 0, &mut ace) }, 0);
-    assert_ne!(unsafe { *ace.cast::<u8>().add(1) } & 0x10, 0); // INHERITED_ACE
+    // ACL_SIZE_INFORMATION is three DWORDs: count, bytes used, bytes free.
+    let mut acl_size = [0u32; 3];
+    assert_ne!(
+        unsafe {
+            GetAclInformation(
+                acl,
+                acl_size.as_mut_ptr().cast(),
+                std::mem::size_of_val(&acl_size) as u32,
+                2, // AclSizeInformation
+            )
+        },
+        0
+    );
+    let mut inherited = 0;
+    for index in 0..acl_size[0] {
+        let mut ace = null_mut();
+        assert_ne!(unsafe { GetAce(acl, index, &mut ace) }, 0);
+        if unsafe { *ace.cast::<u8>().add(1) } & 0x10 != 0 {
+            inherited += 1; // INHERITED_ACE
+        }
+    }
+    assert!(
+        inherited > 0,
+        "SetSecurityInfo did not install parent inheritance: ACEs={}, control={:#06x}",
+        acl_size[0],
+        source.control().unwrap()
+    );
 
     let change = h.change("inherited", Some(b"before"), Some(b"after"));
     let result = h.ok(h.request("inherited-replace", vec![change]));
