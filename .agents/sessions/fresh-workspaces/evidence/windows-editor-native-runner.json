@@ -1,0 +1,42 @@
+{
+  "source": {
+    "repository": "AnzoBenjamin/openbuff",
+    "head": "1d3c6fd250163da376ffad9f629cc24134dcdd09",
+    "run": 47642754977,
+    "job": 146061358005,
+    "artifact": 15984642927
+  },
+  "receipt": {
+    "schema": 1,
+    "platform": "win32",
+    "arch": "x64",
+    "bun": "1.4.4",
+    "passed": true,
+    "checks": [
+      "directory-unicode-exact-read-and-ranges",
+      "shared-ignore-and-streaming-search",
+      "durable-recovery-and-exact-cas-save",
+      "project-replacement-and-buffer-undo",
+      "guarded-create-move-delete",
+      "abrupt-termination-restart-without-replay"
+    ],
+    "elapsedMs": 2543.4223,
+    "error": null
+  },
+  "separateJobEvidence": {
+    "headlessPassed": 204,
+    "headlessSkipped": 8,
+    "mountedUiPassed": 54,
+    "languagePassed": 20,
+    "rustNativePassed": 46,
+    "sdkEditorDaemonPassed": 6,
+    "sdkDaemonRestart": "passed"
+  },
+  "limits": [
+    "Receipt applies to the recorded commit",
+    "POSIX mode preservation is not a Windows acceptance check",
+    "Mutation requires assigned SeSecurityPrivilege",
+    "Windows Git landing/snapshot publication and populated POSIX legacy transaction imports remain unsupported",
+    "No atomic multi-file or power-loss namespace durability claim"
+  ]
+}

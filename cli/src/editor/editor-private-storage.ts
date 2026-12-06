@@ -374,42 +374,56 @@ export function createEditorPrivateStorage(
       throw new Error('Editor state must be outside the workspace')
 
     const handles: HeldDirectory[] = []
+    const acquired: FileHandle[] = []
+    let closed = false
+    const acquire = async (entry: string) => {
+      const handle = await open(entry, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+      acquired.push(handle) // Own it before stat/realpath/ACL checks can throw.
+      return handle
+    }
+    const closeAll = async () => {
+      closed = true
+      const results = await Promise.allSettled(acquired.splice(0).reverse().map(handle => handle.close()))
+      const errors = results.filter(result => result.status === 'rejected').map(result => result.reason)
+      if (errors.length) throw new AggregateError(errors, 'Could not close recovery directories')
+    }
     const filesystemRoot = path.parse(trusted.state).root
     if (!filesystemRoot || !path.isAbsolute(configuredState)) throw new Error('Editor state path must be absolute')
     let current = filesystemRoot
     let fd: FileHandle | undefined
-    if (platform === 'linux' || platform === 'darwin') {
-      fd = await open(current, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-      const first = await fd.stat()
-      handles.push({ path: current, handle: fd, dev: BigInt(first.dev), ino: BigInt(first.ino) })
-    } else {
-      const first = await lstat(current, { bigint: true })
-      if (!first.isDirectory() || first.isSymbolicLink()) throw new Error('Recovery filesystem root is unsafe')
-      const canonical = await realpath(current)
-      if (!canonicalEqual(current, canonical)) throw new Error('Recovery filesystem root is not canonical')
-      acl.verifyNoReparse(canonical)
-      current = canonical
-      handles.push({ path: current, dev: first.dev, ino: first.ino })
-    }
-    const verifyHeldPaths = async () => {
-      await trustedAncestor()
-      for (const held of handles) {
-        if (held.handle) {
-          const descriptor = await held.handle.stat()
-          if (!sameHeldNode(held, descriptor)) throw new Error('Held recovery directory changed')
-        }
-        if (platform !== 'linux') {
-          const stat = await lstat(held.path, { bigint: true })
-          const canonical = await realpath(held.path)
-          if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== held.dev || stat.ino !== held.ino ||
-            !canonicalEqual(held.path, canonical)) throw new Error('Recovery directory path was replaced')
-          if (platform === 'win32') acl.verifyNoReparse(held.path)
+    try {
+      if (platform === 'linux' || platform === 'darwin') {
+        fd = await acquire(current)
+        const first = await fd.stat()
+        handles.push({ path: current, handle: fd, dev: BigInt(first.dev), ino: BigInt(first.ino) })
+      } else {
+        const first = await lstat(current, { bigint: true })
+        if (!first.isDirectory() || first.isSymbolicLink()) throw new Error('Recovery filesystem root is unsafe')
+        const canonical = await realpath(current)
+        if (!canonicalEqual(current, canonical)) throw new Error('Recovery filesystem root is not canonical')
+        acl.verifyNoReparse(canonical)
+        current = canonical
+        handles.push({ path: current, dev: first.dev, ino: first.ino })
+      }
+      const verifyHeldPaths = async () => {
+        if (closed) throw new Error('Recovery directory is closed')
+        await trustedAncestor()
+        for (const held of handles) {
+          if (held.handle) {
+            const descriptor = await held.handle.stat()
+            if (!sameHeldNode(held, descriptor)) throw new Error('Held recovery directory changed')
+          }
+          if (platform !== 'linux') {
+            const stat = await lstat(held.path, { bigint: true })
+            const canonical = await realpath(held.path)
+            if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== held.dev || stat.ino !== held.ino ||
+              !canonicalEqual(held.path, canonical)) throw new Error('Recovery directory path was replaced')
+            if (platform === 'win32') acl.verifyNoReparse(held.path)
+          }
         }
       }
-    }
-    const parts = path.relative(filesystemRoot, trusted.state).split(path.sep).filter(Boolean)
-    parts.push('editor-recovery', rootIdentity)
-    try {
+      const parts = path.relative(filesystemRoot, trusted.state).split(path.sep).filter(Boolean)
+      parts.push('editor-recovery', rootIdentity)
       for (let index = 0; index < parts.length; index++) {
         signal?.throwIfAborted()
         await verifyHeldPaths()
@@ -441,15 +455,14 @@ export function createEditorPrivateStorage(
           if (!fd) throw new Error('Missing recovery directory descriptor')
           const entry = platform === 'linux' ? `/proc/self/fd/${fd.fd}/${parts[index]!}` : candidate
           await verifyHeldPaths()
-          const next = await open(entry, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+          const next = await acquire(entry)
           const stat = await next.stat()
           const canonical = await realpath(platform === 'linux' ? `/proc/self/fd/${next.fd}` : candidate)
           if (!stat.isDirectory() || (platform === 'darwin' && !canonicalEqual(candidate, canonical)) ||
             within(root, canonical) || (privatePart && (stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700))) {
-            await next.close(); throw new Error('Recovery directories must be owner-private and outside the workspace')
+            throw new Error('Recovery directories must be owner-private and outside the workspace')
           }
-          try { pin(canonical, BigInt(stat.dev), BigInt(stat.ino)) }
-          catch (error) { await next.close(); throw error }
+          pin(canonical, BigInt(stat.dev), BigInt(stat.ino))
           handles.push({ path: canonical, handle: next, dev: BigInt(stat.dev), ino: BigInt(stat.ino) })
           if (platform === 'darwin' && privatePart) {
             if (created) macAcl.provisionDirectory(canonical)
@@ -487,12 +500,12 @@ export function createEditorPrivateStorage(
           else await handles.at(-1)!.handle!.sync()
           await verify()
         },
-        async close() {
-          for (const held of handles.reverse()) await held.handle?.close()
-        },
+        close: closeAll,
       }
     } catch (error) {
-      for (const held of handles.reverse()) await held.handle?.close()
+      try { await closeAll() } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Recovery directory operation and cleanup failed')
+      }
       throw error
     }
   }

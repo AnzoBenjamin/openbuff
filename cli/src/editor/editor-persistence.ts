@@ -69,10 +69,15 @@ export function createEditorPersistence(root: string, stateDir: string,
   let recoveryDirectoryHandle: Awaited<ReturnType<typeof recoveryDirectory>> | undefined
   let recoveryVerified = false
   let recoveryFailure: unknown
+  let disposed = false
+  let disposal: Promise<void> | undefined
+  const recoveryAbort = new AbortController()
+  const assertLive = () => { if (disposed) throw new Error('Editor persistence is disposed') }
   // Capture once, including absence: a later environment change must not select another writer.
   const repositoryAuthoritySocket = getCliEnv().OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
 
   async function identity(signal?: AbortSignal) {
+    assertLive()
     signal?.throwIfAborted()
     await files.listDirectory('', signal, { limit: 1 })
     basis ??= (async () => {
@@ -86,6 +91,7 @@ export function createEditorPersistence(root: string, stateDir: string,
       throw new Error('Workspace root changed')
     }
     await files.listDirectory('', signal, { limit: 1 })
+    assertLive()
     return result
   }
 
@@ -231,10 +237,12 @@ export function createEditorPersistence(root: string, stateDir: string,
   }
 
   async function initializeRecovery() {
+    assertLive()
     recoveryInit ??= (async () => {
       let directory: Awaited<ReturnType<typeof recoveryDirectory>> | undefined
       try {
-        directory = await recoveryDirectory(true)
+        directory = await recoveryDirectory(true, recoveryAbort.signal)
+        recoveryAbort.signal.throwIfAborted()
         const location = `${directory.location}/drafts.sqlite`
         await directory.verify()
         await ensureRecoveryDatabase(location)
@@ -253,6 +261,7 @@ export function createEditorPersistence(root: string, stateDir: string,
           const sync = probe.query('PRAGMA synchronous').get() as { synchronous: number }
           if (sync.synchronous !== 2) throw new Error('Recovery requires SQLite FULL synchronous commits')
         } finally { probe.close() }
+        recoveryAbort.signal.throwIfAborted()
         recoveryQueue = createRecoveryQueue(location)
         await privateStorage.verifyPrivateFile(location)
         // Flush the initialized DB before advertising recovery. All file flush
@@ -263,15 +272,16 @@ export function createEditorPersistence(root: string, stateDir: string,
           : constants.O_RDWR | constants.O_NOFOLLOW)
         try { await databaseFile.sync() } finally { await databaseFile.close() }
         await directory.sync()
+        recoveryAbort.signal.throwIfAborted()
         recoveryDirectoryHandle = directory
         recoveryVerified = true
         recoveryFailure = undefined
       } catch (error) {
-        recoveryQueue?.close()
+        const queue = recoveryQueue
         recoveryQueue = undefined
         recoveryVerified = false
         recoveryFailure = error
-        await directory?.close()
+        try { queue?.close() } finally { await directory?.close() }
         throw error
       }
     })().catch(error => { recoveryInit = undefined; throw error })
@@ -280,8 +290,9 @@ export function createEditorPersistence(root: string, stateDir: string,
 
   return {
     capabilities: {
-      get recovery() { return recoveryVerified },
+      get recovery() { return !disposed && recoveryVerified },
       get reason() {
+        if (disposed) return 'Editor persistence is disposed'
         if (recoveryVerified) return undefined
         if (recoveryFailure) return message(recoveryFailure)
         return ['linux', 'darwin', 'win32'].includes(privateStorage.platform)
@@ -291,6 +302,7 @@ export function createEditorPersistence(root: string, stateDir: string,
     },
     initializeRecovery,
     enqueueRecovery(snapshot: EditorRecoverySnapshot & { dirty: boolean }): void {
+      assertLive()
       if (!recoveryQueue) throw new Error('Initialize durable recovery before accepting edits')
       const relative = checkedPath(snapshot.path)
       if (!snapshotValid(snapshot, relative) || Buffer.byteLength(JSON.stringify(snapshot)) > MAX_RECORD - 256)
@@ -298,8 +310,9 @@ export function createEditorPersistence(root: string, stateDir: string,
       const { path: name, baseHash, baseText, text, version } = snapshot
       recoveryQueue.enqueue(relative, snapshot.dirty ? { path: name, baseHash, baseText, text, version } : null)
     },
-    async flushRecovery(): Promise<void> { recoveryQueue?.flush() },
+    async flushRecovery(): Promise<void> { assertLive(); recoveryQueue?.flush() },
     async listRecovery(): Promise<EditorRecoverySnapshot[]> {
+      assertLive()
       if (!recoveryQueue) {
         let existing: Awaited<ReturnType<typeof recoveryDirectory>> | undefined
         try {
@@ -326,10 +339,21 @@ export function createEditorPersistence(root: string, stateDir: string,
         return records
       } finally { await directory.close() }
     },
-    async dispose(): Promise<void> {
-      await recoveryInit?.catch(() => undefined)
-      recoveryQueue?.close(); recoveryQueue = undefined
-      await recoveryDirectoryHandle?.close(); recoveryDirectoryHandle = undefined
+    dispose(): Promise<void> {
+      if (disposal) return disposal
+      // Unmount cleanup cannot await us. Close admission synchronously so a
+      // pending lifecycle .then(listRecovery) cannot reopen this owner later.
+      disposed = true
+      recoveryVerified = false
+      recoveryAbort.abort(new Error('Editor persistence is disposed'))
+      disposal = (async () => {
+        await recoveryInit?.catch(() => undefined)
+        const queue = recoveryQueue, directory = recoveryDirectoryHandle
+        recoveryQueue = undefined
+        recoveryDirectoryHandle = undefined
+        try { queue?.close() } finally { await directory?.close() }
+      })()
+      return disposal
     },
     async createFile(request: { path: string; text: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
       return this.fileOperation({ kind: 'create', ...request }, signal)

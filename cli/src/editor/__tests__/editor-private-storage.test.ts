@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite'
 import * as childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
 import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -34,6 +35,59 @@ async function fixture() {
   await writeFile(path.join(root, 'source.ts'), 'base')
   cleanup.push(() => rm(temp, { recursive: true, force: true }))
   return { temp, root, state }
+}
+
+for (const failure of ['root-stat', 'ancestor-stat', 'ancestor-realpath', 'private-acl', 'close'] as const) {
+  test.skipIf(process.platform === 'win32')(`macOS directory ownership closes every acquired handle on ${failure} failure`, async () => {
+    const f = await fixture(), physicalTemp = await realpath(f.temp)
+    const originalOpen = fsPromises.open, originalRealpath = fsPromises.realpath
+    const held: fsPromises.FileHandle[] = [], restores: Array<() => void> = []
+    let ancestorOpened = false
+    const realpathSpy = spyOn(fsPromises, 'realpath').mockImplementation(async (...args) => {
+      if (failure === 'ancestor-realpath' && ancestorOpened && String(args[0]) === physicalTemp)
+        throw Object.assign(new Error('injected ancestor disappeared'), { code: 'ENOENT' })
+      return Reflect.apply(originalRealpath, fsPromises, args)
+    })
+    const openSpy = spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args)
+      held.push(handle)
+      const name = String(args[0])
+      if (name === physicalTemp) ancestorOpened = true
+      if ((failure === 'root-stat' && name === path.parse(physicalTemp).root) ||
+        (failure === 'ancestor-stat' && name === physicalTemp)) {
+        const spy = spyOn(handle, 'stat').mockRejectedValue(new Error('injected directory stat failure'))
+        restores.push(() => spy.mockRestore())
+      }
+      if (failure === 'close' && name === physicalTemp) {
+        const close = handle.close.bind(handle)
+        const spy = spyOn(handle, 'close').mockImplementation(async () => { await close(); throw new Error('injected close failure') })
+        restores.push(() => spy.mockRestore())
+      }
+      return handle
+    })
+    const storage = createEditorPrivateStorage(f.root, f.state, {
+      platform: 'darwin', macAcl: {
+        ...testMacAcl,
+        provisionDirectory() { if (failure === 'private-acl') throw new Error('injected ACL failure') },
+      },
+    })
+    try {
+      if (failure === 'close') {
+        const directory = await storage.openRecoveryDirectory(hash('root'), true)
+        await expect(directory.close()).rejects.toThrow('Could not close recovery directories')
+        await directory.close()
+        await expect(directory.verify()).rejects.toThrow('closed')
+      } else await expect(storage.openRecoveryDirectory(hash('root'), true)).rejects.toThrow(/injected/)
+      expect(held.length).toBeGreaterThan(0)
+      for (const handle of held) expect(handle.fd).toBe(-1)
+      Bun.gc(true)
+    } finally {
+      openSpy.mockRestore(); realpathSpy.mockRestore()
+      for (const restore of restores.reverse()) restore()
+      // Only a failing regression needs this cleanup; no GC-owned descriptors.
+      for (const handle of held) if (handle.fd !== -1) await handle.close()
+    }
+  })
 }
 
 for (const platform of ['darwin', 'win32'] as const) {

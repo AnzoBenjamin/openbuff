@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
+import * as fsPromises from 'node:fs/promises'
 import { mkdtemp, mkdir, writeFile, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -21,6 +22,50 @@ async function fixture() {
   cleanups.push(() => persistence.dispose())
   return { temp, root, stateDir, persistence }
 }
+
+test.skipIf(process.platform === 'win32')('unmount disposal during pending initialization closes all handles and prevents lifecycle reopening', async () => {
+  const f = await fixture()
+  const probe = await fsPromises.open(path.join(f.root, 'file.ts'), 'r')
+  const prototype = Object.getPrototypeOf(probe)
+  await probe.close()
+  const originalOpen = fsPromises.open, originalSync = prototype.sync
+  const held: fsPromises.FileHandle[] = []
+  let entered!: () => void, release!: () => void
+  const paused = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const openSpy = spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
+    const handle = await originalOpen(...args); held.push(handle); return handle
+  })
+  const syncSpy = spyOn(prototype, 'sync').mockImplementation(async function (this: fsPromises.FileHandle) {
+    if ((await this.stat()).isFile()) { entered(); await gate }
+    return originalSync.call(this)
+  })
+  const persistence = createEditorPersistence(f.root, path.join(f.temp, 'pending'), {
+    platform: 'darwin', macAcl: { provisionDirectory() {}, verifyDirectory() {}, verifyFile() {} },
+  })
+  const lifecycle = new EditorLifecycle(persistence)
+  const ready = lifecycle.ready.catch(error => error)
+  try {
+    await paused
+    const disposed = persistence.dispose()
+    expect(persistence.capabilities.recovery).toBe(false)
+    expect(persistence.dispose()).toBe(disposed)
+    await expect(persistence.initializeRecovery()).rejects.toThrow('disposed')
+    release()
+    await disposed
+    expect(String(await ready)).toContain('disposed')
+    const opens = held.length
+    await expect(persistence.listRecovery()).rejects.toThrow('disposed')
+    await expect(lifecycle.listRecovery()).rejects.toThrow('disposed')
+    expect(held.length).toBe(opens)
+    for (const handle of held) expect(handle.fd).toBe(-1)
+    Bun.gc(true)
+  } finally {
+    release(); await persistence.dispose(); await ready
+    openSpy.mockRestore(); syncSpy.mockRestore()
+    for (const handle of held) if (handle.fd !== -1) await handle.close()
+  }
+})
 
 test('accepted synchronous edits survive SIGKILL and enumerate without reopening source', async () => {
   const f = await fixture()
