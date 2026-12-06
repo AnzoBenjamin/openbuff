@@ -456,6 +456,130 @@ fn descriptor_bytes(file: &File, information: u32) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Canonical comparison key for a bounded self-relative descriptor. Keep the
+/// native bytes separately when applying security. Offsets, ACL capacity/revision,
+/// padding and *_DEFAULTED provenance do not change logical file security.
+/// Preserve every other control bit (including protection/auto-inheritance and
+/// RM control), owner/group SIDs, absent vs NULL vs empty ACLs, ACE order, types,
+/// flags, masks, object GUIDs, audit/integrity SIDs and opaque callback payloads.
+/// ACEs are never sorted: changing deny/allow order can change access.
+pub(crate) fn canonical_security_descriptor(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    fn malformed() -> io::Error {
+        denied("invalid or unsupported security descriptor representation")
+    }
+    fn word(bytes: &[u8], offset: usize) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(
+            bytes
+                .get(offset..offset + 2)
+                .ok_or_else(malformed)?
+                .try_into()
+                .unwrap(),
+        ))
+    }
+    fn dword(bytes: &[u8], offset: usize) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(offset..offset + 4)
+                .ok_or_else(malformed)?
+                .try_into()
+                .unwrap(),
+        ))
+    }
+    fn sid(bytes: &[u8]) -> io::Result<&[u8]> {
+        if bytes.len() < 8 || bytes[0] != 1 || bytes[1] > 15 {
+            return Err(malformed());
+        }
+        bytes.get(..8 + bytes[1] as usize * 4).ok_or_else(malformed)
+    }
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    if bytes.len() < 20 || bytes.len() > 65536 || bytes[0] != 1 {
+        return Err(malformed());
+    }
+    let control = word(bytes, 2)?;
+    if control & 0x8000 == 0 {
+        return Err(malformed()); // Only self-relative buffers may contain offsets.
+    }
+    let mut out = b"openbuff-security-v1\0".to_vec();
+    out.push(bytes[0]);
+    // SELF_RELATIVE and OWNER/GROUP/DACL/SACL_DEFAULTED are serialization and
+    // provenance only. Do not mask auto-inheritance or access-affecting bits.
+    out.extend_from_slice(&(control & !(0x8000 | 0x0001 | 0x0002 | 0x0008 | 0x0020)).to_le_bytes());
+    out.push(if control & 0x4000 != 0 { bytes[1] } else { 0 });
+    for offset in [4, 8] {
+        // owner, group
+        let start = dword(bytes, offset)? as usize;
+        if start == 0 {
+            field(&mut out, &[]);
+        } else {
+            if start < 20 {
+                return Err(malformed());
+            }
+            field(&mut out, sid(bytes.get(start..).ok_or_else(malformed)?)?);
+        }
+    }
+    for (offset, present) in [(16, 0x0004), (12, 0x0010)] {
+        // DACL, SACL
+        if control & present == 0 {
+            out.push(0); // Absent ACL; offsets have no meaning.
+            continue;
+        }
+        let start = dword(bytes, offset)? as usize;
+        if start == 0 {
+            out.push(1); // Present NULL ACL is distinct from an empty ACL.
+            continue;
+        }
+        if start < 20 {
+            return Err(malformed());
+        }
+        let remaining = bytes.get(start..).ok_or_else(malformed)?;
+        let size = word(remaining, 2)? as usize;
+        let acl = remaining
+            .get(..size)
+            .filter(|acl| acl.len() >= 8)
+            .ok_or_else(malformed)?;
+        if !matches!(acl[0], 2 | 4) {
+            return Err(malformed());
+        }
+        out.push(2);
+        let count = word(acl, 4)?;
+        out.extend_from_slice(&count.to_le_bytes());
+        let mut cursor = 8;
+        for _ in 0..count {
+            let size = word(acl, cursor + 2)? as usize;
+            if size < 4 || size % 4 != 0 {
+                return Err(malformed());
+            }
+            let ace = acl.get(cursor..cursor + size).ok_or_else(malformed)?;
+            // Known SID-ending ACEs have no application payload. Ignore only
+            // their trailing alignment padding. Other ACEs remain opaque and
+            // exact, including callback conditions/resource attributes.
+            let sid_offset = match ace[0] {
+                0..=3 | 17 | 19 | 20 => Some(8),
+                5..=8 => {
+                    let flags = dword(ace, 8)?;
+                    Some(
+                        12 + if flags & 1 != 0 { 16 } else { 0 }
+                            + if flags & 2 != 0 { 16 } else { 0 },
+                    )
+                }
+                _ => None,
+            };
+            let length = if let Some(offset) = sid_offset {
+                offset + sid(ace.get(offset..).ok_or_else(malformed)?)?.len()
+            } else {
+                ace.len()
+            };
+            out.extend_from_slice(&ace[..2]); // Type and all ACE flags.
+            field(&mut out, &ace[4..length]); // Mask, GUIDs, SID, opaque data.
+            cursor += size;
+        }
+    }
+    Ok(out)
+}
+
 pub fn verify_private_path(path: &Path) -> io::Result<()> {
     let _parents = super::windows_fs::hold_parent(path)?;
     let opened = super::windows_fs::open_checked(path, 0x00020000 | 0x80, 3)?;
@@ -580,6 +704,118 @@ pub fn authenticate_pipe_client(pipe: &File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sddl_bytes(sddl: &str) -> Vec<u8> {
+        let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = null_mut();
+        let mut length = 0;
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    1,
+                    &mut descriptor,
+                    &mut length,
+                )
+            },
+            0
+        );
+        let bytes = unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), length as usize) }
+            .to_vec();
+        unsafe {
+            LocalFree(descriptor);
+        }
+        bytes
+    }
+
+    #[test]
+    fn logical_security_ignores_layout_padding_and_defaulted_provenance() {
+        let bytes = sddl_bytes("O:SYG:BAD:AI(A;ID;FA;;;SY)S:P(AU;SAFA;FW;;;WD)(ML;;NW;;;LW)");
+        let mut relocated = bytes[..20].to_vec();
+        relocated[1] = 0x7f; // RM byte is unused without SE_RM_CONTROL_VALID.
+        let control = u16::from_le_bytes(bytes[2..4].try_into().unwrap()) | 0x002b;
+        relocated[2..4].copy_from_slice(&control.to_le_bytes());
+        // Reorder all four sections, insert gaps and give ACLs spare capacity.
+        for offset in [16, 12, 8, 4] {
+            let start = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            assert_ne!(start, 0);
+            let length = if offset >= 12 {
+                u16::from_le_bytes(bytes[start + 2..start + 4].try_into().unwrap()) as usize
+            } else {
+                8 + bytes[start + 1] as usize * 4
+            };
+            relocated.extend_from_slice(&[0xcc; 12]);
+            let next = relocated.len();
+            relocated[offset..offset + 4].copy_from_slice(&(next as u32).to_le_bytes());
+            relocated.extend_from_slice(&bytes[start..start + length]);
+            if offset >= 12 {
+                relocated[next] = 4; // ACL_REVISION_DS supports the same ACEs.
+                relocated[next + 1] = 0x77; // Reserved ACL fields are not policy.
+                relocated[next + 6..next + 8].copy_from_slice(&[0x66, 0x55]);
+                relocated.extend_from_slice(&[0xaa; 16]);
+                relocated[next + 2..next + 4]
+                    .copy_from_slice(&((length + 16) as u16).to_le_bytes());
+            }
+        }
+        assert_ne!(bytes, relocated);
+        assert_eq!(
+            canonical_security_descriptor(&bytes).unwrap(),
+            canonical_security_descriptor(&relocated).unwrap()
+        );
+    }
+
+    #[test]
+    fn logical_security_retains_access_audit_integrity_and_inheritance_semantics() {
+        let base = "O:SYG:BAD:P(A;;FA;;;SY)S:P(AU;SAFA;FW;;;WD)(ML;;NW;;;LW)";
+        let expected = canonical_security_descriptor(&sddl_bytes(base)).unwrap();
+        for changed in [
+            base.replacen("O:SY", "O:BA", 1),
+            base.replacen("G:BA", "G:SY", 1),
+            base.replacen("FA", "FR", 1),
+            base.replacen("(A;;", "(A;OI;", 1),
+            base.replacen("(A;;", "(D;;", 1),
+            base.replacen("D:P", "D:", 1),
+            base.replacen("S:P", "S:", 1),
+            base.replacen("SAFA", "SA", 1),
+            base.replacen("FW;;;WD", "FR;;;WD", 1),
+            base.replacen("NW;;;LW", "NW;;;ME", 1),
+            base.replacen("NW;;;LW", "NRNW;;;LW", 1),
+        ] {
+            assert_ne!(
+                expected,
+                canonical_security_descriptor(&sddl_bytes(&changed)).unwrap(),
+                "{changed}"
+            );
+        }
+        let mut bytes = sddl_bytes(base);
+        for flag in [0x0100u16, 0x0200, 0x0400, 0x0800, 0x4000] {
+            let control = u16::from_le_bytes(bytes[2..4].try_into().unwrap());
+            bytes[2..4].copy_from_slice(&(control ^ flag).to_le_bytes());
+            assert_ne!(expected, canonical_security_descriptor(&bytes).unwrap());
+            bytes[2..4].copy_from_slice(&control.to_le_bytes());
+        }
+        let first = sddl_bytes("D:P(A;;FA;;;SY)(D;;FW;;;WD)");
+        let reversed = sddl_bytes("D:P(D;;FW;;;WD)(A;;FA;;;SY)");
+        assert_ne!(
+            canonical_security_descriptor(&first).unwrap(),
+            canonical_security_descriptor(&reversed).unwrap()
+        );
+        // Absent, NULL and present empty ACLs must remain distinct.
+        let absent = sddl_bytes("O:SY");
+        let null_acl = sddl_bytes("O:SYD:NO_ACCESS_CONTROL");
+        let empty_acl = sddl_bytes("O:SYD:");
+        let keys: Vec<_> = [absent, null_acl, empty_acl]
+            .iter()
+            .map(|b| canonical_security_descriptor(b).unwrap())
+            .collect();
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[1], keys[2]);
+        assert!(canonical_security_descriptor(&bytes[..19]).is_err());
+        bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(canonical_security_descriptor(&bytes).is_err());
+    }
+
     #[test]
     fn random_and_sid_are_real_os_values() {
         assert!(current_sid_string().unwrap().starts_with("S-1-"));

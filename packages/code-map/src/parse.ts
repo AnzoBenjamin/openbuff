@@ -481,7 +481,7 @@ export async function getFileTokenScores(
   // createEventLoopYieldGate).
   const yieldToEventLoop = createEventLoopYieldGate()
   const tokenScores: Record<string, Record<string, number>> = {}
-  const externalCalls: Record<string, number> = {}
+  const externalCalls: Record<string, number> = Object.create(null)
   const fileCallsMap = new Map<string, string[]>()
   const parsedByPath: Record<string, ParsedFileTokens> = {}
   const diagnostics: ParseDiagnostic[] = []
@@ -875,7 +875,7 @@ function parseTokensFromLoadedSource(
     // before iterating — `for...of undefined` would throw and degrade the
     // whole file to a parse_error.
     const identifierCaptures = parseResults.identifier ?? []
-    const identifierCounts: Record<string, number> = {}
+    const identifierCounts: Record<string, number> = Object.create(null)
     for (const identifier of identifierCaptures) {
       identifierCounts[identifier] = (identifierCounts[identifier] ?? 0) + 1
     }
@@ -976,7 +976,7 @@ function scoreFileTokens(
   fullPath: string,
   parsed: ParsedTokens & { identifierCounts?: Record<string, number> },
 ): FileCallData {
-  const scores: Record<string, number> = {}
+  const scores: Record<string, number> = Object.create(null)
   const dirs = path.dirname(fullPath).split(path.sep)
   const depth = dirs.length
   const tokenBaseScore =
@@ -1017,7 +1017,7 @@ export function buildTokenCallers(
     }
   }
 
-  const tokenCallers: TokenCallerMap = {}
+  const tokenCallers: TokenCallerMap = Object.create(null)
   for (const [callingFile, calls] of fileCallsMap.entries()) {
     const family = getSourceLanguageIdentityForPath(callingFile)?.family
     if (!family) continue
@@ -1034,7 +1034,9 @@ export function buildTokenCallers(
         continue
       }
 
-      const callersByToken = (tokenCallers[definingFile] ??= {})
+      // Source names may coincide with Object.prototype properties. These
+      // dictionaries must own every entry, including constructor/__proto__.
+      const callersByToken = (tokenCallers[definingFile] ??= Object.create(null))
       const callerFiles = (callersByToken[call] ??= [])
       if (
         callerFiles.length < MAX_CALLERS &&
@@ -1062,7 +1064,7 @@ function downweightCommonTokensByDocumentFrequency(
 ): void {
   const fileCount = Object.keys(tokenScores).length
   if (fileCount === 0) return
-  const documentFrequency: Record<string, number> = {}
+  const documentFrequency: Record<string, number> = Object.create(null)
   for (const scores of Object.values(tokenScores)) {
     for (const token of Object.keys(scores)) {
       documentFrequency[token] = (documentFrequency[token] ?? 0) + 1

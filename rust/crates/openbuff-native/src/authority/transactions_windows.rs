@@ -17,7 +17,7 @@ struct Image {
     identity: Identity,
     hash: String,
     attributes: u32,
-    // A descriptor is part of the exact basis and rollback ownership proof.
+    // Canonical logical security is part of the exact rollback ownership proof.
     security: String,
 }
 
@@ -639,7 +639,7 @@ fn image(snapshot: &native::Snapshot) -> R<Image> {
         .map_err(security_refusal)?;
     let descriptor = descriptor(&snapshot.file)?;
     snapshot.revalidate()?;
-    if descriptor.bytes() != self::descriptor(&snapshot.file)?.bytes() {
+    if descriptor.canonical != self::descriptor(&snapshot.file)?.canonical {
         return Err(Refusal::new(
             "basis-conflict",
             "file security descriptor changed during observation",
@@ -649,7 +649,7 @@ fn image(snapshot: &native::Snapshot) -> R<Image> {
         identity: snapshot.identity.clone(),
         hash: snapshot.hash.clone(),
         attributes: snapshot.attributes,
-        security: hex_encode(descriptor.bytes()),
+        security: hex_encode(&descriptor.canonical),
     })
 }
 fn open_image(parent: &native::Parent, name: &str) -> R<Option<(native::Snapshot, Image)>> {
@@ -742,12 +742,7 @@ unsafe extern "system" {
 #[derive(Clone)]
 struct Descriptor {
     storage: Vec<usize>,
-    length: usize,
-}
-impl Descriptor {
-    fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().cast(), self.length) }
-    }
+    canonical: Vec<u8>,
 }
 fn descriptor(file: &File) -> R<Descriptor> {
     let bytes = super::super::windows_security::full_security_descriptor_bytes(file)
@@ -760,7 +755,8 @@ fn descriptor(file: &File) -> R<Descriptor> {
     }
     let mut descriptor = Descriptor {
         storage: vec![0; bytes.len().div_ceil(std::mem::size_of::<usize>())],
-        length: bytes.len(),
+        canonical: super::super::windows_security::canonical_security_descriptor(&bytes)
+            .map_err(security_refusal)?,
     };
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -873,7 +869,7 @@ fn create_postimage(
                 ),
             ));
         }
-        if self::descriptor(&file)?.bytes() != descriptor.bytes() {
+        if self::descriptor(&file)?.canonical != descriptor.canonical {
             return Err(Refusal::new(
                 "security-conflict",
                 "could not preserve the original owner/group/DACL/SACL and protection flags exactly",
@@ -915,7 +911,7 @@ fn create_postimage(
         .ok_or_else(|| Refusal::new("basis-conflict", "prepared image disappeared"))?;
     if snapshot.identity != id
         || snapshot.bytes != bytes
-        || self::descriptor(&snapshot.file)?.bytes() != descriptor.bytes()
+        || self::descriptor(&snapshot.file)?.canonical != descriptor.canonical
     {
         return Err(Refusal::new(
             "basis-conflict",

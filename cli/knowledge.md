@@ -1,5 +1,11 @@
 # CLI Package Knowledge
 
+## Editor platform boundaries
+
+- Platform CI generates bundled agents before mounted-shell tests and runs headless boundaries separately from mounted OpenTUI suites. Both processes must finish and pass before platform verification.
+- Windows workspace reads resolve trusted configured-root short names using checked native handles and pinned physical parents. Project-relative aliases, reparse points, remote paths and hardlinks remain refused. Handle comparisons normalize volume-root separators and casing.
+- Editor recovery canonicalizes and pins the existing trusted ancestor above state (including macOS `/var` and Windows short TEMP names), then checks private descendants without following aliases. Windows owner/DACL/reparse verification uses native APIs; new private directories use PowerShell provisioning without changing SACL/audit metadata. SQLite DELETE rollback journaling, FULL synchronous commits and database-file flushes are required before advertising recovery. Windows permission barriers do not claim directory fsync or power-loss namespace durability.
+
 ## Daemon-backed worktree publication
 
 - The managed Worktrees panel requires an explicit selection and confirmation before running the host-configured lane validation command. Successful receipts bind each checkout and the reviewed tree before publication to `refs/openbuff/landings/`.

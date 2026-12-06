@@ -166,8 +166,29 @@ export function createEditorPersistence(root: string, stateDir: string,
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
         }
         await privateStorage.verifyPrivateFile(location)
+        // EditorRecoveryQueue sets synchronous=FULL on its own connection and
+        // never changes journal mode. Require rollback journaling before opening
+        // it: OFF/MEMORY cannot acknowledge durable edits, and WAL needs a
+        // different sidecar/checkpoint contract. Do not use Windows directory
+        // FlushFileBuffers as a capability probe (it is unsupported). FULL uses
+        // SQLite's native journal/database flushes, including on Windows.
+        const probe = new Database(location)
+        try {
+          const mode = probe.query('PRAGMA journal_mode = DELETE').get() as { journal_mode: string }
+          if (mode.journal_mode.toLowerCase() !== 'delete') throw new Error('Recovery requires SQLite rollback journaling')
+          probe.run('PRAGMA synchronous = FULL')
+          const sync = probe.query('PRAGMA synchronous').get() as { synchronous: number }
+          if (sync.synchronous !== 2) throw new Error('Recovery requires SQLite FULL synchronous commits')
+        } finally { probe.close() }
         recoveryQueue = new EditorRecoveryQueue(location)
         await privateStorage.verifyPrivateFile(location)
+        // Flush the initialized DB before advertising recovery. All file flush
+        // errors propagate. Windows has no directory fsync: this acknowledges
+        // SQLite commits/process-crash recovery, not power-loss namespace
+        // durability for newly created directories or legacy JSON renames.
+        const databaseFile = await open(location, privateStorage.platform === 'win32' ? constants.O_RDWR
+          : constants.O_RDWR | constants.O_NOFOLLOW)
+        try { await databaseFile.sync() } finally { await databaseFile.close() }
         await directory.sync()
         recoveryDirectoryHandle = directory
         recoveryVerified = true

@@ -1,6 +1,7 @@
 //! Local Windows filesystem authority. Every pathname component is opened with
 //! OPEN_REPARSE_POINT; directory handles deny delete sharing while in use.
-//! Mutation uses the opened file, never a last-moment pathname replacement.
+//! Source mutations use the opened file. Renames use NtSetInformationFile with
+//! a relative name and a pinned destination directory (Win32 forbids that root).
 #![cfg(windows)]
 
 use std::ffi::{c_void, OsStr, OsString};
@@ -92,6 +93,24 @@ unsafe extern "system" {
     ) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
     fn GetFileType(file: *mut c_void) -> u32;
+}
+
+#[repr(C)]
+struct IoStatusBlock {
+    status: usize,
+    information: usize,
+}
+const FILE_RENAME_INFORMATION: u32 = 10;
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSetInformationFile(
+        file: *mut c_void,
+        status: *mut IoStatusBlock,
+        info: *const c_void,
+        length: u32,
+        class: u32,
+    ) -> i32;
+    fn RtlNtStatusToDosError(status: i32) -> u32;
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -469,8 +488,8 @@ pub struct Snapshot {
     pub hash: String,
     pub attributes: u32,
     pub security_hash: String,
-    // Keep the actual bytes for exact comparison; a partial read descriptor is
-    // explicitly distinguished and never authorizes a namespace mutation.
+    // Canonical logical security, not self-relative buffer layout. A partial
+    // observation never authorizes a namespace mutation.
     security: Vec<u8>,
     full_security: bool,
     basic: BasicInfo,
@@ -481,11 +500,12 @@ pub struct Snapshot {
 }
 
 fn snapshot_security(file: &File, full: bool) -> io::Result<Vec<u8>> {
-    if full {
-        super::windows_security::full_security_descriptor_bytes(file)
+    let bytes = if full {
+        super::windows_security::full_security_descriptor_bytes(file)?
     } else {
-        super::windows_security::security_descriptor_bytes(file)
-    }
+        super::windows_security::security_descriptor_bytes(file)?
+    };
+    super::windows_security::canonical_security_descriptor(&bytes)
 }
 
 fn snapshot_from(
@@ -608,46 +628,31 @@ impl Snapshot {
         self.revalidate()?;
         let destination = parent.path.join(name);
         let destination_parent = parent.try_clone()?;
-        let encoded: Vec<u16> = OsStr::new(name).encode_wide().collect();
-        // FILE_RENAME_INFO: BOOLEAN ReplaceIfExists (zero), HANDLE
-        // RootDirectory, DWORD FileNameLength, WCHAR FileName[]. The destination
-        // is relative to the held directory, never re-resolved by pathname.
-        // Compute native offsets for both supported pointer widths.
-        let root_offset = if std::mem::size_of::<usize>() == 8 {
-            8
-        } else {
-            4
+        let (storage, byte_len) = rename_information(parent, name)?;
+        let mut status = IoStatusBlock {
+            status: 0,
+            information: 0,
         };
-        let length_offset = root_offset + std::mem::size_of::<usize>();
-        let name_offset = length_offset + 4;
-        let byte_len = name_offset + encoded.len() * 2;
-        let mut storage = vec![0usize; byte_len.div_ceil(std::mem::size_of::<usize>())];
-        let out = storage.as_mut_ptr().cast::<u8>();
-        unsafe {
-            // ReplaceIfExists remains false; the held parent supplies the
-            // destination's physical directory even if drive aliases change.
-            std::ptr::write_unaligned(
-                out.add(root_offset).cast::<*mut c_void>(),
-                parent.file().as_raw_handle(),
-            );
-            std::ptr::write_unaligned(
-                out.add(length_offset).cast::<u32>(),
-                (encoded.len() * 2) as u32,
-            );
-            std::ptr::copy_nonoverlapping(
-                encoded.as_ptr().cast::<u8>(),
-                out.add(name_offset),
-                encoded.len() * 2,
-            );
-        }
         if self.writable {
             self.file.sync_all()?;
         }
-        if unsafe {
-            SetFileInformationByHandle(self.file.as_raw_handle(), 3, out.cast(), byte_len as u32)
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        // NT FileRenameInformation supports RootDirectory-relative names.
+        // Win32 SetFileInformationByHandle(FileRenameInfo) requires a NULL root
+        // and cannot be substituted here. Both ancestor chains remain pinned;
+        // the kernel moves this exact revalidated source and refuses clobber.
+        let result = unsafe {
+            NtSetInformationFile(
+                self.file.as_raw_handle(),
+                &mut status,
+                storage.as_ptr().cast(),
+                byte_len,
+                FILE_RENAME_INFORMATION,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(result) } as i32,
+            ));
         }
         self.path = destination;
         self.parents.push(destination_parent);
@@ -683,6 +688,38 @@ impl Snapshot {
     }
 }
 
+// Native FILE_RENAME_INFORMATION, not the public Win32 FILE_RENAME_INFO
+// contract: BOOLEAN ReplaceIfExists=false, pinned HANDLE RootDirectory,
+// byte-counted single-component UTF-16 FileName with no terminator.
+fn rename_information(parent: &Parent, name: &str) -> io::Result<(Vec<usize>, u32)> {
+    validate_name(OsStr::new(name))?;
+    let encoded: Vec<u16> = OsStr::new(name).encode_wide().collect();
+    let root_offset = std::mem::size_of::<usize>();
+    let length_offset = root_offset * 2;
+    let name_offset = length_offset + 4;
+    let byte_len = name_offset + encoded.len() * 2;
+    let length =
+        u32::try_from(byte_len).map_err(|_| invalid("rename name exceeds native bound"))?;
+    let mut storage = vec![0usize; byte_len.div_ceil(std::mem::size_of::<usize>())];
+    let out = storage.as_mut_ptr().cast::<u8>();
+    unsafe {
+        std::ptr::write_unaligned(
+            out.add(root_offset).cast::<*mut c_void>(),
+            parent.file().as_raw_handle(),
+        );
+        std::ptr::write_unaligned(
+            out.add(length_offset).cast::<u32>(),
+            (encoded.len() * 2) as u32,
+        );
+        std::ptr::copy_nonoverlapping(
+            encoded.as_ptr().cast::<u8>(),
+            out.add(name_offset),
+            encoded.len() * 2,
+        );
+    }
+    Ok((storage, length))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,7 +737,13 @@ mod tests {
         let parent = open_parent(&root, "target", false).unwrap();
         let mut staged = parent.create("stage", b"after").unwrap();
         std::fs::write(root.join("target"), b"foreign").unwrap();
-        assert!(staged.rename_no_replace(&parent, "target").is_err());
+        assert_eq!(
+            staged
+                .rename_no_replace(&parent, "target")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(std::fs::read(root.join("target")).unwrap(), b"foreign");
         assert!(std::fs::rename(&root, root.with_extension("moved")).is_err());
         staged.revalidate().unwrap();
@@ -708,6 +751,52 @@ mod tests {
         drop(parent);
         std::fs::hard_link(root.join("target"), root.join("link")).unwrap();
         assert!(read_path(&root.join("target"), 100).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn native_rename_fields_use_a_relative_pinned_root_and_no_replace() {
+        let root = fixture();
+        std::fs::create_dir(root.join("destination")).unwrap();
+        let source = open_parent(&root, "stage", false).unwrap();
+        let destination = open_parent(&root, "destination/renamed-\u{1f9ea}", false).unwrap();
+        let name = "renamed-\u{1f9ea}";
+        let encoded: Vec<u16> = name.encode_utf16().collect();
+        let (storage, length) = rename_information(&destination, name).unwrap();
+        let out = storage.as_ptr().cast::<u8>();
+        let pointer_size = std::mem::size_of::<usize>();
+        assert_eq!(FILE_RENAME_INFORMATION, 10); // NT class, not Win32 class 3.
+        unsafe {
+            assert_eq!(*out, 0); // ReplaceIfExists=false.
+            assert_eq!(
+                std::ptr::read_unaligned(out.add(pointer_size).cast::<*mut c_void>()),
+                destination.file().as_raw_handle()
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(out.add(pointer_size * 2).cast::<u32>()),
+                (encoded.len() * 2) as u32
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(
+                    out.add(pointer_size * 2 + 4).cast::<u16>(),
+                    encoded.len()
+                ),
+                encoded
+            );
+        }
+        assert_eq!(length as usize, pointer_size * 2 + 4 + encoded.len() * 2);
+        assert!(rename_information(&destination, "../escape").is_err());
+        let mut snapshot = source.create("stage", b"exact source").unwrap();
+        let id = snapshot.identity.clone();
+        snapshot.rename_no_replace(&destination, name).unwrap();
+        assert_eq!(identity(&snapshot.file).unwrap(), id);
+        assert_eq!(
+            final_path(&snapshot.file).unwrap(),
+            destination.path().join(name)
+        );
+        snapshot.revalidate().unwrap();
+        snapshot.delete().unwrap();
+        drop(source);
+        drop(destination);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

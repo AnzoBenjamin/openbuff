@@ -117,7 +117,7 @@ describe('local workspace Git observations', () => {
 
   test('handles unborn HEAD and literal Git pathspec metacharacters', async () => {
     const root = await fixture(false)
-    const name = process.platform === 'win32' ? '*[odd].txt' : ':(glob)*[odd].txt'
+    const name = process.platform === 'win32' ? '[odd].txt' : ':(glob)*[odd].txt'
     await writeFile(join(root, name), 'literal content\n')
     git(root, '--literal-pathspecs', 'add', '--', name)
     const port = createLocalWorkspaceGit(root)

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { chmodSync, constants } from 'node:fs'
+import { dlopen, read as ffiRead, toArrayBuffer, type Pointer } from 'bun:ffi'
 import { lstat, mkdir, open, realpath, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 
@@ -10,6 +11,7 @@ export interface WindowsPrivateAcl {
   provisionDirectory(directory: string): void
   verifyDirectory(directory: string): void
   verifyFile(file: string): void
+  /** Windows has no supported directory fsync; this revalidates permissions only. */
   syncDirectory(directory: string): void
 }
 
@@ -25,6 +27,8 @@ export interface EditorPrivateDirectory {
   readonly rootIdentity: string
   /** Revalidates every held directory against its absolute name on non-Linux hosts. */
   verify(): Promise<void>
+  /** POSIX directory fsync; Windows permission barrier only. Durable Windows
+   * acknowledgements require SQLite FULL rollback-journal/file flushes. */
   sync(): Promise<void>
   close(): Promise<void>
 }
@@ -50,26 +54,8 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 $item = Get-Item -LiteralPath $p -Force
 if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Reparse point refused' }
-if ($operation -eq 'sync') {
-  Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class OpenbuffDirectoryFlush {
-  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-  public static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
-  [DllImport("kernel32.dll", SetLastError=true)]
-  [return: MarshalAs(UnmanagedType.Bool)]
-  public static extern bool FlushFileBuffers(SafeFileHandle handle);
-}
-'@
-  $handle = [OpenbuffDirectoryFlush]::CreateFile($p, 0x40000000, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
-  if ($handle.IsInvalid) { throw 'Could not open recovery directory for flush' }
-  try { if (-not [OpenbuffDirectoryFlush]::FlushFileBuffers($handle)) { throw 'Could not flush recovery directory metadata' } }
-  finally { $handle.Dispose() }
-}
 $acl = Get-Acl -LiteralPath $p
-$ownerSid = ([Security.Principal.NTAccount]$acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+$ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
 if ($operation -eq 'provision') {
   if ($ownerSid -ne $sid) { throw 'Private directory has a different owner' }
   $acl.SetAccessRuleProtection($true, $false)
@@ -78,12 +64,12 @@ if ($operation -eq 'provision') {
   $propagation = [Security.AccessControl.PropagationFlags]::None
   $allow = [Security.AccessControl.AccessControlType]::Allow
   $full = [Security.AccessControl.FileSystemRights]::FullControl
-  $acl.AddAccessRule((New-Object -TypeName Security.AccessControl.FileSystemAccessRule -ArgumentList @($sid, $full, $inherit, $propagation, $allow)))
-  $acl.AddAccessRule((New-Object -TypeName Security.AccessControl.FileSystemAccessRule -ArgumentList @('S-1-5-18', $full, $inherit, $propagation, $allow)))
+  $acl.AddAccessRule((New-Object -TypeName Security.AccessControl.FileSystemAccessRule -ArgumentList @([Security.Principal.SecurityIdentifier]$sid, $full, $inherit, $propagation, $allow)))
+  $acl.AddAccessRule((New-Object -TypeName Security.AccessControl.FileSystemAccessRule -ArgumentList @([Security.Principal.SecurityIdentifier]'S-1-5-18', $full, $inherit, $propagation, $allow)))
   $acl.SetOwner([Security.Principal.SecurityIdentifier]$sid)
   Set-Acl -LiteralPath $p -AclObject $acl
   $acl = Get-Acl -LiteralPath $p
-  $ownerSid = ([Security.Principal.NTAccount]$acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+  $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
 }
 $directory = $item.PSIsContainer
 $protected = $acl.AreAccessRulesProtected
@@ -95,7 +81,7 @@ foreach ($rule in @($acl.Access)) {
 [pscustomobject]@{ sid = $sid; owner = $ownerSid; directory = $directory; protected = $protected; rules = $rules } | ConvertTo-Json -Compress -Depth 4
 `
 
-function powershellAcl(pathname: string, operation: 'provision' | 'verify' | 'sync'): {
+function powershellAcl(pathname: string, operation: 'provision' | 'verify'): {
   sid: string; owner: string; directory: boolean; protected: boolean
   rules: Array<{ sid: string; allow: boolean; full: boolean }>
 } {
@@ -119,22 +105,104 @@ function powershellAcl(pathname: string, operation: 'provision' | 'verify' | 'sy
   try { return JSON.parse(result.stdout.trim()) } catch { throw new Error('Windows ACL verifier returned malformed output') }
 }
 
+/** Load DLLs only on the native host. No subprocess or cached permission verdict
+ * participates in verification; every call reads current attributes/owner/DACL.
+ * Provisioning changes only the DACL, preserving existing SACL/audit metadata. */
+function windowsVerifier() {
+  if (process.platform !== 'win32') throw new Error('Windows ACL capability is unavailable on this host')
+  const { symbols: kernel } = dlopen('kernel32.dll', {
+    // Preserve the all-bits-set pseudo handle without a lossy JS Number roundtrip.
+    GetCurrentProcess: { args: [], returns: 'u64' },
+    CloseHandle: { args: ['ptr'], returns: 'i32' },
+    LocalFree: { args: ['ptr'], returns: 'ptr' },
+    GetFileAttributesW: { args: ['ptr'], returns: 'u32' },
+  })
+  const { symbols: security } = dlopen('advapi32.dll', {
+    OpenProcessToken: { args: ['u64', 'u32', 'ptr'], returns: 'i32' },
+    GetTokenInformation: { args: ['ptr', 'u32', 'ptr', 'u32', 'ptr'], returns: 'i32' },
+    GetNamedSecurityInfoW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
+    ConvertSidToStringSidW: { args: ['ptr', 'ptr'], returns: 'i32' },
+    GetSecurityDescriptorControl: { args: ['ptr', 'ptr', 'ptr'], returns: 'i32' },
+    GetAclInformation: { args: ['ptr', 'ptr', 'u32', 'u32'], returns: 'i32' },
+    GetAce: { args: ['ptr', 'u32', 'ptr'], returns: 'i32' },
+  })
+  const fail = (): never => { throw new Error('Recovery path does not have an owner-private Windows ACL') }
+  const pointer = (buffer: Buffer) => Number(buffer.readBigUInt64LE()) as Pointer
+  const sidString = (sid: Pointer) => {
+    const output = Buffer.alloc(8)
+    if (!security.ConvertSidToStringSidW(sid, output)) return fail()
+    const address = pointer(output)
+    try {
+      let units = 0
+      while (units < 256 && ffiRead.u16(address, units * 2)) units++
+      if (units === 256) return fail()
+      return Buffer.from(toArrayBuffer(address, 0, units * 2)).toString('utf16le')
+    } finally { kernel.LocalFree(address) }
+  }
+  const token = Buffer.alloc(8), length = Buffer.alloc(4)
+  if (!security.OpenProcessToken(kernel.GetCurrentProcess(), 8, token)) fail() // TOKEN_QUERY
+  let userSid: string
+  try {
+    security.GetTokenInformation(pointer(token), 1, null, 0, length) // TokenUser
+    const size = length.readUInt32LE()
+    if (!size || size > 65536) fail()
+    const user = Buffer.alloc(size)
+    if (!security.GetTokenInformation(pointer(token), 1, user, user.length, length)) fail()
+    userSid = sidString(pointer(user))
+  } finally { kernel.CloseHandle(pointer(token)) }
+  const attributes = (pathname: string) => {
+    const value = kernel.GetFileAttributesW(Buffer.from(`${path.toNamespacedPath(pathname)}\0`, 'utf16le'))
+    if (value === 0xffffffff || (value & 0x440)) fail() // invalid, reparse or device
+    return value
+  }
+  return {
+    noReparse(pathname: string) { if (!(attributes(pathname) & 0x10)) fail() },
+    verify(pathname: string, directory: boolean) {
+      if (!!(attributes(pathname) & 0x10) !== directory) fail()
+      const owner = Buffer.alloc(8), dacl = Buffer.alloc(8), descriptor = Buffer.alloc(8)
+      const result = security.GetNamedSecurityInfoW(Buffer.from(`${path.toNamespacedPath(pathname)}\0`, 'utf16le'),
+        1, 5, owner, null, dacl, null, descriptor) // SE_FILE_OBJECT, OWNER|DACL; never request/alter SACL
+      if (result !== 0) fail()
+      try {
+        if (sidString(pointer(owner)) !== userSid || !pointer(dacl)) fail()
+        const control = Buffer.alloc(2), revision = Buffer.alloc(4), info = Buffer.alloc(12)
+        if (!security.GetSecurityDescriptorControl(pointer(descriptor), control, revision) ||
+          (directory && !(control.readUInt16LE() & 0x1000)) || // SE_DACL_PROTECTED
+          !security.GetAclInformation(pointer(dacl), info, info.length, 2)) fail()
+        let userAllowed = false
+        for (let index = 0; index < info.readUInt32LE(); index++) {
+          const ace = Buffer.alloc(8)
+          if (!security.GetAce(pointer(dacl), index, ace)) fail()
+          const address = pointer(ace)
+          // Only ordinary full-control allow ACEs for this user and SYSTEM.
+          // Reject inherit-only ACEs: they do not grant this object access.
+          if (ffiRead.u8(address) !== 0 || (ffiRead.u8(address, 1) & 8) ||
+            ffiRead.u16(address, 2) < 20 || ffiRead.u32(address, 4) !== 0x1f01ff) fail()
+          const sid = sidString((address + 8) as Pointer)
+          if (sid !== userSid && sid !== 'S-1-5-18') fail()
+          if (sid === userSid) userAllowed = true
+        }
+        if (!userAllowed) fail()
+      } finally { kernel.LocalFree(pointer(descriptor)) }
+    },
+  }
+}
+let nativeVerifier: ReturnType<typeof windowsVerifier> | undefined
+const winVerifier = () => nativeVerifier ??= windowsVerifier()
+
 export const nativeWindowsPrivateAcl: WindowsPrivateAcl = {
-  verifyNoReparse(directory) {
-    const result = powershellAcl(directory, 'verify')
-    if (!result.directory) throw new Error('Recovery path component is not a Windows directory')
-  },
+  verifyNoReparse(directory) { winVerifier().noReparse(directory) },
   provisionDirectory(directory) {
     verifyWindowsAcl(powershellAcl(directory, 'provision'), true, true)
+    winVerifier().verify(directory, true)
   },
-  verifyDirectory(directory) {
-    verifyWindowsAcl(powershellAcl(directory, 'verify'), true, true)
-  },
-  verifyFile(file) {
-    verifyWindowsAcl(powershellAcl(file, 'verify'), false, false)
-  },
+  verifyDirectory(directory) { winVerifier().verify(directory, true) },
+  verifyFile(file) { winVerifier().verify(file, false) },
   syncDirectory(directory) {
-    powershellAcl(directory, 'sync')
+    // FlushFileBuffers on directories is unsupported. SQLite FULL commits flush
+    // the journal and database file; persistence separately checks that contract.
+    // This is a permission barrier, not a power-loss namespace durability claim.
+    this.verifyDirectory(directory)
   },
 }
 
@@ -207,15 +275,68 @@ export function createEditorPrivateStorage(
     ? normalizedWindowsPath(a) === normalizedWindowsPath(b)
     : a === b
 
+  // Only the existing ancestor ABOVE configuredState is trusted to contain OS
+  // aliases (/var on macOS, short temp names on Windows). Resolve it once;
+  // configuredState and every private descendant still enter no-follow checks.
+  let ancestor: Promise<{ spelling: string; physical: string; state: string; dev: bigint; ino: bigint }> | undefined
+  const pinned = new Map<string, string>()
+  const pin = (pathname: string, dev: bigint, ino: bigint) => {
+    const key = platform === 'win32' ? normalizedWindowsPath(pathname) : pathname
+    const identity = `${dev}:${ino}`
+    if (pinned.has(key) && pinned.get(key) !== identity) throw new Error('Recovery directory path was replaced')
+    pinned.set(key, identity)
+  }
+  async function trustedAncestor() {
+    ancestor ??= (async () => {
+      if (!path.isAbsolute(configuredState) || path.dirname(configuredState) === configuredState)
+        throw new Error('Editor state path must name an absolute private directory')
+      let spelling = path.dirname(configuredState)
+      for (;;) {
+        try {
+          const physical = await realpath(spelling)
+          const stat = await lstat(physical, { bigint: true })
+          if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unsafe recovery ancestor')
+          return { spelling, physical, state: path.join(physical, path.relative(spelling, configuredState)),
+            dev: stat.dev, ino: stat.ino }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          // A dangling alias is not a missing trusted ancestor.
+          try { await lstat(spelling); throw new Error('Unsafe recovery ancestor alias') }
+          catch (statError) { if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') throw statError }
+          const parent = path.dirname(spelling)
+          if (parent === spelling) throw error
+          spelling = parent
+        }
+      }
+    })()
+    const result = await ancestor
+    // Windows short names are spelling aliases, not reparse points. Check the
+    // lexical trusted ancestry as well as the physical walk, so canonicalizing
+    // RUNNER~1 cannot accidentally admit a junction in that ancestry.
+    if (platform === 'win32') {
+      for (let entry = result.spelling; ; entry = path.dirname(entry)) {
+        acl.verifyNoReparse(entry)
+        if (path.dirname(entry) === entry) break
+      }
+    }
+    const stat = await lstat(result.physical, { bigint: true })
+    if (!canonicalEqual(await realpath(result.spelling), result.physical) || stat.isSymbolicLink() ||
+      !stat.isDirectory() || stat.dev !== result.dev || stat.ino !== result.ino)
+      throw new Error('Trusted recovery ancestor changed')
+    return result
+  }
+
   async function openRecoveryDirectory(rootIdentity: string, create: boolean, signal?: AbortSignal): Promise<EditorPrivateDirectory> {
     if (!['linux', 'darwin', 'win32'].includes(platform)) throw new Error('Private editor recovery is unavailable on this host')
     if ((platform === 'linux' || platform === 'darwin') && (process.getuid?.() === undefined || !constants.O_NOFOLLOW || !constants.O_DIRECTORY))
       throw new Error('Safe no-follow private recovery capability is unavailable')
     const root = await realpath(workspaceRoot)
-    if (within(root, configuredState) || within(workspaceRoot, configuredState)) throw new Error('Editor state must be outside the workspace')
+    const trusted = await trustedAncestor()
+    if (within(root, trusted.state) || within(root, trusted.physical) || within(root, configuredState) || within(workspaceRoot, configuredState))
+      throw new Error('Editor state must be outside the workspace')
 
     const handles: HeldDirectory[] = []
-    const filesystemRoot = path.parse(configuredState).root
+    const filesystemRoot = path.parse(trusted.state).root
     if (!filesystemRoot || !path.isAbsolute(configuredState)) throw new Error('Editor state path must be absolute')
     let current = filesystemRoot
     let fd: FileHandle | undefined
@@ -233,6 +354,7 @@ export function createEditorPrivateStorage(
       handles.push({ path: current, dev: first.dev, ino: first.ino })
     }
     const verifyHeldPaths = async () => {
+      await trustedAncestor()
       for (const held of handles) {
         if (held.handle) {
           const descriptor = await held.handle.stat()
@@ -247,7 +369,7 @@ export function createEditorPrivateStorage(
         }
       }
     }
-    const parts = path.relative(filesystemRoot, configuredState).split(path.sep).filter(Boolean)
+    const parts = path.relative(filesystemRoot, trusted.state).split(path.sep).filter(Boolean)
     parts.push('editor-recovery', rootIdentity)
     try {
       for (let index = 0; index < parts.length; index++) {
@@ -270,6 +392,7 @@ export function createEditorPrivateStorage(
             if (created) acl.provisionDirectory(canonical)
             else acl.verifyDirectory(canonical)
           }
+          pin(canonical, stat.dev, stat.ino)
           handles.push({ path: canonical, dev: BigInt(stat.dev), ino: BigInt(stat.ino) })
           current = canonical
         } else {
@@ -283,6 +406,8 @@ export function createEditorPrivateStorage(
             within(root, canonical) || (privatePart && (stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700))) {
             await next.close(); throw new Error('Recovery directories must be owner-private and outside the workspace')
           }
+          try { pin(canonical, BigInt(stat.dev), BigInt(stat.ino)) }
+          catch (error) { await next.close(); throw error }
           handles.push({ path: canonical, handle: next, dev: BigInt(stat.dev), ino: BigInt(stat.ino) })
           if (platform === 'darwin' && privatePart) {
             if (created) macAcl.provisionDirectory(canonical)

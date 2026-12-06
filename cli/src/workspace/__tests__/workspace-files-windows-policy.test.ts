@@ -81,8 +81,26 @@ describe('Windows workspace handle policy (deterministic, no OS execution credit
   test('holds volume, root and ancestors, tolerates casing and closes in reverse order', async () => {
     const f = fixture()
     expect(await f.read()).toBe('hello')
-    expect(f.opens).toEqual(['c:\\', 'c:\\Project', 'c:\\Project\\nested', 'c:\\Project\\nested\\file.txt'])
+    expect(f.opens).toEqual(['c:\\', 'C:\\Project', 'C:\\Project\\nested', 'C:\\Project\\nested\\file.txt'])
     expect(f.closes).toEqual([f.file, f.nested, f.root, f.volume])
+    expect(f.active.size).toBe(0)
+  })
+
+  test('accepts the volume-root spelling returned by GetFinalPathNameByHandle without a trailing separator', async () => {
+    const f = fixture()
+    f.volume.name = 'C:'
+    expect(await f.read()).toBe('hello')
+    expect(f.active.size).toBe(0)
+  })
+
+  test('resolves short names in configured root ancestry, while rejecting aliases inside the workspace', async () => {
+    const f = fixture(), open = f.api.open
+    f.api.open = (name, directory) => open(name.replace(/PROJEC~1/i, 'Project'), directory)
+    const reader = createWindowsWorkspaceReader('C:\\PROJEC~1', async () => f.api)
+    expect(await reader('nested/file.txt', false, undefined, async target => target.absolute)).toBe(f.file.name)
+    expect(f.active.size).toBe(0)
+    f.api.open = (name, directory) => open(name.replace(/NESTED~1/i, 'nested'), directory)
+    await expect(f.withPath('NESTED~1/file.txt', false, undefined, async () => 'unexpected')).rejects.toThrow(/changed/)
     expect(f.active.size).toBe(0)
   })
 

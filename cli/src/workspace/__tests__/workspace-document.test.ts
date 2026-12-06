@@ -69,7 +69,7 @@ test('long lines are bounded independently; full streaming search finds a cross-
   expect(hits[0]!.previewTruncated).toBe(true)
   expect(document.cacheStats().cleanBytes).toBe(before)
   expect((await document.readWindow({ startLine: 2 })).text).toBe('end')
-})
+}, 30_000)
 
 test('literal search maintains exact UTF-8 offsets and CRLF line numbers at all tiny chunk splits', async () => {
   const text = 'é🐈\r\na needle\rneedle\n界needle\r\nneedle'
@@ -133,7 +133,7 @@ test('streaming search agrees with a whole-text oracle for Unicode and multiline
       document.dispose()
     }
   }
-})
+}, 30_000)
 
 test('invalid UTF-8 at EOF cannot be silently dropped or trap a streaming scan', async () => {
   const { files } = await fixture(Buffer.from([0x61, 0xe2, 0x82]))

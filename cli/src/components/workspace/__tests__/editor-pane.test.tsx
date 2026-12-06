@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
 import { createHash } from 'node:crypto'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { initializeThemeStore } from '../../../hooks/use-theme'
 import { EditorPane, type EditorServices, type EditorLanguagePort } from '../editor-pane'
 import { EditorTabs } from '../../../editor/editor-tabs'
@@ -11,6 +13,7 @@ import type { WorkspaceFilesPort, WorkspaceFileSnapshot } from '../../../workspa
 initializeThemeStore()
 const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
+const fixtureRoot = path.resolve('/fixture')
 const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
 async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle = false) {
@@ -41,7 +44,7 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
     const [tabsRevision, setTabsRevision] = React.useState(0)
     change = update; activate = setActive; previewChange = setPreview
     refreshTabs = () => setTabsRevision(revision => revision + 1)
-    return <EditorPane root="/fixture" editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} active={active} onLeave={() => leave++} onAttach={value => selections.push(value)} />
+    return <EditorPane root={fixtureRoot} editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} active={active} onLeave={() => leave++} onAttach={value => selections.push(value)} />
   }
   const { testRender } = await import('@opentui/react/test-utils')
   let screen!: Awaited<ReturnType<typeof testRender>>
@@ -365,7 +368,7 @@ nativeTest('completion results preview exact edits and apply only to the request
 })
 
 nativeTest('diagnostics jump to exact source and rename stages a version-bound buffer preview', async () => {
-  const editor = await fixture({ request: async input => ({ version: input.version, result: input.action === 'diagnostics' ? { items: [{ message: 'use another name', severity: 2, range: { start: { line: 2, character: 0 }, end: { line: 2, character: 5 } } }] } : input.action === 'rename' ? { documents: [{ uri: 'file:///fixture/one.ts', version: input.version, edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: input.newName }] }] } : [] }), dispose: async () => {} })
+  const editor = await fixture({ request: async input => ({ version: input.version, result: input.action === 'diagnostics' ? { items: [{ message: 'use another name', severity: 2, range: { start: { line: 2, character: 0 }, end: { line: 2, character: 5 } } }] } : input.action === 'rename' ? { documents: [{ uri: pathToFileURL(path.join(fixtureRoot, 'one.ts')).href, version: input.version, edits: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: input.newName }] }] } : [] }), dispose: async () => {} })
   try {
     expect(await editor.press('l')).toContain('use another name')
     expect(await editor.press('enter')).toContain('3    gamma = 3')

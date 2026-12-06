@@ -1,0 +1,36 @@
+{
+  "initialHead": "22f90aa10bd894916f25dc9a2ff7f465e78485f5",
+  "pullRequest": 102,
+  "initialRuns": { "ci": 47628553879, "rust": 47628553895, "status": "failed" },
+  "corrections": [
+    "Generate CLI agents before mounted workspace tests; separate headless and mounted test processes",
+    "Pin canonical trusted recovery ancestors; retain strict private descendant and Windows reparse checks",
+    "Verify Windows owner-private ACLs natively without subprocesses on every ancestor",
+    "Require SQLite DELETE rollback journaling, FULL synchronous commits and database file flushes; no Windows directory fsync claim",
+    "Resolve configured Windows root short names through checked handles while refusing project-relative aliases",
+    "Use NT handle-relative no-clobber rename with a pinned destination",
+    "Compare logical full security while retaining ACE order, inheritance, protection, audit and integrity content",
+    "Use null-prototype parser symbol dictionaries, preserving the original retrieval ranking and corpus"
+  ],
+  "localValidation": {
+    "platform": "linux",
+    "bun": "1.4.4",
+    "headlessMatrix": { "passed": 197, "skipped": 11, "failed": 0, "files": 17, "log": "/tmp/openbuff-ci-final-matrix-headless.log" },
+    "mountedMatrix": { "passed": 54, "skipped": 0, "failed": 0, "files": 7, "log": "/tmp/openbuff-ci-final-matrix-ui.log" },
+    "codeMap": { "passed": 184, "failed": 0, "typecheck": "passed", "wasmDir": "sdk/dist/wasm", "log": "/tmp/openbuff-ci-final-code-map-test-assets.log" },
+    "indexer": { "passed": 824, "failed": 0, "typecheck": "passed", "recallAt3": 0.944444, "log": "/tmp/openbuff-ci-final-indexer-test.log" },
+    "cliTypecheck": "passed",
+    "cliHelp": "passed",
+    "rustLinuxLibrary": { "passed": 51, "failed": 0, "log": "/tmp/openbuff-ci-final-rust-linux.log" },
+    "windowsGnuTarget": { "testCompilation": "passed", "daemonLinked": true, "executedOnWindows": false, "log": "/tmp/openbuff-ci-final-windows-link.log" }
+  },
+  "nativeRunnerAcceptance": "requires new macOS and Windows execution results",
+  "remainingCapabilities": ["macOS native grouped transactions", "Windows Git landing/snapshot publication", "Windows nonempty POSIX legacy transaction imports"],
+  "notes": [
+    "Initial local code-map run omitted the CI packaged WASM path and failed three grammar tests; the CI-equivalent rerun passed all tests",
+    "Combined headless and mounted local process completed assertions but failed to exit within 60 seconds; separate CI-equivalent processes both passed and exited",
+    "Windows mutations require SeSecurityPrivilege already assigned to the daemon token; absent privilege fails closed",
+    "Existing pending Windows journals with raw security descriptors fail closed after the canonical comparison format change",
+    "Original P3 parity acceptance remains open"
+  ]
+}

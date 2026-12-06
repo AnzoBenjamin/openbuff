@@ -29,7 +29,8 @@ const DIRECTORY = 0x10
 const DEVICE = 0x40
 const MAX_PATH_UNITS = 32760
 const MAX_DEPTH = 256
-const samePath = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+const comparablePath = (value: string) => path.win32.normalize(/^[a-z]:$/i.test(value) ? `${value}\\` : value).replace(/\\+$/, '').toLowerCase()
+const samePath = (a: string, b: string) => comparablePath(a) === comparablePath(b)
 const identity = (s: WorkspaceReadStat) => `${s.dev}:${s.ino}`
 const generation = (s: WorkspaceReadStat) =>
   `${identity(s)}:${s.size}:${s.mode}:${s.mtimeNs}:${s.ctimeNs}:${s.nlink}`
@@ -129,8 +130,17 @@ export function createWindowsWorkspaceReader(configuredRoot: string,
           throw new Error('Invalid workspace file size')
         }
         const final = api.finalPath(raw)
-        if (!samePath(final, absolute)) changed() // also refuses short-name aliases
+        // Configured roots may contain 8.3 names supplied by Windows TEMP. The
+        // checked native handle proves their long spelling without traversing a
+        // reparse point. Only trusted root ancestry gets this allowance; every
+        // project-relative component must still match its requested spelling.
+        const trustedAncestor = i >= 0 && i < rootParts.length
+        const sameParent = trustedAncestor && samePath(path.win32.dirname(final), held[held.length - 2]!.final)
+        if (trustedAncestor ? !sameParent : !samePath(final, absolute)) {
+          throw new Error(`Workspace path changed during read: requested ${JSON.stringify(absolute)}, handle resolved ${JSON.stringify(final)}`)
+        }
         record.final = final
+        absolute = final
         const handle: WorkspaceReadHandle = {
           async stat() { signal?.throwIfAborted(); return api.stat(raw) },
           async read(buffer, offset, length, position) {

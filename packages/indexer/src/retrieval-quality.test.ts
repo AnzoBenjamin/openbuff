@@ -120,10 +120,16 @@ describe('versioned Openbuff retrieval-quality corpus', () => {
       ).toBeDefined()
     }
     let tick = 0
+    const queryResults: Array<{ query: string; paths: string[] }> = []
     const report = await evaluateRetrievalQuality(
       corpus,
-      (query, limit) =>
-        queryIndex(index, query, { limit }).map((result) => result.path),
+      (query, limit) => {
+        const paths = queryIndex(index, query, { limit }).map(
+          (result) => result.path,
+        )
+        queryResults.push({ query, paths })
+        return paths
+      },
       { k: 3, now: () => tick++ },
     )
     console.info(
@@ -134,6 +140,7 @@ describe('versioned Openbuff retrieval-quality corpus', () => {
         indexedFiles: index.fileCount,
         coverage: index.coverage,
         parseDiagnostics: index.parseDiagnostics,
+        queryResults,
         report,
       }),
     )

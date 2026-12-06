@@ -1,10 +1,56 @@
 import { describe, expect, test } from 'bun:test'
 
-import { getFileTokenScores } from '../parse'
+import { buildTokenCallers, getFileTokenScores } from '../parse'
 
 import type { ParsedFileTokens } from '../parse'
 
 describe('getFileTokenScores incremental reuse', () => {
+  test('caller lookup treats inherited object names as ordinary symbols', () => {
+    const names = ['toString', 'valueOf', 'constructor', '__proto__']
+    const scores = Object.fromEntries(names.map((name) => [name, 1]))
+    const callers = buildTokenCallers(
+      { 'src/format.ts': scores },
+      new Map([
+        ['src/format.ts', names],
+        ['src/use.ts', [...names, ...names]],
+        ['src/other.ts', names],
+        ['src/foreign.py', names],
+      ]),
+    )
+    expect(Object.keys(callers)).toEqual(['src/format.ts'])
+    expect(Object.keys(callers['src/format.ts']!).sort()).toEqual([...names].sort())
+    for (const name of names) {
+      expect(callers['src/format.ts']![name]).toEqual(['src/use.ts', 'src/other.ts'])
+    }
+  })
+
+  test('fresh parsing keeps scores and caller edges for object-prototype names', async () => {
+    const names = ['toString', 'valueOf', 'constructor', '__proto__']
+    const sources: Record<string, string> = {
+      'src/format.ts': `export class Formatter {\n${names.map((name) => `${name}() { return 1 }`).join('\n')}\n}\n`,
+      'src/use.ts': `export function useFormatter(value: unknown) {\n${names.map((name) => `value.${name}()`).join('\n')}\n}\n`,
+      'src/unrelated.ts': 'export function independentSymbol() { return 42 }\n',
+    }
+    const result = await getFileTokenScores(
+      '/virtual-root',
+      Object.keys(sources),
+      (filePath) => sources[filePath] ?? null,
+    )
+    expect(result.diagnostics).toEqual([])
+    expect(result.coverage).toMatchObject({ parsedFiles: 3, truncated: false })
+    expect(result.tokenScores['src/unrelated.ts']?.independentSymbol).toBeGreaterThan(0)
+    // The scoring policy deliberately excludes constructors; the other names
+    // must remain ordinary scored symbols rather than inherited object values.
+    expect(result.tokenScores['src/format.ts']?.constructor).toBeUndefined()
+    for (const name of names.filter((name) => name !== 'constructor')) {
+      expect(result.parsed['src/format.ts']?.identifiers).toContain(name)
+      const score = result.tokenScores['src/format.ts']?.[name]
+      expect(Number.isFinite(score)).toBe(true)
+      expect(score).toBeGreaterThan(0)
+      expect(result.tokenCallers['src/format.ts']?.[name]).toEqual(['src/use.ts'])
+    }
+  })
+
   test('reuses cached parse output instead of re-parsing a file', async () => {
     // A path that does not exist on disk: a real parse would yield nothing, so
     // any score present can only have come from the reused parse data.

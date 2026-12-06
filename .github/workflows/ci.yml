@@ -177,6 +177,10 @@ jobs:
         working-directory: sdk
         run: bun run build
 
+      - name: Prebuild CLI agents for mounted workspace tests
+        working-directory: cli
+        run: bun run prebuild:agents
+
       - name: Typecheck CLI on the native OS
         working-directory: cli
         run: bun run typecheck
@@ -194,6 +198,7 @@ jobs:
           src/editor/__tests__/editor-project-edits.test.ts
           src/editor/__tests__/editor-workspace-edits.test.ts
           src/workspace/__tests__/workspace-files.test.ts
+          src/workspace/__tests__/workspace-files-windows-policy.test.ts
           src/workspace/__tests__/workspace-files-windows-cases.test.ts
           src/workspace/__tests__/workspace-document.test.ts
           src/workspace/__tests__/workspace-lines.test.ts
@@ -202,6 +207,12 @@ jobs:
           src/workspace/__tests__/workspace-observation.test.ts
           src/workspace/__tests__/workspace-controller.test.ts
           src/workspace/__tests__/workspace-git.test.ts
+
+      - name: Run mounted workspace UI tests on the native OS
+        working-directory: cli
+        run: >-
+          bun --no-env-file --no-install test
+          --preload ./scripts/preload-opentui.ts --isolate
           src/components/workspace/__tests__/editor-pane.test.tsx
           src/components/workspace/__tests__/editor-reading.test.tsx
           src/components/workspace/__tests__/file-search-screen.test.tsx
