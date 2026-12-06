@@ -1,0 +1,58 @@
+{
+  "cell": "100MiB",
+  "environment": {
+    "platform": "linux",
+    "arch": "x64",
+    "bun": "1.4.4",
+    "node": "v26.3.0",
+    "cpus": 12,
+    "cpu": "AMD Ryzen 5 5500U with Radeon Graphics",
+    "totalMemoryBytes": 16043339776
+  },
+  "fixture": {
+    "byteLength": 104857600,
+    "allocatedBytes": 104857600,
+    "lineBytes": 128,
+    "creationMs": 73.922301,
+    "realWritten": true,
+    "sparse": false
+  },
+  "timings": {
+    "firstWindowMs": 4.11036,
+    "coldSeekMs": 994.2143000000001,
+    "indexedSeekMs": 1.5483439999998154,
+    "fullSearchMs": 1210.0742529999998
+  },
+  "memory": {
+    "baselineRssBytes": 34951168,
+    "firstWindowRssBytes": 37474304,
+    "seekRssBytes": 61743104,
+    "peakSampledRssBytes": 71741440,
+    "peakSampledIncrementBytes": 36790272,
+    "processMaxRssBytes": 71741440,
+    "samplingIntervalMs": 10
+  },
+  "cache": {
+    "cleanBytes": 1999872,
+    "cleanChunks": 8,
+    "indexEntries": 801,
+    "indexStrideLines": 1024
+  },
+  "matches": [
+    {
+      "line": 819200,
+      "byteOffset": 104857504,
+      "version": "51:5213122:104857600:33188:1796512112033541466:1796512112033541466:1"
+    }
+  ],
+  "passed": true,
+  "limitations": [
+    "Single Linux host when platform=linux; no other OS execution credit",
+    "Warm filesystem cache after actual fixture writes; not a cold-storage latency claim",
+    "One independent process/sample per fixture size; not a p95 distribution",
+    "Read-only document; dirty and undo memory are separate editor budgets"
+  ],
+  "recordedAt": "2026-12-05T23:08:34.276Z",
+  "command": "bun cli/scripts/benchmark-workspace-documents.ts --cell 104857600",
+  "exitCode": 0
+}

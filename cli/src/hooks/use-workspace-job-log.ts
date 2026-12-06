@@ -1,10 +1,13 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { parseJobSourceLocation } from '../utils/job-source-location'
 import { createTextDocument, type OutputDocument } from '../utils/output-document'
 import { jobIdentityKey, jobLabel, observationTime, type JobIdentity } from '../utils/workspace-jobs-view'
+import { readWorkspaceLineWindow } from '../workspace/workspace-lines'
 
 import type { LocalWorkspaceJobs, ServedJobsOutput, WorkspaceJobOutputCursor, WorkspaceJobSummary } from '@openbuff/sdk'
 import type { useServedWorkspaceJobs } from './use-served-workspace-jobs'
+import type { WorkspaceFilesPort } from '../workspace/workspace-files'
 
 const MAX_NEWER_CAPTURES = 8
 
@@ -13,21 +16,31 @@ type Page = {
   capturedAt: number
   nextBefore?: WorkspaceJobOutputCursor
 }
+type LocalSource = { local: LocalWorkspaceJobs; root: string; files: WorkspaceFilesPort }
 type LogView = {
   target: JobIdentity
+  source?: LocalSource
   page: Page
   newer: Page[]
   omittedNewer: boolean
 }
 
-export function useWorkspaceJobLog({ local, remote, suspended, currentJob }: {
+export function useWorkspaceJobLog({ local, remote, suspended, isInputActive, sourceRoot, sourceFiles, currentJob }: {
   local?: LocalWorkspaceJobs
   remote: ReturnType<typeof useServedWorkspaceJobs>
   suspended?: boolean
+  isInputActive?: () => boolean
+  sourceRoot?: string
+  sourceFiles?: WorkspaceFilesPort
   currentJob(target: JobIdentity): WorkspaceJobSummary | undefined
 }) {
   const id = useId()
   const current = useRef<LogView | undefined>(undefined)
+  const source = useMemo(() => local && sourceRoot && sourceFiles?.readRange
+    ? { local, root: sourceRoot, files: sourceFiles } : undefined, [local, sourceRoot, sourceFiles])
+  const context = useRef({ source, suspended, isInputActive, currentJob })
+  context.current = { source, suspended, isInputActive, currentJob }
+  const active = useCallback(() => !context.current.suspended && context.current.isInputActive?.() !== false, [])
   const pending = useRef<object | undefined>(undefined)
   const [view, setView] = useState<LogView>()
   const [status, setStatus] = useState('')
@@ -47,10 +60,13 @@ export function useWorkspaceJobLog({ local, remote, suspended, currentJob }: {
     // authenticated connection replace the capture of a newer connection.
     cancelPending(suspended ? '' : 'Read interrupted. Showing any retained capture.')
   }, [suspended, remote.connection, local])
-  useLayoutEffect(() => () => { pending.current = undefined }, [])
+  useLayoutEffect(() => () => {
+    pending.current = undefined
+    current.current = undefined
+  }, [])
 
   async function capture(target: JobIdentity, before?: WorkspaceJobOutputCursor) {
-    if (suspended || pending.current) return
+    if (!active() || pending.current) return
     const job = currentJob(target)
     const old = current.current
     if (!job || job.state === 'lost') {
@@ -78,7 +94,8 @@ export function useWorkspaceJobLog({ local, remote, suspended, currentJob }: {
     if (pending.current !== attempt) return
     pending.current = undefined
     setLoading(false)
-    const latest = currentJob(target)
+    if (!active()) return
+    const latest = context.current.currentJob(target)
     if (!output || !latest || latest.state === 'lost') {
       setStatus(old ? 'Requested page unavailable; showing the retained capture.' : 'No captured output is available for this job.')
       return
@@ -107,6 +124,7 @@ export function useWorkspaceJobLog({ local, remote, suspended, currentJob }: {
     const newer = before && old ? [...old.newer, old.page] : []
     freeze({
       target,
+      source: local && !target.generation ? source : undefined,
       page: { document, nextBefore: output.nextBefore, capturedAt },
       newer: newer.slice(-MAX_NEWER_CAPTURES),
       omittedNewer: !!before && (newer.length > MAX_NEWER_CAPTURES || !!old?.omittedNewer),
@@ -114,14 +132,71 @@ export function useWorkspaceJobLog({ local, remote, suspended, currentJob }: {
     setStatus('')
   }
 
+  const openSource = useCallback(async (
+    capture: OutputDocument, line: number, signal: AbortSignal, complete: (result: OutputDocument | string) => void,
+  ) => {
+    const retained = current.current
+    if (!retained || retained.page.document !== capture || !active() || signal.aborted) return
+    if (retained.target.generation) {
+      complete('Source preview is unavailable for shared or attached Jobs.')
+      return
+    }
+    if (!source || retained.source !== source || source !== context.current.source) {
+      complete('Source preview requires the local worktree files port for this capture.')
+      return
+    }
+    const exactJob = () => {
+      const job = context.current.currentJob(retained.target)
+      return !!job && job.state !== 'lost'
+    }
+    if (!exactJob()) {
+      complete('Source preview unavailable · the exact job or its owner is unavailable.')
+      return
+    }
+    // The tail can begin in the middle of a token (even inside another path).
+    if (line === 0 && capture.availability === 'limited') {
+      complete('No source preview from the possibly incomplete first line of this tail.')
+      return
+    }
+    const location = Number.isInteger(line) && line >= 0 && line < capture.lineCount
+      ? parseJobSourceLocation(capture.copyLine(line), source.root) : undefined
+    if (!location) {
+      complete('No unique in-worktree absolute path:line on this captured line.')
+      return
+    }
+    const stillCurrent = () => !signal.aborted && active() && current.current === retained &&
+      context.current.source === source && exactJob()
+    if (!stillCurrent()) return
+    try {
+      const window = await readWorkspaceLineWindow(source.files, location.path, location.line, signal)
+      if (!stillCurrent()) return
+      // Index bare CR as a newline like the workspace reader, without changing
+      // the bytes retained for export. CRLF already has a logical newline.
+      const detail = createTextDocument({
+        id: JSON.stringify([capture.revision, 'source', location.path, location.line]),
+        title: `${location.path}:${location.line}`,
+        text: window.text.replace(/\r(?!\n)/g, '\n'),
+        availability: window.truncated ? 'limited' : 'retained',
+        notice: `Current source · not a job-time snapshot${window.truncated ? ' · bounded window' : ''}`,
+        provenance: { source: 'capture', freshness: 'captured', exact: true, identity: location.path,
+          version: window.version, startLine: window.startLine },
+        coverage: { captured: window.nextOffset - window.offset, total: window.byteLength, unit: 'UTF-8 bytes',
+          reasons: ['Read from the current worktree on request', ...(window.lineTruncated ? ['Last line is partial'] : [])] },
+      })
+      complete({ ...detail, text: window.text })
+    } catch {
+      if (stillCurrent()) complete('Current source could not be read at that line. Check the file or retry.')
+    }
+  }, [active, source])
+
   function close() {
-    if (suspended) return
+    if (!active()) return
     cancelPending()
     setStatus('')
     freeze()
   }
   function newer() {
-    if (suspended || pending.current) return
+    if (!active() || pending.current) return
     const old = current.current
     const page = old?.newer.at(-1)
     if (!old || !page) return
@@ -135,5 +210,5 @@ export function useWorkspaceJobLog({ local, remote, suspended, currentJob }: {
     const log = current.current
     if (log?.page.nextBefore) void capture(log.target, log.page.nextBefore)
   }
-  return { view, current, status, loading, capture, cancelPending, close, newer, refresh, older }
+  return { view, current, status, loading, capture, cancelPending, close, newer, refresh, older, openSource }
 }

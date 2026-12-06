@@ -1,6 +1,7 @@
 //! Quiescent import of the SDK's durable transaction intents. The SDK exports
 //! only broker-attested postimages; the daemon rechecks every physical proof at
 //! the write boundary and retains unowned or retryable entries.
+#[cfg(unix)]
 use super::transactions::{anchored, directory_identity, file_identity, rename_no_replace};
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -332,6 +333,7 @@ impl Authority {
         Ok(results)
     }
 
+    #[cfg(unix)]
     fn legacy_entry_parent(&self, entry: &LegacyEntry) -> R<(File, PathBuf)> {
         let parent = entry
             .parent
@@ -351,6 +353,7 @@ impl Authority {
         Ok((directory, target))
     }
 
+    #[cfg(unix)]
     fn legacy_state(&self, entry: &LegacyEntry) -> R<(bool, bool)> {
         if !entry.after_known {
             return Err(Refusal::new(
@@ -386,6 +389,7 @@ impl Authority {
         Ok((before, after))
     }
 
+    #[cfg(unix)]
     fn restore_legacy_entry(&self, entry: &LegacyEntry) -> R<()> {
         let (before, our_after) = self.legacy_state(entry)?;
         if before {
@@ -437,6 +441,16 @@ impl Authority {
         }
         directory.sync_all()?;
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn legacy_state(&self, _entry: &LegacyEntry) -> R<(bool, bool)> {
+        Err(Refusal::new("unsupported-platform", "legacy POSIX ownership proofs cannot authorize Windows recovery"))
+    }
+
+    #[cfg(windows)]
+    fn restore_legacy_entry(&self, _entry: &LegacyEntry) -> R<()> {
+        Err(Refusal::new("unsupported-platform", "legacy POSIX ownership proofs cannot authorize Windows restoration"))
     }
 
     fn recover_legacy_transaction(&self, transaction: &LegacyTransaction) -> R<Value> {

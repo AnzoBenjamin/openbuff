@@ -1,0 +1,49 @@
+{
+  "cell": "100k-inventory",
+  "environment": {
+    "platform": "linux",
+    "arch": "x64",
+    "bun": "1.4.4",
+    "node": "v26.3.0",
+    "cpus": 12,
+    "cpu": "AMD Ryzen 5 5500U with Radeon Graphics",
+    "totalMemoryBytes": 16043339776
+  },
+  "fixture": {
+    "files": 100000,
+    "directories": 100,
+    "creationMs": 648.037592,
+    "realWritten": true
+  },
+  "timings": {
+    "firstDirectoryPageMs": 6.994551000000001,
+    "firstFilePageMs": 10.010658999999919,
+    "fullInventoryMs": 2324.972938,
+    "cancellationMs": 1.6947589999999764
+  },
+  "memory": {
+    "baselineRssBytes": 40951808,
+    "peakSampledRssBytes": 83730432,
+    "peakSampledIncrementBytes": 42778624,
+    "processMaxRssBytes": 83730432
+  },
+  "observation": {
+    "initialDirectoryEntries": 32,
+    "initialFileEntries": 128,
+    "initialFilePageTruncated": true,
+    "scanned": 100000,
+    "matches": 100,
+    "limited": false,
+    "cancelled": true,
+    "directoryCallsBeforeCancellation": 2
+  },
+  "passed": true,
+  "limitations": [
+    "Single process/sample on the recorded host",
+    "Inventory is 100 directories of 1000 files, not a single 100k-entry directory",
+    "Fixture creation excluded from traversal timings"
+  ],
+  "recordedAt": "2026-12-05T23:08:58.573Z",
+  "command": "bun cli/scripts/benchmark-workspace-documents.ts --cell inventory",
+  "exitCode": 0
+}

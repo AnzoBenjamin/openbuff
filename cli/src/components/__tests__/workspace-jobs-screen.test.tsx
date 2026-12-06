@@ -1,8 +1,12 @@
 import { expect, test } from 'bun:test'
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import React from 'react'
 
 import { WorkspaceJobsScreen } from '../workspace-jobs-screen'
 import { initializeThemeStore } from '../../hooks/use-theme'
+import { createLocalWorkspaceFiles } from '../../workspace/workspace-files'
 
 import type {
   ServedJobsReply,
@@ -12,6 +16,7 @@ import type {
 } from '@codebuff/common/types/served-jobs'
 import type { LocalWorkspaceJobs, WorkspaceJobSummary } from '@openbuff/sdk'
 import type { ServedWorkspaceJobsSource } from '../../hooks/use-served-workspace-jobs'
+import type { WorkspaceFilesPort, WorkspaceRange } from '../../workspace/workspace-files'
 
 initializeThemeStore()
 
@@ -229,6 +234,152 @@ async function renderServed(
     },
   }
 }
+
+function jobsForSource(output: LocalWorkspaceJobs['output'], snapshot: LocalWorkspaceJobs['snapshot'] = () => ({ jobs: [remoteJob], omitted: 0 })): LocalWorkspaceJobs {
+  return { snapshot, output, subscribe: () => () => {}, stop: () => 'unavailable' }
+}
+
+function rangedSource(readRange: NonNullable<WorkspaceFilesPort['readRange']>): WorkspaceFilesPort {
+  return {
+    readRange,
+    readFile: async () => { throw new Error('No whole-file reads') },
+    listDirectory: async () => { throw new Error('No path searching') },
+  }
+}
+
+renderTest('Jobs previews current source at the selected logical line and Back restores the capture anchor', async () => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'job-source-'))
+  const filename = join(root, 'source file.ts')
+  let captures = 0
+  const jobs = jobsForSource(() => ({
+    text: `CAPTURE ${++captures}\n    at task ("${filename}":2:7)\nEND OF LOG`, truncated: false,
+  }))
+  const ui = await renderJobs({ jobs, sourceRoot: root, sourceFiles: createLocalWorkspaceFiles(root), onClose() {} }, 112)
+  try {
+    await writeFile(filename, 'old first\nold second\n')
+    expect(await ui.key('enter')).toContain('CAPTURE 1')
+    await ui.key('down')
+    await writeFile(filename, 'current first\rcurrent second\rcurrent third')
+    let source = await ui.key('enter')
+    for (let i = 0; i < 50 && !source.includes('Current source · not a job-time snapshot'); i++) {
+      await React.act(async () => { await Bun.sleep(10) })
+      source = await ui.frame()
+    }
+    expect(source).toContain('Current source · not a job-time snapshot')
+    expect(source).toContain('Source line 2')
+    expect(source).toContain('current second')
+    expect(source).toContain('3  current third')
+    expect(source).not.toContain('current first')
+    expect(source).not.toContain('old second')
+    expect(source).not.toContain('Refresh tail')
+    await ui.key('end')
+    const back = await ui.key('escape')
+    expect(back).toContain('Line 2/3')
+    expect(back).toContain('at task')
+    expect(await ui.key('r')).toContain('at task')
+    expect(await ui.key('home')).toContain('CAPTURE 2')
+    expect(captures).toBe(2)
+  } finally {
+    await ui.unmount()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+renderTest('Jobs refuses attached, missing-port, truncated, relative, and out-of-worktree source', async () => {
+  const root = resolve('/fixture-job')
+  const absolute = join(root, 'src.ts')
+  let reads = 0
+  const files = rangedSource(async () => { reads++; throw new Error('Unexpected source read') })
+  const jobs = jobsForSource(() => ({
+    text: `${absolute}:1\nsrc.ts:1\n${join(`${root}house`, 'src.ts')}:1`, truncated: true,
+  }))
+  const ui = await renderJobs({ jobs, sourceRoot: root, sourceFiles: files, onClose() {} })
+  const noPort = await renderJobs({ jobs, sourceRoot: root, onClose() {} })
+  const attached = await renderServed((request) => request.op === 'output'
+    ? { status: 'output', output: { text: `${absolute}:1`, truncated: false } }
+    : request.op === 'wait' ? new Promise<ServedJobsReply>(() => {}) : ok(), { sourceRoot: root, sourceFiles: files })
+  try {
+    await ui.key('enter')
+    expect(await ui.key('enter')).toContain('possibly incomplete first line')
+    for (let i = 0; i < 2; i++) {
+      await ui.key('down')
+      expect(await ui.key('enter')).toContain('No unique in-worktree absolute path:line')
+    }
+    await noPort.key('enter')
+    expect(await noPort.key('enter')).toContain('requires the local worktree files port')
+    await attached.key('enter')
+    expect(await attached.key('enter')).toContain('unavailable for shared or attached Jobs')
+    expect(reads).toBe(0)
+  } finally {
+    await attached.unmount()
+    await noPort.unmount()
+    await ui.unmount()
+  }
+})
+
+renderTest('Jobs discards source reads after input ownership, exact job, capture, or suspension changes', async () => {
+  const root = resolve('/fixture-job')
+  let inputActive = true
+  let row = remoteJob
+  let captures = 0
+  const jobs = jobsForSource(() => ({ text: `${join(root, 'src.ts')}:1\nCAPTURE ${++captures}`, truncated: false }),
+    () => ({ jobs: [row], omitted: 0 }))
+  const reads: { result: { promise: Promise<WorkspaceRange>; resolve(value: WorkspaceRange): void }; signal?: AbortSignal }[] = []
+  const files = rangedSource((path, _, signal) => {
+    expect(path).toBe('src.ts')
+    const result = Promise.withResolvers<WorkspaceRange>()
+    reads.push({ result, signal })
+    return result.promise
+  })
+  const ui = await renderJobs({ jobs, sourceRoot: root, sourceFiles: files, isInputActive: () => inputActive, onClose() {} })
+  const finishRead = async (index: number, text: string) => {
+    await React.act(async () => reads[index].result.resolve({
+      path: 'src.ts', text, kind: 'text', byteLength: text.length, offset: 0, nextOffset: text.length,
+      version: 'v1', truncated: false,
+    }))
+    return ui.frame()
+  }
+  try {
+    await ui.key('enter')
+    inputActive = false
+    await ui.key('enter')
+    expect(reads).toHaveLength(0)
+    inputActive = true
+    await ui.key('enter')
+    expect(reads).toHaveLength(1)
+    inputActive = false
+    expect(await finishRead(0, 'PREEMPTED SOURCE')).toContain('CAPTURE 1')
+    inputActive = true
+
+    await ui.key('r')
+    await ui.key('enter')
+    row = { ...remoteJob, createdAt: remoteJob.createdAt + 1 }
+    expect(await finishRead(1, 'REPLACEMENT SOURCE')).toContain('CAPTURE 2')
+    row = remoteJob
+
+    await ui.key('enter')
+    await ui.key('r')
+    expect(reads[2].signal?.aborted).toBe(true)
+    expect(await finishRead(2, 'OLD CAPTURE SOURCE')).toContain('CAPTURE 3')
+
+    await ui.key('enter')
+    await ui.update({ suspended: true })
+    expect(reads[3].signal?.aborted).toBe(true)
+    expect(await finishRead(3, 'SUSPENDED SOURCE')).toContain('CAPTURE 3')
+    await ui.key('enter')
+    expect(reads).toHaveLength(4)
+
+    await ui.update({ suspended: false })
+    await ui.key('enter')
+    await ui.key('down')
+    expect(reads[4].signal?.aborted).toBe(true)
+    const scrolled = await finishRead(4, 'OTHER LINE SOURCE')
+    expect(scrolled).toContain('Line 2/2')
+    expect(scrolled).toContain('CAPTURE 3')
+  } finally {
+    await ui.unmount()
+  }
+})
 
 renderTest('local output ignores an incidental wire-shaped cursor; refresh only captures the tail', async () => {
   const reads: string[] = []

@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useChatScrollbox } from './use-scroll-management'
 import { useTerminalDimensions } from './use-terminal-dimensions'
-import { useTerminalLayout } from './use-terminal-layout'
+import { computeTerminalLayout } from './use-terminal-layout'
 import { useTheme } from './use-theme'
 import { createChatScrollAcceleration } from '../utils/chat-scroll-accel'
 import { createMarkdownPalette } from '../utils/theme-system'
@@ -18,6 +18,7 @@ import type { ScrollBoxRenderable } from '@opentui/core'
 export interface UseChatUIOptions {
   isUserCollapsing: () => boolean
   readingPaused?: boolean
+  viewport?: { width: number; height: number }
 }
 
 export interface UseChatUIReturn {
@@ -51,6 +52,7 @@ export interface UseChatUIReturn {
 export function useChatUI({
   isUserCollapsing,
   readingPaused,
+  viewport,
 }: UseChatUIOptions): UseChatUIReturn {
   const scrollRef = useRef<ScrollBoxRenderable | null>(null)
   const [mountedScrollbox, setMountedScrollbox] = useState<ScrollBoxRenderable | null>(null)
@@ -62,9 +64,11 @@ export function useChatUI({
   const hasOverflowRef = useRef(false)
 
   // Terminal dimensions
-  const { separatorWidth, terminalWidth, terminalHeight } =
-    useTerminalDimensions()
-  const { height: heightLayout, width: widthLayout } = useTerminalLayout()
+  const dimensions = useTerminalDimensions()
+  const terminalWidth = viewport?.width ?? dimensions.terminalWidth
+  const terminalHeight = viewport?.height ?? dimensions.terminalHeight
+  const separatorWidth = Math.max(1, terminalWidth - 2)
+  const { height: heightLayout, width: widthLayout } = computeTerminalLayout(terminalWidth, terminalHeight)
   const isCompactHeight = heightLayout.is('xs')
   const isNarrowWidth = widthLayout.is('xs')
   const messageAvailableWidth = separatorWidth

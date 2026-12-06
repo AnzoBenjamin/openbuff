@@ -1,6 +1,6 @@
 import { useKeyboard } from '@opentui/react'
 import { TextAttributes } from '@opentui/core'
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MultilineInput } from './multiline-input'
 import { Button } from './button'
 import { ReaderLine } from './reader-line'
@@ -52,6 +52,8 @@ export interface OutputReaderScreenProps {
   findConversation?: boolean
   kindFilter?: readonly OutputKind[]
   suspended?: boolean
+  /** Event-time ownership; `suspended` may not have committed yet. */
+  isInputActive?: () => boolean
   /** Optional controls for a standalone, bounded capture, not a live stream. */
   captureControls?: {
     context: string
@@ -59,6 +61,11 @@ export interface OutputReaderScreenProps {
     older?: () => void
     newer?: () => void
     refreshTail?: () => void
+    /** Resolve a source detail for the exact retained document and logical line. */
+    openSource?: (
+      capture: OutputDocument, line: number, signal: AbortSignal,
+      complete: (result: OutputDocument | string) => void,
+    ) => void
   }
   onClose: () => void
   onReturnToMessage?: (messageId: string, toolCallId?: string) => void
@@ -71,10 +78,15 @@ export function OutputReaderScreen({
   findConversation,
   kindFilter,
   suspended,
+  isInputActive,
   captureControls,
   onClose,
   onReturnToMessage,
 }: OutputReaderScreenProps) {
+  const ownsInput = useCallback(
+    () => !suspended && isInputActive?.() !== false,
+    [suspended, isInputActive],
+  )
   const theme = useTheme()
   const { terminalWidth, terminalHeight } = useTerminalDimensions()
   const catalog = useMemo(() => {
@@ -157,10 +169,13 @@ export function OutputReaderScreen({
   const entry = catalog.find((item) => item.id === selectedId)
   const originEntry =
     entry ?? catalog.find((item) => item.id === detailParents[0]?.id)
+  const seed = initialDocument?.id === selectedId ? initialDocument : null
+  // A standalone capture can refresh in place; a parent saved by the detail
+  // stack must not shadow its newer revision after Back.
   const capturedDocument =
+    (captureControls && seed ? seed : undefined) ??
     (selectedId ? openedDocuments.get(selectedId) : undefined) ??
-    entry?.read() ??
-    (initialDocument?.id === selectedId ? initialDocument : null)
+    entry?.read() ?? seed
   const document = useMemo(
     () =>
       capturedDocument && !rawView
@@ -413,6 +428,28 @@ export function OutputReaderScreen({
       query,
     ],
   )
+  const sourceRequest = useRef<AbortController | undefined>(undefined)
+  const cancelSourcePreview = useCallback(() => {
+    sourceRequest.current?.abort()
+    sourceRequest.current = undefined
+  }, [])
+  useLayoutEffect(() => cancelSourcePreview, [
+    cancelSourcePreview, capturedDocument, captureControls?.openSource, mode,
+    location, horizontal, wrapOverride, rawView, suspended,
+  ])
+  const openSourcePreview = () => {
+    const openSource = captureControls?.openSource
+    if (!openSource || !capturedDocument || !ownsInput()) return
+    cancelSourcePreview()
+    const request = new AbortController()
+    sourceRequest.current = request
+    openSource(capturedDocument, location.line, request.signal, (result) => {
+      if (sourceRequest.current !== request || !ownsInput()) return
+      sourceRequest.current = undefined
+      if (typeof result === 'string') setNotice(result)
+      else openDetailDocument(result)
+    })
+  }
   const jumpMatch = useCallback(
     (direction: 1 | -1, newQuery = query) => {
       if (!document || !newQuery) return
@@ -447,6 +484,7 @@ export function OutputReaderScreen({
   )
   const submitInput = useCallback(
     (latest?: InputValue) => {
+      if (!ownsInput()) return
       const submittedText = latest?.text ?? input
       if (mode === 'find') {
         setQuery(submittedText)
@@ -545,6 +583,7 @@ export function OutputReaderScreen({
       }
     },
     [
+      ownsInput,
       mode,
       input,
       document,
@@ -560,7 +599,7 @@ export function OutputReaderScreen({
     ],
   )
   const closeScope = useCallback(() => {
-    if (suspended) return
+    if (!ownsInput()) return
     if (mode === 'find' || mode === 'goto' || mode === 'outline') {
       setMode('read')
       return
@@ -579,11 +618,11 @@ export function OutputReaderScreen({
       return
     }
     onClose()
-  }, [mode, onClose, detailParents, suspended])
+  }, [mode, onClose, detailParents, ownsInput])
   const inputOwnsKeys = mode === 'find' || mode === 'goto' || mode === 'browse'
   const pageActions = mode === 'read' && detailParents.length === 0 ? captureControls : undefined
   useKeyboard((key) => {
-    if (suspended || inputOwnsKeys || (captureControls && key.defaultPrevented)) return
+    if (!ownsInput() || inputOwnsKeys || (captureControls && key.defaultPrevented)) return
     if (pageActions && !key.ctrl && !key.meta && !key.option) {
       const action = (key.name === 'f9' && !key.shift) || key.name === '['
         ? pageActions.older
@@ -626,6 +665,7 @@ export function OutputReaderScreen({
       }))
       setFollowing(false)
     }
+    if (key.name !== 'return') cancelSourcePreview()
     if (key.name === 'l' && entry?.recover) {
       void recoverArtifact()
     } else if (
@@ -634,6 +674,8 @@ export function OutputReaderScreen({
       onReturnToMessage
     ) {
       onReturnToMessage(originEntry.messageId, originEntry.toolCallId)
+    } else if (key.name === 'return' && !key.ctrl && !key.meta && !key.option && pageActions?.openSource) {
+      openSourcePreview()
     } else if (key.name === 'return' && document?.detail && document.rowCount) {
       let low = 0,
         high = document.rowCount - 1
@@ -714,7 +756,7 @@ export function OutputReaderScreen({
         createTextDocument({
           id: `${document?.id}:keys`,
           title: 'Reader keyboard commands',
-          text: `MOVE\n↑ ↓ / J K     Previous / next visual row\nPgUp PgDn    Previous / next page\nHome End     First / last page\n← →          Move across columns\n\nFIND & OPEN\n/ or Ctrl+F  Find exact captured text\nN / Shift+N  Next / previous match\nG            Go to line; row <number> opens a row\nEnter        Open the selected complete value\nO            Open outline${standalone ? '' : '\nB            Browse captured outputs'}\nEsc          Back; close find before leaving reader\n\nVIEW & COPY\nW            Toggle wrapping\nV            Toggle readable fields / raw paths\nC            Copy selected exact line or value\nS            Copy section\nE            Export captured document\nX            Copy exported path${standalone ? '' : '\nF            Follow live log output'}\nD            Source and availability details\nL            Load saved artifact, when available${standalone ? '' : '\nT            Return to source message, when available'}`,
+          text: `MOVE\n↑ ↓ / J K     Previous / next visual row\nPgUp PgDn    Previous / next page\nHome End     First / last page\n← →          Move across columns\n\nFIND & OPEN\n/ or Ctrl+F  Find exact captured text\nN / Shift+N  Next / previous match\nG            Go to line; row <number> opens a row\nEnter        ${pageActions?.openSource ? 'Preview source for the selected absolute path:line' : 'Open the selected complete value'}\nO            Open outline${standalone ? '' : '\nB            Browse captured outputs'}\nEsc          Back; close find before leaving reader\n\nVIEW & COPY\nW            Toggle wrapping\nV            Toggle readable fields / raw paths\nC            Copy selected exact line or value\nS            Copy section\nE            Export captured document\nX            Copy exported path${standalone ? '' : '\nF            Follow live log output'}\nD            Source and availability details\nL            Load saved artifact, when available${standalone ? '' : '\nT            Return to source message, when available'}`,
         }),
       )
     } else if (key.name === 'd' && document) {
@@ -832,7 +874,7 @@ export function OutputReaderScreen({
           backgroundColor: theme.surface,
         }}
       >
-        <Button onClick={suspended ? undefined : closeScope}>
+        <Button isInputActive={ownsInput} onClick={closeScope}>
           <text fg={theme.primary}>Back (Esc)</text>
         </Button>
         <text fg={theme.foreground} attributes={TextAttributes.BOLD}>
@@ -884,6 +926,7 @@ export function OutputReaderScreen({
           cursorPosition={cursor}
           focused={!suspended}
           pasteEnabled={!suspended}
+          isInputActive={ownsInput}
           minHeight={1}
           maxHeight={1}
           onPaste={createTextPasteHandler(
@@ -1025,7 +1068,8 @@ export function OutputReaderScreen({
               .map((item, index) => (
                 <Button
                   key={item.id}
-                  onClick={suspended ? undefined : () => {
+                  isInputActive={ownsInput}
+                  onClick={() => {
                     setLocation({ line: item.line, character: 0 })
                     setFollowing(false)
                   }}
@@ -1052,17 +1096,17 @@ export function OutputReaderScreen({
       {captureControls && (
         <box style={{ height: 1, flexDirection: 'row', flexShrink: 0, gap: 2 }}>
           {pageActions?.older && (
-            <Button onClick={suspended ? undefined : pageActions.older} focusable={false}>
+            <Button isInputActive={ownsInput} onClick={pageActions.older} focusable={false}>
               <text fg={theme.primary}>F9 older output</text>
             </Button>
           )}
           {pageActions?.newer && (
-            <Button onClick={suspended ? undefined : pageActions.newer} focusable={false}>
+            <Button isInputActive={ownsInput} onClick={pageActions.newer} focusable={false}>
               <text fg={theme.primary}>] Newer</text>
             </Button>
           )}
           {pageActions?.refreshTail && (
-            <Button onClick={suspended ? undefined : pageActions.refreshTail} focusable={false}>
+            <Button isInputActive={ownsInput} onClick={pageActions.refreshTail} focusable={false}>
               <text fg={theme.primary}>R Refresh tail</text>
             </Button>
           )}
@@ -1093,7 +1137,7 @@ export function OutputReaderScreen({
           !inputOwnsKeys
             ? `G Line · W Wrap · V ${rawView ? 'Readable' : 'Raw'}`
             : '',
-          document?.detail ? 'Enter Open value' : 'O Outline',
+          pageActions?.openSource ? 'Enter Preview source' : document?.detail ? 'Enter Open value' : 'O Outline',
           entry?.recover
             ? recovering
               ? 'Loading artifact…'

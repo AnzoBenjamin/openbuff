@@ -51,6 +51,11 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     description: 'Inspect observed session tokens, cache reads, known costs and unknown coverage',
   },
   {
+    id: 'files',
+    label: 'files',
+    description: 'Browse local project directories and inspect read-only file captures',
+  },
+  {
     id: 'workspace',
     label: 'workspace',
     description: 'Navigate worktree sessions, agent activity, inbox and jobs',
@@ -251,9 +256,19 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     description: 'Show unstaged git diff for the current project',
   },
   {
+    id: 'captured-changes',
+    label: 'captured-changes',
+    description: 'Inspect retained agent diffs and mutation receipts',
+  },
+  {
+    id: 'git-status',
+    label: 'git-status',
+    description: 'Print short Git status using the existing command path',
+  },
+  {
     id: 'changes',
     label: 'changes',
-    description: 'Show git status (changed files) for the current project',
+    description: 'Browse current local Git changes; /changes <args> keeps short status output',
   },
   {
     id: 'image',

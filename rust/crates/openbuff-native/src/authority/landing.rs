@@ -1,8 +1,11 @@
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 use super::*;
 
+#[cfg(unix)]
 fn valid_oid(value: &str, length: usize) -> bool {
     value.len() == length
         && value
@@ -10,6 +13,7 @@ fn valid_oid(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(unix)]
 fn git(root: &Path, index: &Path, args: &[&str], input: &[u8]) -> R<String> {
     let mut child = Command::new("/usr/bin/git")
         .current_dir(root)
@@ -63,7 +67,14 @@ fn git(root: &Path, index: &Path, args: &[&str], input: &[u8]) -> R<String> {
         .map_err(|_| Refusal::new("git-refused", "Git returned an invalid response"))
 }
 
+#[cfg(windows)]
+fn git(_root: &Path, _index: &Path, _args: &[&str], _input: &[u8]) -> R<String> {
+    Err(Refusal::new("unsupported-capability", "Windows Git publication requires a trusted Git executable and metadata path"))
+}
+
+#[cfg(unix)]
 struct Scratch(PathBuf);
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -121,6 +132,12 @@ impl Authority {
         }
         Ok(())
     }
+    #[cfg(windows)]
+    pub(super) fn land(&mut self, _request: &Value) -> R<Value> {
+        Err(Refusal::new("unsupported-capability", "Windows Git landing requires a trusted Git executable and metadata path"))
+    }
+
+    #[cfg(unix)]
     pub(super) fn land(&mut self, request: &Value) -> R<Value> {
         let record = self.require_native(request)?;
         let ticket = text_field(request, "ticket")?;
@@ -302,6 +319,12 @@ impl Authority {
 }
 
 impl Authority {
+    #[cfg(windows)]
+    pub(super) fn publish_turn_snapshot(&mut self, _request: &Value) -> R<Value> {
+        Err(Refusal::new("unsupported-capability", "Windows Git snapshot publication requires a trusted Git executable and metadata path"))
+    }
+
+    #[cfg(unix)]
     pub(super) fn publish_turn_snapshot(&mut self, request: &Value) -> R<Value> {
         let record = self.require_native(request)?;
         let ticket = text_field(request, "ticket")?;

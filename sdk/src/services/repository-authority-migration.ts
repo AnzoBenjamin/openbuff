@@ -14,6 +14,7 @@ import {
   RepositoryAuthorityClient,
   RepositoryAuthorityRefusal,
   RepositoryAuthorityUnavailable,
+  isRepositoryAuthorityEndpoint,
   type LegacyTransactionSnapshot,
   type LegacyChildSnapshot,
 } from './repository-authority-client'
@@ -95,7 +96,7 @@ export async function migrateRepositoryAuthority(input: {
   signal?: AbortSignal
 }) {
   const { stateDir, socketPath, signal } = input
-  if (!path.isAbsolute(socketPath)) throw new RepositoryAuthorityUnavailable('the daemon socket path must be absolute')
+  if (!isRepositoryAuthorityEndpoint(socketPath)) throw new RepositoryAuthorityUnavailable('select an absolute Unix socket or local Windows authority named pipe')
   const cwd = await realpath(input.cwd)
   const { client, record } = await RepositoryAuthorityClient.connect({ socketPath })
   try {

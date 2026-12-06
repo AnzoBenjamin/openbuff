@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { flushEditorRecovery, requestEditorTransition } from '../editor/editor-lifecycle'
 import { getCurrentChatId } from '../project-files'
 import { flushAnalytics } from '../utils/analytics'
 import { detachOnExit } from '../utils/attach-session'
@@ -74,7 +75,11 @@ function setupExitMessageHandler() {
   })
 }
 
-function exitCli(): void {
+function exitCli(forced = false): void {
+  if (!forced) {
+    requestEditorTransition('Exit Openbuff', () => exitCli(true))
+    return
+  }
   if (exiting) {
     return
   }
@@ -103,13 +108,12 @@ function exitCli(): void {
         () => undefined,
       )
     : undefined
-  const exitChain = boundedDetach ? Promise.all([flush, boundedDetach]) : flush
-  void exitChain
-    .catch(() => undefined)
+  const exitChain = Promise.resolve(boundedDetach ? Promise.all([flush, boundedDetach]) : flush).catch(() => undefined)
+  void flushEditorRecovery().then(async () => { await exitChain })
     .then(async () => {
       await cleanupRenderer()
       process.exit(0)
-    })
+    }).catch(() => { exiting = false })
 }
 
 export const useExitHandler = ({
@@ -158,12 +162,14 @@ export const useExitHandler = ({
         exitWarningTimeoutRef.current = null
       }
 
-      exitCli()
+      exitCli(true)
     }
 
     process.on('SIGINT', handleSigint)
+    process.on('SIGTERM', handleSigint)
     return () => {
       process.off('SIGINT', handleSigint)
+      process.off('SIGTERM', handleSigint)
     }
   }, [])
 

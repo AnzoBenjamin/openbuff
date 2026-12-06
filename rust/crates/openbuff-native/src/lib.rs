@@ -15,10 +15,8 @@
 //! The exec role runs a dedicated fd3/fd4 one-shot monitor. It retains its
 //! target scope through entry, termination and reap; target streams stay raw.
 
-/// The repository authority needs a private Unix socket, POSIX mode bits and
-/// device/inode identity, so it exists only on Unix targets. Other targets get
-/// a structured `unsupported-platform` refusal from the `daemon` role.
-#[cfg(unix)]
+/// Repository authority with OS-specific transport, storage and filesystem gates.
+#[cfg(any(unix, windows))]
 pub mod authority;
 pub mod exec;
 

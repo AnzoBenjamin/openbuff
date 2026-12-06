@@ -273,6 +273,143 @@ when retaining structured receipts and narrow/wide terminal captures. The
 fixture refuses to overwrite it. These checks do not validate supported
 platforms other than the Linux test host and do not replay managed work.
 
+For the Workspace **Needs attention** section, run the native renderer and
+projection regressions directly:
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/components/__tests__/workspace-screen.test.tsx \
+  ./src/utils/__tests__/workspace-navigation.test.ts
+```
+
+At 60×18, check that waiting, blocked and interrupted current sessions and
+failed or cleanup-unconfirmed managed runs use their existing row identities.
+The fixture checks that movement only selects, last-seen sources are labeled,
+and Enter opens the exact session or inspects the exact available worker
+capture. A vanished selection never opens a neighboring row.
+
+### Guarded Git actions in Changes
+
+On supported local Linux, macOS, and Windows checkouts, run the real temporary repository tests plus the mounted confirmation panels:
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/workspace/__tests__/workspace-git-index.test.ts \
+  ./src/workspace/__tests__/workspace-git-discard.test.ts \
+  ./src/workspace/__tests__/workspace-git-commit.test.ts \
+  ./src/components/workspace/__tests__/workspace-git-action-panel.test.tsx \
+  ./src/components/workspace/__tests__/repository-browser-screen.test.tsx
+```
+
+The mutation fixtures use owned disposable checkouts. They inspect the actual index, branch and worktree, not just displayed status. Discard needs private preimage storage and the selected mutation authority's pre-publication checks. Staged commit needs the admitted local execution path and refuses unsupported hook/signing policies. Neither operation is implied by opening a preview or restarting the CLI.
+
+The native matrix additionally runs `cli/scripts/verify-git-platform.ts` and uploads **`git-platform-<os>`** separately from the editor receipt. The verifier fails on the wrong OS or any refused/missing success case. It checks whole-file, hunk and line stage/unstage, stale and locked-index refusal, exact staged commit, discard and private recovery, and stale-postimage refusal. To run it from the repository root, pass a new evidence file on the current host:
+
+```bash
+bun --no-env-file --no-install cli/scripts/verify-git-platform.ts <new-receipt.json>
+```
+
+The CI matrix sets `OPENBUFF_GIT_EXPECT_PLATFORM` explicitly; only receipts from the corresponding host and submitted source count toward platform acceptance.
+
+## Editor workspace acceptance
+
+The Files editor has a separate bounded text engine, ranged read-only documents,
+versioned language adapter, multi-file buffer proposals, and private recovery.
+Run focused checks with the native preload:
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  src/editor src/workspace src/components/workspace src/__tests__/workspace-shell-chat.test.tsx
+```
+
+The ordinary schedule skips the real native-daemon integration unless its
+binary is explicitly selected. Build the current service before selecting it:
+
+```bash
+(cd rust && cargo build --release -p openbuff-native)
+OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
+bun --no-env-file --no-install test --isolate \
+  cli/src/editor/__tests__/editor-native-authority.integration.test.ts
+```
+
+This uses owned temporary files and checks actual source bytes/mode, stale-save
+refusal and separate create/move/delete operations. A protocol fixture alone is
+not real-daemon credit. Recovery crash tests kill an owned child after its
+synchronous acknowledgement and enumerate the retained draft after restart.
+The platform CI matrix runs these focused boundaries and the actual-host receipt
+on Linux, macOS and Windows. The verifier checks its expected host identity and
+fails on platform mismatch; a receipt from Linux cannot stand in for a different
+runner. Current implementation uses descriptor-backed Linux recovery, verified
+POSIX permissions/no-follow paths on macOS, owner-private Windows DACLs and
+local NTFS/ReFS handle-based workspace reads. Windows UNC/network reads are
+refused. The Rust repository daemon supports local Windows named pipes under
+`\\.\pipe\openbuff-authority-<name>` with a protected current-user DACL and
+client-SID checks. It uses Windows file IDs, retained parent handles, exact
+content bases and journaled create/replace/delete sequences. Mutating file
+snapshots include the full owner/group/DACL/SACL descriptor and integrity/audit
+metadata; moves copy that metadata from the exact leased source deletion in the
+same group. The current native mutation capability requires `SeSecurityPrivilege`
+already assigned to the process token. It enables that existing privilege without
+elevation and refuses before publication when complete security cannot be read
+or preserved. Windows mutation tests require this capability and fail if absent,
+rather than returning early and claiming execution credit. Restart rollback
+only touches owned postimages; foreign replacements remain unresolved. These
+are recoverable groups, with no atomic multi-file or power-loss namespace
+claim. Windows Git landing/snapshot publication and nonempty POSIX transaction
+imports remain explicitly unavailable. macOS native grouped transactions are
+still unavailable; selecting an unsupported authority operation never falls
+back to a different writer. Check
+CI's per-platform evidence artifacts before claiming platform parity. Local
+Linux evidence does not certify hosted macOS/Windows execution.
+
+P1–P3 completion is recorded in
+[the native acceptance evidence](../.agents/sessions/fresh-workspaces/evidence/native-platform-acceptance.json).
+It maps the original observation, navigation, editing/recovery and language gates
+to their suites and successful native runner receipts. macOS editor acceptance
+uses cooperative CAS; Linux/Windows also execute native daemon integration.
+These package gates permit negotiated TS/native authority and explicit refusal
+of unsupported selected operations. They do not require macOS native grouped
+transactions, Windows Git publication or populated POSIX migration imports;
+those remain separate backend compatibility work.
+
+To reproduce the Linux platform receipt locally, use a new evidence path:
+
+```bash
+bun --no-env-file --no-install cli/scripts/verify-editor-platform.ts \
+  /tmp/editor-platform-linux.json
+```
+
+The hosted job also runs the selected editor/workspace/native fake-server test
+list on each OS after installing pinned Bun/Node and building the SDK. The
+actual macOS and Windows outcomes are only established by those runner receipts;
+configuration of a CI matrix alone is not acceptance evidence.
+
+The Linux and Windows editor-platform jobs also build `openbuff-native`, run
+its OS-specific Rust library tests, and execute the real daemon through the
+SDK and editor. To reproduce against a current Linux binary:
+
+```bash
+OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
+bun --no-env-file --no-install test --isolate \
+  common/src/util/__tests__/repository-authority-endpoint.test.ts \
+  sdk/src/__tests__/native-authority-platform.integration.test.ts \
+  cli/src/editor/__tests__/editor-native-authority.integration.test.ts
+```
+
+Use the native `.exe` on Windows. The fixture selects a fresh local named pipe
+there, and verifies protocol refusal, duplicate owner refusal, grouped bytes,
+stale-basis rejection, daemon loss and restart. A Windows target compile check
+on Linux establishes compilation only; the Windows job must execute these cases.
+
+Reproduce independent real-file memory/latency measurements with
+`bun cli/scripts/benchmark-workspace-documents.ts`; inspect its flags before
+selecting fixture cells. Checked-in receipts under
+`.agents/sessions/fresh-workspaces/evidence/` describe fixture allocation,
+cache budgets, timings and measurement limitations.
+
 ## Coding harness experiments
 
 - `bun run --cwd scripts harness:lsp -- <diagnostic-command> <file...>` runs an

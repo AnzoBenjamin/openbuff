@@ -1,0 +1,32 @@
+{
+  "source": {
+    "repository": "AnzoBenjamin/openbuff",
+    "head": "4756d2d99862fb383c8ee9bf466be93267481fe8",
+    "run": 47637728782,
+    "job": 146044695895,
+    "url": "https://github.com/AnzoBenjamin/openbuff/actions/runs/47637728782",
+    "localFullLog": "/tmp/openbuff-ci-146044695895.log"
+  },
+  "platform": "windows",
+  "target": "x86_64-pc-windows-msvc",
+  "releaseBuild": "passed",
+  "nativeLibrary": { "passed": 43, "failed": 0, "skipped": 0 },
+  "intelligence": { "passed": 4, "failed": 0 },
+  "workspaceHarness": { "passed": 1, "failed": 0 },
+  "confirmedRuntimeChecks": [
+    "Inherited DACL replacement with exact full security preservation",
+    "Restart rollback with exact original identity and security",
+    "Distinct inherited parent grant preserves exactly or refuses before publication",
+    "Explicit audit SACL and low integrity label preservation",
+    "Same-group move security transfer",
+    "Foreign postimage and replaced-parent rollback refusal",
+    "One-character native rename ABI length and no-clobber publication",
+    "Current-user local named-pipe transport"
+  ],
+  "limits": [
+    "This receipt records Rust tests; Windows CLI/SDK/editor daemon execution is a separate gate",
+    "Mutation requires SeSecurityPrivilege already assigned to the token",
+    "Windows Git landing/snapshot publication and populated POSIX transaction import remain unsupported",
+    "No atomic multi-file or power-loss namespace durability claim"
+  ]
+}

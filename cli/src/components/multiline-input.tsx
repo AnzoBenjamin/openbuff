@@ -240,6 +240,8 @@ interface MultilineInputProps {
   onChange: (value: InputValue) => void
   onSubmit: (value?: InputValue) => void
   onKeyIntercept?: (key: KeyEvent) => boolean
+  /** A document owner supplies undo/redo instead of composer-local history. */
+  externalUndo?: boolean
   onPaste: PasteHandler
   /** Disable paste for an input retained underneath another reading/editing view. */
   pasteEnabled?: boolean
@@ -329,6 +331,7 @@ export const MultilineInput = forwardRef<
     callerHeightCap,
     measurementKey,
     onKeyIntercept,
+    externalUndo = false,
     cursorPosition,
     historyContext,
     onRestoreHistoryContext,
@@ -721,7 +724,7 @@ export const MultilineInput = forwardRef<
   // Handle mouse clicks to position cursor
   const handleMouseDown = useCallback(
     (event: MouseEvent) => {
-      if (!focused) return
+      if (!focused || isInputActive?.() === false) return
       restoredSelection.current = null
       pendingSelection.current = null
 
@@ -759,7 +762,7 @@ export const MultilineInput = forwardRef<
         })
       }
     },
-    [focused, lineInfo, value, cursorPosition, onChange],
+    [focused, isInputActive, lineInfo, value, cursorPosition, onChange],
   )
 
   const isPlaceholder = value.length === 0 && placeholder.length > 0
@@ -1406,7 +1409,7 @@ export const MultilineInput = forwardRef<
   useKeyboard(
     useCallback(
       (key: KeyEvent) => {
-        if (!focused || isInputActive?.() === false) return
+        if (!focused || isInputActive?.() === false || (externalUndo && key.defaultPrevented)) return
         const node = scrollBoxRef.current
         if (node && !node.focused && !node.hasFocusedDescendant) return
         beforeEdit.current = snapshot()
@@ -1414,7 +1417,7 @@ export const MultilineInput = forwardRef<
         const redo =
           ((key.ctrl || key.meta) && key.name === 'z' && key.shift) ||
           (key.ctrl && key.name === 'y')
-        if (undo || redo) {
+        if (!externalUndo && (undo || redo)) {
           preventKeyDefault(key)
           const from = undo ? undoRef.current : redoRef.current
           const to = undo ? redoRef.current : undoRef.current
@@ -1460,6 +1463,7 @@ export const MultilineInput = forwardRef<
         isInputActive,
         onRestoreHistoryContext,
         onKeyIntercept,
+        externalUndo,
         handleEnterKeys,
         handleDeletionKeys,
         handleNavigationKeys,

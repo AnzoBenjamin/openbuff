@@ -3,6 +3,8 @@ import net from 'node:net'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { lstat, realpath } from 'node:fs/promises'
+import { isRepositoryAuthorityEndpoint } from './repository-authority-endpoint'
+export { isRepositoryAuthorityEndpoint } from './repository-authority-endpoint'
 
 /**
  * Client for the native repository authority daemon (`openbuff-native daemon`).
@@ -99,7 +101,7 @@ export async function withTsRepositoryWriter<T>(options: {
       throw new RepositoryAuthorityUnavailable('the repository is bound to a daemon; select its trusted socket')
     return operation()
   }
-  if (!path.isAbsolute(socketPath)) throw new RepositoryAuthorityUnavailable('the daemon socket path must be absolute')
+  if (!isRepositoryAuthorityEndpoint(socketPath)) throw new RepositoryAuthorityUnavailable('select an absolute Unix socket or local Windows authority named pipe')
   const { client, record } = await RepositoryAuthorityClient.connect({ socketPath })
   try {
     if (record.root !== root) throw new RepositoryAuthorityUnavailable('daemon and writer refer to different repositories')
@@ -169,7 +171,14 @@ export type LegacyTransactionSnapshot = {
   entries: LegacyTransactionEntry[]
 }
 
+/** Full-width filesystem device/volume and file identifier, encoded as decimal strings. */
+export type NativeMutationFileIdentity = { dev: string; ino: string }
+
 export type NativeTransactionChange = {
+  /** If present, the daemon must admit this exact filesystem object, not just equal bytes. */
+  expectedIdentity?: NativeMutationFileIdentity
+  /** Windows move: copy security from an exact leased deletion in this group. */
+  securityFrom?: string
   scope: string
   basis: string | null
   contentHex: string | null
@@ -182,6 +191,8 @@ export type NativeTransactionOutcome = {
   transactionId: string
   status: 'committed' | 'aborted' | 'rolled-back' | 'recovery-required'
   restored: string[]
+  /** Verified postimages from an identity-guarded commit, never a client-side reread. */
+  postImages?: Array<{ scope: string; identity: NativeMutationFileIdentity }>
   unresolved?: Array<{ scope: string; reason: string }>
   scope?: string
   reason?: string
@@ -270,6 +281,8 @@ export class RepositoryAuthorityClient {
     timeoutMs?: number
     protocol?: number
   }): Promise<{ client: RepositoryAuthorityClient; record: AuthorityRecord }> {
+    if (!isRepositoryAuthorityEndpoint(options.socketPath))
+      throw new RepositoryAuthorityUnavailable('select an absolute Unix socket or local Windows authority named pipe')
     const timeoutMs = options.timeoutMs ?? 5000
     const socket = await new Promise<net.Socket>((resolve, reject) => {
       const attempt = net.createConnection(options.socketPath)
@@ -437,7 +450,11 @@ export class RepositoryAuthorityClient {
     ticket: string
     transactionId: string
     changes: NativeTransactionChange[]
-  }) => this.request('commit-transaction', input) as Promise<NativeTransactionOutcome>
+  }) => this.request(
+    // Older daemons must refuse an unknown operation, not ignore the guard.
+    input.changes.some(change => change.expectedIdentity !== undefined)
+      ? 'commit-transaction-with-identity' : 'commit-transaction', input,
+  ) as Promise<NativeTransactionOutcome>
 
   recoverTransactions = (epoch: number) =>
     this.request('recover-transactions', { epoch }) as Promise<{ transactions: NativeTransactionOutcome[] }>

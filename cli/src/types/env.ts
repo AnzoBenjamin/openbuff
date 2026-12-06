@@ -14,7 +14,14 @@ import type { BaseEnv, ClientEnv } from '@codebuff/common/types/contracts/env'
  */
 export type CliEnv = BaseEnv & {
   OPENBUFF_CONFIG_DIR?: string
+  OPENBUFF_REPOSITORY_AUTHORITY_SOCKET?: string
   XDG_RUNTIME_DIR?: string
+  // Host paths used only by the verified Windows private-recovery ACL adapter.
+  SystemRoot?: string
+  WINDIR?: string
+  TEMP?: string
+  TMP?: string
+  USERPROFILE?: string
   OPENBUFF_MEMORY_AUTHORITY?: string
   // Optional cap on the missing-output retry loop (maxMissingOutputRetries).
   OPENBUFF_MAX_MISSING_OUTPUT_RETRIES?: string

@@ -11,14 +11,16 @@ import { workspaceNavigation, type WorkspaceSessionRow } from '../utils/workspac
 const source = { current: 'Current', saved: 'Saved', linked: 'Linked', managed: 'Worker' } as const
 
 function section(row: WorkspaceSessionRow) {
-  if (row.status === 'Waiting for input') return 'attention'
+  if (row.kind === 'current' && (row.status === 'Waiting for input' || row.status === 'Blocked' || row.status === 'Interrupted')) return 'attention'
+  if (row.kind === 'managed' && (row.status === 'Failed' || row.status === 'Cleanup unconfirmed')) return 'attention'
+  if (row.status === 'Waiting for input') return 'waiting'
   if (row.status === 'Active' || row.status === 'Stopping' || row.status === 'Admitted') return 'running'
   return 'recent'
 }
 
 export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
   recoveryNotice, suspended = false, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
-  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead,
+  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges,
 }: {
   scope: string
   projectLabel: string
@@ -40,23 +42,26 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   onNewChat?(): boolean
   onHistory?(chatId?: string): void
   onSetLead?(): void
+  onFiles?(): void
+  onChanges?(): void
 }) {
   const theme = useTheme()
-  const attention = inputRows.filter((row) => section(row) === 'attention')
-  const running = inputRows.filter((row) => section(row) === 'running')
-  const recent = inputRows.filter((row) => section(row) === 'recent')
-  const rows = [...attention, ...running, ...recent]
+  const groups: Record<ReturnType<typeof section>, WorkspaceSessionRow[]> = { attention: [], waiting: [], running: [], recent: [] }
+  for (const row of inputRows) groups[section(row)].push(row)
+  const { attention, waiting, running, recent } = groups
+  const rows = [...attention, ...waiting, ...running, ...recent]
   const current = inputRows.find((row) => row.kind === 'current')
   const { terminalWidth, terminalHeight } = useTerminalLayout()
-  const [selectedKey, setSelectedKey] = useState(() => workspaceNavigation.selection(scope))
+  const [selectedKey, setSelectedKey] = useState(() => workspaceNavigation.selection(scope) ?? rows[0]?.key)
   const selectionRef = useRef(selectedKey)
   const [notice, setNotice] = useState('')
-  // A vanished peer cannot turn Enter into opening an unrelated row.
-  const indexFor = (key: string | undefined) => key === undefined ? 0 : rows.findIndex((row) => row.key === key)
+  // Neither a vanished row nor a section reorder can retarget Enter.
+  const indexFor = (key: string | undefined) => rows.findIndex((row) => row.key === key)
   const index = indexFor(selectedKey)
   const selected = rows[index]
-  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10))
+  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10) - (onFiles || onChanges ? 1 : 0) - (attention.length ? 2 : 0))
   const offset = Math.max(0, Math.min(Math.max(0, index) - Math.floor(page / 2), rows.length - page))
+  const showingAttention = offset < attention.length
   const select = (row: WorkspaceSessionRow) => {
     if (suspended) return
     // A terminal can deliver multiple keys before React commits a frame.
@@ -97,6 +102,8 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     const index = indexFor(selectionRef.current)
     const target = rows[index]
     if (key === 'escape' || key === 'f7') onClose()
+    else if (key === 'f' && onFiles) onFiles()
+    else if (key === 'g' && onChanges) onChanges()
     else if (key === 'a' || key === 'f8') onActivity()
     else if (key === 'j' || key === 'f10') onJobs()
     else if (key === 'm' && onManagedWorkers) onManagedWorkers()
@@ -124,7 +131,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   return (
     <box width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={theme.surface}>
       {line(`Workspace · ${projectLabel}`, true)}
-      {line(`Needs your input ${attention.length} · Running ${running.length} · Recent ${recent.length}`)}
+      {line(`Needs your input ${waiting.length + Number(current?.status === 'Waiting for input')} · Running ${running.length} · Recent ${recent.length}`)}
       {line(`A Agents · J Worktree jobs`)}
       {line(`C Sessions & inbox${unread ? ` (${unread} unread)` : ''}${onManagedWorkers ? ' · M Managed workers' : ''}`)}
       {onNewChat || onHistory || onSetLead ? (
@@ -135,12 +142,20 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
           {onSetLead && <Button onClick={() => { if (!suspended) onSetLead() }}><text fg={theme.link}>L Set up Lead</text></Button>}
         </box>
       ) : null}
+      {(onFiles || onChanges) && <box flexDirection="row" gap={2}>
+        {onFiles && <Button onClick={() => { if (!suspended) onFiles() }}><text fg={theme.link}>F Files</text></Button>}
+        {onChanges && <Button onClick={() => { if (!suspended) onChanges() }}><text fg={theme.link}>G Changes</text></Button>}
+      </box>}
       {line('↑↓ Select · Enter Open · Esc Chat')}
       {onRecoverSession && <text fg={theme.foreground} wrapMode="word">Attached worktree allocation is unavailable. Use a manually prepared local worktree.</text>}
-      {rows.slice(offset, offset + page).map((row) => (
-        <text key={row.key} onMouseDown={() => select(row)} wrapMode="none" fg={row.key === selected?.key ? theme.primary : theme.foreground}>
-          {fit(`${row.key === selected?.key ? '›' : ' '} ${source[row.kind]} · ${row.status} · ${row.title}`)}
-        </text>
+      {showingAttention && line(`Needs attention · ${attention.length}`, true)}
+      {rows.slice(offset, offset + page).map((row, pageIndex) => (
+        <React.Fragment key={row.key}>
+          {showingAttention && offset + pageIndex === attention.length && line('Other sessions')}
+          <text onMouseDown={() => select(row)} wrapMode="none" fg={row.key === selected?.key ? theme.primary : theme.foreground}>
+            {fit(`${row.key === selected?.key ? '›' : ' '} ${source[row.kind]} · ${row.lastSeen && !row.status.startsWith('Last seen') ? 'Last seen · ' : ''}${row.status} · ${row.title}`)}
+          </text>
+        </React.Fragment>
       ))}
       {rows.length > page && line(`${Math.max(0, index + 1)} / ${rows.length} sessions`)}
       {selected?.detail && line(selected.detail)}

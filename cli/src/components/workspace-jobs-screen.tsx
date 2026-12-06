@@ -21,6 +21,7 @@ import {
 } from '../utils/workspace-jobs-view'
 
 import type { LocalWorkspaceJobs, WorkspaceJobSummary } from '@openbuff/sdk'
+import type { WorkspaceFilesPort } from '../workspace/workspace-files'
 
 const empty = { jobs: [], omitted: 0 } as const
 const receiptLabels = {
@@ -38,6 +39,11 @@ type WorkspaceJobsScreenProps = {
   shared?: boolean
   /** Keep the view mounted, but let the higher-priority prompt own all input. */
   suspended?: boolean
+  /** Check current input ownership even before a suspension render commits. */
+  isInputActive?: () => boolean
+  /** Exact local worktree root and its already scoped files authority. */
+  sourceRoot?: string
+  sourceFiles?: WorkspaceFilesPort
   /** Stable canonical worktree + profile/authenticated source identity. No credentials. */
   navigationScope?: string
   /** Read-only exact host-stamped session resolution; never resolve by run or actor. */
@@ -76,8 +82,9 @@ function ScopedWorkspaceJobs(props: WorkspaceJobsScreenProps) {
 type Mode = 'list' | 'details' | 'filter' | 'receipts'
 type Confirmation = { target: JobIdentity; job: WorkspaceJobSummary; connection: object }
 
-function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchScope, canOpenSession, onOpenSession, onClose }:
+function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceRoot, sourceFiles, kind, memory, switchScope, canOpenSession, onOpenSession, onClose }:
   WorkspaceJobsScreenProps & { kind: JobsSourceKind; memory: JobsViewMemory; switchScope?: () => void }) {
+  const ownsInput = () => !suspended && isInputActive?.() !== false
   const theme = useTheme()
   const { terminalWidth, terminalHeight } = useTerminalLayout()
   const width = Math.max(1, terminalWidth - 2)
@@ -124,7 +131,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
     }
     return readLocalJobs(jobs)?.jobs.find((job) => matchesJob(target, job))
   }
-  const log = useWorkspaceJobLog({ local: jobs, remote, suspended, currentJob })
+  const log = useWorkspaceJobLog({ local: jobs, remote, suspended, isInputActive, sourceRoot, sourceFiles, currentJob })
 
   function select(job: WorkspaceJobSummary) {
     const next = identifyJob(job, generation)
@@ -151,7 +158,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
   }, [confirmation, visibleConfirmation])
 
   function pick(job: WorkspaceJobSummary) {
-    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    if (!ownsInput() || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
     log.cancelPending()
     select(job)
     setNotice('')
@@ -169,7 +176,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
     return memory.stops.hasRoom() ? undefined : 'Receipt history is full of unresolved stops.'
   }
   function askStop(): void {
-    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    if (!ownsInput() || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
     const chosen = targetJob()
     if (!chosen || !connection) return
     const target = identifyJob(chosen, generation)
@@ -183,7 +190,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
   }
   function sendStop(): void {
     const exact = confirmationRef.current
-    if (suspended || !exact || exact !== visibleConfirmation || exact.connection !== connection) return
+    if (!ownsInput() || !exact || exact !== visibleConfirmation || exact.connection !== connection) return
     confirm()
     const job = currentJob(exact.target)
     if (!job) return setNotice('The exact job is no longer available; no stop was sent.')
@@ -197,7 +204,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
   }
 
   function openLog() {
-    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    if (!ownsInput() || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
     const job = targetJob()
     if (job && online) {
       setNotice('')
@@ -209,7 +216,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
     try { return canOpenSession?.(job) === true } catch { return false }
   }
   function openSession() {
-    if (suspended || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
+    if (!ownsInput() || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
     const selected = targetJob()
     if (!selected?.sessionId) return
     const latest = currentJob(identifyJob(selected, generation))
@@ -222,10 +229,10 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
     log.cancelPending()
   }
   function editFilter(next: typeof draft) {
-    if (!suspended) setDraft({ text: next.text.slice(0, 160), cursorPosition: Math.min(160, next.cursorPosition) })
+    if (ownsInput()) setDraft({ text: next.text.slice(0, 160), cursorPosition: Math.min(160, next.cursorPosition) })
   }
   function applyFilter(text: string) {
-    if (suspended || modeRef.current !== 'filter') return
+    if (!ownsInput() || modeRef.current !== 'filter') return
     const query = cleanActivityText(text).replace(/\s+/g, ' ').trim().slice(0, 160)
     memory.filter = query
     setFilter(query)
@@ -238,7 +245,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
     log.cancelPending()
   }
   function back() {
-    if (suspended) return
+    if (!ownsInput()) return
     if (confirmation || confirmationRef.current) confirm()
     else if (modeRef.current !== 'list') setPanel('list')
     else onClose()
@@ -275,7 +282,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
   }
 
   useKeyboard((key) => {
-    if (suspended || key.defaultPrevented || key.ctrl || key.meta || key.option || log.current.current || modeRef.current === 'filter') return
+    if (!ownsInput() || key.defaultPrevented || key.ctrl || key.meta || key.option || log.current.current || modeRef.current === 'filter') return
     const name = key.name
     if (name === 'escape' || name === 'f10') back()
     else if (confirmation || confirmationRef.current) {
@@ -318,8 +325,10 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
         initialDocument={page.document}
         messages={[]}
         suspended={suspended}
+        isInputActive={isInputActive}
         captureControls={{
           context: `Jobs · ${scopeLabel}`,
+          openSource: log.openSource,
           status: frozen ?? (log.status || (omittedNewer && !newer.length ? 'Other newer pages are no longer retained.' : `Captured ${observationTime(page.capturedAt)}`)),
           older: canPage && page.nextBefore ? log.older : undefined,
           newer: !log.loading && newer.length ? log.newer : undefined,
@@ -336,7 +345,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
     </text>
   )
   const action = (title: string, run: () => void) => (
-    <Button onClick={suspended ? undefined : run} focusable={false}>
+    <Button isInputActive={ownsInput} onClick={run} focusable={false}>
       {line(title, !suspended)}
     </Button>
   )
@@ -381,7 +390,7 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
               return { id: stop.requestId, label: `${sliceTextCells(stop.label ?? 'Job no longer displayed', 0, Math.max(1, width - 15 - label.length))} · ${label}` }
             })}
             onSelect={(item) => {
-              if (suspended) return
+              if (!ownsInput()) return
               receiptRef.current = item.id
               setReceiptId(item.id)
             }}
@@ -395,14 +404,14 @@ function JobsView({ jobs, served, unavailable, suspended, kind, memory, switchSc
         <>
           {mode === 'filter' && (
             <MultilineInput
-              focused={!suspended} pasteEnabled={!suspended} minHeight={1} maxHeight={1}
+              focused={!suspended} pasteEnabled={!suspended} isInputActive={ownsInput} minHeight={1} maxHeight={1}
               placeholder="Filter retained jobs (name, state, exit)…"
               value={draft.text} cursorPosition={draft.cursorPosition}
               onChange={editFilter}
               onPaste={createTextPasteHandler(draft.text, draft.cursorPosition, editFilter)}
               onSubmit={(next) => applyFilter((next ?? draft).text)}
               onKeyIntercept={(key) => {
-                if (key.name !== 'escape' || suspended) return false
+                if (key.name !== 'escape' || !ownsInput()) return false
                 setPanel('list')
                 return true
               }}

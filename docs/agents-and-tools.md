@@ -2260,11 +2260,11 @@ usage hint or description. For example, `/plu` can find `/plan-use`.
 | Approvals | `/permissions` (`/approvals`) |
 | Conversation history | `/undo`, `/redo`, `/new` (`/n`, `/clear`, `/c`, `/reset`), `/history` (`/chats`), `/prompts` (`/prompt-search`) |
 | Durable plans | `/interview`, `/resume-plan` (`/rp`), `/update-plan` (`/up`), `/plan-status` (`/ps`), `/lessons` (`/lesson`), `/plans` (`/plan-ls`), `/plan-use` (`/plan-active`, `/use-plan`), `/plan-timeline` (`/tl`), `/plan-artifact` |
-| Review and repository | `/review`, `/diff`, `/changes`, `/bash` (`/!`) |
+| Review and repository | `/review`, `/diff`, `/changes`, `/git-status`, `/captured-changes`, `/bash` (`/!`) |
 | Agent shortcut | `/agent:general` (inserts `@general-agent `) |
 | Feedback and media | `/feedback` (`/bug`, `/report`), `/image` (`/img`) |
 | Mode switching | `/mode:default` (`/model:default`), `/mode:plan` (`/model:plan`), `/mode:execute_plan` (`/model:execute_plan`) |
-| Workspace navigation | `/workspace`, `/jobs`, `/extensions` (`/skills`, `/mcp`) |
+| Workspace navigation | `/workspace`, `/files`, `/jobs`, `/extensions` (`/skills`, `/mcp`) |
 | Workspace snapshots | `/undo-turn`, `/restore`, `/bisect-turn` |
 | Session and appearance | `/detach`, `/attach`, `/theme:toggle`, `/exit` (`/quit`, `/q`) |
 | Updates | `/update` (`/upgrade`, `/check-update`) |

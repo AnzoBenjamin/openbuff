@@ -132,8 +132,19 @@ export type WorkspaceMutationReceiptReference = Pick<
   'receiptId' | 'brokerRevision' | 'authorityKind'
 >
 
+export type WorkspaceMutationIdentity = MutationFileIdentity & { birthtimeNs?: string }
+export type WorkspaceMutationIdentityGuard = { expectedIdentity: WorkspaceMutationIdentity }
+
+/** Internal host check for a reviewed replacement that also depends on other
+ * state. Runs once with the cooperative lock held, never persisted or replayed. */
+export type WorkspaceMutationPublicationGuard = WorkspaceMutationIdentityGuard & {
+  beforePublish?: () => void | Promise<void>
+}
+
 export type WorkspaceMutationCommitResult = CodebuffConditionalCommitResult & {
   receipt: WorkspaceMutationReceiptReference
+  /** From the verified committed postimage while the broker still owns the operation. */
+  resultIdentity?: WorkspaceMutationIdentity
 }
 
 export type WorkspaceMutationDeleteResult = CodebuffConditionalDeleteResult & {
@@ -244,6 +255,18 @@ function isWithin(root: string, candidate: string): boolean {
       relative !== '..' &&
       !path.isAbsolute(relative))
   )
+}
+
+function mutationIdentity(stat: BigIntStats): WorkspaceMutationIdentity {
+  return { ...fileIdentity(stat), ...(stat.birthtimeNs > 0n ? { birthtimeNs: String(stat.birthtimeNs) } : {}) }
+}
+
+function guardedIdentityMatches(stat: BigIntStats | null, guard: WorkspaceMutationIdentityGuard | undefined): boolean {
+  if (!guard) return true
+  const expected = guard.expectedIdentity
+  return !!stat && stat.nlink === 1n && !!expected && expected.ino !== '0' &&
+    matchesFileIdentity(stat, expected) &&
+    (expected.birthtimeNs === undefined || sameBirthtime(stat, expected.birthtimeNs))
 }
 
 function receiptReference(
@@ -393,8 +416,9 @@ export class WorkspaceMutationBroker {
     expectedHash: string | null,
     recovery?: CodebuffTransactionRestoreGuard,
     forward?: TransactionMutationEvidence,
+    guard?: WorkspaceMutationPublicationGuard,
   ): Promise<WorkspaceMutationCommitResult> {
-    return this.commit(filePath, data, expectedHash, recovery, forward)
+    return this.commit(filePath, data, expectedHash, recovery, forward, undefined, guard)
   }
 
   private async commit(
@@ -404,7 +428,11 @@ export class WorkspaceMutationBroker {
     recovery?: CodebuffTransactionRestoreGuard,
     forward?: TransactionMutationEvidence,
     inverse?: TransactionStageProof,
+    guard?: WorkspaceMutationPublicationGuard,
   ): Promise<WorkspaceMutationCommitResult> {
+    const beforePublish = guard?.beforePublish
+    if (beforePublish !== undefined && (typeof beforePublish !== 'function' || expectedHash === null || !!recovery || !!forward || !!inverse))
+      throw new Error('A publication guard requires a normal identity-bound replacement.')
     const target = this.resolvePath(filePath)
     const bytes = toBytes(data)
     const afterHash = exactHash(bytes)
@@ -461,7 +489,7 @@ export class WorkspaceMutationBroker {
             afterHash,
             afterMode,
           })
-          if (beforeHash !== expectedHash) {
+          if (beforeHash !== expectedHash || !guardedIdentityMatches(before, guard)) {
             const rejected = await this.finalizeReceipt(receipt, 'rejected')
             return {
               applied: false,
@@ -491,6 +519,13 @@ export class WorkspaceMutationBroker {
                 'RECOVERY_IDENTITY_UNAVAILABLE',
                 'This filesystem cannot establish the staging file incarnation.',
               )
+            }
+            if (beforePublish) {
+              try { await beforePublish() }
+              catch (cause) {
+                // Guard refusal is never an uncertain filesystem recovery error.
+                throw new Error('Workspace publication no longer authorized.', { cause })
+              }
             }
             await staging.validate(staged)
             // The exclusive link already checks absence without clobbering. For
@@ -536,7 +571,8 @@ export class WorkspaceMutationBroker {
               this.withResultIdentity(receipt, stat),
               'committed',
             )
-            return { applied: true, receipt: receiptReference(committed) }
+            return { applied: true, receipt: receiptReference(committed),
+              ...(guard && stat ? { resultIdentity: mutationIdentity(stat) } : {}) }
           } catch (error) {
             if (
               staged &&
@@ -569,8 +605,9 @@ export class WorkspaceMutationBroker {
     expectedHash: string,
     recovery?: Omit<CodebuffTransactionRestoreGuard, 'mode'>,
     forward?: TransactionMutationEvidence,
+    guard?: WorkspaceMutationIdentityGuard,
   ): Promise<WorkspaceMutationDeleteResult> {
-    return this.delete(filePath, expectedHash, recovery, forward)
+    return this.delete(filePath, expectedHash, recovery, forward, undefined, guard)
   }
 
   private async delete(
@@ -579,6 +616,7 @@ export class WorkspaceMutationBroker {
     recovery?: Omit<CodebuffTransactionRestoreGuard, 'mode'>,
     forward?: TransactionMutationEvidence,
     inverse?: TransactionStageProof,
+    guard?: WorkspaceMutationIdentityGuard,
   ): Promise<WorkspaceMutationDeleteResult> {
     const target = this.resolvePath(filePath)
     const stage =
@@ -614,7 +652,7 @@ export class WorkspaceMutationBroker {
             beforeHash,
             afterHash: null,
           })
-          if (beforeHash !== expectedHash || !before) {
+          if (beforeHash !== expectedHash || !before || !guardedIdentityMatches(before, guard)) {
             const rejected = await this.finalizeReceipt(receipt, 'rejected')
             return {
               applied: false,
@@ -673,8 +711,9 @@ export class WorkspaceMutationBroker {
     destinationPath: PathLike,
     expectedSourceHash: string,
     forward?: TransactionMutationEvidence,
+    guard?: WorkspaceMutationIdentityGuard,
   ): Promise<WorkspaceMutationMoveResult> {
-    return this.move(sourcePath, destinationPath, expectedSourceHash, forward)
+    return this.move(sourcePath, destinationPath, expectedSourceHash, forward, undefined, guard)
   }
 
   private async move(
@@ -683,6 +722,7 @@ export class WorkspaceMutationBroker {
     expectedSourceHash: string,
     forward?: TransactionMutationEvidence,
     inverse?: TransactionStageProof,
+    guard?: WorkspaceMutationIdentityGuard,
   ): Promise<WorkspaceMutationMoveResult> {
     const source = this.resolvePath(sourcePath)
     const destination = this.resolvePath(destinationPath)
@@ -758,7 +798,7 @@ export class WorkspaceMutationBroker {
           if (
             actualSourceHash !== expectedSourceHash ||
             actualDestinationHash !== null ||
-            !before
+            !before || !guardedIdentityMatches(before, guard)
           ) {
             const rejected = await this.finalizeReceipt(receipt, 'rejected')
             return {

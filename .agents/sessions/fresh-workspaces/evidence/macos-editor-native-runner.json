@@ -1,0 +1,22 @@
+{
+  "source": { "repository": "AnzoBenjamin/openbuff", "run": 47636039714, "job": 146040236883, "head": "af87a6e913b1067ec0302ee01c6d07135a8a8584", "artifact": "editor-platform-darwin" },
+  "receipt": {
+    "schema": 1,
+    "platform": "darwin",
+    "arch": "x64",
+    "bun": "1.4.4",
+    "passed": true,
+    "checks": [
+      "directory-unicode-exact-read-and-ranges",
+      "shared-ignore-and-streaming-search",
+      "durable-recovery-and-exact-cas-save",
+      "project-replacement-and-buffer-undo",
+      "guarded-create-move-delete",
+      "abrupt-termination-restart-without-replay",
+      "posix-mode-preservation"
+    ],
+    "elapsedMs": 5055.6858330000005,
+    "error": null
+  },
+  "limits": ["Native daemon integration was excluded by the workflow", "Does not establish native macOS grouped transactions", "Receipt applies to the recorded commit"]
+}

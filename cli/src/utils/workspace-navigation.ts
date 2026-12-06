@@ -6,7 +6,7 @@ import type { ChatHistoryEntry } from './chat-history'
 import type { InputValue, PendingAttachment } from '../types/store'
 
 export type WorkspaceRoute =
-  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' }
+  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' | 'files' | 'changes' }
   | { readonly kind: 'history'; readonly chatId?: string }
   | { readonly kind: 'coordination'; readonly peerId?: string }
   | { readonly kind: 'managed'; readonly workerId?: string; readonly runId?: string }
@@ -49,6 +49,7 @@ export type WorkspaceSessionRow = Readonly<{
   title: string
   status: WorkspaceStatus
   available: boolean
+  lastSeen?: boolean
   detail?: string
 }>
 
@@ -131,7 +132,8 @@ export function projectWorkspaceSessions(input: {
       ? input.peerPresenceStale ? 'Last seen active' : 'Active'
       : input.peerPresenceStale ? 'Last seen idle' : 'Idle'
     rows.push({ key, id: peer.id, kind: 'linked', title: peer.label, status,
-      available: !input.peerPresenceStale, detail: `${peer.role === 'lead' ? 'Lead' : 'Orchestrator'} · Linked presence, not a local conversation`,
+      available: !input.peerPresenceStale, ...(input.peerPresenceStale && { lastSeen: true }),
+      detail: `${peer.role === 'lead' ? 'Lead' : 'Orchestrator'} · Linked presence, not a local conversation`,
     })
   }
   return rows
@@ -155,6 +157,7 @@ export function projectWorkspaceWorkers(workers: readonly WorkspaceWorkerView[])
       key: JSON.stringify(['worker', worker.sessionId, worker.runId]),
       kind: 'managed', id: worker.sessionId, runId: worker.runId,
       title: worker.label ?? `Assignment · ${worker.agentId}`, available: true, status,
+      ...(stale && { lastSeen: true }),
       detail: [stale ? 'Last seen · no controls' : worker.live ? 'Live worker' : 'Retained assignment', lastEvent].filter(Boolean).join(' · '),
     }
   })

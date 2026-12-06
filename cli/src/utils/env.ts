@@ -76,7 +76,13 @@ export const getCliEnv = (): CliEnv => ({
   CODEBUFF_SCROLL_MULTIPLIER: process.env.CODEBUFF_SCROLL_MULTIPLIER,
   CODEBUFF_PERF_TEST: process.env.CODEBUFF_PERF_TEST,
   XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR,
+  SystemRoot: process.env.SystemRoot,
+  WINDIR: process.env.WINDIR,
+  TEMP: process.env.TEMP,
+  TMP: process.env.TMP,
+  USERPROFILE: process.env.USERPROFILE,
   OPENBUFF_CONFIG_DIR: process.env.OPENBUFF_CONFIG_DIR,
+  OPENBUFF_REPOSITORY_AUTHORITY_SOCKET: process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET,
   OPENBUFF_MEMORY_AUTHORITY: process.env.OPENBUFF_MEMORY_AUTHORITY,
   // Optional cap on the missing-output retry loop (maxMissingOutputRetries).
   OPENBUFF_MAX_MISSING_OUTPUT_RETRIES:
@@ -88,6 +94,19 @@ export const getCliEnv = (): CliEnv => ({
   // omitted (the CLI otherwise generates one and prints it to stderr).
   OPENBUFF_DASH_TOKEN: process.env.OPENBUFF_DASH_TOKEN,
 })
+
+/** Git plumbing inherits OS/config lookup and identity variables, not provider
+ * credentials or arbitrary process overrides. Commit observes only the names
+ * of inherited Git overrides so it can refuse instead of silently ignoring them. */
+export function getGitCliEnvironment() {
+  const { HOME, PATH, USERPROFILE, APPDATA, XDG_CONFIG_HOME, SystemRoot, WINDIR, TEMP, TMP } = getCliEnv()
+  const { EMAIL, USER, LOGNAME } = process.env
+  return {
+    childEnv: { HOME, PATH, USERPROFILE, APPDATA, XDG_CONFIG_HOME, SystemRoot, WINDIR, TEMP, TMP, EMAIL, USER, LOGNAME },
+    hasCommitOverrides: Object.keys(process.env).some(name =>
+      /^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|CONFIG(?:_.*)?|AUTHOR_.*|COMMITTER_.*|GRAFT_FILE|SHALLOW_FILE|ATTR_SOURCE|QUARANTINE_PATH|IMPLICIT_WORK_TREE)$/i.test(name)),
+  }
+}
 
 export type MemoryAuthoritySelection = {
   requested: string

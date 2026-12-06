@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
+import { randomUUID } from 'node:crypto'
 
 import { RepositoryAuthorityClient } from '../../services/repository-authority-client'
 
@@ -10,23 +11,39 @@ export const nativeBinary = process.env.OPENBUFF_TEST_AUTHORITY_BINARY
 export async function startNativeRepositoryAuthority(root: string, directory: string, activate = true) {
   if (!nativeBinary) throw new Error('Native authority binary required')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  const socketPath = join(directory, 'authority.sock')
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\openbuff-authority-test-${randomUUID()}` : join(directory, 'authority.sock')
   const child = spawn(nativeBinary, [
     'daemon', '--root', root, '--state-dir', join(directory, 'state'), '--socket', socketPath,
   ], { stdio: ['ignore', 'pipe', 'pipe'] })
   child.stderr.resume()
   const closed = once(child, 'close')
   const stop = async () => {
-    child.kill('SIGKILL')
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     await closed
   }
   try {
     // Readiness is emitted after the listener and store are opened.
-    const [chunk] = await Promise.race([
-      once(child.stdout, 'data'),
-      closed.then(([code]) => { throw new Error(`Native authority exited before readiness (${code})`) }),
-    ])
-    const ready = JSON.parse(String(chunk).split('\n', 1)[0]!)
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    const ready = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      let buffer = ''
+      const receive = (chunk: Buffer) => {
+        buffer += chunk.toString()
+        if (buffer.length > 64 * 1024) { finish(new Error('Authority startup output exceeded its bound')); return }
+        const end = buffer.indexOf('\n')
+        if (end < 0) return
+        try { finish(undefined, JSON.parse(buffer.slice(0, end))) } catch (error) { finish(error) }
+      }
+      const finish = (error?: unknown, value?: Record<string, unknown>) => {
+        clearTimeout(timeout); child.stdout.off('data', receive)
+        if (error) reject(error); else resolve(value!)
+      }
+      child.stdout.on('data', receive)
+      timeout = setTimeout(() => finish(new Error('Native authority readiness timed out')), 15_000)
+      void closed.then(
+        ([code]) => finish(new Error(`Native authority exited before readiness (${code})`)),
+        error => finish(error),
+      )
+    })
     if (!ready.ready || !ready.ok) throw new Error(`Native authority refused startup: ${JSON.stringify(ready)}`)
     if (activate) {
       const { client } = await RepositoryAuthorityClient.connect({ socketPath })

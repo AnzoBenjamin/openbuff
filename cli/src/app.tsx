@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRenderer } from '@opentui/react'
 import { useShallow } from 'zustand/react/shallow'
 
+import { requestEditorTransition } from './editor/editor-lifecycle'
 import { Chat } from './chat'
 import { ProjectPickerScreen } from './components/project-picker-screen'
 import { TerminalLink } from './components/terminal-link'
@@ -155,11 +156,12 @@ export const App = ({
     showGitRootBanner,
   ])
 
+  const guardedProjectChange = useCallback((projectPath: string) => {
+    requestEditorTransition('Switch project', () => onProjectChange(projectPath))
+  }, [onProjectChange])
   const handleSwitchToGitRoot = useCallback(() => {
-    if (gitRoot) {
-      onProjectChange(gitRoot)
-    }
-  }, [gitRoot, onProjectChange])
+    if (gitRoot) guardedProjectChange(gitRoot)
+  }, [gitRoot, guardedProjectChange])
 
   const [resumeChatId, setResumeChatId] = useState<string | null>(null)
   const [workspaceRestore, setWorkspaceRestore] = useState<WorkspaceDraftTarget>()
@@ -243,7 +245,7 @@ export const App = ({
   if (showProjectPicker) {
     return (
       <ProjectPickerScreen
-        onSelectProject={onProjectChange}
+        onSelectProject={guardedProjectChange}
         initialPath={projectRoot}
         initialQuery={projectLaunchQuery}
         error={projectSwitchError}

@@ -86,6 +86,9 @@ export type {
   RunHostServices,
 } from './host-execution'
 export { createConfiguredDirectHostExecution } from './services/direct-host-execution'
+export { NativeRepositoryWriter, withNativeRepositoryAction } from './services/native-repository-writer'
+export { createEditorLanguageService, createVersionedEditorLanguageAdapter } from './services/editor-language'
+export type { EditorLanguageService, EditorLanguageServiceOptions, EditorLanguageRequest, EditorLanguageReply, EditorLanguageMultiplexer } from './services/editor-language'
 export type {
   TerminalTimeoutPolicy,
   TerminalTimeoutResolution,
@@ -562,6 +565,8 @@ export type {
   WorkspaceMutationBrokerOptions,
   WorkspaceMutationCommitResult,
   WorkspaceMutationDeleteResult,
+  WorkspaceMutationIdentity,
+  WorkspaceMutationIdentityGuard,
   WorkspaceMutationMoveResult,
   WorkspaceMutationReceipt,
   WorkspaceMutationReceiptReference,

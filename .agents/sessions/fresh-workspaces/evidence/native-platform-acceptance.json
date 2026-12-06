@@ -1,0 +1,72 @@
+{
+  "sourceHead": "9ce6b7f99e811275aa6f19fbfb02c94bf7692ccf",
+  "pullRequest": "https://github.com/AnzoBenjamin/openbuff/pull/102",
+  "workflows": {
+    "ci": { "run": 47648450639, "passedJobs": 17, "totalJobs": 17, "conclusion": "success" },
+    "rust": { "run": 47648450669, "passedJobs": 6, "totalJobs": 6, "conclusion": "success" },
+    "evalSubset": { "run": 47648450658, "conclusion": "success" }
+  },
+  "completionScope": {
+    "P1": "complete: local file/Git observation, invalidation and lazy browsing",
+    "P2": "complete: bounded reading, navigation, search and immutable selected context",
+    "P3": "complete: editing, guarded saves, undo, recovery and versioned language previews through admitted authority",
+    "authorityContract": "Selected TypeScript or native authority; unsupported selected operations fail closed without writer fallback",
+    "nativeBackendParity": "separate compatibility work; not an unconditional P1-P3 deliverable"
+  },
+  "acceptanceMapping": {
+    "P1": {
+      "requirements": ["real directory/file observation", "unusual and unsafe paths", "external change and stale observations", "Git observation without synchronous UI Git"],
+      "suites": ["cli/src/workspace/__tests__/workspace-files.test.ts", "cli/src/workspace/__tests__/workspace-files-windows-cases.test.ts", "cli/src/workspace/__tests__/workspace-observation.test.ts", "cli/src/workspace/__tests__/workspace-git.test.ts", "cli/src/components/workspace/__tests__/repository-browser-screen.test.tsx"]
+    },
+    "P2": {
+      "requirements": ["preview/pinned tabs and bounded history", "bounded ranges and complete streaming search", "navigation after wrap/resize", "immutable selection attachment and draft preservation"],
+      "suites": ["cli/src/editor/__tests__/editor-tabs.test.ts", "cli/src/workspace/__tests__/workspace-document.test.ts", "cli/src/workspace/__tests__/workspace-search.test.ts", "cli/src/components/workspace/__tests__/editor-reading.test.tsx", "cli/src/__tests__/workspace-shell-chat.test.tsx", "cli/src/__tests__/workspace-navigation.integration.test.ts"],
+      "benchmarks": ["workspace-100mib.json", "workspace-1gib.json", "workspace-100k-inventory.json"]
+    },
+    "P3": {
+      "requirements": ["exact save basis and concurrent edit refusal", "undo and local buffer ownership", "private accepted-edit recovery after abrupt termination", "close/switch Save Keep Cancel", "versioned fake-server language actions and stale multi-file previews"],
+      "suites": ["cli/src/editor/__tests__/editor-buffer.test.ts", "cli/src/editor/__tests__/editor-persistence.test.ts", "cli/src/editor/__tests__/editor-private-storage.test.ts", "cli/src/editor/__tests__/editor-lifecycle.test.ts", "cli/src/editor/__tests__/editor-project-edits.test.ts", "cli/src/editor/__tests__/editor-workspace-edits.test.ts", "sdk/src/__tests__/editor-language.test.ts", "sdk/src/__tests__/editor-language-process.test.ts", "sdk/src/__tests__/native-authority-platform.integration.test.ts", "cli/src/editor/__tests__/editor-native-authority.integration.test.ts"],
+      "runtimeVerifier": "cli/scripts/verify-editor-platform.ts"
+    }
+  },
+  "platforms": {
+    "windows": {
+      "job": 146079609781, "artifact": 15987023221,
+      "headless": { "passed": 216, "skipped": 15, "failed": 0 },
+      "mountedUiPassed": 54, "languagePassed": 20, "rustNativePassed": 46,
+      "sdkEditorDaemonPassed": 6, "sdkDaemonRestart": "passed",
+      "receipt": { "schema": 1, "platform": "win32", "arch": "x64", "bun": "1.4.4", "passed": true, "checks": ["directory-unicode-exact-read-and-ranges", "shared-ignore-and-streaming-search", "durable-recovery-and-exact-cas-save", "project-replacement-and-buffer-undo", "guarded-create-move-delete", "abrupt-termination-restart-without-replay"], "elapsedMs": 2213.9811999999997, "error": null }
+    },
+    "linux": {
+      "job": 146079609745, "artifact": 15986743782,
+      "headless": { "passed": 219, "skipped": 15, "failed": 0 },
+      "mountedUiPassed": 54, "languagePassed": 20, "rustNativePassed": 50,
+      "sdkEditorDaemon": { "passed": 5, "skipped": 1, "failed": 0 },
+      "receipt": { "schema": 1, "platform": "linux", "arch": "x64", "bun": "1.4.4", "passed": true, "checks": ["directory-unicode-exact-read-and-ranges", "shared-ignore-and-streaming-search", "durable-recovery-and-exact-cas-save", "project-replacement-and-buffer-undo", "guarded-create-move-delete", "abrupt-termination-restart-without-replay", "posix-mode-preservation"], "elapsedMs": 1149.42437, "error": null }
+    },
+    "macos": {
+      "job": 146079609932, "artifact": 15987103790,
+      "headless": { "passed": 221, "skipped": 13, "failed": 0 },
+      "mountedUiPassed": 54, "languagePassed": 20,
+      "nativeDaemon": "excluded by workflow; cooperative CAS editor acceptance, no native daemon parity credit",
+      "recovery64RecordsMs": 9959.85,
+      "receipt": { "schema": 1, "platform": "darwin", "arch": "x64", "bun": "1.4.4", "passed": true, "checks": ["directory-unicode-exact-read-and-ranges", "shared-ignore-and-streaming-search", "durable-recovery-and-exact-cas-save", "project-replacement-and-buffer-undo", "guarded-create-move-delete", "abrupt-termination-restart-without-replay", "posix-mode-preservation"], "elapsedMs": 4722.521316, "error": null }
+    }
+  },
+  "terminalAcceptance": {
+    "platform": "linux",
+    "themes": ["dark", "light"],
+    "sizes": [[60, 18], [80, 24], [100, 30], [120, 32], [160, 40]],
+    "mounted": { "passed": 12, "failed": 0, "assertions": 112, "log": "/tmp/openbuff-p123-final-mounted.log" },
+    "tmux": { "passed": 2, "failed": 0, "assertions": 26, "providerRequests": 0, "log": "/tmp/openbuff-p123-final-tmux.log" },
+    "framesVerified": 10,
+    "frameDirectory": "/tmp/openbuff-p123-final-terminal-artifacts/",
+    "checks": ["all five terminal sizes in both themes", "exact unsent draft and attachment retention", "actual guarded save and local undo", "file history navigation", "approval preemption and resize"],
+    "sourceHelp": "passed before terminal validation",
+    "cliTypecheck": "passed",
+    "limits": ["Real tmux execution is Linux evidence; native OS boundary/UI coverage is recorded separately", "The attached-host terminal case was filtered from this focused rerun"]
+  },
+  "canonicalSdk": { "passed": 7387, "skipped": 26, "failed": 0, "files": 335, "attempts": 1 },
+  "separateBackendCompatibilityWork": ["macOS native grouped transactions", "Windows Git landing/snapshot publication", "Windows populated POSIX legacy transaction imports"],
+  "limits": ["Receipts certify the recorded source commit", "Host-only skips do not receive execution credit", "Windows native mutation requires assigned SeSecurityPrivilege", "No atomic multi-file or power-loss namespace durability claim", "P4-P11 remain outside this completion"]
+}

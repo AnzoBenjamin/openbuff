@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "scope": "Windows Rust repository authority",
+  "host": "linux-x64",
+  "windowsTarget": "x86_64-pc-windows-gnu",
+  "toolchain": "Rust 1.99.1 with local Zig C/linker wrappers",
+  "checks": {
+    "windowsCargoCheckIncludingTests": "passed",
+    "windowsExecutableLink": "passed",
+    "windowsLibraryTestExecutableLink": "passed",
+    "linuxRustLibraryTests": { "passed": 50, "failed": 0 },
+    "sdkBuild": "passed",
+    "cliSdkCommonTypechecks": "passed",
+    "linuxAuthorityIntegration": { "passed": 5, "skipped": 1, "failed": 0, "assertions": 44 },
+    "cliPersistence": { "passed": 25, "failed": 0, "assertions": 109 },
+    "windowsRuntimeExecuted": false
+  },
+  "implementation": [
+    "Current-user DACL and authenticated local named-pipe transport",
+    "Retained parent/root/store handles and full volume/file identities",
+    "Shared SQLite epochs, tickets, leases and journal protocol",
+    "Grouped create/replace/delete and ownership-checked restart reconciliation",
+    "Complete owner/group/DACL/SACL preservation or refusal before publication",
+    "Native moves transfer security only from an exact leased same-group deletion"
+  ],
+  "limitations": [
+    "Windows native mutations require SeSecurityPrivilege already assigned to the process token; no elevation is requested",
+    "A Windows target build on Linux is not Windows runtime execution evidence",
+    "Windows runtime acceptance is assigned to the native Windows CI job",
+    "Windows Git landing/snapshot publication and nonempty POSIX legacy transaction import remain refused",
+    "Recoverable groups do not claim atomic multi-file or power-loss namespace durability",
+    "macOS grouped file transactions remain unavailable"
+  ],
+  "logs": [
+    "/tmp/openbuff-windows-security-check.log",
+    "/tmp/openbuff-windows-executable-final.log",
+    "/tmp/openbuff-windows-test-link-final.log",
+    "/tmp/openbuff-windows-security-linux.log"
+  ]
+}
