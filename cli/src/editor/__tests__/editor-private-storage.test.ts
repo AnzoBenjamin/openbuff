@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import * as childProcess from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -14,6 +15,10 @@ const snapshot = (text = 'portable private draft'): EditorRecoverySnapshot => ({
   path: 'source.ts', baseHash: hash('base'), baseText: 'base', text, version: 4,
 })
 const cleanup: Array<() => Promise<unknown>> = []
+const testCreation = {
+  createDirectory(directory: string) { mkdirSync(directory, { mode: 0o700 }) },
+  createFile(file: string) { closeSync(openSync(file, 'wx', 0o600)) },
+}
 const testMacAcl: MacPrivateAcl = {
   provisionDirectory() {},
   verifyDirectory() {},
@@ -37,6 +42,7 @@ for (const platform of ['darwin', 'win32'] as const) {
     const f = await fixture()
     const calls: string[] = []
     const windowsAcl: WindowsPrivateAcl = {
+      ...testCreation,
       verifyNoReparse(directory) { calls.push(`no-reparse:${directory}`) },
       provisionDirectory(directory) { calls.push(`provision:${directory}`) },
       verifyDirectory(directory) { calls.push(`verify-directory:${directory}`) },
@@ -117,6 +123,7 @@ test.skipIf(process.platform !== 'win32')('Windows provisions and verifies owner
 test('portable Windows storage fails closed when ACL verification fails', async () => {
   const f = await fixture()
   const windowsAcl: WindowsPrivateAcl = {
+    ...testCreation,
     verifyNoReparse() {},
     provisionDirectory() { throw new Error('ACL capability unavailable') },
     verifyDirectory() { throw new Error('ACL capability unavailable') },
@@ -149,6 +156,7 @@ test('workspace contents remain untouched by portable recovery', async () => {
 })
 
 const testWindowsAcl: WindowsPrivateAcl = {
+  ...testCreation,
   verifyNoReparse() {}, provisionDirectory() {}, verifyDirectory() {}, verifyFile() {}, syncDirectory() {},
 }
 // Only POSIX hosts can exercise the held POSIX descriptor seam. The Windows
@@ -239,22 +247,83 @@ test('SQLite FULL setup failures never advertise recovery or acknowledge an edit
   } finally { spy.mockRestore() }
 })
 
+test('Windows journal preparation preserves multiple pending snapshots and rejects unverified journals', async () => {
+  const f = await fixture()
+  let rejectJournals = false, journalCreations = 0
+  const windowsAcl: WindowsPrivateAcl = {
+    ...testWindowsAcl,
+    createFile(file) {
+      testCreation.createFile(file)
+      if (file.endsWith('-journal')) journalCreations++
+    },
+    verifyFile(file) {
+      if (rejectJournals && file.endsWith('-journal')) throw new Error('foreign recovery journal')
+    },
+  }
+  const persistence = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl })
+  cleanup.push(() => persistence.dispose())
+  await persistence.initializeRecovery()
+  const [identity] = await (await import('node:fs/promises')).readdir(path.join(f.state, 'editor-recovery'))
+  const location = path.join(f.state, 'editor-recovery', identity!, 'drafts.sqlite')
+  const competing = new Database(location)
+  try {
+    competing.run('BEGIN IMMEDIATE')
+    expect(() => persistence.enqueueRecovery({ ...snapshot('old'), dirty: true })).toThrow()
+    expect(() => persistence.enqueueRecovery({ ...snapshot('second'), path: 'second.ts', dirty: true })).toThrow()
+    expect(() => persistence.enqueueRecovery({ ...snapshot('newest'), dirty: true })).toThrow()
+    competing.run('ROLLBACK')
+    rejectJournals = true
+    await expect(persistence.flushRecovery()).rejects.toThrow('foreign recovery journal')
+    rejectJournals = false
+    await persistence.flushRecovery()
+    expect((await persistence.listRecovery()).map(s => s.text).sort()).toEqual(['newest', 'second'])
+    expect(journalCreations).toBeGreaterThanOrEqual(4)
+    await persistence.clearRecovery('second.ts')
+    expect((await persistence.listRecovery()).map(s => s.text)).toEqual(['newest'])
+  } finally { competing.close() }
+})
+
 // Native fixture setup avoids making ACL tests depend on PowerShell startup.
 async function windowsAclFixture() {
-  const { dlopen, toArrayBuffer } = await import('bun:ffi')
+  const { dlopen, read: ffiRead, toArrayBuffer } = await import('bun:ffi')
   const kernel = dlopen('kernel32.dll', {
+    GetCurrentProcess: { args: [], returns: 'u64' },
+    CloseHandle: { args: ['ptr'], returns: 'i32' },
     LocalFree: { args: ['ptr'], returns: 'ptr' },
   })
   const security = dlopen('advapi32.dll', {
+    OpenProcessToken: { args: ['u64', 'u32', 'ptr'], returns: 'i32' },
+    GetTokenInformation: { args: ['ptr', 'u32', 'ptr', 'u32', 'ptr'], returns: 'i32' },
+    ConvertSidToStringSidW: { args: ['ptr', 'ptr'], returns: 'i32' },
     ConvertStringSecurityDescriptorToSecurityDescriptorW: { args: ['ptr', 'u32', 'ptr', 'ptr'], returns: 'i32' },
     ConvertSecurityDescriptorToStringSecurityDescriptorW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr'], returns: 'i32' },
     GetSecurityDescriptorDacl: { args: ['ptr', 'ptr', 'ptr', 'ptr'], returns: 'i32' },
+    GetSecurityDescriptorSacl: { args: ['ptr', 'ptr', 'ptr', 'ptr'], returns: 'i32' },
+    GetAclInformation: { args: ['ptr', 'ptr', 'u32', 'u32'], returns: 'i32' },
     SetNamedSecurityInfoW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
     GetNamedSecurityInfoW: { args: ['ptr', 'u32', 'u32', 'ptr', 'ptr', 'ptr', 'ptr', 'ptr'], returns: 'u32' },
   })
   const pointer = (buffer: Buffer) => Number(buffer.readBigUInt64LE()) as import('bun:ffi').Pointer
   const wide = (text: string) => Buffer.from(`${text}\0`, 'utf16le')
+  const tokenSid = (kind: number) => {
+    const token = Buffer.alloc(8), needed = Buffer.alloc(4), output = Buffer.alloc(8)
+    expect(security.symbols.OpenProcessToken(kernel.symbols.GetCurrentProcess(), 8, token)).toBe(1)
+    try {
+      security.symbols.GetTokenInformation(pointer(token), kind, null, 0, needed)
+      const info = Buffer.alloc(needed.readUInt32LE())
+      expect(security.symbols.GetTokenInformation(pointer(token), kind, info, info.length, needed)).toBe(1)
+      expect(security.symbols.ConvertSidToStringSidW(pointer(info), output)).toBe(1)
+      try {
+        let units = 0
+        while (units < 256 && ffiRead.u16(pointer(output), units * 2)) units++
+        expect(units).toBeLessThan(256)
+        return Buffer.from(toArrayBuffer(pointer(output), 0, units * 2)).toString('utf16le')
+      } finally { kernel.symbols.LocalFree(pointer(output)) }
+    } finally { kernel.symbols.CloseHandle(pointer(token)) }
+  }
   return {
+    userSid: tokenSid(1),
+    defaultOwnerSid: tokenSid(4),
     setDacl(item: string, sddl: string) {
       const descriptor = Buffer.alloc(8), dacl = Buffer.alloc(8), present = Buffer.alloc(4), defaulted = Buffer.alloc(4)
       expect(security.symbols.ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl), 1, descriptor, null)).toBe(1)
@@ -272,7 +341,28 @@ async function windowsAclFixture() {
       try {
         expect(security.symbols.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer(descriptor), 1,
           information, output, length)).toBe(1)
-        try { return Buffer.from(toArrayBuffer(pointer(output), 0, (length.readUInt32LE() - 1) * 2)).toString('utf16le') }
+        try {
+          const units = length.readUInt32LE()
+          expect(pointer(output)).toBeGreaterThan(0)
+          expect(units).toBeGreaterThanOrEqual(1)
+          expect(units).toBeLessThanOrEqual(65536)
+          const bytes = Buffer.from(toArrayBuffer(pointer(output), 0, units * 2))
+          expect(bytes.readUInt16LE(bytes.length - 2)).toBe(0)
+          const text = bytes.toString('utf16le', 0, bytes.length - 2)
+          if (text) return text
+          // A successful conversion of an absent LABEL can be just its NUL.
+          // Prove actual descriptor absence; never turn malformed output or an
+          // empty owner/DACL probe into a passing preservation comparison.
+          expect(information).toBe(0x10)
+          const present = Buffer.alloc(4), sacl = Buffer.alloc(8), defaulted = Buffer.alloc(4)
+          expect(security.symbols.GetSecurityDescriptorSacl(pointer(descriptor), present, sacl, defaulted)).toBe(1)
+          if (present.readUInt32LE() && pointer(sacl)) {
+            const info = Buffer.alloc(12)
+            expect(security.symbols.GetAclInformation(pointer(sacl), info, info.length, 2)).toBe(1)
+            expect(info.readUInt32LE()).toBe(0)
+          }
+          return '<no integrity label>'
+        }
         finally { kernel.symbols.LocalFree(pointer(output)) }
       } finally { kernel.symbols.LocalFree(pointer(descriptor)) }
     },
@@ -283,7 +373,7 @@ async function windowsAclFixture() {
 test.skipIf(process.platform !== 'win32')('native Windows provisions protected inheritable DACLs and verifies without subprocesses', async () => {
   const f = await fixture()
   const directory = path.join(await realpath(f.temp), 'acl-private')
-  await mkdir(directory)
+  nativeWindowsPrivateAcl.createDirectory(directory)
   const native = await windowsAclFixture()
   cleanup.push(async () => native.close())
   const ownerGroup = native.inspect(directory, 3)
@@ -299,9 +389,11 @@ test.skipIf(process.platform !== 'win32')('native Windows provisions protected i
     const dacl = native.inspect(directory, 4)
     expect(dacl).toContain('D:P')
     expect(dacl.match(/\(A;OICI;FA;;;/g)).toHaveLength(2)
+    nativeWindowsPrivateAcl.createFile(file)
     await writeFile(file, 'private')
     const child = path.join(directory, 'child')
-    await mkdir(child)
+    nativeWindowsPrivateAcl.createDirectory(child)
+    nativeWindowsPrivateAcl.createFile(path.join(child, 'draft'))
     await writeFile(path.join(child, 'draft'), 'inherited')
     nativeWindowsPrivateAcl.verifyFile(path.join(child, 'draft'))
     for (let repeat = 0; repeat < 10; repeat++) {
@@ -324,10 +416,68 @@ test.skipIf(process.platform !== 'win32')('native Windows provisions protected i
   expect(() => nativeWindowsPrivateAcl.verifyFile(file)).toThrow('owner-private Windows ACL')
 })
 
+test.skipIf(process.platform !== 'win32')('native exclusive creation uses TokenUser rather than elevated TokenDefaultOwner and never repairs existing paths', async () => {
+  const f = await fixture(), native = await windowsAclFixture()
+  cleanup.push(async () => native.close())
+  const temp = await realpath(f.temp), directory = path.join(temp, 'explicit-owner')
+  nativeWindowsPrivateAcl.createDirectory(directory)
+  expect(native.inspect(directory, 1)).toBe(`O:${native.userSid}`)
+  const file = path.join(directory, 'private')
+  nativeWindowsPrivateAcl.createFile(file)
+  await writeFile(file, 'retained bytes')
+  expect(native.inspect(file, 1)).toBe(`O:${native.userSid}`)
+  const before = native.inspect(file)
+  expect(() => nativeWindowsPrivateAcl.createFile(file)).toThrow(/Win32 (80|183)/)
+  expect(await Bun.file(file).text()).toBe('retained bytes')
+  expect(native.inspect(file)).toBe(before)
+  expect(() => nativeWindowsPrivateAcl.createDirectory(directory)).toThrow(/Win32 (80|183)/)
+  // The hosted elevated runner's TokenDefaultOwner is Administrators. On a
+  // normal token these are equal; always assert explicit TokenUser ownership,
+  // and exercise actual foreign-owner refusal when that host condition exists.
+  if (native.defaultOwnerSid !== native.userSid) {
+    const foreign = path.join(temp, 'default-owner')
+    await mkdir(foreign)
+    expect(native.inspect(foreign, 1)).not.toBe(`O:${native.userSid}`)
+    const original = native.inspect(foreign)
+    expect(() => nativeWindowsPrivateAcl.provisionDirectory(foreign)).toThrow('different owner')
+    expect(() => nativeWindowsPrivateAcl.createDirectory(foreign)).toThrow(/Win32 (80|183)/)
+    const storage = createEditorPrivateStorage(f.root, foreign)
+    await expect(storage.openRecoveryDirectory(hash('root'), true)).rejects.toThrow('owner-private')
+    expect(native.inspect(foreign)).toBe(original)
+  }
+})
+
+test.skipIf(process.platform !== 'win32')('native Windows creates current-user SQLite databases, journals and legacy records before acknowledging recovery', async () => {
+  const f = await fixture(), native = await windowsAclFixture()
+  cleanup.push(async () => native.close())
+  const created: string[] = [], original = nativeWindowsPrivateAcl.createFile
+  const spy = spyOn(nativeWindowsPrivateAcl, 'createFile').mockImplementation(file => {
+    original.call(nativeWindowsPrivateAcl, file)
+    expect(native.inspect(file, 1)).toBe(`O:${native.userSid}`)
+    nativeWindowsPrivateAcl.verifyFile(file)
+    created.push(path.basename(file))
+  })
+  const persistence = createEditorPersistence(f.root, f.state)
+  cleanup.push(() => persistence.dispose())
+  try {
+    await persistence.initializeRecovery()
+    persistence.enqueueRecovery({ ...snapshot('first'), dirty: true })
+    persistence.enqueueRecovery({ ...snapshot('second'), dirty: true })
+    expect(await persistence.listRecovery()).toEqual([snapshot('second')])
+    await persistence.writeRecovery(snapshot('legacy'))
+    await persistence.clearRecovery('source.ts')
+    expect(created).toContain('drafts.sqlite')
+    expect(created).toContain('authority.sqlite')
+    expect(created.filter(name => name === 'drafts.sqlite-journal').length).toBeGreaterThanOrEqual(3)
+    expect(created.some(name => name.endsWith('.tmp'))).toBe(true)
+  } finally { spy.mockRestore() }
+})
+
 test.skipIf(process.platform !== 'win32')('native Windows refuses existing broad private state without rewriting its DACL', async () => {
   const f = await fixture()
-  await mkdir(f.state, { recursive: true })
-  const directory = await realpath(f.state)
+  await mkdir(path.dirname(f.state), { recursive: true })
+  const directory = path.join(await realpath(path.dirname(f.state)), path.basename(f.state))
+  nativeWindowsPrivateAcl.createDirectory(directory)
   const native = await windowsAclFixture()
   cleanup.push(async () => native.close())
   native.setDacl(directory, 'D:P(A;OICI;FA;;;WD)')

@@ -290,6 +290,8 @@ Actual macOS acceptance for the editor/read/recovery surface now passes on `af87
 
 Inherited-DACL preparation now uses the automatic-inheritance security API for present, unprotected auto-inherited DACLs, then requires the unchanged exact full security comparison. Sources whose policy cannot survive staging inheritance exactly refuse before publication. New regression coverage includes a distinct inherited source grant and untouched live files on refusal. Windows compilation/linking pass; runtime is pending.
 
+Windows Rust native execution is now successful at `4756d2d99`, run `47637728782`, job `146044695895`: **43 native library tests**, **4 intelligence tests**, **1 workspace harness test**, all passed. This includes inherited-DACL replacement and restart rollback with exact descriptor comparisons, distinct-parent-grant refusal, audit/low-label preservation and short-name rename. Windows editor recovery still requires explicit-owner creation confirmation. Native exclusive directory/file creation now supplies owner plus protected DACL at creation, covering SQLite databases/journals, lock files and temporary JSON; existing foreign-owned/colliding objects are never repaired. Local recovery suites pass after the final test-helper refinement.
+
 ## P4–P7 implementation checklist
 
 - First land consistent read-only status/diff and exact representation tests, then review thread lifecycle and agent handoff.

@@ -1,11 +1,14 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, constants } from 'node:fs'
+import { chmodSync, constants, lstatSync } from 'node:fs'
 import { dlopen, read as ffiRead, toArrayBuffer, type Pointer } from 'bun:ffi'
 import { lstat, mkdir, open, realpath, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
 
 export interface WindowsPrivateAcl {
   verifyNoReparse(pathname: string): void
+  /** Exclusive creation with current-user ownership at publication; EEXIST never repairs. */
+  createDirectory(directory: string): void
+  createFile(file: string): void
   provisionDirectory(directory: string): void
   verifyDirectory(directory: string): void
   verifyFile(file: string): void
@@ -55,6 +58,7 @@ function windowsVerifier() {
     CloseHandle: { args: ['ptr'], returns: 'i32' },
     LocalFree: { args: ['ptr'], returns: 'ptr' },
     GetFileAttributesW: { args: ['ptr'], returns: 'u32' },
+    CreateDirectoryW: { args: ['ptr', 'ptr'], returns: 'i32' },
     CreateFileW: { args: ['ptr', 'u32', 'u32', 'ptr', 'u32', 'u32', 'ptr'], returns: 'u64' },
     GetFileInformationByHandleEx: { args: ['ptr', 'u32', 'ptr', 'u32'], returns: 'i32' },
     GetFileType: { args: ['ptr'], returns: 'u32' },
@@ -100,56 +104,92 @@ function windowsVerifier() {
   } finally { kernel.CloseHandle(pointer(token)) }
   const wide = (value: string) => Buffer.from(`${value}\0`, 'utf16le')
   const nativeError = (operation: string, code = kernel.GetLastError()): never => {
-    throw new Error(`Windows private ACL ${operation} failed (Win32 ${code})`)
+    const errno = code === 80 || code === 183 ? 'EEXIST' : code === 2 || code === 3 ? 'ENOENT' : 'EACCES'
+    throw Object.assign(new Error(`Windows private ACL ${operation} failed (Win32 ${code})`), { code: errno, win32Code: code })
   }
   const attributes = (pathname: string) => {
     const value = kernel.GetFileAttributesW(Buffer.from(`${path.toNamespacedPath(pathname)}\0`, 'utf16le'))
     if (value === 0xffffffff || (value & 0x440)) fail() // invalid, reparse or device
     return value
   }
+  function withDirectories<T>(pathname: string, targetAccess: number, action: (handle: Pointer) => T): T {
+    // Hold the physical chain without delete sharing. No reparse/short-name
+    // aliases enter this walk; only trusted ancestry was canonicalized earlier.
+    if (!/^[a-z]:[\\/]/i.test(pathname)) fail()
+    const absolute = path.win32.normalize(pathname), volume = path.win32.parse(absolute).root
+    const parts = path.win32.relative(volume, absolute).split('\\').filter(Boolean)
+    const held: Pointer[] = []
+    try {
+      let current = volume
+      for (let index = 0; index <= parts.length; index++) {
+        if (index) current = path.win32.join(current, parts[index - 1]!)
+        const raw = kernel.CreateFileW(wide(path.toNamespacedPath(current)),
+          index === parts.length ? targetAccess : 0x80, 3, null, 3, 0x02200000, null)
+        if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('open directory')
+        const handle = Number(raw) as Pointer
+        held.push(handle)
+        const info = Buffer.alloc(8) // FileAttributeTagInfo
+        if (!kernel.GetFileInformationByHandleEx(handle, 9, info, info.length)) nativeError('read directory attributes')
+        if (kernel.GetFileType(handle) !== 1 || !(info.readUInt32LE() & 0x10) || (info.readUInt32LE() & 0x440)) fail()
+        const output = Buffer.alloc(32768 * 2)
+        const count = kernel.GetFinalPathNameByHandleW(handle, output, 32768, 0)
+        if (!count || count >= 32768) nativeError('read directory final path')
+        if (normalizedWindowsPath(output.toString('utf16le', 0, count * 2)) !== normalizedWindowsPath(current)) fail()
+      }
+      return action(held.at(-1)!)
+    } finally {
+      let closeError: Error | undefined
+      for (const handle of held.reverse()) {
+        if (!kernel.CloseHandle(handle)) closeError ??= new Error(`Windows private ACL close failed (Win32 ${kernel.GetLastError()})`)
+      }
+      if (closeError) throw closeError
+    }
+  }
+  function withCreationSecurity<T>(directory: boolean, action: (attributes: Buffer) => T): T {
+    const descriptor = Buffer.alloc(8)
+    // Elevated tokens may default new object ownership to Administrators. Set
+    // O: at exclusive creation, never repair ownership on an existing pathname.
+    const inherit = directory ? 'OICI' : ''
+    if (!security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      wide(`O:${userSid}D:P(A;${inherit};FA;;;${userSid})(A;${inherit};FA;;;SY)`), 1, descriptor, null)) nativeError('build creation security')
+    try {
+      const attributes = Buffer.alloc(24) // x64 SECURITY_ATTRIBUTES, non-inheritable handle
+      attributes.writeUInt32LE(24)
+      attributes.writeBigUInt64LE(BigInt(pointer(descriptor)), 8)
+      return action(attributes)
+    } finally { kernel.LocalFree(pointer(descriptor)) }
+  }
   return {
     noReparse(pathname: string) { if (!(attributes(pathname) & 0x10)) fail() },
-    provision(pathname: string) {
-      // Hold every physical ancestor without FILE_SHARE_DELETE. OPEN_REPARSE_POINT
-      // inspects the named object; final-path equality refuses short names and
-      // aliases here (the caller already canonicalized the trusted ancestry).
-      if (!/^[a-z]:[\\/]/i.test(pathname)) fail()
-      const absolute = path.win32.normalize(pathname)
-      const volume = path.win32.parse(absolute).root
-      const parts = path.win32.relative(volume, absolute).split('\\').filter(Boolean)
-      if (!parts.length) fail()
-      const held: Pointer[] = []
-      try {
-        let current = volume
-        for (let index = 0; index <= parts.length; index++) {
-          if (index) current = path.win32.join(current, parts[index - 1]!)
-          const target = index === parts.length
-          // READ_CONTROL|WRITE_DAC only for target; no WRITE_OWNER or SACL access.
-          const raw = kernel.CreateFileW(wide(path.toNamespacedPath(current)),
-            target ? 0x60080 : 0x80, 3, null, 3, 0x02200000, null)
-          if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('open directory')
+    create(pathname: string, directory: boolean) {
+      const name = path.win32.basename(pathname)
+      if (!name || /[ .]$/.test(name) || /[<>:"|?*\x00-\x1f]/.test(name)) fail()
+      return withDirectories(path.win32.dirname(pathname), 0x80, () => withCreationSecurity(directory, attributes => {
+        if (directory) {
+          if (!kernel.CreateDirectoryW(wide(path.toNamespacedPath(pathname)), attributes)) nativeError('create private directory')
+          withDirectories(pathname, 0x20080, handle => this.verify(pathname, true, handle))
+        } else {
+          const raw = kernel.CreateFileW(wide(path.toNamespacedPath(pathname)),
+            0xc0020080, 3, attributes, 1, 0x00200000, null) // READ|WRITE|READ_CONTROL, CREATE_NEW
+          if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('create private file')
           const handle = Number(raw) as Pointer
-          held.push(handle)
-          const info = Buffer.alloc(8) // FileAttributeTagInfo
-          if (!kernel.GetFileInformationByHandleEx(handle, 9, info, info.length)) nativeError('read directory attributes')
-          if (kernel.GetFileType(handle) !== 1 || !(info.readUInt32LE() & 0x10) || (info.readUInt32LE() & 0x440)) fail()
-          const output = Buffer.alloc(32768 * 2)
-          const count = kernel.GetFinalPathNameByHandleW(handle, output, 32768, 0)
-          if (!count || count >= 32768) nativeError('read directory final path')
-          if (normalizedWindowsPath(output.toString('utf16le', 0, count * 2)) !== normalizedWindowsPath(current)) fail()
+          try { this.verify(pathname, false, handle) }
+          finally { if (!kernel.CloseHandle(handle)) nativeError('close new private file') }
         }
-        const handle = held.at(-1)!
+      }))
+    },
+    provision(pathname: string) {
+      if (path.win32.dirname(pathname) === pathname) fail()
+      // READ_CONTROL|WRITE_DAC, never WRITE_OWNER or SACL access.
+      return withDirectories(pathname, 0x60080, handle => {
         const owner = Buffer.alloc(8), original = Buffer.alloc(8)
         const ownerResult = security.GetSecurityInfo(handle, 1, 1, owner, null, null, null, original)
         if (ownerResult !== 0) nativeError('read directory owner', ownerResult)
         try {
           if (sidString(pointer(owner)) !== userSid) throw new Error('Private directory has a different owner')
         } finally { kernel.LocalFree(pointer(original)) }
-
         const descriptor = Buffer.alloc(8), dacl = Buffer.alloc(8)
         const present = Buffer.alloc(4), defaulted = Buffer.alloc(4)
-        // Protected DACL, full control for current user and SYSTEM, inherited by
-        // both child files and directories. No owner/group/SACL is selected.
         if (!security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
           wide(`D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)`), 1, descriptor, null)) nativeError('build directory DACL')
         try {
@@ -157,17 +197,9 @@ function windowsVerifier() {
             !present.readUInt32LE() || !pointer(dacl)) nativeError('read provisioned DACL')
           const result = security.SetSecurityInfo(handle, 1, 0x80000004, null, null, pointer(dacl), null)
           if (result !== 0) nativeError('set protected directory DACL', result)
-          // Fresh permission and path checks while the admitted ancestry remains
-          // held. The caller revalidates its pinned identities again afterwards.
           this.verify(pathname, true, handle)
         } finally { kernel.LocalFree(pointer(descriptor)) }
-      } finally {
-        let closeError: Error | undefined
-        for (const handle of held.reverse()) {
-          if (!kernel.CloseHandle(handle)) closeError ??= new Error(`Windows private ACL close failed (Win32 ${kernel.GetLastError()})`)
-        }
-        if (closeError) throw closeError
-      }
+      })
     },
     verify(pathname: string, directory: boolean, handle?: Pointer) {
       if (!!(attributes(pathname) & 0x10) !== directory) fail()
@@ -207,6 +239,8 @@ const winVerifier = () => nativeVerifier ??= windowsVerifier()
 
 export const nativeWindowsPrivateAcl: WindowsPrivateAcl = {
   verifyNoReparse(directory) { winVerifier().noReparse(directory) },
+  createDirectory(directory) { winVerifier().create(directory, true) },
+  createFile(file) { winVerifier().create(file, false) },
   provisionDirectory(directory) { winVerifier().provision(directory) },
   verifyDirectory(directory) { winVerifier().verify(directory, true) },
   verifyFile(file) { winVerifier().verify(file, false) },
@@ -383,7 +417,11 @@ export function createEditorPrivateStorage(
         const privatePart = index >= parts.length - 3
         let created = false
         if (create) {
-          try { await mkdir(candidate, { mode: 0o700 }); created = true }
+          try {
+            if (platform === 'win32') acl.createDirectory(candidate)
+            else await mkdir(candidate, { mode: 0o700 })
+            created = true
+          }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
         }
 
@@ -473,5 +511,32 @@ export function createEditorPrivateStorage(
     }
   }
 
-  return { platform, openRecoveryDirectory, verifyPrivateFile }
+  async function createPrivateFile(filename: string): Promise<FileHandle> {
+    if (platform !== 'win32') return open(filename, 'wx', 0o600)
+    acl.createFile(filename)
+    // Native CREATE_NEW installed owner/DACL before publication. Reopen without
+    // truncation, bind to the admitted inode, and retain fresh file validation.
+    await verifyPrivateFile(filename)
+    const before = await lstat(filename, { bigint: true })
+    const handle = await open(filename, constants.O_RDWR)
+    try {
+      const stat = await handle.stat({ bigint: true })
+      if (stat.dev !== before.dev || stat.ino !== before.ino || !stat.isFile() || stat.nlink !== 1n)
+        throw new Error('Private file changed during open')
+      await verifyPrivateFile(filename)
+      return handle
+    } catch (error) { await handle.close(); throw error }
+  }
+
+  function prepareSqliteJournal(filename: string): void {
+    if (platform !== 'win32') return
+    const journal = `${filename}-journal`
+    try { acl.createFile(journal) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+    const stat = lstatSync(journal, { bigint: true })
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) throw new Error('Unsafe recovery journal')
+    acl.verifyFile(journal)
+  }
+
+  return { platform, openRecoveryDirectory, verifyPrivateFile, createPrivateFile, prepareSqliteJournal }
 }

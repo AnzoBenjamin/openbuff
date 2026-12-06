@@ -64,7 +64,7 @@ export function createEditorPersistence(root: string, stateDir: string,
   let basis: Promise<{ root: string; identity: string }> | undefined
   let broker: Promise<WorkspaceMutationBroker> | undefined
   let writer: Promise<NativeRepositoryWriter | undefined> | undefined
-  let recoveryQueue: EditorRecoveryQueue | undefined
+  let recoveryQueue: Pick<EditorRecoveryQueue, 'enqueue' | 'flush' | 'list' | 'discard' | 'close'> | undefined
   let recoveryInit: Promise<void> | undefined
   let recoveryDirectoryHandle: Awaited<ReturnType<typeof recoveryDirectory>> | undefined
   let recoveryVerified = false
@@ -129,16 +129,53 @@ export function createEditorPersistence(root: string, stateDir: string,
     } finally { await fd.close() }
   }
 
+  function createRecoveryQueue(location: string) {
+    // SQLite's Windows VFS otherwise uses TokenDefaultOwner for each new
+    // rollback journal (Administrators for an elevated token). Precreate it
+    // with explicit security before every writing transaction. Never rewrite
+    // existing journal ownership or discard a hot journal.
+    privateStorage.prepareSqliteJournal(location)
+    const queue = new EditorRecoveryQueue(location)
+    if (privateStorage.platform !== 'win32') return queue
+    const pending = new Map<string, EditorRecoverySnapshot | null>()
+    const flush = () => {
+      // At most one row can remain pending inside queue after a failed commit.
+      // Drain it first; the outer map retains all newer snapshots for retries.
+      privateStorage.prepareSqliteJournal(location)
+      queue.flush()
+      for (const [name, snapshot] of pending) {
+        privateStorage.prepareSqliteJournal(location)
+        queue.enqueue(name, snapshot)
+        pending.delete(name)
+      }
+    }
+    return {
+      enqueue(name: string, snapshot: EditorRecoverySnapshot | null) {
+        pending.set(name, snapshot ? { ...snapshot } : null)
+        flush()
+      },
+      flush,
+      list: () => queue.list(),
+      discard(name: string) {
+        privateStorage.prepareSqliteJournal(location)
+        queue.discard(name)
+        pending.delete(name)
+      },
+      close: () => queue.close(),
+    }
+  }
+
   async function locked<T>(directory: Awaited<ReturnType<typeof recoveryDirectory>>,
     signal: AbortSignal | undefined, action: () => Promise<T>) {
     await directory.verify()
     const lockPath = `${directory.location}/authority.sqlite`
     // The persistent inode is never unlinked. SQLite's OS lock disappears on
     // process death, so a crashed recovery write cannot strand the next editor.
-    try { await (await open(lockPath, 'wx', 0o600)).close() } catch (error) {
+    try { await (await privateStorage.createPrivateFile(lockPath)).close() } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
     }
     await privateStorage.verifyPrivateFile(lockPath)
+    privateStorage.prepareSqliteJournal(lockPath)
     const lock = new Database(lockPath)
     try {
       lock.run('PRAGMA busy_timeout = 0')
@@ -162,7 +199,7 @@ export function createEditorPersistence(root: string, stateDir: string,
         directory = await recoveryDirectory(true)
         const location = `${directory.location}/drafts.sqlite`
         await directory.verify()
-        try { await (await open(location, 'wx', 0o600)).close() } catch (error) {
+        try { await (await privateStorage.createPrivateFile(location)).close() } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
         }
         await privateStorage.verifyPrivateFile(location)
@@ -172,6 +209,7 @@ export function createEditorPersistence(root: string, stateDir: string,
         // different sidecar/checkpoint contract. Do not use Windows directory
         // FlushFileBuffers as a capability probe (it is unsupported). FULL uses
         // SQLite's native journal/database flushes, including on Windows.
+        privateStorage.prepareSqliteJournal(location)
         const probe = new Database(location)
         try {
           const mode = probe.query('PRAGMA journal_mode = DELETE').get() as { journal_mode: string }
@@ -180,7 +218,7 @@ export function createEditorPersistence(root: string, stateDir: string,
           const sync = probe.query('PRAGMA synchronous').get() as { synchronous: number }
           if (sync.synchronous !== 2) throw new Error('Recovery requires SQLite FULL synchronous commits')
         } finally { probe.close() }
-        recoveryQueue = new EditorRecoveryQueue(location)
+        recoveryQueue = createRecoveryQueue(location)
         await privateStorage.verifyPrivateFile(location)
         // Flush the initialized DB before advertising recovery. All file flush
         // errors propagate. Windows has no directory fsync: this acknowledges
@@ -425,8 +463,10 @@ export function createEditorPersistence(root: string, stateDir: string,
           if (Buffer.byteLength(content) > MAX_RECORD) throw new Error('Recovery record is too large')
           const temporary = `${directory.location}/.${randomUUID()}.tmp`
           let fd: FileHandle | undefined
+          let temporaryCreated = false
           try {
-            fd = await open(temporary, 'wx', 0o600)
+            fd = await privateStorage.createPrivateFile(temporary)
+            temporaryCreated = true
             await privateStorage.verifyPrivateFile(temporary)
             await fd.writeFile(content, 'utf8')
             await fd.sync()
@@ -437,7 +477,7 @@ export function createEditorPersistence(root: string, stateDir: string,
             await directory.sync()
           } finally {
             await fd?.close()
-            await unlink(temporary).catch(error => { if (!missing(error)) throw error })
+            if (temporaryCreated) await unlink(temporary).catch(error => { if (!missing(error)) throw error })
           }
         })
       } finally { await directory.close() }

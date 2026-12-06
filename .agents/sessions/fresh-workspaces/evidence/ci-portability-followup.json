@@ -45,6 +45,7 @@
     "windowsRust": { "passed": 40, "failed": 1, "failure": "valid inherited-DACL source reaches replacement; legacy security setter loses AUTO_INHERITED", "expectedControl": "0x8c04", "actualControl": "0x8804", "publication": "refused before commit" },
     "editorResults": { "linux": "passed all steps", "darwin": { "headlessPassed": 198, "headlessSkipped": 11, "uiPassed": 54, "languagePassed": 20, "receiptPassed": true, "receipt": "/tmp/openbuff-ci-47636039714-receipts/editor-platform-darwin/editor-platform.json", "nativeDaemon": "excluded by workflow" }, "win32": { "headlessPassed": 174, "headlessSkipped": 8, "headlessFailed": 24, "blocker": "new directories use a different default owner; strict current-user owner check refuses" } }
   },
+  "windowsRustAccepted": { "head": "4756d2d99862fb383c8ee9bf466be93267481fe8", "run": 47637728782, "job": 146044695895, "nativeTestsPassed": 43, "intelligenceTestsPassed": 4, "workspaceHarnessPassed": 1, "inheritedReplacementAndRestart": "passed exact security checks", "editorRecovery": "still requires explicit-owner creation runtime confirmation" },
   "corrections": [
     "Generate CLI agents before mounted workspace tests; separate headless and mounted test processes",
     "Pin canonical trusted recovery ancestors; retain strict private descendant and Windows reparse checks",
