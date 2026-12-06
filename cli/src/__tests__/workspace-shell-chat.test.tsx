@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { enableMapSet } from 'immer'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { NativeError, NativeStatus } from '@opentui/core'
 
 import { Chat } from '../chat'
 import { initializeThemeStore, useThemeStore } from '../hooks/use-theme'
@@ -28,6 +29,30 @@ enableMapSet()
 initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
 const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
+
+async function captureWorkspaceFrame(capture: () => string): Promise<string> {
+  // A rendered frame may still be leased to native terminal output. Retry only
+  // capture, not the keypress or the assertions, and fail if it never settles.
+  for (let attempt = 1; ; attempt++) {
+    try { return capture() }
+    catch (error) {
+      if (attempt >= 12 || !(error instanceof NativeError) || error.status !== NativeStatus.OutputBusy ||
+        error.operation !== 'ot_session_acquire_buffer_lease') throw error
+      await Bun.sleep(16)
+    }
+  }
+}
+
+test('workspace fixture retries only a transient native frame lease conflict', async () => {
+  let captures = 0
+  expect(await captureWorkspaceFrame(() => {
+    if (++captures === 1) throw new NativeError('ot_session_acquire_buffer_lease', NativeStatus.OutputBusy)
+    return 'captured frame'
+  })).toBe('captured frame')
+  expect(captures).toBe(2)
+  const unexpected = new NativeError('different_operation', NativeStatus.OutputBusy)
+  await expect(captureWorkspaceFrame(() => { throw unexpected })).rejects.toBe(unexpected)
+})
 
 async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
   const temp = realpathSync(mkdtempSync(path.join(tmpdir(), 'ob-p0-shell-')))
@@ -66,7 +91,7 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
   })
   const frame = async () => {
     await React.act(async () => { await Bun.sleep(20); await setup.renderOnce() })
-    return setup.captureCharFrame()
+    return captureWorkspaceFrame(() => setup.captureCharFrame())
   }
   const press = async (...names: string[]) => {
     await React.act(async () => {
