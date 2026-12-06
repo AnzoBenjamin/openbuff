@@ -50,6 +50,22 @@ test('a failed open cannot evict the previous preview', () => {
   expect(tabs.entries.has('previous.ts')).toBe(true)
 })
 
+test('close notifies only for the exact removed tab, including a replaced preview', () => {
+  const tabs = new EditorTabs(), released: unknown[] = []
+  const stop = tabs.onClose((path, tab) => { released.push([path, tab]) })
+  const preview = tabs.open(snapshot('preview.ts'), true).tab!
+  const next = tabs.open(snapshot('next.ts'), true).tab!
+  expect(released).toEqual([['preview.ts', preview]])
+  expect(tabs.close('next.ts', preview)).toBe(false)
+  expect(tabs.close('next.ts', next)).toBe(true)
+  expect(tabs.close('next.ts', next)).toBe(false)
+  expect(released).toEqual([['preview.ts', preview], ['next.ts', next]])
+  stop()
+  tabs.open(snapshot('pinned.ts'))
+  tabs.close('pinned.ts')
+  expect(released).toHaveLength(2)
+})
+
 test('reordering preserves exact buffer identity, undo and pinned state', () => {
   const tabs = new EditorTabs()
   tabs.open(snapshot('one.ts'))

@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { KeyEvent } from '@opentui/core'
+import type { EditorLanguageService } from '@openbuff/sdk'
 import { useAppContext } from '@opentui/react'
 import { createHash } from 'node:crypto'
 
@@ -7,7 +8,7 @@ import { EditorBuffer } from '../../editor/editor-buffer'
 import { EditorTabs, EditorNavigationHistory, type EditorTab as Tab } from '../../editor/editor-tabs'
 import type { createEditorPersistence } from '../../editor/editor-persistence'
 import type { EditorLifecycle } from '../../editor/editor-lifecycle'
-import type { WorkspaceFilesPort, WorkspaceFileSnapshot } from '../../workspace/workspace-files'
+import { sameWorkspaceMutationBasis, type WorkspaceFilesPort, type WorkspaceFileSnapshot, type WorkspaceMutationBasis } from '../../workspace/workspace-files'
 import type { WorkspaceSourceSelection } from '../../workspace/source-selection'
 import { useTerminalDimensions } from '../../hooks/use-terminal-dimensions'
 import { useTheme } from '../../hooks/use-theme'
@@ -27,10 +28,7 @@ import { createWorkspaceDocument } from '../../workspace/workspace-document'
 import { readWorkspaceLineWindow } from '../../workspace/workspace-lines'
 import type { WorkspaceObservation } from '../../workspace/workspace-observation'
 
-export interface EditorLanguagePort {
-  request(input: { path: string; text: string; version: number; action: 'symbols' | 'definition' | 'references' | 'hover' | 'completion' | 'format' | 'diagnostics' | 'rename' | 'codeActions'; newName?: string; documents?: { path: string; text: string; version: number }[]; line?: number; character?: number }, signal?: AbortSignal): Promise<{ version: number; result?: unknown; unavailable?: string }>
-  dispose(): Promise<void>
-}
+export type EditorLanguagePort = Pick<EditorLanguageService, 'request' | 'dispose'> & Partial<Pick<EditorLanguageService, 'releaseDocument'>>
 type EditorPersistence = ReturnType<typeof createEditorPersistence>
 export interface EditorServices {
   persistence: Pick<EditorPersistence, 'save' | 'writeRecovery' | 'readRecovery' | 'clearRecovery'> & Partial<Omit<EditorPersistence, 'save' | 'writeRecovery' | 'readRecovery' | 'clearRecovery'>>
@@ -40,6 +38,10 @@ export interface EditorServices {
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
+type ComparedDisk = { path: string; version: number; diskHash: string; diskIdentity?: WorkspaceMutationBasis }
+const sameComparedDisk = (a: ComparedDisk | undefined, b: ComparedDisk) =>
+  a?.path === b.path && a.version === b.version && a.diskHash === b.diskHash &&
+  sameWorkspaceMutationBasis(a.diskIdentity, b.diskIdentity)
 
 /** One buffer owner per path; switching previews never discards dirty content. */
 export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange }: {
@@ -81,8 +83,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const [recovery, setRecovery] = useState<Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>>()
   const [saving, setSaving] = useState(false)
   const discard = useRef<{ path: string; version: number; diskHash: string } | undefined>(undefined)
-  const compared = useRef<{ path: string; version: number; diskHash: string } | undefined>(undefined)
-  const rebaseArmed = useRef<{ path: string; version: number; diskHash: string } | undefined>(undefined)
+  const compared = useRef<ComparedDisk | undefined>(undefined)
+  const rebaseArmed = useRef<ComparedDisk | undefined>(undefined)
   const saveBusy = useRef(false)
   const recoveryQueue = useRef({ pending: new Map<string, ReturnType<EditorBuffer['snapshot']> | undefined>(), running: false })
   const request = useRef<AbortController | undefined>(undefined)
@@ -152,12 +154,20 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     const opened = tabLifecycle.current.open(snapshot, preview)
     const tab = opened.tab
     if (!tab) { setNotice(opened.reason!); return }
-    if (tab.buffer.snapshot().dirty && (snapshot.truncated || snapshot.kind !== 'text')) {
+    const basis = tab.buffer.snapshot()
+    if (!tab.limited && snapshot.truncated && snapshot.kind === 'text' && basis.mutationBasis &&
+      sameWorkspaceMutationBasis(basis.mutationBasis, snapshot.mutationBasis)) {
+      // Reopening a retained full buffer that grew after Save must not replace
+      // its verified basis with the browser's now-partial preview.
+      switchTab(snapshot.path, initialLine)
+      return
+    }
+    if (basis.dirty && (snapshot.truncated || snapshot.kind !== 'text')) {
       switchTab(snapshot.path)
       setNotice('Disk content is now limited or binary · local draft and undo retained · save will recheck the disk basis')
       return
     }
-    if (!snapshot.truncated && snapshot.kind === 'text') tab.buffer.observeDisk(snapshot.text, hash(snapshot.text))
+    if (!snapshot.truncated && snapshot.kind === 'text') tab.buffer.observeDisk(snapshot.text, hash(snapshot.text), snapshot.mutationBasis)
     tab.limited = snapshot.truncated || snapshot.kind === 'binary'
     tab.snapshot = snapshot
     switchTab(snapshot.path, initialLine)
@@ -174,15 +184,16 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     let stopped = false, busy = false
     const controller = new AbortController()
     const check = async () => {
-      if (busy || stopped) return
+      if (busy || stopped || saveBusy.current) return
       busy = true
       try {
         const disk = await files.readFile(path, controller.signal)
-        if (!stopped && !disk.truncated && disk.kind === 'text') {
+        if (!stopped && !saveBusy.current && !disk.truncated && disk.kind === 'text') {
           const tab = tabs.current.get(path)
           if (tab) {
-            const result = tab.buffer.observeDisk(disk.text, hash(disk.text))
-            if (result !== 'unchanged') { tab.snapshot = disk; render() }
+            const prior = tab.buffer.snapshot().conflict
+            const result = tab.buffer.observeDisk(disk.text, hash(disk.text), disk.mutationBasis)
+            if (result !== 'unchanged' || prior) { tab.snapshot = disk; render() }
           }
         }
       } catch (error) { if (!stopped && !controller.signal.aborted) setNotice(`Disk observation unavailable: ${errorText(error)}`) }
@@ -198,9 +209,13 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     const basis = tab.buffer.snapshot()
     saveBusy.current = true; setSaving(true); setNotice('Saving…')
     try {
-      const result = await services.persistence.save({ path: basis.path, beforeHash: basis.baseHash, text: basis.text })
+      const result = await services.persistence.save({ path: basis.path, beforeHash: basis.baseHash, text: basis.text,
+        expectedIdentity: basis.mutationBasis })
       if (result.status === 'saved') {
-        tab.buffer.markSaved({ version: basis.version, text: basis.text, hash: result.revision })
+        tab.buffer.markSaved({ version: basis.version, text: basis.text, hash: result.revision, mutationBasis: result.mutationBasis })
+        const byteLength = Buffer.byteLength(basis.text)
+        tab.snapshot = { path: basis.path, kind: 'text', text: basis.text, byteLength, truncated: false,
+          revision: `sha256:${result.revision}:${byteLength}`, mutationBasis: result.mutationBasis }
         onDirtyChange?.(basis.path, tab.buffer.snapshot().dirty)
         rememberRecovery(tab, false)
         setNotice('Saved · exact disk basis verified')
@@ -278,10 +293,10 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     }
     rememberPosition()
     const names = [...tabs.current.keys()], index = names.indexOf(targetPath)
-    tabs.current.delete(targetPath)
+    if (!tabLifecycle.current.close(targetPath, tab)) return
     if (pathRef.current !== targetPath) { render(); return }
     if (names.length > 1) switchTab(names[index === 0 ? 1 : index - 1]!)
-    else { request.current?.abort(); navigationRequest.current?.abort(); pathRef.current = ''; setPath(''); setEdit(false); onLeave(); render() }
+    else { languageActions.clear(); request.current?.abort(); navigationRequest.current?.abort(); pathRef.current = ''; setPath(''); setEdit(false); onLeave(); render() }
   }
   const runPrompt = async () => {
     const tab = current(); if (!tab) return
@@ -365,11 +380,11 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       else if (editingRef.current) setEdit(false)
       else onLeave()
     } else if (event.name === 'm' && !editingRef.current && state.conflict) {
-      const identity = { path, version: state.version, diskHash: state.conflict.hash }
-      if (compared.current?.path !== path || compared.current.version !== state.version || compared.current.diskHash !== state.conflict.hash) {
+      const identity = { path, version: state.version, diskHash: state.conflict.hash, diskIdentity: state.conflict.mutationBasis }
+      if (!sameComparedDisk(compared.current, identity)) {
         setNotice('Inspect base/local/disk with I, then edit the local buffer to the merged result before rebasing.')
         rebaseArmed.current = undefined
-      } else if (rebaseArmed.current?.path === path && rebaseArmed.current.version === state.version && rebaseArmed.current.diskHash === state.conflict.hash) {
+      } else if (sameComparedDisk(rebaseArmed.current, identity)) {
         if (tab.buffer.rebaseOnDisk()) { rebaseArmed.current = undefined; compared.current = undefined; update(); setNotice('Disk revision adopted as save basis · local buffer retained · Ctrl+S to write') }
       } else {
         rebaseArmed.current = identity
@@ -378,9 +393,16 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     } else if (event.name === 'o' && !editingRef.current && state.dirty) {
       const diskHash = state.conflict?.hash ?? state.baseHash
       if (discard.current?.path === path && discard.current.version === state.version && discard.current.diskHash === diskHash) {
-        rememberRecovery(tab)
+        try {
+          if (services.lifecycle) services.lifecycle.retain([state])
+          else if (services.persistence.retainRecovery) services.persistence.retainRecovery([state])
+          else throw new Error('Durable retained recovery is unavailable')
+        } catch (error) {
+          setNotice(`Discard refused; local edits retained: ${errorText(error)}`); return
+        }
         if (state.conflict) tab.buffer.useDisk()
         else tab.buffer.discardLocal()
+        setRecovery(state)
         onDirtyChange?.(path, false)
         discard.current = undefined; compared.current = undefined
         setNotice('Local edits discarded · recovery retains the previous local draft · disk unchanged'); render()
@@ -389,7 +411,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
         setNotice('Press O again to discard local edits and use the observed disk or saved basis. Recovery retains the local draft.')
       }
     }
-    else if (event.name === 'i' && !editingRef.current && state.conflict) { compared.current = { path, version: state.version, diskHash: state.conflict.hash }; useOutputReaderStore.getState().open({ document: createTextDocument({ id: `conflict:${path}:${state.version}`, title: `Compare base / local / disk · ${path}`, text: `BASE (${state.baseHash})\n${state.baseText}\n\nLOCAL (buffer ${state.version})\n${state.text}\n\nDISK (${state.conflict.hash})\n${state.conflict.text}` }) }) }
+    else if (event.name === 'i' && !editingRef.current && state.conflict) { compared.current = { path, version: state.version, diskHash: state.conflict.hash, diskIdentity: state.conflict.mutationBasis }; useOutputReaderStore.getState().open({ document: createTextDocument({ id: `conflict:${path}:${state.version}`, title: `Compare base / local / disk · ${path}`, text: `BASE (${state.baseHash})\n${state.baseText}\n\nLOCAL (buffer ${state.version})\n${state.text}\n\nDISK (${state.conflict.hash})\n${state.conflict.text}` }) }) }
     else if (editingRef.current) return
     else if (event.ctrl || event.meta || event.option) return
     else if (event.name === 'n' && tab.limited) { void rangeWindow() }

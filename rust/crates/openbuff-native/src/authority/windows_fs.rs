@@ -27,6 +27,7 @@ const BACKUP_SEMANTICS: u32 = 0x02000000;
 const DIRECTORY: u32 = 0x10;
 const REPARSE_POINT: u32 = 0x400;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+const FILE_STREAM_INFO: u32 = 7; // FILE_INFO_BY_HANDLE_CLASS::FileStreamInfo
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Identity {
@@ -54,6 +55,17 @@ struct StandardInfo {
     links: u32,
     delete_pending: u8,
     directory: u8,
+}
+
+// FILE_STREAM_INFO with room for its variable-length UTF-16 name and additional
+// entries. The API requires 8-byte alignment, even on 32-bit Windows.
+#[repr(C, align(8))]
+struct StreamInfo {
+    next: u32,
+    name_bytes: u32,
+    length: i64,
+    allocation: i64,
+    name: [u16; 500],
 }
 
 #[link(name = "kernel32")]
@@ -142,6 +154,52 @@ fn info<T>(file: &File, class: u32) -> io::Result<T> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { result.assume_init() })
+}
+
+fn require_unnamed_data_only(file: &File, length: i64) -> io::Result<()> {
+    const UNNAMED: &str = "::$DATA";
+    // Proof of one unnamed stream fits comfortably in this buffer. Any query
+    // failure (including overflow, unsupported queries or an empty result) is
+    // a refusal, not a reason to accept a partial list or try a pathname query.
+    let mut streams = StreamInfo {
+        next: u32::MAX,
+        name_bytes: u32::MAX,
+        length: -1,
+        allocation: -1,
+        name: [0; 500],
+    };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STREAM_INFO,
+            (&mut streams as *mut StreamInfo).cast(),
+            std::mem::size_of::<StreamInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(conflict(&format!(
+            "cannot verify Windows file streams for mutation: {}",
+            io::Error::last_os_error(),
+        )));
+    }
+    // FILE_STREAM_INFORMATION documents both an empty name and the NTFS
+    // spelling ::$DATA. Any next entry or other name is outside our envelope.
+    let unnamed = streams.name_bytes == 0
+        || (streams.name_bytes as usize == UNNAMED.len() * 2
+            && UNNAMED
+                .encode_utf16()
+                .eq(streams.name[..UNNAMED.len()].iter().copied()));
+    if streams.next != 0 || !unnamed {
+        return Err(conflict(
+            "Windows mutation requires exactly the unnamed data stream; alternate streams are not preserved",
+        ));
+    }
+    if streams.length != length || streams.allocation < 0 {
+        return Err(conflict(
+            "cannot verify the Windows unnamed data stream size",
+        ));
+    }
+    Ok(())
 }
 
 pub fn identity(file: &File) -> io::Result<Identity> {
@@ -254,7 +312,8 @@ fn validate_local_volume(directory: &File) -> io::Result<()> {
         .position(|v| *v == 0)
         .unwrap_or(fs_name.len());
     let name = String::from_utf16_lossy(&fs_name[..len]);
-    // Persistent ACLs and named streams are required; only NTFS/ReFS admitted.
+    // Only NTFS/ReFS with persistent ACLs is admitted. Mutation snapshots
+    // separately require FileStreamInfo to prove the stream set.
     if !matches!(name.as_str(), "NTFS" | "ReFS") || flags & 0x8 == 0 {
         return Err(conflict(
             "authority requires local NTFS/ReFS with persistent ACLs",
@@ -522,6 +581,12 @@ fn snapshot_from(
     if standard.length < 0 || standard.length as u64 > max as u64 {
         return Err(invalid("file exceeds read cap"));
     }
+    // Mutation images (including staged files and restart recovery) represent
+    // only unnamed bytes. Check the pinned handle, not another path resolution.
+    // Ordinary read-only observations still expose the unnamed data of any file.
+    if full_security {
+        require_unnamed_data_only(&file, standard.length)?;
+    }
     let id = identity(&file)?;
     let security = snapshot_security(&file, full_security)?;
     let mut reader = &file;
@@ -540,6 +605,11 @@ fn snapshot_from(
         || snapshot_security(&file, full_security)? != security
     {
         return Err(conflict("file changed during exact bounded read"));
+    }
+    // Windows sharing modes apply per stream. Recheck rather than relying on
+    // the unnamed data handle's share mode to pin the set of streams.
+    if full_security {
+        require_unnamed_data_only(&file, end.length)?;
     }
     let hash = format!("sha256:{:x}", Sha256::digest(&bytes));
     let security_hash = format!("sha256:{:x}", Sha256::digest(&security));
@@ -625,7 +695,6 @@ impl Snapshot {
     pub fn rename_no_replace(&mut self, parent: &Parent, name: &str) -> io::Result<()> {
         validate_name(OsStr::new(name))?;
         self.require_mutation_security()?;
-        self.revalidate()?;
         let destination = parent.path.join(name);
         let destination_parent = parent.try_clone()?;
         let (storage, byte_len) = rename_information(parent, name)?;
@@ -636,6 +705,7 @@ impl Snapshot {
         if self.writable {
             self.file.sync_all()?;
         }
+        self.revalidate()?;
         // NT FileRenameInformation supports RootDirectory-relative names.
         // Win32 SetFileInformationByHandle(FileRenameInfo) requires a NULL root
         // and cannot be substituted here. Both ancestor chains remain pinned;

@@ -1,9 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, lstat, writeFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, lstat, rename, writeFile, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createEditorPersistence } from '../editor-persistence'
+import { createLocalWorkspaceFiles } from '../../workspace/workspace-files'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const cleanups: (() => Promise<unknown>)[] = []
@@ -48,6 +49,21 @@ test('delete retains exact preimage recovery and never removes a stale basis', a
   expect((await f.persistence.deleteFile({ path: 'file.ts', beforeHash: hash('original\r\n') })).status).toBe('saved')
   expect(await f.persistence.readRecovery('file.ts')).toMatchObject({ baseText: 'original\r\n', text: 'original\r\n' })
   expect(await lstat(f.source).catch(() => undefined)).toBeUndefined()
+})
+
+test('Move and Delete reject an equal-byte replacement of the previewed source', async () => {
+  const f = await fixture(), opened = await createLocalWorkspaceFiles(f.root).readFile('file.ts')
+  expect(opened.mutationBasis?.cooperative).toBeDefined()
+  const replacement = path.join(f.root, 'replacement')
+  await writeFile(replacement, opened.text, { mode: 0o751 })
+  const inode = (await lstat(replacement, { bigint: true })).ino
+  await rename(replacement, f.source)
+  const request = { path: opened.path, beforeHash: hash(opened.text), expectedIdentity: opened.mutationBasis }
+  expect((await f.persistence.moveFile({ ...request, destination: 'moved.ts' })).status).toBe('conflict')
+  expect((await f.persistence.deleteFile(request)).status).toBe('conflict')
+  expect(await lstat(path.join(f.root, 'moved.ts')).catch(() => undefined)).toBeUndefined()
+  expect((await lstat(f.source, { bigint: true })).ino).toBe(inode)
+  expect(await readFile(f.source, 'utf8')).toBe(opened.text)
 })
 
 test('selected unavailable native/TS authority never falls back for file operations', async () => {

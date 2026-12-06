@@ -8,6 +8,8 @@ export interface EditorRegistration {
 export interface EditorLifecyclePersistence {
   initializeRecovery(): Promise<void>
   enqueueRecovery(state: EditorTrackedState): void
+  enqueueRecoveryBatch?(states: readonly EditorTrackedState[]): void
+  retainRecovery?(states: readonly EditorRecoverySnapshot[]): void
   flushRecovery(): Promise<void>
   listRecovery(): Promise<EditorRecoverySnapshot[]>
 }
@@ -19,11 +21,17 @@ export interface EditorLifecycleView {
   error?: string
 }
 
+const sameSnapshot = (a: EditorRecoverySnapshot, b: EditorRecoverySnapshot) =>
+  a.version === b.version && a.baseHash === b.baseHash && a.baseText === b.baseText && a.text === b.text
+
 /** Recovery contains data only. Continuations are live user actions, never persisted. */
 export class EditorLifecycle {
   readonly ready: Promise<void>
   private registrations = new Map<string, EditorRegistration>()
+  private batchRegistrations = new Map<string, EditorRegistration & { isCurrent(): boolean }>()
   private states = new Map<string, EditorTrackedState>()
+  private retained = new Map<string, EditorRecoverySnapshot>()
+  private unconfirmed = new Set<string>()
   private listeners = new Set<() => void>()
   private transition?: { label: string; proceed: () => unknown; paths?: readonly string[] }
   private approved = false
@@ -44,34 +52,80 @@ export class EditorLifecycle {
     this.registrations.set(path, callbacks)
     return () => { if (this.registrations.get(path) === callbacks) this.registrations.delete(path) }
   }
+  private liveRegistrations(): Map<string, EditorRegistration> {
+    for (const [path, registration] of this.batchRegistrations)
+      if (!registration.isCurrent()) this.batchRegistrations.delete(path)
+    return new Map([...this.batchRegistrations, ...this.registrations])
+  }
   track(state: EditorTrackedState): void {
-    // Retain failed bytes in the live owner as well as the queue. The caller
-    // disables editing on a throw; no transition may forget this dirty path.
+    // Failed writes retain the live owner's state and block a lossy transition.
+    this.retained.delete(state.path)
     this.states.set(state.path, { ...state })
-    try { this.persistence.enqueueRecovery(state) }
-    catch (error) { this.publish({ error: `Recovery failed; edits retained in memory: ${String(error)}` }); throw error }
+    try {
+      this.persistence.enqueueRecovery(state)
+      this.unconfirmed.delete(state.path)
+      if (!state.dirty) this.states.delete(state.path)
+    } catch (error) {
+      this.unconfirmed.add(state.path)
+      this.publish({ error: `Recovery failed; edits retained in memory: ${String(error)}` })
+      throw error
+    }
+  }
+  /** Synchronous write-ahead boundary. Staging failure must not become a live edit or a retry. */
+  journalBatch = (states: readonly EditorTrackedState[]): void => {
+    if (!this.persistence.enqueueRecoveryBatch) throw new Error('Durable batch recovery is unavailable; nothing applied.')
+    this.persistence.enqueueRecoveryBatch(states)
+  }
+  /** Install only states already journaled and published to the live buffers. */
+  adoptBatch(states: readonly EditorTrackedState[], registrations?: ReadonlyMap<string, EditorRegistration & { isCurrent(): boolean }>): void {
+    this.liveRegistrations()
+    for (const state of states) {
+      this.retained.delete(state.path)
+      this.unconfirmed.delete(state.path)
+      if (state.dirty) this.states.set(state.path, state)
+      else this.states.delete(state.path)
+      const registration = registrations?.get(state.path)
+      if (state.dirty && registration) this.batchRegistrations.set(state.path, registration)
+    }
+  }
+  /** Move deliberate snapshots out of the live tracking namespace before relinquishing edits. */
+  retain(states: readonly EditorRecoverySnapshot[]): void {
+    if (!states.length) return
+    if (!this.persistence.retainRecovery) throw new Error('Durable retained recovery is unavailable')
+    this.persistence.retainRecovery(states)
+    for (const state of states) {
+      this.retained.set(state.path, state)
+      this.unconfirmed.delete(state.path)
+      this.states.delete(state.path)
+    }
   }
   flush = async (): Promise<void> => {
     // A host without recovery capability can still browse and exit cleanly.
     // Failed or pending tracked edits must continue to block a lossy teardown.
     if (!this.states.size && !this.hasDirty()) return
     await this.ready
-    for (const [path, registration] of this.registrations) {
+    const registrations = this.liveRegistrations()
+    for (const [path, registration] of registrations) {
       const snapshot = registration.snapshot()
-      // A clean reopened tab may only be offering a kept draft. No new local
-      // transaction owns that draft until restore/edit/save explicitly tracks it.
-      if (snapshot.dirty || this.states.has(path)) this.track(snapshot)
+      const tracked = this.states.get(path), retained = this.retained.get(path)
+      // Exit flushes again while the pane may still be mounted. Do not journal
+      // the exact draft just moved from the live namespace by Keep.
+      if (!tracked && retained && sameSnapshot(retained, snapshot)) continue
+      // A clean reopened tab does not own any deliberate draft for that path.
+      if ((snapshot.dirty || tracked) && (!tracked || this.unconfirmed.has(path) ||
+        !sameSnapshot(tracked, snapshot) || tracked.dirty !== snapshot.dirty)) this.track(snapshot)
     }
+    for (const path of this.unconfirmed) this.track(this.states.get(path)!)
     await this.persistence.flushRecovery()
   }
   listRecovery = async () => { await this.ready; return this.persistence.listRecovery() }
   hasDirty = () => [...this.states.values()].some(state => state.dirty) ||
-    [...this.registrations.values()].some(registration => registration.snapshot().dirty)
+    [...this.liveRegistrations().values()].some(registration => registration.snapshot().dirty)
   request(label: string, proceed: () => unknown, paths?: readonly string[]): boolean {
     if (this.approved) { proceed(); return true }
     if (this.transition) return false
     const dirty = new Set([...this.states.values()].filter(state => state.dirty).map(state => state.path))
-    for (const [path, registration] of this.registrations) if (registration.snapshot().dirty) dirty.add(path)
+    for (const [path, registration] of this.liveRegistrations()) if (registration.snapshot().dirty) dirty.add(path)
     const targets = [...dirty].filter(path => !paths || paths.includes(path))
     if (!targets.length) { proceed(); return true }
     this.transition = { label, proceed, paths }
@@ -87,7 +141,7 @@ export class EditorLifecycle {
       await this.flush()
       if (choice === 'save') {
         for (const path of this.view.paths) {
-          const registration = this.registrations.get(path)
+          const registration = this.liveRegistrations().get(path)
           if (!registration || !(await registration.save()) || registration.snapshot().dirty)
             throw new Error(`Could not save ${path}; resolve its conflict or keep recovery`)
           this.track(registration.snapshot())
@@ -96,7 +150,10 @@ export class EditorLifecycle {
       }
       // Keep commits snapshots before releasing the live owner. A future restart
       // lists these bytes; it never executes this continuation.
-      if (choice === 'keep') for (const path of this.view.paths) this.states.delete(path)
+      if (choice === 'keep') this.retain(this.view.paths.flatMap(path => {
+        const state = this.states.get(path)
+        return state?.dirty ? [state] : []
+      }))
       this.approved = true
       this.transition = undefined
       this.publish({ label: undefined, paths: [] })

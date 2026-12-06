@@ -5,6 +5,7 @@ import path from 'node:path'
 
 import { createEditorPersistence } from '../src/editor/editor-persistence'
 import { EditorBuffer } from '../src/editor/editor-buffer'
+import { EditorLifecycle } from '../src/editor/editor-lifecycle'
 import { createLocalWorkspaceFiles } from '../src/workspace/workspace-files'
 import { readWorkspaceLineWindow } from '../src/workspace/workspace-lines'
 import { createScopedWorkspaceFiles } from '../src/workspace/workspace-scope'
@@ -71,10 +72,12 @@ export async function verifyEditorPlatform(evidence: string) {
 
     const tabs = new EditorTabs()
     tabs.open(await files.readFile(name))
-    const replacement = await prepareProjectReplacement({ files: scoped, tabs, query: 'βeta', replacement: 'changed' })
+    const lifecycle = new EditorLifecycle(persistence)
+    const replacement = await prepareProjectReplacement({ files: scoped, tabs, query: 'βeta', replacement: 'changed', recovery: { lifecycle, persistence } })
     requireFact(replacement.ok, `Project replacement failed: ${JSON.stringify(replacement)}`)
     const applied = await replacement.preview.apply()
-    requireFact(applied.ok && tabs.entries.get(name)!.buffer.snapshot().dirty, 'Replacement must produce dirty owned buffers')
+    requireFact(applied.ok && tabs.entries.get(name)!.buffer.snapshot().dirty, `Replacement must produce dirty owned buffers: ${JSON.stringify(applied)}`)
+    requireFact((await persistence.listRecovery()).some(record => record.path === name && record.text.includes('changed')), 'Replacement was not journaled before acknowledgment')
     requireFact(tabs.entries.get(name)!.buffer.undo(), 'Project replacement undo missing')
     checks.push('project-replacement-and-buffer-undo')
 

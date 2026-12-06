@@ -724,7 +724,7 @@ export const MultilineInput = forwardRef<
   // Handle mouse clicks to position cursor
   const handleMouseDown = useCallback(
     (event: MouseEvent) => {
-      if (!focused) return
+      if (!focused || isInputActive?.() === false) return
       restoredSelection.current = null
       pendingSelection.current = null
 
@@ -762,7 +762,7 @@ export const MultilineInput = forwardRef<
         })
       }
     },
-    [focused, lineInfo, value, cursorPosition, onChange],
+    [focused, isInputActive, lineInfo, value, cursorPosition, onChange],
   )
 
   const isPlaceholder = value.length === 0 && placeholder.length > 0

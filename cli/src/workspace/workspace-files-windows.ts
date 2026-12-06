@@ -21,6 +21,8 @@ export interface WorkspaceHeldPath {
   entry: string
   absolute: string
   stat: WorkspaceReadStat
+  /** Only NTFS is eligible for the Node broker's 64-bit Windows file index. */
+  windowsNtfs?: boolean
   openDirectory?(): Promise<WorkspaceReadDirectory>
 }
 
@@ -48,7 +50,7 @@ export function validateWindowsWorkspaceRelative(relative: string): void {
 
 /** Narrow policy seam. Tests inject handle facts, never fake process.platform or fs modules. */
 export interface WindowsWorkspaceNative {
-  localVolume(root: string): boolean
+  localVolume(root: string): 'NTFS' | 'ReFS' | false
   open(absolute: string, directory: boolean): unknown
   stat(handle: unknown): WorkspaceReadStat
   finalPath(handle: unknown): string
@@ -94,7 +96,8 @@ export function createWindowsWorkspaceReader(configuredRoot: string,
     native ??= load().catch(error => { native = undefined; throw error })
     const api = await native
     signal?.throwIfAborted()
-    if (!api.localVolume(volume)) throw new Error('Windows workspace reads require a local fixed or removable NTFS/ReFS drive')
+    const fileSystem = api.localVolume(volume)
+    if (!fileSystem) throw new Error('Windows workspace reads require a local fixed or removable NTFS/ReFS drive')
     const held: { raw: unknown; target: WorkspaceHeldPath; final: string }[] = []
     const verify = async () => {
       for (let index = 0; index < held.length; index++) {
@@ -151,7 +154,7 @@ export function createWindowsWorkspaceReader(configuredRoot: string,
           },
           async close() { /* withPath owns all handles */ },
         }
-        record.target = { handle, entry: absolute, absolute: final, stat,
+        record.target = { handle, entry: absolute, absolute: final, stat, windowsNtfs: fileSystem === 'NTFS',
           ...(isDirectory ? { openDirectory: async () => api.directory(raw) } : {}) }
       }
       const chain = held.slice(0, rootParts.length + 1).map(item => identity(item.target.stat))
@@ -210,7 +213,8 @@ async function loadWindowsWorkspaceNative(): Promise<WindowsWorkspaceNative> {
       // Generations/identities on legacy FAT filesystems are too weak for this port.
       const filesystem = Buffer.alloc(64)
       if (!win.GetVolumeInformationW(wide(root), null, 0, null, null, null, filesystem, 32)) error('volume')
-      return /^(NTFS|ReFS)\0/.test(filesystem.toString('utf16le'))
+      const name = filesystem.toString('utf16le').split('\0', 1)[0]
+      return name === 'NTFS' || name === 'ReFS' ? name : false
     },
     open(absolute, directory) {
       // Extended DOS spelling avoids MAX_PATH and Win32 name rewriting. All

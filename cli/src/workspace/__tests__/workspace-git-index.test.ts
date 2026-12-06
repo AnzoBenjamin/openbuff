@@ -1,0 +1,316 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { execFileSync } from 'node:child_process'
+import { watch } from 'node:fs'
+import { chmod, link, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { createLocalWorkspaceGit } from '../workspace-git'
+import { createLocalWorkspaceGitIndex } from '../workspace-git-index'
+
+import type { WorkspaceChangeEntry } from '../workspace-git'
+import type { WorkspaceGitIndexPreview } from '../workspace-git-index'
+
+const roots: string[] = []
+const git = (cwd: string, ...args: string[]) => execFileSync('git', args, {
+  cwd, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+})
+const blob = (root: string, path = 'tracked.txt') => git(root, 'show', `:${path}`)
+const path = 'tracked.txt'
+const row = (group: WorkspaceChangeEntry['group'], status: string, path = 'tracked.txt'): WorkspaceChangeEntry =>
+  ({ id: `row:${group}:${path}`, group, path, status })
+const index = (root: string) => readFile(join(root, '.git/index'))
+function ready(result: WorkspaceGitIndexPreview) {
+  if (result.kind !== 'ready') throw new Error(result.notice)
+  return result
+}
+async function fixture(options: { initial?: string; format?: 'sha1' | 'sha256'; unborn?: boolean } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'openbuff-git-index-test-'))
+  roots.push(root)
+  git(root, 'init', '--quiet', '--template=', `--object-format=${options.format ?? 'sha1'}`)
+  git(root, 'config', 'user.email', 'fixture@example.invalid')
+  git(root, 'config', 'user.name', 'Fixture')
+  git(root, 'config', 'core.hooksPath', '/dev/null')
+  if (!options.unborn) {
+    await writeFile(join(root, path), options.initial ?? 'original\n')
+    await writeFile(join(root, 'neighbor'), 'neighbor original\n')
+    git(root, 'add', '--', path, 'neighbor')
+    git(root, 'commit', '--quiet', '-m', 'initial')
+  }
+  return root
+}
+afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))) })
+
+describe.skipIf(process.platform !== 'linux')('local Git index previews', () => {
+  test('whole stage captures exact staged/worktree bytes and verifies raw binary LF/CRLF/EOF', async () => {
+    const root = await fixture()
+    const staged = Buffer.from('already staged\r\nno final LF')
+    await writeFile(join(root, path), staged)
+    await writeFile(join(root, 'neighbor'), 'neighbor deliberately staged\n')
+    git(root, 'add', '--', path, 'neighbor')
+    const neighbor = git(root, 'ls-files', '-svz', '--', 'neighbor')
+    const neighborDisk = Buffer.from('neighbor intentionally not staged\n')
+    await writeFile(join(root, 'neighbor'), neighborDisk)
+    const before = await index(root)
+    const disk = Buffer.from([97, 13, 10, 0, 255, 122])
+    await writeFile(join(root, path), disk)
+    const service = createLocalWorkspaceGitIndex(root)
+    const preview = ready(await service.preview(row('unstaged', 'M'), { kind: 'file' }))
+    expect(preview.action).toBe('stage')
+    expect(preview.capabilities).toMatchObject({ file: true, hunk: false, lines: false })
+    expect(preview.staged?.bytes).toEqual(Uint8Array.from(staged))
+    expect(preview.worktree?.bytes).toEqual(Uint8Array.from(disk))
+    expect(preview.nextStaged?.bytes).toEqual(Uint8Array.from(disk))
+    expect(await index(root)).toEqual(before)
+    // UI-facing bytes are not mutation input or a handle into service memory.
+    preview.nextStaged!.bytes[0] = 0
+    expect((await service.apply(preview.token)).kind).toBe('applied')
+    expect(blob(root)).toEqual(disk)
+    expect(git(root, 'ls-files', '-svz', '--', 'neighbor')).toEqual(neighbor)
+    expect(await readFile(join(root, path))).toEqual(disk)
+    expect(await readFile(join(root, 'neighbor'))).toEqual(neighborDisk)
+    expect((await service.apply(preview.token)).kind).toBe('refused')
+    await expect(readFile(join(root, '.git/index.lock'))).rejects.toThrow(/ENOENT/)
+  })
+
+  test('whole unstage restores the HEAD blob, never the worktree; add/delete and unborn SHA-256 work', async () => {
+    const root = await fixture({ format: 'sha256', unborn: true })
+    const service = createLocalWorkspaceGitIndex(root)
+    const odd = ':(glob)* [file]\nnewline'
+    const disk = Buffer.from('new\n')
+    await writeFile(join(root, odd), disk)
+    const addition = ready(await service.preview(row('untracked', '?', odd), { kind: 'file' }))
+    expect(addition.head).toBeNull()
+    expect(addition.staged).toBeNull()
+    expect(addition.nextStaged?.bytes).toEqual(Uint8Array.from(disk))
+    const applied = await service.apply(addition.token)
+    expect(applied).toMatchObject({ kind: 'applied', oid: expect.stringMatching(/^[0-9a-f]{64}$/) })
+    expect(blob(root, odd)).toEqual(disk)
+    const undo = ready(await service.preview(row('staged', 'A', odd), { kind: 'file' }))
+    expect(undo.nextStaged).toBeNull()
+    expect(await service.apply(undo.token)).toEqual({ kind: 'applied', oid: null })
+    expect(git(root, 'ls-files', '-z')).toEqual(Buffer.alloc(0))
+    expect(await readFile(join(root, odd))).toEqual(disk)
+
+    const trackedRoot = await fixture()
+    const tracked = createLocalWorkspaceGitIndex(trackedRoot)
+    await rm(join(trackedRoot, path))
+    const deletion = ready(await tracked.preview(row('unstaged', 'D'), { kind: 'file' }))
+    expect(deletion.worktree).toBeNull()
+    expect(await tracked.apply(deletion.token)).toEqual({ kind: 'applied', oid: null })
+    expect(git(trackedRoot, 'ls-files', '-z', '--', path)).toEqual(Buffer.alloc(0))
+    const restore = ready(await tracked.preview(row('staged', 'D'), { kind: 'file' }))
+    expect(restore.nextStaged?.bytes).toEqual(Uint8Array.from(Buffer.from('original\n')))
+    expect((await tracked.apply(restore.token)).kind).toBe('applied')
+    expect(blob(trackedRoot).toString()).toBe('original\n')
+    await expect(readFile(join(trackedRoot, path))).rejects.toThrow(/ENOENT/)
+  })
+
+  test('stages exactly one hunk, then unstages only one replacement without changing worktree', async () => {
+    const gap = Array.from({ length: 9 }, (_, n) => `context ${n}\n`).join('')
+    const original = `old one\n${gap}old two\nanchor\nold three\n`
+    const disk = `new one\n${gap}new two\nanchor\nnew three\n`
+    const root = await fixture({ initial: original })
+    await writeFile(join(root, path), disk)
+    const service = createLocalWorkspaceGitIndex(root)
+    const unstaged = row('unstaged', 'M')
+    const preview = ready(await service.preview(unstaged, { kind: 'file' }))
+    expect(preview.hunks).toHaveLength(2)
+    const oneHunk = ready(await service.preview(unstaged, {
+      kind: 'hunk', hunkId: preview.hunks[1]!.id, version: preview.version,
+    }))
+    expect((await service.apply(preview.token)).kind).toBe('refused')
+    expect((await service.apply(oneHunk.token)).kind).toBe('applied')
+    expect(blob(root).toString()).toBe(`old one\n${gap}new two\nanchor\nnew three\n`)
+    const staged = row('staged', 'M')
+    const reverse = ready(await service.preview(staged, { kind: 'file' }))
+    expect(reverse.hunks).toHaveLength(1)
+    const lines = reverse.hunks[0]!.lines.filter(line => line.text.endsWith('two\n'))
+    expect(lines).toHaveLength(2)
+    expect((await service.preview(staged, { kind: 'lines', version: reverse.version, lineIds: [lines[0]!.id] })).kind)
+      .toBe('unavailable')
+    const precise = ready(await service.preview(staged, {
+      kind: 'lines', version: reverse.version, lineIds: lines.map(line => line.id),
+    }))
+    expect((await service.apply(precise.token)).kind).toBe('applied')
+    expect(blob(root).toString()).toBe(`old one\n${gap}old two\nanchor\nnew three\n`)
+    expect((await readFile(join(root, path))).toString()).toBe(disk)
+  })
+
+  test('guards exact versions against same-XY edits, HEAD changes and competing unrelated index changes', async () => {
+    const root = await fixture()
+    const service = createLocalWorkspaceGitIndex(root)
+    const entry = row('unstaged', 'M')
+    await writeFile(join(root, path), 'first working\n')
+    const first = ready(await service.preview(entry, { kind: 'file' }))
+    await writeFile(join(root, path), 'other working\n')
+    expect(await service.apply(first.token)).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/stale/) })
+    expect((await service.preview(entry, { kind: 'hunk', version: first.version, hunkId: 'h1' })).kind).toBe('unavailable')
+    const second = ready(await service.preview(entry, { kind: 'file' }))
+    await writeFile(join(root, 'neighbor'), 'competing staged change\n')
+    git(root, 'add', '--', 'neighbor')
+    const before = await index(root)
+    expect((await service.apply(second.token)).kind).toBe('refused')
+    expect(await index(root)).toEqual(before)
+    const third = ready(await service.preview(entry, { kind: 'file' }))
+    const newHead = git(root, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'different head').toString().trim()
+    git(root, 'update-ref', 'HEAD', newHead)
+    expect((await service.apply(third.token)).kind).toBe('refused')
+    expect(await index(root)).toEqual(before)
+    expect(blob(root).toString()).toBe('original\n')
+  })
+
+  test('never removes another Git lock and cancels an in-flight confirmation without publishing', async () => {
+    const root = await fixture()
+    await writeFile(join(root, path), 'disk\n')
+    const service = createLocalWorkspaceGitIndex(root)
+    const entry = row('unstaged', 'M')
+    const first = ready(await service.preview(entry, { kind: 'file' }))
+    const lock = join(root, '.git/index.lock')
+    await writeFile(lock, 'other owner')
+    expect(await service.apply(first.token)).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/locked/) })
+    expect((await readFile(lock)).toString()).toBe('other owner')
+    await rm(lock)
+    const second = ready(await service.preview(entry, { kind: 'file' }))
+    const controller = new AbortController()
+    const watcher = watch(join(root, '.git'), (_event, file) => {
+      if (file === 'index.lock') controller.abort()
+    })
+    try {
+      expect(await service.apply(second.token, controller.signal)).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/cancelled/) })
+    } finally { watcher.close() }
+    expect(blob(root).toString()).toBe('original\n')
+    await expect(readFile(lock)).rejects.toThrow(/ENOENT/)
+    expect((await service.preview(entry, { kind: 'file' }, AbortSignal.abort())).kind).toBe('unavailable')
+  })
+
+  test('refuses attributes, filters, ignored paths, sparse and split configurations; never runs hooks', async () => {
+    const root = await fixture()
+    const service = createLocalWorkspaceGitIndex(root)
+    const entry = row('unstaged', 'M')
+    const before = await index(root)
+    await writeFile(join(root, path), 'disk\n')
+    git(root, 'config', 'filter.probe.clean', 'touch filter-ran; cat')
+    git(root, 'config', 'filter.probe.process', 'touch process-ran; exit 1')
+    await writeFile(join(root, '.gitattributes'), `${path} filter=probe\n`)
+    expect(await service.preview(entry, { kind: 'file' })).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/attributes/) })
+    await rm(join(root, '.gitattributes'))
+    await writeFile(join(root, '.gitignore'), 'ignored\n')
+    await writeFile(join(root, 'ignored'), 'ignored disk\n')
+    expect((await service.preview(row('untracked', '?', 'ignored'), { kind: 'file' })).kind).toBe('unavailable')
+    for (const key of ['core.sparseCheckout', 'core.splitIndex', 'core.autocrlf']) {
+      git(root, 'config', key, 'true')
+      expect((await service.preview(entry, { kind: 'file' })).kind).toBe('unavailable')
+      git(root, 'config', '--unset', key)
+    }
+    expect(await index(root)).toEqual(before)
+    git(root, 'config', 'core.hooksPath', 'hooks-fixture')
+    await mkdir(join(root, 'hooks-fixture'))
+    for (const hook of ['post-index-change', 'pre-commit', 'post-commit']) {
+      const script = join(root, 'hooks-fixture', hook)
+      await writeFile(script, '#!/bin/sh\ntouch hook-ran\n')
+      await chmod(script, 0o755)
+    }
+    const preview = ready(await service.preview(entry, { kind: 'file' }))
+    expect((await service.apply(preview.token)).kind).toBe('applied')
+    for (const marker of ['filter-ran', 'process-ran', 'hook-ran'])
+      await expect(readFile(join(root, marker))).rejects.toThrow(/ENOENT/)
+  })
+
+  test('preserves executable file mode for whole-file staging but disallows precise mode changes', async () => {
+    const root = await fixture()
+    await chmod(join(root, path), 0o755)
+    const service = createLocalWorkspaceGitIndex(root)
+    const modeChange = ready(await service.preview(row('unstaged', 'M'), { kind: 'file' }))
+    expect(modeChange.staged?.mode).toBe('100644')
+    expect(modeChange.nextStaged?.mode).toBe('100755')
+    expect(modeChange.capabilities).toMatchObject({ hunk: false, lines: false })
+    expect((await service.apply(modeChange.token)).kind).toBe('applied')
+    expect(git(root, 'ls-files', '--stage', '--', path).toString()).toMatch(/^100755 /)
+    expect(blob(root).toString()).toBe('original\n')
+  })
+
+  test('detects actual split and skip-worktree index data independently of config', async () => {
+    const serviceFor = async () => {
+      const root = await fixture()
+      await writeFile(join(root, path), 'disk\n')
+      return { root, service: createLocalWorkspaceGitIndex(root) }
+    }
+    const split = await serviceFor()
+    git(split.root, 'update-index', '--split-index')
+    const splitBefore = await index(split.root)
+    expect(await split.service.preview(row('unstaged', 'M'), { kind: 'file' })).toMatchObject({
+      kind: 'unavailable', notice: expect.stringMatching(/split/i),
+    })
+    expect(await index(split.root)).toEqual(splitBefore)
+    const sparse = await serviceFor()
+    git(sparse.root, 'update-index', '--skip-worktree', 'neighbor')
+    expect(await sparse.service.preview(row('unstaged', 'M'), { kind: 'file' })).toMatchObject({
+      kind: 'unavailable', notice: expect.stringMatching(/skip-worktree/i),
+    })
+  })
+
+  test('binds a real observation row to exact bytes even if row ID and XY remain the same', async () => {
+    const root = await fixture()
+    const observer = createLocalWorkspaceGit(root)
+    const service = createLocalWorkspaceGitIndex(root)
+    await writeFile(join(root, path), 'first disk\n')
+    const stale = (await observer.status()).entries.find(entry => entry.path === path)!
+    expect(stale.basis?.kind).toBe('live')
+    await writeFile(join(root, path), 'other disk\n')
+    const live = (await observer.status()).entries.find(entry => entry.path === path)!
+    expect(live.id).toBe(stale.id)
+    expect(live.status).toBe(stale.status)
+    expect(await service.preview(stale, { kind: 'file' })).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/stale/) })
+    const preview = ready(await service.preview(live, { kind: 'file' }))
+    expect((await service.apply(preview.token)).kind).toBe('applied')
+    const staged = (await observer.status()).entries.find(entry => entry.path === path)!
+    const reverse = ready(await service.preview(staged, { kind: 'file' }))
+    expect((await service.apply(reverse.token)).kind).toBe('applied')
+    expect(blob(root).toString()).toBe('original\n')
+    expect((await readFile(join(root, path))).toString()).toBe('other disk\n')
+  })
+
+  test('rejects a real unmerged index even for a different path', async () => {
+    const root = await fixture()
+    const branch = git(root, 'branch', '--show-current').toString().trim()
+    git(root, 'switch', '--quiet', '-c', 'other')
+    await writeFile(join(root, 'neighbor'), 'theirs\n')
+    git(root, 'commit', '--quiet', '-am', 'other')
+    git(root, 'switch', '--quiet', branch)
+    await writeFile(join(root, 'neighbor'), 'ours\n')
+    git(root, 'commit', '--quiet', '-am', 'main')
+    expect(() => git(root, 'merge', '--no-edit', 'other')).toThrow()
+    await writeFile(join(root, path), 'disk\n')
+    const before = await index(root)
+    const service = createLocalWorkspaceGitIndex(root)
+    expect(await service.preview(row('unstaged', 'M'), { kind: 'file' })).toMatchObject({
+      kind: 'unavailable', notice: expect.stringMatching(/unmerged/i),
+    })
+    expect(await index(root)).toEqual(before)
+  })
+
+  test('refuses intent-to-add, path traversal, symlink/hardlink and replacement checkout', async () => {
+    const root = await fixture()
+    const service = createLocalWorkspaceGitIndex(root)
+    const entry = row('unstaged', 'M')
+    await writeFile(join(root, path), 'disk\n')
+    const original = ready(await service.preview(entry, { kind: 'file' }))
+    expect((await service.preview({ ...entry, path: '../outside' }, { kind: 'file' })).kind).toBe('unavailable')
+    for (const [name, make] of [['alias', symlink], ['hard', link]] as const) {
+      await make(join(root, path), join(root, name))
+      expect((await service.preview(row('untracked', '?', name), { kind: 'file' })).kind).toBe('unavailable')
+      await rm(join(root, name))
+    }
+    await writeFile(join(root, 'intent'), 'intent\n')
+    git(root, 'add', '-N', 'intent')
+    expect((await service.preview(row('unstaged', 'A', 'intent'), { kind: 'file' })).kind).toBe('unavailable')
+    const old = `${root}-replaced`
+    roots.push(old)
+    await rename(root, old)
+    await mkdir(root)
+    git(root, 'init', '--quiet', '--template=')
+    expect((await service.preview(entry, { kind: 'file' })).kind).toBe('unavailable')
+    expect((await service.apply(original.token)).kind).toBe('refused')
+  })
+})

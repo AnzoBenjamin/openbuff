@@ -1,241 +1,414 @@
-import { execFile } from 'node:child_process'
 import { lstat, realpath } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { resolve } from 'node:path'
 
-import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
+import { isShallow, readBlame, readHistory, resolveCommit } from './workspace-git-history'
+import {
+  checkAbort, createGitCheckout, decodeGit, diffFlags, digest, fail, gitDeadline, gitLine, MAX_ENTRIES,
+  METADATA_BYTES, nulRecords, oidPattern, PREVIEW_BYTES, requireGitPath, safeGitPath, stale,
+} from './workspace-git-observe'
+import { parseIndexEntry, parseRawDiff, parseStatus, rowId } from './workspace-git-status'
+import { observeWorktree, WORKTREE_CAPTURE_BYTES } from './workspace-git-worktree'
 
-import { createLocalWorkspaceFiles } from './workspace-files'
-import { getCliEnv } from '../utils/env'
+import type { GitCheckout, GitOutput } from './workspace-git-observe'
+import type { LiveRow } from './workspace-git-status'
+import type { WorkspaceGitWorktreeBasis } from './workspace-git-worktree'
+
+export type { WorkspaceGitWorktreeBasis } from './workspace-git-worktree'
+
+export interface WorkspaceGitObject { readonly mode: string; readonly oid: string }
+export interface WorkspaceGitIndexEntry extends WorkspaceGitObject { readonly stage: 0 | 1 | 2 | 3 }
+
+/** Merge-base of the given ref and captured HEAD → captured HEAD. */
+export interface WorkspaceGitComparison {
+  readonly ref: string
+  readonly refRevision: string
+  readonly base: string
+  readonly target: string
+}
+
+export type WorkspaceChangeBasis = {
+  readonly kind: 'live'
+  readonly revision: string
+  readonly checkout: string
+  readonly head: string | null
+  /** HEAD blob or gitlink, at previousPath on renames. Null for conflict rows. */
+  readonly headEntry: WorkspaceGitObject | null
+  /** Actual index stages for path (the destination on renames). */
+  readonly index: readonly WorkspaceGitIndexEntry[]
+  readonly intentToAdd?: boolean
+  /** Raw bytes SHA-256 and filesystem identity, when the worktree is a diff side. */
+  readonly worktree?: WorkspaceGitWorktreeBasis
+} | {
+  readonly kind: 'comparison'
+  readonly revision: string
+  readonly checkout: string
+  readonly comparison: WorkspaceGitComparison
+  readonly before: WorkspaceGitObject | null
+  readonly after: WorkspaceGitObject | null
+}
 
 export interface WorkspaceChangeEntry {
+  /** Selection key only. It deliberately survives changes to the underlying bytes. */
   id: string
   path: string
   previousPath?: string
-  group: 'staged' | 'unstaged' | 'untracked' | 'conflict'
+  group: 'staged' | 'unstaged' | 'untracked' | 'conflict' | 'comparison'
   status: string
+  /** Optional for alternate ports. The local port never previews a row without a basis. */
+  basis?: WorkspaceChangeBasis
+  notice?: string
 }
 export interface WorkspaceChangesSnapshot {
   entries: WorkspaceChangeEntry[]
   notice?: string
   observedAt: number
+  comparison?: WorkspaceGitComparison
 }
-export interface WorkspaceDiffSnapshot {
+export interface WorkspaceGitTextSnapshot {
   text: string
   truncated: boolean
   notice?: string
+  revision?: string
+}
+export interface WorkspaceDiffSnapshot extends WorkspaceGitTextSnapshot {
+  basis?: WorkspaceChangeBasis
+  base?: string
+  target?: string
 }
 export interface WorkspaceGitPort {
   status(signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
   diff(entry: WorkspaceChangeEntry, signal?: AbortSignal): Promise<WorkspaceDiffSnapshot>
+  compare?(ref: string, signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
+  history?(path: string, signal?: AbortSignal): Promise<WorkspaceGitTextSnapshot>
+  blame?(path: string, signal?: AbortSignal): Promise<WorkspaceGitTextSnapshot>
 }
 
-const MAX_ENTRIES = 1000
-const STATUS_BYTES = 4 * 1024 * 1024
-const DIFF_BYTES = 128 * 1024
-const TIMEOUT_MS = 5000
-const safePath = (path: string) => path.length > 0 && !path.includes('\0') &&
-  !isAbsolute(path) && !path.split('/').some(part => part === '..' || part === '.' || part === '') &&
-  !path.includes('\ufffd')
+const statusArgs = [
+  '-c', 'status.renameLimit=1000', '-c', 'diff.renameLimit=1000', 'status', '--porcelain=v2', '-z',
+  '--branch', '--no-ahead-behind', '--find-renames=50%', '--untracked-files=all', '--ignore-submodules=dirty',
+] as const
 
-// A private CLI observation, like utils/git.ts. SDK bootstrap authority permits
-// only identity queries, not status/diff; do not fabricate an agent action or
-// import the SDK's dist bundle to run these non-effectful local observations.
-async function runGitRaw(root: string, args: string[], cap: number, signal?: AbortSignal, noMatchIsEmpty = false) {
-  if (signal?.aborted) throw new Error('Git observation cancelled.')
-  const env: NodeJS.ProcessEnv = { ...getCliEnv() }
-  // Do not let inherited repository/config overrides redirect this observation.
-  for (const key of Object.keys(env)) if (key.startsWith('GIT_')) delete env[key]
-  Object.assign(env, {
-    GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0',
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_LITERAL_PATHSPECS: '1',
-  })
-  return await new Promise<{ text: string; truncated: boolean }>((resolveResult, reject) => {
-    execFile('git', [
-      '--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false',
-      '-c', 'core.hooksPath=/dev/null', ...args,
-    ], {
-      cwd: root, env, encoding: 'buffer', shell: false, signal,
-      timeout: TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: cap,
-    }, (error, stdout) => {
-      if (signal?.aborted) return reject(new Error('Git observation cancelled.'))
-      if (noMatchIsEmpty && error && 'code' in error && error.code === 1)
-        return resolveResult({ text: '', truncated: false })
-      const overflow = error && 'code' in error && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-      if (error && !overflow) return reject(new Error(
-        'killed' in error && error.killed ? 'Git observation timed out.' : 'Git observation failed or Git is unavailable.',
-      ))
-      const bytes = Buffer.from(stdout)
-      resolveResult({ text: bytes.subarray(0, cap).toString('utf8'), truncated: !!overflow || bytes.length > cap })
-    })
-  })
+async function readPorcelain(git: GitCheckout, signal?: AbortSignal) {
+  const output = await git.run(statusArgs, METADATA_BYTES, signal)
+  if (output.truncated) throw new Error('Git status exceeded the output limit; changes are unavailable.')
+  return { ...parseStatus(output.bytes), bytes: output.bytes }
 }
 
-// Status and worktree diff can invoke clean/process filters even without
-// textconv. Override configured drivers for each observation, including user
-// and included configuration; never launch those commands from navigation.
-async function runGit(root: string, args: string[], cap: number, signal?: AbortSignal) {
-  const overrides: string[] = []
-  if (args[0] === 'status' || args[0] === 'diff') {
-    const config = await runGitRaw(root, [
-      'config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|process|required)$',
-    ], 64 * 1024, signal, true)
-    if (config.truncated) throw new Error('Git filter configuration exceeded the observation limit.')
-    const drivers = new Set<string>()
-    for (const key of config.text.split('\0').filter(Boolean)) {
-      const match = /^filter\.([\s\S]+)\.(?:clean|process|required)$/i.exec(key)
-      if (!match) throw new Error('Git filter configuration is unavailable.')
-      drivers.add(match[1]!)
+type Porcelain = Awaited<ReturnType<typeof readPorcelain>>
+
+async function readLiveRow(git: GitCheckout, status: Porcelain, row: LiveRow, signal?: AbortSignal,
+  options: { capture?: boolean; budget?: { remaining: number } } = {}) {
+  let notice: string | undefined
+  let observed: Awaited<ReturnType<typeof observeWorktree>> | undefined
+  if (row.submodule) notice = 'Submodule diff previews are unsupported.'
+  else if (row.group !== 'staged') {
+    try {
+      observed = await observeWorktree(git.cwd, row.path, signal, { ...options, rejectSymlink: row.group === 'untracked' })
+      if (row.group === 'untracked' && observed.basis.kind === 'missing') throw stale()
+    } catch (error) {
+      checkAbort(signal)
+      if (fail(error) === stale().message) throw error
+      notice = fail(error)
+      observed = { basis: { kind: 'unavailable' } }
     }
-    for (const driver of drivers) overrides.push(
-      '-c', `filter.${driver}.clean=`, '-c', `filter.${driver}.process=`, '-c', `filter.${driver}.required=false`,
-    )
   }
-  return runGitRaw(root, [...overrides, ...args], cap, signal)
+  const { head, headRef } = status
+  const { headEntry, index: porcelainIndex, submodule: _, intentToAdd, ...entry } = row
+  let index = porcelainIndex
+  if (intentToAdd) {
+    const output = await git.run(['ls-files', '--stage', '-z', '--', row.path], 64 * 1024, signal)
+    if (output.truncated) throw new Error('Git index metadata exceeded the output limit.')
+    index = [parseIndexEntry(output.bytes, row.path)]
+  }
+  Object.freeze(headEntry)
+  for (const item of index) Object.freeze(item)
+  Object.freeze(index)
+  const worktree = observed && Object.freeze(observed.basis)
+  const basis = Object.freeze({ kind: 'live' as const, checkout: git.identity, head, headEntry, index,
+    ...(worktree ? { worktree } : {}), ...(intentToAdd ? { intentToAdd } : {}),
+    revision: digest(JSON.stringify([
+      git.identity, entry.id, entry.status, entry.previousPath ?? null, head, headRef, headEntry, index, intentToAdd, worktree, notice,
+    ])),
+  })
+  return { entry: { ...entry, basis, ...(notice ? { notice } : {}) }, observed }
 }
 
-function parseStatus(text: string) {
-  if (text && !text.endsWith('\0')) throw new Error('Incomplete Git status; changes are unavailable.')
-  const records = text ? text.slice(0, -1).split('\0') : []
-  const entries: WorkspaceChangeEntry[] = []
-  const submodules = new Set<string>()
-  const add = (path: string, group: WorkspaceChangeEntry['group'], status: string, previousPath?: string) => {
-    if (!safePath(path) || (previousPath !== undefined && !safePath(previousPath)))
-      throw new Error('Git returned an unsupported or outside-project pathname.')
-    entries.push({ id: JSON.stringify([group, path, previousPath ?? null, status]), path, group, status,
-      ...(previousPath !== undefined ? { previousPath } : {}),
-    })
+/** Superproject status must not launch a submodule Git with an unchecked config. */
+async function dirtySubmodules(git: GitCheckout, entries: LiveRow[], signal?: AbortSignal) {
+  try { await lstat(resolve(git.cwd, '.gitmodules')) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
   }
-  for (let i = 0; i < records.length; i++) {
-    const record = records[i]!
-    if (record.startsWith('? ')) { add(record.slice(2), 'untracked', '?'); continue }
-    const columns = record[0] === '1' ? 8 : record[0] === '2' ? 9 : record[0] === 'u' ? 10 : 0
-    if (!columns) throw new Error('Unrecognized Git status; changes are unavailable.')
-    const fields = record.split(' ', columns)
-    if (fields.length !== columns) throw new Error('Incomplete Git status metadata.')
-    const path = record.slice(fields.join(' ').length + 1)
-    if (fields[2]?.startsWith('S')) submodules.add(path)
-    const xy = fields[1]!
-    if (!/^[.MADRCUT]{2}$/.test(xy)) throw new Error('Invalid Git change status.')
-    const previousPath = record[0] === '2' ? records[++i] : undefined
-    if (record[0] === '2' && (!previousPath || !/^[RC]\d+$/.test(fields[8]!)))
-      throw new Error('Incomplete Git rename status.')
-    if (record[0] === 'u') add(path, 'conflict', xy)
+  const listing = await git.run(['ls-files', '--stage', '-z'], METADATA_BYTES, signal)
+  if (listing.truncated) return true
+  let probes = 0
+  let incomplete = false
+  for (const record of nulRecords(listing.bytes, 'submodule index')) {
+    const tab = record.indexOf(9)
+    if (tab < 0) throw new Error('Incomplete Git index status.')
+    const header = /^160000 ([0-9a-f]+) 0$/.exec(record.subarray(0, tab).toString('latin1'))
+    if (!header) continue
+    const path = decodeGit(record.subarray(tab + 1))
+    if (!path || !safeGitPath(path) || entries.some(row => row.path === path && row.group !== 'staged')) continue
+    if (++probes > 16) { incomplete = true; break }
+    const root = resolve(git.cwd, path)
+    try {
+      requireGitPath(git.cwd, path)
+      if (await realpath(root) !== root || !(await lstat(root)).isDirectory()) continue
+      // Uninitialized modules do not have a .git pointer, and aren't dirty.
+      await lstat(resolve(root, '.git'))
+      const module = await createGitCheckout(root)(signal)
+      const status = await module.run(['status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=all'],
+        64 * 1024, signal)
+      await module.verify(signal)
+      if (status.truncated) { incomplete = true; continue }
+      if (status.bytes.length) entries.push({
+        id: rowId('unstaged', path), path, group: 'unstaged', status: 'M', submodule: true, headEntry: null,
+        index: [{ stage: 0, mode: '160000', oid: header[1]! }],
+      })
+    } catch (error) {
+      checkAbort(signal)
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') incomplete = true
+    }
+  }
+  return incomplete
+}
+
+const rowNotices = (count: number, skipped: number, submodules: boolean, incompleteSubmodules = false) => [
+  count > MAX_ENTRIES ? `Showing ${MAX_ENTRIES} of ${count} changes.` : '',
+  skipped ? `Skipped ${skipped} change record(s) with unsupported pathname bytes or spelling.` : '',
+  submodules ? 'Submodule changes are listed; submodule diff previews are unsupported.' : '',
+  incompleteSubmodules ? 'Some submodule dirtiness could not be checked within the observation limits.' : '',
+].filter(Boolean).join(' ')
+
+const sameRow = (a: WorkspaceChangeEntry, b: WorkspaceChangeEntry) => a.id === b.id && a.path === b.path &&
+  a.previousPath === b.previousPath && a.group === b.group && a.status === b.status
+
+async function verifyLiveRow(git: GitCheckout, candidate: WorkspaceChangeEntry, signal?: AbortSignal, capture = false) {
+  const status = await readPorcelain(git, signal)
+  const row = status.entries.find(item => sameRow(item, candidate))
+  if (!row) throw stale()
+  const current = await readLiveRow(git, status, row, signal, { capture })
+  if (current.entry.basis.revision !== candidate.basis?.revision) throw stale()
+  if (current.entry.notice) throw new Error(current.entry.notice)
+  return current
+}
+
+const previewDecode = (bytes: Buffer, truncated: boolean, fatal = false) =>
+  new TextDecoder('utf-8', { fatal, ignoreBOM: true }).decode(bytes, { stream: truncated })
+
+function patchPreview({ bytes, truncated }: GitOutput): WorkspaceDiffSnapshot {
+  let text = previewDecode(bytes, truncated)
+  const encoded = Buffer.from(text)
+  if (encoded.length > PREVIEW_BYTES) {
+    truncated = true
+    text = previewDecode(encoded.subarray(0, PREVIEW_BYTES), true)
+  }
+  return { text, truncated, ...(truncated ? { notice: 'Diff truncated at 128 KiB.' } : {}) }
+}
+
+const rawPatchFlags = ['--raw', '-z', '--patch', '--no-abbrev', '--full-index'] as const
+const sameObject = (a: WorkspaceGitObject | null, b: WorkspaceGitObject | null) => a?.oid === b?.oid && a?.mode === b?.mode
+
+function splitPatch(output: GitOutput) {
+  const separator = output.bytes.indexOf('\0\0')
+  if (separator < 0) throw stale()
+  return { metadata: output.bytes.subarray(0, separator + 1), patch: { ...output, bytes: output.bytes.subarray(separator + 2) } }
+}
+
+/** Verify the raw object IDs Git emitted in the *same command* as the patch,
+ * not just the separately sampled index. This catches a transient index swap. */
+function stagedPatch(output: GitOutput, entry: WorkspaceChangeEntry, basis: Extract<WorkspaceChangeBasis, { kind: 'live' }>) {
+  const { metadata, patch } = splitPatch(output)
+  const raw = parseRawDiff(metadata)
+  const target = basis.index.find(item => item.stage === 0) ?? null
+  const expected = entry.previousPath === undefined ? [{ path: entry.path, before: basis.headEntry, after: target }] : [
+    { path: entry.previousPath, before: basis.headEntry, after: null },
+    { path: entry.path, before: null, after: target },
+  ]
+  if (raw.skipped || raw.rows.length !== expected.length || expected.some(item => !raw.rows.some(actual =>
+    actual.path === item.path && sameObject(actual.before, item.before) && sameObject(actual.after, item.after)))) throw stale()
+  return patchPreview(patch)
+}
+
+function unstagedPatch(output: GitOutput, entry: WorkspaceChangeEntry, basis: Extract<WorkspaceChangeBasis, { kind: 'live' }>) {
+  const { metadata, patch } = splitPatch(output)
+  const { rows, skipped } = parseRawDiff(metadata, true)
+  const delta = rows[0]
+  const indexed = basis.intentToAdd ? null : basis.index.find(item => item.stage === 0) ?? null
+  if (skipped || rows.length !== 1 || !delta || delta.path !== entry.path || !sameObject(delta.before, indexed)) throw stale()
+  return patchPreview(patch)
+}
+
+async function previewLive(git: GitCheckout, entry: WorkspaceChangeEntry, signal?: AbortSignal): Promise<WorkspaceDiffSnapshot> {
+  if (entry.basis?.kind !== 'live') throw stale()
+  // Dirtiness-only submodule rows came from a separate bounded probe. Never diff them.
+  if (entry.basis.index.some(item => item.mode === '160000') || entry.basis.headEntry?.mode === '160000')
+    throw new Error('Submodule diff previews are unsupported.')
+  const { entry: { basis }, observed } = await verifyLiveRow(git, entry, signal, entry.group === 'untracked')
+  let preview: WorkspaceDiffSnapshot
+  if (entry.group === 'untracked') {
+    const bytes = observed?.bytes
+    if (!bytes) throw stale()
+    const truncated = observed?.truncated ?? false
+    if (bytes.includes(0)) preview = { text: '', truncated: false, notice: 'Binary untracked file; preview unavailable.' }
     else {
-      if (xy[0] !== '.') add(path, 'staged', xy[0]!, previousPath)
-      if (xy[1] !== '.') add(path, 'unstaged', xy[1]!)
+      let text: string
+      try { text = previewDecode(bytes, truncated, true) }
+      catch { throw new Error('Untracked file is not valid UTF-8; preview unavailable.') }
+      preview = { text, truncated, notice: truncated ? 'Untracked file preview truncated at 128 KiB.' : 'Untracked file preview.' }
     }
+  } else {
+    const staged = entry.group === 'staged'
+    const output = await git.run([
+      'diff', ...diffFlags, '--no-renames', '--ignore-submodules=all', '--ita-invisible-in-index',
+      ...(staged ? [...rawPatchFlags, '--cached', ...(basis.head ? [basis.head] : [])] :
+        entry.group === 'conflict' ? ['--cc', '--diff-filter=U'] : rawPatchFlags),
+      '--', entry.path, ...(entry.previousPath ? [entry.previousPath] : []),
+    ], PREVIEW_BYTES, signal)
+    preview = staged ? stagedPatch(output, entry, basis) :
+      entry.group === 'unstaged' ? unstagedPatch(output, entry, basis) : patchPreview(output)
   }
-  return { entries, submodules }
+  // Git reads live paths itself; surrounding exact captures detect changes but
+  // are not an atomic lock against external editors and other Git clients.
+  await verifyLiveRow(git, entry, signal)
+  await git.verify(signal)
+  const index = `index:${digest(JSON.stringify(basis.index))}`
+  const worktree = basis.worktree && 'sha256' in basis.worktree ? `sha256:${basis.worktree.sha256}` : 'missing'
+  return { ...preview, basis, revision: basis.revision,
+    base: entry.group === 'staged' ? basis.head ?? 'empty-tree' : entry.group === 'untracked' ? 'missing' : index,
+    target: entry.group === 'staged' ? index : worktree,
+  }
 }
 
-// Git opens live worktree files itself. Check ancestors and single-link regular
-// files before and after that read; this detects replacements but cannot make
-// Git's own open atomic with these checks. Symlink leaves are metadata in Git.
-async function validateLivePath(root: string, path: string) {
-  const parts = path.split('/')
-  for (let i = 0; i < parts.length; i++) {
-    const absolute = resolve(root, ...parts.slice(0, i + 1))
-    let info
-    try { info = await lstat(absolute, { bigint: true }) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return // Deletion.
-      throw error
+async function compareRows(git: GitCheckout, comparison: WorkspaceGitComparison, signal?: AbortSignal) {
+  const output = await git.run([
+    'diff-tree', '-r', '--raw', '-z', '--no-abbrev', '--no-commit-id', ...diffFlags,
+    '--find-renames=50%', '-l1000', '--ignore-submodules=none', comparison.base, comparison.target, '--',
+  ], METADATA_BYTES, signal)
+  if (output.truncated) throw new Error('Git comparison exceeded the output limit; changes are unavailable.')
+  const { rows, skipped } = parseRawDiff(output.bytes)
+  let submodules = false
+  const entries: WorkspaceChangeEntry[] = rows.map(({ before, after, ...row }) => {
+    const id = rowId('comparison', row.path)
+    const submodule = before?.mode === '160000' || after?.mode === '160000'
+    submodules ||= submodule
+    Object.freeze(before)
+    Object.freeze(after)
+    return { ...row, id, group: 'comparison', ...(submodule ? { notice: 'Submodule diff previews are unsupported.' } : {}),
+      basis: Object.freeze({ kind: 'comparison', comparison, checkout: git.identity, before, after,
+        revision: digest(JSON.stringify([git.identity, comparison, row, before, after])),
+      }),
     }
-    const leaf = i === parts.length - 1
-    if (!leaf && (!info.isDirectory() || await realpath(absolute) !== absolute))
-      throw new Error('Symlink traversal is refused in Git previews.')
-    if (leaf && !info.isSymbolicLink() && (!info.isFile() || info.nlink !== 1n))
-      throw new Error('Git previews require regular single-link files; submodule previews are unsupported.')
+  })
+  return { entries, skipped, submodules }
+}
+
+async function previewComparison(git: GitCheckout, candidate: WorkspaceChangeEntry, signal?: AbortSignal): Promise<WorkspaceDiffSnapshot> {
+  const captured = candidate.basis
+  if (captured?.kind !== 'comparison' || captured.checkout !== git.identity) throw stale()
+  const comparison = captured.comparison
+  if (![comparison?.base, comparison?.target, comparison?.refRevision].every(oid => typeof oid === 'string' && oidPattern.test(oid))) throw stale()
+  const { entries } = await compareRows(git, comparison, signal)
+  const row = entries.slice(0, MAX_ENTRIES).find(item => sameRow(item, candidate))
+  if (!row?.basis || row.basis.revision !== captured.revision) throw stale()
+  if (row.notice) throw new Error(row.notice)
+  if (row.basis.kind !== 'comparison') throw stale()
+  const output = await git.run([
+    'diff-tree', '-r', ...rawPatchFlags, '--no-commit-id', ...diffFlags, '--find-renames=50%', '-l1000', '--ignore-submodules=all',
+    comparison.base, comparison.target, '--', row.path, ...(row.previousPath ? [row.previousPath] : []),
+  ], PREVIEW_BYTES, signal)
+  const { metadata, patch } = splitPatch(output)
+  const { rows, skipped } = parseRawDiff(metadata)
+  const delta = rows[0]
+  if (skipped || rows.length !== 1 || !delta || delta.path !== row.path || delta.previousPath !== row.previousPath ||
+    !sameObject(delta.before, row.basis.before) || !sameObject(delta.after, row.basis.after)) throw stale()
+  await git.verify(signal)
+  return { ...patchPreview(patch), basis: row.basis, revision: row.basis.revision, base: comparison.base, target: comparison.target }
+}
+
+function errorText(error: unknown): WorkspaceGitTextSnapshot {
+  return { text: '', truncated: false, notice: fail(error) }
+}
+function changes(entries: WorkspaceChangeEntry[], notice?: string, comparison?: WorkspaceGitComparison): WorkspaceChangesSnapshot {
+  return { entries: entries.slice(0, MAX_ENTRIES), observedAt: Date.now(), ...(notice ? { notice } : {}),
+    ...(comparison ? { comparison } : {}),
   }
 }
 
-/** Local checkout only. Nested project roots are explicitly refused. */
 export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
-  const requestedRoot = resolve(root)
-  let checkout: { root: string; dev: bigint; ino: bigint } | undefined
-  const verifyCheckout = async (canonical: string) => {
-    if (await realpath(requestedRoot) !== canonical) throw new Error('Git checkout changed during observation.')
-    const current = await lstat(canonical, { bigint: true })
-    if (!current.isDirectory() || (checkout && (checkout.root !== canonical || checkout.dev !== current.dev || checkout.ino !== current.ino)))
-      throw new Error('Git checkout changed during observation.')
-    checkout ??= { root: canonical, dev: current.dev, ino: current.ino }
-  }
-  const scope = async (signal?: AbortSignal) => {
-    if (signal?.aborted) throw new Error('Git observation cancelled.')
-    const canonical = await realpath(requestedRoot)
-    await verifyCheckout(canonical)
-    const result = await runGit(canonical, ['rev-parse', '--show-toplevel'], 16_384, signal)
-    if (result.truncated) throw new Error('Git repository scope is unavailable.')
-    // Strip only Git's terminating newline: directory names may contain whitespace.
-    const top = result.text.replace(/\r?\n$/, '')
-    if (await realpath(top) !== canonical)
-      throw new Error('Git Changes requires the repository root; nested project scope is unsupported.')
-    return canonical
-  }
-  const observe = async (signal?: AbortSignal) => {
-    const cwd = await scope(signal)
-    const output = await runGit(cwd, [
-      'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none',
-    ], STATUS_BYTES, signal)
-    if (output.truncated) throw new Error('Git status exceeded the output limit; changes are unavailable.')
-    await verifyCheckout(cwd)
-    return { cwd, ...parseStatus(output.text) }
-  }
-  const failure = (error: unknown) => error instanceof Error ? error.message : 'Git observation unavailable.'
+  const openCheckout = createGitCheckout(root)
   return {
-    async status(signal) {
+    async status(cancellation) {
+      const signal = gitDeadline(cancellation)
       try {
-        const { entries, submodules } = await observe(signal)
-        const notice = [
-          entries.length > MAX_ENTRIES ? `Showing ${MAX_ENTRIES} of ${entries.length} changes.` : '',
-          submodules.size ? 'Submodule changes are listed; submodule diff previews are unsupported.' : '',
-        ].filter(Boolean).join(' ')
-        return { entries: entries.slice(0, MAX_ENTRIES), observedAt: Date.now(),
-          ...(notice ? { notice } : {}),
+        const git = await openCheckout(signal)
+        const status = await readPorcelain(git, signal)
+        const incompleteSubmodules = await dirtySubmodules(git, status.entries, signal)
+        const budget = { remaining: WORKTREE_CAPTURE_BYTES }
+        const entries: WorkspaceChangeEntry[] = []
+        for (let i = 0; i < Math.min(status.entries.length, MAX_ENTRIES); i += 16) {
+          const rows = await Promise.all(status.entries.slice(i, Math.min(i + 16, MAX_ENTRIES)).map(
+            row => readLiveRow(git, status, row, signal, { budget }),
+          ))
+          entries.push(...rows.map(row => row.entry))
         }
-      } catch (error) { return { entries: [], observedAt: Date.now(), notice: failure(error) } }
+        const after = await readPorcelain(git, signal)
+        if (!status.bytes.equals(after.bytes)) throw new Error('Changes moved during observation; refresh Changes.')
+        await git.verify(signal)
+        return changes(entries, rowNotices(status.entries.length, status.skipped,
+          status.entries.some(row => row.submodule), incompleteSubmodules))
+      } catch (error) { return changes([], fail(error)) }
     },
-    async diff(entry, signal) {
+    async diff(entry, cancellation) {
+      const signal = gitDeadline(cancellation)
       try {
-        // Capture caller data before any await and use only re-observed membership.
-        const candidate = { ...entry }
-        if (!safePath(candidate.path) || (candidate.previousPath !== undefined && !safePath(candidate.previousPath)))
-          throw new Error('Outside-project or invalid change path.')
-        for (const path of [candidate.path, candidate.previousPath].filter((path): path is string => path !== undefined)) {
-          if (isMandatorySensitiveReadPath(path) || isMandatorySensitiveReadPath(resolve(requestedRoot, path)))
-            throw new Error('Sensitive file reads are refused in Git previews.')
-        }
-        const { cwd, entries, submodules } = await observe(signal)
-        const current = entries.find(row => row.id === candidate.id && row.path === candidate.path &&
-          row.previousPath === candidate.previousPath && row.group === candidate.group && row.status === candidate.status)
-        if (!current) throw new Error('Change is stale or is not a current workspace change.')
-        for (const path of [current.path, current.previousPath].filter((path): path is string => path !== undefined)) {
-          if (isMandatorySensitiveReadPath(resolve(cwd, path)))
-            throw new Error('Sensitive file reads are refused in Git previews.')
-        }
-        if (submodules.has(current.path)) throw new Error('Submodule diff previews are unsupported.')
-        if (current.group === 'untracked') {
-          const preview = await createLocalWorkspaceFiles(cwd).readFile(current.path, signal)
-          if (preview.kind === 'binary')
-            return { text: '', truncated: false, notice: 'Binary untracked file; preview unavailable.' }
-          const bytes = Buffer.from(preview.text)
-          const truncated = preview.truncated || bytes.length > DIFF_BYTES
-          const text = new TextDecoder().decode(bytes.subarray(0, DIFF_BYTES), { stream: truncated })
-          return { text, truncated,
-            notice: truncated ? 'Untracked file preview truncated at 128 KiB.' : 'Untracked file preview.',
-          }
-        }
-        if (current.group !== 'staged') await validateLivePath(cwd, current.path)
-        const output = await runGit(cwd, [
-          'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--ignore-submodules=all',
-          ...(current.group === 'staged' ? ['--cached'] : []), '--',
-          current.path, ...(current.previousPath ? [current.previousPath] : []),
-        ], DIFF_BYTES, signal)
-        if (current.group !== 'staged') await validateLivePath(cwd, current.path)
-        await verifyCheckout(cwd)
-        return { text: output.text, truncated: output.truncated,
-          ...(output.truncated ? { notice: 'Diff truncated at 128 KiB.' } : {}),
-        }
-      } catch (error) { return { text: '', truncated: false, notice: failure(error) } }
+        checkAbort(signal)
+        // Snapshot caller data before awaiting; regenerate the basis independently.
+        const candidate = structuredClone(entry)
+        requireGitPath(root, candidate.path)
+        if (candidate.previousPath !== undefined) requireGitPath(root, candidate.previousPath)
+        const git = await openCheckout(signal)
+        requireGitPath(git.cwd, candidate.path)
+        if (candidate.previousPath !== undefined) requireGitPath(git.cwd, candidate.previousPath)
+        return await (candidate.group === 'comparison' ? previewComparison(git, candidate, signal) : previewLive(git, candidate, signal))
+      } catch (error) { return errorText(error) }
+    },
+    async compare(ref, cancellation) {
+      const signal = gitDeadline(cancellation)
+      try {
+        checkAbort(signal)
+        if (!ref || ref.startsWith('-') || Buffer.byteLength(ref) > 1024 || /[\x00-\x20\x7f]/.test(ref))
+          throw new Error('Git comparison requires an explicit Git ref name.')
+        const git = await openCheckout(signal)
+        await git.run(['check-ref-format', '--allow-onelevel', ref], 1024, signal)
+        const [target, symbolicRef, shallow] = await Promise.all([
+          resolveCommit(git, 'HEAD', signal),
+          git.run(['rev-parse', '--symbolic-full-name', '--verify', '--end-of-options', ref], 4096, signal),
+          isShallow(git, signal),
+        ])
+        if (shallow) throw new Error('Git branch comparison requires a complete merge base; shallow checkouts are unsupported.')
+        const actualRef = gitLine(symbolicRef, 'comparison ref')
+        if (!actualRef.startsWith('refs/')) throw new Error('Git comparison requires an unambiguous explicit Git ref name.')
+        const refRevision = await resolveCommit(git, actualRef, signal)
+        const bases = await git.run(['merge-base', '--all', refRevision, target], 16 * 1024, signal, 1)
+        const base = gitLine(bases, 'merge base')
+        if (!oidPattern.test(base)) throw new Error('Git branch comparison requires exactly one resolved merge base.')
+        const comparison = Object.freeze({ ref, refRevision, base, target })
+        const { entries, skipped, submodules } = await compareRows(git, comparison, signal)
+        await git.verify(signal)
+        return changes(entries, rowNotices(entries.length, skipped, submodules), comparison)
+      } catch (error) { return changes([], fail(error)) }
+    },
+    async history(path, cancellation) {
+      const signal = gitDeadline(cancellation)
+      try { return await readHistory(await openCheckout(signal), path, signal) }
+      catch (error) { return errorText(error) }
+    },
+    async blame(path, cancellation) {
+      const signal = gitDeadline(cancellation)
+      try { return await readBlame(await openCheckout(signal), path, signal) }
+      catch (error) { return errorText(error) }
     },
   }
 }

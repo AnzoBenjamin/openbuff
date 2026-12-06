@@ -265,6 +265,19 @@ describe('EditorBuffer', () => {
     expect(buffer.undo()).toBe(false)
   })
 
+  test('an equal-byte disk replacement is not adopted until explicitly rebased', () => {
+    const original = { native: { dev: '1', ino: '2' } }
+    const replacement = { native: { dev: '1', ino: '3' } }
+    const buffer = new EditorBuffer({ path: 'test.txt', text: 'same', baseHash: 'same-hash', mutationBasis: original })
+    buffer.insert('draft ')
+    expect(buffer.observeDisk('same', 'same-hash', replacement)).toBe('conflict')
+    expect(buffer.snapshot().mutationBasis?.native?.ino).toBe('2')
+    expect(buffer.snapshot().conflict?.mutationBasis?.native?.ino).toBe('3')
+    expect(buffer.rebaseOnDisk()).toBe(true)
+    expect(buffer.snapshot().mutationBasis?.native?.ino).toBe('3')
+    expect(buffer.snapshot().text).toBe('draft same')
+  })
+
   test('async saves update the basis while retaining subsequent edits and ignore older completions', () => {
     const buffer = make('a')
     buffer.setSelections([cursor(1)])

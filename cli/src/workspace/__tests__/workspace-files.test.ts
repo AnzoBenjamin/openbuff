@@ -244,7 +244,7 @@ describe('workspace file previews', () => {
     await writeFile(path.join(root, 'unicode.txt'), text)
     expect(await files.readFile('unicode.txt')).toEqual({
       path: 'unicode.txt', kind: 'text', text, byteLength: Buffer.byteLength(text),
-      truncated: false, revision: revision(text), fileVersion: expect.any(String),
+      truncated: false, revision: revision(text), fileVersion: expect.any(String), mutationBasis: expect.any(Object),
     })
   })
 
@@ -252,7 +252,7 @@ describe('workspace file previews', () => {
     await writeFile(path.join(root, 'empty'), '')
     expect(await files.readFile('empty')).toEqual({
       path: 'empty', kind: 'text', text: '', byteLength: 0, truncated: false, revision: revision(''),
-      fileVersion: expect.any(String),
+      fileVersion: expect.any(String), mutationBasis: expect.any(Object),
     })
     const bytes = Buffer.alloc(CAP, 0x61)
     await writeFile(path.join(root, 'exact'), bytes)
@@ -300,7 +300,7 @@ describe('workspace file previews', () => {
     await writeFile(path.join(root, 'binary'), Buffer.from([0x89, 0x50, 0, 0xff]))
     expect(await files.readFile('binary')).toEqual({
       path: 'binary', kind: 'binary', text: '', byteLength: 4, truncated: false,
-      revision: revision(Buffer.from([0x89, 0x50, 0, 0xff])), fileVersion: expect.any(String),
+      revision: revision(Buffer.from([0x89, 0x50, 0, 0xff])), fileVersion: expect.any(String), mutationBasis: expect.any(Object),
     })
     await writeFile(path.join(root, 'binary'), Buffer.alloc(CAP + 1))
     const snapshot = await files.readFile('binary')

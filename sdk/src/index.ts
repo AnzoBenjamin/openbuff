@@ -565,6 +565,8 @@ export type {
   WorkspaceMutationBrokerOptions,
   WorkspaceMutationCommitResult,
   WorkspaceMutationDeleteResult,
+  WorkspaceMutationIdentity,
+  WorkspaceMutationIdentityGuard,
   WorkspaceMutationMoveResult,
   WorkspaceMutationReceipt,
   WorkspaceMutationReceiptReference,

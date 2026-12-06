@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useLayoutEffect, useRef, useState } from 'react'
 import type { KeyEvent } from '@opentui/core'
 import { createHash } from 'node:crypto'
 import { EditorBuffer } from '../../editor/editor-buffer'
@@ -20,7 +20,8 @@ type Action = Parameters<EditorLanguagePort['request']>[0]['action']
 type Symbol = { name: string; line: number; character: number; depth: number }
 type Choice = { label: string; choose(): void | Promise<void> }
 type Proposal = { label: string; plan: PreparedWorkspaceEdits; previews: string[] }
-const languageVersions = new WeakMap<EditorLanguagePort, Map<string, { version: number; text: string; buffer: EditorBuffer }>>()
+type LanguageOwner = { tab: EditorTab; buffer: EditorBuffer; owner: symbol; version: number; text: string }
+const languageVersionClock = new WeakMap<EditorLanguagePort, number>()
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const symbolsFrom = (value: unknown, depth = 0): Symbol[] => {
   if (!Array.isArray(value) || depth > 32) return []
@@ -42,7 +43,31 @@ export function useEditorLanguage(input: {
 }) {
   const theme = useTheme(), request = useRef<AbortController | undefined>(undefined)
   const live = useRef(input); live.current = input
-  useEffect(() => () => { request.current?.abort() }, [])
+  const versions = useRef(new Map<string, LanguageOwner>()).current
+  const { tabs, service } = input
+  const release = (path: string, tracked: LanguageOwner) => {
+    versions.delete(path)
+    void service?.releaseDocument?.({ path, owner: tracked.owner }).catch(() => undefined)
+  }
+  const releaseReplaced = () => {
+    for (const [path, tracked] of versions) {
+      const tab = tabs.entries.get(path)
+      if (tab !== tracked.tab || tab.buffer !== tracked.buffer || tab.limited) release(path, tracked)
+    }
+  }
+  useLayoutEffect(() => {
+    const stop = tabs.onClose((path, tab) => {
+      const tracked = versions.get(path)
+      if (tracked?.tab === tab) release(path, tracked)
+    })
+    return () => {
+      stop()
+      request.current?.abort()
+      for (const [path, tracked] of versions) release(path, tracked)
+    }
+  }, [tabs, service])
+  // The shared registry can also lose or replace buffers outside this pane.
+  useLayoutEffect(releaseReplaced)
   const [choices, setChoices] = useState<Choice[]>([]), [index, setIndex] = useState(0)
   const [result, setResult] = useState(''), [proposal, setProposal] = useState<Proposal>()
   const [proposalIndex, setProposalIndex] = useState(0)
@@ -73,31 +98,40 @@ export function useEditorLanguage(input: {
     const tab = input.current(), service = input.service
     if (!tab || !service) { input.notice('Language service unavailable on this host.'); return }
     if (tab.limited) { input.notice('Language actions require a complete file. Open the full file before requesting symbols or edits.'); return }
+    releaseReplaced()
+    const capture = (tab: EditorTab, state: ReturnType<EditorBuffer['snapshot']>) => {
+      const previous = versions.get(state.path)
+      if (previous?.text === state.text) return previous
+      const version = Math.max((languageVersionClock.get(service) ?? -1) + 1, state.version)
+      languageVersionClock.set(service, version)
+      const tracked = { tab, buffer: tab.buffer, owner: previous?.owner ?? Symbol(), version, text: state.text }
+      versions.set(state.path, tracked)
+      return tracked
+    }
     const basis = tab.buffer.snapshot(), cursor = basis.selections[0]?.head ?? 0
-    const versions = languageVersions.get(service) ?? new Map<string, { version: number; text: string; buffer: EditorBuffer }>(); languageVersions.set(service, versions)
-    const previous = versions.get(basis.path)
-    const version = previous?.buffer === tab.buffer && previous.text === basis.text ? previous.version : Math.max((previous?.version ?? -1) + 1, basis.version)
-    versions.set(basis.path, { version, text: basis.text, buffer: tab.buffer })
+    const tracked = capture(tab, basis)
+    const { version, owner } = tracked
+    const capturedOwners = new Map([[basis.path, tracked]])
     const synchronized = new Map<string, LanguageDocumentVersion>([[basis.path, { version, bufferVersion: basis.version, text: basis.text }]])
     const before = basis.text.slice(0, cursor).split(/\r\n|\r|\n/)
     request.current?.abort(); const controller = new AbortController(); request.current = controller
     setChoices([]); setIndex(0); setProposal(undefined); setResult(''); input.notice(`Language service: ${action}…`)
-    const current = () => !controller.signal.aborted && live.current.current() === tab && tab.buffer.snapshot().version === basis.version && tab.buffer.snapshot().text === basis.text
+    const current = () => !controller.signal.aborted && live.current.current() === tab && tab.buffer.snapshot().version === basis.version && tab.buffer.snapshot().text === basis.text &&
+      [...capturedOwners].every(([path, tracked]) => { const tab = live.current.tabs.entries.get(path); return tab === tracked.tab && tab.buffer === tracked.buffer && !tab.limited })
     try {
       // Synchronize every other dirty tab before a workspace edit request. Each
       // version remains bound to its exact request-time text and buffer owner.
-      const captures: { path: string; text: string; version: number }[] = []
+      const captures: { path: string; text: string; version: number; owner: symbol }[] = []
       if (action === 'rename' || action === 'codeActions') {
         for (const [path, other] of input.tabs.entries) {
           if (other === tab || other.limited) continue
-          const state = other.buffer.snapshot(), previous = versions.get(path)
-          const transportVersion = previous?.buffer === other.buffer && previous.text === state.text ? previous.version : Math.max((previous?.version ?? -1) + 1, state.version)
-          versions.set(path, { version: transportVersion, text: state.text, buffer: other.buffer })
-          synchronized.set(path, { version: transportVersion, bufferVersion: state.version, text: state.text })
-          captures.push({ path, text: state.text, version: transportVersion })
+          const state = other.buffer.snapshot(), tracked = capture(other, state)
+          capturedOwners.set(path, tracked)
+          synchronized.set(path, { version: tracked.version, bufferVersion: state.version, text: state.text })
+          captures.push({ path, text: state.text, version: tracked.version, owner: tracked.owner })
         }
       }
-      const reply = await service.request({ path: basis.path, text: basis.text, version, action, documents: captures, line: before.length - 1, character: before.at(-1)!.length, ...(newName === undefined ? {} : { newName }) }, controller.signal)
+      const reply = await service.request({ path: basis.path, text: basis.text, version, owner, action, documents: captures, line: before.length - 1, character: before.at(-1)!.length, ...(newName === undefined ? {} : { newName }) }, controller.signal)
       if (!current() || reply.version !== version) { if (!controller.signal.aborted) input.notice('Language result is outdated. Request it again.'); return }
       if (reply.unavailable) { input.notice(reply.unavailable); return }
       const selected = (label: string, choose: Choice['choose']): Choice => ({ label, choose: () => { if (!current()) { input.notice('Language result is stale. Request again.'); clear(); return }; return choose() } })

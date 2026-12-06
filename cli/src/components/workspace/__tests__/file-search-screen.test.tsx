@@ -37,6 +37,29 @@ renderTest('path results update after debounce and Enter opens the exact highlig
   } finally { await screen.close() }
 })
 
+renderTest('Enter cannot activate a result from the previous query while a new search is pending', async () => {
+  const files: WorkspaceFilesPort = {
+    listDirectory: async () => ({ path: '', entries: [file('old.txt'), file('new.txt')], truncated: false }),
+    readFile: async (path) => snapshot(path, ''),
+  }
+  const screen = await render(files)
+  try {
+    await React.act(async () => screen.mockInput.typeText('old'))
+    await screen.waitSearch()
+    expect(await screen.frame()).toContain('› old.txt')
+    await React.act(async () => {
+      for (let i = 0; i < 3; i++) screen.mockInput.pressKey('\x7f')
+      screen.mockInput.typeText('new')
+      screen.mockInput.pressEnter()
+    })
+    expect(screen.opened).toEqual([])
+    await screen.waitSearch()
+    expect(await screen.frame()).toContain('› new.txt')
+    await React.act(async () => screen.mockInput.pressEnter())
+    expect(screen.opened).toEqual([{ path: 'new.txt', line: undefined }])
+  } finally { await screen.close() }
+})
+
 renderTest('text results carry the exact source line and suspended screens do not read', async () => {
   const reads: string[] = []
   const files: WorkspaceFilesPort = {

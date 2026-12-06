@@ -199,6 +199,31 @@ fn text_field<'a>(request: &'a Value, name: &str) -> R<&'a str> {
     }
 }
 
+fn expected_mutation_identity(row: &Value) -> R<Option<(u64, u128)>> {
+    let Some(value) = row.get("expectedIdentity") else {
+        return Ok(None);
+    };
+    let number = |name| {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 39 && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u128>().ok())
+    };
+    match (
+        number("dev").and_then(|dev| u64::try_from(dev).ok()),
+        number("ino"),
+    ) {
+        (Some(dev), Some(ino)) if ino != 0 && row.get("basis").is_some_and(Value::is_string) => {
+            Ok(Some((dev, ino)))
+        }
+        _ => Err(Refusal::new(
+            "bad-transaction",
+            "expectedIdentity requires a valid file identifier and an existing-file basis",
+        )),
+    }
+}
+
 fn int_field(request: &Value, name: &str) -> R<i64> {
     request
         .get(name)
@@ -514,7 +539,9 @@ impl Authority {
             "lease-renew" => self.lease_renew(request),
             "lease-release" => self.lease_release(request),
             "commit" => self.commit(request),
-            "commit-transaction" => self.commit_transaction(request),
+            "commit-transaction" | "commit-transaction-with-identity" => {
+                self.commit_transaction(request)
+            }
             "recover-transactions" => self.retry_file_transaction_recovery(request),
             "land" => self.land(request),
             "snapshot-publish" => self.publish_turn_snapshot(request),

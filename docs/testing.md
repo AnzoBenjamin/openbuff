@@ -273,6 +273,38 @@ when retaining structured receipts and narrow/wide terminal captures. The
 fixture refuses to overwrite it. These checks do not validate supported
 platforms other than the Linux test host and do not replay managed work.
 
+For the Workspace **Needs attention** section, run the native renderer and
+projection regressions directly:
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/components/__tests__/workspace-screen.test.tsx \
+  ./src/utils/__tests__/workspace-navigation.test.ts
+```
+
+At 60×18, check that waiting, blocked and interrupted current sessions and
+failed or cleanup-unconfirmed managed runs use their existing row identities.
+The fixture checks that movement only selects, last-seen sources are labeled,
+and Enter opens the exact session or inspects the exact available worker
+capture. A vanished selection never opens a neighboring row.
+
+### Guarded Git actions in Changes
+
+On Linux, run the real temporary repository tests plus the mounted confirmation panels:
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/workspace/__tests__/workspace-git-index.test.ts \
+  ./src/workspace/__tests__/workspace-git-discard.test.ts \
+  ./src/workspace/__tests__/workspace-git-commit.test.ts \
+  ./src/components/workspace/__tests__/workspace-git-action-panel.test.tsx \
+  ./src/components/workspace/__tests__/repository-browser-screen.test.tsx
+```
+
+The mutation fixtures use owned disposable checkouts. They inspect the actual index, branch and worktree, not just displayed status. Discard needs private preimage storage and the selected mutation authority's pre-publication checks. Staged commit needs the admitted local execution path and refuses unsupported hook/signing policies. Neither operation is implied by opening a preview or restarting the CLI.
+
 ## Editor workspace acceptance
 
 The Files editor has a separate bounded text engine, ranged read-only documents,

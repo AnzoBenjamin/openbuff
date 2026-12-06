@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import stringWidth from 'string-width'
 
-import { prepareProjectReplacement, type ProjectEditPreview } from '../../editor/editor-project-edits'
+import { prepareProjectReplacement, type ProjectEditPreview, type ProjectEditRecovery } from '../../editor/editor-project-edits'
 import type { EditorTabs } from '../../editor/editor-tabs'
 import { useTerminalDimensions } from '../../hooks/use-terminal-dimensions'
 import { useTheme } from '../../hooks/use-theme'
@@ -16,6 +16,7 @@ export interface WorkspaceReplaceScreenProps {
   root: string
   files: WorkspaceFilesPort
   tabs: EditorTabs
+  services?: ProjectEditRecovery
   active?: boolean
   isInputActive?(): boolean
   onClose(): void
@@ -27,7 +28,7 @@ const sourceText = (s: string) => safe(s.replace(/\r/g, '\\r').replace(/\n/g, '\
 
 /** Enter builds a preview, never applies it. Ctrl+Enter applies the exact preview.
  * Dirty buffers remain owned by the shared tabs registry when the screen closes. */
-export function WorkspaceReplaceScreen({ root, files, tabs, active = true, isInputActive, onClose, onApplied }: WorkspaceReplaceScreenProps) {
+export function WorkspaceReplaceScreen({ root, files, tabs, services, active = true, isInputActive, onClose, onApplied }: WorkspaceReplaceScreenProps) {
   const theme = useTheme()
   const { terminalWidth: width, terminalHeight: height } = useTerminalDimensions()
   const [query, setQuery] = useState(empty)
@@ -47,7 +48,7 @@ export function WorkspaceReplaceScreen({ root, files, tabs, active = true, isInp
   useEffect(() => {
     if (!active) cancel()
     return () => { request.current?.abort(); generation.current++ }
-  }, [active, files, tabs, root])
+  }, [active, files, tabs, root, services])
   const invalidate = () => { cancel(); live.current.preview = undefined; setPreview(undefined); setSelected(0); setDetailPage(0) }
   const change = (next: InputValue) => {
     if (!canInput()) return
@@ -62,7 +63,7 @@ export function WorkspaceReplaceScreen({ root, files, tabs, active = true, isInp
     const id = ++generation.current, controller = new AbortController()
     request.current = controller; live.current.busy = true; setBusy(true)
     setNotice('Scanning complete eligible text files and unsaved buffers…')
-    const result = await prepareProjectReplacement({ files, tabs, query: live.current.query.text,
+    const result = await prepareProjectReplacement({ files, tabs, recovery: services, query: live.current.query.text,
       replacement: live.current.replacement.text, signal: controller.signal })
     if (id !== generation.current || controller.signal.aborted) return
     request.current = undefined; live.current.busy = false; setBusy(false)

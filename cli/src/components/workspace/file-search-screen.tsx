@@ -46,9 +46,14 @@ export function FileSearchScreen({ root, tabs, files, mode, suspended = false, i
   const request = useRef<AbortController | undefined>(undefined)
   const alive = useRef(true)
   const page = Math.max(1, height - 8)
-  const updateInput = (next: InputValue) => { inputRef.current = next; setInput(next) }
+  const activation = useRef(0)
+  const updateInput = (next: InputValue) => {
+    if (inputRef.current.text !== next.text) activation.current++
+    inputRef.current = next; setInput(next)
+  }
   const select = (index: number) => {
     const next = Math.max(0, Math.min(matchesRef.current.length - 1, index))
+    if (selectedRef.current !== next) activation.current++
     selectedRef.current = next
     setSelected(next)
   }
@@ -58,12 +63,20 @@ export function FileSearchScreen({ root, tabs, files, mode, suspended = false, i
   })
   const openSelected = async () => {
     if (!active()) return
+    const basis = completed.current
+    if (!basis || basis.files !== files || basis.mode !== mode || basis.query !== inputRef.current.text) return
     const item = matchesRef.current[selectedRef.current]
     if (!item) return
+    const ticket = ++activation.current
+    const stillSelected = () => alive.current && active() && activation.current === ticket &&
+      completed.current === basis && basis.query === inputRef.current.text && matchesRef.current[selectedRef.current] === item
     try {
       await assertWorkspaceSearchMatchCurrent(files, item, buffers())
-      if (active()) onOpen(item.path, item.line)
-    } catch { setNotice('Search result is stale. Change the query or Refresh before opening.'); setStatus('error'); completed.current = undefined }
+      if (stillSelected()) onOpen(item.path, item.line)
+    } catch {
+      if (!stillSelected()) return
+      setNotice('Search result is stale. Change the query or Refresh before opening.'); setStatus('error'); completed.current = undefined
+    }
   }
 
   useEffect(() => {
@@ -80,7 +93,10 @@ export function FileSearchScreen({ root, tabs, files, mode, suspended = false, i
       setStatus('idle'); setNotice('Enter text to search project files.')
       return () => { alive.current = false }
     }
-    if (completed.current?.files === files && completed.current.mode === mode && completed.current.query === input.text) return
+    if (completed.current?.files === files && completed.current.mode === mode && completed.current.query === input.text) {
+      return () => { alive.current = false; activation.current++ }
+    }
+    completed.current = undefined
     const id = ++generation.current
     request.current?.abort()
     const controller = new AbortController()
@@ -113,7 +129,7 @@ export function FileSearchScreen({ root, tabs, files, mode, suspended = false, i
   const interceptKey = (key: { name: string; ctrl?: boolean }) => {
     if (!active()) return true
     if (key.ctrl && key.name === 'r') { completed.current = undefined; setRefresh(value => value + 1); return true }
-    if (key.name === 'escape') { onClose(); return true }
+    if (key.name === 'escape') { activation.current++; onClose(); return true }
     if (key.name === 'up' || key.name === 'down' || key.name === 'pageup' || key.name === 'pagedown') {
       const step = key.name.startsWith('page') ? page : 1
       select(selectedRef.current + (key.name === 'up' || key.name === 'pageup' ? -step : step))

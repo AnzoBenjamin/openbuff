@@ -14,7 +14,21 @@ export type EditorTab = {
 
 /** Explicitly retained tabs never make room for a preview. Dirty previews promote. */
 export class EditorTabs {
+  private readonly closeListeners = new Set<(path: string, tab: EditorTab) => void>()
+
   constructor(readonly entries = new Map<string, EditorTab>()) {}
+
+  onClose(listener: (path: string, tab: EditorTab) => void): () => void {
+    this.closeListeners.add(listener)
+    return () => { this.closeListeners.delete(listener) }
+  }
+
+  close(path: string, expected = this.entries.get(path)): boolean {
+    if (!expected || this.entries.get(path) !== expected) return false
+    this.entries.delete(path)
+    for (const listener of this.closeListeners) listener(path, expected)
+    return true
+  }
 
   pin(path: string): void {
     const tab = this.entries.get(path)
@@ -42,11 +56,12 @@ export class EditorTabs {
     if (this.entries.size >= 32 && !replaceable) return { reason: '32 retained tabs are open. Close a clean tab before opening another file.' }
     // Construct first: invalid input must not dispose the last usable preview.
     const tab: EditorTab = {
-      buffer: new EditorBuffer({ path: snapshot.path, text: snapshot.text, baseHash: createHash('sha256').update(snapshot.text).digest('hex') }),
+      buffer: new EditorBuffer({ path: snapshot.path, text: snapshot.text, baseHash: createHash('sha256').update(snapshot.text).digest('hex'),
+        mutationBasis: snapshot.truncated || snapshot.kind !== 'text' ? undefined : snapshot.mutationBasis }),
       pinned: !preview, limited: snapshot.truncated || snapshot.kind === 'binary', snapshot,
       scroll: 0, startLine: 1, nextOffset: Buffer.byteLength(snapshot.text),
     }
-    if (replaceable) this.entries.delete(replaceable[0])
+    if (replaceable) this.close(...replaceable)
     this.entries.set(snapshot.path, tab)
     return { tab }
   }

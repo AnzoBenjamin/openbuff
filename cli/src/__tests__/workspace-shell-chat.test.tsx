@@ -18,11 +18,16 @@ import { drainPersistenceQueue } from '../utils/persistence-queue'
 import { computeWorkspaceShellLayout } from '../components/workspace/workspace-shell'
 import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
 import { buildHarnessApprovalPrompt } from '../utils/create-run-config'
+import { getCommandApprovalOverride, setCommandApprovalMode } from '../utils/command-approvals'
+import { createTextDocument } from '../utils/output-document'
+import * as relay from '../utils/local-coordination-relay'
+import * as jobsClient from '../utils/worktree-jobs'
+import type { ServedJobsSnapshot } from '@openbuff/sdk'
 
 enableMapSet()
 initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
-const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f8: '\x1b[19~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
+const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
 
 async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
   const temp = realpathSync(mkdtempSync(path.join(tmpdir(), 'ob-p0-shell-')))
@@ -46,6 +51,7 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
   useChatStore.getState().reset()
   useChatStore.setState({ agentMode: 'DEFAULT' })
   usePermissionsStore.getState().close()
+  useOutputReaderStore.getState().close()
   let clientCalls = 0
   const client = spyOn(clients, 'getCodebuffClient').mockImplementation(async () => { clientCalls++; throw new Error('Navigation must not send') })
   const ready = spyOn(readiness, 'getOpenbuffProviderReadiness').mockReturnValue({ ok: true })
@@ -74,20 +80,25 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
     for (let attempt = 0; attempt < 80; attempt++) { output = await frame(); if (output.includes(text)) return output }
     throw new Error(`Missing ${text}:\n${output}`)
   }
+  const palette = async (search: string) => {
+    await press('\x10'); await see('Search commands or files')
+    await React.act(async () => setup.mockInput.pasteBracketedText(search))
+    await press('enter')
+  }
   const selectFile = async () => {
     await press('f2'); await see('fixture.ts')
     // Startup can create bounded index/log directories; selection is deliberate.
     for (let i = 0; i < 12 && !(await frame()).includes('› fixture.ts'); i++) await press('down')
     await press('enter'); await see('alpha source')
   }
-  return { root, frame, press, see, selectFile, setup, calls: () => clientCalls,
+  return { root, frame, press, see, palette, selectFile, setup, calls: () => clientCalls,
     close: async () => {
       await React.act(async () => setup.renderer.destroy())
       useThemeStore.getState().setThemeName(previousTheme)
       query.clear(); await drainPersistenceQueue()
       client.mockRestore(); ready.mockRestore(); clients.setAttachTarget(previousAttach)
       AskUserBridge.cancelAll()
-      usePermissionsStore.getState().close(); useChatStore.getState().reset()
+      usePermissionsStore.getState().close(); useOutputReaderStore.getState().close(); useChatStore.getState().reset()
       if (previousRoot) setProjectRoot(previousRoot)
       setCurrentChatId(previousChat)
       if (previousConfig === undefined) delete process.env.OPENBUFF_CONFIG_DIR
@@ -216,3 +227,151 @@ renderTest('P0 approval/question preemption and resize restore the exact source 
     expect(screen.calls()).toBe(0)
   } finally { await screen.close() }
 }, 15_000)
+
+function ask(question: string) {
+  useChatStore.getState().setAskUserState({ toolCallId: question,
+    questions: [{ question, options: ['Yes', 'No'] }], selectedAnswers: [-1], otherTexts: [''] })
+}
+
+renderTest('same-frame decision blocks attachment removal, selection and close; returns to the exact attachment', async () => {
+  const screen = await fixture()
+  try {
+    await React.act(async () => {
+      for (const id of ['first', 'second']) {
+        useChatStore.getState().addPendingAttachment({ kind: 'text', id, content: id, preview: id, charCount: id.length })
+      }
+    })
+    await screen.palette('Attachments')
+    await screen.see('Composer attachments · 1/2')
+    await screen.press('down')
+    await screen.see('› Text · second')
+    await React.act(async () => {
+      ask('Attachment preemption question')
+      for (const key of ['x', '\x1b[A', keys.escape!]) screen.setup.mockInput.pressKey(key)
+    })
+    expect(await screen.see('Attachment preemption question')).not.toContain('Composer attachments')
+    expect(useChatStore.getState().pendingAttachments.map(a => a.id)).toEqual(['first', 'second'])
+    await React.act(async () => useChatStore.getState().setAskUserState(null))
+    expect(await screen.see('Composer attachments · 2/2')).toContain('› Text · second')
+    await screen.press('x')
+    expect(useChatStore.getState().pendingAttachments.map(a => a.id)).toEqual(['first'])
+  } finally { await screen.close() }
+})
+
+renderTest('same-frame decision blocks queue editor paste and save, preserving its unsaved text and cursor', async () => {
+  const screen = await fixture()
+  try {
+    await React.act(async () => {
+      const store = useChatStore.getState()
+      store.setIsChainInProgress(true)
+      store.setInputValue({ text: 'queued original', cursorPosition: 15, lastEditDueToNav: false })
+    })
+    await screen.press('enter')
+    await screen.palette('Work queue')
+    await screen.see('Work queue · 1 prompts')
+    await screen.press('e')
+    await screen.press('!')
+    await screen.press('\x1b[D')
+    await screen.see('Enter saves · Shift+Enter newline')
+    await React.act(async () => {
+      ask('Queue preemption question')
+      screen.setup.mockInput.pressKey('X')
+      screen.setup.mockInput.pressEnter()
+    })
+    expect(await screen.see('Queue preemption question')).not.toContain('Work queue')
+    await React.act(async () => useChatStore.getState().setAskUserState(null))
+    await screen.see('Enter saves · Shift+Enter newline')
+    await screen.press('Y', 'enter')
+    expect(await screen.see('Queued prompt saved')).toContain('queued originalY!')
+    expect(screen.calls()).toBe(0)
+  } finally { await screen.close() }
+})
+
+renderTest('same-frame decision blocks reader navigation and close, preserving its position', async () => {
+  const screen = await fixture()
+  try {
+    await React.act(async () => useOutputReaderStore.getState().open({ document: createTextDocument({
+      id: 'shell-focus-reader', title: 'Focus test reader', text: 'first\nsecond\nthird',
+    }) }))
+    const retained = useOutputReaderStore.getState().request
+    await screen.press('down')
+    await screen.see('Line 2/3')
+    await React.act(async () => {
+      ask('Reader preemption question')
+      screen.setup.mockInput.pressArrow('down')
+      screen.setup.mockInput.pressEscape()
+    })
+    expect(await screen.see('Reader preemption question')).not.toContain('Focus test reader')
+    expect(useOutputReaderStore.getState().request).toBe(retained)
+    await React.act(async () => useChatStore.getState().setAskUserState(null))
+    expect(await screen.see('Focus test reader')).toContain('Line 2/3')
+    await screen.press('escape')
+    expect(useOutputReaderStore.getState().request).toBeNull()
+  } finally { await screen.close() }
+})
+
+renderTest('approval visually and financially independent of Permissions, then restores its exact selection', async () => {
+  const screen = await fixture()
+  const previousMode = getCommandApprovalOverride()
+  try {
+    setCommandApprovalMode(undefined)
+    await React.act(async () => usePermissionsStore.getState().open())
+    await screen.see('Permissions')
+    expect(await screen.press('\x1b[A')).toContain('› Allow all')
+    const request = { action: 'arbitrary-code' as const, target: 'Exact shell focus command', commandHash: 'fixture', risk: 'high' as const, reason: 'Approval fixture' }
+    let response!: Promise<unknown>
+    await React.act(async () => {
+      response = AskUserBridge.request('harness-approval', [buildHarnessApprovalPrompt(request)], undefined, request)
+      screen.setup.mockInput.pressEnter() // Must not apply the previously focused Allow all choice.
+    })
+    expect(getCommandApprovalOverride()).toBeUndefined()
+    expect((await screen.see(request.target))).not.toContain('Permissions')
+    await screen.press('down')
+    await screen.press('enter')
+    expect(AskUserBridge.getPendingRequest()).not.toBeNull()
+    await screen.press('\t')
+    await screen.press('enter')
+    expect(AskUserBridge.getPendingRequest()).toBeNull()
+    expect(await response).toEqual({ answers: [{ questionIndex: 0, selectedOption: 'Deny' }] })
+    expect(await screen.see('Permissions')).toContain('› Allow all')
+    expect(getCommandApprovalOverride()).toBeUndefined()
+    await screen.press('enter')
+    expect(getCommandApprovalOverride()).toBe('allow-all')
+    expect(usePermissionsStore.getState().isOpen).toBe(false)
+  } finally { setCommandApprovalMode(previousMode); await screen.close() }
+})
+
+renderTest('F9 pages older Jobs output and only opens Extensions from bare Chat', async () => {
+  const screen = await fixture()
+  const snapshot: ServedJobsSnapshot = { generation: crypto.randomUUID(), revision: 1, omitted: 0, receipts: [],
+    jobs: [{ jobId: 'shell-job', label: 'Focus test job', state: 'running', runId: 'run', agentId: 'builder', createdAt: 1, canStop: false }] }
+  const shared = spyOn(relay, 'hasStandaloneCoordination').mockReturnValue(true)
+  const cursor = { sequence: 1, offset: 0 }
+  const requests: unknown[] = []
+  const service = spyOn(jobsClient, 'sharedWorktreeJobsClient').mockReturnValue({
+    getViewer: async () => { throw new Error('Unused viewer') },
+    close: async () => {},
+    jobs: async (request, options) => {
+      if (request.op === 'snapshot') return { status: 'ok', snapshot }
+      if (request.op === 'wait') return new Promise(resolve => {
+        options?.signal?.addEventListener('abort', () => resolve({ status: 'unavailable' }), { once: true })
+      })
+      if (request.op === 'output') {
+        requests.push(request.before)
+        return { status: 'output', output: request.before ? { text: 'Older fixture output', truncated: false }
+          : { text: 'Tail fixture output', truncated: true, nextBefore: cursor } }
+      }
+      return { status: 'unavailable' }
+    },
+  })
+  try {
+    await screen.press('f9'); await screen.see('Extensions')
+    await screen.press('escape')
+    await screen.press('f10'); await screen.see('Focus test job')
+    await screen.press('enter'); await screen.see('F9 older output')
+    await screen.press('f9'); await screen.see('Older fixture output')
+    expect(requests).toEqual([undefined, cursor])
+    await screen.press('escape'); await screen.see('Live snapshot')
+    expect(screen.calls()).toBe(0)
+  } finally { await screen.close(); service.mockRestore(); shared.mockRestore() }
+})

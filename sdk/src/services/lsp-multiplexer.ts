@@ -449,7 +449,7 @@ class LspServerConnection {
   private nextRequestId = INITIALIZE_REQUEST_ID + 1
   private frameBuffer: Buffer = Buffer.alloc(0)
   private running = false
-  private readonly opened = new Map<string, number>()
+  private readonly opened = new Map<string, { version: number; lease?: symbol }>()
   private readonly semanticBasis = new Map<string, SemanticDocumentBasis>()
   private readonly editorDocuments = new Map<string, EditorDocument>()
   private readonly editorDiagnostics = new Map<string, { wireVersion: number; items: LspEditorDiagnostic[] }>()
@@ -646,13 +646,14 @@ class LspServerConnection {
     version: number,
     text: string,
     sent: boolean,
+    lease?: symbol,
   ): void {
     this.forgetSemanticBasis(uri)
     if (!sent) {
       this.opened.delete(uri)
       return
     }
-    this.opened.set(uri, version)
+    this.opened.set(uri, { version, lease })
     if (
       !Number.isSafeInteger(version) ||
       version < 0 ||
@@ -679,26 +680,27 @@ class LspServerConnection {
     languageId: string,
     version: number,
     text: string,
+    lease?: symbol,
   ): void {
     this.editorDocuments.delete(uri)
     this.editorDiagnostics.delete(uri)
-    const previous = this.opened.get(uri)
+    const previous = this.versionOf(uri)
     const sent = this.notify('textDocument/didOpen', {
       textDocument: { uri, languageId, version, text },
     })
-    this.rememberDocument(uri, version, text, sent)
+    this.rememberDocument(uri, version, text, sent, lease)
     if (previous !== undefined) this.forgetSemanticBasis(uri)
   }
 
-  didChange(uri: string, version: number, text: string): void {
+  didChange(uri: string, version: number, text: string, lease?: symbol): void {
     this.editorDocuments.delete(uri)
     this.editorDiagnostics.delete(uri)
-    const previous = this.opened.get(uri)
+    const previous = this.versionOf(uri)
     const sent = this.notify('textDocument/didChange', {
       textDocument: { uri, version },
       contentChanges: [{ text }],
     })
-    this.rememberDocument(uri, version, text, sent)
+    this.rememberDocument(uri, version, text, sent, lease)
     if (previous !== undefined && version <= previous)
       this.forgetSemanticBasis(uri)
   }
@@ -811,11 +813,11 @@ class LspServerConnection {
     return document && this.versionOf(uri) === document.wireVersion && this.hasEditorText(uri, document.text) ? document : undefined
   }
 
-  rememberEditorDocument(uri: string, version: number, text: string): void {
-    const wireVersion = this.versionOf(uri)
-    if (wireVersion === undefined || !this.hasEditorText(uri, text))
+  rememberEditorDocument(uri: string, version: number, text: string, lease?: symbol): void {
+    const open = this.opened.get(uri)
+    if (!open || open.lease !== lease || !this.hasEditorText(uri, text))
       throw new LspServerError('Editor sync basis unavailable.', { reason: 'stopped' })
-    this.editorDocuments.set(uri, { version, wireVersion, text })
+    this.editorDocuments.set(uri, { version, wireVersion: open.version, text, lease })
     while (this.editorDocuments.size > MAX_SEMANTIC_BASIS_DOCUMENTS)
       this.editorDocuments.delete(this.editorDocuments.keys().next().value!)
   }
@@ -896,7 +898,12 @@ class LspServerConnection {
   }
 
   versionOf(uri: string): number | undefined {
-    return this.opened.get(uri)
+    return this.opened.get(uri)?.version
+  }
+
+  editorWireVersion(uri: string, lease: symbol): number | undefined {
+    const open = this.opened.get(uri)
+    return open && open.lease === lease ? open.version : undefined
   }
 
   hasEditorText(uri: string, text: string): boolean {
@@ -1309,7 +1316,7 @@ export type LspEditorCompletion = { label: string; edits: LspTextEdit[] }
 export type LspEditorDiagnostic = { range: LspRange; message: string; severity?: number; code?: string | number; source?: string }
 export type LspEditorDiagnostics = { items: LspEditorDiagnostic[]; pending?: true }
 export type LspEditorCodeAction = { title: string; edit?: LspEditorWorkspaceEdit; unavailable?: string }
-type EditorDocument = { version: number; wireVersion: number; text: string }
+type EditorDocument = { version: number; wireVersion: number; text: string; lease?: symbol }
 
 const MAX_EDITOR_ITEMS = 256
 const MAX_EDITOR_EDITS = 4096
@@ -1369,19 +1376,20 @@ export function editorSnippetText(source: string): string {
   return parse(false, 0)
 }
 
-export type LspEditorRequest = {
-  filePath: string
-  text: string
-  version: number
+type LspEditorDocument = { filePath: string; text: string; version: number; lease?: symbol }
+export type LspEditorClose = { filePath: string; lease: symbol }
+export type LspEditorRequest = LspEditorDocument & {
   action: 'symbols' | 'definition' | 'references' | 'hover' | 'completion' | 'format' | 'diagnostics' | 'rename' | 'codeActions'
   position?: LspPosition
   newName?: string
-  documents?: { filePath: string; text: string; version: number }[]
+  documents?: LspEditorDocument[]
 }
 
 export type LspMultiplexer = {
   /** Human editor queries only; dirty text stays inside this owned session. */
   editorRequest?(params: LspEditorRequest, context?: LspRequestContext): Promise<unknown>
+  /** Close a matching editor lease on warm connections only. */
+  closeEditorDocument?(params: LspEditorClose, context?: LspRequestContext): Promise<void>
   definition(
     params: {
       filePath: string
@@ -1827,6 +1835,21 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
     }
   }
 
+  async function syncDocument(entry: ServerEntry, { filePath, version: proposedVersion, text, lease }: LspEditorDocument, context?: LspRequestContext, open?: boolean) {
+    const connection = entry.connection
+    const uri = filePathToUri(filePath)
+    // Wire versions continue across didClose and server generations.
+    const version = reserveDocumentVersion(uri, connection, proposedVersion)
+    if (open || connection.versionOf(uri) === undefined) {
+      const { documentLanguageId } = resolveSourceLanguage(filePath)
+      await withResourceUse(entry, context, 'textDocument/didOpen', { uri, languageId: documentLanguageId, version, text },
+        () => connection.didOpen(uri, documentLanguageId, version, text, lease))
+    } else {
+      await withResourceUse(entry, context, 'textDocument/didChange', { uri, version, text },
+        () => connection.didChange(uri, version, text, lease))
+    }
+  }
+
   async function withServer<T>(
     filePath: string,
     method: string,
@@ -2109,6 +2132,21 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
   }
 
   return {
+    async closeEditorDocument({ filePath, lease }, context) {
+      if (disposed || context?.signal?.aborted) return
+      const uri = filePathToUri(filePath)
+      await Promise.all([...servers.values()].map(async entry => {
+        const connection = entry.connection
+        const wireVersion = connection.editorWireVersion(uri, lease)
+        if (!connection.isRunning || wireVersion === undefined) return
+        await withResourceUse(entry, context, 'textDocument/didClose', { uri }, () => {
+          // Admission awaits; neither a restart nor another sync may make
+          // this cleanup act on a newer transport document.
+          if (entry.connection === connection && connection.isRunning && connection.editorWireVersion(uri, lease) === wireVersion)
+            connection.didClose(uri)
+        })
+      }))
+    },
     async editorRequest(input, context) {
       const methods = {
         symbols: 'textDocument/documentSymbol', definition: 'textDocument/definition',
@@ -2131,7 +2169,7 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
       const entry = await raceAbort(acquire(input.filePath, context), context?.signal)
       const connection = entry.connection
       const uri = filePathToUri(input.filePath)
-      const captures = new Map<string, { filePath: string; text: string; version: number }>()
+      const captures = new Map<string, LspEditorDocument>()
       if (input.documents !== undefined && (!Array.isArray(input.documents) || input.documents.length > MAX_SEMANTIC_BASIS_DOCUMENTS))
         throw new LspServerError('Editor document capture limit.', { reason: 'pending-limit' })
       for (const document of [...(input.documents ?? []), input]) {
@@ -2141,15 +2179,15 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
         captureTextDocument(document.text)
         const targetUri = filePathToUri(document.filePath)
         const duplicate = captures.get(targetUri)
-        if (duplicate && (duplicate.text !== document.text || duplicate.version !== document.version))
+        if (duplicate && (duplicate.text !== document.text || duplicate.version !== document.version || duplicate.lease !== document.lease))
           throw new LspServerError('Conflicting captured editor document.', { reason: 'protocol' })
-        captures.set(targetUri, { filePath: document.filePath, text: document.text, version: document.version })
+        captures.set(targetUri, { filePath: document.filePath, text: document.text, version: document.version, lease: document.lease })
       }
       if (captures.size > MAX_SEMANTIC_BASIS_DOCUMENTS || [...captures.values()].reduce((n, doc) => n + Buffer.byteLength(doc.text), 0) > MAX_SEMANTIC_BASIS_BYTES)
         throw new LspServerError('Editor capture byte/document limit.', { reason: 'pending-limit' })
       for (const [targetUri, document] of captures) {
         const previous = connection.editorDocument(targetUri)
-        if (previous && (document.version < previous.version || document.version === previous.version && document.text !== previous.text))
+        if (previous && previous.lease === document.lease && (document.version < previous.version || document.version === previous.version && document.text !== previous.text))
           throw new LspServerError('Stale editor version.', { reason: 'stopped' })
       }
       for (const [targetUri, document] of captures) {
@@ -2158,14 +2196,15 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
         const source = getSourceLanguageIdentityForPath(document.filePath)
         if (!source || source.profileId !== entry.languageId) continue
         const previous = connection.editorDocument(targetUri)
-        if (!previous || previous.version !== document.version) {
-          await this.syncFile(document, context)
+        if (!previous || previous.lease !== document.lease || previous.version !== document.version) {
+          const targetEntry = await raceAbort(acquire(document.filePath, context), context?.signal)
+          await syncDocument(targetEntry, document, context)
           if (entry.connection !== connection || !connection.isRunning)
             throw new LspServerError('Editor server generation changed during sync.', { reason: 'stopped' })
           // Only this connection's exact synchronized documents can become
           // targets in the resulting workspace proposal.
-          if (connection.versionOf(targetUri) !== undefined && connection.hasEditorText(targetUri, document.text))
-            connection.rememberEditorDocument(targetUri, document.version, document.text)
+          if (targetEntry === entry && connection.hasEditorText(targetUri, document.text))
+            connection.rememberEditorDocument(targetUri, document.version, document.text, document.lease)
         }
       }
       const captured = connection.captureEditorDocuments()
@@ -2505,28 +2544,7 @@ export function createLspMultiplexer(options: LspMultiplexerOptions): LspMultipl
         )
         return
       }
-      // The caller's version is a proposal; the multiplexer owns the strictly
-      // increasing per-document sequence the server observes.
-      const version = reserveDocumentVersion(uri, entry.connection, proposedVersion)
-      const known = entry.connection.versionOf(uri)
-      if (open || known === undefined) {
-        const { documentLanguageId } = resolveSourceLanguage(filePath)
-        await withResourceUse(
-          entry,
-          executionContext,
-          'textDocument/didOpen',
-          { uri, languageId: documentLanguageId, version, text },
-          () => entry.connection.didOpen(uri, documentLanguageId, version, text),
-        )
-      } else {
-        await withResourceUse(
-          entry,
-          executionContext,
-          'textDocument/didChange',
-          { uri, version, text },
-          () => entry.connection.didChange(uri, version, text),
-        )
-      }
+      await syncDocument(entry, { filePath, version: proposedVersion, text }, executionContext, open)
     },
     warmServerCount: () => servers.size,
     async dispose() {

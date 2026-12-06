@@ -284,11 +284,15 @@ impl Authority {
         let normalized: Vec<Value> = rows
             .iter()
             .map(|row| {
-                json!({
+                let mut bound = json!({
                     "scope": row.get("scope"), "basis": row.get("basis"),
                     "contentHex": row.get("contentHex"), "mode": row.get("mode"),
                     "requireParent": row.get("requireParent"),
-                })
+                });
+                if let Some(identity) = row.get("expectedIdentity") {
+                    bound["expectedIdentity"] = identity.clone();
+                }
+                bound
             })
             .collect();
         let fingerprint =
@@ -358,7 +362,8 @@ impl Authority {
                         .with(json!({"scope": scope, "observed": observed})),
                 );
             }
-            data.push((scope, generation, basis, content, row));
+            let expected = expected_mutation_identity(row)?;
+            data.push((scope, generation, basis, content, row, expected));
         }
         for scope in &seen {
             if scope
@@ -373,12 +378,16 @@ impl Authority {
         }
 
         let mut items = Vec::with_capacity(data.len());
-        for (scope, generation, basis, content, row) in data {
+        for (scope, generation, basis, content, row, expected) in data {
             let create_parent =
                 basis.is_none() && row.get("requireParent").and_then(Value::as_bool) != Some(true);
             let (directory, target) = self.transaction_parent(scope, create_parent)?;
             let before = file_identity(&target)?;
-            if before.as_ref().map(|e| e.hash.as_str()) != basis {
+            if before.as_ref().map(|e| e.hash.as_str()) != basis
+                || expected.is_some_and(|id| {
+                    before.as_ref().map(|file| (file.dev, u128::from(file.ino))) != Some(id)
+                })
+            {
                 return Err(Refusal::new(
                     "basis-conflict",
                     "file changed after transaction preflight",
@@ -497,7 +506,14 @@ impl Authority {
                 return self.recover_file_transaction(id);
             }
         }
-        let outcome = json!({"transactionId": id, "status": "committed", "restored": []});
+        let mut outcome = json!({"transactionId": id, "status": "committed", "restored": []});
+        if rows.iter().any(|row| row.get("expectedIdentity").is_some()) {
+            outcome["postImages"] = json!(stages.iter().filter_map(|stage| {
+                stage.after.as_ref().map(|file| json!({ "scope": stage.scope, "identity": {
+                    "dev": file.dev.to_string(), "ino": file.ino.to_string(),
+                }}))
+            }).collect::<Vec<_>>());
+        }
         self.complete_file_transaction(id, "committed", outcome.clone())?;
         self.clean_transaction_stages(&stages);
         Ok(outcome)

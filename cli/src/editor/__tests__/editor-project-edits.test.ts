@@ -1,17 +1,25 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { Database } from 'bun:sqlite'
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { EditorTabs } from '../editor-tabs'
+import { EditorLifecycle, type EditorLifecyclePersistence } from '../editor-lifecycle'
+import { createEditorPersistence } from '../editor-persistence'
 import { prepareProjectReplacement, prepareSemanticWorkspaceEdits, type ProjectEditPreparation } from '../editor-project-edits'
 import { createScopedWorkspaceFiles } from '../../workspace/workspace-scope'
 import { createLocalWorkspaceFiles, type WorkspaceFilesPort, type WorkspaceFileSnapshot } from '../../workspace/workspace-files'
 
 const snapshot = (p: string, text: string): WorkspaceFileSnapshot => ({ path: p, text, kind: 'text',
   byteLength: Buffer.byteLength(text), truncated: false, revision: `basis:${text}` })
-function fixture(input: Record<string, string>) {
+function recoveryFixture(overrides: Partial<EditorLifecyclePersistence> = {}) {
+  const lifecycle = new EditorLifecycle({ initializeRecovery: async () => {}, enqueueRecovery: () => {},
+    enqueueRecoveryBatch: () => {}, flushRecovery: async () => {}, listRecovery: async () => [], ...overrides })
+  return { lifecycle, persistence: { save: async () => ({ status: 'unavailable' as const, message: 'Fixture' }) } }
+}
+function fixture(input: Record<string, string>, overrides?: Partial<EditorLifecyclePersistence>) {
   const disk = new Map(Object.entries(input))
   const tabs = new EditorTabs()
   const files: WorkspaceFilesPort = {
@@ -21,7 +29,8 @@ function fixture(input: Record<string, string>) {
       return snapshot(p, disk.get(p)!)
     },
   }
-  return { files, tabs, disk, prepare: (query = 'foo', replacement = 'longer') => prepareProjectReplacement({ files, tabs, query, replacement }) }
+  const recovery = recoveryFixture(overrides)
+  return { files, tabs, disk, recovery, prepare: (query = 'foo', replacement = 'longer') => prepareProjectReplacement({ files, tabs, recovery, query, replacement }) }
 }
 function preview(result: ProjectEditPreparation) {
   if (!result.ok) throw new Error(result.reason)
@@ -73,7 +82,7 @@ describe('project edit transactions', () => {
       await writeFile(path.join(root, 'b.ts'), 'foo')
       const files = createLocalWorkspaceFiles(root), tabs = new EditorTabs()
       const a = tabs.open(await files.readFile('a.ts')).tab!
-      const plan = preview(await prepareProjectReplacement({ files, tabs, query: 'foo', replacement: 'bar' }))
+      const plan = preview(await prepareProjectReplacement({ files, tabs, recovery: recoveryFixture(), query: 'foo', replacement: 'bar' }))
       await writeFile(path.join(root, 'b.ts'), 'agent changed disk')
       expect(await plan.apply()).toMatchObject({ ok: false, reason: expect.stringContaining('disk changed') })
       expect(a.buffer.snapshot()).toMatchObject({ text: 'foo', dirty: false })
@@ -82,6 +91,76 @@ describe('project edit transactions', () => {
       expect(await readFile(path.join(root, 'a.ts'), 'utf8')).toBe('foo')
       expect(await readFile(path.join(root, 'b.ts'), 'utf8')).toBe('agent changed disk')
     } finally { await rm(root, { recursive: true, force: true }) }
+  })
+
+  test('recovery must finish initializing before publication; refusal leaves every buffer alone', async () => {
+    let deny!: (reason: Error) => void, calls = 0
+    const f = fixture({ a: 'foo', b: 'foo' }, {
+      initializeRecovery: () => new Promise((_resolve, reject) => { deny = reject }),
+      enqueueRecoveryBatch: () => { calls++ },
+    })
+    const plan = preview(await f.prepare())
+    const applying = plan.apply()
+    expect(f.tabs.entries.size).toBe(0)
+    deny(new Error('permission verification failed'))
+    expect(await applying).toMatchObject({ ok: false, reason: expect.stringContaining('Recovery unavailable') })
+    expect(f.tabs.entries.size).toBe(0)
+    expect(f.recovery.lifecycle.hasDirty()).toBe(false)
+    expect(calls).toBe(0)
+  })
+
+  test('rolls back a real second-row failure, then journals the entire retry and can Save without any editor pane', async () => {
+    const temporary = await mkdtemp(path.join(os.tmpdir(), 'openbuff-replace-journal-'))
+    const root = path.join(temporary, 'project'), stateDir = path.join(temporary, 'state')
+    let persistence: ReturnType<typeof createEditorPersistence> | undefined
+    let reopened: typeof persistence
+    let db: Database | undefined
+    try {
+      await mkdir(root)
+      for (const name of ['a.ts', 'b.ts', 'unrelated.ts']) await writeFile(path.join(root, name), name === 'unrelated.ts' ? 'clean' : 'foo')
+      const files = createLocalWorkspaceFiles(root), tabs = new EditorTabs()
+      const a = tabs.open(await files.readFile('a.ts')).tab!
+      const unrelated = tabs.open(await files.readFile('unrelated.ts'), true).tab!
+      persistence = createEditorPersistence(root, stateDir)
+      const lifecycle = new EditorLifecycle(persistence)
+      await lifecycle.ready
+      a.buffer.insert('local ')
+      const before = a.buffer.snapshot()
+      lifecycle.track(before)
+      const plan = preview(await prepareProjectReplacement({ files, tabs, recovery: { lifecycle, persistence }, query: 'foo', replacement: 'bar' }))
+      const [identity] = await readdir(path.join(stateDir, 'editor-recovery'))
+      db = new Database(path.join(stateDir, 'editor-recovery', identity!, 'drafts.sqlite'))
+      db.run(`CREATE TRIGGER refuse_second BEFORE INSERT ON drafts WHEN NEW.path = 'b.ts'
+        BEGIN SELECT RAISE(ABORT, 'refused second draft'); END`)
+      expect(await plan.apply()).toMatchObject({ ok: false, reason: expect.stringContaining('refused second draft') })
+      expect(a.buffer.snapshot()).toEqual(before)
+      expect([...tabs.entries.keys()]).toEqual(['a.ts', 'unrelated.ts'])
+      expect(unrelated.pinned).toBe(false)
+      db.run('DROP TRIGGER refuse_second')
+      await lifecycle.flush()
+      expect(await lifecycle.listRecovery()).toEqual([expect.objectContaining({ path: 'a.ts', text: 'local foo' })])
+      expect(await plan.apply()).toEqual({ ok: true, paths: ['a.ts', 'b.ts'] })
+      expect(unrelated.pinned).toBe(false)
+      expect(await readFile(path.join(root, 'b.ts'), 'utf8')).toBe('foo')
+      reopened = createEditorPersistence(root, stateDir)
+      expect((await reopened.listRecovery()).map(({ path, text, version }) => [path, text, version]).sort()).toEqual([
+        ['a.ts', 'local bar', before.version + 1], ['b.ts', 'bar', 1],
+      ])
+      let proceeded = false
+      expect(lifecycle.request('Exit', () => { proceeded = true })).toBe(false)
+      await lifecycle.choose('save')
+      expect(lifecycle.getSnapshot().error).toBeUndefined()
+      expect(proceeded).toBe(true)
+      expect(lifecycle.hasDirty()).toBe(false)
+      expect(await readFile(path.join(root, 'a.ts'), 'utf8')).toBe('local bar')
+      expect(await readFile(path.join(root, 'b.ts'), 'utf8')).toBe('bar')
+      expect(await lifecycle.listRecovery()).toEqual([])
+    } finally {
+      db?.close()
+      await reopened?.dispose()
+      await persistence?.dispose()
+      await rm(temporary, { recursive: true, force: true })
+    }
   })
 
   test('live edit during awaited disk validation refuses every buffer and preserves undo', async () => {

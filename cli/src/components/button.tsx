@@ -19,6 +19,8 @@ interface ButtonProps {
   onMouseOut?: () => void
   onKeyDown?: (event: KeyEvent) => void
   focusable?: boolean
+  /** Check live ownership before focusing or consuming input. */
+  isInputActive?: () => boolean
   ref?: Ref<BoxRenderable>
   onFocused?: () => void
   onBlurred?: () => void
@@ -71,6 +73,7 @@ export const Button = memo(function Button({
   onMouseOut,
   onKeyDown,
   focusable = onClick != null,
+  isInputActive,
   ref,
   onFocused,
   onBlurred,
@@ -122,13 +125,14 @@ export const Button = memo(function Button({
   const mouseDownRef = useRef(false)
 
   const handleMouseDown = () => {
+    if (isInputActive?.() === false) return
     if (focusable) nodeRef.current?.focus()
     mouseDownRef.current = true
   }
 
   const handleMouseUp = (e?: unknown) => {
     // Only trigger click if mouse down happened on this element
-    if (mouseDownRef.current && onClick) {
+    if (mouseDownRef.current && isInputActive?.() !== false && onClick) {
       onClick(e)
     }
     mouseDownRef.current = false
@@ -154,6 +158,7 @@ export const Button = memo(function Button({
   }
 
   const handleKeyDown = (event: KeyEvent) => {
+    if (isInputActive?.() === false) return
     onKeyDown?.(event)
     if (!event.defaultPrevented && onClick && isButtonActivationKey(event)) {
       event.preventDefault()
@@ -170,7 +175,9 @@ export const Button = memo(function Button({
       onKeyDown={handleKeyDown}
       onMouseDown={handleMouseDown}
       onMouseUp={handleMouseUp}
-      onMouseOver={onMouseOver}
+      onMouseOver={onMouseOver && (() => {
+        if (isInputActive?.() !== false) onMouseOver()
+      })}
       onMouseOut={handleMouseOut}
     >
       {processedChildren}

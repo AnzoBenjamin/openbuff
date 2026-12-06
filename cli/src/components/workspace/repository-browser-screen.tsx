@@ -10,7 +10,15 @@ import { createTextDocument, type OutputDocument } from '../../utils/output-docu
 import { sliceTextCells } from '../../utils/text-boundaries'
 import type { WorkspaceSourceSelection } from '../../workspace/source-selection'
 import type { WorkspaceFileEntry, WorkspaceFilesPort } from '../../workspace/workspace-files'
-import type { WorkspaceChangeEntry, WorkspaceGitPort } from '../../workspace/workspace-git'
+import type { WorkspaceChangeEntry, WorkspaceGitComparison, WorkspaceGitPort } from '../../workspace/workspace-git'
+import type { WorkspaceGitIndexPort } from '../../workspace/workspace-git-index'
+import type { WorkspaceGitCommitPort } from '../../workspace/workspace-git-commit'
+import type { WorkspaceGitDiscardPort } from '../../workspace/workspace-git-discard'
+import { WorkspaceGitActionPanel } from './workspace-git-action-panel'
+import { WorkspaceGitDiscardRecoveryList } from './workspace-git-discard-recovery-list'
+import { createReviewSelection, reviewAnchor, reviewHunkLines, type WorkspaceReviewAnchor, type WorkspaceReviewNote, type WorkspaceReviewPort } from '../../workspace/workspace-review'
+import { WorkspaceReviewInput, WorkspaceReviewNotes } from './workspace-review-panel'
+import { WorkspaceGitIndexPanel } from './workspace-git-index-panel'
 import { Button } from '../button'
 import { EditorPane, type EditorServices } from './editor-pane'
 import { createScopedWorkspaceFiles } from '../../workspace/workspace-scope'
@@ -34,6 +42,10 @@ export interface RepositoryBrowserScreenProps {
   root: string
   files?: WorkspaceFilesPort
   git?: WorkspaceGitPort
+  gitIndex?: WorkspaceGitIndexPort
+  gitCommit?: WorkspaceGitCommitPort
+  gitDiscard?: WorkspaceGitDiscardPort
+  reviewStore?: WorkspaceReviewPort
   unavailable?: string
   suspended?: boolean
   isInputActive?(): boolean
@@ -44,7 +56,10 @@ export interface RepositoryBrowserScreenProps {
   onEditorDirtyChange?(path: string, dirty: boolean): void
 }
 type Row = { key: string; path: string; label: string; file?: WorkspaceFileEntry; change?: WorkspaceChangeEntry }
-type Capture = { document: OutputDocument; summary: string; file?: WorkspaceFileSnapshot; initialLine?: number; preview?: boolean }
+type Capture = { document: OutputDocument; summary: string; file?: WorkspaceFileSnapshot; change?: WorkspaceChangeEntry; initialLine?: number; preview?: boolean }
+type ChangeFilter = 'all' | 'staged' | 'unstaged'
+type ChangesModal = { kind: 'branch' | 'notes' | 'commit' | 'discard-recovery' } | { kind: 'comment'; anchor: WorkspaceReviewAnchor }
+  | { kind: 'index'; entry: WorkspaceChangeEntry } | { kind: 'discard'; entry: WorkspaceChangeEntry } | { kind: 'restore-discard'; id: string }
 const CAP = 256 * 1024
 const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
 const single = (text: string) => clean(text).replace(/\s+/g, ' ')
@@ -55,8 +70,16 @@ export function RepositoryBrowserScreen(props: RepositoryBrowserScreenProps) {
   return <RepositoryBrowser key={JSON.stringify([props.root, props.mode])} {...props} />
 }
 
-function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, files: suppliedFiles, git, unavailable, suspended = false,
+function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, files: suppliedFiles, git, gitIndex, gitCommit, gitDiscard, reviewStore, unavailable, suspended = false,
   onClose, onModeChange, onInspect, onAttachSelection, onEditorDirtyChange, isInputActive, editorServices, observation: suppliedObservation }: RepositoryBrowserScreenProps) {
+  const [changeFilter, setChangeFilter] = useState<ChangeFilter>('all')
+  const filterRef = useRef<ChangeFilter>('all')
+  const [comparison, setComparison] = useState<WorkspaceGitComparison>()
+  const branchRef = useRef<string | undefined>(undefined)
+  const changesModalRef = useRef<ChangesModal | undefined>(undefined)
+  const [changesModal, setChangesModal] = useState<ChangesModal>()
+  const showChangesModal = (value?: ChangesModal) => { changesModalRef.current = value; setChangesModal(value) }
+  const [reviewNotice, setReviewNotice] = useState('')
   const [scope, setScope] = useState({ hidden: false, ignored: false })
   const files = useMemo(() => suppliedFiles && manageScope ? createScopedWorkspaceFiles(suppliedFiles, scope) : suppliedFiles, [suppliedFiles, manageScope, scope])
   const [fileActionsOpen, setFileActionsOpen] = useState(false)
@@ -68,6 +91,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     return () => { valid = false }
   }, [editorServices])
   const [replaceOpen, setReplaceOpen] = useState(false)
+  // The live shell owns focus across a terminal batch (e.g. F5 then A).
   const isSuspended = () => isInputActive ? !isInputActive() : suspended
   const theme = useTheme()
   const { terminalWidth: width, terminalHeight: height } = useTerminalLayout()
@@ -90,18 +114,28 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
   const focusRef = useRef<'list' | 'detail'>('list')
   const [capture, setCapture] = useState<Capture>()
   const captureRef = useRef<Capture | undefined>(undefined)
-  const [scroll, setScroll] = useState(0)
+  const scrollRef = useRef(0)
+  const [scroll, renderScroll] = useState(0)
+  const setScroll = (next: number | ((previous: number) => number)) => {
+    scrollRef.current = typeof next === 'number' ? next : next(scrollRef.current)
+    renderScroll(scrollRef.current)
+  }
   const [selection, setSelection] = useState<{ anchor: number; line: number }>()
   const selectionRef = useRef<{ anchor: number; line: number } | undefined>(undefined)
   const [listState, setListState] = useState('Loading…')
-  const [detailState, setDetailState] = useState('')
+  const detailStateRef = useRef('')
+  const [detailState, renderDetailState] = useState('')
+  const setDetailState = (message: string) => { detailStateRef.current = message; renderDetailState(message) }
   const [listNotice, setListNotice] = useState('')
   const [freshness, setFreshness] = useState('Not captured')
   const listBusy = useRef(true)
+  const queuedListRefresh = useRef(false)
+  const previousSuspension = useRef(suspended)
   const detailBusy = useRef(false)
   const editorKeyboard = useRef<((event: KeyEvent) => void) | undefined>(undefined)
   const listRequest = useRef<AbortController | undefined>(undefined)
   const detailRequest = useRef<AbortController | undefined>(undefined)
+  const historyRequest = useRef<AbortController | undefined>(undefined)
   const alive = useRef(true)
   const disabled = unavailable || (mode === 'files' ? !files : !git)
   const observation = useMemo(() => suppliedObservation ?? (files ? createWorkspaceObservation(files, { intervalMs: 1500 }) : undefined), [files, suppliedObservation])
@@ -120,7 +154,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
   }
   const load = async (path = directoryRef.current, append = false) => {
     listRequest.current?.abort()
-    cancelDetail()
+    queuedListRefresh.current = false
     const controller = new AbortController()
     listRequest.current = controller
     listBusy.current = true
@@ -139,8 +173,12 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
           .map((file) => ({ key: file.path, path: file.path, label: `${file.kind === 'directory' ? '▸ ' : ''}${file.name}${file.kind === 'directory' ? '/' : file.kind === 'symlink' ? ' (symlink)' : ''}`, file }))
         notice = result.truncated ? 'Directory listing capped; some entries are not shown.' : ''
       } else {
-        const result = await git!.status(controller.signal)
-        next = result.entries.map((change) => ({ key: change.id, path: change.path,
+        const branch = branchRef.current
+        const result = branch && git!.compare ? await git!.compare(branch, controller.signal) : await git!.status(controller.signal)
+        if (!alive.current || controller.signal.aborted || listRequest.current !== controller) return
+        setComparison(result.comparison)
+        next = result.entries.filter(change => branch || filterRef.current === 'all' ||
+          (filterRef.current === 'staged' ? change.group === 'staged' : change.group !== 'staged')).map((change) => ({ key: change.id, path: change.path,
           label: `${change.group} · ${change.status} · ${change.previousPath ? `${change.previousPath} → ` : ''}${change.path}`, change }))
         notice = result.notice ?? ''
       }
@@ -154,7 +192,8 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         selectedRef.current = next[0].key
         setSelected(next[0].key)
       }
-      setListState(next.length ? '' : mode === 'files' ? 'Empty directory.' : notice ? 'Changes unavailable.' : 'No local changes.')
+      const emptyChanges = branchRef.current ? 'No changes in the comparison.' : filterRef.current === 'all' ? 'No local changes.' : `No ${filterRef.current} changes.`
+      setListState(next.length ? '' : mode === 'files' ? 'Empty directory.' : notice ? 'Changes unavailable.' : emptyChanges)
       setListNotice(notice)
       setFreshness(notice && !next.length && mode === 'changes' ? 'Last-seen observation · R Refresh' : editorServices ? 'Workspace observed · R Refresh' : 'Captured locally · R Refresh')
     } catch (error) {
@@ -163,22 +202,35 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         setFreshness('Last-seen observation · R Refresh')
         setListState(`Unable to load: ${errorText(error)}`)
       }
-    } finally { if (listRequest.current === controller) listBusy.current = false }
+    } finally {
+      if (listRequest.current === controller) {
+        listBusy.current = false
+        if (alive.current && !controller.signal.aborted && queuedListRefresh.current) void load()
+      }
+    }
   }
   useEffect(() => {
     alive.current = true
     void load()
-    return () => { alive.current = false; listRequest.current?.abort(); detailRequest.current?.abort() }
+    return () => { alive.current = false; listRequest.current?.abort(); detailRequest.current?.abort(); historyRequest.current?.abort() }
   }, [files, git, unavailable])
 
   useEffect(() => {
     if (!observation || unavailable || suspended) return
     const paths = mode === 'files' ? [directory ? `${directory}/` : '', ...(capture?.file ? [capture.file.path] : [])] : []
-    const stop = paths.length ? observation.subscribe(paths, () => { if (!listBusy.current) void load() }) : () => {}
-    const timer = mode === 'changes' ? setInterval(() => { if (!listBusy.current) void load() }, 3000) : undefined
+    const refresh = () => { if (listBusy.current) queuedListRefresh.current = true; else void load() }
+    const stop = paths.length ? observation.subscribe(paths, refresh) : () => {}
+    const timer = mode === 'changes' ? setInterval(() => { if (!branchRef.current) refresh() }, 3000) : undefined
     timer?.unref?.()
     return () => { stop(); clearInterval(timer) }
   }, [observation, mode, directory, capture?.file?.path, unavailable, suspended])
+  useEffect(() => {
+    if (previousSuspension.current && !suspended && observation && !unavailable) {
+      if (listBusy.current) queuedListRefresh.current = true
+      else void load()
+    }
+    previousSuspension.current = suspended
+  }, [suspended, observation, unavailable])
   useEffect(() => () => { if (!suppliedObservation) observation?.dispose() }, [observation, suppliedObservation])
 
   const navigate = (path: string, selection?: string) => {
@@ -204,6 +256,8 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     if (!row) { setDetailState('Choose an available entry first.'); return }
     if (row.file?.kind === 'directory') { navigate(row.path); return }
     cancelDetail()
+    selectionRef.current = undefined; setSelection(undefined)
+    setReviewNotice('')
     const controller = new AbortController()
     detailRequest.current = controller
     detailBusy.current = true
@@ -220,8 +274,9 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         summary = result.kind === 'binary' ? `Binary file · ${result.byteLength} bytes · no text preview.` : `${result.byteLength} bytes · read-only capture`
       } else {
         const result = await git!.diff(row.change!, controller.signal)
-        text = result.text; truncated = result.truncated
-        summary = result.notice || 'Read-only diff capture (not live)'
+        text = result.text; truncated = result.truncated; version = result.revision
+        summary = [result.base && result.target ? `${result.base.slice(0, 12)} → ${result.target.slice(0, 12)}` : '',
+          result.notice || 'Read-only diff capture (not live)'].filter(Boolean).join(' · ')
       }
       if (!alive.current || controller.signal.aborted || detailRequest.current !== controller) return
       // Defensive bound even for injected ports; service byte caps remain authoritative.
@@ -230,13 +285,13 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
       truncated ||= encoded.length > CAP
       const notice = `${truncated ? 'Source incomplete; bounded preview. ' : ''}${summary}`
       const document = createTextDocument({
-        id: `repository:${JSON.stringify([root, mode, row.key])}`, title: single(row.path),
+        id: `repository:${JSON.stringify([root, mode, row.key, version ?? null])}`, title: single(row.path),
         text: bounded, kind: mode === 'changes' ? 'diff' : 'text',
         availability: truncated ? 'limited' : 'retained', notice: single(notice),
         provenance: { source: 'capture', identity: row.path, version, freshness: 'captured', exact: !truncated },
         coverage: { captured: bounded.length, unit: 'characters', reasons: truncated ? ['Bounded local capture'] : [] },
       })
-      const next = { document, summary: notice, file, initialLine, preview }
+      const next = { document, summary: notice, file, change: row.change, initialLine, preview }
       detailBusy.current = false
       captureRef.current = next; setCapture(next); setScroll(0)
       selectionRef.current = undefined; setSelection(undefined)
@@ -263,31 +318,82 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     const next = { document, summary: 'Recovered draft · disk not written', file }
     captureRef.current = next; setCapture(next); setRecoveryOpen(false); moveFocus('detail')
   }
-  const inspect = () => { if (!isSuspended() && !detailBusy.current && !detailState && captureRef.current) onInspect?.(captureRef.current.document) }
+  const inspect = () => { if (!isSuspended() && !detailBusy.current && !detailStateRef.current && captureRef.current) onInspect?.(captureRef.current.document) }
   const beginSelection = () => {
-    if (!captureRef.current || detailBusy.current || detailState || focusRef.current !== 'detail') return
-    const line = Math.max(0, Math.min(captureRef.current.document.lineCount - 1, scroll))
+    if (!captureRef.current || detailBusy.current || detailStateRef.current || focusRef.current !== 'detail') return
+    const line = Math.max(0, Math.min(captureRef.current.document.lineCount - 1, scrollRef.current))
     const next = { anchor: line, line }
     selectionRef.current = next
     setSelection(next)
   }
   const clearSelection = () => { selectionRef.current = undefined; setSelection(undefined) }
-  const attachSelection = () => {
+  const selectedSource = (): WorkspaceSourceSelection | undefined => {
     const active = selectionRef.current
     const current = captureRef.current
-    if (!active || !current || !onAttachSelection) return
+    if (!active || !current || isSuspended() || detailBusy.current || detailStateRef.current) return
     const start = Math.min(active.anchor, active.line)
     const end = Math.max(active.anchor, active.line)
     const text = current.document.text.split('\n').slice(start, end + 1).join('\n')
     if (!text) return
-    onAttachSelection({
+    return {
       root, path: current.document.provenance?.identity ?? current.document.title, kind: mode,
       startLine: start + 1, endLine: end + 1, revision: current.document.provenance?.version,
       truncated: current.document.availability === 'limited', text,
-    })
+    }
+  }
+  const attachSelection = () => {
+    const selection = selectedSource()
+    if (selection) onAttachSelection?.(selection)
+  }
+  const switchComparison = (branch?: string) => {
+    branchRef.current = branch
+    setComparison(undefined)
+    selectedRef.current = undefined; setSelected(undefined)
+    cancelDetail(); clearSelection(); moveFocus('list')
+    showChangesModal(); void load()
+  }
+  const toggleChangeFilter = () => {
+    if (branchRef.current) { switchComparison(); return }
+    const next = filterRef.current === 'all' ? 'staged' : filterRef.current === 'staged' ? 'unstaged' : 'all'
+    filterRef.current = next; setChangeFilter(next); switchComparison()
+  }
+  const noteRevision = (note: WorkspaceReviewNote) => {
+    const candidates = rowsRef.current.filter(row => row.path === note.path && (!note.rowKey || note.rowKey === row.key))
+    if (candidates.some(row => row.change?.basis?.revision === note.revision)) return note.revision
+    return candidates.length === 1 ? candidates[0]?.change?.basis?.revision : undefined
+  }
+  const captureEntry = () => focusRef.current === 'detail' && !detailBusy.current && !detailStateRef.current ? captureRef.current?.change : undefined
+  const retained = (kind: 'history' | 'blame') => {
+    const row = focusRef.current === 'detail' ? undefined : rowsRef.current.find(item => item.key === selectedRef.current)
+    const target = row?.path ?? captureRef.current?.change?.path
+    const command = git?.[kind]
+    if (!target || row?.file?.kind === 'directory' || !command || !onInspect) return
+    historyRequest.current?.abort()
+    const controller = new AbortController()
+    historyRequest.current = controller
+    const capturedRow = row ?? captureRef.current
+    const stillSelected = () => !controller.signal.aborted && alive.current && !isSuspended() && !changesModalRef.current &&
+      (row ? focusRef.current === 'list' && rowsRef.current.find(item => item.key === selectedRef.current)?.key === row.key : focusRef.current === 'detail' && captureRef.current === capturedRow)
+    void command(target, controller.signal).then(result => {
+      if (!stillSelected()) return
+      onInspect(createTextDocument({ id: `git:${kind}:${target}:${result.revision ?? 'unavailable'}`, title: `${kind === 'history' ? 'History' : 'Blame'} · ${single(target)}`,
+        text: result.text, notice: `${result.revision ? `Captured HEAD ${result.revision} · ` : ''}${result.notice ?? 'Read-only Git observation'}`,
+        availability: result.truncated ? 'limited' : 'retained' }))
+    }).catch(error => { if (stillSelected()) setListNotice(errorText(error)) })
+  }
+  const effectApplied = (notice: string) => {
+    clearSelection()
+    setReviewNotice(notice)
+    void load()
+  }
+  const jumpHunk = (direction: 1 | -1) => {
+    if (detailBusy.current || detailStateRef.current || !captureRef.current) return
+    const lines = reviewHunkLines(captureRef.current.document.text).map(line => line - 1)
+    const position = direction === 1 ? lines.find(line => line > scrollRef.current) : lines.findLast(line => line < scrollRef.current)
+    if (position !== undefined) { clearSelection(); setScroll(position) }
   }
   useKeyboard((event) => {
-    if (isSuspended() || event.defaultPrevented || searchOpen || replaceOpen || recoveryOpen || fileActionsOpen) return
+    if (isSuspended() || event.defaultPrevented || changesModalRef.current || searchOpen || replaceOpen || recoveryOpen || fileActionsOpen) return
     if (mode === 'files' && editorServices && event.ctrl && event.shift && event.name === 'n') { setFileActionsOpen(true); event.preventDefault(); return }
     if (mode === 'files' && editorServices && event.ctrl && event.shift && event.name === 'r') { setRecoveryOpen(true); event.preventDefault(); return }
     if (mode === 'files' && editorServices && event.ctrl && event.shift && event.name === 'h') { setReplaceOpen(true); event.preventDefault(); return }
@@ -302,11 +408,29 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
       if (selectionRef.current) clearSelection()
       else if (focusRef.current === 'detail') moveFocus('list')
       else onClose()
-    } else if (key === 'v' && focusRef.current === 'detail') beginSelection()
+    } else if (key === 'b' && mode === 'changes' && git?.compare) showChangesModal({ kind: 'branch' })
+    else if (key === 's' && mode === 'changes') toggleChangeFilter()
+    else if ((key === 'h' || key === 'l') && git) retained(key === 'h' ? 'history' : 'blame')
+    else if ((key === '[' || key === ']') && mode === 'changes' && focusRef.current === 'detail') jumpHunk(key === ']' ? 1 : -1)
+    else if (key === 'n' && mode === 'changes' && reviewStore) showChangesModal({ kind: 'notes' })
+    else if (key === 'c' && mode === 'changes' && reviewStore && focusRef.current === 'detail') {
+      const source = selectedSource()
+      const anchor = source && captureRef.current && reviewAnchor(source, captureRef.current.document.text)
+      if (anchor) showChangesModal({ kind: 'comment', anchor: { ...anchor, rowKey: captureRef.current?.change?.id } })
+      else setReviewNotice('Select one complete, versioned diff hunk or a range inside it.')
+    } else if (key === 'g' && mode === 'changes' && gitIndex && !branchRef.current) {
+      const entry = captureEntry()
+      if (entry && !entry.notice && entry.basis?.kind === 'live' && entry.group !== 'conflict') showChangesModal({ kind: 'index', entry })
+    } else if (key === 'd' && mode === 'changes' && gitDiscard && !branchRef.current) {
+      const entry = captureEntry()
+      if (entry?.group === 'unstaged' && entry.basis?.kind === 'live' && !entry.notice) showChangesModal({ kind: 'discard', entry })
+      else setReviewNotice('Open a live unstaged file before previewing discard.')
+    } else if (key === 'u' && mode === 'changes' && gitDiscard && !branchRef.current) showChangesModal({ kind: 'discard-recovery' })
+    else if (key === 'p' && mode === 'changes' && gitCommit && !branchRef.current) showChangesModal({ kind: 'commit' })
+    else if (key === 'v' && focusRef.current === 'detail') beginSelection()
     else if (key === 'a' && focusRef.current === 'detail') attachSelection()
     else if (key === 'tab') moveFocus(focusRef.current === 'list' ? 'detail' : 'list')
     else if (key === 'r') { if (!disabled) void load() }
-    else if (key === 'm' && pageOffset !== undefined) { void load(directoryRef.current, true) }
     else if (key === 'm' && pageOffset !== undefined && mode === 'files') { void load(directoryRef.current, true) }
     else if (key === 'backspace' && mode === 'files') { if (!disabled) parent() }
     else if (key === 'i' && onInspect) inspect()
@@ -323,8 +447,8 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
           const next = { ...active, line: nextLine }
           selectionRef.current = next; setSelection(next)
           const visible = Math.max(1, page - 1)
-          if (nextLine < scroll) setScroll(nextLine)
-          else if (nextLine >= scroll + visible) setScroll(Math.max(0, nextLine - visible + 1))
+          if (nextLine < scrollRef.current) setScroll(nextLine)
+          else if (nextLine >= scrollRef.current + visible) setScroll(Math.max(0, nextLine - visible + 1))
         } else {
           setScroll((value) => Math.max(0, Math.min(Math.max(0, (captureRef.current?.document.lineCount ?? 0) - page), value + step)))
         }
@@ -351,7 +475,14 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     {line(`Project · ${root}`, width - 2)}
     {line(freshness, width - 2)}
     {line(`↑↓ Move · Enter Open · Tab Pane · R Refresh · Esc Back${onAttachSelection ? ' · V Select · A Add context' : ''}`, width - 2)}
-    {line(`${mode === 'files' ? `/${directory} · Backspace Parent` : 'Local Changes'}${onInspect ? ' · I Inspect capture' : ''}`, width - 2)}
+    {line(`${mode === 'files' ? `/${directory} · Backspace Parent` : branchRef.current ? `Compare ${branchRef.current} · ${comparison ? `${comparison.base.slice(0, 12)} → ${comparison.target.slice(0, 12)} · ` : ''}S Local` : `Local Changes · ${changeFilter} · S Scope${git?.compare ? ' · B Compare' : ''}`}${onInspect ? ' · I Inspect capture' : ''}`, width - 2)}
+    {mode === 'changes' && (reviewStore || gitIndex || git?.history) && line([
+      '[ ] Hunk', gitIndex && !branchRef.current ? 'G Index preview' : '', reviewStore ? 'C Comment · N Notes' : '', git?.history ? 'H History · L Blame' : '',
+    ].filter(Boolean).join(' · '), width - 2)}
+    {mode === 'changes' && !branchRef.current && (gitDiscard || gitCommit) && line([
+      gitDiscard ? 'D Discard preview · U Discard recovery' : '', gitCommit ? 'P Commit staged' : '',
+    ].filter(Boolean).join(' · '), width - 2)}
+    {!!reviewNotice && line(reviewNotice, width - 2)}
     <box flexDirection="row" flexGrow={1} minHeight={0}>
       {(wide || focus === 'list') && <box width={listWidth} flexDirection="column" overflow="hidden">
         {line(`${focus === 'list' ? '› ' : ''}${mode === 'files' ? 'Files' : 'Changes'} · ${rows.length} entries`, listWidth, true)}
@@ -386,9 +517,57 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         </>}
       </box>
     </box>
-    {fileActionsOpen && editorServices && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={23}><EditorFileActions tabs={editorTabs} path={activeEditorPath} services={editorServices} isInputActive={() => fileActionsOpen && !isSuspended()} onClose={() => setFileActionsOpen(false)} onOpen={path => { void load(); void open({ key: path, path, label: path, file: { path, name: path.split('/').at(-1)!, kind: 'file' } }) }} onRemoved={path => { editorTabs.entries.delete(path); onEditorDirtyChange?.(path, false); const remaining = editorTabs.entries.values().next().value; const next = remaining ? { document: createTextDocument({ id: `file:${remaining.snapshot.path}`, title: remaining.snapshot.path, text: remaining.snapshot.text }), summary: 'Retained editor', file: remaining.snapshot } : undefined; captureRef.current = next; setCapture(next); setActiveEditorPath(remaining?.snapshot.path); moveFocus('list'); void load() }} /></box>}
+    {fileActionsOpen && editorServices && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={23}><EditorFileActions tabs={editorTabs} path={activeEditorPath} services={editorServices} isInputActive={() => fileActionsOpen && !isSuspended()} onClose={() => setFileActionsOpen(false)} onOpen={path => { void load(); void open({ key: path, path, label: path, file: { path, name: path.split('/').at(-1)!, kind: 'file' } }) }} onRemoved={path => { editorTabs.close(path); onEditorDirtyChange?.(path, false); const remaining = editorTabs.entries.values().next().value; const next = remaining ? { document: createTextDocument({ id: `file:${remaining.snapshot.path}`, title: remaining.snapshot.path, text: remaining.snapshot.text }), summary: 'Retained editor', file: remaining.snapshot } : undefined; captureRef.current = next; setCapture(next); setActiveEditorPath(remaining?.snapshot.path); moveFocus('list'); void load() }} /></box>}
     {recoveryOpen && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={22}><EditorRecoveryScreen records={recoveries} isInputActive={() => recoveryOpen && !isSuspended()} onOpen={openRecovery} onClose={() => setRecoveryOpen(false)} /></box>}
-    {replaceOpen && files && <box position="absolute" top={0} left={0} width="100%" height="100%" backgroundColor={theme.surface} zIndex={21}><WorkspaceReplaceScreen root={root} files={files} tabs={editorTabs} active={!isSuspended()} isInputActive={() => replaceOpen && !isSuspended()} onClose={() => setReplaceOpen(false)} onApplied={paths => { setTabsRevision(value => value + 1); for (const path of paths) { const tab = editorTabs.entries.get(path); if (tab) { const state = tab.buffer.snapshot(); onEditorDirtyChange?.(path, state.dirty); if (editorServices?.lifecycle) editorServices.lifecycle.track(state); else editorServices?.persistence.enqueueRecovery?.(state) } }; if (!captureRef.current?.file && paths[0]) { const first = editorTabs.entries.get(paths[0]); if (first) { const document = createTextDocument({ id: `replacement:${root}:${paths[0]}`, title: paths[0], text: first.snapshot.text }); const next = { document, summary: 'Modified replacement buffers', file: first.snapshot }; captureRef.current = next; setCapture(next) } } }} /></box>}
+    {replaceOpen && files && <box position="absolute" top={0} left={0} width="100%" height="100%" backgroundColor={theme.surface} zIndex={21}><WorkspaceReplaceScreen root={root} files={files} tabs={editorTabs} services={editorServices} active={!isSuspended()} isInputActive={() => replaceOpen && !isSuspended()} onClose={() => setReplaceOpen(false)} onApplied={paths => { setTabsRevision(value => value + 1); for (const path of paths) { const tab = editorTabs.entries.get(path); if (tab) onEditorDirtyChange?.(path, tab.buffer.snapshot().dirty) }; if (!captureRef.current?.file && paths[0]) { const first = editorTabs.entries.get(paths[0]); if (first) { const document = createTextDocument({ id: `replacement:${root}:${paths[0]}`, title: paths[0], text: first.snapshot.text }); const next = { document, summary: 'Modified replacement buffers', file: first.snapshot }; captureRef.current = next; setCapture(next) } } }} /></box>}
+    {changesModal && <box position="absolute" top={0} left={0} width="100%" height="100%" backgroundColor={theme.surface} zIndex={24}>
+      {changesModal.kind === 'branch' && <WorkspaceReviewInput title="Compare merge base of ref and captured HEAD → captured HEAD" placeholder="Ref, e.g. main" initial={branchRef.current} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onSubmit={switchComparison} />}
+      {changesModal.kind === 'comment' && reviewStore && <WorkspaceReviewInput title={`Review note · ${changesModal.anchor.path}:${changesModal.anchor.newLine ?? changesModal.anchor.oldLine ?? changesModal.anchor.startLine}`} placeholder="What should the agent revise?" active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onSubmit={async text => {
+        await reviewStore.add(changesModal.anchor, text)
+        if (alive.current && changesModalRef.current === changesModal) { showChangesModal({ kind: 'notes' }); setReviewNotice('Review note saved. No prompt was sent.') }
+      }} />}
+      {changesModal.kind === 'notes' && reviewStore && <WorkspaceReviewNotes store={reviewStore} width={width} height={height} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} revision={noteRevision} onAttach={note => {
+        if (isSuspended() || !onAttachSelection) return
+        onAttachSelection(createReviewSelection(root, note, noteRevision(note))); showChangesModal(); setReviewNotice('Review note added to composer context. Nothing was sent.')
+      }} />}
+      {changesModal.kind === 'index' && gitIndex && <WorkspaceGitIndexPanel port={gitIndex} entry={changesModal.entry} width={width} height={height} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onApplied={() => { showChangesModal(); effectApplied('Index updated. Refreshing live changes; retained diff is historical.') }} />}
+      {changesModal.kind === 'discard-recovery' && gitDiscard && <WorkspaceGitDiscardRecoveryList port={gitDiscard} width={width} height={height}
+        active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()}
+        onSelect={id => showChangesModal({ kind: 'restore-discard', id })} />}
+      {(changesModal.kind === 'discard' || changesModal.kind === 'restore-discard') && gitDiscard && <WorkspaceGitActionPanel
+        key={changesModal.kind === 'discard' ? 'discard' : changesModal.id}
+        title={changesModal.kind === 'discard' ? 'Discard unstaged changes · restore index bytes' : 'Restore a private discard recovery record'}
+        action={changesModal.kind === 'discard' ? 'Discard' : 'Restore'}
+        confirmLabel={changesModal.kind === 'discard' ? 'Discard reviewed worktree changes' : 'Restore reviewed worktree bytes'} width={width} height={height}
+        suspended={suspended} active={() => changesModalRef.current === changesModal && !isSuspended()}
+        onClose={() => showChangesModal(changesModal.kind === 'restore-discard' ? { kind: 'discard-recovery' } : undefined)} onApplied={effectApplied}
+        preview={async signal => {
+          const result = changesModal.kind === 'discard' ? await gitDiscard.preview(changesModal.entry, signal) : await gitDiscard.previewRecovery(changesModal.id, signal)
+          return result.kind !== 'ready' ? result : { kind: 'ready', token: result.token,
+            facts: [result.path, changesModal.kind === 'discard' ? 'Index and HEAD stay unchanged. Private recovery is required before writing.' : 'Index and HEAD stay unchanged. The original verified postimage is required.'],
+            documents: [{ label: 'Current worktree', text: result.before }, { label: changesModal.kind === 'discard' ? 'Proposed worktree (index)' : 'Proposed worktree (retained bytes)', text: result.after }] }
+        }}
+        apply={async (token, _, signal, active) => {
+          const result = await gitDiscard.apply(token, signal, active)
+          if (result.kind === 'applied') return { kind: 'applied', notice: `Discarded unstaged changes in ${result.path}. Private recovery: ${result.recoveryId}.` }
+          if (result.kind === 'restored') return { kind: 'applied', notice: result.notice ?? `Restored the retained bytes for ${result.path}.` }
+          return { kind: result.kind, notice: result.kind === 'uncertain' ? `${result.notice} Recovery ID: ${result.recoveryId}` : result.notice }
+        }} />}
+      {changesModal.kind === 'commit' && gitCommit && <WorkspaceGitActionPanel
+        title="Commit the complete staged tree" action="Commit" confirmLabel="Commit reviewed tree locally" width={width} height={height}
+        requiresMessage suspended={suspended} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onApplied={effectApplied}
+        preview={async signal => {
+          const result = await gitCommit.preview(signal)
+          return result.kind !== 'ready' ? result : { kind: 'ready', token: result.token,
+            facts: [`Branch ${result.branch}`, `Parent ${result.head ?? '(unborn)'}`, `Tree ${result.tree}`, `${result.paths.length} staged paths · no push`],
+            documents: [{ label: 'Complete staged patch', text: result.diff }, { label: 'Every staged path', text: result.paths.map(path => JSON.stringify(path)).join('\n') }] }
+        }}
+        apply={async (token, message, signal, active) => {
+          const result = await gitCommit.apply(token, message, signal, active)
+          return result.kind === 'applied' ? { kind: 'applied', notice: result.notice ?? `Committed ${result.oid} on ${result.branch}. Nothing was pushed.` }
+            : { kind: result.kind === 'unknown' ? 'uncertain' : 'refused', notice: result.notice }
+        }} />}
+    </box>}
     {searchPanel && <box visible={searchOpen} position="absolute" top={0} left={0} width="100%" height="100%" backgroundColor={theme.surface} zIndex={20}>{searchPanel}</box>}
   </box>
 }

@@ -1,14 +1,17 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
 import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { initializeThemeStore } from '../../../hooks/use-theme'
 import { EditorPane, type EditorServices, type EditorLanguagePort } from '../editor-pane'
 import { EditorTabs } from '../../../editor/editor-tabs'
 import { EditorLifecycle } from '../../../editor/editor-lifecycle'
+import { createEditorPersistence } from '../../../editor/editor-persistence'
 import { prepareWorkspaceEdits } from '../../../editor/editor-workspace-edits'
-import type { WorkspaceFilesPort, WorkspaceFileSnapshot } from '../../../workspace/workspace-files'
+import { createLocalWorkspaceFiles, type WorkspaceFilesPort, type WorkspaceFileSnapshot } from '../../../workspace/workspace-files'
 
 initializeThemeStore()
 const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
@@ -16,20 +19,21 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const fixtureRoot = path.resolve('/fixture')
 const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
-async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle = false) {
+async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false) {
   const saves: { path: string; text: string; beforeHash: string }[] = []
   const recovery: unknown[] = []
   const cleared: string[] = []
   const selections: unknown[] = []
   let leave = 0
   const tabs = new EditorTabs()
-  const lifecycle = withLifecycle ? new EditorLifecycle({
+  const injected = typeof withLifecycle === 'object' ? withLifecycle : undefined
+  const lifecycle = injected?.lifecycle ?? (withLifecycle ? new EditorLifecycle({
     initializeRecovery: async () => {}, enqueueRecovery: state => { recovery.push(state) },
-    flushRecovery: async () => {}, listRecovery: async () => [],
-  }) : undefined
+    retainRecovery: states => { recovery.push(...states) }, flushRecovery: async () => {}, listRecovery: async () => [],
+  }) : undefined)
   await lifecycle?.ready
   const files: WorkspaceFilesPort = rangedFiles ?? { listDirectory: async () => ({ path: '', entries: [], truncated: false }), readFile: async path => snapshot(path, saves.findLast(value => value.path === path)?.text ?? source) }
-  const services: EditorServices = { persistence: {
+  const services: EditorServices = injected ?? { persistence: {
     save: async input => { saves.push(input); return { status: 'saved', revision: hash(input.text), receiptId: 'fixture-receipt' } },
     writeRecovery: async input => { recovery.push(input) }, readRecovery: async path => path === recovered?.path ? recovered : undefined, clearRecovery: async path => { cleared.push(path) },
   }, ...(language ? { language } : {}), ...(lifecycle ? { lifecycle } : {}) }
@@ -94,6 +98,50 @@ nativeTest('Keep closes the requested tab when a delayed snapshot activates anot
     expect(editor.saves).toEqual([])
     expect(editor.leave()).toBe(0)
   } finally { await editor.close() }
+})
+
+nativeTest('discard retains a real draft across later clean tracking, exit Keep and reopening', async () => {
+  const temporary = await mkdtemp(path.join(tmpdir(), 'ob-discard-'))
+  const root = path.join(temporary, 'project'), stateDir = path.join(temporary, 'private')
+  const persistence = createEditorPersistence(root, stateDir)
+  let reopened: ReturnType<typeof createEditorPersistence> | undefined
+  try {
+    await mkdir(root)
+    await writeFile(path.join(root, 'one.ts'), source)
+    await writeFile(path.join(root, 'two.ts'), source)
+    const lifecycle = new EditorLifecycle(persistence)
+    const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, { lifecycle, persistence })
+    try {
+      await editor.press('e'); await editor.press('X'); await editor.press('esc')
+      const before = editor.tabs.entries.get('one.ts')!.buffer.snapshot()
+      expect(before.dirty).toBe(true)
+      await editor.press('o'); await editor.press('o')
+      expect(await editor.frame()).toContain('Recovered draft available')
+      expect(lifecycle.hasDirty()).toBe(false)
+      const kept = editor.tabs.entries.get('one.ts')!.buffer
+      expect(kept.snapshot()).toMatchObject({ text: source, dirty: false })
+      // Editing and undoing again removes only the new live journal row.
+      await editor.press('e'); await editor.press('Y'); await editor.press('undo'); await editor.press('esc')
+      expect(kept.snapshot()).toMatchObject({ text: source, dirty: false })
+      await editor.change(snapshot('two.ts'))
+      await editor.press('e'); await editor.press('Z'); await editor.press('esc')
+      let exits = 0
+      // Actual exit flushes again before the renderer unmounts.
+      expect(lifecycle.request('Exit', async () => { await lifecycle.flush(); exits++ })).toBe(false)
+      expect(lifecycle.getSnapshot().paths).toEqual(['two.ts'])
+      await React.act(async () => lifecycle.choose('keep'))
+      expect(exits).toBe(1)
+    } finally { await editor.close() }
+    await persistence.dispose()
+    reopened = createEditorPersistence(root, stateDir)
+    expect((await reopened.listRecovery()).map(s => [s.path, s.text]).sort()).toEqual([
+      ['one.ts', `X${source}`], ['two.ts', `Z${source}`],
+    ])
+  } finally {
+    await reopened?.dispose()
+    await persistence.dispose()
+    await rm(temporary, { recursive: true, force: true })
+  }
 })
 
 nativeTest('tabsRevision registers newly shared replacement buffers for lifecycle Save without switching tabs', async () => {
@@ -170,12 +218,14 @@ nativeTest('formatting shows a bounded before/after preview and applies only aft
 
 nativeTest('formatting cannot apply to another tab and language versions survive reopening a tab', async () => {
   const versions: number[] = []
+  const owners: Array<symbol | undefined> = []
+  const releases: Array<{ path: string; owner: symbol }> = []
   const editor = await fixture({ request: async input => {
-    if (input.path === 'one.ts') versions.push(input.version)
+    if (input.path === 'one.ts') { versions.push(input.version); owners.push(input.owner) }
     return { version: input.version, result: input.action === 'format' ? [
       { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: 'omega' },
     ] : [] }
-  }, dispose: async () => {} })
+  }, releaseDocument: async input => { releases.push(input) }, dispose: async () => {} })
   try {
     await editor.press('f')
     await editor.change(snapshot('two.ts', 'second tab'))
@@ -183,11 +233,30 @@ nativeTest('formatting cannot apply to another tab and language versions survive
     expect(editor.saves[0]?.text).toBe('second tab')
     await editor.change(snapshot('one.ts'))
     await editor.press('\x17') // Ctrl+W closes the clean first tab.
+    expect(typeof owners[0]).toBe('symbol')
+    expect(releases).toEqual([{ path: 'one.ts', owner: owners[0]! }])
     await editor.change(snapshot('one.ts'))
     await editor.press('s')
     expect(versions).toHaveLength(2)
     expect(versions[1]!).toBeGreaterThan(versions[0]!)
+    expect(owners[1]).not.toBe(owners[0])
     expect(await editor.frame()).not.toContain('omega')
+  } finally { await editor.close() }
+})
+
+nativeTest('preview eviction releases a synchronized owner and never requests language work for unopened previews', async () => {
+  const requests: Array<{ path: string; owner?: symbol }> = []
+  const releases: Array<{ path: string; owner: symbol }> = []
+  const editor = await fixture({ request: async input => { requests.push(input); return { version: input.version, result: [] } },
+    releaseDocument: async input => { releases.push(input) }, dispose: async () => {} }, undefined, undefined, undefined, true)
+  try {
+    await editor.press('s')
+    await editor.change(snapshot('two.ts'))
+    await editor.change(snapshot('three.ts'))
+    expect(requests.map(request => request.path)).toEqual(['one.ts'])
+    expect(typeof requests[0]!.owner).toBe('symbol')
+    expect(releases).toEqual([{ path: 'one.ts', owner: requests[0]!.owner! }])
+    expect([...editor.tabs.entries.keys()]).toEqual(['three.ts'])
   } finally { await editor.close() }
 })
 
@@ -241,6 +310,37 @@ nativeTest('editor types and explicitly saves exact local bytes through its pers
     expect(editor.saves[1]).toEqual({ path: 'one.ts', beforeHash: hash(`X${source}`), text: source })
   } finally { await editor.close() }
 })
+
+nativeTest('a retained editor can save repeatedly after its full text outgrows the browser preview', async () => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'ob-pane-save-'))
+  const root = path.join(temp, 'project'), file = path.join(root, 'one.ts')
+  const atLimit = `${'x'.repeat(63)}\n`.repeat(4096)
+  await mkdir(root)
+  await writeFile(file, atLimit)
+  const persistence = createEditorPersistence(root, path.join(temp, 'state'))
+  const files = createLocalWorkspaceFiles(root)
+  const editor = await fixture(undefined, undefined, await files.readFile('one.ts'), files, false, undefined, { persistence })
+  try {
+    const buffer = editor.tabs.entries.get('one.ts')!.buffer
+    const waitForSave = async (text: string) => {
+      await editor.press('save')
+      for (let i = 0; i < 160 && buffer.snapshot().baseText !== text; i++) await editor.frame()
+      expect(buffer.snapshot().baseText).toBe(text)
+      expect(buffer.snapshot().mutationBasis?.cooperative?.ino).toMatch(/^[1-9]\d*$/)
+    }
+    expect(buffer.insert('🙂')).toBe(true)
+    await waitForSave('🙂' + atLimit)
+    const preview = await files.readFile('one.ts')
+    expect(preview.truncated).toBe(true)
+    await editor.change(preview)
+    expect(editor.tabs.entries.get('one.ts')!.limited).toBe(false)
+    expect(buffer.insert('Z')).toBe(true)
+    await waitForSave('🙂Z' + atLimit)
+    expect((await files.readFile('one.ts')).text.startsWith('🙂Z')).toBe(true)
+  } finally {
+    await editor.close(); await persistence.dispose(); await rm(temp, { recursive: true, force: true })
+  }
+}, 15_000)
 
 nativeTest('conflicted editing keeps ordinary i keystrokes in the local draft', async () => {
   const editor = await fixture()

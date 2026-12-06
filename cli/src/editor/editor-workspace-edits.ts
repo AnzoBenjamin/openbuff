@@ -1,4 +1,5 @@
 import { EditorBuffer, type EditorEdit, type PreparedEditorEdits } from './editor-buffer'
+import type { EditorTrackedState } from './editor-lifecycle'
 
 /** Keep this document slot live until apply: clear/replace buffer on close or
  * replacement, and set readOnly when edit authority changes. Edits and versions
@@ -23,7 +24,8 @@ export type WorkspaceEditPreview = Readonly<{
 export type PreparedWorkspaceEdits = Readonly<{
   documents: readonly WorkspaceEditPreview[]
   isCurrent(): boolean
-  apply(): boolean
+  /** Optional synchronous write-ahead journal: a throw prevents every commit. */
+  apply(journal?: (snapshots: readonly EditorTrackedState[]) => void): boolean
 }>
 
 const MAX_DOCUMENTS = 32
@@ -34,6 +36,7 @@ const encoder = new TextEncoder()
 // Use the actual buffer implementation; per-instance overrides must not insert
 // user callbacks between the final guards and the commits.
 const prepareBufferEdits = EditorBuffer.prototype.prepareEdits
+const snapshotBuffer = EditorBuffer.prototype.snapshot
 
 /** Stage a bounded in-memory proposal, or refuse without mutation. Paths are
  * exact opaque buffer identities, bounded to 4096 UTF-8 bytes; no disk paths are
@@ -98,10 +101,16 @@ export function prepareWorkspaceEdits(
   }
   return Object.freeze({
     documents, isCurrent,
-    apply: () => {
+    apply: journal => {
+      const snapshots = journal && staged.map(({ plan }) => {
+        const { path, baseHash, baseText } = snapshotBuffer.call(plan.buffer)
+        const text = plan.after
+        return { path, baseHash, baseText, text, version: plan.expectedVersion + 1, dirty: text !== baseText }
+      })
       if (!isCurrent()) return false
+      if (snapshots) journal!(snapshots)
       // Distinct buffers, private immutable plans, synchronous assignment-only
-      // commits: none can become stale between this preflight and completion.
+      // commits. The journal port is synchronous I/O only: no editor callbacks.
       for (const { plan } of staged) plan.commit()
       return true
     },

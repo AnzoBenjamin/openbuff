@@ -9,7 +9,8 @@ import { EditorRecoveryQueue } from './editor-recovery-queue'
 import { createEditorPrivateStorage, type EditorPrivateStorageOptions } from './editor-private-storage'
 import { normalizePathSpelling, hasWin32AliasedSegment } from '@codebuff/common/util/project-path-containment'
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
-import { createLocalWorkspaceFiles } from '../workspace/workspace-files'
+import { createLocalWorkspaceFiles, sameWorkspaceMutationBasis, type WorkspaceMutationBasis, type WorkspacePhysicalIdentity } from '../workspace/workspace-files'
+import { TEXT_LIMIT } from './editor-buffer-types'
 import { isRepositoryAuthorityEndpoint } from '@codebuff/common/util/repository-authority-endpoint'
 import { getCliEnv } from '../utils/env'
 import type { FileHandle } from 'node:fs/promises'
@@ -22,8 +23,31 @@ export interface EditorRecoverySnapshot {
   version: number
 }
 export type EditorSaveResult =
-  | { status: 'saved'; revision: string; receiptId: string }
+  | { status: 'saved'; revision: string; receiptId: string; mutationBasis?: WorkspaceMutationBasis }
   | { status: 'conflict' | 'unavailable'; message: string }
+
+type ExistingFileRequest = { path: string; beforeHash: string; expectedIdentity?: WorkspaceMutationBasis }
+
+function requestedIdentity(request: ExistingFileRequest) {
+  if (!Object.hasOwn(request, 'expectedIdentity')) return undefined // legacy byte-only caller
+  if (!request.expectedIdentity) throw new Error('No verified identity for this editor basis; reopen the file')
+  const { native, cooperative } = request.expectedIdentity
+  // Snapshot only the serializable identity fields before the first await.
+  const copy = (id: WorkspacePhysicalIdentity | undefined) => id &&
+    { dev: id.dev, ino: id.ino, birthtimeNs: id.birthtimeNs }
+  return { native: copy(native), cooperative: copy(cooperative) }
+}
+
+function authorityIdentity(basis: WorkspaceMutationBasis | undefined, authority: keyof WorkspaceMutationBasis) {
+  const id = basis?.[authority]
+  if (basis && !validFileIdentity(id)) throw new Error(`The selected ${authority} authority cannot verify this file identity`)
+  return id
+}
+
+function validFileIdentity(id: WorkspacePhysicalIdentity | undefined): id is WorkspacePhysicalIdentity {
+  return !!id && typeof id.dev === 'string' && /^(0|[1-9]\d{0,19})$/.test(id.dev) &&
+    typeof id.ino === 'string' && /^[1-9]\d{0,38}$/.test(id.ino)
+}
 
 const MAX_RECORD = 2 * 1024 * 1024
 const MAX_RECORDS = 64
@@ -60,11 +84,12 @@ export function createEditorPersistence(root: string, stateDir: string,
   const configuredRoot = path.resolve(root)
   const configuredState = path.resolve(stateDir)
   const files = createLocalWorkspaceFiles(configuredRoot)
+  const editorFiles = createLocalWorkspaceFiles(configuredRoot, { editorReadLimit: TEXT_LIMIT })
   const privateStorage = createEditorPrivateStorage(configuredRoot, configuredState, privateStorageOptions)
   let basis: Promise<{ root: string; identity: string }> | undefined
   let broker: Promise<WorkspaceMutationBroker> | undefined
   let writer: Promise<NativeRepositoryWriter | undefined> | undefined
-  let recoveryQueue: Pick<EditorRecoveryQueue, 'enqueue' | 'flush' | 'list' | 'discard' | 'close'> | undefined
+  let recoveryQueue: EditorRecoveryQueue | undefined
   let recoveryInit: Promise<void> | undefined
   let recoveryDirectoryHandle: Awaited<ReturnType<typeof recoveryDirectory>> | undefined
   let recoveryVerified = false
@@ -181,35 +206,34 @@ export function createEditorPersistence(root: string, stateDir: string,
     // rollback journal (Administrators for an elevated token). Precreate it
     // with explicit security before every writing transaction. Never rewrite
     // existing journal ownership or discard a hot journal.
-    privateStorage.prepareSqliteJournal(location)
-    const queue = new EditorRecoveryQueue(location)
-    if (privateStorage.platform !== 'win32') return queue
-    const pending = new Map<string, EditorRecoverySnapshot | null>()
-    const flush = () => {
-      // At most one row can remain pending inside queue after a failed commit.
-      // Drain it first; the outer map retains all newer snapshots for retries.
-      privateStorage.prepareSqliteJournal(location)
-      queue.flush()
-      for (const [name, snapshot] of pending) {
-        privateStorage.prepareSqliteJournal(location)
-        queue.enqueue(name, snapshot)
-        pending.delete(name)
-      }
-    }
-    return {
-      enqueue(name: string, snapshot: EditorRecoverySnapshot | null) {
-        pending.set(name, snapshot ? { ...snapshot } : null)
-        flush()
-      },
-      flush,
-      list: () => queue.list(),
-      discard(name: string) {
-        privateStorage.prepareSqliteJournal(location)
-        queue.discard(name)
-        pending.delete(name)
-      },
-      close: () => queue.close(),
-    }
+    return new EditorRecoveryQueue(location, () => privateStorage.prepareSqliteJournal(location))
+  }
+
+  function checkedSnapshot(snapshot: EditorRecoverySnapshot): EditorRecoverySnapshot {
+    const relative = checkedPath(snapshot.path)
+    if (!snapshotValid(snapshot, relative)) throw new Error('Invalid recovery snapshot')
+    const { path, baseHash, baseText, text, version } = snapshot
+    const copy = { path, baseHash, baseText, text, version }
+    if (Buffer.byteLength(JSON.stringify(copy)) > MAX_RECORD - 256) throw new Error('Oversized recovery snapshot')
+    return copy
+  }
+
+  function checkedBatch<T extends EditorRecoverySnapshot, U>(snapshots: readonly T[],
+    convert: (snapshot: EditorRecoverySnapshot, source: T) => U): U[] {
+    if (!snapshots.length || snapshots.length > MAX_RECORDS) throw new Error('Invalid recovery batch size')
+    const paths = new Set<string>()
+    return snapshots.map(source => {
+      const snapshot = checkedSnapshot(source)
+      if (paths.has(snapshot.path)) throw new Error('Duplicate recovery path')
+      paths.add(snapshot.path)
+      return convert(snapshot, source)
+    })
+  }
+
+  function readyQueue(): EditorRecoveryQueue {
+    assertLive()
+    if (!recoveryVerified || !recoveryQueue) throw new Error('Initialize durable recovery before accepting edits')
+    return recoveryQueue
   }
 
   async function locked<T>(directory: Awaited<ReturnType<typeof recoveryDirectory>>,
@@ -302,13 +326,16 @@ export function createEditorPersistence(root: string, stateDir: string,
     },
     initializeRecovery,
     enqueueRecovery(snapshot: EditorRecoverySnapshot & { dirty: boolean }): void {
-      assertLive()
-      if (!recoveryQueue) throw new Error('Initialize durable recovery before accepting edits')
-      const relative = checkedPath(snapshot.path)
-      if (!snapshotValid(snapshot, relative) || Buffer.byteLength(JSON.stringify(snapshot)) > MAX_RECORD - 256)
-        throw new Error('Invalid or oversized recovery snapshot')
-      const { path: name, baseHash, baseText, text, version } = snapshot
-      recoveryQueue.enqueue(relative, snapshot.dirty ? { path: name, baseHash, baseText, text, version } : null)
+      const queue = readyQueue(), copy = checkedSnapshot(snapshot)
+      queue.enqueue(copy.path, snapshot.dirty ? copy : null)
+    },
+    enqueueRecoveryBatch(snapshots: readonly (EditorRecoverySnapshot & { dirty: boolean })[]): void {
+      const queue = readyQueue()
+      queue.commitBatch(checkedBatch(snapshots, (copy, source) => [copy.path, source.dirty ? copy : null] as const))
+    },
+    retainRecovery(snapshots: readonly EditorRecoverySnapshot[]): void {
+      const queue = readyQueue()
+      queue.retain(checkedBatch(snapshots, copy => copy))
     },
     async flushRecovery(): Promise<void> { assertLive(); recoveryQueue?.flush() },
     async listRecovery(): Promise<EditorRecoverySnapshot[]> {
@@ -361,24 +388,25 @@ export function createEditorPersistence(root: string, stateDir: string,
     async saveAs(request: { path: string; text: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
       return this.fileOperation({ kind: 'create', ...request }, signal)
     },
-    async moveFile(request: { path: string; destination: string; beforeHash: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
+    async moveFile(request: ExistingFileRequest & { destination: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
       return this.fileOperation({ kind: 'move', ...request }, signal)
     },
-    async deleteFile(request: { path: string; beforeHash: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
+    async deleteFile(request: ExistingFileRequest, signal?: AbortSignal): Promise<EditorSaveResult> {
       return this.fileOperation({ kind: 'delete', ...request }, signal)
     },
     async fileOperation(request: { kind: 'create'; path: string; text: string } |
-      { kind: 'move'; path: string; destination: string; beforeHash: string } |
-      { kind: 'delete'; path: string; beforeHash: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
+      (ExistingFileRequest & ({ kind: 'move'; destination: string } | { kind: 'delete' })), signal?: AbortSignal): Promise<EditorSaveResult> {
       try {
+        const expected = request.kind === 'create' ? undefined : requestedIdentity(request)
         const source = checkedPath(request.path)
         const destination = request.kind === 'move' ? checkedPath(request.destination) : source
         if (request.kind === 'move' && destination === source) throw new Error('Move requires a different destination')
         const rootBasis = await identity(signal)
         const before = request.kind === 'create' ? undefined : await files.readFile(source, signal)
         if (before && (before.kind !== 'text' || before.truncated)) throw new Error('File operations require complete UTF-8 bytes')
-        if (request.kind !== 'create' && (!digest(request.beforeHash) || hash(before!.text) !== request.beforeHash))
-          return { status: 'conflict', message: 'File changed before operation' }
+        if (request.kind !== 'create' && (!digest(request.beforeHash) || hash(before!.text) !== request.beforeHash ||
+          (expected && !sameWorkspaceMutationBasis(expected, before!.mutationBasis))))
+          return { status: 'conflict', message: 'File bytes or identity changed before operation' }
         const text = request.kind === 'create' ? request.text : before!.text
         if (typeof text !== 'string' || Buffer.byteLength(text) > 256 * 1024 || text.includes('\0') ||
           new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.from(text)) !== text)
@@ -405,9 +433,12 @@ export function createEditorPersistence(root: string, stateDir: string,
         const absolute = (relative: string) => path.join(rootBasis.root, relative)
         if (native) {
           const id = randomUUID()
+          const expectedIdentity = authorityIdentity(expected, 'native')
+          const removal = { path: source, content: null, basis: `sha256:${before ? hash(before.text) : ''}`, requireParent: true,
+            ...(expectedIdentity ? { expectedIdentity } : {}) }
           const changes = request.kind === 'create' ? [{ path: source, content: text, basis: null, requireParent: true }]
-            : request.kind === 'delete' ? [{ path: source, content: null, basis: `sha256:${request.beforeHash}`, requireParent: true }]
-            : [{ path: source, content: null, basis: `sha256:${request.beforeHash}`, requireParent: true },
+            : request.kind === 'delete' ? [removal]
+            : [removal,
               { path: destination, content: text, basis: null, requireParent: true,
                 ...(process.platform === 'win32' ? { securityFrom: source } : {}),
                 mode: (await lstat(absolute(source))).mode & 0o777 }]
@@ -421,9 +452,11 @@ export function createEditorPersistence(root: string, stateDir: string,
           repositoryAuthoritySocket }).catch(error => { broker = undefined; throw error })
         const authority = await broker
         await identity(signal); signal?.throwIfAborted()
+        const expectedIdentity = authorityIdentity(expected, 'cooperative')
+        const guard = expectedIdentity ? { expectedIdentity } : undefined
         const result = request.kind === 'create' ? await authority.createExclusive(absolute(source), text)
-          : request.kind === 'delete' ? await authority.conditionalDelete(absolute(source), `sha256:${request.beforeHash}`)
-            : await authority.conditionalMove(absolute(source), absolute(destination), `sha256:${request.beforeHash}`)
+          : request.kind === 'delete' ? await authority.conditionalDelete(absolute(source), `sha256:${request.beforeHash}`, undefined, undefined, guard)
+            : await authority.conditionalMove(absolute(source), absolute(destination), `sha256:${request.beforeHash}`, undefined, guard)
         if (!result.applied) return { status: 'conflict', message: 'File basis or destination changed during operation' }
         if (!result.receipt?.receiptId || result.receipt.authorityKind !== 'cooperative_cas')
           return { status: 'unavailable', message: 'File operation outcome uncertain: no verified receipt' }
@@ -432,66 +465,82 @@ export function createEditorPersistence(root: string, stateDir: string,
         return { status: (error as { code?: string }).code === 'basis-conflict' ? 'conflict' : 'unavailable', message: message(error) }
       }
     },
-    async save(request: { path: string; beforeHash: string; text: string }, signal?: AbortSignal): Promise<EditorSaveResult> {
+    async save(request: ExistingFileRequest & { text: string; beforePublish?: () => void | Promise<void> }, signal?: AbortSignal): Promise<EditorSaveResult> {
       try {
         signal?.throwIfAborted()
         if (repositoryAuthoritySocket !== undefined && !isRepositoryAuthorityEndpoint(repositoryAuthoritySocket)) {
           throw new Error('Selected repository authority requires an absolute socket path or local Windows authority named pipe')
         }
-        request = { path: request.path, beforeHash: request.beforeHash, text: request.text }
-        const relative = checkedPath(request.path)
-        if (!digest(request.beforeHash) || typeof request.text !== 'string' ||
-          new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.from(request.text)) !== request.text ||
-          request.text.includes('\0')) throw new Error('Save requires full UTF-8 text and a raw SHA-256 base hash')
+        const expected = requestedIdentity(request)
+        const { path: source, beforeHash, text, beforePublish } = request
+        if (beforePublish !== undefined && (!expected || typeof beforePublish !== 'function'))
+          throw new Error('Additional publication checks require a verified file identity.')
+        const relative = checkedPath(source)
+        if (!digest(beforeHash) || typeof text !== 'string' || Buffer.byteLength(text) > TEXT_LIMIT || text.includes('\0') ||
+          new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.from(text)) !== text)
+          throw new Error('Save requires bounded full UTF-8 text and a raw SHA-256 base hash')
         const rootBasis = await identity(signal)
-        const observed = await files.readFile(relative, signal)
+        // A tab can grow beyond the browser preview limit after a successful save.
+        // Only already identity-bound editor callers may use the larger editor read budget.
+        const reader = expected ? editorFiles : files
+        const observed = await reader.readFile(relative, signal)
         if (observed.kind !== 'text' || observed.truncated) throw new Error('Only complete UTF-8 files can be saved')
-        if (hash(observed.text) !== request.beforeHash) return { status: 'conflict', message: 'Source bytes changed since this editor was opened' }
+        if (hash(observed.text) !== beforeHash || (expected && !sameWorkspaceMutationBasis(expected, observed.mutationBasis)))
+          return { status: 'conflict', message: 'Source bytes or identity changed since the editor basis was captured' }
         const privateState = await recoveryDirectory(true, signal)
         await privateState.close()
+        let native: NativeRepositoryWriter | undefined
         if (repositoryAuthoritySocket) {
           writer ??= NativeRepositoryWriter.select(rootBasis.root, repositoryAuthoritySocket)
             .catch(error => { writer = undefined; throw error })
-          const native = await writer
-          if (native) {
-            await identity(signal)
-            const current = await files.readFile(relative, signal)
-            if (current.kind !== 'text' || current.truncated || hash(current.text) !== request.beforeHash ||
-              current.fileVersion !== observed.fileVersion)
-              return { status: 'conflict', message: 'Source bytes changed before native save' }
-            const id = randomUUID()
-            signal?.throwIfAborted()
-            const outcome = await withNativeRepositoryAction({ sessionId: 'human-editor', runId: id,
-              turnId: id, taskId: 'explicit-save', actionId: id, attemptId: id },
-              () => native.commitTransaction(id, [{ path: relative, basis: `sha256:${request.beforeHash}`,
-                content: request.text, requireParent: true }]))
-            if (outcome.transactionId !== id || outcome.status !== 'committed')
-              return { status: outcome.status === 'aborted' ? 'conflict' : 'unavailable',
-                message: `Native save ${outcome.status}: ${outcome.reason ?? 'inspect authority journal before retrying'}` }
-            return { status: 'saved', revision: hash(request.text), receiptId: id }
-          }
+          native = await writer
+        }
+        const ready = async () => {
+          await identity(signal)
+          const current = await reader.readFile(relative, signal)
+          signal?.throwIfAborted()
+          return current.kind === 'text' && !current.truncated && current.fileVersion === observed.fileVersion &&
+            hash(current.text) === beforeHash
+        }
+        if (native) {
+          if (beforePublish) return { status: 'unavailable', message: 'The selected native authority does not support additional worktree publication checks.' }
+          const expectedIdentity = authorityIdentity(expected, 'native')
+          if (!await ready()) return { status: 'conflict', message: 'Source bytes or identity changed before native save' }
+          const id = randomUUID()
+          const outcome = await withNativeRepositoryAction({ sessionId: 'human-editor', runId: id,
+            turnId: id, taskId: 'explicit-save', actionId: id, attemptId: id },
+            () => native!.commitTransaction(id, [{ path: relative, basis: `sha256:${beforeHash}`,
+              content: text, requireParent: true, ...(expectedIdentity ? {
+                expectedIdentity: { dev: expectedIdentity.dev, ino: expectedIdentity.ino },
+              } : {}) }]))
+          if (outcome.transactionId !== id || outcome.status !== 'committed')
+            return { status: outcome.status === 'aborted' ? 'conflict' : 'unavailable',
+              message: `Native save ${outcome.status}: ${outcome.reason ?? 'inspect authority journal before retrying'}` }
+          const post = Array.isArray(outcome.postImages) ? outcome.postImages.find(entry => entry?.scope === relative)?.identity : undefined
+          if (expected && !validFileIdentity(post))
+            return { status: 'unavailable', message: 'Native save did not return a verified postimage identity; inspect disk before retrying' }
+          return { status: 'saved', revision: hash(text), receiptId: id, ...(post ? { mutationBasis: { native: post } } : {}) }
         }
         broker ??= WorkspaceMutationBroker.create({ cwd: rootBasis.root, stateDir: configuredState,
           repositoryAuthoritySocket }).catch(error => { broker = undefined; throw error })
         const authority = await broker
-        // Authority selection may await a daemon or recovery: revalidate immediately before CAS.
-        await identity(signal)
-        const current = await files.readFile(relative, signal)
-        if (current.kind !== 'text' || current.truncated || hash(current.text) !== request.beforeHash ||
-          current.fileVersion !== observed.fileVersion) {
-          return { status: 'conflict', message: 'Source bytes changed before save' }
-        }
-        signal?.throwIfAborted()
-        const result = await authority.conditionalCommit(path.join(rootBasis.root, relative), request.text,
-          `sha256:${request.beforeHash}`)
-        if (!result.applied) return { status: 'conflict', message: 'Source bytes changed during save' }
+        const expectedIdentity = authorityIdentity(expected, 'cooperative')
+        if (!await ready()) return { status: 'conflict', message: 'Source bytes or identity changed before save' }
+        const result = await authority.conditionalCommit(path.join(rootBasis.root, relative), text, `sha256:${beforeHash}`,
+          undefined, undefined, expectedIdentity ? { expectedIdentity, ...(beforePublish ? { beforePublish: async () => {
+            signal?.throwIfAborted()
+            await beforePublish()
+            signal?.throwIfAborted()
+          } } : {}) } : undefined)
+        if (!result.applied) return { status: 'conflict', message: 'Source bytes or identity changed during save' }
         if (typeof result.receipt?.receiptId !== 'string' || !result.receipt.receiptId ||
           !Number.isSafeInteger(result.receipt.brokerRevision) || result.receipt.brokerRevision < 1 ||
-          result.receipt.authorityKind !== 'cooperative_cas') {
-          return { status: 'unavailable', message: 'Save outcome is uncertain: no verified receipt was returned' }
+          result.receipt.authorityKind !== 'cooperative_cas' || (expected && !validFileIdentity(result.resultIdentity))) {
+          return { status: 'unavailable', message: 'Save outcome is uncertain: no verified postimage receipt; inspect disk before retrying' }
         }
         // A committed receipt wins over an abort delivered after the commit began.
-        return { status: 'saved', revision: hash(request.text), receiptId: result.receipt.receiptId }
+        return { status: 'saved', revision: hash(text), receiptId: result.receipt.receiptId,
+          ...(result.resultIdentity ? { mutationBasis: { cooperative: result.resultIdentity } } : {}) }
       } catch (error) {
         if ((error as { code?: string }).code === 'basis-conflict')
           return { status: 'conflict', message: message(error) }

@@ -26,7 +26,7 @@ function fixture() {
   let onDirectoryRead = () => {}
   let bodyReads = 0
   const api: WindowsWorkspaceNative = {
-    localVolume: () => true,
+    localVolume: () => 'NTFS',
     open(name) {
       const node = nodes.get(name.toLowerCase())
       if (!node) throw new Error('ENOENT')

@@ -7,6 +7,7 @@ import path from 'node:path'
 
 import { WorkspaceMutationBroker } from '@openbuff/sdk'
 import { createEditorPersistence, type EditorRecoverySnapshot } from '../editor-persistence'
+import { createLocalWorkspaceFiles } from '../../workspace/workspace-files'
 import { supportsWorkspaceFileSymlinks } from '../../workspace/__tests__/fixtures/workspace-files-capabilities'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -85,6 +86,56 @@ describe('explicit human editor saves', () => {
     restores.push(() => spy.mockRestore())
     expect((await save()).status).toBe('conflict')
     expect(await readFile(source, 'utf8')).toBe('racing external writer')
+  })
+
+  test('Save refuses an equal-byte replacement installed after opening', async () => {
+    const editor = persistence()
+    const opened = await createLocalWorkspaceFiles(root).readFile('source.ts')
+    expect(opened.mutationBasis?.cooperative).toBeDefined()
+    const replacement = path.join(root, 'replacement')
+    await writeFile(replacement, opened.text, { mode: 0o751 })
+    expect((await lstat(replacement, { bigint: true })).ino).not.toBe((await lstat(source, { bigint: true })).ino)
+    await rename(replacement, source)
+    expect(await editor.save({ path: opened.path, beforeHash: hash(opened.text), text: 'never written',
+      expectedIdentity: opened.mutationBasis })).toMatchObject({ status: 'conflict' })
+    expect(await readFile(source, 'utf8')).toBe(opened.text)
+  })
+
+  test('the broker rejects an equal-byte replacement after the editor preflight', async () => {
+    const opened = await createLocalWorkspaceFiles(root).readFile('source.ts')
+    const replacement = path.join(root, 'replacement')
+    await writeFile(replacement, opened.text, { mode: 0o751 })
+    const inode = (await lstat(replacement, { bigint: true })).ino
+    const original = WorkspaceMutationBroker.prototype.conditionalCommit
+    const spy = spyOn(WorkspaceMutationBroker.prototype, 'conditionalCommit').mockImplementation(async function (this: WorkspaceMutationBroker, ...args) {
+      await rename(replacement, source)
+      return original.apply(this, args)
+    })
+    restores.push(() => spy.mockRestore())
+    expect(await persistence().save({ path: opened.path, beforeHash: hash(opened.text), text: 'never written',
+      expectedIdentity: opened.mutationBasis })).toMatchObject({ status: 'conflict' })
+    expect(await readFile(source, 'utf8')).toBe(opened.text)
+    expect((await lstat(source, { bigint: true })).ino).toBe(inode)
+  })
+
+  test('repeated saves use the committed identity after crossing the preview boundary', async () => {
+    const editor = persistence(), files = createLocalWorkspaceFiles(root)
+    const atLimit = 'a'.repeat(256 * 1024)
+    await writeFile(source, atLimit)
+    const opened = await files.readFile('source.ts')
+    expect(opened.truncated).toBe(false)
+    const first = await editor.save({ path: opened.path, beforeHash: hash(atLimit), text: atLimit + '🙂',
+      expectedIdentity: opened.mutationBasis })
+    if (first.status !== 'saved') throw new Error(first.message)
+    expect(first.mutationBasis?.cooperative?.ino).toMatch(/^[1-9]\d*$/)
+    expect((await files.readFile(opened.path)).truncated).toBe(true)
+    const second = await editor.save({ path: opened.path, beforeHash: first.revision, text: atLimit + '🙂\r\n',
+      expectedIdentity: first.mutationBasis })
+    if (second.status !== 'saved') throw new Error(second.message)
+    expect(second.mutationBasis?.cooperative?.ino).toMatch(/^[1-9]\d*$/)
+    expect(await editor.save({ path: opened.path, beforeHash: second.revision, text: 'back below the boundary',
+      expectedIdentity: second.mutationBasis })).toMatchObject({ status: 'saved' })
+    expect(await readFile(source, 'utf8')).toBe('back below the boundary')
   })
 
   test('two editors racing with the same base cannot both save', async () => {

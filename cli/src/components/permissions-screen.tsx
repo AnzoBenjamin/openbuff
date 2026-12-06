@@ -38,6 +38,8 @@ function readPermissionSettings(): PermissionSettings {
 }
 
 interface PermissionsScreenProps {
+  suspended?: boolean
+  isInputActive?: () => boolean
   onClose: () => void
   onApplied: (message: string) => void
   loadSettings?: () => PermissionSettings
@@ -45,11 +47,17 @@ interface PermissionsScreenProps {
 }
 
 export function PermissionsScreen({
+  suspended,
+  isInputActive,
   onClose,
   onApplied,
   loadSettings = readPermissionSettings,
   applySetting = handlePermissionsCommand,
 }: PermissionsScreenProps) {
+  const ownsInput = useCallback(
+    () => !suspended && isInputActive?.() !== false,
+    [suspended, isInputActive],
+  )
   const theme = useTheme()
   const { terminalHeight } = useTerminalLayout()
   const [loaded, setLoaded] = useState(() => {
@@ -72,18 +80,19 @@ export function PermissionsScreen({
   const choiceRefs = useRef<Array<BoxRenderable | null>>([])
   const applied = useRef(false)
   const select = useCallback((index: number) => {
+    if (!ownsInput()) return
     selectedRef.current = Math.max(0, Math.min(3, index))
     setSelected(selectedRef.current)
     const node = choiceRefs.current[selectedRef.current]
     if (node && !node.focused) node.focus()
-  }, [])
+  }, [ownsInput])
   const [applyError, setApplyError] = useState('')
   const canApply = settings !== undefined && !settings.attached
   useLayoutEffect(() => {
-    choiceRefs.current[selectedRef.current]?.focus()
-  }, [canApply])
+    if (ownsInput()) choiceRefs.current[selectedRef.current]?.focus()
+  }, [canApply, ownsInput])
   const apply = useCallback(() => {
-    if (!canApply || applied.current) return
+    if (!ownsInput() || !canApply || applied.current) return
     applied.current = true
     try {
       const result = applySetting(
@@ -94,8 +103,9 @@ export function PermissionsScreen({
       applied.current = false
       setApplyError(error instanceof Error ? error.message : String(error))
     }
-  }, [applySetting, canApply, onApplied])
+  }, [applySetting, canApply, onApplied, ownsInput])
   const retry = useCallback(() => {
+    if (!ownsInput()) return
     try {
       const next = loadSettings()
       setLoaded({ settings: next, error: '' })
@@ -106,10 +116,10 @@ export function PermissionsScreen({
         error: error instanceof Error ? error.message : String(error),
       })
     }
-  }, [loadSettings, select])
+  }, [loadSettings, ownsInput, select])
 
   useKeyboard((key) => {
-    if (key.defaultPrevented) return
+    if (!ownsInput() || key.defaultPrevented) return
     if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
       key.preventDefault()
       onClose()
@@ -176,7 +186,7 @@ export function PermissionsScreen({
             <text fg={theme.error} wrapMode="word">
               {loaded.error}
             </text>
-            <Button onClick={retry}>
+            <Button isInputActive={ownsInput} onClick={retry}>
               <text fg={theme.primary}>Retry (R)</text>
             </Button>
           </box>
@@ -197,6 +207,7 @@ export function PermissionsScreen({
                 ref={(node) => {
                   choiceRefs.current[index] = node
                 }}
+                isInputActive={ownsInput}
                 onClick={() => select(index)}
                 onFocused={() => select(index)}
                 onKeyDown={(key) => {
@@ -243,11 +254,11 @@ export function PermissionsScreen({
         style={{ flexDirection: 'row', gap: 3, flexShrink: 0, marginTop: 1 }}
       >
         {canApply && (
-          <Button onClick={apply}>
+          <Button isInputActive={ownsInput} onClick={apply}>
             <text fg={theme.primary}>Apply (Enter)</text>
           </Button>
         )}
-        <Button onClick={onClose}>
+        <Button isInputActive={ownsInput} onClick={onClose}>
           <text fg={theme.primary}>Back (Esc)</text>
         </Button>
       </box>

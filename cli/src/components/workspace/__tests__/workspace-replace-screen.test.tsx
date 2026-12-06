@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
 
+import { EditorLifecycle, type EditorLifecyclePersistence } from '../../../editor/editor-lifecycle'
 import { EditorTabs } from '../../../editor/editor-tabs'
 import { initializeThemeStore } from '../../../hooks/use-theme'
 import type { WorkspaceFilesPort, WorkspaceFileSnapshot } from '../../../workspace/workspace-files'
@@ -9,7 +10,8 @@ import { WorkspaceReplaceScreen } from '../workspace-replace-screen'
 initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
 const snapshot = (path: string, text: string): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: text })
-async function render(options: { active?: boolean; isInputActive?: () => boolean; files?: WorkspaceFilesPort } = {}) {
+async function render(options: { active?: boolean; isInputActive?: () => boolean; files?: WorkspaceFilesPort;
+  journal?: EditorLifecyclePersistence['enqueueRecoveryBatch'] } = {}) {
   const { testRender } = await import('@opentui/react/test-utils')
   const tabs = new EditorTabs(), disk = new Map([['a.ts', 'foo foo'], ['b.ts', 'foo']])
   const files: WorkspaceFilesPort = options.files ?? {
@@ -19,8 +21,11 @@ async function render(options: { active?: boolean; isInputActive?: () => boolean
       return snapshot(p, disk.get(p)!)
     },
   }
+  const lifecycle = new EditorLifecycle({ initializeRecovery: async () => {}, enqueueRecovery: () => {},
+    enqueueRecoveryBatch: options.journal ?? (() => {}), flushRecovery: async () => {}, listRecovery: async () => [] })
+  const services = { lifecycle, persistence: { save: async () => ({ status: 'unavailable' as const, message: 'Fixture' }) } }
   const applied: string[][] = [], closed: boolean[] = []
-  const setup = await React.act(async () => await testRender(<WorkspaceReplaceScreen root="/fixture" files={files} tabs={tabs}
+  const setup = await React.act(async () => await testRender(<WorkspaceReplaceScreen root="/fixture" files={files} tabs={tabs} services={services}
     active={options.active} isInputActive={options.isInputActive} onApplied={p => applied.push(p)} onClose={() => closed.push(true)} />,
   { width: 110, height: 24 }))
   const frame = async () => { await setup.renderOnce(); return setup.captureCharFrame() }
@@ -106,6 +111,19 @@ renderTest('disk changes after preview report refusal and preserve zero partial 
     expect(screen.tabs.entries.size).toBe(0)
     expect(screen.applied).toEqual([])
     expect(await screen.frame()).toContain('disk changed since preview')
+  } finally { await screen.close() }
+})
+
+renderTest('batch journal failure does not acknowledge or publish a replacement', async () => {
+  let attempts = 0
+  const screen = await render({ journal: states => { attempts++; expect(states).toHaveLength(2); throw new Error('disk full') } })
+  try {
+    await screen.type('foo'); await screen.key('\t'); await screen.type('bar'); await screen.enter()
+    await screen.key('\x01')
+    expect(attempts).toBe(1)
+    expect(screen.tabs.entries.size).toBe(0)
+    expect(screen.applied).toEqual([])
+    expect(await screen.frame()).toContain('Recovery journal failed; nothing applied: disk full')
   } finally { await screen.close() }
 })
 

@@ -171,7 +171,12 @@ export type LegacyTransactionSnapshot = {
   entries: LegacyTransactionEntry[]
 }
 
+/** Full-width filesystem device/volume and file identifier, encoded as decimal strings. */
+export type NativeMutationFileIdentity = { dev: string; ino: string }
+
 export type NativeTransactionChange = {
+  /** If present, the daemon must admit this exact filesystem object, not just equal bytes. */
+  expectedIdentity?: NativeMutationFileIdentity
   /** Windows move: copy security from an exact leased deletion in this group. */
   securityFrom?: string
   scope: string
@@ -186,6 +191,8 @@ export type NativeTransactionOutcome = {
   transactionId: string
   status: 'committed' | 'aborted' | 'rolled-back' | 'recovery-required'
   restored: string[]
+  /** Verified postimages from an identity-guarded commit, never a client-side reread. */
+  postImages?: Array<{ scope: string; identity: NativeMutationFileIdentity }>
   unresolved?: Array<{ scope: string; reason: string }>
   scope?: string
   reason?: string
@@ -443,7 +450,11 @@ export class RepositoryAuthorityClient {
     ticket: string
     transactionId: string
     changes: NativeTransactionChange[]
-  }) => this.request('commit-transaction', input) as Promise<NativeTransactionOutcome>
+  }) => this.request(
+    // Older daemons must refuse an unknown operation, not ignore the guard.
+    input.changes.some(change => change.expectedIdentity !== undefined)
+      ? 'commit-transaction-with-identity' : 'commit-transaction', input,
+  ) as Promise<NativeTransactionOutcome>
 
   recoverTransactions = (epoch: number) =>
     this.request('recover-transactions', { epoch }) as Promise<{ transactions: NativeTransactionOutcome[] }>

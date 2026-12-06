@@ -37,6 +37,7 @@ export interface QueueScreenProps extends Pick<
   | 'resumeQueue'
 > {
   suspended?: boolean
+  isInputActive?: () => boolean
   onClose: () => void
   onRestore: (message: QueuedMessage) => boolean
   attachmentRemovalCount?: number
@@ -54,6 +55,7 @@ export interface QueueScreenProps extends Pick<
   ) => Promise<PendingAttachment>
 }
 export function QueueScreen(props: QueueScreenProps) {
+  const ownsInput = () => !props.suspended && props.isInputActive?.() !== false
   const theme = useTheme()
   const { terminalWidth, terminalHeight } = useTerminalDimensions()
   const [selectedId, setSelectedId] = useState(props.queuedMessages[0]?.id)
@@ -257,6 +259,7 @@ export function QueueScreen(props: QueueScreenProps) {
     setEditing(message)
   }
   const save = (latest?: InputValue) => {
+    if (!ownsInput()) return
     const savedText = latest?.text ?? text
     if (!editing?.id) return
     if (!savedText.trim() && !editing.attachments.length) {
@@ -271,7 +274,7 @@ export function QueueScreen(props: QueueScreenProps) {
     }
   }
   useKeyboard((key) => {
-    if (props.suspended || key.defaultPrevented || editing || inspection) return
+    if (!ownsInput() || key.defaultPrevented || editing || inspection) return
     if (attachmentTarget) {
       const message = props.queuedMessages.find(
         (item) => item.id === attachmentTarget,
@@ -485,6 +488,7 @@ export function QueueScreen(props: QueueScreenProps) {
     return (
       <OutputReaderScreen
         suspended={props.suspended}
+        isInputActive={props.isInputActive}
         messages={[]}
         initialDocument={inspection}
         onClose={() => setInspection(null)}
@@ -539,6 +543,7 @@ export function QueueScreen(props: QueueScreenProps) {
             .map((item, visibleIndex) => (
               <Button
                 key={getPendingAttachmentId(item)}
+                isInputActive={ownsInput}
                 onClick={() => {
                   setAttachmentIndex(start + visibleIndex)
                   setInspection(createAttachmentDocument(item))
@@ -696,6 +701,7 @@ export function QueueScreen(props: QueueScreenProps) {
           cursorPosition={cursor}
           focused={!props.suspended}
           pasteEnabled={!props.suspended}
+          isInputActive={ownsInput}
           minHeight={3}
           maxHeight={Math.max(3, bodyHeight)}
           onChange={({ text, cursorPosition }) => {

@@ -5,6 +5,10 @@ import { initializeThemeStore } from '../../../hooks/use-theme'
 import type { OutputDocument } from '../../../utils/output-document'
 import type { WorkspaceDirectory, WorkspaceFileSnapshot, WorkspaceFilesPort } from '../../../workspace/workspace-files'
 import type { WorkspaceChangesSnapshot, WorkspaceDiffSnapshot, WorkspaceGitPort } from '../../../workspace/workspace-git'
+import type { WorkspaceReviewNote, WorkspaceReviewPort } from '../../../workspace/workspace-review'
+import type { WorkspaceGitIndexPort } from '../../../workspace/workspace-git-index'
+import type { WorkspaceGitCommitPort } from '../../../workspace/workspace-git-commit'
+import type { WorkspaceGitDiscardPort } from '../../../workspace/workspace-git-discard'
 import { RepositoryBrowserScreen, type RepositoryBrowserScreenProps, type WorkspaceSourceSelection } from '../repository-browser-screen'
 
 initializeThemeStore()
@@ -227,6 +231,44 @@ renderTest('late detail results cannot replace a newer selected capture, includi
   } finally { await screen.close() }
 })
 
+renderTest('background listing refresh does not cancel an accepted detail open', async () => {
+  const slow = deferred<WorkspaceFileSnapshot>()
+  let notify: (() => void) | undefined
+  let detailSignal: AbortSignal | undefined
+  let listings = 0
+  const files: WorkspaceFilesPort = {
+    listDirectory: async () => { listings++; return directory() },
+    readFile: (_, signal) => { detailSignal = signal; return slow.promise },
+  }
+  const screen = await render({ files, observation: { subscribe: (_, listener) => { notify = listener; return () => {} }, dispose: () => {} } }, 110, 26)
+  try {
+    expect(await screen.press('down', 'enter')).toContain('Loading a.ts')
+    await React.act(async () => notify?.())
+    expect(listings).toBe(2)
+    expect(detailSignal?.aborted).toBe(false)
+    await React.act(async () => slow.resolve(snapshot('a.ts', 'chosen capture')))
+    expect(await screen.frame()).toContain('chosen capture')
+  } finally { await screen.close() }
+})
+
+renderTest('Changes cannot attach the previous selection while a new file capture loads', async () => {
+  const slow = deferred<WorkspaceDiffSnapshot>()
+  const git: WorkspaceGitPort = {
+    status: async () => ({ entries: [change('a.ts'), change('b.ts')], observedAt: 1 }),
+    diff: async row => row.path === 'a.ts' ? { text: '+previous', truncated: false } : slow.promise,
+  }
+  const screen = await render({ mode: 'changes', git }, 110, 26)
+  try {
+    await screen.press('enter')
+    expect(await screen.press('v')).toContain('Selecting lines')
+    expect(await screen.press('tab', 'down', 'enter', 'a')).toContain('Loading b.ts')
+    expect(screen.selections).toEqual([])
+    await React.act(async () => slow.resolve({ text: '+chosen', truncated: false }))
+    await screen.press('v', 'a')
+    expect(screen.selections).toMatchObject([{ path: 'b.ts', text: '+chosen' }])
+  } finally { await screen.close() }
+})
+
 renderTest('root and mode switches isolate requests and ignore old root/status completions', async () => {
   const old = deferred<WorkspaceDirectory>()
   const status = deferred<WorkspaceChangesSnapshot>()
@@ -273,6 +315,134 @@ renderTest('Changes distinguishes groups, captures bounded diffs, and refresh pr
     await screen.press('enter')
     expect(diffs).toEqual(['b.ts'])
     expect(await screen.frame()).toContain('Choose an available entry first')
+  } finally { await screen.close() }
+})
+
+renderTest('Changes compares an explicit ref and adds a revision-bound review note without sending', async () => {
+  const seen: string[] = []
+  const notes: WorkspaceReviewNote[] = []
+  const reviewStore: WorkspaceReviewPort = {
+    list: async () => notes,
+    add: async (anchor, message) => {
+      const note = { ...anchor, id: 'note-1', createdAt: 1, resolved: false, message }
+      notes.push(note); return note
+    },
+    resolve: async () => { throw new Error('Must not resolve on attach') },
+  }
+  const ref = { ref: 'main', refRevision: 'ref', base: 'base-revision', target: 'head-revision' }
+  const entry = { id: 'comparison:a.ts', path: 'a.ts', group: 'comparison' as const, status: 'M', basis: {
+    kind: 'comparison' as const, revision: 'exact-diff-version', checkout: 'checkout', comparison: ref, before: null, after: null,
+  } }
+  const git: WorkspaceGitPort = {
+    status: async () => ({ entries: [], observedAt: 1 }),
+    compare: async input => { seen.push(input); return { entries: [entry], observedAt: 2, comparison: ref } },
+    diff: async selected => {
+      expect(selected).toBe(entry)
+      return { text: 'diff header\n@@ -1 +1 @@\n-previous\n+replacement', revision: entry.basis.revision, truncated: false }
+    },
+  }
+  const screen = await render({ mode: 'changes', git, reviewStore }, 120, 30)
+  try {
+    expect(await screen.press('b')).toContain('Compare merge base')
+    await React.act(async () => screen.mockInput.typeText('main'))
+    expect(await screen.press('enter')).toContain('Compare main')
+    expect(seen).toEqual(['main'])
+    await screen.press('enter')
+    expect(await screen.press(']', 'v', 'down', 'down', 'c')).toContain('Review note')
+    await React.act(async () => screen.mockInput.typeText('Please revise this.'))
+    expect(await screen.press('enter')).toContain('Review notes')
+    expect(notes[0]).toMatchObject({ path: 'a.ts', revision: 'exact-diff-version', message: 'Please revise this.' })
+    await screen.press('a')
+    expect(screen.actions).toEqual([])
+    expect(screen.selections).toMatchObject([{ revision: 'exact-diff-version', path: 'a.ts' }])
+    expect(screen.selections[0]?.text).toContain('Please revise this.')
+    expect(screen.selections[0]?.text).toContain('-previous\n+replacement')
+  } finally { await screen.close() }
+})
+
+renderTest('Changes previews a selected index action and requires explicit confirmation', async () => {
+  const entry = { ...change('a.ts'), basis: { kind: 'live' as const, revision: 'current', checkout: 'git', head: 'HEAD', headEntry: null, index: [] } }
+  const git: WorkspaceGitPort = {
+    status: async () => ({ entries: [entry], observedAt: 1 }),
+    diff: async () => ({ text: '@@ -1 +1 @@\n-old\n+new', truncated: false, revision: 'current' }),
+  }
+  const requested: string[] = [], applied: string[] = []
+  const gitIndex: WorkspaceGitIndexPort = {
+    preview: async (_row, choice) => {
+      requested.push(choice.kind)
+      return { kind: 'ready', token: `token:${choice.kind}`, version: 'current', path: 'a.ts', action: 'stage', selection: choice.kind,
+        head: null, worktree: null, staged: null, nextStaged: null, hunks: [{ id: 'h1', oldStart: 1, newStart: 1, lines: [
+          { id: 'add-1', kind: 'add', line: 1, text: 'new\n', atomId: 'edit-1' },
+        ] }], capabilities: { file: true, hunk: true, lines: true } }
+    },
+    apply: async token => { applied.push(token); return { kind: 'applied', oid: 'new-blob' } },
+  }
+  const screen = await render({ mode: 'changes', git, gitIndex }, 120, 30)
+  try {
+    await screen.press('enter')
+    expect(await screen.press('g')).toContain('Index only')
+    expect(requested).toEqual(['file'])
+    expect(applied).toEqual([])
+    expect(await screen.press('h')).toContain('hunk · stage a.ts')
+    expect(requested).toEqual(['file', 'hunk'])
+    expect(applied).toEqual([])
+    expect(await screen.press('y')).toContain('Index updated')
+    expect(applied).toEqual(['token:hunk'])
+  } finally { await screen.close() }
+})
+
+renderTest('Changes keeps discard/recovery and complete staged commit behind separate confirmation panels', async () => {
+  const entry = { ...change('target.ts'), basis: { kind: 'live' as const, revision: 'target-rev', checkout: 'git', head: 'HEAD', headEntry: null, index: [] } }
+  const git: WorkspaceGitPort = {
+    status: async () => ({ entries: [entry], observedAt: 1 }),
+    diff: async () => ({ text: '@@ -1 +1 @@\n-index\n+worktree', truncated: false, revision: 'target-rev' }),
+  }
+  const calls: string[] = []
+  const gitDiscard: WorkspaceGitDiscardPort = {
+    preview: async row => { calls.push(`preview-discard:${row.id}`); return { kind: 'ready', token: 'discard-token', path: row.path, before: 'worktree bytes', after: 'index bytes' } },
+    listRecovery: async () => ({ kind: 'available', records: [{ id: 'exact-recovery', path: 'target.ts', kind: 'confirmed' }] }),
+    previewRecovery: async id => { calls.push(`preview-recover:${id}`); return { kind: 'ready', token: 'restore-token', path: 'target.ts', before: 'index bytes', after: 'worktree bytes' } },
+    apply: async (token, _signal, active) => {
+      expect(active?.()).toBe(true)
+      calls.push(token)
+      return token === 'discard-token' ? { kind: 'applied', path: 'target.ts', recoveryId: 'exact-recovery' }
+        : { kind: 'restored', path: 'target.ts' }
+    },
+  }
+  const gitCommit: WorkspaceGitCommitPort = {
+    preview: async () => {
+      calls.push('preview-commit')
+      return { kind: 'ready', token: 'commit-token', branch: 'refs/heads/main', head: 'old', tree: 'exact-tree', paths: ['target.ts', 'other.ts'],
+        diff: 'complete staged patch', version: 'planned' }
+    },
+    apply: async (token, value, _signal, active) => {
+      expect(active?.()).toBe(true)
+      calls.push(`${token}:${value}`)
+      return { kind: 'applied', oid: 'committed', branch: 'refs/heads/main', tree: 'exact-tree' }
+    },
+  }
+  const screen = await render({ mode: 'changes', git, gitDiscard, gitCommit }, 120, 30)
+  try {
+    await screen.press('enter')
+    expect(await screen.press('d')).toContain('worktree bytes')
+    expect(calls).toEqual(['preview-discard:unstaged:target.ts'])
+    expect(await screen.press('tab')).toContain('index bytes')
+    expect(await screen.press('y')).toContain('Private recovery: exact-recovery')
+    await screen.press('escape')
+    expect(await screen.press('u')).toContain('exact-recovery')
+    expect(await screen.press('enter')).toContain('Restore a private discard recovery record')
+    expect(calls.at(-1)).toBe('preview-recover:exact-recovery')
+    expect(await screen.press('y')).toContain('Restored the retained bytes')
+    await screen.press('escape') // restore → private list
+    await screen.press('escape') // list → Changes
+    expect(await screen.press('p')).toContain('Commit the complete staged tree')
+    expect(await screen.press('tab')).toContain('other.ts')
+    await screen.press('m')
+    await React.act(async () => screen.mockInput.typeText('Apply staged changes'))
+    await screen.press('enter')
+    expect(calls.at(-1)).toBe('preview-commit')
+    expect(await screen.press('y')).toContain('Nothing was pushed')
+    expect(calls).toEqual(['preview-discard:unstaged:target.ts', 'discard-token', 'preview-recover:exact-recovery', 'restore-token', 'preview-commit', 'commit-token:Apply staged changes'])
   } finally { await screen.close() }
 })
 

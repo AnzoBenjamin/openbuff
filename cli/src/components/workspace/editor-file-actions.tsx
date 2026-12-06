@@ -1,6 +1,8 @@
 import React, { useState } from 'react'
 import { useKeyboard } from '@opentui/react'
 import type { EditorServices } from './editor-pane'
+import { sameWorkspaceMutationBasis } from '../../workspace/workspace-files'
+import type { WorkspaceMutationBasis } from '../../workspace/workspace-files'
 import type { EditorTabs } from '../../editor/editor-tabs'
 import { MultilineInput } from '../multiline-input'
 import { Button } from '../button'
@@ -16,7 +18,7 @@ export function EditorFileActions({ tabs, path, services, isInputActive, onClose
   const [kind, setKind] = useState<'create' | 'saveAs' | 'move' | 'delete'>('create')
   const [value, setValue] = useState({ text: '', cursorPosition: 0 })
   const [notice, setNotice] = useState('Choose an operation, enter a relative path, then preview.')
-  const [proposal, setProposal] = useState<{ path: string; destination: string; text: string; version: number; beforeHash: string; buffer: unknown }>()
+  const [proposal, setProposal] = useState<{ path: string; destination: string; text: string; version: number; beforeHash: string; buffer: unknown; expectedIdentity?: WorkspaceMutationBasis }>()
   const [busy, setBusy] = useState(false)
   const tab = path ? tabs.entries.get(path) : undefined
   const preview = () => {
@@ -24,22 +26,29 @@ export function EditorFileActions({ tabs, path, services, isInputActive, onClose
     const state = tab?.buffer.snapshot()
     if (kind !== 'create' && (!state || tab?.limited)) { setNotice('Open a complete file first.'); return }
     if ((kind === 'move' || kind === 'delete') && state?.dirty) { setNotice('Save the modified source before moving or deleting it.'); return }
+    if ((kind === 'move' || kind === 'delete') && (!state?.mutationBasis || state.conflict)) { setNotice('Reopen or resolve changes to the source before previewing this operation.'); return }
     if (kind === 'delete' && value.text !== path) { setNotice('Type the exact source path to confirm deletion. Recovery is retained.'); return }
     if (kind !== 'delete' && !value.text.trim()) { setNotice('Enter the relative destination path. Parent directories must exist.'); return }
-    setProposal({ path: path ?? value.text, destination: value.text, text: kind === 'create' ? '' : state!.text, version: state?.version ?? 0, beforeHash: state?.baseHash ?? '', buffer: tab?.buffer })
+    setProposal({ path: path ?? value.text, destination: value.text, text: kind === 'create' ? '' : state!.text, version: state?.version ?? 0, beforeHash: state?.baseHash ?? '', buffer: tab?.buffer,
+      expectedIdentity: state?.mutationBasis })
     setNotice(`Preview ${kind}: ${kind === 'create' ? value.text : path}${kind === 'move' || kind === 'saveAs' ? ` → ${value.text}` : ''} · explicit Apply required`)
   }
   const apply = async () => {
     if (!proposal || !isInputActive() || busy) return
     const current = path ? tabs.entries.get(path) : undefined
-    if (kind !== 'create' && (current?.buffer !== proposal.buffer || current?.buffer.snapshot().version !== proposal.version)) { setProposal(undefined); setNotice('Source buffer changed; preview again.'); return }
+    const basis = current?.buffer.snapshot()
+    if (kind !== 'create' && (current?.buffer !== proposal.buffer || basis?.version !== proposal.version ||
+      basis.baseHash !== proposal.beforeHash || !sameWorkspaceMutationBasis(basis.mutationBasis, proposal.expectedIdentity) ||
+      ((kind === 'move' || kind === 'delete') && basis.conflict))) {
+      setProposal(undefined); setNotice('Source buffer or disk basis changed; preview again.'); return
+    }
     setBusy(true)
     try {
       const p = services.persistence
       const result = kind === 'create' ? await p.createFile?.({ path: proposal.destination, text: '' })
         : kind === 'saveAs' ? await p.saveAs?.({ path: proposal.destination, text: proposal.text })
-        : kind === 'move' ? await p.moveFile?.({ path: proposal.path, destination: proposal.destination, beforeHash: proposal.beforeHash })
-        : await p.deleteFile?.({ path: proposal.path, beforeHash: proposal.beforeHash })
+        : kind === 'move' ? await p.moveFile?.({ path: proposal.path, destination: proposal.destination, beforeHash: proposal.beforeHash, expectedIdentity: proposal.expectedIdentity })
+        : await p.deleteFile?.({ path: proposal.path, beforeHash: proposal.beforeHash, expectedIdentity: proposal.expectedIdentity })
       if (!result || result.status !== 'saved') { setNotice(result ? result.message : 'File operation unavailable on this host.'); setProposal(undefined); return }
       if (kind === 'move' || kind === 'delete') onRemoved(proposal.path)
       setProposal(undefined); onClose()

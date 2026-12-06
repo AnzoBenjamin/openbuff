@@ -11,7 +11,24 @@ import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-pa
 
 import { createWindowsWorkspaceReader, validateWindowsWorkspaceRelative } from './workspace-files-windows'
 
+import type { BigIntStats } from 'node:fs'
 import type { WorkspaceHeldPath, WorkspaceReadStat } from './workspace-files-windows'
+
+export type WorkspacePhysicalIdentity = { readonly dev: string; readonly ino: string; readonly birthtimeNs?: string }
+export type WorkspaceMutationBasis = {
+  readonly native?: WorkspacePhysicalIdentity
+  readonly cooperative?: WorkspacePhysicalIdentity
+}
+
+export function sameWorkspaceMutationBasis(a: WorkspaceMutationBasis | undefined, b: WorkspaceMutationBasis | undefined): boolean {
+  if (!a || !b) return a === b
+  const equal = (left: WorkspacePhysicalIdentity, right: WorkspacePhysicalIdentity) =>
+    left.dev === right.dev && left.ino === right.ino &&
+    (left.birthtimeNs === undefined || right.birthtimeNs === undefined || left.birthtimeNs === right.birthtimeNs)
+  if (a.native && b.native && !equal(a.native, b.native)) return false
+  if (a.cooperative && b.cooperative && !equal(a.cooperative, b.cooperative)) return false
+  return !!((a.native && b.native) || (a.cooperative && b.cooperative))
+}
 
 export interface WorkspaceFileEntry {
   name: string
@@ -39,6 +56,8 @@ export interface WorkspaceFileSnapshot {
   revision: string
   /** Metadata observation only; never edit authority. */
   fileVersion?: string
+  /** Captured on the same guarded read as the bytes. A writer must verify it again under its own authority. */
+  mutationBasis?: WorkspaceMutationBasis
 }
 
 export interface WorkspaceRange {
@@ -121,7 +140,10 @@ function decodePreview(bytes: Buffer, truncated: boolean): Pick<WorkspaceFileSna
 type HeldPath = WorkspaceHeldPath
 
 /** Local, demand-driven reads only; no persistent descriptors or background work. */
-export function createLocalWorkspaceFiles(root: string): WorkspaceFilesPort {
+export function createLocalWorkspaceFiles(root: string, options: { editorReadLimit?: number } = {}): WorkspaceFilesPort {
+  const previewLimit = options.editorReadLimit ?? MAX_PREVIEW_BYTES
+  if (!Number.isSafeInteger(previewLimit) || previewLimit < MAX_PREVIEW_BYTES || previewLimit > 1024 * 1024)
+    throw new Error('Invalid editor workspace read bound')
   const configuredRoot = path.resolve(root)
   const pageAnchors = new Map<string, WorkspaceFileEntry>()
   const compareEntry = (a: WorkspaceFileEntry, b: WorkspaceFileEntry) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || collator.compare(a.name, b.name) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
@@ -285,25 +307,37 @@ export function createLocalWorkspaceFiles(root: string): WorkspaceFilesPort {
       return withPath(relative, false, signal, async (target, verify) => {
         requireReadable(relative, target.absolute)
         const byteLength = fileSize(target.stat)
-        const length = Math.min(byteLength, MAX_PREVIEW_BYTES)
-        // Never read the full file or allocate according to an untrusted file size.
+        const length = Math.min(byteLength, previewLimit)
+        // Never allocate according to an untrusted file size above this reader's fixed budget.
         const buffer = Buffer.alloc(length)
         let position = 0
         while (position < length) {
           checkAbort(signal)
-          const { bytesRead } = await target.handle.read(buffer, position, length - position, position)
+          const { bytesRead } = await target.handle.read(buffer, position, Math.min(MAX_PREVIEW_BYTES, length - position), position)
           checkAbort(signal)
           if (!bytesRead) throw new Error('Workspace file changed during read')
           position += bytesRead
         }
         await verify()
         const truncated = byteLength > position
+        const native = Object.freeze({ dev: String(target.stat.dev), ino: String(target.stat.ino) })
+        // On NTFS the cooperative broker uses Node's volume representation.
+        // Capture it while the same Windows path is held without write/delete
+        // sharing, and require Node to prove the same full NTFS file index.
+        // ReFS has 128-bit identifiers; only the native writer is eligible.
+        const stat = process.platform !== 'win32' ? target.stat as BigIntStats : target.windowsNtfs
+          ? await lstat(target.absolute, { bigint: true }).catch(() => undefined) : undefined
+        const cooperative = stat?.isFile() && stat.ino !== 0n && stat.ino === target.stat.ino ? Object.freeze({
+          dev: String(stat.dev), ino: String(stat.ino),
+          ...(stat.birthtimeNs && stat.birthtimeNs > 0n ? { birthtimeNs: String(stat.birthtimeNs) } : {}),
+        }) : undefined
         return {
           path: relative,
           ...decodePreview(buffer, truncated),
           byteLength,
           truncated,
           fileVersion: generation(target.stat),
+          mutationBasis: Object.freeze({ native, cooperative }),
           revision: `sha256:${createHash('sha256').update(buffer).digest('hex')}:${position}`,
         }
       })

@@ -8,9 +8,9 @@ initializeThemeStore()
 const uiTest = process.env.NODE_ENV === 'production' ? test.skip : test
 uiTest('mounted lifecycle choices preserve drafts, own keys and retain failed Save', async () => {
   const state = { path: 'source.ts', baseHash: 'a'.repeat(64), baseText: 'base', text: 'draft', version: 1, dirty: true }
-  let tracked = 0, proceeded = 0, saves = 0, blocked!: (value: boolean) => void
+  let tracked = 0, retained = 0, proceeded = 0, saves = 0, blocked!: (value: boolean) => void
   const lifecycle = new EditorLifecycle({ initializeRecovery: async () => {},
-    enqueueRecovery: () => { tracked++ }, flushRecovery: async () => {}, listRecovery: async () => [] })
+    enqueueRecovery: () => { tracked++ }, retainRecovery: () => { retained++ }, flushRecovery: async () => {}, listRecovery: async () => [] })
   await lifecycle.ready
   lifecycle.track(state)
   lifecycle.register('source.ts', { snapshot: () => state, save: async () => { saves++; return false } })
@@ -35,7 +35,7 @@ uiTest('mounted lifecycle choices preserve drafts, own keys and retain failed Sa
     await press('c'); expect(proceeded).toBe(0)
     await React.act(async () => { lifecycle.request('Exit', () => { proceeded++ }) })
     await press('k'); expect(proceeded).toBe(1)
-    expect(tracked).toBeGreaterThan(1)
+    expect([tracked, retained]).toEqual([1, 1])
     expect(await frame()).not.toContain('Modified editor buffers')
   } finally { await React.act(async () => setup.renderer.destroy()) }
 })

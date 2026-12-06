@@ -62,6 +62,7 @@ async function peer(pull = false) {
   const context: LspRequestContext = { execution: {} as never }
   const backend: EditorLanguageMultiplexer = {
     editorRequest: (input, signal) => mux.editorRequest!(input, { ...context, signal }),
+    closeEditorDocument: (input, signal) => mux.closeEditorDocument!(input, { ...context, signal }),
     dispose: () => mux.dispose(),
   }
   const service = createVersionedEditorLanguageAdapter(backend, root)
@@ -82,6 +83,21 @@ async function peer(pull = false) {
 }
 
 describe('editor language real fake-server process', () => {
+  test('releases dirty buffers on the real process pipe and reopens at a higher wire version', async () => {
+    const p = await peer()
+    const input = { ...p.input, owner: Symbol() }
+    try {
+      await writeFile(path.join(p.root, 'a.ts'), 'saved bytes\r\n')
+      expect((await p.service.request(input)).unavailable).toBeUndefined()
+      await p.service.releaseDocument(input)
+      expect((await p.service.request({ ...input, owner: Symbol(), text: '😀reopened' })).unavailable).toBeUndefined()
+      const frames = p.frames.filter(frame => ['textDocument/didOpen', 'textDocument/didClose', 'textDocument/didChange'].includes(frame.method))
+      expect(frames.map(frame => frame.method)).toEqual(['textDocument/didOpen', 'textDocument/didClose', 'textDocument/didOpen'])
+      expect(frames[2].params.textDocument.version).toBeGreaterThan(frames[0].params.textDocument.version)
+      expect(await readFile(path.join(p.root, 'a.ts'), 'utf8')).toBe('saved bytes\r\n')
+    } finally { await p.close() }
+  })
+
   test('versions dirty didOpen/change, converts actionable completions and format without disk writes', async () => {
     const p = await peer()
     try {

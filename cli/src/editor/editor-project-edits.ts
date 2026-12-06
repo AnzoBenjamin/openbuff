@@ -3,10 +3,12 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { EditorBuffer, type EditorEdit } from './editor-buffer'
-import { EditorTabs } from './editor-tabs'
+import { EditorTabs, type EditorTab } from './editor-tabs'
+import type { EditorLifecycle, EditorRegistration, EditorTrackedState } from './editor-lifecycle'
+import type { createEditorPersistence } from './editor-persistence'
 import { prepareWorkspaceEdits, type WorkspaceEditDocument, type WorkspaceEditSlotSource } from './editor-workspace-edits'
 import { createScopedWorkspaceFiles, workspacePathInScope, workspaceScopeOf } from '../workspace/workspace-scope'
-import type { WorkspaceFilesPort, WorkspaceFileSnapshot } from '../workspace/workspace-files'
+import { sameWorkspaceMutationBasis, type WorkspaceFilesPort, type WorkspaceFileSnapshot } from '../workspace/workspace-files'
 
 export type ProjectEditDocument = Readonly<{ path: string; count: number; before: string; after: string }>
 export type ProjectEditResult = { ok: true; paths: string[] } | { ok: false; reason: string }
@@ -17,8 +19,12 @@ export type ProjectEditPreview = Readonly<{
   apply(signal?: AbortSignal, isActive?: () => boolean): Promise<ProjectEditResult>
 }>
 export type ProjectEditPreparation = { ok: true; preview: ProjectEditPreview } | { ok: false; reason: string }
-type Context = { files: WorkspaceFilesPort; tabs: EditorTabs; signal?: AbortSignal }
-type Candidate = { snapshot: WorkspaceFileSnapshot; buffer: EditorBuffer; existing: boolean; version: number }
+export type ProjectEditRecovery = {
+  persistence: Pick<ReturnType<typeof createEditorPersistence>, 'save'>
+  lifecycle?: EditorLifecycle
+}
+type Context = { files: WorkspaceFilesPort; tabs: EditorTabs; recovery?: ProjectEditRecovery; signal?: AbortSignal }
+type Candidate = { snapshot: WorkspaceFileSnapshot; buffer: EditorBuffer; tab?: EditorTab; version: number }
 const MAX_FILES = 10000, MAX_BYTES = 32 * 1024 * 1024, MAX_MATCHES = 10000
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const reason = (error: unknown) => error instanceof Error ? error.message : String(error)
@@ -35,7 +41,8 @@ const complete = (s: WorkspaceFileSnapshot, p: string) => {
 }
 const sameDisk = (a: WorkspaceFileSnapshot, b: WorkspaceFileSnapshot) =>
   a.path === b.path && a.kind === b.kind && !b.truncated && a.byteLength === b.byteLength &&
-  a.text === b.text && a.revision === b.revision && a.fileVersion === b.fileVersion
+  a.text === b.text && a.revision === b.revision && a.fileVersion === b.fileVersion &&
+  sameWorkspaceMutationBasis(a.mutationBasis, b.mutationBasis)
 
 /** Adapter reads the Map anew on every lookup, including after close/reopen. */
 export function editorTabsSlotSource(tabs: EditorTabs): WorkspaceEditSlotSource {
@@ -60,16 +67,53 @@ async function candidate(context: Context, p: string, observed?: WorkspaceFileSn
     const live = context.tabs.entries.get(p)
     if (live?.buffer !== buffer || live.limited || buffer.snapshot().version !== before!.version ||
       buffer.snapshot().baseText !== before!.baseText || snapshot.text !== before!.baseText ||
-      hash(snapshot.text) !== before!.baseHash) refuse(`${p}: disk or live buffer is stale; refresh/resolve before preview.`)
+      hash(snapshot.text) !== before!.baseHash || (before!.mutationBasis &&
+        !sameWorkspaceMutationBasis(before!.mutationBasis, snapshot.mutationBasis)))
+      refuse(`${p}: disk or live buffer is stale; refresh/resolve before preview.`)
   }
-  return { snapshot: Object.freeze({ ...snapshot }), buffer: buffer ?? new EditorBuffer({ path: p, text: snapshot.text, baseHash: hash(snapshot.text) }),
-    existing: !!buffer, version: before?.version ?? 0 }
+  return { snapshot: Object.freeze({ ...snapshot }), buffer: buffer ?? new EditorBuffer({ path: p, text: snapshot.text,
+    baseHash: hash(snapshot.text), mutationBasis: snapshot.mutationBasis }),
+    tab, version: before?.version ?? 0 }
+}
+
+/** A pane registration wins if mounted; this one owns dirty retained tabs even
+ * before the pane mounts and after it unmounts. Never save a detached tab. */
+function retainedRegistration(tabs: EditorTabs, tab: EditorTab, admitted: WorkspaceFileSnapshot,
+  persistence: ProjectEditRecovery['persistence'], lifecycle: EditorLifecycle): EditorRegistration & { isCurrent(): boolean } {
+  const path = admitted.path, buffer = tab.buffer
+  const isCurrent = () => tabs.entries.get(path) === tab && tab.buffer === buffer
+  let saving = false
+  return {
+    isCurrent,
+    snapshot: () => buffer.snapshot(),
+    async save() {
+      if (saving || !isCurrent() || tab.limited) return false
+      const basis = buffer.snapshot()
+      if (!basis.dirty) return true
+      saving = true
+      try {
+        const expectedIdentity = basis.mutationBasis ?? admitted.mutationBasis
+        const result = await persistence.save({ path, beforeHash: basis.baseHash, text: basis.text,
+          ...(expectedIdentity ? { expectedIdentity } : {}) })
+        if (result.status !== 'saved' || !isCurrent()) return false
+        buffer.markSaved({ version: basis.version, text: basis.text, hash: result.revision, mutationBasis: result.mutationBasis })
+        const byteLength = Buffer.byteLength(basis.text)
+        tab.snapshot = { path, kind: 'text', text: basis.text, byteLength, truncated: false,
+          revision: `sha256:${result.revision}:${byteLength}`, mutationBasis: result.mutationBasis }
+        const saved = buffer.snapshot()
+        if (saved.dirty) lifecycle.track(saved)
+        return !saved.dirty
+      } finally { saving = false }
+    },
+  }
 }
 
 function stage(context: Context, candidates: Candidate[], edits: EditorEdit[][]): ProjectEditPreview {
   if (!candidates.length) refuse('No changes: no matching text edits.')
   if (candidates.length > 32) refuse('Partial coverage: more than 32 affected documents; narrow the scope.')
-  const pending = new Map(candidates.filter(c => !c.existing).map(c => [c.snapshot.path, c]))
+  const pending = new Map(candidates.filter(c => !c.tab).map(({ snapshot, buffer }) => [snapshot.path, {
+    buffer, snapshot, pinned: true, limited: false, scroll: 0, startLine: 1, nextOffset: snapshot.byteLength,
+  } satisfies EditorTab]))
   const live = editorTabsSlotSource(context.tabs)
   const slots: WorkspaceEditSlotSource = { get: p => live.get(p) ?? (pending.has(p) ? { buffer: pending.get(p)!.buffer } : undefined) }
   const documents: WorkspaceEditDocument[] = candidates.map((c, i) => ({ path: c.snapshot.path,
@@ -79,7 +123,7 @@ function stage(context: Context, candidates: Candidate[], edits: EditorEdit[][])
   const current = () => {
     for (const c of candidates) {
       const tab = context.tabs.entries.get(c.snapshot.path)
-      if (c.existing ? tab?.buffer !== c.buffer : tab !== undefined) return false
+      if (tab !== c.tab || (tab && tab.buffer !== c.buffer)) return false
     }
     return plan!.isCurrent()
   }
@@ -95,7 +139,13 @@ function stage(context: Context, candidates: Candidate[], edits: EditorEdit[][])
         if (isActive && !isActive()) refuse('Input ownership changed; nothing applied.')
         if (used || !current()) refuse('Stale or already applied preview; rebuild before applying.')
         if (context.tabs.entries.size + pending.size > 32) refuse('Tab capacity changed; nothing applied and no tabs evicted.')
-        // All I/O happens before the last synchronous live/version preflight.
+        const recovery = context.recovery, lifecycle = recovery?.lifecycle
+        if (!lifecycle || !recovery) refuse('Durable batch recovery is unavailable; nothing applied.')
+        try { await lifecycle.ready }
+        catch (error) { refuse(`Recovery unavailable; nothing applied: ${reason(error)}`) }
+        check(signal)
+        if (isActive && !isActive()) refuse('Input ownership changed during recovery setup; nothing applied.')
+        // All asynchronous I/O happens before the last live/version preflight.
         for (const c of candidates) {
           if (!await workspacePathInScope(context.files, c.snapshot.path, signal)) refuse(`${c.snapshot.path}: workspace scope changed; nothing applied.`)
           const disk = await context.files.readFile(c.snapshot.path, signal)
@@ -105,15 +155,20 @@ function stage(context: Context, candidates: Candidate[], edits: EditorEdit[][])
         check(signal)
         if (isActive && !isActive()) refuse('Input ownership changed during validation; nothing applied.')
         if (!current() || context.tabs.entries.size + pending.size > 32) refuse('Live buffers or capacity changed during disk validation; nothing applied.')
-        // Pin existing previews so EditorTabs.open cannot evict even a clean one.
-        // No async or callbacks follow this final guard.
-        for (const tab of context.tabs.entries.values()) tab.pinned = true
-        for (const c of pending.values()) {
-          const opened = context.tabs.open(c.snapshot)
-          if (!opened.tab) refuse(opened.reason ?? 'Unable to retain affected document.')
-          opened.tab.buffer = c.buffer
-        }
-        if (!plan!.apply()) refuse('Live versions changed; nothing applied.')
+        const affected = candidates.map(c => c.tab ?? pending.get(c.snapshot.path)!)
+        const registrations = new Map(candidates.map((c, index) => [c.snapshot.path,
+          retainedRegistration(context.tabs, affected[index]!, c.snapshot, recovery.persistence, lifecycle)]))
+        let journaled: readonly EditorTrackedState[] = []
+        if (!plan!.apply(states => {
+          try { lifecycle.journalBatch(states) }
+          catch (error) { refuse(`Recovery journal failed; nothing applied: ${reason(error)}`) }
+          journaled = states
+        })) refuse('Live versions changed; nothing applied.')
+        // The entire batch is durable. Publish ownership synchronously, without
+        // calling EditorTabs.open (which could evict an unrelated preview).
+        for (const [name, tab] of pending) context.tabs.entries.set(name, tab)
+        for (const tab of affected) tab.pinned = true
+        lifecycle.adoptBatch(journaled, registrations)
         used = true
         return { ok: true, paths: candidates.map(c => c.snapshot.path) }
       } catch (error) { return { ok: false, reason: signal?.aborted ? 'Cancelled; nothing applied.' : reason(error) } }

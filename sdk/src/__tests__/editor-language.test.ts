@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
+import { pathToFileURL } from 'node:url'
 
 import {
   createEditorLanguageService, createVersionedEditorLanguageAdapter,
@@ -43,6 +44,7 @@ function server(encoding = 'utf-16') {
   let text = ''
   let hold = false
   let held: (() => void) | undefined
+  let nextUse: { entered: ReturnType<typeof deferred<void>>; resume: ReturnType<typeof deferred<void>> } | undefined
   const entered = deferred<void>()
   const reply = (message: unknown) => {
     const body = JSON.stringify(message)
@@ -89,7 +91,12 @@ function server(encoding = 'utf-16') {
     admitSpawn: async () => ({ ok: true, value: {} as never }),
     nextGeneration: () => ({ ok: true, value: resource }),
     request: () => ({ ok: true, value: {
-      admitUse: async () => ({ ok: true, value: {} }),
+      admitUse: async () => {
+        const gate = nextUse
+        nextUse = undefined
+        if (gate) { gate.entered.resolve(); await gate.resume.promise }
+        return { ok: true, value: {} }
+      },
       useNow: (_permit: unknown, use: () => unknown) => ({ ok: true, value: use() }),
       release() {},
     } } as never),
@@ -99,10 +106,16 @@ function server(encoding = 'utf-16') {
   const context: LspRequestContext = { execution: {} as never }
   const backend: EditorLanguageMultiplexer = {
     editorRequest: (input, signal) => mux.editorRequest!(input, { ...context, signal }),
+    closeEditorDocument: (input, signal) => mux.closeEditorDocument!(input, { ...context, signal }),
     dispose: () => mux.dispose(),
   }
   return { backend, mux, context, frames, responses, reply, entered: entered.promise,
     hold: () => { hold = true }, release: () => held?.(),
+    holdNextUse: () => {
+      const entered = deferred<void>(), resume = deferred<void>()
+      nextUse = { entered, resume }
+      return { entered: entered.promise, resume: () => resume.resolve() }
+    },
     crash: () => { events.emit('exit', 1, null) },
   }
 }
@@ -111,6 +124,8 @@ describe('versioned editor language service', () => {
   test('constructs lazily and disposes a never-used service without host creation', async () => {
     let built = 0
     const service = createEditorLanguageService({ cwd: '/project', stateDir: '/state', createBackend: async () => { built++; return fake().backend } })
+    expect(built).toBe(0)
+    await service.releaseDocument({ path: request.path, owner: Symbol() })
     expect(built).toBe(0)
     await service.dispose()
     expect(built).toBe(0)
@@ -148,6 +163,123 @@ describe('versioned editor language service', () => {
       expect(await fresh).toEqual({ version: 2, result: 'fresh' })
       expect((await service.request(request)).unavailable).toBe('stale-version')
       expect((await service.request({ ...request, version: 2, text: 'conflict' })).unavailable).toBe('stale-version')
+    } finally { await service.dispose() }
+  })
+
+  test('release makes a held result stale and closes only the old owner before reopening', async () => {
+    const peer = server()
+    const service = createVersionedEditorLanguageAdapter(peer.backend, '/project')
+    const owner = Symbol('first tab'), nextOwner = Symbol('reopened tab')
+    try {
+      peer.hold()
+      const old = service.request({ ...request, owner })
+      await peer.entered
+      // Register a newer capture that never reaches the wire; close must still
+      // clean up the version actually synchronized for this owner.
+      const queued = service.request({ ...request, owner, version: 2 })
+      const closed = service.releaseDocument({ path: request.path, owner })
+      const fresh = service.request({ ...request, owner: nextOwner, text: 'fresh' })
+      await service.releaseDocument({ path: request.path, owner })
+      expect((await old).unavailable).toBe('stale-version')
+      expect((await queued).unavailable).toBe('stale-version')
+      await closed
+      expect(await fresh).toEqual({ version: 1, result: 'fresh' })
+      peer.release()
+      expect((await service.request({ ...request, owner: nextOwner, text: 'fresh' })).result).toBe('fresh')
+      const frames = peer.frames.filter(frame => ['textDocument/didOpen', 'textDocument/didClose', 'textDocument/didChange'].includes(frame.method))
+      expect(frames.map(frame => frame.method)).toEqual(['textDocument/didOpen', 'textDocument/didClose', 'textDocument/didOpen'])
+      expect(frames[2]!.params.textDocument.version).toBeGreaterThan(frames[0]!.params.textDocument.version)
+    } finally { await service.dispose() }
+  })
+
+  test('releasing a queued document before dispatch does not initialize the backend', async () => {
+    let built = 0
+    const owner = Symbol()
+    const service = createEditorLanguageService({ cwd: '/project', stateDir: '/state', createBackend: async () => { built++; return fake().backend } })
+    try {
+      const pending = service.request({ ...request, owner })
+      await service.releaseDocument({ path: request.path, owner })
+      expect((await pending).unavailable).toBe('stale-version')
+      expect(built).toBe(0)
+    } finally { await service.dispose() }
+  })
+
+  test('explicit releases and idle LRU both allow more than 64 paths with bounded sync', async () => {
+    const peer = server()
+    const service = createVersionedEditorLanguageAdapter(peer.backend, '/project')
+    try {
+      for (let i = 0; i < 70; i++) {
+        const input = { ...request, path: `closed${i}.ts`, owner: Symbol() }
+        expect((await service.request(input)).unavailable).toBeUndefined()
+        await service.releaseDocument(input)
+      }
+      const input = { ...request, path: 'idle0.ts' }
+      for (let i = 0; i < 64; i++) expect((await service.request({ ...input, path: `idle${i}.ts` })).unavailable).toBeUndefined()
+      // Refresh the oldest entry. The next path evicts idle1, not idle0.
+      expect((await service.request(input)).unavailable).toBeUndefined()
+      expect((await service.request({ ...input, path: 'idle64.ts' })).unavailable).toBeUndefined()
+      const closed = peer.frames.filter(frame => frame.method === 'textDocument/didClose')
+      expect(closed).toHaveLength(71)
+      expect(closed.at(-1)!.params.textDocument.uri).toEndWith('/idle1.ts')
+      expect(peer.frames.filter(frame => frame.method === 'initialize')).toHaveLength(1)
+    } finally { await service.dispose() }
+  })
+
+  test('warm close rechecks its wire version and lease after admission', async () => {
+    const peer = server()
+    const filePath = '/project/source.ts', oldLease = Symbol(), nextLease = Symbol()
+    const input = { filePath, lease: oldLease, text: 'old', version: 1, action: 'symbols' as const }
+    try {
+      await peer.mux.closeEditorDocument!({ filePath, lease: oldLease })
+      expect(peer.frames).toEqual([])
+      await peer.mux.editorRequest!(input, peer.context)
+      const gate = peer.holdNextUse()
+      const close = peer.mux.closeEditorDocument!({ filePath, lease: oldLease }, peer.context)
+      await gate.entered
+      await peer.mux.editorRequest!({ ...input, version: 2, text: 'new version of old owner' }, peer.context)
+      gate.resume()
+      await close
+      expect(peer.frames.filter(frame => frame.method === 'textDocument/didClose')).toHaveLength(0)
+      await peer.mux.editorRequest!({ ...input, lease: nextLease, text: 'new owner' }, peer.context)
+      await peer.mux.closeEditorDocument!({ filePath, lease: oldLease }, peer.context)
+      expect(peer.frames.filter(frame => frame.method === 'textDocument/didClose')).toHaveLength(0)
+      await peer.mux.closeEditorDocument!({ filePath, lease: nextLease }, peer.context)
+      expect(peer.frames.filter(frame => frame.method === 'textDocument/didClose')).toHaveLength(1)
+    } finally { await peer.mux.dispose() }
+  })
+
+  test('LRU never evicts documents used by a pending capture', async () => {
+    const started = deferred<void>(), answer = deferred<unknown>()
+    const f = fake({ async editorRequest() { started.resolve(); return answer.promise } })
+    const service = createVersionedEditorLanguageAdapter(f.backend, '/project')
+    try {
+      const pending = service.request({ ...request, documents: Array.from({ length: 63 }, (_, i) => ({ ...request, path: `${i}.ts` })) })
+      await started.promise
+      expect((await service.request({ ...request, path: 'overflow.ts' })).unavailable).toBe('document-limit')
+      answer.resolve('current')
+      expect((await pending).result).toBe('current')
+      expect((await service.request({ ...request, path: 'overflow.ts' })).result).toBe('current')
+    } finally { await service.dispose() }
+  })
+
+  test('a proposal for a prior target cannot survive that target closing and reopening at the same version', async () => {
+    const started = deferred<void>(), answer = deferred<unknown>()
+    const f = fake({ async editorRequest(input) {
+      if (input.action === 'rename') { started.resolve(); return answer.promise }
+      return input.text
+    } })
+    const service = createVersionedEditorLanguageAdapter(f.backend, '/project')
+    const target = { ...request, path: 'target.ts', owner: Symbol() }
+    try {
+      await service.request(target)
+      const pending = service.request({ ...request, action: 'rename', newName: 'fresh', line: 0, character: 0 })
+      await started.promise
+      const closed = service.releaseDocument(target)
+      const fresh = service.request({ ...target, owner: Symbol() })
+      answer.resolve({ documents: [{ uri: pathToFileURL(path.resolve('/project/target.ts')).href, version: target.version, edits: [] }] })
+      expect((await pending).unavailable).toBe('stale-version')
+      await closed
+      expect((await fresh).unavailable).toBeUndefined()
     } finally { await service.dispose() }
   })
 
@@ -264,8 +396,6 @@ describe('versioned editor language service', () => {
       ] as const) expect((await service.request(input)).unavailable).toBe(reason)
       expect(f.calls()).toBe(0)
       expect((await service.request({ ...request, text: 'a'.repeat(1024 * 1024) })).unavailable).toBeUndefined()
-      for (let i = 1; i < 64; i++) await service.request({ ...request, path: `file${i}.ts` })
-      expect((await service.request({ ...request, path: 'overflow.ts' })).unavailable).toBe('document-limit')
     } finally { await service.dispose() }
   })
 

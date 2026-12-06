@@ -1,4 +1,5 @@
 import { EditorTextStore } from './editor-text-store'
+import { sameWorkspaceMutationBasis, type WorkspaceMutationBasis } from '../workspace/workspace-files'
 import { TEXT_LIMIT, HISTORY_LIMIT, TRANSACTION_LIMIT, size, validText } from './editor-buffer-types'
 import type { EditorSelection, EditorEdit, PreparedEditorEdits, EditorTransaction as Transaction } from './editor-buffer-types'
 
@@ -19,21 +20,23 @@ export class EditorBuffer {
   private get text() { return this.textCache ??= this.store.toString() }
   private baseText: string
   private baseHash: string
+  private mutationBasis?: WorkspaceMutationBasis
   private version = 0
   // Identity never resets, even when restore reuses a previous text version.
   private revision = {}
   private savedVersion = -1
   private selections: EditorSelection[] = [{ anchor: 0, head: 0 }]
-  private conflict?: { text: string; hash: string }
+  private conflict?: { text: string; hash: string; mutationBasis?: WorkspaceMutationBasis }
   private past: Transaction[] = []
   private future: Transaction[] = []
 
-  constructor(input: { path: string; text: string; baseHash: string }) {
+  constructor(input: { path: string; text: string; baseHash: string; mutationBasis?: WorkspaceMutationBasis }) {
     this.assertText(input.text)
     this.path = input.path
     this.store = EditorTextStore.from(input.text)
     this.baseText = input.text
     this.baseHash = input.baseHash
+    this.mutationBasis = input.mutationBasis
   }
 
   /** Editing is bounded independently of renderer or large-file range viewers. */
@@ -62,6 +65,7 @@ export class EditorBuffer {
       path: this.path, text: this.text, baseText: this.baseText,
       baseHash: this.baseHash, version: this.version,
       dirty: this.text !== this.baseText, selections: clone(this.selections),
+      ...(this.mutationBasis ? { mutationBasis: this.mutationBasis } : {}),
       ...(this.conflict ? { conflict: { ...this.conflict } } : {}),
     }
   }
@@ -402,28 +406,36 @@ export class EditorBuffer {
     this.setSelections(selections)
   }
 
-  observeDisk(text: string, hash: string): 'unchanged' | 'reloaded' | 'conflict' {
+  observeDisk(text: string, hash: string, mutationBasis?: WorkspaceMutationBasis): 'unchanged' | 'reloaded' | 'conflict' {
     this.assertText(text)
-    if (text === this.baseText && hash === this.baseHash) {
+    const equalBytes = text === this.baseText && hash === this.baseHash
+    const replaced = this.mutationBasis && mutationBasis && !sameWorkspaceMutationBasis(this.mutationBasis, mutationBasis)
+    if (equalBytes && !replaced) {
+      if (!this.mutationBasis && mutationBasis) this.mutationBasis = mutationBasis
       if (this.conflict) this.revision = {}
       this.conflict = undefined
       return 'unchanged'
     }
-    if (this.text !== this.baseText) {
-      this.conflict = { text, hash }
-      this.revision = {}
+    // Do not quietly authorize a different file when the user has seen only
+    // the old incarnation, even if the replacement has byte-identical content.
+    if (replaced || this.text !== this.baseText) {
+      if (this.conflict?.text !== text || this.conflict.hash !== hash ||
+        !sameWorkspaceMutationBasis(this.conflict.mutationBasis, mutationBasis)) {
+        this.conflict = { text, hash, ...(mutationBasis ? { mutationBasis } : {}) }
+        this.revision = {}
+      }
       return 'conflict'
     }
-    this.replaceBasis(text, hash)
+    this.replaceBasis(text, hash, mutationBasis)
     return 'reloaded'
   }
 
   discardLocal(): void {
-    this.replaceBasis(this.baseText, this.baseHash)
+    this.replaceBasis(this.baseText, this.baseHash, this.mutationBasis)
   }
 
   useDisk(): void {
-    if (this.conflict) this.replaceBasis(this.conflict.text, this.conflict.hash)
+    if (this.conflict) this.replaceBasis(this.conflict.text, this.conflict.hash, this.conflict.mutationBasis)
   }
 
   /** After inspecting base/local/disk, explicitly adopt the observed disk as
@@ -433,6 +445,7 @@ export class EditorBuffer {
     const disk = this.conflict
     this.baseText = disk.text
     this.baseHash = disk.hash
+    this.mutationBasis = disk.mutationBasis
     this.conflict = undefined
     this.version++
     this.savedVersion = this.text === this.baseText ? this.version : -1
@@ -440,15 +453,17 @@ export class EditorBuffer {
     return true
   }
 
-  markSaved(input: { version: number; text: string; hash: string }): void {
+  markSaved(input: { version: number; text: string; hash: string; mutationBasis?: WorkspaceMutationBasis }): void {
     this.assertText(input.text)
     if (!Number.isSafeInteger(input.version) || input.version < 0 || input.version > this.version)
       throw new RangeError('Invalid saved version')
     if (input.version < this.savedVersion) return
     this.baseText = input.text
     this.baseHash = input.hash
+    this.mutationBasis = input.mutationBasis
     this.savedVersion = input.version
-    if (this.conflict?.text === input.text && this.conflict.hash === input.hash) this.conflict = undefined
+    if (this.conflict?.text === input.text && this.conflict.hash === input.hash &&
+      sameWorkspaceMutationBasis(this.conflict.mutationBasis, input.mutationBasis)) this.conflict = undefined
     this.revision = {}
   }
 
@@ -474,12 +489,13 @@ export class EditorBuffer {
     if (!validText(text)) throw new RangeError('Text must be valid UTF-16 and at most 1 MiB UTF-8')
   }
 
-  private replaceBasis(text: string, hash: string): void {
+  private replaceBasis(text: string, hash: string, mutationBasis?: WorkspaceMutationBasis): void {
     const store = EditorTextStore.from(text)
     this.store = store
     this.textCache = undefined
     this.baseText = text
     this.baseHash = hash
+    this.mutationBasis = mutationBasis
     this.version++
     this.savedVersion = this.version
     this.conflict = undefined

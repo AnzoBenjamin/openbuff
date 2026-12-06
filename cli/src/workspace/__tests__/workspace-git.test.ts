@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { link, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, link, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -90,6 +90,180 @@ describe('local workspace Git observations', () => {
     expect((await port.diff(staged)).text).toContain('+staged')
     expect((await port.diff(unstaged)).text).toContain('+working')
     expect(await readFile(join(root, '.git/index'))).toEqual(index)
+  })
+
+  test('refuses a same-status re-stage while retaining the selection id', async () => {
+    const root = await fixture()
+    const port = createLocalWorkspaceGit(root)
+    await writeFile(join(root, 'tracked.txt'), 'staged A\n')
+    git(root, 'add', '--', 'tracked.txt')
+    const first = (await port.status()).entries[0]!
+    const firstDiff = await port.diff(first)
+    expect(firstDiff.text).toContain('+staged A')
+    expect(firstDiff.revision).toBe(first.basis?.revision)
+    expect(firstDiff.basis).toEqual(first.basis)
+    await writeFile(join(root, 'tracked.txt'), 'staged B\n')
+    git(root, 'add', '--', 'tracked.txt')
+    const stale = await port.diff(first)
+    expect(stale).toEqual({ text: '', truncated: false, notice: expect.stringContaining('stale') })
+    const next = (await port.status()).entries[0]!
+    expect(next.id).toBe(first.id)
+    expect(next.basis?.revision).not.toBe(first.basis?.revision)
+    expect((await port.diff(next)).text).toContain('+staged B')
+  })
+
+  test('binds both unstaged sides, untracked bytes beyond the preview, and HEAD', async () => {
+    const root = await fixture()
+    const port = createLocalWorkspaceGit(root)
+    const path = join(root, 'tracked.txt')
+    const extra = join(root, 'extra.txt')
+    const prefix = 'x'.repeat(300_000)
+    await writeFile(path, 'working A\n')
+    await writeFile(extra, `${prefix}A`)
+    let snapshot = await port.status()
+    const work = snapshot.entries.find(row => row.group === 'unstaged')!
+    const untracked = snapshot.entries.find(row => row.group === 'untracked')!
+    await writeFile(path, 'working B\n')
+    await writeFile(extra, `${prefix}B`)
+    expect((await port.diff(work)).notice).toContain('stale')
+    expect((await port.diff(untracked)).notice).toContain('stale')
+    await writeFile(path, 'indexed A\n')
+    git(root, 'add', '--', 'tracked.txt')
+    await writeFile(path, 'working C\n')
+    snapshot = await port.status()
+    const unstaged = snapshot.entries.find(row => row.group === 'unstaged')!
+    await writeFile(path, 'indexed B\n')
+    git(root, 'add', '--', 'tracked.txt')
+    await writeFile(path, 'working C\n')
+    expect((await port.diff(unstaged)).notice).toContain('stale')
+    const staged = (await port.status()).entries.find(row => row.group === 'staged')!
+    git(root, 'commit', '--quiet', '--only', '--allow-empty', '-m', 'move HEAD without changing its tree or index')
+    const moved = (await port.status()).entries.find(row => row.group === 'staged')!
+    expect(moved).toMatchObject({ id: staged.id, status: staged.status })
+    expect(moved.basis?.revision).not.toBe(staged.basis?.revision)
+    expect((await port.diff(staged)).notice).toContain('stale')
+  })
+
+  test('keeps intent-to-add as an unstaged row with its actual index entry', async () => {
+    const root = await fixture()
+    const path = 'intent.txt'
+    await writeFile(join(root, path), 'intent contents\n')
+    git(root, 'add', '-N', '--', path)
+    const port = createLocalWorkspaceGit(root)
+    const row = (await port.status()).entries.find(entry => entry.path === path)!
+    const [, oid] = git(root, 'ls-files', '--stage', '--', path).split(' ')
+    expect(row).toMatchObject({ group: 'unstaged', status: 'A', basis: { intentToAdd: true, index: [{ stage: 0, oid }] } })
+    expect((await port.diff(row)).text).toContain('+intent contents')
+    git(root, 'add', '--', path)
+    expect((await port.diff(row)).notice).toContain('stale')
+  })
+
+  test('compares the explicit ref merge base to captured HEAD, without following moving refs', async () => {
+    const root = await fixture()
+    const port = createLocalWorkspaceGit(root)
+    const base = git(root, 'rev-parse', 'HEAD').trim()
+    git(root, 'checkout', '--quiet', '-b', 'comparison-ref')
+    await writeFile(join(root, 'ref-only.txt'), 'not on HEAD\n')
+    git(root, 'add', '--', 'ref-only.txt')
+    git(root, 'commit', '--quiet', '-m', 'ref side')
+    const refRevision = git(root, 'rev-parse', 'HEAD').trim()
+    git(root, 'checkout', '--quiet', '-b', 'captured-head', base)
+    git(root, 'mv', '--', 'tracked.txt', 'renamed.txt')
+    git(root, 'commit', '--quiet', '-m', 'HEAD side')
+    const target = git(root, 'rev-parse', 'HEAD').trim()
+    await writeFile(join(root, 'renamed.txt'), 'never include worktree bytes\n')
+    const snapshot = await port.compare!('comparison-ref')
+    expect(snapshot.notice).toBeUndefined()
+    expect(snapshot.comparison).toEqual({ ref: 'comparison-ref', refRevision, base, target })
+    expect(snapshot.entries).toHaveLength(1)
+    const entry = snapshot.entries[0]!
+    expect(entry).toMatchObject({ group: 'comparison', path: 'renamed.txt', previousPath: 'tracked.txt' })
+    git(root, 'branch', '-f', 'comparison-ref', 'HEAD')
+    git(root, 'commit', '--quiet', '-am', 'HEAD moves again')
+    const diff = await port.diff(entry)
+    expect(diff.notice).toBeUndefined()
+    expect(diff.text).toContain('rename from tracked.txt')
+    expect(diff.text).not.toContain('never include')
+    expect(diff).toMatchObject({ base, target, revision: entry.basis?.revision, basis: entry.basis })
+    for (const ref of ['--help', 'HEAD~1', '@{-1}', 'comparison-ref^{tree}', 'missing']) {
+      expect((await port.compare!(ref)).entries).toEqual([])
+      expect((await port.compare!(ref)).notice).toBeTruthy()
+    }
+  })
+
+  test('does not include a sensitive descendant when a comparison path changed to a directory', async () => {
+    const root = await fixture()
+    git(root, 'branch', 'comparison-base')
+    await rm(join(root, 'tracked.txt'))
+    await mkdir(join(root, 'tracked.txt'))
+    await writeFile(join(root, 'tracked.txt/.env'), 'sensitive descendant\n')
+    git(root, 'add', '-Af', '--', 'tracked.txt')
+    git(root, 'commit', '--quiet', '-m', 'replace file with directory')
+    const port = createLocalWorkspaceGit(root)
+    const snapshot = await port.compare!('comparison-base')
+    const row = snapshot.entries.find(entry => entry.path === 'tracked.txt')!
+    expect(row.status).toBe('D')
+    expect((await port.diff(row)).text).not.toContain('sensitive descendant')
+    const protectedRow = snapshot.entries.find(entry => entry.path === 'tracked.txt/.env')!
+    expect((await port.diff(protectedRow)).notice).toContain('Sensitive')
+  })
+
+  test('reads bounded rename-following history and blame from HEAD, not from disk', async () => {
+    const root = await fixture()
+    const port = createLocalWorkspaceGit(root)
+    const original = git(root, 'rev-parse', 'HEAD').trim()
+    git(root, 'mv', '--', 'tracked.txt', 'renamed.txt')
+    git(root, 'commit', '--quiet', '-m', 'rename tracked file')
+    const head = git(root, 'rev-parse', 'HEAD').trim()
+    await writeFile(join(root, 'renamed.txt'), 'unsaved to HEAD\n')
+    const history = await port.history!('renamed.txt')
+    expect(history).toMatchObject({ revision: head, truncated: false })
+    expect(history.notice).toBeUndefined()
+    expect(history.text).toContain('rename tracked file')
+    expect(history.text).toContain(original)
+    const blame = await port.blame!('renamed.txt')
+    expect(blame).toMatchObject({ revision: head, truncated: false })
+    expect(blame.notice).toBeUndefined()
+    expect(blame.text).toContain(original.slice(0, 12))
+    expect(blame.text).toContain('original')
+    expect(blame.text).not.toContain('unsaved to HEAD')
+    expect((await port.blame!('../external')).notice).toContain('invalid change path')
+  })
+
+  test('caps blame by line count and refuses binary committed contents', async () => {
+    const root = await fixture()
+    await writeFile(join(root, 'tracked.txt'), 'a\n'.repeat(2000) + 'last line\n')
+    await writeFile(join(root, 'binary'), Buffer.from([0, 1, 2]))
+    git(root, 'add', '--', 'tracked.txt', 'binary')
+    git(root, 'commit', '--quiet', '-m', 'bounded blame fixtures')
+    const port = createLocalWorkspaceGit(root)
+    const blame = await port.blame!('tracked.txt')
+    expect(blame).toMatchObject({ truncated: true, notice: expect.stringContaining('2000') })
+    expect(blame.text).not.toContain('last line')
+    expect((await port.blame!('binary')).notice).toContain('binary')
+  })
+
+  test('accepts real U+FFFD names and isolates unsupported pathname bytes', async () => {
+    const root = await fixture()
+    const valid = 'real-\ufffd.txt'
+    await writeFile(join(root, valid), 'valid UTF-8\n')
+    if (process.platform === 'linux') {
+      await writeFile(Buffer.concat([Buffer.from(`${root}/bad-`), Buffer.from([0xff]), Buffer.from('.txt')]), 'unsupported\n')
+    }
+    const port = createLocalWorkspaceGit(root)
+    const snapshot = await port.status()
+    expect(snapshot.entries.map(row => row.path)).toEqual([valid])
+    expect((await port.diff(snapshot.entries[0]!)).text).toBe('valid UTF-8\n')
+    if (process.platform === 'linux') expect(snapshot.notice).toContain('unsupported pathname')
+  })
+
+  test('refuses incomplete repository configuration before status', async () => {
+    const root = await fixture()
+    await appendFile(join(root, '.git/config'), `\n[filter "probe"]\n\tclean = ${'x'.repeat(70_000)}\n`)
+    await writeFile(join(root, 'tracked.txt'), 'working\n')
+    const status = await createLocalWorkspaceGit(root).status()
+    expect(status.entries).toEqual([])
+    expect(status.notice).toContain('configuration exceeded')
   })
 
   test('parses rename pairs with spaces and newlines without losing the following untracked entry', async () => {
@@ -287,13 +461,17 @@ describe('local workspace Git observations', () => {
     const source = await fixture()
     git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '--quiet', source, 'module')
     git(root, 'commit', '--quiet', '-am', 'submodule')
-    await writeFile(join(root, 'module/tracked.txt'), 'dirty submodule\n')
+    const moduleRoot = join(root, 'module')
+    await writeFile(join(moduleRoot, '.gitattributes'), 'tracked.txt filter=module-probe\n')
+    git(moduleRoot, 'config', 'filter.module-probe.clean', 'echo EXECUTED > module-filter-ran; cat')
+    await writeFile(join(moduleRoot, 'tracked.txt'), 'dirty submodule\n')
     const port = createLocalWorkspaceGit(root)
     const snapshot = await port.status()
     expect(snapshot.notice).toContain('submodule diff previews are unsupported')
     const entry = snapshot.entries.find(row => row.path === 'module')!
     expect(entry).toBeDefined()
     expect((await port.diff(entry)).notice).toContain('Submodule')
+    await expect(readFile(join(moduleRoot, 'module-filter-ran'))).rejects.toThrow(/ENOENT/)
   })
 
   test('ignores configured external diff and text conversion commands', async () => {

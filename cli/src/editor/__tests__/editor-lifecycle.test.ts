@@ -190,7 +190,7 @@ test('unavailable recovery permits clean shutdown but never releases a dirty own
 test('failed tracking retains a dirty owner and prevents Keep until flush succeeds', async () => {
   let failing = true, proceeded = false
   const lifecycle = new EditorLifecycle({ initializeRecovery: async () => {},
-    enqueueRecovery: () => { if (failing) throw new Error('disk full') },
+    enqueueRecovery: () => { if (failing) throw new Error('disk full') }, retainRecovery: () => {},
     flushRecovery: async () => { if (failing) throw new Error('disk full') }, listRecovery: async () => [] })
   await lifecycle.ready
   expect(() => lifecycle.track(state())).toThrow('disk full')

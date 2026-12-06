@@ -1,5 +1,6 @@
 import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
-import { useKeyboard } from '@opentui/react'
+import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
+import { useKeyboard, useRenderer } from '@opentui/react'
 import type { FeedbackCategory } from '@codebuff/common/constants/feedback'
 import {
   useCallback,
@@ -41,6 +42,10 @@ import { getConfigDir } from './utils/auth'
 import { join as joinEditorPath } from 'node:path'
 import { createLocalWorkspaceFiles } from './workspace/workspace-files'
 import { createLocalWorkspaceGit } from './workspace/workspace-git'
+import { createLocalWorkspaceGitIndex } from './workspace/workspace-git-index'
+import { createLocalWorkspaceGitCommit } from './workspace/workspace-git-commit'
+import { createLocalWorkspaceGitDiscard } from './workspace/workspace-git-discard'
+import { createWorkspaceReviewStore } from './workspace/workspace-review'
 import { ManagedWorkersScreen, type ManagedWorkersScreenProps } from './components/managed-workers-screen'
 import { useManagedWorkspaceWorkers } from './hooks/use-managed-workspace-workers'
 import type { ManagedWorkerControlTarget } from './utils/managed-workspace-workers'
@@ -198,7 +203,7 @@ import type {
   CompactionNotice,
   StatusBarContextUsage,
 } from './utils/sdk-event-handlers'
-import type { BoxRenderable } from '@opentui/core'
+import type { BoxRenderable, Renderable } from '@opentui/core'
 import {
   setExitStreamSignal,
   setQueuedPromptDrain,
@@ -237,6 +242,41 @@ export function shouldSpawnDiffStatsForStreamingTransition(
 
 type ActivityNavigation = WorkspaceFrameState
 const NO_WORKSPACE_ROUTES: readonly WorkspaceRoute[] = []
+
+function isDecisionPending() {
+  return Boolean(useChatStore.getState().askUserState || AskUserBridge.getPendingRequest())
+}
+
+function permissionsOwnsInput() {
+  return usePermissionsStore.getState().isOpen && !isDecisionPending()
+}
+
+function retainedOverlayOwnsInput() {
+  return !isDecisionPending() && !useChatStore.getState().sessionRestore && !usePermissionsStore.getState().isOpen
+}
+
+// A hidden overlay keeps its view and original native focus, not its handlers.
+function RetainedShellOverlay({ suspended, zIndex = 100, backgroundColor, children }: {
+  suspended: boolean; zIndex?: number; backgroundColor: string; children: React.ReactNode
+}) {
+  const renderer = useRenderer()
+  const root = useRef<BoxRenderable>(null)
+  const previousFocus = useRef<Renderable | null>(null)
+  useLayoutEffect(() => {
+    if (suspended) {
+      if (root.current?.hasFocusedDescendant) {
+        previousFocus.current = renderer.currentFocusedRenderable
+        previousFocus.current?.blur()
+      }
+    } else {
+      const target = previousFocus.current
+      previousFocus.current = null
+      if (target && !target.isDestroyed) target.focus()
+    }
+  }, [renderer, suspended])
+  return <box ref={root} visible={!suspended} position="absolute" top={0} left={0} width="100%" height="100%"
+    zIndex={zIndex} backgroundColor={backgroundColor}>{children}</box>
+}
 
 export const Chat = ({
   headerContent,
@@ -319,6 +359,7 @@ export const Chat = ({
   })
   const [promptHistoryOpen, setPromptHistoryOpen] = useState(false)
   const [queueScreenOpen, setQueueScreenOpen] = useState(false)
+  const queueScreenOpenRef = useRef(false)
   const [attachmentManagerOpen, setAttachmentManagerOpen] = useState(false)
   const attachmentManagerOpenRef = useRef(false)
   const [modeMenuOpen, setModeMenuOpen] = useState(false)
@@ -1228,13 +1269,12 @@ export const Chat = ({
     setActivityNavigation(next)
   })
   const blockedOverlay = useEvent(() => {
-    const state = useChatStore.getState()
-    return Boolean(editorTransitionPending() || state.askUserState || state.sessionRestore || usePermissionsStore.getState().isOpen)
+    return Boolean(editorTransitionPending() || !retainedOverlayOwnsInput())
   })
   const dispatchWorkspace = useEvent((command: WorkspaceCommand) => {
     const barrier = blockedOverlay() ? 'Answer the current question or approval first.'
       : useOutputReaderStore.getState().request || modeMenuOpenRef.current || attachmentManagerOpenRef.current ||
-        queueScreenOpen || feedbackMode || providerFlowOpen || promptHistoryOpen || modelRoutePickerOpen || planSessionPickerCommand
+        queueScreenOpenRef.current || feedbackMode || providerFlowOpen || promptHistoryOpen || modelRoutePickerOpen || planSessionPickerCommand
         ? 'Close the current panel before navigating.' : undefined
     const outcome = dispatchWorkspaceCommand(activityNavigationRef.current,
       { chatId: getCurrentChatId(), cwd: getProjectRoot(), attachment: getAttachTarget() }, command, barrier)
@@ -1277,6 +1317,10 @@ export const Chat = ({
     if (event.defaultPrevented || event.ctrl || event.meta || event.option || event.shift) return
     if (!['f2', 'f3', 'f4', 'f5', 'f7', 'f8', 'f9', 'f10'].includes(event.name)) return
     const currentRoute = readActivityNavigation()?.routes.at(-1)?.kind
+    // F9 opens Extensions only in bare Chat. Leave it unconsumed for readers
+    // (including Jobs' embedded reader, which does not use the reader store).
+    if (event.name === 'f9' && (currentRoute || workspaceFocusRef.current !== 'chat' || blockedOverlay() ||
+        useOutputReaderStore.getState().request || attachmentManagerOpenRef.current || queueScreenOpenRef.current || modeMenuOpenRef.current)) return
     if ((event.name === 'f7' && currentRoute === 'workspace') ||
         (event.name === 'f8' && currentRoute === 'activity') ||
         (event.name === 'f10' && currentRoute === 'jobs')) return // Keep each destination's toggle/Back behavior.
@@ -1301,12 +1345,22 @@ export const Chat = ({
   // Attached sessions must never inspect a similarly named client-side checkout.
   const repositoryFiles = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceFiles(workspaceRoot), [attachedBackend, workspaceRoot])
   const repositoryGit = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGit(workspaceRoot), [attachedBackend, workspaceRoot])
+  const repositoryIndex = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGitIndex(workspaceRoot), [attachedBackend, workspaceRoot])
+  const repositoryCommit = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGitCommit(workspaceRoot), [attachedBackend, workspaceRoot])
+  const repositoryReview = useMemo(() => attachedBackend ? undefined : createWorkspaceReviewStore(workspaceRoot,
+    joinEditorPath(getConfigDir(), 'state', 'review-notes')), [attachedBackend, workspaceRoot])
   const repositoryEditor = useMemo(() => {
     if (attachedBackend) return undefined
     const stateDir = joinEditorPath(getConfigDir(), 'state', 'editor')
     const persistence = createEditorPersistence(workspaceRoot, stateDir)
     return { persistence, lifecycle: new EditorLifecycle(persistence), language: createEditorLanguageService({ cwd: workspaceRoot, stateDir }) }
   }, [attachedBackend, workspaceRoot])
+  const repositoryDiscard = useMemo(() => repositoryEditor && createLocalWorkspaceGitDiscard(workspaceRoot, {
+    stateDir: joinEditorPath(getConfigDir(), 'state', 'git-discard'),
+    persistence: repositoryEditor.persistence,
+    hasUnsavedBuffer: path => dirtyEditorPathsRef.current.has(path),
+    canMutate: () => getProjectRoot() === workspaceRoot && !getAttachTarget(),
+  }), [repositoryEditor, workspaceRoot])
   useEffect(() => {
     if (!repositoryEditor) return
     const deactivate = activateEditorLifecycle(repositoryEditor.lifecycle)
@@ -2808,8 +2862,10 @@ export const Chat = ({
   )
 
   const permissionsScreen = permissionsOpen ? (
-    <box style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', zIndex: 200, backgroundColor: theme.surface }}>
+    <RetainedShellOverlay suspended={!!askUserState} zIndex={200} backgroundColor={theme.surface}>
       <PermissionsScreen
+        suspended={!!askUserState}
+        isInputActive={permissionsOwnsInput}
         onClose={() => usePermissionsStore.getState().close()}
         onApplied={(message) => {
           setMessages((previous) => [...previous, getSystemMessage(message)])
@@ -2817,7 +2873,7 @@ export const Chat = ({
           if (!agentActivityOpenRef.current) scrollToLatest()
         }}
       />
-    </box>
+    </RetainedShellOverlay>
   ) : null
 
   const foregroundPanel = (() => {
@@ -2970,6 +3026,7 @@ export const Chat = ({
             onSelect: () => {
               setCommandPaletteOpen(false)
               pauseQueue()
+              queueScreenOpenRef.current = true
               setQueueScreenOpen(true)
             },
           },
@@ -3098,6 +3155,7 @@ export const Chat = ({
             {frame.kind === 'files' || frame.kind === 'changes' ? (
               <RepositoryBrowserScreen
                 embedded manageScope editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
+                gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} reviewStore={repositoryReview}
                 unavailable={attachedBackend ? 'Files and live Changes are not available from this attached host. No client-side files are read.' : undefined}
                 suspended={suspended} onClose={close} onModeChange={openRepositoryBrowser} onEditorDirtyChange={onEditorDirtyChange}
                 isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation()?.routes.at(-1)?.kind === frame.kind && !blockedOverlay() && !useOutputReaderStore.getState().request}
@@ -3181,6 +3239,8 @@ export const Chat = ({
                 suspended={suspended} onChanged={reloadExtensionRegistries} onClose={close} />
             ) : frame.kind === 'jobs' ? (
               <WorkspaceJobsScreen {...workspaceJobs} suspended={suspended} navigationScope={attachedBackend ? activityScope : workspaceViewScope}
+                sourceRoot={!attachedBackend ? workspaceRoot : undefined} sourceFiles={repositoryFiles}
+                isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation()?.routes.at(-1)?.kind === 'jobs' && !blockedOverlay() && !useOutputReaderStore.getState().request}
                 canOpenSession={canOpenJobSession} onOpenSession={openJobSession} onClose={close} />
             ) : frame.kind === 'history' ? (
               <ChatHistoryScreen suspended={suspended} inspectChatId={frame.chatId} switchBlocked={workspaceSwitchBlocked()}
@@ -3230,20 +3290,10 @@ export const Chat = ({
         {!workspacePreempted && foregroundPanel && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={300} backgroundColor={theme.surface}>{foregroundPanel}</box>}
       {permissionsScreen}
       {readerRequest && (
-        <box
-          visible={!workspacePreempted}
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            width: '100%',
-            height: '100%',
-            zIndex: 100,
-            backgroundColor: theme.surface,
-          }}
-        >
+        <RetainedShellOverlay suspended={workspacePreempted} backgroundColor={theme.surface}>
           <OutputReaderScreen
             suspended={workspacePreempted}
+            isInputActive={() => retainedOverlayOwnsInput() && useOutputReaderStore.getState().request === readerRequest}
             messages={messages}
             documentId={readerRequest.documentId}
             initialDocument={readerRequest.document}
@@ -3257,45 +3307,25 @@ export const Chat = ({
             }}
             onClose={() => useOutputReaderStore.getState().close()}
           />
-        </box>
+        </RetainedShellOverlay>
       )}
       {attachmentManagerOpen && (
-        <box
-          visible={!workspacePreempted}
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            width: '100%',
-            height: '100%',
-            zIndex: 100,
-            backgroundColor: theme.surface,
-          }}
-        >
+        <RetainedShellOverlay suspended={workspacePreempted} backgroundColor={theme.surface}>
           <AttachmentRecoveryScreen
             suspended={workspacePreempted}
+            isInputActive={() => retainedOverlayOwnsInput() && attachmentManagerOpenRef.current}
             onClose={() => {
               attachmentManagerOpenRef.current = false
               setAttachmentManagerOpen(false)
             }}
           />
-        </box>
+        </RetainedShellOverlay>
       )}
       {queueScreenOpen && (
-        <box
-          visible={!workspacePreempted}
-          style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            width: '100%',
-            height: '100%',
-            zIndex: 100,
-            backgroundColor: theme.surface,
-          }}
-        >
+        <RetainedShellOverlay suspended={workspacePreempted} backgroundColor={theme.surface}>
           <QueueScreen
             suspended={workspacePreempted}
+            isInputActive={() => retainedOverlayOwnsInput() && queueScreenOpenRef.current}
             queuedMessages={queuedMessages}
             queuePaused={queuePaused}
             queueError={queueError}
@@ -3324,7 +3354,10 @@ export const Chat = ({
             undoQueueRemoval={undoQueueRemoval}
             pauseQueue={pauseQueue}
             resumeQueue={resumeQueue}
-            onClose={() => setQueueScreenOpen(false)}
+            onClose={() => {
+              queueScreenOpenRef.current = false
+              setQueueScreenOpen(false)
+            }}
             onRestore={(message) => {
               if (attachedBackend && message.agentMode !== 'DEFAULT') return false
               const store = useChatStore.getState()
@@ -3342,7 +3375,7 @@ export const Chat = ({
               return true
             }}
           />
-        </box>
+        </RetainedShellOverlay>
       )}
       </>}
     >

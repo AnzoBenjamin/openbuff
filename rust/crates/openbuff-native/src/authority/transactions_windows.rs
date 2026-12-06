@@ -91,12 +91,16 @@ impl Authority {
         let normalized: Vec<Value> = rows
             .iter()
             .map(|row| {
-                json!({
+                let mut bound = json!({
                     "scope": row.get("scope"), "basis": row.get("basis"),
                     "contentHex": row.get("contentHex"), "mode": row.get("mode"),
                     "requireParent": row.get("requireParent"),
                     "securityFrom": row.get("securityFrom"),
-                })
+                });
+                if let Some(identity) = row.get("expectedIdentity") {
+                    bound["expectedIdentity"] = identity.clone();
+                }
+                bound
             })
             .collect();
         let fingerprint =
@@ -197,7 +201,14 @@ impl Authority {
                 .map(|(snapshot, _)| preserved_security(snapshot))
                 .transpose()?;
             let before = original.map(|(_, image)| image);
-            if before.as_ref().map(|image| image.hash.as_str()) != basis {
+            let expected = expected_mutation_identity(row)?;
+            if before.as_ref().map(|image| image.hash.as_str()) != basis
+                || expected.is_some_and(|id| {
+                    before.as_ref().map(|image| (
+                        image.identity.volume, u128::from_le_bytes(image.identity.file_id),
+                    )) != Some(id)
+                })
+            {
                 return Err(Refusal::new("basis-conflict", "file differs from transaction basis")
                     .with(json!({"scope": scope, "observed": before.as_ref().map(|image| &image.hash)})));
             }
@@ -365,7 +376,15 @@ impl Authority {
                 return self.recover_file_transaction(id);
             }
         }
-        let outcome = json!({"transactionId":id,"status":"committed","restored":[]});
+        let mut outcome = json!({"transactionId":id,"status":"committed","restored":[]});
+        if rows.iter().any(|row| row.get("expectedIdentity").is_some()) {
+            outcome["postImages"] = json!(stages.iter().filter_map(|stage| {
+                stage.after.as_ref().map(|file| json!({ "scope": stage.scope, "identity": {
+                    "dev": file.identity.volume.to_string(),
+                    "ino": u128::from_le_bytes(file.identity.file_id).to_string(),
+                }}))
+            }).collect::<Vec<_>>());
+        }
         self.complete_file_transaction(id, "committed", outcome.clone())?;
         self.clean_windows_stages(&stages);
         Ok(outcome)

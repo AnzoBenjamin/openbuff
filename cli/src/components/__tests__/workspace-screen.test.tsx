@@ -3,7 +3,9 @@ import React from 'react'
 
 import { WorkspaceScreen } from '../workspace-screen'
 import { initializeThemeStore } from '../../hooks/use-theme'
-import { workspaceNavigation, type WorkspaceSessionRow } from '../../utils/workspace-navigation'
+import { projectWorkspaceSessions, projectWorkspaceWorkers, workspaceNavigation, type WorkspaceSessionRow } from '../../utils/workspace-navigation'
+
+import type { WorkspaceWorkerView } from '@openbuff/sdk'
 
 initializeThemeStore()
 
@@ -138,5 +140,125 @@ renderTest('workspace never retargets a vanished selection or switches a busy ch
     expect(screen.actions).toEqual([])
     expect(workspaceNavigation.selection('no-retarget')).toBe('session:saved')
     expect(workspaceNavigation.selection('other-worktree')).toBeUndefined()
+  } finally { await screen.close() }
+})
+
+const current = { id: 'local', attached: false, active: false, stopping: false, waitingForInput: false, blocked: false }
+const failedWorker: WorkspaceWorkerView = {
+  grantId: 'grant', leadSessionId: 'lead', taskId: 'task', requestId: 'request',
+  sessionId: 'worker', runId: 'run-a', agentId: 'agent', phase: 'settled', createdAt: 0, budgetUsdMicros: 10,
+  terminal: { outcome: 'failed', summary: 'Failed' }, live: false, stopping: false, freshness: 'retained',
+  label: 'Assignment A',
+}
+const unclearWorker: WorkspaceWorkerView = {
+  ...failedWorker, runId: 'run-b', label: 'Assignment B', terminal: undefined,
+  phase: 'cleanup-unconfirmed', cleanup: 'unconfirmed', freshness: 'last-seen',
+}
+
+async function renderAttention(scope: string, initial: readonly WorkspaceSessionRow[]) {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const actions: string[] = []
+  let updateRows!: (rows: readonly WorkspaceSessionRow[]) => void
+  function Fixture() {
+    const [rows, setRows] = React.useState(initial)
+    updateRows = setRows
+    return <WorkspaceScreen scope={scope} projectLabel="fixture" rows={rows} unread={0}
+      onClose={() => actions.push('chat')} onActivity={() => actions.push('activity')}
+      onJobs={() => actions.push('jobs')} onCoordination={(id) => actions.push(`inbox:${id ?? ''}`)}
+      onSelectSession={(id) => { actions.push(`session:${id}`); return true }}
+      onOpenWorker={(id, runId) => actions.push(`worker:${id}:${runId}`)}
+      onFiles={() => actions.push('files')} onChanges={() => actions.push('changes')}
+      onNewChat={() => { actions.push('new'); return true }} onHistory={(id) => actions.push(`history:${id ?? ''}`)}
+      onSetLead={() => actions.push('lead')} onManagedWorkers={() => actions.push('manage')} />
+  }
+  const setup = await testRender(<Fixture />, { width: 60, height: 18 })
+  const frame = async () => { await setup.renderOnce(); return setup.captureCharFrame() }
+  return {
+    actions, frame,
+    update: async (rows: readonly WorkspaceSessionRow[]) => { await React.act(async () => updateRows(rows)); return frame() },
+    press: async (...keys: string[]) => {
+      await React.act(async () => {
+        for (const key of keys) {
+          if (key === 'enter') setup.mockInput.pressEnter()
+          else if (key === 'down' || key === 'up') setup.mockInput.pressArrow(key)
+          else setup.mockInput.pressKey(key)
+        }
+      })
+      return frame()
+    },
+    click: async (label: string) => {
+      const lines = (await frame()).split('\n')
+      const y = lines.findIndex((line) => line.includes(label))
+      expect(y).toBeGreaterThanOrEqual(0)
+      await React.act(async () => setup.mockMouse.click(lines[y]!.indexOf(label), y))
+      return frame()
+    },
+    close: () => React.act(async () => setup.renderer.destroy()),
+  }
+}
+
+renderTest('Needs attention groups exact current issues and worker outcomes in the compact Workspace', async () => {
+  const [session, stalePeer] = projectWorkspaceSessions({
+    current: { ...current, waitingForInput: true },
+    peers: [{ id: 'peer', label: 'Unshared peer', role: 'lead', grants: [] }], peerPresenceStale: true,
+  })
+  const saved = { ...rows[1]!, status: 'Blocked' as const, title: 'Historical failure' }
+  const [failed, unclear] = projectWorkspaceWorkers([failedWorker, unclearWorker])
+  const screen = await renderAttention('attention-compact', [session!, saved, failed!, unclear!, stalePeer!])
+  try {
+    const frame = await screen.frame()
+    expect(frame).toContain('Needs attention · 3')
+    expect(frame).toContain('› Current · Waiting for input')
+    expect(frame).toContain('Worker · Failed · Assignment A')
+    expect(frame).toContain('Worker · Last seen · Cleanup unconfirmed · Assignment B')
+    expect(frame).toContain('Linked · Last seen · Presence not shared')
+    expect(frame).toContain('F Files')
+    expect(frame).toContain('Enter Open')
+    expect(frame.indexOf('Needs attention')).toBeLessThan(frame.indexOf('Assignment A'))
+    expect(frame.indexOf('Other sessions')).toBeGreaterThan(frame.indexOf('Assignment B'))
+    expect(frame.indexOf('Other sessions')).toBeLessThan(frame.indexOf('Historical failure'))
+    expect(frame.match(/Assignment B/g)).toHaveLength(1)
+    expect(await screen.click('Assignment B')).toContain('› Worker · Last seen · Cleanup unconfirmed')
+    expect(workspaceNavigation.selection('attention-compact')).toBe(JSON.stringify(['worker', 'worker', 'run-b']))
+    expect(screen.actions).toEqual([])
+    await screen.press('enter')
+    await screen.press('up', 'enter')
+    expect(screen.actions).toEqual(['worker:worker:run-b', 'worker:worker:run-a'])
+  } finally { await screen.close() }
+})
+
+renderTest('Needs attention follows the current session by key across blocked, interrupted and stale refreshes', async () => {
+  const [worker] = projectWorkspaceWorkers([failedWorker])
+  const screen = await renderAttention('attention-current', [{ ...rows[0]!, status: 'Waiting for input' }, worker!])
+  try {
+    expect(await screen.update([...projectWorkspaceSessions({ current: { ...current, blocked: true } }), worker!]))
+      .toContain('› Current · Blocked')
+    const status = { phase: 'running' as const, hasCheckpoint: true, omitted: false, liveTurn: false }
+    const attached = { ...current, attached: true }
+    expect(await screen.update([...projectWorkspaceSessions({ current: { ...attached, checkpoint: { status, freshness: 'live' } } }), worker!]))
+      .toContain('› Current · Interrupted')
+    const stale = await screen.update([...projectWorkspaceSessions({ current: { ...attached, checkpoint: { status, freshness: 'last-seen' } } }), worker!])
+    expect(stale).toContain('Needs attention · 1')
+    expect(stale).toContain('› Current · Last seen')
+    expect(screen.actions).toEqual([])
+    await screen.press('enter')
+    expect(screen.actions).toEqual(['chat'])
+  } finally { await screen.close() }
+})
+
+renderTest('a vanished exact run cannot open a sibling run or be replaced by a new default', async () => {
+  const [failed, unclear] = projectWorkspaceWorkers([failedWorker, { ...unclearWorker, label: failedWorker.label }])
+  const screen = await renderAttention('attention-vanished', [rows[0]!, failed!, unclear!])
+  try {
+    expect(await screen.frame()).toContain('› Worker · Failed · Assignment A')
+    await screen.update([rows[0]!, unclear!])
+    expect(await screen.press('enter')).toContain('Choose a session first')
+    expect(screen.actions).toEqual([])
+    await screen.press('down', 'enter')
+    expect(screen.actions).toEqual(['worker:worker:run-b'])
+    // The same exact stale row can disappear without Enter falling through to Chat.
+    await screen.update([rows[0]!])
+    expect(await screen.press('enter')).toContain('Choose a session first')
+    expect(screen.actions).toEqual(['worker:worker:run-b'])
   } finally { await screen.close() }
 })

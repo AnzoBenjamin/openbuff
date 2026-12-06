@@ -393,15 +393,13 @@ test('SQLite FULL setup failures never advertise recovery or acknowledge an edit
 
 test('Windows journal preparation preserves multiple pending snapshots and rejects unverified journals', async () => {
   const f = await fixture()
-  let rejectJournals = false, journalCreations = 0
+  let rejectJournals = false, journalVerifications = 0
   const windowsAcl: WindowsPrivateAcl = {
     ...testWindowsAcl,
-    createFile(file) {
-      testCreation.createFile(file)
-      if (file.endsWith('-journal')) journalCreations++
-    },
     verifyFile(file) {
-      if (rejectJournals && file.endsWith('-journal')) throw new Error('foreign recovery journal')
+      if (!file.endsWith('-journal')) return
+      journalVerifications++
+      if (rejectJournals) throw new Error('foreign recovery journal')
     },
   }
   const persistence = createEditorPersistence(f.root, f.state, { platform: 'win32', windowsAcl })
@@ -419,9 +417,11 @@ test('Windows journal preparation preserves multiple pending snapshots and rejec
     rejectJournals = true
     await expect(persistence.flushRecovery()).rejects.toThrow('foreign recovery journal')
     rejectJournals = false
+    const beforeRetry = journalVerifications
     await persistence.flushRecovery()
+    // Each retried commit verifies the journal, whether pre-existing or new.
+    expect(journalVerifications - beforeRetry).toBe(2)
     expect((await persistence.listRecovery()).map(s => s.text).sort()).toEqual(['newest', 'second'])
-    expect(journalCreations).toBeGreaterThanOrEqual(4)
     await persistence.clearRecovery('second.ts')
     expect((await persistence.listRecovery()).map(s => s.text)).toEqual(['newest'])
   } finally { competing.close() }

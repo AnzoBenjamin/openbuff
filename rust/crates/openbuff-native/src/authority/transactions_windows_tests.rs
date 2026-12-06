@@ -396,6 +396,77 @@ fn replacement_preserves_readonly_attributes_and_owner_group_dacl_sacl() {
 }
 
 #[test]
+fn save_and_move_refuse_named_streams_before_transaction_intent() {
+    mutation_security_available();
+    let mut h = Harness::new();
+    let source = h.root.join("source.txt");
+    let stream = h.root.join("source.txt:metadata:$DATA");
+    fs::write(&source, b"basis").unwrap();
+    fs::write(&stream, b"alternate content").unwrap();
+
+    // Editor observation still reads the unnamed data; it grants no mutation.
+    let read = native::read_path(&source, 100).unwrap().unwrap();
+    assert_eq!(read.bytes, b"basis");
+    drop(read);
+
+    let mut save = h.change("source.txt", Some(b"basis"), Some(b"edit"));
+    save["requireParent"] = json!(true);
+    let mut remove = h.change("source.txt", Some(b"basis"), None);
+    remove["requireParent"] = json!(true);
+    let mut create = h.change("destination.txt", None, Some(b"basis"));
+    create["requireParent"] = json!(true);
+    create["securityFrom"] = json!("source.txt");
+    for request in [
+        h.request("ads-save", vec![save]),
+        h.request("ads-move", vec![remove, create]),
+    ] {
+        let result = h.call(request);
+        assert_eq!(result["ok"], false, "{result}");
+        assert!(
+            result["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("alternate streams are not preserved")),
+            "{result}"
+        );
+        assert_eq!(fs::read(&source).unwrap(), b"basis");
+        assert_eq!(fs::read(&stream).unwrap(), b"alternate content");
+        assert!(!h.root.join("destination.txt").try_exists().unwrap());
+    }
+    let intents: i64 = h
+        .authority()
+        .conn
+        .query_row("SELECT COUNT(*) FROM file_transactions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(intents, 0);
+}
+
+#[test]
+fn restart_does_not_touch_images_with_new_named_streams() {
+    mutation_security_available();
+    for live_has_stream in [true, false] {
+        let mut h = Harness::new();
+        let live = h.root.join("file.txt");
+        fs::write(&live, b"original").unwrap();
+        let stage = h.prepare("file.txt", Some(b"postimage"));
+        let staging = h.root.join(&stage.tag);
+        h.plant("ads-restart", std::slice::from_ref(&stage), 1);
+        h.publish(&stage, false);
+        let stream = if live_has_stream {
+            h.root.join("file.txt:metadata:$DATA")
+        } else {
+            staging.join("before:metadata:$DATA")
+        };
+        fs::write(&stream, b"alternate content").unwrap();
+
+        h.restart();
+        assert_eq!(h.outcome("ads-restart")["status"], "recovery-required");
+        assert_eq!(fs::read(&live).unwrap(), b"postimage");
+        assert_eq!(fs::read(staging.join("before")).unwrap(), b"original");
+        assert_eq!(fs::read(&stream).unwrap(), b"alternate content");
+    }
+}
+
+#[test]
 fn aliases_ads_hardlinks_and_reparse_ancestors_are_refused() {
     if !mutation_security_available() {
         return;
