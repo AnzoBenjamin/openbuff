@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { chmod, mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -13,7 +13,7 @@ import { gitNullDevice } from '../workspace-git-index-io'
 
 import type { WorkspaceGitCommitPreview } from '../workspace-git-commit'
 import type { ConfigureCommitHost } from '../workspace-git-commit-process'
-import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import type { ChildProcess, SpawnOptions, SpawnSyncReturns } from 'node:child_process'
 
 const roots: string[] = []
 const windows = process.platform === 'win32'
@@ -202,30 +202,65 @@ describe('exact local staged commit', () => {
     expect(head(root)).toBe(competitor)
   })
 
-  test('checks the exact symbolic target even if another branch has the same HEAD; detects an index swap under lock', async () => {
+  test('protects the exact symbolic target even when both branches resolve to the same commit', async () => {
     const root = await fixture()
-    await stage(root, 'next\n')
+    const staged = 'next\n'
+    await stage(root, staged)
     git(root, 'branch', 'other')
     const parent = head(root)
-    const competingSwitch = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
-      if (args.includes('update-ref')) git(root, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+    const bytes = await index(root)
+    let retarget: SpawnSyncReturns<string> | undefined
+    const service = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
+      if (args.includes('update-ref')) retarget = spawnSync(gitName, ['symbolic-ref', 'HEAD', 'refs/heads/other'], {
+        cwd: root, env: { ...env, LC_ALL: 'C' }, encoding: 'utf8', windowsHide: true,
+      })
       return start()
     }))
-    const switching = ready(await competingSwitch.preview())
-    expect(await competingSwitch.apply(switching.token, 'never follow new branch')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/stale/) })
+    const preview = ready(await service.preview())
+    // If the host prevented the competitor, withdraw confirmation before
+    // publication so we can inspect the repository without committing.
+    const result = await service.apply(preview.token, 'never follow new branch', undefined, () => !windows || !retarget)
+    expect(retarget?.error).toBeUndefined()
+    if (windows) {
+      expect(retarget?.status).toBeGreaterThan(0)
+      expect(retarget?.stderr).toMatch(/couldn't set 'HEAD'/)
+      expect(result).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/no longer owns/) })
+      expect(text(root, 'symbolic-ref', 'HEAD')).toBe('refs/heads/main')
+      expect(head(root)).toBe(parent)
+      expect(await index(root)).toEqual(bytes)
+      // Without the Windows pin the retarget can succeed. A same-OID switch
+      // must still invalidate the already reviewed symbolic target.
+      const beforeSwitch = ready(await service.preview())
+      git(root, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+      expect(await service.apply(beforeSwitch.token, 'retargeted before the hold')).toMatchObject({
+        kind: 'refused', notice: expect.stringMatching(/stale/),
+      })
+    } else {
+      expect(retarget?.status).toBe(0)
+      expect(result).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/stale/) })
+    }
     expect(text(root, 'symbolic-ref', 'HEAD')).toBe('refs/heads/other')
     expect(text(root, 'rev-parse', 'main', 'other').split(/\r?\n/)).toEqual([parent, parent])
+    expect(await index(root)).toEqual(bytes)
+    expect(await readFile(join(root, 'tracked'), 'utf8')).toBe(staged)
+  })
+
+  test('refuses a competing index replacement without publishing the stale tree', async () => {
+    const root = await fixture()
+    await stage(root, 'next\n')
+    const parent = head(root)
     const bytes = await index(root)
-    const competingIndex = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
-      if (args.includes('update-ref')) {
-        const competitor = metadata(root, 'their-index')
-        writeFileSync(competitor, bytes)
-        renameSync(competitor, metadata(root, 'index'))
-      }
+    const competitor = metadata(root, 'their-index')
+    const swap = () => renameSync(competitor, metadata(root, 'index'))
+    const service = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
+      if (!windows && args.includes('update-ref')) swap()
       return start()
     }))
-    const swapping = ready(await competingIndex.preview())
-    expect(await competingIndex.apply(swapping.token, 'never publish a stale index')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/stale/) })
+    const preview = ready(await service.preview())
+    await writeFile(competitor, bytes)
+    if (windows) swap() // Prove staleness after a successful replacement before native holds.
+    expect(await service.apply(preview.token, 'never publish a stale index')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/stale/) })
+    expect(existsSync(competitor)).toBe(false)
     expect(head(root)).toBe(parent)
     expect(await index(root)).toEqual(bytes)
   })
@@ -377,24 +412,47 @@ describe('exact local staged commit', () => {
     expect(head(root)).toBe(parent)
   })
 
-  test('does not clean up a substituted index lock or let publication cross a late hook policy change', async () => {
+  test('prevents index lock substitution or leaves the foreign replacement untouched', async () => {
     const root = await fixture()
     await stage(root, 'next\n')
     const parent = head(root)
     const before = await index(root)
     const lock = metadata(root, 'index.lock')
-    const checkLock = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
+    const movedLock = metadata(root, 'old-lock')
+    let renameAttempted = false
+    let renameError: NodeJS.ErrnoException | undefined
+    const service = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
       if (args.includes('update-ref')) {
-        renameSync(lock, metadata(root, 'old-lock'))
-        writeFileSync(lock, 'foreign owner')
+        renameAttempted = true
+        try { renameSync(lock, movedLock) }
+        catch (error) { renameError = error as NodeJS.ErrnoException }
+        if (!renameError) writeFileSync(lock, 'foreign owner')
       }
       return start()
     }))
-    const first = ready(await checkLock.preview())
-    expect(await checkLock.apply(first.token, 'refuse replaced lock')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/index.lock was replaced/) })
-    expect(await readFile(lock, 'utf8')).toBe('foreign owner')
-    await rm(lock)
+    const preview = ready(await service.preview())
+    const result = await service.apply(preview.token, 'refuse replaced lock', undefined, () => !windows || !renameAttempted)
+    expect(renameAttempted).toBe(true)
+    if (windows) {
+      expect(renameError?.code).toBe('EBUSY')
+      expect(result).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/no longer owns/) })
+      expect(existsSync(movedLock)).toBe(false)
+      expect(existsSync(lock)).toBe(false)
+    } else {
+      expect(renameError).toBeUndefined()
+      expect(result).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/index.lock was replaced/) })
+      expect(await readFile(lock, 'utf8')).toBe('foreign owner')
+    }
+    expect(head(root)).toBe(parent)
+    expect(await index(root)).toEqual(before)
+    expect(await readFile(join(root, 'tracked'), 'utf8')).toBe('next\n')
+  })
 
+  test('refuses publication after a late hook policy change without running the hook', async () => {
+    const root = await fixture()
+    await stage(root, 'next\n')
+    const parent = head(root)
+    const before = await index(root)
     const marker = join(root, 'hook-ran')
     const checkPolicy = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
       if (args.includes('update-ref')) {

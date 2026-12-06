@@ -8,7 +8,7 @@ import { deflateSync, inflateSync } from 'node:zlib'
 
 import { getGitCliEnvironment } from '../utils/env'
 
-import { fdPath, gitCanonicalDirectoryPath, gitDirectoryDescriptor, holdGitDirectory, verifyGitDirectory } from './workspace-git-directory'
+import { fdPath, gitCanonicalDirectoryPath, gitDirectoryDescriptor, gitWindowsDirectory, holdGitDirectory, verifyGitDirectory } from './workspace-git-directory'
 import { macGitRelativeIO } from './workspace-git-macos'
 import { requireGitPath } from './workspace-git-observe'
 import { holdWindowsGitPath } from './workspace-git-windows'
@@ -224,6 +224,10 @@ export async function unlinkGitIndexOwned(path: string, owned: BigIntStats, dire
  * lock. The synchronous consent check runs after the awaited directory check. */
 export async function publishGitIndexLock(directory: GitHeldDirectory, owned: BigIntStats, check: () => void) {
   await verifyGitDirectory(directory)
+  if (process.platform === 'win32') {
+    gitWindowsDirectory(directory).renameOwnedFile('index.lock', 'index', owned, { replaceIndex: true, check })
+    return
+  }
   check()
   const lock = join(fdPath(directory), 'index.lock')
   const index = join(fdPath(directory), 'index')
@@ -284,7 +288,11 @@ export async function publishGitIndexBlob(gitDir: GitHeldDirectory, oid: string,
           if (!current || !isOwned(current, owned) || current.nlink !== 1n || current.size !== written.size ||
               (process.platform !== 'win32' && generation(current) !== generation(written))) throw fileChanged()
           try {
-            if (process.platform === 'darwin') macGitRelativeIO().link(gitDirectoryDescriptor(bucket), temp, rest)
+            if (process.platform === 'win32') {
+              gitWindowsDirectory(bucket).renameOwnedFile(temp, rest, owned, {
+                size: written.size, check: () => checkGitIndexCancellation(signal),
+              })
+            } else if (process.platform === 'darwin') macGitRelativeIO().link(gitDirectoryDescriptor(bucket), temp, rest)
             else await link(pending, target)
           } catch (error) {
             if (code(error) !== 'EEXIST') throw error

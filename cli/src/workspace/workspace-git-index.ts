@@ -207,7 +207,9 @@ function verifyEntry(entry: WorkspaceChangeEntry, action: Action, exact: Basis) 
 
 async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSignal): Promise<string | null> {
   const { basis, action, path, next, version } = prepared
-  const folder = await mkdtemp(join(tmpdir(), 'openbuff-index-'))
+  // Windows TMP can contain a DOS short-name alias. Canonicalize the trusted
+  // temp base before creating the scratch directory, not the user's checkout.
+  const folder = await mkdtemp(join(await realpath(tmpdir()), 'openbuff-index-'))
   try {
     const temp = join(await realpath(folder), 'index')
     if (basis.realIndex) await writeFile(temp, basis.realIndex.bytes, { mode: 0o600 })

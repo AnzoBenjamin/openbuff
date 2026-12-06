@@ -74,6 +74,7 @@ test('worktree capture checks source scope, ancestors, nested checkouts and canc
   await mkdir(join(other, 'nested'))
   const linked = join(root, 'redirected')
   await symlink(other, linked, process.platform === 'win32' ? 'junction' : 'dir')
+  await link(join(other, 'selected'), join(root, 'hardlinked'))
   const held = await holdGitDirectory(root)
   try {
     expect((await captureGitWorktree(held, 'source/selected'))?.bytes.toString()).toBe('selected bytes')
@@ -84,7 +85,6 @@ test('worktree capture checks source scope, ancestors, nested checkouts and canc
     await expect(captureGitWorktree(held, 'source/selected', AbortSignal.abort())).rejects.toThrow(/cancelled/)
     await mkdir(join(source, '.git'))
     await expect(captureGitWorktree(held, 'source/selected')).rejects.toThrow(/Nested Git/)
-    await link(join(other, 'selected'), join(root, 'hardlinked'))
     await expect(captureGitWorktree(held, 'hardlinked')).rejects.toThrow(/single-link/)
     expect(await readFile(join(other, 'selected'), 'utf8')).toBe('outside bytes')
   } finally { await held.close() }
@@ -151,6 +151,27 @@ test('index publication checks consent and ownership and preserves a foreign loc
       expect(await readFile(index, 'utf8')).toBe('prepared index')
       await expect(readFile(lock)).rejects.toThrow(/ENOENT/)
     } finally { await Promise.all([lockFile.close(), owned.close()]) }
+  } finally { await git.close() }
+}))
+
+test.skipIf(process.platform !== 'win32')('Windows index publication refuses a reparse destination and leaves its lock intact', () => withFixture(async root => {
+  const outside = join(root, 'other'), index = join(root, 'index'), lock = join(root, 'index.lock')
+  await mkdir(outside)
+  await writeFile(join(outside, 'sentinel'), 'outside bytes')
+  await symlink(outside, index, 'junction')
+  const staged = await open(lock, 'wx')
+  const owned = await (async () => {
+    try {
+      await staged.writeFile('prepared index')
+      await staged.sync()
+      return await staged.stat({ bigint: true })
+    } finally { await staged.close() }
+  })()
+  const git = await holdGitDirectory(root)
+  try {
+    await expect(publishGitIndexLock(git, owned, () => {})).rejects.toThrow(/reparse/i)
+    expect(await readFile(join(index, 'sentinel'), 'utf8')).toBe('outside bytes')
+    expect(await readFile(lock, 'utf8')).toBe('prepared index')
   } finally { await git.close() }
 }))
 

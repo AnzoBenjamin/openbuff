@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { watch } from 'node:fs'
-import { chmod, link, lstat, mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { devNull, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -29,7 +29,7 @@ function ready(result: WorkspaceGitIndexPreview) {
   return result
 }
 async function fixture(options: { initial?: string; format?: 'sha1' | 'sha256'; unborn?: boolean } = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'openbuff-git-index-test-'))
+  const root = await realpath(await mkdtemp(join(await realpath(tmpdir()), 'openbuff-git-index-test-')))
   roots.push(root)
   git(root, 'init', '--quiet', '--template=', `--object-format=${options.format ?? 'sha1'}`)
   git(root, 'config', 'user.email', 'fixture@example.invalid')

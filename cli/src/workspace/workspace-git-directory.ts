@@ -5,13 +5,14 @@ import { isAbsolute, join, normalize } from 'node:path'
 import { holdWindowsGitPath } from './workspace-git-windows'
 
 import type { BigIntStats } from 'node:fs'
+import type { WindowsGitPath } from './workspace-git-windows'
 
 export interface GitHeldDirectory {
   stat(options: { bigint: true }): Promise<BigIntStats>
   close(): Promise<void>
 }
 
-type Pin = { canonical: string; fd?: number; verify(): Promise<void> }
+type Pin = { canonical: string; fd?: number; windows?: WindowsGitPath; verify(): Promise<void> }
 const pins = new WeakMap<GitHeldDirectory, Pin>()
 const linuxDescriptors = new Map<number, Pin>()
 const identity = (stat: BigIntStats) => `${stat.dev}:${stat.ino}`
@@ -35,6 +36,12 @@ export function gitDirectoryDescriptor(held: GitHeldDirectory): number {
   const { fd } = pinFor(held)
   if (fd === undefined) throw new Error('Git directory has no POSIX descriptor.')
   return fd
+}
+
+export function gitWindowsDirectory(held: GitHeldDirectory): WindowsGitPath {
+  const { windows } = pinFor(held)
+  if (!windows) throw new Error('Git directory has no Windows handle.')
+  return windows
 }
 
 export async function verifyGitDirectory(held: GitHeldDirectory): Promise<void> {
@@ -62,7 +69,7 @@ export async function holdGitDirectory(path: string): Promise<GitHeldDirectory> 
         return current
       }
       const held: GitHeldDirectory = { stat, async close() { if (pins.delete(held)) win.close() } }
-      pins.set(held, { canonical: win.canonical, verify: async () => { await stat() } })
+      pins.set(held, { canonical: win.canonical, windows: win, verify: async () => { await stat() } })
       await stat()
       return held
     } catch (error) { win.close(); throw error }
