@@ -50,15 +50,20 @@ test('namespace changes are refused or prevented while a Git directory is held',
   await mkdir(original)
   const held = await holdGitDirectory(original)
   try {
-    if (process.platform === 'win32') {
-      // A normal rename must not displace a directory held without delete sharing.
-      await expect(rename(original, displaced)).rejects.toThrow()
+    // Windows can prevent displacement via sharing rules, or allow a POSIX-style
+    // rename while retaining the old handle. In the latter case a separately
+    // created replacement must never satisfy the pin or reach a Git child.
+    const moved = await rename(original, displaced).then(() => true, error => {
+      if (process.platform === 'win32' && ['EACCES', 'EPERM', 'EBUSY'].includes(error.code)) return false
+      throw error
+    })
+    if (!moved) {
       await verifyGitDirectory(held)
+      expect(await realpath(original)).toBe(original)
     } else {
-      await rename(original, displaced)
       await mkdir(original)
-      await expect(verifyGitDirectory(held)).rejects.toThrow(/changed/)
-      await expect(gitChildDirectoryPath(held)).rejects.toThrow(/changed/)
+      await expect(verifyGitDirectory(held)).rejects.toThrow(/changed|aliases/i)
+      await expect(gitChildDirectoryPath(held)).rejects.toThrow(/changed|aliases/i)
       if (process.platform === 'linux') {
         const reopened = await realpath(fdPath(held))
         expect(reopened).toBe(displaced)
