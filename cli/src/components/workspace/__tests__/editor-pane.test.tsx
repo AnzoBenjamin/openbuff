@@ -1,4 +1,6 @@
 import { expect, test } from 'bun:test'
+import { useKeyboard } from '@opentui/react'
+import type { KeyEvent } from '@opentui/core'
 import React from 'react'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -19,7 +21,7 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const fixtureRoot = path.resolve('/fixture')
 const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
-async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false) {
+async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, layout?: { width: number; height: number; registered?: boolean }) {
   const saves: { path: string; text: string; beforeHash: string }[] = []
   const recovery: unknown[] = []
   const cleared: string[] = []
@@ -41,31 +43,103 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
   let previewChange!: (value: boolean) => void
   let activate!: (value: boolean) => void
   let refreshTabs!: () => void
+  let inputActive = true
+  let keyboard: ((event: KeyEvent) => void) | undefined
+  const registerKeyboard = (handler: (event: KeyEvent) => void) => { keyboard = handler; return () => { keyboard = undefined } }
   function Harness() {
+    useKeyboard(event => keyboard?.(event))
     const [value, update] = React.useState(initialSnapshot ?? snapshot('one.ts'))
     const [active, setActive] = React.useState(true)
     const [preview, setPreview] = React.useState(initialPreview)
     const [tabsRevision, setTabsRevision] = React.useState(0)
-    change = update; activate = setActive; previewChange = setPreview
+    change = update; activate = value => { inputActive = value; setActive(value) }; previewChange = setPreview
     refreshTabs = () => setTabsRevision(revision => revision + 1)
-    return <EditorPane root={fixtureRoot} editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} active={active} onLeave={() => leave++} onAttach={value => selections.push(value)} />
+    return <EditorPane root={fixtureRoot} editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} active={active} isInputActive={() => inputActive} registerKeyboard={layout?.registered ? registerKeyboard : undefined} onLeave={() => leave++} onAttach={value => selections.push(value)} />
   }
   const { testRender } = await import('@opentui/react/test-utils')
   let screen!: Awaited<ReturnType<typeof testRender>>
-  await React.act(async () => { screen = await testRender(<Harness />, { width: 100, height: 30 }) })
+  await React.act(async () => { screen = await testRender(<Harness />, { width: layout?.width ?? 100, height: layout?.height ?? 30 }) })
   const frame = async () => { await React.act(async () => { await Bun.sleep(10); await screen.renderOnce() }); return screen.captureCharFrame() }
+  const send = (key: string) => {
+    if (key === 'enter') screen.mockInput.pressEnter()
+    else screen.mockInput.pressKey(({ esc: '\x1b', down: '\x1b[B', save: '\x13', undo: '\x1a', redo: '\x19', tab: '\x09', back: '\x1b[1;3D', forward: '\x1b[1;3C', f6: '\x1b[17~', nextTab: '\x1b[27;5;9~' } as Record<string, string>)[key] ?? key)
+  }
   const press = async (...keys: string[]) => {
-    await React.act(async () => { for (const key of keys) { if (key === 'enter') screen.mockInput.pressEnter(); else screen.mockInput.pressKey(({ esc: '\x1b', down: '\x1b[B', save: '\x13', undo: '\x1a', redo: '\x19', tab: '\x09', back: '\x1b[1;3D', forward: '\x1b[1;3C' } as Record<string, string>)[key] ?? key) }; await Bun.sleep(keys.includes('esc') ? 50 : 10) })
+    await React.act(async () => { for (const key of keys) send(key); await Bun.sleep(keys.includes('esc') ? 50 : 10) })
     return frame()
   }
   await frame()
   return { saves, recovery, cleared, selections, tabs, lifecycle, press, frame, leave: () => leave,
+    openMenuAndPaste: async (text: string) => {
+      await React.act(async () => { send('f6'); send('!'); send('save'); await screen.mockInput.pasteBracketedText(text) })
+      return frame()
+    },
     refreshTabs: async () => { await React.act(async () => refreshTabs()); return frame() },
     change: async (value: WorkspaceFileSnapshot, preview = initialPreview) => { await React.act(async () => { change(value); previewChange(preview) }); return frame() },
     active: async (value: boolean) => { await React.act(async () => activate(value)); return frame() },
     close: () => React.act(async () => screen.renderer.destroy()),
   }
 }
+
+nativeTest('registered editor menu takes live ownership of typing, paste, editing shortcuts and Escape', async () => {
+  const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, false, { width: 46, height: 18, registered: true })
+  try {
+    const read = await editor.frame()
+    expect(read).toContain('Read-only · one.ts')
+    const actionRow = read.split('\n').find(row => row.includes('F6 Actions'))!
+    expect(actionRow).toContain('E Edit')
+    expect(actionRow).toContain('/ Find')
+    expect(actionRow).toContain('V Range')
+
+    await editor.press('e')
+    await editor.press('?')
+    expect(editor.tabs.entries.get('one.ts')!.buffer.snapshot().text).toBe(`?${source}`)
+    expect(await editor.openMenuAndPaste('PASTE')).toContain('Editor actions')
+    await editor.press('undo', 'save', 'a')
+    expect(editor.tabs.entries.get('one.ts')!.buffer.snapshot().text).toBe(`?${source}`)
+    expect(editor.saves).toEqual([])
+    await editor.active(false)
+    expect(await editor.press('enter', 'esc')).toContain('Editor actions')
+    expect(editor.saves).toEqual([])
+    await editor.active(true)
+    expect(await editor.press('esc')).toContain('Editing · one.ts')
+    expect(editor.leave()).toBe(0)
+    expect(await editor.press('esc')).toContain('Read-only · one.ts')
+    expect(await editor.press('?')).toContain('Editor actions')
+    expect(await editor.press('enter')).toContain('Editing · one.ts')
+    await editor.press('f6')
+    expect(await editor.press('enter')).toContain('Saved · exact disk basis verified')
+    expect(editor.saves[0]?.text).toBe(`?${source}`)
+  } finally { await editor.close() }
+})
+
+nativeTest('narrow editor keeps the selected tab, a single action row and source content visible', async () => {
+  const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, false, { width: 26, height: 12 })
+  try {
+    for (let i = 1; i <= 12; i++) editor.tabs.open(snapshot(`directory-${i}/file-${i}.ts`))
+    const last = await editor.change(snapshot('nested/界-last.ts'))
+    expect(last.split('\n').some(row => row.includes('› 界-last.ts') && /\+\d+/.test(row))).toBe(true)
+    expect(last.split('\n').filter(row => row.includes('F6'))).toHaveLength(1)
+    expect(last).toContain('alpha = 1')
+    expect(last).toContain('gamma = 3')
+    const first = await editor.press('nextTab')
+    expect(first.split('\n').some(row => row.includes('› one.ts') && /\+\d+/.test(row))).toBe(true)
+  } finally { await editor.close() }
+})
+
+nativeTest('a bounded document omits disabled quick actions and the menu skips them', async () => {
+  const editor = await fixture(undefined, undefined, { ...snapshot('large.ts'), truncated: true }, undefined, false, undefined, false, { width: 40, height: 16 })
+  try {
+    const row = (await editor.frame()).split('\n').find(line => line.includes('F6 Actions'))!
+    expect(row).not.toContain('E Edit')
+    expect(row).toContain('/ Find')
+    expect(await editor.press('e')).toContain('read-only.')
+    const menu = await editor.press('f6')
+    expect(menu).toContain('Document')
+    expect(menu).toContain('› Find')
+    expect(await editor.press('enter')).toContain('Find literal text in buffer')
+  } finally { await editor.close() }
+})
 
 nativeTest('Keep closes the requested tab when a delayed snapshot activates another dirty tab', async () => {
   const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, true)

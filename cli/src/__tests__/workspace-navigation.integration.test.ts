@@ -122,7 +122,7 @@ terminalTest.each(['dark', 'light'] as const)('Workspace switches and restores l
     const readingLines = reading.match(/Older saved line \d+/g)
     expect(readingLines?.length).toBeGreaterThan(0)
     press('F2')
-    await see('Backspace Parent')
+    await see('Q Quick Open')
     press('F3')
     await see('Local Changes')
     press('F4')
@@ -154,7 +154,7 @@ terminalTest.each(['dark', 'light'] as const)('Workspace switches and restores l
     press('F7')
     await see(isWorkspace)
     press('f')
-    await see('Backspace Parent')
+    await see('Q Quick Open')
     press('r') // The earlier Files visit is retained; observation refresh is explicit.
     await see('browse-me.ts')
     for (let attempt = 0; attempt < 12 && !capture().includes('› browse-me.ts'); attempt++) {
@@ -239,8 +239,8 @@ terminalTest.each(['dark', 'light'] as const)('Workspace switches and restores l
         await see('F5 Focus files')
       }
       press('F4')
-      await see(draft)
-      const frame = await see('1 attachments')
+      const frame = await waitFor(capture, view => view.includes(draft) && view.includes('1 attachments') &&
+        !view.includes('Browse ·') && !view.includes('F5 Focus'), `settled Chat frame at ${width}×${height}`)
       if (artifacts) writeFileSync(join(artifacts, `${theme}-${width}x${height}.txt`), frame)
     }
     tmuxCommand(['resize-window', '-t', 'workspace:0', '-x', '112', '-y', '26'])

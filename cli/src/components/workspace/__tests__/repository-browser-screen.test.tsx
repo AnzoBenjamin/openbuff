@@ -1,9 +1,12 @@
 import { expect, test } from 'bun:test'
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import React from 'react'
 
 import { initializeThemeStore } from '../../../hooks/use-theme'
 import type { OutputDocument } from '../../../utils/output-document'
-import type { WorkspaceDirectory, WorkspaceFileSnapshot, WorkspaceFilesPort } from '../../../workspace/workspace-files'
+import { createLocalWorkspaceFiles, type WorkspaceDirectory, type WorkspaceFileSnapshot, type WorkspaceFilesPort } from '../../../workspace/workspace-files'
 import type { WorkspaceChangesSnapshot, WorkspaceDiffSnapshot, WorkspaceGitPort } from '../../../workspace/workspace-git'
 import type { WorkspaceReviewNote, WorkspaceReviewPort } from '../../../workspace/workspace-review'
 import type { WorkspaceGitIndexPort } from '../../../workspace/workspace-git-index'
@@ -55,7 +58,7 @@ async function render(overrides: Partial<RepositoryBrowserScreenProps> = {}, wid
   await React.act(async () => { setup = await testRender(<Harness />, { width, height }) })
   const frame = async () => {
     await React.act(async () => { await Promise.resolve() })
-    await setup.renderOnce()
+    await React.act(async () => { await setup.renderOnce() })
     return setup.captureCharFrame()
   }
   await frame()
@@ -63,7 +66,7 @@ async function render(overrides: Partial<RepositoryBrowserScreenProps> = {}, wid
     await React.act(async () => {
       for (const key of keys) {
         if (key === 'enter') setup.mockInput.pressEnter()
-        else setup.mockInput.pressKey(({ down: '\x1b[B', up: '\x1b[A', escape: '\x1b', tab: '\t', backspace: '\x7f', pagedown: '\x1b[6~', pageup: '\x1b[5~' } as Record<string, string>)[key] ?? key)
+        else setup.mockInput.pressKey(({ f6: '\x1b[17~', down: '\x1b[B', up: '\x1b[A', left: '\x1b[D', right: '\x1b[C', escape: '\x1b', tab: '\t', backspace: '\x7f', pagedown: '\x1b[6~', pageup: '\x1b[5~' } as Record<string, string>)[key] ?? key)
       }
       // The terminal parser waits briefly to distinguish bare Escape from CSI.
       if (keys.includes('escape')) await new Promise((resolve) => setTimeout(resolve, 40))
@@ -86,23 +89,235 @@ async function render(overrides: Partial<RepositoryBrowserScreenProps> = {}, wid
   }
 }
 
-renderTest('Files lazily sorts directories first, navigates parent, and batches arrows with Enter', async () => {
+async function waitForFrame(screen: Awaited<ReturnType<typeof render>>, text: string) {
+  for (let i = 0; i < 175; i++) {
+    const frame = await screen.frame()
+    if (frame.includes(text)) return frame
+    await React.act(async () => { await new Promise(resolve => setTimeout(resolve, 8)) })
+  }
+  const frame = await screen.frame()
+  expect(frame).toContain(text)
+  return frame
+}
+
+renderTest('Files expands folders inline, keeps siblings, and reuses already loaded folder pages', async () => {
   const screen = await render()
   try {
     const initial = await screen.frame()
     expect(initial.indexOf('src/')).toBeLessThan(initial.indexOf('a.ts'))
     expect(screen.lists).toEqual([''])
-    await screen.press('enter')
+    const opened = await screen.press('enter')
+    expect(opened).toContain('▾ src/')
+    expect(opened).toContain('    nested.ts')
+    expect(opened.indexOf('nested.ts')).toBeLessThan(opened.indexOf('a.ts'))
+    expect(opened).toContain('z.ts')
+    expect(await screen.press('down', 'left')).toContain('› ▾ src/')
+    expect(await screen.press('backspace')).not.toContain('nested.ts')
+    expect(await screen.click('src/')).toContain('nested.ts')
+    expect(await screen.click('src/')).not.toContain('nested.ts')
+    expect(await screen.press('right')).toContain('nested.ts')
+    await screen.press('left')
     expect(screen.lists).toEqual(['', 'src'])
-    expect(await screen.frame()).toContain('nested.ts')
-    await screen.press('backspace')
-    expect(screen.lists).toEqual(['', 'src', ''])
     expect(await screen.press('down', 'down', 'enter')).toContain('source z.ts')
     expect(screen.reads).toEqual(['z.ts'])
     expect(screen.actions).toEqual([])
     expect(await screen.press('escape')).toContain('src/')
     await screen.press('escape')
     expect(screen.actions).toEqual(['chat'])
+  } finally { await screen.close() }
+})
+
+renderTest('Files exposes separate scope controls, retaining root PLAN.md and its capture', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'openbuff-files-tree-'))
+  try {
+    await Promise.all([mkdir(join(root, '.agents')), mkdir(join(root, '.git'))])
+    await Promise.all([
+      writeFile(join(root, 'PLAN.md'), 'retained plan source'),
+      writeFile(join(root, '.agents', 'session.md'), 'session source'),
+      writeFile(join(root, '.git', 'config'), 'internal config'),
+      writeFile(join(root, '.env'), 'mandatory deny fixture'),
+      writeFile(join(root, '.gitignore'), 'generated.log\n'),
+      writeFile(join(root, 'generated.log'), 'ignored source'),
+    ])
+    const screen = await render({ root, files: createLocalWorkspaceFiles(root), manageScope: true }, 120, 30)
+    try {
+      const initial = await waitForFrame(screen, '› PLAN.md')
+      expect(initial).toContain('. Hidden: off')
+      expect(initial).toContain('Ignored: off')
+      expect(initial).not.toContain('.agents/')
+      expect(initial).not.toContain('generated.log')
+      await screen.press('enter')
+      await waitForFrame(screen, 'retained plan source')
+      expect(await screen.press('.')).toContain('. Hidden: off') // Reader, not list, owns input.
+      await screen.press('tab', '.')
+      const hidden = await waitForFrame(screen, '.agents/')
+      expect(hidden).toContain('. Hidden: on')
+      expect(hidden).toContain('Ignored: off')
+      expect(hidden).toContain('› PLAN.md')
+      expect(hidden).toContain('retained plan source')
+      expect(hidden).not.toContain('generated.log')
+      await screen.click('.agents/')
+      expect(await waitForFrame(screen, 'session.md')).toContain('retained plan source')
+      await screen.click('Ignored: off')
+      const all = await waitForFrame(screen, 'session.md')
+      expect(all).toContain('Ignored: on')
+      expect(all).toContain('generated.log')
+      expect(all).not.toContain('.git/')
+      await screen.click('.env')
+      await screen.press('enter')
+      const refused = await waitForFrame(screen, 'Sensitive file reads are refused')
+      expect(refused).not.toContain('mandatory deny fixture')
+      await screen.click('. Hidden: on')
+      const reset = await waitForFrame(screen, 'retained plan source')
+      expect(reset).toContain('Ignored: on')
+      expect(reset).not.toContain('.agents/')
+    } finally { await screen.close() }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+renderTest('Files pages the selected branch with a bounded revision cursor and keeps root siblings', async () => {
+  const requests: { path: string; offset?: number; limit?: number; revision?: string }[] = []
+  let wrongRevision = true
+  const files: WorkspaceFilesPort = {
+    listDirectory: async (path, _signal, page) => {
+      requests.push({ path, ...page })
+      if (!path) return directory()
+      const offset = page?.offset ?? 0
+      const name = `item${offset}.ts`
+      return { path, entries: [{ name, path: `${path}/${name}`, kind: 'file' }], nextOffset: offset + 1,
+        truncated: true, revision: offset && wrongRevision ? 'changed' : 'src-revision' }
+    },
+    readFile: async path => snapshot(path),
+  }
+  const screen = await render({ files }, 90, 26)
+  try {
+    expect(await screen.press('right')).toContain('item0.ts')
+    expect(requests.map(request => request.path)).toEqual(['', 'src'])
+    const failed = await screen.press('m')
+    expect(failed).toContain('Directory revision changed')
+    expect(failed).toContain('item0.ts')
+    expect(failed).not.toContain('item1.ts')
+    expect(requests.at(-1)).toEqual({ path: 'src', offset: 1, limit: 256, revision: 'src-revision' })
+    wrongRevision = false
+    expect(await screen.press('r')).toContain('▾ src/')
+    expect(requests.slice(-2).map(request => [request.path, request.offset])).toEqual([['', undefined], ['src', undefined]])
+    expect(await screen.press('m')).toContain('item1.ts')
+    await screen.press('enter', 'enter')
+    expect(requests).toHaveLength(5 + 1)
+    for (let i = 0; i < 18; i++) await screen.press('m')
+    expect(requests.slice(5).map(request => request.offset)).toEqual(Array.from({ length: 15 }, (_, index) => index + 1))
+    const last = await screen.frame()
+    expect(last).toContain('item15.ts')
+    expect(last).toContain('a.ts')
+    expect(last).toContain('Directory listing capped')
+    expect(last).not.toContain('M More entries')
+  } finally { await screen.close() }
+})
+
+renderTest('Files refresh leaves collapsed folders lazy and discards their old pages', async () => {
+  let changed = false
+  const lists: string[] = []
+  const files: WorkspaceFilesPort = {
+    listDirectory: async path => {
+      lists.push(path)
+      return path && changed ? { path, entries: [{ name: 'updated.ts', path: `${path}/updated.ts`, kind: 'file' }], truncated: false } : directory(path)
+    },
+    readFile: async path => snapshot(path),
+  }
+  const screen = await render({ files })
+  try {
+    expect(await screen.press('right')).toContain('nested.ts')
+    await screen.press('left')
+    changed = true
+    expect(await screen.press('r')).not.toContain('nested.ts')
+    expect(lists).toEqual(['', 'src', ''])
+    const reopened = await screen.press('enter')
+    expect(reopened).toContain('updated.ts')
+    expect(reopened).not.toContain('nested.ts')
+    expect(lists).toEqual(['', 'src', '', 'src'])
+  } finally { await screen.close() }
+})
+
+renderTest('Files ignores late expanded pages from a previous visibility scope even when the port ignores abort', async () => {
+  const late = deferred<WorkspaceDirectory>()
+  let oldSignal: AbortSignal | undefined
+  let branchCalls = 0
+  const files: WorkspaceFilesPort = {
+    listDirectory: async (path, signal) => {
+      if (!path) return { ...directory(), entries: [...directory().entries, { name: '.agents', path: '.agents', kind: 'directory' }] }
+      if (++branchCalls === 1) { oldSignal = signal; return late.promise }
+      return directory(path)
+    },
+    readFile: async path => {
+      if (path.endsWith('.gitignore')) throw Object.assign(new Error('missing rules'), { code: 'ENOENT' })
+      return snapshot(path)
+    },
+  }
+  const screen = await render({ files, manageScope: true })
+  try {
+    expect(await screen.press('right')).toContain('Loading src/')
+    expect(oldSignal?.aborted).toBe(false)
+    expect(await screen.press('.')).toContain('.agents/')
+    expect(oldSignal?.aborted).toBe(true)
+    expect(await screen.frame()).toContain('nested.ts')
+    await React.act(async () => late.resolve({ path: 'src', entries: [{ name: 'ghost.ts', path: 'src/ghost.ts', kind: 'file' }], truncated: false }))
+    expect(await screen.frame()).not.toContain('ghost.ts')
+    expect(branchCalls).toBe(2)
+  } finally { await screen.close() }
+})
+
+renderTest('Reveal active opens a paged ancestor chain from Quick Open without touching an unrelated branch', async () => {
+  const lists: string[] = []
+  const file = { name: 'target.ts', path: 'src/deep/target.ts', kind: 'file' as const }
+  const files: WorkspaceFilesPort = {
+    listDirectory: async (path, _signal, page) => {
+      lists.push(`${path}:${page?.offset ?? 0}`)
+      if (!path && !page?.offset) return { path, entries: [{ name: 'docs', path: 'docs', kind: 'directory' }], revision: 'root-rev', nextOffset: 1, truncated: true }
+      if (!path) return { path, entries: [{ name: 'src', path: 'src', kind: 'directory' }], revision: 'root-rev', truncated: false }
+      if (path === 'src') return { path, entries: [{ name: 'deep', path: 'src/deep', kind: 'directory' }], truncated: false }
+      return { path, entries: path === 'src/deep' ? [file] : [], truncated: false }
+    },
+    readFile: async path => snapshot(path),
+  }
+  const screen = await render({ files, editorServices: { persistence: {
+    save: async () => { throw new Error('Reveal must not save') }, writeRecovery: async () => {},
+    readRecovery: async () => undefined, clearRecovery: async () => {},
+  } } }, 120, 30)
+  try {
+    expect(lists).toEqual([':0'])
+    await screen.press('q')
+    await React.act(async () => screen.mockInput.typeText('target.ts'))
+    await waitForFrame(screen, 'src/deep/target.ts')
+    await screen.press('enter')
+    await waitForFrame(screen, 'source src/deep/target.ts')
+    lists.length = 0
+    const revealed = await screen.press('\x1b[108;6u') // Ctrl+Shift+L
+    expect(revealed).toContain('▾ src/')
+    expect(revealed).toContain('▾ deep/')
+    expect(revealed).toContain('›     target.ts')
+    expect(revealed).toContain('▸ docs/')
+    expect(revealed).toContain('source src/deep/target.ts')
+    expect(lists).toEqual([':1', 'src:0', 'src/deep:0'])
+  } finally { await screen.close() }
+})
+
+renderTest('compact Files puts secondary operations in one keyboard and mouse accessible menu', async () => {
+  const screen = await render({ editorServices: { persistence: {
+    save: async () => { throw new Error('Browsing must not save') }, writeRecovery: async () => {},
+    readRecovery: async () => undefined, clearRecovery: async () => {},
+  } } }, 60, 18)
+  try {
+    const frame = await screen.frame()
+    expect(frame).toContain('Q Quick Open')
+    expect(frame).toContain('F6 Actions')
+    expect(frame).not.toContain('Move or Delete')
+    expect(await screen.press('f6')).toContain('Files actions')
+    expect(await screen.frame()).toContain('New, Save As, Move or Delete')
+    await screen.press('escape')
+    expect(screen.actions).toEqual([])
+    expect(await screen.click('F6 Actions')).toContain('Files actions')
+    expect(await screen.click('Quick Open')).toContain('Find a file')
+    expect(screen.reads).toEqual([])
   } finally { await screen.close() }
 })
 
@@ -125,10 +340,10 @@ renderTest('narrow directory navigation retains dirty editor tabs until an expli
     await screen.press('escape')
     await screen.press('up', 'enter')
     expect(await screen.frame()).toContain('nested.ts')
-    await screen.press('enter')
+    await screen.press('down', 'enter')
     expect(await screen.frame()).toContain('a.ts*')
     await screen.press('\x09') // Leave editor for the directory rail.
-    await screen.press('backspace')
+    await screen.press('backspace', 'backspace') // Select and then collapse src/.
     await screen.press('down', 'enter')
     expect(await screen.frame()).toContain('Xsource a.ts')
     await screen.press('\x13')
@@ -150,8 +365,11 @@ renderTest('mouse file opens use a replaceable preview and Enter retains the sel
     expect(replaced).not.toContain('a.ts [preview]')
     expect(await screen.press('enter')).not.toContain('[preview]')
     await screen.click('a.ts')
-    const tabRow = (await screen.frame()).split('\n').find(line => line.includes('← →'))
-    expect(tabRow).toContain('z.ts a.ts [preview]')
+    const tabRow = (await screen.frame()).split('\n').find(line => line.includes('z.ts') && line.includes('a.ts [preview]'))
+    expect(tabRow?.indexOf('z.ts')).toBeLessThan(tabRow?.indexOf('a.ts [preview]') ?? -1)
+    expect((await screen.frame()).match(/F6 Actions/g)).toHaveLength(1)
+    expect((await screen.press('tab')).match(/F6 Actions/g)).toHaveLength(1)
+    expect(await screen.update({ suspended: true })).not.toContain('F6 Actions')
     expect([...new Set(screen.reads)]).toEqual(['a.ts', 'z.ts'])
     expect(screen.actions).toEqual([])
   } finally { await screen.close() }
@@ -163,13 +381,13 @@ renderTest('wide layout retains the captured source while list selection changes
   const screen = await render({ files }, 120, 30)
   try {
     const opened = await screen.press('down', 'enter')
-    expect(opened).toContain('Files · 3 entries')
+    expect(opened).toContain('Browse · 3 entries')
     expect(opened).toContain('1 retained line 1')
     expect(opened).toContain('Captured locally')
     const scrolled = await screen.press('pagedown')
-    expect(scrolled).toContain('21 retained line 21')
+    expect(scrolled).toContain('23 retained line 23')
     const changed = await screen.press('tab', 'down')
-    expect(changed).toContain('retained line 21')
+    expect(changed).toContain('retained line 23')
     expect(changed).toContain('Read-only · a.ts')
     await screen.press('i')
     expect(screen.documents[0]?.text).toBe(text)
@@ -206,7 +424,7 @@ renderTest('Escape cancels a source selection before closing the reader or works
     expect(canceled).not.toContain('Selecting lines')
     expect(canceled).toContain('Read-only · a.ts')
     expect(screen.actions).toEqual([])
-    expect(await screen.press('escape')).toContain('Files · 3 entries')
+    expect(await screen.press('escape')).toContain('Browse · 3 entries')
     expect(screen.actions).toEqual([])
     expect(screen.selections).toEqual([])
   } finally { await screen.close() }
@@ -531,8 +749,8 @@ renderTest('short wide terminals use narrow drill-in and unavailable ports never
   try {
     const frame = await screen.press('down', 'enter')
     expect(frame).toContain('source a.ts')
-    expect(frame).not.toContain('Files · 3 entries')
-    expect(await screen.press('escape')).toContain('Files · 3 entries')
+    expect(frame).not.toContain('Browse · 3 entries')
+    expect(await screen.press('escape')).toContain('Browse · 3 entries')
     await screen.update({ unavailable: 'Project access unavailable' })
     expect(await screen.press('r', 'enter')).toContain('Project access unavailable')
     expect(screen.reads).toEqual(['a.ts'])

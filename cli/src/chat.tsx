@@ -39,7 +39,7 @@ import { EditorLifecycle, activateEditorLifecycle, requestEditorTransition, edit
 import { EditorLifecyclePrompt } from './editor/editor-lifecycle-prompt'
 import { createEditorLanguageService } from '@openbuff/sdk'
 import { getConfigDir } from './utils/auth'
-import { join as joinEditorPath } from 'node:path'
+import { basename, join as joinEditorPath } from 'node:path'
 import { createLocalWorkspaceFiles } from './workspace/workspace-files'
 import { createLocalWorkspaceGit } from './workspace/workspace-git'
 import { createLocalWorkspaceGitIndex } from './workspace/workspace-git-index'
@@ -889,10 +889,7 @@ export const Chat = ({
     const readiness = createLocalAgentRouteInspector(menuProjectRoot)(definition)
     return readiness.status === 'unavailable' || readiness.reason === 'configuration-unavailable'
   }, [menuProjectRoot, localAdmission, localDefinitions, providerFlowOpen, setupNoticeDismissed, routingRevision, modelRoutePickerOpen])
-  const composerGit = useComposerGitContext(
-    attachedBackend ? null : (getProjectRoot() ?? process.cwd()),
-    isStreaming,
-  )
+  const workspaceGit = useComposerGitContext(attachedBackend ? null : activityRoot, isStreaming)
   const usageSessionId = useChatStore((state) => state.chatSessionId)
   const composerUsage = useComposerUsage(usageSessionId)
 
@@ -3127,7 +3124,10 @@ export const Chat = ({
       width={outerViewport.terminalWidth} height={outerViewport.terminalHeight}
       active={primaryDestination} focus={activityNavigation?.focus ?? 'chat'}
       blocked={workspacePreempted} attention={workspacePreempted ? 1 : 0}
-      identity={composerGit ? `${composerGit.worktree ?? ''} · ${composerGit.branch ?? ''}` : workspaceRoot}
+      identity={attachedBackend ? { name: 'Attached session' } : {
+        name: workspaceGit?.worktree || basename(workspaceRoot) || workspaceRoot,
+        branch: workspaceGit?.branch,
+      }}
       onNavigate={(destination) => destination === 'chat' ? dispatchWorkspace({ type: 'chat' }) : openRepositoryBrowser(destination)}
       onFocus={(pane) => { dispatchWorkspace({ type: 'focus', pane }) }}
       content={mountedWorkspaceFrames.map((frame, index) => {
@@ -3135,6 +3135,7 @@ export const Chat = ({
         const hidden = routeIndex < 0 || routeIndex !== activityRoutes.length - 1 || workspacePreempted || !!readerRequest
         const suspended = hidden || workspaceFocus !== 'content'
         const close = () => closeWorkspaceDestination(frame)
+        const repositoryFrame = frame.kind === 'files' || frame.kind === 'changes'
         const showBreadcrumb = routeIndex > 0 && shellLayout.contentWidth >= 100 && shellLayout.contentHeight >= 26
         const routeLabels: Record<WorkspaceRoute['kind'], string> = {
           workspace: 'Workspace', activity: 'Agents', coordination: 'Sessions & inbox',
@@ -3144,7 +3145,8 @@ export const Chat = ({
         return (
           <box key={workspaceRouteKey(frame)} visible={!hidden} style={{
             position: 'absolute', top: 0, left: 0, width: '100%', height: '100%',
-            zIndex: 100 + index, backgroundColor: theme.surface, overflow: 'hidden', flexDirection: 'column',
+            zIndex: 100 + index, backgroundColor: repositoryFrame ? theme.background : theme.surface,
+            overflow: 'hidden', flexDirection: 'column',
           }}>
             {showBreadcrumb && (
               <text height={1} flexShrink={0} fg={theme.muted} wrapMode="none">
@@ -3152,7 +3154,7 @@ export const Chat = ({
               </text>
             )}
             <box width="100%" minHeight={0} flexGrow={1} overflow="hidden">
-            {frame.kind === 'files' || frame.kind === 'changes' ? (
+            {repositoryFrame ? (
               <RepositoryBrowserScreen
                 embedded manageScope editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
                 gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} reviewStore={repositoryReview}
@@ -3636,9 +3638,7 @@ export const Chat = ({
             model={composerModel?.model ?? null}
             provider={composerModel?.provider ?? null}
             effort={composerModel?.effort ?? null}
-            branch={composerGit?.branch ?? null}
-            worktree={composerGit?.worktree ?? null}
-            remoteRepo={composerGit?.remoteRepo ?? null}
+            remoteRepo={workspaceGit?.remoteRepo ?? null}
             usage={composerUsage}
             onSetup={setupNeeded && !askUserState && inputMode === 'default' && !agentActivity && !readerRequest && !queueScreenOpen && !attachmentManagerOpen ? () => setProviderPickerOpen(true) : undefined}
             onDismissSetup={() => dismissSetupNotice(true)}

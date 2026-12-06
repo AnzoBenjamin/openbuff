@@ -16,8 +16,6 @@ export interface ComposerContextProps {
   model: string | null
   provider: string | null
   effort: string | null
-  branch: string | null
-  worktree: string | null
   remoteRepo: string | null
   onSetup?: () => void
   onDismissSetup?: () => void
@@ -128,8 +126,6 @@ export function ComposerContext({
   model,
   provider,
   effort,
-  branch,
-  worktree,
   remoteRepo,
   usage,
   onSetup,
@@ -146,7 +142,7 @@ export function ComposerContext({
   if (!Number.isFinite(columns) || railWidth < 1) return null
 
   const route = createRail(railWidth)
-  const git = createRail(railWidth)
+  const remote = createRail(railWidth)
   const modelName = cleanLabel(model)
   const unsetLabel =
     railWidth < measureWidth(MODEL_UNSET) ? 'No model' : MODEL_UNSET
@@ -169,15 +165,8 @@ export function ComposerContext({
     rate !== undefined && Number.isInteger(rate) && rate >= 0 && rate <= 100
       ? `${rate}%`
       : ''
-  const branchItem: RailItem = {
-    label: 'Branch',
-    value: cleanLabel(branch),
-    emphasis: 'git',
-  }
   if (compact) {
-    if (!route.append({ label: 'Cache', value: cache })) {
-      route.append(branchItem, true)
-    }
+    route.append({ label: 'Cache', value: cache })
   } else {
     if (!route.append({ label: 'Session cache', value: cache })) {
       route.append({ label: 'Cache', value: cache })
@@ -189,21 +178,14 @@ export function ComposerContext({
       .filter(Boolean)
       .join(' / ')
     route.append({ label: 'Session tokens', value: tokens })
-    const gitItems: RailItem[] = [
-      branchItem,
-      { label: 'Worktree', value: cleanLabel(worktree), emphasis: 'git' },
-      { label: 'Remote', value: cleanLabel(remoteRepo), emphasis: 'git' },
-    ]
-    for (const item of gitItems) {
-      git.append(item, git.items.length === 0)
-    }
+    remote.append({ label: 'Remote', value: cleanLabel(remoteRepo), emphasis: 'git' }, true)
   }
 
-  const hasGit = git.items.length > 0
+  const hasRemote = remote.items.length > 0
   return (
     <box
       width={columns}
-      height={(hasGit ? 2 : 1) + (onSetup ? 1 : 0)}
+      height={(hasRemote ? 2 : 1) + (onSetup ? 1 : 0)}
       flexDirection="column"
       flexShrink={0}
       paddingLeft={INSET}
@@ -216,7 +198,7 @@ export function ComposerContext({
         </box>
       )}
       <ContextRail items={route.items} theme={theme} />
-      {hasGit ? <ContextRail items={git.items} theme={theme} /> : null}
+      {hasRemote ? <ContextRail items={remote.items} theme={theme} /> : null}
     </box>
   )
 }

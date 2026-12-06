@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
-import { sourceViewRows } from '../editor-source-view'
+import { EditorSourceView, sourceViewRows } from '../editor-source-view'
 import { EditorReplacePanel } from '../editor-replace-panel'
 import { EditorBuffer } from '../../../editor/editor-buffer'
-import { initializeThemeStore } from '../../../hooks/use-theme'
+import { initializeThemeStore, useTheme } from '../../../hooks/use-theme'
+import { createMarkdownPalette } from '../../../utils/theme-system'
 
 initializeThemeStore()
 const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
@@ -15,6 +16,22 @@ test('wrapped visual rows preserve source identities across widths and horizonta
   expect(narrow.slice(0, 3).map(row => row.continuation)).toEqual([false, true, true])
   expect(sourceViewRows(lines, 0, 10, 30, true).map(row => row.line)).toEqual([0, 1, 2])
   expect(sourceViewRows(lines, 2, 1, 4, false, 2)[0]?.text).toBe('e\u0301😀e')
+})
+
+nativeTest('a narrow source inset keeps large line numbers and wrapped code rows aligned', async () => {
+  function Source() {
+    const theme = useTheme()
+    return <EditorSourceView lines={['abcdefghij界', 'next']} scroll={0} count={4} width={16} wrap horizontal={0} startLine={24999} range={{ anchor: 0, line: 1 }} theme={theme} palette={createMarkdownPalette(theme)} path="sample.ts" />
+  }
+  const { testRender } = await import('@opentui/react/test-utils')
+  const setup = await React.act(async () => testRender(<Source />, { width: 16, height: 5 }))
+  try {
+    await setup.renderOnce()
+    const rows = setup.captureCharFrame().split('\n')
+    expect(rows[0]).toBe('  24999  abcdefg')
+    expect(rows[1]).toContain('↳  hij界')
+    expect(rows[2]).toContain('› 25000  next')
+  } finally { await React.act(async () => setup.renderer.destroy()) }
 })
 
 nativeTest('literal replacement previews, explicitly applies and undoes exact buffer bytes without saving', async () => {
