@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -160,6 +160,14 @@ describe('explicit human editor saves', () => {
 
   test.skipIf(process.platform === 'win32')('admitted native transaction preserves exact bytes/mode and rejects uncertain acknowledgements', async () => {
     const socket = path.join(temporary, 'authority.sock')
+    // Exercise a lexical root alias on Linux too, rather than relying on the
+    // macOS /var -> /private/var temp-directory spelling to expose mistakes.
+    const aliasedRoot = path.join(temporary, 'project-alias')
+    await symlink(root, aliasedRoot)
+    const nativePersistence = () => createEditorPersistence(aliasedRoot, state)
+    // The real daemon reports its canonical root. Returning the lexical alias
+    // makes writer selection refuse before any transaction, as it should.
+    const canonicalRoot = await realpath(aliasedRoot)
     const operations: string[] = []
     let uncertain = false, racing = false
     const server = createServer(connection => {
@@ -173,7 +181,7 @@ describe('explicit human editor saves', () => {
           chain = chain.then(async () => {
             operations.push(request.op)
             let reply: Record<string, unknown> = { ok: true }
-            if (request.op === 'hello') reply = { ...reply, root, backend: 'native', phase: 'native-active', epoch: 2, repositoryId: 'fixture' }
+            if (request.op === 'hello') reply = { ...reply, root: canonicalRoot, backend: 'native', phase: 'native-active', epoch: 2, repositoryId: 'fixture' }
             if (request.op === 'register') { expect(request.taskId).toBe('explicit-save'); reply.ticket = 'admitted' }
             if (request.op === 'lease-acquire') reply.generation = 1
             if (request.op === 'commit-transaction') {
@@ -199,8 +207,8 @@ describe('explicit human editor saves', () => {
     await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve) })
     try {
       process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET = socket
-      const result = await save(persistence(), '\ufeffnative\r\n🙂')
-      expect(result.status).toBe('saved')
+      const result = await save(nativePersistence(), '\ufeffnative\r\n🙂')
+      expect(result).toMatchObject({ status: 'saved' })
       expect(await readFile(source, 'utf8')).toBe('\ufeffnative\r\n🙂')
       if (process.platform !== 'win32') expect((await lstat(source)).mode & 0o777).toBe(0o751)
       expect(operations).toContain('register')
@@ -208,11 +216,11 @@ describe('explicit human editor saves', () => {
       expect(operations).not.toContain('enroll-ts-writer')
       await writeFile(source, 'original\r\n')
       uncertain = true
-      expect((await save(persistence(), '\ufeffnative\r\n🙂')).status).toBe('unavailable')
+      expect((await save(nativePersistence(), '\ufeffnative\r\n🙂')).status).toBe('unavailable')
       expect(await readFile(source, 'utf8')).toBe('\ufeffnative\r\n🙂')
       await writeFile(source, 'original\r\n')
       racing = true; uncertain = false
-      expect((await save(persistence(), '\ufeffnative\r\n🙂')).status).toBe('conflict')
+      expect((await save(nativePersistence(), '\ufeffnative\r\n🙂')).status).toBe('conflict')
       expect(await readFile(source, 'utf8')).toBe('concurrent native writer')
     } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
   })
@@ -383,6 +391,10 @@ describe('private recovery records', () => {
     if (process.platform !== 'win32') expect((await lstat(path.join(state, 'nested', 'editor'))).mode & 0o777).toBe(0o700)
   })
 
+  // Real host correctness checks, not latency benchmarks: each write rereads
+  // private ACLs and flushes bytes/namespace. On macOS 64 writes plus a full
+  // recovery read launch thousands of /bin/ls ACL inspections; retain all 64
+  // records and fresh checks with a 30-second per-case budget.
   test('bounds record size and count, allows replacing one of 64 records', async () => {
     const editor = persistence()
     await expect(editor.writeRecovery(snapshot({ text: 'x'.repeat(2 * 1024 * 1024) }))).rejects.toThrow(/large/)
@@ -391,7 +403,7 @@ describe('private recovery records', () => {
     await editor.writeRecovery(snapshot({ path: 'file-0.ts', version: 19 }))
     expect((await editor.readRecovery('file-0.ts'))?.version).toBe(19)
     expect(await readFile(source, 'utf8')).toBe('original\r\n')
-  })
+  }, 30_000)
 
   test('concurrent records honor the cap across factory instances', async () => {
     for (let i = 0; i < 63; i++) await persistence().writeRecovery(snapshot({ path: `file-${i}.ts` }))
@@ -399,5 +411,5 @@ describe('private recovery records', () => {
       persistence().writeRecovery(snapshot({ path: 'two.ts' }))])
     expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1)
     expect(results.filter(result => result.status === 'rejected')).toHaveLength(1)
-  })
+  }, 30_000)
 })

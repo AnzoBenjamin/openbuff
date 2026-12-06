@@ -697,7 +697,11 @@ fn rename_information(parent: &Parent, name: &str) -> io::Result<(Vec<usize>, u3
     let root_offset = std::mem::size_of::<usize>();
     let length_offset = root_offset * 2;
     let name_offset = length_offset + 4;
-    let byte_len = name_offset + encoded.len() * 2;
+    // The kernel checks sizeof(FILE_RENAME_INFORMATION), including its one
+    // WCHAR member and trailing ABI padding, even for a one-unit filename.
+    // FileNameLength below still describes only the real UTF-16 name bytes.
+    let minimum_size = (name_offset + 2).next_multiple_of(root_offset);
+    let byte_len = (name_offset + encoded.len() * 2).max(minimum_size);
     let length =
         u32::try_from(byte_len).map_err(|_| invalid("rename name exceeds native bound"))?;
     let mut storage = vec![0usize; byte_len.div_ceil(std::mem::size_of::<usize>())];
@@ -797,6 +801,43 @@ mod tests {
         snapshot.delete().unwrap();
         drop(source);
         drop(destination);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn one_unit_names_keep_the_native_structure_minimum_and_restore_exact_ids() {
+        let root = fixture();
+        std::fs::write(root.join("a"), b"original").unwrap();
+        let parent = open_parent(&root, "a", false).unwrap();
+        let (storage, length) = rename_information(&parent, "a").unwrap();
+        let width = std::mem::size_of::<usize>();
+        assert_eq!(length as usize, (width * 2 + 6).next_multiple_of(width));
+        unsafe {
+            assert_eq!(
+                std::ptr::read_unaligned(
+                    storage.as_ptr().cast::<u8>().add(width * 2).cast::<u32>()
+                ),
+                2
+            );
+        }
+        let mut original = parent.open("a").unwrap().unwrap();
+        let id = original.identity.clone();
+        original.rename_no_replace(&parent, "before").unwrap();
+        original.rename_no_replace(&parent, "a").unwrap();
+        original.revalidate().unwrap();
+        assert_eq!(original.identity, id);
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"original");
+        let mut staged = parent.create("staged", b"replacement").unwrap();
+        assert_eq!(
+            staged.rename_no_replace(&parent, "a").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        original.rename_no_replace(&parent, "before").unwrap();
+        staged.rename_no_replace(&parent, "a").unwrap();
+        staged.delete().unwrap();
+        original.rename_no_replace(&parent, "a").unwrap();
+        original.revalidate().unwrap();
+        drop(original);
+        drop(parent);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

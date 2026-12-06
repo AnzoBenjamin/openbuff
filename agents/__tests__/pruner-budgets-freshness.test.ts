@@ -1,4 +1,7 @@
 import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { describe, expect, test } from 'bun:test'
 
@@ -30,13 +33,14 @@ import {
   extractRegion,
   generateBlock,
   normalizeTrailingWhitespace,
+  projectRootFromMeta,
   readCanonicalSource,
   regionIsFresh,
   spliceRegion,
 } from '../../scripts/generate-pruner-budgets'
 
 // The test file lives at agents/__tests__/, so ../../ reaches the repo root.
-const repoRoot = new URL('../../', import.meta.url).pathname
+const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
 
 /**
  * Extract the marker region using the generator's canonical helper so the
@@ -84,6 +88,13 @@ function regionConstant(region: string, name: string): number {
 // numbers: renames, dropped constants, and edits inside the region are all
 // caught.
 describe('pruner-budgets freshness', () => {
+  test('resolves native file URLs with drive letters and encoded path characters', () => {
+    const root = path.join(tmpdir(), 'project 界 #%')
+    const script = path.join(root, 'scripts', 'generate-pruner-budgets.ts')
+    expect(projectRootFromMeta(pathToFileURL(script).href)).toBe(path.resolve(root))
+    expect(projectRootFromMeta()).toBe(path.resolve(repoRoot))
+  })
+
   test('generated region matches context-pruner.ts inline block', () => {
     const generated = generateBlock(readCanonicalSource(repoRoot))
 

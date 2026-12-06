@@ -10,6 +10,13 @@ unsafe extern "system" {
         descriptor: *mut *mut c_void,
         length: *mut u32,
     ) -> i32;
+    fn GetSecurityDescriptorDacl(
+        descriptor: *const c_void,
+        present: *mut i32,
+        acl: *mut *mut c_void,
+        defaulted: *mut i32,
+    ) -> i32;
+    fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
     fn ImpersonateSelf(level: u32) -> i32;
     fn RevertToSelf() -> i32;
     fn OpenThreadToken(
@@ -81,12 +88,123 @@ fn set_audit_and_low_label(h: &Harness, name: &str) {
     // The old snapshot's metadata is now stale. Drop it without authorizing effects.
 }
 
+fn source_descriptor(h: &Harness, name: &str) -> Descriptor {
+    let parent = HeldParent::open(&h.authority().root, name, false).unwrap();
+    let (snapshot, _) = parent.open_image().unwrap().unwrap();
+    descriptor(&snapshot.file).unwrap()
+}
+
+#[test]
+fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
+    mutation_security_available();
+    let mut h = Harness::new();
+    // The private root grants OICI full access to the current user. A normal
+    // child must inherit that ACE and remain unprotected, with no SACL.
+    fs::write(h.root.join("inherited"), b"before").unwrap();
+    let source = source_descriptor(&h, "inherited");
+    assert_eq!(source.control().unwrap() & 0x1414, 0x0404);
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl = null_mut();
+    assert_ne!(
+        unsafe {
+            GetSecurityDescriptorDacl(
+                source.storage.as_ptr().cast(),
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            )
+        },
+        0
+    );
+    assert_ne!(present, 0);
+    assert!(!acl.is_null());
+    let mut ace = null_mut();
+    assert_ne!(unsafe { GetAce(acl, 0, &mut ace) }, 0);
+    assert_ne!(unsafe { *ace.cast::<u8>().add(1) } & 0x10, 0); // INHERITED_ACE
+
+    let change = h.change("inherited", Some(b"before"), Some(b"after"));
+    let result = h.ok(h.request("inherited-replace", vec![change]));
+    assert_eq!(result["status"], "committed", "{result}");
+    assert_eq!(
+        source_descriptor(&h, "inherited").canonical,
+        source.canonical
+    );
+
+    let stage = h.prepare("inherited", Some(b"interrupted"));
+    h.plant("inherited-restart", std::slice::from_ref(&stage), 1);
+    h.publish(&stage, false);
+    h.restart();
+    assert_eq!(h.outcome("inherited-restart")["status"], "rolled-back");
+    assert_eq!(h.observed("inherited"), stage.before);
+    assert_eq!(
+        source_descriptor(&h, "inherited").canonical,
+        source.canonical
+    );
+}
+
+#[test]
+fn unrestorable_absent_dacl_refuses_with_component_diagnostics() {
+    mutation_security_available();
+    let h = Harness::new();
+    fs::write(h.root.join("original"), b"original").unwrap();
+    let before = h.observed("original").unwrap();
+    let parent = HeldParent::open(&h.authority().root, "original", false).unwrap();
+    let (snapshot, _) = parent.open_image().unwrap().unwrap();
+    let mut expected = preserved_security(&snapshot).unwrap();
+    // Model an absent DACL without weakening the live source's actual ACL.
+    // Omitting this ACL from the set cannot remove the staging file's private
+    // DACL. The exact comparison must refuse, not accept the stronger ACL.
+    let control = expected.descriptor.control().unwrap() & !0x154c;
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            expected.descriptor.storage.as_mut_ptr().cast::<u8>(),
+            expected.descriptor.storage.len() * std::mem::size_of::<usize>(),
+        )
+    };
+    bytes[2..4].copy_from_slice(&control.to_le_bytes());
+    bytes[16..20].fill(0);
+    expected.descriptor.canonical =
+        super::super::super::super::windows_security::canonical_security_descriptor(bytes).unwrap();
+    drop(snapshot);
+    let staging = create_private_directory(
+        &parent.directory,
+        &format!(".openbuff-txn-{}", random_hex(16).unwrap()),
+    )
+    .unwrap();
+    let error = match create_postimage(&staging, "after", b"after", Some(&expected), None) {
+        Err(error) => error,
+        Ok(_) => panic!("an absent source DACL must not adopt the staging DACL"),
+    };
+    assert_eq!(error.code, "security-conflict", "{error:?}");
+    let detail = error.extra.unwrap();
+    assert_eq!(detail["securityInformation"], "0x00000003");
+    assert_eq!(detail["expected"]["control"], format!("{control:#06x}"));
+    for component in ["owner", "group", "sacl"] {
+        assert_eq!(
+            detail["expected"]["components"][component], detail["actual"]["components"][component],
+            "{detail}"
+        );
+    }
+    assert_ne!(
+        detail["expected"]["components"]["dacl"],
+        detail["actual"]["components"]["dacl"]
+    );
+    assert_ne!(
+        detail["expected"]["semanticHash"],
+        detail["actual"]["semanticHash"]
+    );
+    assert_eq!(h.observed("original"), Some(before));
+}
+
 #[test]
 fn replacement_preserves_explicit_audit_sacl_and_low_integrity_label() {
     mutation_security_available();
     let mut h = Harness::new();
     fs::write(h.root.join("labelled"), b"before").unwrap();
     set_audit_and_low_label(&h, "labelled");
+    let source = source_descriptor(&h, "labelled");
+    assert_eq!(source.control().unwrap() & 0x2010, 0x2010); // PRESENT | PROTECTED
     let before = h.observed("labelled").unwrap();
     let change = h.change("labelled", Some(b"before"), Some(b"after"));
     let result = h.ok(h.request("sacl-replace", vec![change]));

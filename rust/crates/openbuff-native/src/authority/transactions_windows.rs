@@ -744,6 +744,79 @@ struct Descriptor {
     storage: Vec<usize>,
     canonical: Vec<u8>,
 }
+impl Descriptor {
+    fn control(&self) -> R<u16> {
+        let mut control = 0;
+        let mut revision = 0;
+        if unsafe {
+            GetSecurityDescriptorControl(self.storage.as_ptr().cast(), &mut control, &mut revision)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(control)
+    }
+
+    fn diagnostics(&self) -> R<Value> {
+        let control = self.control()?;
+        // The storage is initialized, aligned and already validated as a bounded
+        // self-relative descriptor. Hash canonical projections, never emit SIDs,
+        // ACEs or raw policies. Keep full controls and the whole semantic hash too.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                self.storage.as_ptr().cast::<u8>(),
+                self.storage.len() * std::mem::size_of::<usize>(),
+            )
+        };
+        let mut components = serde_json::Map::new();
+        for (name, offset, mask) in [
+            ("owner", 4, 0x0001),
+            ("group", 8, 0x0002),
+            ("dacl", 16, 0x154c),
+            ("sacl", 12, 0x2a30),
+        ] {
+            let mut projected = bytes.to_vec();
+            projected[2..4].copy_from_slice(&(0x8000 | (control & mask)).to_le_bytes());
+            for other in [4, 8, 12, 16] {
+                if other != offset {
+                    projected[other..other + 4].fill(0);
+                }
+            }
+            let semantic =
+                super::super::windows_security::canonical_security_descriptor(&projected)
+                    .map_err(security_refusal)?;
+            components.insert(name.to_owned(), json!(sha256_label(&semantic)));
+        }
+        Ok(json!({
+            "control": format!("{control:#06x}"),
+            "semanticHash": sha256_label(&self.canonical),
+            "components": components,
+        }))
+    }
+}
+
+fn restore_security_information(control: u16) -> u32 {
+    // ACL selection is separate from SE_*_PRESENT. Selecting an absent ACL
+    // can install a present NULL ACL. Leave it untouched instead; the exact
+    // post-set comparison below must still prove absence and every control bit.
+    let mut information = 1 | 2; // OWNER | GROUP
+    if control & 0x0004 != 0 {
+        information |= 4 | if control & 0x1000 != 0 {
+            0x80000000 // PROTECTED_DACL
+        } else {
+            0x20000000 // UNPROTECTED_DACL
+        };
+    }
+    if control & 0x0010 != 0 {
+        information |= 8 | if control & 0x2000 != 0 {
+            0x40000000 // PROTECTED_SACL
+        } else {
+            0x10000000 // UNPROTECTED_SACL
+        };
+    }
+    information
+}
+
 fn descriptor(file: &File) -> R<Descriptor> {
     let bytes = super::super::windows_security::full_security_descriptor_bytes(file)
         .map_err(security_refusal)?;
@@ -829,34 +902,15 @@ fn create_postimage(
     file.write_all(bytes)?;
     if let Some(original) = original {
         let descriptor = &original.descriptor;
-        let mut control = 0;
-        let mut revision = 0;
-        if unsafe {
-            GetSecurityDescriptorControl(
-                descriptor.storage.as_ptr().cast(),
-                &mut control,
-                &mut revision,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let dacl_protection = if control & 0x1000 != 0 {
-            0x80000000
-        } else {
-            0x20000000
-        };
-        let sacl_protection = if control & 0x2000 != 0 {
-            0x40000000
-        } else {
-            0x10000000
-        };
-        // Supply both complete ACLs and their protection flags. Any inability
-        // to restore owner/group, labels or audit ACEs fails before publication.
+        let control = descriptor.control()?;
+        let information = restore_security_information(control);
+        // Restore present ACLs (including NULL/empty ACLs) with their source
+        // protection state. Any lost inheritance, label or audit semantics must
+        // fail the unchanged canonical comparison before publication.
         if unsafe {
             SetKernelObjectSecurity(
                 file.as_raw_handle(),
-                15 | dacl_protection | sacl_protection,
+                information,
                 descriptor.storage.as_ptr().cast(),
             )
         } == 0
@@ -869,11 +923,17 @@ fn create_postimage(
                 ),
             ));
         }
-        if self::descriptor(&file)?.canonical != descriptor.canonical {
+        let actual = self::descriptor(&file)?;
+        if actual.canonical != descriptor.canonical {
             return Err(Refusal::new(
                 "security-conflict",
                 "could not preserve the original owner/group/DACL/SACL and protection flags exactly",
-            ));
+            )
+            .with(json!({
+                "securityInformation": format!("{information:#010x}"),
+                "expected": descriptor.diagnostics()?,
+                "actual": actual.diagnostics()?,
+            })));
         }
     }
     let mut attributes = original.map_or(0x20, |original| original.attributes);

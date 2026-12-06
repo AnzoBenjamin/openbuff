@@ -29,6 +29,7 @@
 
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 import ts from 'typescript'
 
@@ -162,7 +163,7 @@ export function deriveBudgetMirrors(
 }
 
 export function projectRootFromMeta(metaUrl = import.meta.url): string {
-  return path.resolve(path.dirname(new URL(metaUrl).pathname), '..')
+  return path.resolve(path.dirname(fileURLToPath(metaUrl)), '..')
 }
 
 /**

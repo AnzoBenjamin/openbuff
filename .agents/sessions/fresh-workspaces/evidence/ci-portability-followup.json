@@ -2,13 +2,33 @@
   "initialHead": "22f90aa10bd894916f25dc9a2ff7f465e78485f5",
   "pullRequest": 102,
   "initialRuns": { "ci": 47628553879, "rust": 47628553895, "status": "failed" },
+  "firstCorrection": {
+    "head": "3d5cb1ee681f074a3570c840bb3a91ef9c9f6183",
+    "ciRun": 47631617680,
+    "rustRun": 47631617625,
+    "pushHook": "passed",
+    "indexerJob": "passed",
+    "codeMapJob": "passed",
+    "windowsNativeLibrary": { "passed": 32, "failed": 6, "cause": "exact security preservation on ordinary inherited/absent-ACL sources" },
+    "windowsConfirmedPassing": ["NT handle-relative rename", "explicit audit SACL and low integrity label preservation", "native move security"],
+    "editorPlatformJobs": "in progress when recorded",
+    "followup": "Native rename minimum ABI buffer size fixed locally; ordinary source security mismatch investigation in progress"
+  },
+  "secondCorrection": {
+    "windowsPrebuild": "fileURLToPath replaces URL pathname drive duplication",
+    "macFixture": "daemon greeting advertises physical root while editor is exercised through alias",
+    "macRecoveryCapTests": "all 64 records retained; 30-second correctness deadlines; fresh ACL checks unchanged",
+    "windowsSecurity": "select only source-present ACLs; unchanged canonical comparison and component-hash diagnostics",
+    "shortNameRename": "pass native ABI minimum size while keeping actual UTF-16 name length",
+    "localChecks": { "generatorTests": 11, "agentPrebuild": "passed", "privateRecoveryTests": 47, "nativeHostSkips": 3, "cliTypecheck": "passed", "rustLinuxTests": 50, "windowsDaemonAndTestExecutables": "linked", "windowsRuntime": "pending" }
+  },
   "corrections": [
     "Generate CLI agents before mounted workspace tests; separate headless and mounted test processes",
     "Pin canonical trusted recovery ancestors; retain strict private descendant and Windows reparse checks",
     "Verify Windows owner-private ACLs natively without subprocesses on every ancestor",
     "Require SQLite DELETE rollback journaling, FULL synchronous commits and database file flushes; no Windows directory fsync claim",
     "Resolve configured Windows root short names through checked handles while refusing project-relative aliases",
-    "Use NT handle-relative no-clobber rename with a pinned destination",
+    "Use NT handle-relative no-clobber rename with a pinned destination and native ABI minimum buffer size for one-character names",
     "Compare logical full security while retaining ACE order, inheritance, protection, audit and integrity content",
     "Use null-prototype parser symbol dictionaries, preserving the original retrieval ranking and corpus"
   ],
@@ -21,7 +41,7 @@
     "indexer": { "passed": 824, "failed": 0, "typecheck": "passed", "recallAt3": 0.944444, "log": "/tmp/openbuff-ci-final-indexer-test.log" },
     "cliTypecheck": "passed",
     "cliHelp": "passed",
-    "rustLinuxLibrary": { "passed": 51, "failed": 0, "log": "/tmp/openbuff-ci-final-rust-linux.log" },
+    "rustLinuxLibrary": { "passed": 50, "failed": 0, "log": "/tmp/openbuff-ci-final-rust-linux.log" },
     "windowsGnuTarget": { "testCompilation": "passed", "daemonLinked": true, "executedOnWindows": false, "log": "/tmp/openbuff-ci-final-windows-link.log" }
   },
   "nativeRunnerAcceptance": "requires new macOS and Windows execution results",

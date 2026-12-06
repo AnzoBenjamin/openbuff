@@ -6,6 +6,8 @@
 - Windows workspace reads resolve trusted configured-root short names using checked native handles and pinned physical parents. Project-relative aliases, reparse points, remote paths and hardlinks remain refused. Handle comparisons normalize volume-root separators and casing.
 - Editor recovery canonicalizes and pins the existing trusted ancestor above state (including macOS `/var` and Windows short TEMP names), then checks private descendants without following aliases. Windows owner/DACL/reparse verification uses native APIs; new private directories use PowerShell provisioning without changing SACL/audit metadata. SQLite DELETE rollback journaling, FULL synchronous commits and database-file flushes are required before advertising recovery. Windows permission barriers do not claim directory fsync or power-loss namespace durability.
 
+- Native transaction fixtures advertise physical roots even when the editor opens a lexical alias. Recovery cap checks exercise all 64 records with a host-appropriate correctness deadline; macOS permission checks stay fresh per operation.
+
 ## Daemon-backed worktree publication
 
 - The managed Worktrees panel requires an explicit selection and confirmation before running the host-configured lane validation command. Successful receipts bind each checkout and the reviewed tree before publication to `refs/openbuff/landings/`.
