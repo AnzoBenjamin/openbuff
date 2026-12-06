@@ -294,6 +294,8 @@ Windows Rust native execution is now successful at `4756d2d99`, run `47637728782
 
 Fresh recovery databases now receive a valid flushed SQLite bootstrap image through their exclusive private creation descriptor before disk SQLite opens. This prevents SQLite's empty-database cleanup from deleting and recreating the preowned first journal. Existing empty/partial files are preserved and fail closed. Bootstrap ordering, concurrent retry, incomplete-file preservation and first-schema journal identity are covered; **51 recovery tests passed / 6 host-only skips**, CLI typecheck passed. Native Windows execution remains pending.
 
+Windows editor execution at `f8885b5e9` passes **198 headless checks**, with **8 skips and 3 failures** all in a shared native-test SDDL inspection helper's NUL-length assertion. Native recovery lifecycle and save checks now pass. The helper now scans bounded UTF-16 to its actual NUL, validates the reported count, and preserves the full SID string; empty label comparisons still require descriptor absence proof. Mounted UI, native daemon integration and the platform receipt did not run after those fixture failures.
+
 ## P4–P7 implementation checklist
 
 - First land consistent read-only status/diff and exact representation tests, then review thread lifecycle and agent handoff.

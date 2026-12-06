@@ -444,13 +444,17 @@ async function windowsAclFixture() {
         expect(security.symbols.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer(descriptor), 1,
           information, output, length)).toBe(1)
         try {
-          const units = length.readUInt32LE()
-          expect(pointer(output)).toBeGreaterThan(0)
-          expect(units).toBeGreaterThanOrEqual(1)
-          expect(units).toBeLessThanOrEqual(65536)
-          const bytes = Buffer.from(toArrayBuffer(pointer(output), 0, units * 2))
-          expect(bytes.readUInt16LE(bytes.length - 2)).toBe(0)
-          const text = bytes.toString('utf16le', 0, bytes.length - 2)
+          const reported = length.readUInt32LE(), address = pointer(output)
+          expect(address).toBeGreaterThan(0)
+          expect(reported).toBeLessThan(65536)
+          // Decode the API's NUL-terminated string directly. Native implementations
+          // report either its content length or its storage length; never trim a
+          // real final SID digit by assuming that count includes the terminator.
+          let units = 0
+          while (units < 65536 && ffiRead.u16(address, units * 2)) units++
+          expect(units).toBeLessThan(65536)
+          expect(reported === units || reported === units + 1).toBe(true)
+          const text = units ? Buffer.from(toArrayBuffer(address, 0, units * 2)).toString('utf16le') : ''
           if (text) return text
           // A successful conversion of an absent LABEL can be just its NUL.
           // Prove actual descriptor absence; never turn malformed output or an
