@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
 
+const STAT_SIZE_OFFSET = 36
+const OID_OFFSET = 40
+
 export type WorkspaceGitObjectFormat = 'sha1' | 'sha256'
 export type WorkspaceGitFileMode = '100644' | '100755'
 export type WorkspaceGitIndexRecord = { mode: string; oid: string; flags: number; ext: number; bytes: Buffer }
@@ -22,7 +25,7 @@ export function parseWorkspaceGitIndex(bytes: Buffer | null, format: WorkspaceGi
     const start = offset, fixed = 42 + oidSize
     if (offset + fixed >= end) throw invalid()
     const mode = bytes.readUInt32BE(offset + 24).toString(8).padStart(6, '0')
-    const oid = bytes.toString('hex', offset + 40, offset + 40 + oidSize)
+    const oid = bytes.toString('hex', offset + OID_OFFSET, offset + OID_OFFSET + oidSize)
     const flags = bytes.readUInt16BE(offset + fixed - 2)
     if (flags & 0x3000) throw new Error('Unmerged Git indexes are unsupported.')
     if (mode === '040000') throw new Error('Sparse Git indexes are unsupported.')
@@ -64,6 +67,16 @@ export function verifyWorkspaceGitIndex(before: WorkspaceGitIndexEntries, after:
     throw new Error('Prepared Git index does not contain the selected result.')
   if (after.size - Number(!!next) !== before.size - Number(before.has(key)))
     throw new Error('Prepared Git index changed unrelated entries.')
-  for (const [path, record] of before) if (path !== key && !after.get(path)?.bytes.equals(record.bytes))
-    throw new Error('Prepared Git index changed unrelated entries.')
+  for (const [path, record] of before) {
+    if (path === key) continue
+    const updated = after.get(path)?.bytes
+    if (updated?.equals(record.bytes)) continue
+    // Git's index rewrite can zero the cached size of a racily clean entry
+    // whose worktree bytes changed. Preserve that invalidation, but no other
+    // field of an unrelated record may change (including its OID and flags).
+    if (!updated || updated.readUInt32BE(STAT_SIZE_OFFSET) !== 0 ||
+      !updated.subarray(0, STAT_SIZE_OFFSET).equals(record.bytes.subarray(0, STAT_SIZE_OFFSET)) ||
+      !updated.subarray(OID_OFFSET).equals(record.bytes.subarray(OID_OFFSET)))
+      throw new Error('Prepared Git index changed unrelated entries.')
+  }
 }

@@ -208,6 +208,31 @@ jobs:
           src/workspace/__tests__/workspace-controller.test.ts
           src/workspace/__tests__/workspace-git.test.ts
 
+      - name: Run guarded Git action tests on the native OS
+        working-directory: cli
+        run: >-
+          bun --no-env-file --no-install test --isolate
+          src/workspace/__tests__/workspace-git-exact-patch.test.ts
+          src/workspace/__tests__/workspace-git-index-io.test.ts
+          src/workspace/__tests__/workspace-git-index.test.ts
+          src/workspace/__tests__/workspace-git-commit.test.ts
+          src/workspace/__tests__/workspace-git-discard.test.ts
+
+      - name: Verify Git actions on the actual runner OS
+        id: git_platform
+        env:
+          OPENBUFF_GIT_PLATFORM_EVIDENCE: ${{ runner.temp }}/git-platform.json
+          OPENBUFF_GIT_EXPECT_PLATFORM: ${{ matrix.platform }}
+        run: bun --no-env-file --no-install cli/scripts/verify-git-platform.ts
+
+      - name: Upload Git platform receipt
+        if: always() && steps.git_platform.outcome != 'skipped' && steps.git_platform.outcome != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: git-platform-${{ matrix.platform }}
+          path: ${{ runner.temp }}/git-platform.json
+          if-no-files-found: error
+
       - name: Run mounted workspace UI tests on the native OS
         working-directory: cli
         run: >-
@@ -217,6 +242,7 @@ jobs:
           src/components/workspace/__tests__/editor-reading.test.tsx
           src/components/workspace/__tests__/file-search-screen.test.tsx
           src/components/workspace/__tests__/repository-browser-screen.test.tsx
+          src/components/workspace/__tests__/workspace-git-action-panel.test.tsx
           src/components/workspace/__tests__/workspace-replace-screen.test.tsx
           src/components/workspace/__tests__/editor-file-actions.test.tsx
           src/__tests__/workspace-shell-chat.test.tsx
@@ -250,7 +276,8 @@ jobs:
           const result = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", "test", "--isolate",
           "common/src/util/__tests__/repository-authority-endpoint.test.ts",
           "sdk/src/__tests__/native-authority-platform.integration.test.ts",
-          "cli/src/editor/__tests__/editor-native-authority.integration.test.ts"],
+          "cli/src/editor/__tests__/editor-native-authority.integration.test.ts",
+          "cli/src/workspace/__tests__/workspace-git-discard.test.ts"],
           {env: {...process.env, OPENBUFF_TEST_AUTHORITY_BINARY: binary}, stdout: "inherit", stderr: "inherit"});
           process.exit(result.exitCode);'
 

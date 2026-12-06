@@ -291,7 +291,7 @@ capture. A vanished selection never opens a neighboring row.
 
 ### Guarded Git actions in Changes
 
-On Linux, run the real temporary repository tests plus the mounted confirmation panels:
+On supported local Linux, macOS, and Windows checkouts, run the real temporary repository tests plus the mounted confirmation panels:
 
 ```bash
 cd cli
@@ -304,6 +304,14 @@ bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --iso
 ```
 
 The mutation fixtures use owned disposable checkouts. They inspect the actual index, branch and worktree, not just displayed status. Discard needs private preimage storage and the selected mutation authority's pre-publication checks. Staged commit needs the admitted local execution path and refuses unsupported hook/signing policies. Neither operation is implied by opening a preview or restarting the CLI.
+
+The native matrix additionally runs `cli/scripts/verify-git-platform.ts` and uploads **`git-platform-<os>`** separately from the editor receipt. The verifier fails on the wrong OS or any refused/missing success case. It checks whole-file, hunk and line stage/unstage, stale and locked-index refusal, exact staged commit, discard and private recovery, and stale-postimage refusal. To run it from the repository root, pass a new evidence file on the current host:
+
+```bash
+bun --no-env-file --no-install cli/scripts/verify-git-platform.ts <new-receipt.json>
+```
+
+The CI matrix sets `OPENBUFF_GIT_EXPECT_PLATFORM` explicitly; only receipts from the corresponding host and submitted source count toward platform acceptance.
 
 ## Editor workspace acceptance
 

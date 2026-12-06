@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
@@ -9,14 +9,16 @@ import { workspaceGitExactPatch } from './workspace-git-exact-patch'
 import { parseWorkspaceGitIndex, verifyWorkspaceGitIndex } from './workspace-git-index-format'
 import {
   captureGitWorktree, checkGitIndexCancellation, fdPath, GIT_FILE_LIMIT, GIT_INDEX_LIMIT,
-  gitIndexCommand, holdGitDirectory, identity, publishGitIndexBlob, readGitIndexFile,
-  statOrMissing, unlinkGitIndexOwned,
+  gitChildDirectoryPath, gitIndexCommand, holdGitDirectory, identity, publishGitIndexBlob,
+  publishGitIndexLock, readGitIndexFile, statOrMissing, unlinkGitIndexOwned, verifyGitDirectory,
 } from './workspace-git-index-io'
+import { safeGitPath } from './workspace-git-observe'
 
 import type { WorkspaceChangeEntry } from './workspace-git'
 import type { WorkspaceGitExactHunk } from './workspace-git-exact-patch'
 import type { WorkspaceGitFileMode, WorkspaceGitObjectFormat } from './workspace-git-index-format'
-import type { FileHandle } from 'node:fs/promises'
+import type { GitHeldDirectory } from './workspace-git-index-io'
+import type { BigIntStats } from 'node:fs'
 
 export type WorkspaceGitIndexSelection =
   | { kind: 'file' }
@@ -58,8 +60,9 @@ export interface WorkspaceGitIndexPort {
 }
 
 type Content = { mode: WorkspaceGitFileMode; bytes: Buffer }
-type Checkout = { root: string; rootDir: FileHandle; gitDir: FileHandle; identity: string; verify(): Promise<void> }
+type Checkout = { root: string; rootDir: GitHeldDirectory; gitDir: GitHeldDirectory; identity: string; verify(): Promise<void> }
 type Action = 'stage' | 'unstage'
+const windows = process.platform === 'win32'
 const message = (error: unknown) => error instanceof Error ? error.message : 'Git index operation unavailable.'
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 const blobOid = (bytes: Buffer, format: WorkspaceGitObjectFormat) =>
@@ -73,10 +76,7 @@ const fileMode = (mode: string): WorkspaceGitFileMode => {
 
 function candidate(entry: WorkspaceChangeEntry, root: string): { path: string; action: Action } {
   const path = entry.path
-  const parts = typeof path === 'string' ? path.split('/') : []
-  if (!path || !parts.length || path.length > 4096 || parts.length > 128 || path.includes('\0') ||
-    parts.some(part => ['', '.', '..', '.git'].includes(part.toLowerCase())) ||
-    Buffer.from(path).toString('utf8') !== path)
+  if (typeof path !== 'string' || !safeGitPath(path) || path.length > 4096 || path.split('/').length > 128)
     throw new Error('Invalid or outside-project Git index path.')
   if (isMandatorySensitiveReadPath(path) || isMandatorySensitiveReadPath(resolve(root, path)))
     throw new Error('Sensitive Git index paths are unsupported.')
@@ -91,9 +91,12 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
   const { root, rootDir, gitDir, verify } = checkout
   await verify()
   if (isMandatorySensitiveReadPath(resolve(root, path))) throw new Error('Sensitive Git index paths are unsupported.')
-  const git = (args: string[], options?: Parameters<typeof gitIndexCommand>[2]) => gitIndexCommand(root, args, { ...options, signal })
+  const gitPath = await gitChildDirectoryPath(gitDir)
+  const git = (args: string[], options?: Parameters<typeof gitIndexCommand>[2]) =>
+    gitIndexCommand(root, args, { ...options, gitDir: gitPath, signal })
   const config = (await git(['config', '--null', '--list', '--no-includes'])).output
   let filemode = true
+  let autocrlf = false
   for (const record of config.toString('utf8').split('\0').filter(Boolean)) {
     const newline = record.indexOf('\n')
     const key = (newline < 0 ? record : record.slice(0, newline)).toLowerCase()
@@ -106,9 +109,12 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
     if ((key === 'core.sparsecheckout' || key === 'index.sparse') && enabled)
       throw new Error('Sparse Git indexes are unsupported.')
     if (key === 'core.splitindex' && enabled) throw new Error('Split Git indexes are unsupported.')
-    if (key === 'core.autocrlf' && enabled) throw new Error('Git line-ending conversion is unsupported.')
+    if (key === 'core.autocrlf') autocrlf = enabled
     if (key === 'core.filemode') filemode = enabled
   }
+  // Git lists scalar values in order of precedence. A local false overrides e.g.
+  // Git for Windows' system true, but effective true or input can convert bytes.
+  if (autocrlf) throw new Error('Git line-ending conversion is unsupported.')
   const format = (await git(['rev-parse', '--show-object-format'])).output.toString('utf8').trim()
   if (format !== 'sha1' && format !== 'sha256') throw new Error('Unsupported Git object format.')
   const fullOid = new RegExp(`^[a-f0-9]{${format === 'sha1' ? 40 : 64}}$`)
@@ -156,7 +162,8 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
     if (!ignored.absent || ignored.output.length) throw new Error('Ignored paths cannot be staged from this view.')
   }
   const disk = await captureGitWorktree(rootDir, path, signal)
-  const worktree: Content | null = disk ? { mode: disk.mode & 0o100 ? '100755' : '100644', bytes: disk.bytes } : null
+  // Match the read port's disk observation, not Git's index-mode normalization.
+  const worktree: Content | null = disk ? { mode: !windows && (disk.mode & 0o100) ? '100755' : '100644', bytes: disk.bytes } : null
   const stageTarget: Content | null = worktree && (filemode ? worktree : { ...worktree, mode: staged?.mode ?? '100644' })
   const basis = action === 'stage' ? stageTarget : head
   const version = digest(Buffer.from(JSON.stringify([
@@ -202,7 +209,7 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
   const { basis, action, path, next, version } = prepared
   const folder = await mkdtemp(join(tmpdir(), 'openbuff-index-'))
   try {
-    const temp = join(folder, 'index')
+    const temp = join(await realpath(folder), 'index')
     if (basis.realIndex) await writeFile(temp, basis.realIndex.bytes, { mode: 0o600 })
     const expected = next && { oid: blobOid(next.bytes, basis.format), mode: next.mode }
     const input = expected ? `${expected.mode} ${expected.oid}\t${path}\0` :
@@ -210,7 +217,7 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
     await gitIndexCommand(checkout.root, [
       '-c', 'index.version=2', '-c', 'index.skipHash=false', '-c', 'core.splitIndex=false',
       '-c', 'core.untrackedCache=false', 'update-index', '-z', '--index-info',
-    ], { index: temp, input, signal })
+    ], { gitDir: await gitChildDirectoryPath(checkout.gitDir), index: temp, input, signal })
     const output = (await readGitIndexFile(temp, GIT_INDEX_LIMIT))?.bytes
     if (!output) throw new Error('Git did not produce a prepared index.')
     verifyWorkspaceGitIndex(basis.entries, parseWorkspaceGitIndex(output, basis.format), basis.key, expected)
@@ -219,14 +226,19 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
     await checkout.verify()
     const gitPath = fdPath(checkout.gitDir)
     const lockPath = join(gitPath, 'index.lock')
+    if (windows && basis.realIndex && !(basis.realIndex.mode & 0o200))
+      throw new Error('A read-only Git index cannot be replaced on Windows.')
     const lock = await open(lockPath, 'wx', basis.realIndex?.mode ?? 0o644).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'EEXIST') throw new Error('Git index is locked by another operation; refresh and retry.')
       throw error
     })
-    const owned = await lock.stat({ bigint: true })
+    let owned: BigIntStats | undefined
     let installed = false
+    const close = () => lock.close().catch(() => {})
     try {
-      if (basis.realIndex) await lock.chmod(basis.realIndex.mode)
+      owned = await lock.stat({ bigint: true })
+      // Windows has no POSIX index mode to copy. Only writable indexes enter there.
+      if (basis.realIndex && !windows) await lock.chmod(basis.realIndex.mode)
       await lock.writeFile(output)
       await lock.sync()
       const revalidate = async () => {
@@ -237,23 +249,27 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
       if (expected && next && expected.oid !== basis.headOid && expected.oid !== basis.entries.get(basis.key)?.oid) {
         // A cancelled or stale operation may leave an unreachable immutable blob;
         // the real index still points to its exact prior content.
-        await publishGitIndexBlob(checkout.gitDir, expected.oid, next.bytes)
-        const verified = await gitIndexCommand(checkout.root, ['cat-file', 'blob', expected.oid], { max: GIT_FILE_LIMIT, signal })
+        await publishGitIndexBlob(checkout.gitDir, expected.oid, next.bytes, signal)
+        const verified = await gitIndexCommand(checkout.root, ['cat-file', 'blob', expected.oid], {
+          gitDir: await gitChildDirectoryPath(checkout.gitDir), max: GIT_FILE_LIMIT, signal,
+        })
         if (!verified.output.equals(next.bytes)) throw new Error('Published Git blob does not match the preview.')
         await revalidate()
       }
-      const current = await statOrMissing(lockPath)
-      if (!current?.isFile() || current.nlink !== 1n || identity(current) !== identity(owned))
-        throw new Error('Git index lock was replaced; refresh before retrying.')
-      checkGitIndexCancellation(signal)
+      // Like Git for Windows, close the data handle before rename. The exclusive
+      // index.lock name remains present; other Git writers cannot take it. Check
+      // ownership after close and never remove index or another writer's lock.
+      if (windows) await lock.close()
+      await checkout.verify()
       // Only the rename publishes. Do not observe cancellation after it or report a
       // refusal when the replacement has already become visible to other clients.
-      await rename(lockPath, join(gitPath, 'index'))
+      await publishGitIndexLock(checkout.gitDir, owned, () => checkGitIndexCancellation(signal))
       installed = true
       return expected?.oid ?? null
     } finally {
-      try { if (!installed) await unlinkGitIndexOwned(lockPath, owned) }
-      finally { await lock.close().catch(() => {}) }
+      if (windows) await close()
+      try { if (!installed && owned) await unlinkGitIndexOwned(lockPath, owned, checkout.gitDir) }
+      finally { if (!windows) await close() }
     }
   } finally { await rm(folder, { recursive: true, force: true }).catch(() => {}) }
 }
@@ -266,10 +282,13 @@ export function createLocalWorkspaceGitIndex(root: string): WorkspaceGitIndexPor
   let generation = 0
   const withCheckout = async <T>(signal: AbortSignal | undefined, run: (checkout: Checkout) => Promise<T>): Promise<T> => {
     checkGitIndexCancellation(signal)
-    if (process.platform !== 'linux') throw new Error('Guarded Git index writes are unavailable on this platform.')
-    const root = await realpath(requested)
-    const rootDir = await holdGitDirectory(root)
+    if (windows && !/^[a-z]:[\\/]/i.test(requested))
+      throw new Error('Git index writes require an ordinary local Windows drive path.')
+    // Inspect the original Windows spelling before realpath can hide a junction
+    // or a DOS alias. POSIX system aliases such as /var remain canonicalized.
+    const rootDir = await holdGitDirectory(windows ? requested : await realpath(requested))
     try {
+      const root = await realpath(fdPath(rootDir))
       const rootStat = await rootDir.stat({ bigint: true })
       const rootIdentity = identity(rootStat)
       const metadata = join(fdPath(rootDir), '.git')
@@ -285,11 +304,9 @@ export function createLocalWorkspaceGitIndex(root: string): WorkspaceGitIndexPor
         const gitKey = key(join(root, '.git'), gitStat)
         const observedIdentity = `sha256:${digest(Buffer.from(JSON.stringify([key(root, rootStat), gitKey, gitKey])))}`
         const verify = async () => {
-          const actualRoot = await statOrMissing(root)
-          const actualGitDir = await statOrMissing(metadata)
-          if (await realpath(requested) !== root || !actualRoot?.isDirectory() || identity(actualRoot) !== rootIdentity ||
-            !actualGitDir?.isDirectory() || identity(actualGitDir) !== gitIdentity ||
-            (boundCheckout !== undefined && boundCheckout !== checkoutIdentity))
+          await verifyGitDirectory(rootDir)
+          await verifyGitDirectory(gitDir)
+          if (relative(root, await realpath(requested)) !== '' || (boundCheckout !== undefined && boundCheckout !== checkoutIdentity))
             throw new Error('Git checkout changed during index operation.')
           if (await statOrMissing(join(fdPath(gitDir), 'commondir')))
             throw new Error('Separate and linked Git directories are unsupported for index writes.')

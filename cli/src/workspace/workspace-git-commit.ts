@@ -3,9 +3,9 @@ import { lstatSync } from 'node:fs'
 import { open, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
-import { closeCommitHost, commitCommandOutput, openCommitHost } from './workspace-git-commit-process'
+import { closeCommitHost, commitAcknowledged, commitCommandOutput, openCommitHost } from './workspace-git-commit-process'
 import {
-  captureCommitBasis, checkCommitSignal, commitSignal, gitCommitError, observeCommitBranch,
+  captureCommitBasis, checkCommitSignal, commitSignal, gitCommitError, gitPathArgument, observeCommitBranch,
   prepareCommitReview, readCommitHead, safeGitOptions, verifyCommitObject, withCommitCheckout, withCommitScratch,
 } from './workspace-git-commit-repository'
 import { fdPath, identity, statOrMissing, unlinkGitIndexOwned } from './workspace-git-index-io'
@@ -56,8 +56,9 @@ function validateMessage(message: string) {
   return Buffer.from(message)
 }
 
-async function acquireGuard(gitDir: string, name: string) {
-  const path = join(gitDir, name)
+async function acquireGuard(checkout: CommitCheckout, name: string) {
+  await checkout.verifyDirectories()
+  const path = join(fdPath(checkout.git), name)
   const handle = await open(path, 'wx', 0o600).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'EEXIST') throw new Error(`Git ${name === 'index.lock' ? 'index' : 'configuration'} is locked by another operation; refresh before committing.`)
     throw error
@@ -72,9 +73,10 @@ async function acquireGuard(gitDir: string, name: string) {
       },
       async close() {
         try {
+          if (process.platform !== 'linux') await checkout.verifyDirectories()
           const state = await statOrMissing(path)
-          if (!state || identity(state) !== identity(owned)) throw new Error(`Ownership of Git ${name} was lost.`)
-          await unlinkGitIndexOwned(path, owned)
+          if (!state?.isFile() || state.nlink !== 1n || identity(state) !== identity(owned)) throw new Error(`Ownership of Git ${name} was lost.`)
+          await unlinkGitIndexOwned(path, owned, checkout.git)
         } finally { await handle.close() }
       },
     }
@@ -86,13 +88,14 @@ async function acquireGuard(gitDir: string, name: string) {
 
 function fileGeneration(path: string) {
   const state = lstatSync(path, { bigint: true, throwIfNoEntry: false })
-  if (!state?.isFile()) return undefined
+  if (!state?.isFile() || state.nlink !== 1n) return undefined
   return `${identity(state)}:${state.size}:${state.mode}:${state.mtimeNs}:${state.ctimeNs}:${state.nlink}`
 }
 
 function verifyBasisNow(gitDir: string, basis: CommitBasis) {
   if (fileGeneration(join(gitDir, 'index')) !== basis.index.generation ||
-    fileGeneration(join(gitDir, 'HEAD')) !== basis.headGeneration) throw stale()
+    fileGeneration(join(gitDir, 'HEAD')) !== basis.headGeneration ||
+    fileGeneration(join(gitDir, 'config')) !== basis.configGeneration) throw stale()
 }
 
 async function publish(checkout: CommitCheckout, preview: Prepared, message: Buffer, signal: AbortSignal,
@@ -106,9 +109,9 @@ async function publish(checkout: CommitCheckout, preview: Prepared, message: Buf
   let failure = ''
   try {
     stillOwned()
-    locks.push(await acquireGuard(gitDir, 'index.lock'))
+    locks.push(await acquireGuard(checkout, 'index.lock'))
     stillOwned()
-    locks.push(await acquireGuard(gitDir, 'config.lock'))
+    locks.push(await acquireGuard(checkout, 'config.lock'))
     const revalidate = async () => {
       stillOwned()
       const current = await captureCommitBasis(checkout, signal)
@@ -118,40 +121,37 @@ async function publish(checkout: CommitCheckout, preview: Prepared, message: Buf
       return current
     }
     const basis = await revalidate()
-    const session = host = await openCommitHost(checkout.root, signal, configure)
-    await withCommitScratch(async scratch => {
+    const session = host = await openCommitHost(checkout.root, signal, async () => { await revalidate() }, configure)
+    await withCommitScratch(checkout.root, async scratch => {
       const temp = join(scratch, 'frozen-index')
       const messagePath = join(scratch, 'message')
       await Promise.all([writeFile(temp, preview.indexBytes, { mode: 0o600 }), writeFile(messagePath, message, { mode: 0o600 })])
-      await revalidate()
-      const effect = (args: string[], index?: string) => checkout.command([...safeGitOptions, ...args],
-        { GIT_INDEX_FILE: index, GIT_OBJECT_DIRECTORY: `/proc/${process.pid}/fd/${checkout.objects.fd}` })
+      const options = safeGitOptions(scratch)
+      const effect = (args: string[], index?: string) => checkout.command([...options, ...args],
+        { GIT_INDEX_FILE: index && gitPathArgument(index), GIT_OBJECT_DIRECTORY: checkout.objectsPath })
       const treeJob = await session.launch(effect(['write-tree'], temp), 'tree', stillOwned)
       const tree = commitCommandOutput(await treeJob.finish(), 'materialize the staged tree').trim()
       if (tree !== preview.tree) throw new Error('Git did not materialize the previewed tree.')
-      await revalidate()
       const commitJob = await session.launch(effect(['commit-tree', tree, ...(preview.head ? ['-p', preview.head] : []),
-        '--no-gpg-sign', '-F', messagePath]), 'object', stillOwned)
+        '--no-gpg-sign', '-F', gitPathArgument(messagePath)]), 'object', stillOwned)
       oid = commitCommandOutput(await commitJob.finish(), 'write the exact commit object').trim()
       await verifyCommitObject(checkout, basis, oid, tree, message, signal)
-      await revalidate()
       const transaction = await session.launch(effect(['update-ref', '-m', 'commit: Openbuff staged commit', '--stdin']), 'ref', stillOwned)
       try {
         // update HEAD (not the branch by name) lets the files backend lock both
         // HEAD and its resolved branch during prepare. The final check below
         // confirms those are the exact locks/target for this preview.
         await transaction.prepare(oid, preview.head ?? '0'.repeat(oid.length))
+        const refLocks = ['HEAD.lock', `${preview.branch}.lock`].map(path => join(gitDir, path))
+        const generations = refLocks.map(fileGeneration)
         await revalidate()
-        for (const path of ['HEAD.lock', `${preview.branch}.lock`]) {
-          const lock = await statOrMissing(join(gitDir, path))
-          if (!lock?.isFile() || lock.nlink !== 1n)
-            throw new Error('Git could not guard both the previewed HEAD and branch ref.')
-        }
+        stillOwned() // No await before checking the lock basis and sending the decision.
+        if (refLocks.some((path, i) => !generations[i] || fileGeneration(path) !== generations[i]))
+          throw new Error('Git could not guard both the previewed HEAD and branch ref.')
         for (const lock of locks) lock.check()
         verifyBasisNow(gitDir, basis)
-        stillOwned() // No await before sending the conditional update decision.
         const result = await transaction.commit(() => { publicationStarted = true })
-        acknowledged = result.code === 0 && result.output === 'start: ok\nprepare: ok\ncommit: ok\n'
+        acknowledged = commitAcknowledged(result)
         if (!acknowledged || result.failure) failure = result.failure ?? 'Git did not acknowledge publication.'
         if (fileGeneration(join(gitDir, 'index')) !== basis.index.generation)
           note('The Git index changed externally during the final publication step; refresh Changes.')
@@ -203,7 +203,7 @@ export function createLocalWorkspaceGitCommit(root: string, configure?: Configur
         if (applying) throw new Error('A staged commit is still settling. Refresh after its outcome is shown.')
         const payload = await withCommitCheckout(requested, bounded, async checkout => {
           const basis = await captureCommitBasis(checkout, bounded)
-          const review = await withCommitScratch(scratch => prepareCommitReview(checkout, basis, scratch, bounded),
+          const review = await withCommitScratch(checkout.root, scratch => prepareCommitReview(checkout, basis, scratch, bounded),
             () => notes.push('Could not remove private staged commit scratch files.'))
           if ((await captureCommitBasis(checkout, bounded)).version !== basis.version) throw stale()
           return { ...review, version: basis.version, branch: basis.branch, head: basis.head }

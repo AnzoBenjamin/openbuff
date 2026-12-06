@@ -1,17 +1,23 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, opendir, realpath, rm, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { access, mkdtemp, mkdir, opendir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
 import { getGitCliEnvironment } from '../utils/env'
+import { validateWindowsWorkspaceRelative } from './workspace-files-windows'
 import { parseWorkspaceGitIndex } from './workspace-git-index-format'
-import { fdPath, GIT_INDEX_LIMIT, holdGitDirectory, identity, readGitIndexFile, statOrMissing } from './workspace-git-index-io'
+import {
+  fdPath, GIT_INDEX_LIMIT, gitChildDirectoryPath, gitNullDevice, holdGitDirectory, identity, readGitIndexFile,
+  statOrMissing, verifyGitDirectory,
+} from './workspace-git-index-io'
+import { holdWindowsGitPath } from './workspace-git-windows'
 
 import type { WorkspaceGitObjectFormat } from './workspace-git-index-format'
-import type { FileHandle } from 'node:fs/promises'
+import type { GitHeldDirectory } from './workspace-git-index-io'
 
 const MAX_PATCH = 512 * 1024
 const MAX_PATHS = 1000
@@ -21,8 +27,14 @@ const MAX_TOTAL_REVIEW_BLOB_BYTES = 16 * 1024 * 1024
 const REF = /^refs\/heads\/[A-Za-z0-9._/-]+$/
 const DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex')
-const equal = (text: string, value: string) => value === text || value === `${text}\n`
-const processFd = (fd: FileHandle) => `/proc/${process.pid}/fd/${fd.fd}`
+const windows = process.platform === 'win32'
+const checkoutPath = (path: string) => process.platform === 'darwin' ? path.normalize('NFD').toLowerCase() : path
+const fromOutside = (root: string, path: string) => {
+  const rel = relative(checkoutPath(root), checkoutPath(path))
+  return rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)
+}
+export const gitPathArgument = (path: string) => windows ? path.replaceAll('\\', '/') : path
+const gitLine = (output: string) => output.replace(/\r?\n$/, '')
 export const gitCommitError = (error: unknown) => error instanceof Error ? error.message : 'Staged commit unavailable.'
 export const checkCommitSignal = (signal?: AbortSignal) => {
   if (signal?.aborted) throw new Error(signal.reason?.name === 'TimeoutError' ? 'Staged commit timed out.' : 'Staged commit cancelled or superseded.')
@@ -44,33 +56,47 @@ export interface CommitGitCommand {
   argv: string[]
 }
 
-export const safeGitOptions = [
-  '-c', 'core.hooksPath=/dev/null', '-c', 'hook.reference-transaction.enabled=false',
-  '-c', 'core.fsmonitor=false', '-c', 'core.attributesFile=/dev/null', '-c', 'protocol.allow=never', '-c', 'gc.auto=0',
+export const safeGitOptions = (scratch: string) => [
+  // An absolute missing path avoids interpreting a null-device name as a
+  // hooks directory, particularly on Windows. Git's configured hooks are
+  // independent of core.hooksPath: disable the entire transaction event too.
+  '-c', `core.hooksPath=${gitPathArgument(join(scratch, 'disabled-hooks'))}`,
+  '-c', 'hook.reference-transaction.enabled=false', '-c', 'core.fsmonitor=false',
+  '-c', `core.attributesFile=${gitNullDevice}`, '-c', 'protocol.allow=never', '-c', 'gc.auto=0',
 ]
 
-async function findGit(root: string, hostPath: string | undefined) {
-  for (const dir of (hostPath ?? '/usr/bin:/bin').split(':')) {
-    if (!isAbsolute(dir)) continue
-    const candidate = join(dir, 'git')
+async function findGit(requested: string, root: string, hostPath: string | undefined) {
+  for (const entry of (hostPath ?? (windows ? '' : '/usr/bin:/bin')).split(delimiter)) {
+    const dir = windows ? entry.replace(/^"([^"]*)"$/, '$1') : entry
+    if (windows ? !/^[a-z]:[\\/]/i.test(dir) : !isAbsolute(dir)) continue
+    const candidate = join(dir, windows ? 'git.exe' : 'git')
+    if (![requested, root].every(path => fromOutside(path, candidate))) continue
     try {
       const actual = await realpath(candidate)
-      const fromCheckout = relative(root, actual)
-      const lexical = relative(root, candidate)
-      if (![fromCheckout, lexical].every(path => path === '..' || path.startsWith('../') || isAbsolute(path))) continue
+      if (![requested, root].every(path => fromOutside(path, actual))) continue
+      if (windows && !/^[a-z]:[\\/].*\.exe$/i.test(actual)) continue
       const s = await statOrMissing(actual)
-      if (s?.isFile() && (s.mode & 0o111n)) return actual
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      if (!s?.isFile()) continue
+      if (!windows) await access(actual, constants.X_OK)
+      const stamp = `${identity(s)}:${s.size}:${s.mode}:${s.mtimeNs}:${s.ctimeNs}`
+      return { actual, stamp }
+    } catch (error) {
+      if (!['ENOENT', 'EACCES', 'ENOTDIR', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+    }
   }
   throw new Error('No trusted Git executable was found outside the checkout.')
 }
 
-function gitEnvironment({ childEnv: { HOME, XDG_CONFIG_HOME, EMAIL, USER, LOGNAME }, hasCommitOverrides }: ReturnType<typeof getGitCliEnvironment>) {
+function gitEnvironment({ childEnv: { HOME, XDG_CONFIG_HOME, EMAIL, USER, LOGNAME, USERPROFILE, APPDATA,
+  SystemRoot, WINDIR, TEMP, TMP }, hasCommitOverrides }: ReturnType<typeof getGitCliEnvironment>) {
   if (hasCommitOverrides) throw failPolicy('Inherited Git configuration, checkout or identity overrides')
   return {
-    HOME, XDG_CONFIG_HOME, EMAIL, USER, LOGNAME, PATH: '/usr/bin:/bin', LC_ALL: 'C',
+    HOME, XDG_CONFIG_HOME, EMAIL, USER, LOGNAME,
+    ...(windows ? { USERPROFILE, APPDATA, SystemRoot, WINDIR, TEMP, TMP } : {}),
+    PATH: windows ? (SystemRoot ? join(SystemRoot, 'System32') : '') : '/usr/bin:/bin', LC_ALL: 'C',
     GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
     GIT_TERMINAL_PROMPT: '0', GIT_PROTOCOL_FROM_USER: '0', GIT_ATTR_NOSYSTEM: '1',
+    GIT_TRACE2: '0', GIT_TRACE2_PERF: '0', GIT_TRACE2_EVENT: '0',
   }
 }
 
@@ -78,7 +104,7 @@ async function observe(command: CommitGitCommand, signal?: AbortSignal, max = 12
   checkCommitSignal(signal)
   return new Promise((done, fail) => {
     const child = execFile(command.executable, command.argv, { cwd: command.cwd, env: command.env, signal,
-      shell: false, encoding: 'buffer', timeout: 5000, maxBuffer: max, killSignal: 'SIGKILL',
+      shell: false, windowsHide: true, encoding: 'buffer', timeout: 5000, maxBuffer: max, killSignal: 'SIGKILL',
     }, (error, output, stderr) => {
       try { checkCommitSignal(signal) } catch (error) { return fail(error) }
       if (!error || (absent && error.code === 1 && !output.length && !stderr.length)) return done(output)
@@ -93,21 +119,23 @@ async function observe(command: CommitGitCommand, signal?: AbortSignal, max = 12
 
 export interface CommitCheckout {
   root: string
-  git: FileHandle
+  git: GitHeldDirectory
   checkout: string
-  objects: FileHandle
+  objectsPath: string
   command(args: string[], overlay?: CommitGitCommand['env']): CommitGitCommand
+  verifyDirectories(): Promise<void>
   verify(): Promise<void>
 }
 
 export async function withCommitCheckout<T>(requested: string, signal: AbortSignal, run: (checkout: CommitCheckout) => Promise<T>): Promise<T> {
   checkCommitSignal(signal)
-  if (process.platform !== 'linux') throw new Error('Guarded staged commit is unavailable on this platform.')
   const environment = getGitCliEnvironment()
   const env = gitEnvironment(environment)
-  const root = await realpath(requested)
-  const rootDir = await holdGitDirectory(root)
+  // Windows checks the original spelling with native no-reparse directory
+  // handles; canonicalizing it first could hide a junction or DOS alias.
+  const rootDir = await holdGitDirectory(windows ? requested : await realpath(requested))
   try {
+    const root = await realpath(fdPath(rootDir))
     const gitPath = join(fdPath(rootDir), '.git')
     if (!(await statOrMissing(gitPath))?.isDirectory()) throw inaccessible()
     const git = await holdGitDirectory(gitPath)
@@ -115,23 +143,34 @@ export async function withCommitCheckout<T>(requested: string, signal: AbortSign
       const objectsPath = join(fdPath(git), 'objects')
       const objects = await holdGitDirectory(objectsPath)
       try {
-        const ids = await Promise.all([rootDir, git, objects].map(async fd => identity(await fd.stat({ bigint: true }))))
-        const executable = await findGit(root, environment.childEnv.PATH)
+        const [gitChild, objectsChild, executable, ...stats] = await Promise.all([
+          gitChildDirectoryPath(git), gitChildDirectoryPath(objects), findGit(requested, root, environment.childEnv.PATH),
+          ...[rootDir, git, objects].map(dir => dir.stat({ bigint: true })),
+        ])
+        const verifyDirectories = async () => {
+          const actualRoot = await realpath(requested)
+          if (relative(root, actualRoot) !== '') throw inaccessible()
+          await Promise.all([rootDir, git, objects].map(verifyGitDirectory))
+        }
         const verify = async () => {
-          if (await realpath(requested) !== root) throw inaccessible()
-          const paths = await Promise.all([root, gitPath, objectsPath].map(statOrMissing))
-          if (paths.some((s, i) => !s?.isDirectory() || identity(s) !== ids[i])) throw inaccessible()
+          await verifyDirectories()
+          const s = await statOrMissing(executable.actual)
+          if (!s?.isFile() || `${identity(s)}:${s.size}:${s.mode}:${s.mtimeNs}:${s.ctimeNs}` !== executable.stamp ||
+            await realpath(executable.actual) !== executable.actual)
+            throw new Error('The trusted Git executable changed during the operation.')
           for (const name of unsupportedMetadata) {
             if (await statOrMissing(join(fdPath(git), name)))
               throw failPolicy(`Git state ${name}`)
           }
         }
         const command = (args: string[], overlay?: CommitGitCommand['env']): CommitGitCommand => ({
-          executable, cwd: root, env: { ...env, ...overlay },
-          argv: ['--no-pager', '--no-optional-locks', `--git-dir=${processFd(git)}`, `--work-tree=${root}`, ...args],
+          executable: executable.actual, cwd: root, env: { ...env, ...overlay },
+          argv: ['--no-pager', '--no-optional-locks', `--git-dir=${gitPathArgument(gitChild)}`,
+            `--work-tree=${gitPathArgument(root)}`, ...args],
         })
         await verify()
-        return await run({ root, git, objects, checkout: sha256(JSON.stringify([root, ...ids])), command, verify })
+        return await run({ root, git, objectsPath: gitPathArgument(objectsChild),
+          checkout: sha256(JSON.stringify([root, stats.map(identity), executable.actual, executable.stamp])), command, verifyDirectories, verify })
       } finally { await objects.close() }
     } finally { await git.close() }
   } finally { await rootDir.close() }
@@ -156,13 +195,13 @@ async function capturePolicy(checkout: CommitCheckout, signal?: AbortSignal) {
   const config = await observe(checkout.command(['config', '--null', '--list', '--no-includes']), signal)
   let hooksDisabled = false
   for (const record of records(config)) {
-    const [key, ...valueParts] = decode(record, 'Git configuration').split('\n')
+    const [key, ...valueParts] = decode(record, 'Git configuration').split(/\r?\n/)
     const value = valueParts.join('\n')
     const name = key!.toLowerCase()
     const enabled = !valueParts.length || !/^(?:|false|no|off|0)$/i.test(value)
     if (/^include(?:if)?\./.test(name)) throw failPolicy('Included Git configuration')
     if (name === 'core.hookspath') {
-      if (value !== '/dev/null') throw failPolicy('Custom Git hook paths')
+      if (!(windows ? /^(?:nul|\/dev\/null)$/i.test(value) : value === gitNullDevice)) throw failPolicy('Custom Git hook paths')
       hooksDisabled = true
     }
     if (name.startsWith('hook.')) throw failPolicy('Configured Git hooks')
@@ -189,7 +228,8 @@ async function capturePolicy(checkout: CommitCheckout, signal?: AbortSignal) {
       } finally { await held.close() }
     }
   }
-  return sha256(JSON.stringify([local.generation, sha256(local.bytes), sha256(config)]))
+  return { policy: sha256(JSON.stringify([local.generation, sha256(local.bytes), sha256(config)])),
+    configGeneration: local.generation }
 }
 
 async function requireOrdinaryRefPath(gitDir: string, path: string) {
@@ -198,9 +238,15 @@ async function requireOrdinaryRefPath(gitDir: string, path: string) {
   for (const [i, part] of parts.entries()) {
     current = join(current, part)
     const entry = await statOrMissing(current)
-    if (!entry) return
-    if (i === parts.length - 1 ? !entry.isFile() || entry.nlink !== 1n : !entry.isDirectory())
+    const leaf = i === parts.length - 1
+    if (entry && (leaf ? !entry.isFile() || entry.nlink !== 1n : !entry.isDirectory()))
       throw failPolicy('Symbolic or nonordinary Git ref or reflog paths')
+    if (windows && (!entry || leaf)) {
+      const held = await holdWindowsGitPath(entry ? current : join(current, '..'), !entry)
+      try { if (entry) held.requireUnnamedDataStream(entry.size) }
+      finally { held.close() }
+    }
+    if (!entry) return
   }
 }
 
@@ -208,12 +254,13 @@ export async function readCommitHead(checkout: CommitCheckout, format: Workspace
   const gitDir = fdPath(checkout.git)
   const headFile = await readGitIndexFile(join(gitDir, 'HEAD'), 4096)
   const pattern = format === 'sha1' ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{64}$/
-  const branch = headFile && decode(headFile.bytes, 'HEAD').match(/^ref: (refs\/heads\/[^\n]+)\n$/)?.[1]
+  const branch = headFile && decode(headFile.bytes, 'HEAD').match(/^ref: (refs\/heads\/[^\r\n]+)\r?\n$/)?.[1]
   if (!branch || !REF.test(branch)) throw failPolicy('Detached HEAD or nonordinary branch names')
+  if (windows) validateWindowsWorkspaceRelative(branch)
   await observe(checkout.command(['check-ref-format', branch]), signal)
   await Promise.all([branch, 'packed-refs', 'logs/HEAD', `logs/${branch}`].map(path => requireOrdinaryRefPath(gitDir, path)))
   const loose = await readGitIndexFile(join(gitDir, branch), 4096)
-  const looseOid = loose && decode(loose.bytes, 'branch ref').replace(/\n$/, '')
+  const looseOid = loose && gitLine(decode(loose.bytes, 'branch ref'))
   if (loose && (!looseOid || !pattern.test(looseOid))) throw failPolicy('Symbolic or nonordinary branch targets')
   const head = (await observe(checkout.command(['rev-parse', '--verify', '--quiet', 'HEAD']), signal, 4096, true)).toString('ascii').trim() || null
   if ((head && !pattern.test(head)) || (looseOid && looseOid !== head)) throw new Error('Git HEAD changed during observation.')
@@ -227,9 +274,9 @@ export async function observeCommitBranch(checkout: CommitCheckout, branch: stri
 export async function captureCommitBasis(checkout: CommitCheckout, signal?: AbortSignal) {
   checkCommitSignal(signal)
   await checkout.verify()
-  const policy = await capturePolicy(checkout, signal)
-  const detected = (await observe(checkout.command(['rev-parse', '--show-object-format']), signal)).toString('ascii')
-  const format: WorkspaceGitObjectFormat | null = equal('sha1', detected) ? 'sha1' : equal('sha256', detected) ? 'sha256' : null
+  const { policy, configGeneration } = await capturePolicy(checkout, signal)
+  const detected = gitLine((await observe(checkout.command(['rev-parse', '--show-object-format']), signal)).toString('ascii'))
+  const format: WorkspaceGitObjectFormat | null = detected === 'sha1' || detected === 'sha256' ? detected : null
   if (!format) throw failPolicy('Git object format')
   const ref = await readCommitHead(checkout, format, signal)
   const index = await readGitIndexFile(join(fdPath(checkout.git), 'index'), GIT_INDEX_LIMIT)
@@ -237,7 +284,7 @@ export async function captureCommitBasis(checkout: CommitCheckout, signal?: Abor
   await checkout.verify()
   checkCommitSignal(signal)
   const version = sha256(JSON.stringify([checkout.checkout, policy, format, ref, index.generation, sha256(index.bytes)]))
-  return { ...ref, format: format as WorkspaceGitObjectFormat, index, version }
+  return { ...ref, format, index, configGeneration, version }
 }
 export async function verifyCommitObject(checkout: CommitCheckout, basis: CommitBasis, oid: string, tree: string, message: Buffer, signal: AbortSignal) {
   if (!(basis.format === 'sha1' ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{64}$/).test(oid))
@@ -258,11 +305,14 @@ function ordinaryPath(bytes: Buffer) {
   const path = decode(bytes, 'Git paths')
   if (!path || bytes.length > 4096 || path.split('/').some(part => ['', '.', '..', '.git'].includes(part.toLowerCase())))
     throw failPolicy('Nonordinary Git paths')
+  if (windows) validateWindowsWorkspaceRelative(path)
   return path
 }
 
-export async function withCommitScratch<T>(run: (directory: string) => Promise<T>, cleanupIssue: (error: unknown) => void) {
-  const directory = await mkdtemp(join(tmpdir(), 'openbuff-git-commit-'))
+export async function withCommitScratch<T>(root: string, run: (directory: string) => Promise<T>, cleanupIssue: (error: unknown) => void) {
+  const temporaryRoot = await realpath(tmpdir())
+  if (!fromOutside(root, temporaryRoot)) throw new Error('Staged commit needs a temporary directory outside the checkout.')
+  const directory = await mkdtemp(join(temporaryRoot, 'openbuff-git-commit-'))
   try { return await run(directory) }
   finally { await rm(directory, { recursive: true, force: true }).catch(cleanupIssue) }
 }
@@ -310,10 +360,15 @@ export async function prepareCommitReview(checkout: CommitCheckout, basis: Commi
     writeFile(join(metadata, 'config'), basis.format === 'sha1' ? '[core]\nrepositoryFormatVersion = 0\n' :
       '[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n')])
   const run = (args: string[], max?: number, index?: string, input?: string) => {
-    const app = checkout.command([], { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_ALTERNATE_OBJECT_DIRECTORIES: processFd(checkout.objects), GIT_INDEX_FILE: index })
+    // Git uses its own path-list parser here, including C-style quoting.
+    // Always quote the one object directory so native PATH delimiters in a
+    // checkout name cannot add an unintended object database to the review.
+    const alternate = `"${checkout.objectsPath.replace(/["\\\x00-\x1f\x7f]/g, char =>
+      char === '"' || char === '\\' ? `\\${char}` : `\\${char.charCodeAt(0).toString(8).padStart(3, '0')}`)}"`
+    const app = checkout.command([], { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitNullDevice,
+      GIT_ALTERNATE_OBJECT_DIRECTORIES: alternate, GIT_INDEX_FILE: index && gitPathArgument(index) })
     return observe({ ...app, cwd: emptyWorktree, argv: ['--no-pager', '--no-optional-locks',
-      `--git-dir=${metadata}`, `--work-tree=${emptyWorktree}`, ...safeGitOptions, ...args] }, signal, max, false, input)
+      `--git-dir=${gitPathArgument(metadata)}`, `--work-tree=${gitPathArgument(emptyWorktree)}`, ...safeGitOptions(scratch), ...args] }, signal, max, false, input)
   }
   const tree = (await run(['write-tree'], 4096, tempIndex)).toString('ascii').trim()
   if (!(basis.format === 'sha1' ? /^[a-f0-9]{40}$/ : /^[a-f0-9]{64}$/).test(tree))
@@ -335,7 +390,7 @@ export async function prepareCommitReview(checkout: CommitCheckout, basis: Commi
   const blobs = [...new Set(paths.flatMap(path => [before.get(path), staged.get(path)]
     .filter((entry): entry is string => !!entry).map(entry => entry.slice(7))))]
   const sizes = (await run(['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
-    256 * 1024, undefined, `${blobs.join('\n')}\n`)).toString('ascii').split('\n')
+    256 * 1024, undefined, `${blobs.join('\n')}\n`)).toString('ascii').split(/\r?\n/)
   let total = 0
   if (sizes.length !== blobs.length + 1 || sizes.at(-1) !== '') throw new Error('Git did not verify the complete staged review input.')
   for (const [i, blob] of blobs.entries()) {

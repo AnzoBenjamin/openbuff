@@ -503,6 +503,9 @@ export function createEditorPersistence(root: string, stateDir: string,
             hash(current.text) === beforeHash
         }
         if (native) {
+          // The daemon stages and publishes in one RPC. A client-only check (even
+          // after acquiring native leases) cannot recheck the dirty buffer and Git
+          // basis at publication. Never downgrade a selected native authority.
           if (beforePublish) return { status: 'unavailable', message: 'The selected native authority does not support additional worktree publication checks.' }
           const expectedIdentity = authorityIdentity(expected, 'native')
           if (!await ready()) return { status: 'conflict', message: 'Source bytes or identity changed before native save' }

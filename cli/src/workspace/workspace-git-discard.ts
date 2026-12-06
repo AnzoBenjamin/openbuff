@@ -151,7 +151,9 @@ export function createLocalWorkspaceGitDiscard(root: string, options: WorkspaceG
             guard(path, signal, stillOwned)
             const now = await captureDiscard(checkout, path, files, signal)
             if (now.gitVersion !== captured.gitVersion || now.rowRevision !== captured.rowRevision ||
-              now.after !== captured.after || now.disk.before !== captured.disk.before)
+              now.after !== captured.after || now.disk.before !== captured.disk.before ||
+              now.disk.permissions !== captured.disk.permissions ||
+              !receiptMatches(captured.disk.identity, now.disk.identity))
               throw new Error('Git discard preview is stale; refresh Changes before retrying.')
             guard(path, signal, stillOwned)
           }
@@ -204,9 +206,11 @@ export function createLocalWorkspaceGitDiscard(root: string, options: WorkspaceG
             const verificationSignal = gitDeadline()
             const generation = await withDiscardCheckout(requested, verificationSignal, async current => {
               if (current.key !== key) throw stale()
+              await checkout.verifyIndexLock()
               const disk = await captureDiscardDisk(current, path, files, verificationSignal)
               if (disk.before !== after || disk.basis.sha256 !== outcome.revision ||
                 disk.permissions !== captured.disk.permissions || !receiptMatches(receipt, disk.identity)) throw stale()
+              await checkout.verifyIndexLock()
               return disk.basis.generation
             })
             if (retained) {

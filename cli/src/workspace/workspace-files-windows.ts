@@ -55,6 +55,7 @@ export interface WindowsWorkspaceNative {
   stat(handle: unknown): WorkspaceReadStat
   finalPath(handle: unknown): string
   read(handle: unknown, buffer: Buffer, position: number): number
+  requireUnnamedDataStream?(handle: unknown, length: bigint): void
   directory(handle: unknown): WorkspaceReadDirectory
   close(handle: unknown): void
 }
@@ -179,7 +180,7 @@ export function createWindowsWorkspaceReader(configuredRoot: string,
 }
 
 /** Lazy import keeps non-Windows builds/tests independent of DLL/FFI initialization. */
-async function loadWindowsWorkspaceNative(): Promise<WindowsWorkspaceNative> {
+export async function loadWindowsWorkspaceNative(options: { physicalVolumeOnly?: boolean } = {}): Promise<WindowsWorkspaceNative> {
   if (process.platform !== 'win32') throw new Error('Windows handle reads are unavailable on this host')
   const { dlopen } = await import('bun:ffi')
   const { symbols: win } = dlopen('kernel32.dll', {
@@ -187,6 +188,7 @@ async function loadWindowsWorkspaceNative(): Promise<WindowsWorkspaceNative> {
     CloseHandle: { args: ['ptr'], returns: 'i32' },
     GetLastError: { args: [], returns: 'u32' },
     GetDriveTypeW: { args: ['ptr'], returns: 'u32' },
+    QueryDosDeviceW: { args: ['ptr', 'ptr', 'u32'], returns: 'u32' },
     GetVolumeInformationW: { args: ['ptr', 'ptr', 'u32', 'ptr', 'ptr', 'ptr', 'ptr', 'u32'], returns: 'i32' },
     GetFileType: { args: ['ptr'], returns: 'u32' },
     GetFileInformationByHandleEx: { args: ['ptr', 'u32', 'ptr', 'u32'], returns: 'i32' },
@@ -210,6 +212,13 @@ async function loadWindowsWorkspaceNative(): Promise<WindowsWorkspaceNative> {
   return {
     localVolume(root) {
       if (![2, 3].includes(win.GetDriveTypeW(wide(root)))) return false
+      if (options.physicalVolumeOnly) {
+        const target = Buffer.alloc(32768 * 2)
+        if (!win.QueryDosDeviceW(wide(root.slice(0, 2)), target, target.length / 2)) error('volume mapping')
+        const device = target.toString('utf16le').split('\0', 1)[0]!
+        // A SUBST drive also reports DRIVE_FIXED and the underlying NTFS.
+        if (!/^\\Device\\HarddiskVolume\d+$/i.test(device)) return false
+      }
       // Generations/identities on legacy FAT filesystems are too weak for this port.
       const filesystem = Buffer.alloc(64)
       if (!win.GetVolumeInformationW(wide(root), null, 0, null, null, null, filesystem, 32)) error('volume')
@@ -263,6 +272,20 @@ async function loadWindowsWorkspaceNative(): Promise<WindowsWorkspaceNative> {
       const count = Buffer.alloc(4)
       if (!win.ReadFile(handle, buffer, buffer.length, count, null)) error('read')
       return count.readUInt32LE(0)
+    },
+    requireUnnamedDataStream(raw, length) {
+      // FILE_STREAM_INFO is a chain with 8-byte-aligned length fields and a
+      // variable UTF-16 name. A single ordinary stream fits in this buffer;
+      // errors (including overflow) never authorize a partial observation.
+      const streams = Buffer.alloc(1024, 0xff)
+      if (!win.GetFileInformationByHandleEx(raw as Handle, 7, streams, streams.length))
+        error('verify unnamed stream (discard cannot preserve alternate streams)')
+      const nameBytes = streams.readUInt32LE(4)
+      if (streams.readUInt32LE(0) !== 0 || (nameBytes !== 0 &&
+        (nameBytes !== 14 || streams.toString('utf16le', 24, 38) !== '::$DATA')))
+        throw new Error('Git discard cannot preserve named Windows data streams.')
+      if (streams.readBigInt64LE(8) !== length || streams.readBigInt64LE(16) < 0n)
+        throw new Error('Git discard could not verify the Windows unnamed data stream size.')
     },
     directory(raw) {
       // FILE_ID_BOTH_DIR_INFO; fixed bounded buffer, cursor stays on this handle.

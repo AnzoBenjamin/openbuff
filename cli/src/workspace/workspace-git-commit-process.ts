@@ -12,7 +12,8 @@ export type ConfigureCommitHost = typeof createConfiguredDirectHostExecution
 
 /** The SDK admits argv/env/actor before launch; this small local adapter owns the
  * pipe protocol and joins the only child before releasing either repository lock. */
-export async function openCommitHost(root: string, signal: AbortSignal, configure: ConfigureCommitHost = createConfiguredDirectHostExecution) {
+export async function openCommitHost(root: string, signal: AbortSignal, verify: () => Promise<void>,
+  configure: ConfigureCommitHost = createConfiguredDirectHostExecution) {
   const setup = await configure({ cwd: root, projectRoot: root, mode: 'user', signal,
     inheritEnv: false, limit: { kind: 'finite', durationMs: 20_000 } })
   if (!setup.ok) throw new Error(setup.cause)
@@ -33,6 +34,7 @@ export async function openCommitHost(root: string, signal: AbortSignal, configur
         throw new Error('The configured execution backend cannot run the staged commit transaction.')
       const decision = await prepared.value.admit(signal)
       if (!decision.ok) throw new Error(decision.cause)
+      await verify()
       checkCommitSignal(signal)
       stillOwned()
       const launched = prepared.value.dispatchNow(decision.value.permit, (input, observer) => {
@@ -55,6 +57,11 @@ export async function openCommitHost(root: string, signal: AbortSignal, configur
 }
 
 type ChildResult = { code: number | null; output: string; failure?: string; stderr: string }
+
+const PREPARED = 'start: ok\nprepare: ok\n'
+const COMMITTED = `${PREPARED}commit: ok\n`
+const protocolText = (output: string) => output.replace(/\r\n/g, '\n')
+export const commitAcknowledged = (result: ChildResult) => result.code === 0 && protocolText(result.output) === COMMITTED
 
 const IO_LIMIT = 8192
 function controlChild(child: ChildProcess, signal: AbortSignal, resourceSignal: AbortSignal, remaining: number | null,
@@ -115,11 +122,15 @@ function controlChild(child: ChildProcess, signal: AbortSignal, resourceSignal: 
     async prepare(oid: string, old: string) {
       if (stopping || !child.stdin) throw new Error(failure ?? 'Git ref transaction is unavailable.')
       child.stdin.write(`start\nupdate HEAD ${oid} ${old}\nprepare\n`)
-      while (!exited && !failure && output !== 'start: ok\nprepare: ok\n') {
-        if (!'start: ok\nprepare: ok\n'.startsWith(output)) throw new Error('Unexpected Git ref transaction response.')
+      while (!exited && !failure && protocolText(output) !== PREPARED) {
+        // Git control replies may use CRLF. A trailing CR can be a partial
+        // line terminator, but never a complete acknowledgement by itself.
+        const text = protocolText(output)
+        const prefix = text.endsWith('\r') ? `${text.slice(0, -1)}\n` : text
+        if (!PREPARED.startsWith(prefix)) throw new Error('Unexpected Git ref transaction response.')
         await new Promise<void>(resolve => { wake = resolve })
       }
-      if (output !== 'start: ok\nprepare: ok\n' || exited || failure) {
+      if (protocolText(output) !== PREPARED || exited || failure) {
         if (exited && stderr.includes('cannot lock ref')) throw new Error('Git HEAD or branch is locked or changed; refresh before committing.')
         throw new Error(failure ?? 'Git could not lock the previewed HEAD and branch; refresh before committing.')
       }

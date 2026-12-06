@@ -1,39 +1,48 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { execFileSync, spawn } from 'node:child_process'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
-import { chmod, mkdtemp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, isAbsolute, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 
 import { createConfiguredDirectHostExecution } from '@openbuff/sdk'
 
 import { createLocalWorkspaceGitCommit, WORKSPACE_GIT_COMMIT_MESSAGE_BYTES } from '../workspace-git-commit'
+import { gitNullDevice } from '../workspace-git-index-io'
 
 import type { WorkspaceGitCommitPreview } from '../workspace-git-commit'
 import type { ConfigureCommitHost } from '../workspace-git-commit-process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 
 const roots: string[] = []
-const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
-const git = (cwd: string, ...args: string[]) => execFileSync('git', ['--no-optional-locks', ...args], { cwd, env })
+const windows = process.platform === 'win32'
+const gitName = windows ? 'git.exe' : 'git'
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^git_/i.test(name))),
+  GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitNullDevice }
+const git = (cwd: string, ...args: string[]) => execFileSync(gitName, ['--no-optional-locks', ...args], { cwd, env, windowsHide: true })
 const text = (cwd: string, ...args: string[]) => git(cwd, ...args).toString().trim()
 const metadata = (root: string, path: string) => join(root, '.git', path)
 const head = (root: string) => text(root, 'rev-parse', 'HEAD')
 const index = (root: string) => readFile(metadata(root, 'index'))
 const status = (root: string) => git(root, 'status', '--porcelain=v1', '-z')
+const markCommand = (path: string) => `touch '${(windows ? path.replaceAll('\\', '/') : path).replaceAll("'", "'\\''")}'`
 
 function ready(value: WorkspaceGitCommitPreview) {
   if (value.kind !== 'ready') throw new Error(value.notice)
   return value
 }
 
-async function fixture(options: { unborn?: boolean; format?: 'sha1' | 'sha256' } = {}) {
-  const root = await mkdtemp(join(tmpdir(), 'openbuff-staged-commit-test-'))
+async function fixture(options: { unborn?: boolean; format?: 'sha1' | 'sha256'; pathListDelimiter?: boolean } = {}) {
+  // Include a native Git path-list delimiter where the review must quote a
+  // real object directory, as well as a space in argv on every platform.
+  const root = await mkdtemp(join(await realpath(tmpdir()),
+    options.pathListDelimiter ? `openbuff staged commit${delimiter}-` : 'openbuff staged commit-'))
   roots.push(root)
   git(root, 'init', '--quiet', '--template=', '--initial-branch=main', `--object-format=${options.format ?? 'sha1'}`)
   git(root, 'config', 'user.name', 'Openbuff Fixture')
   git(root, 'config', 'user.email', 'fixture@example.invalid')
+  git(root, 'config', 'core.autocrlf', 'false')
   if (!options.unborn) {
     await writeFile(join(root, 'tracked'), 'old\n')
     await writeFile(join(root, 'neighbor'), 'neighbor old\n')
@@ -48,7 +57,7 @@ async function stage(root: string, value: string) {
   git(root, 'add', '--', 'tracked')
 }
 
-afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))) })
+afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true, maxRetries: 3 }))) })
 
 function guidedHost(observe: (args: readonly string[], start: () => ChildProcess) => ChildProcess): ConfigureCommitHost {
   return options => createConfiguredDirectHostExecution({ ...options,
@@ -58,7 +67,7 @@ function guidedHost(observe: (args: readonly string[], start: () => ChildProcess
   })
 }
 
-function dropCommitAcknowledgement(child: ChildProcess, after: () => void) {
+function mapRefReplies(child: ChildProcess, map: (line: string) => string | undefined) {
   const output = new PassThrough()
   const original = child.stdout!
   let buffer = ''
@@ -66,27 +75,38 @@ function dropCommitAcknowledgement(child: ChildProcess, after: () => void) {
   original.on('data', (bytes: Buffer) => {
     buffer += bytes.toString('ascii')
     for (let newline = buffer.indexOf('\n'); newline !== -1; newline = buffer.indexOf('\n')) {
-      const line = buffer.slice(0, newline + 1)
+      const line = buffer.slice(0, newline).replace(/\r$/, '')
       buffer = buffer.slice(newline + 1)
-      if (line !== 'commit: ok\n') output.write(line)
-      else after()
+      const reply = map(line)
+      if (reply !== undefined) output.write(reply)
     }
   })
   original.once('end', () => output.end(buffer))
   return child
 }
 
-describe.skipIf(process.platform !== 'linux')('exact local staged commit', () => {
+function dropCommitAcknowledgement(child: ChildProcess, after: () => void) {
+  return mapRefReplies(child, line => {
+    if (line !== 'commit: ok') return `${line}\n`
+    after()
+    return undefined
+  })
+}
+
+describe('exact local staged commit', () => {
+  // The guard itself retains the production deadline. Some cases perform
+  // several complete actions on a hosted runner with slower Git startup.
+  setDefaultTimeout(30_000)
   test('previews and commits every staged path, binary/mode/delete changes, exact parent and message; leaves index and worktree unchanged', async () => {
-    const root = await fixture()
+    const root = await fixture({ pathListDelimiter: true })
     const parent = head(root)
-    const odd = 'odd [*]\nutf-8 é'
+    const odd = windows ? 'odd [x] utf-8 é' : 'odd [*]\nutf-8 é'
     const binary = Buffer.from([0, 255, 10, 13, 0, 128])
     await stage(root, 'selected staged\r\nwithout final newline')
-    await chmod(join(root, 'tracked'), 0o755)
     await writeFile(join(root, odd), binary)
     await rm(join(root, 'neighbor'))
     git(root, 'add', '--', 'tracked', 'neighbor', odd)
+    git(root, 'update-index', '--chmod=+x', '--', 'tracked')
     await writeFile(join(root, 'tracked'), 'selected later worktree only\n')
     await writeFile(join(root, 'untracked'), 'not staged\n')
     const before = await index(root)
@@ -164,7 +184,7 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     await stage(root, 'next\n')
     const parent = head(root)
     const service = createLocalWorkspaceGitCommit(root)
-    for (const path of ['index.lock', 'config.lock', 'HEAD.lock']) {
+    for (const path of ['index.lock', 'config.lock', 'HEAD.lock', 'refs/heads/main.lock']) {
       const preview = ready(await service.preview())
       await writeFile(metadata(root, path), 'other owner')
       expect(await service.apply(preview.token, 'attempt')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/lock/i) })
@@ -194,7 +214,7 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     const switching = ready(await competingSwitch.preview())
     expect(await competingSwitch.apply(switching.token, 'never follow new branch')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/stale/) })
     expect(text(root, 'symbolic-ref', 'HEAD')).toBe('refs/heads/other')
-    expect(text(root, 'rev-parse', 'main', 'other')).toBe(`${parent}\n${parent}`)
+    expect(text(root, 'rev-parse', 'main', 'other').split(/\r?\n/)).toEqual([parent, parent])
     const bytes = await index(root)
     const competingIndex = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
       if (args.includes('update-ref')) {
@@ -247,17 +267,22 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     let superseding: Promise<WorkspaceGitCommitPreview> | undefined
     const late = createLocalWorkspaceGitCommit(root, guidedHost((args, start) => {
       const child = start()
-      if (args.includes('update-ref')) child.stdout!.prependOnceListener('data', () => {
-        superseding = late.preview()
-        controller.abort()
-      })
-      return child
+      return args.includes('update-ref') ? mapRefReplies(child, line => {
+        if (line === 'prepare: ok') {
+          expect(existsSync(metadata(root, 'HEAD.lock'))).toBe(true)
+          expect(existsSync(metadata(root, 'refs/heads/main.lock'))).toBe(true)
+          superseding = late.preview()
+          controller.abort()
+        }
+        return `${line}\r\n`
+      }) : child
     }))
     const prepared = ready(await late.preview())
     expect(await late.apply(prepared.token, 'cancelled', controller.signal)).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/cancelled|superseded/) })
     expect(await superseding).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/settling/) })
     expect(head(root)).toBe(parent)
     expect(existsSync(metadata(root, 'HEAD.lock'))).toBe(false)
+    expect(existsSync(metadata(root, 'refs/heads/main.lock'))).toBe(false)
     expect(existsSync(metadata(root, 'index.lock'))).toBe(false)
     expect((await late.apply(prepared.token, 'never replay')).kind).toBe('refused')
   })
@@ -328,8 +353,8 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     const mark = join(root, 'hook-ran')
     for (const name of ['pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'reference-transaction']) {
       const script = metadata(root, `hooks/${name}`)
-      await writeFile(script, `#!/bin/sh\ntouch '${mark}'\n`)
-      await chmod(script, 0o755)
+      await writeFile(script, `#!/bin/sh\n${markCommand(mark)}\n`)
+      if (!windows) await chmod(script, 0o755)
       expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/hooks/) })
       await rm(script)
     }
@@ -339,11 +364,14 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     expect(await service.apply(signing.token, 'would need signing')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/signing/) })
     git(root, 'config', '--unset', 'commit.gpgsign')
     git(root, 'config', 'hook.probe.event', 'reference-transaction')
-    git(root, 'config', 'hook.probe.command', `touch '${mark}'`)
+    git(root, 'config', 'hook.probe.command', markCommand(mark))
     expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/configured git hooks/i) })
     git(root, 'config', '--remove-section', 'hook.probe')
     git(root, 'config', 'core.hookspath', 'custom-hooks')
     expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/custom git hook paths/i) })
+    git(root, 'config', '--unset', 'core.hookspath')
+    git(root, 'config', 'include.path', 'unreviewed-config')
+    expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/included git configuration/i) })
     expect(existsSync(mark)).toBe(false)
     expect(await index(root)).toEqual(before)
     expect(head(root)).toBe(parent)
@@ -372,7 +400,7 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
       if (args.includes('update-ref')) {
         // Deliberately bypass Git's config lock to exercise the last policy check
         // and the no-hook backstop inside an already-admitted transaction.
-        appendFileSync(metadata(root, 'config'), `\n[hook "probe"]\n\tevent = reference-transaction\n\tcommand = touch '${marker}'\n`)
+        appendFileSync(metadata(root, 'config'), `\n[hook "probe"]\n\tevent = reference-transaction\n\tcommand = ${JSON.stringify(markCommand(marker))}\n`)
       }
       return start()
     }))
@@ -388,9 +416,9 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     await stage(root, 'next\n')
     const service = createLocalWorkspaceGitCommit(root)
     const marker = join(root, 'driver-ran')
-    git(root, 'config', 'diff.probe.command', `touch '${marker}'`)
-    git(root, 'config', 'diff.probe.textconv', `touch '${marker}'`)
-    git(root, 'config', 'filter.probe.clean', `touch '${marker}'`)
+    git(root, 'config', 'diff.probe.command', markCommand(marker))
+    git(root, 'config', 'diff.probe.textconv', markCommand(marker))
+    git(root, 'config', 'filter.probe.clean', markCommand(marker))
     await writeFile(join(root, '.gitattributes'), 'tracked diff=probe filter=probe\n')
     expect(ready(await service.preview()).diff).toContain('+next\n')
     expect(existsSync(marker)).toBe(false)
@@ -400,6 +428,85 @@ describe.skipIf(process.platform !== 'linux')('exact local staged commit', () =>
     await stage(root, 'a'.repeat(5 * 1024 * 1024))
     expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/blob data beyond/) })
     expect(existsSync(marker)).toBe(false)
+  })
+
+  test('refuses checkout executables and linked ref directories before writing', async () => {
+    const root = await fixture()
+    await stage(root, 'next\n')
+    const original = head(root)
+    const before = await index(root)
+    const service = createLocalWorkspaceGitCommit(root)
+    const path = process.env.PATH
+    const ownBin = join(root, 'bin')
+    await mkdir(ownBin)
+    await writeFile(join(ownBin, gitName), '#!/bin/sh\nexit 91\n', { mode: 0o755 })
+    try {
+      process.env.PATH = ownBin
+      expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/no trusted git executable/i) })
+      process.env.PATH = [ownBin, path].join(delimiter)
+      expect(ready(await service.preview()).head).toBe(original)
+    } finally {
+      if (path === undefined) delete process.env.PATH
+      else process.env.PATH = path
+    }
+    const heads = metadata(root, 'refs/heads')
+    const actual = metadata(root, 'original-heads')
+    await rename(heads, actual)
+    await symlink(actual, heads, windows ? 'junction' : 'dir')
+    expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/nonordinary|reparse/) })
+    await rm(heads)
+    await rename(actual, heads)
+    expect(head(root)).toBe(original)
+    expect(await index(root)).toEqual(before)
+  })
+
+  test('requires host admission for every write, including the conditional ref, and accepts CRLF replies', async () => {
+    const root = await fixture()
+    const parent = head(root)
+    await stage(root, 'next\n')
+    const bytes = await index(root)
+    const dispatched: string[] = [], admitted: string[] = []
+    let denyRef = true
+    const service = createLocalWorkspaceGitCommit(root, async options => {
+      expect(options.mode).toBe('user')
+      const host = await createConfiguredDirectHostExecution({ ...options,
+        record(event) { if (event.phase === 'admitted') admitted.push(event.facts.branchId) },
+        spawn(executable, argv = [], spawnOptions) {
+          expect(isAbsolute(executable)).toBe(true)
+          if (windows) expect(executable).toMatch(/\.exe$/i)
+          const ref = argv.includes('update-ref')
+          dispatched.push(ref ? 'ref' : argv.includes('write-tree') ? 'tree' : 'object')
+          const child = spawn(executable, [...argv], spawnOptions ?? {})
+          return ref ? mapRefReplies(child, line => `${line}\r\n`) : child
+        },
+      })
+      if (!host.ok || !denyRef) return host
+      const ctx = host.value.executionContext
+      return { ...host, value: { ...host.value, executionContext: { ...ctx, execution: { ...ctx.execution,
+        prepareTarget(input) {
+          const prepared = ctx.execution.prepareTarget(input)
+          if (!prepared.ok || !input.target.argv.includes('update-ref')) return prepared
+          return { ...prepared, value: { ...prepared.value, facts: prepared.value.facts.bind(prepared.value),
+            async admit() { return { ok: false, reason: 'denied', cause: 'No admission for the ref transaction.' } },
+          } }
+        },
+      } } } }
+    })
+    const preview = ready(await service.preview())
+    expect(admitted).toEqual([])
+    expect(dispatched).toEqual([])
+    expect(await service.apply(preview.token, 'not admitted')).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/no admission/i) })
+    expect(dispatched).toEqual(['tree', 'object'])
+    expect(admitted).toEqual(['workspace.staged-commit.tree', 'workspace.staged-commit.object'])
+    expect(head(root)).toBe(parent)
+    expect((await service.apply(preview.token, 'no replay')).kind).toBe('refused')
+    denyRef = false
+    admitted.length = dispatched.length = 0
+    const next = ready(await service.preview())
+    expect(await service.apply(next.token, 'admitted')).toEqual({ kind: 'applied', oid: head(root), branch: next.branch, tree: next.tree })
+    expect(dispatched).toEqual(['tree', 'object', 'ref'])
+    expect(admitted).toEqual(dispatched.map(label => `workspace.staged-commit.${label}`))
+    expect(await index(root)).toEqual(bytes)
   })
 
   test('fails closed in unsupported Git states or paths', async () => {
