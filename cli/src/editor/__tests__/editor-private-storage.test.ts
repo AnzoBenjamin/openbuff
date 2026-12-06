@@ -436,24 +436,39 @@ async function windowsAclFixture() {
           null, null, pointer(dacl), null)).toBe(0)
       } finally { kernel.symbols.LocalFree(pointer(descriptor)) }
     },
+    ownerSid(item: string): string {
+      const owner = Buffer.alloc(8), descriptor = Buffer.alloc(8), output = Buffer.alloc(8)
+      expect(security.symbols.GetNamedSecurityInfoW(wide(path.toNamespacedPath(item)), 1, 1,
+        owner, null, null, null, descriptor)).toBe(0)
+      try {
+        expect(pointer(owner)).toBeGreaterThan(0)
+        expect(security.symbols.ConvertSidToStringSidW(pointer(owner), output)).toBe(1)
+        try {
+          const address = pointer(output)
+          expect(address).toBeGreaterThan(0)
+          let units = 0
+          while (units < 256 && ffiRead.u16(address, units * 2)) units++
+          expect(units).toBeGreaterThan(0)
+          expect(units).toBeLessThan(256)
+          return Buffer.from(toArrayBuffer(address, 0, units * 2)).toString('utf16le')
+        } finally { kernel.symbols.LocalFree(pointer(output)) }
+      } finally { kernel.symbols.LocalFree(pointer(descriptor)) }
+    },
     inspect(item: string, information = 7): string {
-      const descriptor = Buffer.alloc(8), output = Buffer.alloc(8), length = Buffer.alloc(4)
+      const descriptor = Buffer.alloc(8), output = Buffer.alloc(8)
       expect(security.symbols.GetNamedSecurityInfoW(wide(path.toNamespacedPath(item)), 1, information,
         null, null, null, null, descriptor)).toBe(0)
       try {
         expect(security.symbols.ConvertSecurityDescriptorToStringSecurityDescriptorW(pointer(descriptor), 1,
-          information, output, length)).toBe(1)
+          information, output, null)).toBe(1)
         try {
-          const reported = length.readUInt32LE(), address = pointer(output)
+          const address = pointer(output)
           expect(address).toBeGreaterThan(0)
-          expect(reported).toBeLessThan(65536)
-          // Decode the API's NUL-terminated string directly. Native implementations
-          // report either its content length or its storage length; never trim a
-          // real final SID digit by assuming that count includes the terminator.
+          // The output length is optional. Read the returned NUL-terminated
+          // string within a fixed bound without assuming a length convention.
           let units = 0
           while (units < 65536 && ffiRead.u16(address, units * 2)) units++
           expect(units).toBeLessThan(65536)
-          expect(reported === units || reported === units + 1).toBe(true)
           const text = units ? Buffer.from(toArrayBuffer(address, 0, units * 2)).toString('utf16le') : ''
           if (text) return text
           // A successful conversion of an absent LABEL can be just its NUL.
@@ -527,11 +542,11 @@ test.skipIf(process.platform !== 'win32')('native exclusive creation uses TokenU
   cleanup.push(async () => native.close())
   const temp = await realpath(f.temp), directory = path.join(temp, 'explicit-owner')
   nativeWindowsPrivateAcl.createDirectory(directory)
-  expect(native.inspect(directory, 1)).toBe(`O:${native.userSid}`)
+  expect(native.ownerSid(directory)).toBe(native.userSid)
   const file = path.join(directory, 'private')
   nativeWindowsPrivateAcl.createFile(file)
   await writeFile(file, 'retained bytes')
-  expect(native.inspect(file, 1)).toBe(`O:${native.userSid}`)
+  expect(native.ownerSid(file)).toBe(native.userSid)
   const before = native.inspect(file)
   expect(() => nativeWindowsPrivateAcl.createFile(file)).toThrow(/Win32 (80|183)/)
   expect(await Bun.file(file).text()).toBe('retained bytes')
@@ -543,7 +558,7 @@ test.skipIf(process.platform !== 'win32')('native exclusive creation uses TokenU
   if (native.defaultOwnerSid !== native.userSid) {
     const foreign = path.join(temp, 'default-owner')
     await mkdir(foreign)
-    expect(native.inspect(foreign, 1)).not.toBe(`O:${native.userSid}`)
+    expect(native.ownerSid(foreign)).not.toBe(native.userSid)
     const original = native.inspect(foreign)
     expect(() => nativeWindowsPrivateAcl.provisionDirectory(foreign)).toThrow('different owner')
     expect(() => nativeWindowsPrivateAcl.createDirectory(foreign)).toThrow(/Win32 (80|183)/)
@@ -565,7 +580,7 @@ test.skipIf(process.platform !== 'win32')('native Windows creates current-user S
       expect(image.length).toBeGreaterThanOrEqual(pageSize)
     }
     original.call(nativeWindowsPrivateAcl, file)
-    expect(native.inspect(file, 1)).toBe(`O:${native.userSid}`)
+    expect(native.ownerSid(file)).toBe(native.userSid)
     nativeWindowsPrivateAcl.verifyFile(file)
     created.push(path.basename(file))
   })
@@ -580,7 +595,7 @@ test.skipIf(process.platform !== 'win32')('native Windows creates current-user S
       const result = run.call(this, sql, ...bindings)
       const after = lstatSync(journal, { bigint: true })
       expect([after.dev, after.ino]).toEqual([before.dev, before.ino])
-      expect(native.inspect(journal, 1)).toBe(`O:${native.userSid}`)
+      expect(native.ownerSid(journal)).toBe(native.userSid)
       nativeWindowsPrivateAcl.verifyFile(journal)
       expect(this.query('PRAGMA synchronous').get()).toEqual({ synchronous: 2 })
       expect(this.query('PRAGMA journal_mode = DELETE').get()).toEqual({ journal_mode: 'delete' })
