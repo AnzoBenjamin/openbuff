@@ -102,7 +102,11 @@ fn replacement_preserves_inherited_dacl_and_absent_sacl_through_restart() {
     // child must inherit that ACE and remain unprotected, with no SACL.
     fs::write(h.root.join("inherited"), b"before").unwrap();
     let source = source_descriptor(&h, "inherited");
-    assert_eq!(source.control().unwrap() & 0x1414, 0x0404);
+    // Inherited ACE flags below establish inheritance. SE_DACL_AUTO_INHERITED
+    // is separate propagation bookkeeping and need not be set on this child.
+    // Require a present, unprotected DACL and absent SACL; preserve all actual
+    // control bits in the canonical comparisons after replacement and rollback.
+    assert_eq!(source.control().unwrap() & 0x1014, 0x0004);
     let mut present = 0;
     let mut defaulted = 0;
     let mut acl = null_mut();

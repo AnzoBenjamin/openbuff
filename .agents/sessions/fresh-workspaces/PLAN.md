@@ -280,6 +280,8 @@ The first correction push (`3d5cb1ee6`) passed normal pre-push checks. Exact-HEA
 
 The second correction fixes the generator's Windows file-URL conversion (`D:\\D:\\...`), canonicalizes the macOS native-daemon fixture greeting, retains full 64-record coverage with 30-second correctness-test deadlines, and avoids selecting source ACLs that are absent when applying Windows security. The unchanged logical security comparison still refuses any difference; component hashes/control flags now explain mismatches without raw policy contents. Added native tests cover ordinary inherited DACL/absent SACL preservation and one-character rename publication/rollback. Local checks pass: generator **11 tests** and full CLI agent prebuild, private storage/persistence/lifecycle **47 passed / 3 native-host skips**, CLI typecheck, Linux Rust **50 passed**, and Windows daemon plus library-test executable linking. Runtime confirmation is pending the second push.
 
+The second correction push (`6de54da26`) passes normal pre-push checks. Windows native Rust passes **40 tests** with **one new fixture-precondition failure**: a child inherited an ACE without `SE_DACL_AUTO_INHERITED`. All six previous transaction/security failures now pass. The follow-up requires the actual inherited ACE, present/unprotected DACL and absent SACL without assuming the optional control bit; exact source security comparison after replacement and rollback is unchanged. Main editor jobs are still being collected.
+
 ## P4–P7 implementation checklist
 
 - First land consistent read-only status/diff and exact representation tests, then review thread lifecycle and agent handoff.

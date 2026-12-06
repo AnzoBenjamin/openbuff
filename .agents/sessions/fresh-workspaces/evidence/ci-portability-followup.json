@@ -22,6 +22,14 @@
     "shortNameRename": "pass native ABI minimum size while keeping actual UTF-16 name length",
     "localChecks": { "generatorTests": 11, "agentPrebuild": "passed", "privateRecoveryTests": 47, "nativeHostSkips": 3, "cliTypecheck": "passed", "rustLinuxTests": 50, "windowsDaemonAndTestExecutables": "linked", "windowsRuntime": "pending" }
   },
+  "secondRun": {
+    "head": "6de54da26b7daaa6ce83f0882afa5019d0569383",
+    "mainCi": 47633162748,
+    "rustPr": 47633162771,
+    "pushHook": "passed",
+    "windowsRust": { "passed": 40, "failed": 1, "failure": "new fixture assumed SE_DACL_AUTO_INHERITED; fails before mutation", "previousSixFailures": "passed" },
+    "followup": "assert actual inherited ACE, present unprotected DACL and absent SACL; keep exact postmutation descriptor comparisons"
+  },
   "corrections": [
     "Generate CLI agents before mounted workspace tests; separate headless and mounted test processes",
     "Pin canonical trusted recovery ancestors; retain strict private descendant and Windows reparse checks",
