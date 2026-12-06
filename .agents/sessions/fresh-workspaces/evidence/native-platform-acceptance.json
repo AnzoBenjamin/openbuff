@@ -1,0 +1,35 @@
+{
+  "sourceHead": "0e946424955329738db755b4ffc21b553fee72ef",
+  "pullRequest": "https://github.com/AnzoBenjamin/openbuff/pull/102",
+  "workflows": {
+    "ci": { "run": 47644608040, "passedJobs": 17, "totalJobs": 17, "conclusion": "success" },
+    "rust": { "run": 47644607954, "passedJobs": 6, "totalJobs": 6, "conclusion": "success" },
+    "evalSubset": { "run": 47644607975, "conclusion": "success" }
+  },
+  "platforms": {
+    "windows": {
+      "job": 146067430661, "artifact": 15985369907,
+      "headless": { "passed": 204, "skipped": 14, "failed": 0 },
+      "mountedUiPassed": 54, "languagePassed": 20, "rustNativePassed": 46,
+      "sdkEditorDaemonPassed": 6, "sdkDaemonRestart": "passed",
+      "receipt": { "platform": "win32", "arch": "x64", "bun": "1.4.4", "passed": true, "checks": ["directory-unicode-exact-read-and-ranges", "shared-ignore-and-streaming-search", "durable-recovery-and-exact-cas-save", "project-replacement-and-buffer-undo", "guarded-create-move-delete", "abrupt-termination-restart-without-replay"], "elapsedMs": 2344.7514, "error": null }
+    },
+    "linux": {
+      "job": 146067430561, "artifact": 15986046346,
+      "headless": { "passed": 207, "skipped": 14, "failed": 0 },
+      "mountedUiPassed": 54, "languagePassed": 20, "rustNativePassed": 50,
+      "sdkEditorDaemon": { "passed": 5, "skipped": 1, "failed": 0 },
+      "receipt": { "platform": "linux", "arch": "x64", "bun": "1.4.4", "passed": true, "checks": ["directory-unicode-exact-read-and-ranges", "shared-ignore-and-streaming-search", "durable-recovery-and-exact-cas-save", "project-replacement-and-buffer-undo", "guarded-create-move-delete", "abrupt-termination-restart-without-replay", "posix-mode-preservation"], "elapsedMs": 1043.7842690000002, "error": null }
+    },
+    "macos": {
+      "job": 146067430642, "artifact": 15986405263,
+      "headless": { "passed": 208, "skipped": 13, "failed": 0 },
+      "mountedUiPassed": 54, "languagePassed": 20,
+      "nativeDaemon": "excluded by workflow; no daemon parity credit",
+      "receipt": { "platform": "darwin", "arch": "x64", "bun": "1.4.4", "passed": true, "checks": ["directory-unicode-exact-read-and-ranges", "shared-ignore-and-streaming-search", "durable-recovery-and-exact-cas-save", "project-replacement-and-buffer-undo", "guarded-create-move-delete", "abrupt-termination-restart-without-replay", "posix-mode-preservation"], "elapsedMs": 4695.265411, "error": null }
+    }
+  },
+  "canonicalSdk": { "passed": 7387, "skipped": 26, "failed": 0, "files": 335, "attempts": 1 },
+  "remainingOriginalCapabilities": ["macOS native grouped transactions", "Windows Git landing/snapshot publication", "Windows populated POSIX legacy transaction imports"],
+  "limits": ["Receipts certify the recorded source commit", "Host-only skips do not receive execution credit", "Windows mutation requires assigned SeSecurityPrivilege", "No atomic multi-file or power-loss namespace durability claim", "Original full P3 native capability parity gate remains open"]
+}
