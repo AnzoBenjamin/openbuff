@@ -325,6 +325,16 @@ back to a different writer. Check
 CI's per-platform evidence artifacts before claiming platform parity. Local
 Linux evidence does not certify hosted macOS/Windows execution.
 
+P1–P3 completion is recorded in
+[the native acceptance evidence](../.agents/sessions/fresh-workspaces/evidence/native-platform-acceptance.json).
+It maps the original observation, navigation, editing/recovery and language gates
+to their suites and successful native runner receipts. macOS editor acceptance
+uses cooperative CAS; Linux/Windows also execute native daemon integration.
+These package gates permit negotiated TS/native authority and explicit refusal
+of unsupported selected operations. They do not require macOS native grouped
+transactions, Windows Git publication or populated POSIX migration imports;
+those remain separate backend compatibility work.
+
 To reproduce the Linux platform receipt locally, use a new evidence path:
 
 ```bash

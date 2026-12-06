@@ -7,7 +7,7 @@ import { enableMapSet } from 'immer'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import { Chat } from '../chat'
-import { initializeThemeStore } from '../hooks/use-theme'
+import { initializeThemeStore, useThemeStore } from '../hooks/use-theme'
 import { getCurrentChatId, getProjectRoot, setCurrentChatId, setProjectRoot } from '../project-files'
 import { useChatStore } from '../state/chat-store'
 import { usePermissionsStore } from '../state/permissions-store'
@@ -24,7 +24,7 @@ initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
 const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f8: '\x1b[19~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
 
-async function fixture(width = 160, height = 40) {
+async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
   const temp = realpathSync(mkdtempSync(path.join(tmpdir(), 'ob-p0-shell-')))
   const root = path.join(temp, 'project')
   const config = path.join(temp, 'config')
@@ -51,6 +51,8 @@ async function fixture(width = 160, height = 40) {
   const ready = spyOn(readiness, 'getOpenbuffProviderReadiness').mockReturnValue({ ok: true })
   const query = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const { testRender } = await import('@opentui/react/test-utils')
+  const previousTheme = useThemeStore.getState().theme.name
+  if (theme) useThemeStore.getState().setThemeName(theme)
   let setup!: Awaited<ReturnType<typeof testRender>>
   await React.act(async () => {
     setup = await testRender(<QueryClientProvider client={query}><Chat authStatus="ok" continueChat={false}
@@ -81,6 +83,7 @@ async function fixture(width = 160, height = 40) {
   return { root, frame, press, see, selectFile, setup, calls: () => clientCalls,
     close: async () => {
       await React.act(async () => setup.renderer.destroy())
+      useThemeStore.getState().setThemeName(previousTheme)
       query.clear(); await drainPersistenceQueue()
       client.mockRestore(); ready.mockRestore(); clients.setAttachTarget(previousAttach)
       AskUserBridge.cancelAll()
@@ -96,8 +99,10 @@ async function fixture(width = 160, height = 40) {
   }
 }
 
-renderTest.each([[60, 18], [80, 24], [100, 30], [160, 40]])('P0 keeps one chat and exact draft through Files / Changes at %ix%i', async (width, height) => {
-  const screen = await fixture(width!, height!)
+renderTest.each((['dark', 'light'] as const).flatMap(theme =>
+  [[60, 18], [80, 24], [100, 30], [120, 32], [160, 40]].map(([width, height]) => [theme, width!, height!] as const),
+))('P0 keeps one chat and exact draft through Files / Changes in %s theme at %ix%i', async (theme, width, height) => {
+  const screen = await fixture(width, height, theme)
   try {
     await React.act(async () => {
       useChatStore.getState().setInputValue({ text: 'before AFTER', cursorPosition: 7, lastEditDueToNav: false })
@@ -185,7 +190,7 @@ renderTest('P0 approval/question preemption and resize restore the exact source 
       }
       expect(await screen.frame()).toContain('Selecting lines 1–2')
     }
-    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [160, 40]]) {
+    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [120, 32], [160, 40]]) {
       await React.act(async () => screen.setup.resize(width!, height!))
       expect(await screen.frame()).toContain('Selecting lines 1–2')
     }

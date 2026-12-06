@@ -20,7 +20,7 @@ async function waitFor<T>(read: () => T, matches: (value: T) => boolean, what: s
   }
 }
 
-terminalTest('Workspace switches and restores local chats without a provider request', async () => {
+terminalTest.each(['dark', 'light'] as const)('Workspace switches and restores local chats without a provider request in %s theme', async (theme) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ob-workspace-')))
   const cwd = join(root, 'project')
   const foreignCwd = join(root, 'foreign')
@@ -28,6 +28,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
   const runtime = join(root, 'runtime')
   const home = join(root, 'home')
   const providerPath = join(root, 'provider.json')
+  const artifacts = process.env.OPENBUFF_WORKSPACE_TERMINAL_ARTIFACT_DIR
   const socket = join(root, 'tmux.sock')
   const entry = resolve(import.meta.dir, '../index.tsx')
   const pane = 'workspace:0.0'
@@ -48,6 +49,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     OPENBUFF_PROVIDER_CONFIG: providerPath,
     OPENBUFF_TELEMETRY: '0',
     DO_NOT_TRACK: '1',
+    OPEN_TUI_THEME: theme,
     TERM: 'tmux-256color',
   }
   function tmuxCommand(args: string[], required = true) {
@@ -78,6 +80,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
   }
   try {
     for (const path of [cwd, foreignCwd, profile, runtime, home]) mkdirSync(path, { mode: 0o700 })
+    if (artifacts) mkdirSync(artifacts, { recursive: true })
     writeFileSync(providerPath, JSON.stringify({
       defaultModel: 'fixture/test',
       providers: { fixture: { type: 'openai-compatible', models: ['test'], baseURL: `${provider.url}v1` } },
@@ -226,7 +229,7 @@ terminalTest('Workspace switches and restores local chats without a provider req
     await see(`${draft.slice(0, -5)}X${draft.slice(-5)}`)
     press('BSpace', 'End')
     await see(draft)
-    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [160, 40]]) {
+    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [120, 32], [160, 40]]) {
       tmuxCommand(['resize-window', '-t', 'workspace:0', '-x', String(width), '-y', String(height)])
       press('F2')
       await see('browse-me.ts')
@@ -237,7 +240,8 @@ terminalTest('Workspace switches and restores local chats without a provider req
       }
       press('F4')
       await see(draft)
-      await see('1 attachments')
+      const frame = await see('1 attachments')
+      if (artifacts) writeFileSync(join(artifacts, `${theme}-${width}x${height}.txt`), frame)
     }
     tmuxCommand(['resize-window', '-t', 'workspace:0', '-x', '112', '-y', '26'])
     press('F7')
