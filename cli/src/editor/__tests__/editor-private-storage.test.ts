@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { createEditorPersistence, type EditorRecoverySnapshot } from '../editor-persistence'
-import { createEditorPrivateStorage, nativeWindowsPrivateAcl, type MacPrivateAcl, type WindowsPrivateAcl } from '../editor-private-storage'
+import { createEditorPrivateStorage, createMacPrivateAcl, nativeMacPrivateAcl, nativeWindowsPrivateAcl, type MacPrivateAcl, type MacPrivateAclNative, type WindowsPrivateAcl } from '../editor-private-storage'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const snapshot = (text = 'portable private draft'): EditorRecoverySnapshot => ({
@@ -36,6 +36,96 @@ async function fixture() {
   cleanup.push(() => rm(temp, { recursive: true, force: true }))
   return { temp, root, state }
 }
+
+for (const scenario of [
+  { name: 'absent ACL', acl: null, valid: 0, entry: -1, errno: 2, accepted: true },
+  { name: 'empty validated ACL', acl: 123, valid: 0, entry: -1, errno: 22, accepted: true },
+  { name: 'Darwin successful first entry', acl: 123, valid: 0, entry: 0, errno: 22, accepted: false },
+  { name: 'Linux-style return must not pass', acl: 123, valid: 0, entry: 1, errno: 22, accepted: false },
+  { name: 'invalid ACL with EINVAL', acl: 123, valid: -1, entry: -1, errno: 22, accepted: false },
+  { name: 'ACL retrieval denied', acl: null, valid: 0, entry: -1, errno: 13, accepted: false },
+  { name: 'unsupported ACL filesystem', acl: null, valid: 0, entry: -1, errno: 45, accepted: false },
+  { name: 'null ACL without an absence error', acl: null, valid: 0, entry: -1, errno: 0, accepted: false },
+  { name: 'entry failure without errno', acl: 123, valid: 0, entry: -1, errno: 0, accepted: false },
+  { name: 'entry failure other than EINVAL', acl: 123, valid: 0, entry: -1, errno: 5, accepted: false },
+] as const) {
+  test(`Darwin native ACL contract: ${scenario.name}`, async () => {
+    const f = await fixture(), descriptors: number[] = [], freed: number[] = []
+    let validations = 0, entries = 0
+    const mac = createMacPrivateAcl(() => ({
+      getFd(fd, type) { expect(type).toBe(0x100); descriptors.push(fd); return scenario.acl },
+      valid() { validations++; return scenario.valid },
+      getEntry(acl, entry) { expect(acl).toBe(123); expect(entry).toBe(0); entries++; return scenario.entry },
+      free(acl) { freed.push(acl); return 0 },
+      errno: () => scenario.errno,
+    }))
+    if (scenario.accepted) expect(() => mac.verifyDirectory(f.root)).not.toThrow()
+    else expect(() => mac.verifyDirectory(f.root)).toThrow()
+    expect(validations).toBe(scenario.acl === null ? 0 : 1)
+    expect(entries).toBe(scenario.acl !== null && scenario.valid === 0 ? 1 : 0)
+    expect(freed).toEqual(scenario.acl === null ? [] : [123])
+    for (const fd of descriptors) expect(() => fstatSync(fd)).toThrow()
+  })
+}
+
+test('Darwin ACL verification rereads every object without subprocesses or cached verdicts', async () => {
+  const f = await fixture()
+  let loads = 0, reads = 0, frees = 0, entry = -1
+  const api: MacPrivateAclNative = {
+    getFd() { reads++; return reads }, valid: () => 0,
+    getEntry: () => entry, free() { frees++; return 0 }, errno: () => 22,
+  }
+  const mac = createMacPrivateAcl(() => { loads++; return api })
+  const launches = spyOn(childProcess, 'spawnSync').mockImplementation(() => { throw new Error('Unexpected verification subprocess') })
+  try {
+    for (let check = 0; check < 2303; check++) mac.verifyFile(path.join(f.root, 'source.ts'))
+    entry = 0
+    expect(() => mac.verifyFile(path.join(f.root, 'source.ts'))).toThrow('extended ACL')
+    entry = -1
+    mac.verifyFile(path.join(f.root, 'source.ts'))
+    expect(reads).toBe(2305)
+    expect(frees).toBe(reads)
+    expect(loads).toBe(1)
+    expect(launches).not.toHaveBeenCalled()
+  } finally { launches.mockRestore() }
+})
+
+test('Darwin ACL native exceptions and free failures release the descriptor', async () => {
+  const f = await fixture(), descriptors: number[] = []
+  for (const stage of ['get', 'entry', 'free']) {
+    const mac = createMacPrivateAcl(() => ({
+      getFd(fd) { descriptors.push(fd); if (stage === 'get') throw new Error('injected read failure'); return 123 },
+      valid: () => 0,
+      getEntry() { if (stage === 'entry') throw new Error('injected entry failure'); return -1 },
+      free: () => stage === 'free' ? -1 : 0,
+      errno: () => 22,
+    }))
+    expect(() => mac.verifyDirectory(f.root)).toThrow()
+    expect(() => fstatSync(descriptors.at(-1)!)).toThrow()
+  }
+})
+
+test.skipIf(process.platform !== 'darwin')('native macOS detects new extended ACL grants on each read without verification subprocesses', async () => {
+  const f = await fixture(), directory = path.join(f.temp, 'private-native')
+  await mkdir(directory, { mode: 0o700 })
+  nativeMacPrivateAcl.provisionDirectory(directory)
+  const file = path.join(directory, 'draft')
+  await writeFile(file, 'private', { mode: 0o600 })
+  nativeMacPrivateAcl.verifyFile(file)
+  const add = childProcess.spawnSync('/bin/chmod', ['+a', 'everyone allow read', file], { encoding: 'utf8' })
+  expect(add.status).toBe(0)
+  const launches = spyOn(childProcess, 'spawnSync').mockImplementation(() => { throw new Error('Unexpected verification subprocess') })
+  try {
+    for (let check = 0; check < 100; check++) nativeMacPrivateAcl.verifyDirectory(directory)
+    expect(() => nativeMacPrivateAcl.verifyFile(file)).toThrow('extended ACL')
+    expect(launches).not.toHaveBeenCalled()
+  } finally { launches.mockRestore() }
+  const remove = childProcess.spawnSync('/bin/chmod', ['-N', file], { encoding: 'utf8' })
+  expect(remove.status).toBe(0)
+  nativeMacPrivateAcl.verifyFile(file)
+  await rm(file)
+  expect(() => nativeMacPrivateAcl.verifyFile(file)).toThrow()
+})
 
 for (const failure of ['root-stat', 'ancestor-stat', 'ancestor-realpath', 'private-acl', 'close'] as const) {
   test.skipIf(process.platform === 'win32')(`macOS directory ownership closes every acquired handle on ${failure} failure`, async () => {

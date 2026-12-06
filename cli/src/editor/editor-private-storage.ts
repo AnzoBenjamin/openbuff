@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, constants, lstatSync } from 'node:fs'
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync } from 'node:fs'
 import { dlopen, read as ffiRead, toArrayBuffer, type Pointer } from 'bun:ffi'
 import { lstat, mkdir, open, realpath, type FileHandle } from 'node:fs/promises'
 import path from 'node:path'
@@ -260,27 +260,84 @@ function runMacAclTool(executable: string, args: string[], label: string): strin
   return result.stdout ?? ''
 }
 
-export const nativeMacPrivateAcl: MacPrivateAcl = {
-  provisionDirectory(directory) {
-    runMacAclTool('/bin/chmod', ['-N', directory], 'Could not remove inherited recovery ACLs')
-    chmodSync(directory, 0o700)
-    this.verifyDirectory(directory)
-  },
-  verifyDirectory(directory) {
-    verifyNoMacAcl(directory)
-  },
-  verifyFile(file) {
-    verifyNoMacAcl(file)
-  },
+/** Darwin Libc contract seam, independent of Linux libacl's different return values. */
+export interface MacPrivateAclNative {
+  getFd(fd: number, type: number): number | null
+  valid(acl: number): number
+  getEntry(acl: number, entry: number, output: Buffer): number
+  free(acl: number): number
+  errno(): number
 }
 
-function verifyNoMacAcl(item: string): void {
-  const output = runMacAclTool('/bin/ls', ['-lde', item], 'Could not inspect recovery ACLs')
-  const firstLine = output.split(/\r?\n/, 1)[0] ?? ''
-  if (/^[-dlcbps][rwxStTs-]{9}\+/.test(firstLine) || /^\s+\d+:\s/m.test(output)) {
-    throw new Error('Recovery item has an extended ACL and is not owner-private')
+function loadMacPrivateAclNative(): MacPrivateAclNative {
+  if (process.platform !== 'darwin') throw new Error('macOS ACL capability is unavailable on this host')
+  const { symbols } = dlopen('/usr/lib/libSystem.B.dylib', {
+    acl_get_fd_np: { args: ['i32', 'i32'], returns: 'ptr' },
+    acl_valid: { args: ['ptr'], returns: 'i32' },
+    acl_get_entry: { args: ['ptr', 'i32', 'ptr'], returns: 'i32' },
+    acl_free: { args: ['ptr'], returns: 'i32' },
+    __error: { args: [], returns: 'ptr' },
+  })
+  return {
+    getFd(fd, type) {
+      const acl = symbols.acl_get_fd_np(fd, type)
+      return acl === null ? null : Number(acl)
+    },
+    valid: acl => symbols.acl_valid(acl as Pointer),
+    getEntry: (acl, entry, output) => symbols.acl_get_entry(acl as Pointer, entry, output),
+    free: acl => symbols.acl_free(acl as Pointer),
+    errno: () => ffiRead.i32(symbols.__error()!),
   }
 }
+
+/** Each call rereads the held object's ACL; only DLL symbols are retained.
+ * Apple Libc posix1e/acl_entry.c: FIRST_ENTRY=0 returns 0 for an entry,
+ * -1/EINVAL for no entry. Validate first: invalid ACLs also yield EINVAL.
+ * posix1e/acl_file.c + gen/filesec.c: absent FILESEC_ACL yields NULL/ENOENT.
+ * A held, fstat-checked descriptor makes this absence distinct from a missing path.
+ * Sources: Apple Libc-1752.100.10 (71bbe350ab79eef58113991d817ccc6165061a64),
+ * posix1e/{acl.c,acl_entry.c,acl_file.c}, gen/filesec.c, include/sys/acl.h.
+ * https://github.com/apple-oss-distributions/Libc/tree/Libc-1752.100.10
+ */
+export function createMacPrivateAcl(load: () => MacPrivateAclNative = loadMacPrivateAclNative): MacPrivateAcl {
+  let native: MacPrivateAclNative | undefined
+  const verify = (item: string) => {
+    native ??= load()
+    const fd = openSync(item, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isDirectory() && !stat.isFile()) throw new Error('Unsafe recovery ACL object')
+      const acl = native.getFd(fd, 0x100) // ACL_TYPE_EXTENDED
+      if (acl === null || acl === 0) {
+        const errno = native.errno()
+        if (errno === 2) return // ENOENT means absent ACL on this valid descriptor.
+        throw new Error(`Could not inspect recovery ACLs (Darwin errno ${errno})`)
+      }
+      try {
+        if (native.valid(acl) !== 0) throw new Error(`Invalid recovery ACL (Darwin errno ${native.errno()})`)
+        const status = native.getEntry(acl, 0, Buffer.alloc(8)) // ACL_FIRST_ENTRY
+        if (status === 0) throw new Error('Recovery item has an extended ACL and is not owner-private')
+        const errno = native.errno()
+        if (status !== -1 || errno !== 22) throw new Error(`Could not inspect recovery ACL entry (Darwin errno ${errno})`)
+      } finally {
+        if (native.free(acl) !== 0) throw new Error(`Could not release recovery ACL (Darwin errno ${native.errno()})`)
+      }
+    } finally { closeSync(fd) }
+  }
+  return {
+    provisionDirectory(directory) {
+      // Darwin acl_delete_file_np is ENOTSUP; only newly created directories
+      // enter this path. Repeated verification never starts a subprocess.
+      runMacAclTool('/bin/chmod', ['-N', directory], 'Could not remove inherited recovery ACLs')
+      chmodSync(directory, 0o700)
+      verify(directory)
+    },
+    verifyDirectory: verify,
+    verifyFile: verify,
+  }
+}
+
+export const nativeMacPrivateAcl: MacPrivateAcl = createMacPrivateAcl()
 
 function sameHeldNode(held: HeldDirectory, stat: Awaited<ReturnType<FileHandle['stat']>>): boolean {
   return stat.isDirectory() && BigInt(stat.dev) === held.dev && BigInt(stat.ino) === held.ino
