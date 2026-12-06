@@ -60,10 +60,11 @@ test.skipIf(!['linux', 'win32'].includes(process.platform) || !nativeBinary)('re
     const writer = await NativeRepositoryWriter.select(root, daemon.socketPath)
     if (!writer) throw new Error('Native writer was not selected')
     const id = 'equal-byte-replacement'
-    // Send the stale identity straight to the daemon: an editor-side read is
-    // not allowed to satisfy this assertion by refusing before the authority.
+    // Send the stale identity straight to the daemon using the editor's relative
+    // path contract. Windows TEMP may be a lexical alias of the physical root;
+    // a path refusal, including an editor-side read, cannot satisfy this assertion.
     await expect(withNativeRepositoryAction({ sessionId: 'test', runId: id, turnId: id, taskId: id, actionId: id, attemptId: id },
-      () => writer.commitTransaction(id, [{ path: source, basis: `sha256:${second.revision}`, expectedIdentity: stale,
+      () => writer.commitTransaction(id, [{ path: 'boundary.ts', basis: `sha256:${second.revision}`, expectedIdentity: stale,
         content: 'never written', requireParent: true }]))).rejects.toMatchObject({ code: 'basis-conflict' })
     expect(await readFile(source, 'utf8')).toBe(secondText)
   } finally {
