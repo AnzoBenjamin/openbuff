@@ -175,17 +175,18 @@ fn absent_and_empty_source_acls_clear_destination_inheritance_and_flags_are_prov
     let before = macos::identity(&flagged).unwrap();
     set_no_inherit(&flagged, true);
     let after = macos::identity(&flagged).unwrap();
-    assert_ne!(
-        before, after,
-        "zero-entry ACL policy flags must affect the identity"
-    );
-    assert_eq!(snapshot(&flagged).1 & (1 << 17), 1 << 17);
+    let observed_flags = snapshot(&flagged).1;
+    // Darwin normalizes policy-only empty ACLs to absence. Bind the identity
+    // to the policy actually returned by the kernel, not the submitted object.
+    assert_eq!(after.mac_metadata.as_ref().unwrap().acl_flags, Some(observed_flags));
+    if observed_flags == 0 { assert_eq!(before, after); }
+    else { assert_ne!(before, after); }
     let flagged_destination = OpenOptions::new().read(true).write(true).create_new(true)
         .open(f.root.join("b/flagged")).unwrap();
     macos::preserve(&flagged, &flagged_destination, &after, after.mode).unwrap();
     assert_eq!(macos::metadata_identity(&flagged_destination).unwrap(), after.mac_metadata.clone().unwrap());
     let serialized = serde_json::to_value(&after).unwrap();
-    assert_eq!(serialized["mac_metadata"]["acl_flags"], json!(1 << 17));
+    assert_eq!(serialized["mac_metadata"]["acl_flags"], json!(observed_flags));
     let mut legacy = serialized;
     legacy["mac_metadata"]
         .as_object_mut()
