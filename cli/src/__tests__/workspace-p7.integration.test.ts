@@ -178,7 +178,7 @@ terminalTest.each(['dark', 'light'] as const)('P7 real terminal saves independen
 
     press('F3')
     await see('Local Changes', 'merge.txt')
-    for (const [width, height] of [[60, 18], [120, 32]] as const) {
+    for (const [width, height] of [[60, 18], [80, 24], [100, 30], [160, 40], [120, 32]] as const) {
       await resize(width, height)
       const frame = await see('Local Changes', 'merge.txt')
       record(`changes-${width}x${height}`, frame)
@@ -187,6 +187,13 @@ terminalTest.each(['dark', 'light'] as const)('P7 real terminal saves independen
     await see('Three-way merge', 'block 1/2', '2 unresolved', 'Choose each conflict')
     await waitFor(capture, frame => /^ BASE\s+OURS\s+THEIRS\s+RESULT\s*$/m.test(frame), 'four merge panes at 120×32')
     record('merge-120x32')
+    for (const [width, height] of [[80, 24], [100, 30], [160, 40]] as const) {
+      await resize(width, height)
+      // At 160 columns the shared Chat dock reduces the merge pane below its
+      // four-source threshold. Layout follows allocated pane width.
+      await waitFor(capture, frame => frame.includes('block 1/2') && /^ RESULT(?:\s|$)/m.test(frame), `merge panes at ${width}×${height}`)
+      record(`merge-${width}x${height}`)
+    }
     await resize(60, 18)
     await waitFor(capture, frame => frame.includes('block 1/2') && /^ RESULT\s*$/m.test(frame) && !/^ BASE\s+OURS/m.test(frame), 'single result pane at 60×18')
     record('merge-60x18')
