@@ -5,6 +5,8 @@ use std::{
     os::{fd::AsRawFd, unix::fs::symlink},
 };
 
+#[path = "transactions_macos_acl_tests.rs"]
+mod acl_tests;
 #[path = "transactions_macos_safety_tests.rs"]
 mod safety_tests;
 

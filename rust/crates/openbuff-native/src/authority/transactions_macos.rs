@@ -5,17 +5,10 @@ use std::{
     os::{fd::AsRawFd, macos::fs::MetadataExt as _},
 };
 
-// Darwin's ACL API is not declared by libc. ACL_TYPE_EXTENDED is 0x100.
-type Acl = *mut libc::c_void;
-extern "C" {
-    fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> Acl;
-    fn acl_size(acl: Acl) -> libc::ssize_t;
-    fn acl_to_text(acl: Acl, size: *mut libc::ssize_t) -> *mut libc::c_char;
-    fn acl_free(value: *mut libc::c_void) -> libc::c_int;
-}
+#[path = "transactions_macos_acl.rs"]
+mod acl;
 
 const MAX_METADATA: usize = MAX_CONTENT_BYTES;
-const MAX_ACL: usize = 64 * 1024;
 const MAX_NAMES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -25,51 +18,13 @@ pub(super) struct MetadataIdentity {
     mode: u32,
     flags: u32,
     acl: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acl_flags: Option<u32>,
     attributes: Vec<(String, usize, String)>,
 }
 
 fn unsupported(message: &str) -> Refusal {
     Refusal::new("unsupported-file-metadata", message)
-}
-
-fn acl_identity(file: &File) -> R<String> {
-    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), 0x100) };
-    if acl.is_null() {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(sha256_label(b""));
-        }
-        return Err(error.into());
-    }
-    struct Free(Acl);
-    impl Drop for Free {
-        fn drop(&mut self) {
-            unsafe {
-                acl_free(self.0);
-            }
-        }
-    }
-    let _acl = Free(acl);
-    let size = unsafe { acl_size(acl) };
-    if size < 0 || size as usize > MAX_ACL {
-        return Err(unsupported("ACL exceeds its preservation bound"));
-    }
-    let mut length = 0;
-    let text = unsafe { acl_to_text(acl, &mut length) };
-    if text.is_null() {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let _text = Free(text.cast());
-    if length < 0 || length as usize > MAX_ACL {
-        return Err(unsupported("ACL text exceeds its preservation bound"));
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length as usize) };
-    // The empty extended ACL and absence carry the same security policy.
-    Ok(sha256_label(if bytes == b"!#acl 1\n" {
-        b""
-    } else {
-        bytes
-    }))
 }
 
 pub(super) fn metadata_identity(file: &File) -> R<MetadataIdentity> {
@@ -137,12 +92,14 @@ pub(super) fn metadata_identity(file: &File) -> R<MetadataIdentity> {
         ));
     }
     attributes.sort();
+    let (acl, acl_flags) = acl::identity(file)?;
     Ok(MetadataIdentity {
         uid: stat.uid(),
         gid: stat.gid(),
         mode: stat.mode() & 0o7777,
         flags: stat.st_flags(),
-        acl: acl_identity(file)?,
+        acl,
+        acl_flags: Some(acl_flags),
         attributes,
     })
 }
@@ -240,6 +197,7 @@ pub(super) fn preserve(
     txfs::status(unsafe { libc::fchown(destination.as_raw_fd(), wanted.uid, wanted.gid) })?;
     wanted.mode = (wanted.mode & 0o7000) | mode;
     txfs::status(unsafe { libc::fchmod(destination.as_raw_fd(), wanted.mode as libc::mode_t) })?;
+    acl::copy(source, destination)?;
     if metadata_identity(destination)? != wanted || identity(source)? != *expected {
         return Err(unsupported(
             "copied metadata does not exactly match the captured source",
@@ -341,11 +299,11 @@ pub(super) fn remove_created(path: &Path, created: &File) -> R<()> {
 
 pub(super) fn require_stage(stage: &Stage) -> R<()> {
     if stage.mac_ancestors.is_none()
-        || stage
-            .before
-            .iter()
-            .chain(stage.after.iter())
-            .any(|id| id.mac_metadata.is_none())
+        || stage.before.iter().chain(stage.after.iter()).any(|id| {
+            id.mac_metadata
+                .as_ref()
+                .is_none_or(|metadata| metadata.acl_flags.is_none())
+        })
     {
         return Err(Refusal::new(
             "missing-macos-metadata",

@@ -1,7 +1,7 @@
 //! Quiescent import of the SDK's durable transaction intents. The SDK exports
 //! only broker-attested postimages; the daemon rechecks every physical proof at
 //! the write boundary and retains unowned or retryable entries.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use super::transactions::{anchored, directory_identity, file_identity, rename_no_replace};
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -285,6 +285,30 @@ impl Authority {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn recover_legacy_transactions(&mut self) -> R<Vec<Value>> {
+        if self.record()?.phase != PHASE_NATIVE_ACTIVE {
+            return Ok(Vec::new());
+        }
+        // Old databases can contain populated legacy evidence even though new
+        // imports are refused here. Do not interpret paths, replay mutations,
+        // update terminal state, or consume path fences from those records.
+        let mut query = self
+            .conn
+            .prepare("SELECT id FROM legacy_transactions WHERE terminal=0 ORDER BY rowid")?;
+        let ids = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids
+            .into_iter()
+            .map(|id| {
+                json!({"transactionId":id,"status":"recovery-required",
+            "restored":[],"unresolved":[{"reason":"unsupported-platform"}]})
+            })
+            .collect())
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn recover_legacy_transactions(&mut self) -> R<Vec<Value>> {
         let record = self.record()?;
         if record.phase != PHASE_NATIVE_ACTIVE {
@@ -333,7 +357,7 @@ impl Authority {
         Ok(results)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn legacy_entry_parent(&self, entry: &LegacyEntry) -> R<(File, PathBuf)> {
         let parent = entry
             .parent
@@ -353,7 +377,7 @@ impl Authority {
         Ok((directory, target))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn legacy_state(&self, entry: &LegacyEntry) -> R<(bool, bool)> {
         if !entry.after_known {
             return Err(Refusal::new(
@@ -389,7 +413,7 @@ impl Authority {
         Ok((before, after))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn restore_legacy_entry(&self, entry: &LegacyEntry) -> R<()> {
         let (before, our_after) = self.legacy_state(entry)?;
         if before {
@@ -445,14 +469,21 @@ impl Authority {
 
     #[cfg(windows)]
     fn legacy_state(&self, _entry: &LegacyEntry) -> R<(bool, bool)> {
-        Err(Refusal::new("unsupported-platform", "legacy POSIX ownership proofs cannot authorize Windows recovery"))
+        Err(Refusal::new(
+            "unsupported-platform",
+            "legacy POSIX ownership proofs cannot authorize Windows recovery",
+        ))
     }
 
     #[cfg(windows)]
     fn restore_legacy_entry(&self, _entry: &LegacyEntry) -> R<()> {
-        Err(Refusal::new("unsupported-platform", "legacy POSIX ownership proofs cannot authorize Windows restoration"))
+        Err(Refusal::new(
+            "unsupported-platform",
+            "legacy POSIX ownership proofs cannot authorize Windows restoration",
+        ))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn recover_legacy_transaction(&self, transaction: &LegacyTransaction) -> R<Value> {
         let states: Vec<_> = transaction
             .entries
