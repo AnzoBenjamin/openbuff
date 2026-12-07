@@ -28,6 +28,8 @@
 
 - P7 adds pinned history pages and blame-to-blob navigation, immutable direct/merge-base and stash-component scopes, and bounded three-way text resolution. Conflict blocks are validated in document order against exact stage blobs; source display never supplies staging bytes. Merge drafts use the editor recovery lifecycle and guarded cooperative or native publication with stage/owner revalidation, leaving index stages unchanged. Native saves use a dedicated post-staging checkpoint under daemon authority; unsupported older daemons refuse without writer fallback. Native Git receipts include P7 navigation, stash/range, two-block save and dirty/preemption checks. Merge edit acceptance snapshots input synchronously so paste and confirmation in one terminal batch retain exact bytes; unavailable historical text cannot become a valid empty buffer comparison. The opt-in P7 tmux fixture verifies two conflict choices, exact disk/index postimages, retained composer draft/attachment and zero provider requests at all five planned terminal sizes in both themes.
 
+Native macOS now uses descriptor-relative transaction publication with independently verified metadata preservation and the same post-staging guard. All three native CI jobs execute daemon integration and publish source/binary-bound receipts.
+
 ## Daemon-backed worktree publication
 
 - The managed Worktrees panel requires an explicit selection and confirmation before running the host-configured lane validation command. Successful receipts bind each checkout and the reviewed tree before publication to `refs/openbuff/landings/`.

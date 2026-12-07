@@ -11,6 +11,8 @@
 - Native identity-bound single-file replacements support a publication checkpoint after durable staging, under the daemon authority mutex. A host callback rechecks Git and live ownership; it must perform local read-only observations, not authority RPCs. Failure or timeout aborts without publication; callbacks are not persisted or replayed. Older daemons refuse the dedicated operation. Linux defers original-inode recovery links until after the check so staging preserves the original generation.
 - Managed worktree landing requires completed workers and exact validation receipts for the selected checkouts. Publication uses a dedicated Git ref and preserves the source branch and checkout contents.
 
+- macOS native file groups use held-descriptor relative operations and exclusive rename publication. Replacement/move metadata is copied through descriptors and independently verified (owner/group, permissions, ACL, bounded extended attributes/resource forks and supported flags); unsupported metadata refuses before live effects. The ordinary commit RPC shares these rules. Native CI now executes the same SDK/editor checkpoint, discard/recovery and daemon restart tests on macOS, with source- and binary-bound integration receipts.
+
 ## Owned operator actions and verified package candidates
 
 - `OpenbuffClient.runScopedAudit` is an explicit artifact-only host lane; ordinary model results do not grant it. Scoped data-only workers, native artifact receipts, and bound source snapshots precede synthesis. The staged dependency runner can restore attributable broker postimages, not arbitrary shell effects.

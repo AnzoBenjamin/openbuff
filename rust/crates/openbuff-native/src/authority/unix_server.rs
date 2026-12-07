@@ -3,7 +3,7 @@ use super::*;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[path = "unix_publication_check_tests.rs"]
 mod publication_check_tests;
 
