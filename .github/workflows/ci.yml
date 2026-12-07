@@ -219,6 +219,8 @@ jobs:
           src/workspace/__tests__/workspace-git-commit.test.ts
           src/workspace/__tests__/workspace-git-discard.test.ts
           src/workspace/__tests__/workspace-review.test.ts
+          src/workspace/__tests__/workspace-review-run-links.test.ts
+          src/workspace/__tests__/source-selection.test.ts
 
       - name: Verify Git actions on the actual runner OS
         id: git_platform
@@ -251,12 +253,15 @@ jobs:
           src/components/workspace/__tests__/workspace-replace-screen.test.tsx
           src/components/workspace/__tests__/editor-file-actions.test.tsx
           src/__tests__/workspace-shell-chat.test.tsx
+          src/hooks/__tests__/use-send-message-journal.test.ts
+          src/__tests__/unit/create-run-config.test.ts
 
       - name: Run editor language fake-server tests on the native OS
         run: >-
           bun --no-env-file --no-install test --isolate
           sdk/src/__tests__/editor-language.test.ts
           sdk/src/__tests__/editor-language-process.test.ts
+          sdk/src/__tests__/run-handle-event.test.ts
 
       - name: Set up Rust for the native authority
         if: runner.os != 'macOS'
