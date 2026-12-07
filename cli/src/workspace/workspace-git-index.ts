@@ -252,7 +252,8 @@ async function install(checkout: Checkout, prepared: Prepared, signal: AbortSign
     await gitIndexCommand(checkout.root, [
       '-c', 'index.version=2', '-c', 'index.skipHash=false', '-c', 'core.splitIndex=false',
       '-c', 'core.untrackedCache=false', ...updateArgs,
-    ], { gitDir: await realpath(fdPath(checkout.gitDir)), index: temp, signal })
+    ], { gitDir: await realpath(fdPath(checkout.gitDir)), index: temp,
+      signal })
     const output = (await readGitIndexFile(temp, GIT_INDEX_LIMIT))?.bytes
     if (!output) throw new Error('Git did not produce a prepared index.')
     const parsedOutput = parseWorkspaceGitIndex(output, basis.format)

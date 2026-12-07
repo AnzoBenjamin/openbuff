@@ -3,6 +3,7 @@
 ## Knowledge refresh 2026-12-07
 
 - Workspace Git mutation paths use canonical child-process Git directories, explicit temporary-index cache updates, and refuse repository attributes, filters, included configuration, and ignored paths before issuing stage, unstage, discard, or commit previews. Focused index and discard regression suites cover these refusal and publication boundaries.
+- The cross-platform index publication path keeps Git cache updates explicit for both file contents and staged additions/removals; the native workspace suite covers the SHA-256 added-file unstage case.
 
 ## Editor platform boundaries
 
