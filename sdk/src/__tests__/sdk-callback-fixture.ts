@@ -1,6 +1,6 @@
 import { spawn as nodeSpawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -11,6 +11,7 @@ import { captureRootDeadline } from '@codebuff/common/util/execution-context'
 import { createHostExecutionServices, executionClock } from '../host-execution'
 import { loadHostConfigSnapshot, nodeConfigReadFs } from '../host-config'
 import { createRunMcpExecution } from '../services/run-mcp-execution'
+import { findWindowsBash } from '../tools/run-terminal-command'
 
 import type { callMainPrompt } from '@codebuff/agent-runtime/main-prompt'
 import type { ToolExecutionIdentity } from '@codebuff/common/types/contracts/client'
@@ -21,6 +22,26 @@ import type { OpenbuffClientOptions } from '../run'
 
 export type SdkCallbackParams = Parameters<typeof callMainPrompt>[0]
 type CallbackCall = { toolName: string; input: unknown; userInputId?: string }
+
+export function sdkCallbackEnvironment(): Record<string, string> {
+  const environment: Record<string, string> = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name, value]) =>
+      value !== undefined && /^(systemroot|windir|comspec|temp|tmp|pathext)$/i.test(name))) as Record<string, string>,
+    PATH: process.env.PATH ?? process.env.Path ?? '/usr/bin:/bin',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+    GIT_TERMINAL_PROMPT: '0',
+    OPENBUFF_PROCESS_SUPERVISION: '0',
+    OPENBUFF_TELEMETRY: '0',
+    DO_NOT_TRACK: '1',
+  }
+  if (process.platform === 'win32') {
+    const bash = findWindowsBash(process.env)
+    if (!bash) throw new Error('SDK callback fixtures require Git Bash on Windows')
+    environment.OPENBUFF_GIT_BASH_PATH = bash
+  }
+  return environment
+}
 
 export function sdkCallbackOptions(
   cwd: string,
@@ -35,15 +56,7 @@ export function sdkCallbackOptions(
     ...overrides,
     cwd,
     hostConfiguration: overrides.hostConfiguration ?? {
-      environment: {
-        PATH: process.env.PATH ?? '/usr/bin:/bin',
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_TERMINAL_PROMPT: '0',
-        OPENBUFF_PROCESS_SUPERVISION: '0',
-        OPENBUFF_TELEMETRY: '0',
-        DO_NOT_TRACK: '1',
-      },
+      environment: sdkCallbackEnvironment(),
       platform: process.platform,
       invocationCwd: cwd,
       projectRoot: cwd,
@@ -57,7 +70,7 @@ export function sdkCallbackOptions(
 
 /** Physical process cwd and state; tested files can remain entirely virtual. */
 export function createSdkCallbackFixture(label: string) {
-  const root = mkdtempSync(path.join(tmpdir(), `openbuff-sdk-callback-${label}-`))
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), `openbuff-sdk-callback-${label}-`)))
   const cwd = path.join(root, 'project')
   const harnessStateDir = path.join(root, 'harness')
   mkdirSync(cwd)

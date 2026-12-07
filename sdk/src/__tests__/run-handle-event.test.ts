@@ -12,7 +12,7 @@ import z from 'zod/v4'
 import { OpenbuffClient } from '../client'
 import { getCustomToolDefinition } from '../custom-tool'
 import * as databaseModule from '../impl/database'
-import { beginSdkCallback, createSdkCallbackFixture, sdkCallbackOptions } from './sdk-callback-fixture'
+import { beginSdkCallback, createSdkCallbackFixture, sdkCallbackEnvironment, sdkCallbackOptions } from './sdk-callback-fixture'
 
 import type { OpenbuffClientOptions } from '../run'
 import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
@@ -179,14 +179,14 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     spyOn(databaseModule, 'finishAgentRun').mockResolvedValue(undefined)
     spyOn(databaseModule, 'addAgentStep').mockResolvedValue('step-1')
 
-    const projectRoot = nodeFs.mkdtempSync(
+    const projectRoot = nodeFs.realpathSync(nodeFs.mkdtempSync(
       path.join(os.tmpdir(), 'openbuff-approval-project-'),
-    )
+    ))
     harnessStateDirs.push(projectRoot)
     const git = (...args: string[]) => execFileSync('git', args, {
       cwd: projectRoot,
       encoding: 'utf8',
-      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+      env: sdkCallbackEnvironment(),
     })
     git('init', '--quiet', '--template=')
     git('config', 'user.name', 'Fixture')
@@ -262,6 +262,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
       prompt: 'Commit approval.txt with the message approval-test.',
     })
 
+    if (result.output.type === 'error') throw new Error(`Strict commit fixture failed: ${JSON.stringify(result.output)}; tool: ${JSON.stringify(terminalResult)}`)
     expect(result.output.type).toBe('lastMessage')
     expect(approvalRequests.filter(request => request.action === 'commit')).toEqual([
       expect.objectContaining({
