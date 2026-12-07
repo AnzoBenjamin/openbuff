@@ -93,15 +93,6 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
   const configProbe = (await gitIndexCommand(root, ['config', '--null', '--list', '--no-includes'], { gitDir: gitPath, signal })).output
   if (configProbe.toString('utf8').split('\0').some(record => record.toLowerCase().startsWith('include.')))
     throw new Error('Included Git configuration is unsupported.')
-  if (action === 'stage') {
-    const status = await gitIndexCommand(root, ['check-ignore', '--stdin', '-z'], { gitDir: await realpath(join(fdPath(gitDir), '')), input: `./${path}\0`, signal, acceptOne: true, literalPaths: false })
-    if (!status.absent) throw new Error('Ignored paths cannot be staged from this view.')
-    try {
-      const ignore = await readFile(join(root, '.gitignore'), 'utf8')
-      if (ignore.split(/\r?\n/).some(line => line.trim() === path || line.trim() === `/${path}`))
-        throw new Error('Ignored paths cannot be staged from this view.')
-    } catch (error) { if (error instanceof Error && error.message.includes('Ignored paths')) throw error }
-  }
   // Attribute resolution can change the bytes Git would stage. Refuse any
   // repository attribute file in the path ancestry before issuing a preview.
   let current = resolve(root, ...path.split('/').slice(0, -1))
@@ -115,10 +106,6 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
   }
   const attributes = await gitIndexCommand(root, ['ls-files', '-z', '--', '.gitattributes', '*/.gitattributes'], { gitDir: await realpath(join(fdPath(gitDir), '')), signal })
   if (attributes.output.length) throw new Error('Git attributes and filters are unsupported for this path.')
-  if (action === 'stage' && !(await (async () => {
-    const ignored = await gitIndexCommand(root, ['check-ignore', '--stdin', '-z'], { gitDir: gitPath, input: `${path}\0`, signal, acceptOne: true, literalPaths: false })
-    return ignored.absent
-  })())) throw new Error('Ignored paths cannot be staged from this view.')
   await verify()
   if (isMandatorySensitiveReadPath(resolve(root, path))) throw new Error('Sensitive Git index paths are unsupported.')
   const git = (args: string[], options?: Parameters<typeof gitIndexCommand>[2]) =>
@@ -183,12 +170,19 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
     if (output.length) throw new Error('Git attributes and filters are unsupported for this path.')
   }
   if (action === 'stage' && !staged) {
-    // check-ignore rejects Git's literal pathspec mode. A ./ prefix prevents
-    // pathspec magic, and the command checks the literal candidate pathname.
     const ignored = await git(['check-ignore', '--stdin', '-z'], {
-      input: `./${path}\0`, acceptOne: true, literalPaths: false,
+      input: `${path}\0`, acceptOne: true,
     })
     if (!ignored.absent || ignored.output.length) throw new Error('Ignored paths cannot be staged from this view.')
+    try {
+      const ignore = await git(['check-ignore', '--stdin', '-z'], { input: `${path}\0`, acceptOne: true, literalPaths: false })
+      if (!ignore.absent) throw new Error('Ignored paths cannot be staged from this view.')
+    } catch (error) { if (error instanceof Error && error.message.includes('Ignored paths')) throw error }
+    try {
+      const rules = await readFile(join(root, '.gitignore'), 'utf8')
+      if (rules.split(/\r?\n/).some(rule => rule.trim() === path || rule.trim() === `/${path}`))
+        throw new Error('Ignored paths cannot be staged from this view.')
+    } catch (error) { if (error instanceof Error && error.message.includes('Ignored paths')) throw error }
   }
   const disk = await captureGitWorktree(rootDir, path, signal)
   // Match the read port's disk observation, not Git's index-mode normalization.
