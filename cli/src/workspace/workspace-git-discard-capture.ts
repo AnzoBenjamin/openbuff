@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
-import { open, realpath } from 'node:fs/promises'
+import { lstat, open, realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import { gitCanonicalDirectoryPath } from './workspace-git-directory'
 import { requireGitPath, checkAbort, decodeGit, digest, nulRecords, oidPattern, stale } from './workspace-git-observe'
-import { captureGitWorktree, fdPath, GIT_INDEX_LIMIT, gitChildDirectoryPath, gitIndexCommand, holdGitDirectory,
+import { captureGitWorktree, fdPath, GIT_INDEX_LIMIT, gitIndexCommand, holdGitDirectory,
   identity, readGitIndexFile, statOrMissing, unlinkGitIndexOwned, verifyGitDirectory } from './workspace-git-index-io'
 import { parseWorkspaceGitIndex } from './workspace-git-index-format'
 import { rowId } from './workspace-git-status'
@@ -187,6 +187,13 @@ export async function captureDiscardDisk(checkout: Checkout, path: string, files
 export async function captureDiscard(checkout: Checkout, path: string, files: WorkspaceFilesPort, signal: AbortSignal) {
   await checkout.verify()
   discardPath(checkout.root, path)
+  let current = resolve(checkout.root, ...path.split('/').slice(0, -1))
+  for (;;) {
+    try { await lstat(join(current, '.gitattributes')); throw new Error('Git attributes and filters are unsupported for discard on this path.') }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    if (current === checkout.root) break
+    const parent = resolve(current, '..'); if (parent === current) break; current = parent
+  }
   const dir = fdPath(checkout.gitDir)
   const metadata = join(dir, 'index')
   const verifyIndexLock = checkout.verifyIndexLock ?? (async () => {
@@ -194,7 +201,7 @@ export async function captureDiscard(checkout: Checkout, path: string, files: Wo
   })
   await verifyIndexLock()
   const readIndex = () => readGitIndexFile(metadata, GIT_INDEX_LIMIT)
-  const gitDir = await gitChildDirectoryPath(checkout.gitDir)
+  const gitDir = await realpath(fdPath(checkout.gitDir))
   const git = (args: string[], options?: Parameters<typeof gitIndexCommand>[2]) =>
     gitIndexCommand(checkout.root, args, { ...options, gitDir, signal })
   const readConfig = async () => (await git(['config', '--null', '--list', '--no-includes'])).output
@@ -224,7 +231,7 @@ export async function captureDiscard(checkout: Checkout, path: string, files: Wo
     throw new Error(message)
   const { head, ref } = await readHead()
   const verifyAttributes = async () => {
-    const outputs = await Promise.all([[], ['--cached']].map(flags => git(['check-attr', ...flags, '--all', '-z', '--stdin'], { input: `${path}\0` })))
+    const outputs = await Promise.all([[], ['--cached']].map(flags => git(['check-attr', ...flags, '--all', '-z', '--stdin'], { input: `${path}\0`, literalPaths: false })))
     if (outputs.some(({ output }) => output.length)) throw new Error('Git attributes and filters are unsupported for discard on this path.')
   }
   await verifyAttributes()

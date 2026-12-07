@@ -1,5 +1,9 @@
 # CLI Package Knowledge
 
+## Knowledge refresh 2026-12-07
+
+- Workspace Git mutation paths use canonical child-process Git directories, explicit temporary-index cache updates, and refuse repository attributes, filters, included configuration, and ignored paths before issuing stage, unstage, discard, or commit previews. Focused index and discard regression suites cover these refusal and publication boundaries.
+
 ## Editor platform boundaries
 
 - P1–P3 local workspace delivery is complete through the admitted TS/native backend. The acceptance map and exact native CI receipts live in `.agents/sessions/fresh-workspaces/evidence/native-platform-acceptance.json`. macOS native grouped transactions, Windows Git publication and populated POSIX legacy imports remain separate backend compatibility limits; selecting them still refuses without switching writers.
