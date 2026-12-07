@@ -386,7 +386,7 @@ describe('local workspace Git observations', () => {
     const snapshot = await port.status()
     expect(snapshot.entries).toHaveLength(1000)
     expect(snapshot.notice).toContain('1002')
-  })
+  }, 20_000) // Includes creating and observing 1,001 real files on native runners.
 
   test('returns notices for failed Git and pre-aborted requests', async () => {
     const root = await mkdtemp(join(tmpdir(), 'openbuff-not-git-'))

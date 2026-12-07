@@ -188,6 +188,11 @@ jobs:
         working-directory: cli
         run: bun run typecheck
 
+      - name: Run SDK callback ownership tests on the native OS
+        run: >-
+          bun --no-env-file --no-install test --isolate
+          sdk/src/__tests__/run-handle-event.test.ts
+
       - name: Run editor and workspace boundary tests on the native OS
         working-directory: cli
         run: >-
@@ -264,7 +269,6 @@ jobs:
           bun --no-env-file --no-install test --isolate
           sdk/src/__tests__/editor-language.test.ts
           sdk/src/__tests__/editor-language-process.test.ts
-          sdk/src/__tests__/run-handle-event.test.ts
 
       - name: Set up Rust for the native authority
         if: runner.os != 'macOS'
