@@ -24,6 +24,104 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn ConnectNamedPipe(pipe: *mut c_void, overlapped: *mut c_void) -> i32;
     fn DisconnectNamedPipe(pipe: *mut c_void) -> i32;
+    fn ReadFile(
+        file: *mut c_void,
+        buffer: *mut c_void,
+        size: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn SetNamedPipeHandleState(
+        pipe: *mut c_void,
+        mode: *const u32,
+        count: *const u32,
+        timeout: *const u32,
+    ) -> i32;
+}
+
+fn challenge_mode(file: &File, enabled: bool) -> io::Result<()> {
+    // PIPE_NOWAIT makes synchronous ReadFile/WriteFile return immediately.
+    // The deadline wrapper polls only during the challenge, then restores WAIT.
+    let mode: u32 = if enabled { 1 } else { 0 };
+    if unsafe {
+        SetNamedPipeHandleState(
+            file.as_raw_handle(),
+            &mode,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct DeadlinePipe {
+    file: File,
+    deadline: ChallengeDeadline,
+}
+impl DeadlinePipe {
+    fn pause(&self) -> io::Result<()> {
+        let remaining = self.deadline.remaining()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "pipe is not in a publication challenge",
+            )
+        })?;
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        Ok(())
+    }
+}
+impl Read for DeadlinePipe {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.deadline.remaining()?.is_none() {
+                return self.file.read(bytes);
+            }
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            // std::fs::File maps ERROR_NO_DATA to EOF. During PIPE_NOWAIT
+            // that error means an idle connected peer, so retain the raw error.
+            let mut read = 0;
+            let result = unsafe {
+                ReadFile(
+                    self.file.as_raw_handle(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len().min(u32::MAX as usize) as u32,
+                    &mut read,
+                    null_mut(),
+                )
+            };
+            if result != 0 {
+                return Ok(read as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(232) {
+                // In particular, ERROR_BROKEN_PIPE (109) is a disconnect.
+                return Err(error);
+            }
+            self.pause()?;
+        }
+    }
+}
+impl Write for DeadlinePipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            let challenged = self.deadline.remaining()?.is_some();
+            match self.file.write(bytes) {
+                Ok(0) if challenged && !bytes.is_empty() => self.pause()?,
+                Err(error) if challenged && error.raw_os_error() == Some(232) => self.pause()?,
+                result => return result,
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        // File is unbuffered. Never FlushFileBuffers on the server pipe: that
+        // waits for the peer to consume bytes and ignores our read deadline.
+        Ok(())
+    }
 }
 
 fn create(path: &Path, first: bool) -> io::Result<File> {
@@ -127,9 +225,21 @@ pub(super) fn run(parsed: DaemonArgs, authority: Authority) -> i32 {
             let Ok(writer) = disconnect.0.try_clone() else {
                 return;
             };
-            serve(reader, writer, shared, || {
-                windows_security::authenticate_pipe_client(&disconnect.0)
-            });
+            let deadline = ChallengeDeadline::default();
+            serve(
+                DeadlinePipe {
+                    file: reader,
+                    deadline: deadline.clone(),
+                },
+                DeadlinePipe {
+                    file: writer,
+                    deadline: deadline.clone(),
+                },
+                shared,
+                || windows_security::authenticate_pipe_client(&disconnect.0),
+                deadline,
+                |enabled| challenge_mode(&disconnect.0, enabled),
+            );
             // Disconnect cancels an idle/broken peer; never FlushFileBuffers
             // on a server pipe, which can block forever on a client not reading.
         });
@@ -174,6 +284,54 @@ mod tests {
         // ReadFile may report broken pipe or zero-byte EOF, both close a session.
         assert!(matches!(read_line(&mut reader), Ok(None) | Err(_)));
     }
+    #[test]
+    fn publication_challenge_deadline_bounds_idle_reads_and_backpressured_writes() {
+        for test_write in [false, true] {
+            let mut random = [0u8; 8];
+            windows_security::random_bytes(&mut random).unwrap();
+            let name = PathBuf::from(format!(
+                r"\\.\pipe\openbuff-authority-deadline-{:x}",
+                u64::from_le_bytes(random)
+            ));
+            let server = Disconnect(create(&name, true).unwrap());
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let mut client = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(name)
+                    .unwrap();
+                client.write_all(b"hello\n").unwrap();
+                // Keep the pipe open without reading or writing challenge data.
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            });
+            connect(&server.0).unwrap();
+            let mut greeting = [0u8; 6];
+            (&server.0).read_exact(&mut greeting).unwrap();
+            assert_eq!(&greeting, b"hello\n");
+            let deadline = ChallengeDeadline::default();
+            let started = Instant::now();
+            *deadline.0.lock().unwrap() = Some(Instant::now() + Duration::from_millis(100));
+            challenge_mode(&server.0, true).unwrap();
+            let mut io = DeadlinePipe {
+                file: server.0.try_clone().unwrap(),
+                deadline,
+            };
+            let result = if test_write {
+                // More than the pipe buffer; the peer deliberately never drains.
+                io.write_all(&vec![b'x'; 1024 * 1024])
+            } else {
+                io.read_exact(&mut [0u8; 1])
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_secs(2));
+            challenge_mode(&server.0, false).unwrap();
+            release.send(()).unwrap();
+            worker.join().unwrap();
+        }
+    }
+
     #[test]
     fn first_instance_owns_name_until_last_server_handle_closes() {
         let mut random = [0u8; 8];

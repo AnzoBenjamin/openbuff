@@ -251,6 +251,7 @@ export class RepositoryAuthorityClient {
     resolve: (reply: Reply) => void
     reject: (error: Error) => void
     timer: ReturnType<typeof setTimeout>
+    publication?: { transactionId: string; check: () => void | Promise<void>; started: boolean; expiresAt: number; authorized?: boolean }
   } | null = null
   private failure: Error | null = null
   private chain: Promise<unknown> = Promise.resolve()
@@ -334,25 +335,56 @@ export class RepositoryAuthorityClient {
   private deliver(line: string): void {
     const pending = this.waiting
     if (!pending) return
+    let reply: Reply
+    try { reply = JSON.parse(line) as Reply }
+    catch { this.fail(new RepositoryAuthorityUnavailable('the daemon sent a malformed reply')); this.socket.destroy(); return }
+    if (reply && Object.hasOwn(reply, 'publicationCheck')) {
+      const guard = pending.publication
+      if (!guard || guard.started || reply.ok !== true ||
+          reply.publicationCheck?.transactionId !== guard.transactionId) {
+        this.fail(new RepositoryAuthorityUnavailable('unexpected native publication checkpoint'))
+        this.socket.destroy(); return
+      }
+      guard.started = true
+      void Promise.resolve().then(guard.check).then(() => true, () => false).then(authorized => {
+        // The original deadline covers both staging and the callback. A late
+        // callback cannot authorize an expired or replaced request.
+        if (this.waiting !== pending || this.failure || this.socket.destroyed) return
+        if (performance.now() >= guard.expiresAt) {
+          this.fail(new RepositoryAuthorityUnavailable('publication authorization timed out'))
+          this.socket.destroy(); return
+        }
+        guard.authorized = authorized
+        this.socket.write(JSON.stringify({ op: 'authorize-publication', transactionId: guard.transactionId, authorized }) + '\n', error => {
+          if (error) this.fail(new RepositoryAuthorityUnavailable(error.message))
+        })
+      })
+      return
+    }
+    const replay = pending.publication && !pending.publication.started && reply.publicationCheckReplayed === true &&
+      reply.transactionId === pending.publication.transactionId
+    if (pending.publication && reply.status === 'committed' &&
+        (reply.transactionId !== pending.publication.transactionId || pending.publication.authorized !== true && !replay)) {
+      this.fail(new RepositoryAuthorityUnavailable('native commit omitted its required publication checkpoint'))
+      this.socket.destroy(); return
+    }
     this.waiting = null
     clearTimeout(pending.timer)
-    try {
-      pending.resolve(JSON.parse(line) as Reply)
-    } catch {
-      pending.reject(new RepositoryAuthorityUnavailable('the daemon sent a malformed reply'))
-    }
+    pending.resolve(reply)
   }
 
-  /** Requests are serialised on one connection. */
-  request(op: string, fields: Record<string, unknown> = {}): Promise<Reply> {
+  /** Requests are serialised on one connection. Publication checks must use
+   * read-only local observations; another request on this connection deadlocks. */
+  request(op: string, fields: Record<string, unknown> = {}, publication?: { transactionId: string; check: () => void | Promise<void> }): Promise<Reply> {
     const run = async (): Promise<Reply> => {
       if (this.failure) throw this.failure
+      const expiresAt = performance.now() + this.timeoutMs
       const reply = await new Promise<Reply>((resolve, reject) => {
         const timer = setTimeout(() => {
           this.fail(new RepositoryAuthorityUnavailable(`${op} timed out`))
           this.socket.destroy()
         }, this.timeoutMs)
-        this.waiting = { resolve, reject, timer }
+        this.waiting = { resolve, reject, timer, ...(publication ? { publication: { ...publication, started: false, expiresAt } } : {}) }
         this.socket.write(JSON.stringify({ op, ...fields }) + '\n', (error) => {
           if (error) this.fail(new RepositoryAuthorityUnavailable(error.message))
         })
@@ -450,10 +482,11 @@ export class RepositoryAuthorityClient {
     ticket: string
     transactionId: string
     changes: NativeTransactionChange[]
-  }) => this.request(
+  }, beforePublish?: () => void | Promise<void>) => this.request(
     // Older daemons must refuse an unknown operation, not ignore the guard.
-    input.changes.some(change => change.expectedIdentity !== undefined)
+    beforePublish ? 'commit-transaction-with-publication-check' : input.changes.some(change => change.expectedIdentity !== undefined)
       ? 'commit-transaction-with-identity' : 'commit-transaction', input,
+    beforePublish ? { transactionId: input.transactionId, check: beforePublish } : undefined,
   ) as Promise<NativeTransactionOutcome>
 
   recoverTransactions = (epoch: number) =>

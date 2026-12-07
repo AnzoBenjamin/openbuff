@@ -5,8 +5,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use super::{system_clock, Authority, Refusal, Session, MAX_CONTENT_BYTES};
+use super::{
+    system_clock, validate_publication_check, Authority, Refusal, Session, MAX_CONTENT_BYTES,
+};
 use serde_json::{json, Value};
 
 #[cfg(unix)]
@@ -17,6 +20,36 @@ mod platform;
 mod platform;
 
 const MAX_LINE_BYTES: usize = MAX_CONTENT_BYTES * 2 + 64 * 1024;
+const PUBLICATION_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_AUTHORIZATION_BYTES: usize = 4096;
+
+/// Shared with the platform I/O wrappers so a trickling peer cannot restart the
+/// timeout on every byte. Outside the challenge ordinary blocking I/O applies.
+#[derive(Clone, Default)]
+struct ChallengeDeadline(Arc<Mutex<Option<Instant>>>);
+impl ChallengeDeadline {
+    fn arm(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now() + PUBLICATION_CHECK_TIMEOUT);
+    }
+    fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+    fn remaining(&self) -> std::io::Result<Option<Duration>> {
+        self.0
+            .lock()
+            .unwrap()
+            .map(|end| {
+                end.checked_duration_since(Instant::now()).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "publication authorization timed out",
+                    )
+                })
+            })
+            .transpose()
+    }
+}
+
 pub struct DaemonArgs {
     pub root: PathBuf,
     pub state_dir: PathBuf,
@@ -99,15 +132,22 @@ pub fn parse_args(args: &[String]) -> Result<DaemonArgs, String> {
 }
 
 fn read_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Result<Vec<u8>, ()>>> {
+    read_line_bounded(reader, MAX_LINE_BYTES)
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<Option<Result<Vec<u8>, ()>>> {
     let mut line = Vec::new();
     let read = reader
         .by_ref()
-        .take(MAX_LINE_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_until(b'\n', &mut line)?;
     if read == 0 {
         return Ok(None);
     }
-    if line.len() > MAX_LINE_BYTES {
+    if line.len() > limit {
         return Ok(Some(Err(())));
     }
     if line.last() != Some(&b'\n') {
@@ -119,11 +159,18 @@ fn read_line<R: BufRead>(reader: &mut R) -> std::io::Result<Option<Result<Vec<u8
     Ok(Some(Ok(line)))
 }
 
-fn serve<R: Read, W: Write, A: FnOnce() -> std::io::Result<()>>(
+fn serve<
+    R: Read,
+    W: Write,
+    A: FnOnce() -> std::io::Result<()>,
+    T: FnMut(bool) -> std::io::Result<()>,
+>(
     read_half: R,
     mut writer: W,
     authority: Arc<Mutex<Authority>>,
     authenticate: A,
+    deadline: ChallengeDeadline,
+    mut challenge_mode: T,
 ) {
     let mut reader = BufReader::new(read_half);
     let mut session = Session::default();
@@ -146,16 +193,93 @@ fn serve<R: Read, W: Write, A: FnOnce() -> std::io::Result<()>>(
                 return;
             }
         }
+        let mut close_connection = false;
         let response = match serde_json::from_slice::<Value>(&bytes) {
             Err(error) => Refusal::new("bad-json", error.to_string()).to_json(),
             Ok(request) => {
                 let mut guard = authority
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.handle(&mut session, &request)
+                if request.get("op").and_then(Value::as_str)
+                    == Some("commit-transaction-with-publication-check")
+                {
+                    match validate_publication_check(&request) {
+                        Err(refusal) => refusal.to_json(),
+                        Ok(()) => {
+                            // Bind the challenge to the validated request, never peer
+                            // callback data. The mutex stays held across this exchange.
+                            let id = request["transactionId"].as_str().unwrap().to_owned();
+                            let mut callback = || {
+                                deadline.arm();
+                                let result = (|| -> super::R<()> {
+                                    challenge_mode(true)?;
+                                    writeln!(
+                                        writer,
+                                        "{}",
+                                        json!({"ok": true, "publicationCheck": {"transactionId": id}})
+                                    )?;
+                                    writer.flush()?;
+                                    let bytes =
+                                        read_line_bounded(&mut reader, MAX_AUTHORIZATION_BYTES)?
+                                            .and_then(Result::ok)
+                                            .ok_or_else(|| {
+                                                Refusal::new(
+                                            "publication-check-refused",
+                                            "missing or oversized publication authorization",
+                                        )
+                                            })?;
+                                    let reply: Value =
+                                        serde_json::from_slice(&bytes).map_err(|_| {
+                                            Refusal::new(
+                                                "publication-check-refused",
+                                                "malformed publication authorization",
+                                            )
+                                        })?;
+                                    if reply
+                                        != json!({"op": "authorize-publication", "transactionId": id, "authorized": true})
+                                    {
+                                        return Err(Refusal::new(
+                                            "publication-check-refused",
+                                            "publication was not authorized for this transaction",
+                                        ));
+                                    }
+                                    // Check the absolute deadline even if BufReader
+                                    // already held the response or parsing took time.
+                                    deadline.remaining()?;
+                                    Ok(())
+                                })();
+                                let reset = challenge_mode(false);
+                                deadline.clear();
+                                if result.is_err() || reset.is_err() {
+                                    close_connection = true;
+                                }
+                                result.and_then(|()| reset.map_err(Refusal::from)).map_err(
+                                    |error| {
+                                        Refusal::new("publication-check-refused", error.message)
+                                    },
+                                )
+                            };
+                            guard.handle_with_publication_check(
+                                &mut session,
+                                &request,
+                                &mut callback,
+                            )
+                        }
+                    }
+                } else {
+                    guard.handle(&mut session, &request)
+                }
             }
         };
-        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
+        // A refused challenge closes this connection after its terminal reply.
+        // Bound that final write too, now that the authority mutex is released.
+        if close_connection {
+            deadline.arm();
+            if challenge_mode(true).is_err() {
+                return;
+            }
+        }
+        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() || close_connection {
             return;
         }
     }

@@ -224,6 +224,29 @@ fn expected_mutation_identity(row: &Value) -> R<Option<(u64, u128)>> {
     }
 }
 
+/// Validate the deliberately narrow checkpoint operation before any challenge.
+fn validate_publication_check(request: &Value) -> R<()> {
+    if text_field(request, "op")? != "commit-transaction-with-publication-check" {
+        return Err(Refusal::new("unknown-op", "publication checks require the guarded transaction operation"));
+    }
+    let id = text_field(request, "transactionId")?;
+    if id.len() > 128 {
+        return Err(Refusal::new("bad-transaction", "transaction identity exceeds its bound"));
+    }
+    let rows = request.get("changes").and_then(Value::as_array)
+        .filter(|rows| rows.len() == 1)
+        .ok_or_else(|| Refusal::new("bad-transaction", "publication checks require exactly one existing-file replacement"))?;
+    let row = &rows[0];
+    if !row.get("basis").is_some_and(Value::is_string)
+        || !row.get("contentHex").is_some_and(Value::is_string)
+        || row.get("securityFrom").is_some()
+        || expected_mutation_identity(row)?.is_none()
+    {
+        return Err(Refusal::new("bad-transaction", "publication checks require a basis, contentHex and expectedIdentity; creates, deletes and moves are unavailable"));
+    }
+    Ok(())
+}
+
 fn int_field(request: &Value, name: &str) -> R<i64> {
     request
         .get(name)
@@ -493,6 +516,42 @@ impl Authority {
                 if let Some(map) = value.as_object_mut() {
                     map.insert("ok".into(), Value::Bool(true));
                 }
+                value
+            }
+            Err(refusal) => refusal.to_json(),
+        }
+    }
+
+    /// The caller must retain its authority mutex through this call. The guard
+    /// may observe client filesystem/Git state; it must not reenter Authority.
+    pub fn handle_with_publication_check(
+        &mut self,
+        session: &mut Session,
+        request: &Value,
+        callback: &mut dyn FnMut() -> R<()>,
+    ) -> Value {
+        let mut callback_called = false;
+        let result = (|| {
+            if !session.hello {
+                return Err(Refusal::new("hello-required", "negotiate the protocol with `hello` first"));
+            }
+            validate_publication_check(request)?;
+            self.commit_transaction_guarded(request, &mut || {
+                callback_called = true;
+                callback()
+            })
+        })();
+        match result {
+            Ok(mut value) => {
+                // The inner path validates the guarded fingerprint before returning
+                // an existing receipt. Annotate only the response, never the store.
+                if !callback_called
+                    && matches!(value.get("status").and_then(Value::as_str), Some("committed" | "aborted" | "rolled-back"))
+                    && value.get("transactionId") == request.get("transactionId")
+                {
+                    value["publicationCheckReplayed"] = json!(true);
+                }
+                value["ok"] = json!(true);
                 value
             }
             Err(refusal) => refusal.to_json(),

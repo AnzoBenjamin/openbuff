@@ -82,22 +82,31 @@ export class NativeRepositoryWriter {
     })
   }
 
-  async commitTransaction(transactionId: string, files: readonly NativeTransactionFile[]): Promise<NativeTransactionOutcome> {
+  async commitTransaction(transactionId: string, files: readonly NativeTransactionFile[], beforePublish?: () => void | Promise<void>): Promise<NativeTransactionOutcome> {
     const changes = files.map(({ path: filePath, content, ...basis }) => ({
       ...basis,
       scope: this.scopeFor(filePath),
       contentHex: content === null ? null : Buffer.from(content).toString('hex'),
     }))
+    if (beforePublish && (changes.length !== 1 || !changes[0]?.expectedIdentity || changes[0].basis === null || changes[0].contentHex === null))
+      throw new RepositoryAuthorityRefusal('unsupported-publication-check', 'publication checks require one identity-bound existing-file replacement')
     if (changes.reduce((total, row) => total + (row.contentHex?.length ?? 0), 0) > 8 * 1024 * 1024 ||
         Buffer.byteLength(JSON.stringify(changes)) > 8 * 1024 * 1024 + 50 * 1024) {
       throw new RepositoryAuthorityRefusal('content-too-large', 'a native file group is limited to 4 MiB of new content')
     }
     return this.withPathLeases(changes.map(change => change.scope), async (client, epoch, ticket, generations) => {
       try {
-        return await client.commitTransaction({
+        let checkError: unknown
+        const outcome = await client.commitTransaction({
           epoch, ticket, transactionId,
           changes: changes.map(change => ({ ...change, generation: generations.get(change.scope)! })),
-        })
+        }, beforePublish ? async () => {
+          try { await beforePublish() }
+          catch (error) { checkError = error; throw error }
+        } : undefined)
+        // A verified committed result wins even if cancellation arrives later.
+        if (outcome.status !== 'committed' && checkError !== undefined) throw checkError
+        return outcome
       } catch (error) {
         throw this.commitFailure(error)
       }

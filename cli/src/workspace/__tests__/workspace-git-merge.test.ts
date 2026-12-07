@@ -231,7 +231,12 @@ describe('local Git merge draft service', () => {
         while ((newline = buffered.indexOf('\n')) >= 0) {
           const request = JSON.parse(buffered.slice(0, newline)); buffered = buffered.slice(newline + 1)
           operations.push(request.op)
-          connection.write(JSON.stringify(request.op === 'hello' ? { ok: true, root: f.root, backend: 'native', phase: 'native-active', epoch: 1, repositoryId: 'fixture' } : { ok: true }) + '\n')
+          const reply = request.op === 'hello' ? { ok: true, root: f.root, backend: 'native', phase: 'native-active', epoch: 1, repositoryId: 'fixture' }
+            : request.op === 'register' ? { ok: true, ticket: 'fixture-ticket' }
+              : request.op === 'lease-acquire' ? { ok: true, generation: 1 }
+                : request.op === 'lease-release' ? { ok: true }
+                  : { ok: false, error: 'unknown-operation', message: 'older daemon has no publication checkpoint' }
+          connection.write(JSON.stringify(reply) + '\n')
         }
       })
     })
@@ -240,8 +245,8 @@ describe('local Git merge draft service', () => {
       process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET = socket
       const persistence = createEditorPersistence(f.root, f.state), service = f.create({ persistence })
       const capture = await service.capture(await f.entry())
-      expect(await service.save(capture, 'private native draft')).toMatchObject({ status: 'unavailable', message: expect.stringContaining('native authority does not support') })
-      expect(operations).toEqual(['hello'])
+      expect(await service.save(capture, 'private native draft')).toMatchObject({ status: 'unavailable', message: expect.stringContaining('unknown-operation') })
+      expect(operations).toEqual(['hello', 'hello', 'register', 'lease-acquire', 'commit-transaction-with-publication-check', 'lease-release'])
       expect(await readFile(f.source)).toEqual(disk)
       expect(await persistence.readRecovery(selected)).toMatchObject({ text: 'private native draft' })
     } finally { await new Promise<void>(resolve => server.close(() => resolve())) }
