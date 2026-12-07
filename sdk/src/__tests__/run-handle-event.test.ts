@@ -179,7 +179,9 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     spyOn(databaseModule, 'finishAgentRun').mockResolvedValue(undefined)
     spyOn(databaseModule, 'addAgentStep').mockResolvedValue('step-1')
 
-    const projectRoot = nodeFs.realpathSync(nodeFs.mkdtempSync(
+    // Use the same asynchronous canonicalization as the cooperative broker.
+    // Bun's sync and async realpath APIs can preserve different Windows spellings.
+    const projectRoot = await nodeFs.promises.realpath(nodeFs.mkdtempSync(
       path.join(os.tmpdir(), 'openbuff-approval-project-'),
     ))
     harnessStateDirs.push(projectRoot)
