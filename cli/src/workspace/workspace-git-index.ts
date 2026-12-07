@@ -170,14 +170,12 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
     if (output.length) throw new Error('Git attributes and filters are unsupported for this path.')
   }
   if (action === 'stage' && !staged) {
+    // check-ignore rejects Git's literal pathspec mode. A ./ prefix prevents
+    // pathspec magic, and the command checks the literal candidate pathname.
     const ignored = await git(['check-ignore', '--stdin', '-z'], {
-      input: `${path}\0`, acceptOne: true,
+      input: `./${path}\0`, acceptOne: true, literalPaths: false,
     })
     if (!ignored.absent || ignored.output.length) throw new Error('Ignored paths cannot be staged from this view.')
-    try {
-      const ignore = await git(['check-ignore', '--stdin', '-z'], { input: `${path}\0`, acceptOne: true, literalPaths: false })
-      if (!ignore.absent) throw new Error('Ignored paths cannot be staged from this view.')
-    } catch (error) { if (error instanceof Error && error.message.includes('Ignored paths')) throw error }
     try {
       const rules = await readFile(join(root, '.gitignore'), 'utf8')
       if (rules.split(/\r?\n/).some(rule => rule.trim() === path || rule.trim() === `/${path}`))
