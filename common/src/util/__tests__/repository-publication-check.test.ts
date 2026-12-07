@@ -19,6 +19,7 @@ async function fixture(run: (endpoint: string, requests: Record<string, any>[]) 
         if (message.op === 'hello') socket.write(JSON.stringify({ ok: true, backend: 'native', epoch: 2 }) + '\n')
         else if (message.op === 'commit-transaction-with-publication-check') {
           if (mode === 'old') socket.write(JSON.stringify({ ok: false, error: 'unknown-operation' }) + '\n')
+          else if (mode === 'null') socket.write('null\n')
           else if (mode === 'replay') socket.write(JSON.stringify({ ok: true, status: 'committed', transactionId: message.transactionId, publicationCheckReplayed: true }) + '\n')
           else if (mode === 'omit') socket.write(JSON.stringify({ ok: true, status: 'committed' }) + '\n')
           else socket.write(JSON.stringify({ ok: true, publicationCheck: { transactionId: mode === 'wrong' ? 'foreign' : message.transactionId } }) + '\n')
@@ -47,7 +48,7 @@ test('failed callback refuses authorization and leaves a terminal aborted result
     expect(requests.at(-1)?.authorized).toBe(false)
   } finally { client.close() }
 }))
-for (const mode of ['old', 'wrong', 'omit']) test(`publication protocol refuses ${mode} daemon behavior without authorizing`, () => fixture(async (socketPath, requests) => {
+for (const mode of ['old', 'wrong', 'omit', 'null']) test(`publication protocol refuses ${mode} daemon behavior without authorizing`, () => fixture(async (socketPath, requests) => {
   const { client } = await RepositoryAuthorityClient.connect({ socketPath })
   try {
     let checked = false

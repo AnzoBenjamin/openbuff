@@ -338,7 +338,11 @@ export class RepositoryAuthorityClient {
     let reply: Reply
     try { reply = JSON.parse(line) as Reply }
     catch { this.fail(new RepositoryAuthorityUnavailable('the daemon sent a malformed reply')); this.socket.destroy(); return }
-    if (reply && Object.hasOwn(reply, 'publicationCheck')) {
+    if (!reply || typeof reply !== 'object' || Array.isArray(reply)) {
+      this.fail(new RepositoryAuthorityUnavailable('the daemon sent a non-object reply'))
+      this.socket.destroy(); return
+    }
+    if (Object.hasOwn(reply, 'publicationCheck')) {
       const guard = pending.publication
       if (!guard || guard.started || reply.ok !== true ||
           reply.publicationCheck?.transactionId !== guard.transactionId) {
