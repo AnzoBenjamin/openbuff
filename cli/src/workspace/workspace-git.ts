@@ -1,6 +1,7 @@
 import { lstat, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
+import { readBlameCapture, readHistoryPage, readRevisionFile, type WorkspaceGitLocation, type WorkspaceHistoryCursor, type WorkspaceHistoryPage, type WorkspaceBlameCapture, type WorkspaceRevisionFile } from './workspace-git-navigation'
 import { previewCombined, readCombined } from './workspace-git-combined'
 import {
   gitComparisonEndpoints, isShallow, readBlame, readCommitBaseline, readHistory, resolveCommit, resolveCommitPreview,
@@ -9,6 +10,7 @@ import {
   checkAbort, createGitCheckout, decodeGit, diffFlags, digest, fail, gitDeadline, gitLine, MAX_ENTRIES,
   METADATA_BYTES, nulRecords, oidPattern, PREVIEW_BYTES, requireGitPath, safeGitPath, stale,
 } from './workspace-git-observe'
+import { readStashes, resolveRange, resolveStash } from './workspace-git-revisions'
 import { parseIndexEntry, parseRawDiff, parseStatus, rowId } from './workspace-git-status'
 import { observeWorktree, WORKTREE_CAPTURE_BYTES } from './workspace-git-worktree'
 
@@ -21,9 +23,10 @@ export type { WorkspaceGitWorktreeBasis } from './workspace-git-worktree'
 export interface WorkspaceGitObject { readonly mode: string; readonly oid: string }
 export interface WorkspaceGitIndexEntry extends WorkspaceGitObject { readonly stage: 0 | 1 | 2 | 3 }
 
-/** Immutable diff endpoints. Branch comparison uses a merge base; Commit uses a direct parent or an empty tree. */
+/** Immutable diff endpoints. Branch comparison uses a merge base; roots use the canonical empty tree. */
 export interface WorkspaceGitComparison {
-  readonly kind?: 'commit'
+  readonly kind?: 'commit' | 'range' | 'stash'
+  readonly stashComponent?: 'worktree' | 'index' | 'untracked'
   readonly ref: string
   readonly refRevision: string
   /** Commit OID, or 'empty-tree' for a root commit. */
@@ -97,6 +100,12 @@ export interface WorkspaceGitPort {
   combined?(signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
   commit?(ref: string, signal?: AbortSignal, parent?: number): Promise<WorkspaceChangesSnapshot>
   compare?(ref: string, signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
+  range?(baseRef: string, targetRef: string, mode: 'direct' | 'merge-base', signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
+  stashes?(signal?: AbortSignal): Promise<{ entries: { oid: string; label: string; date: string }[]; notice?: string }>
+  stash?(oid: string, component: 'worktree' | 'index' | 'untracked', signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
+  historyPage?(path: string, signal?: AbortSignal, cursor?: WorkspaceHistoryCursor): Promise<WorkspaceHistoryPage>
+  blameLines?(path: string, signal?: AbortSignal, commit?: string): Promise<WorkspaceBlameCapture>
+  revisionFile?(location: WorkspaceGitLocation, signal?: AbortSignal): Promise<WorkspaceRevisionFile>
   history?(path: string, signal?: AbortSignal): Promise<WorkspaceGitTextSnapshot>
   blame?(path: string, signal?: AbortSignal): Promise<WorkspaceGitTextSnapshot>
 }
@@ -316,7 +325,7 @@ async function compareRows(git: GitCheckout, comparison: WorkspaceGitComparison,
     return { ...row, id, group: 'comparison', ...(submodule ? { notice: 'Submodule diff previews are unsupported.' } : {}),
       basis: Object.freeze({ kind: 'comparison', comparison, checkout: git.identity, before, after,
         revision: digest(JSON.stringify([git.identity, comparison, row, before, after,
-          ...(comparison.kind === 'commit' ? [git.configRevision] : []),
+          ...(comparison.kind ? [git.configRevision] : []),
         ])),
       }),
     }
@@ -330,9 +339,15 @@ async function previewComparison(git: GitCheckout, candidate: WorkspaceChangeEnt
   const comparison = captured.comparison
   if (![comparison?.target, comparison?.refRevision].every(oid => typeof oid === 'string' && oidPattern.test(oid))) throw stale()
   if (comparison.kind === 'commit') {
-    if (comparison.refRevision !== comparison.target ||
+    if (comparison.stashComponent !== undefined || comparison.refRevision !== comparison.target ||
         await readCommitBaseline(git, comparison.target, comparison.parent, signal) !== comparison.base) throw stale()
-  } else if (typeof comparison.base !== 'string' || !oidPattern.test(comparison.base) || comparison.parent !== undefined) throw stale()
+  } else if (comparison.kind === 'stash') {
+    if (comparison.parent !== undefined || comparison.ref !== comparison.refRevision || !comparison.stashComponent) throw stale()
+    const expected = await resolveStash(git, comparison.refRevision, comparison.stashComponent, signal)
+    if (expected.base !== comparison.base || expected.target !== comparison.target) throw stale()
+  } else if ((comparison.kind !== undefined && comparison.kind !== 'range') ||
+      typeof comparison.base !== 'string' || !oidPattern.test(comparison.base) || comparison.parent !== undefined ||
+      comparison.stashComponent !== undefined) throw stale()
   const { entries } = await compareRows(git, comparison, signal)
   const row = entries.slice(0, MAX_ENTRIES).find(item => sameRow(item, candidate))
   if (!row?.basis || row.basis.revision !== captured.revision) throw stale()
@@ -362,6 +377,12 @@ function changes(entries: WorkspaceChangeEntry[], notice?: string, comparison?: 
 
 export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
   const openCheckout = createGitCheckout(root)
+  const fetchedStashes = new Set<string>()
+  const comparisonSnapshot = async (git: GitCheckout, comparison: WorkspaceGitComparison, signal: AbortSignal) => {
+    const { entries, skipped, submodules } = await compareRows(git, comparison, signal)
+    await git.verify(signal)
+    return changes(entries, rowNotices(entries.length, skipped, submodules), comparison)
+  }
   return {
     async status(cancellation) {
       const signal = gitDeadline(cancellation)
@@ -410,9 +431,7 @@ export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
       try {
         const git = await openCheckout(signal)
         const comparison = await resolveCommitPreview(git, ref, signal, parent)
-        const { entries, skipped, submodules } = await compareRows(git, comparison, signal)
-        await git.verify(signal)
-        return changes(entries, rowNotices(entries.length, skipped, submodules), comparison)
+        return await comparisonSnapshot(git, comparison, signal)
       } catch (error) { return changes([], fail(error)) }
     },
     async compare(ref, cancellation) {
@@ -436,10 +455,47 @@ export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
         const base = gitLine(bases, 'merge base')
         if (!oidPattern.test(base)) throw new Error('Git branch comparison requires exactly one resolved merge base.')
         const comparison = Object.freeze({ ref, refRevision, base, target })
-        const { entries, skipped, submodules } = await compareRows(git, comparison, signal)
-        await git.verify(signal)
-        return changes(entries, rowNotices(entries.length, skipped, submodules), comparison)
+        return await comparisonSnapshot(git, comparison, signal)
       } catch (error) { return changes([], fail(error)) }
+    },
+    async range(baseRef, targetRef, mode, cancellation) {
+      const signal = gitDeadline(cancellation)
+      try {
+        const git = await openCheckout(signal)
+        return await comparisonSnapshot(git, await resolveRange(git, baseRef, targetRef, mode, signal), signal)
+      } catch (error) { return changes([], fail(error)) }
+    },
+    async stashes(cancellation) {
+      const signal = gitDeadline(cancellation)
+      try {
+        const git = await openCheckout(signal)
+        const snapshot = await readStashes(git, signal)
+        await git.verify(signal)
+        for (const entry of snapshot.entries) fetchedStashes.add(entry.oid)
+        return snapshot
+      } catch (error) { return { entries: [], notice: fail(error) } }
+    },
+    async stash(oid, component, cancellation) {
+      const signal = gitDeadline(cancellation)
+      try {
+        checkAbort(signal)
+        if (!oidPattern.test(oid) || !fetchedStashes.has(oid))
+          throw new Error('Stash preview requires a full commit ID previously fetched from the stash list.')
+        const git = await openCheckout(signal)
+        return await comparisonSnapshot(git, await resolveStash(git, oid, component, signal), signal)
+      } catch (error) { return changes([], fail(error)) }
+    },
+    async historyPage(path, cancellation, cursor) {
+      const signal = gitDeadline(cancellation)
+      return readHistoryPage(await openCheckout(signal), path, signal, cursor)
+    },
+    async blameLines(path, cancellation, commit) {
+      const signal = gitDeadline(cancellation)
+      return readBlameCapture(await openCheckout(signal), path, signal, commit)
+    },
+    async revisionFile(location, cancellation) {
+      const signal = gitDeadline(cancellation)
+      return readRevisionFile(await openCheckout(signal), location, signal)
     },
     async history(path, cancellation) {
       const signal = gitDeadline(cancellation)

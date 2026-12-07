@@ -6,6 +6,7 @@ import { useAppContext } from '@opentui/react'
 import { createHash } from 'node:crypto'
 
 import { EditorBuffer } from '../../editor/editor-buffer'
+import { createEditorComparison, type EditorCompareRevision } from '../../editor/editor-comparisons'
 import { EditorTabs, EditorNavigationHistory, type EditorTab as Tab } from '../../editor/editor-tabs'
 import type { createEditorPersistence } from '../../editor/editor-persistence'
 import type { EditorLifecycle } from '../../editor/editor-lifecycle'
@@ -42,7 +43,7 @@ const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
 const fit = (value: string, width: number) => stringWidth(value) <= width ? value : width > 0 ? `${sliceTextCells(value, 0, width - 1)}…` : ''
 type EditorShortcut = Pick<KeyEvent, 'name'> & Partial<Pick<KeyEvent, 'ctrl' | 'shift' | 'meta' | 'option'>>
-type EditorPrompt = 'find' | 'goto' | 'block' | 'rename'
+type EditorPrompt = 'find' | 'goto' | 'block' | 'rename' | 'compare'
 
 function EditorTabStrip({ entries, path, width, focused, active, onSwitch }: {
   entries: Map<string, Tab>; path: string; width: number; focused: boolean; active(): boolean; onSwitch(path: string): void
@@ -76,7 +77,7 @@ const sameComparedDisk = (a: ComparedDisk | undefined, b: ComparedDisk) =>
   sameWorkspaceMutationBasis(a.diskIdentity, b.diskIdentity)
 
 /** One buffer owner per path; switching previews never discards dirty content. */
-export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange }: {
+export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange, compareRevision }: {
   root: string; snapshot: WorkspaceFileSnapshot; preview?: boolean; files: WorkspaceFilesPort; services: EditorServices; observation?: WorkspaceObservation
   editorTabs?: EditorTabs; tabsRevision?: number; onActivePathChange?(path: string): void; onReveal?(path: string): void
   active: boolean; initialLine?: number; isInputActive?(): boolean; onLeave(): void
@@ -84,6 +85,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   onAttach?(selection: WorkspaceSourceSelection): void
   onOpen?(path: string, line?: number): void
   onDirtyChange?(path: string, dirty: boolean): void
+  compareRevision?: EditorCompareRevision
 }) {
   const theme = useTheme()
   const palette = useMemo(() => createMarkdownPalette(theme), [theme])
@@ -129,14 +131,22 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const saveBusy = useRef(false)
   const recoveryQueue = useRef({ pending: new Map<string, ReturnType<EditorBuffer['snapshot']> | undefined>(), running: false })
   const request = useRef<AbortController | undefined>(undefined)
-  const enabled = () => isInputActive ? isInputActive() : active
+  const comparisonRequest = useRef<AbortController | undefined>(undefined)
+  const inputOwner = useRef({ active, isInputActive }); inputOwner.current = { active, isInputActive }
+  const enabled = () => inputOwner.current.isInputActive ? inputOwner.current.isInputActive() : inputOwner.current.active
+  const cancelComparison = () => { comparisonRequest.current?.abort(); comparisonRequest.current = undefined }
+  useLayoutEffect(() => { if (!enabled()) cancelComparison() })
+  useLayoutEffect(() => () => cancelComparison(), [root, files, active])
+  useEffect(() => useOutputReaderStore.subscribe((next, previous) => {
+    if (next.request !== previous.request) cancelComparison()
+  }), [])
   const contentActive = () => enabled() && !actionsRef.current && !promptRef.current && !replaceRef.current
   const editingActive = () => contentActive() && editingRef.current
   const promptActive = () => enabled() && !actionsRef.current && !replaceRef.current && !!promptRef.current
   const menuActive = () => enabled() && actionsRef.current
   const openActions = () => {
     if (!contentActive() || !current()) return
-    navigationRequest.current?.abort()
+    navigationRequest.current?.abort(); cancelComparison()
     setActionsOpen(true)
   }
   const [bodyHeight, setBodyHeight] = useState<number>()
@@ -191,6 +201,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const update = () => {
     const tab = current()
     if (tab) { const state = tab.buffer.snapshot(); if (state.dirty) tabLifecycle.current.pin(state.path); onDirtyChange?.(state.path, state.dirty); rememberRecovery(tab, false) }
+    cancelComparison()
     request.current?.abort(); request.current = undefined
     languageActions.clear()
     render()
@@ -202,7 +213,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const switchTab = (next: string, line?: number, record = true) => {
     if (record) rememberPosition()
     const tab = tabs.current.get(next); if (!tab) return
-    navigationRequest.current?.abort(); request.current?.abort()
+    navigationRequest.current?.abort(); request.current?.abort(); cancelComparison()
     if (line !== undefined && !tab.limited) tab.scroll = Math.max(0, Math.min(tab.buffer.lineCount - 1, line - 1))
     pathRef.current = next; setPath(next); setPosition(tab.scroll); clearRange(); setRecovery(undefined); setPrompt(undefined); setReplaceOpen(false); setActionsOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
     if (record) history.current.visit({ path: next, line: line ?? tab.startLine + tab.scroll })
@@ -359,8 +370,49 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     if (names.length > 1) switchTab(names[index === 0 ? 1 : index - 1]!)
     else { languageActions.clear(); request.current?.abort(); navigationRequest.current?.abort(); pathRef.current = ''; setPath(''); setEdit(false); onLeave(); render() }
   }
+  const compareBuffer = async (source: 'BASE' | 'DISK' | 'COMMIT', ref?: string) => {
+    const tab = current(); if (!contentActive() || !tab || tab.limited) return
+    cancelComparison()
+    const buffer = tab.buffer, state = buffer.snapshot(), controller = new AbortController()
+    comparisonRequest.current = controller
+    const valid = () => {
+      const now = buffer.snapshot()
+      return !controller.signal.aborted && comparisonRequest.current === controller && contentActive() &&
+        pathRef.current === state.path && current() === tab && tab.buffer === buffer && !tab.limited &&
+        now.version === state.version && now.text === state.text && now.baseHash === state.baseHash && now.baseText === state.baseText
+    }
+    try {
+      let text = state.baseText, revision = `sha256:${state.baseHash}`, sourceNotice: string | undefined
+      if (source === 'DISK') {
+        setNotice('Reading current disk for comparison…')
+        const disk = await files.readFile(state.path, controller.signal)
+        if (!valid()) return
+        if (disk.path !== state.path) throw new Error('File response does not match the comparison path')
+        if (disk.truncated || disk.kind !== 'text' || Buffer.byteLength(disk.text) !== disk.byteLength) throw new Error('Current disk comparison requires a complete text capture')
+        text = disk.text; revision = disk.revision
+      } else if (source === 'COMMIT') {
+        if (!compareRevision || !ref) throw new Error('Revision comparison is unavailable')
+        setNotice(`Reading ${ref} for comparison…`)
+        const captured = await compareRevision(state.path, ref, controller.signal)
+        if (!valid()) return
+        if (captured.truncated || !captured.revision) throw new Error('Revision comparison requires a complete pinned text capture')
+        text = captured.text; revision = captured.revision; sourceNotice = captured.notice
+      }
+      if (!valid()) return
+      const document = createEditorComparison({ root, buffer: state, source, text, revision, ref, notice: sourceNotice })
+      if (!valid()) return
+      comparisonRequest.current = undefined
+      setNotice('Comparison captured · local draft and save basis retained')
+      useOutputReaderStore.getState().open({ document })
+    } catch (error) { if (valid()) setNotice(`Comparison unavailable: ${errorText(error)}`) }
+    finally { if (comparisonRequest.current === controller) comparisonRequest.current = undefined }
+  }
   const runPrompt = async () => {
     const tab = current(); if (!tab || !promptActive()) return
+    if (prompt === 'compare') {
+      const ref = query.trim() || 'HEAD'
+      setPrompt(undefined); setQuery(''); void compareBuffer('COMMIT', ref); return
+    }
     const state = tab.buffer.snapshot()
     if (prompt === 'rename') { setPrompt(undefined); void languageActions.run('rename', query); return }
     if (prompt === 'block') {
@@ -506,6 +558,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   }
   const handleKey = (event: KeyEvent) => {
     if (!contentActive() || event.defaultPrevented) return
+    cancelComparison()
     if (current() && !event.ctrl && !event.meta && !event.option && (event.name === 'f6' || !editingRef.current && (event.name === '?' || event.name === '/' && event.shift))) {
       openActions(); event.preventDefault(); return
     }
@@ -541,7 +594,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const width = Math.max(1, terminalWidth)
   const guarded = (invoke: () => void) => () => {
     if (!contentActive() || path !== pathRef.current) return
-    navigationRequest.current?.abort()
+    navigationRequest.current?.abort(); cancelComparison()
     invoke()
   }
   const action = (group: string, id: string, label: string, shortcut: string, name: string, options: {
@@ -570,14 +623,20 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     const replaceAction: WorkspaceAction = { id: 'replace', label: 'Replace', group: 'Buffer', shortcut: editing ? undefined : 'X', disabled: tab.limited, invoke: guarded(() => setReplaceOpen(true)) }
     const wrapAction: WorkspaceAction = { id: 'wrap', label: wrap ? 'Unwrap lines' : 'Wrap lines', group: 'View', shortcut: editing ? undefined : 'W', invoke: guarded(() => setWrap(value => !value)) }
     const languageDisabled = tab.limited || !services.language
-    const actions = editing ? [saveAction, read, find, ...undo,
+    const comparisonActions: WorkspaceAction[] = [
+      { id: 'compare-base', label: 'Compare buffer with saved base', group: 'Compare', disabled: tab.limited, invoke: guarded(() => { void compareBuffer('BASE') }) },
+      { id: 'compare-disk', label: 'Compare buffer with current disk', group: 'Compare', disabled: tab.limited, invoke: guarded(() => { void compareBuffer('DISK') }) },
+      { id: 'compare-head', label: 'Compare buffer with HEAD', group: 'Compare', disabled: tab.limited || !compareRevision, invoke: guarded(() => { void compareBuffer('COMMIT', 'HEAD') }) },
+      { id: 'compare-ref', label: 'Compare buffer with selected ref…', group: 'Compare', disabled: tab.limited || !compareRevision, invoke: guarded(() => { setPrompt('compare'); setQuery(''); setQueryCursor(0) }) },
+    ]
+    const actions = editing ? [saveAction, read, find, ...comparisonActions, ...undo,
       action('Buffer', 'cursor', 'Select next occurrence', 'Ctrl+D', 'd', { ctrl: true }),
       action('Buffer', 'comment', 'Toggle line comment', 'Ctrl+/', '/', { ctrl: true }),
       action('Buffer', 'indent', 'Indent', 'Tab', 'tab'),
       action('Buffer', 'outdent', 'Outdent', 'Shift+Tab', 'tab', { shift: true }),
       replaceAction, ...shared, ...reveal, ...historyActions, wrapAction,
     ] : [
-      edit, find, select, saveAction,
+      edit, find, select, saveAction, ...comparisonActions,
       ...(range ? [attach, action('Selection', 'clear-range', 'Clear range', 'Esc', 'escape')] : []),
       action('Selection', 'copy-lines', range ? 'Copy range' : 'Copy line', 'T', 't', { disabled: tab.snapshot.kind === 'binary' }),
       ...shared,
@@ -636,7 +695,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     {languageActions.panel}
     <box ref={captureBody} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden">
       {prompt ? <box backgroundColor={theme.surface} flexDirection="column">
-        <MultilineInput value={query} cursorPosition={queryCursor} onPaste={createTextPasteHandler(query, queryCursor, value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } })} focused={promptActive()} isInputActive={promptActive} minHeight={1} maxHeight={2} placeholder={prompt === 'rename' ? 'New symbol name' : prompt === 'goto' ? 'Source line number' : prompt === 'block' ? 'firstLine:lastLine:firstColumn:lastColumn' : 'Find literal text in buffer'} onChange={value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } }} onSubmit={runPrompt} onKeyIntercept={event => { if (event.name === 'escape') { request.current?.abort(); setPrompt(undefined); return true }; return false }} />
+        <MultilineInput value={query} cursorPosition={queryCursor} onPaste={createTextPasteHandler(query, queryCursor, value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } })} focused={promptActive()} isInputActive={promptActive} minHeight={1} maxHeight={2} placeholder={prompt === 'compare' ? 'Git ref to compare (default HEAD)' : prompt === 'rename' ? 'New symbol name' : prompt === 'goto' ? 'Source line number' : prompt === 'block' ? 'firstLine:lastLine:firstColumn:lastColumn' : 'Find literal text in buffer'} onChange={value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } }} onSubmit={runPrompt} onKeyIntercept={event => { if (event.name === 'escape') { request.current?.abort(); setPrompt(undefined); return true }; return false }} />
       </box> : editing ? <box backgroundColor={palette.codeBackground} flexDirection="column" flexGrow={1} minHeight={0}>
         <MultilineInput externalUndo value={state.text} cursorPosition={cursor} onPaste={createTextPasteHandler(state.text, cursor, applyInput)} focused={editingActive()} isInputActive={editingActive} minHeight={1} maxHeight={Math.max(1, visibleCount)} onChange={applyInput} onSubmit={() => { if (!editingActive() || !recoveryReadyRef.current) return; const basis = tab.buffer.snapshot(); const before = basis.text.slice(0, basis.selections[0]?.head ?? 0).split('\n').at(-1)!; const indent = /^[\t ]*/.exec(before)?.[0] ?? ''; tab.buffer.insert(`${basis.text.includes('\r\n') ? '\r\n' : '\n'}${indent}`); update() }} onKeyIntercept={event => event.ctrl && ['s','z','y','d','w','tab','/','_'].includes(event.name) || event.name === 'tab' || event.name === 'escape'} />
       </box> : <EditorSourceView lines={viewport.lines} scroll={0} count={visibleCount} width={width} wrap={wrap} horizontal={horizontal} startLine={tab.startLine + scroll} range={range ? { anchor: range.anchor - scroll, line: range.line - scroll } : undefined} palette={palette} theme={theme} path={path} />}

@@ -222,6 +222,10 @@ jobs:
           bun --no-env-file --no-install test --isolate
           src/workspace/__tests__/workspace-git-exact-patch.test.ts
           src/workspace/__tests__/workspace-git-scopes.test.ts
+          src/workspace/__tests__/workspace-git-navigation.test.ts
+          src/workspace/__tests__/workspace-git-revisions.test.ts
+          src/workspace/__tests__/workspace-git-merge.test.ts
+          src/editor/__tests__/editor-merge.test.ts
           src/workspace/__tests__/workspace-git-index-io.test.ts
           src/workspace/__tests__/workspace-git-index.test.ts
           src/workspace/__tests__/workspace-git-commit.test.ts
@@ -258,6 +262,10 @@ jobs:
           src/components/workspace/__tests__/workspace-git-index-panel.test.tsx
           src/components/workspace/__tests__/workspace-diff-review.test.tsx
           src/components/workspace/__tests__/workspace-review-panel.test.tsx
+          src/components/workspace/__tests__/workspace-history-panel.test.tsx
+          src/components/workspace/__tests__/repository-p7.test.tsx
+          src/components/workspace/__tests__/workspace-merge-editor.test.tsx
+          src/components/workspace/__tests__/editor-comparisons.test.tsx
           src/components/workspace/__tests__/workspace-replace-screen.test.tsx
           src/components/workspace/__tests__/editor-file-actions.test.tsx
           src/__tests__/workspace-shell-chat.test.tsx
