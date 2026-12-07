@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
 
 import { RepositoryAuthorityClient } from '../../services/repository-authority-client'
 
@@ -11,7 +13,10 @@ export const nativeBinary = process.env.OPENBUFF_TEST_AUTHORITY_BINARY
 export async function startNativeRepositoryAuthority(root: string, directory: string, activate = true) {
   if (!nativeBinary) throw new Error('Native authority binary required')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
-  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\openbuff-authority-test-${randomUUID()}` : join(directory, 'authority.sock')
+  // macOS limits AF_UNIX paths to SUN_LEN bytes. GitHub-hosted checkout paths
+  // can consume most of that budget before the fixture's temporary directory.
+  // Keep the transport endpoint under /tmp while retaining state in `directory`.
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\openbuff-authority-test-${randomUUID()}` : join(tmpdir(), `ob-authority-${randomUUID()}.sock`)
   const child = spawn(nativeBinary, [
     'daemon', '--root', root, '--state-dir', join(directory, 'state'), '--socket', socketPath,
   ], { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -20,6 +25,7 @@ export async function startNativeRepositoryAuthority(root: string, directory: st
   const stop = async () => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     await closed
+    if (process.platform !== 'win32') await rm(socketPath, { force: true }).catch(() => {})
   }
   try {
     // Readiness is emitted after the listener and store are opened.

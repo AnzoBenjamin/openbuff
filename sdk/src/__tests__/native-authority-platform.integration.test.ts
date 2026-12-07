@@ -78,9 +78,15 @@ nativeTest('daemon death during the publication checkpoint never replays the una
     daemon = await startNativeRepositoryAuthority(root, directory)
     const writer = await NativeRepositoryWriter.select(root, daemon.socketPath)
     const before = await lstat(path.join(root, 'source'), { bigint: true })
+    // On Windows, Node's bigint `dev`/`ino` pair is not the same transport
+    // identity as FILE_ID_INFO used by the native writer. Capture the native
+    // identity through the guarded workspace reader for the checkpoint.
+    const workspaceFiles = await import('../../../cli/src/workspace/workspace-files')
+    const nativeIdentity = (await workspaceFiles.createLocalWorkspaceFiles(root).readFile('source')).mutationBasis?.native
+    if (!nativeIdentity) throw new Error('Native workspace identity unavailable')
     let checked = false
     await expect(action(() => writer!.commitTransaction(randomUUID(), [{ path: 'source', content: 'unapproved',
-      basis: hash('original\r\n'), expectedIdentity: { dev: String(before.dev), ino: String(before.ino) }, requireParent: true,
+      basis: hash('original\r\n'), expectedIdentity: nativeIdentity, requireParent: true,
     }], async () => {
       checked = true
       expect(await readFile(path.join(root, 'source'), 'utf8')).toBe('original\r\n')
