@@ -589,6 +589,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     const basis = snapshot.comparison
     if (!basis || basis.target !== basis.refRevision || snapshot.notice) throw new Error(snapshot.notice ?? 'Revision moved during capture; retry the comparison.')
     const file = await git.revisionFile({ commit: basis.target, path }, signal)
+    if (file.notice || file.truncated) throw new Error(file.notice ?? 'Historical text capture is incomplete.')
     return { text: file.text, revision: `commit:${basis.target}:blob:${file.blob}`, truncated: file.truncated, notice: file.notice }
   }, [git])
   const effectApplied = (notice: string) => {

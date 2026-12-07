@@ -36,7 +36,8 @@ async function fixture(width = 80, captured = capture) {
   const press = async (key: string) => { await React.act(async () => { if (key === 'escape') screen.mockInput.pressEscape(); else if (key === '\x13') screen.mockInput.pressKey('s', { ctrl: true }); else if (key === '\x1a') screen.mockInput.pressKey('z', { ctrl: true }); else screen.mockInput.pressKey(key) }); return frame() }
   const paste = async (text: string) => { await React.act(async () => { await screen.mockInput.pasteBracketedText(text) }); return frame() }
   const batch = async (...keys: string[]) => { await React.act(async () => { for (const key of keys) screen.mockInput.pressKey(key) }); return frame() }
-  return { frame, press, paste, batch, saved, journal, lifecycle, setActive: (value: boolean) => { active = value }, closed: () => closed, close: () => React.act(async () => screen.renderer.destroy()) }
+  const pasteAndAccept = async (text: string) => { await React.act(async () => { await screen.mockInput.pasteBracketedText(text); screen.mockInput.pressEnter({ ctrl: true }) }); return frame() }
+  return { frame, press, paste, pasteAndAccept, batch, saved, journal, lifecycle, setActive: (value: boolean) => { active = value }, closed: () => closed, close: () => React.act(async () => screen.renderer.destroy()) }
 }
 
 nativeTest.each([60, 140])('merge chooses exact CRLF text without writing until Save at width %s', async width => {
@@ -77,6 +78,15 @@ nativeTest('a single input batch selects the new conflict before choosing a side
     expect(screen.journal).toContainEqual(expect.objectContaining({ text: original + 'second theirs\r\n' }))
     expect(await screen.frame()).toContain('block 2/2')
     expect(screen.saved).toEqual([])
+  } finally { await screen.close() }
+})
+
+nativeTest('paste and accept in the same native batch retains the accepted custom bytes', async () => {
+  const screen = await fixture()
+  try {
+    await screen.frame(); await screen.press('e'); await screen.pasteAndAccept('custom')
+    await screen.press('\x13')
+    expect(screen.saved).toEqual(['ours\r\ncustom'])
   } finally { await screen.close() }
 })
 

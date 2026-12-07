@@ -30,6 +30,7 @@ export function WorkspaceMergeEditor({ port, entry, services, width, height, act
   const [selected, setSelected] = useState(0), [source, setSource] = useState<'base' | 'ours' | 'theirs' | 'result'>('result')
   const [offset, setOffset] = useState(0), [, redraw] = useState(0), [editing, setEditing] = useState(false)
   const [input, setInput] = useState({ text: '', cursorPosition: 0, lastEditDueToNav: false })
+  const inputRef = useRef(input)
   const alive = useRef(false), request = useRef<AbortController | undefined>(undefined), liveActive = useRef(active)
   const buffer = useRef<EditorBuffer | undefined>(undefined), currentCapture = useRef<WorkspaceMergeCapture | undefined>(undefined)
   const choices = useRef<Choices>({}), past = useRef<Choices[]>([]), future = useRef<Choices[]>([])
@@ -120,7 +121,8 @@ export function WorkspaceMergeEditor({ port, entry, services, width, height, act
     if (!owns() || request.current || saved.current || editRef.current || !conflict) return
     const text = choices.current[conflict.id] ?? conflict.ours
     editBefore.current = choices.current
-    setInput({ text, cursorPosition: text.length, lastEditDueToNav: false }); editRef.current = true; setEditing(true)
+    inputRef.current = { text, cursorPosition: text.length, lastEditDueToNav: false }
+    setInput(inputRef.current); editRef.current = true; setEditing(true)
   }
   const changeInput = (value: typeof input) => {
     const conflict = chosenConflict()
@@ -128,7 +130,7 @@ export function WorkspaceMergeEditor({ port, entry, services, width, height, act
     if (Buffer.byteLength(value.text) > 256 * 1024) { setNotice('Custom merge result exceeds 256 KiB.'); return }
     const next = { ...choices.current, [conflict.id]: value.text }
     if (choices.current[conflict.id] !== value.text) apply(next)
-    if (currentCapture.current && buffer.current?.snapshot().text === render(currentCapture.current, next)) setInput(value)
+    if (currentCapture.current && buffer.current?.snapshot().text === render(currentCapture.current, next)) { inputRef.current = value; setInput(value) }
   }
   const cancelEdit = () => {
     if (!owns()) return
@@ -138,7 +140,7 @@ export function WorkspaceMergeEditor({ port, entry, services, width, height, act
   const submitEdit = () => {
     const conflict = chosenConflict()
     if (!owns() || !conflict) return
-    apply({ ...choices.current, [conflict.id]: input.text }); editRef.current = false; setEditing(false)
+    apply({ ...choices.current, [conflict.id]: inputRef.current.text }); editRef.current = false; setEditing(false)
   }
   useKeyboard(event => {
     if (!owns() || event.defaultPrevented || event.meta || event.option) return
@@ -171,7 +173,7 @@ export function WorkspaceMergeEditor({ port, entry, services, width, height, act
       focused={owns()} isInputActive={() => owns() && editRef.current && !request.current}
       onChange={changeInput}
       onPaste={createTextPasteHandler(input.text, input.cursorPosition, changeInput)}
-      onSubmit={() => { if (!owns()) return; const at = input.cursorPosition; changeInput({ ...input, text: input.text.slice(0, at) + '\n' + input.text.slice(at), cursorPosition: at + 1 }) }}
+      onSubmit={() => { if (!owns()) return; const value = inputRef.current, at = value.cursorPosition; changeInput({ ...value, text: value.text.slice(0, at) + '\n' + value.text.slice(at), cursorPosition: at + 1 }) }}
       onKeyIntercept={event => { if (event.name === 'escape') { cancelEdit(); return true }; if (event.ctrl && ['return', 'enter'].includes(event.name)) { submitEdit(); return true }; return false }} minHeight={1} maxHeight={page} />
       : width >= 120 ? <box flexDirection="row" gap={1} flexGrow={1} minHeight={0}>
         {pane('BASE', conflict.base, Math.floor((width - 5) / 4))}{pane('OURS', conflict.ours, Math.floor((width - 5) / 4))}{pane('THEIRS', conflict.theirs, Math.floor((width - 5) / 4))}{pane('RESULT', choices.current[conflict.id] ?? conflict.original, Math.floor((width - 5) / 4))}
