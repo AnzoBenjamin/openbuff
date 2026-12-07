@@ -1,7 +1,7 @@
 import { TextAttributes } from '@opentui/core'
 import { expect, test } from 'bun:test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { devNull, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import React from 'react'
 
@@ -255,15 +255,17 @@ test('bounds scan, viewport rows and projection widths while leaving source data
 test('maps an ordinary Git capture with space-containing names and an unterminated source line', async () => {
   const root = await mkdtemp(join(tmpdir(), 'openbuff-review-diff-'))
   try {
+    const config = join(root, 'empty.gitconfig')
     await Promise.all([
+      writeFile(config, ''),
       writeFile(join(root, 'before sample'), 'context\n\nold'),
       writeFile(join(root, 'after sample'), 'context\n\nnew'),
     ])
     const git = Bun.spawnSync(['git', '-c', 'diff.suppressBlankEmpty=true', 'diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--', 'before sample', 'after sample'], {
       cwd: root,
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^git_/i.test(name))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, LC_ALL: 'C' },
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^git_/i.test(name))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config, LC_ALL: 'C' },
     })
-    expect(git.exitCode).toBe(1)
+    if (git.exitCode !== 1) throw new Error(`Git fixture exited ${git.exitCode}: ${git.stderr.toString()}`)
     const document = documentFor(git.stdout.toString())
     const view = buildWorkspaceDiffReview({ document, start: 0, count: 20, width: 80 })
     expect(document.text).toContain(' context\n\n-old')

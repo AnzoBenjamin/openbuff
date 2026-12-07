@@ -174,6 +174,30 @@ nativeTest('Keep closes the requested tab when a delayed snapshot activates anot
   } finally { await editor.close() }
 })
 
+nativeTest('a pending recovery read cannot erase a draft explicitly retained by discard', async () => {
+  let deliver!: (value: undefined) => void
+  const pending = new Promise<undefined>(resolve => { deliver = resolve })
+  const retained: string[] = []
+  const services: EditorServices = { persistence: {
+    save: async () => { throw new Error('This fixture never saves') },
+    readRecovery: () => pending,
+    writeRecovery: async () => {}, clearRecovery: async () => {},
+    retainRecovery: states => { retained.push(...states.map(state => state.text)) },
+  } }
+  const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, services)
+  try {
+    await editor.press('e'); await editor.press('X'); await editor.press('esc')
+    await editor.press('o'); await editor.press('o')
+    expect(retained).toEqual([`X${source}`])
+    expect(await editor.frame()).toContain('Recovered draft available')
+    await React.act(async () => { deliver(undefined); await pending })
+    expect(await editor.frame()).toContain('Recovered draft available')
+    await editor.press('u')
+    expect(editor.tabs.entries.get('one.ts')!.buffer.snapshot()).toMatchObject({ text: `X${source}`, dirty: true })
+    expect(await editor.frame()).toContain('Recovered local draft')
+  } finally { await editor.close() }
+})
+
 nativeTest('discard retains a real draft across later clean tracking, exit Keep and reopening', async () => {
   const temporary = await mkdtemp(path.join(tmpdir(), 'ob-discard-'))
   const root = path.join(temporary, 'project'), stateDir = path.join(temporary, 'private')

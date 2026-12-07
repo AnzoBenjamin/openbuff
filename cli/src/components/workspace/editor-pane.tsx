@@ -121,6 +121,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const [query, setQuery] = useState('')
   const [queryCursor, setQueryCursor] = useState(0)
   const [recovery, setRecovery] = useState<Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>>()
+  const recoveryReadVersion = useRef(0)
   const [saving, setSaving] = useState(false)
   const discard = useRef<{ path: string; version: number; diskHash: string } | undefined>(undefined)
   const compared = useRef<ComparedDisk | undefined>(undefined)
@@ -234,7 +235,9 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   useEffect(() => {
     if (!path) return
     let valid = true
-    services.persistence.readRecovery(path).then(value => { if (valid) { if (value && value.text !== current()?.buffer.snapshot().text) tabLifecycle.current.pin(path); setRecovery(value); render() } }).catch(error => { if (valid) setNotice(`Recovery unavailable: ${errorText(error)}`) })
+    const version = recoveryReadVersion.current
+    const isCurrent = () => valid && pathRef.current === path && recoveryReadVersion.current === version
+    services.persistence.readRecovery(path).then(value => { if (isCurrent()) { if (value && value.text !== current()?.buffer.snapshot().text) tabLifecycle.current.pin(path); setRecovery(value); render() } }).catch(error => { if (isCurrent()) setNotice(`Recovery unavailable: ${errorText(error)}`) })
     return () => { valid = false; request.current?.abort() }
   }, [path, services])
   useEffect(() => {
@@ -457,6 +460,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
         }
         if (state.conflict) tab.buffer.useDisk()
         else tab.buffer.discardLocal()
+        // An older asynchronous lookup may still be returning a pre-discard view.
+        recoveryReadVersion.current++
         setRecovery(state)
         onDirtyChange?.(path, false)
         discard.current = undefined; compared.current = undefined
@@ -480,7 +485,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       const selected = rangeRef.current; const start = Math.min(selected.anchor, selected.line), end = Math.max(selected.anchor, selected.line)
       onAttach({ root, path, kind: 'files', startLine: start + tab.startLine, endLine: end + tab.startLine, revision: state.dirty ? `buffer:${state.version}` : tab.snapshot.revision, truncated: tab.limited, text: tab.buffer.lineRange(start, end + 1).text.replace(/(?:\r\n|\r|\n)$/, '') })
     }
-    else if (event.name === 'u' && recovery) { if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.'); else { tab.buffer.restore(recovery); setRecovery(undefined); update(); setNotice('Recovered local draft · disk unchanged') } }
+    else if (event.name === 'u' && recovery) { if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.'); else { tab.buffer.restore(recovery); recoveryReadVersion.current++; setRecovery(undefined); update(); setNotice('Recovered local draft · disk unchanged') } }
     else if (event.name === 'i') useOutputReaderStore.getState().open({ document: createTextDocument({ id: `buffer:${root}:${path}:${state.version}`, title: `${path}${state.dirty ? ' · unsaved buffer' : ''}`, text: state.text, availability: tab.limited ? 'limited' : 'retained', notice: tab.limited ? 'Bounded source window' : 'Captured editor buffer', provenance: { source: 'capture', identity: path, version: String(state.version), freshness: 'captured', exact: !tab.limited } }) })
     else if (event.name === 'h') { void languageActions.run('hover') }
     else if (event.name === 's') { void languageActions.run('symbols') }
