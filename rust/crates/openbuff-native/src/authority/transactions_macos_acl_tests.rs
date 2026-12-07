@@ -178,7 +178,7 @@ fn absent_and_empty_source_acls_clear_destination_inheritance_and_flags_are_prov
     let observed_flags = snapshot(&flagged).1;
     // Darwin normalizes policy-only empty ACLs to absence. Bind the identity
     // to the policy actually returned by the kernel, not the submitted object.
-    assert_eq!(after.mac_metadata.as_ref().unwrap().acl_flags, Some(observed_flags));
+    assert_eq!(serde_json::to_value(&after).unwrap()["mac_metadata"]["acl_flags"], json!(observed_flags));
     if observed_flags == 0 { assert_eq!(before, after); }
     else { assert_ne!(before, after); }
     let flagged_destination = OpenOptions::new().read(true).write(true).create_new(true)
