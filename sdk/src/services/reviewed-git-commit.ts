@@ -167,7 +167,9 @@ export async function commitReviewedGitTree(input: {
   const ref = snapshot.ref
   if (ref && (!ref.startsWith('refs/heads/') || /[\0\r\n]/.test(ref)))
     throw new Error('Invalid approved branch.')
-  const gitDir = (await text(['rev-parse', '--absolute-git-dir'])).trim()
+  // Git for Windows prints forward slashes; compare the equivalent native
+  // spelling without relaxing the realpath check for aliases or indirections.
+  const gitDir = (await text(['rev-parse', '--absolute-git-dir'])).trim().replaceAll('/', path.sep)
   if (!path.isAbsolute(gitDir) || realpathSync(gitDir) !== gitDir)
     throw new Error('Could not verify the repository Git directory.')
   for (const name of [
@@ -193,7 +195,7 @@ export async function commitReviewedGitTree(input: {
   if (!oid.test(oldOid)) throw new Error('Invalid approved HEAD.')
   const index = path.join(gitDir, 'index')
   const indexLock = `${index}.lock`
-  const scratch = mkdtempSync(path.join(tmpdir(), 'openbuff-reviewed-commit-'))
+  const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), 'openbuff-reviewed-commit-')))
   let lockFd: number | undefined
   let published = false
   let commit = ''
