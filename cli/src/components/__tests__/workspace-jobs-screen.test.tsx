@@ -416,6 +416,28 @@ renderTest('local output ignores an incidental wire-shaped cursor; refresh only 
   }
 })
 
+renderTest('following a local job log refreshes the tail and keeps the reader at the end', async () => {
+  let captures = 0
+  const jobs: LocalWorkspaceJobs = {
+    snapshot: () => ({ jobs: [remoteJob], omitted: 0 }),
+    output: () => ({ text: `FOLLOW ${++captures}`, truncated: false }),
+    subscribe: () => () => {},
+    stop: () => 'unavailable',
+  }
+  const ui = await renderJobs({ jobs, onClose() {} }, 80, 18)
+  try {
+    expect(await ui.key('enter')).toContain('FOLLOW 1')
+    expect(await ui.key('f')).toContain('Following')
+    await React.act(async () => { await Bun.sleep(650) })
+    const followed = await ui.frame()
+    expect(followed).toContain('FOLLOW 2')
+    expect(followed).toContain('Following')
+    expect(captures).toBeGreaterThanOrEqual(2)
+  } finally {
+    await ui.unmount()
+  }
+})
+
 renderTest('suspension leaves the same reader anchor and does not act or reuse a confirmation', async () => {
   let attempts = 0
   let closes = 0

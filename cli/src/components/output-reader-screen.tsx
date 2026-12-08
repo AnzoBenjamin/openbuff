@@ -140,6 +140,8 @@ export function OutputReaderScreen({
   const [notice, setNotice] = useState('')
   const [exportPath, setExportPath] = useState<string | null>(null)
   const [following, setFollowing] = useState(false)
+  const followRefresh = useRef<(() => void) | undefined>(undefined)
+  followRefresh.current = captureControls?.refreshTail
   const [wrapOverride, setWrapOverride] = useState<boolean | null>(
     restoredView?.wrap ?? null,
   )
@@ -621,6 +623,14 @@ export function OutputReaderScreen({
   }, [mode, onClose, detailParents, ownsInput])
   const inputOwnsKeys = mode === 'find' || mode === 'goto' || mode === 'browse'
   const pageActions = mode === 'read' && detailParents.length === 0 ? captureControls : undefined
+  useEffect(() => {
+    if (!following || document?.kind !== 'log' || !captureControls?.refreshTail) return
+    const timer = setInterval(() => {
+      if (ownsInput()) followRefresh.current?.()
+    }, 500)
+    return () => clearInterval(timer)
+  }, [following, document?.kind, captureControls?.refreshTail, ownsInput])
+
   useKeyboard((key) => {
     if (!ownsInput() || inputOwnsKeys || (captureControls && key.defaultPrevented)) return
     if (pageActions && !key.ctrl && !key.meta && !key.option) {

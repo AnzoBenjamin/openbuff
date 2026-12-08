@@ -42,6 +42,7 @@ export function useWorkspaceJobLog({ local, remote, suspended, isInputActive, so
   context.current = { source, suspended, isInputActive, currentJob }
   const active = useCallback(() => !context.current.suspended && context.current.isInputActive?.() !== false, [])
   const pending = useRef<object | undefined>(undefined)
+  const captureRef = useRef<((target: JobIdentity, before?: WorkspaceJobOutputCursor) => Promise<void>) | undefined>(undefined)
   const [view, setView] = useState<LogView>()
   const [status, setStatus] = useState('')
   const [loading, setLoading] = useState(false)
@@ -111,6 +112,7 @@ export function useWorkspaceJobLog({ local, remote, suspended, isInputActive, so
     const document = createTextDocument({
       id: `jobs:${id}:${jobIdentityKey(target)}:${before ? `${before.sequence}:${before.offset}` : 'tail'}`,
       title: `${jobLabel(job.label)} · log ${before ? 'page' : 'tail'}`,
+      kind: 'log',
       text: output.text,
       availability: output.truncated ? 'limited' : 'retained',
       notice: `${local ? 'Tail only' : before ? 'Older capture' : 'Captured tail'} · ${!output.text ? 'No output captured' : extent}`,
@@ -131,6 +133,7 @@ export function useWorkspaceJobLog({ local, remote, suspended, isInputActive, so
     })
     setStatus('')
   }
+  captureRef.current = capture
 
   const openSource = useCallback(async (
     capture: OutputDocument, line: number, signal: AbortSignal, complete: (result: OutputDocument | string) => void,
@@ -203,9 +206,9 @@ export function useWorkspaceJobLog({ local, remote, suspended, isInputActive, so
     freeze({ ...old, page, newer: old.newer.slice(0, -1) })
     setStatus('')
   }
-  const refresh = () => {
-    if (current.current) void capture(current.current.target)
-  }
+  const refresh = useCallback(() => {
+    if (current.current) void captureRef.current?.(current.current.target)
+  }, [])
   const older = () => {
     const log = current.current
     if (log?.page.nextBefore) void capture(log.target, log.page.nextBefore)
