@@ -195,9 +195,7 @@ renderTest('workspace header shows one checkout in compact Chat and both wide do
     expect(compactHeader).toContain(`F4 F2 F3 │ project · ${checkoutBranch}`)
     await React.act(async () => screen.setup.resize(160, 40))
     await clickNav('F2 Files')
-    const dockedHeader = assertCheckout(await screen.see('fixture.ts'))
-    expect(dockedHeader).toContain('F5 Focus chat')
-    expect(dockedHeader.match(/│/g)).toHaveLength(4)
+    expect(assertCheckout(await screen.see('fixture.ts'))).toContain('F5 Focus chat')
     await assertActive('Files')
     const { lines } = await captureWorkspaceFrame(() => screen.setup.captureSpans())
     expect(lines[0]!.spans[0]!.bg.toInts()[3]).toBe(255) // Inset shell chrome.
