@@ -48,6 +48,8 @@ export type CreateRunConfigParams = {
   signal: AbortSignal
   costMode?: 'lite' | 'normal' | 'max' | 'experimental' | 'ask'
   extraCodebuffMetadata?: Record<string, string>
+  onRootRunRegistered?: RunOptions['onRootRunRegistered']
+  onFilesystemMutation?: (event: FilesystemMutationEvent) => void
   // P2-3: Mid-turn checkpoint. When provided, the SDK invokes this callback
   // with the main agent's state snapshot every ~30s during the step loop.
   // The CLI host persists it so a crashed session can resume mid-turn.
@@ -232,6 +234,7 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
     signal: params.signal,
     costMode,
     extraCodebuffMetadata,
+    ...(params.onRootRunRegistered ? { onRootRunRegistered: params.onRootRunRegistered } : {}),
     onCheckpoint,
     resumeInterruptedTurn,
     approvalMode,
@@ -258,6 +261,8 @@ export const createRunConfig = (params: CreateRunConfigParams) => {
       return response.answers?.[0]?.selectedOption === 'Allow once'
     },
     onFilesystemMutation: (event: FilesystemMutationEvent) => {
+      try { params.onFilesystemMutation?.(event) }
+      catch { /* Optional private evidence cannot disable index invalidation. */ }
       try {
         const indexingConfig = loadProviderConfigSync().config.indexing
         if (indexingConfig.enabled === false) return

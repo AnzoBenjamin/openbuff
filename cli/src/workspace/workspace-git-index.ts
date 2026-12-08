@@ -55,8 +55,8 @@ export interface WorkspaceGitIndexPort {
   /** For precise selections, supply the version and IDs from a file preview. */
   preview(entry: WorkspaceChangeEntry, selection: WorkspaceGitIndexSelection,
     signal?: AbortSignal): Promise<WorkspaceGitIndexPreview>
-  /** A token is service-local, valid for one confirmation, and is superseded by a new preview. */
-  apply(token: string, signal?: AbortSignal): Promise<WorkspaceGitIndexApplyResult>
+  /** A service-local token is single-use and superseded by a new preview. `stillOwned` checks live confirmation at publication. */
+  apply(token: string, signal?: AbortSignal, stillOwned?: () => boolean): Promise<WorkspaceGitIndexApplyResult>
 }
 
 type Content = { mode: WorkspaceGitFileMode; bytes: Buffer }
@@ -205,7 +205,9 @@ function verifyEntry(entry: WorkspaceChangeEntry, action: Action, exact: Basis) 
   }
 }
 
-async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSignal): Promise<string | null> {
+async function install(checkout: Checkout, prepared: Prepared, signal: AbortSignal | undefined,
+  checkConsent: () => void): Promise<string | null> {
+  checkConsent()
   const { basis, action, path, next, version } = prepared
   // Windows TMP can contain a DOS short-name alias. Canonicalize the trusted
   // temp base before creating the scratch directory, not the user's checkout.
@@ -224,8 +226,8 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
     if (!output) throw new Error('Git did not produce a prepared index.')
     verifyWorkspaceGitIndex(basis.entries, parseWorkspaceGitIndex(output, basis.format), basis.key, expected)
 
-    checkGitIndexCancellation(signal)
     await checkout.verify()
+    checkConsent()
     const gitPath = fdPath(checkout.gitDir)
     const lockPath = join(gitPath, 'index.lock')
     if (windows && basis.realIndex && !(basis.realIndex.mode & 0o200))
@@ -239,19 +241,23 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
     const close = () => lock.close().catch(() => {})
     try {
       owned = await lock.stat({ bigint: true })
+      checkConsent()
       // Windows has no POSIX index mode to copy. Only writable indexes enter there.
       if (basis.realIndex && !windows) await lock.chmod(basis.realIndex.mode)
       await lock.writeFile(output)
       await lock.sync()
       const revalidate = async () => {
+        checkConsent()
         if ((await capture(checkout, path, action, signal)).version !== version)
           throw new Error('Git index preview is stale; refresh before retrying.')
+        checkConsent()
       }
       await revalidate()
       if (expected && next && expected.oid !== basis.headOid && expected.oid !== basis.entries.get(basis.key)?.oid) {
         // A cancelled or stale operation may leave an unreachable immutable blob;
         // the real index still points to its exact prior content.
         await publishGitIndexBlob(checkout.gitDir, expected.oid, next.bytes, signal)
+        checkConsent()
         const verified = await gitIndexCommand(checkout.root, ['cat-file', 'blob', expected.oid], {
           gitDir: await gitChildDirectoryPath(checkout.gitDir), max: GIT_FILE_LIMIT, signal,
         })
@@ -263,9 +269,9 @@ async function install(checkout: Checkout, prepared: Prepared, signal?: AbortSig
       // ownership after close and never remove index or another writer's lock.
       if (windows) await lock.close()
       await checkout.verify()
-      // Only the rename publishes. Do not observe cancellation after it or report a
-      // refusal when the replacement has already become visible to other clients.
-      await publishGitIndexLock(checkout.gitDir, owned, () => checkGitIndexCancellation(signal))
+      // The final consent check and rename share a synchronous publication path.
+      // Do not report lost consent after the replacement is already visible.
+      await publishGitIndexLock(checkout.gitDir, owned, checkConsent)
       installed = true
       return expected?.oid ?? null
     } finally {
@@ -358,12 +364,18 @@ export function createLocalWorkspaceGitIndex(root: string): WorkspaceGitIndexPor
           capabilities: { file: true, hunk: !!patch, lines: !!patch, ...(precisionReason ? { precisionReason } : {}) } }
       } catch (error) { return { kind: 'unavailable', notice: message(error) } }
     },
-    async apply(token, signal) {
+    async apply(token, signal, stillOwned) {
       if (!pending || pending.token !== token) return { kind: 'refused', notice: 'Git index preview token is stale or unavailable.' }
       const prepared = pending
       pending = undefined
+      const checkConsent = () => {
+        checkGitIndexCancellation(signal)
+        if (stillOwned && stillOwned() !== true)
+          throw new Error('Git index confirmation no longer owns this checkout action.')
+      }
       try {
-        const oid = await withCheckout(signal, checkout => install(checkout, prepared, signal))
+        checkConsent()
+        const oid = await withCheckout(signal, checkout => install(checkout, prepared, signal, checkConsent))
         return { kind: 'applied', oid }
       } catch (error) { return { kind: 'refused', notice: message(error) } }
     },

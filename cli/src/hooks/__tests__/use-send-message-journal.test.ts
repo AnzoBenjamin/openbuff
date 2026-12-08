@@ -7,6 +7,7 @@ import {
   mock,
   spyOn,
 } from 'bun:test'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import React from 'react'
@@ -16,6 +17,12 @@ import * as codebuffClientModule from '../../utils/codebuff-client'
 import * as localAgentRegistryModule from '../../utils/local-agent-registry'
 import * as deferredRegistriesModule from '../../services/deferred-registries'
 import * as createRunConfigModule from '../../utils/create-run-config'
+import * as auth from '../../utils/auth'
+import * as coordination from '../../utils/coordination'
+import * as storage from '../../utils/run-state-storage'
+import { createWorkspaceSelectionAttachment } from '../../workspace/source-selection'
+import { createWorkspaceReviewRunStore, workspaceReviewRunStateDir } from '../../workspace/workspace-review-run-links'
+import type { OpenbuffClientOptions, RunOptions, RunState } from '@openbuff/sdk'
 
 // Ensure required env vars exist so logger/env parsing succeeds in tests
 // (same preamble as send-message.test.ts).
@@ -212,6 +219,90 @@ describe('useSendMessage journal lazy-open ordering', () => {
     expect(options.isChainInProgressRef.current).toBe(false)
     expect(openRunJournalCalls).toHaveLength(0)
     store.reset()
+  })
+
+  it('binds only the queued attachments at successful dequeue and persists exact Chat and SDK identities', async () => {
+    const project = await import('../../project-files')
+    const { useChatStore } = await import('../../state/chat-store')
+    const work = await mkdtemp(path.join(tmpdir(), 'openbuff-review-send-'))
+    const root = path.join(work, 'worktree'), profile = path.join(work, 'profile')
+    const oldRoot = project.getProjectRoot(), oldChat = project.getCurrentChatId()
+    const noteId = 'a11ce000-0000-0000-0000-000000000000', otherNoteId = 'a11ce001-0000-0000-0000-000000000000'
+    const revision = 'original-diff-revision'
+    const expectedText = 'original note and patch'
+    const capture = (id: string, text: string) => createWorkspaceSelectionAttachment({
+      kind: 'changes', root, path: 'source.ts', startLine: 1, endLine: 1, revision, truncated: false, text,
+    }, `attachment-${id}`, { noteId: id, revision, root })!
+    const saved = capture(noteId, expectedText)
+    const draft = capture(otherNoteId, 'not committed from the live composer')
+    let calls = 0, commits = 0
+    readinessResult = { ok: true }
+    await mkdir(root)
+    project.setProjectRoot(root)
+    project.setCurrentChatId('review-chat')
+    useChatStore.getState().reset()
+    useChatStore.setState({ pendingAttachments: [draft] })
+    const store = createWorkspaceReviewRunStore(root, workspaceReviewRunStateDir(profile))
+    try {
+      spyOn(auth, 'getConfigDir').mockReturnValue(profile)
+      spyOn(coordination, 'getLocalCoordination').mockImplementation(async () => { throw new Error('unused') })
+      spyOn(storage, 'saveChatState').mockImplementation(() => {})
+      spyOn(storage, 'clearCheckpoint').mockResolvedValue(undefined)
+      spyOn(createRunConfigModule, 'createRunConfig').mockImplementation(params => ({
+        prompt: params.prompt,
+        onRootRunRegistered: params.onRootRunRegistered,
+        onFilesystemMutation: params.onFilesystemMutation,
+      }) as ReturnType<typeof createRunConfigModule.createRunConfig>)
+      const run = async (options: RunOptions & OpenbuffClientOptions): Promise<RunState> => {
+        calls++
+        const [submission] = await store.list(noteId, revision)
+        expect(submission?.kind).toBe('submission')
+        expect(options.prompt).toContain(expectedText)
+        expect(options.prompt).not.toContain(noteId)
+        expect(options.prompt).not.toContain(draft.content)
+        options.onRootRunRegistered?.('actual-sdk-root')
+        await options.onFilesystemMutation?.({
+          owner: { runId: 'actual-sdk-root', rootRunId: 'actual-sdk-root' },
+          toolName: 'edit_transaction', callId: 'action', operationId: 'operation', receiptId: 'receipt',
+          workspaceRevision: 1, workspaceSnapshotId: 'snapshot',
+          actions: [{ action: 'update', path: 'source.ts', beforeHash: 'a'.repeat(64), afterHash: 'b'.repeat(64) }],
+        })
+        return { output: { type: 'error', message: 'fixture failure' }, runOutcome: { termination: 'failed' } }
+      }
+      spyOn(codebuffClientModule, 'getCodebuffClient').mockImplementation(
+        (async () => ({ options: { cwd: root }, run })) as unknown as typeof codebuffClientModule.getCodebuffClient,
+      )
+      const { sendMessage } = useSendMessage(buildHookOptions())
+      const send = () => ({ content: 'Please consider this note', agentMode: 'DEFAULT' as const, attachments: [saved] })
+      expect(await sendMessage(send(), {
+        isPending: () => true, tryCommit: () => { commits++; return false },
+      })).toEqual({ status: 'not-started', reason: 'queued-item-removed' })
+      expect(await store.list(noteId, revision)).toEqual([])
+      expect(calls).toBe(0)
+
+      const accepted = await sendMessage(send(), { isPending: () => true, tryCommit: () => { commits++; return true } })
+      if (accepted.status !== 'accepted' || accepted.disposition !== 'started') throw Error('Expected committed send')
+      await accepted.completion
+      expect(commits).toBe(2)
+      expect(calls).toBe(1)
+      const messages = useChatStore.getState().messages
+      const user = messages.find(message => message.variant === 'user')
+      const ai = messages.findLast(message => message.variant === 'ai')
+      expect(user).toBeDefined()
+      expect(ai).toBeDefined()
+      expect(JSON.stringify(messages)).not.toContain('reviewProvenance')
+      expect(useChatStore.getState().pendingAttachments).toEqual([draft])
+      expect(await store.list(otherNoteId, revision)).toEqual([])
+      expect(await store.list(noteId, revision)).toMatchObject([{
+        kind: 'run', chatId: 'review-chat', userMessageId: user?.id, aiMessageId: ai?.id, runId: 'actual-sdk-root',
+        terminalOutcome: { termination: 'failed' }, receipts: [{ receiptId: 'receipt' }],
+      }])
+    } finally {
+      useChatStore.getState().reset()
+      project.setProjectRoot(oldRoot)
+      project.setCurrentChatId(oldChat)
+      await rm(work, { recursive: true, force: true })
+    }
   })
 
   it('opens the run journal only after the readiness gate passes (control)', async () => {

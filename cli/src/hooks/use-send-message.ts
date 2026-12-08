@@ -9,6 +9,7 @@ import {
   readDetachedWorkers,
   watchRunSteering,
 } from '@openbuff/sdk'
+import path from 'node:path'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { getCurrentChatId, getProjectRoot, setCurrentChatId } from '../project-files'
@@ -58,6 +59,7 @@ import { whenRegistriesReady } from '../services/deferred-registries'
 import { hydrateContextArchiveSnapshots } from '../services/memory-v2/context-archive-sync'
 import { yieldToEventLoop } from '../utils/yield-to-event-loop'
 import { isTurnBisectionRunning } from '../utils/turn-snapshots'
+import { bindWorkspaceReviewRun, workspaceReviewRunStateDir } from '../workspace/workspace-review-run-links'
 
 import type { ElapsedTimeTracker } from './use-elapsed-time'
 import type { StreamStatus } from './use-message-queue'
@@ -898,6 +900,9 @@ export const useSendMessage = ({
       }
 
       const attached = getAttachTarget() !== undefined
+      const reviewScope = !attached && attachmentCandidates.some(attachment =>
+        attachment.kind === 'text' && attachment.reviewProvenance !== undefined)
+        ? captureRestoreScope() : undefined
       if (attached && !reviewOnly && (selectedMode !== 'DEFAULT' || agentId !== undefined)) {
         return rejectAdmission(ATTACHED_MODE_UNAVAILABLE, ATTACHED_MODE_UNAVAILABLE)
       }
@@ -1066,6 +1071,23 @@ export const useSendMessage = ({
 
       // Create AI message shell and setup streaming context
       const aiMessageId = generateAiMessageId()
+      // This is exactly the array prepareUserMessage committed (and, for a
+      // queued send, only after tryCommit). Never bind the live composer again.
+      const isReviewRunOwner = () => reviewScope !== undefined && isCurrentRunOwner() && restoreScopeIsCurrent(reviewScope)
+      const clientRoot = client?.options?.cwd
+      const reviewRun = reviewScope && !client?.options?.backend && clientRoot &&
+        path.resolve(clientRoot) === path.resolve(reviewScope.cwd) && isReviewRunOwner()
+        ? bindWorkspaceReviewRun({
+          attachments: attachmentCandidates,
+          root: reviewScope.cwd,
+          stateDir: workspaceReviewRunStateDir(reviewScope.profile),
+          chatId: ownerChatId,
+          chatSessionId: ownerChatSessionId,
+          userMessageId,
+          aiMessageId,
+          isCurrent: isReviewRunOwner,
+          onUnavailable: () => logger.warn({}, '[send-message] Private review run links unavailable'),
+        }) : undefined
       const aiMessage = createAiMessageShell(aiMessageId)
       const steering = createRunSteering()
       const steeringTurn: TrackedSteering = {
@@ -1148,7 +1170,9 @@ export const useSendMessage = ({
       // promise so router/queue callers can distinguish acceptance from run
       // completion without weakening run ownership or cleanup.
       const completion = (async (): Promise<void> => {
+        let reviewRunDispatched = false
         try {
+          if (reviewRun) await reviewRun.recordSubmission()
           if (reviewOnly) {
             executionToken = Symbol('sdk-advisory-review')
             sdkExecutionRef.current = executionToken
@@ -1265,6 +1289,10 @@ export const useSendMessage = ({
               : undefined,
             signal: abortController.signal,
             costMode: AGENT_MODE_TO_COST_MODE[agentMode],
+            ...(!resumeInterruptedTurn && reviewRun && isReviewRunOwner() && {
+              onRootRunRegistered: reviewRun.onRootRunRegistered,
+              onFilesystemMutation: reviewRun.onFilesystemMutation,
+            }),
             onCheckpoint: (agentState) => {
               if (isCurrentRunActive(abortController.signal)) {
                 saveCheckpoint(userMessageId, agentState)
@@ -1293,6 +1321,7 @@ export const useSendMessage = ({
           const workspaceManagedWorkers = coordination && !attached && !coordinationTaskId && client.options?.cwd
             ? captureManagedWorkerLead(client.options.cwd, coordination, () => isCurrentRunOwner() && !abortController.signal.aborted && getCurrentChatId() === ownerChatId && !getAttachTarget())
             : undefined
+          reviewRunDispatched = !!reviewRun && !resumeInterruptedTurn && isReviewRunOwner()
           let runState = await client.run({
             ...runConfig,
             ...(workspaceManagedWorkers && { workspaceManagedWorkers }),
@@ -1339,6 +1368,7 @@ export const useSendMessage = ({
               : {}),
           })
 
+          if (reviewRunDispatched) await reviewRun?.finish(runState)
           finishSteeringTurn()
 
           // Accept an aborted run's preserved state while it still owns the send.
@@ -1400,6 +1430,7 @@ export const useSendMessage = ({
             },
           })
         } catch (error) {
+          if (reviewRunDispatched) await reviewRun?.failed(abortController.signal.aborted)
           finishSteeringTurn()
           if (isCurrentRunOwner() && !abortController.signal.aborted) {
             handleRunError({

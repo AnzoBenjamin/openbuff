@@ -12,8 +12,6 @@ const populated: ComposerContextProps = {
   model: 'gpt-5.4',
   provider: 'OpenAI',
   effort: 'High',
-  branch: 'feat/composer',
-  worktree: 'openbuff-ui',
   remoteRepo: 'org/openbuff',
   usage: { cachePercent: 50, inputTokens: 12_400, outputTokens: 620 },
 }
@@ -21,8 +19,6 @@ const missing = {
   model: null,
   provider: null,
   effort: null,
-  branch: null,
-  worktree: null,
   remoteRepo: null,
   usage: null,
 }
@@ -90,17 +86,17 @@ async function renderRails(overrides: Partial<ComposerContextProps> = {}) {
   }
 }
 
-nativeTest('shows route and session telemetry above Git', async () => {
+nativeTest('shows route and session telemetry above the distinct remote repository', async () => {
   expect(await renderRails()).toEqual([
     ' gpt-5.4 · OpenAI · Effort High · Session cache 50% · Session tokens 12.4k in / 620 out',
-    ' Branch feat/composer · Worktree openbuff-ui · Remote org/openbuff',
+    ' Remote org/openbuff',
   ])
 })
 
 nativeTest('fits two rails at 54 columns', async () => {
   expect(await renderRails({ width: 54 })).toEqual([
     ' gpt-5.4 · OpenAI · Effort High · Session cache 50%',
-    ' Branch feat/composer · Worktree openbuff-ui',
+    ' Remote org/openbuff',
   ])
 })
 
@@ -110,23 +106,11 @@ nativeTest('shows a measured 0% in compact mode', async () => {
   ).toEqual([' gpt-5.4 · OpenAI · Effort High · Cache 0%'])
 })
 
-nativeTest('falls back to the branch in compact mode', async () => {
-  expect(
-    await renderRails({
-      width: 54,
-      compact: true,
-      branch: 'main',
-      usage: {},
-    }),
-  ).toEqual([' gpt-5.4 · OpenAI · Effort High · Branch main'])
-  expect(
-    await renderRails({
-      width: 44,
-      compact: true,
-      branch: 'ab',
-      usage: { cachePercent: 100 },
-    }),
-  ).toEqual([' gpt-5.4 · OpenAI · Effort High · Branch ab'])
+nativeTest('keeps one composer route rail in compact mode without cache telemetry', async () => {
+  expect(await renderRails({ width: 54, compact: true, usage: {} }))
+    .toEqual([' gpt-5.4 · OpenAI · Effort High'])
+  expect(await renderRails({ width: 44, compact: true, usage: { cachePercent: 100 } }))
+    .toEqual([' gpt-5.4 · OpenAI · Effort High'])
 })
 
 nativeTest('distinguishes missing values without blank rails', async () => {
@@ -150,12 +134,10 @@ nativeTest('clips graphemes and strips terminal controls', async () => {
     await renderRails({
       width: 54,
       model: `\x1b[35m${prefix}${emoji}/latest\x1b[0m`,
-      branch:
-        'topic/\x1b]0;do-not-draw\x07\x1b[31mwork\x1b[0m\r\nitem\u2028next\u0085note\u007f\u0007\u202e',
-      worktree: '\x00\u2029\t',
-      remoteRepo: null,
+      remoteRepo:
+        'org/\x1b]0;do-not-draw\x07\x1b[31mwork\x1b[0m\r\nitem\u2028next\u0085note\u007f\u0007\u202e',
     }),
-  ).toEqual([` ${prefix}…`, ' Branch topic/work item next note'])
+  ).toEqual([` ${prefix}…`, ' Remote org/work item next note'])
 })
 
 nativeTest('hides rails with no content cells', async () => {

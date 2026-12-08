@@ -2048,6 +2048,7 @@ async function applyChange(params: {
       ),
     }
   }
+  const portablePath = authorization.path.portablePath
   const operationId = crypto.randomUUID()
   authority.registerOperation({
     id: operationId,
@@ -2264,17 +2265,17 @@ async function applyChange(params: {
               actionId: `${operationId}:0`,
               index: 0,
               action: exists ? 'update' : 'create',
-              path: relativePath,
+              path: portablePath,
               beforeHash,
             },
           ],
-          expectedFinalHashes: { [relativePath]: expectedFinalHash },
+          expectedFinalHashes: { [portablePath]: expectedFinalHash },
         })
         authority.finishCommit(begun.lease, { succeeded: true })
         const afterHash = authorityReceipt.actions[0]!.afterHash!
         return {
           status: exists ? 'modified' : 'created',
-          file: relativePath,
+          file: portablePath,
           operationId,
           beforeHash,
           afterHash,

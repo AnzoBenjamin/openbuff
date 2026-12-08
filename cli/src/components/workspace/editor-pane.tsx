@@ -1,5 +1,6 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { KeyEvent } from '@opentui/core'
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { TextAttributes, type BoxRenderable, type KeyEvent } from '@opentui/core'
+import stringWidth from 'string-width'
 import type { EditorLanguageService } from '@openbuff/sdk'
 import { useAppContext } from '@opentui/react'
 import { createHash } from 'node:crypto'
@@ -27,6 +28,7 @@ import { useOutputReaderStore } from '../../state/output-reader-store'
 import { createWorkspaceDocument } from '../../workspace/workspace-document'
 import { readWorkspaceLineWindow } from '../../workspace/workspace-lines'
 import type { WorkspaceObservation } from '../../workspace/workspace-observation'
+import { WorkspaceActionBar, WorkspaceActionsMenu, type WorkspaceAction } from './workspace-actions'
 
 export type EditorLanguagePort = Pick<EditorLanguageService, 'request' | 'dispose'> & Partial<Pick<EditorLanguageService, 'releaseDocument'>>
 type EditorPersistence = ReturnType<typeof createEditorPersistence>
@@ -38,6 +40,36 @@ export interface EditorServices {
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
+const fit = (value: string, width: number) => stringWidth(value) <= width ? value : width > 0 ? `${sliceTextCells(value, 0, width - 1)}…` : ''
+type EditorShortcut = Pick<KeyEvent, 'name'> & Partial<Pick<KeyEvent, 'ctrl' | 'shift' | 'meta' | 'option'>>
+type EditorPrompt = 'find' | 'goto' | 'block' | 'rename'
+
+function EditorTabStrip({ entries, path, width, focused, active, onSwitch }: {
+  entries: Map<string, Tab>; path: string; width: number; focused: boolean; active(): boolean; onSwitch(path: string): void
+}) {
+  const theme = useTheme()
+  const tabs = [...entries]
+  const index = Math.max(0, tabs.findIndex(([name]) => name === path))
+  const limit = Math.max(1, Math.min(8, Math.floor((width - 5) / 14)))
+  const start = Math.max(0, Math.min(index - Math.floor(limit / 2), tabs.length - limit))
+  const hidden = Math.max(0, tabs.length - limit)
+  const overflow = hidden && width >= 10 ? `+${hidden}` : ''
+  const shown = tabs.slice(start, start + limit)
+  const tabWidth = Math.min(30, Math.floor((width - (overflow ? overflow.length + 1 : 0) - Math.max(0, shown.length - 1)) / Math.max(1, shown.length)))
+  return <box flexDirection="row" gap={1} height={1} flexShrink={0} overflow="hidden">
+    {shown.map(([name, tab]) => {
+      const selected = path === name
+      const marker = selected ? '› ' : ''
+      const dirty = tab.buffer.snapshot().dirty ? '*' : ''
+      const preview = !tab.pinned && tabWidth >= 14 ? ' [preview]' : !tab.pinned && tabWidth >= 6 ? '~' : ''
+      const filename = fit(clean(name.split('/').at(-1) ?? name), Math.max(0, tabWidth - marker.length - dirty.length - preview.length))
+      return <Button key={name} flexShrink={0} focusable={false} isInputActive={active} onClick={() => onSwitch(name)} backgroundColor={selected ? theme.surface : undefined}>
+        <text wrapMode="none" fg={selected ? focused ? theme.primary : theme.foreground : theme.muted} attributes={selected ? TextAttributes.BOLD : 0}>{sliceTextCells(`${marker}${filename}${dirty}${preview}`, 0, tabWidth)}</text>
+      </Button>
+    })}
+    {!!overflow && <text fg={theme.muted} wrapMode="none">{overflow}</text>}
+  </box>
+}
 type ComparedDisk = { path: string; version: number; diskHash: string; diskIdentity?: WorkspaceMutationBasis }
 const sameComparedDisk = (a: ComparedDisk | undefined, b: ComparedDisk) =>
   a?.path === b.path && a.version === b.version && a.diskHash === b.diskHash &&
@@ -72,15 +104,24 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const [range, setRange] = useState<{ anchor: number; line: number }>()
   const rangeRef = useRef<typeof range>(undefined)
   const [notice, setNotice] = useState('')
-  const [replaceOpen, setReplaceOpen] = useState(false)
+  const [replaceOpen, updateReplaceOpen] = useState(false)
+  const replaceRef = useRef(false)
+  const setReplaceOpen = (open: boolean) => { replaceRef.current = open; updateReplaceOpen(open) }
+  // Keyboard and paste can arrive in the same native batch before the modal mounts.
+  const [actionsOpen, updateActionsOpen] = useState(false)
+  const actionsRef = useRef(false)
+  const setActionsOpen = (open: boolean) => { actionsRef.current = open; updateActionsOpen(open) }
   const [wrap, setWrap] = useState(false)
   const [horizontal, setHorizontal] = useState(0)
   const bookmarks = useRef(new Map<string, number>())
   const lastFind = useRef('')
-  const [prompt, setPrompt] = useState<'find' | 'goto' | 'block' | 'rename' | undefined>()
+  const [prompt, updatePrompt] = useState<EditorPrompt>()
+  const promptRef = useRef<EditorPrompt | undefined>(undefined)
+  const setPrompt = (value: EditorPrompt | undefined) => { promptRef.current = value; updatePrompt(value) }
   const [query, setQuery] = useState('')
   const [queryCursor, setQueryCursor] = useState(0)
   const [recovery, setRecovery] = useState<Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>>()
+  const recoveryReadVersion = useRef(0)
   const [saving, setSaving] = useState(false)
   const discard = useRef<{ path: string; version: number; diskHash: string } | undefined>(undefined)
   const compared = useRef<ComparedDisk | undefined>(undefined)
@@ -89,6 +130,24 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const recoveryQueue = useRef({ pending: new Map<string, ReturnType<EditorBuffer['snapshot']> | undefined>(), running: false })
   const request = useRef<AbortController | undefined>(undefined)
   const enabled = () => isInputActive ? isInputActive() : active
+  const contentActive = () => enabled() && !actionsRef.current && !promptRef.current && !replaceRef.current
+  const editingActive = () => contentActive() && editingRef.current
+  const promptActive = () => enabled() && !actionsRef.current && !replaceRef.current && !!promptRef.current
+  const menuActive = () => enabled() && actionsRef.current
+  const openActions = () => {
+    if (!contentActive() || !current()) return
+    navigationRequest.current?.abort()
+    setActionsOpen(true)
+  }
+  const [bodyHeight, setBodyHeight] = useState<number>()
+  const captureBody = useCallback((node: BoxRenderable | null) => {
+    if (!node) return
+    const update = () => { setBodyHeight(Math.max(0, Math.floor(node.height))) }
+    node.onSizeChange = update
+    update()
+    return () => { if (node.onSizeChange === update) node.onSizeChange = undefined }
+  }, [])
+  const visibleCount = Math.max(0, bodyHeight ?? terminalHeight - 3)
   const { keyHandler } = useAppContext()
   const render = () => redraw(n => n + 1)
   const current = () => tabs.current.get(pathRef.current)
@@ -145,7 +204,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     const tab = tabs.current.get(next); if (!tab) return
     navigationRequest.current?.abort(); request.current?.abort()
     if (line !== undefined && !tab.limited) tab.scroll = Math.max(0, Math.min(tab.buffer.lineCount - 1, line - 1))
-    pathRef.current = next; setPath(next); setPosition(tab.scroll); clearRange(); setRecovery(undefined); setReplaceOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
+    pathRef.current = next; setPath(next); setPosition(tab.scroll); clearRange(); setRecovery(undefined); setPrompt(undefined); setReplaceOpen(false); setActionsOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
     if (record) history.current.visit({ path: next, line: line ?? tab.startLine + tab.scroll })
     render()
   }
@@ -176,7 +235,9 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   useEffect(() => {
     if (!path) return
     let valid = true
-    services.persistence.readRecovery(path).then(value => { if (valid) { if (value && value.text !== current()?.buffer.snapshot().text) tabLifecycle.current.pin(path); setRecovery(value); render() } }).catch(error => { if (valid) setNotice(`Recovery unavailable: ${errorText(error)}`) })
+    const version = recoveryReadVersion.current
+    const isCurrent = () => valid && pathRef.current === path && recoveryReadVersion.current === version
+    services.persistence.readRecovery(path).then(value => { if (isCurrent()) { if (value && value.text !== current()?.buffer.snapshot().text) tabLifecycle.current.pin(path); setRecovery(value); render() } }).catch(error => { if (isCurrent()) setNotice(`Recovery unavailable: ${errorText(error)}`) })
     return () => { valid = false; request.current?.abort() }
   }, [path, services])
   useEffect(() => {
@@ -299,7 +360,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     else { languageActions.clear(); request.current?.abort(); navigationRequest.current?.abort(); pathRef.current = ''; setPath(''); setEdit(false); onLeave(); render() }
   }
   const runPrompt = async () => {
-    const tab = current(); if (!tab) return
+    const tab = current(); if (!tab || !promptActive()) return
     const state = tab.buffer.snapshot()
     if (prompt === 'rename') { setPrompt(undefined); void languageActions.run('rename', query); return }
     if (prompt === 'block') {
@@ -336,27 +397,24 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     setPrompt(undefined); setQuery(''); render()
   }
   const languageActions = useEditorLanguage({ root, files, tabs: tabLifecycle.current, service: services.language,
-    current, path: () => pathRef.current, enabled, canMutate: () => recoveryReadyRef.current, notice: setNotice, update, jump: jumpToLine,
+    current, path: () => pathRef.current, enabled: contentActive, canMutate: () => recoveryReadyRef.current, notice: setNotice, update, jump: jumpToLine,
     changed: paths => { for (const path of paths) { const tab = tabs.current.get(path); if (tab) { tabLifecycle.current.pin(path); onDirtyChange?.(path, tab.buffer.snapshot().dirty); rememberRecovery(tab, false) } }; update() },
     open: (target, line) => onOpen?.(target, line), width: terminalWidth, height: terminalHeight })
-  const handleKey = (event: KeyEvent) => {
-    if (!enabled() || event.defaultPrevented || prompt || replaceOpen) return
+  const runShortcut = (event: EditorShortcut): boolean => {
     if (!editingRef.current && event.option && !event.ctrl && ['left', 'right'].includes(event.name)) {
-      void navigateHistory(event.name === 'left' ? -1 : 1); event.preventDefault(); return
+      void navigateHistory(event.name === 'left' ? -1 : 1); return true
     }
-    navigationRequest.current?.abort()
-    const tab = current(); if (!tab) return
+    const tab = current(); if (!tab) return false
     const state = tab.buffer.snapshot()
-    if (!editingRef.current && languageActions.handle(event)) { event.preventDefault(); return }
     if (!editingRef.current && !event.ctrl && !event.option && !event.meta) {
-      if (event.name === '[' || event.name === ']') { tabLifecycle.current.move(pathRef.current, event.name === '[' ? -1 : 1); render(); event.preventDefault(); return }
-      if (event.name === 'w') { setWrap(value => !value); event.preventDefault(); return }
-      if (event.name === 'left' || event.name === 'right') { setHorizontal(value => Math.max(0, value + (event.name === 'left' ? -8 : 8))); event.preventDefault(); return }
-      if (event.name === 'x') { if (tab.limited) setNotice('Replace requires a complete editable document.'); else setReplaceOpen(true); event.preventDefault(); return }
-      if (event.name === 'k') { const key = `${path}:${tab.startLine + scrollRef.current}`; if (bookmarks.current.has(key)) bookmarks.current.delete(key); else if (bookmarks.current.size < 128) bookmarks.current.set(key, tab.startLine + scrollRef.current); setNotice(`Bookmark ${bookmarks.current.has(key) ? 'set' : 'removed'} · J next bookmark`); event.preventDefault(); return }
-      if (event.name === 'j') { const prefix = `${path}:`, marks = [...bookmarks.current].filter(([key]) => key.startsWith(prefix)).map(([, line]) => line).sort((a,b) => a-b); const line = marks.find(line => line > tab.startLine + scrollRef.current) ?? marks[0]; if (line !== undefined) { if (tab.limited) void rangeWindow(line); else jumpToLine(line - 1) }; event.preventDefault(); return }
-      if (event.name === 'n' && !tab.limited && lastFind.current) { const selected = state.selections[0]; const from = event.shift ? Math.min(selected?.anchor ?? 0, selected?.head ?? 0) - 1 : Math.max(selected?.anchor ?? 0, selected?.head ?? 0); const match = tab.buffer.find(lastFind.current, from, event.shift ? 'backward' : 'forward') ?? tab.buffer.find(lastFind.current, undefined, event.shift ? 'backward' : 'forward'); if (match) { jumpToLine(tab.buffer.positionAt(match.start).line); tab.buffer.setSelections([{anchor:match.start,head:match.end}]); render() }; event.preventDefault(); return }
-      if (event.name === 't') { const selected = rangeRef.current, first = selected ? Math.min(selected.anchor,selected.line) : scrollRef.current, last = selected ? Math.max(selected.anchor,selected.line) : first; void copyTextToClipboard(state.text.split('\n').slice(first,last+1).join('\n')); event.preventDefault(); return }
+      if (event.name === '[' || event.name === ']') { tabLifecycle.current.move(pathRef.current, event.name === '[' ? -1 : 1); render(); return true }
+      if (event.name === 'w') { setWrap(value => !value); return true }
+      if (event.name === 'left' || event.name === 'right') { setHorizontal(value => Math.max(0, value + (event.name === 'left' ? -8 : 8))); return true }
+      if (event.name === 'x') { if (tab.limited) setNotice('Replace requires a complete editable document.'); else setReplaceOpen(true); return true }
+      if (event.name === 'k') { const key = `${path}:${tab.startLine + scrollRef.current}`; if (bookmarks.current.has(key)) bookmarks.current.delete(key); else if (bookmarks.current.size < 128) bookmarks.current.set(key, tab.startLine + scrollRef.current); setNotice(`Bookmark ${bookmarks.current.has(key) ? 'set' : 'removed'} · J next bookmark`); return true }
+      if (event.name === 'j') { const prefix = `${path}:`, marks = [...bookmarks.current].filter(([key]) => key.startsWith(prefix)).map(([, line]) => line).sort((a,b) => a-b); const line = marks.find(line => line > tab.startLine + scrollRef.current) ?? marks[0]; if (line !== undefined) { if (tab.limited) void rangeWindow(line); else jumpToLine(line - 1) }; return true }
+      if (event.name === 'n' && !tab.limited && lastFind.current) { const selected = state.selections[0]; const from = event.shift ? Math.min(selected?.anchor ?? 0, selected?.head ?? 0) - 1 : Math.max(selected?.anchor ?? 0, selected?.head ?? 0); const match = tab.buffer.find(lastFind.current, from, event.shift ? 'backward' : 'forward') ?? tab.buffer.find(lastFind.current, undefined, event.shift ? 'backward' : 'forward'); if (match) { jumpToLine(tab.buffer.positionAt(match.start).line); tab.buffer.setSelections([{anchor:match.start,head:match.end}]); render() }; return true }
+      if (event.name === 't') { const selected = rangeRef.current, first = selected ? Math.min(selected.anchor,selected.line) : scrollRef.current, last = selected ? Math.max(selected.anchor,selected.line) : first; void copyTextToClipboard(state.text.split('\n').slice(first,last+1).join('\n')); return true }
     }
     if (event.ctrl && event.name === 'tab') {
       const names = [...tabs.current.keys()]; const index = names.indexOf(pathRef.current)
@@ -398,10 +456,12 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
           else if (services.persistence.retainRecovery) services.persistence.retainRecovery([state])
           else throw new Error('Durable retained recovery is unavailable')
         } catch (error) {
-          setNotice(`Discard refused; local edits retained: ${errorText(error)}`); return
+          setNotice(`Discard refused; local edits retained: ${errorText(error)}`); return true
         }
         if (state.conflict) tab.buffer.useDisk()
         else tab.buffer.discardLocal()
+        // An older asynchronous lookup may still be returning a pre-discard view.
+        recoveryReadVersion.current++
         setRecovery(state)
         onDirtyChange?.(path, false)
         discard.current = undefined; compared.current = undefined
@@ -412,20 +472,20 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       }
     }
     else if (event.name === 'i' && !editingRef.current && state.conflict) { compared.current = { path, version: state.version, diskHash: state.conflict.hash, diskIdentity: state.conflict.mutationBasis }; useOutputReaderStore.getState().open({ document: createTextDocument({ id: `conflict:${path}:${state.version}`, title: `Compare base / local / disk · ${path}`, text: `BASE (${state.baseHash})\n${state.baseText}\n\nLOCAL (buffer ${state.version})\n${state.text}\n\nDISK (${state.conflict.hash})\n${state.conflict.text}` }) }) }
-    else if (editingRef.current) return
-    else if (event.ctrl || event.meta || event.option) return
+    else if (editingRef.current) return false
+    else if (event.ctrl || event.meta || event.option) return false
     else if (event.name === 'n' && tab.limited) { void rangeWindow() }
     else if (event.name === 'e') { if (tab.limited) setNotice('Bounded/binary captures are read-only.'); else setEdit(true) }
     else if (event.name === 'tab') onLeave()
     else if (event.name === 'b') { if (tab.limited) setNotice('Bounded source windows are read-only.') ; else { setPrompt('block'); setQuery(''); setQueryCursor(0) } }
-    else if (event.name === 'g') { setPrompt('goto'); setQuery('') }
-    else if (event.name === '/' ) { setPrompt('find'); setQuery('') }
+    else if (event.name === 'g') { setPrompt('goto'); setQuery(''); setQueryCursor(0) }
+    else if (event.name === '/') { setPrompt('find'); setQuery(''); setQueryCursor(0) }
     else if (event.name === 'v') { const next = { anchor: scrollRef.current, line: scrollRef.current }; rangeRef.current = next; setRange(next) }
     else if (event.name === 'a' && rangeRef.current && onAttach) {
       const selected = rangeRef.current; const start = Math.min(selected.anchor, selected.line), end = Math.max(selected.anchor, selected.line)
       onAttach({ root, path, kind: 'files', startLine: start + tab.startLine, endLine: end + tab.startLine, revision: state.dirty ? `buffer:${state.version}` : tab.snapshot.revision, truncated: tab.limited, text: tab.buffer.lineRange(start, end + 1).text.replace(/(?:\r\n|\r|\n)$/, '') })
     }
-    else if (event.name === 'u' && recovery) { if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.'); else { tab.buffer.restore(recovery); setRecovery(undefined); update(); setNotice('Recovered local draft · disk unchanged') } }
+    else if (event.name === 'u' && recovery) { if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.'); else { tab.buffer.restore(recovery); recoveryReadVersion.current++; setRecovery(undefined); update(); setNotice('Recovered local draft · disk unchanged') } }
     else if (event.name === 'i') useOutputReaderStore.getState().open({ document: createTextDocument({ id: `buffer:${root}:${path}:${state.version}`, title: `${path}${state.dirty ? ' · unsaved buffer' : ''}`, text: state.text, availability: tab.limited ? 'limited' : 'retained', notice: tab.limited ? 'Bounded source window' : 'Captured editor buffer', provenance: { source: 'capture', identity: path, version: String(state.version), freshness: 'captured', exact: !tab.limited } }) })
     else if (event.name === 'h') { void languageActions.run('hover') }
     else if (event.name === 's') { void languageActions.run('symbols') }
@@ -437,12 +497,24 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     else if (event.name === 'z') { setPrompt('rename'); setQuery(''); setQueryCursor(0) }
     else if (event.name === 'u') { void languageActions.run('codeActions') }
     else if (['up', 'down', 'pageup', 'pagedown'].includes(event.name)) {
-      const step = (event.name === 'up' || event.name === 'pageup' ? -1 : 1) * (event.name.startsWith('page') ? Math.max(1, terminalHeight - 12) : 1)
+      const step = (event.name === 'up' || event.name === 'pageup' ? -1 : 1) * (event.name.startsWith('page') ? Math.max(1, visibleCount) : 1)
       const nextLine = Math.max(0, Math.min(tab.buffer.lineCount - 1, (rangeRef.current?.line ?? scrollRef.current) + step))
       if (rangeRef.current) { const next = { ...rangeRef.current, line: nextLine }; rangeRef.current = next; setRange(next) }
-      if (!rangeRef.current || nextLine < scrollRef.current || nextLine >= scrollRef.current + terminalHeight - 12) setPosition(nextLine)
-    } else return
-    event.preventDefault()
+      if (!rangeRef.current || nextLine < scrollRef.current || nextLine >= scrollRef.current + visibleCount) setPosition(nextLine)
+    } else return false
+    return true
+  }
+  const handleKey = (event: KeyEvent) => {
+    if (!contentActive() || event.defaultPrevented) return
+    if (current() && !event.ctrl && !event.meta && !event.option && (event.name === 'f6' || !editingRef.current && (event.name === '?' || event.name === '/' && event.shift))) {
+      openActions(); event.preventDefault(); return
+    }
+    const historyKey = !editingRef.current && event.option && !event.ctrl && ['left', 'right'].includes(event.name)
+    if (!historyKey) {
+      navigationRequest.current?.abort()
+      if (!editingRef.current && current() && languageActions.handle(event)) { event.preventDefault(); return }
+    }
+    if (runShortcut(event)) event.preventDefault()
   }
   const keyboard = useRef(handleKey); keyboard.current = handleKey
   useLayoutEffect(() => {
@@ -452,7 +524,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     return () => { keyHandler?.off('keypress', handler) }
   }, [keyHandler, registerKeyboard])
   const applyInput = (value: { text: string; cursorPosition: number }) => {
-    const tab = current(); if (!tab || !enabled() || !recoveryReadyRef.current) return
+    const tab = current(); if (!tab || !editingActive() || !recoveryReadyRef.current) return
     const basis = tab.buffer.snapshot()
     if (value.text === basis.text) { tab.buffer.setSelections([{ anchor: value.cursorPosition, head: value.cursorPosition }]); render(); return }
     const selected = basis.selections.length > 1 || basis.selections.some(range => range.anchor !== range.head)
@@ -464,36 +536,111 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     update()
   }
   const tab = current(); const state = tab?.buffer.snapshot()
-  if (!tab || !state) return <text>No open files · choose a file from the list.</text>
-  if (replaceOpen) return <EditorReplacePanel key={path} buffer={tab.buffer} isInputActive={enabled} onClose={() => setReplaceOpen(false)} onApplied={update} />
-  const visibleCount = Math.max(1, terminalHeight - 12)
+  if (!tab || !state) return <text fg={theme.muted}>No open files · choose a file from the list.</text>
+  if (replaceOpen) return <EditorReplacePanel key={path} buffer={tab.buffer} isInputActive={() => enabled() && replaceRef.current} onClose={() => setReplaceOpen(false)} onApplied={update} />
+  const width = Math.max(1, terminalWidth)
+  const guarded = (invoke: () => void) => () => {
+    if (!contentActive() || path !== pathRef.current) return
+    navigationRequest.current?.abort()
+    invoke()
+  }
+  const action = (group: string, id: string, label: string, shortcut: string, name: string, options: {
+    ctrl?: boolean; shift?: boolean; option?: boolean; disabled?: boolean; tone?: WorkspaceAction['tone']
+  } = {}): WorkspaceAction => ({ id, label, shortcut, group, invoke: guarded(() => { runShortcut({ name, ...options }) }), disabled: options.disabled, tone: options.tone })
+  const edit = action('Document', 'edit', 'Edit', 'E', 'e', { disabled: tab.limited || !recoveryReady, tone: 'primary' })
+  const find = editing ? action('Document', 'find', 'Find', 'Ctrl+F', 'f', { ctrl: true }) : action('Document', 'find', 'Find', '/', '/', { disabled: tab.snapshot.kind === 'binary' })
+  const select = action('Document', 'range', range ? 'Reset range' : 'Range', 'V', 'v', { disabled: tab.snapshot.kind === 'binary' })
+  const attach = action('Selection', 'attach', 'Add context', 'A', 'a', { disabled: !range || !onAttach, tone: 'primary' })
+  const saveAction = action('Document', 'save', 'Save', 'Ctrl+S', 's', { ctrl: true, disabled: tab.limited || saving, tone: editing ? 'primary' : undefined })
+  const read = action('Document', 'read', range ? 'Clear range' : 'Read', 'Esc', 'escape')
+  const primary = editing ? [saveAction, read] : range && onAttach ? [attach, find, select] : [edit, find, select]
+  if (actionsOpen) {
+    const undo = [action('Buffer', 'undo', 'Undo', 'Ctrl+Z', 'z', { ctrl: true }), action('Buffer', 'redo', 'Redo', 'Ctrl+Y', 'y', { ctrl: true })]
+    const shared = [
+      action('Tabs', 'next-tab', 'Next tab', 'Ctrl+Tab', 'tab', { ctrl: true, disabled: tabs.current.size < 2 }),
+      action('Tabs', 'previous-tab', 'Previous tab', 'Ctrl+Shift+Tab', 'tab', { ctrl: true, shift: true, disabled: tabs.current.size < 2 }),
+      action('Tabs', 'close', 'Close tab', 'Ctrl+W', 'w', { ctrl: true }),
+    ]
+    const reveal = onReveal ? [{ id: 'reveal', label: 'Reveal file', group: 'Tabs', shortcut: 'Ctrl+Shift+L', invoke: guarded(() => onReveal(path)) }] : []
+    const historyActions = ([-1, 1] as const).map((direction): WorkspaceAction => ({
+      id: direction === -1 ? 'back' : 'forward', label: direction === -1 ? 'Back in history' : 'Forward in history',
+      group: 'Navigation', shortcut: editing ? undefined : direction === -1 ? 'Alt+←' : 'Alt+→',
+      disabled: !history.current.target(direction), invoke: guarded(() => { void navigateHistory(direction) }),
+    }))
+    const replaceAction: WorkspaceAction = { id: 'replace', label: 'Replace', group: 'Buffer', shortcut: editing ? undefined : 'X', disabled: tab.limited, invoke: guarded(() => setReplaceOpen(true)) }
+    const wrapAction: WorkspaceAction = { id: 'wrap', label: wrap ? 'Unwrap lines' : 'Wrap lines', group: 'View', shortcut: editing ? undefined : 'W', invoke: guarded(() => setWrap(value => !value)) }
+    const languageDisabled = tab.limited || !services.language
+    const actions = editing ? [saveAction, read, find, ...undo,
+      action('Buffer', 'cursor', 'Select next occurrence', 'Ctrl+D', 'd', { ctrl: true }),
+      action('Buffer', 'comment', 'Toggle line comment', 'Ctrl+/', '/', { ctrl: true }),
+      action('Buffer', 'indent', 'Indent', 'Tab', 'tab'),
+      action('Buffer', 'outdent', 'Outdent', 'Shift+Tab', 'tab', { shift: true }),
+      replaceAction, ...shared, ...reveal, ...historyActions, wrapAction,
+    ] : [
+      edit, find, select, saveAction,
+      ...(range ? [attach, action('Selection', 'clear-range', 'Clear range', 'Esc', 'escape')] : []),
+      action('Selection', 'copy-lines', range ? 'Copy range' : 'Copy line', 'T', 't', { disabled: tab.snapshot.kind === 'binary' }),
+      ...shared,
+      ...(!tab.pinned ? [action('Tabs', 'pin', 'Pin preview', 'Enter', 'p')] : []),
+      action('Tabs', 'move-left', 'Move tab left', '[', '[', { disabled: path === tabs.current.keys().next().value }),
+      action('Tabs', 'move-right', 'Move tab right', ']', ']', { disabled: path === [...tabs.current.keys()].at(-1) }),
+      ...reveal,
+      action('Navigation', 'files', 'Back to files', 'Tab', 'tab'),
+      ...historyActions,
+      action('Navigation', 'line', 'Go to line', 'G', 'g', { disabled: tab.limited && !files.readRange || tab.snapshot.kind === 'binary' }),
+      ...(tab.limited ? [action('Navigation', 'window', 'Next source window', 'N', 'n', { disabled: !files.readRange || tab.snapshot.kind === 'binary' })] : [
+        action('Navigation', 'next-match', 'Next match', 'N', 'n', { disabled: !lastFind.current }),
+        action('Navigation', 'previous-match', 'Previous match', 'Shift+N', 'n', { shift: true, disabled: !lastFind.current }),
+      ]),
+      action('Navigation', 'mark', 'Toggle bookmark', 'K', 'k'),
+      action('Navigation', 'next-mark', 'Next bookmark', 'J', 'j', { disabled: ![...bookmarks.current.keys()].some(key => key.startsWith(`${path}:`)) }),
+      wrapAction,
+      action('View', 'pan-left', 'Pan left', '←', 'left', { disabled: wrap || horizontal === 0 }),
+      action('View', 'pan-right', 'Pan right', '→', 'right', { disabled: wrap }),
+      action('View', 'inspect', state.conflict ? 'Compare base, local and disk' : 'Inspect captured text', 'I', 'i'),
+      ...undo,
+      replaceAction,
+      action('Buffer', 'block', 'Select block', 'B', 'b', { disabled: tab.limited || !recoveryReady }),
+      ...(recovery && recovery.text !== state.text ? [action('Recovery', 'restore', 'Restore draft', 'U', 'u', { disabled: tab.limited })] : []),
+      ...(state.dirty ? [action('Recovery', 'discard', state.conflict ? 'Use disk' : 'Discard local edits', 'O', 'o', { tone: 'warning' })] : []),
+      ...(state.conflict ? [action('Recovery', 'rebase', 'Adopt disk save basis', 'M', 'm', { tone: 'warning' })] : []),
+      ...([
+        ['symbols', 'Symbols', 's'], ['definition', 'Definition', 'd'], ['references', 'References', 'r'],
+        ['hover', 'Symbol information', 'h'], ['completion', 'Completion', 'c'], ['format', 'Format', 'f'],
+        ['diagnostics', 'Diagnostics', 'l'], ['rename', 'Rename symbol', 'z'], ['language-actions', 'Code actions', 'u'],
+      ] as const).map(([id, label, key]) => action('Language', id, label, key.toUpperCase(), key, { disabled: languageDisabled || key === 'u' && !!recovery })),
+    ]
+    return <box width="100%" height="100%" minHeight={0} minWidth={0} position="relative" overflow="hidden">
+      <WorkspaceActionsMenu title="Editor actions" width={width} height={terminalHeight} actions={actions} active={menuActive} onClose={() => setActionsOpen(false)} />
+    </box>
+  }
+
   const viewport = tab.buffer.lineRange(scroll, Math.min(tab.buffer.lineCount, scroll + visibleCount))
-  const lines = viewport.lines
   const cursor = state.selections[0]?.head ?? 0
-  return <box flexDirection="column" width="100%" height="100%" minHeight={0}>
-    <box flexDirection="row" gap={1} height={1} flexShrink={0}>
-      <Button focusable={false} onClick={() => { if (enabled()) void navigateHistory(-1) }}><text fg={history.current.target(-1) ? theme.link : theme.muted}>←</text></Button>
-      <Button focusable={false} onClick={() => { if (enabled()) void navigateHistory(1) }}><text fg={history.current.target(1) ? theme.link : theme.muted}>→</text></Button>
-      {[...tabs.current].map(([name, item]) => <Button key={name} focusable={false} onClick={() => { if (enabled()) switchTab(name) }}><text fg={path === name ? theme.primary : theme.muted}>{sliceTextCells(`${name.split('/').at(-1)}${item.buffer.snapshot().dirty ? '*' : ''}${item.pinned ? '' : ' [preview]'}`, 0, 34)}</text></Button>)}
-    </box>
-    <box flexDirection="row" gap={1} height={1} flexShrink={0}>
-      {!tab.pinned && <Button focusable={false} onClick={() => { if (enabled()) { tabLifecycle.current.pin(path); render() } }}><text fg={theme.link}>Pin</text></Button>}
-      <Button focusable={false} onClick={() => { if (enabled()) closeTab() }}><text fg={theme.link}>Close</text></Button>
-      <Button focusable={false} onClick={() => { if (enabled()) onReveal?.(path) }}><text fg={theme.link}>Reveal</text></Button>
-      <Button focusable={false} onClick={() => { if (enabled() && !tab.limited) setReplaceOpen(true) }}><text fg={theme.link}>Replace</text></Button>
-      <Button focusable={false} onClick={() => { if (enabled()) setWrap(value => !value) }}><text fg={theme.link}>{wrap ? 'Wrap on' : 'Wrap off'}</text></Button>
-      <text fg={theme.muted} wrapMode="none">Ctrl+Tab Switch · Ctrl+W Close · Alt+←/→ Read history</text>
-    </box>
-    <text fg={theme.primary} wrapMode="none">{sliceTextCells(`${editing ? 'Editing' : 'Read-only'} · ${path} · ${state.dirty ? 'Modified' : 'Saved basis'}${saving ? ' · Saving' : ''}`, 0, terminalWidth)}</text>
-    <text fg={theme.muted} wrapMode="none">{editing ? 'Editing · Ctrl+S Save · Ctrl+Z/Y Undo/Redo · Ctrl+D Cursor · Esc Read' : 'E Edit · / Find · G Line · V Range · X Replace · L Diagnostics · Z Rename · U Actions'}</text>
-    {tab.limited && <text fg={theme.muted}>Read-only {tab.snapshot.kind} · {tab.snapshot.byteLength} bytes · bounded window</text>}
-    {range && <text fg={theme.primary}>Selecting lines {Math.min(range.anchor, range.line) + tab.startLine}–{Math.max(range.anchor, range.line) + tab.startLine} · A Add context</text>}
-    {state.conflict && <text fg={theme.warning}>Disk changed · local draft retained · O use disk · compare base/local/disk before saving</text>}
-    {recovery && recovery.text !== state.text && <text fg={theme.warning}>Recovered draft available · U restore without writing disk</text>}
-    {!!notice && <text fg={theme.warning} wrapMode="word">{clean(notice)}</text>}
+  const mode = editing ? 'Editing' : 'Read-only'
+  const filename = clean(path)
+  const status = saving ? 'Saving…' : state.dirty ? 'Modified' : 'Saved basis'
+  const showStatus = stringWidth(`${mode} · ${filename} · ${status}`) <= width
+  return <box flexDirection="column" width="100%" height="100%" minHeight={0} overflow="hidden">
+    <EditorTabStrip entries={tabs.current} path={path} width={width} focused={active} active={contentActive} onSwitch={switchTab} />
+    <text wrapMode="none" fg={theme.foreground} flexShrink={0}>
+      <span fg={active ? theme.primary : theme.foreground} attributes={TextAttributes.BOLD}>{fit(mode, width)}</span>
+      {width > mode.length + 3 && ` · ${fit(filename, width - mode.length - 3)}`}
+      {showStatus && <span fg={state.dirty ? theme.warning : theme.muted}>{` · ${status}`}</span>}
+    </text>
+    {tab.limited && <text fg={theme.muted} wrapMode="none">{fit(`Read-only ${tab.snapshot.kind} · ${tab.snapshot.byteLength} bytes · bounded window`, width)}</text>}
+    {range && <text wrapMode="none" fg={active ? theme.primary : theme.foreground}>{fit(`Selecting lines ${Math.min(range.anchor, range.line) + tab.startLine}–${Math.max(range.anchor, range.line) + tab.startLine}`, width)}</text>}
+    {state.conflict && <text fg={theme.warning} wrapMode="none">{fit('Disk changed · local draft retained · I Compare', width)}</text>}
+    {recovery && recovery.text !== state.text && <text fg={theme.warning} wrapMode="none">{fit('Recovered draft available · U Restore', width)}</text>}
+    {!!notice && <text fg={notice.startsWith('Saved ·') ? theme.success : theme.muted} wrapMode="word" maxHeight={3}>{clean(notice)}</text>}
     {languageActions.panel}
-    {prompt ? <MultilineInput value={query} cursorPosition={queryCursor} onPaste={createTextPasteHandler(query, queryCursor, value => { setQuery(value.text); setQueryCursor(value.cursorPosition) })} focused={enabled()} minHeight={1} maxHeight={2} placeholder={prompt === 'rename' ? 'New symbol name' : prompt === 'goto' ? 'Source line number' : prompt === 'block' ? 'firstLine:lastLine:firstColumn:lastColumn' : 'Find literal text in buffer'} onChange={value => { setQuery(value.text); setQueryCursor(value.cursorPosition) }} onSubmit={runPrompt} onKeyIntercept={event => { if (event.name === 'escape') { request.current?.abort(); setPrompt(undefined); return true }; return false }} /> :
-      editing ? <MultilineInput externalUndo value={state.text} cursorPosition={cursor} onPaste={createTextPasteHandler(state.text, cursor, applyInput)} focused={enabled()} isInputActive={enabled} pasteEnabled={enabled()} minHeight={3} maxHeight={Math.max(3, terminalHeight - 9)} onChange={applyInput} onSubmit={() => { const basis = tab.buffer.snapshot(); const before = basis.text.slice(0, basis.selections[0]?.head ?? 0).split('\n').at(-1)!; const indent = /^[\t ]*/.exec(before)?.[0] ?? ''; tab.buffer.insert(`${basis.text.includes('\r\n') ? '\r\n' : '\n'}${indent}`); update() }} onKeyIntercept={event => event.ctrl && ['s','z','y','d','w','tab','/','_'].includes(event.name) || event.name === 'tab' || event.name === 'escape'} /> :
-      <EditorSourceView lines={lines} scroll={0} count={visibleCount} width={terminalWidth} wrap={wrap} horizontal={horizontal} startLine={tab.startLine + scroll} range={range ? { anchor: range.anchor - scroll, line: range.line - scroll } : undefined} palette={palette} theme={theme} path={path} />}
+    <box ref={captureBody} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden">
+      {prompt ? <box backgroundColor={theme.surface} flexDirection="column">
+        <MultilineInput value={query} cursorPosition={queryCursor} onPaste={createTextPasteHandler(query, queryCursor, value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } })} focused={promptActive()} isInputActive={promptActive} minHeight={1} maxHeight={2} placeholder={prompt === 'rename' ? 'New symbol name' : prompt === 'goto' ? 'Source line number' : prompt === 'block' ? 'firstLine:lastLine:firstColumn:lastColumn' : 'Find literal text in buffer'} onChange={value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } }} onSubmit={runPrompt} onKeyIntercept={event => { if (event.name === 'escape') { request.current?.abort(); setPrompt(undefined); return true }; return false }} />
+      </box> : editing ? <box backgroundColor={palette.codeBackground} flexDirection="column" flexGrow={1} minHeight={0}>
+        <MultilineInput externalUndo value={state.text} cursorPosition={cursor} onPaste={createTextPasteHandler(state.text, cursor, applyInput)} focused={editingActive()} isInputActive={editingActive} minHeight={1} maxHeight={Math.max(1, visibleCount)} onChange={applyInput} onSubmit={() => { if (!editingActive() || !recoveryReadyRef.current) return; const basis = tab.buffer.snapshot(); const before = basis.text.slice(0, basis.selections[0]?.head ?? 0).split('\n').at(-1)!; const indent = /^[\t ]*/.exec(before)?.[0] ?? ''; tab.buffer.insert(`${basis.text.includes('\r\n') ? '\r\n' : '\n'}${indent}`); update() }} onKeyIntercept={event => event.ctrl && ['s','z','y','d','w','tab','/','_'].includes(event.name) || event.name === 'tab' || event.name === 'escape'} />
+      </box> : <EditorSourceView lines={viewport.lines} scroll={0} count={visibleCount} width={width} wrap={wrap} horizontal={horizontal} startLine={tab.startLine + scroll} range={range ? { anchor: range.anchor - scroll, line: range.line - scroll } : undefined} palette={palette} theme={theme} path={path} />}
+    </box>
+    {active && !prompt && <WorkspaceActionBar width={width} actions={primary} active={contentActive} onMore={openActions} />}
   </box>
 }

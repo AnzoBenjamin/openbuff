@@ -683,6 +683,8 @@ export type OpenbuffClientOptions = {
 }
 
 export type FilesystemMutationEvent = {
+  /** Present for registered actors of a local run using onRootRunRegistered. */
+  owner?: Readonly<{ rootRunId: string; runId: string }>
   toolName: string
   callId: string
   operationId: string
@@ -773,6 +775,10 @@ export type RunOptions = {
    *  Used by hosts (e.g. the CLI) to forward client-scoped identifiers or
    *  provider-routing metadata that downstream adapters read from the request body. */
   extraCodebuffMetadata?: Record<string, string>
+
+  /** Local SDK observer, called once after the current prompt's root actor is registered.
+   * No root ID is reported for pre-registration failures; not forwarded to agents. */
+  onRootRunRegistered?: (runId: string) => void
 
   /** P2-3: Mid-turn checkpoint callback. When provided, the main agent loop
    *  invokes it with a snapshot of `mainAgentState` after each step boundary,
@@ -1815,6 +1821,7 @@ async function runOnce(
     costMode,
     spending,
     extraCodebuffMetadata,
+    onRootRunRegistered,
     onCheckpoint,
     resumeInterruptedTurn,
     steering,
@@ -2547,6 +2554,7 @@ async function runOnce(
       correlation.actionId,
       correlation.attemptId,
     ])
+  let observedRootRunId: string | undefined
   const registerExecutionActor: NonNullable<
     Parameters<typeof getAgentRuntimeImpl>[0]['registerExecutionActor']
   > = ({
@@ -2734,6 +2742,11 @@ async function runOnce(
     if (steerable) steeringReceiver?.open(actor)
     if (mailable && !isProjectOnlyReadPolicy(readPolicy)) {
       mailboxController?.open(actor, agentType ?? actor.agentId, !registeredActors.get(key)!.planOnly, parentActor?.agentId)
+    }
+    if (onRootRunRegistered && !parentActor && userInputId === promptId && observedRootRunId === undefined) {
+      observedRootRunId = actor.runId
+      try { onRootRunRegistered(actor.runId) }
+      catch (error) { logger?.warn({ error }, 'Root run registration observer failed') }
     }
   }
   function fileSystemForActor(actor?: ExecutionActor): CodebuffFileSystem {
@@ -4573,8 +4586,13 @@ async function runOnce(
               } else if (isMutatingToolCall) {
                 pendingDiagnosticBaseline = undefined
               }
-              if (onFilesystemMutation) await onFilesystemMutation(event)
-              else await onFilesChanged?.()
+              if (onFilesystemMutation) {
+                const owner = executionIdentity && actorEntry && executionIdentity.rootRunId === observedRootRunId &&
+                  !parentCompleted && !ownsDetachedWork(executionIdentity)
+                  ? { rootRunId: executionIdentity.rootRunId, runId: executionIdentity.runId }
+                  : undefined
+                await onFilesystemMutation(owner ? { ...event, owner } : event)
+              } else await onFilesChanged?.()
             },
             verifyExternalMutation,
             getLanguageIntelligence,

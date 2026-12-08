@@ -22,6 +22,8 @@ interface CodeBlockProps {
    * used by DiffRenderable's internal code renderables).
    */
   availableWidth: number
+  /** Pre-laid-out editor rows must not be wrapped a second time by native code. */
+  wrapMode?: 'word' | 'none'
 }
 
 /**
@@ -67,6 +69,7 @@ const renderNativeCode = (
   palette: MarkdownPalette,
   availableWidth: number,
   owner: Parameters<typeof createCodeSyntaxStyle>[1],
+  wrapMode: 'word' | 'none',
 ): ReactNode => {
   try {
     const syntaxStyle = createCodeSyntaxStyle(palette, owner)
@@ -83,10 +86,10 @@ const renderNativeCode = (
         filetype={filetype}
         syntaxStyle={syntaxStyle}
         treeSitterClient={treeSitterClient ?? undefined}
-        width={Math.max(10, availableWidth)}
+        width={Math.max(wrapMode === 'none' ? 1 : 10, availableWidth)}
         fg={palette.codeTextFg}
         bg={palette.codeMonochrome ? undefined : palette.codeBackground}
-        style={{ wrapMode: 'word' }}
+        style={{ wrapMode }}
       />
     )
   } catch (error) {
@@ -94,12 +97,12 @@ const renderNativeCode = (
       error,
       'Native code rendering failed to set up; degrading to plain text',
     )
-    return <text style={{ wrapMode: 'word' }}>{content}</text>
+    return <text style={{ wrapMode }}>{content}</text>
   }
 }
 
 export const CodeBlock = memo(
-  ({ content, filetype, palette, availableWidth }: CodeBlockProps) => {
+  ({ content, filetype, palette, availableWidth, wrapMode = 'word' }: CodeBlockProps) => {
     const renderer = useRenderer()
     return renderNativeCode(
       content,
@@ -107,6 +110,7 @@ export const CodeBlock = memo(
       palette,
       availableWidth,
       renderer.nativeScene,
+      wrapMode,
     )
   },
 )

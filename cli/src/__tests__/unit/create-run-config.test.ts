@@ -1,11 +1,67 @@
-import { describe, test, expect } from 'bun:test'
+import { IndexManager } from '@codebuff/indexer'
+import * as sdk from '@openbuff/sdk'
+import { describe, test, expect, mock, spyOn } from 'bun:test'
+
+import * as project from '../../project-files'
+import * as watcher from '../../utils/index-workspace-watcher'
+import { createEventHandlerState } from '../../utils/create-event-handler-state'
+import { createMessageUpdater } from '../../utils/message-updater'
+import { createStreamController } from '../../hooks/stream-state'
 
 import {
   buildHarnessApprovalPrompt,
   createCliFileFilter,
+  createRunConfig,
   isSensitiveFile,
   isEnvTemplateFile,
 } from '../../utils/create-run-config'
+
+test('private mutation observations are composed with and cannot disable index invalidation', () => {
+  const markPathsChanged = mock(() => {})
+  const index = spyOn(IndexManager, 'getInstance').mockReturnValue({ markPathsChanged } as unknown as IndexManager)
+  const root = spyOn(project, 'getProjectRoot').mockReturnValue(process.cwd())
+  const workspaceWatcher = spyOn(watcher, 'ensureIndexWorkspaceWatcher').mockImplementation(() => {})
+  let indexingEnabled = true
+  const provider = spyOn(sdk, 'loadProviderConfigSync').mockImplementation(() => ({
+    config: { indexing: { enabled: indexingEnabled }, sandbox: { mode: 'unrestricted' } },
+  }) as ReturnType<typeof sdk.loadProviderConfigSync>)
+  try {
+    const logger = { debug() {}, info() {}, warn() {}, error() {} }
+    const onRootRunRegistered = mock((_runId: string) => {})
+    const onFilesystemMutation = mock((_event: sdk.FilesystemMutationEvent) => { throw new Error('private evidence unavailable') })
+    const eventHandlerState = createEventHandlerState({
+      streamRefs: createStreamController(), setStreamingAgents() {}, setStreamStatus() {},
+      setContextWindowUsage() {}, setCompactionNotice() {}, aiMessageId: 'fixture',
+      updater: createMessageUpdater('fixture', () => {}), hasReceivedContentRef: { current: false },
+      addActiveSubagent() {}, removeActiveSubagent() {}, agentMode: 'DEFAULT',
+      setHasReceivedPlanResponse() {}, logger, setIsRetrying() {},
+    })
+    const config = createRunConfig({ logger, agent: 'base2', prompt: 'Fixture', content: undefined,
+      previousRunState: null, agentDefinitions: [], eventHandlerState, signal: new AbortController().signal,
+      onRootRunRegistered, onFilesystemMutation,
+    })
+    const event: sdk.FilesystemMutationEvent = {
+      toolName: 'edit_transaction', callId: 'call', operationId: 'operation', workspaceRevision: 1,
+      workspaceSnapshotId: 'snapshot', actions: [
+        { action: 'move', path: 'old.ts', destinationPath: 'new.ts', beforeHash: null, afterHash: null },
+      ],
+    }
+    config.onRootRunRegistered?.('registered-root')
+    config.onFilesystemMutation(event)
+    expect(onRootRunRegistered).toHaveBeenCalledWith('registered-root')
+    expect(onFilesystemMutation).toHaveBeenCalledWith(event)
+    expect(markPathsChanged).toHaveBeenCalledWith({ changedPaths: ['new.ts'], deletedPaths: ['old.ts'], complete: true, revision: 1 })
+    indexingEnabled = false
+    config.onFilesystemMutation(event)
+    expect(onFilesystemMutation).toHaveBeenCalledTimes(2)
+    expect(markPathsChanged).toHaveBeenCalledTimes(1)
+  } finally {
+    provider.mockRestore()
+    workspaceWatcher.mockRestore()
+    root.mockRestore()
+    index.mockRestore()
+  }
+})
 
 describe('buildHarnessApprovalPrompt', () => {
   test('uses high-risk header and preserves Allow once label', () => {

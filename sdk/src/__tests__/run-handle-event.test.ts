@@ -12,7 +12,7 @@ import z from 'zod/v4'
 import { OpenbuffClient } from '../client'
 import { getCustomToolDefinition } from '../custom-tool'
 import * as databaseModule from '../impl/database'
-import { beginSdkCallback, createSdkCallbackFixture, sdkCallbackOptions } from './sdk-callback-fixture'
+import { beginSdkCallback, createSdkCallbackFixture, sdkCallbackEnvironment, sdkCallbackOptions } from './sdk-callback-fixture'
 
 import type { OpenbuffClientOptions } from '../run'
 import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
@@ -47,11 +47,21 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     spyOn(databaseModule, 'addAgentStep').mockResolvedValue('step-1')
 
     let createPlanResult: ToolResultOutput[] | undefined
+    const registrations: string[] = []
 
     spyOn(mainPromptModule, 'callMainPrompt').mockImplementation(
       async (params: Parameters<typeof mainPromptModule.callMainPrompt>[0]) => {
         const { sendAction, promptId } = params
+        // A retained agent state is not evidence that this invocation started.
+        params.action.sessionState.mainAgentState.runId = 'previous-turn'
+        expect(registrations).toEqual([])
+        await expect(params.startAgentRun({ ...params, agentId: 'base2',
+          ancestorRunIds: [], agentState: params.action.sessionState.mainAgentState,
+          userInputId: 'foreign-prompt',
+        } as Parameters<typeof params.startAgentRun>[0])).rejects.toThrow('does not match')
+        expect(registrations).toEqual([])
         const callback = await beginSdkCallback(params)
+        expect(registrations).toEqual([callback.runId])
         const sessionState = callback.sessionState
 
         createPlanResult = (
@@ -112,7 +122,11 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     const result = await client.run({
       agent: 'base2',
       prompt: 'create a plan',
+      onRootRunRegistered: id => { registrations.push(id); throw new Error('observer unavailable') },
     })
+
+    expect(registrations).toEqual([result.sessionState?.mainAgentState.runId!])
+    expect(registrations[0]).toMatch(/^local-run-/)
 
     expect(result.output.type).toBe('lastMessage')
     expect(
@@ -138,6 +152,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     ).toBe('# Plan\n\n- Write the plan artifact\n')
     expect(mutationEvents).toEqual([
       expect.objectContaining({
+        owner: { rootRunId: registrations[0], runId: registrations[0] },
         workspaceRevision: 1,
         actions: [
           expect.objectContaining({
@@ -164,14 +179,16 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
     spyOn(databaseModule, 'finishAgentRun').mockResolvedValue(undefined)
     spyOn(databaseModule, 'addAgentStep').mockResolvedValue('step-1')
 
-    const projectRoot = nodeFs.mkdtempSync(
+    // Use the same asynchronous canonicalization as the cooperative broker.
+    // Bun's sync and async realpath APIs can preserve different Windows spellings.
+    const projectRoot = await nodeFs.promises.realpath(nodeFs.mkdtempSync(
       path.join(os.tmpdir(), 'openbuff-approval-project-'),
-    )
+    ))
     harnessStateDirs.push(projectRoot)
     const git = (...args: string[]) => execFileSync('git', args, {
       cwd: projectRoot,
       encoding: 'utf8',
-      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+      env: sdkCallbackEnvironment(),
     })
     git('init', '--quiet', '--template=')
     git('config', 'user.name', 'Fixture')
@@ -247,6 +264,7 @@ describe('OpenbuffClient handleEvent / handleStreamChunk', () => {
       prompt: 'Commit approval.txt with the message approval-test.',
     })
 
+    if (result.output.type === 'error') throw new Error(`Strict commit fixture failed: ${JSON.stringify(result.output)}; tool: ${JSON.stringify(terminalResult)}`)
     expect(result.output.type).toBe('lastMessage')
     expect(approvalRequests.filter(request => request.action === 'commit')).toEqual([
       expect.objectContaining({

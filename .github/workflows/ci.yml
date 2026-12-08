@@ -158,6 +158,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # Runtime receipts identify the submitted source, rather than a temporary merge ref.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -184,6 +187,11 @@ jobs:
       - name: Typecheck CLI on the native OS
         working-directory: cli
         run: bun run typecheck
+
+      - name: Run SDK callback ownership tests on the native OS
+        run: >-
+          bun --no-env-file --no-install test --isolate
+          sdk/src/__tests__/run-handle-event.test.ts
 
       - name: Run editor and workspace boundary tests on the native OS
         working-directory: cli
@@ -213,10 +221,14 @@ jobs:
         run: >-
           bun --no-env-file --no-install test --isolate
           src/workspace/__tests__/workspace-git-exact-patch.test.ts
+          src/workspace/__tests__/workspace-git-scopes.test.ts
           src/workspace/__tests__/workspace-git-index-io.test.ts
           src/workspace/__tests__/workspace-git-index.test.ts
           src/workspace/__tests__/workspace-git-commit.test.ts
           src/workspace/__tests__/workspace-git-discard.test.ts
+          src/workspace/__tests__/workspace-review.test.ts
+          src/workspace/__tests__/workspace-review-run-links.test.ts
+          src/workspace/__tests__/source-selection.test.ts
 
       - name: Verify Git actions on the actual runner OS
         id: git_platform
@@ -243,9 +255,14 @@ jobs:
           src/components/workspace/__tests__/file-search-screen.test.tsx
           src/components/workspace/__tests__/repository-browser-screen.test.tsx
           src/components/workspace/__tests__/workspace-git-action-panel.test.tsx
+          src/components/workspace/__tests__/workspace-git-index-panel.test.tsx
+          src/components/workspace/__tests__/workspace-diff-review.test.tsx
+          src/components/workspace/__tests__/workspace-review-panel.test.tsx
           src/components/workspace/__tests__/workspace-replace-screen.test.tsx
           src/components/workspace/__tests__/editor-file-actions.test.tsx
           src/__tests__/workspace-shell-chat.test.tsx
+          src/hooks/__tests__/use-send-message-journal.test.ts
+          src/__tests__/unit/create-run-config.test.ts
 
       - name: Run editor language fake-server tests on the native OS
         run: >-

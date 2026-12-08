@@ -1,7 +1,10 @@
 import { lstat, realpath } from 'node:fs/promises'
 import { resolve } from 'node:path'
 
-import { isShallow, readBlame, readHistory, resolveCommit } from './workspace-git-history'
+import { previewCombined, readCombined } from './workspace-git-combined'
+import {
+  gitComparisonEndpoints, isShallow, readBlame, readCommitBaseline, readHistory, resolveCommit, resolveCommitPreview,
+} from './workspace-git-history'
 import {
   checkAbort, createGitCheckout, decodeGit, diffFlags, digest, fail, gitDeadline, gitLine, MAX_ENTRIES,
   METADATA_BYTES, nulRecords, oidPattern, PREVIEW_BYTES, requireGitPath, safeGitPath, stale,
@@ -18,12 +21,16 @@ export type { WorkspaceGitWorktreeBasis } from './workspace-git-worktree'
 export interface WorkspaceGitObject { readonly mode: string; readonly oid: string }
 export interface WorkspaceGitIndexEntry extends WorkspaceGitObject { readonly stage: 0 | 1 | 2 | 3 }
 
-/** Merge-base of the given ref and captured HEAD → captured HEAD. */
+/** Immutable diff endpoints. Branch comparison uses a merge base; Commit uses a direct parent or an empty tree. */
 export interface WorkspaceGitComparison {
+  readonly kind?: 'commit'
   readonly ref: string
   readonly refRevision: string
+  /** Commit OID, or 'empty-tree' for a root commit. */
   readonly base: string
   readonly target: string
+  /** Explicit 1-based direct parent selection; required for a merge commit. */
+  readonly parent?: number
 }
 
 export type WorkspaceChangeBasis = {
@@ -45,6 +52,13 @@ export type WorkspaceChangeBasis = {
   readonly comparison: WorkspaceGitComparison
   readonly before: WorkspaceGitObject | null
   readonly after: WorkspaceGitObject | null
+} | {
+  readonly kind: 'combined'
+  readonly revision: string
+  readonly checkout: string
+  readonly head: string | null
+  readonly before: WorkspaceGitObject | null
+  readonly worktree: WorkspaceGitWorktreeBasis
 }
 
 export interface WorkspaceChangeEntry {
@@ -52,7 +66,7 @@ export interface WorkspaceChangeEntry {
   id: string
   path: string
   previousPath?: string
-  group: 'staged' | 'unstaged' | 'untracked' | 'conflict' | 'comparison'
+  group: 'staged' | 'unstaged' | 'untracked' | 'conflict' | 'comparison' | 'combined'
   status: string
   /** Optional for alternate ports. The local port never previews a row without a basis. */
   basis?: WorkspaceChangeBasis
@@ -63,6 +77,8 @@ export interface WorkspaceChangesSnapshot {
   notice?: string
   observedAt: number
   comparison?: WorkspaceGitComparison
+  /** A null HEAD means an unborn branch and an empty-tree baseline. */
+  combined?: { readonly head: string | null }
 }
 export interface WorkspaceGitTextSnapshot {
   text: string
@@ -78,6 +94,8 @@ export interface WorkspaceDiffSnapshot extends WorkspaceGitTextSnapshot {
 export interface WorkspaceGitPort {
   status(signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
   diff(entry: WorkspaceChangeEntry, signal?: AbortSignal): Promise<WorkspaceDiffSnapshot>
+  combined?(signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
+  commit?(ref: string, signal?: AbortSignal, parent?: number): Promise<WorkspaceChangesSnapshot>
   compare?(ref: string, signal?: AbortSignal): Promise<WorkspaceChangesSnapshot>
   history?(path: string, signal?: AbortSignal): Promise<WorkspaceGitTextSnapshot>
   blame?(path: string, signal?: AbortSignal): Promise<WorkspaceGitTextSnapshot>
@@ -284,7 +302,7 @@ async function previewLive(git: GitCheckout, entry: WorkspaceChangeEntry, signal
 async function compareRows(git: GitCheckout, comparison: WorkspaceGitComparison, signal?: AbortSignal) {
   const output = await git.run([
     'diff-tree', '-r', '--raw', '-z', '--no-abbrev', '--no-commit-id', ...diffFlags,
-    '--find-renames=50%', '-l1000', '--ignore-submodules=none', comparison.base, comparison.target, '--',
+    '--find-renames=50%', '-l1000', '--ignore-submodules=none', ...gitComparisonEndpoints(comparison), '--',
   ], METADATA_BYTES, signal)
   if (output.truncated) throw new Error('Git comparison exceeded the output limit; changes are unavailable.')
   const { rows, skipped } = parseRawDiff(output.bytes)
@@ -297,7 +315,9 @@ async function compareRows(git: GitCheckout, comparison: WorkspaceGitComparison,
     Object.freeze(after)
     return { ...row, id, group: 'comparison', ...(submodule ? { notice: 'Submodule diff previews are unsupported.' } : {}),
       basis: Object.freeze({ kind: 'comparison', comparison, checkout: git.identity, before, after,
-        revision: digest(JSON.stringify([git.identity, comparison, row, before, after])),
+        revision: digest(JSON.stringify([git.identity, comparison, row, before, after,
+          ...(comparison.kind === 'commit' ? [git.configRevision] : []),
+        ])),
       }),
     }
   })
@@ -308,7 +328,11 @@ async function previewComparison(git: GitCheckout, candidate: WorkspaceChangeEnt
   const captured = candidate.basis
   if (captured?.kind !== 'comparison' || captured.checkout !== git.identity) throw stale()
   const comparison = captured.comparison
-  if (![comparison?.base, comparison?.target, comparison?.refRevision].every(oid => typeof oid === 'string' && oidPattern.test(oid))) throw stale()
+  if (![comparison?.target, comparison?.refRevision].every(oid => typeof oid === 'string' && oidPattern.test(oid))) throw stale()
+  if (comparison.kind === 'commit') {
+    if (comparison.refRevision !== comparison.target ||
+        await readCommitBaseline(git, comparison.target, comparison.parent, signal) !== comparison.base) throw stale()
+  } else if (typeof comparison.base !== 'string' || !oidPattern.test(comparison.base) || comparison.parent !== undefined) throw stale()
   const { entries } = await compareRows(git, comparison, signal)
   const row = entries.slice(0, MAX_ENTRIES).find(item => sameRow(item, candidate))
   if (!row?.basis || row.basis.revision !== captured.revision) throw stale()
@@ -316,7 +340,7 @@ async function previewComparison(git: GitCheckout, candidate: WorkspaceChangeEnt
   if (row.basis.kind !== 'comparison') throw stale()
   const output = await git.run([
     'diff-tree', '-r', ...rawPatchFlags, '--no-commit-id', ...diffFlags, '--find-renames=50%', '-l1000', '--ignore-submodules=all',
-    comparison.base, comparison.target, '--', row.path, ...(row.previousPath ? [row.previousPath] : []),
+    ...gitComparisonEndpoints(comparison), '--', row.path, ...(row.previousPath ? [row.previousPath] : []),
   ], PREVIEW_BYTES, signal)
   const { metadata, patch } = splitPatch(output)
   const { rows, skipped } = parseRawDiff(metadata)
@@ -371,8 +395,25 @@ export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
         const git = await openCheckout(signal)
         requireGitPath(git.cwd, candidate.path)
         if (candidate.previousPath !== undefined) requireGitPath(git.cwd, candidate.previousPath)
-        return await (candidate.group === 'comparison' ? previewComparison(git, candidate, signal) : previewLive(git, candidate, signal))
+        if (candidate.group === 'comparison') return await previewComparison(git, candidate, signal)
+        if (candidate.group === 'combined') return await previewCombined(git, candidate, signal)
+        return await previewLive(git, candidate, signal)
       } catch (error) { return errorText(error) }
+    },
+    async combined(cancellation) {
+      const signal = gitDeadline(cancellation)
+      try { return await readCombined(await openCheckout(signal), signal) }
+      catch (error) { return changes([], fail(error)) }
+    },
+    async commit(ref, cancellation, parent) {
+      const signal = gitDeadline(cancellation)
+      try {
+        const git = await openCheckout(signal)
+        const comparison = await resolveCommitPreview(git, ref, signal, parent)
+        const { entries, skipped, submodules } = await compareRows(git, comparison, signal)
+        await git.verify(signal)
+        return changes(entries, rowNotices(entries.length, skipped, submodules), comparison)
+      } catch (error) { return changes([], fail(error)) }
     },
     async compare(ref, cancellation) {
       const signal = gitDeadline(cancellation)

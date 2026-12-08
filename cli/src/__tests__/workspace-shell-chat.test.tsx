@@ -1,11 +1,12 @@
 import { expect, spyOn, test } from 'bun:test'
 import React from 'react'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { enableMapSet } from 'immer'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { NativeError, NativeStatus } from '@opentui/core'
+import { NativeError, NativeStatus, TextAttributes } from '@opentui/core'
 
 import { Chat } from '../chat'
 import { initializeThemeStore, useThemeStore } from '../hooks/use-theme'
@@ -16,7 +17,7 @@ import { useOutputReaderStore } from '../state/output-reader-store'
 import * as clients from '../utils/codebuff-client'
 import * as readiness from '../utils/openbuff-provider'
 import { drainPersistenceQueue } from '../utils/persistence-queue'
-import { computeWorkspaceShellLayout } from '../components/workspace/workspace-shell'
+import { computeWorkspaceShellLayout, WorkspaceShell } from '../components/workspace/workspace-shell'
 import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
 import { buildHarnessApprovalPrompt } from '../utils/create-run-config'
 import { getCommandApprovalOverride, setCommandApprovalMode } from '../utils/command-approvals'
@@ -28,9 +29,9 @@ import type { ServedJobsSnapshot } from '@openbuff/sdk'
 enableMapSet()
 initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
-const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
+const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f6: '\x1b[17~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
 
-async function captureWorkspaceFrame(capture: () => string): Promise<string> {
+async function captureWorkspaceFrame<T>(capture: () => T): Promise<T> {
   // A rendered frame may still be leased to native terminal output. Retry only
   // capture, not the keypress or the assertions, and fail if it never settles.
   for (let attempt = 1; ; attempt++) {
@@ -54,11 +55,29 @@ test('workspace fixture retries only a transient native frame lease conflict', a
   await expect(captureWorkspaceFrame(() => { throw unexpected })).rejects.toBe(unexpected)
 })
 
-async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
+const checkoutBranch = 'chrome-ref'
+
+renderTest.each([[80, 24], [160, 40]] as const)('workspace clips both mounted panes at %ix%i', async (width, height) => {
+  const { testRender } = await import('@opentui/react/test-utils')
+  const layout = computeWorkspaceShellLayout(width, height, 'files')
+  const setup = await testRender(
+    <WorkspaceShell width={width} height={height} active="files" focus="content" content={<text wrapMode="none">{'W'.repeat(width * 2)}</text>}
+      onNavigate={() => {}} onFocus={() => {}}>
+      <text wrapMode="none">{'C'.repeat(width * 2)}</text>
+    </WorkspaceShell>, { width, height })
+  try {
+    await setup.renderOnce()
+    const view = (await captureWorkspaceFrame(() => setup.captureCharFrame())).split('\n')[1]
+    expect(view).toBe('W'.repeat(layout.contentWidth) + (layout.docked ? ` ${'C'.repeat(layout.chatWidth)}` : ''))
+  } finally { await React.act(async () => setup.renderer.destroy()) }
+})
+
+async function fixture(width = 160, height = 40, theme?: 'dark' | 'light', checkout?: 'local' | 'attached') {
   const temp = realpathSync(mkdtempSync(path.join(tmpdir(), 'ob-p0-shell-')))
   const root = path.join(temp, 'project')
   const config = path.join(temp, 'config')
   mkdirSync(root); mkdirSync(config)
+  if (checkout) execFileSync('git', ['init', '--quiet', `--initial-branch=${checkoutBranch}`], { cwd: root })
   const configFile = path.join(config, 'openbuff.json')
   writeFileSync(configFile, JSON.stringify({ indexing: { enabled: false }, defaultModel: 'fixture/test',
     providers: { fixture: { type: 'openai-compatible', models: ['test'], baseURL: 'http://127.0.0.1:1/v1' } } }))
@@ -72,7 +91,7 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
   process.env.OPENBUFF_CONFIG_DIR = config
   process.env.OPENBUFF_PROVIDER_CONFIG = configFile
   setProjectRoot(root); setCurrentChatId('p0-fixture')
-  clients.setAttachTarget(undefined)
+  clients.setAttachTarget(checkout === 'attached' ? { socketPath: path.join(temp, 'attached.sock') } : undefined)
   useChatStore.getState().reset()
   useChatStore.setState({ agentMode: 'DEFAULT' })
   usePermissionsStore.getState().close()
@@ -134,6 +153,65 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light') {
     },
   }
 }
+
+renderTest('workspace header shows one checkout in compact Chat and both wide docks', async () => {
+  const screen = await fixture(54, 18, 'dark', 'local')
+  const assertCheckout = (frame: string) => {
+    const header = frame.split('\n', 1)[0]!
+    expect(header).toContain(`project · ${checkoutBranch}`)
+    for (const label of ['F4 Chat', 'F2 Files', 'F3 Changes']) expect(header).toContain(label)
+    expect(frame.split(checkoutBranch)).toHaveLength(2)
+    return header
+  }
+  const assertActive = async (label: string) => {
+    const { lines } = await captureWorkspaceFrame(() => screen.setup.captureSpans())
+    const span = lines[0]!.spans.find(({ text }) => text.includes(` ${label}`))
+    expect((span?.attributes ?? 0) & TextAttributes.UNDERLINE).toBe(TextAttributes.UNDERLINE)
+  }
+  const clickNav = async (label: string) => {
+    const header = (await screen.frame()).split('\n', 1)[0]!
+    const column = header.indexOf(label)
+    expect(column).toBeGreaterThanOrEqual(0)
+    await React.act(async () => screen.setup.mockMouse.click(column, 0))
+  }
+  try {
+    expect(assertCheckout(await screen.see(checkoutBranch))).not.toContain('F5')
+    await assertActive('Chat')
+    await React.act(async () => screen.setup.resize(36, 18))
+    const compactHeader = (await screen.frame()).split('\n', 1)[0]!
+    expect(compactHeader).toContain(`F4 F2 F3 │ project · ${checkoutBranch}`)
+    await React.act(async () => screen.setup.resize(160, 40))
+    await clickNav('F2 Files')
+    expect(assertCheckout(await screen.see('fixture.ts'))).toContain('F5 Focus chat')
+    await assertActive('Files')
+    const { lines } = await captureWorkspaceFrame(() => screen.setup.captureSpans())
+    expect(lines[0]!.spans[0]!.bg.toInts()[3]).toBe(255) // Inset shell chrome.
+    expect(lines[1]!.spans[0]!.bg.toInts()[3]).toBe(0) // Browser gutter uses the terminal canvas.
+    await screen.press('f6')
+    await screen.see('Files actions')
+    await screen.press('f6')
+    await clickNav('F5 Focus chat')
+    expect(assertCheckout(await screen.see('F5 Focus files'))).toContain('F5 Focus files')
+    expect(await screen.press('f6')).not.toContain('Files actions')
+    await screen.press('f3')
+    expect(assertCheckout(await screen.see('Local Changes'))).toContain('F5 Focus chat')
+    await assertActive('Changes')
+    await screen.press('f4')
+    expect(assertCheckout(await screen.frame())).not.toContain('F5')
+    expect(screen.calls()).toBe(0)
+  } finally { await screen.close() }
+})
+
+renderTest('attached workspace header does not represent the local checkout', async () => {
+  const screen = await fixture(160, 40, 'light', 'attached')
+  try {
+    const frame = await screen.see('Server mode')
+    const header = frame.split('\n', 1)[0]!
+    expect(header).toContain('Attached session')
+    expect(header).not.toContain(screen.root)
+    expect(frame).not.toContain(checkoutBranch)
+  } finally { await screen.close() }
+})
 
 renderTest.each((['dark', 'light'] as const).flatMap(theme =>
   [[60, 18], [80, 24], [100, 30], [120, 32], [160, 40]].map(([width, height]) => [theme, width!, height!] as const),
