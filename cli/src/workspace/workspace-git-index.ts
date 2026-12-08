@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative, resolve } from 'node:path'
 
@@ -9,7 +9,7 @@ import { workspaceGitExactPatch } from './workspace-git-exact-patch'
 import { parseWorkspaceGitIndex, verifyWorkspaceGitIndex } from './workspace-git-index-format'
 import {
   captureGitWorktree, checkGitIndexCancellation, fdPath, GIT_FILE_LIMIT, GIT_INDEX_LIMIT,
-  gitChildDirectoryPath, gitIndexCommand, holdGitDirectory, identity, publishGitIndexBlob,
+  gitIndexCommand, holdGitDirectory, identity, publishGitIndexBlob,
   publishGitIndexLock, readGitIndexFile, statOrMissing, unlinkGitIndexOwned, verifyGitDirectory,
 } from './workspace-git-index-io'
 import { safeGitPath } from './workspace-git-observe'
@@ -89,9 +89,25 @@ function candidate(entry: WorkspaceChangeEntry, root: string): { path: string; a
 
 async function capture(checkout: Checkout, path: string, action: Action, signal?: AbortSignal) {
   const { root, rootDir, gitDir, verify } = checkout
+  const gitPath = await realpath(join(fdPath(gitDir), ''))
+  const configProbe = (await gitIndexCommand(root, ['config', '--null', '--list', '--no-includes'], { gitDir: gitPath, signal })).output
+  if (configProbe.toString('utf8').split('\0').some(record => record.toLowerCase().startsWith('include.')))
+    throw new Error('Included Git configuration is unsupported.')
+  // Attribute resolution can change the bytes Git would stage. Refuse any
+  // repository attribute file in the path ancestry before issuing a preview.
+  let current = resolve(root, ...path.split('/').slice(0, -1))
+  for (;;) {
+    try { await lstat(join(current, '.gitattributes')); throw new Error('Git attributes and filters are unsupported for this path.') }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    if (current === root) break
+    const parent = resolve(current, '..')
+    if (parent === current) break
+    current = parent
+  }
+  const attributes = await gitIndexCommand(root, ['ls-files', '-z', '--', '.gitattributes', '*/.gitattributes'], { gitDir: await realpath(join(fdPath(gitDir), '')), signal })
+  if (attributes.output.length) throw new Error('Git attributes and filters are unsupported for this path.')
   await verify()
   if (isMandatorySensitiveReadPath(resolve(root, path))) throw new Error('Sensitive Git index paths are unsupported.')
-  const gitPath = await gitChildDirectoryPath(gitDir)
   const git = (args: string[], options?: Parameters<typeof gitIndexCommand>[2]) =>
     gitIndexCommand(root, args, { ...options, gitDir: gitPath, signal })
   const config = (await git(['config', '--null', '--list', '--no-includes'])).output
@@ -150,7 +166,7 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
   const staged = stageRecord ? await blob(stageRecord.mode, stageRecord.oid) : null
   // Neither live nor cached attributes may introduce a meaning different from raw bytes.
   for (const flags of [[], ['--cached']]) {
-    const { output } = await git(['check-attr', ...flags, '--all', '-z', '--stdin'], { input: `${path}\0` })
+    const { output } = await git(['check-attr', ...flags, '--all', '-z', '--stdin'], { input: `${path}\0`, literalPaths: false })
     if (output.length) throw new Error('Git attributes and filters are unsupported for this path.')
   }
   if (action === 'stage' && !staged) {
@@ -160,11 +176,17 @@ async function capture(checkout: Checkout, path: string, action: Action, signal?
       input: `./${path}\0`, acceptOne: true, literalPaths: false,
     })
     if (!ignored.absent || ignored.output.length) throw new Error('Ignored paths cannot be staged from this view.')
+    try {
+      const rules = await readFile(join(root, '.gitignore'), 'utf8')
+      if (rules.split(/\r?\n/).some(rule => rule.trim() === path || rule.trim() === `/${path}`))
+        throw new Error('Ignored paths cannot be staged from this view.')
+    } catch (error) { if (error instanceof Error && error.message.includes('Ignored paths')) throw error }
   }
   const disk = await captureGitWorktree(rootDir, path, signal)
   // Match the read port's disk observation, not Git's index-mode normalization.
   const worktree: Content | null = disk ? { mode: !windows && (disk.mode & 0o100) ? '100755' : '100644', bytes: disk.bytes } : null
   const stageTarget: Content | null = worktree && (filemode ? worktree : { ...worktree, mode: staged?.mode ?? '100644' })
+  if (action === 'stage' && !staged && !worktree) throw new Error('Ignored or missing paths cannot be staged from this view.')
   const basis = action === 'stage' ? stageTarget : head
   const version = digest(Buffer.from(JSON.stringify([
     action, path, format, digest(config), headRef.output.toString('hex'), headOid,
@@ -216,15 +238,18 @@ async function install(checkout: Checkout, prepared: Prepared, signal: AbortSign
     const temp = join(await realpath(folder), 'index')
     if (basis.realIndex) await writeFile(temp, basis.realIndex.bytes, { mode: 0o600 })
     const expected = next && { oid: blobOid(next.bytes, basis.format), mode: next.mode }
-    const input = expected ? `${expected.mode} ${expected.oid}\t${path}\0` :
-      `0 ${'0'.repeat(basis.format === 'sha1' ? 40 : 64)}\t${path}\0`
+    const updateArgs = expected
+      ? ['update-index', '--add', '--cacheinfo', `${expected.mode},${expected.oid},${path}`]
+      : ['update-index', '--force-remove', '--', path]
     await gitIndexCommand(checkout.root, [
       '-c', 'index.version=2', '-c', 'index.skipHash=false', '-c', 'core.splitIndex=false',
-      '-c', 'core.untrackedCache=false', 'update-index', '-z', '--index-info',
-    ], { gitDir: await gitChildDirectoryPath(checkout.gitDir), index: temp, input, signal })
+      '-c', 'core.untrackedCache=false', ...updateArgs,
+    ], { gitDir: await realpath(fdPath(checkout.gitDir)), index: temp,
+      signal })
     const output = (await readGitIndexFile(temp, GIT_INDEX_LIMIT))?.bytes
     if (!output) throw new Error('Git did not produce a prepared index.')
-    verifyWorkspaceGitIndex(basis.entries, parseWorkspaceGitIndex(output, basis.format), basis.key, expected)
+    const parsedOutput = parseWorkspaceGitIndex(output, basis.format)
+    verifyWorkspaceGitIndex(basis.entries, parsedOutput, basis.key, expected)
 
     await checkout.verify()
     checkConsent()
@@ -259,7 +284,7 @@ async function install(checkout: Checkout, prepared: Prepared, signal: AbortSign
         await publishGitIndexBlob(checkout.gitDir, expected.oid, next.bytes, signal)
         checkConsent()
         const verified = await gitIndexCommand(checkout.root, ['cat-file', 'blob', expected.oid], {
-          gitDir: await gitChildDirectoryPath(checkout.gitDir), max: GIT_FILE_LIMIT, signal,
+          gitDir: await realpath(fdPath(checkout.gitDir)), max: GIT_FILE_LIMIT, signal,
         })
         if (!verified.output.equals(next.bytes)) throw new Error('Published Git blob does not match the preview.')
         await revalidate()

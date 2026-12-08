@@ -130,7 +130,7 @@ test('Stash lists at most 100 NUL-delimited pinned records and reports the bound
   expect(result.entries[0]).toMatchObject({ oid: other, label: 'record 100 with spaces and brackets [x]' })
   expect(result.entries.every(entry => entry.oid === oid || entry.oid === other)).toBe(true)
   expect(await repositoryBytes(root)).toEqual(before)
-})
+}, 20_000)
 
 test('Stash validates actual raw parent topology rather than grafted or replaced revision walks', async () => {
   const { root, port, base, oid, indexed, third } = await stashFixture()

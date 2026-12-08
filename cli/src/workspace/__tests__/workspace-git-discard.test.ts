@@ -403,7 +403,7 @@ describe.skipIf(!['linux', 'darwin', 'win32'].includes(process.platform))('local
     expect(await service.listRecovery()).toMatchObject({ kind: 'available', records: [{ path: selected, kind: 'unconfirmed' }] })
   }, 15_000)
 
-  test.skipIf(!nativeBinary || process.platform === 'darwin')('selected real native backend guards discard and exact recovery without switching writers', async () => {
+  test.skipIf(!nativeBinary)('selected real native backend guards discard and exact recovery without switching writers', async () => {
     const f = await fixture()
     await writeFile(f.source, local)
     const daemon = await startNativeRepositoryAuthority(f.root, join(f.root, '..', 'daemon-state'))

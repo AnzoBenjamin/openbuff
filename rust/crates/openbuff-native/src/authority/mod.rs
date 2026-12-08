@@ -1018,7 +1018,7 @@ impl Authority {
         Ok((seq, record, ticket, scope, content, basis, after))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn commit(&mut self, request: &Value) -> R<Value> {
         let (seq, record, ticket, scope, content, basis, after) = self.begin_commit(request)?;
         let observed = self.observe(&scope)?;
@@ -1068,7 +1068,7 @@ impl Authority {
         Ok(json!({"seq": outcome, "intentSeq": seq, "scope": scope, "afterHash": after, "epoch": record.epoch}))
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn write_atomic(&self, scope: &str, content: &[u8], seq: i64, create_only: bool) -> R<()> {
         let target = self.resolve(scope)?;
         let parent = target.parent().unwrap_or(&self.root).to_path_buf();

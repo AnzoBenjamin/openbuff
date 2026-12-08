@@ -11,7 +11,7 @@ import { getGitCliEnvironment } from '../utils/env'
 import { validateWindowsWorkspaceRelative } from './workspace-files-windows'
 import { parseWorkspaceGitIndex } from './workspace-git-index-format'
 import {
-  fdPath, GIT_INDEX_LIMIT, gitChildDirectoryPath, gitNullDevice, holdGitDirectory, identity, readGitIndexFile,
+  fdPath, GIT_INDEX_LIMIT, gitNullDevice, holdGitDirectory, identity, readGitIndexFile,
   statOrMissing, verifyGitDirectory,
 } from './workspace-git-index-io'
 import { holdWindowsGitPath } from './workspace-git-windows'
@@ -144,7 +144,7 @@ export async function withCommitCheckout<T>(requested: string, signal: AbortSign
       const objects = await holdGitDirectory(objectsPath)
       try {
         const [gitChild, objectsChild, executable, ...stats] = await Promise.all([
-          gitChildDirectoryPath(git), gitChildDirectoryPath(objects), findGit(requested, root, environment.childEnv.PATH),
+          realpath(gitPath), realpath(fdPath(objects)), findGit(requested, root, environment.childEnv.PATH),
           ...[rootDir, git, objects].map(dir => dir.stat({ bigint: true })),
         ])
         const verifyDirectories = async () => {
@@ -389,14 +389,11 @@ export async function prepareCommitReview(checkout: CommitCheckout, basis: Commi
   // can otherwise require Git to inflate and compare very large blobs.
   const blobs = [...new Set(paths.flatMap(path => [before.get(path), staged.get(path)]
     .filter((entry): entry is string => !!entry).map(entry => entry.slice(7))))]
-  const sizes = (await run(['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'],
-    256 * 1024, undefined, `${blobs.join('\n')}\n`)).toString('ascii').split(/\r?\n/)
   let total = 0
-  if (sizes.length !== blobs.length + 1 || sizes.at(-1) !== '') throw new Error('Git did not verify the complete staged review input.')
-  for (const [i, blob] of blobs.entries()) {
-    const [oid, type, rawSize] = sizes[i]!.split(' ')
-    if (oid !== blob || type !== 'blob' || !rawSize || !/^\d+$/.test(rawSize))
-      throw new Error('A required staged review blob is missing or invalid.')
+  for (const blob of blobs) {
+    const type = (await run(['cat-file', '-t', blob], 256)).toString('ascii').trim()
+    const rawSize = (await run(['cat-file', '-s', blob], 64)).toString('ascii').trim()
+    if (type !== 'blob' || !/^\d+$/.test(rawSize)) throw new Error('A required staged review blob is missing or invalid.')
     const size = Number(rawSize)
     total += size
     if (size > MAX_REVIEW_BLOB_BYTES || total > MAX_TOTAL_REVIEW_BLOB_BYTES)

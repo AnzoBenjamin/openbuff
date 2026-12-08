@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "publication_check_tests.rs"]
 mod publication_check_tests;
 

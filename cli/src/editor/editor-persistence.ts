@@ -440,7 +440,7 @@ export function createEditorPersistence(root: string, stateDir: string,
             : request.kind === 'delete' ? [removal]
             : [removal,
               { path: destination, content: text, basis: null, requireParent: true,
-                ...(process.platform === 'win32' ? { securityFrom: source } : {}),
+                ...(['darwin', 'win32'].includes(process.platform) ? { securityFrom: source } : {}),
                 mode: (await lstat(absolute(source))).mode & 0o777 }]
           const outcome = await withNativeRepositoryAction({ sessionId: 'human-editor', runId: id, turnId: id,
             taskId: request.kind, actionId: id, attemptId: id }, () => native!.commitTransaction(id, changes))

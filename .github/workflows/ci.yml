@@ -279,33 +279,50 @@ jobs:
           sdk/src/__tests__/editor-language-process.test.ts
 
       - name: Set up Rust for the native authority
-        if: runner.os != 'macOS'
         uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Build the native authority for the actual runner OS
-        if: runner.os != 'macOS'
         working-directory: rust
         run: cargo build --release --locked -p openbuff-native
 
       - name: Run native authority OS tests
-        if: runner.os != 'macOS'
         working-directory: rust
         run: cargo test --locked -p openbuff-native --lib -- --test-threads=1
 
       - name: Execute native daemon through SDK and editor
-        if: runner.os != 'macOS'
+        id: native_daemon
+        env:
+          OPENBUFF_NATIVE_PLATFORM_EVIDENCE: ${{ runner.temp }}/native-platform.json
         run: >-
           bun --no-env-file --no-install -e '
           const path = await import("node:path");
+          const crypto = await import("node:crypto");
+          const fs = await import("node:fs/promises");
           const binary = path.join(process.cwd(), "rust", "target", "release", process.platform === "win32" ? "openbuff-native.exe" : "openbuff-native");
-          const result = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", "test", "--isolate",
+          const testFiles = [
           "common/src/util/__tests__/repository-authority-endpoint.test.ts",
           "sdk/src/__tests__/native-authority-platform.integration.test.ts",
           "cli/src/editor/__tests__/editor-native-authority.integration.test.ts",
           "cli/src/workspace/__tests__/workspace-git-merge-native.integration.test.ts",
-          "cli/src/workspace/__tests__/workspace-git-discard.test.ts"],
+          "cli/src/workspace/__tests__/workspace-git-discard.test.ts"];
+          const source = Bun.spawnSync(["git", "rev-parse", "HEAD"], {stdout: "pipe", stderr: "inherit"});
+          if (source.exitCode !== 0) throw new Error("Native source identity unavailable");
+          const result = Bun.spawnSync([process.execPath, "--no-env-file", "--no-install", "test", "--isolate", ...testFiles],
           {env: {...process.env, OPENBUFF_TEST_AUTHORITY_BINARY: binary}, stdout: "inherit", stderr: "inherit"});
+          await fs.writeFile(process.env.OPENBUFF_NATIVE_PLATFORM_EVIDENCE, JSON.stringify({schema: 1,
+          platform: process.platform, arch: process.arch, sourceHead: source.stdout.toString().trim(),
+          binarySha256: crypto.createHash("sha256").update(await fs.readFile(binary)).digest("hex"),
+          scope: "SDK and editor native daemon integration suite", testFiles,
+          passed: result.exitCode === 0, exitCode: result.exitCode}, null, 2) + "\n");
           process.exit(result.exitCode);'
+
+      - name: Upload native daemon integration receipt
+        if: always() && steps.native_daemon.outcome != 'skipped' && steps.native_daemon.outcome != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-platform-${{ matrix.platform }}
+          path: ${{ runner.temp }}/native-platform.json
+          if-no-files-found: error
 
       - name: Verify editor workspace on the actual runner OS
         env:

@@ -15,6 +15,19 @@ CREATE TABLE IF NOT EXISTS file_transaction_paths(
 CREATE INDEX IF NOT EXISTS file_transaction_path_scope ON file_transaction_paths(scope);
 ";
 
+#[cfg(target_os = "macos")]
+#[path = "transactions_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+#[path = "transactions_macos_commit.rs"]
+mod macos_commit;
+#[cfg(all(test, target_os = "macos"))]
+#[path = "transactions_macos_tests.rs"]
+mod macos_tests;
+#[cfg(not(windows))]
+#[path = "transaction_fs.rs"]
+mod txfs;
+
 #[cfg(windows)]
 #[path = "transactions_windows.rs"]
 mod windows;
@@ -26,6 +39,9 @@ pub(super) struct FileIdentity {
     pub(super) ino: u64,
     pub(super) mode: u32,
     pub(super) hash: String,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac_metadata: Option<macos::MetadataIdentity>,
 }
 
 #[cfg(not(windows))]
@@ -43,6 +59,9 @@ struct Stage {
     tag: String,
     before: Option<FileIdentity>,
     after: Option<FileIdentity>,
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac_ancestors: Option<Vec<DirectoryIdentity>>,
 }
 
 #[cfg(not(windows))]
@@ -51,6 +70,8 @@ struct Prepared {
     content: Option<Vec<u8>>,
     mode: u32,
     generation: i64,
+    #[cfg(target_os = "macos")]
+    metadata_source: Option<(String, FileIdentity)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -59,7 +80,10 @@ pub(super) fn anchored(directory: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
-#[cfg(all(not(target_os = "linux"), not(windows)))]
+#[cfg(target_os = "macos")]
+pub(super) use txfs::{anchored, rename_no_replace};
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos"), not(windows)))]
 pub(super) fn anchored(directory: &File) -> PathBuf {
     use std::os::fd::AsRawFd;
     PathBuf::from(format!("/dev/fd/{}", directory.as_raw_fd()))
@@ -80,7 +104,10 @@ pub(super) fn directory_identity(directory: &File) -> R<DirectoryIdentity> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(super) use macos::file_identity;
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(super) fn file_identity(path: &Path) -> R<Option<FileIdentity>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(value) => value,
@@ -143,7 +170,7 @@ pub(super) fn file_identity(path: &Path) -> R<Option<FileIdentity>> {
 fn remove_if_owned(path: &Path, expected: Option<&FileIdentity>) -> R<()> {
     if let Some(expected) = expected {
         if file_identity(path)?.as_ref() == Some(expected) {
-            fs::remove_file(path)?;
+            txfs::remove_file(path)?;
         }
     }
     Ok(())
@@ -176,7 +203,7 @@ pub(super) fn rename_no_replace(from: &Path, to: &Path) -> R<()> {
     Ok(())
 }
 
-#[cfg(all(not(target_os = "linux"), not(windows)))]
+#[cfg(all(not(target_os = "linux"), not(target_os = "macos"), not(windows)))]
 pub(super) fn rename_no_replace(_from: &Path, _to: &Path) -> R<()> {
     Err(Refusal::new(
         "unsupported-platform",
@@ -188,23 +215,25 @@ pub(super) fn rename_no_replace(_from: &Path, _to: &Path) -> R<()> {
 impl Authority {
     pub(super) fn transaction_parent(&self, scope: &str, create: bool) -> R<(File, PathBuf)> {
         let target = self.resolve(scope)?;
-        let mut directory = self._root_gate.try_clone()?;
-        let relative = Path::new(scope);
-        for part in relative.parent().unwrap_or(Path::new("")).components() {
-            let next = anchored(&directory).join(part.as_os_str());
-            if create {
-                match fs::create_dir(&next) {
-                    Ok(()) => directory.sync_all()?,
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error.into()),
+        #[cfg(target_os = "macos")]
+        let directory = macos::parent(self, scope, create)?.0;
+        #[cfg(not(target_os = "macos"))]
+        let directory = {
+            let mut directory = self._root_gate.try_clone()?;
+            let relative = Path::new(scope);
+            for part in relative.parent().unwrap_or(Path::new("")).components() {
+                let next = anchored(&directory).join(part.as_os_str());
+                if create {
+                    match txfs::create_dir(&next) {
+                        Ok(()) => directory.sync_all()?,
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error.into()),
+                    }
                 }
+                directory = txfs::open_directory(&next)?;
             }
-            let mut open = OpenOptions::new();
-            open.read(true);
-            #[cfg(target_os = "linux")]
-            open.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-            directory = open.open(next)?;
-        }
+            directory
+        };
         directory_identity(&directory)?;
         let name = target
             .file_name()
@@ -221,7 +250,38 @@ impl Authority {
                 "the transaction parent was replaced",
             ));
         }
+        #[cfg(target_os = "macos")]
+        {
+            macos::require_stage(stage)?;
+            let (named, ancestors) = macos::parent(self, &stage.scope, false)?;
+            if stage.mac_ancestors.as_ref() != Some(&ancestors)
+                || directory_identity(&named)? != directory_identity(&directory)?
+            {
+                return Err(Refusal::new(
+                    "parent-changed",
+                    "transaction ancestry was replaced",
+                ));
+            }
+        }
         Ok((directory, target))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn revalidate_held_stage(&self, stage: &Stage, directory: &File) -> R<()> {
+        let (named, target) = self.stage_parent(stage)?;
+        if directory_identity(&named)? != directory_identity(directory)? {
+            return Err(Refusal::new(
+                "parent-changed",
+                "held parent no longer names the transaction parent",
+            ));
+        }
+        if file_identity(&target)? != stage.before {
+            return Err(Refusal::new(
+                "basis-conflict",
+                "basis changed before publication",
+            ));
+        }
+        Ok(())
     }
 
     fn store_transaction_stages(&self, id: &str, stages: &[Stage]) -> R<()> {
@@ -274,7 +334,7 @@ impl Authority {
         request: &Value,
         guard: Option<&mut dyn FnMut() -> R<()>>,
     ) -> R<Value> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Refusal::new(
                 "unsupported-platform",
                 "native file groups require Linux directory fencing",
@@ -309,6 +369,10 @@ impl Authority {
                 if let Some(identity) = row.get("expectedIdentity") {
                     bound["expectedIdentity"] = identity.clone();
                 }
+                #[cfg(target_os = "macos")]
+                if let Some(source) = row.get("securityFrom") {
+                    bound["securityFrom"] = source.clone();
+                }
                 bound
             })
             .collect();
@@ -319,8 +383,9 @@ impl Authority {
         } else {
             json!(normalized)
         };
-        let fingerprint =
-            sha256_label(&serde_json::to_vec(&fingerprint_input).expect("serializable transaction"));
+        let fingerprint = sha256_label(
+            &serde_json::to_vec(&fingerprint_input).expect("serializable transaction"),
+        );
         let existing: Option<(String, i64, String, String, String)> = self.conn.query_row(
             "SELECT ticket, epoch, fingerprint, phase, outcome FROM file_transactions WHERE id = ?1",
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -339,10 +404,13 @@ impl Authority {
                 .map_err(|_| Refusal::new("store-error", "unreadable transaction outcome"));
         }
 
+        #[cfg(target_os = "macos")]
+        macos::validate_security_sources(rows)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut data = Vec::with_capacity(rows.len());
         let mut left = MAX_CONTENT_BYTES;
         for row in rows {
+            #[cfg(not(target_os = "macos"))]
             if row.get("securityFrom").is_some() {
                 return Err(Refusal::new(
                     "unsupported-security-operation",
@@ -430,12 +498,27 @@ impl Authority {
                     tag: format!(".openbuff-txn-{}", random_hex(16)?),
                     before,
                     after: None,
+                    #[cfg(target_os = "macos")]
+                    mac_ancestors: {
+                        let (named, ancestors) = macos::parent(self, scope, false)?;
+                        if directory_identity(&named)? != directory_identity(&directory)? {
+                            return Err(Refusal::new(
+                                "parent-changed",
+                                "transaction parent changed during capture",
+                            ));
+                        }
+                        Some(ancestors)
+                    },
                 },
                 content,
                 mode,
                 generation,
+                #[cfg(target_os = "macos")]
+                metadata_source: None,
             });
         }
+        #[cfg(target_os = "macos")]
+        macos::link_security_sources(rows, &mut items)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -460,7 +543,7 @@ impl Authority {
             None,
         )?;
 
-        let deferred_backup = guard.is_some();
+        let deferred_backup = guard.is_some() || cfg!(target_os = "macos");
         let mut stages = Vec::with_capacity(items.len());
         let generations: Vec<i64> = items.iter().map(|item| item.generation).collect();
         for item in items {
@@ -503,13 +586,16 @@ impl Authority {
                     ));
                 }
                 let staged = anchored(&directory).join(&stage.tag);
-                if deferred_backup {
+                if deferred_backup && stage.before.is_some() && stage.after.is_some() {
                     // Linking the original changes its nlink/ctime. Defer that
                     // until the client has checked the exact observed generation.
                     let backup = staged.with_extension("before");
-                    fs::hard_link(&target, &backup)?;
+                    txfs::hard_link(&target, &backup)?;
                     if file_identity(&backup)? != stage.before {
-                        return Err(Refusal::new("basis-conflict", "backup differs from the captured basis"));
+                        return Err(Refusal::new(
+                            "basis-conflict",
+                            "backup differs from the captured basis",
+                        ));
                     }
                     directory.sync_all()?;
                 }
@@ -526,9 +612,11 @@ impl Authority {
                         ));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                self.revalidate_held_stage(stage, &directory)?;
                 match (&stage.before, &stage.after) {
                     (None, Some(_)) => rename_no_replace(&staged, &target)?,
-                    (Some(_), Some(_)) => fs::rename(&staged, &target)?,
+                    (Some(_), Some(_)) => txfs::rename(&staged, &target)?,
                     (Some(_), None) => rename_no_replace(&target, &staged)?,
                     (None, None) => unreachable!("empty stage was refused"),
                 }
@@ -555,11 +643,16 @@ impl Authority {
         }
         let mut outcome = json!({"transactionId": id, "status": "committed", "restored": []});
         if rows.iter().any(|row| row.get("expectedIdentity").is_some()) {
-            outcome["postImages"] = json!(stages.iter().filter_map(|stage| {
-                stage.after.as_ref().map(|file| json!({ "scope": stage.scope, "identity": {
-                    "dev": file.dev.to_string(), "ino": file.ino.to_string(),
-                }}))
-            }).collect::<Vec<_>>());
+            outcome["postImages"] = json!(stages
+                .iter()
+                .filter_map(|stage| {
+                    stage.after.as_ref().map(|file| {
+                        json!({ "scope": stage.scope, "identity": {
+                            "dev": file.dev.to_string(), "ino": file.ino.to_string(),
+                        }})
+                    })
+                })
+                .collect::<Vec<_>>());
         }
         self.complete_file_transaction(id, "committed", outcome.clone())?;
         self.clean_transaction_stages(&stages);
@@ -580,7 +673,7 @@ impl Authority {
             // Retain the original inode to distinguish our effects from equal
             // bytes written by a different process.
             if item.stage.before.is_some() && !defer_backup {
-                fs::hard_link(&target, &backup)?;
+                txfs::hard_link(&target, &backup)?;
                 if file_identity(&backup)? != item.stage.before {
                     return Err(Refusal::new(
                         "basis-conflict",
@@ -588,15 +681,49 @@ impl Authority {
                     ));
                 }
             }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&staged)?;
+            let mut file = txfs::create(&staged)?;
+            #[cfg(target_os = "macos")]
+            let mut cleanup = macos::Cleanup::new(&staged, &file)?;
             file.write_all(&bytes)?;
+            #[cfg(target_os = "macos")]
+            {
+                let source = item
+                    .metadata_source
+                    .as_ref()
+                    .map(|(scope, identity)| {
+                        self.transaction_parent(scope, false)
+                            .map(|(directory, path)| (directory, path, identity))
+                    })
+                    .transpose()?;
+                let basis = source
+                    .as_ref()
+                    .map(|(_, path, identity)| (path, *identity))
+                    .or_else(|| {
+                        item.stage
+                            .before
+                            .as_ref()
+                            .map(|identity| (&target, identity))
+                    });
+                if let Some((path, identity)) = basis {
+                    let source = txfs::read(path)?;
+                    macos::preserve(&source, &file, identity, item.mode)?;
+                } else {
+                    file.set_permissions(fs::Permissions::from_mode(item.mode))?;
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             file.set_permissions(fs::Permissions::from_mode(item.mode))?;
             file.sync_all()?;
             item.stage.after = file_identity(&staged)?;
+            #[cfg(target_os = "macos")]
+            if item.stage.after.as_ref().map(|id| id.hash.as_str())
+                != Some(sha256_label(&bytes).as_str())
+            {
+                return Err(Refusal::new(
+                    "basis-conflict",
+                    "prepared content differs from the requested postimage",
+                ));
+            }
             if item.stage.after.is_none() {
                 return Err(Refusal::new(
                     "basis-conflict",
@@ -604,6 +731,8 @@ impl Authority {
                 ));
             }
             directory.sync_all()?;
+            #[cfg(target_os = "macos")]
+            cleanup.keep();
         }
         Ok(item.stage)
     }
@@ -652,8 +781,20 @@ impl Authority {
                 "file is neither the original nor the owned postimage",
             ));
         }
+        #[cfg(target_os = "macos")]
+        {
+            let (named, path) = self.stage_parent(stage)?;
+            if directory_identity(&named)? != directory_identity(&directory)?
+                || file_identity(&path)? != observed
+            {
+                return Err(Refusal::new(
+                    "foreign-postimage",
+                    "postimage or parent changed before recovery",
+                ));
+            }
+        }
         match (&stage.before, &stage.after) {
-            (None, Some(_)) => fs::remove_file(&target)?,
+            (None, Some(_)) => txfs::remove_file(&target)?,
             (Some(before), Some(_)) => {
                 let backup = staged.with_extension("before");
                 if file_identity(&backup)?.as_ref() != Some(before) {
@@ -662,7 +803,7 @@ impl Authority {
                         "original inode or bytes are unavailable",
                     ));
                 }
-                fs::rename(backup, &target)?;
+                txfs::rename(&backup, &target)?;
             }
             (Some(before), None) => {
                 if file_identity(&staged)?.as_ref() != Some(before) {
@@ -687,6 +828,17 @@ impl Authority {
         )?;
         let stages: Vec<Stage> = serde_json::from_str(&raw)
             .map_err(|_| Refusal::new("store-error", "unreadable transaction stages"))?;
+        #[cfg(target_os = "macos")]
+        for stage in &stages {
+            // Validate the whole record before rollback or cleanup, including
+            // attempted=0: missing metadata must never consume legacy staging.
+            if let Err(error) = macos::require_stage(stage) {
+                return Ok(
+                    json!({"transactionId":id,"status":"recovery-required","restored":[],
+                    "unresolved":[{"scope":stage.scope,"reason":error.code}]}),
+                );
+            }
+        }
         let mut unresolved = Vec::new();
         let mut restored = Vec::new();
         for stage in stages.iter().take(attempted as usize).rev() {

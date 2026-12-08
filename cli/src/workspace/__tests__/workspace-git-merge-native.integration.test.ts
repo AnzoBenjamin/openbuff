@@ -10,7 +10,7 @@ import { createLocalWorkspaceGit } from '../workspace-git'
 import { createLocalWorkspaceGitMerge } from '../workspace-git-merge'
 import { applyMergeChoices } from '../../editor/editor-merge'
 
-const nativeTest = test.skipIf(!nativeBinary || !['linux', 'win32'].includes(process.platform))
+const nativeTest = test.skipIf(!nativeBinary || !['linux', 'darwin', 'win32'].includes(process.platform))
 for (const change of ['none', 'stage', 'head', 'config', 'disk', 'dirty', 'owner', 'abort'] as const) {
   nativeTest(`native merge publication checkpoint rejects ${change} after staging`, async () => {
     const temp = await realpath(await mkdtemp(join(tmpdir(), 'ob-native-merge-'))), root = join(temp, 'repo')

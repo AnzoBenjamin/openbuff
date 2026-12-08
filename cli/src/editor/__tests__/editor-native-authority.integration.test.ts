@@ -9,7 +9,7 @@ import { createLocalWorkspaceFiles } from '../../workspace/workspace-files'
 import { NativeRepositoryWriter, withNativeRepositoryAction } from '@openbuff/sdk'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
-test.skipIf(!['linux', 'win32'].includes(process.platform) || !nativeBinary)('real native daemon guards human saves and dedicated file operations', async () => {
+test.skipIf(!['linux', 'darwin', 'win32'].includes(process.platform) || !nativeBinary)('real native daemon guards human saves and dedicated file operations', async () => {
   const temp = await mkdtemp(path.join(tmpdir(), 'ob-editor-native-'))
   const root = path.join(temp, 'project'), state = path.join(temp, 'private')
   await mkdir(root)
