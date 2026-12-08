@@ -22,6 +22,9 @@ import { WorkspaceActionBar, WorkspaceActionsMenu, type WorkspaceAction } from '
 import { WorkspaceGitDiscardRecoveryList } from './workspace-git-discard-recovery-list'
 import { createReviewSelection, reviewAnchor, reviewHunkLines, reviewOverviewAnchor, type WorkspaceReviewAnchor, type WorkspaceReviewCapture, type WorkspaceReviewNote, type WorkspaceReviewPort } from '../../workspace/workspace-review'
 import { WorkspaceReviewInput, WorkspaceReviewNotes } from './workspace-review-panel'
+import { WorkspaceHistoryPanel, type WorkspaceHistoryPort } from './workspace-history-panel'
+import { WorkspaceMergeEditor } from './workspace-merge-editor'
+import type { WorkspaceGitMergePort } from '../../workspace/workspace-git-merge'
 import { WorkspaceGitIndexPanel } from './workspace-git-index-panel'
 import { Button } from '../button'
 import { EditorPane, type EditorServices } from './editor-pane'
@@ -50,6 +53,8 @@ export interface RepositoryBrowserScreenProps {
   gitIndex?: WorkspaceGitIndexPort
   gitCommit?: WorkspaceGitCommitPort
   gitDiscard?: WorkspaceGitDiscardPort
+  gitMerge?: WorkspaceGitMergePort
+  historyPort?: WorkspaceHistoryPort
   reviewStore?: WorkspaceReviewPort
   reviewRuns?: Pick<ReturnType<typeof createWorkspaceReviewRunStore>, 'list'>
   unavailable?: string
@@ -65,7 +70,9 @@ type Row = { key: string; path: string; label: string; file?: WorkspaceFileEntry
 type Capture = { document: OutputDocument; summary: string; file?: WorkspaceFileSnapshot; change?: WorkspaceChangeEntry; initialLine?: number; preview?: boolean }
 type ChangeFilter = 'all' | 'staged' | 'unstaged'
 type ReviewScope = { kind: 'branch'; ref: string } | { kind: 'commit'; ref: string; parent?: number } | { kind: 'combined' }
+  | { kind: 'range'; base: string; target: string; mode: 'direct' | 'merge-base' } | { kind: 'stash'; oid: string; component: 'worktree' | 'index' | 'untracked' }
 type ChangesModal = { kind: 'branch' | 'commit-scope' | 'path-filter' | 'diff-find' | 'notes' | 'commit' | 'discard-recovery' } | { kind: 'comment'; anchor: WorkspaceReviewAnchor }
+  | { kind: 'history' | 'blame'; path: string } | { kind: 'stashes' | 'range' } | { kind: 'merge'; entry: WorkspaceChangeEntry }
   | { kind: 'index'; entry: WorkspaceChangeEntry } | { kind: 'discard'; entry: WorkspaceChangeEntry } | { kind: 'restore-discard'; id: string }
 const CAP = 256 * 1024
 const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
@@ -78,7 +85,7 @@ export function RepositoryBrowserScreen(props: RepositoryBrowserScreenProps) {
   return <RepositoryBrowser key={JSON.stringify([props.root, props.mode])} {...props} />
 }
 
-function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, files: suppliedFiles, git, gitIndex, gitCommit, gitDiscard, reviewStore, reviewRuns, unavailable, suspended = false,
+function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, files: suppliedFiles, git, gitIndex, gitCommit, gitDiscard, gitMerge, historyPort, reviewStore, reviewRuns, unavailable, suspended = false,
   onClose, onModeChange, onInspect, onAttachSelection, onEditorDirtyChange, isInputActive, editorServices, observation: suppliedObservation }: RepositoryBrowserScreenProps) {
   const [changeFilter, setChangeFilter] = useState<ChangeFilter>('all')
   const filterRef = useRef<ChangeFilter>('all')
@@ -202,7 +209,9 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
       const scope = reviewScopeRef.current
       const read = !scope ? () => git!.status(controller.signal) : scope.kind === 'combined'
         ? () => git!.combined?.(controller.signal) : scope.kind === 'commit'
-          ? () => git!.commit?.(scope.ref, controller.signal, scope.parent) : () => git!.compare?.(scope.ref, controller.signal)
+          ? () => git!.commit?.(scope.ref, controller.signal, scope.parent) : scope.kind === 'range'
+            ? () => git!.range?.(scope.base, scope.target, scope.mode, controller.signal) : scope.kind === 'stash'
+              ? () => git!.stash?.(scope.oid, scope.component, controller.signal) : () => git!.compare?.(scope.ref, controller.signal)
       const result = await read()
       if (!alive.current || controller.signal.aborted || listRequest.current !== controller) return
       if (!result) throw new Error('This comparison scope is unavailable on the current host.')
@@ -463,6 +472,11 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
       throw new Error('Enter a Git ref followed by an optional positive parent number.')
     switchComparison({ kind: 'commit', ref, parent })
   }
+  const chooseRange = (input: string) => {
+    const [base, target, mode = 'direct', extra] = input.trim().split(/\s+/)
+    if (!base || !target || extra || !['direct', 'merge-base'].includes(mode)) throw new Error('Enter base ref, target ref, and optional direct or merge-base.')
+    switchComparison({ kind: 'range', base, target, mode: mode as 'direct' | 'merge-base' })
+  }
   const findInDiff = (needle: string) => {
     const current = captureRef.current
     if (!current?.change || detailBusy.current || detailStateRef.current || isSuspended()) return
@@ -533,6 +547,9 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
   const retained = (kind: 'history' | 'blame') => {
     const row = focusRef.current === 'detail' ? undefined : selectedRow()
     const target = row?.path ?? captureRef.current?.change?.path
+    if (target && row?.file?.kind !== 'directory' && (kind === 'history' ? historyPort?.historyPage : historyPort?.blameLines)) {
+      showChangesModal({ kind, path: target }); return
+    }
     const command = git?.[kind]
     if (!target || row?.file?.kind === 'directory' || !command || !onInspect) return
     historyRequest.current?.abort()
@@ -548,6 +565,33 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         availability: result.truncated ? 'limited' : 'retained' }))
     }).catch(error => { if (stillSelected()) setListNotice(errorText(error)) })
   }
+  const inspectHistoricalCommit = async (ref: string, historicalPath?: string) => {
+    if (mode === 'changes') { switchComparison({ kind: 'commit', ref }); return }
+    const modal = changesModalRef.current
+    if (!onInspect || !git?.commit || !modal || isSuspended()) return
+    historyRequest.current?.abort()
+    const controller = new AbortController(); historyRequest.current = controller
+    try {
+      const snapshot = await git.commit(ref, controller.signal)
+      if (snapshot.notice) throw new Error(snapshot.notice)
+      const target = historicalPath ?? ('path' in modal ? modal.path : undefined)
+      const entry = snapshot.entries.find(row => row.path === target || row.previousPath === target)
+      if (!entry) throw new Error('This commit has no exact diff for the selected historical path. Open Changes to inspect all paths.')
+      const diff = await git.diff(entry, controller.signal)
+      if (!alive.current || controller.signal.aborted || isSuspended() || changesModalRef.current !== modal) return
+      onInspect(createTextDocument({ id: `history-commit:${ref}:${entry.path}`, title: `Commit ${ref.slice(0, 12)} · ${entry.path}`, text: diff.text,
+        notice: `${diff.base ?? 'unknown'} → ${diff.target ?? ref} · ${diff.notice ?? 'Read-only historical diff'}`, availability: diff.truncated ? 'limited' : 'retained' }))
+    } catch (error) { if (!controller.signal.aborted && changesModalRef.current === modal) throw error }
+  }
+  const compareRevision = useCallback(async (path: string, ref: string, signal?: AbortSignal) => {
+    if (!git?.range || !git.revisionFile) throw new Error('Revision comparison is unavailable on this host.')
+    const snapshot = await git.range(ref, ref, 'direct', signal)
+    const basis = snapshot.comparison
+    if (!basis || basis.target !== basis.refRevision || snapshot.notice) throw new Error(snapshot.notice ?? 'Revision moved during capture; retry the comparison.')
+    const file = await git.revisionFile({ commit: basis.target, path }, signal)
+    if (file.notice || file.truncated) throw new Error(file.notice ?? 'Historical text capture is incomplete.')
+    return { text: file.text, revision: `commit:${basis.target}:blob:${file.blob}`, truncated: file.truncated, notice: file.notice }
+  }, [git])
   const effectApplied = (notice: string) => {
     clearSelection()
     setReviewNotice(notice)
@@ -695,7 +739,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
   const line = (text: string, cells: number, primary = false) => <text wrapMode="none" fg={primary ? theme.primary : theme.foreground}>{fit(text, cells)}</text>
   const reviewScope = reviewScopeRef.current
   const title = mode === 'files' ? 'Files' : reviewScope?.kind === 'combined' ? 'Combined Changes' :
-    reviewScope?.kind === 'commit' ? `Review commit ${reviewScope.ref}` : reviewScope ? `Compare ${reviewScope.ref}` : 'Local Changes'
+    reviewScope?.kind === 'commit' ? `Review commit ${reviewScope.ref}` : reviewScope?.kind === 'range' ? `Compare ${reviewScope.base} → ${reviewScope.target}` : reviewScope?.kind === 'stash' ? `Stash ${reviewScope.oid.slice(0, 12)} · ${reviewScope.component}` : reviewScope ? `Compare ${reviewScope.ref}` : 'Local Changes'
   const modeScopeLabel = mode === 'files' ? '/' : comparison ? `${comparison.base.slice(0, 10)} → ${comparison.target.slice(0, 10)}` :
     reviewScope?.kind === 'combined' ? 'HEAD → working tree · read-only' : reviewScope ? 'Historical · read-only' :
       changeFilter === 'all' ? 'Working tree and index' : changeFilter === 'staged' ? 'Index' : 'Working tree'
@@ -781,6 +825,12 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
       action('select', 'Select lines', 'V', 'Read', beginSelection, focus !== 'detail' || !capture || !!detailState),
       action('attach', 'Add context', 'A', 'Read', attachSelection, !selection || !!detailState),
     ] : []),
+    ...(mode === 'changes' && historyPort?.stashes ? [action('stashes', 'Review stash snapshots', '', 'Review', () => showChangesModal({ kind: 'stashes' }))] : []),
+    ...(mode === 'changes' && git?.range ? [action('range', 'Compare two revisions', '', 'Review', () => showChangesModal({ kind: 'range' }))] : []),
+    ...(gitMerge && editorServices ? [action('merge', 'Resolve three-way conflict', '', 'Review', () => {
+      const entry = captureEntry() ?? selectedRow()?.change
+      if (entry?.group === 'conflict') showChangesModal({ kind: 'merge', entry })
+    }, (captureEntry() ?? selectedRow()?.change)?.group !== 'conflict')] : []),
     ...(git?.history ? [action('history', 'File history', 'H', 'Read', () => retained('history'), !selected && !changeEntry)] : []),
     ...(git?.blame ? [action('blame', 'Blame', 'L', 'Read', () => retained('blame'), !selected && !changeEntry)] : []),
   ]
@@ -824,7 +874,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
       {wide && <box width={1} flexShrink={0} backgroundColor={theme.border} />}
       <box visible={wide || focus === 'detail'} width={detailWidth} flexShrink={0} minHeight={0} paddingLeft={1} paddingRight={1} flexDirection="column" overflow="hidden">
         {editorDetail && detailState && <text height={1} flexShrink={0} wrapMode="none" fg={theme.warning}>{fit(detailState, detailWidth - 2)}</text>}
-        {editorServices && files && mode === 'files' && capture?.file ? <TerminalViewport.Provider value={{ width: Math.max(1, detailWidth - 2), height: bodyHeight ?? page }}><EditorPane root={root} editorTabs={editorTabs} tabsRevision={tabsRevision} onActivePathChange={setActiveEditorPath} onReveal={reveal} onOpen={(path, line) => { void open({ key: path, path, label: path, file: { path, name: path.split('/').at(-1)!, kind: 'file' } }, line) }} snapshot={capture.file} preview={capture.preview} observation={observation} onDirtyChange={onEditorDirtyChange} initialLine={capture.initialLine} files={files} services={editorServices} active={focus === 'detail' && !suspended && !actionsOpen && !searchOpen && !replaceOpen && !recoveryOpen && !fileActionsOpen} registerKeyboard={handler => { editorKeyboard.current = handler; return () => { if (editorKeyboard.current === handler) editorKeyboard.current = undefined } }} isInputActive={() => focusRef.current === 'detail' && inputAvailable()} onLeave={() => moveFocus('list')} onAttach={onAttachSelection} /></TerminalViewport.Provider> : <>
+        {editorServices && files && mode === 'files' && capture?.file ? <TerminalViewport.Provider value={{ width: Math.max(1, detailWidth - 2), height: bodyHeight ?? page }}><EditorPane root={root} compareRevision={git?.range && git.revisionFile ? compareRevision : undefined} editorTabs={editorTabs} tabsRevision={tabsRevision} onActivePathChange={setActiveEditorPath} onReveal={reveal} onOpen={(path, line) => { void open({ key: path, path, label: path, file: { path, name: path.split('/').at(-1)!, kind: 'file' } }, line) }} snapshot={capture.file} preview={capture.preview} observation={observation} onDirtyChange={onEditorDirtyChange} initialLine={capture.initialLine} files={files} services={editorServices} active={focus === 'detail' && !suspended && !actionsOpen && !searchOpen && !replaceOpen && !recoveryOpen && !fileActionsOpen} registerKeyboard={handler => { editorKeyboard.current = handler; return () => { if (editorKeyboard.current === handler) editorKeyboard.current = undefined } }} isInputActive={() => focusRef.current === 'detail' && inputAvailable()} onLeave={() => moveFocus('list')} onAttach={onAttachSelection} /></TerminalViewport.Provider> : <>
         <text fg={focus === 'detail' && !suspended ? theme.primary : theme.muted} attributes={TextAttributes.BOLD} wrapMode="none">{fit(capture ? `Read-only · ${capture.document.title}` : 'Preview', detailWidth - 2)}</text>
         {selection && line(`Selecting lines ${Math.min(selection.anchor, selection.line) + 1}–${Math.max(selection.anchor, selection.line) + 1}`, detailWidth - 2, true)}
         {detailState ? line(detailState, detailWidth - 2) : capture ? <>
@@ -853,6 +903,14 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     {recoveryOpen && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={22}><EditorRecoveryScreen records={recoveries} isInputActive={() => recoveryOpen && !isSuspended()} onOpen={openRecovery} onClose={() => setRecoveryOpen(false)} /></box>}
     {replaceOpen && files && <box position="absolute" top={0} left={0} width="100%" height="100%" backgroundColor={theme.surface} zIndex={21}><WorkspaceReplaceScreen root={root} files={files} tabs={editorTabs} services={editorServices} active={!isSuspended()} isInputActive={() => replaceOpen && !isSuspended()} onClose={() => setReplaceOpen(false)} onApplied={paths => { setTabsRevision(value => value + 1); for (const path of paths) { const tab = editorTabs.entries.get(path); if (tab) onEditorDirtyChange?.(path, tab.buffer.snapshot().dirty) }; if (!captureRef.current?.file && paths[0]) { const first = editorTabs.entries.get(paths[0]); if (first) { const document = createTextDocument({ id: `replacement:${root}:${paths[0]}`, title: paths[0], text: first.snapshot.text }); const next = { document, summary: 'Modified replacement buffers', file: first.snapshot }; captureRef.current = next; setCapture(next) } } }} /></box>}
     {changesModal && <box position="absolute" top={0} left={0} width="100%" height="100%" backgroundColor={theme.surface} zIndex={24}>
+      {(changesModal.kind === 'history' || changesModal.kind === 'blame' || changesModal.kind === 'stashes') && historyPort && <WorkspaceHistoryPanel
+        port={historyPort} kind={changesModal.kind} path={'path' in changesModal ? changesModal.path : ''} width={width} height={height}
+        active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()}
+        onCommit={inspectHistoricalCommit}
+        onStash={(oid, component) => switchComparison({ kind: 'stash', oid, component })} />}
+      {changesModal.kind === 'range' && <WorkspaceReviewInput title="Compare immutable revisions" placeholder="base target [direct|merge-base]" active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onSubmit={chooseRange} />}
+      {changesModal.kind === 'merge' && gitMerge && editorServices && <WorkspaceMergeEditor port={gitMerge} onInspect={onInspect} entry={changesModal.entry} services={editorServices} width={width} height={height}
+        active={() => changesModalRef.current === changesModal && !isSuspended()} lifecycleActive={() => changesModalRef.current === changesModal && !suspended} onClose={() => showChangesModal()} onSaved={() => effectApplied('Merge result saved to worktree only. The index remains unchanged.')} />}
       {changesModal.kind === 'branch' && <WorkspaceReviewInput title="Compare merge base of ref and captured HEAD → captured HEAD" placeholder="Ref, e.g. main" initial={reviewScope?.kind === 'branch' ? reviewScope.ref : undefined} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onSubmit={ref => switchComparison({ kind: 'branch', ref })} />}
       {changesModal.kind === 'commit-scope' && <WorkspaceReviewInput title="Review one commit without changing the checkout" placeholder="Git ref and optional parent, e.g. HEAD 2" initial={reviewScope?.kind === 'commit' ? [reviewScope.ref, reviewScope.parent].filter(value => value !== undefined).join(' ') : undefined} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onSubmit={chooseCommit} />}
       {changesModal.kind === 'path-filter' && <WorkspaceReviewInput title="Filter changed paths (Shift+F clears the filter)" placeholder="Path contains…" initial={pathFilter} active={() => changesModalRef.current === changesModal && !isSuspended()} onClose={() => showChangesModal()} onSubmit={applyPathFilter} />}

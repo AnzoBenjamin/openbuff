@@ -44,6 +44,7 @@ import { createLocalWorkspaceFiles } from './workspace/workspace-files'
 import { createLocalWorkspaceGit } from './workspace/workspace-git'
 import { createLocalWorkspaceGitIndex } from './workspace/workspace-git-index'
 import { createLocalWorkspaceGitCommit } from './workspace/workspace-git-commit'
+import { createLocalWorkspaceGitMerge } from './workspace/workspace-git-merge'
 import { createLocalWorkspaceGitDiscard } from './workspace/workspace-git-discard'
 import { createWorkspaceReviewStore } from './workspace/workspace-review'
 import { createWorkspaceReviewRunStore, workspaceReviewRunStateDir } from './workspace/workspace-review-run-links'
@@ -1361,6 +1362,11 @@ export const Chat = ({
     hasUnsavedBuffer: path => dirtyEditorPathsRef.current.has(path),
     canMutate: () => getProjectRoot() === workspaceRoot && !getAttachTarget(),
   }), [repositoryEditor, workspaceRoot])
+  const repositoryMerge = useMemo(() => repositoryEditor && repositoryGit && repositoryFiles ? createLocalWorkspaceGitMerge(workspaceRoot, {
+    git: repositoryGit, files: repositoryFiles, persistence: repositoryEditor.persistence,
+    hasUnsavedBuffer: path => dirtyEditorPathsRef.current.has(path),
+    canMutate: () => getProjectRoot() === workspaceRoot && !getAttachTarget(),
+  }) : undefined, [repositoryEditor, repositoryGit, repositoryFiles, workspaceRoot])
   useEffect(() => {
     if (!repositoryEditor) return
     const deactivate = activateEditorLifecycle(repositoryEditor.lifecycle)
@@ -3160,7 +3166,7 @@ export const Chat = ({
             {repositoryFrame ? (
               <RepositoryBrowserScreen
                 embedded manageScope editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
-                gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} reviewStore={repositoryReview} reviewRuns={repositoryReviewRuns}
+                gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} gitMerge={repositoryMerge} historyPort={repositoryGit} reviewStore={repositoryReview} reviewRuns={repositoryReviewRuns}
                 unavailable={attachedBackend ? 'Files and live Changes are not available from this attached host. No client-side files are read.' : undefined}
                 suspended={suspended} onClose={close} onModeChange={openRepositoryBrowser} onEditorDirtyChange={onEditorDirtyChange}
                 isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation()?.routes.at(-1)?.kind === frame.kind && !blockedOverlay() && !useOutputReaderStore.getState().request}

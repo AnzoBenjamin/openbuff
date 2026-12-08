@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 
+import { verifyGitP7 } from './verify-git-p7'
 import { createLocalWorkspaceGit } from '../src/workspace/workspace-git'
 import { createLocalWorkspaceGitIndex } from '../src/workspace/workspace-git-index'
 import { createLocalWorkspaceGitCommit } from '../src/workspace/workspace-git-commit'
@@ -180,6 +181,7 @@ export async function verifyGitPlatform(evidence: string) {
     await writeFile(source, 'newer external work\n')
     requireFact((await discard.apply(staleRecovery.token)).kind === 'refused' && await readFile(source, 'utf8') === 'newer external work\n', 'Stale recovery clobbered a newer edit')
     checks.push('recovery-refuses-stale-postimage')
+    checks.push(...await verifyGitP7(temp))
   } catch (cause) { error = cause instanceof Error ? cause.stack ?? cause.message : String(cause) }
   finally {
     await persistence.dispose()
