@@ -8,6 +8,7 @@
 
 - `migrateRepositoryAuthority` quiesces the repository, stages exact legacy transaction and child evidence, and activates the selected daemon epoch. Recovery retains the original intent log and fences paths whose ownership remains unresolved.
 - The selected native daemon publishes file transactions, workspace checkpoints, run journal events, and normalized index generations. A lost write response leaves the result unconfirmed until reconciliation.
+- Native identity-bound single-file replacements support a publication checkpoint after durable staging, under the daemon authority mutex. A host callback rechecks Git and live ownership; it must perform local read-only observations, not authority RPCs. Failure or timeout aborts without publication; callbacks are not persisted or replayed. Older daemons refuse the dedicated operation. Linux defers original-inode recovery links until after the check so staging preserves the original generation.
 - Managed worktree landing requires completed workers and exact validation receipts for the selected checkouts. Publication uses a dedicated Git ref and preserves the source branch and checkout contents.
 
 ## Owned operator actions and verified package candidates

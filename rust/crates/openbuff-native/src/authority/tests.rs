@@ -6,6 +6,10 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[path = "publication_check_tests.rs"]
+mod publication_check_tests;
+
 struct Harness {
     root: PathBuf,
     state: PathBuf,

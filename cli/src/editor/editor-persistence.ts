@@ -503,10 +503,13 @@ export function createEditorPersistence(root: string, stateDir: string,
             hash(current.text) === beforeHash
         }
         if (native) {
-          // The daemon stages and publishes in one RPC. A client-only check (even
-          // after acquiring native leases) cannot recheck the dirty buffer and Git
-          // basis at publication. Never downgrade a selected native authority.
-          if (beforePublish) return { status: 'unavailable', message: 'The selected native authority does not support additional worktree publication checks.' }
+          // The checkpoint runs after native staging while the daemon retains
+          // its authority lock. It never executes a client closure remotely.
+          const publicationCheck = beforePublish ? async () => {
+            signal?.throwIfAborted()
+            await beforePublish()
+            signal?.throwIfAborted()
+          } : undefined
           const expectedIdentity = authorityIdentity(expected, 'native')
           if (!await ready()) return { status: 'conflict', message: 'Source bytes or identity changed before native save' }
           const id = randomUUID()
@@ -515,7 +518,7 @@ export function createEditorPersistence(root: string, stateDir: string,
             () => native!.commitTransaction(id, [{ path: relative, basis: `sha256:${beforeHash}`,
               content: text, requireParent: true, ...(expectedIdentity ? {
                 expectedIdentity: { dev: expectedIdentity.dev, ino: expectedIdentity.ino },
-              } : {}) }]))
+              } : {}) }], publicationCheck))
           if (outcome.transactionId !== id || outcome.status !== 'committed')
             return { status: outcome.status === 'aborted' ? 'conflict' : 'unavailable',
               message: `Native save ${outcome.status}: ${outcome.reason ?? 'inspect authority journal before retrying'}` }

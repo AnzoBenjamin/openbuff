@@ -6,6 +6,9 @@ use std::sync::Arc;
 #[path = "transactions_windows_security_tests.rs"]
 mod security_tests;
 
+#[path = "publication_check_windows_tests.rs"]
+mod publication_check_tests;
+
 // Actual Windows acceptance must exercise mutations. A missing token capability
 // fails this test lane instead of silently crediting tests that returned early.
 fn mutation_security_available() -> bool {

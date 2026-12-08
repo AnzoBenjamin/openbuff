@@ -403,22 +403,25 @@ describe.skipIf(!['linux', 'darwin', 'win32'].includes(process.platform))('local
     expect(await service.listRecovery()).toMatchObject({ kind: 'available', records: [{ path: selected, kind: 'unconfirmed' }] })
   }, 15_000)
 
-  test.skipIf(!nativeBinary || process.platform === 'darwin')('selected real native backend without a publication guard refuses without falling back', async () => {
+  test.skipIf(!nativeBinary || process.platform === 'darwin')('selected real native backend guards discard and exact recovery without switching writers', async () => {
     const f = await fixture()
     await writeFile(f.source, local)
     const daemon = await startNativeRepositoryAuthority(f.root, join(f.root, '..', 'daemon-state'))
     process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET = daemon.socketPath
     try {
       const service = f.create()
-      const before = await lstat(f.source, { bigint: true })
       const index = await readFile(f.index)
       const preview = ready(await service.preview(await f.entry()))
-      expect(await service.apply(preview.token)).toMatchObject({ kind: 'refused', notice: expect.stringMatching(/native authority.*publication/) })
-      expect(await readFile(f.source, 'utf8')).toBe(local)
-      expect(await lstat(f.source, { bigint: true })).toMatchObject({ dev: before.dev, ino: before.ino })
+      const applied = await service.apply(preview.token)
+      if (applied.kind !== 'applied') throw new Error(JSON.stringify(applied))
+      expect(await readFile(f.source, 'utf8')).toBe(original)
       expect(await readFile(f.index)).toEqual(index)
       expect(existsSync(`${f.index}.lock`)).toBe(false)
-      expect(await service.listRecovery()).toEqual({ kind: 'available', records: [] })
+      expect(await service.listRecovery()).toMatchObject({ kind: 'available', records: [{ id: applied.recoveryId, kind: 'confirmed' }] })
+      const recovery = ready(await service.previewRecovery(applied.recoveryId))
+      expect(await service.apply(recovery.token)).toMatchObject({ kind: 'restored' })
+      expect(await readFile(f.source, 'utf8')).toBe(local)
+      expect(await readFile(f.index)).toEqual(index)
     } finally { await daemon.stop() }
   }, 20_000)
 

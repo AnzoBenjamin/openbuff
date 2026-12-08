@@ -302,6 +302,7 @@ jobs:
           "common/src/util/__tests__/repository-authority-endpoint.test.ts",
           "sdk/src/__tests__/native-authority-platform.integration.test.ts",
           "cli/src/editor/__tests__/editor-native-authority.integration.test.ts",
+          "cli/src/workspace/__tests__/workspace-git-merge-native.integration.test.ts",
           "cli/src/workspace/__tests__/workspace-git-discard.test.ts"],
           {env: {...process.env, OPENBUFF_TEST_AUTHORITY_BINARY: binary}, stdout: "inherit", stderr: "inherit"});
           process.exit(result.exitCode);'

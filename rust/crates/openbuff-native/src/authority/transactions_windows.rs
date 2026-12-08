@@ -69,6 +69,23 @@ impl Authority {
     }
 
     pub(in crate::authority) fn commit_transaction(&mut self, request: &Value) -> R<Value> {
+        self.commit_transaction_inner(request, None)
+    }
+
+    pub(in crate::authority) fn commit_transaction_guarded(
+        &mut self,
+        request: &Value,
+        callback: &mut dyn FnMut() -> R<()>,
+    ) -> R<Value> {
+        validate_publication_check(request)?;
+        self.commit_transaction_inner(request, Some(callback))
+    }
+
+    fn commit_transaction_inner(
+        &mut self,
+        request: &Value,
+        guard: Option<&mut dyn FnMut() -> R<()>>,
+    ) -> R<Value> {
         let record = self.require_native(request)?;
         let ticket = text_field(request, "ticket")?;
         self.require_ticket(ticket)?;
@@ -103,8 +120,13 @@ impl Authority {
                 bound
             })
             .collect();
+        let fingerprint_input = if guard.is_some() {
+            json!({"op": "commit-transaction-with-publication-check", "changes": normalized})
+        } else {
+            json!(normalized)
+        };
         let fingerprint =
-            sha256_label(&serde_json::to_vec(&normalized).expect("serializable transaction"));
+            sha256_label(&serde_json::to_vec(&fingerprint_input).expect("serializable transaction"));
         let existing: Option<(String, i64, String, String, String)> = self
             .conn
             .query_row(
@@ -308,6 +330,16 @@ impl Authority {
                 let outcome = json!({"transactionId":id,"status":"aborted","restored":[],"reason":error.code});
                 self.complete_file_transaction(id, "aborted", outcome)?;
                 self.clean_windows_stages(&stages);
+                return Err(error);
+            }
+        }
+        if let Some(check) = guard {
+            if let Err(error) = check() {
+                let completion = self.complete_file_transaction(id, "aborted", json!({
+                    "transactionId": id, "status": "aborted", "restored": [], "reason": error.code,
+                }));
+                self.clean_windows_stages(&stages);
+                completion?;
                 return Err(error);
             }
         }

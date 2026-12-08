@@ -257,6 +257,23 @@ impl Authority {
     }
 
     pub(super) fn commit_transaction(&mut self, request: &Value) -> R<Value> {
+        self.commit_transaction_inner(request, None)
+    }
+
+    pub(super) fn commit_transaction_guarded(
+        &mut self,
+        request: &Value,
+        callback: &mut dyn FnMut() -> R<()>,
+    ) -> R<Value> {
+        validate_publication_check(request)?;
+        self.commit_transaction_inner(request, Some(callback))
+    }
+
+    fn commit_transaction_inner(
+        &mut self,
+        request: &Value,
+        guard: Option<&mut dyn FnMut() -> R<()>>,
+    ) -> R<Value> {
         if !cfg!(target_os = "linux") {
             return Err(Refusal::new(
                 "unsupported-platform",
@@ -295,8 +312,15 @@ impl Authority {
                 bound
             })
             .collect();
+        // Keep historical fingerprints intact for ordinary commits. Checkpoint
+        // transactions occupy a separate identity domain, including on retries.
+        let fingerprint_input = if guard.is_some() {
+            json!({"op": "commit-transaction-with-publication-check", "changes": normalized})
+        } else {
+            json!(normalized)
+        };
         let fingerprint =
-            sha256_label(&serde_json::to_vec(&normalized).expect("serializable transaction"));
+            sha256_label(&serde_json::to_vec(&fingerprint_input).expect("serializable transaction"));
         let existing: Option<(String, i64, String, String, String)> = self.conn.query_row(
             "SELECT ticket, epoch, fingerprint, phase, outcome FROM file_transactions WHERE id = ?1",
             [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -436,10 +460,11 @@ impl Authority {
             None,
         )?;
 
+        let deferred_backup = guard.is_some();
         let mut stages = Vec::with_capacity(items.len());
         let generations: Vec<i64> = items.iter().map(|item| item.generation).collect();
         for item in items {
-            let stage = self.prepare_file_transaction_stage(item);
+            let stage = self.prepare_file_transaction_stage(item, deferred_backup);
             match stage {
                 Ok(stage) => stages.push(stage),
                 Err(error) => {
@@ -451,6 +476,18 @@ impl Authority {
             self.store_transaction_stages(id, &stages)?;
         }
 
+        // All postimages and their journal records are durable. No live-name
+        // effect or attempted prefix exists until the client authorizes.
+        if let Some(check) = guard {
+            if let Err(error) = check() {
+                let completion = self.complete_file_transaction(id, "aborted", json!({
+                    "transactionId": id, "status": "aborted", "restored": [], "reason": error.code,
+                }));
+                self.clean_transaction_stages(&stages);
+                completion?;
+                return Err(error);
+            }
+        }
         self.conn.execute(
             "UPDATE file_transactions SET phase = 'writing' WHERE id = ?1",
             [id],
@@ -465,12 +502,22 @@ impl Authority {
                         "file changed before transaction publication",
                     ));
                 }
+                let staged = anchored(&directory).join(&stage.tag);
+                if deferred_backup {
+                    // Linking the original changes its nlink/ctime. Defer that
+                    // until the client has checked the exact observed generation.
+                    let backup = staged.with_extension("before");
+                    fs::hard_link(&target, &backup)?;
+                    if file_identity(&backup)? != stage.before {
+                        return Err(Refusal::new("basis-conflict", "backup differs from the captured basis"));
+                    }
+                    directory.sync_all()?;
+                }
                 // Persist the attempted prefix before touching the live target.
                 self.conn.execute(
                     "UPDATE file_transactions SET attempted = ?1 WHERE id = ?2",
                     params![(index + 1) as i64, id],
                 )?;
-                let staged = anchored(&directory).join(&stage.tag);
                 if let Some(expected) = &stage.after {
                     if file_identity(&staged)?.as_ref() != Some(expected) {
                         return Err(Refusal::new(
@@ -519,7 +566,7 @@ impl Authority {
         Ok(outcome)
     }
 
-    fn prepare_file_transaction_stage(&self, mut item: Prepared) -> R<Stage> {
+    fn prepare_file_transaction_stage(&self, mut item: Prepared, defer_backup: bool) -> R<Stage> {
         let (directory, target) = self.stage_parent(&item.stage)?;
         if file_identity(&target)? != item.stage.before {
             return Err(Refusal::new(
@@ -532,7 +579,7 @@ impl Authority {
             let backup = staged.with_extension("before");
             // Retain the original inode to distinguish our effects from equal
             // bytes written by a different process.
-            if item.stage.before.is_some() {
+            if item.stage.before.is_some() && !defer_backup {
                 fs::hard_link(&target, &backup)?;
                 if file_identity(&backup)? != item.stage.before {
                     return Err(Refusal::new(
