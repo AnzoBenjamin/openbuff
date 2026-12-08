@@ -57,6 +57,19 @@ test('workspace fixture retries only a transient native frame lease conflict', a
 
 const checkoutBranch = 'chrome-ref'
 
+async function removeFixtureDirectory(directory: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rmSync(directory, { recursive: true, force: true })
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (process.platform !== 'win32' || !['EACCES', 'EBUSY', 'EPERM'].includes(code ?? '') || attempt >= 9) throw error
+      await Bun.sleep(50)
+    }
+  }
+}
+
 renderTest.each([[80, 24], [160, 40]] as const)('workspace clips both mounted panes at %ix%i', async (width, height) => {
   const { testRender } = await import('@opentui/react/test-utils')
   const layout = computeWorkspaceShellLayout(width, height, 'files')
@@ -149,7 +162,7 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light', check
       else process.env.OPENBUFF_CONFIG_DIR = previousConfig
       if (previousProvider === undefined) delete process.env.OPENBUFF_PROVIDER_CONFIG
       else process.env.OPENBUFF_PROVIDER_CONFIG = previousProvider
-      rmSync(temp, { recursive: true, force: true })
+      await removeFixtureDirectory(temp)
     },
   }
 }
@@ -182,7 +195,9 @@ renderTest('workspace header shows one checkout in compact Chat and both wide do
     expect(compactHeader).toContain(`F4 F2 F3 │ project · ${checkoutBranch}`)
     await React.act(async () => screen.setup.resize(160, 40))
     await clickNav('F2 Files')
-    expect(assertCheckout(await screen.see('fixture.ts'))).toContain('F5 Focus chat')
+    const dockedHeader = assertCheckout(await screen.see('fixture.ts'))
+    expect(dockedHeader).toContain('F5 Focus chat')
+    expect(dockedHeader.match(/│/g)).toHaveLength(4)
     await assertActive('Files')
     const { lines } = await captureWorkspaceFrame(() => screen.setup.captureSpans())
     expect(lines[0]!.spans[0]!.bg.toInts()[3]).toBe(255) // Inset shell chrome.
