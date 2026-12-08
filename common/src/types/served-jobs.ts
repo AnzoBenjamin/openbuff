@@ -8,6 +8,18 @@ export const WORKSPACE_JOBS_MAX_ROWS = 128
 export const WORKSPACE_JOB_MAX_OUTPUT = 24_000
 export const WORKSPACE_JOBS_RECENT_RECEIPTS = 16
 
+const capability = z.enum(['available', 'unavailable'])
+export const workspaceJobsCapabilitiesSchema = z.strictObject({
+  output: capability,
+  stop: capability,
+  interactive: capability,
+  resize: capability,
+  reattach: capability,
+})
+export type WorkspaceJobsCapabilities = z.infer<
+  typeof workspaceJobsCapabilitiesSchema
+>
+
 const key = z
   .string()
   .min(1)
@@ -96,6 +108,9 @@ export const cancelServedJobsWaitSchema = z.strictObject({
 const snapshot = z.strictObject({
   generation,
   revision: position,
+  // Additive so older hosts remain readable. Missing capability data is
+  // rendered as the conservative unavailable state by clients.
+  capabilities: workspaceJobsCapabilitiesSchema.optional(),
   jobs: z.array(workspaceJobSummarySchema).max(WORKSPACE_JOBS_MAX_ROWS),
   omitted: position,
   receipts: z

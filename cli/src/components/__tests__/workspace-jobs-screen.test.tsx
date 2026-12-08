@@ -787,6 +787,7 @@ renderTest('attached Jobs use revision waits, page bounded output, and update du
   try {
     const initial = await ui.frame()
     expect(initial).toContain('served watcher')
+    expect(initial).toContain('Capabilities · output unavailable')
     expect(initial).toContain('Owning session: stable-chat-origin')
     expect(initial).toContain('Consumer sessions: not reported')
     expect(initial).toContain('Only jobs reported by the attached host')

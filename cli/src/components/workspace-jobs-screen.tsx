@@ -20,10 +20,13 @@ import {
   type JobIdentity, type JobsSourceKind, type JobsViewMemory, type JobStopObservation,
 } from '../utils/workspace-jobs-view'
 
-import type { LocalWorkspaceJobs, WorkspaceJobSummary } from '@openbuff/sdk'
+import type { LocalWorkspaceJobs, WorkspaceJobSummary, WorkspaceJobsSnapshot } from '@openbuff/sdk'
 import type { WorkspaceFilesPort } from '../workspace/workspace-files'
 
-const empty = { jobs: [], omitted: 0 } as const
+const empty: WorkspaceJobsSnapshot = {
+  jobs: [], omitted: 0,
+  capabilities: { output: 'unavailable', stop: 'unavailable', interactive: 'unavailable', resize: 'unavailable', reattach: 'unavailable' },
+}
 const receiptLabels = {
   sending: 'Sending stop request…', unknown: 'Stop outcome unknown · R check receipt',
   requested: 'Stop requested · awaiting cleanup', confirmed: 'Stop confirmed · cleanup verified',
@@ -118,6 +121,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   const index = indexFor(selection)
   const selected = rows[index]
   const scopeLabel = jobsSourceLabel[kind]
+  const capabilities = snapshot.capabilities ?? empty.capabilities!
   const setPanel = (next: Mode) => {
     modeRef.current = next
     setMode(next)
@@ -371,6 +375,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
       {observedAt !== undefined && line(`Observed ${observationTime(observedAt)}`)}
       {line(kind === 'attached' ? 'Only jobs reported by the attached host are listed.' : kind === 'shared'
         ? 'Participating hosts in this worktree and profile.' : 'Process-local capture · logs are tail only.')}
+      {line(`Capabilities · output ${capabilities.output} · stop ${capabilities.stop} · interactive ${capabilities.interactive} · resize ${capabilities.resize} · reattach ${capabilities.reattach}`)}
       {line(observed ? counts + (filter && mode !== 'filter' ? ` · Filter: ${filter}` : '') : 'No snapshot received.')}
       {visibleConfirmation ? (
         <>

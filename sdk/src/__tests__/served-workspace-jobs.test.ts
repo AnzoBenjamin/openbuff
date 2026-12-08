@@ -166,6 +166,13 @@ supported(
       expect(await waiting).toMatchObject({
         status: 'ok',
         snapshot: {
+          capabilities: {
+            output: 'available',
+            stop: 'available',
+            interactive: 'unavailable',
+            resize: 'unavailable',
+            reattach: 'unavailable',
+          },
           jobs: [
             expect.objectContaining({
               jobId: id,

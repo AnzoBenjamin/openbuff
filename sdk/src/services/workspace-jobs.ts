@@ -19,8 +19,14 @@ import {
   WORKSPACE_JOB_MAX_OUTPUT,
   type ServedJobsOutput,
   type WorkspaceJobOutputCursor,
+  type WorkspaceJobsCapabilities,
 } from '@codebuff/common/types/served-jobs'
 
+export type WorkspaceJobsSnapshot = Readonly<{
+  jobs: readonly WorkspaceJobSummary[]
+  omitted: number
+  capabilities?: WorkspaceJobsCapabilities
+}>
 export type WorkspaceJobSummary = Readonly<{
   jobId: string
   label: string
@@ -35,10 +41,6 @@ export type WorkspaceJobSummary = Readonly<{
   canStop: boolean
 }>
 
-type WorkspaceJobsSnapshot = Readonly<{
-  jobs: readonly WorkspaceJobSummary[]
-  omitted: number
-}>
 type WorkspaceJobOutput = Readonly<{ text: string; truncated: boolean }>
 export type WorkspaceJobStop = 'requested' | 'not-running' | 'unavailable'
 export type LocalWorkspaceJobs = Readonly<{
@@ -49,6 +51,14 @@ export type LocalWorkspaceJobs = Readonly<{
   subscribe(listener: () => void): () => void
   stop(jobId: string): WorkspaceJobStop
 }>
+
+export const LOCAL_WORKSPACE_JOBS_CAPABILITIES: WorkspaceJobsCapabilities = Object.freeze({
+  output: 'available',
+  stop: 'available',
+  interactive: 'unavailable',
+  resize: 'unavailable',
+  reattach: 'unavailable',
+})
 
 export type LiveWorkspaceJobs = LocalWorkspaceJobs &
   Readonly<{
@@ -175,6 +185,7 @@ export function openLocalWorkspaceJobs(projectRoot: string): LiveWorkspaceJobs {
             a.jobId.localeCompare(b.jobId),
         )
       return {
+        capabilities: LOCAL_WORKSPACE_JOBS_CAPABILITIES,
         jobs: rows.slice(0, WORKSPACE_JOBS_MAX_ROWS),
         omitted: Math.max(0, rows.length - WORKSPACE_JOBS_MAX_ROWS),
       }

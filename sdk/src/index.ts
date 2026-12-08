@@ -60,7 +60,7 @@ export type {
 export type { ApprovedWorkspaceService, WorkspaceServiceLease, EnsureWorkspaceServiceResult } from './services/ensure-workspace-service'
 export type { WorktreeJobsOwnerIdentity } from './services/worktree-jobs-publisher'
 export type { WorktreeJobsEndpoint, WorktreeJobsViewer, WorktreeJobsPublisherPort } from './services/worktree-jobs-relay'
-export type { LocalWorkspaceJobs, WorkspaceJobSummary, WorkspaceJobStop } from './services/workspace-jobs'
+export type { LocalWorkspaceJobs, WorkspaceJobsSnapshot, WorkspaceJobSummary, WorkspaceJobStop } from './services/workspace-jobs'
 export type * from '@codebuff/common/types/served-jobs'
 export type * from '@codebuff/common/types/worktree-services'
 export type { WorkspaceJobsAuthority } from './serve/workspace-jobs'
