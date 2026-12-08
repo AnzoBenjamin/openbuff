@@ -15,6 +15,7 @@ import {
 } from '../tools/background-jobs'
 
 import {
+  RETAINED_WORKSPACE_JOBS_CAPABILITIES,
   WORKSPACE_JOBS_MAX_ROWS,
   WORKSPACE_JOB_MAX_OUTPUT,
   type ServedJobsOutput,
@@ -51,14 +52,6 @@ export type LocalWorkspaceJobs = Readonly<{
   subscribe(listener: () => void): () => void
   stop(jobId: string): WorkspaceJobStop
 }>
-
-export const LOCAL_WORKSPACE_JOBS_CAPABILITIES: WorkspaceJobsCapabilities = Object.freeze({
-  output: 'available',
-  stop: 'available',
-  interactive: 'unavailable',
-  resize: 'unavailable',
-  reattach: 'unavailable',
-})
 
 export type LiveWorkspaceJobs = LocalWorkspaceJobs &
   Readonly<{
@@ -185,7 +178,7 @@ export function openLocalWorkspaceJobs(projectRoot: string): LiveWorkspaceJobs {
             a.jobId.localeCompare(b.jobId),
         )
       return {
-        capabilities: LOCAL_WORKSPACE_JOBS_CAPABILITIES,
+        capabilities: RETAINED_WORKSPACE_JOBS_CAPABILITIES,
         jobs: rows.slice(0, WORKSPACE_JOBS_MAX_ROWS),
         omitted: Math.max(0, rows.length - WORKSPACE_JOBS_MAX_ROWS),
       }

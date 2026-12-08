@@ -23,6 +23,8 @@
 
 ## Worktree coordination contracts
 
+- Jobs v1 client metadata negotiates `workspaceJobOrigins` and `workspaceJobsCapabilities` independently. `projectWorkspaceJobsReply` includes only negotiated snapshot fields; a missing capability report means unknown, not that an existing v1 log or a row’s `canStop` has changed.
+
 - `managed-workspace-workers.ts` bounds managed task requests, and `agent_inbox` exposes them as a separate `managed-task` operation. The in-process Lead port is not the relay or ACP wire contract. The existing `task` operation still describes consent-bound linked assignments; `workspace` addresses only the host-authorized Jobs or service lease surface.
 - `served-jobs.ts`, `served-activity.ts` and `served-conversation.ts` carry bounded observations. A retained checkpoint, lost job or last-seen actor is evidence to display, not authority to replay, steer or stop on a replacement host.
 

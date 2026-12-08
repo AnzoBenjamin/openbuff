@@ -3,16 +3,23 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { createConnection } from 'node:net'
+import { z } from 'zod/v4'
+
+import { CoordinationRelayWire, listenCoordinationSocket, waitForRelayConnect } from '../services/coordination-relay-wire'
+import { captureFeatures, legacyOriginsReply } from './fixtures/jobs-v1'
 import { serveCoordinationRelay } from '../services/coordination-relay'
 import { CoordinationHost } from '../services/coordination-session'
-import { openWorktreeJobDirectory } from '../services/worktree-job-directory'
+import { openWorktreeJobDirectory, worktreeScope } from '../services/worktree-job-directory'
 import { connectWorktreeJobsViewer } from '../services/worktree-jobs-relay'
 import type {
   ServedJobsReply,
   ServedJobsSnapshot,
 } from '@codebuff/common/types/served-jobs'
 
-const unix = test.skipIf(process.platform !== 'linux')
+const unix = test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')
+// Darwin's sockaddr_un limit is 103 bytes; $TMPDIR may already occupy most of it.
+const socketTmp = process.platform === 'darwin' ? '/tmp' : tmpdir()
 async function snapshot(
   view: { jobs(value: { op: 'snapshot' }): Promise<ServedJobsReply> },
   ready: (view: ServedJobsSnapshot) => boolean,
@@ -30,7 +37,7 @@ unix(
   'separate processes expose exact worktree jobs through the relay, with durable stop and fresh ownership after relay restart',
   async () => {
     const directory = realpathSync(
-      mkdtempSync(join(tmpdir(), 'openbuff-worktree-jobs-wire-')),
+      mkdtempSync(join(socketTmp, 'openbuff-worktree-jobs-wire-')),
     )
     const cwd = join(directory, 'a')
     const other = join(directory, 'b')
@@ -66,6 +73,7 @@ unix(
       const viewer = await attach(cwd)
       const outsider = await attach(other)
       const initial = await snapshot(viewer, (view) => view.jobs.length === 0)
+      expect(initial.capabilities).toEqual(captureFeatures)
       const waiting = viewer.jobs({
         op: 'wait',
         generation: initial.generation,
@@ -105,6 +113,7 @@ unix(
         changed.status === 'ok' &&
           changed.snapshot.jobs.some((job) => job.state === 'running'),
       ).toBe(true)
+      expect(changed).toMatchObject({ status: 'ok', snapshot: { capabilities: captureFeatures } })
       const initialJobs = await snapshot(
         viewer,
         (view) => view.jobs.length === 2,
@@ -119,6 +128,20 @@ unix(
       expect(jobTwo).toBeDefined()
       expect(jobOne.sessionId).toBe('session-OWNER-ONE')
       expect(jobTwo.sessionId).toBe('session-OWNER-TWO')
+      // The very same listener also serves operators that only know the
+      // original strict v1 hello, jobs-control and origins-aware reply.
+      const socket = createConnection(socketPath)
+      const old = new CoordinationRelayWire(socket, { request() { throw new Error('Unexpected reverse request') } })
+      try {
+        await waitForRelayConnect(socket, 2_000)
+        expect(await old.request({ op: 'worktree-jobs', version: 1, token, scope: worktreeScope(cwd), role: 'operator', operator: 'old-viewer' }).response).toBe(true)
+        for (const request of [{ op: 'snapshot' }, { op: 'wait', generation: initialJobs.generation, revision: Number.MAX_SAFE_INTEGER, waitId: 'old' }]) {
+          const result = legacyOriginsReply.parse(await old.request({ op: 'jobs-control', request }).response)
+          expect(result.snapshot.jobs).toContainEqual(jobOne)
+        }
+      } finally {
+        await old.close()
+      }
       expect(jobOne.jobId.slice(0, 36)).not.toBe(jobTwo.jobId.slice(0, 36))
       expect(
         (await snapshot(outsider, (view) => view.jobs.length === 1)).jobs[0]
@@ -218,3 +241,34 @@ unix(
   },
   16_000,
 )
+
+unix('new operator still reads a strict pre-capabilities relay without upgrading its v1 hello or control frames', async () => {
+  const cwd = realpathSync(mkdtempSync(join(socketTmp, 'jobs-old-relay-')))
+  const socketPath = join(cwd, 'r.sock')
+  const token = 'old-relay-token'
+  const hello = z.strictObject({ op: z.literal('worktree-jobs'), version: z.literal(1), token: z.literal(token), scope: z.literal(worktreeScope(cwd)), role: z.literal('operator'), operator: z.literal('fixture') })
+  const list = z.strictObject({ op: z.literal('jobs-control'), request: z.strictObject({ op: z.literal('snapshot') }) })
+  const reply = legacyOriginsReply.parse({ status: 'ok', snapshot: {
+    generation: crypto.randomUUID(), revision: 4, omitted: 0, receipts: [], jobs: [
+      { jobId: 'old-job', label: 'old job', state: 'running', runId: 'r', agentId: 'a', createdAt: 1, canStop: true },
+    ],
+  } })
+  const wires: CoordinationRelayWire[] = []
+  const relay = await listenCoordinationSocket(socketPath, (socket) => {
+    let admitted = false
+    wires.push(new CoordinationRelayWire(socket, { request(data) {
+      if (!admitted) { hello.parse(data); admitted = true; return true }
+      list.parse(data) // Unknown extensions fail, just as they did in v1.
+      return reply
+    } }))
+  }, () => wires.map((wire) => wire.close()))
+  try {
+    const viewer = await connectWorktreeJobsViewer({ socketPath, token, cwd, operator: 'fixture' })
+    try {
+      expect(await viewer.jobs({ op: 'snapshot' })).toEqual(reply)
+    } finally { await viewer.close() }
+  } finally {
+    await relay.close()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})

@@ -4,6 +4,7 @@ export const WORKSPACE_JOBS_METHOD = '_openbuff.dev/jobs/v1'
 export const CANCEL_WORKSPACE_JOBS_WAIT = '_openbuff.dev/jobs/v1/cancel-wait'
 export const WORKSPACE_JOBS_VERSION = 1
 export const WORKSPACE_JOB_ORIGINS_VERSION = 1
+export const WORKSPACE_JOBS_CAPABILITIES_VERSION = 1
 export const WORKSPACE_JOBS_MAX_ROWS = 128
 export const WORKSPACE_JOB_MAX_OUTPUT = 24_000
 export const WORKSPACE_JOBS_RECENT_RECEIPTS = 16
@@ -108,8 +109,7 @@ export const cancelServedJobsWaitSchema = z.strictObject({
 const snapshot = z.strictObject({
   generation,
   revision: position,
-  // Additive so older hosts remain readable. Missing capability data is
-  // rendered as the conservative unavailable state by clients.
+  // An absent report is unknown. Jobs v1 output and per-row canStop still apply.
   capabilities: workspaceJobsCapabilitiesSchema.optional(),
   jobs: z.array(workspaceJobSummarySchema).max(WORKSPACE_JOBS_MAX_ROWS),
   omitted: position,
@@ -138,16 +138,40 @@ export type ServedJobsReply = z.infer<typeof servedJobsReplySchema>
 export type ServedJobsSnapshot = z.infer<typeof snapshot>
 export type ServedJobsOutput = z.infer<typeof output>
 
-/** Origins are additive only for ACP peers that negotiate the projection. */
-export function withoutWorkspaceJobOrigins(
+/** An observation about the built-in retained Jobs surface, not a grant on any job. */
+export const RETAINED_WORKSPACE_JOBS_CAPABILITIES: WorkspaceJobsCapabilities = Object.freeze({
+  output: 'available', stop: 'available', interactive: 'unavailable', resize: 'unavailable', reattach: 'unavailable',
+})
+
+export function workspaceJobsReplyFeatures(meta?: Record<string, unknown>) {
+  return {
+    origins: meta?.workspaceJobOrigins === WORKSPACE_JOB_ORIGINS_VERSION,
+    capabilities: meta?.workspaceJobsCapabilities === WORKSPACE_JOBS_CAPABILITIES_VERSION,
+  }
+}
+
+/** Select wire fields rather than serializing a local adapter or an owner census row. */
+export function projectWorkspaceJobSummary(job: z.infer<typeof workspaceJobSummarySchema>, origins: boolean) {
+  const { jobId, label, state, runId, sessionId, agentId, createdAt, completedAt, exitCode, cleanup, canStop } = job
+  return {
+    jobId, label, state, runId, ...(origins && sessionId !== undefined && { sessionId }), agentId, createdAt,
+    ...(completedAt !== undefined && { completedAt }), ...(exitCode !== undefined && { exitCode }),
+    ...(cleanup !== undefined && { cleanup }), canStop,
+  }
+}
+
+/** Origins and host feature reports are independent opt-ins on strict v1 replies. */
+export function projectWorkspaceJobsReply(
   reply: ServedJobsReply,
+  features: ReturnType<typeof workspaceJobsReplyFeatures>,
 ): ServedJobsReply {
   if (reply.status !== 'ok') return reply
+  const { generation, revision, jobs, omitted, receipts, capabilities } = reply.snapshot
   return {
-    ...reply,
+    status: 'ok',
     snapshot: {
-      ...reply.snapshot,
-      jobs: reply.snapshot.jobs.map(({ sessionId: _origin, ...job }) => job),
+      generation, revision, jobs: jobs.map((job) => projectWorkspaceJobSummary(job, features.origins)), omitted, receipts,
+      ...(features.capabilities && capabilities && { capabilities }),
     },
   }
 }

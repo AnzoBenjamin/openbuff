@@ -787,7 +787,9 @@ renderTest('attached Jobs use revision waits, page bounded output, and update du
   try {
     const initial = await ui.frame()
     expect(initial).toContain('served watcher')
-    expect(initial).toContain('Capabilities · output unavailable')
+    expect(initial).toContain('Capabilities · not reported')
+    expect(initial).toContain('Enter logs')
+    expect(initial).toContain('X Stop')
     expect(initial).toContain('Owning session: stable-chat-origin')
     expect(initial).toContain('Consumer sessions: not reported')
     expect(initial).toContain('Only jobs reported by the attached host')
@@ -851,6 +853,35 @@ renderTest('attached Jobs use revision waits, page bounded output, and update du
     ui.calls.filter(({ request }) => request.op === 'wait').at(-1)?.signal
       ?.aborted,
   ).toBe(true)
+})
+
+renderTest('reported host controls never grant stop on a row or enable explicitly unavailable actions', async () => {
+  const capabilities = {
+    output: 'available', stop: 'available', interactive: 'unavailable', resize: 'unavailable', reattach: 'unavailable',
+  } as const
+  const next = Promise.withResolvers<ServedJobsReply>()
+  const ui = await renderServed((request) => {
+    if (request.op === 'snapshot') return ok({ capabilities, jobs: [{ ...remoteJob, canStop: false }] })
+    if (request.op === 'wait') return request.revision === 1 ? next.promise : new Promise<ServedJobsReply>(() => {})
+    return { status: 'unavailable' }
+  })
+  try {
+    const list = await ui.key('x')
+    expect(list).toContain('Capabilities · output available · stop available')
+    expect(list).toContain('Enter logs')
+    expect(list).not.toContain('X Stop')
+    await React.act(async () => next.resolve(ok({ revision: 2, capabilities: { ...capabilities, output: 'unavailable', stop: 'unavailable' } })))
+    const denied = await ui.frame()
+    expect(denied).toContain('Capabilities · output unavailable · stop unavailable')
+    expect(denied).not.toContain('Enter logs')
+    expect(denied).not.toContain('X Stop')
+    expect(await ui.key('x')).not.toContain('Confirm stop')
+    await ui.key('enter')
+    expect(ui.requests('stop')).toHaveLength(0)
+    expect(ui.requests('output')).toHaveLength(0)
+  } finally {
+    await ui.unmount()
+  }
 })
 
 renderTest('an attached backend without Jobs cannot fall back to local inventory', async () => {

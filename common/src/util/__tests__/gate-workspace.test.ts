@@ -24,7 +24,11 @@ const withWorktrees = (run: (left: string, right: string) => void) => {
 const linuxTest = process.platform === 'linux' ? test : test.skip
 
 linuxTest('a linked Git worktree resolves its own HEAD and shared packed refs', () => withWorktrees((left, right) => {
-  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  // A pre-push hook in a linked worktree can export GIT_DIR. Never let a
+  // fixture's init, commit or pack-refs address the calling checkout.
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim()
   git(left, 'init', '-q', '--template=')
   git(left, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'Initialize fixture')
   git(left, 'worktree', 'add', '-q', '-b', 'linked-fixturé', right)

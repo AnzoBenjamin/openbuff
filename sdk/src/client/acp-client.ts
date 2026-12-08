@@ -21,6 +21,7 @@ import type { ClientBackend } from './backend'
 import { ACTIVITY_METHOD, CANCEL_ACTIVITY_WAIT, servedActivityReplySchema, type ServedActivityReply, type ServedActivityRequest } from '@codebuff/common/types/served-activity'
 import {
   CANCEL_WORKSPACE_JOBS_WAIT, WORKSPACE_JOBS_METHOD, WORKSPACE_JOBS_VERSION, WORKSPACE_JOB_ORIGINS_VERSION,
+  WORKSPACE_JOBS_CAPABILITIES_VERSION, projectWorkspaceJobsReply, workspaceJobsReplyFeatures,
   servedJobsReplySchema, servedJobsRequestSchema, type ServedJobsReply, type ServedJobsRequest,
 } from '@codebuff/common/types/served-jobs'
 import type { CoordinationControl, CoordinationControlReply } from '@codebuff/common/types/agent-coordination'
@@ -522,6 +523,7 @@ export class AcpRemoteBackend implements ClientBackend {
   private coordinationSupported = false
   private coordinationTasksSupported = false
   private workspaceJobsSupported = false
+  private jobsReplyFeatures = workspaceJobsReplyFeatures()
   private conversationStatusSupported = false
   private providerTelemetry = false
   private activeRun: ActivePrompt | undefined
@@ -674,6 +676,7 @@ export class AcpRemoteBackend implements ClientBackend {
             ...(this.transport.kind === 'socket' ? { [OPENBUFF_ACP_NS]: {
               ...COORDINATION_TASKS_INIT_META[OPENBUFF_ACP_NS], workspaceJobs: WORKSPACE_JOBS_VERSION,
               workspaceJobOrigins: WORKSPACE_JOB_ORIGINS_VERSION,
+              workspaceJobsCapabilities: WORKSPACE_JOBS_CAPABILITIES_VERSION,
               conversationStatus: CONVERSATION_STATUS_VERSION,
             } } : {}),
           },
@@ -682,7 +685,8 @@ export class AcpRemoteBackend implements ClientBackend {
         this.coordinationSupported = offersCoordination(initialized._meta)
         this.coordinationTasksSupported = this.transport.kind === 'socket' && offersCoordinationTasks(initialized._meta)
         const features = initialized._meta?.[OPENBUFF_ACP_NS]
-        this.workspaceJobsSupported = this.coordinationSupported && !!features && typeof features === 'object' && 'workspaceJobs' in features && features.workspaceJobs === WORKSPACE_JOBS_VERSION
+        this.workspaceJobsSupported = this.coordinationSupported && isRecord(features) && features.workspaceJobs === WORKSPACE_JOBS_VERSION
+        this.jobsReplyFeatures = workspaceJobsReplyFeatures(this.workspaceJobsSupported && isRecord(features) ? features : undefined)
         this.conversationStatusSupported = this.coordinationSupported && !!features && typeof features === 'object' && 'conversationStatus' in features && features.conversationStatus === CONVERSATION_STATUS_VERSION
         this.providerTelemetry = offersProviderTelemetry(initialized._meta)
         this.initialized = true
@@ -886,7 +890,7 @@ export class AcpRemoteBackend implements ClientBackend {
         signal.throwIfAborted()
         if (this.connection !== connection || this.sessionId !== sessionId) return unavailable
         const result = servedJobsReplySchema.safeParse(raw)
-        return result.success ? result.data : unavailable
+        return result.success ? projectWorkspaceJobsReply(result.data, this.jobsReplyFeatures) : unavailable
       } finally { signal.removeEventListener('abort', cancel) }
     } catch { options?.signal?.throwIfAborted(); return unavailable }
   }
@@ -1235,6 +1239,7 @@ export class AcpRemoteBackend implements ClientBackend {
     this.coordinationSupported = false
     this.coordinationTasksSupported = false
     this.workspaceJobsSupported = false
+    this.jobsReplyFeatures = workspaceJobsReplyFeatures()
     this.conversationStatusSupported = false
     this.providerTelemetry = false
     const socket = this.ownedSocket

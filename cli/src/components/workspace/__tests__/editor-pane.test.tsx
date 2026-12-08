@@ -3,12 +3,15 @@ import { useKeyboard } from '@opentui/react'
 import type { KeyEvent } from '@opentui/core'
 import React from 'react'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { initializeThemeStore } from '../../../hooks/use-theme'
 import { EditorPane, type EditorServices, type EditorLanguagePort } from '../editor-pane'
+import { RepositoryBrowserScreen } from '../repository-browser-screen'
+import { createWorkspaceObservation, type WorkspaceObservation } from '../../../workspace/workspace-observation'
+import { useOutputReaderStore } from '../../../state/output-reader-store'
 import { EditorTabs } from '../../../editor/editor-tabs'
 import { EditorLifecycle } from '../../../editor/editor-lifecycle'
 import { createEditorPersistence } from '../../../editor/editor-persistence'
@@ -21,7 +24,7 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const fixtureRoot = path.resolve('/fixture')
 const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
-async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, layout?: { width: number; height: number; registered?: boolean }) {
+async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, options?: { width?: number; height?: number; registered?: boolean; observation?: WorkspaceObservation; browser?: boolean }) {
   const saves: { path: string; text: string; beforeHash: string }[] = []
   const recovery: unknown[] = []
   const cleared: string[] = []
@@ -54,12 +57,17 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
     const [tabsRevision, setTabsRevision] = React.useState(0)
     change = update; activate = value => { inputActive = value; setActive(value) }; previewChange = setPreview
     refreshTabs = () => setTabsRevision(revision => revision + 1)
-    return <EditorPane root={fixtureRoot} editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} active={active} isInputActive={() => inputActive} registerKeyboard={layout?.registered ? registerKeyboard : undefined} onLeave={() => leave++} onAttach={value => selections.push(value)} />
+    if (options?.browser) return <RepositoryBrowserScreen root={fixtureRoot} files={files} mode="files" editorServices={services} onClose={() => leave++} onModeChange={() => {}} />
+    return <EditorPane root={fixtureRoot} editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} observation={options?.observation} active={active} isInputActive={() => inputActive} registerKeyboard={options?.registered ? registerKeyboard : undefined} onLeave={() => leave++} onAttach={value => selections.push(value)} />
   }
   const { testRender } = await import('@opentui/react/test-utils')
   let screen!: Awaited<ReturnType<typeof testRender>>
-  await React.act(async () => { screen = await testRender(<Harness />, { width: layout?.width ?? 100, height: layout?.height ?? 30 }) })
+  await React.act(async () => { screen = await testRender(<Harness />, { width: options?.width ?? 100, height: options?.height ?? 30 }) })
   const frame = async () => { await React.act(async () => { await Bun.sleep(10); await screen.renderOnce() }); return screen.captureCharFrame() }
+  const waitForText = async (text: string) => {
+    for (let i = 0; i < 100; i++) if ((await frame()).includes(text)) return
+    expect(await frame()).toContain(text)
+  }
   const send = (key: string) => {
     if (key === 'enter') screen.mockInput.pressEnter()
     else screen.mockInput.pressKey(({ esc: '\x1b', down: '\x1b[B', save: '\x13', undo: '\x1a', redo: '\x19', tab: '\x09', back: '\x1b[1;3D', forward: '\x1b[1;3C', f6: '\x1b[17~', nextTab: '\x1b[27;5;9~' } as Record<string, string>)[key] ?? key)
@@ -69,7 +77,14 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
     return frame()
   }
   await frame()
-  return { saves, recovery, cleared, selections, tabs, lifecycle, press, frame, leave: () => leave,
+  return { saves, recovery, cleared, selections, tabs, lifecycle, press, frame, waitForText, leave: () => leave,
+    click: async (label: string) => {
+      const rows = (await frame()).split('\n')
+      const y = rows.findIndex(row => row.includes(label))
+      expect(y).toBeGreaterThanOrEqual(0)
+      await React.act(async () => screen.mockMouse.click(rows[y]!.indexOf(label), y))
+      return frame()
+    },
     openMenuAndPaste: async (text: string) => {
       await React.act(async () => { send('f6'); send('!'); send('save'); await screen.mockInput.pasteBracketedText(text) })
       return frame()
@@ -208,8 +223,12 @@ nativeTest('discard retains a real draft across later clean tracking, exit Keep 
     await writeFile(path.join(root, 'one.ts'), source)
     await writeFile(path.join(root, 'two.ts'), source)
     const lifecycle = new EditorLifecycle(persistence)
-    const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, { lifecycle, persistence })
+    const actions: string[] = []
+    const language: EditorLanguagePort = { request: async input => { actions.push(input.action); return { version: input.version, result: [] } }, dispose: async () => {} }
+    const editor = await fixture(undefined, undefined, undefined, undefined, false, undefined, { lifecycle, persistence, language }, { height: 80 })
     try {
+      await editor.press('u') // No draft offered: this is the code-action shortcut.
+      expect(actions).toEqual(['codeActions'])
       await editor.press('e'); await editor.press('X'); await editor.press('esc')
       const before = editor.tabs.entries.get('one.ts')!.buffer.snapshot()
       expect(before.dirty).toBe(true)
@@ -218,9 +237,21 @@ nativeTest('discard retains a real draft across later clean tracking, exit Keep 
       expect(lifecycle.hasDirty()).toBe(false)
       const kept = editor.tabs.entries.get('one.ts')!.buffer
       expect(kept.snapshot()).toMatchObject({ text: source, dirty: false })
-      // Editing and undoing again removes only the new live journal row.
-      await editor.press('e'); await editor.press('Y'); await editor.press('undo'); await editor.press('esc')
+      await editor.press('e'); await editor.press('Y'); await editor.press('esc')
+      const live = kept.snapshot()
+      expect(live.text).toBe(`Y${source}`)
+      expect(await editor.press('u')).toContain('modified tab')
+      expect(kept.snapshot()).toEqual(live)
+      expect(actions).toEqual(['codeActions'])
+      // The disabled menu action cannot restore either. Both the live and retained rows still exist.
+      expect(await editor.press('f6')).toContain('Restore draft')
+      expect(await editor.click('Restore draft')).toContain('Editor actions')
+      await editor.press('esc')
+      expect((await persistence.listRecovery()).map(state => state.text).sort()).toEqual([`X${source}`, `Y${source}`])
+      expect(await readFile(path.join(root, 'one.ts'), 'utf8')).toBe(source)
+      await editor.press('undo')
       expect(kept.snapshot()).toMatchObject({ text: source, dirty: false })
+      expect(await editor.frame()).toContain('Recovered draft available')
       await editor.change(snapshot('two.ts'))
       await editor.press('e'); await editor.press('Z'); await editor.press('esc')
       let exits = 0
@@ -440,6 +471,66 @@ nativeTest('a retained editor can save repeatedly after its full text outgrows t
   }
 }, 15_000)
 
+nativeTest.each(['prop', 'watcher'] as const)('atomic replacement through %s keeps attachment provenance and save identity until Use disk', async ingress => {
+  const root = await mkdtemp(path.join(tmpdir(), 'ob-pane-replaced-'))
+  const file = path.join(root, 'one.ts')
+  await writeFile(file, 'OLD line\n')
+  const files = createLocalWorkspaceFiles(root), before = await files.readFile('one.ts')
+  const observation = ingress === 'watcher' ? createWorkspaceObservation(files, { intervalMs: 100 }) : undefined
+  const editor = await fixture(undefined, undefined, before, files, false, undefined, false, { observation })
+  try {
+    const tab = editor.tabs.entries.get('one.ts')!
+    await writeFile(path.join(root, 'replacement.tmp'), 'NEW line\n')
+    await rename(path.join(root, 'replacement.tmp'), file)
+    const after = await files.readFile('one.ts')
+    expect(before.mutationBasis).not.toEqual(after.mutationBasis)
+    if (ingress === 'prop') await editor.change(after)
+    for (let i = 0; i < 100 && !tab.buffer.snapshot().conflict; i++) await editor.frame()
+    expect(tab.buffer.snapshot()).toMatchObject({ text: before.text, dirty: false, mutationBasis: before.mutationBasis, conflict: { text: after.text } })
+    await editor.press('v', 'a')
+    expect(editor.selections.at(-1)).toMatchObject({ text: 'OLD line', revision: before.revision })
+
+    expect(await editor.press('o')).toContain('Press O again')
+    expect(tab.buffer.snapshot().mutationBasis).toEqual(before.mutationBasis)
+    await editor.press('o') // Pure reload, not an overwrite or a recovery discard.
+    expect(tab.buffer.snapshot()).toMatchObject({ text: after.text, dirty: false, mutationBasis: after.mutationBasis })
+    expect(tab.buffer.snapshot().conflict).toBeUndefined()
+    await editor.press('v', 'a')
+    expect(editor.selections.at(-1)).toMatchObject({ text: 'NEW line', revision: after.revision })
+    expect(editor.saves).toEqual([])
+    expect(editor.recovery).toEqual([])
+    expect(editor.cleared).toEqual([])
+    expect((await files.readFile('one.ts')).mutationBasis).toEqual(after.mutationBasis)
+  } finally { await editor.close(); observation?.dispose(); await rm(root, { recursive: true, force: true }) }
+})
+
+nativeTest('attachments follow local edits, undo, explicit rebase and in-place reload, not the latest disk observation', async () => {
+  const original = snapshot('one.ts', 'start\n')
+  const disk = { ...snapshot('one.ts', 'Xstart\n'), revision: 'host:capture-2' }
+  const editor = await fixture(undefined, undefined, original)
+  try {
+    const buffer = editor.tabs.entries.get('one.ts')!.buffer
+    const attach = async (text: string, revision: string) => {
+      await editor.press('v', 'a')
+      expect(editor.selections.at(-1)).toMatchObject({ text, revision })
+    }
+    await editor.press('e'); await editor.press('X'); await editor.press('Y'); await editor.press('esc')
+    await editor.change(disk)
+    await attach('XYstart', `buffer:${buffer.currentVersion}`)
+    await editor.press('undo', 'undo')
+    await attach('start', original.revision)
+    await editor.press('redo', 'redo'); await editor.press('i'); await editor.press('m', 'm')
+    expect(buffer.snapshot()).toMatchObject({ text: 'XYstart\n', baseText: disk.text, dirty: true })
+    await attach('XYstart', `buffer:${buffer.currentVersion}`)
+    await editor.press('undo')
+    await attach('Xstart', disk.revision)
+    const newer = { ...snapshot('one.ts', 'later\n'), revision: 'host:capture-3' }
+    await editor.change(newer)
+    await attach('later', newer.revision)
+    expect(editor.saves).toEqual([])
+  } finally { useOutputReaderStore.getState().close(); await editor.close() }
+})
+
 nativeTest('conflicted editing keeps ordinary i keystrokes in the local draft', async () => {
   const editor = await fixture()
   try {
@@ -579,14 +670,47 @@ nativeTest('diagnostics jump to exact source and rename stages a version-bound b
   } finally { await editor.close() }
 })
 
+nativeTest('opening a project text search hit targets its editable line for language work and typing', async () => {
+  const calls: unknown[] = []
+  const language: EditorLanguagePort = { request: async input => { calls.push(input); return { version: input.version, result: 'hover' } }, dispose: async () => {} }
+  const files: WorkspaceFilesPort = { listDirectory: async () => ({ path: '', entries: [{ path: 'one.ts', name: 'one.ts', kind: 'file' }], truncated: false }), readFile: async path => snapshot(path) }
+  const editor = await fixture(language, undefined, undefined, files, false, undefined, false, { browser: true })
+  try {
+    await editor.press('f6')
+    expect(await editor.click('Search project')).toContain('Search for literal text')
+    await editor.press('gamma')
+    await editor.waitForText('one.ts:3: gamma = 3')
+    await editor.press('enter')
+    await editor.waitForText('3    gamma = 3')
+    await editor.press('h')
+    expect(calls).toMatchObject([{ path: 'one.ts', action: 'hover', line: 2, character: 0 }])
+    await editor.press('e'); await editor.press('X'); await editor.press('save')
+    expect(editor.saves.at(-1)?.text).toBe(source.replace('gamma', 'Xgamma'))
+  } finally { await editor.close() }
+})
+
+nativeTest('same-file find keeps the exact match selection when typing after the jump', async () => {
+  const editor = await fixture()
+  try {
+    await editor.press('/'); await editor.press('eta'); await editor.press('enter')
+    await editor.press('e'); await editor.press('X')
+    expect(editor.tabs.entries.get('one.ts')!.buffer.snapshot().text).toBe(source.replace('eta', 'X'))
+  } finally { await editor.close() }
+})
+
 nativeTest('same-file line jumps and ranged-window history restore exact source positions', async () => {
   const editor = await fixture()
   try {
+    const buffer = editor.tabs.entries.get('one.ts')!.buffer
     await editor.press('g')
     await editor.press('3')
     expect(await editor.press('enter')).toContain('3    gamma = 3')
+    await editor.press('e'); await editor.press('X'); await editor.press('esc')
+    expect(buffer.snapshot().text).toBe(source.replace('gamma', 'Xgamma'))
     expect(await editor.press('back')).toContain('1    alpha = 1')
-    expect(await editor.press('forward')).toContain('3    gamma = 3')
+    expect(buffer.snapshot().selections).toEqual([{ anchor: 0, head: 0 }])
+    expect(await editor.press('forward')).toContain('3    Xgamma = 3')
+    expect(buffer.snapshot().selections).toEqual([{ anchor: source.indexOf('gamma'), head: source.indexOf('gamma') }])
   } finally { await editor.close() }
   const text = 'first\nsecond\nthird\nfourth\n'
   const disk = { ...snapshot('large.ts', text), truncated: true, fileVersion: 'range-v1', byteLength: 900_000 }

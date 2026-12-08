@@ -193,6 +193,18 @@ jobs:
           bun --no-env-file --no-install test --isolate
           sdk/src/__tests__/run-handle-event.test.ts
 
+      - name: Run Jobs v1 client and capability contracts on the native OS
+        run: >-
+          bun --no-env-file --no-install test --isolate
+          sdk/src/__tests__/served-workspace-jobs-compat.test.ts
+
+      - name: Run Jobs owner and relay integrations on supported Unix hosts
+        if: runner.os != 'Windows'
+        run: >-
+          bun --no-env-file --no-install test --isolate
+          sdk/src/__tests__/served-workspace-jobs.test.ts
+          sdk/src/__tests__/worktree-jobs-wire.test.ts
+
       - name: Run editor and workspace boundary tests on the native OS
         working-directory: cli
         run: >-
@@ -214,6 +226,8 @@ jobs:
           src/workspace/__tests__/workspace-search.test.ts
           src/workspace/__tests__/workspace-observation.test.ts
           src/workspace/__tests__/workspace-controller.test.ts
+          src/workspace/__tests__/answer-citations.test.ts
+          src/utils/__tests__/workspace-attention.test.ts
           src/workspace/__tests__/workspace-git.test.ts
 
       - name: Run guarded Git action tests on the native OS
@@ -256,6 +270,8 @@ jobs:
           --preload ./scripts/preload-opentui.ts --isolate
           src/components/workspace/__tests__/editor-pane.test.tsx
           src/components/workspace/__tests__/editor-reading.test.tsx
+          src/components/__tests__/workspace-jobs-screen.test.tsx
+          src/components/__tests__/workspace-screen.test.tsx
           src/components/workspace/__tests__/file-search-screen.test.tsx
           src/components/workspace/__tests__/repository-browser-screen.test.tsx
           src/components/workspace/__tests__/workspace-git-action-panel.test.tsx
@@ -271,6 +287,13 @@ jobs:
           src/__tests__/workspace-shell-chat.test.tsx
           src/hooks/__tests__/use-send-message-journal.test.ts
           src/__tests__/unit/create-run-config.test.ts
+
+      - name: Run the durable POSIX assignment journey
+        if: runner.os != 'Windows'
+        working-directory: cli
+        run: >-
+          bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate
+          src/__tests__/workspace-attention-chat.test.tsx
 
       - name: Run editor language fake-server tests on the native OS
         run: >-

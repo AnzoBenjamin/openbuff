@@ -63,7 +63,8 @@ import { ACTIVITY_METHOD, CANCEL_ACTIVITY_WAIT, servedActivityRequestSchema } fr
 import { CONVERSATION_STATUS_METHOD, CONVERSATION_STATUS_VERSION, servedConversationStatusParamsSchema } from '@codebuff/common/types/served-conversation'
 import {
   CANCEL_WORKSPACE_JOBS_WAIT, WORKSPACE_JOBS_METHOD, WORKSPACE_JOBS_VERSION, WORKSPACE_JOB_ORIGINS_VERSION,
-  cancelServedJobsWaitSchema, servedJobsParamsSchema, withoutWorkspaceJobOrigins,
+  WORKSPACE_JOBS_CAPABILITIES_VERSION, projectWorkspaceJobsReply, workspaceJobsReplyFeatures,
+  cancelServedJobsWaitSchema, servedJobsParamsSchema,
 } from '@codebuff/common/types/served-jobs'
 import type { WorkspaceJobsAuthority } from '../../serve/workspace-jobs'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
@@ -804,7 +805,7 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
   let coordinationNegotiated = false
   let taskCoordinationNegotiated = false
   let workspaceJobsNegotiated = false
-  let workspaceJobOriginsNegotiated = false
+  let jobsReplyFeatures = workspaceJobsReplyFeatures()
   let conversationStatusNegotiated = false
   const isCoordinatedId = (id: string) => id.startsWith(COORDINATION_SESSION_PREFIX) || coordinatedHost?.has(id) === true
   options.coordination?.signal.addEventListener('abort', () => {
@@ -973,7 +974,7 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
       taskCoordinationNegotiated = coordinationNegotiated && offersCoordinationTasks(params._meta)
       const workspaceMeta = params._meta?.[OPENBUFF_ACP_NS]
       workspaceJobsNegotiated = !!workspaceJobs && coordinationNegotiated && isPlainRecord(workspaceMeta) && workspaceMeta.workspaceJobs === WORKSPACE_JOBS_VERSION
-      workspaceJobOriginsNegotiated = workspaceJobsNegotiated && isPlainRecord(workspaceMeta) && workspaceMeta.workspaceJobOrigins === WORKSPACE_JOB_ORIGINS_VERSION
+      jobsReplyFeatures = workspaceJobsReplyFeatures(workspaceJobsNegotiated && isPlainRecord(workspaceMeta) ? workspaceMeta : undefined)
       conversationStatusNegotiated = coordinationNegotiated && !!continuity?.durable && !!continuity.store.inspect && isPlainRecord(workspaceMeta) && workspaceMeta.conversationStatus === CONVERSATION_STATUS_VERSION
       providerTelemetry = !!options.connection.notify && offersProviderTelemetry(params._meta)
       // §4.2: project the negotiated client capabilities onto the slice the
@@ -1034,7 +1035,8 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
             [OPENBUFF_ACP_NS]: {
               ...(taskCoordinationNegotiated ? COORDINATION_TASKS_INIT_META : COORDINATION_INIT_META)[OPENBUFF_ACP_NS],
               ...(workspaceJobsNegotiated ? { workspaceJobs: WORKSPACE_JOBS_VERSION } : {}),
-              ...(workspaceJobOriginsNegotiated ? { workspaceJobOrigins: WORKSPACE_JOB_ORIGINS_VERSION } : {}),
+              ...(jobsReplyFeatures.origins ? { workspaceJobOrigins: WORKSPACE_JOB_ORIGINS_VERSION } : {}),
+              ...(jobsReplyFeatures.capabilities ? { workspaceJobsCapabilities: WORKSPACE_JOBS_CAPABILITIES_VERSION } : {}),
               ...(conversationStatusNegotiated ? { conversationStatus: CONVERSATION_STATUS_VERSION } : {}),
             },
           } : {}),
@@ -1416,7 +1418,7 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
         if (request.op !== 'wait') {
           const result = await workspaceJobs.control(sessionId, request, lease.lifetime.signal)
           if (!ownsCoordination(lease)) throw coordinationNotOwned()
-          return workspaceJobOriginsNegotiated ? result : withoutWorkspaceJobOrigins(result)
+          return projectWorkspaceJobsReply(result, jobsReplyFeatures)
         }
         if (jobsWaits.has(lease)) return { status: 'unavailable' }
         const waiting = { id: request.waitId, scope: new AbortController() }
@@ -1424,7 +1426,7 @@ export function createAcpAgent(options: AcpAgentOptions): AcpAgent {
         try {
           const result = await workspaceJobs.control(sessionId, request, AbortSignal.any([lease.lifetime.signal, waiting.scope.signal]))
           if (!ownsCoordination(lease)) throw coordinationNotOwned()
-          return workspaceJobOriginsNegotiated ? result : withoutWorkspaceJobOrigins(result)
+          return projectWorkspaceJobsReply(result, jobsReplyFeatures)
         } catch (error) {
           if (!ownsCoordination(lease)) throw coordinationNotOwned()
           if (waiting.scope.signal.aborted) return { status: 'unavailable' }

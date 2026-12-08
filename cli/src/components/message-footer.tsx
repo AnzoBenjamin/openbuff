@@ -1,5 +1,9 @@
 import { TextAttributes } from '@opentui/core'
-import React, { useCallback, useMemo } from 'react'
+import React, { useCallback, useContext, useMemo } from 'react'
+
+import { AnswerCitationLink } from './answer-citation-link'
+import { Button } from './button'
+import { answerLocations } from '../workspace/answer-citations'
 
 import { CopyButton } from './copy-button'
 import { ElapsedTimer } from './elapsed-timer'
@@ -48,6 +52,9 @@ export const MessageFooter: React.FC<MessageFooterProps> = ({
   copyScope = 'answer',
 }) => {
   const theme = useTheme()
+  const citations = useContext(AnswerCitationLink)
+  const hasCitations = useMemo(() => !!citations && isComplete && copyScope === 'answer' &&
+    answerLocations({ content, blocks }, citations.root).locations.length > 0, [citations, isComplete, copyScope, content, blocks])
 
   // Memoize selectors to prevent new function references on every render
   const selectIsFeedbackOpenMemo = useMemo(
@@ -134,6 +141,10 @@ export const MessageFooter: React.FC<MessageFooterProps> = ({
       ),
     })
   }
+
+  if (hasCitations && citations) footerItems.push({ key: 'citations', node: (
+    <Button focusable={false} onClick={() => citations.open(messageId)}><text fg={theme.link}>Citations</text></Button>
+  ) })
 
   if (shouldShowLoadingTimer) {
     footerItems.push({

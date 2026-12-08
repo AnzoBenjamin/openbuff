@@ -34,6 +34,12 @@ export const worktreeOwnerProjectionSchema = z
 export type WorktreeOwnerProjection = z.infer<
   typeof worktreeOwnerProjectionSchema
 >
+// Retain the optional report in the decoder for already-persisted v1 records from main.
+// New publications carry only the original owner fields, including per-job service evidence.
+export function projectWorktreeOwner(input: WorktreeOwnerProjection) {
+  const { jobs, omitted } = worktreeOwnerProjectionSchema.parse(input)
+  return { jobs, omitted }
+}
 const ownerSchema = z.strictObject({
   scope: worktreeScopeSchema,
   id: ownerGenerationSchema,

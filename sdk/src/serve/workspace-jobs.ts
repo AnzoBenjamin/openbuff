@@ -7,7 +7,6 @@ import {
   type ServedJobsRequest,
   type ServedJobsSnapshot,
   type WorkspaceJobStopReceipt,
-  type WorkspaceJobsCapabilities,
 } from '@codebuff/common/types/served-jobs'
 
 import {
@@ -27,14 +26,6 @@ const unavailable = { status: 'unavailable' } as const
 const MAX_BOUND_SESSIONS = 32
 const MAX_WAIT_MS = 20_000
 const CHECK_INTERVAL_MS = 75
-
-const SERVED_WORKSPACE_JOBS_CAPABILITIES: WorkspaceJobsCapabilities = Object.freeze({
-  output: 'available',
-  stop: 'available',
-  interactive: 'unavailable',
-  resize: 'unavailable',
-  reattach: 'unavailable',
-})
 
 function keyFor(cwd: string): string {
   return createHash('sha256')
@@ -217,11 +208,11 @@ export class ServedWorkspaceJobs {
   }
 
   #snapshot(view: WorktreeView, sessionId: string): ServedJobsSnapshot {
-    const { jobs, omitted } = view.jobs.snapshot()
+    const { jobs, omitted, capabilities } = view.jobs.snapshot()
     return {
       generation: this.#generation,
       revision: view.revision,
-      capabilities: SERVED_WORKSPACE_JOBS_CAPABILITIES,
+      ...(capabilities && { capabilities }),
       omitted,
       jobs: jobs.map((job) => ({
         ...job,

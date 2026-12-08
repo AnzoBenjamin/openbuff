@@ -1,13 +1,13 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 
 import {
+  RETAINED_WORKSPACE_JOBS_CAPABILITIES,
   WORKSPACE_JOBS_MAX_ROWS,
   WORKSPACE_JOBS_RECENT_RECEIPTS,
   type ServedJobsReply,
   type ServedJobsRequest,
   type ServedJobsSnapshot,
   type WorkspaceJobStopReceipt,
-  type WorkspaceJobsCapabilities,
 } from '@codebuff/common/types/served-jobs'
 import type {
   WorktreeServiceRequest,
@@ -24,7 +24,7 @@ import {
   MAX_OWNERS,
   directorySchema,
   publicJobId as publicId,
-  worktreeOwnerProjectionSchema,
+  projectWorktreeOwner,
   type DirectoryState,
   type WorktreeOwnerProjection,
   type WorktreeOwnerCensus as Owner,
@@ -47,13 +47,6 @@ const RETAIN_MS = 24 * 60 * 60 * 1_000
 const WAIT_MS = 20_000
 const OWNER_LEASE_MS = 30_000
 const unavailable = { status: 'unavailable' } as const
-const RETAINED_WORKTREE_JOBS_CAPABILITIES: WorkspaceJobsCapabilities = Object.freeze({
-  output: 'available',
-  stop: 'available',
-  interactive: 'unavailable',
-  resize: 'unavailable',
-  reattach: 'unavailable',
-})
 const digestText = (text: string) =>
   createHash('sha256').update(text).digest('hex')
 export const worktreeScope = (cwd: string) =>
@@ -175,7 +168,7 @@ export class WorktreeJobDirectory {
           version: 1,
           owners: [
             ...retained,
-            { scope, id, proof, at: now, projection: { jobs: [], omitted: 0, capabilities: RETAINED_WORKTREE_JOBS_CAPABILITIES } },
+            { scope, id, proof, at: now, projection: { jobs: [], omitted: 0 } },
           ],
         }) === 'full'
       )
@@ -197,7 +190,7 @@ export class WorktreeJobDirectory {
       publish: (value) => {
         if (this.#leases.get(id) !== lease)
           throw new Error('Workspace Jobs owner is unavailable.')
-        const projection = worktreeOwnerProjectionSchema.parse(value)
+        const projection = projectWorktreeOwner(value)
         const current = this.#file.read()
         const record = current.owners.find((item) => item.id === id)!
         const changed =
@@ -347,7 +340,7 @@ export class WorktreeJobDirectory {
     return {
       generation: this.generation,
       revision: this.#watch(scope).revision,
-      capabilities: RETAINED_WORKTREE_JOBS_CAPABILITIES,
+      capabilities: RETAINED_WORKSPACE_JOBS_CAPABILITIES,
       jobs: rows.slice(0, WORKSPACE_JOBS_MAX_ROWS),
       omitted: omitted + Math.max(0, rows.length - WORKSPACE_JOBS_MAX_ROWS),
       receipts: this.#stops

@@ -258,6 +258,48 @@ renderTest.each((['dark', 'light'] as const).flatMap(theme =>
   } finally { await screen.close() }
 }, 15_000)
 
+renderTest('attached answer citations never read a same-name client file or offer it in Files', async () => {
+  const ui = await fixture(100, 30, 'dark', 'attached')
+  try {
+    await React.act(async () => useChatStore.getState().setMessages([{ id: 'remote-answer', variant: 'ai', isComplete: true, content: 'Inspect `fixture.ts:2`.', timestamp: '' }]))
+    await ui.palette('Answer citations'); await ui.see('Retained reads only')
+    await ui.press('enter'); const view = await ui.see('Current source unavailable')
+    expect(view).not.toContain('beta source'); expect(view).not.toContain('P Open current in Files')
+    await ui.press('p'); expect(await ui.frame()).not.toContain('Read-only · fixture.ts')
+    expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 15_000)
+
+renderTest('answer citations prefer the answer capture, open the current file at its cited line, and return to the same draft', async () => {
+  const ui = await fixture(100, 30)
+  try {
+    await React.act(async () => {
+      useChatStore.getState().setMessages([{ id: 'cited-answer', variant: 'ai', isComplete: true, timestamp: '', content: '', blocks: [
+        { type: 'tool', toolName: 'read_files', toolCallId: 'read-citation', input: {}, outputRaw: [{ type: 'json', value: { kind: 'read_files_result', version: 1, results: [
+          { selector: 'range', path: 'fixture.ts', status: 'ok', complete: true, startLine: 3, endLine: 3, sourceContent: 'historical gamma' },
+        ] } }] }, { type: 'text', content: 'Inspect `fixture.ts:3`, then fixture.ts:2.' },
+      ] }])
+      useChatStore.getState().setInputValue({ text: 'keep draft', cursorPosition: 5, lastEditDueToNav: false })
+      useChatStore.getState().addPendingAttachment({ kind: 'text', id: 'kept-citation', content: 'held', preview: 'held', charCount: 4 })
+    })
+    await ui.palette('Answer citations'); await ui.see('Answer citations')
+    await ui.press('enter'); await ui.see('historical gamma')
+    expect(await ui.frame()).not.toContain('gamma source')
+    await ui.press('escape'); await ui.press('down'); await ui.press('enter'); await ui.see('beta source')
+    await ui.press('escape'); await ui.press('p'); await ui.see('Read-only · fixture.ts')
+    expect(await ui.frame()).toMatch(/2\s+beta source/)
+    await ui.see('E Edit') // Recovery admission can be asynchronous on native runners.
+    expect(await ui.press('e')).toContain('Editing · fixture.ts')
+    await ui.press('Z'); await ui.press('\x13'); await ui.see('Saved · exact disk basis verified')
+    const { readFileSync } = await import('node:fs')
+    expect(readFileSync(path.join(ui.root, 'fixture.ts'), 'utf8')).toBe('alpha source\nZbeta source\ngamma source\n')
+    await ui.press('f4'); await ui.press('X')
+    expect(useChatStore.getState().inputValue).toBe('keep Xdraft')
+    expect(useChatStore.getState().pendingAttachments.map(item => item.id)).toEqual(['kept-citation'])
+    expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 15_000)
+
 renderTest('dirty editor close uses Cancel and Keep recovery without writing source or sending a prompt', async () => {
   const screen = await fixture(100, 30)
   try {

@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 
 import { EditorBuffer } from '../../editor/editor-buffer'
 import { createEditorComparison, type EditorCompareRevision } from '../../editor/editor-comparisons'
-import { EditorTabs, EditorNavigationHistory, type EditorTab as Tab } from '../../editor/editor-tabs'
+import { EditorTabs, EditorNavigationHistory, observeEditorSnapshot, resolveEditorConflict, savedEditorSnapshot, type EditorTab as Tab } from '../../editor/editor-tabs'
 import type { createEditorPersistence } from '../../editor/editor-persistence'
 import type { EditorLifecycle } from '../../editor/editor-lifecycle'
 import { sameWorkspaceMutationBasis, type WorkspaceFilesPort, type WorkspaceFileSnapshot, type WorkspaceMutationBasis } from '../../workspace/workspace-files'
@@ -71,6 +71,14 @@ function EditorTabStrip({ entries, path, width, focused, active, onSwitch }: {
     {!!overflow && <text fg={theme.muted} wrapMode="none">{overflow}</text>}
   </box>
 }
+// Viewport indices are zero-based; the editable caret uses UTF-16 offsets.
+function focusSourceLine(tab: Tab, line: number) {
+  const row = Math.max(0, Math.min(tab.buffer.lineCount - 1, line))
+  const offset = tab.buffer.offsetAt(row, 0)
+  tab.buffer.setSelections([{ anchor: offset, head: offset }])
+  return row
+}
+
 type ComparedDisk = { path: string; version: number; diskHash: string; diskIdentity?: WorkspaceMutationBasis }
 const sameComparedDisk = (a: ComparedDisk | undefined, b: ComparedDisk) =>
   a?.path === b.path && a.version === b.version && a.diskHash === b.diskHash &&
@@ -123,9 +131,10 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const [query, setQuery] = useState('')
   const [queryCursor, setQueryCursor] = useState(0)
   const [recovery, setRecovery] = useState<Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>>()
+  const offeredRecovery = (state: { path: string; text: string }) => recovery?.path === state.path && recovery.text !== state.text ? recovery : undefined
   const recoveryReadVersion = useRef(0)
   const [saving, setSaving] = useState(false)
-  const discard = useRef<{ path: string; version: number; diskHash: string } | undefined>(undefined)
+  const discard = useRef<ComparedDisk | undefined>(undefined)
   const compared = useRef<ComparedDisk | undefined>(undefined)
   const rebaseArmed = useRef<ComparedDisk | undefined>(undefined)
   const saveBusy = useRef(false)
@@ -214,8 +223,9 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     if (record) rememberPosition()
     const tab = tabs.current.get(next); if (!tab) return
     navigationRequest.current?.abort(); request.current?.abort(); cancelComparison()
-    if (line !== undefined && !tab.limited) tab.scroll = Math.max(0, Math.min(tab.buffer.lineCount - 1, line - 1))
-    pathRef.current = next; setPath(next); setPosition(tab.scroll); clearRange(); setRecovery(undefined); setPrompt(undefined); setReplaceOpen(false); setActionsOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
+    if (line !== undefined && !tab.limited) tab.scroll = focusSourceLine(tab, line - 1)
+    if (next !== pathRef.current) setRecovery(undefined)
+    pathRef.current = next; setPath(next); setPosition(tab.scroll); clearRange(); setPrompt(undefined); setReplaceOpen(false); setActionsOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
     if (record) history.current.visit({ path: next, line: line ?? tab.startLine + tab.scroll })
     render()
   }
@@ -224,24 +234,10 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     const opened = tabLifecycle.current.open(snapshot, preview)
     const tab = opened.tab
     if (!tab) { setNotice(opened.reason!); return }
-    const basis = tab.buffer.snapshot()
-    if (!tab.limited && snapshot.truncated && snapshot.kind === 'text' && basis.mutationBasis &&
-      sameWorkspaceMutationBasis(basis.mutationBasis, snapshot.mutationBasis)) {
-      // Reopening a retained full buffer that grew after Save must not replace
-      // its verified basis with the browser's now-partial preview.
-      switchTab(snapshot.path, initialLine)
-      return
-    }
-    if (basis.dirty && (snapshot.truncated || snapshot.kind !== 'text')) {
-      switchTab(snapshot.path)
-      setNotice('Disk content is now limited or binary · local draft and undo retained · save will recheck the disk basis')
-      return
-    }
-    if (!snapshot.truncated && snapshot.kind === 'text') tab.buffer.observeDisk(snapshot.text, hash(snapshot.text), snapshot.mutationBasis)
-    tab.limited = snapshot.truncated || snapshot.kind === 'binary'
-    tab.snapshot = snapshot
+    const observed = observeEditorSnapshot(tab, snapshot)
     switchTab(snapshot.path, initialLine)
-    if (initialLine !== undefined && tab.limited) void rangeWindow(initialLine, false)
+    if (observed === 'retained-dirty') setNotice('Disk content is now limited or binary · local draft and undo retained · save will recheck the disk basis')
+    else if (initialLine !== undefined && tab.limited) void rangeWindow(initialLine, false)
   }, [snapshot, preview, initialLine])
   useEffect(() => {
     if (!path) return
@@ -256,17 +252,17 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     let stopped = false, busy = false
     const controller = new AbortController()
     const check = async () => {
-      if (busy || stopped || saveBusy.current) return
+      const tab = tabs.current.get(path)
+      if (busy || stopped || saveBusy.current || !tab || tab.limited) return
+      const accepted = tab.snapshot, pending = tab.observedConflict
       busy = true
       try {
         const disk = await files.readFile(path, controller.signal)
-        if (!stopped && !saveBusy.current && !disk.truncated && disk.kind === 'text') {
-          const tab = tabs.current.get(path)
-          if (tab) {
-            const prior = tab.buffer.snapshot().conflict
-            const result = tab.buffer.observeDisk(disk.text, hash(disk.text), disk.mutationBasis)
-            if (result !== 'unchanged' || prior) { tab.snapshot = disk; render() }
-          }
+        // A reopen, save or explicit resolution may preempt this asynchronous read.
+        if (!stopped && !saveBusy.current && tabs.current.get(path) === tab && tab.snapshot === accepted &&
+          tab.observedConflict === pending && !disk.truncated && disk.kind === 'text') {
+          const result = observeEditorSnapshot(tab, disk)
+          if (result !== 'unchanged' || pending) render()
         }
       } catch (error) { if (!stopped && !controller.signal.aborted) setNotice(`Disk observation unavailable: ${errorText(error)}`) }
       finally { busy = false }
@@ -285,9 +281,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
         expectedIdentity: basis.mutationBasis })
       if (result.status === 'saved') {
         tab.buffer.markSaved({ version: basis.version, text: basis.text, hash: result.revision, mutationBasis: result.mutationBasis })
-        const byteLength = Buffer.byteLength(basis.text)
-        tab.snapshot = { path: basis.path, kind: 'text', text: basis.text, byteLength, truncated: false,
-          revision: `sha256:${result.revision}:${byteLength}`, mutationBasis: result.mutationBasis }
+        tab.snapshot = savedEditorSnapshot(basis.path, basis.text, result.revision, result.mutationBasis)
+        if (!tab.buffer.snapshot().conflict) tab.observedConflict = undefined
         onDirtyChange?.(basis.path, tab.buffer.snapshot().dirty)
         rememberRecovery(tab, false)
         setNotice('Saved · exact disk basis verified')
@@ -303,8 +298,11 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   }, [services.lifecycle, revision, path, tabsRevision])
   const save = () => saveTab()
   const jumpToLine = (line: number) => {
-    rememberPosition(); setPosition(line)
-    history.current.visit({ path: pathRef.current, line: (current()?.startLine ?? 1) + line })
+    const tab = current(); if (!tab || tab.limited) return
+    rememberPosition()
+    const row = focusSourceLine(tab, line)
+    clearRange(); setPosition(row)
+    history.current.visit({ path: pathRef.current, line: tab.startLine + row })
   }
   const rangeWindow = async (line?: number, record = true) => {
     const tab = current(); if (!tab || !files.readRange || !tab.limited) return
@@ -458,7 +456,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     }
     const tab = current(); if (!tab) return false
     const state = tab.buffer.snapshot()
-    if (!editingRef.current && !event.ctrl && !event.option && !event.meta) {
+    const readKey = !editingRef.current && !event.ctrl && !event.option && !event.meta
+    if (readKey) {
       if (event.name === '[' || event.name === ']') { tabLifecycle.current.move(pathRef.current, event.name === '[' ? -1 : 1); render(); return true }
       if (event.name === 'w') { setWrap(value => !value); return true }
       if (event.name === 'left' || event.name === 'right') { setHorizontal(value => Math.max(0, value + (event.name === 'left' ? -8 : 8))); return true }
@@ -489,20 +488,27 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       if (rangeRef.current) clearRange()
       else if (editingRef.current) setEdit(false)
       else onLeave()
-    } else if (event.name === 'm' && !editingRef.current && state.conflict) {
+    } else if (readKey && event.name === 'm' && state.conflict) {
       const identity = { path, version: state.version, diskHash: state.conflict.hash, diskIdentity: state.conflict.mutationBasis }
       if (!sameComparedDisk(compared.current, identity)) {
         setNotice('Inspect base/local/disk with I, then edit the local buffer to the merged result before rebasing.')
         rebaseArmed.current = undefined
       } else if (sameComparedDisk(rebaseArmed.current, identity)) {
-        if (tab.buffer.rebaseOnDisk()) { rebaseArmed.current = undefined; compared.current = undefined; update(); setNotice('Disk revision adopted as save basis · local buffer retained · Ctrl+S to write') }
+        if (resolveEditorConflict(tab, 'rebase')) { rebaseArmed.current = undefined; compared.current = undefined; update(); setNotice('Disk revision adopted as save basis · local buffer retained · Ctrl+S to write') }
       } else {
         rebaseArmed.current = identity
         setNotice('Press M again to adopt this exact disk revision as the save basis. The local buffer remains unchanged; Ctrl+S is still required.')
       }
-    } else if (event.name === 'o' && !editingRef.current && state.dirty) {
-      const diskHash = state.conflict?.hash ?? state.baseHash
-      if (discard.current?.path === path && discard.current.version === state.version && discard.current.diskHash === diskHash) {
+    } else if (readKey && event.name === 'o' && (state.dirty || state.conflict)) {
+      const target = { path: state.path, version: state.version, diskHash: state.conflict?.hash ?? state.baseHash,
+        diskIdentity: state.conflict ? state.conflict.mutationBasis : state.mutationBasis }
+      if (!sameComparedDisk(discard.current, target)) {
+        discard.current = target
+        setNotice(state.dirty ? 'Press O again to discard local edits and use the observed disk or saved basis. Recovery retains the local draft.'
+          : 'Press O again to reload the observed disk revision. Nothing is written.')
+        return true
+      }
+      if (state.dirty) {
         try {
           if (services.lifecycle) services.lifecycle.retain([state])
           else if (services.persistence.retainRecovery) services.persistence.retainRecovery([state])
@@ -510,20 +516,18 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
         } catch (error) {
           setNotice(`Discard refused; local edits retained: ${errorText(error)}`); return true
         }
-        if (state.conflict) tab.buffer.useDisk()
-        else tab.buffer.discardLocal()
-        // An older asynchronous lookup may still be returning a pre-discard view.
-        recoveryReadVersion.current++
-        setRecovery(state)
-        onDirtyChange?.(path, false)
-        discard.current = undefined; compared.current = undefined
-        setNotice('Local edits discarded · recovery retains the previous local draft · disk unchanged'); render()
-      } else {
-        discard.current = { path, version: state.version, diskHash }
-        setNotice('Press O again to discard local edits and use the observed disk or saved basis. Recovery retains the local draft.')
+        // An older asynchronous lookup must not hide the explicitly retained draft.
+        recoveryReadVersion.current++; setRecovery(state)
       }
+      if (state.conflict) resolveEditorConflict(tab, 'use-disk')
+      else tab.buffer.discardLocal()
+      onDirtyChange?.(state.path, false)
+      discard.current = undefined; compared.current = undefined; rebaseArmed.current = undefined
+      clearRange(); setPosition(Math.min(scrollRef.current, tab.buffer.lineCount - 1)); languageActions.clear()
+      setNotice(state.dirty ? 'Local edits discarded · recovery retains the previous local draft · disk unchanged' : 'Reloaded observed disk revision · disk unchanged')
+      render()
     }
-    else if (event.name === 'i' && !editingRef.current && state.conflict) { compared.current = { path, version: state.version, diskHash: state.conflict.hash, diskIdentity: state.conflict.mutationBasis }; useOutputReaderStore.getState().open({ document: createTextDocument({ id: `conflict:${path}:${state.version}`, title: `Compare base / local / disk · ${path}`, text: `BASE (${state.baseHash})\n${state.baseText}\n\nLOCAL (buffer ${state.version})\n${state.text}\n\nDISK (${state.conflict.hash})\n${state.conflict.text}` }) }) }
+    else if (readKey && event.name === 'i' && state.conflict) { compared.current = { path, version: state.version, diskHash: state.conflict.hash, diskIdentity: state.conflict.mutationBasis }; useOutputReaderStore.getState().open({ document: createTextDocument({ id: `conflict:${path}:${state.version}`, title: `Compare base / local / disk · ${path}`, text: `BASE (${state.baseHash})\n${state.baseText}\n\nLOCAL (buffer ${state.version})\n${state.text}\n\nDISK (${state.conflict.hash})\n${state.conflict.text}` }) }) }
     else if (editingRef.current) return false
     else if (event.ctrl || event.meta || event.option) return false
     else if (event.name === 'n' && tab.limited) { void rangeWindow() }
@@ -535,9 +539,22 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     else if (event.name === 'v') { const next = { anchor: scrollRef.current, line: scrollRef.current }; rangeRef.current = next; setRange(next) }
     else if (event.name === 'a' && rangeRef.current && onAttach) {
       const selected = rangeRef.current; const start = Math.min(selected.anchor, selected.line), end = Math.max(selected.anchor, selected.line)
-      onAttach({ root, path, kind: 'files', startLine: start + tab.startLine, endLine: end + tab.startLine, revision: state.dirty ? `buffer:${state.version}` : tab.snapshot.revision, truncated: tab.limited, text: tab.buffer.lineRange(start, end + 1).text.replace(/(?:\r\n|\r|\n)$/, '') })
+      const revision = !state.dirty && state.text === tab.snapshot.text ? tab.snapshot.revision : `buffer:${state.version}`
+      onAttach({ root, path: state.path, kind: 'files', startLine: start + tab.startLine, endLine: end + tab.startLine, revision, truncated: tab.limited, text: tab.buffer.lineRange(start, end + 1).text.replace(/(?:\r\n|\r|\n)$/, '') })
     }
-    else if (event.name === 'u' && recovery) { if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.'); else { tab.buffer.restore(recovery); recoveryReadVersion.current++; setRecovery(undefined); update(); setNotice('Recovered local draft · disk unchanged') } }
+    else if (event.name === 'u') {
+      const draft = offeredRecovery(state)
+      if (!draft) void languageActions.run('codeActions')
+      else if (state.dirty) setNotice('Save or close the existing modified tab before restoring a different draft.')
+      else if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.')
+      else if (!recoveryReadyRef.current) setNotice('Durable recovery is not ready; restore is disabled.')
+      else {
+        const disk = tab.observedConflict ?? tab.snapshot
+        tab.buffer.restore(draft)
+        observeEditorSnapshot(tab, disk)
+        recoveryReadVersion.current++; setRecovery(undefined); update(); setNotice('Recovered local draft · disk unchanged')
+      }
+    }
     else if (event.name === 'i') useOutputReaderStore.getState().open({ document: createTextDocument({ id: `buffer:${root}:${path}:${state.version}`, title: `${path}${state.dirty ? ' · unsaved buffer' : ''}`, text: state.text, availability: tab.limited ? 'limited' : 'retained', notice: tab.limited ? 'Bounded source window' : 'Captured editor buffer', provenance: { source: 'capture', identity: path, version: String(state.version), freshness: 'captured', exact: !tab.limited } }) })
     else if (event.name === 'h') { void languageActions.run('hover') }
     else if (event.name === 's') { void languageActions.run('symbols') }
@@ -547,7 +564,6 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     else if (event.name === 'f') { void languageActions.run('format') }
     else if (event.name === 'l') { void languageActions.run('diagnostics') }
     else if (event.name === 'z') { setPrompt('rename'); setQuery(''); setQueryCursor(0) }
-    else if (event.name === 'u') { void languageActions.run('codeActions') }
     else if (['up', 'down', 'pageup', 'pagedown'].includes(event.name)) {
       const step = (event.name === 'up' || event.name === 'pageup' ? -1 : 1) * (event.name.startsWith('page') ? Math.max(1, visibleCount) : 1)
       const nextLine = Math.max(0, Math.min(tab.buffer.lineCount - 1, (rangeRef.current?.line ?? scrollRef.current) + step))
@@ -592,6 +608,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   if (!tab || !state) return <text fg={theme.muted}>No open files · choose a file from the list.</text>
   if (replaceOpen) return <EditorReplacePanel key={path} buffer={tab.buffer} isInputActive={() => enabled() && replaceRef.current} onClose={() => setReplaceOpen(false)} onApplied={update} />
   const width = Math.max(1, terminalWidth)
+  const draft = offeredRecovery(state)
+  const cannotRestore = state.dirty || tab.limited || !recoveryReady
   const guarded = (invoke: () => void) => () => {
     if (!contentActive() || path !== pathRef.current) return
     navigationRequest.current?.abort(); cancelComparison()
@@ -660,14 +678,14 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       ...undo,
       replaceAction,
       action('Buffer', 'block', 'Select block', 'B', 'b', { disabled: tab.limited || !recoveryReady }),
-      ...(recovery && recovery.text !== state.text ? [action('Recovery', 'restore', 'Restore draft', 'U', 'u', { disabled: tab.limited })] : []),
-      ...(state.dirty ? [action('Recovery', 'discard', state.conflict ? 'Use disk' : 'Discard local edits', 'O', 'o', { tone: 'warning' })] : []),
+      ...(draft ? [action('Recovery', 'restore', 'Restore draft', 'U', 'u', { disabled: cannotRestore })] : []),
+      ...(state.dirty || state.conflict ? [action('Recovery', 'discard', state.conflict ? 'Use disk' : 'Discard local edits', 'O', 'o', { tone: 'warning' })] : []),
       ...(state.conflict ? [action('Recovery', 'rebase', 'Adopt disk save basis', 'M', 'm', { tone: 'warning' })] : []),
       ...([
         ['symbols', 'Symbols', 's'], ['definition', 'Definition', 'd'], ['references', 'References', 'r'],
         ['hover', 'Symbol information', 'h'], ['completion', 'Completion', 'c'], ['format', 'Format', 'f'],
         ['diagnostics', 'Diagnostics', 'l'], ['rename', 'Rename symbol', 'z'], ['language-actions', 'Code actions', 'u'],
-      ] as const).map(([id, label, key]) => action('Language', id, label, key.toUpperCase(), key, { disabled: languageDisabled || key === 'u' && !!recovery })),
+      ] as const).map(([id, label, key]) => action('Language', id, label, key.toUpperCase(), key, { disabled: languageDisabled || key === 'u' && !!draft })),
     ]
     return <box width="100%" height="100%" minHeight={0} minWidth={0} position="relative" overflow="hidden">
       <WorkspaceActionsMenu title="Editor actions" width={width} height={terminalHeight} actions={actions} active={menuActive} onClose={() => setActionsOpen(false)} />
@@ -689,8 +707,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     </text>
     {tab.limited && <text fg={theme.muted} wrapMode="none">{fit(`Read-only ${tab.snapshot.kind} · ${tab.snapshot.byteLength} bytes · bounded window`, width)}</text>}
     {range && <text wrapMode="none" fg={active ? theme.primary : theme.foreground}>{fit(`Selecting lines ${Math.min(range.anchor, range.line) + tab.startLine}–${Math.max(range.anchor, range.line) + tab.startLine}`, width)}</text>}
-    {state.conflict && <text fg={theme.warning} wrapMode="none">{fit('Disk changed · local draft retained · I Compare', width)}</text>}
-    {recovery && recovery.text !== state.text && <text fg={theme.warning} wrapMode="none">{fit('Recovered draft available · U Restore', width)}</text>}
+    {state.conflict && <text fg={theme.warning} wrapMode="none">{fit(state.dirty ? 'Disk changed · local draft retained · I Compare · O Use disk' : 'Disk changed · O Use disk · I Compare · showing saved basis', width)}</text>}
+    {draft && <text fg={theme.warning} wrapMode="none">{fit(`Recovered draft available · ${cannotRestore ? 'restore disabled' : 'U Restore'}`, width)}</text>}
     {!!notice && <text fg={notice.startsWith('Saved ·') ? theme.success : theme.muted} wrapMode="word" maxHeight={3}>{clean(notice)}</text>}
     {languageActions.panel}
     <box ref={captureBody} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden">
