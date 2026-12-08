@@ -7,6 +7,7 @@ import {
   type ServedJobsRequest,
   type ServedJobsSnapshot,
   type WorkspaceJobStopReceipt,
+  type WorkspaceJobsCapabilities,
 } from '@codebuff/common/types/served-jobs'
 import type {
   WorktreeServiceRequest,
@@ -46,6 +47,13 @@ const RETAIN_MS = 24 * 60 * 60 * 1_000
 const WAIT_MS = 20_000
 const OWNER_LEASE_MS = 30_000
 const unavailable = { status: 'unavailable' } as const
+const RETAINED_WORKTREE_JOBS_CAPABILITIES: WorkspaceJobsCapabilities = Object.freeze({
+  output: 'available',
+  stop: 'available',
+  interactive: 'unavailable',
+  resize: 'unavailable',
+  reattach: 'unavailable',
+})
 const digestText = (text: string) =>
   createHash('sha256').update(text).digest('hex')
 export const worktreeScope = (cwd: string) =>
@@ -167,7 +175,7 @@ export class WorktreeJobDirectory {
           version: 1,
           owners: [
             ...retained,
-            { scope, id, proof, at: now, projection: { jobs: [], omitted: 0 } },
+            { scope, id, proof, at: now, projection: { jobs: [], omitted: 0, capabilities: RETAINED_WORKTREE_JOBS_CAPABILITIES } },
           ],
         }) === 'full'
       )
@@ -339,6 +347,7 @@ export class WorktreeJobDirectory {
     return {
       generation: this.generation,
       revision: this.#watch(scope).revision,
+      capabilities: RETAINED_WORKTREE_JOBS_CAPABILITIES,
       jobs: rows.slice(0, WORKSPACE_JOBS_MAX_ROWS),
       omitted: omitted + Math.max(0, rows.length - WORKSPACE_JOBS_MAX_ROWS),
       receipts: this.#stops

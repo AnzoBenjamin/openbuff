@@ -1,6 +1,7 @@
 import {
   WORKSPACE_JOBS_MAX_ROWS,
   workspaceJobSummarySchema,
+  workspaceJobsCapabilitiesSchema,
 } from '@codebuff/common/types/served-jobs'
 import { serviceFingerprintSchema } from '@codebuff/common/types/worktree-services'
 import { z } from 'zod/v4'
@@ -21,6 +22,7 @@ const ownedJob = workspaceJobSummarySchema.extend({
 })
 export const worktreeOwnerProjectionSchema = z
   .strictObject({
+    capabilities: workspaceJobsCapabilitiesSchema.optional(),
     jobs: z.array(ownedJob).max(WORKSPACE_JOBS_MAX_ROWS),
     omitted: z.number().int().nonnegative().max(1_000_000),
   })
