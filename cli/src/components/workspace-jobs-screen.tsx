@@ -50,6 +50,8 @@ type WorkspaceJobsScreenProps = {
   canOpenSession?: (job: WorkspaceJobSummary) => boolean
   /** Re-resolve the same session and use the caller's guarded switch. */
   onOpenSession?: (job: WorkspaceJobSummary) => boolean
+  onTaskTerminals?(): void
+  onProblems?(): void
   onClose(): void
 }
 
@@ -82,7 +84,7 @@ function ScopedWorkspaceJobs(props: WorkspaceJobsScreenProps) {
 type Mode = 'list' | 'details' | 'filter' | 'receipts'
 type Confirmation = { target: JobIdentity; job: WorkspaceJobSummary; connection: object }
 
-function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceRoot, sourceFiles, kind, memory, switchScope, canOpenSession, onOpenSession, onClose }:
+function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceRoot, sourceFiles, kind, memory, switchScope, canOpenSession, onOpenSession, onTaskTerminals, onProblems, onClose }:
   WorkspaceJobsScreenProps & { kind: JobsSourceKind; memory: JobsViewMemory; switchScope?: () => void }) {
   const ownsInput = () => !suspended && isInputActive?.() !== false
   const theme = useTheme()
@@ -276,7 +278,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   const headerRows = observedAt === undefined ? 5 : 6
   const footerRows = mode === 'receipts' ? 5 : mode === 'filter' ? 2
     : 3 + [selectedStatus, sessionAvailable, needsSelection, selectedReceipt, message].filter(Boolean).length
-  const bodyHeight = Math.max(1, terminalHeight - headerRows - footerRows)
+  const bodyHeight = Math.max(1, terminalHeight - headerRows - footerRows - Number(!!(onTaskTerminals || onProblems)))
   const describe = (record: JobStopObservation, label?: string) => {
     const status = record.status === 'sending' && !online ? 'unknown' : record.status
     const text = label ?? (status === 'unknown' && !record.generation
@@ -302,7 +304,9 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
           setReceiptId(next.requestId)
         }
       } else return
-    } else if (name === 'l' && switchScope) switchScope()
+    } else if (name === 't' && onTaskTerminals) onTaskTerminals()
+    else if (name === 'p' && onProblems) onProblems()
+    else if (name === 'l' && switchScope) switchScope()
     else if (name === '/') startFilter()
     else if (name === 'v') { log.cancelPending(); setPanel('receipts') }
     else if (name === 'd') { log.cancelPending(); setPanel(modeRef.current === 'details' ? 'list' : 'details') }
@@ -460,6 +464,10 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
               {selected && action(mode === 'details' ? 'D List' : 'D Details', () => setPanel(mode === 'details' ? 'list' : 'details'))}
               {selected && !selectedStatus && action('X Stop', askStop)}
               {action('Esc Back', back)}
+            </>)}
+            {(onTaskTerminals || onProblems) && actions(<>
+              {onTaskTerminals && action('T Task terminals', onTaskTerminals)}
+              {onProblems && action('P Problems', onProblems)}
             </>)}
             {sessionAvailable && actions(action('O Open owning conversation', openSession))}
             {actions(<>

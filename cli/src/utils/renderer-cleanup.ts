@@ -93,6 +93,7 @@ export function cleanupRenderer(): Promise<void> {
     closingPromise = Promise.allSettled([
       current?.closed ?? Promise.resolve(),
       import('./managed-workspace-workers').then(({ closeLocalWorkspaceWorkers }) => closeLocalWorkspaceWorkers()),
+      import('../workspace/task-terminal-host').then(({ closeTaskTerminalHosts }) => closeTaskTerminalHosts()),
     ]).then(() => undefined)
   }
   return closingPromise

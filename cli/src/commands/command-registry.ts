@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { flushEditorRecovery, requestEditorTransition } from '../editor/editor-lifecycle'
+import { closeTaskTerminalHosts } from '../workspace/task-terminal-host'
 
 import { CHATGPT_OAUTH_ENABLED } from '@codebuff/common/constants/chatgpt-oauth'
 import { isValidPlanSlug } from '@codebuff/common/util/plan-artifacts'
@@ -330,7 +331,7 @@ const exitWithAnalyticsFlush = (
   const exitChain = Promise.resolve(boundedBeforeExit
     ? Promise.all([flush, boundedBeforeExit])
     : flush).catch(() => undefined)
-  void flushEditorRecovery().then(async () => { await exitChain }).then(() => {
+  void flushEditorRecovery().then(async () => { await Promise.all([exitChain, closeTaskTerminalHosts()]) }).then(() => {
     process.exit(0)
   }).catch(() => undefined)
 }

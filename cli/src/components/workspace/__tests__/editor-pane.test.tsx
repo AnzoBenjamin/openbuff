@@ -17,6 +17,7 @@ import { EditorLifecycle } from '../../../editor/editor-lifecycle'
 import { createEditorPersistence } from '../../../editor/editor-persistence'
 import { prepareWorkspaceEdits } from '../../../editor/editor-workspace-edits'
 import { createLocalWorkspaceFiles, type WorkspaceFilesPort, type WorkspaceFileSnapshot } from '../../../workspace/workspace-files'
+import { WorkspaceProblems, type WorkspaceProblemLocation } from '../../../workspace/workspace-problems'
 
 initializeThemeStore()
 const nativeTest = process.env.NODE_ENV === 'production' ? test.skip : test
@@ -24,7 +25,7 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const fixtureRoot = path.resolve('/fixture')
 const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
-async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, options?: { width?: number; height?: number; registered?: boolean; observation?: WorkspaceObservation; browser?: boolean }) {
+async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, options?: { width?: number; height?: number; registered?: boolean; observation?: WorkspaceObservation; browser?: boolean; problems?: WorkspaceProblems }) {
   const saves: { path: string; text: string; beforeHash: string }[] = []
   const recovery: unknown[] = []
   const cleared: string[] = []
@@ -46,6 +47,7 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
   let previewChange!: (value: boolean) => void
   let activate!: (value: boolean) => void
   let refreshTabs!: () => void
+  let setLocation!: (location: WorkspaceProblemLocation) => void
   let inputActive = true
   let keyboard: ((event: KeyEvent) => void) | undefined
   const registerKeyboard = (handler: (event: KeyEvent) => void) => { keyboard = handler; return () => { keyboard = undefined } }
@@ -55,9 +57,11 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
     const [active, setActive] = React.useState(true)
     const [preview, setPreview] = React.useState(initialPreview)
     const [tabsRevision, setTabsRevision] = React.useState(0)
+    const [location, updateLocation] = React.useState<WorkspaceProblemLocation>()
+    setLocation = updateLocation
     change = update; activate = value => { inputActive = value; setActive(value) }; previewChange = setPreview
     refreshTabs = () => setTabsRevision(revision => revision + 1)
-    if (options?.browser) return <RepositoryBrowserScreen root={fixtureRoot} files={files} mode="files" editorServices={services} onClose={() => leave++} onModeChange={() => {}} />
+    if (options?.browser) return <RepositoryBrowserScreen root={fixtureRoot} files={files} mode="files" editorServices={services} problems={options.problems} openLocation={location} observation={options.observation} onClose={() => leave++} onModeChange={() => {}} />
     return <EditorPane root={fixtureRoot} editorTabs={tabs} tabsRevision={tabsRevision} snapshot={value} preview={preview} initialLine={initialLine} files={files} services={services} observation={options?.observation} active={active} isInputActive={() => inputActive} registerKeyboard={options?.registered ? registerKeyboard : undefined} onLeave={() => leave++} onAttach={value => selections.push(value)} />
   }
   const { testRender } = await import('@opentui/react/test-utils')
@@ -90,6 +94,7 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
       return frame()
     },
     refreshTabs: async () => { await React.act(async () => refreshTabs()); return frame() },
+    openProblem: async (location: WorkspaceProblemLocation) => { await React.act(async () => setLocation(location)); return frame() },
     change: async (value: WorkspaceFileSnapshot, preview = initialPreview) => { await React.act(async () => { change(value); previewChange(preview) }); return frame() },
     active: async (value: boolean) => { await React.act(async () => activate(value)); return frame() },
     close: () => React.act(async () => screen.renderer.destroy()),
@@ -667,6 +672,57 @@ nativeTest('diagnostics jump to exact source and rename stages a version-bound b
     expect(await editor.press('y')).toContain('Language edits applied')
     await editor.press('back')
     expect(editor.saves).toEqual([])
+  } finally { await editor.close() }
+})
+
+nativeTest('Files publishes exact LSP diagnostics and lands guarded jumps without a disk fallback', async () => {
+  const problems = new WorkspaceProblems(fixtureRoot)
+  const requests: Parameters<EditorLanguagePort['request']>[0][] = []
+  let pending = false, reads = 0
+  const language: EditorLanguagePort = { request: async input => {
+    requests.push(input)
+    return { version: input.version, result: input.action !== 'diagnostics' ? null : pending ? { items: [], pending: true } : { items: [
+      { message: 'versioned problem', severity: 2, source: 'fixture', range: { start: { line: 1, character: 0 }, end: { line: 1, character: 4 } } },
+    ] } }
+  }, dispose: async () => {} }
+  const files: WorkspaceFilesPort = {
+    listDirectory: async () => ({ path: '', entries: [{ path: 'one.ts', name: 'one.ts', kind: 'file' }], truncated: false }),
+    readFile: async name => { reads++; return snapshot(name) },
+  }
+  const editor = await fixture(language, undefined, undefined, files, false, undefined, false, { browser: true, problems, width: 120,
+    observation: { subscribe: () => () => {}, dispose: () => {} } })
+  const latest = () => problems.getSnapshot().batches[0]!
+  const exactLocation = () => { const batch = latest(); return problems.editorLocation(batch, batch.diagnostics[0]!)! }
+  try {
+    await editor.press('enter')
+    expect(problems.getSnapshot().batches).toEqual([])
+    expect(requests).toEqual([])
+    expect(await editor.press('l')).toContain('versioned problem')
+    expect(latest()).toMatchObject({ freshness: 'live', diagnostics: [{ path: 'one.ts', line: 2, producer: 'fixture' }] })
+    const readsBeforeJump = reads
+    expect(await editor.openProblem(exactLocation())).toContain('Diagnostic location opened')
+    expect(reads).toBe(readsBeforeJump)
+    await editor.press('h')
+    expect(requests.at(-1)).toMatchObject({ action: 'hover', line: 1, character: 0 })
+
+    const preempted = exactLocation()
+    pending = true
+    expect(await editor.press('l')).toContain('Diagnostics pending')
+    expect(latest().freshness).toBe('stale')
+    expect(problems.canOpenEditor(preempted)).toBe(false)
+    expect(await editor.openProblem(preempted)).toContain('Editor problem is no longer available')
+    expect(reads).toBe(readsBeforeJump)
+
+    pending = false
+    await editor.press('l')
+    const beforeEdit = exactLocation()
+    await editor.press('esc')
+    await editor.press('e')
+    await editor.press('x')
+    expect(latest().freshness).toBe('stale')
+    expect(problems.canOpenEditor(beforeEdit)).toBe(false)
+    expect(await editor.openProblem(beforeEdit)).toContain('Editor problem is no longer available')
+    expect(reads).toBe(readsBeforeJump)
   } finally { await editor.close() }
 })
 

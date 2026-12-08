@@ -22,6 +22,7 @@ import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
 import { buildHarnessApprovalPrompt } from '../utils/create-run-config'
 import { getCommandApprovalOverride, setCommandApprovalMode } from '../utils/command-approvals'
 import { createTextDocument } from '../utils/output-document'
+import { openTaskTerminalHost } from '../workspace/task-terminal-host'
 import * as relay from '../utils/local-coordination-relay'
 import * as jobsClient from '../utils/worktree-jobs'
 import type { ServedJobsSnapshot } from '@openbuff/sdk'
@@ -297,6 +298,47 @@ renderTest('answer citations prefer the answer capture, open the current file at
     expect(useChatStore.getState().inputValue).toBe('keep Xdraft')
     expect(useChatStore.getState().pendingAttachments.map(item => item.id)).toEqual(['kept-citation'])
     expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 15_000)
+
+renderTest('Jobs opens an interactive terminal, captured compiler Problems, and exact source without submitting the draft', async () => {
+  const ui = await fixture(112, 30)
+  const enterText = async (text: string) => {
+    await React.act(async () => { await ui.setup.mockInput.pasteBracketedText(text); ui.setup.mockInput.pressEnter() })
+  }
+  try {
+    await React.act(async () => {
+      useChatStore.getState().setInputValue({ text: 'keep this draft', cursorPosition: 5, lastEditDueToNav: false })
+      useChatStore.getState().addPendingAttachment({ id: 'p8-kept', kind: 'text', content: 'kept', charCount: 4, preview: 'kept' })
+    })
+    await ui.press('f10'); await ui.see('T Task terminals'); await ui.press('t'); await ui.see('N New terminal')
+    await ui.press('n'); await ui.see('Start a local interactive shell?'); await ui.press('enter')
+    await ui.see('F6 Controls')
+    await enterText('echo fixture.ts:2:3: error: P8_BUILD_CANARY')
+    await ui.see('P8_BUILD_CANARY')
+    await ui.press('f6'); await ui.see('Task terminal controls')
+    await ui.press('down', 'down', 'down', 'enter')
+    await ui.see('Problems · 1 matching')
+    await ui.see('P8_BUILD_CANARY')
+    await ui.press('down', 'd'); const preview = await ui.see('beta source')
+    expect(preview).toContain('beta source'); expect(preview).toContain('not a match')
+    await ui.press('escape'); await ui.see('Problems · 1 matching'); await ui.press('escape'); await ui.see('F6 Controls')
+    await enterText('exit 7'); await ui.see('Exited (7)')
+    await ui.press('f4'); await ui.press('X')
+    expect(useChatStore.getState()).toMatchObject({ inputValue: 'keep Xthis draft', pendingAttachments: [{ id: 'p8-kept' }] })
+    expect(ui.calls()).toBe(0)
+  } finally { await openTaskTerminalHost(ui.root).close(); await ui.close() }
+}, 25_000)
+
+renderTest.each(['attached', 'PLAN'] as const)('interactive local shell is not offered for %s', async scope => {
+  const ui = await fixture(80, 24, 'dark', scope === 'attached' ? 'attached' : undefined)
+  try {
+    if (scope === 'PLAN') await React.act(async () => useChatStore.setState({ agentMode: 'PLAN' }))
+    await ui.press('f10'); await ui.see('T Task terminals'); await ui.press('t')
+    await ui.see(scope === 'PLAN' ? 'unavailable in PLAN' : 'No local shell is opened')
+    expect(await ui.press('n', 'enter')).not.toContain('Start a local interactive shell?')
+    // Attached Jobs may read its authenticated seat; those observations are not submissions.
+    if (scope === 'PLAN') expect(ui.calls()).toBe(0)
   } finally { await ui.close() }
 }, 15_000)
 

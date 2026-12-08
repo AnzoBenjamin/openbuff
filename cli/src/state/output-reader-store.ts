@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { createAnswerCitations } from '../workspace/answer-citations'
+import type { OutputReaderScreenProps } from '../components/output-reader-screen'
 import type { OutputDocument, OutputLocation, OutputKind } from '../utils/output-document'
 
 export interface ReaderView {
@@ -12,6 +13,8 @@ export interface ReaderView {
 
 export interface ReaderRequest {
   citations?: ReturnType<typeof createAnswerCitations> & { isCurrent(): boolean }
+  isCurrent?(): boolean
+  captureControls?: OutputReaderScreenProps['captureControls']
   documentId?: string
   document?: OutputDocument
   findConversation?: boolean

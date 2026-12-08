@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { EditorBuffer } from '../../editor/editor-buffer'
 import type { EditorTabs, EditorTab } from '../../editor/editor-tabs'
 import type { WorkspaceFilesPort } from '../../workspace/workspace-files'
+import type { EditorProblemPublication, WorkspaceProblems } from '../../workspace/workspace-problems'
 import type { EditorLanguagePort } from './editor-pane'
 import { formatChangePreview } from '../../editor/editor-preview'
 import { completionChoices, formatChoice, languageDiagnostics, languageLocations, renameChoice, codeActionChoices, languagePositionOffset, type LanguageDocumentVersion, type LanguageWorkspaceChoice } from '../../editor/editor-language-actions'
@@ -20,7 +21,7 @@ type Action = Parameters<EditorLanguagePort['request']>[0]['action']
 type Symbol = { name: string; line: number; character: number; depth: number }
 type Choice = { label: string; choose(): void | Promise<void> }
 type Proposal = { label: string; plan: PreparedWorkspaceEdits; previews: string[] }
-type LanguageOwner = { tab: EditorTab; buffer: EditorBuffer; owner: symbol; version: number; text: string }
+type LanguageOwner = { tab: EditorTab; buffer: EditorBuffer; owner: symbol; version: number; text: string; diagnostics?: EditorProblemPublication }
 const languageVersionClock = new WeakMap<EditorLanguagePort, number>()
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const symbolsFrom = (value: unknown, depth = 0): Symbol[] => {
@@ -37,16 +38,17 @@ const symbolsFrom = (value: unknown, depth = 0): Symbol[] => {
   return result.slice(0, 1000)
 }
 export function useEditorLanguage(input: {
-  root: string; files: WorkspaceFilesPort; tabs: EditorTabs; service?: EditorLanguagePort
+  root: string; files: WorkspaceFilesPort; tabs: EditorTabs; service?: EditorLanguagePort; problems?: WorkspaceProblems
   current(): EditorTab | undefined; path(): string; enabled(): boolean; canMutate(): boolean; notice(text: string): void
   update(): void; changed(paths: string[]): void; jump(line: number): void; open(path: string, line?: number): void; width: number; height: number
 }) {
   const theme = useTheme(), request = useRef<AbortController | undefined>(undefined)
   const live = useRef(input); live.current = input
   const versions = useRef(new Map<string, LanguageOwner>()).current
-  const { tabs, service } = input
+  const { tabs, service, problems } = input
   const release = (path: string, tracked: LanguageOwner) => {
     versions.delete(path)
+    tracked.diagnostics?.retire()
     void service?.releaseDocument?.({ path, owner: tracked.owner }).catch(() => undefined)
   }
   const releaseReplaced = () => {
@@ -65,9 +67,9 @@ export function useEditorLanguage(input: {
       request.current?.abort()
       for (const [path, tracked] of versions) release(path, tracked)
     }
-  }, [tabs, service])
+  }, [tabs, service, problems])
   // The shared registry can also lose or replace buffers outside this pane.
-  useLayoutEffect(releaseReplaced)
+  useLayoutEffect(() => { releaseReplaced(); problems?.refreshEditor() })
   const [choices, setChoices] = useState<Choice[]>([]), [index, setIndex] = useState(0)
   const [result, setResult] = useState(''), [proposal, setProposal] = useState<Proposal>()
   const [proposalIndex, setProposalIndex] = useState(0)
@@ -104,11 +106,11 @@ export function useEditorLanguage(input: {
       if (previous?.text === state.text) return previous
       const version = Math.max((languageVersionClock.get(service) ?? -1) + 1, state.version)
       languageVersionClock.set(service, version)
-      const tracked = { tab, buffer: tab.buffer, owner: previous?.owner ?? Symbol(), version, text: state.text }
+      const tracked: LanguageOwner = { tab, buffer: tab.buffer, owner: previous?.owner ?? Symbol(), version, text: state.text, diagnostics: previous?.diagnostics }
       versions.set(state.path, tracked)
       return tracked
     }
-    const basis = tab.buffer.snapshot(), cursor = basis.selections[0]?.head ?? 0
+    const buffer = tab.buffer, basis = buffer.snapshot(), cursor = basis.selections[0]?.head ?? 0
     const tracked = capture(tab, basis)
     const { version, owner } = tracked
     const capturedOwners = new Map([[basis.path, tracked]])
@@ -116,8 +118,14 @@ export function useEditorLanguage(input: {
     const before = basis.text.slice(0, cursor).split(/\r\n|\r|\n/)
     request.current?.abort(); const controller = new AbortController(); request.current = controller
     setChoices([]); setIndex(0); setProposal(undefined); setResult(''); input.notice(`Language service: ${action}…`)
-    const current = () => !controller.signal.aborted && live.current.current() === tab && tab.buffer.snapshot().version === basis.version && tab.buffer.snapshot().text === basis.text &&
+    const bufferIsCurrent = () => live.current.tabs.entries.get(basis.path) === tab && tab.buffer === buffer && !tab.limited &&
+      buffer.currentVersion === basis.version && buffer.snapshot().text === basis.text
+    const current = () => !controller.signal.aborted && live.current.current() === tab && bufferIsCurrent() &&
       [...capturedOwners].every(([path, tracked]) => { const tab = live.current.tabs.entries.get(path); return tab === tracked.tab && tab.buffer === tracked.buffer && !tab.limited })
+    const publication = action === 'diagnostics' ? problems?.beginEditor({ path: basis.path, revision: version,
+      bufferVersion: basis.version, owner, isCurrent: bufferIsCurrent }) : undefined
+    if (publication) tracked.diagnostics = publication
+    let published = false
     try {
       // Synchronize every other dirty tab before a workspace edit request. Each
       // version remains bound to its exact request-time text and buffer owner.
@@ -151,7 +159,14 @@ export function useEditorLanguage(input: {
       } else if (action === 'definition' || action === 'references') {
         next = languageLocations(reply.result, input.root).map(location => selected(`${location.path}:${location.line}`, () => { setChoices([]); input.open(location.path, location.line) }))
       } else if (action === 'diagnostics') {
-        next = languageDiagnostics(reply.result, basis).map(diagnostic => selected(`${diagnostic.line}:${diagnostic.character + 1} ${diagnostic.message}`, () => {
+        if (!live.current.enabled()) return
+        const report = reply.result as { items?: unknown; pending?: boolean } | undefined
+        if (report?.pending === true) { input.notice('Diagnostics pending. Request them again after the language server publishes.'); return }
+        const items = Array.isArray(report) ? report : report?.items
+        const diagnostics = languageDiagnostics(report, basis)
+        if (Array.isArray(items) && (!items.length || diagnostics.length))
+          published = publication?.publish(diagnostics, items.length !== diagnostics.length) ?? false
+        next = diagnostics.map(diagnostic => selected(`${diagnostic.line}:${diagnostic.character + 1} ${diagnostic.message}`, () => {
           input.jump(diagnostic.line - 1); tab.buffer.setSelections([{ anchor: diagnostic.start, head: diagnostic.end }]); setChoices([]); input.notice(diagnostic.message)
         }))
       } else if (action === 'rename') {
@@ -163,6 +178,7 @@ export function useEditorLanguage(input: {
       } else { setResult(JSON.stringify(reply.result, null, 2)?.slice(0, 16 * 1024) ?? 'No results.'); input.notice(`${action} · captured for document version ${basis.version}`); return }
       setChoices(next); setIndex(0); input.notice(next.length ? `${next.length} ${action} · ↑↓ choose · Enter inspect/jump · Esc close` : `No available ${action} for this version.`)
     } catch (error) { if (!controller.signal.aborted) input.notice(error instanceof Error ? error.message : String(error)) }
+    finally { if (!published) publication?.retire() }
   }
   const handle = (event: KeyEvent): boolean => {
     if (!input.enabled()) return false

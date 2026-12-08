@@ -18,6 +18,12 @@ import { AgentActivityLink, type AgentActivityTarget } from './components/agent-
 import { AgentActivityScreen } from './components/agent-activity-screen'
 import { ChatHistoryScreen } from './components/chat-history-screen'
 import { WorkspaceJobsScreen } from './components/workspace-jobs-screen'
+import { WorkspaceTaskTerminalScreen, type TaskTerminalCapture } from './components/workspace/workspace-task-terminal-screen'
+import { WorkspaceProblemsScreen } from './components/workspace/workspace-problems-screen'
+import { WorkspaceProblems } from './workspace/workspace-problems'
+import { canUseTaskTerminals, type WorkspaceTaskTerminals } from './workspace/task-terminals'
+import { openTaskTerminalHost } from './workspace/task-terminal-host'
+import { taskTerminalCaptureText, taskTerminalReader } from './workspace/task-terminal-reader'
 import { ExtensionsScreen } from './components/extensions-screen'
 import { getProjectRoot as getExtensionsRoot } from './project-files'
 import {
@@ -343,8 +349,10 @@ export const Chat = ({
   if (repositoryMounts.current.chatId !== activityChatId || repositoryMounts.current.cwd !== activityRoot ||
       repositoryMounts.current.attachment !== getAttachTarget())
     repositoryMounts.current = { chatId: activityChatId, cwd: activityRoot, attachment: getAttachTarget(), routes: [] }
+  // Process custody is independent of this mount. Retain the viewport too when the same Chat goes Back.
+  const viewKinds = ['files', 'changes', 'terminal', 'problems']
   for (const route of activityRoutes) {
-    if ((route.kind === 'files' || route.kind === 'changes') && !repositoryMounts.current.routes.some(item => item.kind === route.kind))
+    if (viewKinds.includes(route.kind) && !repositoryMounts.current.routes.some(item => item.kind === route.kind))
       repositoryMounts.current.routes.push({ kind: route.kind })
   }
   const mountedWorkspaceFrames = [...repositoryMounts.current.routes.filter(route => !activityRoutes.some(item => item.kind === route.kind)), ...activityRoutes]
@@ -1305,6 +1313,7 @@ export const Chat = ({
     setActivitySelection({ scope: activityScope, key: null })
   })
   const openWorkspaceJobs = useEvent(() => openActivityOverlay({ kind: 'jobs' }))
+  const openProblems = useEvent(() => openActivityOverlay({ kind: 'problems' }))
   const openExtensions = useEvent(() => openActivityOverlay({ kind: 'extensions' }))
   const reloadExtensionRegistries = useEvent(() => {
     void reloadAgentRegistryForExtensions({ trustProjectAgents: getExtensionsAgentTrust() })
@@ -1346,6 +1355,46 @@ export const Chat = ({
   // Factories capture scope only; all filesystem and Git I/O starts in the view.
   // Attached sessions must never inspect a similarly named client-side checkout.
   const repositoryFiles = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceFiles(workspaceRoot), [attachedBackend, workspaceRoot])
+  const problems = useMemo(() => new WorkspaceProblems(workspaceRoot), [workspaceRoot, activityChatId, attachTarget])
+  useEffect(() => {
+    if (activityDestination !== 'problems') return
+    // Reproject captures only while inspected; do not walk tool history on every streamed token in Chat.
+    const timer = setTimeout(() => problems.observeMessages(messages), 80)
+    return () => clearTimeout(timer)
+  }, [problems, messages, activityDestination])
+  const [taskTerminalView, setTaskTerminalView] = useState<{ root: string; owner?: WorkspaceTaskTerminals; error?: string }>()
+  const terminalUnavailable = useEvent((): string | undefined => {
+    if (getAttachTarget() || attachedBackend) return 'Attached host: interactive terminal unavailable. No local shell is opened.'
+    if (getProjectRoot() !== workspaceRoot) return 'The worktree changed.'
+    if (useChatStore.getState().agentMode === 'PLAN' || initialMode === 'PLAN' || agentId === AGENT_MODE_TO_ID.PLAN || (localAdmission?.ok && localAdmission.mode === 'PLAN'))
+      return 'Interactive terminals are unavailable in PLAN.'
+    if (!canUseTaskTerminals()) return 'This Bun runtime does not support native terminals.'
+    return undefined
+  })
+  const openTaskTerminals = useEvent(() => {
+    if (!openActivityOverlay({ kind: 'terminal' })) return
+    if (terminalUnavailable()) { setTaskTerminalView(undefined); return }
+    try { setTaskTerminalView({ root: workspaceRoot, owner: openTaskTerminalHost(workspaceRoot) }) }
+    catch (error) { setTaskTerminalView({ root: workspaceRoot, error: error instanceof Error ? error.message : 'Terminal owner unavailable.' }) }
+  })
+  const captureTaskTerminal = useEvent((capture: TaskTerminalCapture, destination: 'output' | 'problems' | 'worktree-problems') => {
+    if (blockedOverlay() || useOutputReaderStore.getState().request || readActivityNavigation()?.routes.at(-1)?.kind !== 'terminal' || !repositoryFiles || getAttachTarget()) return
+    const owner = taskTerminalView?.root === workspaceRoot ? taskTerminalView.owner : undefined
+    const isCurrent = () => getCurrentChatId() === activityChatId && getProjectRoot() === workspaceRoot && !getAttachTarget() &&
+      !!owner?.getSnapshot().some(row => row.id === capture.id && row.generation === capture.generation) && owner.isCurrent()
+    if (!isCurrent()) return
+    if (destination === 'output') {
+      useOutputReaderStore.getState().open(taskTerminalReader(capture, workspaceRoot, repositoryFiles, isCurrent))
+    } else {
+      problems.observeTaskOutput({ ...capture, text: taskTerminalCaptureText(capture.text),
+        id: `${capture.id}:${capture.generation}${destination === 'worktree-problems' ? ':worktree-relative' : ''}`,
+        ...(destination === 'worktree-problems' && { cwd: workspaceRoot }) })
+      openProblems()
+    }
+  })
+  useLayoutEffect(() => {
+    if (readerRequest?.isCurrent?.() === false && useOutputReaderStore.getState().request === readerRequest) useOutputReaderStore.getState().close()
+  })
   const { citations, openAnswerCitations, citationLink, citationControls } = useAnswerCitationReader({
     root: workspaceRoot, chatId: activityChatId, attachment: attachTarget, files: repositoryFiles, request: readerRequest,
     blocked: blockedOverlay, chatFocused: () => workspaceFocusRef.current === 'chat',
@@ -3049,6 +3098,14 @@ export const Chat = ({
             onSelect: () => { setCommandPaletteOpen(false); openAnswerCitations(undefined, true) },
           },
           {
+            id: 'task-terminals', label: 'Task terminals', description: 'Open, detach or stop an interactive local terminal',
+            onSelect: () => { setCommandPaletteOpen(false); openTaskTerminals() },
+          },
+          {
+            id: 'workspace-problems', label: 'Problems', description: 'Inspect editor, build and captured workspace diagnostics',
+            onSelect: () => { setCommandPaletteOpen(false); openProblems() },
+          },
+          {
             id: 'browse-output',
             label: 'Browse output',
             description: 'Inspect captured text, logs and tool results',
@@ -3161,7 +3218,7 @@ export const Chat = ({
         const routeLabels: Record<WorkspaceRoute['kind'], string> = {
           workspace: 'Workspace', activity: 'Agents', coordination: 'Sessions & inbox',
           jobs: 'Jobs', history: 'History', managed: 'Managed workers',
-          extensions: 'Extensions', files: 'Files', changes: 'Changes',
+          extensions: 'Extensions', files: 'Files', changes: 'Changes', terminal: 'Task terminals', problems: 'Problems',
         }
         return (
           <box key={workspaceRouteKey(frame)} visible={!hidden} style={{
@@ -3177,7 +3234,7 @@ export const Chat = ({
             <box width="100%" minHeight={0} flexGrow={1} overflow="hidden">
             {repositoryFrame ? (
               <RepositoryBrowserScreen
-                embedded manageScope openLocation={routeIndex >= 0 && frame.kind === 'files' ? frame.location : undefined} editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
+                embedded manageScope problems={problems} openLocation={routeIndex >= 0 && frame.kind === 'files' ? frame.location : undefined} editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
                 gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} gitMerge={repositoryMerge} historyPort={repositoryGit} reviewStore={repositoryReview} reviewRuns={repositoryReviewRuns}
                 unavailable={attachedBackend ? 'Files and live Changes are not available from this attached host. No client-side files are read.' : undefined}
                 suspended={suspended} onClose={close} onModeChange={openRepositoryBrowser} onEditorDirtyChange={onEditorDirtyChange}
@@ -3269,7 +3326,19 @@ export const Chat = ({
               <WorkspaceJobsScreen {...workspaceJobs} suspended={suspended} navigationScope={attachedBackend ? activityScope : workspaceViewScope}
                 sourceRoot={!attachedBackend ? workspaceRoot : undefined} sourceFiles={repositoryFiles}
                 isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation()?.routes.at(-1)?.kind === 'jobs' && !blockedOverlay() && !useOutputReaderStore.getState().request}
-                canOpenSession={canOpenJobSession} onOpenSession={openJobSession} onClose={close} />
+                canOpenSession={canOpenJobSession} onOpenSession={openJobSession} onTaskTerminals={openTaskTerminals} onProblems={openProblems} onClose={close} />
+            ) : frame.kind === 'terminal' ? (
+              <WorkspaceTaskTerminalScreen owner={taskTerminalView?.root === workspaceRoot ? taskTerminalView.owner : undefined}
+                unavailable={terminalUnavailable() ?? (taskTerminalView?.root === workspaceRoot ? taskTerminalView.error : undefined)}
+                suspended={suspended} isInputActive={() => readActivityNavigation()?.routes.at(-1)?.kind === 'terminal' && !blockedOverlay() && !useOutputReaderStore.getState().request}
+                canControl={() => !terminalUnavailable()} onCapture={captureTaskTerminal} onClose={close} />
+            ) : frame.kind === 'problems' ? (
+              <WorkspaceProblemsScreen problems={problems} files={repositoryFiles} suspended={suspended}
+                isInputActive={() => readActivityNavigation()?.routes.at(-1)?.kind === 'problems' && !blockedOverlay() && !useOutputReaderStore.getState().request}
+                onInspect={document => useOutputReaderStore.getState().open({ document })}
+                onOpenSource={location => {
+                  if (repositoryFiles && problems.canOpenEditor(location)) dispatchWorkspace({ type: 'push', route: { kind: 'files', location } })
+                }} onClose={close} />
             ) : frame.kind === 'history' ? (
               <ChatHistoryScreen suspended={suspended} inspectChatId={frame.chatId} switchBlocked={workspaceSwitchBlocked()}
                 onSelectChat={(id) => { if (!resumeFromWorkspace(id, 'history')) showClipboardMessage(workspaceSwitchBlocked() ?? 'The saved conversation is no longer available.') }}
@@ -3317,13 +3386,13 @@ export const Chat = ({
         </box>}
         {!workspacePreempted && foregroundPanel && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={300} backgroundColor={theme.surface}>{foregroundPanel}</box>}
       {permissionsScreen}
-      {readerRequest && (!citations || citations.isCurrent()) && (
+      {readerRequest && readerRequest.isCurrent?.() !== false && (!citations || citations.isCurrent()) && (
         <RetainedShellOverlay suspended={workspacePreempted} backgroundColor={theme.surface}>
           <OutputReaderScreen
             suspended={workspacePreempted}
-            isInputActive={() => retainedOverlayOwnsInput() && useOutputReaderStore.getState().request === readerRequest}
-            messages={citations ? [] : messages}
-            captureControls={citationControls}
+            isInputActive={() => retainedOverlayOwnsInput() && useOutputReaderStore.getState().request === readerRequest && readerRequest.isCurrent?.() !== false}
+            messages={citations || readerRequest.captureControls ? [] : messages}
+            captureControls={citationControls ?? readerRequest.captureControls}
             documentId={readerRequest.documentId}
             initialDocument={readerRequest.document}
             findConversation={readerRequest.findConversation}
