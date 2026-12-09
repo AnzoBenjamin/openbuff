@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 
 import {
+  projectWorkspaceJobSummary,
   WORKSPACE_JOB_MAX_OUTPUT,
   type ServedJobsReply,
   type WorkspaceJobStopReceipt,
@@ -171,11 +172,11 @@ export function publishWorkspaceJobs(options: {
                 disconnect()
                 return
               }
-              const snapshot = jobs.snapshot()
+              const { jobs: rows, omitted } = jobs.snapshot()
               const projection = {
-                ...snapshot,
-                jobs: snapshot.jobs.map((row) => ({
-                  ...row,
+                omitted,
+                jobs: rows.map((row) => ({
+                  ...projectWorkspaceJobSummary(row, true),
                   service: workspaceBackgroundServiceEvidence(
                     owner.key,
                     row.jobId,

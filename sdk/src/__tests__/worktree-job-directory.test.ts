@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { legacyOwnerProjection, captureFeatures } from './fixtures/jobs-v1'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -60,7 +61,13 @@ posix(
           }
         },
       )
-      owner.publish({ jobs: [job], omitted: 0 })
+      const retained = () => legacyOwnerProjection.parse(JSON.parse(readFileSync(join(temp, 'jobs.json'), 'utf8')).owners[0].projection)
+      expect(retained()).toEqual({ jobs: [], omitted: 0 })
+      // main briefly accepted this owner shape. Ignore the known report, but never persist it or accept unknown fields.
+      const local = { jobs: [job], omitted: 0, capabilities: captureFeatures }
+      expect(() => owner.publish({ ...local, capabilities: { ...captureFeatures, extra: true } } as typeof local)).toThrow()
+      owner.publish(local)
+      expect(retained().jobs).toEqual([job])
       const id = `${ownerId}:${job.jobId}`
       const request: ServedJobsRequest = {
         op: 'stop',
@@ -86,6 +93,11 @@ posix(
       ).toMatchObject({ status: 'receipt', receipt: { status: 'not-running' } })
       expect(calls).toBe(1)
       // Simulate a relay restart before receipt settlement or graceful detach.
+      // Include the on-disk representation emitted by main before capability negotiation.
+      const statePath = join(temp, 'jobs.json')
+      const persisted = JSON.parse(readFileSync(statePath, 'utf8'))
+      persisted.owners[0].projection = { capabilities: captureFeatures, ...persisted.owners[0].projection }
+      writeFileSync(statePath, JSON.stringify(persisted))
       const restarted = open()
       const restored = (op: ServedJobsRequest) =>
         restarted.control(scope, 'operator', op, signal)
@@ -128,6 +140,7 @@ posix(
         snapshot: { jobs: [{ canStop: false }] },
       })
       returning.publish({ jobs: [job], omitted: 0 })
+      expect(retained().jobs).toEqual([job])
       expect(await restored({ op: 'snapshot' })).toMatchObject({
         snapshot: { jobs: [{ state: 'running', canStop: true }] },
       })

@@ -69,6 +69,8 @@ import { ChatGptConnectBanner } from './components/chatgpt-connect-banner'
 import { ProviderEditScreen, ProviderSetupModelScreen } from './components/provider-edit-screen'
 import { Button } from './components/button'
 import { CommandPaletteScreen } from './components/command-palette-screen'
+import { AnswerCitationLink } from './components/answer-citation-link'
+import { useAnswerCitationReader } from './hooks/use-answer-citation-reader'
 import { OutputReaderScreen } from './components/output-reader-screen'
 import { QueueScreen } from './components/queue-screen'
 import { AttachmentRecoveryScreen } from './components/attachment-recovery-screen'
@@ -343,7 +345,7 @@ export const Chat = ({
     repositoryMounts.current = { chatId: activityChatId, cwd: activityRoot, attachment: getAttachTarget(), routes: [] }
   for (const route of activityRoutes) {
     if ((route.kind === 'files' || route.kind === 'changes') && !repositoryMounts.current.routes.some(item => item.kind === route.kind))
-      repositoryMounts.current.routes.push(route)
+      repositoryMounts.current.routes.push({ kind: route.kind })
   }
   const mountedWorkspaceFrames = [...repositoryMounts.current.routes.filter(route => !activityRoutes.some(item => item.kind === route.kind)), ...activityRoutes]
   const agentActivityOpenRef = useRef(false)
@@ -1054,6 +1056,7 @@ export const Chat = ({
   }, [workspaceRoot, activityChatId, workspaceRestore])
   const workspaceViewScope = workspaceSelectionScope(workspaceScope ?? workspaceRoot, attachTarget?.socketPath)
   const activityScope = workspaceActivityScope(workspaceViewScope, activityChatId)
+  const viewedAssignmentResults = useMemo(() => new Set<string>(), [activityScope])
   const [activityTarget, setActivityTarget] = useState<AgentActivityTarget>()
   const [activityTurnLimit, setActivityTurnLimit] = useState<number>()
   const [followActivityTarget, setFollowActivityTarget] = useState(false)
@@ -1343,6 +1346,11 @@ export const Chat = ({
   // Factories capture scope only; all filesystem and Git I/O starts in the view.
   // Attached sessions must never inspect a similarly named client-side checkout.
   const repositoryFiles = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceFiles(workspaceRoot), [attachedBackend, workspaceRoot])
+  const { citations, openAnswerCitations, citationLink, citationControls } = useAnswerCitationReader({
+    root: workspaceRoot, chatId: activityChatId, attachment: attachTarget, files: repositoryFiles, request: readerRequest,
+    blocked: blockedOverlay, chatFocused: () => workspaceFocusRef.current === 'chat',
+    openFile: location => dispatchWorkspace({ type: 'push', route: { kind: 'files', location } }),
+  })
   const repositoryGit = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGit(workspaceRoot), [attachedBackend, workspaceRoot])
   const repositoryIndex = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGitIndex(workspaceRoot), [attachedBackend, workspaceRoot])
   const repositoryCommit = useMemo(() => attachedBackend ? undefined : createLocalWorkspaceGitCommit(workspaceRoot), [attachedBackend, workspaceRoot])
@@ -3037,6 +3045,10 @@ export const Chat = ({
             },
           },
           {
+            id: 'answer-citations', label: 'Answer citations', description: 'Inspect source locations in the latest completed answer',
+            onSelect: () => { setCommandPaletteOpen(false); openAnswerCitations(undefined, true) },
+          },
+          {
             id: 'browse-output',
             label: 'Browse output',
             description: 'Inspect captured text, logs and tool results',
@@ -3165,7 +3177,7 @@ export const Chat = ({
             <box width="100%" minHeight={0} flexGrow={1} overflow="hidden">
             {repositoryFrame ? (
               <RepositoryBrowserScreen
-                embedded manageScope editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
+                embedded manageScope openLocation={routeIndex >= 0 && frame.kind === 'files' ? frame.location : undefined} editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
                 gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} gitMerge={repositoryMerge} historyPort={repositoryGit} reviewStore={repositoryReview} reviewRuns={repositoryReviewRuns}
                 unavailable={attachedBackend ? 'Files and live Changes are not available from this attached host. No client-side files are read.' : undefined}
                 suspended={suspended} onClose={close} onModeChange={openRepositoryBrowser} onEditorDirtyChange={onEditorDirtyChange}
@@ -3190,7 +3202,7 @@ export const Chat = ({
                 rows={[...projectWorkspaceSessions({
                   current: { id: activityChatId, attached: attachedBackend, ...(managedLead && { title: 'Lead conversation' }),
                     active: isStreaming || isChainInProgressRef.current || activityRows.some((row) => row.status === 'Running' || row.status === 'Starting'),
-                    stopping: streamStatus === 'cancelling', waitingForInput: !!askUserState || permissionsOpen,
+                    stopping: streamStatus === 'cancelling', waitingForInput: !!askUserState,
                     blocked: !isStreaming && !isChainInProgressRef.current && workspaceAcceptance === 'rejected', termination: workspaceRunOutcome,
                     checkpoint: workspaceCheckpoint,
                   },
@@ -3204,6 +3216,10 @@ export const Chat = ({
                 sessionSwitchBlocked={workspaceSwitchBlocked()}
                 recoveryNotice={workspaceLeadNotice ?? workspaceRecoveryNotice}
                 suspended={suspended}
+                isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation() === activityNavigation &&
+                  activityNavigation?.routes.at(-1) === frame && !blockedOverlay() && !useOutputReaderStore.getState().request}
+                nextAttention={{ scope: activityScope, source: coordination, viewed: viewedAssignmentResults,
+                  open: document => useOutputReaderStore.getState().open({ document }) }}
                 onRecoverSession={attachedBackend ? recoverFromWorkspace : undefined}
                 onClose={close}
                 onActivity={() => pushActivityRoute({ kind: 'activity' })}
@@ -3301,12 +3317,13 @@ export const Chat = ({
         </box>}
         {!workspacePreempted && foregroundPanel && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={300} backgroundColor={theme.surface}>{foregroundPanel}</box>}
       {permissionsScreen}
-      {readerRequest && (
+      {readerRequest && (!citations || citations.isCurrent()) && (
         <RetainedShellOverlay suspended={workspacePreempted} backgroundColor={theme.surface}>
           <OutputReaderScreen
             suspended={workspacePreempted}
             isInputActive={() => retainedOverlayOwnsInput() && useOutputReaderStore.getState().request === readerRequest}
-            messages={messages}
+            messages={citations ? [] : messages}
+            captureControls={citationControls}
             documentId={readerRequest.documentId}
             initialDocument={readerRequest.document}
             findConversation={readerRequest.findConversation}
@@ -3461,6 +3478,7 @@ export const Chat = ({
             state survives the window moving as the user scrolls. The scroll
             subscription is confined to MessageListWindow so scrolling does not
             re-render the rest of the chat screen. */}
+        <AnswerCitationLink.Provider value={citationLink}>
         <AgentActivityLink.Provider value={openAgentFromTranscript}>
           <MessageListWindow
             messages={visibleTopLevelMessages}
@@ -3475,6 +3493,7 @@ export const Chat = ({
             scrollToLatest={scrollToLatest}
           />
         </AgentActivityLink.Provider>
+        </AnswerCitationLink.Provider>
         {/* Pending bash messages as ghost messages (only show those not already in history) */}
         {pendingBashMessages
           .filter((msg) => !msg.addedToHistory)

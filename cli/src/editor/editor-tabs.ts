@@ -1,15 +1,64 @@
 import { createHash } from 'node:crypto'
 import { EditorBuffer } from './editor-buffer'
-import type { WorkspaceFileSnapshot } from '../workspace/workspace-files'
+import { sameWorkspaceMutationBasis, type WorkspaceFileSnapshot, type WorkspaceMutationBasis } from '../workspace/workspace-files'
 
 export type EditorTab = {
   buffer: EditorBuffer
   pinned: boolean
   limited: boolean
+  /** Capture of the accepted buffer base (or the displayed read-only window). */
   snapshot: WorkspaceFileSnapshot
+  /** A full disk capture that has NOT been accepted as the buffer's save basis. */
+  observedConflict?: WorkspaceFileSnapshot
   scroll: number
   startLine: number
   nextOffset: number
+}
+
+const isLimited = (disk: WorkspaceFileSnapshot) => disk.truncated || disk.kind !== 'text'
+const hashText = (text: string) => createHash('sha256').update(text).digest('hex')
+const capturedBuffer = (disk: WorkspaceFileSnapshot) => new EditorBuffer({ path: disk.path, text: disk.text,
+  baseHash: hashText(disk.text), mutationBasis: isLimited(disk) ? undefined : disk.mutationBasis })
+
+export function savedEditorSnapshot(path: string, text: string, hash: string, mutationBasis?: WorkspaceMutationBasis): WorkspaceFileSnapshot {
+  const byteLength = Buffer.byteLength(text)
+  return { path, text, kind: 'text', byteLength, truncated: false, revision: `sha256:${hash}:${byteLength}`, mutationBasis }
+}
+
+/** Observation alone must never relabel retained bytes or authorize saving against a replacement. */
+export function observeEditorSnapshot(tab: EditorTab, disk: WorkspaceFileSnapshot) {
+  if (tab.snapshot.path !== disk.path) throw new Error('Disk observation does not match the open tab')
+  if (isLimited(disk) || tab.limited) {
+    const base = tab.buffer.snapshot()
+    // A verified full buffer can outgrow the browser preview after a save.
+    if (!tab.limited && disk.truncated && disk.kind === 'text' && base.mutationBasis &&
+      sameWorkspaceMutationBasis(base.mutationBasis, disk.mutationBasis)) return 'unchanged'
+    if (base.dirty) return 'retained-dirty'
+    if (tab.snapshot === disk || tab.limited && isLimited(disk) && disk.kind === tab.snapshot.kind &&
+      disk.fileVersion !== undefined && disk.fileVersion === tab.snapshot.fileVersion) return 'unchanged'
+    // A different bounded capture replaces its text AND its source coordinates together.
+    tab.buffer = capturedBuffer(disk)
+    tab.limited = isLimited(disk); tab.snapshot = disk; tab.observedConflict = undefined
+    tab.scroll = 0; tab.startLine = 1; tab.nextOffset = Buffer.byteLength(disk.text)
+    return 'reloaded'
+  }
+  const result = tab.buffer.observeDisk(disk.text, hashText(disk.text), disk.mutationBasis)
+  tab.observedConflict = result === 'conflict' ? disk : undefined
+  if (result !== 'conflict') tab.snapshot = disk
+  return result
+}
+
+/** Install the exact observed basis only for a user-confirmed resolution. Neither action writes disk. */
+export function resolveEditorConflict(tab: EditorTab, choice: 'use-disk' | 'rebase') {
+  const conflict = tab.buffer.snapshot().conflict
+  if (!conflict) return false
+  const observed = tab.observedConflict
+  if (choice === 'use-disk') tab.buffer.useDisk()
+  else tab.buffer.rebaseOnDisk()
+  tab.snapshot = observed && observed.text === conflict.text && sameWorkspaceMutationBasis(observed.mutationBasis, conflict.mutationBasis)
+    ? observed : savedEditorSnapshot(tab.snapshot.path, conflict.text, conflict.hash, conflict.mutationBasis)
+  tab.observedConflict = undefined
+  return true
 }
 
 /** Explicitly retained tabs never make room for a preview. Dirty previews promote. */
@@ -56,9 +105,7 @@ export class EditorTabs {
     if (this.entries.size >= 32 && !replaceable) return { reason: '32 retained tabs are open. Close a clean tab before opening another file.' }
     // Construct first: invalid input must not dispose the last usable preview.
     const tab: EditorTab = {
-      buffer: new EditorBuffer({ path: snapshot.path, text: snapshot.text, baseHash: createHash('sha256').update(snapshot.text).digest('hex'),
-        mutationBasis: snapshot.truncated || snapshot.kind !== 'text' ? undefined : snapshot.mutationBasis }),
-      pinned: !preview, limited: snapshot.truncated || snapshot.kind === 'binary', snapshot,
+      buffer: capturedBuffer(snapshot), pinned: !preview, limited: isLimited(snapshot), snapshot,
       scroll: 0, startLine: 1, nextOffset: Buffer.byteLength(snapshot.text),
     }
     if (replaceable) this.close(...replaceable)

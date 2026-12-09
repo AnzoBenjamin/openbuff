@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import { EditorBuffer } from '../editor-buffer'
+import { EditorBuffer, EditorTextStore } from '../editor-buffer'
+import { prepareUndoHistory } from '../editor-buffer-types'
 
 const make = (text = '') => new EditorBuffer({ path: '/document', text, baseHash: 'base' })
 const cursor = (offset: number) => ({ anchor: offset, head: offset })
@@ -307,31 +308,92 @@ describe('EditorBuffer', () => {
     expect(buffer.snapshot()).toEqual(before)
   })
 
-  test('bounded text and history reject without losing dirty content or redo', () => {
-    expect(() => make('x'.repeat(1024 * 1024 + 1))).toThrow(RangeError)
-    const buffer = make('x'.repeat(512 * 1024))
-    expect(buffer.insert('x'.repeat(512 * 1024 + 1))).toBe(false)
-    for (let i = 0; i < 3; i++) {
-      const current = buffer.snapshot().text
-      const next = current[0] === 'x' ? 'y'.repeat(512 * 1024) : 'x'.repeat(512 * 1024)
-      expect(buffer.applyEdits([{ start: 0, end: current.length, text: next }])).toBe(true)
+  test('typing past 100 transactions after Save keeps the nearest 100 undo/redo steps', () => {
+    const buffer = make()
+    const saved = '0123456789'.repeat(10)
+    const typed = saved + ' after save'
+    const floor = typed.length - 100
+    for (let n = 1; n <= typed.length; n++) {
+      const text = typed.slice(0, n)
+      expect(buffer.replaceFromInput(text, n)).toBe(true)
+      if (n === saved.length) buffer.markSaved({ version: buffer.currentVersion, text, hash: 'saved' })
     }
-    const before = buffer.snapshot()
-    expect(buffer.applyEdits([{ start: 0, end: before.text.length, text: before.text[0] === 'x' ? 'y'.repeat(512 * 1024) : 'x'.repeat(512 * 1024) }])).toBe(false)
-    expect(buffer.snapshot()).toEqual(before)
+    expect(buffer.snapshot()).toMatchObject({ text: typed, version: typed.length, baseText: saved, baseHash: 'saved', dirty: true })
+    const atLength = (n: number) => ({ text: typed.slice(0, n), selections: [cursor(n)], dirty: n !== saved.length })
+    for (let n = typed.length - 1; n >= floor; n--) {
+      expect(buffer.undo()).toBe(true)
+      expect(buffer.snapshot()).toMatchObject(atLength(n))
+    }
+    expect(buffer.undo()).toBe(false)
+    for (let n = floor + 1; n <= typed.length; n++) {
+      expect(buffer.redo()).toBe(true)
+      expect(buffer.snapshot()).toMatchObject(atLength(n))
+    }
+    expect(buffer.redo()).toBe(false)
+  })
+
+  test('a stale preview at capacity preserves both stacks; a committed branch replaces only redo', () => {
+    const buffer = make()
+    const limit = EditorBuffer.capabilities.maxTransactions
+    for (let i = 0; i < limit; i++) expect(buffer.insert('x')).toBe(true)
+    const full = buffer.snapshot()
+    const plan = buffer.prepareEdits([{ start: 0, end: 1, text: '!' }], full.version)!
+    expect(plan).toMatchObject({ before: full.text, after: '!' + full.text.slice(1) })
+    expect(buffer.snapshot()).toEqual(full)
     expect(buffer.undo()).toBe(true)
     const undone = buffer.snapshot()
-    expect(buffer.insert('z'.repeat(1024 * 1024))).toBe(false)
+    expect(plan.commit()).toBe(false)
     expect(buffer.snapshot()).toEqual(undone)
     expect(buffer.redo()).toBe(true)
-    expect(buffer.snapshot().text).toBe(before.text)
-    const small = make()
-    for (let i = 0; i < 100; i++) expect(small.insert('x')).toBe(true)
-    const full = small.snapshot()
-    expect(small.insert('y')).toBe(false)
-    expect(small.snapshot()).toEqual(full)
-    for (let i = 0; i < 100; i++) expect(small.undo()).toBe(true)
-    expect(small.snapshot().text).toBe('')
+    expect(buffer.snapshot().text).toBe(full.text)
+    expect(buffer.undo()).toBe(true)
+    expect(buffer.insert('y')).toBe(true)
+    expect(buffer.redo()).toBe(false)
+    expect(buffer.snapshot().text).toBe(undone.text + 'y')
+    for (let i = 0; i < limit; i++) expect(buffer.undo()).toBe(true)
+    expect(buffer.snapshot().text).toBe('')
+    expect(buffer.undo()).toBe(false)
+  })
+
+  test('byte pressure evicts only the required oldest edits; oversized documents still refuse atomically', () => {
+    const half = 512 * 1024, suffix = 'z'.repeat(half)
+    const initial = 'a'.repeat(half) + suffix
+    expect(() => make(initial + '!')).toThrow(RangeError)
+    const buffer = make(initial)
+    for (const char of ['b', 'c', 'd']) {
+      expect(buffer.applyEdits([{ start: 0, end: half, text: char.repeat(half) }])).toBe(true)
+    }
+    // Each half replacement costs 2 MiB plus selections. The full replacement
+    // costs 4 MiB plus selections, so exactly one older transaction still fits.
+    const latest = 'e'.repeat(initial.length)
+    expect(buffer.applyEdits([{ start: 0, end: buffer.length, text: latest }])).toBe(true)
+    expect(buffer.snapshot()).toMatchObject({ text: latest, version: 4, baseText: initial, dirty: true })
+    expect(buffer.undo()).toBe(true)
+    const undone = buffer.snapshot()
+    expect(undone.text).toBe('d'.repeat(half) + suffix)
+    expect(buffer.insert('!')).toBe(false)
+    expect(buffer.snapshot()).toEqual(undone)
+    expect(buffer.redo()).toBe(true)
+    expect(buffer.snapshot().text).toBe(latest)
+    expect(buffer.undo()).toBe(true)
+    expect(buffer.undo()).toBe(true)
+    expect(buffer.snapshot().text).toBe('c'.repeat(half) + suffix)
+    expect(buffer.undo()).toBe(false)
+  })
+
+  test('a single transaction must fit the byte budget including its selections', () => {
+    // The selection snapshots leave 32 bytes: exactly eight replaced UTF-16
+    // units in each direction. Stage directly to isolate the history charge.
+    const start = EditorBuffer.capabilities.maxHistoryBytes / 32 - 1
+    const selections = Array.from({ length: start }, (_, i) => cursor(i))
+    const beforeStore = EditorTextStore.from('a'.repeat(start + 9))
+    const stage = (width: number) => {
+      const end = start + width, text = 'b'.repeat(width)
+      return prepareUndoHistory([], { forward: [{ start, end, text }], beforeStore,
+        afterStore: beforeStore.replace(start, end, text), beforeSelections: selections, afterSelections: selections })
+    }
+    expect(stage(8)?.[0]?.bytes).toBe(EditorBuffer.capabilities.maxHistoryBytes)
+    expect(stage(9)).toBeUndefined()
   })
 
   test('deterministic randomized edits, undo, and redo match a string reference', () => {
@@ -359,9 +421,13 @@ describe('EditorBuffer', () => {
         const end = start + random(current.length - start + 1)
         const text = String.fromCharCode(97 + random(26)).repeat(random(4))
         const next = current.slice(0, start) + text + current.slice(end)
-        const accepted = next !== current && past.length < 100
+        const accepted = next !== current
         expect(buffer.applyEdits([{ start, end, text }])).toBe(accepted)
-        if (accepted) { past.push(current); current = next; future.length = 0 }
+        if (accepted) {
+          past.push(current)
+          if (past.length > EditorBuffer.capabilities.maxTransactions) past.shift()
+          current = next; future.length = 0
+        }
       }
       expect(buffer.snapshot().text).toBe(current)
       expect(buffer.snapshot().dirty).toBe(current !== 'reference')

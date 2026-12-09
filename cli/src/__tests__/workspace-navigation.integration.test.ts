@@ -93,6 +93,7 @@ terminalTest.each(['dark', 'light'] as const)('Workspace switches and restores l
         runState: { runOutcome: { termination: 'completed' } },
         messages: [{ id, variant: 'user', content, timestamp: new Date(0).toISOString() },
           ...(id === 'alpha' ? [
+            { id: 'alpha-citation', variant: 'ai', content: 'See `browse-me.ts:1` for the workspace source.', isComplete: true, timestamp: new Date(0).toISOString() },
             ...Array.from({ length: 70 }, (_, index) => ({
               id: `old-${index}`, variant: 'user', content: `Older saved line ${index}`, timestamp: new Date(0).toISOString(),
             })),
@@ -151,6 +152,12 @@ terminalTest.each(['dark', 'light'] as const)('Workspace switches and restores l
     writeFileSync(join(cwd, 'browse-me.ts'), 'export const WORKSPACE_SOURCE = 42\n')
     const initGit = Bun.spawnSync(['git', 'init', '--quiet', '--template='], { cwd })
     expect(initGit.exitCode).toBe(0)
+    press('C-p'); await see('Search commands or files')
+    tmuxCommand(['send-keys', '-l', '-t', pane, 'Answer citations'])
+    await see('Inspect source locations'); press('Enter'); await see('Enter Preview source')
+    press('Enter'); await see('WORKSPACE_SOURCE'); await see('Current source')
+    press('Escape'); await see('Enter Preview source', 'WORKSPACE_SOURCE')
+    press('Escape'); await see(draft, 'Enter Preview source')
     press('F7')
     await see(isWorkspace)
     press('f')

@@ -13,6 +13,7 @@ import {
 } from '../services/worktree-jobs-relay'
 import { publishWorkspaceJobs } from '../services/worktree-jobs-publisher'
 import { killBackgroundJob } from '../tools/background-jobs'
+import { legacyOwnerProjection } from './fixtures/jobs-v1'
 import { openLocalWorkspaceJobs } from '../services/workspace-jobs'
 import {
   createRealExecutionProcessRecorder,
@@ -46,8 +47,11 @@ test.skipIf(process.platform !== 'linux')(
       spawn: recorder.spawn,
     })
     const publisher = publishWorkspaceJobs({
-      connect: (identity) =>
-        connectWorktreeJobsOwner({ ...identity, socketPath, token }),
+      connect: async (identity) => {
+        const port = await connectWorktreeJobsOwner({ ...identity, socketPath, token })
+        // A pre-capabilities relay accepts the service tag, not local snapshot metadata.
+        return { ...port, publish: (projection) => port.publish(legacyOwnerProjection.parse(projection)) }
+      },
     })
     const viewers: Awaited<ReturnType<typeof connectWorktreeJobsViewer>>[] = []
     let relay: Awaited<ReturnType<typeof serveCoordinationRelay>> | undefined

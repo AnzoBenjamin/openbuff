@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { createAnswerCitations } from '../workspace/answer-citations'
 import type { OutputDocument, OutputLocation, OutputKind } from '../utils/output-document'
 
 export interface ReaderView {
@@ -9,7 +10,8 @@ export interface ReaderView {
   query: string
 }
 
-interface ReaderRequest {
+export interface ReaderRequest {
+  citations?: ReturnType<typeof createAnswerCitations> & { isCurrent(): boolean }
   documentId?: string
   document?: OutputDocument
   findConversation?: boolean

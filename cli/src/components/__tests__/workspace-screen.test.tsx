@@ -5,6 +5,8 @@ import { WorkspaceScreen } from '../workspace-screen'
 import { initializeThemeStore } from '../../hooks/use-theme'
 import { projectWorkspaceSessions, projectWorkspaceWorkers, workspaceNavigation, type WorkspaceSessionRow } from '../../utils/workspace-navigation'
 
+import type { WorkspaceAttentionProps } from '../workspace-next-attention'
+import type { CoordinationSnapshot } from '@codebuff/common/types/agent-coordination'
 import type { WorkspaceWorkerView } from '@openbuff/sdk'
 
 initializeThemeStore()
@@ -18,10 +20,10 @@ const rows: WorkspaceSessionRow[] = [
   { key: 'linked:peer', id: 'peer', kind: 'linked', title: 'Linked observer', status: 'Last seen active', available: false },
 ]
 
-async function render(scope: string, blocked?: string, attached = false) {
+async function render(scope: string, blocked?: string, attached = false, nextAttention?: WorkspaceAttentionProps) {
   const { testRender } = await import('@opentui/react/test-utils')
   const actions: string[] = []
-  const setup = await testRender(<WorkspaceScreen scope={scope} projectLabel="fixture-worktree" rows={rows} unread={2}
+  const setup = await testRender(<WorkspaceScreen scope={scope} projectLabel="fixture-worktree" rows={rows} unread={2} nextAttention={nextAttention}
     sessionSwitchBlocked={blocked} onClose={() => actions.push('chat')} onJobs={() => actions.push('jobs')}
     onActivity={() => actions.push('activity')} onCoordination={(id) => actions.push(`inbox:${id ?? ''}`)}
     onRecoverSession={attached ? (id) => actions.push(`reattach:${id}`) : undefined}
@@ -53,6 +55,29 @@ renderTest('Workspace opens exact saved rows and drills to existing jobs, inbox 
     await screen.press('a')
     expect(screen.actions).toEqual(['open:saved', 'inbox:', 'jobs', 'activity'])
   } finally { await screen.close() }
+})
+
+renderTest('native Workspace inspects a reported assignment read-only, and never invents one for a host without task support', async () => {
+  const base: CoordinationSnapshot = { id: 'mine', label: 'Workspace', role: 'lead', revision: 1, peers: [], inbox: [] }
+  const task = { id: 'result-1', lead: 'mine', worker: 'worker', status: 'completed' as const, title: 'Check result', summary: 'Report from worker', createdAt: 1, updatedAt: 2 }
+  for (const supported of [false, true]) {
+    const snapshot = supported ? { ...base, tasks: [task] } : base
+    const opened: string[] = [], calls: string[] = []
+    const scope = `attached-task-${supported}`
+    const ui = await render(scope, undefined, true, { scope, viewed: new Set(),
+      source: { snapshot, canObserve: true, canLink: false, control: async request => { calls.push(request.op); return { status: 'ok', snapshot } } },
+      open: document => { opened.push(document.text) },
+    })
+    try {
+      const frame = await ui.press()
+      expect(frame).toContain(supported ? 'Next needs me · Result: Check result' : 'Host does not report assignments')
+      await ui.press('t')
+      expect(calls).toEqual(supported ? ['snapshot'] : [])
+      expect(opened).toHaveLength(supported ? 1 : 0)
+      if (supported) expect(opened[0]).toContain('Task: result-1')
+      expect(ui.actions).toEqual([])
+    } finally { await ui.close() }
+  }
 })
 
 renderTest('explicit reattachment only targets the selected current attachment', async () => {

@@ -3,6 +3,7 @@ import React, { useRef, useState } from 'react'
 
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
 import { Button } from './button'
+import { useWorkspaceNextAttention, type WorkspaceAttentionProps } from './workspace-next-attention'
 import { useTheme } from '../hooks/use-theme'
 import { cleanActivityText } from '../utils/agent-activity'
 import { sliceTextCells } from '../utils/text-boundaries'
@@ -19,7 +20,7 @@ function section(row: WorkspaceSessionRow) {
 }
 
 export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
-  recoveryNotice, suspended = false, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
+  recoveryNotice, suspended = false, isInputActive, nextAttention, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
   onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges,
 }: {
   scope: string
@@ -31,6 +32,8 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   sessionSwitchBlocked?: string
   recoveryNotice?: string
   suspended?: boolean
+  isInputActive?(): boolean
+  nextAttention?: WorkspaceAttentionProps
   onClose(): void
   onActivity(): void
   onJobs(): void
@@ -45,6 +48,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   onFiles?(): void
   onChanges?(): void
 }) {
+  const ownsInput = () => !suspended && isInputActive?.() !== false
   const theme = useTheme()
   const groups: Record<ReturnType<typeof section>, WorkspaceSessionRow[]> = { attention: [], waiting: [], running: [], recent: [] }
   for (const row of inputRows) groups[section(row)].push(row)
@@ -52,6 +56,8 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   const rows = [...attention, ...waiting, ...running, ...recent]
   const current = inputRows.find((row) => row.kind === 'current')
   const { terminalWidth, terminalHeight } = useTerminalLayout()
+  const next = useWorkspaceNextAttention(nextAttention, ownsInput, suspended, terminalWidth)
+  const controlsActive = () => ownsInput() && !next.checking()
   const [selectedKey, setSelectedKey] = useState(() => workspaceNavigation.selection(scope) ?? rows[0]?.key)
   const selectionRef = useRef(selectedKey)
   const [notice, setNotice] = useState('')
@@ -59,11 +65,11 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   const indexFor = (key: string | undefined) => rows.findIndex((row) => row.key === key)
   const index = indexFor(selectedKey)
   const selected = rows[index]
-  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10) - (onFiles || onChanges ? 1 : 0) - (attention.length ? 2 : 0))
+  const page = Math.max(1, terminalHeight - (onRecoverSession ? 13 : 10) - (onFiles || onChanges ? 1 : 0) - (attention.length ? 2 : 0) - Number(!!nextAttention))
   const offset = Math.max(0, Math.min(Math.max(0, index) - Math.floor(page / 2), rows.length - page))
   const showingAttention = offset < attention.length
   const select = (row: WorkspaceSessionRow) => {
-    if (suspended) return
+    if (!controlsActive()) return
     // A terminal can deliver multiple keys before React commits a frame.
     selectionRef.current = row.key
     setSelectedKey(row.key)
@@ -71,7 +77,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     setNotice('')
   }
   const openSelected = (selected: WorkspaceSessionRow | undefined) => {
-    if (suspended) return
+    if (!controlsActive()) return
     if (!selected) { setNotice('Choose a session first.'); return }
     if (selected.kind === 'current') { onClose(); return }
     if (selected.kind === 'linked') {
@@ -93,15 +99,17 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     if (!onSelectSession(selected.id)) setNotice('This session can no longer be opened safely.')
   }
   const newChat = () => {
-    if (suspended || !onNewChat) return
+    if (!controlsActive() || !onNewChat) return
     if (!onNewChat()) setNotice(sessionSwitchBlocked ?? 'This worktree cannot open a new chat right now.')
   }
   useKeyboard((event) => {
-    if (suspended || event.defaultPrevented || event.ctrl || event.meta || event.option) return
+    if (!ownsInput() || event.defaultPrevented || event.ctrl || event.meta || event.option) return
     const key = event.name
     const index = indexFor(selectionRef.current)
     const target = rows[index]
     if (key === 'escape' || key === 'f7') onClose()
+    else if (key === 't' && !event.shift && next.inspect) void next.inspect()
+    else if (next.checking()) return // The old list no longer owns Enter or session actions.
     else if (key === 'f' && onFiles) onFiles()
     else if (key === 'g' && onChanges) onChanges()
     else if (key === 'a' || key === 'f8') onActivity()
@@ -131,22 +139,26 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   return (
     <box width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={theme.surface}>
       {line(`Workspace · ${projectLabel}`, true)}
-      {line(`Needs your input ${waiting.length + Number(current?.status === 'Waiting for input')} · Running ${running.length} · Recent ${recent.length}`)}
+      {line(`Sessions waiting ${waiting.length + Number(current?.status === 'Waiting for input')} · Running ${running.length} · Recent ${recent.length}`)}
+      {next.control}
       {line(`A Agents · J Worktree jobs`)}
       {line(`C Sessions & inbox${unread ? ` (${unread} unread)` : ''}${onManagedWorkers ? ' · M Managed workers' : ''}`)}
       {onNewChat || onHistory || onSetLead ? (
         <box flexDirection="row" gap={2}>
-          <Button onClick={() => openSelected(current)}><text fg={theme.primary}>{current?.title === 'Current conversation' && !recent.some((row) => row.kind === 'saved') ? 'Start a task' : 'Continue'}</text></Button>
-          {onNewChat && <Button onClick={newChat}><text fg={theme.link}>N New chat</text></Button>}
-          {onHistory && <Button onClick={() => { if (!suspended) onHistory() }}><text fg={theme.link}>H History</text></Button>}
-          {onSetLead && <Button onClick={() => { if (!suspended) onSetLead() }}><text fg={theme.link}>L Set up Lead</text></Button>}
+          <Button isInputActive={controlsActive} onClick={() => openSelected(current)}><text fg={theme.primary}>{current?.title === 'Current conversation' && !recent.some((row) => row.kind === 'saved') ? 'Start a task' : 'Continue'}</text></Button>
+          {onNewChat && <Button isInputActive={controlsActive} onClick={newChat}><text fg={theme.link}>N New chat</text></Button>}
+          {onHistory && <Button isInputActive={controlsActive} onClick={() => onHistory()}><text fg={theme.link}>H History</text></Button>}
+          {onSetLead && <Button isInputActive={controlsActive} onClick={onSetLead}><text fg={theme.link}>L Set up Lead</text></Button>}
         </box>
       ) : null}
       {(onFiles || onChanges) && <box flexDirection="row" gap={2}>
-        {onFiles && <Button onClick={() => { if (!suspended) onFiles() }}><text fg={theme.link}>F Files</text></Button>}
-        {onChanges && <Button onClick={() => { if (!suspended) onChanges() }}><text fg={theme.link}>G Changes</text></Button>}
+        {onFiles && <Button isInputActive={controlsActive} onClick={onFiles}><text fg={theme.link}>F Files</text></Button>}
+        {onChanges && <Button isInputActive={controlsActive} onClick={onChanges}><text fg={theme.link}>G Changes</text></Button>}
       </box>}
-      {line('↑↓ Select · Enter Open · Esc Chat')}
+      <box flexDirection="row" height={1}>
+        {line('↑↓ Select · Enter Open · ')}
+        <Button isInputActive={ownsInput} focusable={false} onClick={onClose}><text fg={theme.link}>Esc Back</text></Button>
+      </box>
       {onRecoverSession && <text fg={theme.foreground} wrapMode="word">Attached worktree allocation is unavailable. Use a manually prepared local worktree.</text>}
       {showingAttention && line(`Needs attention · ${attention.length}`, true)}
       {rows.slice(offset, offset + page).map((row, pageIndex) => (

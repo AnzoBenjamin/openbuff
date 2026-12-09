@@ -20,13 +20,10 @@ import {
   type JobIdentity, type JobsSourceKind, type JobsViewMemory, type JobStopObservation,
 } from '../utils/workspace-jobs-view'
 
-import type { LocalWorkspaceJobs, WorkspaceJobSummary, WorkspaceJobsSnapshot } from '@openbuff/sdk'
+import type { LocalWorkspaceJobs, WorkspaceJobSummary } from '@openbuff/sdk'
 import type { WorkspaceFilesPort } from '../workspace/workspace-files'
 
-const empty: WorkspaceJobsSnapshot = {
-  jobs: [], omitted: 0,
-  capabilities: { output: 'unavailable', stop: 'unavailable', interactive: 'unavailable', resize: 'unavailable', reattach: 'unavailable' },
-}
+const empty = { jobs: [], omitted: 0 } as const
 const receiptLabels = {
   sending: 'Sending stop request…', unknown: 'Stop outcome unknown · R check receipt',
   requested: 'Stop requested · awaiting cleanup', confirmed: 'Stop confirmed · cleanup verified',
@@ -121,21 +118,23 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   const index = indexFor(selection)
   const selected = rows[index]
   const scopeLabel = jobsSourceLabel[kind]
-  const capabilities = snapshot.capabilities ?? empty.capabilities!
+  const capabilities = observed?.capabilities
+  // Jobs v1 already supports reading output and requesting a per-row stop.
+  // A missing host report neither disables those operations nor grants a PTY.
+  const outputAllowed = capabilities?.output !== 'unavailable'
   const setPanel = (next: Mode) => {
     modeRef.current = next
     setMode(next)
     setNotice('')
   }
 
-  function currentJob(target: JobIdentity) {
-    if (served) {
-      const current = connection && remote.currentSnapshot(connection)
-      return current?.jobs.find((job) => matchesJob(target, job, current.generation))
-    }
-    return readLocalJobs(jobs)?.jobs.find((job) => matchesJob(target, job))
+  function currentJob(target: JobIdentity, action?: 'output' | 'stop') {
+    const host = served && connection ? remote.currentSnapshot(connection) : undefined
+    const current = served ? host : readLocalJobs(jobs)
+    if (!current || (action && current.capabilities?.[action] === 'unavailable')) return undefined
+    return current.jobs.find((job) => matchesJob(target, job, host?.generation))
   }
-  const log = useWorkspaceJobLog({ local: jobs, remote, suspended, isInputActive, sourceRoot, sourceFiles, currentJob })
+  const log = useWorkspaceJobLog({ local: jobs, remote, suspended, isInputActive, sourceRoot, sourceFiles, currentJob: (target) => currentJob(target, 'output') })
 
   function select(job: WorkspaceJobSummary) {
     const next = identifyJob(job, generation)
@@ -155,7 +154,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
     setConfirmation(next)
   }
   const visibleConfirmation = !suspended && confirmation?.connection === connection && selected &&
-    confirmation && matchesJob(confirmation.target, selected, generation) && selected.canStop
+    confirmation && matchesJob(confirmation.target, selected, generation) && selected.canStop && capabilities?.stop !== 'unavailable'
     ? confirmation : undefined
   useLayoutEffect(() => {
     if (confirmation && !visibleConfirmation) confirm()
@@ -175,6 +174,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   }
   function disabledStop(job: WorkspaceJobSummary): string | undefined {
     if (!online || job.state === 'lost') return 'Stop unavailable · owner not verified.'
+    if (capabilities?.stop === 'unavailable') return 'Stop is unavailable on this host.'
     if (isPending(identifyJob(job, generation))) return 'A stop receipt is still pending for this job.'
     if (!job.canStop) return job.cleanup === 'confirmed' ? 'Process cleanup was verified.' : 'Stop is not available for this job.'
     return memory.stops.hasRoom() ? undefined : 'Receipt history is full of unresolved stops.'
@@ -184,8 +184,8 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
     const chosen = targetJob()
     if (!chosen || !connection) return
     const target = identifyJob(chosen, generation)
-    const job = currentJob(target)
-    if (!job) return setNotice('The exact job is no longer available.')
+    const job = currentJob(target, 'stop')
+    if (!job) return setNotice('Stop is no longer available for the exact job.')
     const blocked = disabledStop(job)
     if (blocked) return setNotice(blocked)
     log.cancelPending()
@@ -196,8 +196,8 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
     const exact = confirmationRef.current
     if (!ownsInput() || !exact || exact !== visibleConfirmation || exact.connection !== connection) return
     confirm()
-    const job = currentJob(exact.target)
-    if (!job) return setNotice('The exact job is no longer available; no stop was sent.')
+    const job = currentJob(exact.target, 'stop')
+    if (!job) return setNotice('Stop is no longer available for the exact job; no stop was sent.')
     const blocked = disabledStop(job)
     if (blocked) return setNotice(blocked)
     if (served && exact.target.generation) void stops.stopRemote(job, exact.target.generation)
@@ -210,7 +210,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   function openLog() {
     if (!ownsInput() || confirmationRef.current || !['list', 'details'].includes(modeRef.current)) return
     const job = targetJob()
-    if (job && online) {
+    if (job && online && outputAllowed) {
       setNotice('')
       void log.capture(identifyJob(job, generation))
     }
@@ -273,7 +273,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   const sessionAvailable = hasSession(selected)
   const needsSelection = online && !selected && snapshot.jobs.length > 0
   const message = notice || log.status
-  const headerRows = observedAt === undefined ? 4 : 5
+  const headerRows = observedAt === undefined ? 5 : 6
   const footerRows = mode === 'receipts' ? 5 : mode === 'filter' ? 2
     : 3 + [selectedStatus, sessionAvailable, needsSelection, selectedReceipt, message].filter(Boolean).length
   const bodyHeight = Math.max(1, terminalHeight - headerRows - footerRows)
@@ -320,8 +320,9 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   if (log.view) {
     const { target, page, newer, omittedNewer } = log.view
     const job = snapshot.jobs.find((item) => matchesJob(target, item, generation))
-    const canPage = online && !!job && job.state !== 'lost' && !log.loading
+    const canPage = online && outputAllowed && !!job && job.state !== 'lost' && !log.loading
     const frozen = !online ? 'Owner unreachable · showing retained capture.'
+      : !outputAllowed ? 'Output unavailable · showing retained capture.'
       : !job || job.state === 'lost' ? 'Exact job or owner unavailable · showing retained capture.' : undefined
     return (
       <OutputReaderScreen
@@ -375,7 +376,9 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
       {observedAt !== undefined && line(`Observed ${observationTime(observedAt)}`)}
       {line(kind === 'attached' ? 'Only jobs reported by the attached host are listed.' : kind === 'shared'
         ? 'Participating hosts in this worktree and profile.' : 'Process-local capture · logs are tail only.')}
-      {line(`Capabilities · output ${capabilities.output} · stop ${capabilities.stop} · interactive ${capabilities.interactive} · resize ${capabilities.resize} · reattach ${capabilities.reattach}`)}
+      {line(capabilities
+        ? `Capabilities · output ${capabilities.output} · stop ${capabilities.stop} · interactive ${capabilities.interactive} · resize ${capabilities.resize} · reattach ${capabilities.reattach}`
+        : 'Capabilities · not reported by host')}
       {line(observed ? counts + (filter && mode !== 'filter' ? ` · Filter: ${filter}` : '') : 'No snapshot received.')}
       {visibleConfirmation ? (
         <>
@@ -453,7 +456,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
             {selectedReceipt && line(`${describe(selectedReceipt)} · ${selectedReceipt.label ?? 'selected job'}`, true)}
             {message && line(message, true)}
             {actions(<>
-              {online && selected && selected.state !== 'lost' && action('Enter logs', openLog)}
+              {online && outputAllowed && selected && selected.state !== 'lost' && action('Enter logs', openLog)}
               {selected && action(mode === 'details' ? 'D List' : 'D Details', () => setPanel(mode === 'details' ? 'list' : 'details'))}
               {selected && !selectedStatus && action('X Stop', askStop)}
               {action('Esc Back', back)}

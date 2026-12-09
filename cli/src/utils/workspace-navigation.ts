@@ -6,7 +6,8 @@ import type { ChatHistoryEntry } from './chat-history'
 import type { InputValue, PendingAttachment } from '../types/store'
 
 export type WorkspaceRoute =
-  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' | 'files' | 'changes' }
+  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' | 'changes' }
+  | { readonly kind: 'files'; readonly location?: Readonly<{ path: string; line: number }> }
   | { readonly kind: 'history'; readonly chatId?: string }
   | { readonly kind: 'coordination'; readonly peerId?: string }
   | { readonly kind: 'managed'; readonly workerId?: string; readonly runId?: string }
@@ -24,6 +25,8 @@ export function pushWorkspaceRoute(stack: readonly WorkspaceRoute[], next: Works
   const key = workspaceRouteKey(next)
   const previous = stack.findIndex((route) => workspaceRouteKey(route) === key)
   if (previous < 0) return stack.length < 8 ? [...stack, next] : stack
+  // A new explicit location targets the one retained Files pane; never mount a second editor owner.
+  if (next.kind === 'files' && next.location) return [...stack.slice(0, previous), next]
   return previous === stack.length - 1 ? stack : stack.slice(0, previous + 1)
 }
 

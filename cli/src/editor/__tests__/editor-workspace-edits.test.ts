@@ -225,28 +225,44 @@ describe('workspace edit proposals', () => {
     expect([a.snapshot().text, b.snapshot().text]).toEqual(['abc', 'abc'])
   })
 
-  test('transaction history capacity rejects staging the entire batch without touching earlier buffers', () => {
+  test('a full undo window previews exactly and is not evicted if the batch journal fails', () => {
     const a = make('a'), b = make('b', '')
-    for (let i = 0; i < 100; i++) expect(b.insert('x')).toBe(true)
+    const limit = EditorBuffer.capabilities.maxTransactions
+    for (let i = 0; i < limit; i++) expect(b.insert('x')).toBe(true)
     const before = [a.snapshot(), b.snapshot()]
-    expect(prepareWorkspaceEdits([change(a), change(b)])).toBeUndefined()
+    const plan = prepareWorkspaceEdits([change(a), change(b)])!
+    expect(plan.documents.map(d => [d.before, d.after])).toEqual([
+      ['abc', 'Xbc'], ['x'.repeat(limit), 'X' + 'x'.repeat(limit - 1)],
+    ])
+    expect(() => plan.apply(() => { throw new Error('recovery unavailable') })).toThrow('recovery unavailable')
     expect([a.snapshot(), b.snapshot()]).toEqual(before)
+    expect(plan.isCurrent()).toBe(true)
     expect(a.undo()).toBe(false)
-    for (let i = 0; i < 100; i++) expect(b.undo()).toBe(true)
+    for (let i = 0; i < limit; i++) expect(b.undo()).toBe(true)
     expect(b.snapshot().text).toBe('')
+    expect(plan.apply()).toBe(false)
+    expect(a.snapshot()).toEqual(before[0]!)
   })
 
-  test('history byte capacity rejects staging the entire batch', () => {
-    const a = make('a'), b = make('b', 'x'.repeat(512 * 1024))
-    for (const text of ['y', 'x', 'y']) {
-      expect(b.applyEdits([{ start: 0, end: 512 * 1024, text: text.repeat(512 * 1024) }])).toBe(true)
+  test('a batch commit rolls the undo window of a byte-limited document', () => {
+    const size = 512 * 1024, latest = 'e'.repeat(size)
+    const a = make('a'), b = make('b', 'a'.repeat(size))
+    for (const char of ['b', 'c', 'd']) {
+      expect(b.applyEdits([{ start: 0, end: size, text: char.repeat(size) }])).toBe(true)
     }
     const before = [a.snapshot(), b.snapshot()]
-    expect(prepareWorkspaceEdits([change(a), {
-      ...change(b), edits: [{ start: 0, end: 512 * 1024, text: 'x'.repeat(512 * 1024) }],
-    }])).toBeUndefined()
+    const plan = prepareWorkspaceEdits([change(a), {
+      ...change(b), edits: [{ start: 0, end: size, text: latest }],
+    }])!
     expect([a.snapshot(), b.snapshot()]).toEqual(before)
-    expect(a.undo()).toBe(false)
-    expect(b.undo()).toBe(true)
+    expect(plan.apply()).toBe(true)
+    expect([a.snapshot().text, b.snapshot().text]).toEqual(['Xbc', latest])
+    expect(a.undo()).toBe(true)
+    expect(a.snapshot().text).toBe('abc')
+    for (const char of ['d', 'c', 'b']) {
+      expect(b.undo()).toBe(true)
+      expect(b.snapshot().text).toBe(char.repeat(size))
+    }
+    expect(b.undo()).toBe(false)
   })
 })

@@ -1,6 +1,6 @@
 import { EditorTextStore } from './editor-text-store'
 import { sameWorkspaceMutationBasis, type WorkspaceMutationBasis } from '../workspace/workspace-files'
-import { TEXT_LIMIT, HISTORY_LIMIT, TRANSACTION_LIMIT, size, validText } from './editor-buffer-types'
+import { TEXT_LIMIT, HISTORY_LIMIT, TRANSACTION_LIMIT, prepareUndoHistory, size, validText } from './editor-buffer-types'
 import type { EditorSelection, EditorEdit, PreparedEditorEdits, EditorTransaction as Transaction } from './editor-buffer-types'
 
 export { EditorTextStore } from './editor-text-store'
@@ -11,7 +11,8 @@ const clone = (selections: EditorSelection[]) => selections.map((s) => ({ ...s }
 
 /** Bounded in-memory document. Offsets are UTF-16; columns count graphemes.
  * Invalid void-method inputs throw RangeError; rejected edits return false.
- * History is never silently evicted: an edit at either history limit fails.
+ * Edits clear redo and retain the newest undo transactions that fit both
+ * history limits. A single edit too large to undo is refused, not applied.
  */
 export class EditorBuffer {
   private readonly path: string
@@ -130,22 +131,10 @@ export class EditorBuffer {
       return nextStore.snap(offset + delta)
     }
     const afterSelections = this.selections.map((s) => ({ anchor: map(s.anchor), head: map(s.head) }))
-    let delta = 0
-    const inverse = sorted.map((edit) => {
-      const oldText = beforeStore.slice(edit.start, edit.end)
-      const postStart = edit.start + delta
-      delta += edit.text.length - (edit.end - edit.start)
-      return { start: postStart, end: postStart + edit.text.length, text: oldText }
+    const past = prepareUndoHistory(this.past, {
+      forward: sorted, beforeStore, afterStore: nextStore, beforeSelections: clone(this.selections), afterSelections,
     })
-    // History roots share unchanged chunks; the existing changed-span budget
-    // and hard transaction cap also bound retained paths and local indexes.
-    const bytes = 2 * [...sorted, ...inverse].reduce((sum, edit) => sum + edit.text.length, 0) +
-      16 * (this.selections.length + afterSelections.length)
-    if (this.past.length >= TRANSACTION_LIMIT ||
-      this.past.reduce((sum, transaction) => sum + transaction.bytes, bytes) > HISTORY_LIMIT) return undefined
-    const past = [...this.past, {
-      forward: sorted, inverse, beforeSelections: clone(this.selections), afterSelections, bytes, beforeStore, afterStore: nextStore,
-    }]
+    if (!past) return undefined
     const future: Transaction[] = []
     const selections = clone(afterSelections)
     const revision = this.revision

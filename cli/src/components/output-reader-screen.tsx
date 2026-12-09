@@ -61,6 +61,8 @@ export interface OutputReaderScreenProps {
     older?: () => void
     newer?: () => void
     refreshTail?: () => void
+    /** Explicitly navigate to the current workspace file from this exact catalog row. */
+    openCurrentFile?: (capture: OutputDocument, line: number) => void
     /** Resolve a source detail for the exact retained document and logical line. */
     openSource?: (
       capture: OutputDocument, line: number, signal: AbortSignal,
@@ -128,12 +130,18 @@ export function OutputReaderScreen({
     },
     [],
   )
-  const [location, setLocation] = useState<OutputLocation>(
+  const [location, renderLocation] = useState<OutputLocation>(
     restoredView?.location ?? {
       line: 0,
       character: 0,
     },
   )
+  const liveLocation = useRef(location)
+  const setLocation = useCallback((value: OutputLocation | ((prior: OutputLocation) => OutputLocation)) => {
+    const next = typeof value === 'function' ? value(liveLocation.current) : value
+    liveLocation.current = next
+    renderLocation(next)
+  }, [])
   const [horizontal, setHorizontal] = useState(restoredView?.horizontal ?? 0)
   const [query, setQuery] = useState(restoredView?.query ?? '')
   const [rawView, setRawView] = useState(false)
@@ -442,6 +450,7 @@ export function OutputReaderScreen({
   const openSourcePreview = () => {
     const openSource = captureControls?.openSource
     if (!openSource || !capturedDocument || !ownsInput()) return
+    if (liveLocation.current !== location) { setNotice('Selection moved; press Enter on the visible location.'); return }
     cancelSourcePreview()
     const request = new AbortController()
     sourceRequest.current = request
@@ -634,6 +643,9 @@ export function OutputReaderScreen({
   useKeyboard((key) => {
     if (!ownsInput() || inputOwnsKeys || (captureControls && key.defaultPrevented)) return
     if (pageActions && !key.ctrl && !key.meta && !key.option) {
+      if (key.name === 'p' && !key.shift && capturedDocument && pageActions.openCurrentFile) {
+        key.preventDefault(); pageActions.openCurrentFile(capturedDocument, liveLocation.current.line); return
+      }
       const action = (key.name === 'f9' && !key.shift) || key.name === '['
         ? pageActions.older
         : (key.name === 'f9' && key.shift) || key.name === ']'
@@ -766,7 +778,7 @@ export function OutputReaderScreen({
         createTextDocument({
           id: `${document?.id}:keys`,
           title: 'Reader keyboard commands',
-          text: `MOVE\n↑ ↓ / J K     Previous / next visual row\nPgUp PgDn    Previous / next page\nHome End     First / last page\n← →          Move across columns\n\nFIND & OPEN\n/ or Ctrl+F  Find exact captured text\nN / Shift+N  Next / previous match\nG            Go to line; row <number> opens a row\nEnter        ${pageActions?.openSource ? 'Preview source for the selected absolute path:line' : 'Open the selected complete value'}\nO            Open outline${standalone ? '' : '\nB            Browse captured outputs'}\nEsc          Back; close find before leaving reader\n\nVIEW & COPY\nW            Toggle wrapping\nV            Toggle readable fields / raw paths\nC            Copy selected exact line or value\nS            Copy section\nE            Export captured document\nX            Copy exported path${standalone ? '' : '\nF            Follow live log output'}\nD            Source and availability details\nL            Load saved artifact, when available${standalone ? '' : '\nT            Return to source message, when available'}`,
+          text: `MOVE\n↑ ↓ / J K     Previous / next visual row\nPgUp PgDn    Previous / next page\nHome End     First / last page\n← →          Move across columns\n\nFIND & OPEN\n/ or Ctrl+F  Find exact captured text\nN / Shift+N  Next / previous match\nG            Go to line; row <number> opens a row\nEnter        ${pageActions?.openSource ? 'Preview the selected source location' : 'Open the selected complete value'}${pageActions?.openCurrentFile ? '\nP            Open current source in Files' : ''}\nO            Open outline${standalone ? '' : '\nB            Browse captured outputs'}\nEsc          Back; close find before leaving reader\n\nVIEW & COPY\nW            Toggle wrapping\nV            Toggle readable fields / raw paths\nC            Copy selected exact line or value\nS            Copy section\nE            Export captured document\nX            Copy exported path${standalone ? '' : '\nF            Follow live log output'}\nD            Source and availability details\nL            Load saved artifact, when available${standalone ? '' : '\nT            Return to source message, when available'}`,
         }),
       )
     } else if (key.name === 'd' && document) {
@@ -1105,6 +1117,11 @@ export function OutputReaderScreen({
       </box>
       {captureControls && (
         <box style={{ height: 1, flexDirection: 'row', flexShrink: 0, gap: 2 }}>
+          {pageActions?.openCurrentFile && capturedDocument && (
+            <Button isInputActive={ownsInput} onClick={() => pageActions.openCurrentFile?.(capturedDocument, location.line)} focusable={false}>
+              <text fg={theme.primary}>P Open current in Files</text>
+            </Button>
+          )}
           {pageActions?.older && (
             <Button isInputActive={ownsInput} onClick={pageActions.older} focusable={false}>
               <text fg={theme.primary}>F9 older output</text>

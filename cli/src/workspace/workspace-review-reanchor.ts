@@ -90,6 +90,30 @@ function readCompletePatch(patch: string): Hunk[] | undefined {
   return hunks?.length ? hunks : undefined
 }
 
+/** Source citation projection, not a patch or write basis. Never map a deleted line,
+ * incomplete hunk, quoted/ambiguous path, or a gap between hunks onto current source. */
+export function capturedReviewLines(patch: string, path: string, first: number, last: number): string | undefined {
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first ||
+      last - first >= 120 || patch.length > MAX_PATCH_BYTES || Buffer.byteLength(patch) > MAX_PATCH_BYTES) return
+  const sections = patch.split(/(?=^diff --git )/m).filter(section => {
+    const start = section.indexOf('\n@@ ')
+    return section.startsWith('diff --git ') && start >= 0 &&
+      section.slice(0, start).split('\n').some(line => line.replace(/\t$/, '') === `+++ b/${path}`)
+  })
+  if (sections.length !== 1) return
+  const hunks = readCompletePatch(sections[0]!)
+  if (!hunks) return
+  const selected = new Map<number, string>()
+  for (const hunk of hunks) for (const line of hunk.lines) {
+    const n = line.newLine
+    if (n === undefined || n < first || n > last) continue
+    if (selected.has(n)) return
+    selected.set(n, line.text.slice(1).replace(/\r$/, ''))
+  }
+  if (selected.size !== last - first + 1) return
+  return Array.from({ length: last - first + 1 }, (_, i) => selected.get(first + i)!).join('\n')
+}
+
 export function isReanchorableReviewPatch(patch: string): boolean {
   return readCompletePatch(patch) !== undefined
 }

@@ -44,6 +44,7 @@ export type { WorkspaceSourceSelection } from '../../workspace/source-selection'
 export interface RepositoryBrowserScreenProps {
   manageScope?: boolean
   mode: Mode
+  openLocation?: Readonly<{ path: string; line: number }>
   embedded?: boolean
   editorServices?: EditorServices
   observation?: WorkspaceObservation
@@ -85,7 +86,7 @@ export function RepositoryBrowserScreen(props: RepositoryBrowserScreenProps) {
   return <RepositoryBrowser key={JSON.stringify([props.root, props.mode])} {...props} />
 }
 
-function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, files: suppliedFiles, git, gitIndex, gitCommit, gitDiscard, gitMerge, historyPort, reviewStore, reviewRuns, unavailable, suspended = false,
+function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded = false, root, files: suppliedFiles, git, gitIndex, gitCommit, gitDiscard, gitMerge, historyPort, reviewStore, reviewRuns, unavailable, suspended = false,
   onClose, onModeChange, onInspect, onAttachSelection, onEditorDirtyChange, isInputActive, editorServices, observation: suppliedObservation }: RepositoryBrowserScreenProps) {
   const [changeFilter, setChangeFilter] = useState<ChangeFilter>('all')
   const filterRef = useRef<ChangeFilter>('all')
@@ -319,7 +320,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     const target = tree?.pageTarget(selectedRow())
     if (target !== undefined) void tree?.more(target)
   }
-  const open = async (row: Row | undefined, initialLine?: number, preview = false) => {
+  const open = async (row: Row | undefined, initialLine?: number, preview = false, fromCitation = false) => {
     if (isSuspended() || disabled) return
     if (!row) { setDetailState('Choose an available entry first.'); return }
     if (row.file?.kind === 'directory') {
@@ -334,7 +335,8 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     const controller = new AbortController()
     detailRequest.current = controller
     detailBusy.current = true
-    moveFocus('detail'); setDetailState(`Loading ${row.path}…`)
+    moveFocus(fromCitation ? 'list' : 'detail'); setDetailState(`Loading ${row.path}…`)
+    if (fromCitation) setListNotice(`Opening citation: ${row.path}:${initialLine}`)
     try {
       let text: string, truncated: boolean, summary: string, version: string | undefined
       let file: WorkspaceFileSnapshot | undefined
@@ -346,6 +348,13 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         }
         controller.signal.throwIfAborted()
         const result = await files!.readFile(row.path, controller.signal)
+        if (fromCitation) {
+          if (result.path !== row.path || result.kind !== 'text') throw new Error('Cited text file is unavailable.')
+          const kept = editorTabs.entries.get(row.path)
+          if (!kept && editorTabs.entries.size >= 32) throw new Error('Close a clean tab before opening this citation.')
+          if (kept?.buffer.snapshot().dirty && kept.buffer.lineCount < initialLine!) throw new Error('Cited line is not present in the unsaved buffer.')
+          if (!result.truncated && (result.text.match(/\r\n|\r|\n/g)?.length ?? 0) + 1 < initialLine!) throw new Error(`Source ends before cited line ${initialLine}.`)
+        }
         file = result
         text = result.kind === 'binary' ? '' : result.text
         truncated = result.truncated
@@ -357,7 +366,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         summary = [result.base && result.target ? `${result.base.slice(0, 12)} → ${result.target.slice(0, 12)}` : '',
           result.notice || 'Read-only diff capture (not live)'].filter(Boolean).join(' · ')
       }
-      if (!alive.current || controller.signal.aborted || detailRequest.current !== controller) return
+      if (!alive.current || controller.signal.aborted || detailRequest.current !== controller || (fromCitation && isSuspended())) return
       // Defensive bound even for injected ports; service byte caps remain authoritative.
       const encoded = new TextEncoder().encode(text)
       const bounded = encoded.length > CAP ? new TextDecoder().decode(encoded.subarray(0, CAP)) : text
@@ -371,6 +380,7 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
         coverage: { captured: bounded.length, unit: 'characters', reasons: truncated ? ['Bounded local capture'] : [] },
       })
       const next = { document, summary: notice, file, change: row.change, initialLine, preview }
+      if (fromCitation) { setListNotice(''); moveFocus('detail') }
       detailBusy.current = false
       captureRef.current = next; setCapture(next); setScroll(0)
       selectionRef.current = undefined; setSelection(undefined)
@@ -378,10 +388,24 @@ function RepositoryBrowser({ mode, manageScope = false, embedded = false, root, 
     } catch (error) {
       if (alive.current && !controller.signal.aborted && detailRequest.current === controller) {
         detailBusy.current = false
-        setDetailState(`Unable to read ${row.path}: ${errorText(error)}`)
+        const message = `Unable to read ${row.path}: ${errorText(error)}`
+        if (fromCitation) setListNotice(message)
+        setDetailState(message)
       }
     }
   }
+  const consumedLocation = useRef<typeof openLocation>(undefined)
+  useEffect(() => {
+    if (!openLocation || mode !== 'files' || suspended || consumedLocation.current === openLocation || isSuspended()) return
+    consumedLocation.current = openLocation
+    if (searchOpen || replaceOpen || fileActionsOpen || recoveryOpen || actionsOpen) {
+      setListNotice('Close the open Files panel, then reopen the citation.'); return
+    }
+    const { path, line } = openLocation
+    void open({ key: path, path, label: path, file: { path, name: path, kind: 'file' } }, line, false, true)
+    const request = detailRequest.current
+    return () => { if (request && detailRequest.current === request && detailBusy.current) cancelDetail() }
+  }, [openLocation, mode, suspended])
   const openRecovery = (record: EditorRecoverySnapshot) => {
     if (isSuspended()) return
     const file: WorkspaceFileSnapshot = { path: record.path, text: record.baseText, kind: 'text', byteLength: Buffer.byteLength(record.baseText), truncated: false, revision: `sha256:${record.baseHash}:${Buffer.byteLength(record.baseText)}` }

@@ -101,14 +101,16 @@ describe('indexed editor text store', () => {
           const start = boundaries[Math.min(a, b)]!, end = boundaries[Math.max(a, b)]!
           const insert = Array.from({ length: random(4) }, () => atoms[random(atoms.length)]!).join('')
           const next = current.slice(0, start) + insert + current.slice(end)
-          const accepted = next !== current && past.length < 100
+          const accepted = next !== current
           const before = { text: current, selections }
           expect(buffer.applyEdits([{ start, end, text: insert }])).toBe(accepted)
           if (accepted) {
             const nextPoints = points(next)
             const map = (offset: number) => nextPoints.find(point => point >= (offset < start ? offset : offset <= end ? start + insert.length : offset + insert.length - (end - start)))!
             selections = [{ anchor: map(anchor), head: map(head) }]
-            past.push({ before, after: { text: next, selections } }); future.length = 0; current = next
+            past.push({ before, after: { text: next, selections } })
+            if (past.length > EditorBuffer.capabilities.maxTransactions) past.shift()
+            future.length = 0; current = next
           }
         }
         expect(buffer.snapshot()).toMatchObject({ text: current, selections })

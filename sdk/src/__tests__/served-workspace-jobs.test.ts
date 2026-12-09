@@ -39,6 +39,7 @@ import {
   createTerminalExecutionFixture,
 } from './fixtures/b19-terminal-execution'
 
+import { captureFeatures, legacyJobsReply, legacyOriginsReply } from './fixtures/jobs-v1'
 import type { ServedJobsReply } from '@codebuff/common/types/served-jobs'
 import type {
   WorkspaceJobStopStore,
@@ -46,7 +47,7 @@ import type {
 } from '../serve/workspace-job-stop-store'
 import type { WorkspaceJobSummary } from '../services/workspace-jobs'
 
-const supported = test.skipIf(process.platform !== 'linux')
+const supported = test.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')
 async function until<P extends ServedJobsReply['status']>(
   request: () => Promise<ServedJobsReply>,
   status: P,
@@ -69,7 +70,7 @@ async function until<P extends ServedJobsReply['status']>(
 supported(
   'Jobs opt-in, exact owner/worktree, cursor redaction, actual stop, and durable restart over Unix ACP',
   async () => {
-    const root = realpathSync(mkdtempSync(join(tmpdir(), 'openbuff-acp-jobs-')))
+    const root = realpathSync(mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'openbuff-acp-jobs-')))
     const cwd = join(root, 'actual')
     const foreignCwd = join(root, 'other')
     mkdirSync(cwd)
@@ -136,6 +137,7 @@ supported(
         operator.jobs(value, { cwd })
       const initial = await until(() => request({ op: 'snapshot' }), 'ok')
       const { revision, generation } = initial.snapshot
+      expect(initial.snapshot.capabilities).toEqual(captureFeatures)
       expect(initial.snapshot.jobs).toEqual([])
       const waiting = request({
         op: 'wait',
@@ -166,13 +168,7 @@ supported(
       expect(await waiting).toMatchObject({
         status: 'ok',
         snapshot: {
-          capabilities: {
-            output: 'available',
-            stop: 'available',
-            interactive: 'unavailable',
-            resize: 'unavailable',
-            reattach: 'unavailable',
-          },
+          capabilities: captureFeatures,
           jobs: [
             expect.objectContaining({
               jobId: id,
@@ -181,51 +177,40 @@ supported(
           ],
         },
       })
-      const legacySocket = connect(socketPath)
-      legacySocket.on('error', () => {})
-      try {
-        legacySocket.write(
-          `${JSON.stringify({ type: 'openbuff.serve.auth', token })}\n`,
-        )
-        const old = new ClientSideConnection(
-          () => ({
-            sessionUpdate: async () => {},
-            requestPermission: async () => {
-              throw new Error('Unexpected approval')
-            },
-          }),
-          ndJsonStream(
-            Writable.toWeb(
-              legacySocket,
-            ) as unknown as WritableStream<Uint8Array>,
-            Readable.toWeb(
-              legacySocket,
-            ) as unknown as ReadableStream<Uint8Array>,
-          ),
-        )
-        const negotiation = await old.initialize({
-          protocolVersion: PROTOCOL_VERSION,
-          _meta: { [OPENBUFF_ACP_NS]: { coordination: 1, workspaceJobs: 1 } },
-        })
-        expect(negotiation._meta?.[OPENBUFF_ACP_NS]).toMatchObject({
-          workspaceJobs: 1,
-        })
-        const { sessionId: oldSession } = await old.newSession({
-          cwd,
-          mcpServers: [],
-        })
-        const list = servedJobsReplySchema.parse(
-          await old.extMethod(WORKSPACE_JOBS_METHOD, {
-            sessionId: oldSession,
-            request: { op: 'snapshot' },
-          }),
-        )
-        expect(list.status).toBe('ok')
-        if (list.status === 'ok')
-          expect(list.snapshot.jobs[0]).not.toHaveProperty('sessionId')
-      } finally {
-        legacySocket.destroy()
+      const checkPeer = async (offer: Record<string, number>) => {
+        const socket = connect(socketPath)
+        socket.on('error', () => {})
+        try {
+          socket.write(`${JSON.stringify({ type: 'openbuff.serve.auth', token })}\n`)
+          const peer = new ClientSideConnection(
+            () => ({ sessionUpdate: async () => {}, requestPermission: async () => { throw new Error('Unexpected approval') } }),
+            ndJsonStream(Writable.toWeb(socket) as unknown as WritableStream<Uint8Array>, Readable.toWeb(socket) as unknown as ReadableStream<Uint8Array>),
+          )
+          const base = { coordination: 1, workspaceJobs: 1 }
+          const negotiation = await peer.initialize({ protocolVersion: PROTOCOL_VERSION, _meta: { [OPENBUFF_ACP_NS]: { ...base, ...offer } } })
+          const origins = offer.workspaceJobOrigins === 1
+          const capabilities = offer.workspaceJobsCapabilities === 1
+          expect(negotiation._meta?.[OPENBUFF_ACP_NS]).toEqual({
+            ...base, ...(origins && { workspaceJobOrigins: 1 }), ...(capabilities && { workspaceJobsCapabilities: 1 }),
+          })
+          const { sessionId } = await peer.newSession({ cwd, mcpServers: [] })
+          for (const request of [{ op: 'snapshot' }, { op: 'wait', generation, revision: Number.MAX_SAFE_INTEGER, waitId: 'observe' }]) {
+            const raw = await peer.extMethod(WORKSPACE_JOBS_METHOD, { sessionId, request })
+            const list = capabilities ? servedJobsReplySchema.parse(raw) : (origins ? legacyOriginsReply : legacyJobsReply).parse(raw)
+            if (list.status !== 'ok') throw new Error('Expected a Jobs snapshot')
+            expect(list.snapshot.jobs[0]).toMatchObject({ jobId: id, canStop: true })
+            if (origins) expect(list.snapshot.jobs[0]).toHaveProperty('sessionId', 'stable-fixture-session')
+            else expect(list.snapshot.jobs[0]).not.toHaveProperty('sessionId')
+            if (capabilities) expect(list.snapshot).toHaveProperty('capabilities', captureFeatures)
+            else expect(list.snapshot).not.toHaveProperty('capabilities')
+          }
+        } finally {
+          socket.destroy()
+        }
       }
+      await checkPeer({})
+      await checkPeer({ workspaceJobOrigins: 1, workspaceJobsCapabilities: 2 })
+      await checkPeer({ workspaceJobsCapabilities: 1 })
       const output = await until(
         () => request({ op: 'output', generation, jobId: id! }),
         'output',

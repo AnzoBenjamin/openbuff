@@ -1,6 +1,9 @@
 import { createConnection } from 'node:net'
+import { projectWorktreeOwner } from './worktree-job-census'
 
 import {
+  projectWorkspaceJobsReply,
+  WORKSPACE_JOBS_CAPABILITIES_VERSION,
   servedJobsReplySchema,
   servedJobsRequestSchema,
   type ServedJobsReply,
@@ -50,6 +53,8 @@ export const worktreeJobsHelloSchema = z.discriminatedUnion('role', [
   }),
 ])
 type Hello = z.infer<typeof worktreeJobsHelloSchema>
+const featuresOffer = { op: 'jobs-capabilities', version: WORKSPACE_JOBS_CAPABILITIES_VERSION } as const
+const featuresOfferSchema = z.strictObject({ op: z.literal(featuresOffer.op), version: z.literal(featuresOffer.version) })
 const control = z.strictObject({
   op: z.literal('jobs-control'),
   request: servedJobsRequestSchema,
@@ -99,9 +104,18 @@ export function bindWorktreeJobsWire(
       },
     }
   }
+  // A v1 operator may never opt in. Keep its hello and every jobs-control
+  // reply (including wait) unchanged; features belong to this link, not owners.
+  const features = { origins: true, capabilities: false }
+  const jobs = async (request: ServedJobsRequest, signal: AbortSignal) =>
+    projectWorkspaceJobsReply(await directory.control(identity.scope, identity.operator, request, signal), features)
   let waiting = false
   return {
     async request(data: unknown, signal: AbortSignal) {
+      if (featuresOfferSchema.safeParse(data).success) {
+        features.capabilities = true
+        return true
+      }
       const service = serviceControl.safeParse(data)
       if (service.success)
         return directory.controlService(
@@ -111,22 +125,11 @@ export function bindWorktreeJobsWire(
           signal,
         )
       const { request } = control.parse(data)
-      if (request.op !== 'wait')
-        return directory.control(
-          identity.scope,
-          identity.operator,
-          request,
-          signal,
-        )
+      if (request.op !== 'wait') return jobs(request, signal)
       if (waiting) return { status: 'unavailable' }
       waiting = true
       try {
-        return await directory.control(
-          identity.scope,
-          identity.operator,
-          request,
-          signal,
-        )
+        return await jobs(request, signal)
       } finally {
         waiting = false
       }
@@ -228,6 +231,9 @@ export async function connectWorktreeJobsViewer(
     role: 'operator',
     operator,
   })
+  // An older relay rejects this optional, read-only request on the already
+  // authenticated connection. Never change the strict v1 hello or retry an action.
+  const capabilities = (await wire.request(featuresOffer, { timeout: 5_000 }).response.catch(() => false)) === true
   const view: WorktreeJobsViewer = {
     scope,
     close,
@@ -270,7 +276,10 @@ export async function connectWorktreeJobsViewer(
             },
           ).response,
         )
-        return current() ? reply : { status: 'unavailable' }
+        if (!current()) return { status: 'unavailable' }
+        return !capabilities && reply.status === 'ok' && reply.snapshot.capabilities
+          ? projectWorkspaceJobsReply(reply, { origins: true, capabilities: false })
+          : reply
       } catch {
         opts?.signal?.throwIfAborted()
         return { status: 'unavailable' }
@@ -332,7 +341,7 @@ export async function connectWorktreeJobsOwner(
         (await wire.request(
           {
             op: 'jobs-publish',
-            projection: worktreeOwnerProjectionSchema.parse(projection),
+            projection: projectWorktreeOwner(projection),
           },
           { timeout: 5_000 },
         ).response) !== true
