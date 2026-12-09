@@ -23,6 +23,8 @@ import { buildHarnessApprovalPrompt } from '../utils/create-run-config'
 import { getCommandApprovalOverride, setCommandApprovalMode } from '../utils/command-approvals'
 import { createTextDocument } from '../utils/output-document'
 import { openTaskTerminalHost } from '../workspace/task-terminal-host'
+import { createWorkspaceReviewStore } from '../workspace/workspace-review'
+import { readUiPreferences, saveReviewedUiPreferences } from '../utils/settings'
 import * as relay from '../utils/local-coordination-relay'
 import * as jobsClient from '../utils/worktree-jobs'
 import type { ServedJobsSnapshot } from '@openbuff/sdk'
@@ -30,7 +32,7 @@ import type { ServedJobsSnapshot } from '@openbuff/sdk'
 enableMapSet()
 initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
-const keys: Record<string, string> = { f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f6: '\x1b[17~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
+const keys: Record<string, string> = { f1: '\x1bOP', f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f6: '\x1b[17~', f7: '\x1b[18~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
 
 async function captureWorkspaceFrame<T>(capture: () => T): Promise<T> {
   // A rendered frame may still be leased to native terminal output. Retry only
@@ -300,6 +302,42 @@ renderTest('answer citations prefer the answer capture, open the current file at
     expect(ui.calls()).toBe(0)
   } finally { await ui.close() }
 }, 15_000)
+
+renderTest('reviewed alternate navigation shortcuts apply in bare Chat and leave built-in routes intact', async () => {
+  const ui = await fixture(90, 24)
+  try {
+    await React.act(async () => { saveReviewedUiPreferences(readUiPreferences(), { workboardShortcut: 'f1' }) })
+    await ui.press('f1'); await ui.see('Workboard · project')
+    await ui.press('escape'); await ui.press('f2'); await ui.see('Q Quick Open')
+    expect(await ui.press('f1')).not.toContain('Workboard · project')
+    await ui.press('f4'); await ui.press('f1'); await ui.see('Workboard · project')
+    expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 15_000)
+
+renderTest('Workboard inspects the exact unresolved note, pins it in this profile, and returns the unsent draft', async () => {
+  const ui = await fixture(112, 30)
+  const store = createWorkspaceReviewStore(ui.root, path.join(ui.root, '..', 'config', 'state', 'review-notes'))
+  try {
+    const note = await store.add({ path: 'fixture.ts', revision: 'p9-note-fixture', startLine: 2, endLine: 3,
+      patch: '-beta old\n+beta source' }, 'Check the beta line')
+    await React.act(async () => {
+      useChatStore.getState().setInputValue({ text: 'p9 draft', cursorPosition: 3, lastEditDueToNav: false })
+      useChatStore.getState().addPendingAttachment({ id: 'p9-keep', kind: 'text', content: 'keep', charCount: 4, preview: 'keep' })
+    })
+    await ui.press('f7'); await ui.see('B Workboard'); await ui.press('b')
+    await ui.see('T Next needs me · Review note: fixture.ts')
+    await ui.press('t'); expect((await ui.see('Review notes')).includes('Workboard ·')).toBe(false)
+    expect(useOutputReaderStore.getState().request?.document?.text).toContain('p9-note-fixture')
+    expect((await store.list()).find(row => row.id === note.id)?.resolved).toBe(false)
+    await ui.press('escape'); await ui.see('Next needs me · none')
+    await ui.press('p'); await ui.see('Pins updated in this profile'); await ui.press('3'); await ui.see('1 results')
+    expect(await ui.frame()).toContain('◆ Review note · fixture.ts')
+    await ui.press('escape'); await ui.see('B Workboard'); await ui.press('escape'); await ui.press('X')
+    expect(useChatStore.getState()).toMatchObject({ inputValue: 'p9 Xdraft', pendingAttachments: [{ id: 'p9-keep' }] })
+    expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 20_000)
 
 renderTest('Jobs opens an interactive terminal, captured compiler Problems, and exact source without submitting the draft', async () => {
   const ui = await fixture(112, 30)

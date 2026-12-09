@@ -69,19 +69,20 @@ function capture(item: WorkspaceAttentionItem, prompt?: string) {
 }
 
 /** Recheck the displayed target, including its priority. Never substitute the new head of the list. */
-export async function inspectWorkspaceAttention({ scope, source, item, viewed, isCurrent, open }: {
+export async function inspectWorkspaceAttention({ scope, source, item, viewed, isCurrent, open, pick = 'next' }: {
   scope: string; source: WorkspaceAttentionSource; item: WorkspaceAttentionItem; viewed: Set<string>
-  isCurrent(): boolean; open(document: OutputDocument): void
+  isCurrent(): boolean; open(document: OutputDocument): void; pick?: 'next' | 'selected'
 }): Promise<boolean> {
+  const select = (items: readonly WorkspaceAttentionItem[]) => pick === 'next' ? nextWorkspaceAttention(items, viewed) : items.find(candidate => candidate.key === item.key)
   const original = source.snapshot
-  if (!original || !isCurrent() || nextWorkspaceAttention(projectWorkspaceAttention(scope, source), viewed)?.key !== item.key) return false
+  if (!original || !isCurrent() || select(projectWorkspaceAttention(scope, source))?.key !== item.key) return false
   let prompt: string | undefined
   try {
     // Check ownership and priority before requesting any private offer instructions.
     const reply = await source.control({ op: 'snapshot' })
     if (!isCurrent() || reply.status !== 'ok' || reply.snapshot?.id !== original.id || reply.snapshot.revision < original.revision) return false
     const items = projectWorkspaceAttention(scope, { ...source, snapshot: reply.snapshot })
-    const exact = nextWorkspaceAttention(items, viewed)
+    const exact = select(items)
     if (exact?.key !== item.key || exact.task.title !== item.task.title || exact.task.summary !== item.task.summary) return false
     if (exact.kind === 'offer') {
       const detail = await source.control({ op: 'task', command: { action: 'detail', id: exact.task.id } })

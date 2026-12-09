@@ -1,17 +1,40 @@
-import fs from 'fs'
 import path from 'path'
 
 import { getConfigDir } from './auth'
 import { AGENT_MODES } from './constants'
 import { logger } from './logger'
+import { effectiveWorkspaceNavigationKeys, isWorkspaceNavKey, workspaceNavigationConflict, type WorkspaceNavPreferences } from './workspace-keybindings'
+import {
+  patchSettingsFile,
+  readRuntimeSettingsFile,
+  readSettingsFile,
+} from './settings-file'
 
 import type { AgentMode } from './constants'
 import type { LandingView } from './launch-intent'
+import type { SettingsFile } from './settings-file'
+import type { ThemeName } from '../types/theme-system'
+
+export type ThemePreference = 'system' | ThemeName
+export interface UiPreferences extends WorkspaceNavPreferences {
+  theme: ThemePreference
+  landingView: LandingView
+  /** Auto-copy selected terminal text to the system clipboard. */
+  autoCopySelection: boolean
+}
+
+export const UI_PREFERENCE_DEFAULTS: Readonly<UiPreferences> = {
+  theme: 'system',
+  landingView: 'chat',
+  autoCopySelection: true,
+  workboardShortcut: 'off',
+  problemsShortcut: 'off',
+}
 
 const DEFAULT_SETTINGS: Settings = {
-  mode: 'DEFAULT' as const,
+  mode: 'DEFAULT',
   adsEnabled: true,
-  autoCopySelection: true,
+  autoCopySelection: UI_PREFERENCE_DEFAULTS.autoCopySelection,
 }
 
 // Note: The old FREE/LITE/MAX modes have been removed; migrate them to DEFAULT on load.
@@ -19,16 +42,9 @@ const DEFAULT_SETTINGS: Settings = {
 /**
  * Settings schema - add new settings here as the product evolves
  */
-export interface Settings {
+export interface Settings extends Partial<UiPreferences> {
   mode?: AgentMode
-  landingView?: LandingView
   adsEnabled?: boolean
-  /**
-   * Whether selected text in the CLI is automatically copied to the system
-   * clipboard via OSC 52 after a short debounce. Defaults to true. Set to false
-   * to require an explicit copy command (privacy opt-out).
-   */
-  autoCopySelection?: boolean
   /** @deprecated Use server-side fallbackToALaCarte setting instead */
   alwaysUseALaCarte?: boolean
   /** @deprecated Use server-side fallbackToALaCarte setting instead */
@@ -42,34 +58,14 @@ export const getSettingsPath = (): string => {
   return path.join(getConfigDir(), 'settings.json')
 }
 
-/**
- * Ensure the config directory exists, creating it if necessary
- */
-const ensureConfigDirExists = (): void => {
-  const configDir = getConfigDir()
-  if (!fs.existsSync(configDir)) {
-    fs.mkdirSync(configDir, { recursive: true })
-  }
-}
+const profileSettingsPath = () => path.resolve(getSettingsPath())
+const readProfileSettings = () => readSettingsFile(profileSettingsPath())
 
-/**
- * Load all settings from file system
- * @returns The saved settings object, with defaults for missing values
- */
+/** Load the profile settings without creating or repairing a file. */
 export const loadSettings = (): Settings => {
-  const settingsPath = getSettingsPath()
-
-  if (!fs.existsSync(settingsPath)) {
-    ensureConfigDirExists()
-    // Create default settings file
-    fs.writeFileSync(settingsPath, JSON.stringify(DEFAULT_SETTINGS, null, 2))
-    return DEFAULT_SETTINGS
-  }
-
   try {
-    const settingsFile = fs.readFileSync(settingsPath, 'utf8')
-    const parsed = JSON.parse(settingsFile)
-    return validateSettings(parsed)
+    const file = readRuntimeSettingsFile(profileSettingsPath())
+    return file.file ? validateSettings(file.values) : DEFAULT_SETTINGS
   } catch (error) {
     logger.debug(
       {
@@ -81,16 +77,21 @@ export const loadSettings = (): Settings => {
   }
 }
 
-/**
- * Validate and sanitize settings from file
- */
-const validateSettings = (parsed: unknown): Settings => {
-  if (typeof parsed !== 'object' || parsed === null) {
-    return {}
-  }
+function uiPreferences(obj: Record<string, unknown>): Partial<UiPreferences> {
+  const settings: Partial<UiPreferences> = {}
+  if (obj.theme === 'system' || obj.theme === 'light' || obj.theme === 'dark')
+    settings.theme = obj.theme
+  if (obj.landingView === 'chat' || obj.landingView === 'workspace')
+    settings.landingView = obj.landingView
+  if (typeof obj.autoCopySelection === 'boolean')
+    settings.autoCopySelection = obj.autoCopySelection
+  if (isWorkspaceNavKey(obj.workboardShortcut)) settings.workboardShortcut = obj.workboardShortcut
+  if (isWorkspaceNavKey(obj.problemsShortcut)) settings.problemsShortcut = obj.problemsShortcut
+  return settings
+}
 
-  const settings: Settings = {}
-  const obj = parsed as Record<string, unknown>
+const validateSettings = (obj: Record<string, unknown>): Settings => {
+  const settings: Settings = uiPreferences(obj)
 
   // Validate mode; migrate removed FREE/LITE/MAX values to DEFAULT.
   if (typeof obj.mode === 'string') {
@@ -102,18 +103,8 @@ const validateSettings = (parsed: unknown): Settings => {
     }
   }
 
-  if (obj.landingView === 'chat' || obj.landingView === 'workspace') {
-    settings.landingView = obj.landingView
-  }
-
-  // Validate adsEnabled
   if (typeof obj.adsEnabled === 'boolean') {
     settings.adsEnabled = obj.adsEnabled
-  }
-
-  // Validate autoCopySelection
-  if (typeof obj.autoCopySelection === 'boolean') {
-    settings.autoCopySelection = obj.autoCopySelection
   }
 
   // Validate alwaysUseALaCarte (legacy)
@@ -129,20 +120,13 @@ const validateSettings = (parsed: unknown): Settings => {
   return settings
 }
 
-/**
- * Save settings to file system (merges with existing settings)
- */
+/** Legacy mode saves share the guarded writer and leave UI/unknown values intact. */
 export const saveSettings = (newSettings: Partial<Settings>): void => {
-  const settingsPath = getSettingsPath()
-
   try {
-    ensureConfigDirExists()
-
-    // Load existing settings and merge
-    const existingSettings = loadSettings()
-    const mergedSettings = { ...existingSettings, ...newSettings }
-
-    fs.writeFileSync(settingsPath, JSON.stringify(mergedSettings, null, 2))
+    const patch = Object.fromEntries(
+      Object.entries(newSettings).filter(([, value]) => value !== undefined),
+    )
+    patchSettingsFile(readProfileSettings(), patch)
   } catch (error) {
     logger.debug(
       {
@@ -153,16 +137,111 @@ export const saveSettings = (newSettings: Partial<Settings>): void => {
   }
 }
 
-const DEFAULT_LANDING_VIEW: LandingView = 'chat'
+export type UiPreferencesSnapshot = { values: Partial<UiPreferences> } & (
+  { basis: SettingsFile; issue?: never } | { basis?: never; issue: string }
+)
 
-/** A landing preference is profile-local and never creates or repairs a file on launch. */
-export const loadLandingViewPreference = (): LandingView => {
+export function settingsErrorMessage(error: unknown, fallback: string): string {
+  // Do not render filesystem paths, contents or exception strings from I/O.
+  return error instanceof Error && !('code' in error) ? error.message : fallback
+}
+
+export function readUiPreferences(): UiPreferencesSnapshot {
   try {
-    return validateSettings(JSON.parse(fs.readFileSync(getSettingsPath(), 'utf8'))).landingView ?? DEFAULT_LANDING_VIEW
-  } catch {
-    return DEFAULT_LANDING_VIEW
+    const basis = readProfileSettings()
+    const values = uiPreferences(basis.values)
+    if (
+      Object.keys(UI_PREFERENCE_DEFAULTS).some(
+        (key) =>
+          Object.hasOwn(basis.values, key) && !Object.hasOwn(values, key),
+      )
+    ) {
+      return { values, issue: 'Settings contain an invalid UI preference.' }
+    }
+    return { basis, values }
+  } catch (error) {
+    // Linked files remain readable for existing launch/theme/clipboard consumers.
+    let values: Partial<UiPreferences> = {}
+    try {
+      values = uiPreferences(
+        readRuntimeSettingsFile(profileSettingsPath()).values,
+      )
+    } catch {
+      /* Keep defaults. */
+    }
+    return {
+      values,
+      issue: settingsErrorMessage(error, 'Settings could not be read.'),
+    }
   }
 }
+
+type AutoCopyListener = (enabled: boolean) => void
+const activeAutoCopy = new Map<
+  string,
+  { enabled: boolean; listeners: Set<AutoCopyListener> }
+>()
+
+export function getEffectiveAutoCopySelection(): boolean | undefined {
+  return activeAutoCopy.get(profileSettingsPath())?.enabled
+}
+
+export function subscribeAutoCopySelectionPreference(
+  listener: AutoCopyListener,
+): () => void {
+  const filename = profileSettingsPath()
+  const state = activeAutoCopy.get(filename) ?? {
+    enabled:
+      loadSettings().autoCopySelection ??
+      UI_PREFERENCE_DEFAULTS.autoCopySelection,
+    listeners: new Set<AutoCopyListener>(),
+  }
+  activeAutoCopy.set(filename, state)
+  state.listeners.add(listener)
+  listener(state.enabled)
+  return () => {
+    state.listeners.delete(listener)
+    if (!state.listeners.size) activeAutoCopy.delete(filename)
+  }
+}
+
+const navKeyListeners = new Set<(profile: string, keys: Required<WorkspaceNavPreferences>) => void>()
+export const loadWorkspaceNavigationShortcuts = () => effectiveWorkspaceNavigationKeys(loadSettings())
+export function subscribeWorkspaceNavigationShortcuts(listener: (keys: Required<WorkspaceNavPreferences>) => void) {
+  const profile = profileSettingsPath()
+  const notify = (changed: string, keys: Required<WorkspaceNavPreferences>) => { if (changed === profile) listener(keys) }
+  navKeyListeners.add(notify)
+  return () => { navKeyListeners.delete(notify) }
+}
+
+export function saveReviewedUiPreferences(
+  snapshot: UiPreferencesSnapshot,
+  changes: Partial<UiPreferences>,
+): UiPreferencesSnapshot {
+  if (!snapshot.basis) throw new Error(snapshot.issue)
+  if (snapshot.basis.filename !== profileSettingsPath())
+    throw new Error('Settings profile changed. Reload and review again.')
+  const patch = uiPreferences({ ...changes })
+  if (Object.keys(patch).length !== Object.keys(changes).length)
+    throw new Error('Only UI preferences can be saved here.')
+  const conflict = workspaceNavigationConflict({ ...snapshot.values, ...patch })
+  if (conflict) throw new Error(conflict)
+  const basis = patchSettingsFile(snapshot.basis, patch)
+  if (patch.workboardShortcut !== undefined || patch.problemsShortcut !== undefined) {
+    const keys = effectiveWorkspaceNavigationKeys(uiPreferences(basis.values))
+    for (const listener of navKeyListeners) listener(basis.filename, keys)
+  }
+  const autoCopy = activeAutoCopy.get(basis.filename)
+  if (autoCopy && patch.autoCopySelection !== undefined) {
+    autoCopy.enabled = patch.autoCopySelection
+    for (const listener of autoCopy.listeners) listener(autoCopy.enabled)
+  }
+  return { basis, values: uiPreferences(basis.values) }
+}
+
+/** A landing preference is profile-local and never creates or repairs a file on launch. */
+export const loadLandingViewPreference = (): LandingView =>
+  loadSettings().landingView ?? UI_PREFERENCE_DEFAULTS.landingView
 
 /**
  * Load the saved agent mode preference
