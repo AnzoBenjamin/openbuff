@@ -1,5 +1,7 @@
 import { win32 } from 'node:path'
 
+import { getSystemProcessEnv } from '../utils/env'
+
 export type TerminalSize = { cols: number; rows: number }
 export type TerminalExit = { code: number | null; signal: string | number | null }
 export type TerminalSignal = 'SIGTERM' | 'SIGKILL'
@@ -31,7 +33,8 @@ export function canUseTaskTerminals(): boolean {
 export function localTaskTerminalArgv(): readonly string[] {
   // Never resolve a workspace program via PATH, SHELL, or COMSPEC.
   if (process.platform !== 'win32') return ['/bin/sh', '-i']
-  const systemRoot = process.env.SystemRoot ?? process.env.SYSTEMROOT
+  const env = getSystemProcessEnv()
+  const systemRoot = env.SystemRoot ?? env.SYSTEMROOT
   if (!systemRoot || !/^[a-z]:[\\/]/i.test(systemRoot)) throw new Error('Windows system directory is unavailable')
   return [win32.join(systemRoot, 'System32', 'cmd.exe'), '/d'] // /d disables AutoRun
 }
@@ -39,7 +42,7 @@ export function localTaskTerminalArgv(): readonly string[] {
 export const spawnTaskTerminal: SpawnTaskTerminal = ({ argv, cwd, size, onData, onDrain, onEnd }) => {
   // An interactive local shell runs with the caller's existing OS rights. In
   // particular, it is not a sandbox for a repository or a grant to an agent.
-  const env: NodeJS.ProcessEnv = { ...process.env, TERM: 'xterm-256color' }
+  const env: NodeJS.ProcessEnv = { ...getSystemProcessEnv(), TERM: 'xterm-256color' }
   if (process.platform !== 'win32') {
     delete env.ENV
     delete env.BASH_ENV

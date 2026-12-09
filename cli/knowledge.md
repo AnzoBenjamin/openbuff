@@ -24,7 +24,7 @@
 
 ## Task terminals and Problems
 
-- Jobs exposes a separately admitted human-only PTY through Bun 1.4.4 and OpenTUI's embedded terminal. Worktree/ID/generation fencing applies to data, resize and stop; view Back never starts or stops work. Exit drains and reaps the owned child within finite deadlines; descendant cleanup is not claimed. No agent tool, PLAN override, or attached-host fallback is added.
+- Jobs exposes a separately admitted human-only PTY through Bun 1.4.4 and OpenTUI's embedded terminal. Worktree/ID/generation fencing applies to data, resize and stop; view Back never starts or stops work. Exit drains and reaps the owned child within finite deadlines; descendant cleanup is not claimed. No agent tool, PLAN override, or attached-host fallback is added. Its human shell inherits a snapshot through the CLI environment helper, with `TERM` set explicitly; POSIX noninteractive startup overrides are removed.
 - Problems combines exact current editor versions with bounded captured task and agent diagnostics. Captures can preview current disk but never promote themselves to live editor targets; stale tickets and expired selection keys refuse. UI inspection does not start commands or language servers.
 
 ## Reviewed Changes and editor safeguards
