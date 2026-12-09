@@ -7,7 +7,7 @@ import { showClipboardMessage } from '../utils/clipboard'
 import { getAttachTarget } from '../utils/codebuff-client'
 import { createAnswerCitations } from '../workspace/answer-citations'
 import type { WorkspaceFilesPort } from '../workspace/workspace-files'
-import type { OutputReaderScreenProps } from '../components/output-reader-screen'
+import type { OutputCaptureControls } from '../utils/output-document'
 
 /** A reader overlay uses the existing Chat session's draft, focus and return anchor. */
 export function useAnswerCitationReader({ root, chatId, attachment, files, request, blocked, chatFocused, openFile }: {
@@ -31,7 +31,7 @@ export function useAnswerCitationReader({ root, chatId, attachment, files, reque
     if (citations && !citations.isCurrent() && useOutputReaderStore.getState().request === request) useOutputReaderStore.getState().close()
   })
   const navigate = useEvent(openFile)
-  const citationControls = useMemo<OutputReaderScreenProps['captureControls']>(() => {
+  const citationControls = useMemo<OutputCaptureControls | undefined>(() => {
     if (!request || !citations) return undefined
     const owns = () => citations.isCurrent() && useOutputReaderStore.getState().request === request && !blocked()
     return {
