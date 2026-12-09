@@ -158,7 +158,8 @@ test('Stash validates actual raw parent topology rather than grafted or replaced
   expect((await port.stash!(fakes[1]!, 'index')).notice).toContain('topology')
   // Conversely the original root third parent remains a valid empty-tree comparison.
   expect((await port.stash!(oid, 'untracked')).comparison).toMatchObject({ base: 'empty-tree', target: third })
-})
+  // Multiple real stash/Git probes can exceed Bun’s default five seconds on Windows runners.
+}, 20_000)
 
 test('Stash refuses locally missing stored components without altering index or worktree', async () => {
   const { root, port, oid, indexed } = await stashFixture()

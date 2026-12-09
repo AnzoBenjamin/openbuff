@@ -1084,8 +1084,8 @@ export const initializeThemeWatcher = (setter: (name: ThemeName) => void) => {
 const recomputeSystemTheme = () => {
   const env = getCliEnv()
   // Only recompute if theme is auto-detected (not explicitly set)
-  const envPreference = env.OPEN_TUI_THEME ?? env.OPENTUI_THEME
-  if (envPreference && envPreference.toLowerCase() !== 'opposite') {
+  const envPreference = (env.OPEN_TUI_THEME ?? env.OPENTUI_THEME)?.toLowerCase()
+  if (envPreference === 'dark' || envPreference === 'light') {
     // User explicitly set theme, don't react to system changes
     return
   }

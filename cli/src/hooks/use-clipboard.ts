@@ -8,7 +8,10 @@ import {
   subscribeClipboardMessages,
   unregisterClipboardRenderer,
 } from '../utils/clipboard'
-import { loadSettings } from '../utils/settings'
+import {
+  subscribeAutoCopySelectionPreference,
+  UI_PREFERENCE_DEFAULTS,
+} from '../utils/settings'
 
 function formatDefaultClipboardMessage(text: string): string | null {
   const preview = text.replace(/\s+/g, ' ').trim()
@@ -28,14 +31,20 @@ export const useClipboard = () => {
   )
   const pendingSelectionRef = useRef<string | null>(null)
   const lastCopiedRef = useRef<string | null>(null)
-  // Read the privacy setting once on mount rather than on every selection
-  // event (which fires frequently during text dragging). loadSettings() does
-  // synchronous fs I/O + JSON.parse, so we cache the value in a ref.
-  const autoCopyEnabledRef = useRef(true)
+  // Cache the privacy preference rather than doing filesystem I/O while dragging.
+  const autoCopyEnabledRef = useRef(UI_PREFERENCE_DEFAULTS.autoCopySelection)
 
-  useEffect(() => {
-    autoCopyEnabledRef.current = loadSettings().autoCopySelection ?? true
-  }, [])
+  useEffect(
+    () =>
+      subscribeAutoCopySelectionPreference((enabled) => {
+        autoCopyEnabledRef.current = enabled
+        if (!enabled && pendingCopyTimeoutRef.current) {
+          clearTimeout(pendingCopyTimeoutRef.current)
+          pendingCopyTimeoutRef.current = null
+        }
+      }),
+    [],
+  )
 
   useEffect(() => {
     return subscribeClipboardMessages(setStatusMessage)
@@ -98,7 +107,11 @@ export const useClipboard = () => {
       pendingCopyTimeoutRef.current = setTimeout(() => {
         pendingCopyTimeoutRef.current = null
         const pending = pendingSelectionRef.current
-        if (!pending || pending === lastCopiedRef.current) {
+        if (
+          !autoCopyEnabledRef.current ||
+          !pending ||
+          pending === lastCopiedRef.current
+        ) {
           return
         }
 

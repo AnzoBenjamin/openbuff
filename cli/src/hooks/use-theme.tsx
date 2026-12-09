@@ -7,6 +7,7 @@
 import { create } from 'zustand'
 
 import { getCliEnv } from '../utils/env'
+import { loadSettings, UI_PREFERENCE_DEFAULTS } from '../utils/settings'
 import { themeConfig, buildTheme } from '../utils/theme-config'
 import {
   chatThemes,
@@ -23,6 +24,8 @@ import {
 } from '../utils/theme-system'
 
 import type { ChatTheme, ThemeName } from '../types/theme-system'
+import type { CliEnv } from '../types/env'
+import type { ThemePreference } from '../utils/settings'
 import type { StoreApi, UseBoundStore } from 'zustand'
 
 type ThemeStore = {
@@ -59,13 +62,29 @@ const THEME_PRIORITY: ThemeDetector[] = [
   },
 ]
 
-export const detectSystemTheme = (): ThemeName => {
-  const env = getCliEnv()
-  const envPreference = env.OPEN_TUI_THEME ?? env.OPENTUI_THEME
-  const normalizedEnv = envPreference?.toLowerCase()
+type ThemeEnvironment = Pick<CliEnv, 'OPEN_TUI_THEME' | 'OPENTUI_THEME'>
 
-  if (normalizedEnv === 'dark' || normalizedEnv === 'light') {
-    return normalizedEnv
+export function getThemeEnvironmentOverride(
+  env: ThemeEnvironment = getCliEnv(),
+) {
+  const variable =
+    env.OPEN_TUI_THEME === undefined ? 'OPENTUI_THEME' : 'OPEN_TUI_THEME'
+  const value = env[variable]?.toLowerCase()
+  return value === 'dark' || value === 'light' || value === 'opposite'
+    ? { variable, value }
+    : undefined
+}
+
+export const detectSystemTheme = (
+  preference?: ThemePreference,
+  env: ThemeEnvironment = getCliEnv(),
+): ThemeName => {
+  const override = getThemeEnvironmentOverride(env)?.value
+  if (override === 'dark' || override === 'light') return override
+  if (!override) {
+    const profile =
+      preference ?? loadSettings().theme ?? UI_PREFERENCE_DEFAULTS.theme
+    if (profile !== 'system') return profile
   }
 
   const preferredTheme = (): ThemeName => {
@@ -80,7 +99,7 @@ export const detectSystemTheme = (): ThemeName => {
 
   const resolved = preferredTheme()
 
-  if (normalizedEnv === 'opposite') {
+  if (override === 'opposite') {
     return resolved === 'dark' ? 'light' : 'dark'
   }
 
@@ -137,19 +156,8 @@ export function initializeThemeStore() {
   // built, index.tsx applies it via applyOscDetectedThemeToStore() below.
 }
 
-/**
- * Apply the OSC-detected theme to an already-initialized store.
- *
- * The OSC probe runs concurrently with startup (P1-T9) and can resolve after
- * initializeThemeStore() built the initial theme from env/IDE detectors. When
- * those higher-priority detectors did NOT resolve a theme, the store built the
- * platform fallback; this re-runs detection now that the OSC result is cached
- * and applies it. No-op when the store is uninitialized, when the user pinned
- * a theme via env, or when the resolved theme already matches — so the only
- * observable change is the theme flipping from the platform fallback to the
- * OSC-detected value, exactly as if the probe had been awaited before init.
- */
-export function applyOscDetectedThemeToStore(): void {
+/** Apply a reviewed preference or a late OSC detection using the same startup precedence. */
+export function refreshThemeFromPreferences(): void {
   if (!themeStoreInitialized) {
     return
   }
@@ -159,6 +167,8 @@ export function applyOscDetectedThemeToStore(): void {
   }
   useThemeStore.getState().setThemeName(resolvedName)
 }
+
+export const applyOscDetectedThemeToStore = refreshThemeFromPreferences
 
 export const useTheme = (): ChatTheme => {
   return useThemeStore((state) => state.theme)

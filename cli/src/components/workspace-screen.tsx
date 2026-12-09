@@ -21,7 +21,7 @@ function section(row: WorkspaceSessionRow) {
 
 export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
   recoveryNotice, suspended = false, isInputActive, nextAttention, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
-  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges,
+  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges, onWorkboard,
 }: {
   scope: string
   projectLabel: string
@@ -47,6 +47,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   onSetLead?(): void
   onFiles?(): void
   onChanges?(): void
+  onWorkboard?(): void
 }) {
   const ownsInput = () => !suspended && isInputActive?.() !== false
   const theme = useTheme()
@@ -110,6 +111,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     if (key === 'escape' || key === 'f7') onClose()
     else if (key === 't' && !event.shift && next.inspect) void next.inspect()
     else if (next.checking()) return // The old list no longer owns Enter or session actions.
+    else if (key === 'b' && onWorkboard) onWorkboard()
     else if (key === 'f' && onFiles) onFiles()
     else if (key === 'g' && onChanges) onChanges()
     else if (key === 'a' || key === 'f8') onActivity()
@@ -141,7 +143,10 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
       {line(`Workspace · ${projectLabel}`, true)}
       {line(`Sessions waiting ${waiting.length + Number(current?.status === 'Waiting for input')} · Running ${running.length} · Recent ${recent.length}`)}
       {next.control}
-      {line(`A Agents · J Worktree jobs`)}
+      <box flexDirection="row" height={1} gap={2}>
+        {line('A Agents · J Worktree jobs')}
+        {onWorkboard && <Button focusable={false} isInputActive={controlsActive} onClick={onWorkboard}><text fg={theme.link}>B Workboard</text></Button>}
+      </box>
       {line(`C Sessions & inbox${unread ? ` (${unread} unread)` : ''}${onManagedWorkers ? ' · M Managed workers' : ''}`)}
       {onNewChat || onHistory || onSetLead ? (
         <box flexDirection="row" gap={2}>

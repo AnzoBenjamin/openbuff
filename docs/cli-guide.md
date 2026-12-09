@@ -105,6 +105,12 @@ In **Jobs**, Enter on an unambiguous absolute in-worktree `path:line` in a local
 
 Interactive terminals use Bun’s local PTY/ConPTY on Linux, macOS and Windows. Attached sessions, PLAN and unsupported runtimes cannot open a local shell from this view. Existing agent Jobs remain captured logs with their own ownership and stop rules; they cannot be converted to interactive terminals.
 
+### Workboard and preferences
+
+Press **F7 → B Workboard**, or choose **Workboard** from **Ctrl+P**. Tabs **1–5** show Attention, All, Pinned, Running and Recent. **/** filters by title, status or source. **T Next needs me** inspects the oldest observed wait first, then failures and unseen review evidence. It does not accept an offer, resolve a note, acknowledge a result or act on a process. **Enter** inspects the exact selection; **O** opens a reported session or worker destination through its existing guards. **P** toggles a private local pin; **R** refreshes the admitted sources. Attached boards do not read client-side notes or jobs. **Esc** returns to the same view and draft.
+
+Choose **S Preferences** on the Workboard or **Workspace preferences** in the palette. Review and explicitly save profile changes for theme, startup landing and auto-copy selection. Optional Workboard and Problems keys can be **Off**, **F1**, **F11**, or **F12**; they work only in bare Chat. Conflicting assignments are refused and built-in shortcuts stay unchanged. **Tab → Shortcuts** shows searchable, context-labelled bindings.
+
 In **F7 Workspace**, **T Next needs me** (also clickable) opens the oldest incoming assignment offer for your authenticated worker before a completed assignment reported to your lead. **Esc** goes back to the same Workspace selection. Viewing a result here marks it seen only in this Chat view; it does not accept, start, acknowledge or resolve anything. Offers remain pending until explicitly answered in Sessions & inbox. Live questions and approvals still preempt this view. The separate **Needs attention** group lists waiting, blocked, interrupted and failed work; it is not a global cross-worktree queue.
 
 ### Attachments and queued work
