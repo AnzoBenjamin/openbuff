@@ -19,6 +19,7 @@ import { readDocumentRows } from '../utils/reading-state'
 import stringWidth from 'string-width'
 import { createTextPasteHandler } from '../utils/strings'
 import type {
+  OutputCaptureControls,
   OutputDocument,
   OutputLocation,
   OutputKind,
@@ -54,21 +55,8 @@ export interface OutputReaderScreenProps {
   suspended?: boolean
   /** Event-time ownership; `suspended` may not have committed yet. */
   isInputActive?: () => boolean
-  /** Optional controls for a standalone, bounded capture, not a live stream. */
-  captureControls?: {
-    context: string
-    status?: string
-    older?: () => void
-    newer?: () => void
-    refreshTail?: () => void
-    /** Explicitly navigate to the current workspace file from this exact catalog row. */
-    openCurrentFile?: (capture: OutputDocument, line: number) => void
-    /** Resolve a source detail for the exact retained document and logical line. */
-    openSource?: (
-      capture: OutputDocument, line: number, signal: AbortSignal,
-      complete: (result: OutputDocument | string) => void,
-    ) => void
-  }
+  /** Optional controls for a standalone, bounded capture. */
+  captureControls?: OutputCaptureControls
   onClose: () => void
   onReturnToMessage?: (messageId: string, toolCallId?: string) => void
 }

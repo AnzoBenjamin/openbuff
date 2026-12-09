@@ -22,6 +22,12 @@
 - Recovery directory handles enter cleanup ownership immediately after open, before metadata or canonical-path awaits. Disposal blocks new recovery admission synchronously, aborts pending initialization, waits for settlement and closes every retained resource; cleanup errors propagate after all closes are attempted.
 - Native transaction fixtures advertise physical roots even when the editor opens a lexical alias. Integration calls that assert an exact file-identity conflict use the editor's repository-relative request path so Windows TEMP aliases cannot cause an earlier path refusal. Recovery cap checks exercise all 64 records with a host-appropriate correctness deadline; macOS permission checks stay fresh per operation.
 
+## Task terminals and Problems
+
+- Jobs exposes a separately admitted human-only PTY through Bun 1.4.4 and OpenTUI's embedded terminal. Worktree/ID/generation fencing applies to data, resize and stop; view Back never starts or stops work. Exit drains and reaps the owned child within finite deadlines; descendant cleanup is not claimed. No agent tool, PLAN override, or attached-host fallback is added. Its human shell inherits a snapshot through the CLI environment helper, with `TERM` set explicitly; POSIX noninteractive startup overrides are removed.
+- Problems combines exact current editor versions with bounded captured task and agent diagnostics. Captures may preview current disk, but stale tickets and expired selection keys refuse. UI inspection does not start commands or language servers.
+- Output capture controls are typed at the document boundary so consumers of the store do not import the terminal renderer.
+
 ## Reviewed Changes and editor safeguards
 
 - A displayed editor revision stays paired with its source bytes until a conflict is accepted. Inline recovery refuses to replace a dirty buffer, explicit line jumps move the editable caret, and undo keeps the newest transactions within its count and byte budgets.

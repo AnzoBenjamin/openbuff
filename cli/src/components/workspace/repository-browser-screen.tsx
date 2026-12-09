@@ -38,6 +38,7 @@ import { EditorTabs } from '../../editor/editor-tabs'
 import { FileSearchScreen } from './file-search-screen'
 import { createWorkspaceObservation, type WorkspaceObservation } from '../../workspace/workspace-observation'
 import type { WorkspaceFileSnapshot } from '../../workspace/workspace-files'
+import { isWorkspaceProblemLocation, type WorkspaceProblemLocation, type WorkspaceProblems } from '../../workspace/workspace-problems'
 
 type Mode = 'files' | 'changes'
 export type { WorkspaceSourceSelection } from '../../workspace/source-selection'
@@ -47,6 +48,7 @@ export interface RepositoryBrowserScreenProps {
   openLocation?: Readonly<{ path: string; line: number }>
   embedded?: boolean
   editorServices?: EditorServices
+  problems?: WorkspaceProblems
   observation?: WorkspaceObservation
   root: string
   files?: WorkspaceFilesPort
@@ -87,7 +89,7 @@ export function RepositoryBrowserScreen(props: RepositoryBrowserScreenProps) {
 }
 
 function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded = false, root, files: suppliedFiles, git, gitIndex, gitCommit, gitDiscard, gitMerge, historyPort, reviewStore, reviewRuns, unavailable, suspended = false,
-  onClose, onModeChange, onInspect, onAttachSelection, onEditorDirtyChange, isInputActive, editorServices, observation: suppliedObservation }: RepositoryBrowserScreenProps) {
+  onClose, onModeChange, onInspect, onAttachSelection, onEditorDirtyChange, isInputActive, editorServices, problems, observation: suppliedObservation }: RepositoryBrowserScreenProps) {
   const [changeFilter, setChangeFilter] = useState<ChangeFilter>('all')
   const filterRef = useRef<ChangeFilter>('all')
   const [comparison, setComparison] = useState<WorkspaceGitComparison>()
@@ -173,6 +175,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
   const previousSuspension = useRef(suspended)
   const detailBusy = useRef(false)
   const editorKeyboard = useRef<((event: KeyEvent) => void) | undefined>(undefined)
+  const openEditorProblem = useRef<((location: WorkspaceProblemLocation) => boolean) | undefined>(undefined)
   const listRequest = useRef<AbortController | undefined>(undefined)
   const detailRequest = useRef<AbortController | undefined>(undefined)
   const historyRequest = useRef<AbortController | undefined>(undefined)
@@ -398,8 +401,19 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
   useEffect(() => {
     if (!openLocation || mode !== 'files' || suspended || consumedLocation.current === openLocation || isSuspended()) return
     consumedLocation.current = openLocation
+    const diagnostic = isWorkspaceProblemLocation(openLocation)
     if (searchOpen || replaceOpen || fileActionsOpen || recoveryOpen || actionsOpen) {
-      setListNotice('Close the open Files panel, then reopen the citation.'); return
+      setListNotice(`Close the open Files panel, then reopen the ${diagnostic ? 'problem' : 'citation'}.`); return
+    }
+    if (diagnostic) {
+      // Never re-read disk or treat an expired/cross-Chat diagnostic as a regular citation.
+      if (problems?.matchesRoot(root) && problems.canOpenEditor(openLocation) && openEditorProblem.current) {
+        const restoredFocus = focusRef.current
+        cancelDetail(); moveFocus('detail')
+        if (openEditorProblem.current(openLocation)) { setListNotice(''); return }
+        moveFocus(restoredFocus)
+      }
+      setListNotice('Editor problem is no longer available. Request Diagnostics again.'); return
     }
     const { path, line } = openLocation
     void open({ key: path, path, label: path, file: { path, name: path, kind: 'file' } }, line, false, true)
@@ -898,7 +912,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
       {wide && <box width={1} flexShrink={0} backgroundColor={theme.border} />}
       <box visible={wide || focus === 'detail'} width={detailWidth} flexShrink={0} minHeight={0} paddingLeft={1} paddingRight={1} flexDirection="column" overflow="hidden">
         {editorDetail && detailState && <text height={1} flexShrink={0} wrapMode="none" fg={theme.warning}>{fit(detailState, detailWidth - 2)}</text>}
-        {editorServices && files && mode === 'files' && capture?.file ? <TerminalViewport.Provider value={{ width: Math.max(1, detailWidth - 2), height: bodyHeight ?? page }}><EditorPane root={root} compareRevision={git?.range && git.revisionFile ? compareRevision : undefined} editorTabs={editorTabs} tabsRevision={tabsRevision} onActivePathChange={setActiveEditorPath} onReveal={reveal} onOpen={(path, line) => { void open({ key: path, path, label: path, file: { path, name: path.split('/').at(-1)!, kind: 'file' } }, line) }} snapshot={capture.file} preview={capture.preview} observation={observation} onDirtyChange={onEditorDirtyChange} initialLine={capture.initialLine} files={files} services={editorServices} active={focus === 'detail' && !suspended && !actionsOpen && !searchOpen && !replaceOpen && !recoveryOpen && !fileActionsOpen} registerKeyboard={handler => { editorKeyboard.current = handler; return () => { if (editorKeyboard.current === handler) editorKeyboard.current = undefined } }} isInputActive={() => focusRef.current === 'detail' && inputAvailable()} onLeave={() => moveFocus('list')} onAttach={onAttachSelection} /></TerminalViewport.Provider> : <>
+        {editorServices && files && mode === 'files' && capture?.file ? <TerminalViewport.Provider value={{ width: Math.max(1, detailWidth - 2), height: bodyHeight ?? page }}><EditorPane root={root} problems={problems} registerProblemOpen={handler => { openEditorProblem.current = handler; return () => { if (openEditorProblem.current === handler) openEditorProblem.current = undefined } }} compareRevision={git?.range && git.revisionFile ? compareRevision : undefined} editorTabs={editorTabs} tabsRevision={tabsRevision} onActivePathChange={setActiveEditorPath} onReveal={reveal} onOpen={(path, line) => { void open({ key: path, path, label: path, file: { path, name: path.split('/').at(-1)!, kind: 'file' } }, line) }} snapshot={capture.file} preview={capture.preview} observation={observation} onDirtyChange={onEditorDirtyChange} initialLine={capture.initialLine} files={files} services={editorServices} active={focus === 'detail' && !suspended && !actionsOpen && !searchOpen && !replaceOpen && !recoveryOpen && !fileActionsOpen} registerKeyboard={handler => { editorKeyboard.current = handler; return () => { if (editorKeyboard.current === handler) editorKeyboard.current = undefined } }} isInputActive={() => focusRef.current === 'detail' && inputAvailable()} onLeave={() => moveFocus('list')} onAttach={onAttachSelection} /></TerminalViewport.Provider> : <>
         <text fg={focus === 'detail' && !suspended ? theme.primary : theme.muted} attributes={TextAttributes.BOLD} wrapMode="none">{fit(capture ? `Read-only · ${capture.document.title}` : 'Preview', detailWidth - 2)}</text>
         {selection && line(`Selecting lines ${Math.min(selection.anchor, selection.line) + 1}–${Math.max(selection.anchor, selection.line) + 1}`, detailWidth - 2, true)}
         {detailState ? line(detailState, detailWidth - 2) : capture ? <>

@@ -82,6 +82,20 @@ export interface OutputDocument {
   copySection?(landmarkId: string): string | undefined
 }
 
+/** Standalone capture controls, scoped to a retained document and its owner. */
+export type OutputCaptureControls = {
+  context: string
+  status?: string
+  older?: () => void
+  newer?: () => void
+  refreshTail?: () => void
+  openCurrentFile?: (capture: OutputDocument, line: number) => void
+  openSource?: (
+    capture: OutputDocument, line: number, signal: AbortSignal,
+    complete: (result: OutputDocument | string) => void,
+  ) => void
+}
+
 const cleanLine = (text: string) =>
   stripAnsiSequences(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
 let nextDocumentRevision = 0

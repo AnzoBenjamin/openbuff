@@ -29,6 +29,7 @@ import { useOutputReaderStore } from '../../state/output-reader-store'
 import { createWorkspaceDocument } from '../../workspace/workspace-document'
 import { readWorkspaceLineWindow } from '../../workspace/workspace-lines'
 import type { WorkspaceObservation } from '../../workspace/workspace-observation'
+import type { WorkspaceProblemLocation, WorkspaceProblems } from '../../workspace/workspace-problems'
 import { WorkspaceActionBar, WorkspaceActionsMenu, type WorkspaceAction } from './workspace-actions'
 
 export type EditorLanguagePort = Pick<EditorLanguageService, 'request' | 'dispose'> & Partial<Pick<EditorLanguageService, 'releaseDocument'>>
@@ -85,7 +86,7 @@ const sameComparedDisk = (a: ComparedDisk | undefined, b: ComparedDisk) =>
   sameWorkspaceMutationBasis(a.diskIdentity, b.diskIdentity)
 
 /** One buffer owner per path; switching previews never discards dirty content. */
-export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange, compareRevision }: {
+export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange, compareRevision, problems, registerProblemOpen }: {
   root: string; snapshot: WorkspaceFileSnapshot; preview?: boolean; files: WorkspaceFilesPort; services: EditorServices; observation?: WorkspaceObservation
   editorTabs?: EditorTabs; tabsRevision?: number; onActivePathChange?(path: string): void; onReveal?(path: string): void
   active: boolean; initialLine?: number; isInputActive?(): boolean; onLeave(): void
@@ -94,6 +95,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   onOpen?(path: string, line?: number): void
   onDirtyChange?(path: string, dirty: boolean): void
   compareRevision?: EditorCompareRevision
+  problems?: WorkspaceProblems
+  registerProblemOpen?(handler: (location: WorkspaceProblemLocation) => boolean): () => void
 }) {
   const theme = useTheme()
   const palette = useMemo(() => createMarkdownPalette(theme), [theme])
@@ -447,9 +450,17 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     setPrompt(undefined); setQuery(''); render()
   }
   const languageActions = useEditorLanguage({ root, files, tabs: tabLifecycle.current, service: services.language,
+    problems: problems?.matchesRoot(root) ? problems : undefined,
     current, path: () => pathRef.current, enabled: contentActive, canMutate: () => recoveryReadyRef.current, notice: setNotice, update, jump: jumpToLine,
     changed: paths => { for (const path of paths) { const tab = tabs.current.get(path); if (tab) { tabLifecycle.current.pin(path); onDirtyChange?.(path, tab.buffer.snapshot().dirty); rememberRecovery(tab, false) } }; update() },
     open: (target, line) => onOpen?.(target, line), width: terminalWidth, height: terminalHeight })
+  useLayoutEffect(() => registerProblemOpen?.(location => {
+    const tab = tabs.current.get(location.path)
+    if (!contentActive() || !tab || tab.limited || location.line > tab.buffer.lineCount || !problems?.canOpenEditor(location)) return false
+    switchTab(location.path, location.line)
+    setNotice('Diagnostic location opened · original editor buffer')
+    return true
+  }))
   const runShortcut = (event: EditorShortcut): boolean => {
     if (!editingRef.current && event.option && !event.ctrl && ['left', 'right'].includes(event.name)) {
       void navigateHistory(event.name === 'left' ? -1 : 1); return true
