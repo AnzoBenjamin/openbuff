@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from 'react'
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useKeyboard } from '@opentui/react'
 
 import { useTerminalDimensions } from '../../hooks/use-terminal-dimensions'
@@ -16,6 +16,7 @@ import {
 } from '../../utils/settings'
 import { createTextPasteHandler } from '../../utils/strings'
 import { effectiveWorkspaceNavigationKeys, workspaceNavigationConflict } from '../../utils/workspace-keybindings'
+import { loadWorkspaceKeymap } from '../../utils/workspace-keymap-settings'
 import { useChatStore } from '../../state/chat-store'
 import { usePermissionsStore } from '../../state/permissions-store'
 import { sliceTextCells } from '../../utils/text-boundaries'
@@ -38,6 +39,7 @@ export interface WorkspacePreferencesScreenProps {
   suspended?: boolean
   isInputActive?(): boolean
   onClose(): void
+  onOpenKeymap?(): void
 }
 
 /** Profile-local preferences and read-only shortcut discovery. No command dispatch. */
@@ -45,6 +47,7 @@ export function WorkspacePreferencesScreen({
   suspended = false,
   isInputActive,
   onClose,
+  onOpenKeymap,
 }: WorkspacePreferencesScreenProps) {
   const theme = useTheme()
   const { terminalHeight: height, terminalWidth: width } =
@@ -88,6 +91,7 @@ export function WorkspacePreferencesScreen({
     autoCopySelection:
       getEffectiveAutoCopySelection() ?? saved.autoCopySelection,
   }
+  const navigation = useMemo(loadWorkspaceKeymap, [snapshot, suspended])
   const pending = preferenceChanges(snapshot.values, draft)
   const dirty = Object.keys(pending).length > 0
   const conflict = workspaceNavigationConflict(draft)
@@ -189,7 +193,8 @@ export function WorkspacePreferencesScreen({
       if (key === 'escape') setReview(undefined)
       else if (key === 'y') save()
       else return false
-    } else if (key === 'escape') onClose()
+    } else if (tab === 'preferences' && key === 'k' && onOpenKeymap) onOpenKeymap()
+    else if (key === 'escape') onClose()
     else if (key === 'tab')
       chooseTab(tab === 'preferences' ? 'shortcuts' : 'preferences')
     else if (tab === 'shortcuts') {
@@ -263,6 +268,9 @@ export function WorkspacePreferencesScreen({
             Shortcuts
           </text>
         </Button>
+        {onOpenKeymap && <Button focusable={false} isInputActive={() => active() && !armed.current} onClick={onOpenKeymap}>
+          <text fg={theme.link} wrapMode="none">K Navigation keymap</text>
+        </Button>}
       </box>
       {review ? (
         <>
@@ -376,7 +384,7 @@ export function WorkspacePreferencesScreen({
               </Button>
               <text fg={theme.muted} wrapMode="none">
                 {fit(
-                  `  Effective: ${preferenceLabel(effective[key])} · Default: ${preferenceLabel(UI_PREFERENCE_DEFAULTS[key])}`,
+                  `  Effective: ${key === 'workboardShortcut' || key === 'problemsShortcut' ? (navigation[key === 'workboardShortcut' ? 'workboard' : 'problems'] === 'off' ? 'Off' : navigation[key === 'workboardShortcut' ? 'workboard' : 'problems'].toUpperCase()) + ' · Legacy fallback' : preferenceLabel(effective[key])} · Default: ${preferenceLabel(UI_PREFERENCE_DEFAULTS[key])}`,
                 )}
               </text>
             </box>

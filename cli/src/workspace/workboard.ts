@@ -115,6 +115,8 @@ export function projectWorkboard(input: WorkboardInputs): WorkboardItem[] {
   return entries.filter(row => counts.get(row.key) === 1 && (row.target.kind !== 'assignment' || assignmentIds.get(row.target.task.id) === 1)).sort(rank)
 }
 
+export const mergeWorkboardScopes = (...sections: ReadonlyArray<readonly WorkboardItem[]>) => sections.flat().sort(rank)
+
 export const nextWorkboardItem = (items: readonly WorkboardItem[]) =>
   items.find(row => row.priority !== undefined && !row.inspected)
 

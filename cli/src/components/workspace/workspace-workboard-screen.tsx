@@ -24,6 +24,8 @@ type Props = {
   onRefresh(): void
   onChanges?(): void
   onPreferences?(): void
+  onDock?(): void
+  worktrees?: readonly { scope: string; label: string }[]
   onClose(): void
 }
 
@@ -42,7 +44,7 @@ export function WorkspaceWorkboardScreen(props: Props) {
   const detailWidth = Math.max(1, cells - listWidth - 3)
   const latest = useRef(props); latest.current = props
   const active = () => !latest.current.suspended && latest.current.isInputActive?.() !== false
-  const [view, renderView] = useState<{ filter: WorkboardFilter; query: string; selected?: string; search: boolean }>({ filter: 'attention', query: '', search: false })
+  const [view, renderView] = useState<{ filter: WorkboardFilter; query: string; selected?: string; search: boolean; scope?: string }>({ filter: 'attention', query: '', search: false })
   const state = useRef(view)
   const change = (patch: Partial<typeof view>) => { state.current = { ...state.current, ...patch }; renderView(state.current) }
   const [input, setInput] = useState({ text: '', cursorPosition: 0 })
@@ -61,13 +63,20 @@ export function WorkspaceWorkboardScreen(props: Props) {
     return () => { disarm(); close.forEach(unsubscribe => unsubscribe()) }
   }, [])
 
-  const filtered = selectWorkboardItems(props.rows, view.filter, view.query, props.pins)
+  const matchingScope = (rows: readonly WorkboardItem[], scope?: string) => scope === undefined ? rows : rows.filter(row => row.scope === scope)
+  const filtered = selectWorkboardItems(matchingScope(props.rows, view.scope), view.filter, view.query, props.pins)
   const row = filtered.find(item => item.key === view.selected)
   const index = filtered.indexOf(row!)
   const page = Math.max(1, Math.min(47, terminalHeight - (wide ? 7 : 9)))
   const start = Math.max(0, Math.min(index - Math.floor(page / 2), filtered.length - page))
   const next = nextWorkboardItem(props.rows)
-  const visible = () => selectWorkboardItems(latest.current.rows, state.current.filter, state.current.query, latest.current.pins)
+  const visible = () => selectWorkboardItems(matchingScope(latest.current.rows, state.current.scope), state.current.filter, state.current.query, latest.current.pins)
+  const cycleScope = () => {
+    if (!available()) return
+    const choices = [undefined, ...(latest.current.worktrees ?? []).map(item => item.scope)]
+    change({ scope: choices[(choices.indexOf(state.current.scope) + 1) % choices.length] })
+    setNotice('')
+  }
   const selected = () => visible().find(item => item.key === state.current.selected)
   const available = () => active() && !state.current.search && !pending.current
   const pick = (item: WorkboardItem) => {
@@ -85,7 +94,7 @@ export function WorkspaceWorkboardScreen(props: Props) {
     if (!available()) return
     const target = attention ? nextWorkboardItem(latest.current.rows) : selected()
     if (!target) { setNotice(attention ? 'No unseen actionable item in these observations.' : 'Choose an exact item first.'); return }
-    if (attention) change({ selected: target.key, query: '', filter: 'attention' })
+    if (attention) change({ selected: target.key, query: '', filter: 'attention', scope: undefined })
     const token = pending.current = Symbol()
     const stillCurrent = () => pending.current === token && active() && state.current.selected === target.key &&
       sameWorkboardItem(target, latest.current.rows.find(item => item.key === target.key)) &&
@@ -133,6 +142,8 @@ export function WorkspaceWorkboardScreen(props: Props) {
     else if (key === 'r') { latest.current.onRefresh(); setNotice('Refreshing scoped observations…') }
     else if (key === 'c' && latest.current.onChanges) latest.current.onChanges()
     else if (key === 's' && latest.current.onPreferences) latest.current.onPreferences()
+    else if (key === 'd' && latest.current.onDock) latest.current.onDock()
+    else if (key === 'w' && latest.current.worktrees?.length) cycleScope()
     else if (/^[1-5]$/.test(key)) reach(filters[Number(key) - 1]![0])
     else if (['up', 'down', 'pageup', 'pagedown', 'home', 'end'].includes(key)) move(key)
     else return
@@ -141,7 +152,8 @@ export function WorkspaceWorkboardScreen(props: Props) {
   const fit = (value: string, width = cells) => sliceTextCells(value.replace(/[\p{Cc}\p{Cf}]/gu, ' '), 0, Math.max(1, width))
   const label = (value: string, width = cells, emphasis = false) => <text height={1} flexShrink={0} wrapMode="none" fg={emphasis ? theme.primary : theme.muted}>{fit(value, width)}</text>
   const action = (name: string, fn: () => void) => <Button focusable={false} isInputActive={available} onClick={fn}>{label(name, cells, true)}</Button>
-  const heading = next ? `T Next needs me · ${next.source}: ${next.title}` : 'Next needs me · none in admitted observations'
+  const sourceName = (item: WorkboardItem) => (props.worktrees?.length ?? 0) > 1 ? props.worktrees?.find(root => root.scope === item.scope)?.label : undefined
+  const heading = next ? `T Next needs me · ${sourceName(next) ? sourceName(next) + ' · ' : ''}${next.source}: ${next.title}` : 'Next needs me · none in admitted observations'
 
   return <box width="100%" height="100%" paddingX={1} flexDirection="column" overflow="hidden" backgroundColor={theme.background}>
     {label(`Workboard · ${props.title}`, cells, true)}
@@ -161,7 +173,7 @@ export function WorkspaceWorkboardScreen(props: Props) {
       <box flexDirection="column" width={listWidth} minHeight={0} overflow="hidden">
         {!filtered.length && label('No results in this tab.', listWidth)}
         {filtered.slice(start, start + page).map(item => <Button key={item.key} focusable={false} isInputActive={available} onClick={() => pick(item)} height={1}>
-          <text fg={row?.key === item.key ? theme.primary : theme.foreground} wrapMode="none">{fit(`${row?.key === item.key ? '›' : ' '} ${props.pins.includes(item.key) ? '◆ ' : ''}${item.source} · ${item.title} · ${item.status}${item.freshness === 'last-seen' ? ' (last seen)' : ''}`, listWidth)}</text>
+          <text fg={row?.key === item.key ? theme.primary : theme.foreground} wrapMode="none">{fit(`${row?.key === item.key ? '›' : ' '} ${props.pins.includes(item.key) ? '◆ ' : ''}${sourceName(item) ? sourceName(item) + ' · ' : ''}${item.source} · ${item.title} · ${item.status}${item.freshness === 'last-seen' ? ' (last seen)' : ''}`, listWidth)}</text>
         </Button>)}
       </box>
       {wide && <box flexDirection="column" width={detailWidth} overflow="hidden" paddingX={1} backgroundColor={theme.surface}>
@@ -181,7 +193,9 @@ export function WorkspaceWorkboardScreen(props: Props) {
     </box>
     <box height={1} flexShrink={0} flexDirection="row" gap={2} overflow="hidden">
       {row?.target.kind === 'session' && props.onDestination && action('O Open exact target', navigate)}
-      {props.onChanges && action('C Worktree changes', props.onChanges)}{props.onPreferences && action('S Preferences', props.onPreferences)}
+      {props.onChanges && action('C Changes', props.onChanges)}{props.onPreferences && action('S Preferences', props.onPreferences)}
+      {props.onDock && action('D Dock', props.onDock)}
+      {!!props.worktrees?.length && action(view.scope ? `W ${props.worktrees.find(root => root.scope === view.scope)?.label ?? 'Unavailable'}` : 'W All scopes', cycleScope)}
     </box>
   </box>
 }

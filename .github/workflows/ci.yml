@@ -232,6 +232,9 @@ jobs:
           src/workspace/__tests__/workboard-evidence.test.ts
           src/workspace/__tests__/workboard-pins.test.ts
           src/components/workspace/__tests__/workspace-preferences-model.test.ts
+          src/workspace/__tests__/worktree-dock.test.ts
+          src/utils/__tests__/workspace-command-keymap.test.ts
+          src/utils/__tests__/workspace-keymap-settings.test.ts
           src/workspace/__tests__/workspace-problems.test.ts
           src/workspace/__tests__/task-terminals.test.ts
           src/workspace/__tests__/workspace-git.test.ts
@@ -280,6 +283,7 @@ jobs:
           src/components/__tests__/workspace-screen.test.tsx
           src/components/workspace/__tests__/workspace-workboard-screen.test.tsx
           src/components/workspace/__tests__/workspace-preferences-screen.test.tsx
+          src/components/workspace/__tests__/workspace-keymap-screen.test.tsx
           src/components/workspace/__tests__/workspace-problems-screen.test.tsx
           src/components/workspace/__tests__/file-search-screen.test.tsx
           src/components/workspace/__tests__/repository-browser-screen.test.tsx
