@@ -136,9 +136,13 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light', check
     })
     return frame()
   }
-  const see = async (text: string) => {
+  const see = async (text: string, timeoutMs?: number) => {
     let output = ''
-    for (let attempt = 0; attempt < 80; attempt++) { output = await frame(); if (output.includes(text)) return output }
+    const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs
+    for (let attempt = 0; deadline === undefined ? attempt < 80 : performance.now() < deadline; attempt++) {
+      output = await frame()
+      if (output.includes(text)) return output
+    }
     throw new Error(`Missing ${text}:\n${output}`)
   }
   const palette = async (search: string) => {
@@ -294,7 +298,10 @@ renderTest('answer citations prefer the answer capture, open the current file at
     expect(await ui.frame()).toMatch(/2\s+beta source/)
     await ui.see('E Edit') // Recovery admission can be asynchronous on native runners.
     expect(await ui.press('e')).toContain('Editing · fixture.ts')
-    await ui.press('Z'); await ui.press('\x13'); await ui.see('Saved · exact disk basis verified')
+    await ui.press('Z'); await ui.press('\x13')
+    // Hosted Windows CAS and ACL verification can outlast the render-only polling budget.
+    // Observe one save to settlement; never retry it or accept the intermediate Saving state.
+    await ui.see('Saved · exact disk basis verified', 10_000)
     const { readFileSync } = await import('node:fs')
     expect(readFileSync(path.join(ui.root, 'fixture.ts'), 'utf8')).toBe('alpha source\nZbeta source\ngamma source\n')
     await ui.press('f4'); await ui.press('X')
@@ -302,7 +309,7 @@ renderTest('answer citations prefer the answer capture, open the current file at
     expect(useChatStore.getState().pendingAttachments.map(item => item.id)).toEqual(['kept-citation'])
     expect(ui.calls()).toBe(0)
   } finally { await ui.close() }
-}, 15_000)
+}, 25_000)
 
 renderTest('reviewed alternate navigation shortcuts apply in bare Chat and leave built-in routes intact', async () => {
   const ui = await fixture(90, 24)
