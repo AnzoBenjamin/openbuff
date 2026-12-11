@@ -22,6 +22,7 @@ import { openFileAtPath } from './utils/open-file'
 import { formatCwd } from './utils/path-helpers'
 import { consumeCapturedEarlyInput } from './utils/early-input-capture'
 
+import type { DockProjectFence } from './utils/project-transition'
 import type { MultilineInputHandle } from './components/multiline-input'
 import type { AgentMode } from './utils/constants'
 import type { AuthStatus } from './utils/status-indicator-state'
@@ -36,7 +37,7 @@ interface AppProps {
   continueChatId?: string
   initialMode?: AgentMode
   showProjectPicker: boolean
-  onProjectChange: (projectPath: string) => void | Promise<void>
+  onProjectChange: (projectPath: string, dock?: DockProjectFence) => void | Promise<void>
   launchIntent?: LaunchIntent
   projectSwitchError?: string
   switchingProject?: boolean
@@ -276,6 +277,7 @@ export const App = ({
       gitRoot={gitRoot}
       onSwitchToGitRoot={handleSwitchToGitRoot}
       onWorkspaceResume={handleWorkspaceResume}
+      onWorkspaceSwitchRoot={onProjectChange}
       workspaceRestore={workspaceRestore}
       onNewChat={handleNewChat}
     />
@@ -300,6 +302,7 @@ interface AuthedSurfaceProps {
   gitRoot: string | null | undefined
   onSwitchToGitRoot: () => void
   onWorkspaceResume: (target: WorkspaceDraftTarget) => boolean
+  onWorkspaceSwitchRoot: (root: string, dock: DockProjectFence) => void | Promise<void>
   workspaceRestore?: WorkspaceDraftTarget
   onNewChat: (scope: string) => boolean
 }
@@ -322,6 +325,7 @@ const AuthedSurface = ({
   gitRoot,
   onSwitchToGitRoot,
   onWorkspaceResume,
+  onWorkspaceSwitchRoot,
   workspaceRestore,
   onNewChat,
 }: AuthedSurfaceProps) => {
@@ -344,6 +348,7 @@ const AuthedSurface = ({
       gitRoot={gitRoot}
       onSwitchToGitRoot={onSwitchToGitRoot}
       onWorkspaceResume={onWorkspaceResume}
+      onWorkspaceSwitchRoot={onWorkspaceSwitchRoot}
       workspaceRestore={workspaceRestore}
       onWorkspaceNewChat={onNewChat}
     />

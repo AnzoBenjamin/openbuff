@@ -26,7 +26,8 @@
 
 - Workboard projects only the admitted worktree/conversation’s existing sessions, authenticated assignments, local Job tails and retained review notes. Keys include the producer identity; observation versions are separate from stable selection/pins. `Next needs me` prioritizes actual waits, then failures and retained review; inspecting an item never accepts or resolves it.
 - Pins are private per-worktree metadata. Read paths never provision storage; explicit changes are bounded, atomic and reject displaced records. Attached boards never open local Job and review stores.
-- UI Preferences shows effective, default and profile values. Reviewed saves preserve unrelated settings and refuse a changed or malformed basis. Optional Workboard/Problems function keys work only in bare Chat; conflicts and reserved built-ins are refused. Discovery does not dispatch commands.
+- The local worktree dock stores explicit, physically identified roots and groups through reviewed profile settings. Workboard aggregates only retained review and same-process Job observations from admitted roots; replaced roots refuse, and attached/PLAN views never read client-side foreign roots. Inspecting does not switch projects or grant authority. The explicit switch still checks drafts, editor recovery and existing target trust.
+- UI Preferences shows effective, default and profile values. Reviewed saves preserve unrelated settings and refuse a changed or malformed basis. The navigation keymap supports bare-Chat function keys and two-stroke chords, with overlap validation and ownership invalidation on prompt preemption. Contextual controls are not remapped.
 
 ## Task terminals and Problems
 

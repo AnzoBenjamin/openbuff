@@ -1,3 +1,6 @@
+/** A reviewed dock target can supply an extra identity check. It never grants project trust. */
+export type DockProjectFence = { isTargetCurrent(): boolean }
+
 /** Keep project preparation transactional; a failure restores the old context. */
 export async function transitionProject(options: {
   previousRoot: string

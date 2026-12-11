@@ -33,6 +33,7 @@ import { createLaunchIntent, resolveInteractiveLaunchDefaults } from './utils/la
 import { loadLandingViewPreference } from './utils/settings'
 import {
   transitionProject,
+  type DockProjectFence,
   createProjectTreeRequests,
 } from './utils/project-transition'
 import { applyOscDetectedThemeToStore } from './hooks/use-theme'
@@ -47,7 +48,7 @@ import {
 } from './services/deferred-registries'
 import { connectChatGptOAuth } from './utils/chatgpt-oauth'
 import { trackEvent } from './utils/analytics'
-import { resetCodebuffClient, setAttachTarget } from './utils/codebuff-client'
+import { getAttachTarget, resetCodebuffClient, setAttachTarget } from './utils/codebuff-client'
 import {
   discardEarlyInputCapture,
   startEarlyInputCapture,
@@ -926,8 +927,8 @@ async function main(): Promise<void> {
 
     // Callback for when user selects a new project from the picker
     const handleProjectChange = React.useCallback(
-      async (newProjectPath: string) => {
-        if (switchInFlight.current) return
+      async (newProjectPath: string, dock?: DockProjectFence) => {
+        if (switchInFlight.current || (dock && (!dock.isTargetCurrent() || getAttachTarget()))) return
         switchInFlight.current = true
         setSwitchingProject(true)
         setProjectSwitchError(undefined)
@@ -946,8 +947,12 @@ async function main(): Promise<void> {
           const transition = await transitionProject({
             previousRoot: previousProjectRoot,
             targetRoot: newProjectPath,
-            switchContext: switchProjectContext,
+            switchContext: async root => {
+              if (dock && root === newProjectPath && !dock.isTargetCurrent()) throw new Error('Worktree dock admission changed.')
+              await switchProjectContext(root)
+            },
             prepare: async () => {
+              if (dock && !dock.isTargetCurrent()) throw new Error('Worktree dock admission changed.')
               resetDeferredRegistryLoads()
               await resetCodebuffClient()
               // N02: re-resolve trust for the new root (cwd is already the
@@ -957,7 +962,7 @@ async function main(): Promise<void> {
               const switchedTrust = (
                 await resolveProjectTrust({
                   projectRoot: getProjectRoot(),
-                  flag: trustProjectAgents,
+                  flag: dock ? false : trustProjectAgents,
                 })
               ).trusted
               if (isPublishCommand || !hasAgentOverride) {

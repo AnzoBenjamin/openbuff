@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { NativeError, NativeStatus } from '@opentui/core'
 import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -52,7 +53,13 @@ mounted('real embedded terminal keeps the alternate screen on Back, routes input
       let frame = ''
       for (let i = 0; i < 150; i++) {
         await React.act(async () => { await ui.renderOnce(); await Bun.sleep(20) })
-        frame = ui.captureCharFrame()
+        try { frame = ui.captureCharFrame() }
+        catch (error) {
+          // Retry only capture while the native output owns the frame; never resend terminal input.
+          if (!(error instanceof NativeError) || error.status !== NativeStatus.OutputBusy ||
+              error.operation !== 'ot_session_acquire_buffer_lease') throw error
+          continue
+        }
         if (frame.includes(value)) return frame
       }
       throw new Error(`Missing ${value}:\n${frame}`)

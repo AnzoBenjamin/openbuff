@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from 'bun:test'
 import React from 'react'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { enableMapSet } from 'immer'
@@ -25,6 +25,7 @@ import { createTextDocument } from '../utils/output-document'
 import { openTaskTerminalHost } from '../workspace/task-terminal-host'
 import { createWorkspaceReviewStore } from '../workspace/workspace-review'
 import { readUiPreferences, saveReviewedUiPreferences } from '../utils/settings'
+import { readWorkspaceKeymapSettings, saveReviewedWorkspaceKeymap } from '../utils/workspace-keymap-settings'
 import * as relay from '../utils/local-coordination-relay'
 import * as jobsClient from '../utils/worktree-jobs'
 import type { ServedJobsSnapshot } from '@openbuff/sdk'
@@ -32,7 +33,7 @@ import type { ServedJobsSnapshot } from '@openbuff/sdk'
 enableMapSet()
 initializeThemeStore()
 const renderTest = process.env.NODE_ENV === 'production' ? test.skip : test
-const keys: Record<string, string> = { f1: '\x1bOP', f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f6: '\x1b[17~', f7: '\x1b[18~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
+const keys: Record<string, string> = { f1: '\x1bOP', f2: '\x1bOQ', f3: '\x1bOR', f4: '\x1bOS', f5: '\x1b[15~', f6: '\x1b[17~', f7: '\x1b[18~', f8: '\x1b[19~', f9: '\x1b[20~', f10: '\x1b[21~', f12: '\x1b[24~', down: '\x1b[B', enter: '\r', escape: '\x1b' }
 
 async function captureWorkspaceFrame<T>(capture: () => T): Promise<T> {
   // A rendered frame may still be leased to native terminal output. Retry only
@@ -314,6 +315,53 @@ renderTest('reviewed alternate navigation shortcuts apply in bare Chat and leave
     expect(ui.calls()).toBe(0)
   } finally { await ui.close() }
 }, 15_000)
+
+renderTest('admitting a worktree adds exact notes to Workboard without opening that worktree; replacement refuses', async () => {
+  const ui = await fixture(115, 29)
+  const external = path.join(ui.root, '..', 'other-tree')
+  mkdirSync(external)
+  const canonical = realpathSync.native(external)
+  const store = createWorkspaceReviewStore(canonical, path.join(ui.root, '..', 'config', 'state', 'review-notes'))
+  try {
+    await React.act(async () => {
+      await store.add({ path: 'shared.ts', revision: 'other-tree-basis', startLine: 2, endLine: 3, patch: '-old\n+new' }, 'Check the other tree')
+      useChatStore.getState().setInputValue({ text: 'keep this draft', cursorPosition: 5, lastEditDueToNav: false })
+    })
+    await ui.press('f7'); await ui.see('B Workboard'); await ui.press('b'); await ui.see('Next needs me · none')
+    await ui.press('d'); await ui.see('Worktree dock'); await ui.press('a'); await ui.see('absolute canonical path')
+    await React.act(async () => ui.setup.mockInput.pasteBracketedText(canonical))
+    await ui.press('enter'); await ui.see('Admit this worktree'); await ui.press('y')
+    await ui.see('1 unresolved notes'); await ui.press('escape'); await ui.see('Review note: shared.ts')
+    await ui.press('t'); await ui.see('Review notes')
+    expect(useOutputReaderStore.getState().request?.document?.text).toContain('other-tree-basis')
+    expect(getProjectRoot()).toBe(ui.root)
+    await ui.press('escape'); await ui.see('Workboard · project')
+    renameSync(external, external + '-retired'); mkdirSync(external)
+    await ui.press('enter'); await ui.see('observation changed or is unavailable')
+    expect(useOutputReaderStore.getState().request).toBeNull()
+    await ui.press('f4'); await ui.press('X')
+    expect(useChatStore.getState().inputValue).toBe('keep Xthis draft')
+    expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 25_000)
+
+renderTest('bare Chat dispatches reviewed chords, cancels on same-frame approval, and respects Off', async () => {
+  const ui = await fixture(112, 28)
+  try {
+    await React.act(async () => {
+      saveReviewedWorkspaceKeymap(readWorkspaceKeymapSettings(), { files: 'off', workboard: 'f12 b' })
+      useChatStore.getState().setInputValue({ text: 'keep this', cursorPosition: 5, lastEditDueToNav: false })
+    })
+    expect(await ui.press('f2')).not.toContain('Q Quick Open')
+    await ui.press('f12'); await ui.see('F12 … finish shortcut')
+    await React.act(async () => { usePermissionsStore.getState().open(); usePermissionsStore.getState().close() })
+    expect(await ui.press('b')).not.toContain('Workboard · project')
+    expect(useChatStore.getState().inputValue).toBe('keep bthis')
+    await ui.press('f12', 'b'); await ui.see('Workboard · project')
+    expect(useChatStore.getState().inputValue).toBe('keep bthis')
+    expect(ui.calls()).toBe(0)
+  } finally { await ui.close() }
+}, 20_000)
 
 renderTest('Workboard inspects the exact unresolved note, pins it in this profile, and returns the unsent draft', async () => {
   const ui = await fixture(112, 30)

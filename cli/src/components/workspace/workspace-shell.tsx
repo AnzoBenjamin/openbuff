@@ -11,7 +11,7 @@ export type WorkspaceDestination = 'chat' | 'files' | 'changes' | 'other'
 export type WorkspacePane = 'chat' | 'content'
 type PrimaryDestination = Exclude<WorkspaceDestination, 'other'>
 type WorkspaceIdentity = { name: string; branch?: string | null }
-type HeaderControl = { shortcut: string; label: string; selected: boolean; onClick(): void }
+type HeaderControl = { id: string; shortcut: string; label: string; selected: boolean; onClick(): void }
 
 const NAVIGATION = [
   { destination: 'chat', shortcut: 'F4', label: 'Chat' },
@@ -48,9 +48,11 @@ export function computeWorkspaceShellLayout(width: number, height: number, activ
 
 /** The chat and retained destinations keep the same React owners across layouts. */
 export function WorkspaceShell({ width, height, active, focus, blocked = false, attention = 0,
-  identity, onNavigate, onFocus, children, content, overlays }: {
+  identity, navigationKeys, keyHint, onNavigate, onFocus, children, content, overlays }: {
   width: number; height: number; active: WorkspaceDestination; focus: WorkspacePane
   blocked?: boolean; attention?: number; identity?: WorkspaceIdentity
+  navigationKeys?: Readonly<Record<PrimaryDestination, string>>
+  keyHint?: string
   onNavigate(destination: PrimaryDestination): void
   onFocus(pane: WorkspacePane): void
   children: ReactNode; content: ReactNode; overlays?: ReactNode
@@ -62,24 +64,24 @@ export function WorkspaceShell({ width, height, active, focus, blocked = false, 
   const enabled = () => !blocked
   const focusPane = (pane: WorkspacePane) => { if (!blocked && layout.docked) onFocus(pane) }
   const focusLabel = layout.docked ? `Focus ${focus === 'chat' ? active : 'chat'}` : ''
-  const controls = NAVIGATION.map<HeaderControl>(({ destination, shortcut, label }) => ({
-    shortcut,
-    label: width >= 42 ? label : '',
-    selected: destination === visibleDestination,
-    onClick: () => onNavigate(destination),
-  }))
-  if (focusLabel) controls.push({ shortcut: 'F5', label: focusLabel, selected: false,
+  const controls = NAVIGATION.map<HeaderControl>(({ destination, shortcut, label }) => {
+    const binding = navigationKeys?.[destination]
+    const shown = binding === 'off' ? '' : binding?.toUpperCase() ?? shortcut
+    return { id: destination, shortcut: shown, label: width >= 42 || !shown ? label : '',
+      selected: destination === visibleDestination, onClick: () => onNavigate(destination) }
+  })
+  if (focusLabel) controls.push({ id: 'focus', shortcut: 'F5', label: focusLabel, selected: false,
     onClick: () => focusPane(focus === 'chat' ? 'content' : 'chat') })
 
   const inset = width >= 10 ? 1 : 0
   const buttonPadding = width >= 80 ? 1 : 0
   const controlsWidth = controls.reduce((cells, { shortcut, label }) =>
-    cells + shortcut.length + (label ? 1 + label.length : 0) + 2 * buttonPadding, controls.length - 1)
+    cells + measureWidth(shortcut) + (label ? (shortcut ? 1 : 0) + label.length : 0) + 2 * buttonPadding, controls.length - 1)
   // The divider occupies one cell, with a gap on either side.
   const identityWidth = width - 2 * inset - controlsWidth - 3
   const name = cleanLabel(identity?.name ?? '')
   const branch = cleanLabel(identity?.branch ?? '')
-  const checkout = fitIdentity(name, branch, identityWidth)
+  const checkout = fitIdentity(cleanLabel(keyHint || name), keyHint ? '' : branch, identityWidth)
   const notice = attention > 0 ? `Needs input ${attention}` : ''
   const showNotice = notice && width >= 60 &&
     notice.length + 1 <= (checkout ? identityWidth - measureWidth(checkout) : identityWidth + 3)
@@ -87,12 +89,12 @@ export function WorkspaceShell({ width, height, active, focus, blocked = false, 
   return <box width="100%" height="100%" flexDirection="column" minHeight={0} minWidth={0} position="relative" overflow="hidden">
     <box height={1} flexShrink={0} flexDirection="row" gap={1} paddingLeft={inset} paddingRight={inset}
       overflow="hidden" backgroundColor={theme.surface}>
-      {controls.map(({ shortcut, label, selected, onClick }) => {
+      {controls.map(({ id, shortcut, label, selected, onClick }) => {
         const attributes = selected ? TextAttributes.BOLD | TextAttributes.UNDERLINE : undefined
-        return <Button key={shortcut} focusable={false} flexShrink={0} isInputActive={enabled} onClick={onClick}
+        return <Button key={id} focusable={false} flexShrink={0} isInputActive={enabled} onClick={onClick}
           paddingX={buttonPadding} backgroundColor={selected ? theme.surfaceHover : theme.surface}>
           <text fg={blocked ? theme.muted : selected ? theme.primary : theme.foreground} attributes={attributes} wrapMode="none">
-            <span fg={blocked ? theme.muted : theme.primary} attributes={attributes}>{shortcut}</span>{label && ` ${label}`}
+            {shortcut && <span fg={blocked ? theme.muted : theme.primary} attributes={attributes}>{shortcut}</span>}{label && (shortcut ? ` ${label}` : label)}
           </text>
         </Button>
       })}
