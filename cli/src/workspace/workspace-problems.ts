@@ -4,11 +4,12 @@ import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-pa
 
 import { getToolOutputValues } from '../utils/tool-result-normalizer'
 
+import type { WorkspaceExtensionDiagnostic } from './workspace-extensions'
 import type { LanguageDiagnostic } from '../editor/editor-language-actions'
 import type { ChatMessage, ContentBlock, ToolContentBlock } from '../types/chat'
 
 export type WorkspaceProblemSeverity = 'error' | 'warning' | 'info' | 'hint' | 'unknown'
-export type WorkspaceProblemSource = 'editor' | 'agent' | 'task'
+export type WorkspaceProblemSource = 'editor' | 'agent' | 'task' | 'extension'
 export type WorkspaceProblemLocation = Readonly<{ path: string; line: number }>
 export type WorkspaceProblem = Readonly<{
   message: string; severity: WorkspaceProblemSeverity
@@ -75,6 +76,7 @@ export class WorkspaceProblems {
   readonly root: string
   private readonly editors = new Map<string, EditorEvidence>()
   private readonly tasks = new Map<string, WorkspaceProblemBatch>()
+  private readonly extensions = new Map<string, WorkspaceProblemBatch>()
   private agents = new Map<string, WorkspaceProblemBatch>()
   private readonly listeners = new Set<() => void>()
   private discarded = false
@@ -89,12 +91,26 @@ export class WorkspaceProblems {
 
   private update() {
     const batches = [...[...this.editors.values()].flatMap(entry => entry.batch ? [entry.batch] : []),
-      ...this.agents.values(), ...this.tasks.values()]
+      ...this.agents.values(), ...this.tasks.values(), ...this.extensions.values()]
     const limited = this.discarded || this.agentLimited || batches.some(batch => batch.limited)
     if (limited === this.snapshot.limited && batches.length === this.snapshot.batches.length &&
         batches.every((batch, i) => batch === this.snapshot.batches[i])) return
     this.snapshot = Object.freeze({ batches: Object.freeze(batches), limited })
     for (const listener of this.listeners) listener()
+  }
+
+  observeExtension(id: string, items: readonly WorkspaceExtensionDiagnostic[]) {
+    const rows = items.slice(0, MAX_ITEMS).map(item => ({
+      path: workspacePath(this.root, item.path, this.root), line: item.line,
+      message: label(item.message) ?? 'No message', severity: severity(item.severity), producer: id,
+    }))
+    if (!this.extensions.has(id) && this.extensions.size >= 32) {
+      this.extensions.delete(this.extensions.keys().next().value!)
+      this.discarded = true
+    }
+    this.extensions.set(id, createBatch({ id: 'extension:' + id, source: 'extension', receipt: id,
+      freshness: 'captured', limited: items.length > MAX_ITEMS }, rows))
+    this.update()
   }
 
   private stale(entry: EditorEvidence) {

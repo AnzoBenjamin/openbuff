@@ -28,6 +28,11 @@ function isHelpDisplayed(error: unknown): boolean {
 /** Handle lightweight version/help requests before loading the TUI and SDK. */
 export async function runFastCliPath(argv: string[]): Promise<boolean> {
   const userArgs = argv.slice(2)
+  if (userArgs[0] === 'workspace-session') {
+    const { workspaceSessionMain } = await import('./commands/workspace-session')
+    workspaceSessionMain(userArgs.slice(1))
+    return true
+  }
   if (
     userArgs.length === 1 &&
     (userArgs[0] === '--version' || userArgs[0] === '-v')

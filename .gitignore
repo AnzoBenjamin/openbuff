@@ -43,6 +43,7 @@ docs/bot-detection.md
 
 # Local agent state (task memory, gate telemetry JSONL sink)
 .openbuff/
+.openbuff-ssh.*/
 
 # Local plan-session runtime artifacts (sessions are runtime state, not source)
 .agents/sessions/**/EVENTS.jsonl

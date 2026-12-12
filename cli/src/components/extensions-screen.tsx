@@ -3,6 +3,8 @@ import React, { useEffect, useMemo, useState } from 'react'
 
 import { ExtensionsManager, createMcpProbe, type ExtensionsState, type SettingsTarget } from '@openbuff/sdk'
 
+import { WorkspaceExtensionsScreen, type WorkspaceExtensionHost } from './workspace/extensions-screen'
+import { loadWorkspaceExtensionsFromDirectory, type ExtensionLoadReport } from '../workspace/extension-loader'
 import { SelectableList, type SelectableListItem } from './selectable-list'
 import { useTheme } from '../hooks/use-theme'
 
@@ -15,6 +17,7 @@ export type ExtensionsScreenProps = {
   cwd: string
   trustProject: boolean
   suspended?: boolean
+  workspace?: WorkspaceExtensionHost
   /** Called after any saved change so registries reload without restart. */
   onChanged?: () => void
   /** Override the MCP probe (tests); defaults to a real connect + discovery. */
@@ -43,6 +46,7 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
   const [state, setState] = useState<ExtensionsState | null>(null)
   const [tab, setTab] = useState<Tab>('mcp')
   const [focused, setFocused] = useState(0)
+  const [report, setReport] = useState<ExtensionLoadReport | null>(null)
   const [detail, setDetail] = useState<string | null>(null)
   const [draft, setDraft] = useState<Set<string> | null>(null)
   const [toolFocus, setToolFocus] = useState(0)
@@ -94,7 +98,7 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
   }
 
   useKeyboard((key: KeyEvent) => {
-    if (props.suspended) return
+    if (props.suspended || (report && props.workspace)) return
     if (detail) {
       if (key.name === 'escape') { setDetail(null); setDraft(null); return }
       if (key.name === 'tab') { if (props.trustProject) setTarget((t) => (t === 'project' ? 'global' : 'project')); return }
@@ -118,6 +122,10 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
       }
       return
     }
+    if (key.name === 'w' && !key.ctrl && !key.meta && props.workspace?.isActive()) {
+      setReport(loadWorkspaceExtensionsFromDirectory(props.workspace.directory))
+      return
+    }
     if (key.name === 'escape') { props.onClose(); return }
     if (key.name === 'tab' || key.name === 'left' || key.name === 'right') { setTab((t) => (t === 'mcp' ? 'skills' : 'mcp')); setFocused(0); return }
     if (key.name === 'up') setFocused((i) => Math.max(0, i - 1))
@@ -133,6 +141,8 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
     } else if (key.name === 'return' && selectedId && tab === 'mcp') openDetail(selectedId)
   })
 
+  if (report && props.workspace) return <WorkspaceExtensionsScreen host={props.workspace}
+    report={report} suspended={props.suspended} onClose={() => setReport(null)} />
   if (!state) return <text fg={theme.muted}>Loading extensions…</text>
 
   const diagnostics = state.diagnostics.filter((d) => d.severity !== 'info')
@@ -165,7 +175,7 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
   return (
     <box flexDirection="column" width="100%" height="100%">
       <text fg={theme.foreground}>
-        {`Extensions   ${tab === 'mcp' ? '[MCP servers]' : ' MCP servers '}  ${tab === 'skills' ? '[Skills]' : ' Skills '}`}
+        {`Extensions   ${tab === 'mcp' ? '[MCP servers]' : ' MCP servers '}  ${tab === 'skills' ? '[Skills]' : ' Skills '}${props.workspace ? '  W Workspace' : ''}`}
       </text>
       {grantNeeded.length > 0 && (
         <text fg={theme.warning}>{`${grantNeeded.length} MCP server(s) attached with 0 tools exposed — Enter to grant`}</text>

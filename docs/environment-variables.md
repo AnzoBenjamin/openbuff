@@ -7,6 +7,9 @@ English | [简体中文](environment-variables.zh-CN.md)
 - Public client env: `NEXT_PUBLIC_*` only, validated in `common/src/env-schema.ts` (used via `@codebuff/common/env`).
 - LLM provider keys: validated in `packages/internal/src/env-schema.ts` (used via `@codebuff/internal/env`). The hosted-backend DB/auth/email server secrets have been removed from this repo.
 - Runtime/OS env: pass typed snapshots instead of reading `process.env` throughout the codebase.
+- `OPENBUFF_ASCII=1` or `TERM=dumb` selects ASCII separators and truncation markers for the workspace header and ASCII truncation in the workspace extensions view. File content and other views may still use Unicode.
+- `OPENBUFF_WORKSPACE_HOST` is an internal identity marker set only for the initial persistent workspace pane. Openbuff consumes it at startup.
+- `OPENBUFF_WORKSPACE_BENCHMARKS=1` enables opt-in workspace latency, inventory and disk fixture tests.
 - `OPENBUFF_REDUCED_MOTION=true` (or `1`) keeps the CLI cursor and activity labels static. Run status and Stop remain available.
 - `IPINFO_TOKEN` is only relevant to legacy/upstream hosted flows. Openbuff local/BYOK CLI usage does not require it.
 - `CODEBUFF_FULL_TELEMETRY=true` or `CODEBUFF_FULL_TELEMETRY_IDS=user-id,email@example.com`

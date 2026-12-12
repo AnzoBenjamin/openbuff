@@ -32,6 +32,8 @@ export type CliEnv = BaseEnv & {
   // omitted (the CLI otherwise generates one and prints it to stderr).
   OPENBUFF_DASH_TOKEN?: string
   // Terminal detection (for tmux/screen passthrough)
+  OPENBUFF_WORKSPACE_HOST?: string
+  OPENBUFF_ASCII?: string
   TERM?: string
   TMUX?: string
   STY?: string

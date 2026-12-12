@@ -88,3 +88,79 @@ renderTest('grant warning, skills tab, and tool checklist with save preview', as
     await React.act(async () => setup.renderer.destroy())
   }
 })
+
+renderTest(
+  'Workspace view exposes only granted captures, commands and Problems, then returns to MCP',
+  async () => {
+    const { testRender } = await import('@opentui/react/test-utils')
+    const { WorkspaceProblems } = await import('../../workspace/workspace-problems')
+    const problems = new WorkspaceProblems(cwd)
+    const inspected: string[] = []
+    let active = true
+    fs.writeFileSync(
+      path.join(tmp, 'fixture.extension.json'),
+      JSON.stringify({
+        name: 'Example',
+        id: 'demo',
+        minApiVersion: 1,
+        maxApiVersion: 1,
+        requestedCapabilities: ['panel', 'command', 'document-provider', 'diagnostics', 'review-source'],
+        panel: { title: 'Panel', lines: ['line'] },
+        command: { id: 'summary', action: 'show-review' },
+        document: { title: 'Document', text: 'text' },
+        review: { title: 'Review', text: 'feedback' },
+        diagnostics: [{ path: '../secret', line: 1, severity: 'info', message: 'Out of scope' }],
+      }),
+    )
+    const setup = await React.act(async () =>
+      testRender(
+        <ExtensionsScreen
+          cwd={cwd}
+          homeDir={home}
+          trustProject
+          probe={probe}
+          workspace={{
+            directory: tmp,
+            asciiFallback: true,
+            isActive: () => active,
+            onInspect: (d) => inspected.push(d.title),
+            onDiagnostics: (id, items) => problems.observeExtension(id, items),
+          }}
+          onClose={() => {}}
+        />,
+        { width: 80, height: 24 },
+      ),
+    )
+    const press = async (key: string) => {
+      await React.act(async () => {
+        setup.mockInput.pressKey(key)
+        await tick()
+      })
+      await setup.renderOnce()
+      return setup.captureCharFrame()
+    }
+    try {
+      await React.act(tick)
+      expect(await press('w')).toContain('C summary')
+      await press('c')
+      await press('r')
+      await press('d')
+      await press('\r')
+      active = false
+      await press('p')
+      expect(problems.getSnapshot().batches).toHaveLength(0)
+      active = true
+      await press('p')
+      expect(problems.getSnapshot().batches[0]).toMatchObject({
+        source: 'extension',
+        freshness: 'captured',
+        receipt: 'demo',
+      })
+      expect(problems.getSnapshot().batches[0]?.diagnostics[0]?.path).toBeUndefined()
+      expect(inspected).toEqual(['demo / Review', 'demo / Review', 'demo / Document', 'demo / Panel'])
+      expect(await press('\x1b')).toContain('[MCP servers]')
+    } finally {
+      await React.act(async () => setup.renderer.destroy())
+    }
+  },
+)

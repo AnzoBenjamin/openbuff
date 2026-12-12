@@ -162,7 +162,7 @@ export function getCliUserArgs(argv: string[]): string[] {
 
 /** Early diagnostic routing must agree with the parser before SDK imports run. */
 export function isNonRendererCommandArgv(argv: string[]): boolean {
-  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'ext', 'replay', 'dash', 'jobs', 'service'].includes(
+  return ['init', 'provider', 'run', 'review-runtime', 'serve', 'mcp', 'ext', 'replay', 'dash', 'jobs', 'service', 'workspace-session'].includes(
     getCliUserArgs(argv)[0],
   )
 }
@@ -804,7 +804,7 @@ export function parseCliArgs(
     )
     .addHelpText(
       'after',
-      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  review-runtime       Run a trusted local check: openbuff review-runtime --help\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
+      '\nCommands:\n  init                 Create local project context: openbuff init\n  provider             Manage provider settings: openbuff provider --help\n  run                  Headless agent: openbuff run --timeout 60 "check changes"\n  review-runtime       Run a trusted local check: openbuff review-runtime --help\n  replay               Read recorded evidence: openbuff replay <run-id> --from-step 2\n  dash                 Browse local journals: openbuff dash [--export <directory>]\n  serve                Serve a local agent session: openbuff serve --help\n  jobs                 Inspect jobs on an opted-in local serve socket: openbuff jobs --help\n  workspace-session    Persistent local and SSH workspaces: openbuff workspace-session --help\n  service              Approve and share local worktree services: openbuff service --help\n  mcp                  Serve local tools over MCP: openbuff mcp --help\n\nUse openbuff <command> --help for options.\nWrapper actions: openbuff --check-update checks registry freshness; openbuff --update installs a verified update.\nIn chat: /help opens the slash command directory; /provider configures BYOK routing.',
     )
     .helpOption('-h, --help', 'Show this help message')
     .argument('[prompt...]', 'Initial prompt to send to the agent')

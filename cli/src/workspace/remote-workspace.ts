@@ -1,11 +1,6 @@
 export const REMOTE_WORKSPACE_PROTOCOL_VERSION = 1
 
-export type RemoteWorkspaceCapability =
-  | 'files'
-  | 'changes'
-  | 'agents'
-  | 'jobs'
-  | 'terminals'
+export type RemoteWorkspaceCapability = 'files' | 'changes' | 'agents' | 'jobs' | 'terminals'
 
 export type RemoteEffectAuthority = 'read-only' | 'granted' | 'plan-refused'
 
@@ -149,7 +144,7 @@ export function resolveRemoteReconnect(
     }
   }
 
-  if (probe.observedHostId !== session.host.hostId) {
+  if (session.scope.hostId !== session.host.hostId || probe.observedHostId !== session.host.hostId) {
     return {
       ok: false,
       code: 'HOST_MISMATCH',
@@ -167,8 +162,13 @@ export function resolveRemoteReconnect(
     }
   }
 
-  const observedProtocol = probe.observedProtocolVersion ?? session.host.protocolVersion
-  if (!Number.isInteger(observedProtocol) || observedProtocol < 1) {
+  const observedProtocol = probe.observedProtocolVersion
+  if (
+    observedProtocol !== REMOTE_WORKSPACE_PROTOCOL_VERSION ||
+    session.host.protocolVersion !== observedProtocol ||
+    !Array.isArray(probe.observedCapabilities) ||
+    probe.observedCapabilities.some((c) => typeof c !== 'string')
+  ) {
     return {
       ok: false,
       code: 'UNSUPPORTED_PROTOCOL',
@@ -178,8 +178,8 @@ export function resolveRemoteReconnect(
   }
 
   const capabilities = Object.freeze(
-    (probe.observedCapabilities ?? session.scope.capabilities).filter((c) =>
-      ALL_CAPABILITIES.includes(c),
+    session.scope.capabilities.filter(
+      (c) => ALL_CAPABILITIES.includes(c) && probe.observedCapabilities!.includes(c),
     ),
   )
   const degradedCapabilities = Object.freeze(
@@ -215,7 +215,11 @@ export function authorizeRemoteAction(
   session: RemoteWorkspaceSession,
   action: RemoteWorkspaceAction,
 ): RemoteActionDecision {
-  if (session.connectionTrust !== 'verified') {
+  if (
+    session.connectionTrust !== 'verified' ||
+    session.host.protocolVersion !== REMOTE_WORKSPACE_PROTOCOL_VERSION ||
+    session.scope.hostId !== session.host.hostId
+  ) {
     return {
       ok: false,
       code: 'UNVERIFIED_CONNECTION',

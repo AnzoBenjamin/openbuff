@@ -24,6 +24,7 @@ import { WorkspaceProblems } from './workspace/workspace-problems'
 import { canUseTaskTerminals, type WorkspaceTaskTerminals } from './workspace/task-terminals'
 import { openTaskTerminalHost } from './workspace/task-terminal-host'
 import { taskTerminalCaptureText, taskTerminalReader } from './workspace/task-terminal-reader'
+import { getCliEnv } from './utils/env'
 import { ExtensionsScreen } from './components/extensions-screen'
 import { getProjectRoot as getExtensionsRoot } from './project-files'
 import {
@@ -1481,6 +1482,10 @@ export const Chat = ({
   const repositoryReview = useMemo(() => attachedBackend ? undefined : createWorkspaceReviewStore(workspaceRoot,
     joinEditorPath(getConfigDir(), 'state', 'review-notes')), [attachedBackend, workspaceRoot])
   const boardOpen = activityDestination === 'workboard' && agentActivity !== null
+  const asciiFallback = useMemo(() => {
+    const { OPENBUFF_ASCII, TERM } = getCliEnv()
+    return OPENBUFF_ASCII === '1' || TERM === 'dumb'
+  }, [])
   const boardProfile = getConfigDir()
   const dockUnavailable = attachedBackend ? 'Attached host: client worktrees are not read.'
     : !workspaceScope ? 'Local worktree identity is unavailable.'
@@ -3404,7 +3409,7 @@ export const Chat = ({
   })()
 
   return (
-    <WorkspaceShell
+    <WorkspaceShell asciiFallback={asciiFallback}
       width={outerViewport.terminalWidth} height={outerViewport.terminalHeight}
       active={primaryDestination} focus={activityNavigation?.focus ?? 'chat'}
       blocked={workspacePreempted} attention={workspacePreempted ? 1 : 0}
@@ -3549,6 +3554,14 @@ export const Chat = ({
               </box>
             ) : frame.kind === 'extensions' ? (
               <ExtensionsScreen cwd={getExtensionsRoot() || process.cwd()} trustProject={getExtensionsAgentTrust()}
+                workspace={attachedBackend ? undefined : {
+                  directory: joinEditorPath(boardProfile, 'workspace-extensions'), asciiFallback,
+                  isActive: () => workspaceFocusRef.current === 'content' && !blockedOverlay() &&
+                    readActivityNavigation()?.routes.at(-1) === frame && !useOutputReaderStore.getState().request &&
+                    getConfigDir() === boardProfile && !getAttachTarget(),
+                  onInspect: document => useOutputReaderStore.getState().open({ document }),
+                  onDiagnostics: (id, items) => { problems.observeExtension(id, items); openProblems() },
+                }}
                 suspended={suspended} onChanged={reloadExtensionRegistries} onClose={close} />
             ) : frame.kind === 'jobs' ? (
               <WorkspaceJobsScreen {...workspaceJobs} suspended={suspended} navigationScope={attachedBackend ? activityScope : workspaceViewScope}
