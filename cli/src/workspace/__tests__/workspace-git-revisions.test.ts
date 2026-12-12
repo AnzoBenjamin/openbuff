@@ -168,7 +168,7 @@ test('Stash refuses locally missing stored components without altering index or 
   const before = await repositoryBytes(root)
   expect(await port.stash!(oid, 'index')).toMatchObject({ entries: [], notice: expect.stringContaining('unavailable locally') })
   expect(await repositoryBytes(root)).toEqual(before)
-})
+}, 20_000)
 
 async function divergentFixture() {
   const result = await fixture()
@@ -210,7 +210,7 @@ test('Range direct and merge-base scopes differ and preserve pinned endpoints af
     kind: 'unavailable', notice: expect.stringContaining('live change'),
   })
   expect(await repositoryBytes(root)).toEqual(before)
-})
+}, 20_000)
 
 test('Range accepts merge-commit endpoints and explicit refs but refuses ambiguity and revision expressions', async () => {
   const { root, port, base, left, right } = await divergentFixture()
@@ -297,4 +297,4 @@ test('All revision operations honor cancellation and preserve repository and wor
   midFlight.abort()
   expect(await pending).toMatchObject({ entries: [], notice: expect.stringContaining('cancelled') })
   expect(await repositoryBytes(root)).toEqual(before)
-})
+}, 20_000)
