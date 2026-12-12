@@ -285,7 +285,7 @@ test('Commit requires an explicit direct merge parent and binds previews to that
   expect(await port.diff(forged)).toMatchObject({ text: '', notice: expect.stringContaining('stale') })
   git(root, 'config', 'core.quotePath', 'false')
   expect(await port.diff(rowTwo)).toMatchObject({ text: '', notice: expect.stringContaining('stale') })
-})
+}, 30_000) // Windows creates the merge fixture and inspects history through real Git processes.
 
 test('Commit distinguishes unavailable shallow parents from roots and only needs the selected parent', async () => {
   const { root, branch, second, target } = await mergeFixture()
@@ -300,7 +300,7 @@ test('Commit distinguishes unavailable shallow parents from roots and only needs
   expect(await port.commit!('refs/remotes/origin/other')).toMatchObject({
     entries: [], notice: expect.stringContaining('parent is unavailable locally'),
   })
-})
+}, 30_000) // Windows creates the merge fixture, shallow clone and inspect history through real Git processes.
 
 test('Combined refuses split-index scope and cannot mistake an unavailable HEAD object for unborn', async () => {
   const { root, port } = await fixture()
