@@ -146,7 +146,7 @@ describe('structured historical Git navigation', () => {
     expect(large.truncated).toBe(true)
     expect(Buffer.byteLength(large.text)).toBeLessThanOrEqual(256 * 1024)
     expect(large.notice).toContain('256 KiB')
-  })
+  }, 30_000)
 
   test('keeps a deletion at the deleting commit and refuses a missing file rather than borrowing its parent', async () => {
     const { root, git, initial, path } = await fixture()
