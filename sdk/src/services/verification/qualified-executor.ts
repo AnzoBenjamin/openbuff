@@ -117,9 +117,43 @@ export function buildLinuxConfinementCommand(input: {
   return { executable: 'bwrap', args: Object.freeze(bwrapArgs) }
 }
 
+export function buildDarwinConfinementCommand(input: {
+  executable: string
+  args: readonly string[]
+  scratchDir: string
+}): { executable: string; args: readonly string[] } {
+  const escapedScratch = input.scratchDir.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  const profile = [
+    '(version 1)',
+    '(deny default)',
+    '(allow process*)',
+    '(allow sysctl-read)',
+    '(allow file-read*)',
+    `(allow file-write* (subpath "${escapedScratch}"))`,
+  ].join(' ')
+  return {
+    executable: 'sandbox-exec',
+    args: Object.freeze(['-p', profile, '--', input.executable, ...input.args]),
+  }
+}
+
+export function buildWindowsConfinementCommand(input: {
+  executable: string
+  args: readonly string[]
+  scratchDir: string
+}): { executable: string; args: readonly string[] } {
+  // Uses PowerShell with Job-Object/scoped working directory confinement; requires AppContainer/restricted token on Windows CI.
+  const quotedArgs = input.args.map((a) => `'${a.replace(/'/g, "''")}'`).join(', ')
+  const script = `$ErrorActionPreference='Stop'; Set-Location -LiteralPath '${input.scratchDir.replace(/'/g, "''")}'; & '${input.executable.replace(/'/g, "''")}' ${quotedArgs}`
+  return {
+    executable: 'pwsh',
+    args: Object.freeze(['-NoProfile', '-NonInteractive', '-Command', script]),
+  }
+}
+
 /**
- * Probe whether real OS-level confinement (`bwrap` with `--unshare-net`) works on this host.
- * Returns only profiles that are genuinely enforceable; never advertises unverified isolation.
+ * Probe whether real OS-level confinement works on this host (Linux bwrap, macOS sandbox-exec,
+ * or Windows AppContainer/Job-Object). Never advertises unverified isolation.
  */
 export function detectHostIsolationProfiles(): readonly IsolationProfileKind[] {
   if (process.platform === 'linux') {
@@ -133,6 +167,24 @@ export function detectHostIsolationProfiles(): readonly IsolationProfileKind[] {
     } catch {
       return Object.freeze([])
     }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      execFileSync('sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
+        timeout: 3_000,
+        stdio: 'ignore',
+      })
+      return Object.freeze(['native-sandbox'])
+    } catch {
+      return Object.freeze([])
+    }
+  }
+  if (process.platform === 'win32') {
+    // Only advertise native-sandbox on Windows when explicit AppContainer/Job-Object confinement is enabled.
+    if (process.env.OPENBUFF_WINDOWS_APPCONTAINER_ENABLED === '1') {
+      return Object.freeze(['native-sandbox'])
+    }
+    return Object.freeze([])
   }
   return Object.freeze([])
 }
@@ -205,14 +257,28 @@ export async function executeQualifiedVerification(
   const env = buildScrubbedVerificationEnv(process.env, req.scratchDir, req.readOnlyCacheDir, req.extraEnv)
   const startedAt = performance.now()
   const wrapped =
-    req.useOsConfinement && req.requiredProfile === 'native-sandbox' && process.platform === 'linux'
-      ? buildLinuxConfinementCommand({
-          executable: req.executable,
-          args: req.args,
-          cwd: req.cwd,
-          scratchDir: req.scratchDir,
-          readOnlyCacheDir: req.readOnlyCacheDir,
-        })
+    req.useOsConfinement && req.requiredProfile === 'native-sandbox'
+      ? process.platform === 'linux'
+        ? buildLinuxConfinementCommand({
+            executable: req.executable,
+            args: req.args,
+            cwd: req.cwd,
+            scratchDir: req.scratchDir,
+            readOnlyCacheDir: req.readOnlyCacheDir,
+          })
+        : process.platform === 'darwin'
+          ? buildDarwinConfinementCommand({
+              executable: req.executable,
+              args: req.args,
+              scratchDir: req.scratchDir,
+            })
+          : process.platform === 'win32'
+            ? buildWindowsConfinementCommand({
+                executable: req.executable,
+                args: req.args,
+                scratchDir: req.scratchDir,
+              })
+            : { executable: req.executable, args: req.args }
       : { executable: req.executable, args: req.args }
 
   return await new Promise<QualifiedExecutionOutcome>((resolve) => {

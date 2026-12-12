@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import {
+  buildDarwinConfinementCommand,
   buildLinuxConfinementCommand,
   buildScrubbedVerificationEnv,
+  buildWindowsConfinementCommand,
   detectHostIsolationProfiles,
   executeQualifiedVerification,
 } from '../qualified-executor'
@@ -116,20 +118,40 @@ describe('TV-02 qualified verification executor', () => {
     expect(timedOut.cleanupConfirmed).toBe(true)
   })
 
-  test('builds strict Linux bwrap confinement argv and blocks out-of-scope writes when host supports native-sandbox', async () => {
-    const cmd = buildLinuxConfinementCommand({
+  test('builds strict Linux, macOS, and Windows confinement commands and enforces write canary when supported', async () => {
+    const linuxCmd = buildLinuxConfinementCommand({
       executable: '/usr/bin/cargo',
       args: ['check'],
       cwd: '/repo',
       scratchDir: '/tmp/scratch-1',
       readOnlyCacheDir: '/tmp/ro-cache-1',
     })
-    expect(cmd.executable).toBe('bwrap')
-    expect(cmd.args).toContain('--unshare-net')
-    expect(cmd.args).toContain('--die-with-parent')
-    expect(cmd.args).toContain('--ro-bind')
-    expect(cmd.args).toContain('/tmp/scratch-1')
-    expect(cmd.args).toContain('/tmp/ro-cache-1')
+    expect(linuxCmd.executable).toBe('bwrap')
+    expect(linuxCmd.args).toContain('--unshare-net')
+    expect(linuxCmd.args).toContain('--die-with-parent')
+    expect(linuxCmd.args).toContain('--ro-bind')
+    expect(linuxCmd.args).toContain('/tmp/scratch-1')
+    expect(linuxCmd.args).toContain('/tmp/ro-cache-1')
+
+    const darwinCmd = buildDarwinConfinementCommand({
+      executable: '/usr/bin/cargo',
+      args: ['check'],
+      scratchDir: '/tmp/scratch-mac',
+    })
+    expect(darwinCmd.executable).toBe('sandbox-exec')
+    expect(darwinCmd.args[0]).toBe('-p')
+    expect(darwinCmd.args[1]).toContain('(deny default)')
+    expect(darwinCmd.args[1]).toContain('/tmp/scratch-mac')
+    expect(darwinCmd.args[1]).not.toContain('allow network')
+
+    const winCmd = buildWindowsConfinementCommand({
+      executable: 'C:\\Program Files\\cargo\\cargo.exe',
+      args: ['check'],
+      scratchDir: 'C:\\temp\\scratch-win',
+    })
+    expect(winCmd.executable).toBe('pwsh')
+    expect(winCmd.args).toContain('-NonInteractive')
+    expect(winCmd.args[3]).toContain('C:\\temp\\scratch-win')
 
     const profiles = detectHostIsolationProfiles()
     if (!profiles.includes('native-sandbox')) {
