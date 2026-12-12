@@ -337,9 +337,9 @@ describe('B0 disposable defect reproductions', () => {
       expect(capturedRequests[0]?.includeHistorical).toBe(false)
     } else {
       const coordinatorSrc = fs.readFileSync(
-        path.join(
-          process.cwd(),
-          'sdk/src/services/memory-v2/coordinator.ts',
+        path.resolve(
+          import.meta.dir,
+          '../../sdk/src/services/memory-v2/coordinator.ts',
         ),
         'utf8',
       )
