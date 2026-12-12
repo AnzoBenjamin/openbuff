@@ -72,6 +72,8 @@ export class IndexManager {
   /** Set when the most recent waitUntilReady timed out before the build finished. */
   private waitTimedOut = false
   private lastBuildError: IndexBuildError | undefined
+  private transientRetryCount = 0
+  private nextRetryAt = 0
   private pendingMutationDelta: IndexMutationDelta | undefined
   private mutationEpoch = 0
   /**
@@ -199,7 +201,9 @@ export class IndexManager {
     if (this.buildPromise) return
     if (
       !this.forceRefresh &&
-      Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS
+      (Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS ||
+        this.lastBuildError?.retryable === false ||
+        (this.nextRetryAt > 0 && Date.now() < this.nextRetryAt))
     ) {
       return
     }
@@ -236,6 +240,7 @@ export class IndexManager {
       this.config.enabled === false ||
       this.buildPromise ||
       Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS ||
+      (this.nextRetryAt > 0 && Date.now() < this.nextRetryAt) ||
       (!this.forceRefresh && this.lastBuildError?.retryable === false)
     ) {
       return
@@ -888,6 +893,8 @@ export class IndexManager {
       }
       this.snapshotCache = undefined
       this.lastBuildError = undefined
+      this.transientRetryCount = 0
+      this.nextRetryAt = 0
       // Publish metadata and vectors as one coherent generation: vectors that
       // belong to a replaced/deleted source are dropped before anything can
       // serve them against the new snapshot, whether the replacement embedding
@@ -901,7 +908,14 @@ export class IndexManager {
         stage,
         err,
         getIndexDir(this.projectRoot, cacheDir),
+        this.transientRetryCount,
       )
+      if (this.lastBuildError.code === 'transient') {
+        this.transientRetryCount += 1
+        this.nextRetryAt = this.lastBuildError.nextRetryAt ?? 0
+      } else {
+        this.nextRetryAt = 0
+      }
       if (mutationDelta) {
         this.pendingMutationDelta = mergeMutationDeltas(
           this.pendingMutationDelta,
@@ -1418,6 +1432,8 @@ export class IndexManager {
   private scheduleRefreshIfNeeded(): void {
     if (
       !this.index ||
+      this.lastBuildError?.retryable === false ||
+      (this.nextRetryAt > 0 && Date.now() < this.nextRetryAt) ||
       (!isIndexStale(this.index) &&
         !this.lastBuildError?.retryable &&
         this.index.freshness !== 'unverified' &&
@@ -1528,17 +1544,71 @@ function mergeMutationDeltas(
   }
 }
 
+const TRANSIENT_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000] as const
+
+function classifyBuildErrorCode(
+  error: unknown,
+  message: string,
+): IndexBuildError['code'] {
+  if (
+    (error instanceof Error && error.name === 'IndexCacheLockRecoveryError') ||
+    /lock requires recovery/i.test(message)
+  ) {
+    return 'recovery-required'
+  }
+  if (/refusing to use non-owned/i.test(message)) {
+    return 'ownership-mismatch'
+  }
+  if (/corrupt|checksum mismatch|invalid manifest|malformed/i.test(message)) {
+    return 'corrupt'
+  }
+  if (/storage unavailable|read-only file system|EROFS|EACCES|EPERM/i.test(message)) {
+    return 'storage-unavailable'
+  }
+  return 'transient'
+}
+
 function createBuildError(
   stage: IndexBuildError['stage'],
   error: unknown,
   cachePath: string,
+  priorTransientAttempts = 0,
 ): IndexBuildError {
   const message = error instanceof Error ? error.message : String(error)
+  const code = classifyBuildErrorCode(error, message)
+  const now = Date.now()
+  if (code !== 'transient') {
+    return {
+      stage,
+      code,
+      message: message.slice(0, 2_000),
+      timestamp: now,
+      retryable: false,
+      cachePath,
+    }
+  }
+  if (priorTransientAttempts >= TRANSIENT_RETRY_DELAYS_MS.length) {
+    return {
+      stage,
+      code,
+      message: message.slice(0, 2_000),
+      timestamp: now,
+      retryable: false,
+      retryAttempt: priorTransientAttempts + 1,
+      parked: true,
+      cachePath,
+    }
+  }
+  const baseDelay = TRANSIENT_RETRY_DELAYS_MS[priorTransientAttempts]
+  const jitter = Math.floor(Math.random() * Math.max(1, Math.floor(baseDelay * 0.1)))
   return {
     stage,
+    code,
     message: message.slice(0, 2_000),
-    timestamp: Date.now(),
-    retryable: !/refusing to use non-owned/i.test(message),
+    timestamp: now,
+    retryable: true,
+    retryAttempt: priorTransientAttempts + 1,
+    nextRetryAt: now + baseDelay + jitter,
     cachePath,
   }
 }

@@ -190,11 +190,22 @@ export interface IndexCoverage {
   parser?: import('@codebuff/code-map').ParseCoverage
 }
 
+export type IndexBuildErrorCode =
+  | 'recovery-required'
+  | 'ownership-mismatch'
+  | 'corrupt'
+  | 'storage-unavailable'
+  | 'transient'
+
 export interface IndexBuildError {
   stage: 'load' | 'walk' | 'parse' | 'persist' | 'semantic' | 'unknown'
+  code?: IndexBuildErrorCode
   message: string
   timestamp: number
   retryable: boolean
+  nextRetryAt?: number
+  retryAttempt?: number
+  parked?: boolean
   cachePath?: string
 }
 

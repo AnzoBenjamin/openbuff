@@ -1311,6 +1311,221 @@ export async function reclaimStaleLock(
   return false
 }
 
+export interface IndexLockDiagnosis {
+  lockPath: string
+  exists: boolean
+  isRegularFile: boolean
+  ownerStatus: 'none' | 'live' | 'dead' | 'unknown'
+  pid?: number
+  ownerToken?: string
+  recordedAt?: number
+  fileIdentity?: {
+    dev: number
+    ino: number
+    size: number
+    contentSha256: string
+  }
+  receipt?: string
+  recoverable: boolean
+  reason: string
+}
+
+export interface IndexLockRecoveryResult {
+  recovered: boolean
+  quarantinePath?: string
+  diagnosis: IndexLockDiagnosis
+  reason: string
+}
+
+function computeLockReceipt(params: {
+  lockPath: string
+  dev: number
+  ino: number
+  size: number
+  contentSha256: string
+}): string {
+  return createHash('sha256')
+    .update(
+      `v1:${params.lockPath}:${params.dev}:${params.ino}:${params.size}:${params.contentSha256}`,
+    )
+    .digest('hex')
+    .slice(0, 24)
+}
+
+/**
+ * Read-only diagnosis of a legacy cache lock file. Never mutates disk state.
+ */
+export async function diagnoseIndexLock(
+  projectRoot: string,
+  cacheDir?: string,
+): Promise<IndexLockDiagnosis> {
+  const dir = getIndexDir(projectRoot, cacheDir)
+  const lockPath = path.join(dir, LOCK_FILE)
+  let stat: fs.Stats
+  try {
+    stat = await fs.promises.lstat(lockPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {
+        lockPath,
+        exists: false,
+        isRegularFile: false,
+        ownerStatus: 'none',
+        recoverable: false,
+        reason: 'No lock file present.',
+      }
+    }
+    return {
+      lockPath,
+      exists: true,
+      isRegularFile: false,
+      ownerStatus: 'unknown',
+      recoverable: false,
+      reason: `Unable to inspect lock file: ${(error as Error).message}`,
+    }
+  }
+
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return {
+      lockPath,
+      exists: true,
+      isRegularFile: false,
+      ownerStatus: 'unknown',
+      recoverable: false,
+      reason: 'Lock path is not a regular file; refusing untrusted identity.',
+    }
+  }
+
+  let rawBytes: Buffer
+  try {
+    rawBytes = await fs.promises.readFile(lockPath)
+  } catch (error) {
+    return {
+      lockPath,
+      exists: true,
+      isRegularFile: true,
+      ownerStatus: 'unknown',
+      recoverable: false,
+      reason: `Unable to read lock file: ${(error as Error).message}`,
+    }
+  }
+
+  const content = rawBytes.toString('utf8')
+  const ownerStatus = lockOwnerStatus(content)
+  const match = /^(\d+):([^\n]+)\n(\d+)?/.exec(content)
+  const pid = match ? Number(match[1]) : undefined
+  const ownerToken = match ? `${match[1]}:${match[2]}` : undefined
+  const recordedAt = match?.[3] ? Number(match[3]) : undefined
+  const contentSha256 = createHash('sha256').update(rawBytes).digest('hex')
+  const fileIdentity = {
+    dev: Number(stat.dev),
+    ino: Number(stat.ino),
+    size: stat.size,
+    contentSha256,
+  }
+  const receipt = computeLockReceipt({
+    lockPath,
+    ...fileIdentity,
+  })
+
+  if (ownerStatus === 'live') {
+    return {
+      lockPath,
+      exists: true,
+      isRegularFile: true,
+      ownerStatus,
+      pid,
+      ownerToken,
+      recordedAt,
+      fileIdentity,
+      receipt,
+      recoverable: false,
+      reason: `Lock owner PID ${pid ?? 'unknown'} is still live; refusing takeover.`,
+    }
+  }
+  if (ownerStatus === 'unknown') {
+    return {
+      lockPath,
+      exists: true,
+      isRegularFile: true,
+      ownerStatus,
+      pid,
+      ownerToken,
+      recordedAt,
+      fileIdentity,
+      receipt,
+      recoverable: false,
+      reason: 'Lock owner identity cannot be verified as dead; refusing automatic recovery.',
+    }
+  }
+
+  return {
+    lockPath,
+    exists: true,
+    isRegularFile: true,
+    ownerStatus: 'dead',
+    pid,
+    ownerToken,
+    recordedAt,
+    fileIdentity,
+    receipt,
+    recoverable: true,
+    reason: `Abandoned lock owned by dead PID ${pid ?? 'unknown'}; ready for quarantined recovery.`,
+  }
+}
+
+/**
+ * Explicit operator-authorized recovery of an abandoned cache lock.
+ * Re-verifies file identity, exact bytes, dead owner, and receipt match,
+ * then atomically moves the lock to a unique quarantine name. Never unlinks.
+ */
+export async function recoverIndexLock(
+  projectRoot: string,
+  expectedReceipt: string,
+  cacheDir?: string,
+): Promise<IndexLockRecoveryResult> {
+  const diagnosis = await diagnoseIndexLock(projectRoot, cacheDir)
+  if (!diagnosis.exists) {
+    return {
+      recovered: false,
+      diagnosis,
+      reason: 'No lock file present to recover.',
+    }
+  }
+  if (!diagnosis.recoverable || !diagnosis.receipt) {
+    return {
+      recovered: false,
+      diagnosis,
+      reason: diagnosis.reason,
+    }
+  }
+  if (diagnosis.receipt !== expectedReceipt) {
+    return {
+      recovered: false,
+      diagnosis,
+      reason: 'Lock receipt mismatch: lock file changed since diagnosis.',
+    }
+  }
+
+  const quarantinePath = `${diagnosis.lockPath}.quarantine.${Date.now()}.${randomUUID().slice(0, 8)}`
+  try {
+    await fs.promises.rename(diagnosis.lockPath, quarantinePath)
+  } catch (error) {
+    return {
+      recovered: false,
+      diagnosis,
+      reason: `Failed to quarantine lock file: ${(error as Error).message}`,
+    }
+  }
+
+  return {
+    recovered: true,
+    quarantinePath,
+    diagnosis,
+    reason: `Quarantined abandoned lock to ${path.basename(quarantinePath)}.`,
+  }
+}
+
 /**
  * Only the creator releases ownership. Safety comes from exclusive create
  * plus the absence of ALL contender-driven removal, not this token check.

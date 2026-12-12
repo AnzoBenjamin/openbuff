@@ -1,5 +1,9 @@
 # SDK Package Knowledge
 
+## Repository intelligence P0 (2026-12-12)
+
+- `MemoryV2Coordinator.prepareTurn` requests active-only retrieval (`includeHistorical: false`) for ordinary actor turns so forgotten/historical records are isolated to explicit operator history.
+
 ## Native repository cutover
 
 - `NativeRepositoryWriter` and migration accept validated local Windows named pipes as well as Unix sockets. Linux, macOS and Windows grouped create/replace/delete and restart reconciliation use the same epoch/ticket/lease protocol. Native Windows mutations require an assigned `SeSecurityPrivilege` to preserve full owner/group/DACL/SACL metadata; missing capability refuses before publication. Actual Windows acceptance belongs to the native CI runner.

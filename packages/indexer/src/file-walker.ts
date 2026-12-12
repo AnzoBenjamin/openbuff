@@ -28,12 +28,20 @@ const MAX_FILE_SIZE = 500_000 // 500KB for text parsing
 const DEFAULT_MAX_FILES = 20_000
 
 export function isGeneratedOperationalArtifact(relativePath: string): boolean {
+  const normalized = relativePath.replace(/\\/g, '/').replace(/^\.\//, '')
   return (
-    relativePath === '.agents/sessions' ||
-    relativePath.startsWith('.agents/sessions/') ||
-    relativePath === '.openbuff/artifacts' ||
-    relativePath.startsWith('.openbuff/artifacts/') ||
-    /^evals\/buffbench\/[^/]+-base2-lite-error-[^/]+\.json$/i.test(relativePath)
+    normalized === '.agents/sessions' ||
+    normalized.startsWith('.agents/sessions/') ||
+    normalized === '.openbuff/artifacts' ||
+    normalized.startsWith('.openbuff/artifacts/') ||
+    normalized === '.openbuff/logs' ||
+    normalized.startsWith('.openbuff/logs/') ||
+    normalized === '.openbuff/memory' ||
+    normalized.startsWith('.openbuff/memory/') ||
+    normalized === 'debug' ||
+    normalized.startsWith('debug/') ||
+    /\.(?:sqlite|sqlite3|db)(?:-wal|-shm|-journal)$/i.test(normalized) ||
+    /^evals\/buffbench\/[^/]+-base2-lite-error-[^/]+\.json$/i.test(normalized)
   )
 }
 

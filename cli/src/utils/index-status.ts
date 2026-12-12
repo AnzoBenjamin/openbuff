@@ -16,6 +16,10 @@ export type IndexStatusPeek = {
   // concise reason on the 'idx degraded' chip. Existing callers that omit it
   // keep the backward-compatible plain label.
   diagnosticsCount?: number
+  // Optional, additive: typed build error code (e.g. 'recovery-required')
+  // so recovery-required surfaces ahead of other states and is never masked
+  // by refreshing.
+  errorCode?: string
 } | null
 
 // Track the project root used when the IndexManager singleton was first
@@ -65,7 +69,12 @@ let _lastPeekAt = 0
 type GetStatusFn = (
   root: string,
   indexing: Parameters<typeof IndexManager.getInstance>[1],
-) => { state: string; refreshing: boolean; diagnosticsCount: number }
+) => {
+  state: string
+  refreshing: boolean
+  diagnosticsCount: number
+  errorCode?: string
+}
 
 const _defaultGetIndexStatus: GetStatusFn = (root, indexing) => {
   const status = IndexManager.getInstance(root, indexing).getStatus()
@@ -73,6 +82,9 @@ const _defaultGetIndexStatus: GetStatusFn = (root, indexing) => {
     state: status.state,
     refreshing: status.refreshing,
     diagnosticsCount: status.diagnostics.length,
+    ...(status.lastBuildError?.code
+      ? { errorCode: status.lastBuildError.code }
+      : {}),
   }
 }
 
@@ -184,16 +196,14 @@ function _computePeekIndexStatus(): IndexStatusPeek {
     // are no diagnostics so a healthy peek result stays the minimal
     // { state, refreshing } shape and the field remains truly optional for
     // callers (and comparisons) that never surface a parse-diagnostic count.
-    return status.diagnosticsCount > 0
-      ? {
-          state: status.state,
-          refreshing: status.refreshing,
-          diagnosticsCount: status.diagnosticsCount,
-        }
-      : {
-          state: status.state,
-          refreshing: status.refreshing,
-        }
+    return {
+      state: status.state,
+      refreshing: status.refreshing,
+      ...(status.diagnosticsCount > 0
+        ? { diagnosticsCount: status.diagnosticsCount }
+        : {}),
+      ...(status.errorCode ? { errorCode: status.errorCode } : {}),
+    }
   } catch {
     // While the cache is still undefined, the only throwing operation on this
     // path is loadProviderConfigSync() above (the normalization and the
@@ -226,12 +236,24 @@ export function formatIndexStatusChip(
     state: string
     refreshing: boolean
     diagnosticsCount?: number
+    errorCode?: string
   } | null,
 ): IndexStatusChip {
   if (!status) return null
   if (status.state === 'disabled' || status.state === 'empty') return null
+  if (status.errorCode === 'recovery-required') {
+    return { label: 'idx recovery required', tone: 'error' }
+  }
   if (status.state === 'failed') {
     return { label: 'idx failed', tone: 'error' }
+  }
+  if (status.state === 'degraded') {
+    const { diagnosticsCount } = status
+    const label =
+      diagnosticsCount && diagnosticsCount > 0
+        ? `idx degraded · ${diagnosticsCount} parse err`
+        : 'idx degraded'
+    return { label, tone: 'warning' }
   }
   if (status.state === 'building') {
     return { label: 'idx building', tone: 'warning' }
@@ -242,26 +264,19 @@ export function formatIndexStatusChip(
   if (status.state === 'stale') {
     return { label: 'idx stale', tone: 'warning' }
   }
-  if (status.state === 'degraded') {
-    const { diagnosticsCount } = status
-    const label =
-      diagnosticsCount && diagnosticsCount > 0
-        ? `idx degraded · ${diagnosticsCount} parse err`
-        : 'idx degraded'
-    return { label, tone: 'warning' }
-  }
-  // Healthy snapshots are silent; only building / refreshing / stale / failed / degraded show.
+  // Healthy snapshots are silent; only building / refreshing / stale / failed / degraded / recovery-required show.
   return null
 }
 
 export function shouldForceStatusLineForIndex(
-  status: { state: string; refreshing: boolean } | null,
+  status: { state: string; refreshing: boolean; errorCode?: string } | null,
 ): boolean {
   if (!status) return false
-  // 'degraded' renders an 'idx degraded' warning chip in formatIndexStatusChip,
-  // so like building/failed it must force the status line to render, otherwise
-  // the chip stays invisible until an unrelated re-render.
+  // 'degraded' and 'recovery-required' render warning/error chips in
+  // formatIndexStatusChip, so like building/failed they must force the status
+  // line to render.
   return (
+    status.errorCode === 'recovery-required' ||
     status.state === 'building' ||
     status.state === 'degraded' ||
     status.state === 'failed' ||

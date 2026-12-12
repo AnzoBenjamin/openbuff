@@ -58,8 +58,18 @@ describe('formatIndexStatusChip', () => {
     expect(
       formatIndexStatusChip({ state: 'degraded', refreshing: true }),
     ).toEqual({
-      label: 'idx refreshing',
+      label: 'idx degraded',
       tone: 'warning',
+    })
+    expect(
+      formatIndexStatusChip({
+        state: 'degraded',
+        refreshing: true,
+        errorCode: 'recovery-required',
+      }),
+    ).toEqual({
+      label: 'idx recovery required',
+      tone: 'error',
     })
   })
 
@@ -111,7 +121,7 @@ describe('formatIndexStatusChip', () => {
     })
   })
 
-  test('a refreshing degraded chip keeps the refreshing label and never shows the reason suffix', () => {
+  test('a refreshing degraded chip keeps the degraded label and reason suffix instead of masking it', () => {
     expect(
       formatIndexStatusChip({
         state: 'degraded',
@@ -119,7 +129,7 @@ describe('formatIndexStatusChip', () => {
         diagnosticsCount: 7,
       }),
     ).toEqual({
-      label: 'idx refreshing',
+      label: 'idx degraded \u00b7 7 parse err',
       tone: 'warning',
     })
   })

@@ -144,7 +144,7 @@ describe('handleQueryIndex', () => {
     expect(agentState.discoveryCoverage).toBeUndefined()
   })
 
-  test('skips the client call on full cover and serves a receipt output', async () => {
+  test('always forwards full search to client even when verified memory matches path', async () => {
     const agentState = buildVerifiedState(['src/auth/login.ts'])
     const toolCall = buildToolCall({ pathPrefixes: ['src/auth/login.ts'] })
     let clientCalls = 0
@@ -159,31 +159,12 @@ describe('handleQueryIndex', () => {
       },
     })
 
-    expect(clientCalls).toBe(0)
-    const value = (returned as unknown as Array<{ type: string; value: Record<string, unknown> }>)[0]
-      .value as {
-      results: Array<{ path: string }>;
-      kind: string;
-      schemaVersion: number;
-      totalIndexed: number;
-      indexAge: number;
-      message: string;
-    }
-    expect(value.kind).toBe('query_index_result')
-    expect(value.schemaVersion).toBe(1)
-    expect(typeof value.totalIndexed).toBe('number')
-    expect(typeof value.indexAge).toBe('number')
-    expect(typeof value.message).toBe('string')
-    expect(value.results.length).toBeGreaterThan(0)
-    expect(value.results.length).toBeLessThanOrEqual(5)
-    expect(value.results.map((entry) => entry.path)).toContain(
-      'src/auth/login.ts',
-    )
-    // Skip still records coverage best-effort without throwing.
+    expect(clientCalls).toBe(1)
+    expect(returned).toEqual(output)
     expect(agentState.discoveryCoverage).toBeDefined()
   })
 
-  test('narrows pathPrefixes on partial cover', async () => {
+  test('never narrows pathPrefixes on partial memory cover', async () => {
     const agentState = buildVerifiedState(['src/auth/login.ts'])
     const toolCall = buildToolCall({
       pathPrefixes: ['src/auth/login.ts', 'src/other/file.ts'],
@@ -202,7 +183,10 @@ describe('handleQueryIndex', () => {
 
     expect(returned).toEqual(output)
     expect(seen).toHaveLength(1)
-    expect(seen[0].input.pathPrefixes).toEqual(['src/other/file.ts'])
+    expect(seen[0].input.pathPrefixes).toEqual([
+      'src/auth/login.ts',
+      'src/other/file.ts',
+    ])
   })
 
   test('proceeds full on stale cover', async () => {

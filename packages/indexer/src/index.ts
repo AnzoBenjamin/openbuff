@@ -14,6 +14,7 @@ export type {
   IndexCoverage,
   IndexStatus,
   IndexBuildError,
+  IndexBuildErrorCode,
   IndexMutationDelta,
   IndexSnapshotIdentity,
   PageRankOptions,
@@ -54,6 +55,12 @@ export {
   saveSemanticVectors,
   isIndexStale,
   isIndexReady,
+  diagnoseIndexLock,
+  recoverIndexLock,
+} from './index-store'
+export type {
+  IndexLockDiagnosis,
+  IndexLockRecoveryResult,
 } from './index-store'
 export { queryIndex, evaluateQueryIndexQuality } from './query'
 export {

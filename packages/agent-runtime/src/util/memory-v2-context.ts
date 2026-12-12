@@ -409,24 +409,27 @@ export function compileMemoryV2Context(
   )
   if (options.emittedObservationIds) {
     // A retrieved-but-clipped ID cannot manufacture a use/ignore signal. Require
-    // its complete claim and detail inside its own record, not elsewhere in text.
+    // its complete claim and detail inside its own record, not elsewhere in text,
+    // while supporting multiline summaries and details across line breaks.
     const records = compiled.split(/\n---\n|\n\n\[/)
+    const hasFieldBlock = (record: string, fieldText: string): boolean => {
+      const bounded = `\n${record}\n`
+      return bounded.includes(`\n${fieldText}\n`)
+    }
     for (const item of [
       ...result.verifiedKnowledge,
       ...result.reusableDiscovery,
     ]) {
       const observation = item.observation
-      const idLine = `observationId: ${escapeText(observation.observationId)}`
+      const idField = `observationId: ${escapeText(observation.observationId)}`
+      const summaryField = `summary: ${escapeText(observation.summary)}`
+      const detailField = `detail: ${escapeText(observation.detail)}`
       if (
         records.some(
           (record) =>
-            record.split('\n').includes(idLine) &&
-            record
-              .split('\n')
-              .includes(`summary: ${escapeText(observation.summary)}`) &&
-            record
-              .split('\n')
-              .includes(`detail: ${escapeText(observation.detail)}`),
+            hasFieldBlock(record, idField) &&
+            hasFieldBlock(record, summaryField) &&
+            hasFieldBlock(record, detailField),
         ) &&
         !options.emittedObservationIds.includes(observation.observationId)
       )
