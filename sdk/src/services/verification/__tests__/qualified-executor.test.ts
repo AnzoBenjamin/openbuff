@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 import {
+  buildLinuxConfinementCommand,
   buildScrubbedVerificationEnv,
+  detectHostIsolationProfiles,
   executeQualifiedVerification,
 } from '../qualified-executor'
 
@@ -110,5 +114,68 @@ describe('TV-02 qualified verification executor', () => {
     })
     expect(timedOut.status).toBe('timeout')
     expect(timedOut.cleanupConfirmed).toBe(true)
+  })
+
+  test('builds strict Linux bwrap confinement argv and blocks out-of-scope writes when host supports native-sandbox', async () => {
+    const cmd = buildLinuxConfinementCommand({
+      executable: '/usr/bin/cargo',
+      args: ['check'],
+      cwd: '/repo',
+      scratchDir: '/tmp/scratch-1',
+      readOnlyCacheDir: '/tmp/ro-cache-1',
+    })
+    expect(cmd.executable).toBe('bwrap')
+    expect(cmd.args).toContain('--unshare-net')
+    expect(cmd.args).toContain('--die-with-parent')
+    expect(cmd.args).toContain('--ro-bind')
+    expect(cmd.args).toContain('/tmp/scratch-1')
+    expect(cmd.args).toContain('/tmp/ro-cache-1')
+
+    const profiles = detectHostIsolationProfiles()
+    if (!profiles.includes('native-sandbox')) {
+      // Host cannot enforce bwrap namespaces (e.g. inside nested container); verify refusal.
+      const refused = await executeQualifiedVerification({
+        executable: process.execPath,
+        args: ['-e', 'console.log("ok")'],
+        cwd: tmpdir(),
+        scratchDir: tmpdir(),
+        effectClass: 'isolated-local',
+        requiredProfile: 'native-sandbox',
+        supportedProfiles: profiles,
+        useOsConfinement: true,
+        timeoutMs: 5_000,
+        maxOutputBytes: 4096,
+      })
+      expect(refused).toMatchObject({ status: 'refused', code: 'UNSUPPORTED_ISOLATION_PROFILE' })
+      return
+    }
+
+    const scratch = mkdtempSync(path.join(tmpdir(), 'openbuff-tv02-scratch-'))
+    const outside = mkdtempSync(path.join(tmpdir(), 'openbuff-tv02-outside-'))
+    try {
+      const canaryPath = path.join(outside, 'escape.txt')
+      const writeCanary = await executeQualifiedVerification({
+        executable: process.execPath,
+        args: [
+          '-e',
+          `const fs = require("node:fs"); try { fs.writeFileSync(${JSON.stringify(canaryPath)}, "escaped"); process.exit(0); } catch { process.exit(42); }`,
+        ],
+        cwd: scratch,
+        scratchDir: scratch,
+        effectClass: 'isolated-local',
+        requiredProfile: 'native-sandbox',
+        supportedProfiles: profiles,
+        useOsConfinement: true,
+        timeoutMs: 5_000,
+        maxOutputBytes: 4096,
+      })
+      expect(writeCanary.status).toBe('completed')
+      if (writeCanary.status === 'completed') {
+        expect(writeCanary.exitCode).toBe(42)
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
   })
 })

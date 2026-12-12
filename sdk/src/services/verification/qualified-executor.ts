@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import path from 'node:path'
 
 import type { VerificationEffectClass } from '@codebuff/common/types/toolchain-verification'
@@ -19,6 +19,8 @@ export type QualifiedExecutionRequest = Readonly<{
   requiredProfile: IsolationProfileKind
   /** Available profiles on the current host; missing required profile refuses without fallback. */
   supportedProfiles: readonly IsolationProfileKind[]
+  /** When true (default for native-sandbox on Linux when bwrap is available), wraps execution in OS confinement. */
+  useOsConfinement?: boolean
   /** Required for external-preview or attach-session admission. */
   approvedTarget?: string
   extraEnv?: Readonly<Record<string, string>>
@@ -85,6 +87,54 @@ export function buildScrubbedVerificationEnv(
     clean.OPENBUFF_VERIFICATION_RO_CACHE = readOnlyCacheDir
   }
   return clean
+}
+
+export function buildLinuxConfinementCommand(input: {
+  executable: string
+  args: readonly string[]
+  cwd: string
+  scratchDir: string
+  readOnlyCacheDir?: string
+}): { executable: string; args: readonly string[] } {
+  const bwrapArgs: string[] = [
+    '--ro-bind',
+    '/',
+    '/',
+    '--dev',
+    '/dev',
+    '--proc',
+    '/proc',
+    '--unshare-net',
+    '--die-with-parent',
+    '--bind',
+    input.scratchDir,
+    input.scratchDir,
+  ]
+  if (input.readOnlyCacheDir) {
+    bwrapArgs.push('--ro-bind', input.readOnlyCacheDir, input.readOnlyCacheDir)
+  }
+  bwrapArgs.push('--chdir', input.cwd, '--', input.executable, ...input.args)
+  return { executable: 'bwrap', args: Object.freeze(bwrapArgs) }
+}
+
+/**
+ * Probe whether real OS-level confinement (`bwrap` with `--unshare-net`) works on this host.
+ * Returns only profiles that are genuinely enforceable; never advertises unverified isolation.
+ */
+export function detectHostIsolationProfiles(): readonly IsolationProfileKind[] {
+  if (process.platform === 'linux') {
+    try {
+      execFileSync(
+        'bwrap',
+        ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--unshare-net', '--', '/bin/true'],
+        { timeout: 3_000, stdio: 'ignore' },
+      )
+      return Object.freeze(['native-sandbox'])
+    } catch {
+      return Object.freeze([])
+    }
+  }
+  return Object.freeze([])
 }
 
 function killProcessTree(pid: number): boolean {
@@ -154,9 +204,19 @@ export async function executeQualifiedVerification(
 
   const env = buildScrubbedVerificationEnv(process.env, req.scratchDir, req.readOnlyCacheDir, req.extraEnv)
   const startedAt = performance.now()
+  const wrapped =
+    req.useOsConfinement && req.requiredProfile === 'native-sandbox' && process.platform === 'linux'
+      ? buildLinuxConfinementCommand({
+          executable: req.executable,
+          args: req.args,
+          cwd: req.cwd,
+          scratchDir: req.scratchDir,
+          readOnlyCacheDir: req.readOnlyCacheDir,
+        })
+      : { executable: req.executable, args: req.args }
 
   return await new Promise<QualifiedExecutionOutcome>((resolve) => {
-    const child = spawn(req.executable, [...req.args], {
+    const child = spawn(wrapped.executable, [...wrapped.args], {
       cwd: req.cwd,
       env,
       shell: false,
