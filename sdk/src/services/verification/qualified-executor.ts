@@ -1,6 +1,8 @@
 import { execFileSync, spawn } from 'node:child_process'
 import path from 'node:path'
 
+import { getSystemProcessEnv } from '../../env'
+
 import type { VerificationEffectClass } from '@codebuff/common/types/toolchain-verification'
 
 export type IsolationProfileKind =
@@ -181,7 +183,7 @@ export function detectHostIsolationProfiles(): readonly IsolationProfileKind[] {
   }
   if (process.platform === 'win32') {
     // Only advertise native-sandbox on Windows when explicit AppContainer/Job-Object confinement is enabled.
-    if (process.env.OPENBUFF_WINDOWS_APPCONTAINER_ENABLED === '1') {
+    if (getSystemProcessEnv().OPENBUFF_WINDOWS_APPCONTAINER_ENABLED === '1') {
       return Object.freeze(['native-sandbox'])
     }
     return Object.freeze([])
@@ -254,7 +256,7 @@ export async function executeQualifiedVerification(
     }
   }
 
-  const env = buildScrubbedVerificationEnv(process.env, req.scratchDir, req.readOnlyCacheDir, req.extraEnv)
+  const env = buildScrubbedVerificationEnv(getSystemProcessEnv(), req.scratchDir, req.readOnlyCacheDir, req.extraEnv)
   const startedAt = performance.now()
   const wrapped =
     req.useOsConfinement && req.requiredProfile === 'native-sandbox'
