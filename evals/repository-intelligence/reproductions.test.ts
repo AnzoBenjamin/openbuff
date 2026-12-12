@@ -48,7 +48,7 @@ describe('B0 disposable defect reproductions', () => {
         'utf8',
       )
 
-      const manager = new IndexManager(projectRoot, {
+      const manager = IndexManager.getInstance(projectRoot, {
         enabled: true,
       })
       manager.ensureBuilt()
