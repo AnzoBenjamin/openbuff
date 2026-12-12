@@ -18,7 +18,12 @@
     "eval-gate": "bun --no-env-file --no-install buffbench/regression-gate.ts",
     "trigger-buffbench": "bun run scripts/trigger-buffbench.ts",
     "harness:ablation": "bun run buffbench/run-coding-harness-ablation.ts",
-    "harness:cross-model": "bun run buffbench/run-cross-model-experiment.ts"
+    "harness:cross-model": "bun run buffbench/run-cross-model-experiment.ts",
+    "intelligence:contracts": "bun run repository-intelligence/contracts.ts",
+    "intelligence:bench": "bun run repository-intelligence/bench.ts",
+    "intelligence:train": "bun run repository-intelligence/train.ts",
+    "intelligence:paired": "bun run repository-intelligence/paired.ts",
+    "intelligence:gate": "bun run repository-intelligence/gate.ts"
   },
   "sideEffects": false,
   "engines": {

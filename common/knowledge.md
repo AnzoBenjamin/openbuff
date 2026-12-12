@@ -3,6 +3,7 @@
 ## Repository intelligence P0 (2026-12-12)
 
 - `common/src/util/contradiction-detector.ts` detects exact-set, partial-chunk-overlap, and path/symbol/subject-predicate contradiction proposals deterministically.
+- `common/src/types/memory-six-layer.ts` defines the six-layer memory schema, verified strategy attribution, and active-only actor packet builder with dependency invalidation.
 
 ## Repository authority protocol
 
