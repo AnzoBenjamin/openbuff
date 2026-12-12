@@ -1,6 +1,6 @@
 import { AnalyticsEvent } from '@codebuff/common/constants/analytics-events'
 import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
-import { useKeyboard, useRenderer } from '@opentui/react'
+import { AppContext, flushSync, useAppContext, useKeyboard, useRenderer } from '@opentui/react'
 import type { FeedbackCategory } from '@codebuff/common/constants/feedback'
 import {
   useCallback,
@@ -281,6 +281,14 @@ function retainedOverlayOwnsInput() {
   return !isDecisionPending() && !useChatStore.getState().sessionRestore && !usePermissionsStore.getState().isOpen
 }
 
+// Keep the React subtree and renderer alive. OpenTUI detaches useKeyboard
+// and usePaste subscriptions when their context loses the key handler.
+function PaneInput({ suspended, children }: { suspended: boolean; children: React.ReactNode }) {
+  const context = useAppContext()
+  const value = useMemo(() => suspended ? { ...context, keyHandler: null } : context, [context, suspended])
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>
+}
+
 // A hidden overlay keeps its view and original native focus, not its handlers.
 function RetainedShellOverlay({ suspended, zIndex = 100, backgroundColor, children }: {
   suspended: boolean; zIndex?: number; backgroundColor: string; children: React.ReactNode
@@ -301,7 +309,9 @@ function RetainedShellOverlay({ suspended, zIndex = 100, backgroundColor, childr
     }
   }, [renderer, suspended])
   return <box ref={root} visible={!suspended} position="absolute" top={0} left={0} width="100%" height="100%"
-    zIndex={zIndex} backgroundColor={backgroundColor}>{children}</box>
+    zIndex={zIndex} backgroundColor={backgroundColor}>
+    <PaneInput suspended={suspended}>{children}</PaneInput>
+  </box>
 }
 
 export const Chat = ({
@@ -416,9 +426,16 @@ export const Chat = ({
   const workspacePreempted = !!askUserState || permissionsOpen || !!sessionRestore
   const shellLayout = computeWorkspaceShellLayout(outerViewport.terminalWidth, outerViewport.terminalHeight,
     workspacePreempted ? 'chat' : primaryDestination)
+  // Questions, review and the mode menu live inside Chat. The other panels
+  // have their own input scope outside the retained Chat subtree.
+  const shellModalOpen = editorDispositionOpen || !!readerRequest || queueScreenOpen ||
+    attachmentManagerOpen || commandPaletteOpen || promptHistoryOpen || modelRoutePickerOpen ||
+    providerFlowOpen || !!planSessionPickerCommand || !!sessionRestore
   const workspaceFocus = resolveWorkspaceFocus({ question: !!askUserState, approval: permissionsOpen,
-    modal: editorDispositionOpen || !!readerRequest || queueScreenOpen || attachmentManagerOpen || modeMenuOpen || commandPaletteOpen || promptHistoryOpen || modelRoutePickerOpen || providerFlowOpen || !!planSessionPickerCommand || reviewPaneOpen || !!sessionRestore,
+    modal: shellModalOpen || modeMenuOpen || reviewPaneOpen,
     route: !!agentActivity, pane: activityNavigation?.focus ?? 'content', docked: shellLayout.docked })
+  const chatInputSuspended = workspaceFocus === 'content' || workspaceFocus === 'approval' ||
+    (workspaceFocus === 'modal' && shellModalOpen)
   const workspaceOwnsInput = workspaceFocus !== 'chat'
   const workspaceFocusRef = useRef(workspaceFocus)
   workspaceFocusRef.current = workspaceFocus
@@ -1391,15 +1408,19 @@ export const Chat = ({
         (event.name === 'f10' && currentRoute === 'jobs')) return // Keep each destination's toggle/Back behavior.
     if (commandPaletteOpen || providerFlowOpen || reviewMode || feedbackMode ||
         promptHistoryOpen || modelRoutePickerOpen || planSessionPickerCommand) return
-    if (event.name === 'f5') {
-      if (!shellLayout.docked) return
-      dispatchWorkspace({ type: 'focus', pane: activityNavigationRef.current?.focus === 'chat' ? 'content' : 'chat' })
-    } else if (event.name === 'f4') dispatchWorkspace({ type: 'chat' })
-    else if (event.name === 'f7') openWorkspace()
+    if (event.name === 'f5' && !shellLayout.docked) return
+    if (['f2', 'f3', 'f4', 'f5'].includes(event.name)) {
+      // A single terminal read can include the next key after a pane switch.
+      // Commit the new pane's subscriptions before dispatching that key.
+      flushSync(() => {
+        if (event.name === 'f5') dispatchWorkspace({ type: 'focus', pane: activityNavigationRef.current?.focus === 'chat' ? 'content' : 'chat' })
+        else if (event.name === 'f4') dispatchWorkspace({ type: 'chat' })
+        else openRepositoryBrowser(event.name === 'f2' ? 'files' : 'changes')
+      })
+    } else if (event.name === 'f7') openWorkspace()
     else if (event.name === 'f8') openAgentActivity()
     else if (event.name === 'f9') openExtensions()
     else if (event.name === 'f10') openWorkspaceJobs()
-    else openRepositoryBrowser(event.name === 'f2' ? 'files' : 'changes')
     event.preventDefault()
   })
   const openCapturedChanges = useEvent(() => {
@@ -3419,6 +3440,7 @@ export const Chat = ({
               </text>
             )}
             <box width="100%" minHeight={0} flexGrow={1} overflow="hidden">
+            <PaneInput suspended={suspended}>
             {repositoryFrame ? (
               <RepositoryBrowserScreen
                 embedded manageScope problems={problems} openLocation={routeIndex >= 0 && frame.kind === 'files' ? frame.location : undefined} editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
@@ -3578,6 +3600,7 @@ export const Chat = ({
                 coordination={coordination}
               />
             )}
+            </PaneInput>
             </box>
           </box>
         )
@@ -3683,6 +3706,7 @@ export const Chat = ({
       )}
       </>}
     >
+      <PaneInput suspended={chatInputSuspended}>
       {/* Follow and manual navigation share the chat scroll controller. */}
       <scrollbox
         ref={attachScrollbox}
@@ -3949,6 +3973,7 @@ export const Chat = ({
           />
         )}
       </box>
+      </PaneInput>
     </WorkspaceShell>
   )
 }

@@ -703,7 +703,6 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     </box>
   }
 
-  const viewport = tab.buffer.lineRange(scroll, Math.min(tab.buffer.lineCount, scroll + visibleCount))
   const cursor = state.selections[0]?.head ?? 0
   const mode = editing ? 'Editing' : 'Read-only'
   const filename = clean(path)
@@ -727,7 +726,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
         <MultilineInput value={query} cursorPosition={queryCursor} onPaste={createTextPasteHandler(query, queryCursor, value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } })} focused={promptActive()} isInputActive={promptActive} minHeight={1} maxHeight={2} placeholder={prompt === 'compare' ? 'Git ref to compare (default HEAD)' : prompt === 'rename' ? 'New symbol name' : prompt === 'goto' ? 'Source line number' : prompt === 'block' ? 'firstLine:lastLine:firstColumn:lastColumn' : 'Find literal text in buffer'} onChange={value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } }} onSubmit={runPrompt} onKeyIntercept={event => { if (event.name === 'escape') { request.current?.abort(); setPrompt(undefined); return true }; return false }} />
       </box> : editing ? <box backgroundColor={palette.codeBackground} flexDirection="column" flexGrow={1} minHeight={0}>
         <MultilineInput externalUndo value={state.text} cursorPosition={cursor} onPaste={createTextPasteHandler(state.text, cursor, applyInput)} focused={editingActive()} isInputActive={editingActive} minHeight={1} maxHeight={Math.max(1, visibleCount)} onChange={applyInput} onSubmit={() => { if (!editingActive() || !recoveryReadyRef.current) return; const basis = tab.buffer.snapshot(); const before = basis.text.slice(0, basis.selections[0]?.head ?? 0).split('\n').at(-1)!; const indent = /^[\t ]*/.exec(before)?.[0] ?? ''; tab.buffer.insert(`${basis.text.includes('\r\n') ? '\r\n' : '\n'}${indent}`); update() }} onKeyIntercept={event => event.ctrl && ['s','z','y','d','w','tab','/','_'].includes(event.name) || event.name === 'tab' || event.name === 'escape'} />
-      </box> : <EditorSourceView lines={viewport.lines} scroll={0} count={visibleCount} width={width} wrap={wrap} horizontal={horizontal} startLine={tab.startLine + scroll} range={range ? { anchor: range.anchor - scroll, line: range.line - scroll } : undefined} palette={palette} theme={theme} path={path} />}
+      </box> : <EditorSourceView key={path} source={tab.buffer.textView} scroll={scroll} count={visibleCount} width={width} wrap={wrap} horizontal={horizontal} startLine={tab.startLine} range={range} palette={palette} theme={theme} path={path} />}
     </box>
     {active && !prompt && <WorkspaceActionBar width={width} actions={primary} active={contentActive} onMore={openActions} />}
   </box>

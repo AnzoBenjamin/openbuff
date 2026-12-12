@@ -46,6 +46,9 @@ export class EditorBuffer {
   get byteLength() { return this.store.byteLength }
   get lineCount() { return this.store.lineCount }
   get currentVersion() { return this.version }
+  // The immutable store stays stable while scrolling and changes even when
+  // recovery restores different text with the same numeric version.
+  get textView(): Pick<EditorTextStore, 'lineCount' | 'lineRange'> { return this.store }
   slice(start = 0, end = this.length) { return this.store.slice(start, end) }
   lineRange(startLine: number, endLine: number) { return this.store.lineRange(startLine, endLine) }
   line(line: number) { return this.store.line(line) }

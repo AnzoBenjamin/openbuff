@@ -511,6 +511,31 @@ renderTest('root and mode switches isolate requests and ignore old root/status c
   } finally { await screen.close() }
 })
 
+renderTest('Changes keeps rows interactive while status refreshes and preserves an opened diff', async () => {
+  const pending = deferred<WorkspaceChangesSnapshot>()
+  const entries = [change('a.ts'), change('b.ts')]
+  let reads = 0
+  const git: WorkspaceGitPort = {
+    status: async () => ++reads === 1 ? { entries, observedAt: 1 } : pending.promise,
+    diff: async entry => ({ text: '+preview ' + entry.path, truncated: false }),
+  }
+  const screen = await render({ mode: 'changes', git }, 120, 30)
+  try {
+    const before = await screen.frame()
+    expect(before).toContain('a.ts')
+    expect(await screen.press('r')).toEqual(before)
+    expect(reads).toBe(2)
+    expect(await screen.press('down', 'enter')).toContain('+preview b.ts')
+    expect(await screen.press(',')).toContain('+preview a.ts')
+    expect(await screen.click('b.ts')).toContain('+preview b.ts')
+    await React.act(async () => pending.resolve({ entries: [change('new.ts'), ...entries], observedAt: 2 }))
+    const after = await screen.frame()
+    expect(after).toContain('new.ts')
+    expect(after).toContain('+preview b.ts')
+    expect(after).toContain('› unstaged · M · b.ts')
+  } finally { await screen.close() }
+})
+
 renderTest('Changes distinguishes groups, captures bounded diffs, and refresh preserves vanished identity', async () => {
   let entries = [change('a.ts'), { ...change('b.ts'), id: 'staged:b.ts', group: 'staged' as const }]
   const diffs: string[] = []

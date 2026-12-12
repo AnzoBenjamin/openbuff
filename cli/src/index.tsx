@@ -62,6 +62,7 @@ import {
 } from './utils/project-trust-gate'
 import { ProjectTrustScreen } from './components/project-trust-screen'
 import { clearLogFile, logger } from './utils/logger'
+import { routeRendererWarnings } from './utils/renderer-warnings'
 import { shouldShowProjectPicker } from './utils/project-picker'
 import { hasGitDirectoryAsync } from './utils/directory-browser'
 import { saveRecentProject } from './utils/recent-projects'
@@ -717,6 +718,10 @@ async function main(): Promise<void> {
     if (!rendererCleanupInstalled) {
       process.removeListener('uncaughtException', earlyFatalHandler)
       process.removeListener('unhandledRejection', earlyFatalHandler)
+      routeRendererWarnings(cliRenderer, ({ name, message, stack }) => {
+        // MaxListenersExceededWarning also carries the entire live emitter.
+        logger.warn({ name, message, stack }, 'TUI runtime warning')
+      })
       installProcessCleanupHandlers(cliRenderer)
       rendererCleanupInstalled = true
     }
