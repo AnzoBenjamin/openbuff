@@ -175,6 +175,50 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light', check
   }
 }
 
+renderTest('retained panes release keyboard listeners when focus moves', async () => {
+  const screen = await fixture()
+  const input = screen.setup.renderer.keyInput
+  const count = () => input.listenerCount('keypress')
+  const limit = input.getMaxListeners()
+  const warnings: Error[] = []
+  const capture = (warning: Error) => {
+    if (warning.name === 'MaxListenersExceededWarning') warnings.push(warning)
+  }
+  process.on('warning', capture)
+  try {
+    await screen.frame()
+    const chat = count()
+    const paste = input.listenerCount('paste')
+    expect(paste).toBeGreaterThan(0)
+    await screen.press('f2'); await screen.see('fixture.ts')
+    const files = count()
+    expect(files).toBeLessThanOrEqual(limit)
+    expect(input.listenerCount('paste')).toBeLessThan(paste)
+    await screen.selectFile()
+    expect(count()).toBe(files)
+    for (let round = 0; round < 3; round++) {
+      await screen.press('f3'); await screen.see('Local Changes')
+      expect(count()).toBe(files)
+      await screen.press('f2'); await screen.see('alpha source')
+      expect(count()).toBe(files)
+      await screen.press('f6'); await screen.see('Editor actions')
+      expect(count()).toBeLessThanOrEqual(limit)
+      await screen.press('f6')
+      expect(count()).toBe(files)
+      await screen.press('f5'); await screen.see('F5 Focus files')
+      expect(count()).toBe(chat)
+      expect(input.listenerCount('paste')).toBe(paste)
+      await screen.press('f4')
+      expect(count()).toBe(chat)
+    }
+    expect(input.getMaxListeners()).toBe(limit)
+    expect(warnings).toEqual([])
+  } finally {
+    process.off('warning', capture)
+    await screen.close()
+  }
+})
+
 renderTest('workspace header shows one checkout in compact Chat and both wide docks', async () => {
   const screen = await fixture(54, 18, 'dark', 'local')
   const assertCheckout = (frame: string) => {

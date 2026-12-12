@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
+import { CodeRenderable, type Renderable } from '@opentui/core'
 import { EditorSourceView, sourceViewRows } from '../editor-source-view'
 import { EditorReplacePanel } from '../editor-replace-panel'
 import { EditorBuffer } from '../../../editor/editor-buffer'
@@ -21,7 +22,7 @@ test('wrapped visual rows preserve source identities across widths and horizonta
 nativeTest('a narrow source inset keeps large line numbers and wrapped code rows aligned', async () => {
   function Source() {
     const theme = useTheme()
-    return <EditorSourceView lines={['abcdefghij界', 'next']} scroll={0} count={4} width={16} wrap horizontal={0} startLine={24999} range={{ anchor: 0, line: 1 }} theme={theme} palette={createMarkdownPalette(theme)} path="sample.ts" />
+    return <EditorSourceView source={new EditorBuffer({ path: 'sample.ts', text: 'abcdefghij界\nnext', baseHash: 'fixture' }).textView} scroll={0} count={4} width={16} wrap horizontal={0} startLine={24999} range={{ anchor: 0, line: 1 }} theme={theme} palette={createMarkdownPalette(theme)} path="sample.ts" />
   }
   const { testRender } = await import('@opentui/react/test-utils')
   const setup = await React.act(async () => testRender(<Source />, { width: 16, height: 5 }))
@@ -31,6 +32,48 @@ nativeTest('a narrow source inset keeps large line numbers and wrapped code rows
     expect(rows[0]).toBe('  24999  abcdefg')
     expect(rows[1]).toContain('↳  hij界')
     expect(rows[2]).toContain('› 25000  next')
+  } finally { await React.act(async () => setup.renderer.destroy()) }
+})
+
+nativeTest('scroll keeps native syntax blocks and gutter positions across page boundaries', async () => {
+  const text = Array.from({ length: 500 }, (_, i) => `const value${i + 1} = "text"`).join('\n')
+  const buffer = new EditorBuffer({ path: 'sample.ts', text, baseHash: 'fixture' })
+  let move!: (line: number) => void
+  function Source() {
+    const theme = useTheme()
+    const [scroll, setScroll] = React.useState(55)
+    move = setScroll
+    return <EditorSourceView source={buffer.textView} scroll={scroll} count={8} width={54}
+      wrap={false} horizontal={0} startLine={1} theme={theme} palette={createMarkdownPalette(theme)} path="sample.ts" />
+  }
+  const { testRender } = await import('@opentui/react/test-utils')
+  const setup = await React.act(async () => testRender(<Source />, { width: 54, height: 8 }))
+  const blocks = (node: Renderable): CodeRenderable[] =>
+    node instanceof CodeRenderable ? [node] : node.getChildren().flatMap(blocks)
+  const frame = async (line: number) => {
+    await React.act(async () => move(line))
+    await setup.renderOnce()
+    return setup.captureCharFrame().split('\n')
+  }
+  try {
+    await frame(55)
+    const initial = blocks(setup.renderer.root)
+    const warm = initial.find(block => block.content.includes('value65 ='))
+    expect(warm).toBeDefined()
+    const original = warm!.content
+    expect(initial.some(block => block.content.includes('value500 ='))).toBe(false)
+    for (const line of [56, 60, 63, 64, 65, 90, 61]) {
+      const rows = await frame(line)
+      expect(blocks(setup.renderer.root).some(block => block === warm)).toBe(true)
+      expect(warm!.content).toBe(original)
+      for (let i = 0; i < 8; i++) {
+        const n = line + i + 1
+        expect(rows[i]).toMatch(new RegExp(`^ +${n} +const value${n} =`))
+      }
+    }
+    expect((await frame(499))[0]).toContain('value500 =')
+    buffer.restore({ baseText: text, baseHash: 'fixture', version: 0, text: text.replace('value500', 'restored') })
+    expect((await frame(498))[1]).toContain('restored =')
   } finally { await React.act(async () => setup.renderer.destroy()) }
 })
 

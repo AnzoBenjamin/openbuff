@@ -206,8 +206,9 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
     const controller = new AbortController()
     listRequest.current = controller
     listBusy.current = true
-    setChangeListState('Loading…')
-    setListNotice('')
+    // Keep the last committed list (including an empty result) readable
+    // during polling. Only initial loads and scope changes start blank.
+    // Writes still require a settled status and an exact matching basis.
     try {
       if (disabled) { setChangeListState(unavailable || 'Local service unavailable.'); return }
       const scope = reviewScopeRef.current
@@ -255,7 +256,11 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
     if (mode === 'files') {
       tree?.start(expandedBeforeScopeChange.current)
       expandedBeforeScopeChange.current = []
-    } else void load()
+    } else {
+      rowsRef.current = []; setChangeRows([])
+      setChangeListState('Loading…'); setListNotice('')
+      void load()
+    }
     return () => { alive.current = false; tree?.stop(); listRequest.current?.abort(); detailRequest.current?.abort(); historyRequest.current?.abort() }
   }, [tree, mode, git, unavailable])
   useEffect(() => {
@@ -276,7 +281,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
       else void load()
     }
     const stop = tree ? observation.subscribe(paths, refresh) : () => {}
-    const timer = mode === 'changes' ? setInterval(() => { if (!reviewScopeRef.current) refresh() }, 3000) : undefined
+    const timer = mode === 'changes' ? setInterval(() => { if (!reviewScopeRef.current && !listBusy.current) refresh() }, 3000) : undefined
     timer?.unref?.()
     return () => { stop(); clearInterval(timer) }
   }, [observation, mode, tree, observedDirectory, capture?.file?.path, unavailable, suspended])
@@ -488,6 +493,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
     captureRef.current = undefined; setCapture(undefined)
     setReviewNotice('')
     rowsRef.current = []; setChangeRows([])
+    setChangeListState('Loading…'); setListNotice('')
     cancelDetail(); clearSelection(); moveFocus('list')
     showChangesModal(); void load()
   }
@@ -642,7 +648,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
     if (position !== undefined) { clearSelection(); setScroll(position) }
   }
   const nextChange = (direction: -1 | 1) => {
-    if (isSuspended() || listBusy.current || listState) return
+    if (isSuspended() || listState) return
     const available = currentRows()
     const at = available.findIndex(row => row.key === (selectedRef.current ?? captureRef.current?.change?.id))
     const target = at >= 0 ? available[at + direction] : undefined
@@ -658,7 +664,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
     if (disabled) return
     if (mode === 'files') {
       if (treeStore.getSnapshot().rows.length) void open(selectedRow())
-    } else if (!listBusy.current && !listState) void open(selectedRow())
+    } else if (!listState && rowsRef.current.length) void open(selectedRow())
   }
   const inspectReviewRuns = async (note: WorkspaceReviewNote) => {
     const modal = changesModalRef.current
@@ -751,7 +757,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
           if (nextLine < scrollRef.current) setScroll(nextLine)
           else if (nextLine >= scrollRef.current + visible) setScroll(Math.max(0, nextLine - visible + 1))
         } else scrollCapture(step)
-      } else if (mode === 'files' || !listBusy.current && !listState) {
+      } else if (mode === 'files' || !listState) {
         const choices = currentRows()
         const index = choices.findIndex((row) => row.key === selectedRef.current)
         const listStep = direction * (key.startsWith('page') ? listPage : 1)
@@ -903,7 +909,7 @@ function RepositoryBrowser({ mode, openLocation, manageScope = false, embedded =
                 const current = currentRows().find(item => item.key === row.key)
                 if (!current) return
                 moveFocus('list'); select(current)
-                if (current.file?.kind === 'directory' || editorServices && mode === 'files') void open(current, undefined, true)
+                if (current.change || current.file?.kind === 'directory' || editorServices && mode === 'files') void open(current, undefined, true)
               }}>{rowLabel(row)}</text>
           })}
         </box>

@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Workspace rendering and input
+
+- `PaneInput` in `cli/src/chat.tsx` detaches keyboard and paste subscriptions while retaining inactive panes. Commit pane switches before the next key in the same input batch. During rendering, `routeRendererWarnings` sends runtime warnings to the CLI log.
+- Files retains native syntax blocks across scroll events. Changes keeps its last list available during Git status polling. Index and discard actions still require a settled observation and matching revision.
+
 ## Knowledge refresh 2026-12-07
 
 - Workspace Git mutation paths use canonical child-process Git directories, explicit temporary-index cache updates, and refuse repository attributes, filters, included configuration, and ignored paths before issuing stage, unstage, discard, or commit previews. Focused index and discard regression suites cover these refusal and publication boundaries.
