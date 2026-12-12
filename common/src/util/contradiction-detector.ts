@@ -11,6 +11,10 @@ export type ContradictionCandidate = {
   observationId: string
   kind: string
   stableChunkIds: string[]
+  paths?: string[]
+  symbols?: string[]
+  subject?: string
+  predicate?: string
   forgotten: boolean
   superseded: boolean
   corrected: boolean
@@ -103,22 +107,62 @@ export function detectContradictions(params: {
   observations: ContradictionCandidate[]
 }): Array<{ topicKey: string; observationIds: string[] }> {
   const groups = new Map<string, string[]>()
+  const addToGroup = (topicKey: string, observationId: string) => {
+    const existing = groups.get(topicKey)
+    if (existing) {
+      if (!existing.includes(observationId)) {
+        existing.push(observationId)
+      }
+    } else {
+      groups.set(topicKey, [observationId])
+    }
+  }
+
   for (const observation of params.observations) {
-    const topicKey = deriveTopicKey(observation.stableChunkIds)
-    if (topicKey === null) continue
     const live =
       !observation.forgotten &&
       !observation.superseded &&
       !observation.corrected &&
       LIVE_KINDS.has(observation.kind)
     if (!live) continue
-    const existing = groups.get(topicKey)
-    if (existing) {
-      if (!existing.includes(observation.observationId)) {
-        existing.push(observation.observationId)
+
+    const chunkIds = [...new Set(cleanStrings(observation.stableChunkIds))].sort(
+      compareCodePoints,
+    )
+    const exactTopicKey = deriveTopicKey(chunkIds)
+    if (exactTopicKey !== null) {
+      addToGroup(exactTopicKey, observation.observationId)
+      // Also index individual chunks when an observation spans multiple chunks
+      // so partial-overlap candidates are proposed deterministically.
+      if (chunkIds.length > 1) {
+        for (const chunkId of chunkIds) {
+          const singleKey = deriveTopicKey([chunkId])
+          if (singleKey !== null) addToGroup(singleKey, observation.observationId)
+        }
       }
-    } else {
-      groups.set(topicKey, [observation.observationId])
+      continue
+    }
+
+    // Path-only, symbol, or scoped subject/predicate fallback when no stableChunkIds exist.
+    const fallbackAnchors: string[] = []
+    for (const p of cleanStrings(observation.paths)) {
+      const norm = p.replace(/\\/g, '/').replace(/^\.\//, '')
+      if (norm) fallbackAnchors.push(`path:${norm}`)
+    }
+    for (const sym of cleanStrings(observation.symbols)) {
+      fallbackAnchors.push(`symbol:${sym}`)
+    }
+    if (
+      typeof observation.subject === 'string' &&
+      observation.subject.length > 0 &&
+      typeof observation.predicate === 'string' &&
+      observation.predicate.length > 0
+    ) {
+      fallbackAnchors.push(`sp:${observation.subject}:${observation.predicate}`)
+    }
+    for (const anchor of [...new Set(fallbackAnchors)].sort(compareCodePoints)) {
+      const key = deriveTopicKey([anchor])
+      if (key !== null) addToGroup(key, observation.observationId)
     }
   }
   const candidates = [...groups.entries()]

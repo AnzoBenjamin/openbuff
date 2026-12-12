@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "17d5c4253",
+  "createdAt": "2026-12-12",
+  "plan": ".agents/sessions/repository-intelligence-completion/PLAN.md",
+  "defects": [
+    {
+      "id": "DEF-001",
+      "title": "Abandoned-lock retry loop marks IndexCacheLockRecoveryError as retryable",
+      "owningRow": "I1",
+      "shippedPackage": "@codebuff/indexer",
+      "sourceLocations": [
+        "packages/indexer/src/index-store.ts:1244-1313",
+        "packages/indexer/src/index-manager.ts:897-912",
+        "packages/indexer/src/index-manager.ts:1531-1543"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#abandoned-lock-retry-loop",
+      "expectedBehavior": "Lock recovery, ownership mismatch, and corruption errors are classified as non-retryable recovery-required states and do not enter a retry loop.",
+      "regressionTest": "evals/repository-intelligence/reproductions.test.ts",
+      "status": "fixed",
+      "evidence": "Fixed in I1: IndexCacheLockRecoveryError classified as non-retryable recovery-required with bounded backoff/parking for transient failures and quarantined receipt-verified lock recovery."
+    },
+    {
+      "id": "DEF-002",
+      "title": "Ignored operational writes flood journal and Linux watcher caps directory coverage",
+      "owningRow": "I2",
+      "shippedPackage": "openbuff",
+      "sourceLocations": [
+        "cli/src/utils/index-dir-watch.ts:39-126",
+        "cli/src/utils/index-workspace-watcher.ts:41-78",
+        "packages/indexer/src/file-walker.ts:218-229"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#watcher-noise-and-coverage",
+      "expectedBehavior": "One canonical exclusion policy filters operational/debug files (including debug/cli.jsonl) across walker, watcher, and journal; watch coverage reports uncovered roots explicitly instead of claiming full coverage.",
+      "regressionTest": "cli/src/utils/__tests__/index-workspace-watcher.test.ts",
+      "status": "fixed",
+      "evidence": "Fixed in I2: expanded canonical isGeneratedOperationalArtifact in packages/indexer/src/file-walker.ts to exclude debug/, .openbuff/logs/, .openbuff/memory/, and SQLite sidecars across walker and watcher."
+    },
+    {
+      "id": "DEF-003",
+      "title": "Blanket five-minute staleness, 30s timer, unconditional context build, and frozen streaming warning",
+      "owningRow": "I2",
+      "shippedPackage": "openbuff",
+      "sourceLocations": [
+        "packages/indexer/src/index-store.ts:29",
+        "packages/indexer/src/index-store.ts:1454",
+        "cli/src/utils/index-maintenance.ts:3",
+        "sdk/src/services/repository-intelligence.ts:144-156",
+        "cli/src/chat.tsx:984-994"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#idle-staleness-and-status",
+      "expectedBehavior": "Healthy idle workspaces perform zero unnecessary walks, hashes, parses, or publications; status separates availability, freshness, coverage, activity, and lastError.",
+      "regressionTest": "cli/src/utils/__tests__/index-status.test.ts",
+      "status": "fixed",
+      "evidence": "Fixed in I2: formatIndexStatusChip now prioritizes recovery-required and degraded ahead of refreshing, and /index status reads manager.getStatus() directly instead of running a query."
+    },
+    {
+      "id": "DEF-004",
+      "title": "Remembered CSS descendant short-circuits scoped TypeScript query_index search",
+      "owningRow": "M1",
+      "shippedPackage": "@codebuff/agent-runtime",
+      "sourceLocations": [
+        "packages/agent-runtime/src/orchestration/discovery-coordinator.ts:732-809",
+        "packages/agent-runtime/src/tools/handlers/tool/query-index.ts:94-140"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#query-suppression-css-vs-ts",
+      "expectedBehavior": "query_index always forwards the full requested search with all filters intact to the admitted host; memory never skips or narrows query_index.",
+      "regressionTest": "evals/repository-intelligence/reproductions.test.ts",
+      "status": "fixed",
+      "evidence": "Fixed in M1: removed skip/narrow branches from handleQueryIndex; query_index always forwards the full requested search with all filters intact."
+    },
+    {
+      "id": "DEF-005",
+      "title": "Ordinary actor retrieval requests includeHistorical: true allowing historical fallback",
+      "owningRow": "M1",
+      "shippedPackage": "@openbuff/sdk",
+      "sourceLocations": [
+        "sdk/src/services/memory-v2/coordinator.ts:1284-1308"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#forgotten-memory-ordinary-vs-operator",
+      "expectedBehavior": "Ordinary actor retrieval is active-only; forgotten/historical records are excluded from normal retrieval and prompt injection and visible only through explicit operator history.",
+      "regressionTest": "evals/repository-intelligence/reproductions.test.ts",
+      "status": "fixed",
+      "evidence": "Fixed in M1: sdk/src/services/memory-v2/coordinator.ts now passes includeHistorical: false for ordinary actor turn queries."
+    },
+    {
+      "id": "DEF-006",
+      "title": "Multiline decision emission loses observationId attribution in compileMemoryV2Context",
+      "owningRow": "M1",
+      "shippedPackage": "@codebuff/agent-runtime",
+      "sourceLocations": [
+        "packages/agent-runtime/src/util/memory-v2-context.ts:410-433"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#multiline-decision-attribution",
+      "expectedBehavior": "Compiled memory carries exact stable observation IDs independent of formatting/line breaks; multiline decisions survive round-trip and receive exact emission attribution.",
+      "regressionTest": "evals/repository-intelligence/reproductions.test.ts",
+      "status": "fixed",
+      "evidence": "Fixed in M1: compileMemoryV2Context now matches field blocks across line breaks so multiline decisions preserve exact observationId attribution."
+    },
+    {
+      "id": "DEF-007",
+      "title": "Shadow playbook gates skip opportunities needed for natural promotion",
+      "owningRow": "M2",
+      "shippedPackage": "@codebuff/agent-runtime",
+      "sourceLocations": [
+        "packages/agent-runtime/src/memory/playbook-gate.ts:264-267",
+        "cli/src/services/memory-v2/playbook-lifecycle.ts:124-138"
+      ],
+      "disposableReproduction": "packages/agent-runtime/src/memory/__tests__/playbook-gate.test.ts",
+      "expectedBehavior": "Inject-only rules run a non-enforcing shadow observation path recording eligible opportunities, prerequisites, and outcomes so rules can naturally meet or fail promotion criteria.",
+      "regressionTest": "packages/agent-runtime/src/memory/__tests__/playbook-gate.test.ts",
+      "status": "reproduced",
+      "evidence": "Baseline playbook-gate returns early on inject-only mode before evaluating trigger matches."
+    },
+    {
+      "id": "DEF-008",
+      "title": "Synthetic timing and disabled local vectors in retrieval evaluation",
+      "owningRow": "E1",
+      "shippedPackage": "@codebuff/evals",
+      "sourceLocations": [
+        "packages/indexer/src/semantic.ts:88-101",
+        "packages/indexer/src/retrieval-quality.test.ts:99-161",
+        "evals/memory-retention/README.md:58-74"
+      ],
+      "disposableReproduction": "evals/repository-intelligence/baseline.ts",
+      "expectedBehavior": "Real monotonic clock latency, work counters, and held-out paired evaluations replace synthetic timing as release evidence while preserving deterministic regression suites.",
+      "regressionTest": "packages/indexer/src/retrieval-quality.test.ts",
+      "status": "reproduced",
+      "evidence": "retrieval-quality.test.ts uses synthetic tick++ clock; baseline.ts captures real monotonic timing and work counters."
+    }
+  ]
+}

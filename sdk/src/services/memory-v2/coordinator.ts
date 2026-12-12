@@ -1300,7 +1300,7 @@ export class MemoryV2Coordinator {
         : {}),
       selectors: [],
       artifactKinds: [],
-      includeHistorical: true,
+      includeHistorical: false,
       maxResultsPerCategory: 100,
     })
     let rawOutcome: unknown

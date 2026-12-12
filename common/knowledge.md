@@ -1,5 +1,9 @@
 # Common Package Knowledge
 
+## Repository intelligence P0 (2026-12-12)
+
+- `common/src/util/contradiction-detector.ts` detects exact-set, partial-chunk-overlap, and path/symbol/subject-predicate contradiction proposals deterministically.
+
 ## Repository authority protocol
 
 - Authority endpoints are validated by `util/repository-authority-endpoint.ts`: absolute Unix sockets or the local Windows `\\\\.\\pipe\\openbuff-authority-<name>` namespace. Remote pipes, nested names and relative endpoints are refused before connection; transport failure never selects another writer.

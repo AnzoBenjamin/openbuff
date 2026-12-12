@@ -238,6 +238,13 @@ const formatPlaybookVerdictMessage = (params: {
  * and retired playbooks stay entirely skipped — they are invisible to the
  * gate and never yield any verdict.
  */
+export type PlaybookShadowObservation = {
+  playbook: MemoryPlaybook
+  applicable: true
+  wouldWarn: boolean
+  missing: string[]
+}
+
 export const evaluatePlaybookGate = (params: {
   toolName: string
   input: Record<string, unknown>
@@ -249,6 +256,8 @@ export const evaluatePlaybookGate = (params: {
   terminalActions?: readonly PlaybookTerminalAction[]
   /** Only the trusted host registry may supply this, never tool-output JSON. */
   validationEvidence?: ValidationEvidenceContext
+  /** Optional non-enforcing shadow observation sink for inject-only playbooks. */
+  onShadowObservation?: (observation: PlaybookShadowObservation) => void
 }): PlaybookGateVerdict[] => {
   const { toolName, input, playbooks, evidenceLog, nowMs } = params
   // Zero-cost fast path: no playbooks installed (the common case) or the gate
@@ -261,10 +270,6 @@ export const evaluatePlaybookGate = (params: {
   for (const playbook of playbooks) {
     if (!isPlaybookApplicable(playbook, { ...params.applicability, nowMs }))
       continue
-    // An inject-only playbook surfaces NO verdict: the compiled band
-    // (./playbook-context.ts) is its only channel, so the gate stays silent
-    // and dispatch is unaffected in every mode.
-    if (playbook.enforcement === 'inject-only') continue
     if (
       !playbookTriggerMatches({
         playbook,
@@ -290,6 +295,19 @@ export const evaluatePlaybookGate = (params: {
       .map((evidence) =>
         describeRequiredEvidence({ evidence, trigger: playbook.trigger }),
       )
+
+    // An inject-only playbook emits a pure, non-enforcing shadow observation
+    // for graduation accounting, and surfaces NO gate verdict so dispatch is
+    // unaffected in every mode.
+    if (playbook.enforcement === 'inject-only') {
+      params.onShadowObservation?.({
+        playbook,
+        applicable: true,
+        wouldWarn: missing.length > 0,
+        missing,
+      })
+      continue
+    }
     if (missing.length === 0) {
       // Phase 4 comply detection: a satisfied applicable playbook yields an
       // `allowed` verdict so the caller can correlate blocked(sig) →

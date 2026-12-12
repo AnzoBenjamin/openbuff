@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Repository intelligence P0 (2026-12-12)
+
+- `/index recover` and `/index recover --apply <receipt>` provide read-only lock diagnosis and receipt-verified quarantined recovery; `/index status` reads `getStatus()` directly; `formatIndexStatusChip` prioritizes `recovery-required` and `degraded` ahead of `refreshing`.
+- `workspace-git-revisions.test.ts` uses a 20s timeout on `divergentFixture` tests to tolerate slow Windows CI runners.
+
 ## Workspace rendering and input
 
 - `PaneInput` in `cli/src/chat.tsx` detaches keyboard and paste subscriptions while retaining inactive panes. Commit pane switches before the next key in the same input batch. During rendering, `routeRendererWarnings` sends runtime warnings to the CLI log.

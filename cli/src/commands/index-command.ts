@@ -1,7 +1,9 @@
 import type { ExecutionAdapterContext } from '@codebuff/common/types/contracts/execution-context'
 import {
+  diagnoseIndexLock,
   getTagQueryStatus,
   IndexManager,
+  recoverIndexLock,
   runScipIngest,
 } from '@codebuff/indexer'
 import type { MetadataIndex, TagQueryStatus } from '@codebuff/indexer'
@@ -55,6 +57,7 @@ type IndexManagerLike = {
   ensureBuilt(): void
   // Real IndexManager surfaces readiness via a boolean; mocks return void.
   waitUntilReady(timeoutMs?: number): Promise<void | boolean>
+  getStatus?: () => IndexStatusView
   query(query: string, options?: { limit?: number }): IndexQueryResult
   queryBlended(
     query: string,
@@ -132,10 +135,20 @@ function queryStatusResult(
   manager: IndexManagerLike,
   deps: IndexCommandDeps,
 ): IndexQueryResult {
-  return applyTagQueryStatus(
-    manager.query('', { limit: 1 }),
-    readTagQueryStatus(deps),
-  )
+  const base: IndexQueryResult =
+    typeof manager.getStatus === 'function'
+      ? (() => {
+          const status = manager.getStatus()
+          return {
+            results: [],
+            ready: status.ready,
+            totalIndexed: status.totalIndexed,
+            indexAge: status.indexAge,
+            status,
+          }
+        })()
+      : manager.query('', { limit: 1 })
+  return applyTagQueryStatus(base, readTagQueryStatus(deps))
 }
 
 const defaultDeps: IndexCommandDeps = {
@@ -252,6 +265,52 @@ export async function handleIndexCommandBlocks(
     )
   }
 
+  if (normalized === 'recover') {
+    const root = (deps.getRoot ?? getProjectRoot)()
+    const applyIdx = rest.indexOf('--apply')
+    if (applyIdx !== -1) {
+      const receipt = rest[applyIdx + 1]?.trim()
+      if (!receipt) {
+        return 'Usage: /index recover --apply <receipt>\nRun /index recover first to inspect the lock and obtain a recovery receipt.'
+      }
+      const result = await recoverIndexLock(root, receipt)
+      if (!result.recovered) {
+        return `Index recovery refused: ${result.reason}`
+      }
+      setup.manager.markStale()
+      setup.manager.ensureBuilt()
+      await setup.manager.waitUntilReady(30_000)
+      const status = queryStatusResult(setup.manager, deps)
+      return [
+        `Index lock recovered: ${result.reason}`,
+        ...(result.quarantinePath
+          ? [`Quarantined lock: ${result.quarantinePath}`]
+          : []),
+        formatIndexStatus(
+          status,
+          setup.manager.isSemanticReady(),
+          setup.semanticEnabled,
+        ),
+      ].join('\n')
+    }
+
+    const diagnosis = await diagnoseIndexLock(root)
+    const lines = [
+      `Index recovery diagnosis (read-only)`,
+      `Root: ${root}`,
+      `Lock path: ${diagnosis.lockPath}`,
+      `Exists: ${diagnosis.exists ? 'yes' : 'no'}`,
+      `Owner status: ${diagnosis.ownerStatus}${diagnosis.pid ? ` (PID ${diagnosis.pid})` : ''}`,
+      ...(diagnosis.ownerToken ? [`Owner token: ${diagnosis.ownerToken}`] : []),
+      `Detail: ${diagnosis.reason}`,
+    ]
+    if (diagnosis.recoverable && diagnosis.receipt) {
+      lines.push(`Recovery receipt: ${diagnosis.receipt}`)
+      lines.push(`To apply quarantined recovery: /index recover --apply ${diagnosis.receipt}`)
+    }
+    return lines.join('\n')
+  }
+
   if (normalized === 'rebuild') {
     setup.manager.markStale()
     setup.manager.ensureBuilt()
@@ -299,6 +358,52 @@ export async function handleIndexCommand(
       setup.manager.isSemanticReady(),
       setup.semanticEnabled,
     )
+  }
+
+  if (normalized === 'recover') {
+    const root = (deps.getRoot ?? getProjectRoot)()
+    const applyIdx = rest.indexOf('--apply')
+    if (applyIdx !== -1) {
+      const receipt = rest[applyIdx + 1]?.trim()
+      if (!receipt) {
+        return 'Usage: /index recover --apply <receipt>\nRun /index recover first to inspect the lock and obtain a recovery receipt.'
+      }
+      const result = await recoverIndexLock(root, receipt)
+      if (!result.recovered) {
+        return `Index recovery refused: ${result.reason}`
+      }
+      setup.manager.markStale()
+      setup.manager.ensureBuilt()
+      await setup.manager.waitUntilReady(30_000)
+      const status = queryStatusResult(setup.manager, deps)
+      return [
+        `Index lock recovered: ${result.reason}`,
+        ...(result.quarantinePath
+          ? [`Quarantined lock: ${result.quarantinePath}`]
+          : []),
+        formatIndexStatus(
+          status,
+          setup.manager.isSemanticReady(),
+          setup.semanticEnabled,
+        ),
+      ].join('\n')
+    }
+
+    const diagnosis = await diagnoseIndexLock(root)
+    const lines = [
+      `Index recovery diagnosis (read-only)`,
+      `Root: ${root}`,
+      `Lock path: ${diagnosis.lockPath}`,
+      `Exists: ${diagnosis.exists ? 'yes' : 'no'}`,
+      `Owner status: ${diagnosis.ownerStatus}${diagnosis.pid ? ` (PID ${diagnosis.pid})` : ''}`,
+      ...(diagnosis.ownerToken ? [`Owner token: ${diagnosis.ownerToken}`] : []),
+      `Detail: ${diagnosis.reason}`,
+    ]
+    if (diagnosis.recoverable && diagnosis.receipt) {
+      lines.push(`Recovery receipt: ${diagnosis.receipt}`)
+      lines.push(`To apply quarantined recovery: /index recover --apply ${diagnosis.receipt}`)
+    }
+    return lines.join('\n')
   }
 
   if (normalized === 'rebuild') {
