@@ -5,6 +5,7 @@ import { useTheme } from '../../hooks/use-theme'
 import { TerminalViewport } from '../../hooks/use-terminal-dimensions'
 import { sliceTextCells } from '../../utils/text-boundaries'
 import { measureWidth } from '../../utils/text-layout'
+import { resolveAccessibleThemePolicy } from '../../workspace/workspace-release-hardening'
 import { Button } from '../button'
 
 export type WorkspaceDestination = 'chat' | 'files' | 'changes' | 'other'
@@ -48,16 +49,19 @@ export function computeWorkspaceShellLayout(width: number, height: number, activ
 
 /** The chat and retained destinations keep the same React owners across layouts. */
 export function WorkspaceShell({ width, height, active, focus, blocked = false, attention = 0,
-  identity, navigationKeys, keyHint, onNavigate, onFocus, children, content, overlays }: {
+  identity, navigationKeys, keyHint, statusBadge, asciiFallback = false, onNavigate, onFocus, children, content, overlays }: {
   width: number; height: number; active: WorkspaceDestination; focus: WorkspacePane
   blocked?: boolean; attention?: number; identity?: WorkspaceIdentity
   navigationKeys?: Readonly<Record<PrimaryDestination, string>>
   keyHint?: string
+  statusBadge?: string
+  asciiFallback?: boolean
   onNavigate(destination: PrimaryDestination): void
   onFocus(pane: WorkspacePane): void
   children: ReactNode; content: ReactNode; overlays?: ReactNode
 }) {
   const theme = useTheme()
+  const accessible = resolveAccessibleThemePolicy({ asciiFallback })
   const visibleDestination = blocked ? 'chat' : active
   const layout = computeWorkspaceShellLayout(width, height, visibleDestination)
   const showChat = visibleDestination === 'chat' || layout.docked
@@ -82,7 +86,7 @@ export function WorkspaceShell({ width, height, active, focus, blocked = false, 
   const name = cleanLabel(identity?.name ?? '')
   const branch = cleanLabel(identity?.branch ?? '')
   const checkout = fitIdentity(cleanLabel(keyHint || name), keyHint ? '' : branch, identityWidth)
-  const notice = attention > 0 ? `Needs input ${attention}` : ''
+  const notice = attention > 0 ? `Needs input ${attention}` : cleanLabel(statusBadge ?? '')
   const showNotice = notice && width >= 60 &&
     notice.length + 1 <= (checkout ? identityWidth - measureWidth(checkout) : identityWidth + 3)
 
@@ -99,7 +103,7 @@ export function WorkspaceShell({ width, height, active, focus, blocked = false, 
         </Button>
       })}
       {checkout && <>
-        <text fg={theme.border} wrapMode="none" flexShrink={0}>│</text>
+        <text fg={theme.border} wrapMode="none" flexShrink={0}>{accessible.borders.vertical}</text>
         <text fg={theme.foreground} wrapMode="none" flexShrink={0}>{checkout}</text>
       </>}
       {showNotice && <text fg={theme.warning} wrapMode="none" flexShrink={0}>{notice}</text>}
