@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { createLocalWorkspaceGit } from '../workspace-git'
+import { MAX_ENTRIES } from '../workspace-git-observe'
 import { supportsWorkspaceFileSymlinks } from './fixtures/workspace-files-capabilities'
 
 const roots: string[] = []
@@ -243,6 +244,25 @@ describe('local workspace Git observations', () => {
     expect((await port.blame!('binary')).notice).toContain('binary')
   })
 
+  test('a capped status marks the entire inventory incomplete while the selected diff remains readable', async () => {
+    const root = await fixture()
+    await writeFile(join(root, 'tracked.txt'), 'staged\n')
+    git(root, 'add', '--', 'tracked.txt')
+    const port = createLocalWorkspaceGit(root)
+    expect((await port.status()).incomplete).toBe(false)
+    for (let first = 0; first < MAX_ENTRIES; first += 40) {
+      await Promise.all(Array.from({ length: Math.min(40, MAX_ENTRIES - first) }, (_, n) =>
+        writeFile(join(root, `untracked-${first + n}.txt`), '')))
+    }
+    const snapshot = await port.status()
+    expect(snapshot.entries).toHaveLength(MAX_ENTRIES)
+    expect(snapshot.incomplete).toBe(true)
+    expect(snapshot.notice).toContain(`Showing ${MAX_ENTRIES} of ${MAX_ENTRIES + 1}`)
+    const diff = await port.diff(snapshot.entries.find(entry => entry.path === 'tracked.txt')!)
+    expect(diff.truncated).toBe(false)
+    expect(diff.text).toContain('+staged')
+  })
+
   test('accepts real U+FFFD names and isolates unsupported pathname bytes', async () => {
     const root = await fixture()
     const valid = 'real-\ufffd.txt'
@@ -254,7 +274,10 @@ describe('local workspace Git observations', () => {
     const snapshot = await port.status()
     expect(snapshot.entries.map(row => row.path)).toEqual([valid])
     expect((await port.diff(snapshot.entries[0]!)).text).toBe('valid UTF-8\n')
-    if (process.platform === 'linux') expect(snapshot.notice).toContain('unsupported pathname')
+    if (process.platform === 'linux') {
+      expect(snapshot.notice).toContain('unsupported pathname')
+      expect(snapshot.incomplete).toBe(true)
+    }
   })
 
   test('refuses incomplete repository configuration before status', async () => {

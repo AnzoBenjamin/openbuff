@@ -14,6 +14,7 @@ import {
   fdPath, GIT_INDEX_LIMIT, gitNullDevice, holdGitDirectory, identity, readGitIndexFile,
   statOrMissing, verifyGitDirectory,
 } from './workspace-git-index-io'
+import { stagedValidation, type WorkspaceGitValidationEvidence } from './workspace-git-validation'
 import { holdWindowsGitPath } from './workspace-git-windows'
 
 import type { WorkspaceGitObjectFormat } from './workspace-git-index-format'
@@ -121,6 +122,7 @@ export interface CommitCheckout {
   root: string
   git: GitHeldDirectory
   checkout: string
+  workspaceIdentity: string
   objectsPath: string
   command(args: string[], overlay?: CommitGitCommand['env']): CommitGitCommand
   verifyDirectories(): Promise<void>
@@ -170,6 +172,8 @@ export async function withCommitCheckout<T>(requested: string, signal: AbortSign
         })
         await verify()
         return await run({ root, git, objectsPath: gitPathArgument(objectsChild),
+          // Match captureGateWorkspace's physical identity using the already held root.
+          workspaceIdentity: sha256(JSON.stringify([root, String(stats[0]!.dev), String(stats[0]!.ino)])),
           checkout: sha256(JSON.stringify([root, stats.map(identity), executable.actual, executable.stamp])), command, verifyDirectories, verify })
       } finally { await objects.close() }
     } finally { await git.close() }
@@ -332,7 +336,8 @@ async function reviewTree(run: (args: string[], max?: number) => Promise<Buffer>
   return listing
 }
 
-export async function prepareCommitReview(checkout: CommitCheckout, basis: CommitBasis, scratch: string, signal: AbortSignal) {
+export async function prepareCommitReview(checkout: CommitCheckout, basis: CommitBasis, scratch: string, signal: AbortSignal,
+  evidence?: WorkspaceGitValidationEvidence) {
   const entries = parseWorkspaceGitIndex(basis.index.bytes, basis.format)
   if (entries.size > MAX_ENTRIES) throw failPolicy('Git index beyond the entry limit')
   const indexRecords: Buffer[] = []
@@ -404,5 +409,7 @@ export async function prepareCommitReview(checkout: CommitCheckout, basis: Commi
     '--no-renames', '--no-color', '--no-relative', '--binary', '--full-index', '-r', '-p', base, tree], MAX_PATCH)
   const diff = decode(patch, 'staged patch output')
   if (!diff) throw new Error('Could not present the complete staged Git patch.')
-  return { tree, paths, diff, indexBytes }
+  const validation = await stagedValidation(evidence, checkout, basis.head, paths, staged,
+    oid => run(['cat-file', 'blob', oid], MAX_REVIEW_BLOB_BYTES))
+  return { tree, paths, diff, indexBytes, validation }
 }

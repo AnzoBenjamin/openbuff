@@ -8,6 +8,8 @@ import { createTextDocument, type OutputDocument } from '../utils/output-documen
 import { createWorkspaceSelectionAttachment, type WorkspaceSourceSelection } from './source-selection'
 import { isReanchorableReviewPatch, reanchorReviewNote, type WorkspaceReviewCapture } from './workspace-review-reanchor'
 
+import type { WorkspaceGitComparison } from './workspace-git'
+
 export { reanchorReviewNote }
 export type { WorkspaceReviewCapture, WorkspaceReviewReanchor } from './workspace-review-reanchor'
 
@@ -29,6 +31,7 @@ export interface WorkspaceReviewAnchor {
   rowKey?: string
   /** Exact Git checkout identity, set by reviewAnchor for scoped single-file patches. */
   checkout?: string
+  comparisonKey?: string
   overview?: true
   revision: string
   /** One-based selection range in the original captured diff (not the excerpt). */
@@ -81,9 +84,17 @@ export function reviewHunkLines(patch: string): number[] {
   return patch.split('\n').flatMap((line, i) => coordinates(line) ? [i + 1] : [])
 }
 
+/** Row IDs stay stable across comparisons. Bind the requested scope separately,
+ * including the explicit parent or pinned stash, while named branch tips may move. */
+export function reviewComparisonKey(comparison: WorkspaceGitComparison): string {
+  return digest(JSON.stringify([comparison.kind ?? 'branch', comparison.ref, comparison.parent,
+    comparison.stashComponent, comparison.kind === 'stash' ? comparison.refRevision :
+      comparison.kind === 'commit' ? comparison.target : undefined]))
+}
+
 /** Presentation coordinates only; never use these to construct mutation patches. */
 export function reviewAnchor(
-  selection: WorkspaceSourceSelection, capturedPatch: string, scope?: Pick<WorkspaceReviewCapture, 'rowKey' | 'checkout'>,
+  selection: WorkspaceSourceSelection, capturedPatch: string, scope?: Pick<WorkspaceReviewCapture, 'rowKey' | 'checkout' | 'comparisonKey'>,
 ): WorkspaceReviewAnchor | undefined {
   if (selection.kind !== 'changes' || !selection.revision || selection.truncated || selection.startLine < 1 || selection.endLine < selection.startLine) return
   const lines = capturedPatch.split('\n')
@@ -100,6 +111,7 @@ export function reviewAnchor(
   return {
     path: selection.path, revision: selection.revision, startLine: selection.startLine, endLine: selection.endLine,
     ...(scope ? { rowKey: scope.rowKey } : {}),
+    ...(scope?.comparisonKey ? { comparisonKey: scope.comparisonKey } : {}),
     ...(scope?.checkout && isReanchorableReviewPatch(capturedPatch) ? { checkout: scope.checkout } : {}),
     ...(at === '-' || at === ' ' ? { oldLine: oldBase + before.filter(line => line[0] === '-' || line[0] === ' ').length } : {}),
     ...(at === '+' || at === ' ' ? { newLine: newBase + before.filter(line => line[0] === '+' || line[0] === ' ').length } : {}),
@@ -161,6 +173,7 @@ export function createReviewExport(
       id: note.id, path: note.path, rowKey: note.rowKey ?? null, revision: note.revision,
       liveRevision: liveRevision ?? null, status: reviewLiveStatus(note, liveRevision), side: reviewSide(note.patch),
       range: { startLine: note.startLine, endLine: note.endLine, oldLine: note.oldLine ?? null, newLine: note.newLine ?? null },
+      ...(note.comparisonKey ? { comparisonKey: note.comparisonKey } : {}),
       ...(note.overview ? { scope: 'review-overview' } : {}),
       ...(reanchor ? { reanchor } : {}),
       createdAt: note.createdAt, resolved: note.resolved, message: note.message, patch: note.patch,
@@ -227,6 +240,7 @@ const validate = (value: unknown, expectedId: string): WorkspaceReviewNote => {
       !validMessage(note.message) ||
       typeof note.path !== 'string' || !note.path || Buffer.byteLength(note.path) > 4096 || note.path.includes('\0') ||
       (note.rowKey !== undefined && !validRowKey(note.rowKey)) || (note.checkout !== undefined && !validRevision(note.checkout)) ||
+      (note.comparisonKey !== undefined && (typeof note.comparisonKey !== 'string' || !/^[0-9a-f]{64}$/.test(note.comparisonKey))) ||
       (note.overview !== undefined && note.overview !== true) || !validRevision(note.revision) || typeof note.patch !== 'string' || !note.patch ||
       Buffer.byteLength(note.patch) > MAX_FRAGMENT || !line(note.startLine) || !line(note.endLine) || note.endLine < note.startLine ||
       (note.oldLine !== undefined && !line(note.oldLine)) || (note.newLine !== undefined && !line(note.newLine)) ||
@@ -346,6 +360,7 @@ export function createWorkspaceReviewStore(root: string, stateDir: string): Work
       const id = randomUUID()
       const note = validate({ path, revision, startLine, endLine, patch,
         ...(rowKey === undefined ? {} : { rowKey }), ...(checkout === undefined ? {} : { checkout }),
+        ...(anchor.comparisonKey === undefined ? {} : { comparisonKey: anchor.comparisonKey }),
         ...(oldLine === undefined ? {} : { oldLine }),
         ...(newLine === undefined ? {} : { newLine }),
         id, message: message.trim(), createdAt: Date.now(), resolved: false,

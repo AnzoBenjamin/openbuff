@@ -233,6 +233,11 @@ jobs:
           src/workspace/__tests__/workspace-observation.test.ts
           src/workspace/__tests__/workspace-controller.test.ts
           src/workspace/__tests__/workspace-lifecycle.test.ts
+          src/workspace/__tests__/workspace-view.test.ts
+          src/workspace/__tests__/workspace-review-queue.test.ts
+          src/workspace/__tests__/workspace-attachment-codec.test.ts
+          src/workspace/__tests__/workspace-study.test.ts
+          src/commands/__tests__/workspace-session.test.ts
           src/workspace/__tests__/remote-workspace.test.ts
           src/workspace/__tests__/ssh-transport.test.ts
           src/workspace/__tests__/workspace-extensions.test.ts
@@ -291,6 +296,10 @@ jobs:
           --preload ./scripts/preload-opentui.ts --isolate
           src/components/workspace/__tests__/editor-pane.test.tsx
           src/components/workspace/__tests__/editor-reading.test.tsx
+          src/components/workspace/__tests__/editor-views.test.tsx
+          src/components/workspace/__tests__/search-open.test.tsx
+          src/components/workspace/__tests__/workspace-chrome.test.tsx
+          src/hooks/__tests__/workspace-review-queue.test.tsx
           src/components/__tests__/workspace-jobs-screen.test.tsx
           src/components/__tests__/extensions-screen.test.tsx
           src/components/__tests__/workspace-screen.test.tsx
@@ -320,6 +329,13 @@ jobs:
           bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate
           src/workspace/__tests__/task-terminals.integration.test.ts
           src/components/workspace/__tests__/workspace-task-terminal-screen.test.tsx
+
+      - name: Exercise worktree switching and recovery after UI process loss
+        if: runner.os == 'Linux'
+        working-directory: cli
+        run: |
+          command -v tmux
+          bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate ./src/__tests__/workspace-views.integration.test.ts
 
       - name: Run the durable POSIX assignment journey
         if: runner.os != 'Windows'

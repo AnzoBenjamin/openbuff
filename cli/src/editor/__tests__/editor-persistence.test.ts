@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { WorkspaceMutationBroker } from '@openbuff/sdk'
+import { EditorBuffer } from '../editor-buffer'
 import { createEditorPersistence, type EditorRecoverySnapshot } from '../editor-persistence'
 import { createLocalWorkspaceFiles } from '../../workspace/workspace-files'
 import { supportsWorkspaceFileSymlinks } from '../../workspace/__tests__/fixtures/workspace-files-capabilities'
@@ -331,6 +332,30 @@ describe('explicit human editor saves', () => {
 })
 
 describe('private recovery records', () => {
+  test('synchronous recovery encodes exact escaped and Unicode chunks without flattening the buffer', async () => {
+    const editor = persistence()
+    const baseText = 'original\r\n'
+    const buffer = new EditorBuffer({ path: 'source.ts', text: baseText, baseHash: hash(baseText) })
+    const prefix = 'x'.repeat(1023) + '界\u0301' + '\\"\r\n\t\0\u2028\u{1f408}'.repeat(300)
+    try {
+      await editor.initializeRecovery()
+      expect(buffer.insert(prefix)).toBe(true)
+      const captured = buffer.snapshot()
+      editor.enqueueRecovery(captured)
+      expect(buffer.storageStats().materializedUnits).toBe(0)
+      expect(await editor.listRecovery()).toEqual([snapshot({ version: 1, text: prefix + baseText })])
+      expect(buffer.insert('next')).toBe(true)
+      editor.enqueueRecoveryBatch([buffer.snapshot()])
+      expect(buffer.storageStats().materializedUnits).toBe(0)
+      expect(await editor.listRecovery()).toEqual([snapshot({ version: 2, text: prefix + 'next' + baseText })])
+      editor.retainRecovery([captured])
+      expect(await editor.listRecovery()).toEqual([snapshot({ version: 1, text: prefix + baseText })])
+      expect(buffer.insert('\0'.repeat(400_000))).toBe(true)
+      expect(() => editor.enqueueRecovery(buffer.snapshot())).toThrow('Oversized recovery snapshot')
+      expect(await editor.listRecovery()).toEqual([snapshot({ version: 1, text: prefix + baseText })])
+    } finally { await editor.dispose() }
+  })
+
   test('restart preserves base/local text and version without writing source', async () => {
     const recovery = snapshot()
     await persistence().writeRecovery(recovery)

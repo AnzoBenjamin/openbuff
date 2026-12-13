@@ -2,6 +2,7 @@ import { CHATGPT_OAUTH_ENABLED } from '@codebuff/common/constants/chatgpt-oauth'
 import { detectEngineProfiles } from '@codebuff/common/util/engine-profiles'
 import { getGameDevSlashCommands } from '@codebuff/common/util/game-dev-presets'
 import { AGENT_MODES } from '../utils/constants'
+import { workspaceSlash } from '../utils/workspace-command-keymap'
 
 import type { FileTreeNode } from '@codebuff/common/util/file'
 import type { SkillsMap } from '@codebuff/common/types/skill'
@@ -50,27 +51,10 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     label: 'usage',
     description: 'Inspect observed session tokens, cache reads, known costs and unknown coverage',
   },
-  {
-    id: 'files',
-    label: 'files',
-    description: 'Browse local project directories and inspect read-only file captures',
-  },
-  {
-    id: 'workspace',
-    label: 'workspace',
-    description: 'Navigate worktree sessions, agent activity, inbox and jobs',
-  },
-  {
-    id: 'extensions',
-    label: 'extensions',
-    description: 'Manage skills and MCP servers: enable, grant tools, probe health (F9)',
-    aliases: ['skills', 'mcp'],
-  },
-  {
-    id: 'jobs',
-    label: 'jobs',
-    description: 'Inspect and stop background processes owned by this workspace and host',
-  },
+  workspaceSlash('files'),
+  workspaceSlash('workspace'),
+  { ...workspaceSlash('extensions'), aliases: ['skills', 'mcp'] },
+  workspaceSlash('jobs'),
   {
     id: 'compact',
     label: 'compact',
@@ -255,21 +239,13 @@ const ALL_SLASH_COMMANDS: SlashCommand[] = [
     label: 'diff',
     description: 'Show unstaged git diff for the current project',
   },
-  {
-    id: 'captured-changes',
-    label: 'captured-changes',
-    description: 'Inspect retained agent diffs and mutation receipts',
-  },
+  workspaceSlash('captured-changes'),
   {
     id: 'git-status',
     label: 'git-status',
     description: 'Print short Git status using the existing command path',
   },
-  {
-    id: 'changes',
-    label: 'changes',
-    description: 'Browse current local Git changes; /changes <args> keeps short status output',
-  },
+  workspaceSlash('changes'),
   {
     id: 'image',
     label: 'image',

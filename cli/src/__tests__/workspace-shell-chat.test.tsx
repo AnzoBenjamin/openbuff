@@ -419,8 +419,8 @@ renderTest('Workboard inspects the exact unresolved note, pins it in this profil
   const ui = await fixture(112, 30)
   const store = createWorkspaceReviewStore(ui.root, path.join(ui.root, '..', 'config', 'state', 'review-notes'))
   try {
-    const note = await store.add({ path: 'fixture.ts', revision: 'p9-note-fixture', startLine: 2, endLine: 3,
-      patch: '-beta old\n+beta source' }, 'Check the beta line')
+    const note = await React.act(async () => store.add({ path: 'fixture.ts', revision: 'p9-note-fixture', startLine: 2, endLine: 3,
+      patch: '-beta old\n+beta source' }, 'Check the beta line'))
     await React.act(async () => {
       useChatStore.getState().setInputValue({ text: 'p9 draft', cursorPosition: 3, lastEditDueToNav: false })
       useChatStore.getState().addPendingAttachment({ id: 'p9-keep', kind: 'text', content: 'keep', charCount: 4, preview: 'keep' })
@@ -429,7 +429,8 @@ renderTest('Workboard inspects the exact unresolved note, pins it in this profil
     await ui.see('T Next needs me · Review note: fixture.ts')
     await ui.press('t'); expect((await ui.see('Review notes')).includes('Workboard ·')).toBe(false)
     expect(useOutputReaderStore.getState().request?.document?.text).toContain('p9-note-fixture')
-    expect((await store.list()).find(row => row.id === note.id)?.resolved).toBe(false)
+    const notes = await React.act(async () => store.list())
+    expect(notes.find(row => row.id === note.id)?.resolved).toBe(false)
     await ui.press('escape'); await ui.see('Next needs me · none')
     await ui.press('p'); await ui.see('Pins updated in this profile'); await ui.press('3'); await ui.see('1 results')
     expect(await ui.frame()).toContain('◆ Review note · fixture.ts')

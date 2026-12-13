@@ -33,6 +33,22 @@ test('last-seen and ambiguous observations cannot dispatch attention; exact fail
   expect(nextWorkboardItem(board({ assignments: snapshot([]), viewed: new Set([active[0]!.stamp]) }))).toBeUndefined()
 })
 
+test('each blocked or failed turn is inspectable once while the session pin stays put', () => {
+  for (const status of ['Blocked', 'Failed'] as const) {
+    const sessions = [{ kind: 'current' as const, key: 'session:chat', id: 'chat', title: 'Same chat', status, available: true }]
+    const turn = (currentTurnId: string, viewed?: ReadonlySet<string>) => projectWorkboard({
+      scope: 'tree', assignments: snapshot([]), sessions, currentTurnId, viewed,
+    })
+    const first = turn('turn-a')[0]!
+    const viewed = new Set([first.stamp])
+    expect(nextWorkboardItem(turn('turn-a', viewed))).toBeUndefined()
+    const second = turn('turn-b', viewed)
+    expect(nextWorkboardItem(second)?.key).toBe(first.key)
+    expect(sameWorkboardItem(first, second[0])).toBe(false)
+    expect(selectWorkboardItems(second, 'pinned', '', [first.key])).toEqual(second)
+  }
+})
+
 test('selection identity survives status changes, but inspection requires the exact version and scope', () => {
   const first = board({ assignments: snapshot([earliest]) })[0]!
   const next = board({ assignments: snapshot([{ ...earliest, status: 'running', updatedAt: 9 }]) }).find(row => row.key === first.key)

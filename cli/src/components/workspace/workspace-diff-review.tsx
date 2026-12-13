@@ -3,6 +3,7 @@ import React from 'react'
 
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 
+import { useWorkspaceChrome } from './workspace-chrome'
 import { useTheme } from '../../hooks/use-theme'
 import type { OutputDocument } from '../../utils/output-document'
 import { sliceTextCells } from '../../utils/text-boundaries'
@@ -187,11 +188,11 @@ const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 const stripDiffControls = (text: string) => stripAnsiSequences(text.replace(/\r$/, ''))
   .replace(/[\x00-\x08\x0A-\x1F\x7F-\x9F\u2028\u2029\p{Bidi_Control}]/gu, '')
 
-function fit(text: string, width: number, emphasis?: Emphasis): Pick<Cell, 'text' | 'emphasis'> {
+function fit(text: string, width: number, clipMark: string, emphasis?: Emphasis): Pick<Cell, 'text' | 'emphasis'> {
   let kept = sliceTextCells(text, 0, width)
   const truncated = kept !== text && !(width === 1 && kept)
   if (truncated) kept = sliceTextCells(text, 0, width - 1)
-  const fitted = truncated ? `${kept}…` : kept
+  const fitted = truncated ? kept + clipMark : kept
   // Clip the emphasis before the ellipsis, never within a grapheme.
   if (!emphasis || kept.length <= emphasis.start) return { text: fitted }
   return { text: fitted, emphasis: { start: emphasis.start, end: Math.min(emphasis.end, kept.length) } }
@@ -235,9 +236,9 @@ function intraline(index: PatchIndex, offset: number, location: PatchLocation): 
   return start < end ? { start, end } : undefined
 }
 
-function displayLine(safe: string, showWhitespace: boolean, emphasis?: Emphasis) {
+function displayLine(safe: string, showWhitespace: boolean, ascii: boolean, emphasis?: Emphasis) {
   const whitespace = (text: string) => showWhitespace
-    ? text.replace(/ /g, '·').replace(/\t/g, '→···') : text.replace(/\t/g, '    ')
+    ? text.replace(/ /g, ascii ? '.' : '·').replace(/\t/g, ascii ? '>...' : '→···') : text.replace(/\t/g, '    ')
   const prefix = safe.slice(0, 1) // Leave the patch prefix and gutters unchanged.
   const text = showWhitespace ? prefix + whitespace(safe.slice(1)) : whitespace(safe)
   if (!emphasis) return { text }
@@ -280,7 +281,10 @@ export function workspaceDiffReviewVisibleOffsets(document: OutputDocument, fold
 }
 
 /** Display-only projection. The owner retains the original document for review actions. */
-export function buildWorkspaceDiffReview({ document, start, count, width: requestedWidth, selection, split, showWhitespace = false, foldContext = false }: WorkspaceDiffReviewProps) {
+export function buildWorkspaceDiffReview({ document, start, count, width: requestedWidth, selection, split, showWhitespace = false, foldContext = false }: WorkspaceDiffReviewProps, chrome?: ReturnType<typeof useWorkspaceChrome>) {
+  const ascii = chrome?.asciiFallback ?? false
+  const clipMark = chrome?.clipMark ?? '…'
+  const divider = ascii ? ' | ' : DIVIDER
   const index = locationIndex(document)
   const visible = workspaceDiffReviewVisibleOffsets(document, foldContext)
   const width = size(requestedWidth, MAX_WIDTH)
@@ -305,25 +309,28 @@ export function buildWorkspaceDiffReview({ document, start, count, width: reques
     const { oldLine, newLine, displayOverride } = location ?? {}
     const kind = foldedEnd !== undefined ? 'fold' : location?.kind ?? 'fallback'
     const marker = foldedEnd !== undefined ? ' ' : offset === (hasSelection ? selection.line : -1) ? '›' : offset >= firstSelected && offset <= lastSelected ? '◆' : ' '
-    const source = foldedEnd === undefined ? displayOverride ?? index.lines[offset]! : `… ${foldedEnd - offset + 1} unchanged lines folded`
+    const source = foldedEnd === undefined
+      ? displayOverride === undefined ? index.lines[offset]! : chrome?.t(displayOverride) ?? displayOverride
+      : chrome?.t('… {0} unchanged lines folded', foldedEnd - offset + 1) ?? `… ${foldedEnd - offset + 1} unchanged lines folded`
     // Sanitize and mark whitespace only for painting, never for raw line mapping.
     const change = location && isChange(location) ? intraline(index, offset, location) : undefined
-    const display = displayLine(stripDiffControls(source), showWhitespace && location?.hunk?.complete === true, change)
-    const text = display.text + (displayOverride === undefined && index.partialLastLine && offset === lineCount - 1 ? '…' : '')
+    const display = displayLine(stripDiffControls(source), showWhitespace && location?.hunk?.complete === true, ascii, change)
+    const text = display.text + (displayOverride === undefined && index.partialLastLine && offset === lineCount - 1 ? clipMark : '')
     const tone = rowTone[kind]
     const cells: Cell[] = []
     const put = (width: number, text: string, tone: Tone) => cells.push({ width, text, tone })
-    const putText = (width: number, blank = false) => cells.push({ width, tone, ...(blank ? { text: '' } : fit(text, width, display.emphasis)) })
+    const putText = (width: number, blank = false) => cells.push({ width, tone, ...(blank ? { text: '' } : fit(text, width, clipMark, display.emphasis)) })
     const gutter = (line?: number) => put(gutterWidth, line === undefined ? '' : `${String(line).padStart(index.digits)} `, 'muted')
     const numbered = oldLine !== undefined || newLine !== undefined
 
-    if (markerWidth) put(markerWidth, marker, 'primary')
-    if (width === 1 && marker !== ' ') put(1, marker, 'primary')
+    const visibleMarker = chrome?.t(marker) ?? marker
+    if (markerWidth) put(markerWidth, visibleMarker, 'primary')
+    if (width === 1 && marker !== ' ') put(1, visibleMarker, 'primary')
     else if (!numbered) putText(payloadWidth)
     else if (layout === 'split') {
       gutter(oldLine)
       putText(leftWidth - gutterWidth, oldLine === undefined)
-      put(DIVIDER.length, DIVIDER, 'muted')
+      put(divider.length, divider, 'muted')
       gutter(newLine)
       putText(rightWidth - gutterWidth, newLine === undefined)
     } else {
@@ -339,7 +346,8 @@ export function buildWorkspaceDiffReview({ document, start, count, width: reques
 
 export function WorkspaceDiffReview(props: WorkspaceDiffReviewProps) {
   const theme = useTheme()
-  const { rows, width } = buildWorkspaceDiffReview(props)
+  const chrome = useWorkspaceChrome()
+  const { rows, width } = buildWorkspaceDiffReview(props, chrome)
   return <box width={width} flexGrow={1} flexBasis={0} minHeight={0} flexDirection="column" overflow="hidden" backgroundColor={theme.surface}>
     {rows.map(row => <box key={row.offset} width={width} height={1} flexShrink={0} flexDirection="row" overflow="hidden"
       backgroundColor={row.marker === ' ' ? undefined : theme.surfaceHover}>

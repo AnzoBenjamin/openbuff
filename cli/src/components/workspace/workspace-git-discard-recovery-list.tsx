@@ -5,6 +5,7 @@ import { useTheme } from '../../hooks/use-theme'
 import { cleanActivityText } from '../../utils/agent-activity'
 import { sliceTextCells } from '../../utils/text-boundaries'
 import type { WorkspaceGitDiscardPort, WorkspaceGitDiscardRecoveryList } from '../../workspace/workspace-git-discard'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 
 type Record = Extract<WorkspaceGitDiscardRecoveryList, { kind: 'available' }>['records'][number]
@@ -14,6 +15,7 @@ export function WorkspaceGitDiscardRecoveryList({ port, width, height, active, o
   port: WorkspaceGitDiscardPort; width: number; height: number
   active(): boolean; onSelect(id: string): void; onClose(): void
 }) {
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const theme = useTheme()
   const live = useRef({ active, onSelect, onClose }); live.current = { active, onSelect, onClose }
   const request = useRef<AbortController | undefined>(undefined)
@@ -21,14 +23,14 @@ export function WorkspaceGitDiscardRecoveryList({ port, width, height, active, o
   const selected = useRef<string | undefined>(undefined)
   const [selectedId, setSelectedId] = useState<string>()
   const [records, setRecords] = useState<readonly Record[]>([])
-  const [notice, setNotice] = useState('Loading private discard recovery records…')
+  const [notice, setNotice] = useState(t('Loading private discard recovery records…'))
   const page = Math.max(1, height - 8)
   const choose = (id?: string) => { selected.current = id; setSelectedId(id) }
   async function load() {
     if (!live.current.active() || request.current) return
     const controller = new AbortController()
     request.current = controller
-    setNotice('Loading private discard recovery records…')
+    setNotice(t('Loading private discard recovery records…'))
     try {
       const response = await port.listRecovery(controller.signal)
       if (request.current !== controller || controller.signal.aborted) return
@@ -37,7 +39,7 @@ export function WorkspaceGitDiscardRecoveryList({ port, width, height, active, o
       }
       list.current = response.records; setRecords(response.records)
       if (selected.current === undefined && response.records[0]) choose(response.records[0].id)
-      setNotice(response.records.length ? '' : 'No retained discard recovery records.')
+      setNotice(response.records.length ? '' : t('No retained discard recovery records.'))
     } catch (cause) {
       if (request.current === controller && !controller.signal.aborted) {
         list.current = []; setRecords([]); setNotice(cause instanceof Error ? cause.message : String(cause))
@@ -71,14 +73,14 @@ export function WorkspaceGitDiscardRecoveryList({ port, width, height, active, o
   const index = records.findIndex(record => record.id === selectedId)
   const start = Math.max(0, Math.min(index - Math.floor(page / 2), records.length - page))
   return <box width="100%" height="100%" paddingLeft={1} paddingRight={1} flexDirection="column" backgroundColor={theme.surface}>
-    <text fg={theme.primary}>Discard recovery · private records</text>
-    <text fg={theme.muted} wrapMode="none">{fit('↑↓ Select · Enter Preview restore · R Refresh · Esc Back')}</text>
-    <text fg={theme.muted} wrapMode="none">{fit('Restore requires the original verified postimage; nothing is replayed.')}</text>
+    <text fg={theme.primary}>{t('Discard recovery · private records')}</text>
+    <text fg={theme.muted} wrapMode="none">{fit(t('↑↓ Select · Enter Preview restore · R Refresh · Esc Back'))}</text>
+    <text fg={theme.muted} wrapMode="none">{fit(t('Restore requires the original verified postimage; nothing is replayed.'))}</text>
     {!!notice && <text fg={theme.warning} wrapMode="word">{fit(notice)}</text>}
     {records.slice(start, start + page).map(record => <text key={record.id} fg={record.id === selectedId ? theme.primary : theme.foreground} wrapMode="none"
       onMouseDown={() => { if (live.current.active() && !request.current) choose(record.id) }}>
-      {fit(`${record.id === selectedId ? '› ' : '  '}${record.kind === 'confirmed' ? 'Verified' : 'Unconfirmed'} · ${record.path} · ${record.id}`)}
+      {fit(`${record.id === selectedId ? marker : ' '} ${t(record.kind === 'confirmed' ? 'Verified' : 'Unconfirmed')}${separator}${record.path}${separator}${record.id}`)}
     </text>)}
-    <Button focusable={false} onClick={review}><text fg={theme.link}>Preview selected restore</text></Button>
+    <Button focusable={false} onClick={review}><text fg={theme.link}>{t('Preview selected restore')}</text></Button>
   </box>
 }

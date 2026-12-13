@@ -23,6 +23,7 @@ export const getCliEnv = (): CliEnv => ({
   // Terminal detection (for tmux/screen passthrough)
   OPENBUFF_WORKSPACE_HOST: process.env.OPENBUFF_WORKSPACE_HOST,
   OPENBUFF_ASCII: process.env.OPENBUFF_ASCII,
+  OPENBUFF_WORKSPACE_LOCALE: process.env.OPENBUFF_WORKSPACE_LOCALE,
   TERM: process.env.TERM,
   TMUX: process.env.TMUX,
   STY: process.env.STY,

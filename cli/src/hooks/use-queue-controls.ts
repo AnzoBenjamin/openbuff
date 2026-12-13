@@ -5,6 +5,7 @@ import type { QueuedMessage } from './use-message-queue'
 interface UseQueueControlsParams {
   queuePaused: boolean
   queuedCount: number
+  hasQueuedReview?: () => boolean
   clearQueue: () => QueuedMessage[]
   resumeQueue: () => void
   inputHasText: boolean
@@ -17,13 +18,14 @@ export const createQueueCtrlCHandler =
   ({
     queuePaused,
     queuedCount,
+    hasQueuedReview,
     clearQueue,
     resumeQueue,
     inputHasText,
     baseHandleCtrlC,
   }: QueueCtrlCHandlerOptions) =>
   () => {
-    if (queuePaused && queuedCount > 0 && !inputHasText) {
+    if (queuePaused && queuedCount > 0 && !inputHasText && !hasQueuedReview?.()) {
       clearQueue()
       resumeQueue()
       return true
@@ -34,6 +36,7 @@ export const createQueueCtrlCHandler =
 export const useQueueControls = ({
   queuePaused,
   queuedCount,
+  hasQueuedReview,
   clearQueue,
   resumeQueue,
   inputHasText,
@@ -43,6 +46,7 @@ export const useQueueControls = ({
     createQueueCtrlCHandler({
       queuePaused,
       queuedCount,
+      hasQueuedReview,
       clearQueue,
       resumeQueue,
       inputHasText,
@@ -50,6 +54,7 @@ export const useQueueControls = ({
     }),
     [
       baseHandleCtrlC,
+      hasQueuedReview,
       clearQueue,
       inputHasText,
       queuePaused,

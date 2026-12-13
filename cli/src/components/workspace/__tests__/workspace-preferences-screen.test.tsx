@@ -16,6 +16,9 @@ import {
   refreshThemeFromPreferences,
   useThemeStore,
 } from '../../../hooks/use-theme'
+import { useChatStore } from '../../../state/chat-store'
+import { loadSettings } from '../../../utils/settings'
+import { getAttachTarget, setAttachTarget } from '../../../utils/codebuff-client'
 import * as clipboard from '../../../utils/clipboard'
 import { WorkspacePreferencesScreen } from '../workspace-preferences-screen'
 
@@ -136,7 +139,7 @@ renderTest(
       await screen.press('enter')
       await screen.press(down)
       await screen.press('enter')
-      await screen.press(down, down, down)
+      await screen.press(down, down, down, down, down)
       const review = await screen.press('enter')
       expect(review).toContain('Review changes to settings.json')
       expect(review).toContain('Startup landing: Chat → Workspace')
@@ -230,6 +233,106 @@ renderTest(
     }
   },
 )
+
+renderTest('preference search previews session changes and distinguishes inherit from explicit reset', async () => {
+  const initial = '{"workspaceChatPercent":40,"editorWrap":true}'
+  const screen = await mount({ initial })
+  try {
+    expect(await screen.press('g')).toContain('Session')
+    await screen.press('/')
+    const results = await screen.press('l', 'a', 'y', 'o', 'u', 't')
+    expect(results).toContain('Chat width: 40% (profile)')
+    expect(results).not.toContain('Editor wrap')
+    await screen.press('enter')
+    const preview = await screen.press('enter')
+    expect(preview).toContain('Preview')
+    expect(preview).toContain('25%')
+    expect(loadSettings().workspaceChatPercent).toBe(40)
+    expect(await screen.press('s')).toContain('Review session changes')
+    await screen.press('escape')
+    expect(loadSettings().workspaceChatPercent).toBe(40)
+    await screen.press('s')
+    expect(await screen.press('y')).toContain('Chat width: 25% (session)')
+    expect(loadSettings().workspaceChatPercent).toBe(25)
+    await screen.press('d')
+    await screen.press('s')
+    await screen.press('y')
+    expect(loadSettings().workspaceChatPercent).toBe(32)
+    await screen.press('i')
+    expect(await screen.press('s')).toContain('Inherit')
+    expect(await screen.press('y')).toContain('Chat width: 40% (profile)')
+    expect(loadSettings().workspaceChatPercent).toBe(40)
+    expect(readFileSync(screen.file, 'utf8')).toBe(initial)
+  } finally { await screen.close() }
+})
+
+renderTest('settings preview catches chord overlaps and shows the effective keymap origin', async () => {
+  const initial = '{"workspaceKeymap":{"dock":"f12 c","problems":"f11"}}'
+  const screen = await mount({ initial })
+  try {
+    expect(await screen.frame()).toContain('Effective: F11 · Default: Off · keymap')
+    await screen.press(down, down, down)
+    expect(await screen.press('\x1b[D')).toContain('prefix overlap')
+    expect(await screen.press('s')).not.toContain('Y Save changes')
+    await screen.press('y')
+    expect(readFileSync(screen.file, 'utf8')).toBe(initial)
+  } finally { await screen.close() }
+})
+
+renderTest('batched search input cannot stage setup or change the scope before the search field mounts', async () => {
+  const screen = await mount()
+  const before = useChatStore.getState().inputValue
+  try {
+    const filtered = await screen.press('/', 'p', 'r', 'o', 'b')
+    expect(useChatStore.getState().inputValue).toBe(before)
+    expect(filtered).toContain('Problems shortcut')
+    expect(filtered).not.toContain('Startup landing')
+    await screen.press('enter')
+    await screen.press('enter')
+    expect(await screen.press('g')).toContain('Save or reload')
+    expect(await screen.press('s')).toContain('Problems shortcut: Off → F1')
+    await screen.press('escape')
+    const shortcuts = await screen.press('\t', 'p', 'r', 'o', 'b')
+    expect(shortcuts).toContain('Problems')
+    expect(shortcuts).not.toContain('Quick Open')
+    expect(useChatStore.getState().inputValue).toBe(before)
+    expect(existsSync(screen.file)).toBeFalse()
+  } finally { await screen.close() }
+})
+
+renderTest('provider shortcuts only stage an explicit command in an empty local draft', async () => {
+  const previous = getAttachTarget()
+  const screen = await mount()
+  const store = useChatStore.getState()
+  const original = { text: store.inputValue, cursorPosition: store.cursorPosition, lastEditDueToNav: false }
+  try {
+    store.setInputValue({ ...original, text: 'my draft', cursorPosition: 2 })
+    expect(await screen.press('p')).toContain('empty composer')
+    expect(useChatStore.getState().inputValue).toBe('my draft')
+    store.setInputValue({ ...original, text: '', cursorPosition: 0 })
+    setAttachTarget({ socketPath: '/attached' })
+    expect(await screen.press('m')).toContain('Attached')
+    expect(useChatStore.getState().inputValue).toBe('')
+    setAttachTarget(undefined)
+    await screen.press('p')
+    expect(useChatStore.getState().inputValue).toBe('/setup')
+    expect(existsSync(screen.file)).toBeFalse()
+    expect(screen.closed()).toBe(0)
+  } finally { setAttachTarget(previous); store.setInputValue(original); await screen.close() }
+})
+
+renderTest('shortcut search displays reviewed chords and palette names without dispatching', async () => {
+  const initial = '{"workspaceKeymap":{"dock":"F12 C","files":"off"}}'
+  const screen = await mount({ initial })
+  try {
+    const result = await screen.press('\t', 'f', '1', '2')
+    expect(result).toContain('F12 C')
+    expect(result).toContain('Worktree dock')
+    expect(await screen.press(backspace, backspace, backspace, '/', 'f', 'i', 'l', 'e', 's')).toContain('Off /files')
+    expect(readFileSync(screen.file, 'utf8')).toBe(initial)
+    expect(screen.closed()).toBe(0)
+  } finally { await screen.close() }
+})
 
 renderTest(
   'shortcut discovery is filtered and categorized but never executes anything',

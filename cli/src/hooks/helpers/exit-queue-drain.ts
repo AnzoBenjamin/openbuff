@@ -6,9 +6,9 @@
  * (use-exit-handler) so prompts queued during an active stream are persisted
  * to session history when the user exits through Ctrl-C/SIGINT before the
  * queue could ever drain (reliability finding
- * exit-handler-drops-queued-prompts); the /exit command runs the same drain
- * inline.
+ * exit-handler-drops-queued-prompts). The /exit command uses this drainer too.
  */
+import { hasWorkspaceReview } from '../../workspace/workspace-review-queue'
 import { formatQueuedMessageForHistory } from './send-message'
 
 import type { QueuedMessage } from '../use-message-queue'
@@ -42,6 +42,9 @@ export const createQueuedPromptDrainer = (
     for (;;) {
       const [queued] = clearQueue(1)
       if (!queued) break
+      // Review requests are already durable. History would expose private
+      // captures and turn them into ordinary prompts without thread identity.
+      if (hasWorkspaceReview(queued)) continue
       try {
         // Persist the attachments folded into the prompt text: dropping
         // them here loses queued context across the restart (reliability

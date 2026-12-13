@@ -6,6 +6,7 @@ import { useTheme } from '../../hooks/use-theme'
 import { createTextDocument, type OutputDocument } from '../../utils/output-document'
 import type { ExtensionLoadReport } from '../../workspace/extension-loader'
 import type { WorkspaceExtensionDiagnostic } from '../../workspace/workspace-extensions'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { truncateToTerminalCells } from '../../workspace/workspace-release-hardening'
 
 export interface WorkspaceExtensionHost {
@@ -28,6 +29,8 @@ export function WorkspaceExtensionsScreen({
   onClose(): void
 }) {
   const theme = useTheme()
+  const chrome = useWorkspaceChrome(host.asciiFallback)
+  const { t } = chrome
   const { terminalWidth, terminalHeight } = useTerminalDimensions()
   const [index, setIndex] = useState(0)
   const [error, setError] = useState('')
@@ -54,7 +57,7 @@ export function WorkspaceExtensionsScreen({
     truncateToTerminalCells(
       s.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ''),
       Math.max(1, terminalWidth - 4),
-      host,
+      chrome,
     )
   const active = () => !suspended && host.directory === report.directory && host.isActive()
   useEffect(
@@ -70,22 +73,22 @@ export function WorkspaceExtensionsScreen({
     setError('')
   }
   const actions = [
-    { key: 'return', label: 'Enter Panel', action: 'show-panel', available: selected?.hasPanel },
+    { key: 'return', label: t('Enter Panel'), action: 'show-panel', available: selected?.hasPanel },
     {
       key: 'd',
-      label: 'D Document',
+      label: t('D Document'),
       action: 'show-document',
       available: selected?.grantedCapabilities.includes('document-provider'),
     },
     {
       key: 'r',
-      label: 'R Review',
+      label: t('R Review'),
       action: 'show-review',
       available: selected?.grantedCapabilities.includes('review-source'),
     },
     {
       key: 'p',
-      label: 'P Problems',
+      label: t('P Problems'),
       action: 'show-diagnostics',
       available: selected?.grantedCapabilities.includes('diagnostics'),
     },
@@ -101,13 +104,13 @@ export function WorkspaceExtensionsScreen({
       const command = await registry.command(id, selected.command!)
       if (!current()) return
       if (!command.ok || !command.action || !actions.some((a) => a.action === command.action))
-        return setError('Command unavailable.')
+        return setError(t('Command unavailable.'))
       action = command.action
     }
     if (action === 'show-diagnostics') {
       const result = await registry.collectDiagnostics(id)
       if (!current()) return
-      if (result.errors.length) return setError('Diagnostics unavailable.')
+      if (result.errors.length) return setError(t('Diagnostics unavailable.'))
       return host.onDiagnostics(id, result.diagnostics)
     }
     const result =
@@ -143,19 +146,16 @@ export function WorkspaceExtensionsScreen({
   return (
     <box flexDirection="column" width="100%" height="100%" overflow="hidden">
       <text fg={theme.foreground}>
-        {clip('Workspace extensions / API ' + report.hostApiVersion + ' / Esc Back')}
+        {clip(t('Workspace extensions') + ' / API ' + report.hostApiVersion + ' / ' + t('Esc Back'))}
       </text>
       <text fg={theme.muted}>
         {clip(
           report.notice ??
-            report.loaded.length +
-              ' loaded / ' +
-              report.refused.length +
-              ' refused' +
-              (report.truncated ? ' / file limit reached' : ''),
+            t('{0} loaded / {1} refused', report.loaded.length, report.refused.length) +
+              (report.truncated ? ' / ' + t('file limit reached') : ''),
         )}
       </text>
-      {!rows.length && <text fg={theme.muted}>{clip('No manifests in ' + report.directory)}</text>}
+      {!rows.length && <text fg={theme.muted}>{clip(t('No manifests in {0}', report.directory))}</text>}
       {rows.slice(start, start + limit).map((item, i) => (
         <text
           key={item.file}
@@ -164,7 +164,7 @@ export function WorkspaceExtensionsScreen({
         >
           {clip(
             (index === start + i ? '> ' : '  ') +
-              ('name' in item ? item.name : 'Refused / ' + item.file),
+              ('name' in item ? item.name : t('Refused') + ' / ' + item.file),
           )}
         </text>
       ))}

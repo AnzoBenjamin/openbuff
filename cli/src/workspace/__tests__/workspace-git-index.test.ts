@@ -173,6 +173,28 @@ describe('local Git index previews', () => {
     expect((await readFile(join(root, path))).toString()).toBe(disk)
   }, 20_000)
 
+  test('stages and unstages only retries beside the delay edit in the study fixture', async () => {
+    const initial = 'export const retries = 1\nexport const delay = 5\nexport const name = "queue"\n'
+    const disk = 'export const retries = 3\nexport const delay = 15\nexport const name = "queue"\n'
+    const root = await fixture({ initial })
+    await writeFile(join(root, path), disk)
+    const service = createLocalWorkspaceGitIndex(root)
+    const changes = createLocalWorkspaceGit(root)
+    for (const group of ['unstaged', 'staged'] as const) {
+      if (group === 'staged') git(root, 'add', '--', path)
+      const entry = (await changes.status()).entries.find(entry => entry.group === group && entry.path === path)!
+      const { version, hunks } = ready(await service.preview(entry, { kind: 'file' }))
+      const lines = hunks[0]!.lines
+      const atom = lines.find(line => line.text.includes('retries'))!.atomId
+      const lineIds = lines.filter(line => line.atomId === atom).map(line => line.id)
+      expect(lineIds).toEqual(['-1', '+1'])
+      const pick = ready(await service.preview(entry, { kind: 'lines', version, lineIds }))
+      expect((await service.apply(pick.token)).kind).toBe('applied')
+      expect(blob(root).toString()).toBe(group === 'unstaged' ? initial.replace('= 1\n', '= 3\n') : disk.replace('= 3\n', '= 1\n'))
+      expect(await readFile(join(root, path), 'utf8')).toBe(disk)
+    }
+  }, 30_000)
+
   test('guards exact versions against same-XY edits, HEAD changes and competing unrelated index changes', async () => {
     const root = await fixture()
     const service = createLocalWorkspaceGitIndex(root)

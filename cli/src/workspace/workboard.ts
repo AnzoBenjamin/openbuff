@@ -1,5 +1,5 @@
 import { cleanActivityText } from '../utils/agent-activity'
-import type { WorkspaceAttentionSource } from '../utils/workspace-attention'
+import { projectWorkspaceAttention, type WorkspaceAttentionSource } from '../utils/workspace-attention'
 import type { WorkspaceSessionRow } from '../utils/workspace-navigation'
 import type { WorkspaceReviewNote } from './workspace-review'
 import type { CoordinationTaskView } from '@codebuff/common/types/coordination-tasks'
@@ -38,6 +38,9 @@ type WorkboardInputs = {
   jobsLive?: boolean
   notes?: readonly WorkspaceReviewNote[]
   sessionTimes?: ReadonlyMap<string, number>
+  currentTurnId?: string
+  assignmentScope?: string
+  viewedAssignments?: ReadonlySet<string>
   viewed?: ReadonlySet<string>
 }
 
@@ -60,9 +63,9 @@ function rank(a: WorkboardItem, b: WorkboardItem) {
 export function projectWorkboard(input: WorkboardInputs): WorkboardItem[] {
   const { scope, sessions, assignments, jobs, jobsLive, notes, sessionTimes, viewed } = input
   const entries: WorkboardItem[] = []
-  const put = (identity: readonly unknown[], version: readonly unknown[], row: Omit<WorkboardItem, 'scope' | 'key' | 'stamp' | 'inspected'>) => {
+  const put = (identity: readonly unknown[], version: readonly unknown[], row: Omit<WorkboardItem, 'scope' | 'key' | 'stamp' | 'inspected'>, viewedElsewhere = false) => {
     const key = JSON.stringify([scope, ...identity]), stamp = JSON.stringify([key, version])
-    const inspected = row.priority !== 0 && viewed?.has(stamp) === true
+    const inspected = row.priority !== 0 && (viewedElsewhere || viewed?.has(stamp) === true)
     entries.push({ ...row, scope, key, stamp, title: line(row.title) || row.source, detail: row.detail && line(row.detail), inspected })
   }
   for (const session of sessions.slice(0, 112)) {
@@ -70,24 +73,26 @@ export function projectWorkboard(input: WorkboardInputs): WorkboardItem[] {
     const priority = freshness === 'live' && session.status === 'Waiting for input' ? 0
       : freshness !== 'unavailable' && session.kind !== 'saved' && attentionSession.has(session.status) &&
         (freshness !== 'last-seen' || session.status === 'Cleanup unconfirmed') ? 1 : undefined
-    put(['session', session.key], [session.status, session.available, freshness], {
+    const turn = session.kind === 'current' ? input.currentTurnId : undefined
+    put(['session', session.key], [session.status, session.available, freshness, session.runId, turn], {
       target: { kind: 'session', session }, source: session.kind === 'managed' ? 'Worker' : session.kind === 'linked' ? 'Linked' : 'Chat',
       lane: priority !== undefined ? 'attention' : freshness === 'live' && activeSession.has(session.status) ? 'running' : 'recent',
       title: session.title, status: session.status, detail: session.detail, freshness, priority, at: time(sessionTimes?.get(session.key)),
     })
   }
   const inbox = assignments.snapshot
+  const attention = new Map(projectWorkspaceAttention(input.assignmentScope ?? scope, assignments).map(entry => [entry.task.id, entry]))
   const ids = new Map<string, number>()
   for (const task of inbox?.tasks?.slice(0, 128) ?? []) ids.set(task.id, (ids.get(task.id) ?? 0) + 1)
   if (assignments.canObserve && inbox && !assignments.error) for (const task of inbox.tasks?.slice(0, 128) ?? []) {
     if (ids.get(task.id) !== 1 || (task.lead !== inbox.id && task.worker !== inbox.id)) continue
-    const waiting = task.status === 'offered' && task.worker === inbox.id && assignments.canLink
-    const priority = waiting ? 0 : ['failed', 'interrupted'].includes(task.status) ? 1 : task.status === 'completed' && task.lead === inbox.id ? 2 : undefined
+    const entry = attention.get(task.id)
+    const priority = entry?.kind === 'offer' ? 0 : ['failed', 'interrupted'].includes(task.status) ? 1 : entry?.kind === 'completion' ? 2 : undefined
     put(['assignment', inbox.id, task.id, task.createdAt, task.lead, task.worker], [task.status, task.updatedAt, task.title, task.summary ?? null], {
       target: { kind: 'assignment', inbox: inbox.id, task }, source: 'Assignment', title: task.title, status: taskLabel(task.status), detail: task.summary,
       lane: priority !== undefined ? 'attention' : ['offered', 'accepted', 'running', 'cancelling'].includes(task.status) ? 'running' : 'recent',
       freshness: 'live', priority, at: time(task.status === 'offered' || task.status === 'running' || task.status === 'accepted' ? task.createdAt : task.updatedAt),
-    })
+    }, entry?.kind === 'completion' && input.viewedAssignments?.has(entry.key))
   }
   for (const job of jobs?.slice(0, 128) ?? []) {
     const priority = jobsLive && (failedJob.has(job.state) || job.cleanup === 'unconfirmed') ? 1 : undefined

@@ -1,5 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 
+import { useWorkspaceChrome } from './workspace/workspace-chrome'
 import { Button } from './button'
 import { useTheme } from '../hooks/use-theme'
 import { useChatStore } from '../state/chat-store'
@@ -21,6 +22,7 @@ export type WorkspaceAttentionProps = {
 
 export function useWorkspaceNextAttention(input: WorkspaceAttentionProps | undefined, active: () => boolean, suspended: boolean, width: number) {
   const theme = useTheme()
+  const { t, separator } = useWorkspaceChrome()
   const { scope, source } = input ?? {}
   const { snapshot, canObserve, canLink, error } = source ?? {}
   const items = useMemo(() => scope && snapshot ? projectWorkspaceAttention(scope, { snapshot, canObserve: !!canObserve, canLink: !!canLink, error }) : [],
@@ -58,7 +60,7 @@ export function useWorkspaceNextAttention(input: WorkspaceAttentionProps | undef
   const empty = !snapshot || !canObserve || error ? 'Live assignment list unavailable'
     : !snapshot.tasks ? 'Host does not report assignments'
     : !canLink ? 'Observer only · no new assignment results' : 'No new assignment results or waiting offers'
-  const text = item ? `T Next needs me · ${notice || `${item.kind === 'offer' ? 'Offer' : 'Result'}: ${item.task.title}`}` : `Next needs me · ${empty}`
+  const text = item ? `${t('T Next needs me')}${separator}${notice ? t(notice) : `${t(item.kind === 'offer' ? 'Offer' : 'Result')}: ${item.task.title}`}` : t('Next needs me') + separator + t(empty)
   const line = <text fg={item ? theme.link : theme.muted} wrapMode="none">{sliceTextCells(cleanActivityText(text).replace(/[\p{Cf}\s]+/gu, ' '), 0, Math.max(1, width - 2))}</text>
   // A mouse-down on a vanished target cannot arm its replacement's mouse-up.
   const control = !input ? null : item ? <Button key={item.key} height={1} focusable={false} isInputActive={active} onClick={inspect}>{line}</Button> : line

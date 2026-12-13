@@ -5,12 +5,13 @@ import { lstat, open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
 import { WorkspaceMutationBroker, NativeRepositoryWriter, withNativeRepositoryAction } from '@openbuff/sdk'
-import { EditorRecoveryQueue } from './editor-recovery-queue'
+import { EditorRecoveryQueue, type EncodedRecovery } from './editor-recovery-queue'
 import { createEditorPrivateStorage, type EditorPrivateStorageOptions } from './editor-private-storage'
 import { normalizePathSpelling, hasWin32AliasedSegment } from '@codebuff/common/util/project-path-containment'
 import { isMandatorySensitiveReadPath } from '@codebuff/common/util/sensitive-paths'
 import { createLocalWorkspaceFiles, sameWorkspaceMutationBasis, type WorkspaceMutationBasis, type WorkspacePhysicalIdentity } from '../workspace/workspace-files'
 import { TEXT_LIMIT } from './editor-buffer-types'
+import { snapshotTextStore } from './editor-buffer'
 import { isRepositoryAuthorityEndpoint } from '@codebuff/common/util/repository-authority-endpoint'
 import { getCliEnv } from '../utils/env'
 import type { FileHandle } from 'node:fs/promises'
@@ -70,12 +71,15 @@ function checkedPath(input: string): string {
   return spelling.canonical
 }
 
+function validMetadata(s: Omit<EditorRecoverySnapshot, 'text'>, expectedPath: string): boolean {
+  return s.path === expectedPath && digest(s.baseHash) && typeof s.baseText === 'string' &&
+    Number.isSafeInteger(s.version) && s.version >= 0 && hash(s.baseText) === s.baseHash
+}
+
 function snapshotValid(value: unknown, expectedPath: string): value is EditorRecoverySnapshot {
   if (!value || typeof value !== 'object') return false
   const s = value as EditorRecoverySnapshot
-  return s.path === expectedPath && digest(s.baseHash) && typeof s.baseText === 'string' &&
-    typeof s.text === 'string' && Number.isSafeInteger(s.version) && s.version >= 0 &&
-    hash(s.baseText) === s.baseHash
+  return typeof s.text === 'string' && validMetadata(s, expectedPath)
 }
 
 /** Human-save authority only. Constructing this object performs no filesystem I/O. */
@@ -209,17 +213,30 @@ export function createEditorPersistence(root: string, stateDir: string,
     return new EditorRecoveryQueue(location, () => privateStorage.prepareSqliteJournal(location))
   }
 
-  function checkedSnapshot(snapshot: EditorRecoverySnapshot): EditorRecoverySnapshot {
-    const relative = checkedPath(snapshot.path)
-    if (!snapshotValid(snapshot, relative)) throw new Error('Invalid recovery snapshot')
-    const { path, baseHash, baseText, text, version } = snapshot
-    const copy = { path, baseHash, baseText, text, version }
-    if (Buffer.byteLength(JSON.stringify(copy)) > MAX_RECORD - 256) throw new Error('Oversized recovery snapshot')
-    return copy
+  function checkedSnapshot(snapshot: EditorRecoverySnapshot): EncodedRecovery {
+    const { path, baseHash, baseText, version } = snapshot
+    const metadata = { path, baseHash, baseText, version }
+    if (!validMetadata(metadata, checkedPath(path))) throw new Error('Invalid recovery snapshot')
+    const store = snapshotTextStore(snapshot)
+    let json: string
+    if (store) {
+      // Leaf boundaries never split surrogates. Escape each piece using the
+      // standard JSON encoder and assemble only the final SQLite record.
+      const pieces = [JSON.stringify(metadata).slice(0, -1), ',"text":"']
+      for (const chunk of store.chunks()) pieces.push(JSON.stringify(chunk).slice(1, -1))
+      pieces.push('"}')
+      json = pieces.join('')
+    } else {
+      const text = snapshot.text
+      if (typeof text !== 'string') throw new Error('Invalid recovery snapshot')
+      json = JSON.stringify({ ...metadata, text })
+    }
+    if (Buffer.byteLength(json) > MAX_RECORD - 256) throw new Error('Oversized recovery snapshot')
+    return { path, json }
   }
 
   function checkedBatch<T extends EditorRecoverySnapshot, U>(snapshots: readonly T[],
-    convert: (snapshot: EditorRecoverySnapshot, source: T) => U): U[] {
+    convert: (snapshot: EncodedRecovery, source: T) => U): U[] {
     if (!snapshots.length || snapshots.length > MAX_RECORDS) throw new Error('Invalid recovery batch size')
     const paths = new Set<string>()
     return snapshots.map(source => {
@@ -327,16 +344,24 @@ export function createEditorPersistence(root: string, stateDir: string,
     initializeRecovery,
     enqueueRecovery(snapshot: EditorRecoverySnapshot & { dirty: boolean }): void {
       const queue = readyQueue(), copy = checkedSnapshot(snapshot)
-      queue.enqueue(copy.path, snapshot.dirty ? copy : null)
+      queue.enqueue(copy.path, snapshot.dirty ? copy.json : null)
     },
     enqueueRecoveryBatch(snapshots: readonly (EditorRecoverySnapshot & { dirty: boolean })[]): void {
       const queue = readyQueue()
-      queue.commitBatch(checkedBatch(snapshots, (copy, source) => [copy.path, source.dirty ? copy : null] as const))
+      queue.commitBatch(checkedBatch(snapshots, (copy, source) => [copy.path, source.dirty ? copy.json : null] as const))
     },
     retainRecovery(snapshots: readonly EditorRecoverySnapshot[]): void {
       const queue = readyQueue()
       queue.retain(checkedBatch(snapshots, copy => copy))
     },
+    saveWorkspaceView(view: import('../workspace/workspace-view').WorkspaceView) {
+      return readyQueue().saveView(view.chatId, JSON.stringify(view))
+    },
+    returnWorkspaceView(row: import('./editor-recovery-queue').WorkspaceViewRow, drafts: readonly EditorRecoverySnapshot[]) {
+      return readyQueue().returnView(row, drafts.length ? checkedBatch(drafts, copy => copy) : [])
+    },
+    listWorkspaceViews() { return readyQueue().listViews() },
+    discardWorkspaceView(row: import('./editor-recovery-queue').WorkspaceViewRow) { readyQueue().discardView(row) },
     async flushRecovery(): Promise<void> { assertLive(); recoveryQueue?.flush() },
     async listRecovery(): Promise<EditorRecoverySnapshot[]> {
       assertLive()

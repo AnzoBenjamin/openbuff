@@ -1,5 +1,7 @@
+import type { WorkspaceDraftTarget } from './workspace-navigation'
+
 /** A reviewed dock target can supply an extra identity check. It never grants project trust. */
-export type DockProjectFence = { isTargetCurrent(): boolean }
+export type DockProjectFence = { isTargetCurrent(): boolean; departure?: WorkspaceDraftTarget; targetScope?: string; profile?: string }
 
 /** Keep project preparation transactional; a failure restores the old context. */
 export async function transitionProject(options: {

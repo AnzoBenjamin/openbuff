@@ -128,6 +128,22 @@ export class EditorTextStore {
     slices(this.root, clamp(start, this.length), clamp(end, this.length), output)
     return output.join('')
   }
+  /** Each leaf ends at a grapheme boundary. Consumers such as recovery can
+   * encode pieces independently without first constructing a document string. */
+  chunks(): readonly string[] {
+    const chunks: string[] = []
+    slices(this.root, 0, this.length, chunks)
+    return chunks
+  }
+  equals(text: string): boolean {
+    if (text.length !== this.length) return false
+    let offset = 0
+    for (const chunk of this.chunks()) {
+      if (!text.startsWith(chunk, offset)) return false
+      offset += chunk.length
+    }
+    return true
+  }
   toString(): string {
     this.materializedUnits += this.length
     return this.slice()

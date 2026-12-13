@@ -8,7 +8,7 @@ import { ProjectPickerScreen } from './components/project-picker-screen'
 import { TerminalLink } from './components/terminal-link'
 import { useTerminalFocus } from './hooks/use-terminal-focus'
 import { useTheme } from './hooks/use-theme'
-import { getCurrentChatId, getProjectRoot, startNewChat } from './project-files'
+import { getCurrentChatId, getProjectRoot, setCurrentChatId, startNewChat } from './project-files'
 import { worktreeScope } from '@openbuff/sdk'
 import { workspaceNavigation, type WorkspaceDraftTarget } from './utils/workspace-navigation'
 import { useOutputReaderStore } from './state/output-reader-store'
@@ -38,6 +38,7 @@ interface AppProps {
   initialMode?: AgentMode
   showProjectPicker: boolean
   onProjectChange: (projectPath: string, dock?: DockProjectFence) => void | Promise<void>
+  dockReturn?: WorkspaceDraftTarget
   launchIntent?: LaunchIntent
   projectSwitchError?: string
   switchingProject?: boolean
@@ -53,6 +54,7 @@ export const App = ({
   initialMode,
   showProjectPicker,
   onProjectChange,
+  dockReturn,
   launchIntent,
   projectSwitchError,
   switchingProject,
@@ -164,8 +166,8 @@ export const App = ({
     if (gitRoot) guardedProjectChange(gitRoot)
   }, [gitRoot, guardedProjectChange])
 
-  const [resumeChatId, setResumeChatId] = useState<string | null>(null)
-  const [workspaceRestore, setWorkspaceRestore] = useState<WorkspaceDraftTarget>()
+  const [resumeChatId, setResumeChatId] = useState<string | null>(() => dockReturn?.view?.savedChat ? dockReturn.chatId : null)
+  const [workspaceRestore, setWorkspaceRestore] = useState<WorkspaceDraftTarget | undefined>(dockReturn)
   const [workspaceNavigationEpoch, bumpWorkspaceNavigationEpoch] = useState(0)
 
   const saveBeforeSwitch = useCallback((scope: string) => {
@@ -181,11 +183,12 @@ export const App = ({
   }, [])
 
   const handleWorkspaceResume = useCallback((target: WorkspaceDraftTarget) => {
-    if (getCurrentChatId() === target.chatId || !saveBeforeSwitch(target.scope)) return false
+    if ((!target.view && getCurrentChatId() === target.chatId) || !saveBeforeSwitch(target.scope)) return false
     intent.discard()
     setContinuation({ enabled: false, id: undefined })
     resetChatStore()
-    setResumeChatId(target.chatId)
+    if (target.view && !target.view.savedChat) setCurrentChatId(target.chatId)
+    setResumeChatId(target.view && !target.view.savedChat ? null : target.chatId)
     setWorkspaceRestore(target)
     bumpWorkspaceNavigationEpoch((value) => value + 1)
     return true

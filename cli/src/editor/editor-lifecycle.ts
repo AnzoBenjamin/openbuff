@@ -60,7 +60,9 @@ export class EditorLifecycle {
   track(state: EditorTrackedState): void {
     // Failed writes retain the live owner's state and block a lossy transition.
     this.retained.delete(state.path)
-    this.states.set(state.path, { ...state })
+    // Buffer snapshots have frozen metadata and an immutable, lazy text
+    // generation. Spreading one would flatten the rope on every keystroke.
+    this.states.set(state.path, Object.isFrozen(state) ? state : { ...state })
     try {
       this.persistence.enqueueRecovery(state)
       this.unconfirmed.delete(state.path)
