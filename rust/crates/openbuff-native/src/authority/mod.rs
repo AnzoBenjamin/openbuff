@@ -146,6 +146,14 @@ pub struct Authority {
     _storage_pins: (windows_fs::Parent, File, File),
 }
 
+#[cfg(unix)]
+impl Drop for Authority {
+    fn drop(&mut self) {
+        let _ = self._root_gate.unlock();
+        let _ = self._gate.unlock();
+    }
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS authority(
   id INTEGER PRIMARY KEY CHECK(id = 1),
