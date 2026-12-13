@@ -44,15 +44,22 @@ function validate(value: unknown, root: string): QueuedMessage[] {
   })
 }
 
+const norm = (value: string) => {
+  if (process.platform !== 'win32') return value
+  const dos = value.replace(/^\\\\\?\\/, '')
+  const rooted = /^[a-z]:$/i.test(dos) ? `${dos}\\` : dos
+  return path.resolve(rooted).replaceAll('/', '\\').replace(/[\\]+$/, '').toLowerCase()
+}
+
 function workspaceIdentity(root: string) {
   const real = realpathSync.native(root), stat = at(real)
   if (!stat?.isDirectory() || !stat.ino) throw unavailable()
-  return hash(JSON.stringify([real, String(stat.dev), String(stat.ino)]))
+  return hash(JSON.stringify([norm(real), String(stat.dev), String(stat.ino)]))
 }
 
 function privateNode(name: string, directory: boolean) {
   const stat = at(name)
-  if (!stat || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)) throw unavailable()
+  if (!stat || stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n)) throw unavailable()
   if (process.platform === 'win32') {
     if (directory) nativeWindowsPrivateAcl.verifyDirectory(name)
     else nativeWindowsPrivateAcl.verifyFile(name)
@@ -73,9 +80,6 @@ export function openWorkspaceReviewQueue({ root, profile, chatId }: ReviewQueueS
     !['linux', 'darwin', 'win32'].includes(process.platform)) throw unavailable()
   const identity = workspaceIdentity(root)
   const directory = path.resolve(profile, 'state', 'review-queue')
-  const storage = createEditorPrivateStorage(root, directory)
-  const filename = path.join(directory, `${identity}.sqlite`)
-  const key = hash(JSON.stringify([profile, identity, chatId]))
   let pinnedDirectory: string | undefined
   let pinnedFile: string | undefined
   let basis: string | null = null
@@ -83,63 +87,88 @@ export function openWorkspaceReviewQueue({ root, profile, chatId }: ReviewQueueS
   function checkScope() {
     if (workspaceIdentity(root) !== identity) throw unavailable()
   }
-  function prepare(create: boolean) {
+  function prepare(create: boolean): { physicalFile: string; key: string } | null {
     checkScope()
     const workspace = realpathSync.native(root)
-    // Resolve OS aliases above the profile, but never follow a redirected profile,
-    // state directory or database. A cold read creates no files or directories.
+    // Resolve OS aliases above the profile (including macOS /var and Windows 8.3
+    // short TEMP names like RUNNER~1) after checking lexical ancestry for reparse
+    // points, and never follow a redirected profile, state directory or database.
+    // A cold read creates no files or directories.
     let parent = path.dirname(path.resolve(profile))
-    while (!at(parent)) parent = path.dirname(parent)
-    const physical = path.join(realpathSync.native(parent), path.relative(parent, directory))
-    const relative = path.relative(workspace, physical)
+    while (!at(parent)) {
+      const next = path.dirname(parent)
+      if (next === parent) throw unavailable()
+      parent = next
+    }
+    if (process.platform === 'win32') {
+      for (let entry = parent; ; entry = path.dirname(entry)) {
+        nativeWindowsPrivateAcl.verifyNoReparse(entry)
+        if (path.dirname(entry) === entry) break
+      }
+    }
+    const physicalParent = realpathSync.native(parent)
+    const physicalProfile = path.join(physicalParent, path.relative(parent, path.resolve(profile)))
+    const physical = path.join(physicalParent, path.relative(parent, directory))
+    const relative = path.relative(norm(workspace), norm(physical))
     if (!(relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))) throw unavailable()
-    let current = parent
-    for (const part of path.relative(parent, directory).split(path.sep)) {
+    const key = hash(JSON.stringify([norm(physicalProfile), identity, chatId]))
+    let current = physicalParent
+    for (const part of path.relative(parent, directory).split(path.sep).filter(Boolean)) {
       current = path.join(current, part)
-      if (!at(current)) {
+      const existing = at(current)
+      if (!existing) {
         if (pinnedDirectory) throw unavailable()
-        if (!create) return false
+        if (!create) return null
         if (process.platform === 'win32') nativeWindowsPrivateAcl.createDirectory(current)
         else {
           mkdirSync(current, { mode: 0o700 })
           if (process.platform === 'darwin') nativeMacPrivateAcl.provisionDirectory(current)
         }
+      } else if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw unavailable()
       }
-      if (!at(current)?.isDirectory()) throw unavailable()
+      if (!at(current)?.isDirectory() || at(current)?.isSymbolicLink()) throw unavailable()
       if (process.platform === 'win32') nativeWindowsPrivateAcl.verifyNoReparse(current)
     }
-    if (realpathSync.native(directory) !== physical) throw unavailable()
-    const dir = privateNode(directory, true)
+    if (norm(realpathSync.native(physical)) !== norm(physical)) throw unavailable()
+    const dir = privateNode(physical, true)
     const dirId = `${dir.dev}:${dir.ino}`
     if (pinnedDirectory && dirId !== pinnedDirectory) throw unavailable()
     pinnedDirectory = dirId
-    if (!at(filename)) {
+    const physicalFile = path.join(physical, `${identity}.sqlite`)
+    if (!at(physicalFile)) {
       if (pinnedFile) throw unavailable()
-      if (!create) return false
+      if (!create) return null
       // Seed page one before opening the database. SQLite can otherwise delete
       // a pre-created, owner-private Windows journal for a zero-page database.
       const seed = new Database(':memory:')
       try {
         seed.run('CREATE TABLE queues (scope TEXT PRIMARY KEY, digest TEXT NOT NULL, payload BLOB NOT NULL)')
         const win = process.platform === 'win32'
-        if (win) nativeWindowsPrivateAcl.createFile(filename)
-        const fd = openSync(filename, win ? 'r+' : 'wx', 0o600)
+        if (win) nativeWindowsPrivateAcl.createFile(physicalFile)
+        const fd = openSync(physicalFile, win ? 'r+' : 'wx', 0o600)
         try { writeFileSync(fd, seed.serialize()); fsyncSync(fd) } finally { closeSync(fd) }
       } finally { seed.close() }
     }
-    const file = privateNode(filename, false)
+    const file = privateNode(physicalFile, false)
     const fileId = `${file.dev}:${file.ino}`
     if ((pinnedFile && pinnedFile !== fileId) || file.size < 512n || file.size > MAX_DATABASE_BYTES) throw unavailable()
     pinnedFile = fileId
-    if (at(`${filename}-wal`) || at(`${filename}-shm`)) throw unavailable()
-    if (at(`${filename}-journal`)) privateNode(`${filename}-journal`, false)
-    return true
+    if (at(`${physicalFile}-wal`) || at(`${physicalFile}-shm`)) throw unavailable()
+    if (at(`${physicalFile}-journal`)) privateNode(`${physicalFile}-journal`, false)
+    return { physicalFile, key }
   }
 
-  function access(payload?: string): QueuedMessage[] {
-    if (!prepare(payload !== undefined)) return []
-    if (payload !== undefined) storage.prepareSqliteJournal(filename)
-    const db = new Database(filename, { readwrite: true, create: false, strict: true })
+  function access(entries?: QueuedMessage[]): QueuedMessage[] {
+    const prepared = prepare(entries !== undefined)
+    if (!prepared) return []
+    const { physicalFile, key } = prepared
+    const payload = entries === undefined ? undefined : entries.length ? JSON.stringify({ version: 1, key, entries }) : ''
+    if (payload !== undefined) {
+      if (Buffer.byteLength(payload) > MAX_BYTES) throw invalid()
+      createEditorPrivateStorage(root, path.dirname(physicalFile)).prepareSqliteJournal(physicalFile)
+    }
+    const db = new Database(physicalFile, { readwrite: true, create: false, strict: true })
     try {
       db.run('PRAGMA trusted_schema = OFF')
       db.run('PRAGMA synchronous = FULL')
@@ -154,10 +183,10 @@ export function openWorkspaceReviewQueue({ root, profile, chatId }: ReviewQueueS
         const text = new TextDecoder('utf-8', { fatal: true }).decode(row.bytes)
         if (hash(text) !== row.digest) throw invalid()
         const parsed = JSON.parse(text)
-        const entries = validate(parsed.entries, root)
-        if (JSON.stringify({ version: 1, key, entries }) !== text) throw invalid()
+        const decoded = validate(parsed.entries, root)
+        if (JSON.stringify({ version: 1, key, entries: decoded }) !== text) throw invalid()
         basis = row.digest
-        return entries
+        return decoded
       }
       const digest = payload ? hash(payload) : null
       db.run('PRAGMA max_page_count = 16384')
@@ -176,9 +205,7 @@ export function openWorkspaceReviewQueue({ root, profile, chatId }: ReviewQueueS
     checkScope,
     replace(messages: readonly QueuedMessage[]) {
       const entries = validate(messages, root)
-      const payload = entries.length ? JSON.stringify({ version: 1, key, entries }) : ''
-      if (Buffer.byteLength(payload) > MAX_BYTES) throw invalid()
-      access(payload)
+      access(entries)
     },
   }
 }

@@ -26,16 +26,34 @@ function fixture() {
   return { owner, scope, item }
 }
 
+const killChild = (child: ReturnType<typeof Bun.spawn>) =>
+  process.platform === 'win32' ? child.kill() : child.kill('SIGKILL')
+
 test('crash after queue admission recovers exact bytes without an exit flush', async () => {
   const { scope, item } = fixture()
   const script = `
     const { openWorkspaceReviewQueue } = await import(process.argv[1]);
     openWorkspaceReviewQueue(JSON.parse(process.argv[2])).replace([JSON.parse(process.argv[3])]);
-    process.kill(process.pid, 'SIGKILL')
+    console.log('admitted');
+    setInterval(() => {}, 1000);
   `
   const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '-e', script,
-    path.resolve(import.meta.dir, '../workspace-review-queue.ts'), JSON.stringify(scope), JSON.stringify(item)])
-  expect(await child.exited).not.toBe(0)
+    path.resolve(import.meta.dir, '../workspace-review-queue.ts'), JSON.stringify(scope), JSON.stringify(item)],
+    { stdout: 'pipe', stderr: 'pipe' })
+  try {
+    const reader = child.stdout.getReader()
+    let output = ''
+    while (!output.includes('admitted')) {
+      const chunk = await reader.read()
+      if (chunk.done) throw new Error(await new Response(child.stderr).text())
+      output += new TextDecoder().decode(chunk.value)
+    }
+    reader.releaseLock()
+    killChild(child)
+    expect(await child.exited).not.toBe(0)
+  } finally {
+    if (child.exitCode === null) { killChild(child); await child.exited }
+  }
   const restarted = openWorkspaceReviewQueue(scope)
   expect(restarted.entries).toEqual([item])
   expect(openWorkspaceReviewQueue({ ...scope, chatId: 'other' }).entries).toEqual([])
