@@ -1,4 +1,4 @@
-import { lstat, realpath } from 'node:fs/promises'
+import { readFile, lstat, realpath } from 'node:fs/promises'
 import path from 'node:path'
 
 import { getPackagedCliAssetDir } from '@codebuff/code-map/utils'
@@ -7,7 +7,12 @@ import {
   getHostReadProjectRoot,
   isProjectOnlyReadPolicy,
 } from '@codebuff/common/util/project-path-containment'
-import { IndexManager } from '@codebuff/indexer'
+import {
+  IndexManager,
+  RepositoryServiceError,
+  queryRepositoryIntelligenceV2,
+  validateLinearRankerWeights,
+} from '@codebuff/indexer'
 import { statProjectFiles } from '@codebuff/indexer/file-walker'
 import { sanitizeIndexCacheDir } from '@codebuff/indexer/index-store'
 
@@ -18,6 +23,7 @@ import type { NativeToolResultErrorOutputV1 } from '@codebuff/common/tools/resul
 import type { HostReadPolicy } from '@codebuff/common/util/project-path-containment'
 import type { ToolResultOutput } from '@codebuff/common/types/messages/content-part'
 import type {
+  EmbedFn,
   IndexingConfig,
   IndexStatus,
   QueryIndexResult,
@@ -28,8 +34,19 @@ export const queryIndexWorkspace = Symbol('openbuff.queryIndexWorkspace')
 
 export type NativeQueryIndexBinding = Readonly<{
   config: IndexingConfig
+  intelligence?: {
+    backend?: 'auto' | 'embedded' | 'rust-sqlite'
+    watchBudget?: { maxWatches?: number; coalesceWindowMs?: number }
+    reranker?: { enabled?: boolean; weightsPath?: string }
+  }
   customView: boolean
   workspace?: string
+  /**
+   * Explicit host opt-in for semantic routing in runNativeQueryIndex.
+   * Defaults to false so bare SDK invocations never emit external egress.
+   */
+  semanticOptIn?: boolean
+  embedder?: EmbedFn
 }>
 
 type QueryInput = ClientToolCall<'query_index'>['input']
@@ -263,27 +280,168 @@ export async function runNativeQueryIndex({
       )
     }
     signal?.throwIfAborted()
-    // The singleton key includes the canonical workspace and config. Semantic
-    // false also isolates this call from any CLI/MCP manager with an embedder.
-    const manager = IndexManager.getInstance(root, {
-      ...config,
-      semantic: { enabled: false },
-    })
-    await manager.waitUntilReconciled(WAIT_MS)
+    // The singleton key includes the canonical workspace and config. Default to
+    // no external egress (`semanticOptIn: false`) unless the host explicitly
+    // opted in with a configured embedder.
+    const semanticOptedIn =
+      binding.semanticOptIn === true &&
+      Boolean(config.semantic?.enabled) &&
+      binding.embedder !== undefined
+    const cacheDir = sanitizeIndexCacheDir(config.cacheDir)
+    const configuredBackend =
+      binding.intelligence?.backend && binding.intelligence.backend !== 'auto'
+        ? binding.intelligence.backend
+        : config.backend && config.backend !== 'auto'
+          ? config.backend
+          : 'auto'
+    const requireNative =
+      configuredBackend === 'rust-sqlite' ||
+      env.OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE === '1'
+
+    let rows: QueryIndexResult[] = []
+    let stale = false
+    let withheldColdCache = false
+    let totalIndexed = 0
+    let indexAge = 0
+    let indexMutationEpoch = 0
+    let snapshot:
+      | {
+          schemaVersion: 1
+          snapshotId: string
+          retrievalGenerationId?: string
+          indexVersion: '2'
+          builtAt: number
+          workspaceRevision?: string | number
+        }
+      | undefined
+    let resultReady = false
+    let resultState: NativeStatus['state'] = 'empty'
+    let resultRefreshing = false
+    let resultSemantic: NativeStatus['semantic'] = 'disabled'
+    let resultCoverageTruncated = false
+    let resultDiagnostics: Array<{ filePath: string; stage: 'language' | 'read' | 'parse' }> = []
+    let nativeLivePathOmitted = false
+
+    let handledByNativeV2 = false
+    if (
+      configuredBackend !== 'embedded' &&
+      !semanticOptedIn &&
+      process.platform !== 'win32'
+    ) {
+      let linearRanker: unknown = 'fixed'
+      const rerankerCfg = binding.intelligence?.reranker ?? config.reranker
+      if (rerankerCfg?.enabled && rerankerCfg.weightsPath) {
+        const candidateWeightsPath = path.isAbsolute(rerankerCfg.weightsPath)
+          ? rerankerCfg.weightsPath
+          : path.join(root, rerankerCfg.weightsPath)
+        try {
+          const parsedWeights = JSON.parse(
+            await readFile(candidateWeightsPath, 'utf8'),
+          )
+          if (validateLinearRankerWeights(parsedWeights)) {
+            linearRanker = parsedWeights
+          }
+        } catch {
+          linearRanker = 'fixed'
+        }
+      }
+      try {
+        const v2 = await queryRepositoryIntelligenceV2({
+          root,
+          query: input.query ?? '',
+          mode: input.mode,
+          limit: input.limit,
+          pathPrefixes: input.pathPrefixes,
+          fileTypes: input.fileTypes,
+          exclude: [...(config.exclude ?? []), cacheDir, `${cacheDir}/`],
+          from: input.from,
+          to: input.to,
+          maxWatches:
+            binding.intelligence?.watchBudget?.maxWatches ??
+            config.watchBudget?.maxWatches,
+          linearRanker,
+          env,
+        })
+        rows = v2.results
+        stale = v2.stale
+        totalIndexed = v2.totalIndexed
+        indexAge = v2.indexAge
+        indexMutationEpoch = v2.indexMutationEpoch
+        snapshot = v2.snapshot
+        resultReady = true
+        resultState = v2.stale
+          ? 'stale'
+          : v2.totalIndexed === 0
+            ? 'empty'
+            : 'ready'
+        resultRefreshing = false
+        resultSemantic = config.semantic?.enabled ? 'unavailable' : 'disabled'
+        resultCoverageTruncated = false
+        resultDiagnostics = []
+        nativeLivePathOmitted = v2.livePathOmitted
+        handledByNativeV2 = true
+      } catch (err) {
+        const integrityFailure =
+          err instanceof RepositoryServiceError &&
+          err.message.includes('integrity verification')
+        if (requireNative || integrityFailure) {
+          throw err
+        }
+        // In `auto` mode, fall back cleanly to embedded IndexManager when native binary or AF_UNIX bind is unavailable
+      }
+    } else if (configuredBackend === 'rust-sqlite' && process.platform === 'win32') {
+      throw new Error(
+        'Native rust-sqlite v2 daemon is not supported on Windows without embedded storage fallback',
+      )
+    }
+
+    if (!handledByNativeV2) {
+      const manager = IndexManager.getInstance(
+        root,
+        semanticOptedIn
+          ? config
+          : {
+              ...config,
+              semantic: { enabled: false },
+            },
+        semanticOptedIn ? binding.embedder : undefined,
+      )
+      await manager.waitUntilReconciled(WAIT_MS)
+      signal?.throwIfAborted()
+      const queryOptions = {
+        limit: input.limit,
+        mode: input.mode,
+        pathPrefixes: input.pathPrefixes,
+        fileTypes: input.fileTypes,
+        from: input.from,
+        to: input.to,
+      }
+      const result = semanticOptedIn
+        ? await manager.queryBlended(input.query ?? '', queryOptions)
+        : manager.query(input.query ?? '', queryOptions)
+      stale =
+        result.status.stale || result.status.freshness === 'unverified'
+      withheldColdCache = result.status.freshness === 'unverified'
+      // An unreconciled cold cache may reflect different excludes or ignore
+      // files. Do not expose its content. Warm hits still need live path checks.
+      rows = withheldColdCache ? [] : result.results
+      totalIndexed = result.totalIndexed
+      indexAge = result.indexAge
+      indexMutationEpoch = manager.indexMutationEpoch
+      snapshot = result.snapshot
+      resultReady = result.ready
+      resultState = result.status.state
+      resultRefreshing = result.status.refreshing
+      resultSemantic = semanticOptedIn
+        ? result.status.semantic
+        : config.semantic?.enabled
+          ? 'unavailable'
+          : 'disabled'
+      resultCoverageTruncated = Boolean(result.status.coverage?.truncated)
+      resultDiagnostics = result.status.diagnostics
+    }
     signal?.throwIfAborted()
-    const result = manager.query(input.query ?? '', {
-      limit: input.limit,
-      mode: input.mode,
-      pathPrefixes: input.pathPrefixes,
-      fileTypes: input.fileTypes,
-      from: input.from,
-      to: input.to,
-    })
-    const stale =
-      result.status.stale || result.status.freshness === 'unverified'
-    // An unreconciled cold cache may reflect different excludes or ignore
-    // files. Do not expose its content. Warm hits still need live path checks.
-    const rows = result.status.freshness === 'unverified' ? [] : result.results
+
     const candidates = [
       ...new Set(
         rows.flatMap((row) => [
@@ -305,7 +463,6 @@ export async function runNativeQueryIndex({
       )
     ).filter((candidate): candidate is string => candidate !== undefined)
     signal?.throwIfAborted()
-    const cacheDir = sanitizeIndexCacheDir(config.cacheDir)
     const allowed = new Set(
       (
         await statProjectFiles(root, canonical, [
@@ -324,6 +481,7 @@ export async function runNativeQueryIndex({
     signal?.throwIfAborted()
 
     const pathOmitted =
+      nativeLivePathOmitted ||
       candidates.some((candidate) => !allowed.has(candidate)) ||
       rows.some(
         (row) =>
@@ -353,19 +511,18 @@ export async function runNativeQueryIndex({
       }
       results.push(item)
     }
-    const withheldColdCache = result.status.freshness === 'unverified'
     const partial =
       pathOmitted ||
       limited ||
-      result.status.coverage?.truncated ||
-      result.status.state === 'degraded'
+      resultCoverageTruncated ||
+      resultState === 'degraded'
     const state = withheldColdCache
       ? 'stale'
       : partial
         ? 'degraded'
-        : result.status.state
-    const ready = result.ready && !withheldColdCache
-    const semantic = config.semantic?.enabled ? 'unavailable' : 'disabled'
+        : resultState
+    const ready = resultReady && !withheldColdCache
+    const semantic = resultSemantic
     const message = [
       `Local index ${state}; ${results.length} ranked discovery hint(s).`,
       withheldColdCache
@@ -375,7 +532,7 @@ export async function runNativeQueryIndex({
         ? 'Paths outside the current live index view were omitted.'
         : '',
       limited ? 'Result payload reached its size limit.' : '',
-      result.status.coverage?.truncated ? 'Index coverage is partial.' : '',
+      resultCoverageTruncated ? 'Index coverage is partial.' : '',
       semantic === 'unavailable'
         ? 'Native SDK retrieval is lexical only; no embedding service was used.'
         : '',
@@ -392,21 +549,21 @@ export async function runNativeQueryIndex({
           kind: 'query_index_result',
           schemaVersion: 1,
           results,
-          totalIndexed: withheldColdCache ? 0 : result.totalIndexed,
-          indexAge: result.indexAge,
-          indexMutationEpoch: manager.indexMutationEpoch,
-          ...(!withheldColdCache && result.snapshot
-            ? { snapshot: { ...result.snapshot } }
+          totalIndexed: withheldColdCache ? 0 : totalIndexed,
+          indexAge,
+          indexMutationEpoch,
+          ...(!withheldColdCache && snapshot
+            ? { snapshot: { ...snapshot } }
             : {}),
           status: {
             state,
             ready,
             stale,
-            refreshing: result.status.refreshing,
+            refreshing: resultRefreshing,
             semantic,
-            totalIndexed: withheldColdCache ? 0 : result.totalIndexed,
-            indexAge: result.indexAge,
-            diagnostics: result.status.diagnostics
+            totalIndexed: withheldColdCache ? 0 : totalIndexed,
+            indexAge,
+            diagnostics: resultDiagnostics
               .filter((item) => allowed.has(item.filePath))
               .slice(0, 5)
               .map((item) => ({
@@ -474,6 +631,29 @@ export function projectQueryIndexRow(
       : {}),
     ...(!omitExplanation && row.explanation
       ? { explanation: row.explanation.slice(0, 1_024) }
+      : {}),
+    ...(!omitExplanation && row.provenance
+      ? {
+          provenance: {
+            range: {
+              startLine: row.provenance.range.startLine,
+              endLine: row.provenance.range.endLine,
+            },
+            match: [...row.provenance.match],
+            producer: [...row.provenance.producer],
+            rawScore: row.provenance.rawScore,
+            fusedScore: row.provenance.fusedScore,
+            ...(row.provenance.linearScore !== undefined
+              ? { linearScore: row.provenance.linearScore }
+              : {}),
+            fusionMode: row.provenance.fusionMode,
+            eligibility: row.provenance.eligibility,
+            omissions: {
+              channels: [...row.provenance.omissions.channels],
+              filteredCandidates: row.provenance.omissions.filteredCandidates,
+            },
+          },
+        }
       : {}),
   }
 }

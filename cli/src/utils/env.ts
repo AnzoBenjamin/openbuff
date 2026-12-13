@@ -21,6 +21,8 @@ export const getCliEnv = (): CliEnv => ({
   WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
 
   // Terminal detection (for tmux/screen passthrough)
+  OPENBUFF_WORKSPACE_HOST: process.env.OPENBUFF_WORKSPACE_HOST,
+  OPENBUFF_ASCII: process.env.OPENBUFF_ASCII,
   TERM: process.env.TERM,
   TMUX: process.env.TMUX,
   STY: process.env.STY,

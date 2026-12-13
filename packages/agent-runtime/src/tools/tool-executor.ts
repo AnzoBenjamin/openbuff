@@ -66,7 +66,10 @@ import { realpathSync } from 'node:fs'
 
 import { getMCPToolData } from '../mcp'
 import { evaluatePlaybookGate } from '../memory/playbook-gate'
-import { reportPlaybookGateOutcome } from '../memory/playbook-outcome-reporter'
+import {
+  reportPlaybookGateOutcome,
+  reportPlaybookShadowObservation,
+} from '../memory/playbook-outcome-reporter'
 import {
   createSessionEvidenceLog,
   recordSessionEvidence,
@@ -75,6 +78,7 @@ import {
 import {
   correlateCompliedAfterBlock,
   recordSessionGateOutcome,
+  recordSessionShadowOpportunity,
   sessionGateHistoryFor,
 } from '../memory/session-gate-history'
 import {
@@ -3864,6 +3868,17 @@ async function executeNativeToolCall<T extends ToolName>(
       // below, so every recorded verdict is stamped with exactly the time the
       // gate evaluated it.
       const gateNowMs = (params.clock ?? realClock).now()
+      const gateHistory = sessionGateHistoryFor(agentState)
+      const shadowScope = (
+        params.clientSessionId ||
+        params.userInputId ||
+        params.runId ||
+        'session'
+      ).slice(0, 96)
+      const shadowActionKey = `${shadowScope}:${toolName}:${hashActionInput(toolName, effectiveInput)}`.slice(
+        0,
+        512,
+      )
       const verdicts = evaluatePlaybookGate({
         toolName,
         input: effectiveInput,
@@ -3882,8 +3897,33 @@ async function executeNativeToolCall<T extends ToolName>(
         },
         terminalActions,
         validationEvidence,
+        onShadowObservation: params.onPlaybookShadowObservation
+          ? (obs) => {
+              const dedupKey = `${obs.playbook.playbookId}:${obs.playbook.updatedAt}:${agentTemplate.id}:${shadowActionKey}`
+              if (!recordSessionShadowOpportunity(gateHistory, dedupKey)) return
+              reportPlaybookShadowObservation({
+                deps: {
+                  onPlaybookShadowObservation:
+                    params.onPlaybookShadowObservation,
+                  logger,
+                },
+                event: {
+                  playbookId: obs.playbook.playbookId,
+                  triggerSignature: obs.playbook.triggerSignature,
+                  playbookUpdatedAt: obs.playbook.updatedAt,
+                  actorAgentType: agentTemplate.id,
+                  actionKey: shadowActionKey,
+                  applicable: true,
+                  prerequisitesSatisfied: !obs.wouldWarn,
+                  wouldWarn: obs.wouldWarn,
+                  missingCount: obs.missing.length,
+                  outcome: 'eligible',
+                  observedAt: gateNowMs,
+                },
+              })
+            }
+          : undefined,
       })
-      const gateHistory = sessionGateHistoryFor(agentState)
       let playbookBlocked = false
       for (const verdict of verdicts) {
         // Phase 4 comply detection: every verdict the gate produced lands in

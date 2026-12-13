@@ -9,6 +9,7 @@ export type DirectoryWatchWorkerInbound =
 
 export type DirectoryWatchWorkerOutbound =
   | { type: 'event'; dir: string; fileName: string }
+  | { type: 'watching'; dir: string }
   | { type: 'watch-error'; dir: string }
   | { type: 'watch-failed'; dir: string }
   | { type: 'cap-drop'; count: number }
@@ -77,9 +78,13 @@ function runDirectoryWatchWorker(
       dirWatcher.on('error', () => {
         // The watched directory may have been removed; report it once and keep
         // the worker alive instead of throwing.
+        if (watchers.get(dir) !== dirWatcher) return
+        watchers.delete(dir)
+        dirWatcher.close()
         post({ type: 'watch-error', dir })
       })
       watchers.set(dir, dirWatcher)
+      post({ type: 'watching', dir })
     } catch {
       // Some filesystems/platforms reject watch() outright; report and move on
       // rather than crashing the worker.

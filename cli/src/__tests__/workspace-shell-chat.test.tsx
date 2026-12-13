@@ -8,6 +8,7 @@ import { enableMapSet } from 'immer'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NativeError, NativeStatus, TextAttributes } from '@opentui/core'
 
+import { evaluatePerformanceBudget } from '../workspace/workspace-release-hardening'
 import { Chat } from '../chat'
 import { initializeThemeStore, useThemeStore } from '../hooks/use-theme'
 import { getCurrentChatId, getProjectRoot, setCurrentChatId, setProjectRoot } from '../project-files'
@@ -156,7 +157,7 @@ async function fixture(width = 160, height = 40, theme?: 'dark' | 'light', check
     for (let i = 0; i < 12 && !(await frame()).includes('› fixture.ts'); i++) await press('down')
     await press('enter'); await see('alpha source')
   }
-  return { root, frame, press, see, palette, selectFile, setup, calls: () => clientCalls,
+  return { root, config, frame, press, see, palette, selectFile, setup, calls: () => clientCalls,
     close: async () => {
       await React.act(async () => setup.renderer.destroy())
       useThemeStore.getState().setThemeName(previousTheme)
@@ -712,3 +713,63 @@ renderTest('F9 pages older Jobs output and only opens Extensions from bare Chat'
     expect(screen.calls()).toBe(0)
   } finally { await screen.close(); service.mockRestore(); shared.mockRestore() }
 })
+
+renderTest('F9 workspace manifests open Problems through Chat with the ASCII header enabled', async () => {
+  const previous = process.env.OPENBUFF_ASCII
+  process.env.OPENBUFF_ASCII = '1'
+  const screen = await fixture(120, 32, 'light', 'local').finally(() => {
+    if (previous === undefined) delete process.env.OPENBUFF_ASCII
+    else process.env.OPENBUFF_ASCII = previous
+  })
+  try {
+    const directory = path.join(screen.config, 'workspace-extensions')
+    mkdirSync(directory)
+    writeFileSync(path.join(directory, 'sample.extension.json'), JSON.stringify({
+      id: 'fixture', name: 'Demo', minApiVersion: 1, maxApiVersion: 1, requestedCapabilities: ['diagnostics'],
+      diagnostics: [{ path: 'fixture.ts', line: 2, severity: 'warning', message: 'Captured example' }],
+    }))
+    expect((await screen.see(checkoutBranch)).split('\n')[0]).toContain('| project / chrome-ref')
+    await screen.press('f9'); await screen.see('W Workspace')
+    await screen.press('w'); await screen.see('P Problems')
+    await screen.press('p'); await screen.see('Captured example')
+    expect(screen.calls()).toBe(0)
+  } finally { await screen.close() }
+})
+
+renderTest(
+  'workspace mounted input-to-frame budgets with and without incoming output', async () => {
+    const screen = await fixture()
+    try {
+      writeFileSync(path.join(screen.root, 'next.ts'), 'next content')
+      await screen.press('f2'); await screen.see('next.ts')
+      for (let i = 0; i < 12 && !(await screen.frame()).includes('› fixture.ts'); i++) await screen.press('down')
+      const measure = process.env.OPENBUFF_WORKSPACE_BENCHMARKS === '1'
+      for (const stream of [false, true]) {
+        const samples: number[] = []
+        for (let i = 0; i < (measure ? 40 : 4); i++) {
+          const start = performance.now()
+          await React.act(async () => {
+            if (stream) useChatStore.getState().setMessages([{
+              id: 'stream', timestamp: '', variant: 'ai', isComplete: false,
+              content: 'progress '+i, blocks: [
+                { type: 'text', content: 'progress '+i },
+                { type: 'tool', toolName: 'run_terminal_command', toolCallId: 'log', input: {},
+                  outputRaw: [{ type: 'json', value: { stdout: 'fixture log\n'.repeat(500) + i } }] },
+              ],
+            }])
+            screen.setup.mockInput.pressKey(i % 2 ? '\x1b[A' : '\x1b[B')
+          })
+          await React.act(async () => screen.setup.renderOnce())
+          const frame = await captureWorkspaceFrame(() => screen.setup.captureCharFrame())
+          samples.push(performance.now() - start)
+          expect(frame).toContain(i % 2 ? '› fixture.ts' : '› next.ts')
+        }
+        if (!measure) continue
+        const receipt = evaluatePerformanceBudget(samples, {
+          metric: stream ? 'mounted-files-with-output' : 'mounted-files', p95MaxMs: stream ? 100 : 50,
+        })
+        console.log(JSON.stringify({ ...receipt, platform: process.platform, bun: Bun.version }))
+        expect(receipt.passed).toBe(true)
+      }
+    } finally { await screen.close() }
+  }, 30000)

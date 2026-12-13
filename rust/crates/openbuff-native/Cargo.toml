@@ -13,23 +13,24 @@ path = "src/main.rs"
 # harness crate so a drift between the two fails loudly in CI, not silently
 # at handshake time.
 openbuff-workspace-harness = { path = "../openbuff-workspace-harness" }
+openbuff-intelligence-core = { path = "../openbuff-intelligence-core" }
 
 # ExecPlan deserialization plus the one-line JSON status/response/error
 # envelopes. Kept local to this crate (not hoisted to the workspace root) for
 # this self-contained P5-T1 slice.
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 
 # M22-CORE repository authority store: rusqlite owns persistence (same pinned
 # bundled build the intelligence crate already uses); sha2 content-addresses
 # commit bases and results.
-rusqlite = { version = "=0.42.0", features = ["bundled"] }
-sha2 = "0.10"
+rusqlite.workspace = true
+sha2.workspace = true
 
 # Linux-only filesystem sandbox for the `exec` role. All call sites are behind
 # `#[cfg(target_os = "linux")]`, so the crate still compiles on macOS/Windows.
 [target.'cfg(unix)'.dependencies]
-libc = "=0.2.190"
+libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4"
+landlock.workspace = true

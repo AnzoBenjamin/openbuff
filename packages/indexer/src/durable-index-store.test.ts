@@ -1068,9 +1068,16 @@ test('bounded open-store handles reopen safely for a caller holding an evicted p
   expect(getOpenIndexStorageCount()).toBeLessThanOrEqual(MAX_OPEN_INDEX_STORES)
 })
 
-test.skipIf(!existsSync(nativeExecutable) || process.platform === 'win32')(
+const requireNativeIntelligence =
+  process.env.OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE === '1'
+
+test.skipIf(
+  process.platform === 'win32' ||
+    (!requireNativeIntelligence && !existsSync(nativeExecutable)),
+)(
   'Rust restores canonical generation objects and precise layers after service restart',
   async () => {
+    expect(existsSync(nativeExecutable)).toBe(true)
     const root = await fixture()
     const serviceDirectory = path.join(root, '.service')
     await fs.mkdir(serviceDirectory, { mode: 0o700 })

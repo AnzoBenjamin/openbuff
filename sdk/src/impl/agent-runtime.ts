@@ -807,6 +807,7 @@ export function getAgentRuntimeImpl(
     | 'journalReader'
     | 'retainDetachedAgent'
     | 'onPlaybookGateOutcome'
+    | 'onPlaybookShadowObservation'
     | 'onNativeToolObservation'
     | 'processSupervision'
     | 'spawnSupervised'
@@ -851,6 +852,7 @@ export function getAgentRuntimeImpl(
     journalWriter,
     journalReader,
     onPlaybookGateOutcome,
+    onPlaybookShadowObservation,
     onNativeToolObservation,
     resumeDriver,
     processSupervision,
@@ -1164,6 +1166,7 @@ export function getAgentRuntimeImpl(
 
     // Fire-and-forget playbook counter persistence; absent = no reporting.
     ...(onPlaybookGateOutcome ? { onPlaybookGateOutcome } : {}),
+    ...(onPlaybookShadowObservation ? { onPlaybookShadowObservation } : {}),
     ...(onNativeToolObservation ? { onNativeToolObservation } : {}),
 
     // P2-audit-fix-8: production resume driver. Additive-optional exactly

@@ -116,3 +116,21 @@ describe('P10 SSH and remote workspace parity', () => {
     })
   })
 })
+
+test('reconnect requires a supported explicit protocol and cannot acquire new capabilities', () => {
+  const session: RemoteWorkspaceSession = {
+    ...baseSession,
+    scope: { ...baseSession.scope, capabilities: ['files'] },
+  }
+  const probe = {
+    reachable: true,
+    observedHostId: session.host.hostId,
+    observedHostKeyFingerprint: session.host.hostKeyFingerprint,
+    observedWorktreeIdentity: session.scope.worktreeIdentity,
+    observedCapabilities: ['jobs', 'files'] as const,
+  }
+  for (const observedProtocolVersion of [undefined, 99])
+    expect(resolveRemoteReconnect(session, { ...probe, observedProtocolVersion }).ok).toBe(false)
+  const result = resolveRemoteReconnect(session, { ...probe, observedProtocolVersion: 1 })
+  expect(result.ok && result.session.scope.capabilities).toEqual(['files'])
+})

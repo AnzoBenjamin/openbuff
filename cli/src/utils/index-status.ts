@@ -22,9 +22,7 @@ export type IndexStatusPeek = {
   errorCode?: string
 } | null
 
-// Track the project root used when the IndexManager singleton was first
-// initialized. If getProjectRoot() changes, the singleton silently keeps its
-// original root; we return null instead of reporting status for the wrong root.
+// A root switch invalidates both the cached status and config immediately.
 let _indexManagerRoot: string | null = null
 // Cache the provider config to avoid repeated synchronous file I/O on every call.
 // undefined = not yet loaded; null = loaded but no usable indexing config (negative cache).
@@ -51,7 +49,7 @@ let _providerConfigCachedAt = 0
 
 // _lastPeekResult and _lastPeekAt provide a short-duration result cache so
 // that callers on a render/polling tick (which may fire many times per second)
-// do not pay the cost of getProjectRoot() + IndexManager.getInstance().getStatus()
+// do not pay the cost of IndexManager.getInstance().getStatus()
 // on every invocation when nothing has changed.
 const PEEK_CACHE_TTL_MS = 200
 let _lastPeekResult: IndexStatusPeek = null
@@ -127,14 +125,13 @@ export const _resetIndexStatusTestState = (): void => {
   _lastPeekAt = 0
 }
 
-function _computePeekIndexStatus(): IndexStatusPeek {
+function _computePeekIndexStatus(currentRoot: string): IndexStatusPeek {
   // Resolve each collaborator once per compute: with no overrides installed
   // these are the real operations, so production behavior is unchanged; with
   // overrides installed the identical logic below runs against the doubles.
   const now = _testOverrides.now ?? Date.now
   const loadProviderConfig =
     _testOverrides.loadProviderConfig ?? loadProviderConfigSync
-  const getRoot = _testOverrides.getRoot ?? getProjectRoot
   const getStatus = _testOverrides.getStatus ?? _defaultGetIndexStatus
   try {
     if (
@@ -169,27 +166,7 @@ function _computePeekIndexStatus(): IndexStatusPeek {
     if (_cachedProviderConfig === null) return null
     const indexing = _cachedProviderConfig.config.indexing
     if (indexing.enabled === false) return null
-    const currentRoot = getRoot()
-    // If the singleton was already initialized with a different root, getInstance
-    // silently ignores the new root. Return null rather than reporting stale
-    // status for the original root.
-    if (_indexManagerRoot !== null && _indexManagerRoot !== currentRoot) {
-      // Do NOT reset _cachedProviderConfig here: the provider config is loaded
-      // independently of the project root, and clearing it would cause
-      // loadProviderConfigSync() to re-run on every subsequent call after a
-      // root change, producing perpetual synchronous I/O with no stable state.
-      // Do NOT update _indexManagerRoot here. The singleton retains the root it
-      // was first initialized with; keeping _indexManagerRoot at that original
-      // value ensures the guard fires on every subsequent call after a root
-      // change, so we never return the stale singleton's status.
-      return null
-    }
     const status = getStatus(currentRoot, indexing)
-    // Assign only after getInstance() succeeds. If getInstance() throws
-    // (caught by the outer try/catch), _indexManagerRoot stays null so a
-    // subsequent call with any root can retry rather than being silently
-    // suppressed by the stale-root guard above.
-    _indexManagerRoot = currentRoot
     if (status.state === 'disabled') return null
     // diagnosticsCount is an optional, additive field consumed only by
     // formatIndexStatusChip for the 'degraded' chip reason. Omit it when there
@@ -222,10 +199,20 @@ function _computePeekIndexStatus(): IndexStatusPeek {
 /** Peek the CLI index singleton without constructing an embedder. */
 export function peekIndexStatus(): IndexStatusPeek {
   const now = (_testOverrides.now ?? Date.now)()
-  if (now - _lastPeekAt < PEEK_CACHE_TTL_MS) {
+  let root: string
+  try {
+    root = (_testOverrides.getRoot ?? getProjectRoot)()
+  } catch {
+    return null
+  }
+  if (root !== _indexManagerRoot) {
+    _indexManagerRoot = root
+    _cachedProviderConfig = undefined
+    _providerConfigLoadFailedAt = 0
+  } else if (now - _lastPeekAt < PEEK_CACHE_TTL_MS) {
     return _lastPeekResult
   }
-  const result = _computePeekIndexStatus()
+  const result = _computePeekIndexStatus(root)
   _lastPeekResult = result
   _lastPeekAt = now
   return result

@@ -1,9 +1,15 @@
-import type { PlaybookGateOutcomeEvent } from '@codebuff/common/types/memory-playbook'
+import type {
+  PlaybookGateOutcomeEvent,
+  PlaybookShadowObservationEvent,
+} from '@codebuff/common/types/memory-playbook'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
 
 export type PlaybookGateOutcomeReporterDeps = {
   onPlaybookGateOutcome?: (
     event: PlaybookGateOutcomeEvent,
+  ) => void | Promise<void>
+  onPlaybookShadowObservation?: (
+    event: PlaybookShadowObservationEvent,
   ) => void | Promise<void>
   logger: Logger
 }
@@ -44,6 +50,31 @@ export function reportPlaybookGateOutcome(params: {
     deps.logger.debug(
       { error },
       'Playbook gate outcome report failed (non-fatal)',
+    )
+  }
+}
+
+export function reportPlaybookShadowObservation(params: {
+  deps: PlaybookGateOutcomeReporterDeps
+  event: PlaybookShadowObservationEvent
+}): void {
+  const { deps, event } = params
+  const report = deps.onPlaybookShadowObservation
+  if (!report) return
+  try {
+    const result = report(event)
+    if (result !== undefined && result !== null) {
+      Promise.resolve(result).catch((error) => {
+        deps.logger.debug(
+          { error },
+          'Playbook shadow observation report failed (non-fatal)',
+        )
+      })
+    }
+  } catch (error) {
+    deps.logger.debug(
+      { error },
+      'Playbook shadow observation report failed (non-fatal)',
     )
   }
 }

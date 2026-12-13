@@ -443,6 +443,8 @@ jobs:
           VERSION_OUTPUT=$("$BIN" --version | tail -n 1)
           test "$VERSION_OUTPUT" = "${{ inputs.new-version }}"
           printf 'version passed: %s\n' "$VERSION_OUTPUT" | tee -a "$REPORT"
+          "$BIN" --help >/dev/null
+          "$BIN" --smoke-intelligence | tee -a "$REPORT"
           export SMOKE_VERBOSE=1
 
           # Slow path: keep the binary alive long enough for *async* startup

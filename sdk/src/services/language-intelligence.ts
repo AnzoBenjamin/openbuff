@@ -1054,3 +1054,30 @@ export function createLanguageIntelligence(
     },
   }
 }
+
+export type LanguageProducerSummary = {
+  languageId: SupportedLanguageId
+  lspCommand?: string
+  scipCommand?: string
+  structuralFallback: true
+}
+
+/**
+ * Advertises per-language LSP, SCIP, and structural Tree-sitter fallback
+ * coverage across supported language IDs without spawning external binaries.
+ */
+export function advertiseLanguageProducerCapabilities(): LanguageProducerSummary[] {
+  return SUPPORTED_LANGUAGE_IDS.map((languageId) => {
+    const specs = getLanguageToolSpecs(languageId)
+    const lspSpec = specs.find((s) => s.role === 'languageServer')
+    const compilerSpec = specs.find(
+      (s) => s.role === 'compiler' || s.role === 'typeChecker',
+    )
+    return {
+      languageId,
+      lspCommand: lspSpec?.argv[0],
+      scipCommand: compilerSpec?.argv[0],
+      structuralFallback: true,
+    }
+  })
+}

@@ -178,6 +178,15 @@ function installNonRendererErrorHandlers(): void {
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === 'workspace-session') {
+    const { workspaceSessionMain } = await import('./commands/workspace-session')
+    return workspaceSessionMain(process.argv.slice(3))
+  }
+  const workspaceHost = getCliEnv().OPENBUFF_WORKSPACE_HOST
+  if (workspaceHost) {
+    const { trackWorkspaceHostExit } = await import('./commands/workspace-session')
+    trackWorkspaceHostExit(workspaceHost)
+  }
   if (process.argv[2] === '--openbuff-local-coordination' && process.argv.length === 3) {
     const { runLocalCoordinationRelay } = await import('./utils/local-coordination-relay')
     await runLocalCoordinationRelay()

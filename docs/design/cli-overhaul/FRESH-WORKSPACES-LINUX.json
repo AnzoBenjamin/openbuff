@@ -1,0 +1,233 @@
+{
+  "schema": 1,
+  "environment": "Linux x64, Bun 1.4.4, working tree",
+  "baseCommit": "49a906c36dff96a9c8925cd8a1a1dd1266b3debd",
+  "modifiedSourcesAndFixturesSha256": {
+    "cli/scripts/benchmark-workspace-documents.ts": "0c644754a3c3da4859af4121dad5ba529ec486d6b8063c2def8242fdc6a7d36f",
+    "cli/scripts/test-workspace-ssh.sh": "0f3bb996cc5553758a294cbb45cd1aca83b34117f03320750162ea1da92fa5c9",
+    "cli/scripts/workspace-study.ts": "2ae96de1dd8fa95919c15feca6d2dc2a6a4f5926ecf7d1ec27cbc7a7175b7f78",
+    "cli/src/__tests__/workspace-shell-chat.test.tsx": "bc02eba7073b892830753c1be4dc2cbc12e8cebde0fd353a8b50aec62c68ed14",
+    "cli/src/chat.tsx": "42cdca504dd38c18e60f450e2cbc7a4e340e860b5124c784d3bc1dc6cab70038",
+    "cli/src/cli-args.ts": "dddd291e5230ea701892d96590394b34715d8e6a29bf43bf35fa212b6a25f4a8",
+    "cli/src/commands/workspace-session.ts": "bd0feb93df42c7d0a0ec0bc5d5d89bc1a4ed439e1d1f38828992a23bdfe77786",
+    "cli/src/components/__tests__/extensions-screen.test.tsx": "48d8653ff26f9fb8d69aed2c219589f24f96d33bc0c4743ed661e22f5e1bcd3c",
+    "cli/src/components/extensions-screen.tsx": "c3260618cfb203eb4d478b589545c1a185ed1ea3110f6a440c99b624b15808bc",
+    "cli/src/components/workspace/extensions-screen.tsx": "297e05bbd23bbf04fd1dafcedfdac6bcff2d9740d7fbb67707054ae41884aa57",
+    "cli/src/components/workspace/workspace-problems-screen.tsx": "cdb07072b29e2d042e731fb0a8ffa4e8ad848c91e1c77f2c874aba8c1d891d79",
+    "cli/src/components/workspace/workspace-shell.tsx": "08f7d6399e0f38f5d98f109ae11fb43de0171c5384e5098d9df4ab26951b3193",
+    "cli/src/fast-cli.ts": "81349464acdca3c8171e38fe0d07acc7eb6075be86dd8a749a391bc9b9a36496",
+    "cli/src/index.tsx": "d81ebe433147e69085567a4ae1913fe2b8751720674fdea736de46680e5711c8",
+    "cli/src/types/env.ts": "d18dff45a27fb28aa2f81f42b60e64e2df42dc24dc22b83e2e6d47939b42d2e1",
+    "cli/src/utils/env.ts": "640ef9d121f3caa1a41b1c5081582dfbcc49463bad87529446dd9cc1b1430f50",
+    "cli/src/workspace/__tests__/extension-loader.test.ts": "02bee98057a496d668f20d23904af3a4005646ebde818f1b6f3e6302c0cafbf6",
+    "cli/src/workspace/__tests__/remote-workspace.test.ts": "b360439ed8445153632d480d1fe1a6447c9f46867ba96fd30bbee0faca079603",
+    "cli/src/workspace/__tests__/ssh-transport.test.ts": "d79dd51b81f505cf0fc2157be9a745c69a6ce6a960dcba0fe4c537299936eec1",
+    "cli/src/workspace/__tests__/workspace-benchmarks.test.ts": "af6164b77eae9a091404552e714a6f5c9baee7a75e9d04d433cda941a9151b41",
+    "cli/src/workspace/__tests__/workspace-lifecycle.test.ts": "9ffa7e4abec40ce83eedfea9890356339d957ed9f942f519122eaf437a985398",
+    "cli/src/workspace/__tests__/workspace-release-hardening.test.ts": "3a2a16cfbe078fb7e04343829a2be7eae1c7a03a7de7e6f3840d0102e10a89f1",
+    "cli/src/workspace/__tests__/workspace-study.test.ts": "9ce692c2ae0ee1ce71f060827dd2198ed0f3bce628f8266e2c63bb089e9f998e",
+    "cli/src/workspace/extension-loader.ts": "efc25b0b754786485c6afa8b23069d19478012ff2d1f4c616f3ece37afce7e31",
+    "cli/src/workspace/remote-workspace.ts": "5418923b1855da4db61c1bc3c61e023c433e29de0d2daae23f64fda70f8a5653",
+    "cli/src/workspace/ssh-transport.ts": "8eec5331e11d745bcb8133715c9a2a4116197d148ac8f228007e0de9c4809ed9",
+    "cli/src/workspace/workspace-extensions.ts": "c7a7f1baf1ec053f7e7c597408de001a5b9212dd161f651afa0b27e8df6ec068",
+    "cli/src/workspace/workspace-lifecycle.ts": "0bbaf2da0adb528d23da85121029b06a2db07d5ad5250637a4942d214ef9f904",
+    "cli/src/workspace/workspace-problems.ts": "daaca8176b0ec1cbb0e4f05d16e3c719f0a238a25edabf5f620ff4f6f85b5c39",
+    "cli/src/workspace/workspace-release-hardening.ts": "5c2dbab9b9d0f4f7046b53740e9d9e4806589e14bdf4840998720bb0b09ecfdb"
+  },
+  "cliTypecheck": "passed",
+  "tests": {
+    "command": "cd cli && OPENBUFF_TEST_AUTHORITY_BINARY=\"$PWD/../rust/target/release/openbuff-native\" OPENBUFF_WORKSPACE_BENCHMARKS=1 NODE_ENV=development bun --no-env-file --no-install test --timeout 30000 --preload ./scripts/preload-opentui.ts --isolate ./src/workspace/__tests__/*.test.ts ./src/components/workspace/__tests__/*.test.ts* ./src/utils/__tests__/{workspace-command-keymap,workspace-keymap-settings}.test.ts ./src/components/__tests__/extensions-screen.test.tsx ./src/__tests__/{workspace-shell-chat.test.tsx,cli-args.test.ts} ./src/__tests__/workspace-navigation.integration.test.ts",
+    "passed": 637,
+    "failed": 0,
+    "windowsOnlySkipped": 13,
+    "files": 65,
+    "existingNativeAuthoritySha256": "c4f6233222ea1cb3cc1672704f4b387ff811bc9f59d463f76f6bab0287eaf86d"
+  },
+  "performance": [
+    {
+      "cell": "100k-inventory",
+      "environment": {
+        "platform": "linux",
+        "arch": "x64",
+        "bun": "1.4.4",
+        "node": "v26.3.0",
+        "cpus": 12,
+        "cpu": "AMD Ryzen 5 5500U with Radeon Graphics",
+        "totalMemoryBytes": 16040497152
+      },
+      "fixture": {
+        "files": 100000,
+        "directories": 100,
+        "creationMs": 549.387057,
+        "realWritten": true
+      },
+      "timings": {
+        "firstDirectoryPageMs": 8.67371700000001,
+        "firstFilePageMs": 9.752842999999984,
+        "fullInventoryMs": 2267.448356,
+        "cancellationMs": 1.4781130000001212
+      },
+      "memory": {
+        "baselineRssBytes": 42168320,
+        "peakSampledRssBytes": 83517440,
+        "peakSampledIncrementBytes": 41349120,
+        "processMaxRssBytes": 117571584
+      },
+      "observation": {
+        "initialDirectoryEntries": 32,
+        "initialFileEntries": 128,
+        "initialFilePageTruncated": true,
+        "scanned": 100000,
+        "matches": 100,
+        "limited": false,
+        "cancelled": true,
+        "directoryCallsBeforeCancellation": 2
+      },
+      "passed": true,
+      "limitations": [
+        "Single process/sample on the recorded host",
+        "Inventory is 100 directories of 1000 files, not a single 100k-entry directory",
+        "Fixture creation excluded from traversal timings"
+      ]
+    },
+    {
+      "cell": "100MiB",
+      "environment": {
+        "platform": "linux",
+        "arch": "x64",
+        "bun": "1.4.4",
+        "node": "v26.3.0",
+        "cpus": 12,
+        "cpu": "AMD Ryzen 5 5500U with Radeon Graphics",
+        "totalMemoryBytes": 16040497152
+      },
+      "fixture": {
+        "byteLength": 104857600,
+        "allocatedBytes": 104857600,
+        "lineBytes": 128,
+        "creationMs": 64.0462,
+        "realWritten": true,
+        "sparse": false
+      },
+      "timings": {
+        "firstWindowMs": 7.136331999999996,
+        "coldSeekMs": 821.1886340000001,
+        "indexedSeekMs": 1.3690259999999626,
+        "fullSearchMs": 1044.3405249999998
+      },
+      "memory": {
+        "baselineRssBytes": 35651584,
+        "firstWindowRssBytes": 38141952,
+        "seekRssBytes": 58941440,
+        "peakSampledRssBytes": 70709248,
+        "peakSampledIncrementBytes": 35057664,
+        "processMaxRssBytes": 117571584,
+        "samplingIntervalMs": 10
+      },
+      "cache": {
+        "cleanBytes": 1999872,
+        "cleanChunks": 8,
+        "indexEntries": 801,
+        "indexStrideLines": 1024
+      },
+      "passed": true,
+      "limitations": [
+        "Single Linux host when platform=linux; no other OS execution credit",
+        "Warm filesystem cache after actual fixture writes; not a cold-storage latency claim",
+        "One independent process/sample per fixture size; not a p95 distribution",
+        "Read-only document; dirty and undo memory are separate editor budgets"
+      ]
+    },
+    {
+      "cell": "1024MiB",
+      "environment": {
+        "platform": "linux",
+        "arch": "x64",
+        "bun": "1.4.4",
+        "node": "v26.3.0",
+        "cpus": 12,
+        "cpu": "AMD Ryzen 5 5500U with Radeon Graphics",
+        "totalMemoryBytes": 16040497152
+      },
+      "fixture": {
+        "byteLength": 1073741824,
+        "allocatedBytes": 1073741824,
+        "lineBytes": 128,
+        "creationMs": 579.212295,
+        "realWritten": true,
+        "sparse": false
+      },
+      "timings": {
+        "firstWindowMs": 4.198770999999965,
+        "coldSeekMs": 8318.281563,
+        "indexedSeekMs": 2.333002999999735,
+        "fullSearchMs": 10272.332134999999
+      },
+      "memory": {
+        "baselineRssBytes": 37842944,
+        "firstWindowRssBytes": 40071168,
+        "seekRssBytes": 60121088,
+        "peakSampledRssBytes": 75554816,
+        "peakSampledIncrementBytes": 37711872,
+        "processMaxRssBytes": 117571584,
+        "samplingIntervalMs": 10
+      },
+      "cache": {
+        "cleanBytes": 1999872,
+        "cleanChunks": 8,
+        "indexEntries": 2049,
+        "indexStrideLines": 4096
+      },
+      "passed": true,
+      "limitations": [
+        "Single Linux host when platform=linux; no other OS execution credit",
+        "Warm filesystem cache after actual fixture writes; not a cold-storage latency claim",
+        "One independent process/sample per fixture size; not a p95 distribution",
+        "Read-only document; dirty and undo memory are separate editor budgets"
+      ]
+    },
+    {
+      "metric": "mounted-files",
+      "sampleCount": 40,
+      "p50Ms": 1.899609000000055,
+      "p95Ms": 2.9615800000028685,
+      "maxMs": 4.98292800001218,
+      "passed": true,
+      "platform": "linux",
+      "bun": "1.4.4"
+    },
+    {
+      "metric": "mounted-files-with-output",
+      "sampleCount": 40,
+      "p50Ms": 5.640805000002729,
+      "p95Ms": 8.258543999996618,
+      "maxMs": 13.373772999999346,
+      "passed": true,
+      "platform": "linux",
+      "bun": "1.4.4"
+    }
+  ],
+  "ssh": {
+    "command": "bash cli/scripts/test-workspace-ssh.sh <compiled-cli>",
+    "binaryEntry": "cli/src/binary-entry.ts",
+    "compiledCliSha256": "af3428f1c0cc8325e16c2ea611b9feb4ae74c2db02edebd2aadf82edce031807",
+    "transport": "OpenSSH loopback and tmux",
+    "passed": true,
+    "checks": [
+      "pin and grant refusal",
+      "concurrent takeover refusal",
+      "Files and explicit detach",
+      "Changes and abrupt disconnect",
+      "recovery of the retained view",
+      "Agents, Jobs and task terminal controls",
+      "root replacement refusal",
+      "confirmed host exit"
+    ]
+  },
+  "limits": [
+    "Linux only. No macOS or Windows execution for this patch.",
+    "Terminal controls were opened without starting a shell in the SSH test.",
+    "Input latency uses mounted OpenTUI with injected output, excluding network and model latency.",
+    "Trial fixtures and scoring tested. Human results pending."
+  ]
+}

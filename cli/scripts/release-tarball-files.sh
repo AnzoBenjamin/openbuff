@@ -37,6 +37,19 @@ queries=(tree-sitter-queries/*.scm)
 ((${#queries[@]} > 0)) || fail "no tree-sitter-queries/*.scm in $BIN_DIR"
 printf '%s\n' "${queries[@]}"
 
+if [[ -f repository-intelligence-manifest.json ]]; then
+  echo repository-intelligence-manifest.json
+  if grep -q '"backend"[[:space:]]*:[[:space:]]*"rust-sqlite"' repository-intelligence-manifest.json; then
+    if [[ -f openbuff-intelligence ]]; then
+      echo openbuff-intelligence
+    elif [[ -f openbuff-intelligence.exe ]]; then
+      echo openbuff-intelligence.exe
+    else
+      fail "repository-intelligence-manifest.json declares rust-sqlite backend, but openbuff-intelligence sidecar is missing in $BIN_DIR"
+    fi
+  fi
+fi
+
 if [[ "$LEGACY_MACOS" == "--legacy-macos" ]]; then
   for extra in libopentui.dylib rg; do
     [[ -f "$extra" ]] || fail "missing $extra"

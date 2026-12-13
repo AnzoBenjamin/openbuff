@@ -28,6 +28,9 @@ impl Write for DeadlineStream {
 }
 
 fn serve_stream(stream: UnixStream, authority: Arc<Mutex<Authority>>) {
+    if openbuff_intelligence_core::verify_unix_peer_uid(&stream).is_err() {
+        return;
+    }
     if let Ok(reader) = stream.try_clone() {
         let deadline = ChallengeDeadline::default();
         serve(
@@ -48,6 +51,14 @@ fn serve_stream(stream: UnixStream, authority: Arc<Mutex<Authority>>) {
 }
 
 pub(super) fn run(parsed: DaemonArgs, authority: Authority) -> i32 {
+    if let Some(parent) = parsed.socket.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.exists() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                return bind_failed(error);
+            }
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
     if let Err(error) = remove_abandoned_socket(&parsed.socket) {
         return bind_failed(error);
     }

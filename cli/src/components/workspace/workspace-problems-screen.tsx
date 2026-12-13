@@ -32,7 +32,7 @@ function rowIdentity(row: WorkspaceProblem) {
   return id
 }
 const severities = ['all', 'error', 'warning', 'info', 'hint', 'unknown'] as const
-const sources = ['all', 'editor', 'agent', 'task'] as const
+const sources = ['all', 'editor', 'agent', 'task', 'extension'] as const
 const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1)
 const freshness = (batch: WorkspaceProblemBatch) => batch.freshness === 'live' ? 'Live editor buffer' :
   batch.freshness === 'stale' ? 'Stale editor evidence' : 'Captured (not live)'

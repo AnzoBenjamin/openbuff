@@ -12,6 +12,7 @@ import { classifyMemoryArtifactPath } from '@codebuff/common/util/memory-artifac
 import { decodeReadCapabilityToken } from '@codebuff/common/util/content-hash'
 import { rawReadBasesMatch } from '@codebuff/common/util/raw-read-basis'
 import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
+import { deriveDeterministicCandidateFromEpisode } from '@codebuff/common/types/memory-six-layer'
 
 import {
   MemoryAppendOutcomeSchema,
@@ -1305,7 +1306,9 @@ export class MemoryV2Coordinator {
     })
     let rawOutcome: unknown
     try {
-      rawOutcome = await repository.query(queryRequest)
+      rawOutcome = repository.queryActive
+        ? await repository.queryActive(queryRequest)
+        : await repository.query(queryRequest)
       if (!this.isCurrent(operation)) return
     } catch (error) {
       this.logger?.warn({ error }, 'Memory V2 query threw')
@@ -2361,6 +2364,110 @@ export class MemoryV2Coordinator {
         })
       } catch (error) {
         this.logger?.warn({ error }, 'Exact knowledge maintenance deferred')
+      }
+    }
+    if (
+      (status === 'completed' || status === 'failed') &&
+      this.config.repository?.enqueueExtractionOutbox
+    ) {
+      try {
+        const tm = params.agentState.taskMemory
+        const terminalDrafts = this.buildTerminalDrafts(runtimeState, decision)
+        const terminalEventId =
+          runtimeState.lastEventId ??
+          terminalDrafts[terminalDrafts.length - 1]?.eventId ??
+          `terminal:${runtimeState.activeTask.taskId}:${runtimeState.turn.userInputId}`
+        const freshEvidence = (tm?.evidence ?? []).filter(
+          (item) => item.stale !== true,
+        )
+        const candidate = deriveDeterministicCandidateFromEpisode({
+          rationale: tm?.decisions[0] ?? 'unknown',
+          failedAlternatives: tm?.blockers ?? [],
+          rootCauseEvidence: freshEvidence
+            .map((item) =>
+              item.path ? `${item.path}: ${item.summary}` : item.summary,
+            )
+            .slice(0, 8),
+          resolvingChange: tm?.editsMade[0],
+          regressionTest: tm?.validationResults[0],
+          invalidationConditions: freshEvidence
+            .filter((item) => item.path)
+            .map((item) => `path-modified:${item.path}`),
+          hostAttestedReceiptIds: [
+            ...this.lastCapturedVerifies.map((v) => v.observationId),
+            ...freshEvidence
+              .filter((item) => Boolean(item.freshnessHash))
+              .map((item) => item.id),
+          ],
+          changedPaths: freshEvidence
+            .map((item) => item.path)
+            .filter((p): p is string => Boolean(p)),
+        })
+        await this.config.repository.enqueueExtractionOutbox({
+          projectId: this.config.projectId,
+          taskId: runtimeState.activeTask.taskId,
+          terminalEventId,
+          extractorVersion: 'deterministic-v1',
+          candidate,
+          nowIso: endedAt,
+        })
+        if (this.config.repository.processExtractionOutbox) {
+          await this.config.repository.processExtractionOutbox({
+            projectId: this.config.projectId,
+            maxJobs: 4,
+            nowIso: endedAt,
+          })
+        }
+        if (
+          this.config.repository.recordStrategyOutcome &&
+          candidate.hostAttestedReceiptIds.length > 0
+        ) {
+          const strategyId = 'retrieval-first-briefing'
+          const strategyVersion = 'v1'
+          const taskClass =
+            candidate.changedPaths.length > 0 ? 'code-mutation' : 'analysis'
+          const priorCells = this.config.repository.listStrategyPolicies
+            ? await this.config.repository.listStrategyPolicies({
+                projectId: this.config.projectId,
+              })
+            : []
+          const prior = priorCells.find(
+            (c) =>
+              c.strategyId === strategyId &&
+              c.strategyVersion === strategyVersion &&
+              c.taskClass === taskClass,
+          )
+          const matchedTasks = (prior?.matchedTasks ?? 0) + 1
+          const verifiedSuccesses =
+            (prior?.verifiedSuccesses ?? 0) + (status === 'completed' ? 1 : 0)
+          const verifiedFailures =
+            (prior?.verifiedFailures ?? 0) + (status === 'failed' ? 1 : 0)
+          const total = Math.max(1, verifiedSuccesses + verifiedFailures)
+          const phat = verifiedSuccesses / total
+          const z = 1.96
+          const denom = 1 + (z * z) / total
+          const center = phat + (z * z) / (2 * total)
+          const spread =
+            z *
+            Math.sqrt(
+              (phat * (1 - phat) + (z * z) / (4 * total)) / total,
+            )
+          const ciLower95 = Math.max(0, (center - spread) / denom)
+          await this.config.repository.recordStrategyOutcome({
+            projectId: this.config.projectId,
+            strategyId,
+            strategyVersion,
+            taskClass,
+            matchedTasks,
+            distinctRepos: Math.max(1, prior?.distinctRepos ?? 1),
+            verifiedSuccesses,
+            verifiedFailures,
+            ciLower95,
+            updatedAt: endedAt,
+          })
+        }
+      } catch (error) {
+        this.logger?.warn({ error }, 'Post-turn extraction outbox deferred')
       }
     }
   }

@@ -12,6 +12,7 @@ on:
       - 'common/**'
       - 'evals/**'
       - 'packages/**'
+      - 'rust/**'
       - 'sdk/**'
       - 'test/fixtures/body/**'
       - 'scripts/run-workspace-tests.ts'
@@ -30,6 +31,7 @@ on:
       - 'common/**'
       - 'evals/**'
       - 'packages/**'
+      - 'rust/**'
       - 'sdk/**'
       - 'test/fixtures/body/**'
       - 'scripts/run-workspace-tests.ts'
@@ -86,11 +88,14 @@ jobs:
         run: bun install --frozen-lockfile
 
       # This runs on fork PRs too, with neither credentials nor a live result.
-      - name: Validate subset configuration (no LLM calls)
+      - name: Validate subset configuration and repository intelligence contracts (no LLM calls)
         working-directory: evals
         run: |
           bun --no-env-file --no-install run run-buffbench-pr-subset --dry-run \
             --status-out "$RUNNER_TEMP/eval-evidence/DRY_RUN.json"
+          bun --no-env-file --no-install run intelligence:train --out-dir "$RUNNER_TEMP/intel-suite"
+          bun --no-env-file --no-install run intelligence:contracts --out-dir "$RUNNER_TEMP/intel-suite"
+          bun --no-env-file --no-install run intelligence:gate --dir "$RUNNER_TEMP/intel-suite" --kinds contracts,train --commit "$(git rev-parse HEAD)"
 
       # Repository variable: reviewed Openbuff routing JSON with apiKeyEnv
       # names, never key values. The fork/no-key lane does not need it.

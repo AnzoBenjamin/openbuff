@@ -491,7 +491,7 @@ describe('index dir watch pool warnings + restart (P2-T9 audit fixes)', () => {
     })
   })
 
-  test('clean worker exit (code 0) neither restarts nor degrades', () => {
+  test('unexpected worker exit (even code 0) restarts coverage', () => {
     const { fakes, spawn } = createFakeSpawner()
     const restartCallbacks: Array<() => void> = []
     let degrades = 0
@@ -510,7 +510,7 @@ describe('index dir watch pool warnings + restart (P2-T9 audit fixes)', () => {
     })
     fakes[0]!.emitter.emit('exit', 0)
     expect(degrades).toBe(0)
-    expect(restartCallbacks).toHaveLength(0)
+    expect(restartCallbacks).toHaveLength(1)
     supervisor.close()
   })
 
@@ -618,6 +618,31 @@ describe('ensureIndexWorkspaceWatcher end-to-end (real Linux+Bun pool wiring, P2
 
   // Each test uses a unique temp root (the module caches per resolved root)
   // and resets the module-level watcher registry before and after.
+  test.skipIf(process.platform !== 'linux')(
+    'subscribes to nested directories moved into the project after startup',
+    async () => {
+      const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-move-watch-'))
+      const projectRoot = path.join(parent, 'project')
+      fs.mkdirSync(projectRoot)
+      const incoming = path.join(parent, 'incoming')
+      fs.mkdirSync(path.join(incoming, 'nested', 'deep'), { recursive: true })
+      const recorded = startRealWatcher(projectRoot)
+      try {
+        await Bun.sleep(400)
+        fs.renameSync(incoming, path.join(projectRoot, 'incoming'))
+        const relative = 'incoming/nested/deep/auth.ts'
+        let tick = 0
+        expect(await waitFor(() => {
+          if (++tick % 8 === 0) writeRetrying(path.join(projectRoot, relative), tick)
+          return recorded.sawChangedPath(relative)
+        })).toBe(true)
+      } finally {
+        __resetIndexWorkspaceWatchersForTests()
+        fs.rmSync(parent, { recursive: true, force: true })
+      }
+    },
+  )
+
   test.skipIf(process.platform !== 'linux')(
     'feeds markPathsChanged with the classified relative path for a write in a watched subdir',
     async () => {

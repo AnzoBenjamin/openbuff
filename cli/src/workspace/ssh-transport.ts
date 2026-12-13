@@ -1,232 +1,185 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { z } from 'zod'
 
 import {
   authorizeRemoteAction,
+  REMOTE_WORKSPACE_PROTOCOL_VERSION,
   resolveRemoteReconnect,
-  type RemoteHostIdentity,
-  type RemoteReconnectDecision,
-  type RemoteReconnectProbe,
-  type RemoteWorkspaceAction,
-  type RemoteWorkspaceSession,
 } from './remote-workspace'
+import type { RemoteWorkspaceSession } from './remote-workspace'
 
-const execFileAsync = promisify(execFile)
+const root = z
+  .string()
+  .max(4096)
+  .regex(/^\/[^\x00-\x1f]*$/)
+export const workspaceRequest = z
+  .object({
+    operation: z.enum(['probe', 'start', 'attach', 'status']),
+    root,
+    name: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+    protocol: z.literal(REMOTE_WORKSPACE_PROTOCOL_VERSION),
+    identity: z.string().optional(),
+    takeover: z.boolean().optional(),
+    detached: z.boolean().optional(),
+  })
+  .strict()
+export type WorkspaceRequest = z.infer<typeof workspaceRequest>
+export const probeResult = z
+  .object({
+    hostId: z.string().min(1),
+    worktreeIdentity: z.string().min(1),
+    root,
+    protocol: z.number().int(),
+    capabilities: z.array(z.enum(['files', 'changes', 'jobs', 'agents', 'terminals'])),
+  })
+  .strict()
 
-export type SshExecResult = Readonly<{
-  stdout: string
-  stderr: string
-  exitCode: number
-}>
-
-export type SshExecFn = (
-  binary: string,
-  argv: readonly string[],
-  options: { timeoutMs: number; maxBufferBytes: number },
-) => Promise<SshExecResult>
-
-export type SshTransportOptions = Readonly<{
-  /** Path to ssh binary (defaults to 'ssh'; injectable for deterministic subprocess tests). */
-  sshBinary?: string
-  /** Optional prefix args passed before SSH flags (e.g. script path when using a fake-ssh runner). */
-  sshPrefixArgs?: readonly string[]
-  connectTimeoutSec?: number
-  commandTimeoutMs?: number
-  maxBufferBytes?: number
-  exec?: SshExecFn
-}>
-
-export type SshActionResult =
-  | Readonly<{
-      ok: true
-      stdout: string
-      stderr: string
-      fallbackToLocal: false
-    }>
-  | Readonly<{
-      ok: false
-      code:
-        | 'UNVERIFIED_CONNECTION'
-        | 'MISSING_CAPABILITY'
-        | 'EFFECT_AUTHORITY_REFUSED'
-        | 'INVALID_HOST'
-        | 'SSH_EXEC_FAILED'
-      reason: string
-      fallbackToLocal: false
-    }>
-
-const SAFE_SSH_TOKEN = /^[a-zA-Z0-9._-]+$/
-const DEFAULT_CONNECT_TIMEOUT_SEC = 10
-const DEFAULT_COMMAND_TIMEOUT_MS = 15_000
-const DEFAULT_MAX_BUFFER_BYTES = 1024 * 1024
-
-const defaultExec: SshExecFn = async (binary, argv, options) => {
-  try {
-    const { stdout, stderr } = await execFileAsync(binary, [...argv], {
-      timeout: options.timeoutMs,
-      maxBuffer: options.maxBufferBytes,
-      encoding: 'utf8',
-    })
-    return { stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), exitCode: 0 }
-  } catch (error: unknown) {
-    const err = error as { stdout?: string; stderr?: string; code?: number | string; message?: string }
-    const exitCode = typeof err.code === 'number' ? err.code : 255
-    return {
-      stdout: String(err.stdout ?? ''),
-      stderr: String(err.stderr ?? err.message ?? 'SSH execution failed'),
-      exitCode,
-    }
-  }
+type Target = {
+  user: string
+  hostname: string
+  port: number
+  hostKey: string
+  identityFile?: string
+  remoteCli?: string
 }
 
-export function buildSshArgv(
-  host: RemoteHostIdentity,
-  remoteCommand: readonly string[],
-  connectTimeoutSec: number = DEFAULT_CONNECT_TIMEOUT_SEC,
-): { ok: true; argv: readonly string[] } | { ok: false; reason: string } {
-  if (!SAFE_SSH_TOKEN.test(host.user) || !SAFE_SSH_TOKEN.test(host.hostname)) {
-    return {
-      ok: false,
-      reason: 'SSH user and hostname must contain only safe ASCII identifier characters.',
-    }
+export function buildSshArgv(target: Target, pinnedHosts: string, request: WorkspaceRequest) {
+  const executable = target.remoteCli ?? 'openbuff'
+  if (
+    !/^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/.test(target.user) ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(target.hostname) ||
+    !Number.isInteger(target.port) ||
+    target.port < 1 ||
+    target.port > 65535 ||
+    !(executable === 'openbuff' || /^\/[a-zA-Z0-9_./-]+$/.test(executable))
+  ) {
+    throw new Error('Expected user@hostname, TCP port and an absolute remote CLI path without spaces.')
   }
-  if (!Number.isInteger(host.port) || host.port < 1 || host.port > 65535) {
-    return { ok: false, reason: 'SSH port must be a valid TCP port (1–65535).' }
-  }
-  for (const arg of remoteCommand) {
-    if (arg.includes('\0')) {
-      return { ok: false, reason: 'Remote SSH command arguments cannot contain NUL bytes.' }
-    }
-  }
-
-  const boundedTimeout = Math.max(1, Math.min(60, Math.floor(connectTimeoutSec)))
-  return {
-    ok: true,
-    argv: Object.freeze([
-      '-o',
-      'BatchMode=yes',
-      '-o',
-      'StrictHostKeyChecking=yes',
-      '-o',
-      `ConnectTimeout=${boundedTimeout}`,
-      '-p',
-      String(host.port),
-      `${host.user}@${host.hostname}`,
-      '--',
-      ...remoteCommand,
-    ]),
-  }
+  const interactive =
+    (request.operation === 'attach' || request.operation === 'start') && !request.detached
+  // SSH sends a single command string. Only the fixed program and a single
+  // base64url token cross the remote shell, never a root or filename as syntax.
+  const payload = Buffer.from(JSON.stringify(workspaceRequest.parse(request))).toString('base64url')
+  return [
+    '-F',
+    process.platform === 'win32' ? 'NUL' : '/dev/null',
+    '-o',
+    'BatchMode=yes',
+    '-o',
+    'StrictHostKeyChecking=yes',
+    '-o',
+    'HostKeyAlias=openbuff-pinned',
+    '-o',
+    'GlobalKnownHostsFile=none',
+    '-o',
+    'UpdateHostKeys=no',
+    '-o',
+    'UserKnownHostsFile="' + pinnedHosts.replaceAll('\\', '/') + '"',
+    '-o',
+    'ForwardAgent=no',
+    '-o',
+    'ConnectTimeout=10',
+    '-o',
+    'ServerAliveInterval=15',
+    ...(target.identityFile
+      ? ['-o', 'IdentitiesOnly=yes', '-i', path.resolve(target.identityFile)]
+      : []),
+    interactive ? '-tt' : '-T',
+    '-p',
+    String(target.port),
+    '--',
+    target.user + '@' + target.hostname,
+    executable,
+    'workspace-session',
+    'host',
+    payload,
+  ]
 }
 
-/**
- * End-to-end SSH workspace transport.
- * Enforces strict host-key checking, worktree identity verification, capability negotiation,
- * and effect-authority separation, and NEVER falls back to local workspace execution.
- */
-export function createSshWorkspaceTransport(options: SshTransportOptions = {}) {
-  const sshBinary = options.sshBinary ?? 'ssh'
-  const sshPrefixArgs = options.sshPrefixArgs ?? []
-  const connectTimeoutSec = options.connectTimeoutSec ?? DEFAULT_CONNECT_TIMEOUT_SEC
-  const commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS
-  const maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES
-  const exec = options.exec ?? defaultExec
-
-  const probeRemoteWorkspace = async (
-    session: RemoteWorkspaceSession,
-  ): Promise<RemoteReconnectDecision> => {
-    const built = buildSshArgv(
-      session.host,
-      ['openbuff-workspace-probe', '--root', session.scope.remoteRoot],
-      connectTimeoutSec,
-    )
-    if (!built.ok) {
-      return {
-        ok: false,
-        code: 'HOST_UNREACHABLE',
-        reason: built.reason,
-        fallbackToLocal: false,
-      }
-    }
-
-    const res = await exec(sshBinary, [...sshPrefixArgs, ...built.argv], {
-      timeoutMs: commandTimeoutMs,
-      maxBufferBytes,
-    })
-
-    if (res.exitCode !== 0) {
-      return resolveRemoteReconnect(session, { reachable: false })
-    }
-
+export function createSshWorkspaceTransport(target: Target) {
+  // Pin the operator's public host key at the SSH layer. Do not trust a
+  // fingerprint assertion supplied by an application on the remote machine.
+  const [algorithm, bytes] = readFileSync(target.hostKey, 'utf8').trim().split(/\s+/)
+  if (
+    !algorithm ||
+    !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$/.test(algorithm) ||
+    !bytes ||
+    !/^[A-Za-z0-9+/]+=*$/.test(bytes)
+  )
+    throw new Error('Expected an OpenSSH public host key.')
+  const fingerprint =
+    'SHA256:' +
+    createHash('sha256').update(Buffer.from(bytes, 'base64')).digest('base64').replace(/=+$/, '')
+  return function connect(request: WorkspaceRequest, allowInteractive: boolean) {
+    const interactive = request.operation === 'start' || request.operation === 'attach'
+    if (interactive && !allowInteractive)
+      throw new Error('Remote workspace control requires --allow-interactive.')
+    const dir = mkdtempSync(path.join(tmpdir(), 'openbuff-pin-'))
     try {
-      const parsed = JSON.parse(res.stdout.trim()) as Partial<RemoteReconnectProbe>
-      return resolveRemoteReconnect(session, {
-        reachable: true,
-        observedHostKeyFingerprint: parsed.observedHostKeyFingerprint,
-        observedHostId: parsed.observedHostId,
-        observedWorktreeIdentity: parsed.observedWorktreeIdentity,
-        observedProtocolVersion: parsed.observedProtocolVersion,
-        observedCapabilities: parsed.observedCapabilities,
+      const pin = path.join(dir, 'known_hosts')
+      writeFileSync(pin, 'openbuff-pinned ' + algorithm + ' ' + bytes + '\n', { mode: 0o600 })
+      const probe = spawnSync('ssh', buildSshArgv(target, pin, { ...request, operation: 'probe' }), {
+        encoding: 'utf8',
+        timeout: 20000,
+        maxBuffer: 16384,
       })
-    } catch {
-      return {
-        ok: false,
-        code: 'UNSUPPORTED_PROTOCOL',
-        reason: 'Remote SSH probe returned invalid JSON; refusing connection without local fallback.',
-        fallbackToLocal: false,
+      if (probe.status !== 0)
+        throw new Error(
+          'SSH workspace probe failed. Check the pinned key, host, installation and directory. No local fallback.',
+        )
+      const observed = probeResult.parse(JSON.parse(probe.stdout))
+      if (observed.root !== request.root) throw new Error('Use the canonical remote workspace path.')
+      const session: RemoteWorkspaceSession = {
+        host: {
+          user: target.user,
+          hostname: target.hostname,
+          port: target.port,
+          hostId: observed.hostId,
+          hostKeyFingerprint: fingerprint,
+          protocolVersion: request.protocol,
+        },
+        scope: {
+          hostId: observed.hostId,
+          remoteRoot: request.root,
+          worktreeIdentity: observed.worktreeIdentity,
+          capabilities: ['files', 'changes', 'agents', 'jobs', 'terminals'],
+        },
+        connectionTrust: 'unverified',
+        effectAuthority: allowInteractive ? 'granted' : 'read-only',
       }
+      const decision = resolveRemoteReconnect(session, {
+        reachable: true,
+        observedHostKeyFingerprint: fingerprint,
+        observedHostId: observed.hostId,
+        observedProtocolVersion: observed.protocol,
+        observedWorktreeIdentity: observed.worktreeIdentity,
+        observedCapabilities: observed.capabilities,
+      })
+      if (!decision.ok) throw new Error(decision.reason)
+      if (
+        decision.degradedCapabilities.length ||
+        !authorizeRemoteAction(decision.session, interactive ? 'terminals.start' : 'jobs.read').ok
+      ) {
+        throw new Error('Host does not support the requested workspace session.')
+      }
+      const result = spawnSync(
+        'ssh',
+        buildSshArgv(target, pin, { ...request, identity: observed.worktreeIdentity }),
+        {
+          stdio: 'inherit',
+          ...(interactive && !request.detached ? {} : { timeout: 30000 }),
+        },
+      )
+      if (result.status !== 0)
+        throw new Error(
+          'Remote workspace disconnected or refused. Inspect status before attaching. No command was retried.',
+        )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   }
-
-  const executeRemoteAction = async (
-    session: RemoteWorkspaceSession,
-    action: RemoteWorkspaceAction,
-    args: readonly string[] = [],
-  ): Promise<SshActionResult> => {
-    const auth = authorizeRemoteAction(session, action)
-    if (!auth.ok) {
-      return {
-        ok: false,
-        code: auth.code,
-        reason: auth.reason,
-        fallbackToLocal: false,
-      }
-    }
-
-    const built = buildSshArgv(
-      session.host,
-      ['openbuff-workspace-exec', '--root', session.scope.remoteRoot, '--action', action, ...args],
-      connectTimeoutSec,
-    )
-    if (!built.ok) {
-      return {
-        ok: false,
-        code: 'INVALID_HOST',
-        reason: built.reason,
-        fallbackToLocal: false,
-      }
-    }
-
-    const res = await exec(sshBinary, [...sshPrefixArgs, ...built.argv], {
-      timeoutMs: commandTimeoutMs,
-      maxBufferBytes,
-    })
-
-    if (res.exitCode !== 0) {
-      return {
-        ok: false,
-        code: 'SSH_EXEC_FAILED',
-        reason: res.stderr.trim() || `Remote SSH action ${action} exited with code ${res.exitCode}.`,
-        fallbackToLocal: false,
-      }
-    }
-
-    return {
-      ok: true,
-      stdout: res.stdout,
-      stderr: res.stderr,
-      fallbackToLocal: false,
-    }
-  }
-
-  return { probeRemoteWorkspace, executeRemoteAction }
 }

@@ -4,7 +4,12 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 
 import type { FileVector } from './semantic'
-import type { ChunkSidecar, IndexedFile, MetadataIndex } from './types'
+import type {
+  ChunkSidecar,
+  IndexedFile,
+  MetadataIndex,
+  WatchCoverage,
+} from './types'
 import { buildIndexQueryData } from './query-data'
 import { buildChunkSidecar } from './chunk-freshness'
 
@@ -30,7 +35,10 @@ export const MAX_INDEX_AGE_MS = 5 * 60 * 1000 // 5 minutes
 const DEFAULT_CACHE_DIR = '.codebuff-index'
 const OWNER_FILE = '.openbuff-index-owner'
 const LOCK_FILE = '.openbuff-index.lock'
+const MAINTENANCE_LOCK_FILE = '.openbuff-index-maintenance.lock'
 const LOCK_TIMEOUT_MS = 10_000
+export const LOCK_RECEIPT_TTL_MS = 5 * 60 * 1000
+const activeLocalLockDirs = new Set<string>()
 /**
  * P8.6b / M4-S6: whether saveIndex may side-effect-write `.git/info/exclude`.
  * Defaults OFF: mutating a user's git metadata as an unadvertised side effect
@@ -720,22 +728,45 @@ export async function assertCacheOwnership(dir: string): Promise<void> {
         )
       }
     }
-    const legacyOwned = entries.every(
+    const hasOpenbuffAnchor = entries.some(
       (entry) =>
         entry === INDEX_FILE ||
         entry === SEMANTIC_VECTOR_FILE ||
         entry === CHUNKS_FILE ||
-        // The lock file a crashed holder left behind and the
-        // `.release.*`/`.reclaim.*` scratch files a defensive release/reclaim
-        // restore race can leak are OUR artifacts, not foreign content: a
-        // legacy cache dir (no owner.json) must not be permanently bricked
-        // with 'Refusing to use non-owned index cache directory' by one of
-        // them (reliability finding
-        // reclaim-scratch-leak-bricks-legacy-cache-dir).
         entry === LOCK_FILE ||
+        entry === MAINTENANCE_LOCK_FILE ||
+        entry === '.openbuff-normalized-index' ||
+        entry === 'index.sqlite' ||
+        entry === 'storage-v1' ||
+        /^\.openbuff-index\.lock\.quarantine\.\d+\.[a-f0-9]{8}$/.test(entry) ||
+        /^\.openbuff-index-recovery-\d+\.[a-f0-9]{8}\.json$/.test(entry) ||
         entry.startsWith('.release.') ||
         entry.startsWith('.reclaim.'),
     )
+    const legacyOwned =
+      hasOpenbuffAnchor &&
+      entries.every(
+        (entry) =>
+          entry === INDEX_FILE ||
+          entry === SEMANTIC_VECTOR_FILE ||
+          entry === CHUNKS_FILE ||
+          entry === LOCK_FILE ||
+          entry === MAINTENANCE_LOCK_FILE ||
+          entry === '.openbuff-normalized-index' ||
+          entry === 'identity.json' ||
+          entry === 'openbuff-repository-id' ||
+          entry === 'openbuff-worktree-id' ||
+          entry === 'index.sqlite' ||
+          entry === 'index.sqlite-wal' ||
+          entry === 'index.sqlite-shm' ||
+          entry === 'index.sqlite-journal' ||
+          entry === 'storage-v1' ||
+          /^\.openbuff-index\.lock\.quarantine\.\d+\.[a-f0-9]{8}$/.test(entry) ||
+          /^\.openbuff-index-recovery-\d+\.[a-f0-9]{8}\.json$/.test(entry) ||
+          entry.startsWith('.release.') ||
+          entry.startsWith('.reclaim.') ||
+          /^[A-Za-z0-9._-]+\.[a-f0-9-]{8,}\.tmp$/.test(entry),
+      )
     if (entries.length > 0 && !entries.includes(OWNER_FILE) && !legacyOwned) {
       throw new Error(`Refusing to use non-owned index cache directory: ${dir}`)
     }
@@ -1243,11 +1274,21 @@ export async function withCacheLock<T>(
 
 async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): Promise<T> {
   const lockPath = path.join(dir, LOCK_FILE)
+  const checkMaintenance = async () => {
+    try {
+      await fs.promises.lstat(path.join(dir, MAINTENANCE_LOCK_FILE))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+      throw error
+    }
+    throw new Error('Index cache maintenance in progress')
+  }
   const deadline = Date.now() + LOCK_TIMEOUT_MS
   let handle: fs.promises.FileHandle
   while (true) {
+    await checkMaintenance()
     try {
-      handle = await fs.promises.open(lockPath, 'wx')
+      handle = await fs.promises.open(lockPath, 'wx', 0o600)
       break
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
@@ -1274,11 +1315,16 @@ async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): 
   }
   const ownerToken = `${process.pid}:${randomUUID()}`
   let initialized = false
+  activeLocalLockDirs.add(path.resolve(dir))
   try {
     await handle.writeFile(`${ownerToken}\n${Date.now()}\n`, 'utf8')
     initialized = true
+    // Close the race with maintenance starting after the first check.
+    // Once inside, our live lock prevents maintenance from proceeding.
+    await checkMaintenance()
     return await operation()
   } finally {
+    activeLocalLockDirs.delete(path.resolve(dir))
     await handle.close()
     // Failed initialization leaves an unknown owner for explicit recovery.
     if (initialized) await releaseOwnedLock(lockPath, ownerToken)
@@ -1286,7 +1332,7 @@ async function withLocalCacheLock<T>(dir: string, operation: () => Promise<T>): 
 }
 
 function lockOwnerStatus(content: string): 'live' | 'dead' | 'unknown' {
-  const match = /^(\d+):[^\n]+\n/.exec(content)
+  const match = /^(\d+):[A-Za-z0-9_-]{1,128}\n\d{1,16}\n$/.exec(content)
   if (!match) return 'unknown'
   const pid = Number(match[1])
   if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown'
@@ -1313,12 +1359,16 @@ export async function reclaimStaleLock(
 
 export interface IndexLockDiagnosis {
   lockPath: string
+  canonicalWorktree: string
   exists: boolean
   isRegularFile: boolean
   ownerStatus: 'none' | 'live' | 'dead' | 'unknown'
+  registeredWriterActive: boolean
   pid?: number
   ownerToken?: string
   recordedAt?: number
+  issuedAt?: number
+  expiresAt?: number
   fileIdentity?: {
     dev: number
     ino: number
@@ -1333,23 +1383,51 @@ export interface IndexLockDiagnosis {
 export interface IndexLockRecoveryResult {
   recovered: boolean
   quarantinePath?: string
+  recoveryRecordPath?: string
   diagnosis: IndexLockDiagnosis
   reason: string
 }
 
-function computeLockReceipt(params: {
+export interface IndexLockRecoveryOptions {
+  cacheDir?: string
+  sessionId?: string
+  nowMs?: number
+  ttlMs?: number
+}
+
+function computeLockReceiptHash(params: {
+  canonicalWorktree: string
   lockPath: string
   dev: number
   ino: number
   size: number
   contentSha256: string
+  issuedAt: number
+  sessionId?: string
 }): string {
   return createHash('sha256')
     .update(
-      `v1:${params.lockPath}:${params.dev}:${params.ino}:${params.size}:${params.contentSha256}`,
+      `v2:${params.canonicalWorktree}:${params.lockPath}:${params.dev}:${params.ino}:${params.size}:${params.contentSha256}:${params.issuedAt}:${params.sessionId ?? ''}`,
     )
     .digest('hex')
     .slice(0, 24)
+}
+
+function encodeLockReceipt(issuedAt: number, digest: string): string {
+  return `${issuedAt.toString(36)}.${digest}`
+}
+
+function parseLockReceipt(
+  receipt: string,
+): { issuedAt: number; digest: string } | null {
+  const dot = receipt.indexOf('.')
+  if (dot <= 0 || dot >= receipt.length - 1) return null
+  const issuedAt = Number.parseInt(receipt.slice(0, dot), 36)
+  const digest = receipt.slice(dot + 1)
+  if (!Number.isSafeInteger(issuedAt) || issuedAt <= 0 || !/^[0-9a-f]{24}$/.test(digest)) {
+    return null
+  }
+  return { issuedAt, digest }
 }
 
 /**
@@ -1357,10 +1435,68 @@ function computeLockReceipt(params: {
  */
 export async function diagnoseIndexLock(
   projectRoot: string,
-  cacheDir?: string,
+  cacheDirOrOptions?: string | IndexLockRecoveryOptions,
 ): Promise<IndexLockDiagnosis> {
-  const dir = getIndexDir(projectRoot, cacheDir)
-  const lockPath = path.join(dir, LOCK_FILE)
+  const opts: IndexLockRecoveryOptions =
+    typeof cacheDirOrOptions === 'string'
+      ? { cacheDir: cacheDirOrOptions }
+      : (cacheDirOrOptions ?? {})
+  const nowMs = opts.nowMs ?? Date.now()
+  const ttlMs = opts.ttlMs ?? LOCK_RECEIPT_TTL_MS
+  let canonicalWorktree = path.resolve(projectRoot)
+  try {
+    canonicalWorktree = await fs.promises.realpath(projectRoot)
+  } catch {
+    // Keep resolved path when root does not exist yet.
+  }
+  const dir = getIndexDir(projectRoot, opts.cacheDir)
+  const resolvedDir = path.resolve(dir)
+  let lockPath = path.join(dir, LOCK_FILE)
+  const writerLockPath = path.join(dir, 'storage-v1', '.writer.lock')
+  try {
+    await fs.promises.lstat(lockPath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      try {
+        await fs.promises.lstat(writerLockPath)
+        lockPath = writerLockPath
+      } catch {
+        // Keep primary lockPath when neither exists.
+      }
+    }
+  }
+  const registeredWriterActive = activeLocalLockDirs.has(resolvedDir)
+
+  // No-follow containment check on the cache directory itself.
+  try {
+    const dirStat = await fs.promises.lstat(dir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      return {
+        lockPath,
+        canonicalWorktree,
+        exists: true,
+        isRegularFile: false,
+        ownerStatus: 'unknown',
+        registeredWriterActive,
+        recoverable: false,
+        reason: 'Cache directory is a symlink or non-directory; refusing untrusted containment.',
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return {
+        lockPath,
+        canonicalWorktree,
+        exists: false,
+        isRegularFile: false,
+        ownerStatus: 'none',
+        registeredWriterActive,
+        recoverable: false,
+        reason: 'No lock file present.',
+      }
+    }
+  }
+
   let stat: fs.Stats
   try {
     stat = await fs.promises.lstat(lockPath)
@@ -1368,29 +1504,35 @@ export async function diagnoseIndexLock(
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return {
         lockPath,
+        canonicalWorktree,
         exists: false,
         isRegularFile: false,
         ownerStatus: 'none',
+        registeredWriterActive,
         recoverable: false,
         reason: 'No lock file present.',
       }
     }
     return {
       lockPath,
+      canonicalWorktree,
       exists: true,
       isRegularFile: false,
       ownerStatus: 'unknown',
+      registeredWriterActive,
       recoverable: false,
       reason: `Unable to inspect lock file: ${(error as Error).message}`,
     }
   }
 
-  if (stat.isSymbolicLink() || !stat.isFile()) {
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size > 4096) {
     return {
       lockPath,
+      canonicalWorktree,
       exists: true,
       isRegularFile: false,
       ownerStatus: 'unknown',
+      registeredWriterActive,
       recoverable: false,
       reason: 'Lock path is not a regular file; refusing untrusted identity.',
     }
@@ -1398,21 +1540,33 @@ export async function diagnoseIndexLock(
 
   let rawBytes: Buffer
   try {
-    rawBytes = await fs.promises.readFile(lockPath)
+    await assertCacheOwnership(dir)
+    const handle = await fs.promises.open(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    try {
+      const actual = await handle.stat()
+      if (actual.dev !== stat.dev || actual.ino !== stat.ino || actual.size !== stat.size) {
+        throw new Error('Lock identity changed during inspection')
+      }
+      rawBytes = await handle.readFile()
+    } finally {
+      await handle.close()
+    }
   } catch (error) {
     return {
       lockPath,
+      canonicalWorktree,
       exists: true,
       isRegularFile: true,
       ownerStatus: 'unknown',
+      registeredWriterActive,
       recoverable: false,
       reason: `Unable to read lock file: ${(error as Error).message}`,
     }
   }
 
   const content = rawBytes.toString('utf8')
-  const ownerStatus = lockOwnerStatus(content)
-  const match = /^(\d+):([^\n]+)\n(\d+)?/.exec(content)
+  const ownerStatus = registeredWriterActive ? 'live' : lockOwnerStatus(content)
+  const match = /^(\d+):([A-Za-z0-9_-]{1,128})\n(\d{1,16})\n$/.exec(content)
   const pid = match ? Number(match[1]) : undefined
   const ownerToken = match ? `${match[1]}:${match[2]}` : undefined
   const recordedAt = match?.[3] ? Number(match[3]) : undefined
@@ -1423,50 +1577,74 @@ export async function diagnoseIndexLock(
     size: stat.size,
     contentSha256,
   }
-  const receipt = computeLockReceipt({
+  const digest = computeLockReceiptHash({
+    canonicalWorktree,
     lockPath,
     ...fileIdentity,
+    issuedAt: nowMs,
+    sessionId: opts.sessionId,
   })
+  const receipt = encodeLockReceipt(nowMs, digest)
 
   if (ownerStatus === 'live') {
     return {
       lockPath,
+      canonicalWorktree,
       exists: true,
       isRegularFile: true,
       ownerStatus,
+      registeredWriterActive,
       pid,
       ownerToken,
       recordedAt,
+      issuedAt: nowMs,
+      expiresAt: nowMs + ttlMs,
       fileIdentity,
       receipt,
       recoverable: false,
-      reason: `Lock owner PID ${pid ?? 'unknown'} is still live; refusing takeover.`,
+      reason: registeredWriterActive
+        ? 'An active registered writer holds this cache directory; refusing takeover.'
+        : `Lock owner PID ${pid ?? 'unknown'} is still live; refusing takeover.`,
     }
   }
   if (ownerStatus === 'unknown') {
+    const expiredUninitialized =
+      !registeredWriterActive &&
+      Number.isFinite(stat.mtimeMs) &&
+      nowMs - stat.mtimeMs >= LOCK_TIMEOUT_MS
     return {
       lockPath,
+      canonicalWorktree,
       exists: true,
       isRegularFile: true,
       ownerStatus,
+      registeredWriterActive,
       pid,
       ownerToken,
       recordedAt,
+      issuedAt: nowMs,
+      expiresAt: nowMs + ttlMs,
       fileIdentity,
       receipt,
-      recoverable: false,
-      reason: 'Lock owner identity cannot be verified as dead; refusing automatic recovery.',
+      recoverable: expiredUninitialized,
+      reason: expiredUninitialized
+        ? 'Abandoned uninitialized or malformed lock older than lock timeout; ready for quarantined recovery.'
+        : 'Lock owner identity cannot be verified as dead; refusing automatic recovery.',
     }
   }
 
   return {
     lockPath,
+    canonicalWorktree,
     exists: true,
     isRegularFile: true,
     ownerStatus: 'dead',
+    registeredWriterActive,
     pid,
     ownerToken,
     recordedAt,
+    issuedAt: nowMs,
+    expiresAt: nowMs + ttlMs,
     fileIdentity,
     receipt,
     recoverable: true,
@@ -1476,53 +1654,174 @@ export async function diagnoseIndexLock(
 
 /**
  * Explicit operator-authorized recovery of an abandoned cache lock.
- * Re-verifies file identity, exact bytes, dead owner, and receipt match,
- * then atomically moves the lock to a unique quarantine name. Never unlinks.
+ * Acquires exclusive maintenance ownership, re-verifies no-follow containment,
+ * file identity, exact bytes, dead owner, and short-lived receipt binding,
+ * syncs a private recovery record, then atomically moves the lock to a unique
+ * quarantine name. Never unlinks.
  */
 export async function recoverIndexLock(
   projectRoot: string,
   expectedReceipt: string,
-  cacheDir?: string,
+  cacheDirOrOptions?: string | IndexLockRecoveryOptions,
 ): Promise<IndexLockRecoveryResult> {
-  const diagnosis = await diagnoseIndexLock(projectRoot, cacheDir)
-  if (!diagnosis.exists) {
+  const opts: IndexLockRecoveryOptions =
+    typeof cacheDirOrOptions === 'string'
+      ? { cacheDir: cacheDirOrOptions }
+      : (cacheDirOrOptions ?? {})
+  const nowMs = opts.nowMs ?? Date.now()
+  const ttlMs = opts.ttlMs ?? LOCK_RECEIPT_TTL_MS
+
+  const parsedReceipt = expectedReceipt && parseLockReceipt(expectedReceipt)
+  const initialDiagnosis = await diagnoseIndexLock(projectRoot, opts)
+  if (!initialDiagnosis.exists) {
     return {
       recovered: false,
-      diagnosis,
+      diagnosis: initialDiagnosis,
       reason: 'No lock file present to recover.',
     }
   }
-  if (!diagnosis.recoverable || !diagnosis.receipt) {
+  if (!initialDiagnosis.recoverable) {
+    return { recovered: false, diagnosis: initialDiagnosis, reason: initialDiagnosis.reason }
+  }
+  if (!parsedReceipt) {
     return {
       recovered: false,
-      diagnosis,
-      reason: diagnosis.reason,
+      diagnosis: initialDiagnosis,
+      reason: 'Malformed recovery receipt.',
     }
   }
-  if (diagnosis.receipt !== expectedReceipt) {
+  if (nowMs - parsedReceipt.issuedAt > ttlMs || parsedReceipt.issuedAt > nowMs + 60_000) {
     return {
       recovered: false,
-      diagnosis,
-      reason: 'Lock receipt mismatch: lock file changed since diagnosis.',
+      diagnosis: initialDiagnosis,
+      reason: 'Recovery receipt expired; run /index recover to inspect again.',
     }
   }
 
-  const quarantinePath = `${diagnosis.lockPath}.quarantine.${Date.now()}.${randomUUID().slice(0, 8)}`
   try {
-    await fs.promises.rename(diagnosis.lockPath, quarantinePath)
+    return await withLegacyIndexWriter(projectRoot, () =>
+      quarantineIndexLock(projectRoot, expectedReceipt, opts, initialDiagnosis, parsedReceipt.issuedAt, nowMs, ttlMs),
+    )
+  } catch (error) {
+    return { recovered: false, diagnosis: initialDiagnosis, reason: (error as Error).message }
+  }
+}
+
+async function quarantineIndexLock(
+  projectRoot: string,
+  expectedReceipt: string,
+  opts: IndexLockRecoveryOptions,
+  initialDiagnosis: IndexLockDiagnosis,
+  issuedAt: number,
+  nowMs: number,
+  ttlMs: number,
+): Promise<IndexLockRecoveryResult> {
+  const dir = getIndexDir(projectRoot, opts.cacheDir)
+  const maintenanceLockPath = path.join(dir, MAINTENANCE_LOCK_FILE)
+  const maintenanceToken = randomUUID()
+  let maintHandle: fs.promises.FileHandle
+  try {
+    maintHandle = await fs.promises.open(maintenanceLockPath, 'wx', 0o600)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      return {
+        recovered: false,
+        diagnosis: initialDiagnosis,
+        reason: 'Another maintenance or recovery operation is already in progress.',
+      }
+    }
+    return {
+      recovered: false,
+      diagnosis: initialDiagnosis,
+      reason: `Unable to acquire exclusive maintenance lock: ${(error as Error).message}`,
+    }
+  }
+
+  try {
+    await maintHandle.writeFile(maintenanceToken + '\n')
+    // Re-diagnose under exclusive maintenance ownership at the original receipt's issuedAt
+    // so exact file identity, bytes, worktree, and session binding must still match.
+    const verified = await diagnoseIndexLock(projectRoot, {
+      ...opts,
+      nowMs: issuedAt,
+      ttlMs,
+    })
+    if (!verified.exists) {
+      return {
+        recovered: false,
+        diagnosis: verified,
+        reason: 'No lock file present to recover.',
+      }
+    }
+    if (!verified.recoverable || !verified.receipt || !verified.fileIdentity) {
+      return {
+        recovered: false,
+        diagnosis: verified,
+        reason: verified.reason,
+      }
+    }
+    if (verified.receipt !== expectedReceipt) {
+      return {
+        recovered: false,
+        diagnosis: verified,
+        reason: 'Lock receipt mismatch: lock file, owner, or session changed since diagnosis.',
+      }
+    }
+
+    const suffix = `${nowMs}.${randomUUID().slice(0, 8)}`
+    const quarantinePath = `${verified.lockPath}.quarantine.${suffix}`
+    const recoveryRecordPath = path.join(
+      dir,
+      `.openbuff-index-recovery-${suffix}.json`,
+    )
+    const recordPayload = JSON.stringify(
+      {
+        schemaVersion: 1,
+        recoveredAt: new Date(nowMs).toISOString(),
+        canonicalWorktree: verified.canonicalWorktree,
+        lockPath: verified.lockPath,
+        quarantinePath,
+        receipt: expectedReceipt,
+        abandonedPid: verified.pid ?? null,
+        ownerToken: verified.ownerToken ?? null,
+        recordedAt: verified.recordedAt ?? null,
+        fileIdentity: verified.fileIdentity,
+      },
+      null,
+      2,
+    )
+    const recordHandle = await fs.promises.open(recoveryRecordPath, 'wx', 0o600)
+    try {
+      await recordHandle.writeFile(recordPayload, 'utf8')
+      await recordHandle.datasync()
+    } finally {
+      await recordHandle.close()
+    }
+
+    const finalCheck = await diagnoseIndexLock(projectRoot, { ...opts, nowMs: issuedAt })
+    if (!finalCheck.recoverable || finalCheck.receipt !== expectedReceipt ||
+        await fs.promises.readFile(maintenanceLockPath, 'utf8') !== maintenanceToken + '\n') {
+      throw new Error('Lock or maintenance owner changed before quarantine')
+    }
+    await fs.promises.rename(verified.lockPath, quarantinePath)
+    await fs.promises.chmod(quarantinePath, 0o600)
+    await writeOwnerFile(dir)
+    return {
+      recovered: true,
+      quarantinePath,
+      recoveryRecordPath,
+      diagnosis: verified,
+      reason: `Quarantined abandoned lock to ${path.basename(quarantinePath)}.`,
+    }
   } catch (error) {
     return {
       recovered: false,
-      diagnosis,
+      diagnosis: initialDiagnosis,
       reason: `Failed to quarantine lock file: ${(error as Error).message}`,
     }
-  }
-
-  return {
-    recovered: true,
-    quarantinePath,
-    diagnosis,
-    reason: `Quarantined abandoned lock to ${path.basename(quarantinePath)}.`,
+  } finally {
+    await maintHandle.close().catch(() => {})
+    await releaseOwnedLock(maintenanceLockPath, maintenanceToken).catch(() => {})
   }
 }
 
@@ -1669,7 +1968,18 @@ export function getIndexReconciledAt(index: MetadataIndex): number {
 export function isIndexStale(
   index: MetadataIndex,
   maxAgeMs = MAX_INDEX_AGE_MS,
+  watchCoverage?: WatchCoverage,
 ): boolean {
+  // Persisted subscriptions do not attest this process's coverage.
+  const effectiveWatch = watchCoverage
+  if (
+    effectiveWatch?.active === true &&
+    effectiveWatch.complete === true &&
+    effectiveWatch.uncoveredRoots.length === 0 &&
+    index.freshness === 'verified'
+  ) {
+    return false
+  }
   return Date.now() - getIndexReconciledAt(index) > maxAgeMs
 }
 

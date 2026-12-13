@@ -19,25 +19,24 @@ const NAVIGATION = [
   { destination: 'files', shortcut: 'F2', label: 'Files' },
   { destination: 'changes', shortcut: 'F3', label: 'Changes' },
 ] as const
-const IDENTITY_SEPARATOR = ' · '
 const cleanLabel = (value: string) => stripAnsiSequences(value)
   .replace(/[\u0085\u2028\u2029]/gu, ' ')
   .replace(/[\p{Cc}\p{Bidi_Control}]/gu, '').trim()
 
-function clipLabel(value: string, width: number) {
-  if (width < 1) return ''
-  if (measureWidth(value) <= width) return value
-  return `${sliceTextCells(value, 0, width - 1).trimEnd()}…`
-}
-
-function fitIdentity(name: string, branch: string, width: number) {
+function fitIdentity(name: string, branch: string, width: number, ascii: boolean) {
+  const separator = ascii ? ' / ' : ' · '
+  function clipLabel(value: string, width: number) {
+    if (width < 1) return ''
+    if (measureWidth(value) <= width) return value
+    return sliceTextCells(value, 0, width - 1).trimEnd() + (ascii ? '.' : '…')
+  }
   if (!branch || branch === name) return clipLabel(name, width)
   if (!name || width < 10) return clipLabel(branch, width)
   // Keep the ref visible when a long worktree name would otherwise hide it.
-  const fieldsWidth = width - IDENTITY_SEPARATOR.length
+  const fieldsWidth = width - separator.length
   const nameMinimum = Math.min(measureWidth(name), 5, Math.floor(fieldsWidth / 3))
   const shownBranch = clipLabel(branch, fieldsWidth - nameMinimum)
-  return `${clipLabel(name, fieldsWidth - measureWidth(shownBranch))}${IDENTITY_SEPARATOR}${shownBranch}`
+  return `${clipLabel(name, fieldsWidth - measureWidth(shownBranch))}${separator}${shownBranch}`
 }
 
 export function computeWorkspaceShellLayout(width: number, height: number, active: WorkspaceDestination) {
@@ -85,7 +84,7 @@ export function WorkspaceShell({ width, height, active, focus, blocked = false, 
   const identityWidth = width - 2 * inset - controlsWidth - 3
   const name = cleanLabel(identity?.name ?? '')
   const branch = cleanLabel(identity?.branch ?? '')
-  const checkout = fitIdentity(cleanLabel(keyHint || name), keyHint ? '' : branch, identityWidth)
+  const checkout = fitIdentity(cleanLabel(keyHint || name), keyHint ? '' : branch, identityWidth, asciiFallback)
   const notice = attention > 0 ? `Needs input ${attention}` : cleanLabel(statusBadge ?? '')
   const showNotice = notice && width >= 60 &&
     notice.length + 1 <= (checkout ? identityWidth - measureWidth(checkout) : identityWidth + 3)

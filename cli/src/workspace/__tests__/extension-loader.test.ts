@@ -68,3 +68,21 @@ describe('P11 workspace extension loader', () => {
     })
   })
 })
+
+test('missing grants, missing providers and executable fields cannot cross the declarative boundary', () => {
+  const dir = makeTempDir()
+  for (const [i, extra] of [
+    { requestedCapabilities: ['command'], command: { id: 'bad', action: 'show-document' } },
+    { requestedCapabilities: ['review-source'] },
+    { requestedCapabilities: [], script: 'disabled' },
+    { requestedCapabilities: ['panel'], panel: { title: 'title', lines: ['\x1b[31m'] } },
+  ].entries()) {
+    writeFileSync(
+      path.join(dir, i + '.extension.json'),
+      JSON.stringify({ name: 'Demo', id: 'example' + i, minApiVersion: 1, maxApiVersion: 1, ...extra }),
+    )
+  }
+  const report = loadWorkspaceExtensionsFromDirectory(dir)
+  expect(report.loaded).toHaveLength(0)
+  expect(report.refused).toHaveLength(4)
+})

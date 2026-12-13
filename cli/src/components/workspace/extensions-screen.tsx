@@ -1,158 +1,194 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import { TextAttributes } from '@opentui/core'
 import { useKeyboard } from '@opentui/react'
+import React, { useEffect, useRef, useState } from 'react'
 
+import { useTerminalDimensions } from '../../hooks/use-terminal-dimensions'
 import { useTheme } from '../../hooks/use-theme'
+import { createTextDocument, type OutputDocument } from '../../utils/output-document'
 import type { ExtensionLoadReport } from '../../workspace/extension-loader'
-import { resolveAccessibleThemePolicy, truncateToTerminalCells } from '../../workspace/workspace-release-hardening'
+import type { WorkspaceExtensionDiagnostic } from '../../workspace/workspace-extensions'
+import { truncateToTerminalCells } from '../../workspace/workspace-release-hardening'
 
-type RowItem =
-  | { kind: 'loaded'; id: string; name: string; capabilities: readonly string[]; hasPanel: boolean }
-  | { kind: 'refused'; id: string; code: string; reason: string }
-
-export interface WorkspaceExtensionsScreenProps {
-  report: ExtensionLoadReport
-  width?: number
-  asciiFallback?: boolean
-  onClose?: () => void
+export interface WorkspaceExtensionHost {
+  directory: string
+  asciiFallback: boolean
+  isActive(): boolean
+  onInspect(document: OutputDocument): void
+  onDiagnostics(id: string, items: readonly WorkspaceExtensionDiagnostic[]): void
 }
 
-/**
- * User-facing Workspace Extension Loader screen.
- * Displays loaded extensions with granted capabilities, refused extensions with reasons,
- * and a bounded panel preview for selected panel-capable extensions.
- */
 export function WorkspaceExtensionsScreen({
   report,
-  width = 80,
-  asciiFallback = false,
+  host,
+  suspended,
   onClose,
-}: WorkspaceExtensionsScreenProps) {
+}: {
+  host: WorkspaceExtensionHost
+  report: ExtensionLoadReport
+  suspended?: boolean
+  onClose(): void
+}) {
   const theme = useTheme()
-  const accessible = resolveAccessibleThemePolicy({ asciiFallback })
-
-  const rows = useMemo<readonly RowItem[]>(
-    () => [
-      ...report.loaded.map((ext) => ({
-        kind: 'loaded' as const,
-        id: ext.id,
-        name: ext.name,
-        capabilities: ext.grantedCapabilities,
-        hasPanel: ext.hasPanel,
-      })),
-      ...report.refused.map((ext) => ({
-        kind: 'refused' as const,
-        id: ext.id,
-        code: ext.code,
-        reason: ext.reason,
-      })),
-    ],
-    [report],
-  )
-
-  const [selectedIndex, setSelectedIndex] = useState(0)
-  const [panelPreview, setPanelPreview] = useState<{ title: string; lines: readonly string[] } | null>(null)
-  const [panelError, setPanelError] = useState<string | null>(null)
-
-  const selected = rows[selectedIndex]
-
+  const { terminalWidth, terminalHeight } = useTerminalDimensions()
+  const [index, setIndex] = useState(0)
+  const [error, setError] = useState('')
+  const generation = useRef(0)
+  const rows = [...report.loaded, ...report.refused]
+  const selected = report.loaded[index]
+  const refused = report.refused[index - report.loaded.length]
+  const [preview, setPreview] = useState<{ id: string; lines: readonly string[] }>()
   useEffect(() => {
     let cancelled = false
-    if (!selected || selected.kind !== 'loaded' || !selected.hasPanel) {
-      setPanelPreview(null)
-      setPanelError(null)
-      return
+    if (selected?.hasPanel && !suspended) {
+      void report.registry.renderPanel(selected.id).then((result) => {
+        if (!cancelled && result.ok)
+          setPreview({ id: selected.id, lines: [result.title, ...result.lines.slice(0, 2)] })
+      })
     }
-    void report.registry.renderPanel(selected.id).then((res) => {
-      if (cancelled) return
-      if (res.ok) {
-        setPanelPreview({ title: res.title, lines: res.lines })
-        setPanelError(null)
-      } else {
-        setPanelPreview(null)
-        setPanelError(res.reason)
-      }
-    })
     return () => {
       cancelled = true
     }
-  }, [report.registry, selected])
-
+  }, [selected, report, suspended])
+  const limit = Math.max(1, terminalHeight - 10)
+  const start = Math.max(0, index - limit + 1)
+  const clip = (s: string) =>
+    truncateToTerminalCells(
+      s.replace(/[\p{Cc}\p{Bidi_Control}]/gu, ''),
+      Math.max(1, terminalWidth - 4),
+      host,
+    )
+  const active = () => !suspended && host.directory === report.directory && host.isActive()
+  useEffect(
+    () => () => {
+      generation.current++
+    },
+    [report, suspended],
+  )
+  const select = (n: number) => {
+    if (!active() || !rows[n]) return
+    generation.current++
+    setIndex(n)
+    setError('')
+  }
+  const actions = [
+    { key: 'return', label: 'Enter Panel', action: 'show-panel', available: selected?.hasPanel },
+    {
+      key: 'd',
+      label: 'D Document',
+      action: 'show-document',
+      available: selected?.grantedCapabilities.includes('document-provider'),
+    },
+    {
+      key: 'r',
+      label: 'R Review',
+      action: 'show-review',
+      available: selected?.grantedCapabilities.includes('review-source'),
+    },
+    {
+      key: 'p',
+      label: 'P Problems',
+      action: 'show-diagnostics',
+      available: selected?.grantedCapabilities.includes('diagnostics'),
+    },
+    { key: 'c', label: 'C ' + selected?.command, action: 'command', available: !!selected?.command },
+  ].filter((a) => a.available)
+  const run = async (action: string) => {
+    if (!selected || !active()) return
+    const ticket = ++generation.current
+    const current = () => ticket === generation.current && active()
+    const { id } = selected
+    const { registry } = report
+    if (action === 'command') {
+      const command = await registry.command(id, selected.command!)
+      if (!current()) return
+      if (!command.ok || !command.action || !actions.some((a) => a.action === command.action))
+        return setError('Command unavailable.')
+      action = command.action
+    }
+    if (action === 'show-diagnostics') {
+      const result = await registry.collectDiagnostics(id)
+      if (!current()) return
+      if (result.errors.length) return setError('Diagnostics unavailable.')
+      return host.onDiagnostics(id, result.diagnostics)
+    }
+    const result =
+      action === 'show-panel'
+        ? await registry.renderPanel(id)
+        : action === 'show-review'
+          ? await registry.readReview(id)
+          : await registry.readDocument(id, 'default')
+    if (!current()) return
+    if (!result.ok) return setError(result.reason)
+    host.onInspect(
+      createTextDocument({
+        id: JSON.stringify(['workspace-extension', id, action]),
+        title: id + ' / ' + result.title,
+        text: 'lines' in result ? result.lines.join('\n') : result.text,
+        notice: 'Read-only extension capture. No review decision or verification recorded.',
+        availability: 'truncated' in result && result.truncated ? 'limited' : 'retained',
+      }),
+    )
+  }
   useKeyboard((key) => {
-    if (key.name === 'escape' && onClose) {
+    if (!active() || key.defaultPrevented || key.ctrl || key.meta || key.option) return
+    if (key.name === 'escape') {
+      generation.current++
       onClose()
       return
     }
-    if (rows.length === 0) return
-    if (key.name === 'up' || key.name === 'k') {
-      setSelectedIndex((idx) => (idx > 0 ? idx - 1 : rows.length - 1))
-    } else if (key.name === 'down' || key.name === 'j') {
-      setSelectedIndex((idx) => (idx + 1) % rows.length)
-    }
+    if (key.name === 'up') return select(index - 1)
+    if (key.name === 'down') return select(index + 1)
+    const item = actions.find((a) => a.key === key.name)
+    if (item) void run(item.action)
   })
-
-  const maxLineWidth = Math.max(20, width - 4)
-  const headerText = `Extensions (${report.loaded.length} loaded, ${report.refused.length} refused) ${accessible.borders.vertical} API v${report.hostApiVersion}`
-
   return (
-    <box flexDirection="column" width="100%" height="100%" padding={1} gap={1}>
-      <text fg={theme.primary} attributes={TextAttributes.BOLD} wrapMode="none">
-        {truncateToTerminalCells(headerText, maxLineWidth, { asciiFallback })}
+    <box flexDirection="column" width="100%" height="100%" overflow="hidden">
+      <text fg={theme.foreground}>
+        {clip('Workspace extensions / API ' + report.hostApiVersion + ' / Esc Back')}
       </text>
-
-      {rows.length === 0 ? (
-        <text fg={theme.muted}>No workspace extensions discovered in {report.directory}.</text>
-      ) : (
-        <box flexDirection="column" gap={0}>
-          {rows.map((row, index) => {
-            const active = index === selectedIndex
-            const prefix = active ? '> ' : '  '
-            if (row.kind === 'loaded') {
-              const summary = `${prefix}[loaded] ${row.name} (${row.id}) — ${row.capabilities.join(', ') || 'no capabilities'}`
-              return (
-                <text
-                  key={`loaded:${row.id}`}
-                  fg={active ? theme.primary : theme.foreground}
-                  attributes={active ? TextAttributes.BOLD : undefined}
-                  wrapMode="none"
-                >
-                  {truncateToTerminalCells(summary, maxLineWidth, { asciiFallback })}
-                </text>
-              )
-            }
-            const summary = `${prefix}[refused] ${row.id} (${row.code}): ${row.reason}`
-            return (
-              <text
-                key={`refused:${row.id}:${index}`}
-                fg={theme.warning}
-                attributes={active ? TextAttributes.BOLD : undefined}
-                wrapMode="none"
-              >
-                {truncateToTerminalCells(summary, maxLineWidth, { asciiFallback })}
-              </text>
-            )
-          })}
-        </box>
+      <text fg={theme.muted}>
+        {clip(
+          report.notice ??
+            report.loaded.length +
+              ' loaded / ' +
+              report.refused.length +
+              ' refused' +
+              (report.truncated ? ' / file limit reached' : ''),
+        )}
+      </text>
+      {!rows.length && <text fg={theme.muted}>{clip('No manifests in ' + report.directory)}</text>}
+      {rows.slice(start, start + limit).map((item, i) => (
+        <text
+          key={item.file}
+          onMouseDown={() => select(start + i)}
+          fg={index === start + i ? theme.foreground : theme.muted}
+        >
+          {clip(
+            (index === start + i ? '> ' : '  ') +
+              ('name' in item ? item.name : 'Refused / ' + item.file),
+          )}
+        </text>
+      ))}
+      {refused && <text fg={theme.error}>{clip(refused.code + ' / ' + refused.reason)}</text>}
+      {selected && (
+        <text fg={theme.muted}>
+          {clip(selected.id + ' / ' + selected.grantedCapabilities.join(', '))}
+        </text>
       )}
-
-      {panelPreview && (
-        <box flexDirection="column" borderStyle="single" borderColor={theme.border} padding={1}>
-          <text fg={theme.primary} attributes={TextAttributes.BOLD} wrapMode="none">
-            {truncateToTerminalCells(`Panel: ${panelPreview.title}`, maxLineWidth - 2, { asciiFallback })}
+      <box flexDirection="row" flexWrap="wrap" gap={1}>
+        {actions.map((a) => (
+          <text key={a.key} fg={theme.foreground} onMouseDown={() => void run(a.action)}>
+            {clip(a.label)}
           </text>
-          {panelPreview.lines.slice(0, 12).map((line, i) => (
-            <text key={i} fg={theme.foreground} wrapMode="none">
-              {truncateToTerminalCells(line, maxLineWidth - 2, { asciiFallback })}
-            </text>
-          ))}
-        </box>
-      )}
-
-      {panelError && <text fg={theme.warning}>{panelError}</text>}
-
-      <text fg={theme.muted} wrapMode="none">
-        {truncateToTerminalCells('Up/Down: select  Esc: back', maxLineWidth, { asciiFallback })}
-      </text>
+        ))}
+      </box>
+      {preview &&
+        preview.id === selected?.id &&
+        preview.lines.map((s, i) => (
+          <text key={i} fg={theme.muted}>
+            {clip(s)}
+          </text>
+        ))}
+      {!!error && <text fg={theme.error}>{clip(error)}</text>}
     </box>
   )
 }

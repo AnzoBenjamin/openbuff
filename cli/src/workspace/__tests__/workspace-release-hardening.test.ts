@@ -55,10 +55,10 @@ describe('P11 accessibility, Unicode cell mapping, and performance budgets', () 
     expect(passReceipt.p95Ms).toBeLessThanOrEqual(50)
     expect(passReceipt.memoryDeltaMiB).toBe(18.5)
 
-    const failLatency = evaluatePerformanceBudget(
-      [10, 20, 60, 80, 120],
-      { metric: 'input-to-frame', p95MaxMs: 50 },
-    )
+    const failLatency = evaluatePerformanceBudget([10, 20, 60, 80, 120], {
+      metric: 'input-to-frame',
+      p95MaxMs: 50,
+    })
     expect(failLatency.passed).toBe(false)
     expect(failLatency.reason).toContain('exceeded budget')
 
@@ -70,4 +70,12 @@ describe('P11 accessibility, Unicode cell mapping, and performance budgets', () 
     expect(failMemory.passed).toBe(false)
     expect(failMemory.reason).toContain('Memory delta')
   })
+})
+
+test('handles grapheme clusters and fails incomplete budget receipts', () => {
+  expect(measureTerminalCells('👨‍👩‍👧‍👦')).toBe(2)
+  expect(truncateToTerminalCells('👨‍👩‍👧‍👦abcd', 3)).toBe('👨‍👩‍👧‍👦…')
+  const target = { metric: 'bounded', p95MaxMs: 10, maxMemoryDeltaMiB: 64 }
+  expect(evaluatePerformanceBudget([1], target).passed).toBe(false)
+  expect(evaluatePerformanceBudget([1, NaN], target, 10).passed).toBe(false)
 })

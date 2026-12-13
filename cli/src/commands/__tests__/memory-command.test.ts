@@ -2687,6 +2687,22 @@ describe('/memory blocks playbooks', () => {
     return deps
   }
 
+  async function applyReviewedPlaybooks(deps: MemoryCommandDeps) {
+    const preview = await handleMemoryCommandBlocks('playbooks', deps)
+    if (preview.state !== 'report' || !preview.insertCommands?.[0]) throw new Error('Missing apply command')
+    return handleMemoryCommandBlocks(preview.insertCommands[0].command.slice('/memory '.length), deps)
+  }
+
+  test('playbooks refuses missing or stale review revisions', async () => {
+    const { repository, statusCalls, upsertCalls } = playbookRepository(makeLifecycleRows())
+    for (const command of ['playbooks --apply', 'playbooks --apply --review-revision stale']) {
+      const result = await handleMemoryCommandBlocks(command, playbooksDeps(repository))
+      expect(result).toMatchObject({state:'report',tone:'error'})
+    }
+    expect(statusCalls).toHaveLength(0)
+    expect(upsertCalls).toHaveLength(0)
+  })
+
   test('playbooks previews rows and proposed transitions without writes', async () => {
     const rows = makeLifecycleRows()
     const { repository, statusCalls, upsertCalls } = playbookRepository(rows)
@@ -2717,7 +2733,7 @@ describe('/memory blocks playbooks', () => {
       block.lines.filter((line) => /^- (Promote|Verify|Retire) /.test(line)),
     ).toHaveLength(4)
     expect(block.insertCommands).toEqual([
-      { label: 'Insert apply command', command: '/memory playbooks --apply' },
+      { label: 'Insert apply command', command: expect.stringMatching(/^\/memory playbooks --review-revision [a-f0-9]{16} --apply$/) },
     ])
     // Dry-run default: no writes at all.
     expect(statusCalls).toHaveLength(0)
@@ -2730,7 +2746,7 @@ describe('/memory blocks playbooks', () => {
     const { repository, statusCalls, upsertCalls } = playbookRepository(rows)
     const deps = playbooksDeps(repository)
 
-    const block = await handleMemoryCommandBlocks('playbooks --apply', deps)
+    const block = await applyReviewedPlaybooks(deps)
 
     if (block.state !== 'report') throw new Error('expected report')
     expect(block.tone).toBe('success')
@@ -2780,7 +2796,7 @@ describe('/memory blocks playbooks', () => {
     const { repository, statusCalls, upsertCalls } = playbookRepository(rows)
     const deps = playbooksDeps(repository)
 
-    const block = await handleMemoryCommandBlocks('playbooks --apply', deps)
+    const block = await applyReviewedPlaybooks(deps)
 
     if (block.state !== 'report') throw new Error('expected report')
     expect(block.tone).toBe('success')
@@ -2835,14 +2851,14 @@ describe('/memory blocks playbooks', () => {
     // 1 total + 30 rows + 1 rows-overflow + 1 header + 60 transitions + 1 overflow.
     expect(preview.lines).toHaveLength(94)
 
-    const applied = await handleMemoryCommandBlocks('playbooks --apply', deps)
+    const applied = await applyReviewedPlaybooks(deps)
 
     if (applied.state !== 'report') throw new Error('expected report')
     expect(applied.tone).toBe('success')
     const appliedText = applied.lines.join('\n')
     expect(appliedText).toContain('Outcome: applied.')
     expect(appliedText).toContain(
-      '2 more proposed transitions remain; re-run /memory playbooks --apply for the next batch.',
+      '2 more proposed transitions remain; re-run /memory playbooks to review the next batch.',
     )
     expect(appliedText).not.toContain('Shadow candidate 60')
     // 1 Outcome + 60 Applied lines + 1 remainder — under report()'s cap.
@@ -2875,7 +2891,7 @@ describe('/memory blocks playbooks', () => {
       listAllPlaybooks: async () => rows,
     })
 
-    const block = await handleMemoryCommandBlocks('playbooks --apply', deps)
+    const block = await applyReviewedPlaybooks(deps)
 
     if (block.state !== 'report') throw new Error('expected report')
     expect(block.tone).toBe('error')

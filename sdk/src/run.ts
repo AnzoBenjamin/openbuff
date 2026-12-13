@@ -316,7 +316,10 @@ import type {
   TextPart,
   ToolResultOutput,
 } from '@codebuff/common/types/messages/content-part'
-import type { PlaybookGateOutcomeEvent } from '@codebuff/common/types/memory-playbook'
+import type {
+  PlaybookGateOutcomeEvent,
+  PlaybookShadowObservationEvent,
+} from '@codebuff/common/types/memory-playbook'
 import type { PrintModeEvent } from '@codebuff/common/types/print-mode'
 import type { SessionState } from '@codebuff/common/types/session-state'
 import type { JobOwner } from '@codebuff/common/util/job-registry'
@@ -3800,6 +3803,10 @@ async function runOnce(
     memoryV2?.repository,
     logger,
   )
+  const onPlaybookShadowObservation = buildPlaybookShadowObservationReporter(
+    memoryV2?.repository,
+    logger,
+  )
   const onNativeToolObservation = buildNativeToolObservationReporter({
     coordinator: memoryV2Coordinator,
     registeredActor: (actor) => registeredActors.get(actorKey(actor)),
@@ -4121,6 +4128,7 @@ async function runOnce(
       journalReader,
       ...(resumeDriver ? { resumeDriver } : {}),
       ...(onPlaybookGateOutcome ? { onPlaybookGateOutcome } : {}),
+      ...(onPlaybookShadowObservation ? { onPlaybookShadowObservation } : {}),
       ...(onNativeToolObservation ? { onNativeToolObservation } : {}),
       handleStepsLogChunk: () => {
         // Does nothing for now
@@ -4502,6 +4510,7 @@ async function runOnce(
               ? {
                   nativeQueryIndex: {
                     config: loadedProviderConfig.config.indexing,
+                    intelligence: loadedProviderConfig.config.intelligence,
                     workspace: transportIndexWorkspace,
                     customView: Boolean(
                       fsSource !== undefined ||
@@ -5591,6 +5600,25 @@ export function buildPlaybookGateOutcomeReporter(
   return (event) => {
     try {
       record(event.playbookId, event.outcome).catch(logFailure)
+    } catch (error) {
+      logFailure(error)
+    }
+  }
+}
+
+export function buildPlaybookShadowObservationReporter(
+  repository: MemoryV2ClientConfig['repository'] | undefined,
+  logger?: Logger,
+): ((event: PlaybookShadowObservationEvent) => void) | undefined {
+  if (!repository?.recordPlaybookShadowObservation) {
+    return undefined
+  }
+  const record = repository.recordPlaybookShadowObservation.bind(repository)
+  const logFailure = (error: unknown) =>
+    logger?.debug?.({ error }, 'Failed to record playbook shadow observation')
+  return (event) => {
+    try {
+      record(event).catch(logFailure)
     } catch (error) {
       logFailure(error)
     }

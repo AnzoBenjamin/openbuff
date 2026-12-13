@@ -1,4 +1,7 @@
 import { stripVTControlCharacters } from 'node:util'
+import stringWidth from 'string-width'
+
+import { sliceTextCells } from '../utils/text-boundaries'
 
 export type AccessibleThemePolicy = Readonly<{
   asciiFallback: boolean
@@ -32,25 +35,8 @@ export type PerformanceBenchmarkReceipt = Readonly<{
   reason?: string
 }>
 
-const COMBINING_MARK = /^[\p{Mn}\p{Me}\u200B-\u200D\uFE0E\uFE0F]$/u
-const WIDE_CHAR =
-  /[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE19\uFE30-\uFE6F\uFF01-\uFF60\uFFE0-\uFFE6\p{Extended_Pictographic}]/u
-
-/** Estimate terminal cell width for a single Unicode code point. */
-function codePointCellWidth(char: string): number {
-  if (COMBINING_MARK.test(char)) return 0
-  if (WIDE_CHAR.test(char)) return 2
-  return 1
-}
-
-/** Measure visible terminal cell width after stripping VT control sequences. */
 export function measureTerminalCells(text: string): number {
-  const clean = stripVTControlCharacters(text)
-  let cells = 0
-  for (const ch of clean) {
-    cells += codePointCellWidth(ch)
-  }
-  return cells
+  return stringWidth(stripVTControlCharacters(text))
 }
 
 /**
@@ -72,16 +58,7 @@ export function truncateToTerminalCells(
     return ellipsis.slice(0, maxCells)
   }
 
-  const budget = maxCells - ellipsisWidth
-  let used = 0
-  let out = ''
-  for (const ch of clean) {
-    const w = codePointCellWidth(ch)
-    if (w > 0 && used + w > budget) break
-    out += ch
-    used += w
-  }
-  return out + ellipsis
+  return sliceTextCells(clean, 0, maxCells - ellipsisWidth) + ellipsis
 }
 
 export function resolveAccessibleThemePolicy(input: {
@@ -139,18 +116,27 @@ export function evaluatePerformanceBudget(
   const p95Ms = percentile(finite, 95)
   const maxMs = finite.length > 0 ? finite[finite.length - 1]! : 0
 
-  const latencyOk = finite.length > 0 && p95Ms <= target.p95MaxMs
+  const latencyOk = finite.length === samplesMs.length && finite.length > 0 && p95Ms <= target.p95MaxMs
   const memoryOk =
     target.maxMemoryDeltaMiB === undefined ||
-    memoryDeltaMiB === undefined ||
-    memoryDeltaMiB <= target.maxMemoryDeltaMiB
+    (memoryDeltaMiB !== undefined &&
+      Number.isFinite(memoryDeltaMiB) &&
+      memoryDeltaMiB >= 0 &&
+      memoryDeltaMiB <= target.maxMemoryDeltaMiB)
 
   const passed = latencyOk && memoryOk
   let reason: string | undefined
   if (finite.length === 0) {
     reason = 'No valid latency samples recorded.'
+  } else if (finite.length !== samplesMs.length) {
+    reason = 'Invalid latency sample.'
   } else if (!latencyOk) {
     reason = `p95 latency ${p95Ms.toFixed(2)}ms exceeded budget ${target.p95MaxMs}ms.`
+  } else if (
+    !memoryOk &&
+    (memoryDeltaMiB === undefined || !Number.isFinite(memoryDeltaMiB) || memoryDeltaMiB < 0)
+  ) {
+    reason = 'Missing or invalid memory sample.'
   } else if (!memoryOk) {
     reason = `Memory delta ${memoryDeltaMiB?.toFixed(2)} MiB exceeded budget ${target.maxMemoryDeltaMiB} MiB.`
   }

@@ -7,14 +7,23 @@ import { createHash } from 'node:crypto'
  * (NO Date.now anywhere in this module.)
  */
 
+export type ContradictionRange = {
+  path: string
+  startLine: number
+  endLine: number
+}
+
 export type ContradictionCandidate = {
   observationId: string
   kind: string
   stableChunkIds: string[]
   paths?: string[]
+  ranges?: ContradictionRange[]
   symbols?: string[]
   subject?: string
   predicate?: string
+  /** Optional normalized claim value/text; identical non-empty values corroborate rather than contradict. */
+  normalizedClaim?: string
   forgotten: boolean
   superseded: boolean
   corrected: boolean
@@ -118,6 +127,17 @@ export function detectContradictions(params: {
     }
   }
 
+  const chunkTopicKeys = new Set<string>()
+  const addChunkTopic = (topicKey: string, observationId: string) => {
+    chunkTopicKeys.add(topicKey)
+    addToGroup(topicKey, observationId)
+  }
+  const byId = new Map<string, ContradictionCandidate>()
+  const rangeIndexedByPath = new Map<
+    string,
+    Array<{ observationId: string; startLine: number; endLine: number }>
+  >()
+
   for (const observation of params.observations) {
     const live =
       !observation.forgotten &&
@@ -125,29 +145,53 @@ export function detectContradictions(params: {
       !observation.corrected &&
       LIVE_KINDS.has(observation.kind)
     if (!live) continue
+    byId.set(observation.observationId, observation)
 
     const chunkIds = [...new Set(cleanStrings(observation.stableChunkIds))].sort(
       compareCodePoints,
     )
     const exactTopicKey = deriveTopicKey(chunkIds)
     if (exactTopicKey !== null) {
-      addToGroup(exactTopicKey, observation.observationId)
+      addChunkTopic(exactTopicKey, observation.observationId)
       // Also index individual chunks when an observation spans multiple chunks
       // so partial-overlap candidates are proposed deterministically.
       if (chunkIds.length > 1) {
         for (const chunkId of chunkIds) {
           const singleKey = deriveTopicKey([chunkId])
-          if (singleKey !== null) addToGroup(singleKey, observation.observationId)
+          if (singleKey !== null) addChunkTopic(singleKey, observation.observationId)
         }
       }
       continue
+    }
+
+    // Track explicit line ranges so disjoint ranges on the same file do not falsely collide.
+    const rangedPaths = new Set<string>()
+    if (Array.isArray(observation.ranges)) {
+      for (const r of observation.ranges) {
+        if (
+          typeof r?.path === 'string' &&
+          Number.isFinite(r.startLine) &&
+          Number.isFinite(r.endLine)
+        ) {
+          const norm = r.path.replace(/\\/g, '/').replace(/^\.\//, '')
+          if (!norm) continue
+          rangedPaths.add(norm)
+          const list = rangeIndexedByPath.get(norm) ?? []
+          list.push({
+            observationId: observation.observationId,
+            startLine: Math.min(r.startLine, r.endLine),
+            endLine: Math.max(r.startLine, r.endLine),
+          })
+          rangeIndexedByPath.set(norm, list)
+        }
+      }
     }
 
     // Path-only, symbol, or scoped subject/predicate fallback when no stableChunkIds exist.
     const fallbackAnchors: string[] = []
     for (const p of cleanStrings(observation.paths)) {
       const norm = p.replace(/\\/g, '/').replace(/^\.\//, '')
-      if (norm) fallbackAnchors.push(`path:${norm}`)
+      if (norm && !rangedPaths.has(norm)) fallbackAnchors.push(`path:${norm}`)
     }
     for (const sym of cleanStrings(observation.symbols)) {
       fallbackAnchors.push(`symbol:${sym}`)
@@ -165,8 +209,52 @@ export function detectContradictions(params: {
       if (key !== null) addToGroup(key, observation.observationId)
     }
   }
+
+  // Intersect explicit line ranges on shared files (and against whole-file claims).
+  for (const [normPath, entries] of rangeIndexedByPath.entries()) {
+    const wholeFileKey = deriveTopicKey([`path:${normPath}`])
+    const wholeFileIds = wholeFileKey ? (groups.get(wholeFileKey) ?? []) : []
+    for (let i = 0; i < entries.length; i++) {
+      const a = entries[i]!
+      for (const wfId of wholeFileIds) {
+        if (wfId !== a.observationId) {
+          const k = deriveTopicKey([`range:${normPath}:whole:${a.startLine}-${a.endLine}`])
+          if (k) {
+            addToGroup(k, wfId)
+            addToGroup(k, a.observationId)
+          }
+        }
+      }
+      for (let j = i + 1; j < entries.length; j++) {
+        const b = entries[j]!
+        if (a.observationId === b.observationId) continue
+        if (a.startLine <= b.endLine && b.startLine <= a.endLine) {
+          const overlapStart = Math.max(a.startLine, b.startLine)
+          const overlapEnd = Math.min(a.endLine, b.endLine)
+          const k = deriveTopicKey([`range:${normPath}:${overlapStart}-${overlapEnd}`])
+          if (k) {
+            addToGroup(k, a.observationId)
+            addToGroup(k, b.observationId)
+          }
+        }
+      }
+    }
+  }
+
+  const hasDistinctClaims = (observationIds: string[]): boolean => {
+    const claims = observationIds.map(
+      (id) => byId.get(id)?.normalizedClaim?.trim(),
+    )
+    if (claims.some((c) => !c)) return true
+    return new Set(claims).size > 1
+  }
+
   const candidates = [...groups.entries()]
-    .filter(([, observationIds]) => observationIds.length >= 2)
+    .filter(
+      ([topicKey, observationIds]) =>
+        observationIds.length >= 2 &&
+        (chunkTopicKeys.has(topicKey) || hasDistinctClaims(observationIds)),
+    )
     .map(([topicKey, observationIds]) => ({
       topicKey,
       observationIds: [...observationIds].sort(compareCodePoints).slice(0, MAX_OBSERVATIONS_PER_TOPIC),

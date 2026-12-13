@@ -1,11 +1,7 @@
 export const WORKSPACE_EXTENSION_API_VERSION = 1
 
 export type WorkspaceExtensionCapability =
-  | 'document-provider'
-  | 'panel'
-  | 'command'
-  | 'diagnostics'
-  | 'review-source'
+  'document-provider' | 'panel' | 'command' | 'diagnostics' | 'review-source'
 
 const ALLOWED_CAPABILITIES = new Set<string>([
   'document-provider',
@@ -30,12 +26,23 @@ export type WorkspaceExtensionDiagnostic = Readonly<{
   message: string
 }>
 
+type CommandResult = {
+  ok: boolean
+  notice?: string
+  action?: 'show-document' | 'show-panel' | 'show-review' | 'show-diagnostics'
+}
+
 export type WorkspaceExtensionAdapter = Readonly<{
   manifest: WorkspaceExtensionManifest
-  provideDocument?: (uri: string) => Promise<{ title: string; text: string }> | { title: string; text: string }
-  providePanel?: () => Promise<{ title: string; lines: readonly string[] }> | { title: string; lines: readonly string[] }
-  provideDiagnostics?: () => Promise<readonly WorkspaceExtensionDiagnostic[]> | readonly WorkspaceExtensionDiagnostic[]
-  runCommand?: (commandId: string) => Promise<{ ok: boolean; notice?: string }> | { ok: boolean; notice?: string }
+  provideDocument?: (
+    uri: string,
+  ) => Promise<{ title: string; text: string }> | { title: string; text: string }
+  provideReview?: () => Promise<{ title: string; text: string }> | { title: string; text: string }
+  providePanel?: () =>
+    Promise<{ title: string; lines: readonly string[] }> | { title: string; lines: readonly string[] }
+  provideDiagnostics?: () =>
+    Promise<readonly WorkspaceExtensionDiagnostic[]> | readonly WorkspaceExtensionDiagnostic[]
+  runCommand?: (commandId: string) => Promise<CommandResult> | CommandResult
 }>
 
 export type ExtensionRegistrationResult =
@@ -47,10 +54,7 @@ export type ExtensionRegistrationResult =
   | Readonly<{
       ok: false
       code:
-        | 'INCOMPATIBLE_API_VERSION'
-        | 'FORBIDDEN_CAPABILITY'
-        | 'DUPLICATE_EXTENSION'
-        | 'INVALID_MANIFEST'
+        'INCOMPATIBLE_API_VERSION' | 'FORBIDDEN_CAPABILITY' | 'DUPLICATE_EXTENSION' | 'INVALID_MANIFEST'
       reason: string
     }>
 
@@ -102,6 +106,16 @@ export function createWorkspaceExtensionRegistry(
       granted.push(cap as WorkspaceExtensionCapability)
     }
 
+    const provided = {
+      panel: adapter.providePanel,
+      command: adapter.runCommand,
+      diagnostics: adapter.provideDiagnostics,
+      'review-source': adapter.provideReview,
+      'document-provider': adapter.provideDocument,
+    }
+    const missing = granted.find((cap) => !provided[cap])
+    if (missing)
+      return { ok: false, code: 'INVALID_MANIFEST', reason: 'Missing provider for ' + missing }
     const grantedList = Object.freeze(Array.from(new Set(granted)))
     registered.set(manifest.id, { adapter, granted: new Set(grantedList) })
     return { ok: true, id: manifest.id, grantedCapabilities: grantedList }
@@ -110,7 +124,9 @@ export function createWorkspaceExtensionRegistry(
   const readDocument = async (
     extensionId: string,
     uri: string,
-  ): Promise<{ ok: true; title: string; text: string; truncated: boolean } | { ok: false; reason: string }> => {
+  ): Promise<
+    { ok: true; title: string; text: string; truncated: boolean } | { ok: false; reason: string }
+  > => {
     const entry = registered.get(extensionId)
     if (!entry) return { ok: false, reason: `Unknown extension "${extensionId}".` }
     if (!entry.granted.has('document-provider') || !entry.adapter.provideDocument) {
@@ -136,13 +152,16 @@ export function createWorkspaceExtensionRegistry(
     }
   }
 
-  const collectDiagnostics = async (): Promise<{
+  const collectDiagnostics = async (
+    only?: string,
+  ): Promise<{
     diagnostics: readonly (WorkspaceExtensionDiagnostic & { extensionId: string })[]
     errors: readonly { extensionId: string; reason: string }[]
   }> => {
     const diagnostics: (WorkspaceExtensionDiagnostic & { extensionId: string })[] = []
     const errors: { extensionId: string; reason: string }[] = []
     for (const [id, entry] of registered.entries()) {
+      if (only && only !== id) continue
       if (!entry.granted.has('diagnostics') || !entry.adapter.provideDiagnostics) continue
       try {
         const items = await entry.adapter.provideDiagnostics()
@@ -161,7 +180,10 @@ export function createWorkspaceExtensionRegistry(
 
   const renderPanel = async (
     extensionId: string,
-  ): Promise<{ ok: true; title: string; lines: readonly string[]; truncated: boolean } | { ok: false; reason: string }> => {
+  ): Promise<
+    | { ok: true; title: string; lines: readonly string[]; truncated: boolean }
+    | { ok: false; reason: string }
+  > => {
     const entry = registered.get(extensionId)
     if (!entry) return { ok: false, reason: `Unknown extension "${extensionId}".` }
     if (!entry.granted.has('panel') || !entry.adapter.providePanel) {
@@ -195,5 +217,27 @@ export function createWorkspaceExtensionRegistry(
       ),
     )
 
-  return { register, readDocument, collectDiagnostics, renderPanel, list }
+  const readReview = async (id: string) => {
+    const entry = registered.get(id)
+    if (!entry?.granted.has('review-source') || !entry.adapter.provideReview)
+      return { ok: false as const, reason: 'Review source unavailable.' }
+    try {
+      const result = await entry.adapter.provideReview()
+      if (Buffer.byteLength(result.text) > MAX_DOCUMENT_BYTES) throw new Error()
+      return { ok: true as const, title: result.title, text: result.text }
+    } catch {
+      return { ok: false as const, reason: 'Review source failed or exceeded the size limit.' }
+    }
+  }
+  const command = async (id: string, commandId: string): Promise<CommandResult> => {
+    const entry = registered.get(id)
+    if (!entry?.granted.has('command') || !entry.adapter.runCommand)
+      return { ok: false, notice: 'Command unavailable.' }
+    try {
+      return await entry.adapter.runCommand(commandId)
+    } catch {
+      return { ok: false, notice: 'Extension command failed.' }
+    }
+  }
+  return { register, readDocument, readReview, command, collectDiagnostics, renderPanel, list }
 }

@@ -657,3 +657,16 @@ describe('file-walker statProjectFiles', () => {
     }
   })
 })
+
+test('keeps debug source files while excluding generated CLI logs', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-debug-source-'))
+  try {
+    fs.mkdirSync(path.join(root, 'debug'))
+    fs.writeFileSync(path.join(root, 'debug', 'trace.ts'), 'export const trace = true')
+    fs.writeFileSync(path.join(root, 'debug', 'cli.jsonl'), '{}')
+    const files = await walkProject(root)
+    expect(files.map(file => file.relativePath)).toEqual(['debug/trace.ts'])
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true })
+  }
+})

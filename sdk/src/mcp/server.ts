@@ -404,7 +404,7 @@ const MCP_TOOLS: Tool[] = [
   {
     name: 'memory_search',
     description:
-      'Lexical search over the Memory V2 store (verified knowledge, reusable discoveries, matched tasks, historical context) via the repository query surface. Retrieval is lexical-only — semantic recall is not available (P8-T8).',
+      'Lexical search over the Memory V2 store (verified knowledge, reusable discoveries, matched tasks) via the repository query surface. Retrieval is lexical-only — semantic recall is not available (P8-T8).',
     inputSchema: MEMORY_SEARCH_INPUT_SCHEMA,
     annotations: { title: 'Memory search', ...READ_ONLY_ANNOTATIONS },
   },
@@ -455,7 +455,7 @@ export type McpIndexManager = Pick<
  * deliberately excluded — the Bun SQLite kernel answers it with
  * `unsupported` and it rides P8-T8.
  */
-export type McpMemoryRepository = Pick<MemoryRepositoryV2, 'query'>
+export type McpMemoryRepository = Pick<MemoryRepositoryV2, 'query' | 'queryActive'>
 
 export type McpMemorySession = {
   /** The repository's lexical query surface. */
@@ -1445,11 +1445,13 @@ async function callMemorySearch(
       path,
     })),
     artifactKinds: validated.input.kinds ?? [],
-    includeHistorical: true,
+    includeHistorical: false,
     maxResultsPerCategory: validated.input.limit,
   })
   // LEXICAL query surface only — never the semantic search() (P8-T8).
-  const outcome = await memory.repository.query(request)
+  const outcome = memory.repository.queryActive
+    ? await memory.repository.queryActive(request)
+    : await memory.repository.query(request)
   if (outcome.outcome !== 'result') {
     return errorResult(
       `Memory search ${outcome.outcome}: ${outcome.error.message}`,
@@ -1462,7 +1464,7 @@ async function callMemorySearch(
     )
   }
   const result = outcome.result
-  // Project the five retrieval categories to a bounded, honestly-labelled
+  // Never expose historical summaries from a legacy adapter. Project active categories to a bounded, honestly-labelled
   // flat list; long free-text fields are truncated.
   const results = [
     ...result.matchedTasks.map((item) => ({
@@ -1501,13 +1503,6 @@ async function callMemorySearch(
       observationId: item.observationId,
       reason: item.reason,
       detail: boundedMemoryText(item.detail),
-      score: item.score,
-      reasons: projectReasons(item.reasons),
-    })),
-    ...result.historicalContext.map((item) => ({
-      category: 'historical-context',
-      ...(item.taskId !== undefined ? { taskId: item.taskId } : {}),
-      summary: boundedMemoryText(item.summary),
       score: item.score,
       reasons: projectReasons(item.reasons),
     })),

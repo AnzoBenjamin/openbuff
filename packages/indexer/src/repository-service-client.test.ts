@@ -1,11 +1,26 @@
 import { afterAll, describe, expect, test } from 'bun:test'
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm, mkdir, symlink } from 'node:fs/promises'
+import { mkdtemp, rm, mkdir, symlink, writeFile, realpath } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createEmbeddedIndexStorage } from './embedded-storage'
-import { openRepositoryServiceStorage } from './repository-service-client'
+import {
+  openRepositoryIntelligenceV2Client,
+  openRepositoryServiceStorage,
+} from './repository-service-client'
+import {
+  ALL_CODE_MAP_LANGUAGES,
+  ProducerRegistry,
+} from './producer-registry'
+import {
+  LINEAR_RANKER_FEATURE_ORDER,
+  computeLinearRankerChecksum,
+  rollbackToFixedWeights,
+  validateLinearRankerWeights,
+} from './ranker-model'
+import { buildMetadataIndex } from './metadata-indexer'
+import { queryIndex } from './query'
 import type { IndexStoragePort } from './storage-port'
 
 const executable = path.resolve(
@@ -98,9 +113,15 @@ describe('repository storage port parity', () => {
       await store.close()
     }
   })
-  test.skipIf(!existsSync(executable) || process.platform === 'win32')(
+  const requireNativeIntelligence =
+    process.env.OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE === '1'
+  test.skipIf(
+    process.platform === 'win32' ||
+      (!requireNativeIntelligence && !existsSync(executable)),
+  )(
     'Rust supports the same contract and restart recovery',
     async () => {
+      expect(existsSync(executable)).toBe(true)
       const directory = path.join(root, 'native')
       await mkdir(directory, { mode: 0o700 })
       let child = spawn(executable, ['--serve', directory], { stdio: 'ignore' })
@@ -151,5 +172,196 @@ describe('repository storage port parity', () => {
         executable,
       }),
     ).rejects.toThrow('not private')
+  })
+
+  test.skipIf(!existsSync(executable) || process.platform === 'win32')(
+    'v2 intelligence client executes reconcile, overlay mutations, explain, evidence, and zero full-graph hydrations',
+    async () => {
+      const svcDir = path.join(root, 'v2-svc')
+      const wsDir = path.join(root, 'v2-ws')
+      await mkdir(svcDir, { mode: 0o700 })
+      await mkdir(path.join(wsDir, 'src'), { recursive: true })
+      await writeFile(
+        path.join(wsDir, 'src/router.ts'),
+        'export function routeNativeQuery(input: string) { return input }\n// line 2\n// line 3\n',
+      )
+      const canonRoot = await realpath(wsDir)
+
+      // Unknown mandatory capability fails closed during handshake
+      await expect(
+        openRepositoryIntelligenceV2Client({
+          directory: svcDir,
+          executable,
+          canonicalRoot: canonRoot,
+          repositoryId: 'repo-v2',
+          worktreeId: 'wt-v2',
+          mandatoryCapabilities: ['nonexistent_v99_cap'],
+        }),
+      ).rejects.toThrow(/Unknown mandatory capability/i)
+
+      const client = await openRepositoryIntelligenceV2Client({
+        directory: svcDir,
+        executable,
+        canonicalRoot: canonRoot,
+        repositoryId: 'repo-v2',
+        worktreeId: 'wt-v2',
+      })
+      try {
+        const rec = await client.reconcile()
+        expect(rec.committed).toBe(true)
+        expect(rec.generation).toBe(1)
+
+        // Explain query returns provenance without hydrating full graph
+        const q1 = (await client.query({
+          mode: 'explain',
+          query: 'routeNativeQuery',
+          limit: 5,
+        })) as any
+        expect(q1.results[0].path).toBe('src/router.ts')
+        expect(q1.results[0].explain.eligibility).toBe('admitted')
+        expect(q1.results[0].explain.fusedScore).toBeGreaterThan(0)
+
+        // Lazy paginated evidence read
+        const ev = (await client.readEvidence({
+          path: 'src/router.ts',
+          startLine: 1,
+          maxLines: 2,
+        })) as any
+        expect(ev.snippet).toContain('routeNativeQuery')
+        expect(ev.nextStartLine).toBe(3)
+
+        // Unsaved editor draft isolated to matching client/buffer
+        await client.applyMutations({
+          editorDrafts: [
+            {
+              bufferId: 'buf-1',
+              path: 'src/router.ts',
+              revision: 1,
+              content: 'export function draftOnlyHandler() {}\n',
+            },
+          ],
+        })
+        const normalQ = (await client.query({
+          mode: 'search',
+          query: 'draftOnlyHandler',
+        })) as any
+        expect(normalQ.results).toHaveLength(0)
+
+        const admittedDraftQ = (await client.query({
+          mode: 'search',
+          query: 'draftOnlyHandler',
+          editorOverlay: {
+            clientId: `ts-cli-${process.pid}`,
+            activeBufferIds: ['buf-1'],
+          },
+        })) as any
+        expect(admittedDraftQ.results[0].path).toBe('src/router.ts')
+
+        // Watch health & status confirm zero full-graph hydrations on both client and daemon!
+        const status = (await client.getStatus()) as any
+        expect(status.metrics.fullGraphHydrations).toBe(0)
+        expect(client.clientMetrics().fullGraphHydrations).toBe(0)
+
+        await client.shutdown()
+      } finally {
+        await client.close()
+      }
+    },
+    15_000,
+  )
+
+  test('ProducerRegistry enforces host approval, generation basis, stale SCIP purge, and 12-language coverage', () => {
+    const registry = new ProducerRegistry({
+      installedBinaries: new Set(['scip-typescript', 'rust-analyzer']),
+    })
+    const caps = registry.advertiseCapabilities()
+    expect(caps.length).toBe(ALL_CODE_MAP_LANGUAGES.length)
+    expect(caps.find((c) => c.language === 'typescript')?.activeTier).toBe('precise')
+    expect(caps.find((c) => c.language === 'rust')?.activeTier).toBe('precise')
+    expect(caps.find((c) => c.language === 'python')?.activeTier).toBe('structural')
+
+    const sig1 = registry.advanceProjectBasis({
+      projectRoot: '/repo',
+      generation: 1,
+      sourceDigest: 'sha256:g1',
+      invalidatedPaths: [],
+    })
+    expect(sig1.aborted).toBe(false)
+
+    // Unapproved project-local binary is rejected
+    expect(
+      registry.adoptPreciseEdges({
+        projectRoot: '/repo',
+        generation: 1,
+        sourceDigest: 'sha256:g1',
+        language: 'typescript',
+        fromProjectConfiguredTool: true,
+        hostApproved: false,
+        edges: [{ from: 'src/a.ts', to: 'src/b.ts', type: 'references', weight: 0.9 }],
+      }).accepted,
+    ).toBe(false)
+
+    // Matching approved generation succeeds
+    expect(
+      registry.adoptPreciseEdges({
+        projectRoot: '/repo',
+        generation: 1,
+        sourceDigest: 'sha256:g1',
+        language: 'typescript',
+        edges: [{ from: 'src/a.ts', to: 'src/b.ts', type: 'references', weight: 0.9 }],
+      }).accepted,
+    ).toBe(true)
+    expect(registry.getPreciseEdgesForFile('/repo', 'src/a.ts')).toHaveLength(1)
+
+    // Advancing generation cancels sig1 and purges invalidated precise edges
+    registry.advanceProjectBasis({
+      projectRoot: '/repo',
+      generation: 2,
+      sourceDigest: 'sha256:g2',
+      invalidatedPaths: ['src/a.ts'],
+    })
+    expect(sig1.aborted).toBe(true)
+    expect(registry.getPreciseEdgesForFile('/repo', 'src/a.ts')).toHaveLength(0)
+    registry.dispose()
+  })
+
+  test('LinearRankerWeights checksum validation, explain provenance, and 1-step fixed rollback', async () => {
+    const ws = path.join(root, 'rank-ws')
+    await mkdir(path.join(ws, 'src'), { recursive: true })
+    await writeFile(
+      path.join(ws, 'src/alpha.ts'),
+      'export function alphaTarget() { return 1 }\n',
+    )
+    const idx = await buildMetadataIndex(ws)
+    const baseModel = {
+      version: 'linear-v1',
+      featureOrder: [...LINEAR_RANKER_FEATURE_ORDER],
+      weights: [1.2, 0.5, 0.4, 0.3, 0.2, 0.3, 0.2, 0.1],
+      bias: 0,
+      means: [0, 0, 0, 0, 0, 0, 0, 0],
+      stds: [1, 1, 1, 1, 1, 1, 1, 1],
+      trainingDigest: 'sha256:dev-split',
+    }
+    const model = {
+      ...baseModel,
+      checksumSha256: computeLinearRankerChecksum(baseModel),
+    }
+    expect(validateLinearRankerWeights(model)).toBe(true)
+    expect(
+      validateLinearRankerWeights({ ...model, checksumSha256: 'tampered' }),
+    ).toBe(false)
+
+    const explained = queryIndex(idx, 'alphaTarget', {
+      mode: 'explain',
+      linearRanker: model,
+    })
+    expect(explained[0]?.provenance?.fusionMode).toBe('rrf+linear:linear-v1')
+    expect(explained[0]?.provenance?.eligibility).toBe('admitted')
+
+    const rolledBack = queryIndex(idx, 'alphaTarget', {
+      mode: 'explain',
+      linearRanker: rollbackToFixedWeights(),
+    })
+    expect(rolledBack[0]?.provenance?.fusionMode).toBe('fixed-lexical-graph')
   })
 })

@@ -133,6 +133,25 @@ describe('release tarball (N09)', () => {
       )
       expect(legacy.status).toBe(1)
       expect(legacy.stderr).toContain('missing libopentui.dylib')
+
+      writeFileSync(
+        join(dir, 'repository-intelligence-manifest.json'),
+        JSON.stringify({ protocolVersion: 2, backend: 'rust-sqlite', file: 'openbuff-intelligence' }),
+      )
+      const missingSidecar = spawnSync('bash', [script, dir, 'openbuff'], {
+        encoding: 'utf8',
+      })
+      expect(missingSidecar.status).toBe(1)
+      expect(missingSidecar.stderr).toContain('openbuff-intelligence sidecar is missing')
+
+      writeFileSync(join(dir, 'openbuff-intelligence'), 'native-bin')
+      const withSidecar = spawnSync('bash', [script, dir, 'openbuff'], {
+        encoding: 'utf8',
+      })
+      expect(withSidecar.status).toBe(0)
+      const withSidecarLines = withSidecar.stdout.trim().split('\n')
+      expect(withSidecarLines).toContain('repository-intelligence-manifest.json')
+      expect(withSidecarLines).toContain('openbuff-intelligence')
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

@@ -1,7 +1,9 @@
+import { isGeneratedOperationalArtifact } from './file-walker'
 import { buildMetadataIndex, updateMetadataIndex } from './metadata-indexer'
 import {
   computeIndexSnapshotId,
   computeRetrievalGenerationId,
+  getIndexReconciledAt,
   isIndexReady,
   isIndexStale,
   getIndexDir,
@@ -35,7 +37,10 @@ import type {
   SemanticHit,
 } from './semantic'
 import type {
+  IndexedFile,
   IndexingConfig,
+  IndexActivity,
+  IndexAvailability,
   IndexBuildError,
   IndexMutationDelta,
   IndexSnapshotIdentity,
@@ -44,6 +49,7 @@ import type {
   MetadataIndex,
   QueryIndexMode,
   QueryIndexResult,
+  WatchCoverage,
 } from './types'
 import { compareRevisions } from './metadata-indexer'
 
@@ -75,6 +81,9 @@ export class IndexManager {
   private transientRetryCount = 0
   private nextRetryAt = 0
   private pendingMutationDelta: IndexMutationDelta | undefined
+  private inFlightMutationDelta: IndexMutationDelta | undefined
+  private oldestDirtySince: number | undefined
+  private watchCoverage: WatchCoverage | undefined
   private mutationEpoch = 0
   /**
    * P8.1: bound on parserDegraded delta re-queueing — the currently pending
@@ -85,6 +94,14 @@ export class IndexManager {
   private snapshotCache:
     | { index: MetadataIndex; identity: IndexSnapshotIdentity }
     | undefined
+  /**
+   * Bounded host-boundary query result cache (M1). Keyed by normalized query,
+   * mode, endpoints, limit, filters, weights, repository/worktree, snapshot and
+   * retrieval generation, mutationEpoch, and schema/exclusion fingerprint.
+   * Only complete verified replies on clean snapshots are cached.
+   */
+  private readonly queryResultCache = new Map<string, QueryIndexResult[]>()
+  private static readonly MAX_QUERY_CACHE_ENTRIES = 128
   /**
    * Content snapshot ids over which a graph-only publication (adopted merge or
    * SCIP ingest) has landed. A caller holding only the content-only id for
@@ -200,10 +217,10 @@ export class IndexManager {
     }
     if (this.buildPromise) return
     if (
-      !this.forceRefresh &&
-      (Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS ||
-        this.lastBuildError?.retryable === false ||
-        (this.nextRetryAt > 0 && Date.now() < this.nextRetryAt))
+      this.lastBuildError?.retryable === false ||
+      Date.now() < this.nextRetryAt ||
+      (!this.forceRefresh && !this.lastBuildError &&
+        Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS)
     ) {
       return
     }
@@ -211,6 +228,7 @@ export class IndexManager {
     const mutationDelta = this.pendingMutationDelta
     this.forceRefresh = false
     this.pendingMutationDelta = undefined
+    this.inFlightMutationDelta = mutationDelta
     this.staleRefreshPending = staleRefresh
     const coldStart = !this.index
     if (coldStart && !staleRefresh)
@@ -222,8 +240,23 @@ export class IndexManager {
       this.finishDiscovery = undefined
       this.discoveryPromise = null
       this.buildPromise = null
+      this.inFlightMutationDelta = undefined
       this.staleRefreshPending = false
     })
+  }
+
+  /** Only an explicit operator action may reset a parked build. */
+  retryBuild(): void {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) {
+      this.forwardPendingMutationsTo(registered)
+      return registered.retryBuild()
+    }
+    this.lastBuildError = undefined
+    this.transientRetryCount = 0
+    this.nextRetryAt = 0
+    this.markStale()
+    this.ensureBuilt()
   }
 
   /** Refresh due or dirty snapshots during host-owned idle maintenance. */
@@ -234,14 +267,13 @@ export class IndexManager {
       registered.refreshIfNeeded()
       return
     }
-    // Unlike an explicit query, maintenance must not bypass retry backoff
-    // for queued mutations or a lost publication race.
+    // Maintenance and queries share the failure deadline.
     if (
       this.config.enabled === false ||
       this.buildPromise ||
-      Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS ||
+      (!this.lastBuildError && Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS) ||
       (this.nextRetryAt > 0 && Date.now() < this.nextRetryAt) ||
-      (!this.forceRefresh && this.lastBuildError?.retryable === false)
+      this.lastBuildError?.retryable === false
     ) {
       return
     }
@@ -249,7 +281,7 @@ export class IndexManager {
       this.forceRefresh ||
       this.lastBuildError?.retryable ||
       (this.index &&
-        (isIndexStale(this.index) ||
+        (isIndexStale(this.index, undefined, this.watchCoverage) ||
           this.index.freshness === 'dirty' ||
           this.index.freshness === 'unverified'))
     if (!due) return
@@ -348,15 +380,20 @@ export class IndexManager {
       return
     }
     this.mutationEpoch += 1
-    this.pendingMutationDelta = undefined
+    this.oldestDirtySince ??= Date.now()
+    if (this.pendingMutationDelta) {
+      this.pendingMutationDelta = {
+        ...this.pendingMutationDelta, complete: false, coverageGap: true, verifyContent: true,
+      }
+    }
     this.forceRefresh = true
     if (this.index)
       this.index = {
         ...this.index,
         freshness: 'unverified',
-        unverifiedPaths: undefined,
       }
     this.snapshotCache = undefined
+    this.queryResultCache.clear()
     this.appendJournal({
       complete: false,
       coverageGap: true,
@@ -366,6 +403,17 @@ export class IndexManager {
 
   /** Queue a precise filesystem mutation delta for the next refresh. */
   markPathsChanged(delta: IndexMutationDelta): void {
+    const cache = getIndexDir('.', this.config.cacheDir)
+    const eligible = (paths: string[] = []) => paths
+      .map((file) => file.replace(/\\/g, '/').replace(/^\.\//, ''))
+      .filter((file) => !isGeneratedOperationalArtifact(file) &&
+        file !== cache && !file.startsWith(cache + '/'))
+    const changedPaths = eligible(delta.changedPaths)
+    const deletedPaths = eligible(delta.deletedPaths)
+    if (delta.complete && !delta.coverageGap && !delta.verifyContent &&
+        (delta.changedPaths?.length || delta.deletedPaths?.length) &&
+        !changedPaths.length && !deletedPaths.length) return
+    delta = { ...delta, changedPaths, deletedPaths }
     // Forward from a detached instance to the registered singleton, mirroring
     // markStale above.
     const registered = IndexManager.instances.get(this.instanceKey)
@@ -388,6 +436,7 @@ export class IndexManager {
       return
     }
     this.mutationEpoch += 1
+    this.oldestDirtySince ??= Date.now()
     // A fresh mutation signal re-arms the P8.1 parserDegraded re-queue bound.
     this.degradedDeltaRequeued = false
     this.pendingMutationDelta = mergeMutationDeltas(
@@ -412,6 +461,7 @@ export class IndexManager {
       }
     }
     this.snapshotCache = undefined
+    this.queryResultCache.clear()
     this.appendJournal(delta)
   }
 
@@ -437,6 +487,13 @@ export class IndexManager {
       this.forwardPendingMutationsTo(registered)
       return registered.waitUntilReady(timeoutMs, requireReconciled)
     }
+    const ready = () => isIndexReady(this.index) && (!requireReconciled || (
+      !this.buildPromise && !this.lastBuildError && !this.forceRefresh &&
+      !this.pendingMutationDelta && !this.journalFailed &&
+      this.index?.freshness !== 'dirty' && this.index?.freshness !== 'unverified' &&
+      !this.index?.parserDegraded &&
+      !isIndexStale(this.index, undefined, this.watchCoverage)
+    ))
     this.scheduleRefreshIfNeeded()
     if (
       isIndexReady(this.index) &&
@@ -447,12 +504,12 @@ export class IndexManager {
     ) {
       await this.persistencePromise
       this.waitTimedOut = false
-      return true
+      return ready()
     }
     this.ensureBuilt()
     if (!this.buildPromise) {
       this.waitTimedOut = false
-      return true
+      return ready()
     }
     // Clear the losing timeout in a finally and surface the timeout through
     // the return value and getStatus() so callers can distinguish a hung
@@ -486,7 +543,7 @@ export class IndexManager {
       if (!timedOut) {
         this.waitTimedOut = false
       }
-      return !timedOut && Boolean(this.index)
+      return !timedOut && ready()
     } finally {
       if (timer !== undefined) clearTimeout(timer)
     }
@@ -565,21 +622,82 @@ export class IndexManager {
       this.ensureBuilt()
       // Continue with the last known-good snapshot while refresh runs.
     }
+    const masked = this.maskedPaths()
+    const snapshotIdentity = this.getSnapshotIdentity(this.index)
+    const canCache =
+      masked.size === 0 &&
+      !this.lastBuildError &&
+      (!this.watchCoverage || this.watchCoverage.complete) &&
+      options.mode !== 'explain' &&
+      !this.pendingMutationDelta &&
+      !this.inFlightMutationDelta &&
+      !this.forceRefresh &&
+      !this.staleRefreshPending &&
+      this.index.freshness !== 'unverified' &&
+      this.index.freshness !== 'dirty' &&
+      !isIndexStale(this.index, undefined, this.watchCoverage)
+    const cacheKey = canCache
+      ? JSON.stringify({
+          q: query.trim().toLowerCase(),
+          mode: options.mode ?? 'search',
+          from: options.from ?? null,
+          to: options.to ?? null,
+          limit: options.limit ?? 20,
+          fileTypes: options.fileTypes ? [...options.fileTypes].sort() : null,
+          pathPrefixes: options.pathPrefixes
+            ? [...options.pathPrefixes].sort()
+            : null,
+          lexicalWeights: options.lexicalWeights ?? null,
+          pageRankWeight: options.pageRankWeight ?? null,
+          instanceKey: this.instanceKey,
+          snapshotId: snapshotIdentity?.snapshotId ?? null,
+          retrievalGenerationId:
+            snapshotIdentity?.retrievalGenerationId ?? null,
+          mutationEpoch: this.mutationEpoch,
+          version: this.index.version,
+        })
+      : null
+    if (cacheKey) {
+      const cached = this.queryResultCache.get(cacheKey)
+      if (cached) {
+        return {
+          results: cached.map((item) => ({ ...item })),
+          ready: true,
+          totalIndexed: this.index.fileCount,
+          indexAge: Date.now() - this.index.builtAt,
+          status: this.getStatus(),
+          snapshot: snapshotIdentity,
+        }
+      }
+    }
     const results = queryIndex(
       this.index,
       query,
       withConfigLexicalWeights(options, this.config),
+      masked,
     ).map((result) => ({
       ...result,
       indexedHash: this.index!.files[result.path]?.hash,
     }))
+    if (cacheKey && results.length > 0) {
+      if (
+        this.queryResultCache.size >= IndexManager.MAX_QUERY_CACHE_ENTRIES
+      ) {
+        const oldest = this.queryResultCache.keys().next().value
+        if (oldest !== undefined) this.queryResultCache.delete(oldest)
+      }
+      this.queryResultCache.set(
+        cacheKey,
+        results.map((item) => ({ ...item })),
+      )
+    }
     return {
       results,
       ready: true,
       totalIndexed: this.index.fileCount,
       indexAge: Date.now() - this.index.builtAt,
       status: this.getStatus(),
-      snapshot: this.getSnapshotIdentity(this.index),
+      snapshot: snapshotIdentity,
     }
   }
 
@@ -655,6 +773,7 @@ export class IndexManager {
     // reference a path the pinned snapshot never had (reliability finding
     // queryblended-pins-index-not-vectors).
     const pinnedVectors = this.fileVectors
+    const epoch = this.mutationEpoch
 
     const limit = options.limit ?? 20
     const semantic = await this.searchSemantic(
@@ -664,13 +783,16 @@ export class IndexManager {
       options.pathPrefixes,
       { snapshot, vectors: pinnedVectors },
     )
+    if (epoch !== this.mutationEpoch) return this.query(query, options)
     if (semantic.length === 0) return lexical
 
     const lexByPath = new Map(lexical.results.map((r) => [r.path, r]))
+    const currentMasked = this.maskedPaths()
     const blended = blendSemanticScores(
       lexical.results.map((r) => ({ path: r.path, score: r.score })),
       semantic,
       this.config.weights?.semanticBlend,
+      currentMasked,
     ).slice(0, limit)
 
     const results: QueryIndexResult[] = blended.map(({ path, score }) => {
@@ -739,6 +861,7 @@ export class IndexManager {
       )
       for (const entry of journal)
         mutationDelta = mergeMutationDeltas(mutationDelta, entry.delta)
+      this.inFlightMutationDelta = mutationDelta
       const journalCursor =
         journal[journal.length - 1]?.sequence ??
         existing?.indexedJournalCursor ??
@@ -753,7 +876,7 @@ export class IndexManager {
         // Age-based safety reconciliation attests content, including offline
         // touch-less changes that a timestamp-only sweep cannot detect.
         mutationDelta = { complete: false, verifyContent: true }
-      } else if (existing && isIndexStale(existing)) {
+      } else if (existing && isIndexStale(existing, undefined, this.watchCoverage)) {
         // The declared reconciliation deadline is independent of builtAt:
         // continuous precise refreshes keep advancing builtAt, so a due sweep
         // is promoted here and keeps the delta's paths and revision.
@@ -895,11 +1018,15 @@ export class IndexManager {
       this.lastBuildError = undefined
       this.transientRetryCount = 0
       this.nextRetryAt = 0
+      if (!this.pendingMutationDelta && !this.forceRefresh) {
+        this.oldestDirtySince = undefined
+      }
       // Publish metadata and vectors as one coherent generation: vectors that
       // belong to a replaced/deleted source are dropped before anything can
       // serve them against the new snapshot, whether the replacement embedding
       // batch is still in flight, held, or fails.
       this.retainVectorsFor(this.index)
+      this.inFlightMutationDelta = undefined
       await this._buildVectors(this.index, cacheDir)
     } catch (err) {
       // Index build failures are never fatal
@@ -910,6 +1037,14 @@ export class IndexManager {
         getIndexDir(this.projectRoot, cacheDir),
         this.transientRetryCount,
       )
+      if (
+        coldStart &&
+        (this.lastBuildError.code === 'ownership-mismatch' ||
+          this.lastBuildError.code === 'corrupt')
+      ) {
+        this.index = null
+        this.snapshotCache = undefined
+      }
       if (this.lastBuildError.code === 'transient') {
         this.transientRetryCount += 1
         this.nextRetryAt = this.lastBuildError.nextRetryAt ?? 0
@@ -941,7 +1076,9 @@ export class IndexManager {
       ...(index.workspaceRevision !== undefined
         ? { workspaceRevision: index.workspaceRevision }
         : {}),
-      freshness: index.freshness,
+      freshness: this.watchCoverage?.complete === false && index.freshness === 'verified'
+        ? 'unverified'
+        : index.freshness,
       generationId: index.generationId,
       repositoryId: index.repositoryId,
       worktreeId: index.worktreeId,
@@ -1066,6 +1203,8 @@ export class IndexManager {
 
   /** True when semantic search can run (enabled, embedder wired, vectors built). */
   isSemanticReady(): boolean {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) return registered.isSemanticReady()
     return Boolean(
       this.config.semantic?.enabled &&
       this.embed &&
@@ -1086,6 +1225,54 @@ export class IndexManager {
     const registered = IndexManager.instances.get(this.instanceKey)
     if (registered && registered !== this) return registered.getSnapshot()
     return this.index
+  }
+
+  private maskedPaths(): Set<string> {
+    return new Set([
+      ...(this.pendingMutationDelta?.changedPaths ?? []),
+      ...(this.pendingMutationDelta?.deletedPaths ?? []),
+      ...(this.inFlightMutationDelta?.changedPaths ?? []),
+      ...(this.inFlightMutationDelta?.deletedPaths ?? []),
+      ...(this.index?.unverifiedPaths ?? []),
+    ])
+  }
+
+  /**
+   * Bounded focus file lookup without hydrating or enumerating the entire
+   * snapshot files map in callers.
+   */
+  lookupFiles(paths: readonly string[]): Record<string, IndexedFile> {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) {
+      this.forwardPendingMutationsTo(registered)
+      return registered.lookupFiles(paths)
+    }
+    const out: Record<string, IndexedFile> = {}
+    if (!this.index) return out
+    const masked = this.maskedPaths()
+    for (const p of paths) {
+      if (masked.has(p) || !Object.hasOwn(this.index.files, p)) continue
+      const entry = this.index.files[p]
+      if (entry) out[p] = entry
+    }
+    return out
+  }
+
+  /** Record host watcher coverage and explicit uncovered directory gaps. */
+  setWatchCoverage(coverage: WatchCoverage | undefined): void {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) {
+      registered.setWatchCoverage(coverage)
+      return
+    }
+    this.snapshotCache = undefined
+    this.watchCoverage = coverage
+  }
+
+  getWatchCoverage(): WatchCoverage | undefined {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) return registered.getWatchCoverage()
+    return this.watchCoverage
   }
 
   /**
@@ -1277,6 +1464,8 @@ export class IndexManager {
   }
 
   getStatus(): IndexStatus {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) return registered.getStatus()
     // READ-ONLY status peek: no build-loop side effects here. The 2s UI chip
     // poll (peekIndexStatus in cli/src/utils/index-status.ts) calls this
     // method synchronously; scheduling ensureBuilt() from a poll tick made
@@ -1294,7 +1483,7 @@ export class IndexManager {
         this.lastBuildError ||
         this.index.freshness === 'unverified' ||
         this.index.freshness === 'dirty' ||
-        isIndexStale(this.index)),
+        isIndexStale(this.index, undefined, this.watchCoverage)),
     )
     const diagnostics = this.index?.parseDiagnostics ?? []
     // Whole-index 'degraded' should reflect a genuine build-level failure or a
@@ -1336,9 +1525,28 @@ export class IndexManager {
             ? 'building'
             : 'failed'
           : 'unavailable'
-    const coverage = this.index?.coverage
-    const coverageNotice = coverage?.truncated
-      ? ` Index coverage is partial: walker skipped ${coverage.skippedFiles} file(s) under ${coverage.skippedPrefixes.join(', ') || 'no walker prefixes'}; parser skipped ${coverage.parser?.skippedFiles ?? 0} file(s) under ${coverage.parser?.skippedPrefixes.join(', ') || 'no parser prefixes'}.`
+    const rawCoverage = this.index?.coverage
+    const coverage =
+      rawCoverage || this.watchCoverage
+        ? {
+            truncated:
+              (rawCoverage?.truncated ?? false) ||
+              Boolean(this.watchCoverage && !this.watchCoverage.complete),
+            maxFiles: rawCoverage?.maxFiles ?? this.config.maxFiles ?? 20_000,
+            skippedFiles: rawCoverage?.skippedFiles ?? 0,
+            skippedPrefixes: rawCoverage?.skippedPrefixes ?? [],
+            ...(rawCoverage?.parser ? { parser: rawCoverage.parser } : {}),
+            ...(this.watchCoverage ? { watch: this.watchCoverage } : {}),
+          }
+        : undefined
+    const watchGapNotice =
+      this.watchCoverage &&
+      !this.watchCoverage.complete &&
+      this.watchCoverage.uncoveredRoots.length > 0
+        ? ` Watch coverage has ${this.watchCoverage.uncoveredRoots.length} uncovered root(s): ${this.watchCoverage.uncoveredRoots.slice(0, 5).join(', ')}.`
+        : ''
+    const coverageNotice = rawCoverage?.truncated
+      ? ` Index coverage is partial: walker skipped ${rawCoverage.skippedFiles} file(s) under ${rawCoverage.skippedPrefixes.join(', ') || 'no walker prefixes'}; parser skipped ${rawCoverage.parser?.skippedFiles ?? 0} file(s) under ${rawCoverage.parser?.skippedPrefixes.join(', ') || 'no parser prefixes'}.`
       : ''
     const errorNotice = this.lastBuildError
       ? ` Last ${this.lastBuildError.stage} error: ${this.lastBuildError.message}`
@@ -1366,13 +1574,54 @@ export class IndexManager {
                 : state === 'disabled'
                   ? 'Indexing is disabled.'
                   : 'Index is empty or unavailable.'
+    const availability: IndexAvailability =
+      this.config.enabled === false
+        ? 'disabled'
+        : this.index
+          ? 'available'
+          : refreshing
+            ? 'building'
+            : 'unavailable'
+    const pendingCount =
+      (this.pendingMutationDelta?.changedPaths?.length ?? 0) +
+      (this.pendingMutationDelta?.deletedPaths?.length ?? 0) +
+      (this.inFlightMutationDelta?.changedPaths?.length ?? 0) +
+      (this.inFlightMutationDelta?.deletedPaths?.length ?? 0)
+    const activity: IndexActivity = refreshing
+      ? 'reconciling'
+      : pendingCount > 0 || this.forceRefresh
+        ? 'pending'
+        : 'idle'
+    const oldestDirtyAgeMs =
+      this.oldestDirtySince !== undefined
+        ? Math.max(0, Date.now() - this.oldestDirtySince)
+        : undefined
+    const lastReconciledAt = this.index
+      ? getIndexReconciledAt(this.index)
+      : undefined
+    const suggestedAction =
+      this.lastBuildError?.code === 'recovery-required'
+        ? 'Run /index recover to inspect and quarantine the abandoned lock.'
+        : this.lastBuildError?.code === 'corrupt'
+          ? 'Run /index rebuild to reconstruct the index from source.'
+          : this.lastBuildError?.parked
+            ? 'Transient retries exhausted; run /index rebuild to retry.'
+            : undefined
     return {
       state,
+      availability,
+      activity,
       ready: Boolean(this.index),
       stale,
       refreshing,
-      freshness: this.index?.freshness,
+      freshness: this.watchCoverage?.complete === false && this.index?.freshness === 'verified'
+        ? 'unverified'
+        : this.index?.freshness,
       unverifiedPaths: this.index?.unverifiedPaths,
+      pendingCount,
+      ...(oldestDirtyAgeMs !== undefined ? { oldestDirtyAgeMs } : {}),
+      ...(lastReconciledAt !== undefined ? { lastReconciledAt } : {}),
+      ...(suggestedAction ? { suggestedAction } : {}),
       semantic,
       totalIndexed: this.index?.fileCount ?? 0,
       indexAge,
@@ -1382,7 +1631,7 @@ export class IndexManager {
       ...(this.semanticSkippedCount > 0
         ? { semanticSkippedFiles: this.semanticSkippedCount }
         : {}),
-      message: `${statusMessage}${coverageNotice}${errorNotice}${semanticSkippedNotice}${waitTimeoutNotice}`,
+      message: `${statusMessage}${coverageNotice}${watchGapNotice}${errorNotice}${semanticSkippedNotice}${waitTimeoutNotice}`,
     }
   }
 
@@ -1397,6 +1646,17 @@ export class IndexManager {
     pathPrefixes?: string[],
     pinned?: { snapshot: MetadataIndex; vectors: FileVector[] },
   ): Promise<SemanticHit[]> {
+    const registered = IndexManager.instances.get(this.instanceKey)
+    if (registered && registered !== this) {
+      this.forwardPendingMutationsTo(registered)
+      return registered.searchSemantic(
+        query,
+        limit,
+        fileTypes,
+        pathPrefixes,
+        pinned,
+      )
+    }
     if (!this.isSemanticReady() || !this.embed) return []
     // A pinned {snapshot, vectors} pair captured together keeps the
     // fileTypes filter and the vector set in the same index generation —
@@ -1406,7 +1666,10 @@ export class IndexManager {
     const vectors = pinned ? pinned.vectors : this.fileVectors
     const metadataIndex = pinned ? pinned.snapshot : this.index
     try {
+      const masked = this.maskedPaths()
+      const epoch = this.mutationEpoch
       const allowedVectors = vectors.filter((entry) => {
+        if (masked.has(entry.path)) return false
         if (
           fileTypes?.length &&
           !matchesFileTypes(metadataIndex?.files[entry.path]?.ext, fileTypes)
@@ -1422,7 +1685,16 @@ export class IndexManager {
           return entry.path === prefix || entry.path.startsWith(`${prefix}/`)
         })
       })
-      return await semanticSearch(query, allowedVectors, this.embed, limit)
+      const hits = await semanticSearch(
+        query,
+        allowedVectors,
+        this.embed,
+        limit,
+        masked,
+      )
+      return epoch === this.mutationEpoch
+        ? hits.filter((hit) => !this.maskedPaths().has(hit.path))
+        : []
     } catch (err) {
       console.debug('[indexer] semantic search failed:', err)
       return []
@@ -1434,13 +1706,13 @@ export class IndexManager {
       !this.index ||
       this.lastBuildError?.retryable === false ||
       (this.nextRetryAt > 0 && Date.now() < this.nextRetryAt) ||
-      (!isIndexStale(this.index) &&
+      (!isIndexStale(this.index, undefined, this.watchCoverage) &&
         !this.lastBuildError?.retryable &&
         this.index.freshness !== 'unverified' &&
         this.index.freshness !== 'dirty') ||
       this.buildPromise ||
       this.forceRefresh ||
-      Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS
+      (!this.lastBuildError && Date.now() - this.lastBuildAttempt < this.MIN_RETRY_INTERVAL_MS)
     ) {
       return
     }
@@ -1530,6 +1802,8 @@ function mergeMutationDeltas(
     ...(current?.deletedPaths ?? []),
     ...(next.deletedPaths ?? []),
   ])
+  for (const changedPath of next.changedPaths ?? []) deletedPaths.delete(changedPath)
+  for (const deletedPath of next.deletedPaths ?? []) deletedPaths.add(deletedPath)
   for (const deletedPath of deletedPaths) changedPaths.delete(deletedPath)
   return {
     changedPaths: Array.from(changedPaths),

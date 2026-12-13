@@ -435,6 +435,22 @@ describe('peekIndexStatus caching', () => {
       sourceFilePaths: [],
     }) as unknown as ReturnType<typeof loadProviderConfigSync>
 
+  test('a project switch bypasses the peek cache immediately', () => {
+    let root = ROOT
+    _setIndexStatusTestOverrides({
+      now: () => T0,
+      loadProviderConfig: () => fakeLoadedConfig(true),
+      getRoot: () => root,
+      getStatus: (current) => ({
+        state: current === ROOT ? 'failed' : 'ready',
+        refreshing: false, diagnosticsCount: 0,
+      }),
+    })
+    expect(peekIndexStatus()?.state).toBe('failed')
+    root += '-other'
+    expect(peekIndexStatus()?.state).toBe('ready')
+  })
+
   test('the 200ms peek cache short-circuits getInstance/getStatus on every tick inside the TTL', () => {
     let now = T0
     let providerConfigLoads = 0

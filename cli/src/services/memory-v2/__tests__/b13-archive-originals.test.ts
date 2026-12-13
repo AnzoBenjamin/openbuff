@@ -124,7 +124,7 @@ describe('B13 normalized original archive policy', () => {
     expect(
       (database.query('PRAGMA user_version').get() as { user_version: number })
         .user_version,
-    ).toBe(7)
+    ).toBe(8)
     expect(
       (
         database

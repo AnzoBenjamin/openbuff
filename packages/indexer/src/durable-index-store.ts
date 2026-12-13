@@ -706,7 +706,19 @@ async function publishIndexGeneration(
       },
     ],
   })
-  if (!publication.committed) return false
+  if (!publication.committed) {
+    if (projectionPuts.length > 0) {
+      await deleteInBatches(
+        store,
+        projectionPuts.map(({ scope: s, table: t, key: k }) => ({
+          scope: s,
+          table: t,
+          key: k,
+        })),
+      ).catch(() => {})
+    }
+    return false
+  }
   const headVersion = publication.versions.find(
     (entry) => entry.table === 'state' && entry.key === 'head',
   )!.version
@@ -755,7 +767,16 @@ export async function recordIndexMutation(
   delta: IndexMutationDelta,
   cacheDir = '.codebuff-index',
 ): Promise<number> {
-  const { store, identity } = await openIndexStorage(projectRoot, cacheDir)
+  const opened = await openIndexStorage(projectRoot, cacheDir)
+  const append = () => appendMutation(opened, delta)
+  if (opened.factory === createRepositoryIndexStorage) return append()
+  return withCacheLock(getIndexDir(projectRoot, cacheDir), append)
+}
+
+async function appendMutation(
+  { store, identity }: OpenStorage,
+  delta: IndexMutationDelta,
+): Promise<number> {
   const scope = indexStorageScope(identity)
   for (let attempt = 0; attempt < 64; attempt++) {
     const cursor = await store.get<{ sequence: number }>({
@@ -1235,6 +1256,18 @@ function contentObjectKey(object: ContentObject): string {
     .digest('hex')
 }
 
+async function deleteInBatches(
+  store: IndexStoragePort,
+  deletes: IndexStorageKey[],
+): Promise<void> {
+  for (let offset = 0; offset < deletes.length; offset += MAX_BATCH_ROWS) {
+    const chunk = deletes.slice(offset, offset + MAX_BATCH_ROWS)
+    if (chunk.length > 0) {
+      await store.batch({ deletes: chunk })
+    }
+  }
+}
+
 async function putInBatches(
   store: IndexStoragePort,
   puts: IndexStoragePut[],
@@ -1337,12 +1370,16 @@ async function readOrCreateId(filePath: string): Promise<string> {
 
 async function atomicWrite(filePath: string, content: string): Promise<void> {
   const temporary = `${filePath}.${randomUUID()}.tmp`
-  const handle = await fs.open(temporary, 'wx')
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined
   try {
+    handle = await fs.open(temporary, 'wx')
     await handle.writeFile(content)
     await handle.sync()
-  } finally {
     await handle.close()
+    handle = undefined
+    await fs.rename(temporary, filePath)
+  } finally {
+    await handle?.close().catch(() => {})
+    await fs.rm(temporary, { force: true }).catch(() => {})
   }
-  await fs.rename(temporary, filePath)
 }

@@ -540,8 +540,105 @@ const indexingConfigSchema = z
         semanticBlend: nonNegativeNumberSchema.optional(),
       })
       .optional(),
+    /** Optional backend selector ('auto' default). Switching away from 'auto' requires authorizedBackendMigration: true. */
+    backend: z.enum(['auto', 'embedded', 'rust-sqlite']).optional(),
+    /** Explicit authorization required when switching indexing.backend away from 'auto'. */
+    authorizedBackendMigration: z.boolean().optional(),
+    /** Optional file-watcher budget caps. */
+    watchBudget: z
+      .object({
+        maxWatches: z.number().int().min(64).max(1_000_000).optional(),
+        coalesceWindowMs: z.number().int().min(5).max(10_000).optional(),
+      })
+      .optional(),
+    /** Optional offline-validated linear reranker policy. */
+    reranker: z
+      .object({
+        enabled: z.boolean().default(false),
+        weightsPath: z.string().min(1).optional(),
+      })
+      .optional(),
   })
+  .refine(
+    (value) =>
+      value.backend === undefined ||
+      value.backend === 'auto' ||
+      value.authorizedBackendMigration === true,
+    {
+      message:
+        'indexing.authorizedBackendMigration must be true when switching indexing.backend away from "auto"',
+      path: ['authorizedBackendMigration'],
+    },
+  )
   .default(DEFAULT_INDEXING_CONFIG)
+
+export const intelligenceConfigSchema = z
+  .object({
+    backend: z.enum(['auto', 'embedded', 'rust-sqlite']).default('auto'),
+    authorizedMigration: z.boolean().default(false),
+    watchBudget: z
+      .object({
+        maxWatches: z.number().int().min(64).max(1_000_000).default(8192),
+        coalesceWindowMs: z.number().int().min(5).max(10_000).default(50),
+      })
+      .default({ maxWatches: 8192, coalesceWindowMs: 50 }),
+    reranker: z
+      .object({
+        enabled: z.boolean().default(false),
+        weightsPath: z.string().min(1).optional(),
+      })
+      .default({ enabled: false }),
+    memory: z
+      .object({
+        enabled: z.boolean().default(true),
+        retention: z
+          .object({
+            archiveDays: z.number().int().min(1).max(3650).default(30),
+            maxSnapshots: z.number().int().min(1).max(100_000).default(500),
+            maxLogicalBytes: z
+              .number()
+              .int()
+              .min(65_536)
+              .max(1_073_741_824)
+              .default(33_554_432),
+          })
+          .default({
+            archiveDays: 30,
+            maxSnapshots: 500,
+            maxLogicalBytes: 33_554_432,
+          }),
+        strategyAdaptation: z
+          .object({
+            enabled: z.boolean().default(false),
+            maxRankDelta: z.number().min(0).max(0.1).default(0.1),
+          })
+          .default({ enabled: false, maxRankDelta: 0.1 }),
+      })
+      .default({
+        enabled: true,
+        retention: {
+          archiveDays: 30,
+          maxSnapshots: 500,
+          maxLogicalBytes: 33_554_432,
+        },
+        strategyAdaptation: { enabled: false, maxRankDelta: 0.1 },
+      }),
+    diagnostics: z
+      .object({
+        telemetryOptIn: z.boolean().default(false),
+      })
+      .default({ telemetryOptIn: false }),
+  })
+  .refine(
+    (value) => value.backend === 'auto' || value.authorizedMigration === true,
+    {
+      message:
+        'intelligence.authorizedMigration must be true when switching intelligence.backend away from "auto"',
+      path: ['authorizedMigration'],
+    },
+  )
+
+export type IntelligenceConfig = z.infer<typeof intelligenceConfigSchema>
 
 function routableModelValueToModel(
   value: z.infer<typeof routableModelValueSchema> | undefined,
@@ -623,6 +720,8 @@ export const providerConfigFileSchema = z
     adaptiveReasoning: z.boolean().optional(),
     /** Local codebase indexing configuration. Enabled by default for metadata-only indexing. */
     indexing: indexingConfigSchema,
+    /** Shared repository intelligence settings (backend selection, watch budgets, reranker, memory retention, strategy adaptation, diagnostics). */
+    intelligence: intelligenceConfigSchema.optional(),
     /**
      * Commands run by the run_file_change_hooks tool after the agent edits files
      * (e.g. typecheck/lint/test) — the verification gate. Each hook runs when its
@@ -777,6 +876,9 @@ export const providerConfigFileSchema = z
         adaptiveReasoning: config.adaptiveReasoning,
       }),
       indexing: config.indexing,
+      ...(config.intelligence !== undefined && {
+        intelligence: config.intelligence,
+      }),
       ...(config.contextPlanner !== undefined && { contextPlanner: config.contextPlanner }),
       fileChangeHooks: config.fileChangeHooks,
       ...(config.autoFileChangeHooks !== undefined && {
@@ -1432,6 +1534,9 @@ function mergeProviderConfigs(
     },
     // Schema defaults in unrelated fragments must not turn embeddings off.
     indexing: hasIndexingOverride ? override.indexing : base.indexing,
+    ...(override.intelligence !== undefined || base.intelligence !== undefined
+      ? { intelligence: override.intelligence ?? base.intelligence }
+      : {}),
     fileChangeHooks: mergeFileChangeHooks(
       base.fileChangeHooks,
       override.fileChangeHooks,
@@ -1630,6 +1735,27 @@ export function restrictUntrustedProjectFragment(params: {
     restricted.indexing = {
       ...config.indexing,
       semantic: current.indexing.semantic,
+    }
+  }
+  if (config.intelligence !== undefined) {
+    // Untrusted project configs may tighten (e.g. disable memory or lower watch budgets)
+    // but cannot opt in telemetry, force backend migrations, or load custom model weights.
+    const baseIntel = current.intelligence
+    restricted.intelligence = {
+      ...config.intelligence,
+      backend: baseIntel?.backend ?? 'auto',
+      authorizedMigration: baseIntel?.authorizedMigration ?? false,
+      reranker: {
+        enabled:
+          (baseIntel?.reranker.enabled ?? false) &&
+          config.intelligence.reranker.enabled,
+        weightsPath: baseIntel?.reranker.weightsPath,
+      },
+      diagnostics: {
+        telemetryOptIn:
+          (baseIntel?.diagnostics.telemetryOptIn ?? false) &&
+          config.intelligence.diagnostics.telemetryOptIn,
+      },
     }
   }
   return restricted

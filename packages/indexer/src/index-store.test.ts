@@ -7,6 +7,9 @@ import { describe, expect, test, spyOn } from 'bun:test'
 
 import {
   buildChunkSidecarDocument,
+  diagnoseIndexLock,
+  recoverIndexLock,
+  withCacheLock,
   CHUNK_SIDECAR_VERSION,
   computeIndexSnapshotId,
   getIndexDir,
@@ -1546,4 +1549,48 @@ describe('releaseOwnedLock', () => {
       releaseOwnedLock(lockPath, '424242:00000000-0000-0000-0000-000000000000'),
     ).resolves.toBeUndefined()
   })
+})
+
+test('recovery refuses foreign ownership, malformed locks and hard links without writing', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-recovery-refusal-'))
+  try {
+    const dir = getIndexDir(root)
+    fs.mkdirSync(dir)
+    const lock = path.join(dir, '.openbuff-index.lock')
+    fs.writeFileSync(lock, '99999999:abandoned\n1\n')
+    const receipt = (await diagnoseIndexLock(root)).receipt!
+    for (const name of ['.openbuff-index-owner', 'foreign.txt']) {
+      const foreign = path.join(dir, name)
+      fs.writeFileSync(foreign, 'foreign')
+      expect((await diagnoseIndexLock(root)).recoverable).toBe(false)
+      expect((await recoverIndexLock(root, receipt)).recovered).toBe(false)
+      expect(fs.readdirSync(dir).sort()).toEqual(['.openbuff-index.lock', name].sort())
+      fs.unlinkSync(foreign)
+    }
+    fs.linkSync(lock, path.join(root, 'another-lock'))
+    expect((await diagnoseIndexLock(root)).recoverable).toBe(false)
+    fs.unlinkSync(path.join(root, 'another-lock'))
+    fs.writeFileSync(lock, '99999999:broken\ninvalid timestamp')
+    expect((await diagnoseIndexLock(root)).recoverable).toBe(false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('ordinary cache writers honor exclusive maintenance ownership', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-maintenance-'))
+  try {
+    const dir = getIndexDir(root)
+    fs.mkdirSync(dir)
+    const maintenance = '.openbuff-index-maintenance.lock'
+    fs.writeFileSync(path.join(dir, maintenance), 'maintenance owner')
+    let entered = false
+    await expect(withCacheLock(dir, async () => {
+      entered = true
+    })).rejects.toThrow('maintenance')
+    expect(entered).toBe(false)
+    expect(fs.readdirSync(dir)).toEqual([maintenance])
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

@@ -40,9 +40,19 @@ export function correlateUsage(params: {
     for (const item of observations) {
       const id = item.observation.observationId
       const chunks = new Set(
-        item.evidence.flatMap((evidence) =>
-          evidence.selector.kind === 'chunk' ? [evidence.selector.chunkId] : [],
-        ),
+        item.evidence.flatMap((evidence) => {
+          const ids: string[] = []
+          if (evidence.selector.kind === 'chunk') {
+            ids.push(evidence.selector.chunkId)
+          }
+          const metaChunks = evidence.provenance?.metadata?.stableChunkIds
+          if (Array.isArray(metaChunks)) {
+            for (const c of metaChunks) {
+              if (typeof c === 'string' && c.length > 0) ids.push(c)
+            }
+          }
+          return ids
+        }),
       )
       const used = params.receipt.byTool.some(
         (entry) =>

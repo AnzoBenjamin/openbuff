@@ -38,8 +38,7 @@ export function isGeneratedOperationalArtifact(relativePath: string): boolean {
     normalized.startsWith('.openbuff/logs/') ||
     normalized === '.openbuff/memory' ||
     normalized.startsWith('.openbuff/memory/') ||
-    normalized === 'debug' ||
-    normalized.startsWith('debug/') ||
+    /^debug\/.*\.(?:jsonl|log)(?:\.\d+)?$/i.test(normalized) ||
     /\.(?:sqlite|sqlite3|db)(?:-wal|-shm|-journal)$/i.test(normalized) ||
     /^evals\/buffbench\/[^/]+-base2-lite-error-[^/]+\.json$/i.test(normalized)
   )

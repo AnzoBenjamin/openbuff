@@ -241,6 +241,7 @@ export type {
 
 // Additive Memory V2 contracts. V1 remains exported above for compatibility.
 export * from '@codebuff/common/types/memory-v2'
+export * from '@codebuff/common/types/memory-six-layer'
 export {
   classifyMemoryArtifactPath,
   isMemoryArtifactPersistenceAllowed,

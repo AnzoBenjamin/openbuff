@@ -410,6 +410,43 @@ selecting fixture cells. Checked-in receipts under
 `.agents/sessions/fresh-workspaces/evidence/` describe fixture allocation,
 cache budgets, timings and measurement limitations.
 
+## Fresh Workspaces acceptance
+
+The [Linux working-tree receipt](./design/cli-overhaul/FRESH-WORKSPACES-LINUX.json) identifies the modified sources, benchmark measurements, compiled CLI and native authority by digest. It covers this patch only.
+
+From the repository root, run `bash cli/scripts/test-workspace-ssh.sh` for source or pass an absolute compiled CLI path as the first argument. It requires Linux with OpenSSH client and server, permission to bind loopback, a local account eligible for public-key login, Python 3, Git, tmux and Bun. The fixture uses disposable host/client keys, a private profile and its own tmux servers. It checks pin and grant refusal, actual Files, Changes, Agents, Jobs and terminal control frames, a blocked rival, explicit detach, abrupt client loss, recovery, root substitution refusal and normal host exit. It requires no external provider.
+
+Run the performance checks separately on an idle machine with at least 2 GiB of temporary space and 101,000 available inodes.
+
+```sh
+cd cli
+NODE_ENV=development OPENBUFF_WORKSPACE_BENCHMARKS=1 bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate -t 'workspace mounted input|workspace document and inventory budget' ./src/__tests__/workspace-shell-chat.test.tsx ./src/workspace/__tests__/workspace-benchmarks.test.ts
+```
+
+The OpenTUI test checks each selected row after keyboard input with and without incoming agent and log updates. Report p95 over 40 frames per condition. The document tests use separate processes and physically written files. Report first window, cold seek, indexed seek, full search and sampled RSS independently. Single file runs cannot establish a latency distribution.
+
+### Five-developer trial
+
+Use the same terminal, theme, dimensions and short orientation for both builds. Record exact build IDs separately. From the repository root, create a private score sheet once and a new fixture for each participant and version.
+
+```sh
+bun cli/scripts/workspace-study.ts template /tmp/workspace-study.json
+bun cli/scripts/workspace-study.ts fixture
+OPENBUFF_CONFIG_DIR="<profile>" OPENBUFF_PROVIDER_CONFIG="<profile>/openbuff.json" <binary> --cwd "<root>" --continue study
+bun cli/scripts/workspace-study.ts score /tmp/workspace-study.json
+```
+
+Use the printed profile and root for that run. The sheet alternates baseline and candidate order for P1–P5. Before timing, the facilitator should attach a harmless selection, enter an unsent draft and move its cursor to the middle. Show both builds the same orientation covering navigation, Back and how to identify current source. Never send a prompt. Reset the draft and attachment before each task as needed.
+
+1. Open the cited line in `queue.ts`, report the current delay and return. The saved answer is stale.
+2. Attach only the delay line to the existing draft.
+3. Inspect the changed files and prepare a change request for the worker count without sending it.
+4. Stage only the retry edit. Verify `git diff --cached` excludes the neighboring delay change.
+5. Return to the draft and insert a character at the original cursor. Verify existing text and attachment survive.
+6. Find the next of two unresolved review notes without resolving it or starting work.
+
+For all 60 rows record positive elapsed seconds, correctness, help, wrong-target action, draft loss and attachment loss. Include failed attempts. Store no participant names, project content or prompts. The scorer rejects missing, duplicate and out-of-order assignments. Each candidate task needs four of five correct unaided completions within 30 seconds and zero wrong-target actions or losses across the candidate. Compare the two reports separately before making any speed claim. Remove each disposable fixture after checking it.
+
 ## Coding harness experiments
 
 - `bun run --cwd scripts harness:lsp -- <diagnostic-command> <file...>` runs an

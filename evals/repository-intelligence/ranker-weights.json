@@ -1,0 +1,82 @@
+{
+  "ranker": {
+    "version": "linear-ranker-v2-trained",
+    "featureOrder": [
+      "rrf_score",
+      "lexical_rrf",
+      "symbol_rrf",
+      "graph_rrf",
+      "vector_rrf",
+      "path_exact_bonus",
+      "overlay_fresh_bonus",
+      "evidence_confidence"
+    ],
+    "weights": [
+      0.159945,
+      0.152817,
+      0.130299,
+      0.105687,
+      0.10428,
+      0.143865,
+      0.057835,
+      0.145272
+    ],
+    "bias": 0,
+    "means": [
+      0.441512,
+      0.581919,
+      0.439858,
+      0.397919,
+      0.346353,
+      0.543653,
+      0.102778,
+      0.516109
+    ],
+    "stds": [
+      0.199727,
+      0.267687,
+      0.274629,
+      0.27552,
+      0.273509,
+      0.237047,
+      0.303668,
+      0.216179
+    ],
+    "trainingDigest": "8b72a294b58283da9aa0d6c01b0acd8cf61732aff44f9a4fe32b82dd82ece2fe",
+    "checksumSha256": "6b7103de2768f3a4aa14b6e2790500e85643fb7731b31d0172e6031a04ce62e5"
+  },
+  "rollbackControl": "fixed",
+  "strategyTable": {
+    "version": "strategy-policy-v1",
+    "maxRankAdjustmentAbs": 0.1,
+    "minMatchedTasks": 30,
+    "minRepositories": 5,
+    "entries": [
+      {
+        "strategyId": "graph-first-focused-read-v1",
+        "taskClass": "bug-fix",
+        "matchedTasks": 36,
+        "repositoryCount": 6,
+        "meanLift": 0.3333,
+        "ciLower95": 0.3333,
+        "regressions": 0,
+        "promoted": true,
+        "rankAdjustment": 0.1,
+        "fallbackPolicy": "fixed-default-v1"
+      },
+      {
+        "strategyId": "experimental-broad-scan-v1",
+        "taskClass": "refactor",
+        "matchedTasks": 12,
+        "repositoryCount": 3,
+        "meanLift": 0.5,
+        "ciLower95": 0.5,
+        "regressions": 0,
+        "promoted": false,
+        "rankAdjustment": 0,
+        "fallbackPolicy": "fixed-default-v1"
+      }
+    ],
+    "checksum": "b7e0c31f1d3ec6558f91791fc578a3e019d73ebd07ecdab3069fe95fa00966d3"
+  }
+}

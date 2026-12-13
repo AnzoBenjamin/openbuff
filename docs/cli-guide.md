@@ -263,9 +263,9 @@ Configure `fileChangeHooks` with actual project commands and path patterns. Infe
 | --- | --- |
 | `/context` | Inspect recorded context composition and budgets. |
 | `/compact [focus]` | Request context compaction. |
-| `/index` | Inspect indexing; its usage lists status, rebuild, explanation, and precise-index options. |
+| `/index` | Inspect indexing; its usage lists status, rebuild, explanation, precise-index, and `/index recover --apply <receipt>` options. |
 | `/usage` | Inspect observed provider usage and attribution. |
-| `/memory` | Inspect project memory and available query/maintenance operations. |
+| `/memory` | Inspect six-layer project memory (`status`, `history`, `verify`, `preferences`, `strategies`, `backup`, `restore`, `playbooks`, `correct`, `forget`, `pin`). |
 | `/memory operator` | Review exact supported local memory/knowledge changes through the operator workflow. |
 
 Source indexing combines paths, symbols, graph relationships, documentation, and commands. Cached or stale generations are labeled. Explicitly read source before relying on a retrieved hint, and inspect `/index` when expected files are missing.
@@ -275,6 +275,32 @@ Source indexing combines paths, symbols, graph relationships, documentation, and
 ## Workspace, sessions, and Jobs
 
 **F7** or `/workspace` groups work needing input, running work, and recent sessions. Enter acts on the selected row. When available: N starts a chat, H opens history, A opens Activity, J opens Jobs, C opens Sessions & inbox, L sets up this conversation as Lead, and M opens managed workers. Navigation alone does not launch work.
+
+### Persistent workspace sessions
+
+On a Unix host with tmux, start a named session to keep the same running editor, chat and task terminals when the client closes. Ordinary CLI launches remain independent.
+
+```sh
+openbuff workspace-session start project --root "$PWD"
+# Detach with Ctrl+B, then D
+openbuff workspace-session status project --root "$PWD"
+openbuff workspace-session attach project --root "$PWD"
+```
+
+Use `start --detached` to start in the background. Exit Openbuff inside the session to end it. A confirmed normal exit allows another start with the same name and root. Status reports the recorded lease, observed client count, host availability and cleanup. If an SSH client disappears while the host is still live, check status and use `attach --takeover` to reclaim an abandoned lease. A live client fences out competing attachments. Unconfirmed cleanup stays recorded. Check the original host before starting other work. Openbuff cannot recreate a dead terminal or certify descendant cleanup.
+
+For remote work, install Openbuff and tmux on the target, configure its own profile and arrange non-interactive OpenSSH authentication. Obtain the server's public host key independently from a trusted administrator. Use its OpenSSH public key file, the canonical absolute remote root and the same options on every call.
+
+```sh
+openbuff workspace-session start project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub --allow-interactive
+openbuff workspace-session status project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub
+openbuff workspace-session attach project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub --allow-interactive
+```
+
+Use `--port`, `--identity` and `--remote-cli /absolute/path/to/openbuff` as needed. The transport bypasses SSH configuration files, disables agent forwarding, and pins the supplied server key. Remote start and attach require `--allow-interactive`, which grants access to a full interactive terminal under that account. Files, Changes, Agents, Jobs, extensions and their existing approval rules all run on that host. Connection or identity failures stop the request without local fallback or command replay. The separate `serve` socket workflow retains its existing restrictions. Linux loopback has been exercised. Native Windows hosting is unavailable.
 
 ### Linked sessions and managed workers
 
@@ -401,6 +427,27 @@ openbuff ext grant my-server search
 ```
 
 Project writes require trust; `--global` selects user settings. `openbuff ext probe my-server` starts the configured server, so use it only for a reviewed server. Adding an MCP server does not automatically grant every tool. Shell `openbuff mcp` instead serves Openbuff tools over stdio; its default surface is read-only, with mutations requiring explicit `--mutations`.
+
+### Workspace extensions
+
+From bare Chat, press **F9 → W** to discover `workspace-extensions/*.extension.json` in the active profile. Reopen the view to reload. This view is unavailable on an ACP socket attachment. Use the arrow keys to select a manifest. The loader reads up to 32 regular, single-link files of at most 16 KiB each. A minimal API v1 example follows.
+
+```json
+{
+  "id": "quality",
+  "name": "Quality notes",
+  "minApiVersion": 1,
+  "maxApiVersion": 1,
+  "requestedCapabilities": ["panel", "document-provider", "review-source", "diagnostics", "command"],
+  "panel": {"title": "Overview", "lines": ["One review item"]},
+  "document": {"title": "Report", "text": "Inspect the queue."},
+  "review": {"title": "Review", "text": "Does the retry delay need a cap?"},
+  "diagnostics": [{"path": "queue.ts", "line": 2, "severity": "warning", "message": "Review delay"}],
+  "command": {"id": "summary", "action": "show-document"}
+}
+```
+
+**Enter** opens a panel, **D** a document, **R** a review capture, **P** captured Problems, and **C** a declared action. **Esc** returns to MCP and Skills. Omit unused fields and grants together. Commands select an already granted `show-panel`, `show-document`, `show-review` or `show-diagnostics` action. They cannot execute scripts or approve changes. Treat supplied content as unverified. Paths refer to the current workspace, and captured diagnostics confer no authority to edit it.
 
 See [agent definitions and tools](./agents-and-tools.md) for schemas, model-driven workflows, browser controls, and tool availability.
 

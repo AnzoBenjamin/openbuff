@@ -250,4 +250,104 @@ impl Authority {
             json!({"backend":"repository-authority","records":records,"bytes":bytes,"transactions":transactions,"writes":writes}),
         )
     }
+
+    /// Hosts `openbuff-intelligence-core` in-process for `native-active` epochs,
+    /// enforcing root, namespace, epoch, ticket, and N1 admission checks on every effect.
+    pub(super) fn intelligence_v2(&mut self, request: &Value) -> R<Value> {
+        let method = text_field(request, "method")?;
+        let is_mutating = matches!(
+            method,
+            "apply_mutations" | "reconcile" | "recover" | "shutdown"
+        );
+        let current = self.record()?;
+        let admission_state = match current.phase.as_str() {
+            PHASE_NATIVE_ACTIVE => openbuff_intelligence_core::AdmissionState::BoundNativeActive,
+            PHASE_TS_QUIESCING => openbuff_intelligence_core::AdmissionState::BoundTsQuiescing,
+            _ => openbuff_intelligence_core::AdmissionState::BoundTsActive,
+        };
+        let action_kind = if is_mutating {
+            openbuff_intelligence_core::ActionKind::WriteMutation
+        } else {
+            openbuff_intelligence_core::ActionKind::ReadSnapshot
+        };
+        let decision = openbuff_intelligence_core::admit_host_action(admission_state, action_kind);
+        if !decision.allowed {
+            return Err(Refusal::new("admission-refused", decision.reason));
+        }
+
+        // Enforce native-active epoch + scope + ticket checks
+        let record = self.require_native(request)?;
+        let worktree = scope(request, &record)?.to_owned();
+        if is_mutating {
+            let ticket = text_field(request, "ticket")?;
+            self.require_ticket(ticket)?;
+        }
+
+        if self.intelligence.is_none() {
+            let intel_dir = self.state_dir.join("intelligence");
+            let engine = openbuff_intelligence_core::query::IntelligenceEngine::open(&intel_dir)
+                .map_err(|m| Refusal::new("intelligence-open-failed", m))?;
+            self.intelligence = Some(engine);
+        }
+        let canon_root = self.root.to_string_lossy().to_string();
+        let engine = self.intelligence.as_mut().expect("initialized above");
+        let scope_key = (record.repository_id.clone(), worktree.clone());
+        let mut handle_id = self.intelligence_handles.get(&scope_key).cloned();
+        if handle_id.is_none() {
+            let issued = engine.issue_scoped_handle(
+                "repository-authority",
+                &canon_root,
+                &record.repository_id,
+                &worktree,
+                3_600_000,
+            );
+            handle_id = Some(issued.handle_id.clone());
+            self.intelligence_handles.insert(scope_key.clone(), issued.handle_id);
+        }
+        let build_params = |hid: &str| {
+            let mut p = request
+                .get("params")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = p.as_object_mut() {
+                obj.insert("handle".into(), json!(hid));
+                obj.insert("expectedEpoch".into(), json!(record.epoch));
+            }
+            p
+        };
+        let mut active_hid = handle_id.expect("issued above");
+        let mut result = match engine.dispatch_v2(method, build_params(&active_hid)) {
+            Ok(v) => v,
+            Err(e) if e.contains("expired") || e.contains("Unknown or expired scoped handle") => {
+                let issued = engine.issue_scoped_handle(
+                    "repository-authority",
+                    &canon_root,
+                    &record.repository_id,
+                    &worktree,
+                    3_600_000,
+                );
+                active_hid = issued.handle_id.clone();
+                self.intelligence_handles
+                    .insert(scope_key.clone(), issued.handle_id);
+                engine
+                    .dispatch_v2(method, build_params(&active_hid))
+                    .map_err(|m| Refusal::new("intelligence-error", m))?
+            }
+            Err(m) => return Err(Refusal::new("intelligence-error", m)),
+        };
+        if method == "shutdown"
+            || (method == "release"
+                && request
+                    .get("params")
+                    .and_then(|p| p.get("pinHandle"))
+                    .is_none())
+        {
+            self.intelligence_handles.remove(&scope_key);
+        }
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("epoch".into(), json!(record.epoch));
+            obj.insert("owner".into(), json!("openbuff-native"));
+        }
+        Ok(result)
+    }
 }

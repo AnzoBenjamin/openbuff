@@ -24,6 +24,7 @@ import { WorkspaceProblems } from './workspace/workspace-problems'
 import { canUseTaskTerminals, type WorkspaceTaskTerminals } from './workspace/task-terminals'
 import { openTaskTerminalHost } from './workspace/task-terminal-host'
 import { taskTerminalCaptureText, taskTerminalReader } from './workspace/task-terminal-reader'
+import { getCliEnv } from './utils/env'
 import { ExtensionsScreen } from './components/extensions-screen'
 import { getProjectRoot as getExtensionsRoot } from './project-files'
 import {
@@ -958,8 +959,7 @@ export const Chat = ({
   // rest): a stream that holds isStreaming true for T seconds previously
   // forked floor(T / 10) extra git subprocesses from this interval, on top
   // of the one per falling edge — e.g. a 60s stream forked ≥6 spawns during
-  // streaming plus 1 after, vs exactly 1 spawn (after) now. The index-status
-  // poller below applies the same pause.
+  // streaming plus 1 after, vs exactly 1 spawn (after) now.
   useEffect(() => {
     const cwd = getProjectRoot() ?? process.cwd()
     let cancelled = false
@@ -1009,14 +1009,18 @@ export const Chat = ({
 
   // Peek index status from the existing singleton (~2s). Background
   // maintenance owns refresh scheduling; UI status reads stay read-only.
-  // Pause polling while streaming to avoid unnecessary work on the hot path.
+  // Keep failures visible during long streams. Attached sessions must not
+  // display the local checkout's state.
   useEffect(() => {
-    if (isStreaming) return
+    if (attachedBackend) {
+      setIndexStatus(null)
+      return
+    }
     const refresh = () => setIndexStatus(peekIndexStatus())
     refresh()
     const interval = setInterval(refresh, 2_000)
     return () => clearInterval(interval)
-  }, [isStreaming])
+  }, [attachedBackend])
 
   // When streaming completes, flush any pending bash commands into history (ghost mode only)
   // Non-ghost mode commands are already in history and will be cleared when user sends next message
@@ -1481,6 +1485,10 @@ export const Chat = ({
   const repositoryReview = useMemo(() => attachedBackend ? undefined : createWorkspaceReviewStore(workspaceRoot,
     joinEditorPath(getConfigDir(), 'state', 'review-notes')), [attachedBackend, workspaceRoot])
   const boardOpen = activityDestination === 'workboard' && agentActivity !== null
+  const asciiFallback = useMemo(() => {
+    const { OPENBUFF_ASCII, TERM } = getCliEnv()
+    return OPENBUFF_ASCII === '1' || TERM === 'dumb'
+  }, [])
   const boardProfile = getConfigDir()
   const dockUnavailable = attachedBackend ? 'Attached host: client worktrees are not read.'
     : !workspaceScope ? 'Local worktree identity is unavailable.'
@@ -3404,7 +3412,7 @@ export const Chat = ({
   })()
 
   return (
-    <WorkspaceShell
+    <WorkspaceShell asciiFallback={asciiFallback}
       width={outerViewport.terminalWidth} height={outerViewport.terminalHeight}
       active={primaryDestination} focus={activityNavigation?.focus ?? 'chat'}
       blocked={workspacePreempted} attention={workspacePreempted ? 1 : 0}
@@ -3549,6 +3557,14 @@ export const Chat = ({
               </box>
             ) : frame.kind === 'extensions' ? (
               <ExtensionsScreen cwd={getExtensionsRoot() || process.cwd()} trustProject={getExtensionsAgentTrust()}
+                workspace={attachedBackend ? undefined : {
+                  directory: joinEditorPath(boardProfile, 'workspace-extensions'), asciiFallback,
+                  isActive: () => workspaceFocusRef.current === 'content' && !blockedOverlay() &&
+                    readActivityNavigation()?.routes.at(-1) === frame && !useOutputReaderStore.getState().request &&
+                    getConfigDir() === boardProfile && !getAttachTarget(),
+                  onInspect: document => useOutputReaderStore.getState().open({ document }),
+                  onDiagnostics: (id, items) => { problems.observeExtension(id, items); openProblems() },
+                }}
                 suspended={suspended} onChanged={reloadExtensionRegistries} onClose={close} />
             ) : frame.kind === 'jobs' ? (
               <WorkspaceJobsScreen {...workspaceJobs} suspended={suspended} navigationScope={attachedBackend ? activityScope : workspaceViewScope}

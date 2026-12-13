@@ -503,7 +503,7 @@ async function main() {
     const nativeDest = join(binDir, intelligenceName)
     copyFileSync(nativeSource, nativeDest)
     if (targetInfo.platform !== 'win32') chmodSync(nativeDest, 0o755)
-    writeFileSync(join(binDir, 'repository-intelligence-manifest.json'), JSON.stringify({ protocolVersion: 1, backend: 'rust-sqlite', file: intelligenceName,
+    writeFileSync(join(binDir, 'repository-intelligence-manifest.json'), JSON.stringify({ protocolVersion: 2, backend: 'rust-sqlite', file: intelligenceName,
       sha256: createHash('sha256').update(readFileSync(nativeDest)).digest('hex'), platform: targetInfo.platform, arch: targetInfo.arch }, null, 2) + '\n')
   } else {
     rmSync(join(binDir, intelligenceName), { force: true })
