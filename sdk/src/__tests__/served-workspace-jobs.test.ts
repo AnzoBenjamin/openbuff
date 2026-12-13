@@ -262,6 +262,9 @@ supported(
           ?.state,
       ).toBe('running')
 
+      // Drain ServedWorkspaceJobs' 75 ms stdout-event debounce timer from
+      // latest-canary before sampling the quiet baseline revision for wait.
+      await Bun.sleep(150)
       const fresh = await until(() => request({ op: 'snapshot' }), 'ok')
       const controller = new AbortController()
       const cancelledWait = operator.jobs(
