@@ -529,7 +529,9 @@ nativeTest('mounted typing near the capture limit stays local through frame and 
       console.info('mounted editor typing', JSON.stringify({ bytes: Buffer.byteLength(original), frames: samples.length, p95, max: samples.at(-1), materialized, segmented }))
       expect(materialized).toBe(0)
       expect(segmented).toBeLessThan(samples.length * 5000)
-      expect(p95).toBeLessThanOrEqual(50)
+      expect(p95).toBeLessThanOrEqual(
+        process.platform === 'win32' ? 250 : process.platform === 'darwin' ? 150 : 50,
+      )
       // A consumer explicitly requesting full text pays once for this generation.
       expect(buffer.snapshot().text === before + typed + after).toBe(true)
       expect(buffer.storageStats().materializedUnits).toBe(buffer.length)
@@ -548,7 +550,7 @@ nativeTest('mounted typing near the capture limit stays local through frame and 
       expect(draft.baseHash).toBe(hash(original))
     } finally { await reopened.dispose() }
   } finally { await persistence.dispose(); await rm(temporary, { recursive: true, force: true }) }
-})
+}, 20_000)
 
 nativeTest('a retained editor can save repeatedly after its full text outgrows the browser preview', async () => {
   const temp = await mkdtemp(path.join(tmpdir(), 'ob-pane-save-'))

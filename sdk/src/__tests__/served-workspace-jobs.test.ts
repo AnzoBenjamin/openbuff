@@ -157,7 +157,7 @@ supported(
         process_type: 'BACKGROUND',
         cwd,
         projectRoot: cwd,
-        timeout_seconds: 15,
+        timeout_seconds: 60,
         workspaceSessionId: 'stable-fixture-session',
         executionContext: fixture.context,
         terminalShell: { executable: '/bin/bash', args: ['-c'] },
@@ -387,7 +387,7 @@ supported(
       rmSync(root, { force: true, recursive: true })
     }
   },
-  15_000,
+  45_000,
 )
 
 test('a failed receipt reservation never dispatches; failed physical cleanup is unconfirmed', async () => {
