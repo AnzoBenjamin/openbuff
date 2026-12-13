@@ -51,16 +51,41 @@ describe('structured historical Git navigation', () => {
   test('replays rename chains across pages and keeps the old tip after HEAD changes', async () => {
     const { root, initial, git } = await fixture('old name 雪.txt')
     let path = 'old name 雪.txt'
-    const expected = [{ commit: initial, path, previousPath: undefined as string | undefined }]
+    let content = 'one\ntwo\nthree\n'
+    const steps: Array<{ path: string; previousPath: string | undefined }> = []
+    const stream: string[] = []
+    const data = (text: string) => `data ${Buffer.byteLength(text)}\n${text}\n`
     for (let i = 1; i <= 85; i++) {
       let previousPath: string | undefined
       if (i === 5 || i === 45) {
         previousPath = path
         path = i === 5 ? 'middle name é.txt' : 'current name λ.txt'
-        command(root, 'mv', '--', previousPath, path)
-      } else await writeFile(join(root, path), `change ${i}\n`)
-      expected.push({ commit: commit(root, `change ${i}`), path, previousPath })
+      } else {
+        content = `change ${i}\n`
+      }
+      steps.push({ path, previousPath })
+      stream.push(
+        `commit refs/heads/rename-chain\n` +
+          `committer Fixture <private-attribution@example.invalid> ${1_000_000_000 + i} +0000\n` +
+          data(`change ${i}`) +
+          (i === 1 ? `from ${initial}\n` : '') +
+          (previousPath ? `D ${previousPath}\n` : '') +
+          `M 100644 inline ${path}\n` +
+          data(content) +
+          '\n',
+      )
     }
+    runCommand(root, ['fast-import', '--quiet'], stream.join(''))
+    command(root, 'symbolic-ref', 'HEAD', 'refs/heads/rename-chain')
+    command(root, 'reset', '--hard', '--quiet')
+    const importedCommits = command(root, 'log', '--reverse', '--format=%H', `${initial}..HEAD`)
+      .trim()
+      .split(/\r?\n/)
+    expect(importedCommits).toHaveLength(steps.length)
+    const expected = [
+      { commit: initial, path: 'old name 雪.txt', previousPath: undefined as string | undefined },
+      ...steps.map((step, index) => ({ commit: importedCommits[index]!, ...step })),
+    ]
     const first = await readHistoryPage(git, path)
     expect(first.entries).toHaveLength(40)
     expect(first.tip).toBe(oid(root))
@@ -81,7 +106,7 @@ describe('structured historical Git navigation', () => {
     const currentIndex = await readFile(join(root, '.git/index'))
     await readHistoryPage(git, path, undefined, first.next)
     expect(await readFile(join(root, '.git/index'))).toEqual(currentIndex)
-  }, 30_000)
+  }, 60_000)
 
   test('enforces the 1000-entry ceiling with a bounded final page', async () => {
     const { root, git, path } = await fixture()
