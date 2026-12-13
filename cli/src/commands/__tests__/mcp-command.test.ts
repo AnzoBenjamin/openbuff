@@ -61,7 +61,7 @@ function fakeQueryRequest(): MemoryQueryRequest {
     query: 'test',
     selectors: [],
     artifactKinds: [],
-    includeHistorical: true,
+    includeHistorical: false,
     maxResultsPerCategory: 10,
   }
   return base as unknown as MemoryQueryRequest

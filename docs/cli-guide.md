@@ -263,9 +263,9 @@ Configure `fileChangeHooks` with actual project commands and path patterns. Infe
 | --- | --- |
 | `/context` | Inspect recorded context composition and budgets. |
 | `/compact [focus]` | Request context compaction. |
-| `/index` | Inspect indexing; its usage lists status, rebuild, explanation, and precise-index options. |
+| `/index` | Inspect indexing; its usage lists status, rebuild, explanation, precise-index, and `/index recover --apply <receipt>` options. |
 | `/usage` | Inspect observed provider usage and attribution. |
-| `/memory` | Inspect project memory and available query/maintenance operations. |
+| `/memory` | Inspect six-layer project memory (`status`, `history`, `verify`, `preferences`, `strategies`, `backup`, `restore`, `playbooks`, `correct`, `forget`, `pin`). |
 | `/memory operator` | Review exact supported local memory/knowledge changes through the operator workflow. |
 
 Source indexing combines paths, symbols, graph relationships, documentation, and commands. Cached or stale generations are labeled. Explicitly read source before relying on a retrieved hint, and inspect `/index` when expected files are missing.

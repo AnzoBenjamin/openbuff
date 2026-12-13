@@ -5,5 +5,10 @@ edition = "2021"
 rust-version = "1.89"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-rusqlite = { version = "=0.42.0", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -177,6 +177,25 @@ export const queryIndexParams = {
             .optional(),
           relatedFilesOmittedForLength: z.literal(true).optional(),
           explanation: z.string().optional(),
+          provenance: z
+            .object({
+              range: z.object({
+                startLine: z.number(),
+                endLine: z.number(),
+              }),
+              match: z.array(z.string()),
+              producer: z.array(z.string()),
+              rawScore: z.number(),
+              fusedScore: z.number(),
+              linearScore: z.number().optional(),
+              fusionMode: z.string(),
+              eligibility: z.enum(['admitted', 'filtered']),
+              omissions: z.object({
+                channels: z.array(z.string()),
+                filteredCandidates: z.number(),
+              }),
+            })
+            .optional(),
         }),
       ),
       kind: z.literal('query_index_result'),

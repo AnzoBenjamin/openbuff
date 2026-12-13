@@ -959,8 +959,7 @@ export const Chat = ({
   // rest): a stream that holds isStreaming true for T seconds previously
   // forked floor(T / 10) extra git subprocesses from this interval, on top
   // of the one per falling edge — e.g. a 60s stream forked ≥6 spawns during
-  // streaming plus 1 after, vs exactly 1 spawn (after) now. The index-status
-  // poller below applies the same pause.
+  // streaming plus 1 after, vs exactly 1 spawn (after) now.
   useEffect(() => {
     const cwd = getProjectRoot() ?? process.cwd()
     let cancelled = false
@@ -1010,14 +1009,18 @@ export const Chat = ({
 
   // Peek index status from the existing singleton (~2s). Background
   // maintenance owns refresh scheduling; UI status reads stay read-only.
-  // Pause polling while streaming to avoid unnecessary work on the hot path.
+  // Keep failures visible during long streams. Attached sessions must not
+  // display the local checkout's state.
   useEffect(() => {
-    if (isStreaming) return
+    if (attachedBackend) {
+      setIndexStatus(null)
+      return
+    }
     const refresh = () => setIndexStatus(peekIndexStatus())
     refresh()
     const interval = setInterval(refresh, 2_000)
     return () => clearInterval(interval)
-  }, [isStreaming])
+  }, [attachedBackend])
 
   // When streaming completes, flush any pending bash commands into history (ghost mode only)
   // Non-ghost mode commands are already in history and will be cleared when user sends next message

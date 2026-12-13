@@ -69,6 +69,7 @@ openbuffissues.txt
 
 # BuffBench per-task error dumps written by eval runs
 /evals/buffbench/*-error-*.json
+/evals/repository-intelligence/results/
 
 # Legacy binary lockfile; bun.lock is canonical
 /bun.lockb

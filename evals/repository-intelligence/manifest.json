@@ -109,8 +109,8 @@
       "disposableReproduction": "packages/agent-runtime/src/memory/__tests__/playbook-gate.test.ts",
       "expectedBehavior": "Inject-only rules run a non-enforcing shadow observation path recording eligible opportunities, prerequisites, and outcomes so rules can naturally meet or fail promotion criteria.",
       "regressionTest": "packages/agent-runtime/src/memory/__tests__/playbook-gate.test.ts",
-      "status": "reproduced",
-      "evidence": "Baseline playbook-gate returns early on inject-only mode before evaluating trigger matches."
+      "status": "fixed",
+      "evidence": "Fixed in M2: evaluatePlaybookGate emits non-enforcing shadow observations wired through tool-executor -> playbook_shadow_observations in SQLite -> evaluatePlaybookLifecycle graduation preview/apply with zero enforcement counter mutation."
     },
     {
       "id": "DEF-008",
@@ -125,8 +125,8 @@
       "disposableReproduction": "evals/repository-intelligence/baseline.ts",
       "expectedBehavior": "Real monotonic clock latency, work counters, and held-out paired evaluations replace synthetic timing as release evidence while preserving deterministic regression suites.",
       "regressionTest": "packages/indexer/src/retrieval-quality.test.ts",
-      "status": "reproduced",
-      "evidence": "retrieval-quality.test.ts uses synthetic tick++ clock; baseline.ts captures real monotonic timing and work counters."
+      "status": "fixed",
+      "evidence": "Fixed in E1: bench.ts, contracts.ts, train.ts, paired.ts, and gate.ts record real monotonic performance.now() latencies, HNSW vs exhaustive cosine Recall@10, disjoint pairwise linear ranker training, 10k repo-clustered bootstrap evaluation, and nonzero gate rejection on synthetic timing, dry runs, or incomplete bundles while keeping retrieval-quality.test.ts deterministic."
     }
   ]
 }

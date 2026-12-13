@@ -2,9 +2,14 @@ import { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
+  constants,
+  copyFileSync,
+  mkdtempSync,
+  rmSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   realpathSync,
   statSync,
   type Stats,
@@ -132,13 +137,50 @@ import type {
   ContextArchiveSearchMatch,
   ContextArchiveSearchOutcome,
   GcCandidateSelection,
+  MemoryBackupReceipt,
+  MemoryBackupVerification,
   MemoryObservationStatusEntry,
   MemoryObservationStatusReadRequest,
   MemoryRepositoryV2,
+  MemorySixLayerStatusSummary,
   MemoryStoreStats,
   PrivilegedCompactionInput,
   PrivilegedCompactionResult,
 } from '../../../../sdk/src/services/memory-v2/types'
+import {
+  SIX_LAYER_V8_DDL,
+  SIX_LAYER_V8_TABLES,
+  UserGlobalPreferenceStore,
+  clearSixLayerProjection,
+  createConsistentSQLiteBackup,
+  enqueueExtractionOutboxInDb,
+  foldEventIntoSixLayerProjection,
+  getSixLayerStatusSummaryInDb,
+  listExtractionOutboxInDb,
+  listPreferencesInDb,
+  listStrategyPoliciesInDb,
+  processExtractionOutboxInDb,
+  querySixLayerRecordsInDb,
+  readSixLayerBackfillCursor,
+  recordStrategyOutcomeInDb,
+  revertStrategyPolicyInDb,
+  revokePreferenceInDb,
+  setSixLayerBackfillCursor,
+  transitionSixLayerLifecycleInDb,
+  upsertPreferenceInDb,
+  upsertSixLayerRecordInDb,
+  validateSixLayerV8Columns,
+  verifySQLiteBackupStore,
+} from './six-layer-projection-store'
+import type {
+  CanonicalMemoryLayer,
+  ExtractedExperienceCandidate,
+  ExtractionOutboxJob,
+  MemoryLifecycleState,
+  MemoryPreferenceRecord,
+  SixLayerMemoryRecord,
+  StrategyPolicyCell,
+} from '@codebuff/common/types/memory-six-layer'
 import {
   detectContradictions,
   extractStableChunkIds,
@@ -149,11 +191,14 @@ import type { ConceptCorpusEntry, ConceptExpansion } from './concept-index'
 import {
   MemoryPlaybookSchema,
   PlaybookCountersSchema,
+  PlaybookShadowObservationEventSchema,
   computeTriggerSignature,
   type MemoryPlaybook,
   type PlaybookEnforcement,
   type PlaybookGateOutcome,
   type PlaybookScope,
+  type PlaybookShadowObservationEvent,
+  type PlaybookShadowSummary,
   type PlaybookStatus,
   type PlaybookTrigger,
 } from '../../../../common/src/types/memory-playbook'
@@ -186,8 +231,10 @@ export type RuntimeNeutralMemoryEventV2 = MemoryEventEnvelope
  * collisions no longer overwrite actions or ordered message memberships.
  * Version 7 adds immutable original-text references and transactional retention;
  * older writers must not bypass pins, expiry or persistent cutoff records.
+ * Version 8 adds six-layer projections, transactional extraction outbox,
+ * project/user-global preferences, and metacognitive strategy policy tables.
  */
-const SCHEMA_VERSION = 7
+const SCHEMA_VERSION = 8
 const DEFAULT_DATABASE_PATH = join('.openbuff', 'memory', 'memory-v2.sqlite')
 const DEFAULT_BUSY_TIMEOUT_MS = 2_500
 const MAX_BUSY_TIMEOUT_MS = 10_000
@@ -359,6 +406,8 @@ export interface BunSQLiteMemoryRepositoryOptions {
   repositoryRoot?: string
   databasePath?: string
   busyTimeoutMs?: number
+  /** Optional isolated path for cross-project user-global preferences (zero repo payload). */
+  userGlobalPreferencesPath?: string
   /**
    * Strict opt-in gate. When true, open() refuses every bun:sqlite store
    * because this driver offers no descriptor-relative or no-follow/beneath
@@ -596,6 +645,7 @@ export class BunSQLiteMemoryRepository
     private readonly recallExpander?: BunSQLiteMemoryRepositoryOptions['recallExpander'],
     private readonly contextArchiveRetention: Readonly<ContextArchiveRetentionPolicy> = captureArchiveRetention(),
     private readonly archiveNow: () => number = Date.now,
+    private readonly globalPreferenceStore?: UserGlobalPreferenceStore,
   ) {
     this.databasePath = databasePath
   }
@@ -664,7 +714,7 @@ export class BunSQLiteMemoryRepository
       verifyOpenedDatabasePath(preparedPath)
       database.exec(`PRAGMA busy_timeout = ${timeout}`)
       database.exec('PRAGMA foreign_keys = ON')
-      migrate(database)
+      migrate(database, preparedPath.databasePath)
       secureDatabaseFiles(preparedPath)
       database.exec('PRAGMA synchronous = NORMAL')
       const journalMode = readPragmaString(
@@ -684,6 +734,9 @@ export class BunSQLiteMemoryRepository
           options.recallExpander,
           archivePolicy,
           archiveNow,
+          options.userGlobalPreferencesPath
+            ? new UserGlobalPreferenceStore(options.userGlobalPreferencesPath)
+            : undefined,
         ),
         openPosture: SQLITE_OPEN_POSTURE,
       }
@@ -1007,6 +1060,7 @@ export class BunSQLiteMemoryRepository
             applyProjection(this.database, event, sequence)
             setProjectionCursor(this.database, sequence)
             setClaimDedupBackfillCursor(this.database, sequence)
+            setSixLayerBackfillCursor(this.database, sequence)
             results.push({ eventId: event.eventId, sequence, duplicate: false })
           }
         }
@@ -1106,7 +1160,9 @@ export class BunSQLiteMemoryRepository
     }
   }
 
-  async rebuildProjections(): Promise<
+  async rebuildProjections(
+    maxEvents: number = MAX_REPLAY_EVENTS,
+  ): Promise<
     MemoryV2Result<{
       cursor: number
       projectedEvents: number
@@ -1123,9 +1179,10 @@ export class BunSQLiteMemoryRepository
         this.database.exec('DELETE FROM memory_usage')
         // claim_dedup is rebuilt from the surviving log during the replay.
         this.database.exec('DELETE FROM claim_dedup')
+        clearSixLayerProjection(this.database)
         clearKnowledgeProjection(this.database)
         setProjectionCursor(this.database, 0)
-        return replayProjections(this.database)
+        return replayProjections(this.database, maxEvents)
       })
       return { status: 'ok', ...rebuild.immediate() }
     } catch (error) {
@@ -2219,6 +2276,135 @@ export class BunSQLiteMemoryRepository
     }
   }
 
+  /**
+   * Persist a deduplicated, non-enforcing shadow observation for an inject-only
+   * playbook (M2). Keyed by (playbook_id, playbook_updated_at, actor_agent_type,
+   * action_key) so duplicate callbacks are idempotent while enforcement counters
+   * on memory_playbooks stay untouched.
+   */
+  async recordPlaybookShadowObservation(
+    event: PlaybookShadowObservationEvent,
+  ): Promise<void> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    try {
+      const parsed = PlaybookShadowObservationEventSchema.parse(event)
+      const row = this.database
+        .query(
+          'SELECT workspace_id, updated_at FROM memory_playbooks WHERE playbook_id = ?1',
+        )
+        .get(parsed.playbookId) as {
+        workspace_id: string
+        updated_at: number
+      } | null
+      if (!row) {
+        throw new MemoryV2StorageError({
+          kind: 'invalid',
+          message: 'The playbook was not found.',
+          retryable: false,
+        })
+      }
+      const dedupKey = createHash('sha256')
+        .update(
+          `${parsed.playbookId}\u0000${parsed.playbookUpdatedAt}\u0000${parsed.actorAgentType}\u0000${parsed.actionKey}`,
+        )
+        .digest('hex')
+      this.database
+        .query(
+          `INSERT INTO playbook_shadow_observations (
+             dedup_key, workspace_id, playbook_id, playbook_updated_at,
+             actor_agent_type, action_key, prerequisites_satisfied,
+             would_warn, missing_count, outcome, observed_at
+           ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+           ON CONFLICT(dedup_key) DO UPDATE SET
+             outcome = CASE
+               WHEN excluded.outcome = 'falsePositive' THEN 'falsePositive'
+               WHEN playbook_shadow_observations.outcome = 'falsePositive' THEN 'falsePositive'
+               ELSE excluded.outcome
+             END,
+             observed_at = MAX(playbook_shadow_observations.observed_at, excluded.observed_at)`,
+        )
+        .run(
+          dedupKey,
+          row.workspace_id,
+          parsed.playbookId,
+          parsed.playbookUpdatedAt,
+          parsed.actorAgentType,
+          parsed.actionKey,
+          parsed.prerequisitesSatisfied ? 1 : 0,
+          parsed.wouldWarn ? 1 : 0,
+          parsed.missingCount,
+          parsed.outcome,
+          parsed.observedAt,
+        )
+    } catch (error) {
+      if (error instanceof MemoryV2StorageError) throw error
+      throw new MemoryV2StorageError(classifyStorageError(error))
+    }
+  }
+
+  async getPlaybookShadowSummaries(
+    workspaceId: string,
+  ): Promise<Map<string, PlaybookShadowSummary>> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    try {
+      const rows = this.database
+        .query(
+          `SELECT s.playbook_id,
+                  s.playbook_updated_at,
+                  SUM(CASE WHEN s.outcome IN ('eligible', 'falsePositive') THEN 1 ELSE 0 END) AS eligible_fires,
+                  SUM(CASE WHEN s.prerequisites_satisfied = 1 AND s.outcome = 'eligible' THEN 1 ELSE 0 END) AS satisfied_count,
+                  SUM(CASE WHEN s.would_warn = 1 THEN 1 ELSE 0 END) AS would_warn_count,
+                  SUM(CASE WHEN s.outcome = 'falsePositive' THEN 1 ELSE 0 END) AS fp_count,
+                  SUM(CASE WHEN s.outcome = 'unknown' THEN 1 ELSE 0 END) AS unknown_count,
+                  MAX(s.observed_at) AS last_observed_at
+             FROM playbook_shadow_observations s
+             JOIN memory_playbooks p
+               ON p.playbook_id = s.playbook_id
+              AND p.updated_at = s.playbook_updated_at
+            WHERE s.workspace_id = ?1
+            GROUP BY s.playbook_id, s.playbook_updated_at`,
+        )
+        .all(workspaceId) as Array<{
+        playbook_id: string
+        playbook_updated_at: number
+        eligible_fires: number
+        satisfied_count: number
+        would_warn_count: number
+        fp_count: number
+        unknown_count: number
+        last_observed_at: number | null
+      }>
+      const map = new Map<string, PlaybookShadowSummary>()
+      for (const r of rows) {
+        const revision = createHash('sha256')
+          .update(
+            `${r.playbook_id}:${r.playbook_updated_at}:${r.eligible_fires}:${r.satisfied_count}:${r.would_warn_count}:${r.fp_count}:${r.unknown_count}:${r.last_observed_at ?? 0}`,
+          )
+          .digest('hex')
+          .slice(0, 16)
+        map.set(r.playbook_id, {
+          playbookId: r.playbook_id,
+          playbookUpdatedAt: Number(r.playbook_updated_at),
+          eligibleFires: Number(r.eligible_fires ?? 0),
+          prerequisitesSatisfiedCount: Number(r.satisfied_count ?? 0),
+          wouldWarnCount: Number(r.would_warn_count ?? 0),
+          falsePositives: Number(r.fp_count ?? 0),
+          unknownOutcomes: Number(r.unknown_count ?? 0),
+          ...(r.last_observed_at !== null
+            ? { lastObservedAt: Number(r.last_observed_at) }
+            : {}),
+          revision,
+        })
+      }
+      return map
+    } catch (error) {
+      if (error instanceof MemoryV2StorageError) throw error
+      throw new MemoryV2StorageError(classifyStorageError(error))
+    }
+  }
+
   /** Change a playbook's lifecycle status (e.g. retire a noisy rule). */
   async setPlaybookStatus(
     playbookId: string,
@@ -2312,6 +2498,15 @@ export class BunSQLiteMemoryRepository
     }
   }
 
+  async queryActive(
+    request: Omit<MemoryRetrievalRequest, 'includeHistorical'>,
+  ): Promise<MemoryQueryOutcome> {
+    return this.query({
+      ...request,
+      includeHistorical: false,
+    })
+  }
+
   async query(request: MemoryRetrievalRequest): Promise<MemoryQueryOutcome> {
     const parsed = MemoryRetrievalRequestSchema.safeParse(request)
     if (!parsed.success)
@@ -2372,6 +2567,8 @@ export class BunSQLiteMemoryRepository
     const parsed = MemoryVerifyRequestSchema.safeParse(request)
     if (!parsed.success)
       return rejectedOutcome('The memory verify request is invalid.')
+    const unavailable = this.requireOpen()
+    if (unavailable) return operationFailureOutcome(unavailable.error)
     const action = parsed.data.action
     if (
       action.kind === 'verify' &&
@@ -2390,9 +2587,57 @@ export class BunSQLiteMemoryRepository
       action,
     })
     const hash = createHash('sha256').update(identity).digest('hex')
-    const timestamp = new Date(
-      Date.UTC(2020, 0, 1) + Number.parseInt(hash.slice(0, 8), 16) * 1_000,
-    ).toISOString()
+    const eventId = `verify:${hash.slice(0, 40)}`
+    try {
+      const prior = this.database
+        .query(
+          `SELECT sequence, event_id, idempotency_key, event_type, occurred_at,
+                  payload_json, metadata_json, task_id, session_id, artifact_id
+             FROM memory_events
+            WHERE event_id = ?1
+              AND json_extract(metadata_json, '$.projectId') = ?2
+            LIMIT 1`,
+        )
+        .get(eventId, parsed.data.projectId) as EventRow | null
+      if (prior) {
+        return MemoryVerifyOutcomeSchema.parse({
+          outcome: 'recorded',
+          event: envelopeFromRow(prior),
+        })
+      }
+      if (action.kind === 'verify') {
+        const retractedClaim = this.database
+          .query(
+            `SELECT 1 FROM memory_claims
+              WHERE entity_id = ?1
+                AND json_extract(state_json, '$.status') IN ('forgotten', 'superseded', 'corrected')
+              LIMIT 1`,
+          )
+          .get(action.observationId)
+        const retractedSixLayer = this.database
+          .query(
+            `SELECT 1 FROM memory_six_layer_projections
+              WHERE record_id = ?1
+                AND project_id = ?2
+                AND (
+                  lifecycle IN ('forgotten', 'superseded', 'corrected', 'expired', 'retired')
+                  OR verification_state IN ('forgotten', 'superseded', 'corrected', 'expired', 'retired')
+                )
+              LIMIT 1`,
+          )
+          .get(action.observationId, parsed.data.projectId)
+        if (retractedClaim || retractedSixLayer) {
+          return rejectedOutcome(
+            'Cannot verify a retracted or forgotten observation.',
+          )
+        }
+      }
+    } catch (error) {
+      return MemoryVerifyOutcomeSchema.parse(
+        operationFailureOutcome(classifyStorageError(error)),
+      )
+    }
+    const timestamp = new Date().toISOString()
     const eventType =
       action.kind === 'verify'
         ? 'evidence.verified'
@@ -2437,7 +2682,7 @@ export class BunSQLiteMemoryRepository
       schemaVersion: 2,
       eventSchemaVersion: 1,
       eventType,
-      eventId: `verify:${hash.slice(0, 40)}`,
+      eventId,
       projectId: parsed.data.projectId,
       sessionId: parsed.data.sessionId,
       occurredAt: timestamp,
@@ -2450,8 +2695,29 @@ export class BunSQLiteMemoryRepository
         events: [draft],
       }),
     )
-    if (appended.outcome !== 'appended')
+    if (appended.outcome !== 'appended') {
+      try {
+        const raced = this.database
+          .query(
+            `SELECT sequence, event_id, idempotency_key, event_type, occurred_at,
+                    payload_json, metadata_json, task_id, session_id, artifact_id
+               FROM memory_events
+              WHERE event_id = ?1
+                AND json_extract(metadata_json, '$.projectId') = ?2
+              LIMIT 1`,
+          )
+          .get(draft.eventId, parsed.data.projectId) as EventRow | null
+        if (raced) {
+          return MemoryVerifyOutcomeSchema.parse({
+            outcome: 'recorded',
+            event: envelopeFromRow(raced),
+          })
+        }
+      } catch {
+        // Fall through to primary append outcome.
+      }
       return MemoryVerifyOutcomeSchema.parse(appended)
+    }
     try {
       const row = this.database
         .query(
@@ -2492,7 +2758,7 @@ export class BunSQLiteMemoryRepository
     } catch (error) {
       return rejectedOutcome(classifyStorageError(error).message)
     }
-    const result = await this.rebuildProjections()
+    const result = await this.rebuildProjections(Number.MAX_SAFE_INTEGER)
     if (result.status === 'error') return operationFailureOutcome(result.error)
     return {
       outcome: 'rebuilt',
@@ -2828,6 +3094,393 @@ export class BunSQLiteMemoryRepository
     return this.selectGCandidates(request)
   }
 
+  async upsertSixLayerRecord(
+    record: Omit<SixLayerMemoryRecord, 'visibilityRevision'> & {
+      visibilityRevision?: number
+    },
+  ): Promise<SixLayerMemoryRecord> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return upsertSixLayerRecordInDb(this.database, record)
+  }
+
+  async querySixLayerRecords(request: {
+    projectId: string
+    worktreeId?: string
+    layers?: readonly CanonicalMemoryLayer[]
+    subject?: string
+    excludeStale?: boolean
+    includeRetracted?: boolean
+    limit?: number
+  }): Promise<{
+    visibilityRevision: number
+    records: SixLayerMemoryRecord[]
+  }> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return querySixLayerRecordsInDb(this.database, request)
+  }
+
+  async transitionSixLayerLifecycle(request: {
+    projectId: string
+    recordId: string
+    toLifecycle: MemoryLifecycleState
+    reason: string
+    supersededById?: string
+    observedDigest?: string
+    occurredAt?: string
+  }): Promise<SixLayerMemoryRecord | null> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return transitionSixLayerLifecycleInDb(this.database, request)
+  }
+
+  async enqueueExtractionOutbox(request: {
+    projectId: string
+    taskId: string
+    terminalEventId: string
+    extractorVersion?: string
+    candidate: ExtractedExperienceCandidate
+    nowIso?: string
+  }): Promise<ExtractionOutboxJob> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return enqueueExtractionOutboxInDb(this.database, request)
+  }
+
+  async processExtractionOutbox(request: {
+    projectId: string
+    maxJobs?: number
+    nowIso?: string
+  }): Promise<{
+    processed: number
+    completed: number
+    quarantined: number
+    failed: number
+  }> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return processExtractionOutboxInDb(this.database, request)
+  }
+
+  async listExtractionOutbox(request: {
+    projectId: string
+    status?: ExtractionOutboxJob['status']
+    limit?: number
+  }): Promise<ExtractionOutboxJob[]> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return listExtractionOutboxInDb(this.database, request)
+  }
+
+  async upsertPreference(
+    preference: MemoryPreferenceRecord,
+  ): Promise<MemoryPreferenceRecord> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return upsertPreferenceInDb(
+      this.database,
+      preference,
+      this.globalPreferenceStore,
+    )
+  }
+
+  async revokePreference(request: {
+    preferenceId: string
+    scope?: 'project' | 'user-global'
+    projectId?: string
+    revokedBy: string
+    revokedAt?: string
+  }): Promise<MemoryPreferenceRecord | null> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return revokePreferenceInDb(
+      this.database,
+      request,
+      this.globalPreferenceStore,
+    )
+  }
+
+  async listPreferences(request: {
+    projectId?: string
+    includeGlobal?: boolean
+    includeRevoked?: boolean
+  }): Promise<MemoryPreferenceRecord[]> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return listPreferencesInDb(
+      this.database,
+      request,
+      this.globalPreferenceStore,
+    )
+  }
+
+  async recordStrategyOutcome(request: {
+    projectId: string
+    strategyId: string
+    strategyVersion: string
+    taskClass: string
+    matchedTasks: number
+    distinctRepos: number
+    verifiedSuccesses: number
+    verifiedFailures: number
+    additionalRegressions?: number
+    repeatedErrors?: number
+    ciLower95: number
+    driftDetected?: boolean
+    revoked?: boolean
+    updatedAt?: string
+  }): Promise<StrategyPolicyCell> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return recordStrategyOutcomeInDb(this.database, request)
+  }
+
+  async listStrategyPolicies(request: {
+    projectId: string
+  }): Promise<StrategyPolicyCell[]> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return listStrategyPoliciesInDb(this.database, request.projectId)
+  }
+
+  async revertStrategyPolicyCell(request: {
+    projectId: string
+    strategyId: string
+    strategyVersion: string
+    taskClass: string
+    mode: 'previous' | 'fixed-default'
+    nowIso?: string
+  }): Promise<StrategyPolicyCell | null> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return revertStrategyPolicyInDb(this.database, request)
+  }
+
+  async getSixLayerStatusSummary(request: {
+    projectId: string
+  }): Promise<MemorySixLayerStatusSummary> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return getSixLayerStatusSummaryInDb(
+      this.database,
+      this.databasePath,
+      request.projectId,
+      SCHEMA_VERSION,
+    )
+  }
+
+  async createConsistentBackup(request: {
+    destinationPath: string
+  }): Promise<MemoryBackupReceipt> {
+    const unavailable = this.requireOpen()
+    if (unavailable) throw new MemoryV2StorageError(unavailable.error)
+    return createConsistentSQLiteBackup(
+      this.database,
+      request.destinationPath,
+      SCHEMA_VERSION,
+    )
+  }
+
+  async verifyBackupStore(request: {
+    backupPath: string
+  }): Promise<MemoryBackupVerification> {
+    return verifySQLiteBackupStore(request.backupPath, SCHEMA_VERSION, validateSchemaShape)
+  }
+
+  /** Validate a private copy before taking the live writer lock. Never swap
+   * the file underneath open SQLite handles or remove their WAL sidecars. */
+  restoreBackup(request: {
+    projectId: string
+    backupPath: string
+    safetyPath?: string
+  }): MemoryBackupVerification {
+    this.requireBoundProject(request.projectId)
+    const source = request.backupPath
+    if (
+      realpathSync(source) !== source ||
+      source === realpathSync(this.databasePath) ||
+      !lstatSync(source).isFile() ||
+      ['-wal', '-journal'].some((suffix) => existsSync(source + suffix))
+    )
+      throw new Error('Restore requires a standalone backup file.')
+    const directory = mkdtempSync(join(dirname(this.databasePath), '.restore-'))
+    try {
+      const stagedPath = join(directory, 'snapshot.sqlite')
+      copyFileSync(source, stagedPath, constants.COPYFILE_EXCL)
+      chmodSync(stagedPath, 0o600)
+      const verification = verifySQLiteBackupStore(
+        stagedPath,
+        SCHEMA_VERSION,
+        validateSchemaShape,
+      )
+      if (!verification.valid) return verification
+      const staged = new Database(stagedPath, { strict: true })
+      try {
+        staged.exec('PRAGMA foreign_keys = ON')
+        migrate(staged)
+        validateSnapshot(staged, request.projectId)
+        if (
+          readPragmaString(staged, 'PRAGMA journal_mode = DELETE', 'journal_mode') !==
+          'delete'
+        ) {
+          throw incompatibleSchemaError()
+        }
+      } finally {
+        staged.close()
+      }
+      if (request.safetyPath) {
+        this.replaceFromSnapshot(stagedPath, request.safetyPath, request.projectId)
+      }
+      return verification
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  }
+
+  private copyAttachedSnapshotIntoMain(db: Database, projectId: string): void {
+    db.exec('PRAGMA defer_foreign_keys = ON')
+    // Copy only base relational tables; never copy FTS virtual or FTS shadow
+    // tables directly (rebuilding FTS from copied base tables preserves B-tree
+    // invariants and avoids FTS5 shadow-row primary-key corruption).
+    const tables = db
+      .query(
+        `SELECT name FROM pragma_table_list
+          WHERE schema = 'main'
+            AND type = 'table'
+            AND name NOT LIKE 'sqlite_%'
+            AND name <> 'memory_store_capabilities'
+            AND name NOT LIKE '%_fts'
+            AND name NOT LIKE '%_fts_%'`,
+      )
+      .all() as Array<{ name: string }>
+    db.exec('DROP TRIGGER IF EXISTS main.memory_events_no_delete')
+    for (const { name } of tables) {
+      if (!/^[a-z0-9_]+$/.test(name)) throw incompatibleSchemaError()
+      db.exec(`DELETE FROM main."${name}"`)
+    }
+    try {
+      db.exec("DELETE FROM main.sqlite_sequence WHERE name = 'memory_events'")
+    } catch {
+      /* sqlite_sequence may not exist yet on an empty database */
+    }
+    for (const { name } of tables) {
+      const columns = (
+        db.query(`PRAGMA main.table_info("${name}")`).all() as Array<{
+          name: string
+        }>
+      )
+        .map((column) => '"' + column.name.replaceAll('"', '""') + '"')
+        .join(',')
+      db.exec(
+        `INSERT INTO main."${name}" (${columns}) SELECT ${columns} FROM incoming."${name}"`,
+      )
+    }
+    const bound = db
+      .query(
+        "SELECT value FROM main.memory_projection_metadata WHERE key = 'project_id'",
+      )
+      .get() as { value: string } | null
+    if (!bound) {
+      db.query(
+        "INSERT INTO main.memory_projection_metadata(key, value) VALUES ('project_id', ?1)",
+      ).run(projectId)
+    }
+    for (const ftsTable of ['memory_knowledge_fts', 'context_archive_fts']) {
+      const present = db
+        .query(
+          "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = ?1",
+        )
+        .get(ftsTable)
+      if (present) {
+        db.exec(`INSERT INTO main.${ftsTable}(${ftsTable}) VALUES ('rebuild')`)
+      }
+    }
+    db.exec(NO_DELETE_TRIGGER_SQL)
+    validateSnapshot(db, projectId)
+  }
+
+  private replaceFromSnapshot(
+    stagedPath: string,
+    safetyPath: string,
+    projectId: string,
+  ): void {
+    const db = this.database
+    // Changing out of WAL refuses concurrent WAL clients. The exclusive
+    // transaction below also excludes rollback-journal readers and writers.
+    if (
+      readPragmaString(db, 'PRAGMA journal_mode = DELETE', 'journal_mode') !==
+      'delete'
+    ) {
+      throw new Error('Store is in use.')
+    }
+    try {
+      const revision = verifiedSafetyCopy(db, safetyPath, SCHEMA_VERSION)
+      db.run('ATTACH DATABASE ? AS incoming', [stagedPath])
+      try {
+        db.transaction(() => {
+          assertUnchanged(db, revision, SCHEMA_VERSION)
+          this.requireBoundProject(projectId)
+          this.copyAttachedSnapshotIntoMain(db, projectId)
+        }).exclusive()
+      } finally {
+        db.exec('DETACH DATABASE incoming')
+      }
+    } finally {
+      db.exec('PRAGMA journal_mode = WAL')
+    }
+    // Verify a fresh reopen against the live file; automatically roll back from
+    // safetyPath if reopening fails for any reason.
+    if (this.databasePath !== ':memory:') {
+      let reopenCheck: Database | undefined
+      try {
+        reopenCheck = new Database(this.databasePath, {
+          readonly: true,
+          strict: true,
+        })
+        validateSchemaShape(reopenCheck, SCHEMA_VERSION)
+        validateSnapshot(reopenCheck, projectId)
+        if (
+          readPragmaString(
+            reopenCheck,
+            'PRAGMA integrity_check(1)',
+            'integrity_check',
+          ) !== 'ok'
+        ) {
+          throw corruptStoreError()
+        }
+      } catch (reopenError) {
+        reopenCheck?.close()
+        reopenCheck = undefined
+        if (existsSync(safetyPath)) {
+          try {
+            if (
+              readPragmaString(
+                db,
+                'PRAGMA journal_mode = DELETE',
+                'journal_mode',
+              ) === 'delete'
+            ) {
+              db.run('ATTACH DATABASE ? AS incoming', [safetyPath])
+              try {
+                db.transaction(() => {
+                  this.copyAttachedSnapshotIntoMain(db, projectId)
+                }).exclusive()
+              } finally {
+                db.exec('DETACH DATABASE incoming')
+              }
+            }
+          } finally {
+            db.exec('PRAGMA journal_mode = WAL')
+          }
+        }
+        throw reopenError
+      } finally {
+        reopenCheck?.close()
+      }
+    }
+  }
+
   async privilegedCompact(
     input: PrivilegedCompactionInput,
   ): Promise<PrivilegedCompactionResult> {
@@ -3084,6 +3737,7 @@ export class BunSQLiteMemoryRepository
       this.database.exec('DELETE FROM memory_usage')
       // claim_dedup is rebuilt from the surviving log during the replay.
       this.database.exec('DELETE FROM claim_dedup')
+      clearSixLayerProjection(this.database)
       clearKnowledgeProjection(this.database)
       setProjectionCursor(this.database, 0)
       replayProjections(this.database, Number.MAX_SAFE_INTEGER)
@@ -3502,6 +4156,7 @@ function validateSchemaShape(database: Database, version: number): void {
       'context_archive_original_refs',
       'context_archive_cutoffs',
     )
+  if (version >= 8) requiredTables.push(...SIX_LAYER_V8_TABLES)
   const tables = database
     .query(
       `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${requiredTables.map(() => '?').join(',')})`,
@@ -3576,6 +4231,9 @@ function validateSchemaShape(database: Database, version: number): void {
       'archived_at',
       'reason',
     ])
+  }
+  if (version >= 8) {
+    validateSixLayerV8Columns(database, assertTableColumns)
   }
   const triggers = database
     .query(
@@ -3681,16 +4339,133 @@ function boundedBusyTimeout(value: number | undefined): number {
   return Math.min(Math.max(value, 1), MAX_BUSY_TIMEOUT_MS)
 }
 
-function migrate(database: Database): void {
+function validateSnapshot(db: Database, projectId: string): void {
+  validateSchemaShape(db, SCHEMA_VERSION)
+  const bound = db
+    .query("SELECT value FROM memory_projection_metadata WHERE key = 'project_id'")
+    .get() as { value: string } | null
+  if (bound === null) {
+    const hasRows =
+      Boolean(db.query('SELECT 1 FROM memory_events LIMIT 1').get()) ||
+      Boolean(db.query('SELECT 1 FROM memory_playbooks LIMIT 1').get()) ||
+      Boolean(db.query('SELECT 1 FROM playbook_shadow_observations LIMIT 1').get()) ||
+      SIX_LAYER_V8_TABLES.some((t) =>
+        Boolean(db.query(`SELECT 1 FROM ${t} LIMIT 1`).get()),
+      )
+    if (hasRows) throw invalidProjectStoreError()
+  } else if (bound.value !== projectId) {
+    throw invalidProjectStoreError()
+  }
+  for (const table of SIX_LAYER_V8_TABLES) {
+    if (
+      db
+        .query(
+          `SELECT 1 FROM ${table} WHERE project_id IS NOT NULL AND project_id <> ?1 LIMIT 1`,
+        )
+        .get(projectId)
+    )
+      throw invalidProjectStoreError()
+  }
+  for (const table of ['memory_playbooks', 'playbook_shadow_observations']) {
+    if (db.query(`SELECT 1 FROM ${table} WHERE workspace_id <> ?1 LIMIT 1`).get(projectId))
+      throw invalidProjectStoreError()
+  }
+  for (const row of db.query('SELECT * FROM memory_events ORDER BY sequence').iterate() as Iterable<EventRow>) {
+    validateCanonicalProjectionRow(row)
+    const owner = eventProjectId(preparedEventFromRow(row))
+    if (owner && owner !== projectId) throw invalidProjectStoreError()
+  }
+  if (
+    db.query('PRAGMA main.foreign_key_check').get() ||
+    readPragmaString(db, 'PRAGMA main.integrity_check(1)', 'integrity_check') !== 'ok'
+  )
+    throw corruptStoreError()
+}
+
+function verifiedSafetyCopy(db: Database, path: string, version: number): number {
+  const revision = readPragmaNumber(db, 'PRAGMA data_version', 'data_version')
+  const receipt = createConsistentSQLiteBackup(db, path, version)
+  const verified = verifySQLiteBackupStore(path, SCHEMA_VERSION, validateSchemaShape)
+  if (!verified.valid || verified.schemaVersion !== version ||
+      verified.canonicalEventCount !== receipt.canonicalEventCount ||
+      verified.lastSequence !== receipt.lastSequence) throw corruptStoreError()
+  return revision
+}
+
+function assertUnchanged(db: Database, revision: number, version: number): void {
+  if (readPragmaNumber(db, 'PRAGMA data_version', 'data_version') !== revision ||
+      readPragmaNumber(db, 'PRAGMA user_version', 'user_version') !== version) {
+    throw new Error('Memory store changed during backup. Retry when other writers have closed.')
+  }
+}
+
+function migrate(database: Database, livePath?: string): void {
   const version = readPragmaNumber(
     database,
     'PRAGMA user_version',
     'user_version',
   )
-  if (version > SCHEMA_VERSION) throw incompatibleSchemaError()
-
+  if (version < 0 || version > SCHEMA_VERSION) throw incompatibleSchemaError()
+  if (version === 0 && database.query("SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get()) throw incompatibleSchemaError()
+  // VACUUM INTO includes committed WAL frames. Check data_version again
+  // under the write lock so the recovery copy matches the migrated state.
+  let revision: number | undefined
+  let safetyBackupPath: string | undefined
+  if (livePath && version > 0 && version < SCHEMA_VERSION) {
+    const dir = join(dirname(livePath), 'backups')
+    if (!existsSync(dir)) mkdirSync(dir, { mode: 0o700 })
+    assertSafeDirectory(dir)
+    safetyBackupPath = join(dir, `pre-upgrade-v${version}-${randomUUID()}.sqlite`)
+    revision = verifiedSafetyCopy(database, safetyBackupPath, version)
+    // Prune oldest pre-upgrade snapshots beyond 5 so repeated fault retries stay bounded.
+    try {
+      const prefix = `pre-upgrade-v${version}-`
+      const matching = readdirSync(dir)
+        .filter((name) => name.startsWith(prefix) && name.endsWith('.sqlite'))
+        .map((name) => {
+          const full = join(dir, name)
+          return { full, mtimeMs: statSync(full).mtimeMs }
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      for (const stale of matching.slice(5)) {
+        rmSync(stale.full, { force: true })
+      }
+    } catch {
+      /* best-effort snapshot cap */
+    }
+    // Rehearse the full schema & six-layer migration on an isolated sibling copy
+    // BEFORE opening any write transaction on the live store.
+    const stageDir = mkdtempSync(join(dirname(livePath), '.upgrade-stage-'))
+    try {
+      const stagedPath = join(stageDir, 'staged.sqlite')
+      copyFileSync(safetyBackupPath, stagedPath, constants.COPYFILE_EXCL)
+      chmodSync(stagedPath, 0o600)
+      const stagedDb = new Database(stagedPath, { strict: true })
+      try {
+        stagedDb.exec('PRAGMA foreign_keys = ON')
+        migrate(stagedDb)
+        if (
+          readPragmaNumber(stagedDb, 'PRAGMA user_version', 'user_version') !==
+            SCHEMA_VERSION ||
+          readPragmaString(
+            stagedDb,
+            'PRAGMA integrity_check(1)',
+            'integrity_check',
+          ) !== 'ok'
+        ) {
+          throw corruptStoreError()
+        }
+        validateSchemaShape(stagedDb, SCHEMA_VERSION)
+      } finally {
+        stagedDb.close()
+      }
+    } finally {
+      rmSync(stageDir, { recursive: true, force: true })
+    }
+  }
   database.exec('BEGIN IMMEDIATE')
   try {
+    if (revision !== undefined) assertUnchanged(database, revision, version)
     if (version < 1) database.exec(MIGRATION_1)
     if (version < 2) database.exec(MIGRATION_2)
     // Additive P4 projection table: created idempotently on every open so
@@ -3749,6 +4524,8 @@ function migrate(database: Database): void {
     // existing stores gain it without a structural migration. Nothing here
     // touches the canonical event log or its append-only triggers.
     database.exec(MEMORY_PLAYBOOKS_DDL)
+    database.exec(PLAYBOOK_SHADOW_OBSERVATIONS_DDL)
+    database.exec(SIX_LAYER_V8_DDL)
     inferAndBindProject(database)
     // A v1->v2 migration replay must stay correct-and-complete: truncating it
     // would leave the projections partially applied while the migration commits,
@@ -3766,6 +4543,7 @@ function migrate(database: Database): void {
       // marker bounds the replay to events appended since the last backfill,
       // covering histories written by builds that never maintained it.
       backfillClaimDedup(database)
+      backfillSixLayer(database)
     }
     // stale-claim-dedup-after-legacy-compaction repair (defense in depth
     // behind the user_version gate above): any path that deletes canonical
@@ -3783,6 +4561,29 @@ function migrate(database: Database): void {
     )
     if (version !== SCHEMA_VERSION)
       database.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
+    if (version !== SCHEMA_VERSION) {
+      validateSchemaShape(database, SCHEMA_VERSION)
+      if (
+        database.query('PRAGMA foreign_key_check').get() ||
+        readPragmaString(database, 'PRAGMA quick_check(1)', 'quick_check') !== 'ok'
+      )
+        throw corruptStoreError()
+      if (safetyBackupPath) {
+        database
+          .query(
+            `INSERT INTO memory_projection_metadata(key, value) VALUES ('last_schema_upgrade_receipt', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+          )
+          .run(
+            JSON.stringify({
+              fromVersion: version,
+              toVersion: SCHEMA_VERSION,
+              safetyBackupPath,
+              upgradedAt: new Date().toISOString(),
+            }),
+          )
+      }
+    }
     database.exec('COMMIT')
   } catch (error) {
     database.exec('ROLLBACK')
@@ -3900,12 +4701,14 @@ function replayProjections(
     // claim_dedup was folded exactly through `cursor`, so the incremental
     // backfill marker must advance to the same point.
     setClaimDedupBackfillCursor(database, cursor)
+    setSixLayerBackfillCursor(database, cursor)
     return { cursor, projectedEvents, truncated: true }
   }
   if (cursor !== tail)
     throw new Error('Projection replay did not reach the canonical tail.')
   setProjectionCursor(database, tail)
   setClaimDedupBackfillCursor(database, tail)
+  setSixLayerBackfillCursor(database, tail)
   return { cursor: tail, projectedEvents, truncated: false }
 }
 
@@ -4034,6 +4837,24 @@ const MEMORY_PLAYBOOKS_DDL = `
     ON memory_playbooks(workspace_id, status);
   CREATE UNIQUE INDEX IF NOT EXISTS memory_playbooks_workspace_signature
     ON memory_playbooks(workspace_id, trigger_signature);
+`
+
+const PLAYBOOK_SHADOW_OBSERVATIONS_DDL = `
+  CREATE TABLE IF NOT EXISTS playbook_shadow_observations (
+    dedup_key TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    playbook_id TEXT NOT NULL,
+    playbook_updated_at INTEGER NOT NULL,
+    actor_agent_type TEXT NOT NULL,
+    action_key TEXT NOT NULL,
+    prerequisites_satisfied INTEGER NOT NULL CHECK (prerequisites_satisfied IN (0, 1)),
+    would_warn INTEGER NOT NULL CHECK (would_warn IN (0, 1)),
+    missing_count INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('eligible', 'falsePositive', 'unknown')),
+    observed_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS playbook_shadow_observations_workspace_playbook
+    ON playbook_shadow_observations(workspace_id, playbook_id, playbook_updated_at);
 `
 
 /**
@@ -4483,6 +5304,7 @@ function applyProjection(
     if (canonical && CANONICAL_EVENT_TYPES.has(event.eventType))
       applyKnowledgeEvent(database, envelopeFromPrepared(event, sequence))
     advanceKnowledgeCursor(database, sequence, event.occurredAt, event.eventId)
+    foldEventIntoSixLayerProjection(database, event, sequence)
   }
 
   switch (event.eventType) {
@@ -5116,6 +5938,33 @@ function backfillClaimDedup(database: Database): void {
     }
   }
   setClaimDedupBackfillCursor(database, cursor)
+}
+
+function backfillSixLayer(database: Database): void {
+  let cursor = readSixLayerBackfillCursor(database)
+  while (true) {
+    const rows = database
+      .query(
+        `SELECT sequence, event_id, idempotency_key, event_type, occurred_at,
+                payload_json, metadata_json, task_id, session_id, artifact_id
+           FROM memory_events
+          WHERE sequence > ?1
+          ORDER BY sequence
+          LIMIT ?2`,
+      )
+      .all(cursor, PAGE_SIZE) as EventRow[]
+    if (rows.length === 0) break
+    for (const row of rows) {
+      validateCanonicalProjectionRow(row)
+      foldEventIntoSixLayerProjection(
+        database,
+        preparedEventFromRow(row),
+        row.sequence,
+      )
+      cursor = row.sequence
+    }
+  }
+  setSixLayerBackfillCursor(database, cursor)
 }
 
 function isIdempotentMatch(row: EventRow, event: PreparedEvent): boolean {
@@ -5807,7 +6656,7 @@ async function buildLexicalResult(
   // merge happens before the existing reread cap so determinism and bounds are
   // preserved.
   const contradictionCandidates: ContradictionCandidate[] =
-    observationCandidates.flatMap(({ state }) => {
+    observationCandidates.flatMap(({ state, selectors }) => {
       const stableChunkIds = [
         ...new Set(
           state.observation.evidence.flatMap((evidence) =>
@@ -5815,11 +6664,49 @@ async function buildLexicalResult(
           ),
         ),
       ]
+      const paths: string[] = []
+      const symbols: string[] = []
+      const ranges: Array<{ path: string; startLine: number; endLine: number }> = []
+      let subject: string | undefined
+      let predicate: string | undefined
+      for (const sel of selectors) {
+        if (sel.kind === 'file' || sel.kind === 'json-pointer') {
+          paths.push(sel.path)
+        } else if (sel.kind === 'line-range' || sel.kind === 'chunk') {
+          paths.push(sel.path)
+          ranges.push({
+            path: sel.path,
+            startLine: sel.startLine,
+            endLine: sel.endLine,
+          })
+        } else if (sel.kind === 'symbol') {
+          paths.push(sel.path)
+          symbols.push(`${sel.path}#${sel.symbol}`)
+        }
+      }
+      for (const ev of state.observation.evidence) {
+        if (ev.artifact.location && !ev.artifact.location.includes('://')) {
+          paths.push(ev.artifact.location)
+        }
+        const meta = ev.provenance.metadata as Record<string, unknown> | undefined
+        if (meta && typeof meta === 'object') {
+          if (!subject && typeof meta.subject === 'string') subject = meta.subject
+          if (!predicate && typeof meta.predicate === 'string')
+            predicate = meta.predicate
+        }
+      }
+      const normalizedClaim = `${state.observation.summary.trim().toLowerCase()}\n${state.observation.detail.trim().toLowerCase()}`
       return [
         {
           observationId: state.observation.observationId,
           kind: state.observation.kind,
           stableChunkIds,
+          paths: [...new Set(paths)],
+          ...(ranges.length > 0 ? { ranges } : {}),
+          ...(symbols.length > 0 ? { symbols: [...new Set(symbols)] } : {}),
+          ...(subject ? { subject } : {}),
+          ...(predicate ? { predicate } : {}),
+          normalizedClaim,
           forgotten: state.forgotten,
           superseded: state.superseded,
           corrected: state.corrected,
@@ -5837,7 +6724,14 @@ async function buildLexicalResult(
   for (const candidate of observationCandidates) {
     if (!flaggedContradictionIds.has(candidate.id)) continue
     if (existingRereadIds.has(candidate.id)) continue
-    const firstSelector = candidate.selectors[0]
+    const fallbackLocation = candidate.state.observation.evidence.find(
+      (ev) => ev.artifact.location && !ev.artifact.location.includes('://'),
+    )?.artifact.location
+    const firstSelector =
+      candidate.selectors[0] ??
+      (fallbackLocation
+        ? ({ kind: 'file', path: fallbackLocation } as const)
+        : undefined)
     if (firstSelector === undefined) continue
     rereadCandidates.push({
       observationId: candidate.id,

@@ -1597,9 +1597,17 @@ async function collectPreciseWalk(
   mutationDelta: IndexMutationDelta,
   config: IndexingConfig,
 ): Promise<WalkProjectResult> {
-  const deletedPaths = new Set(
-    (mutationDelta.deletedPaths ?? []).map(normalizeMutationPath),
-  )
+  const deletedPathList = (mutationDelta.deletedPaths ?? [])
+    .map(normalizeMutationPath)
+    .filter(Boolean)
+  const deletedPaths = new Set(deletedPathList)
+  const isDeletedFileOrUnderDir = (relPath: string): boolean => {
+    if (deletedPaths.has(relPath)) return true
+    for (const del of deletedPathList) {
+      if (relPath.startsWith(`${del}/`)) return true
+    }
+    return false
+  }
   const changedPaths = (mutationDelta.changedPaths ?? []).map(
     normalizeMutationPath,
   )
@@ -1613,7 +1621,7 @@ async function collectPreciseWalk(
 
   const files: WalkedFile[] = []
   for (const [relativePath, indexed] of Object.entries(existing.files)) {
-    if (deletedPaths.has(relativePath)) continue
+    if (isDeletedFileOrUnderDir(relativePath)) continue
     const overlay = statedByPath.get(relativePath)
     if (overlay) {
       files.push(overlay)
@@ -1628,7 +1636,7 @@ async function collectPreciseWalk(
   for (const file of stated) {
     if (
       !existing.files[file.relativePath] &&
-      !deletedPaths.has(file.relativePath)
+      !isDeletedFileOrUnderDir(file.relativePath)
     ) {
       files.push(file)
     }

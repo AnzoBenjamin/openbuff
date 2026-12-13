@@ -1130,3 +1130,26 @@ describe('IndexManager.getStatus degraded classifier', () => {
     expect(status.message).toContain('Index coverage is partial')
   })
 })
+
+test('automatic mutations cannot bypass a parked failure or transient retry deadline', async () => {
+  const root = makeProject()
+  const mgr = IndexManager.getInstance(root, {})
+  const state = mgr as unknown as {
+    lastBuildError: { retryable: boolean; parked: boolean }
+    nextRetryAt: number
+    journalPromise: Promise<void>
+  }
+  for (const parked of [true, false]) {
+    state.lastBuildError = { parked, retryable: !parked }
+    state.nextRetryAt = parked ? 0 : Date.now() + 60_000
+    mgr.markPathsChanged({ changedPaths: ['src/auth.ts'], complete: true })
+    mgr.ensureBuilt()
+    mgr.refreshIfNeeded()
+    expect(mgr.query('loginUser').ready).toBe(false)
+    expect(await mgr.waitUntilReconciled()).toBe(false)
+    expect(mgr.getStatus().refreshing).toBe(false)
+  }
+  await state.journalPromise
+  mgr.retryBuild()
+  expect(await mgr.waitUntilReconciled()).toBe(true)
+})

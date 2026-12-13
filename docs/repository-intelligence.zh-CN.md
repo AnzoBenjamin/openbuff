@@ -1,4 +1,4 @@
-<!-- translation-source: docs/repository-intelligence.md; sha256: e30f821c9255306b086c922381c2e2865d93454f7e0d0db2c5236060fe169f51 -->
+<!-- translation-source: docs/repository-intelligence.md; sha256: 1c50f0674ab06e844fd1c99f09ebeaa913ad1f1289a851c09ff9a1f4a00b2804 -->
 <a id="repository-intelligence-and-durable-records"></a><!-- translation-anchor -->
 
 # 仓库智能与持久化记录
@@ -23,13 +23,13 @@
 - `packages/indexer/src/storage-port.ts` 定义规范化存储操作、
   分页和原子比较并交换。嵌入式实现支持
   Bun SQLite 和可移植的 Node 目录存储。原生 CLI 构建随附
-  `rust/crates/openbuff-intelligence`，它是位于
-  同一个适配端口之后的持久化 SQLite 服务。
-- 解析、图维护和排序仍在 TypeScript 中，使用现有的
-  Tree-sitter/SCIP 生产者。目前 Rust 负责规范化源索引存储
-  和事务。持久化知识和转录存储使用现有的
-  CLI SQLite 仓库。原生解析器或知识存储重写需要
-  单独进行对等性和工作负载测量。
+  `rust/crates/openbuff-intelligence`（且 `openbuff-native` 内嵌共享的
+  `rust/crates/openbuff-intelligence-core` 引擎），同时支持带长度前缀的
+  协议 v2 与向后兼容的 v1 规范化存储。
+- 结构化提取、增量符号/依赖图、词法倒排、可选量化语义向量以及校准线性排序由
+  `openbuff-intelligence-core` 与 `@codebuff/indexer`（`producer-registry`、
+  `scip-runner`、`ranker-model`）共享；当未配置或禁用学习权重时，确定性回退到固定基线权重。
+  持久化六层知识与转录存储使用 CLI SQLite v8 仓库。
 - 知识、规程和执行权限保留各自独立的契约。
   发现提示和旧事实不授予权限，也不满足先读
   后改能力的要求。当前的执行和变更门禁仍然适用。
@@ -65,12 +65,18 @@ SCIP 边；源代码、生产者配置和已声明依赖的变化会
 
 ## 知识与归档生命周期
 
-规范事件仍是重建和审计的来源。模式 7 保留
-模式 6 持续维护的知识投影，并新增不可变的原始工具文本
-引用，配合事务化归档保留。索引文本候选项和依赖
+规范事件仍是重建和审计的来源。模式 8 在模式 7 持续维护的知识投影与不可变原始工具文本引用的基础上，
+新增六个规范记忆层（`working`、`episodic`、`semantic`、`procedural`、`user`、`metacognitive`）、
+支持毒性任务隔离的事务化回合后提取发件箱（`memory_extraction_outbox`）、隐私隔离的项目级与
+`user-global` 偏好（`memory_preferences`），以及带经验贝叶斯 `±10%` 上限的策略自适应
+（`memory_strategy_outcomes`）。索引文本候选项和依赖
 有效性仍然与归档完整程度分离。事件尾部准入不再决定旧的固定事实是否
 可检索。可选语义检索会遍历符合条件的语料库，
 而非只考虑近期前缀。
+
+宿主提示词组装将上下文划分为独立的 `user`、`working`、`claim` 和 `procedure` 分带
+（`RepositoryContextPacket.bands`），并在输出 `sourceBriefing` 时避免与 `MEMORY_V2_CONTEXT`
+中已交付的声明重复。超出有界简报上限时会记录 `packet:overflow` 与 `overflowCount`。
 
 当前生产者为 `current-knowledge-2`，带有经过检查的序列游标和
 游标事件身份。回填按每页 250 个事件进行。已识别的 producer-1
@@ -245,9 +251,18 @@ SQLite 已分配页、WAL/FTS 开销和逻辑载荷分别
 视为可丢弃缓存。迁移和恢复测试使用一次性存储，
 绝不对操作人员的在线记忆数据库运行。
 
-旧版二进制文件拒绝较新的 SQLite 模式。回滚时使用升级前备份，或
-兼容的较新二进制文件提供的规范导出；绝不要降低
-`user_version` 来绕过兼容性检查。
+旧版二进制文件拒绝较新的 SQLite 模式。回滚时使用升级前备份（`/memory backup --apply`）或
+`/memory restore <project-relative-backup-path> --apply`（在原子替换前验证 `PRAGMA quick_check`、
+模式兼容性与序列连续性），或兼容的较新二进制文件提供的规范导出；绝不要降低
+`user_version` 来绕过兼容性检查。逻辑遗忘（`/memory forget`）会立即从活跃参与者检索中隐藏记录，
+而规范审计历史（`/memory history`）、归档和备份遵循各自的保留策略。其他操作员子命令包括
+`/memory verify`、`/memory preferences`、`/memory strategies` 和 `/index recover`。
+
+`sdk/src/provider-config.ts` 中的共享设置（`intelligence` 块）可配置后端选择（`auto`、`embedded`
+或需要显式 `authorizedMigration: true` 的 `rust-sqlite`）、`watchBudget`、`reranker`、记忆
+`retention`（`archiveDays: 30`、`maxSnapshots: 500`、`maxLogicalBytes: 33554432`）、
+`strategyAdaptation`（`enabled: false`、`maxRankDelta: 0.1`）以及仅限本地的 `diagnostics`
+（`telemetryOptIn: false`）。
 
 <a id="validation-and-measurements"></a><!-- translation-anchor -->
 
@@ -257,13 +272,14 @@ SQLite 已分配页、WAL/FTS 开销和逻辑载荷分别
 证据目录中的历史源副本：
 
 ```sh
-bun test ./sdk/src/__tests__/run-host-execution.test.ts
-bun test ./sdk/src/__tests__/repository-intelligence-knowledge.test.ts
-bun test ./sdk/src/__tests__/validation-receipts.test.ts
-bun test ./cli/src/services/memory-v2/__tests__/records-redesign.test.ts
-bun test ./packages/indexer/src/durable-index-store.test.ts
-bun test ./packages/indexer/src/repository-service-client.test.ts
-cargo test --manifest-path rust/Cargo.toml --locked -p openbuff-intelligence
+cargo test --manifest-path rust/Cargo.toml --workspace --locked
+bun --no-env-file test --isolate ./packages/indexer/src/durable-index-store.test.ts ./packages/indexer/src/repository-service-client.test.ts
+bun --no-env-file test --isolate ./sdk/src/__tests__/repository-intelligence-knowledge.test.ts ./sdk/src/__tests__/validation-receipts.test.ts
+(cd cli && bun test --preload ./scripts/preload-opentui.ts --isolate ./src/services/memory-v2/__tests__ ./src/commands/__tests__/memory-command.test.ts)
+bun run --cwd evals intelligence:train
+bun run --cwd evals intelligence:contracts
+bun run --cwd evals intelligence:bench
+bun run --cwd evals intelligence:gate --contracts-only
 ```
 
 已安装的 CLI 支持 `--smoke-intelligence`，它会创建一个

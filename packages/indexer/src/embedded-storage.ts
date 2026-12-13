@@ -45,13 +45,13 @@ export async function createEmbeddedIndexStorage(
   const directory = options.identity.gitCommonDir
     ? path.join(options.identity.gitCommonDir, 'openbuff-index')
     : options.directory
-  if (options.identity.gitCommonDir) {
-    const { assertCacheOwnership, writeOwnerFile } =
-      await import('./index-store')
-    await assertCacheOwnership(directory)
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 })
-    await writeOwnerFile(directory)
-  } else await fs.mkdir(directory, { recursive: true })
+  const { assertCacheOwnership, writeOwnerFile } = await import('./index-store')
+  await assertCacheOwnership(directory)
+  await fs.mkdir(directory, {
+    recursive: true,
+    ...(options.identity.gitCommonDir ? { mode: 0o700 } : {}),
+  })
+  await writeOwnerFile(directory)
   if (typeof process.versions.bun === 'string') {
     const sqliteModule = 'bun:sqlite'
     const { Database } = await import(sqliteModule)
@@ -542,7 +542,8 @@ export class DirectoryIndexStorage implements IndexStoragePort {
 
   private async withWriterLock<T>(operation: () => Promise<T>): Promise<T> {
     const lockPath = path.join(this.directory, '.writer.lock')
-    const token = `${process.pid}\n${randomUUID()}\n`
+    const ownerToken = `${process.pid}:${randomUUID()}`
+    const token = `${ownerToken}\n${Date.now()}\n`
     const deadline = Date.now() + 10_000
     let handle: Awaited<ReturnType<typeof fs.open>>
     for (;;) {
@@ -613,15 +614,19 @@ async function atomicWriteFile(
   content: string,
 ): Promise<void> {
   const temporaryPath = `${filePath}.${randomUUID()}.tmp`
-  const file = await fs.open(temporaryPath, 'wx')
+  let file: Awaited<ReturnType<typeof fs.open>> | undefined
   try {
+    file = await fs.open(temporaryPath, 'wx')
     await file.writeFile(content)
     await file.sync()
-  } finally {
     await file.close()
+    file = undefined
+    await fs.rename(temporaryPath, filePath)
+    await syncDirectory(path.dirname(filePath))
+  } finally {
+    await file?.close().catch(() => {})
+    await fs.rm(temporaryPath, { force: true }).catch(() => {})
   }
-  await fs.rename(temporaryPath, filePath)
-  await syncDirectory(path.dirname(filePath))
 }
 
 async function syncDirectory(directory: string): Promise<void> {

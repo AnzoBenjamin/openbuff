@@ -45,8 +45,22 @@ impl Harness {
     }
 
     fn reopen(&mut self) {
-        let fresh = Authority::open(&self.root, &self.state, clock(&self.now));
-        self.authority = fresh.unwrap();
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..25 {
+            match Authority::open(&self.root, &self.state, clock(&self.now)) {
+                Ok(a) => {
+                    opened = Some(a);
+                    break;
+                }
+                Err(e) if e.code == "authority-already-held" => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("reopen failed: {e:?}"),
+            }
+        }
+        self.authority = opened.unwrap_or_else(|| panic!("reopen failed: {last_err:?}"));
         self.session = Session::default();
         assert_eq!(self.call(json!({"op": "hello", "protocol": 1}))["ok"], true);
     }
@@ -718,4 +732,62 @@ fn migrated_legacy_intents_preserve_foreign_bytes_and_retry_a_replaced_parent() 
     assert_eq!(fs::read(unstable.join("owned.txt")).unwrap(),b"before\r\n");
     assert_eq!(fs::metadata(unstable.join("owned.txt")).unwrap().mode()&0o777,0o755);
     assert_eq!(fs::read(cwd.join("foreign.txt")).unwrap(),b"foreign");
+}
+
+#[test]
+fn intelligence_v2_is_fenced_by_phase_epoch_scope_and_ticket() {
+    let mut h = Harness::new("intel-v2");
+    fs::create_dir_all(h.root.join("src")).unwrap();
+    fs::write(
+        h.root.join("src/authority_owned.rs"),
+        "pub fn nativeAuthoritySymbol() -> i32 { 7 }\n",
+    )
+    .unwrap();
+
+    // Refused during ts-quiescing on mutating reconcile
+    h.call(json!({"op": "quiesce"}));
+    let status = h.call(json!({"op": "status"}));
+    let repo_id = status["repositoryId"].as_str().unwrap().to_string();
+    let ns = status["namespace"].as_str().unwrap().to_string();
+    let refused_quiesce = h.call(json!({
+        "op": "intelligence-v2",
+        "method": "reconcile",
+        "epoch": 1,
+        "scope": { "repositoryId": repo_id, "worktreeId": ns },
+        "params": {}
+    }));
+    assert_eq!(error(&refused_quiesce), "admission-refused");
+
+    // Activate native epoch (epoch = 2) and register ticket
+    let active = h.call(json!({
+        "op": "activate",
+        "expectedEpoch": 1,
+        "legacy": { "unresolvedTransactions": 0, "childState": 0 }
+    }));
+    let epoch = active["epoch"].as_i64().unwrap();
+    let ticket = h.ticket("intel-attempt-1");
+
+    // Reconcile requires valid ticket and epoch
+    let rec = h.call(json!({
+        "op": "intelligence-v2",
+        "method": "reconcile",
+        "epoch": epoch,
+        "ticket": ticket,
+        "scope": { "repositoryId": repo_id, "worktreeId": ns },
+        "params": {}
+    }));
+    assert_eq!(rec["ok"], true, "{rec}");
+    assert_eq!(rec["generation"], 1);
+    assert_eq!(rec["owner"], "openbuff-native");
+
+    // Read query succeeds in native-active epoch and finds nativeAuthoritySymbol
+    let q = h.call(json!({
+        "op": "intelligence-v2",
+        "method": "query",
+        "epoch": epoch,
+        "scope": { "repositoryId": repo_id, "worktreeId": ns },
+        "params": { "mode": "search", "query": "nativeAuthoritySymbol" }
+    }));
+    assert_eq!(q["ok"], true, "{q}");
+    assert_eq!(q["results"][0]["path"], "src/authority_owned.rs");
 }

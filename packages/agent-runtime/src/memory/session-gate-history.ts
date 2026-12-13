@@ -35,9 +35,24 @@ export const SESSION_GATE_HISTORY_MAX_ENTRIES = 50
 
 export const createSessionGateHistory = () => ({
   entries: [] as SessionGateHistoryEntry[],
+  shadowKeys: [] as string[],
 })
 
 export type SessionGateHistory = ReturnType<typeof createSessionGateHistory>
+
+export const recordSessionShadowOpportunity = (
+  history: SessionGateHistory,
+  key: string,
+): boolean => {
+  history.shadowKeys ??= []
+  if (history.shadowKeys.includes(key)) return false
+  history.shadowKeys.push(key)
+  const overflow = history.shadowKeys.length - SESSION_GATE_HISTORY_MAX_ENTRIES
+  if (overflow > 0) {
+    history.shadowKeys.splice(0, overflow)
+  }
+  return true
+}
 
 /**
  * Append one gate verdict, dropping the oldest entries once the cap is

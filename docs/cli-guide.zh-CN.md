@@ -241,9 +241,9 @@ Default、Plan、Execute Plan 的偏好会跨 New Chat 和重启保存。计划�
 | --- | --- |
 | `/context` | 检查已记录的上下文组成和预算。 |
 | `/compact [focus]` | 请求上下文压缩。 |
-| `/index` | 检查索引；命令用法列出状态、重建、解释和精确索引选项。 |
+| `/index` | 检查索引；命令用法列出状态、重建、解释、精确索引以及 `/index recover --apply <receipt>` 选项。 |
 | `/usage` | 查看提供商用量观测及归属。 |
-| `/memory` | 检查项目记忆及可用查询、维护操作。 |
+| `/memory` | 检查六层项目记忆（`status`、`history`、`verify`、`preferences`、`strategies`、`backup`、`restore`、`playbooks`、`correct`、`forget`、`pin`）。 |
 | `/memory operator` | 通过操作者流程审阅对受支持本地记忆和知识的明确修改。 |
 
 源码索引结合路径、符号、图关系、文档和命令。缓存或过期代际会显示对应状态。依赖检索线索前应实际读取源码；预期文件缺失时检查 `/index`。

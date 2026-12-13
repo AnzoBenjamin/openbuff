@@ -7,8 +7,12 @@ import { IndexManager } from '../../packages/indexer/src/index-manager'
 import {
   diagnoseIndexLock,
   getIndexDir,
+  isIndexStale,
+  LOCK_RECEIPT_TTL_MS,
+  MAX_INDEX_AGE_MS,
   recoverIndexLock,
 } from '../../packages/indexer/src/index-store'
+import { collectWatchableDirectoriesWithGaps } from '../../cli/src/utils/index-dir-watch'
 import { handleQueryIndex } from '../../packages/agent-runtime/src/tools/handlers/tool/query-index'
 import { compileMemoryV2Context } from '../../packages/agent-runtime/src/util/memory-v2-context'
 import {
@@ -17,6 +21,18 @@ import {
 } from '../../packages/agent-runtime/src/memory/playbook-gate'
 import { detectContradictions } from '../../common/src/util/contradiction-detector'
 import { MemoryV2Coordinator } from '../../sdk/src/services/memory-v2/coordinator'
+import { MemoryV2OperatorService } from '../../sdk/src/services/memory-v2/operator-service'
+import { BunSQLiteMemoryRepository } from '../../cli/src/services/memory-v2/bun-sqlite-memory-repository'
+import {
+  computePlaybookLifecycleRevision,
+  evaluatePlaybookLifecycle,
+} from '../../cli/src/services/memory-v2/playbook-lifecycle'
+import { handleMemoryCommandBlocks } from '../../cli/src/commands/memory-command'
+import {
+  MemoryAppendRequestSchema,
+  MemoryEventDraftSchema,
+  ProjectIdSchema,
+} from '@codebuff/common/types/memory-v2'
 import type { AgentState } from '@codebuff/common/types/session-state'
 import type {
   MemoryRetrievalRequest,
@@ -72,12 +88,56 @@ describe('B0 disposable defect reproductions', () => {
       const badRecovery = await recoverIndexLock(projectRoot, 'wrong-receipt')
       expect(badRecovery.recovered).toBe(false)
 
-      // Valid receipt quarantines the lock atomically (never unlinks)
+      // Valid receipt quarantines the lock atomically (never unlinks) and writes durable recovery record
       const recovery = await recoverIndexLock(projectRoot, diagnosis.receipt!)
       expect(recovery.recovered).toBe(true)
       expect(recovery.quarantinePath).toBeTruthy()
       expect(fs.existsSync(recovery.quarantinePath!)).toBe(true)
+      expect(recovery.recoveryRecordPath).toBeTruthy()
+      expect(fs.existsSync(recovery.recoveryRecordPath!)).toBe(true)
       expect(fs.existsSync(deadLockPath)).toBe(false)
+
+      // Post-recovery rebuild must succeed without ownership-mismatch and serve indexed files!
+      manager.retryBuild()
+      expect(await manager.waitUntilReconciled()).toBe(true)
+      const recoveredStatus = manager.getStatus()
+      expect(recoveredStatus.state).toBe('ready')
+      expect(recoveredStatus.lastBuildError).toBeUndefined()
+      expect(recoveredStatus.totalIndexed).toBeGreaterThan(0)
+      expect(
+        manager.query('calculateInvoiceTotal').results[0]?.path,
+      ).toBe('src/invoice.ts')
+
+      // Expired receipt is refused deterministically
+      fs.writeFileSync(
+        deadLockPath,
+        `99999999:expired-receipt-token\n${Date.now() - 60_000}\n`,
+        'utf8',
+      )
+      const expiredDiag = await diagnoseIndexLock(projectRoot, {
+        cacheDir: '.codebuff-index',
+        nowMs: Date.now() - LOCK_RECEIPT_TTL_MS - 1_000,
+      })
+      expect(expiredDiag.recoverable).toBe(true)
+      const expiredApply = await recoverIndexLock(
+        projectRoot,
+        expiredDiag.receipt!,
+      )
+      expect(expiredApply.recovered).toBe(false)
+      expect(expiredApply.reason).toMatch(/expired/i)
+
+      // Concurrent maintenance lock refuses second recovery apply
+      const freshDiag = await diagnoseIndexLock(projectRoot)
+      const maintLockPath = path.join(indexDir, '.openbuff-index-maintenance.lock')
+      fs.writeFileSync(maintLockPath, `${process.pid}\n`, 'utf8')
+      const busyApply = await recoverIndexLock(projectRoot, freshDiag.receipt!)
+      expect(busyApply.recovered).toBe(false)
+      expect(busyApply.reason).toMatch(/Another maintenance or recovery/i)
+      fs.rmSync(maintLockPath, { force: true })
+
+      // Clean up dead lock before live owner check
+      const cleanupApply = await recoverIndexLock(projectRoot, freshDiag.receipt!)
+      expect(cleanupApply.recovered).toBe(true)
 
       // Live owner lock is refused
       fs.writeFileSync(
@@ -213,7 +273,7 @@ describe('B0 disposable defect reproductions', () => {
 
   test('multiline-decision-attribution: multiline detail loses observationId in compileMemoryV2Context', () => {
     const multilineDetail =
-      'Line 1: Use SQLite immediate transactions.\nLine 2: Never unlink foreign locks.'
+      'Line 1: Use SQLite immediate transactions.\n---\n\n[section]\nLine 2: Never unlink foreign locks.'
     const turnContext = {
       schemaVersion: 2,
       userInputId: 'u-ml-1',
@@ -296,55 +356,61 @@ describe('B0 disposable defect reproductions', () => {
     expect(compiled).toContain('obs-multiline-1')
     expect(compiled).toContain('Line 1: Use SQLite immediate transactions.')
     expect(compiled).toContain('Line 2: Never unlink foreign locks.')
-    // M1 fix: multiline detail preserves exact observationId attribution
+    // M1 fix: multiline detail with internal record/section delimiters preserves exact observationId attribution
     expect(emittedObservationIds).toContain('obs-multiline-1')
+
+    // Clipped record negative test: truncated entry must NEVER emit observationId
+    const clippedIds: string[] = []
+    compileMemoryV2Context(turnContext, {
+      maxChars: 140,
+      emittedObservationIds: clippedIds,
+    })
+    expect(clippedIds).toEqual([])
   })
 
-  test('forgotten-memory-ordinary-vs-operator: ordinary actor query currently requests includeHistorical: true', async () => {
-    const capturedRequests: MemoryRetrievalRequest[] = []
-    const fakeRepo = {
-      appendLifecycleEvent: async () => ({ ok: true }),
-      query: async (req: MemoryRetrievalRequest) => {
-        capturedRequests.push(req)
-        return {
-          schemaVersion: 2,
-          queryId: req.queryId,
-          verifiedKnowledge: [],
-          reusableDiscovery: [],
-          historicalContext: [],
-          playbooks: [],
-        }
-      },
-    }
+  test('forgotten-memory-ordinary-vs-operator: ordinary actor query requests includeHistorical: false', async () => {
+    const tmpDir = makeTempProject('openbuff-b0-hist-')
+    const opened = await BunSQLiteMemoryRepository.open({
+      repositoryRoot: tmpDir,
+    })
+    if (opened.status !== 'ok') throw new Error(opened.error.message)
+    const repo = opened.repository
+    try {
+      const capturedRequests: MemoryRetrievalRequest[] = []
+      const realQuery = repo.query.bind(repo)
+      const spiedRepo = new Proxy(repo, {
+        get(target, prop, receiver) {
+          if (prop === 'query') {
+            return async (req: MemoryRetrievalRequest) => {
+              capturedRequests.push(req)
+              return realQuery(req)
+            }
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      })
 
-    const coordinator = new MemoryV2Coordinator({
-      projectId: 'proj-b0-hist',
-      repository: fakeRepo as any,
-      authority: 'sqlite-v2',
-    } as any)
+      const projectId = ProjectIdSchema.parse('project:b0-hist')
+      const coordinator = new MemoryV2Coordinator({
+        projectId,
+        repository: spiedRepo as any,
+        authority: 'sqlite-v2-opt-in',
+        capture: 'safe',
+      })
 
-    const agentState = {} as AgentState
-    await coordinator.prepareTurn({
-      agentState,
-      trustedUserInputId: 'u-b0-hist',
-      sessionId: 'sess-b0-hist',
-      taskId: 'task-b0-hist',
-      query: 'check forgotten memory behavior',
-    } as any)
+      const agentState = {} as AgentState
+      await coordinator.prepareTurn({
+        agentState,
+        trustedUserInputId: 'u-b0-hist',
+        query: 'check forgotten memory behavior',
+      })
 
-    // M1 fix: ordinary actor retrieval is active-only (includeHistorical: false)
-    if (capturedRequests.length > 0) {
+      // M1 fix: ordinary actor retrieval genuinely invokes repository.query with includeHistorical: false
+      expect(capturedRequests).toHaveLength(1)
       expect(capturedRequests[0]?.includeHistorical).toBe(false)
-    } else {
-      const coordinatorSrc = fs.readFileSync(
-        path.resolve(
-          import.meta.dir,
-          '../../sdk/src/services/memory-v2/coordinator.ts',
-        ),
-        'utf8',
-      )
-      expect(coordinatorSrc).toContain('includeHistorical: false')
-      expect(coordinatorSrc).not.toContain('includeHistorical: true')
+    } finally {
+      await repo.close()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 
@@ -445,5 +511,414 @@ describe('B0 disposable defect reproductions', () => {
     )
     expect(hasPartialGroup).toBe(true)
     expect(hasPathGroup).toBe(true)
+  })
+
+  test('I2 watch-coverage-freshness-and-masking: complete watch suppresses 24h idle staleness, caps surface gaps, and pending mutations mask immediately', async () => {
+    const projectRoot = makeTempProject('openbuff-i2-watch-')
+    try {
+      fs.writeFileSync(
+        path.join(projectRoot, 'src', 'obsolete.ts'),
+        'export const obsoleteSymbol = 42\n',
+        'utf8',
+      )
+      for (let i = 0; i < 6; i++) {
+        fs.mkdirSync(path.join(projectRoot, 'src', `sub-${i}`), {
+          recursive: true,
+        })
+      }
+
+      // Directory watch budget cap records explicit uncovered subtrees
+      const capped = collectWatchableDirectoriesWithGaps(projectRoot, {
+        maxWatchers: 4,
+      })
+      expect(capped.complete).toBe(false)
+      expect(capped.uncoveredRoots.length).toBeGreaterThan(0)
+
+      fs.writeFileSync(
+        path.join(projectRoot, 'src', 'ledger.ts'),
+        'export function postLedgerEntry(): string { return "posted" }\n',
+        'utf8',
+      )
+      const manager = IndexManager.getInstance(projectRoot, { enabled: true })
+      manager.ensureBuilt()
+      await manager.waitUntilReady()
+
+      const snap = manager.getSnapshot()!
+      expect(snap).toBeTruthy()
+      const agedIndex = {
+        ...snap,
+        builtAt: Date.now() - 24 * 60 * 60 * 1000, // 24 hours old
+        freshness: 'verified' as const,
+      }
+
+      // Without complete watch coverage, 24h old index is stale
+      expect(isIndexStale(agedIndex, MAX_INDEX_AGE_MS, undefined)).toBe(true)
+      expect(
+        isIndexStale(agedIndex, MAX_INDEX_AGE_MS, {
+          active: true,
+          complete: false,
+          watchedDirectories: 4,
+          uncoveredRoots: capped.uncoveredRoots,
+        }),
+      ).toBe(true)
+
+      // With complete active watch coverage and zero pending mutations, 24h idle snapshot stays fresh!
+      expect(
+        isIndexStale(agedIndex, MAX_INDEX_AGE_MS, {
+          active: true,
+          complete: true,
+          watchedDirectories: 10,
+          uncoveredRoots: [],
+        }),
+      ).toBe(false)
+
+      // Before deletion, obsoleteSymbol is returned with an indexedHash
+      const before = manager.query('obsoleteSymbol')
+      expect(before.results.some((r) => r.path === 'src/obsolete.ts')).toBe(
+        true,
+      )
+      const invoiceBefore = manager.query('calculateInvoiceTotal')
+      expect(invoiceBefore.results[0]?.indexedHash).toBeTruthy()
+
+      // Immediately after markPathsChanged (before rebuild finishes), changed and deleted paths are masked from stale results while unaffected files stay served (PLAN.md I2)!
+      const originalInvoiceHash = invoiceBefore.results[0]?.indexedHash
+      fs.writeFileSync(
+        path.join(projectRoot, 'src', 'invoice.ts'),
+        'export function calculateInvoiceTotal(items: number[]): number {\n  return items.reduce((a, b) => a + b, 10)\n}\n',
+        'utf8',
+      )
+      fs.rmSync(path.join(projectRoot, 'src', 'obsolete.ts'))
+      manager.markPathsChanged({
+        changedPaths: ['src/invoice.ts'],
+        deletedPaths: ['src/obsolete.ts'],
+        complete: true,
+      })
+      const afterDelete = manager.query('obsoleteSymbol')
+      expect(
+        afterDelete.results.some((r) => r.path === 'src/obsolete.ts'),
+      ).toBe(false)
+      const beforeRebuildChange = manager.query('calculateInvoiceTotal')
+      expect(
+        beforeRebuildChange.results.some((r) => r.path === 'src/invoice.ts'),
+      ).toBe(false)
+      const unaffectedLedger = manager.query('postLedgerEntry')
+      expect(unaffectedLedger.results[0]?.path).toBe('src/ledger.ts')
+
+      // Once reconciled, the edited file reappears with its fresh hash while the deleted file stays absent!
+      expect(await manager.waitUntilReconciled()).toBe(true)
+      const afterReconcile = manager.query('calculateInvoiceTotal')
+      expect(afterReconcile.results[0]?.path).toBe('src/invoice.ts')
+      expect(afterReconcile.results[0]?.indexedHash).toBeTruthy()
+      expect(afterReconcile.results[0]?.indexedHash).not.toBe(
+        originalInvoiceHash,
+      )
+      expect(
+        manager.query('obsoleteSymbol').results.some((r) => r.path === 'src/obsolete.ts'),
+      ).toBe(false)
+    } finally {
+      fs.rmSync(projectRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('M2 shadow-graduation-and-sqlite-contradictions: inject-only rules graduate naturally from deduplicated shadow receipts while enforcement counters stay zero, and SQLite flags path/range contradictions without equal/disjoint false positives', async () => {
+    const tmpDir = makeTempProject('openbuff-m2-shadow-')
+    const opened = await BunSQLiteMemoryRepository.open({
+      repositoryRoot: tmpDir,
+    })
+    if (opened.status !== 'ok') throw new Error(opened.error.message)
+    const repo = opened.repository
+    const projectId = ProjectIdSchema.parse('project:m2-shadow')
+    const now = Date.now()
+    try {
+      const shadowRule = await repo.upsertPlaybookByTriggerSignature({
+        workspaceId: projectId,
+        title: 'Run checks before git push',
+        instruction: 'Ensure ci-local validation receipt exists before pushing.',
+        trigger: {
+          tool: 'run_terminal_command',
+          terminalAction: 'git-push',
+          requireEvidence: [
+            {
+              kind: 'validationSucceeded',
+              validationKinds: ['ci-local'],
+              withinMs: 600_000,
+            },
+          ],
+        },
+        scope: { repos: ['m2-repo'], agentTypes: ['basher'] },
+        status: 'active',
+        enforcement: 'inject-only',
+        provenance: {
+          origin: 'repository',
+          recordedBy: 'm2-test',
+          sourceEventIds: [],
+          metadata: {},
+        },
+      })
+
+      // 7 distinct eligible shadow opportunities + 1 duplicate retry -> stays at 7 (below 8 threshold)
+      for (let i = 0; i < 7; i++) {
+        await repo.recordPlaybookShadowObservation({
+          playbookId: shadowRule.playbookId,
+          triggerSignature: shadowRule.triggerSignature,
+          playbookUpdatedAt: shadowRule.updatedAt,
+          actorAgentType: 'basher',
+          actionKey: `run_terminal_command:push-${i}`,
+          applicable: true,
+          prerequisitesSatisfied: i < 5,
+          wouldWarn: i >= 5,
+          missingCount: i >= 5 ? 1 : 0,
+          outcome: 'eligible',
+          observedAt: now - 10_000 + i * 100,
+        })
+      }
+      // Duplicate callback of push-0 must be idempotent
+      await repo.recordPlaybookShadowObservation({
+        playbookId: shadowRule.playbookId,
+        triggerSignature: shadowRule.triggerSignature,
+        playbookUpdatedAt: shadowRule.updatedAt,
+        actorAgentType: 'basher',
+        actionKey: 'run_terminal_command:push-0',
+        applicable: true,
+        prerequisitesSatisfied: true,
+        wouldWarn: false,
+        missingCount: 0,
+        outcome: 'eligible',
+        observedAt: now - 5_000,
+      })
+
+      let summaries = await repo.getPlaybookShadowSummaries(projectId)
+      expect(summaries.get(shadowRule.playbookId)?.eligibleFires).toBe(7)
+      expect(
+        evaluatePlaybookLifecycle(await repo.listAllPlaybooks(projectId), {
+          nowMs: now,
+          shadowSummaries: summaries,
+        }),
+      ).toEqual([])
+
+      // 8th distinct opportunity crosses graduation threshold; enforcement counters stay zero!
+      await repo.recordPlaybookShadowObservation({
+        playbookId: shadowRule.playbookId,
+        triggerSignature: shadowRule.triggerSignature,
+        playbookUpdatedAt: shadowRule.updatedAt,
+        actorAgentType: 'basher',
+        actionKey: 'run_terminal_command:push-7',
+        applicable: true,
+        prerequisitesSatisfied: true,
+        wouldWarn: false,
+        missingCount: 0,
+        outcome: 'eligible',
+        observedAt: now - 1_000,
+      })
+      summaries = await repo.getPlaybookShadowSummaries(projectId)
+      const rowsAt8 = await repo.listAllPlaybooks(projectId)
+      expect(rowsAt8[0]?.counters.fired).toBe(0)
+      const actionsAt8 = evaluatePlaybookLifecycle(rowsAt8, {
+        nowMs: now,
+        shadowSummaries: summaries,
+      })
+      expect(actionsAt8).toHaveLength(1)
+      expect(actionsAt8[0]?.kind).toBe('promote')
+      expect(actionsAt8[0]?.flipEnforcement).toBe('warn')
+      expect(actionsAt8[0]?.shadowStats).toEqual({
+        eligibleFires: 8,
+        prerequisitesSatisfiedCount: 6,
+        wouldWarnCount: 2,
+        falsePositives: 0,
+      })
+
+      // CLI stale review revision is refused, current review revision promotes cleanly
+      const unused = async (): Promise<never> => {
+        throw new Error('unused')
+      }
+      const memDeps = {
+        getRootDir: () => tmpDir,
+        loadPersistedTaskMemory: unused,
+        reconcileTaskMemoryEvidence: unused,
+        pruneStaleTaskMemoryEvidence: unused,
+        auditTaskMemoryV1Migration: unused,
+        getWorkspaceMoves: unused,
+        getMemoryV2: async () => ({
+          status: 'available' as const,
+          requestedAuthority: 'sqlite-v2-opt-in' as const,
+          effectiveAuthority: 'sqlite-v2-opt-in' as const,
+          projectId,
+          repository: repo,
+          operator: new MemoryV2OperatorService(repo),
+          release: async () => undefined,
+        }),
+      }
+      const staleRes = await handleMemoryCommandBlocks(
+        'playbooks --apply --review-revision deadbeef00000000',
+        memDeps as any,
+      )
+      expect((staleRes as any).tone).toBe('error')
+
+      const validRev = computePlaybookLifecycleRevision(rowsAt8, summaries)
+      const appliedRes = await handleMemoryCommandBlocks(
+        `playbooks --apply --review-revision ${validRev}`,
+        memDeps as any,
+      )
+      expect(appliedRes.state).toBe('report')
+      const promoted = (await repo.listAllPlaybooks(projectId))[0]!
+      expect(promoted.enforcement).toBe('warn')
+
+      // Operator history requires trustedOperator: true
+      const operator = new MemoryV2OperatorService(repo)
+      const untrustedHist = await operator.history({
+        projectId,
+        query: 'auth',
+        trustedOperator: false,
+      })
+      expect(untrustedHist.outcome).toBe('rejected')
+
+      // SQLite contradiction detection: path-only conflict vs equal corroboration vs disjoint ranges
+      const mkObs = (
+        id: string,
+        summary: string,
+        detail: string,
+        selector: any,
+        pathLoc: string,
+      ) => ({
+        observationId: id,
+        taskId: 'task:m2',
+        kind: 'decision' as const,
+        summary,
+        detail,
+        confidence: 0.9,
+        tags: [],
+        observedAt: '2026-01-01T00:00:00.000Z',
+        evidence: [
+          {
+            artifact: {
+              artifactId: `art:${id}`,
+              location: pathLoc,
+              classification: {
+                kind: 'source' as const,
+                generated: false,
+                sensitivity: 'internal' as const,
+                labels: [],
+              },
+            },
+            selector,
+            provenance: {
+              origin: 'tool' as const,
+              recordedBy: 'm2-test',
+              sourceEventIds: [],
+              metadata: {},
+            },
+            capturedAt: '2026-01-01T00:00:00.000Z',
+            contentDigest: 'sha256:' + 'a'.repeat(64),
+            excerpt: 'code',
+          },
+        ],
+      })
+      const obsList = [
+        mkObs(
+          'obs:conflict-1',
+          'Auth token storage',
+          'Store JWT in HttpOnly cookie',
+          { kind: 'file', path: 'src/auth.ts' },
+          'src/auth.ts',
+        ),
+        mkObs(
+          'obs:conflict-2',
+          'Auth token storage',
+          'Store JWT in localStorage only',
+          { kind: 'file', path: 'src/auth.ts' },
+          'src/auth.ts',
+        ),
+        mkObs(
+          'obs:equal-1',
+          'Auth equal rule',
+          'Always verify issuer claim',
+          { kind: 'file', path: 'src/equal.ts' },
+          'src/equal.ts',
+        ),
+        mkObs(
+          'obs:equal-2',
+          'Auth equal rule',
+          'Always verify issuer claim',
+          { kind: 'file', path: 'src/equal.ts' },
+          'src/equal.ts',
+        ),
+        mkObs(
+          'obs:disjoint-1',
+          'Auth header range',
+          'Use Bearer header',
+          { kind: 'line-range', path: 'src/ranged.ts', startLine: 1, endLine: 10 },
+          'src/ranged.ts',
+        ),
+        mkObs(
+          'obs:disjoint-2',
+          'Auth footer range',
+          'Use Basic header',
+          { kind: 'line-range', path: 'src/ranged.ts', startLine: 50, endLine: 60 },
+          'src/ranged.ts',
+        ),
+      ]
+      const appendRes = await repo.append(
+        MemoryAppendRequestSchema.parse({
+          schemaVersion: 2,
+          projectId,
+          events: [
+            ...obsList.map((o, idx) =>
+              MemoryEventDraftSchema.parse({
+                schemaVersion: 2,
+                eventSchemaVersion: 1,
+                eventId: `event:rec:${o.observationId}`,
+                projectId,
+                sessionId: 'session:m2',
+                occurredAt: `2026-01-01T00:00:0${idx}.000Z`,
+                eventType: 'observation.recorded',
+                payload: { payloadSchemaVersion: 1, observation: o },
+              }),
+            ),
+            ...obsList.map((o, idx) =>
+              MemoryEventDraftSchema.parse({
+                schemaVersion: 2,
+                eventSchemaVersion: 1,
+                eventId: `event:ver:${o.observationId}`,
+                projectId,
+                sessionId: 'session:m2',
+                occurredAt: `2026-01-01T00:01:0${idx}.000Z`,
+                eventType: 'evidence.verified',
+                payload: {
+                  payloadSchemaVersion: 1,
+                  observationId: o.observationId,
+                  selector: o.evidence[0]!.selector,
+                  verifier: 'm2-test',
+                  verifiedAt: `2026-01-01T00:01:0${idx}.000Z`,
+                  observedDigest: o.evidence[0]!.contentDigest,
+                },
+              }),
+            ),
+          ],
+        }),
+      )
+      expect(appendRes.outcome).toBe('appended')
+
+      const qRes = await repo.queryActive({
+        schemaVersion: 2,
+        queryId: 'query:m2-contradictions' as any,
+        projectId,
+        sessionId: 'session:m2' as any,
+        query: 'Auth token equal range',
+        selectors: [],
+        artifactKinds: [],
+        maxResultsPerCategory: 20,
+      })
+      expect(qRes.outcome).toBe('result')
+      if (qRes.outcome === 'result') {
+        const suspectedIds = qRes.result.rereadRequired
+          .filter((r) => r.reason === 'contradiction-suspected')
+          .map((r) => String(r.observationId))
+          .sort()
+        expect(suspectedIds).toEqual(['obs:conflict-1', 'obs:conflict-2'])
+      }
+    } finally {
+      await repo.close()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

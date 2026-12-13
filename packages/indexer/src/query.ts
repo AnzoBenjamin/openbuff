@@ -15,6 +15,13 @@ import {
   getPostingCandidates,
   getPostingDocumentFrequency,
 } from './query-data'
+import {
+  LINEAR_RERANK_TOP_K,
+  RRF_K,
+  scoreLinearFeatures,
+  validateLinearRankerWeights,
+} from './ranker-model'
+import type { LinearRankerWeights } from './ranker-model'
 import type { PostingQueryContext } from './query-data'
 
 export interface QueryOptions {
@@ -24,6 +31,11 @@ export interface QueryOptions {
   mode?: QueryIndexMode
   from?: string
   to?: string
+  /**
+   * Optional offline-trained pairwise linear ranker weights (`R2`), or `'fixed'`
+   * for one-step rollback to fixed lexical/RRF weights.
+   */
+  linearRanker?: LinearRankerWeights | 'fixed'
   /**
    * Lexical field weights for this query. When omitted (or a field is unset),
    * historical defaults apply. The {@link IndexManager} resolves these from
@@ -151,6 +163,37 @@ export function queryIndex(
   index: MetadataIndex,
   query: string,
   options: QueryOptions = {},
+  maskedPaths?: ReadonlySet<string>,
+): QueryIndexResult[] {
+  if (!maskedPaths?.size) return rankIndex(index, query, options)
+  // Each path appears at most once. Allow space for masked hits before
+  // applying the caller's limit, including in graph and command modes.
+  const limit = options.limit ?? 20
+  return rankIndex(
+    index,
+    query,
+    { ...options, limit: limit + maskedPaths.size },
+    maskedPaths,
+  )
+    .filter((result) => !maskedPaths.has(result.path))
+    .slice(0, limit)
+    .map((result) =>
+      result.relatedFiles
+        ? {
+            ...result,
+            relatedFiles: result.relatedFiles.filter(
+              (file) => !maskedPaths.has(file.path),
+            ),
+          }
+        : result,
+    )
+}
+
+function rankIndex(
+  index: MetadataIndex,
+  query: string,
+  options: QueryOptions,
+  maskedPaths?: ReadonlySet<string>,
 ): QueryIndexResult[] {
   const { limit = 20, fileTypes, mode = 'search', pathPrefixes } = options
   const tokens = tokenizeQuery(query)
@@ -160,19 +203,33 @@ export function queryIndex(
 
   if (mode === 'neighbors') {
     return applyPathScope(
-      queryNeighbors(index, adjacency, tokens, options, lexicalWeights),
+      queryNeighbors(
+        index,
+        adjacency,
+        tokens,
+        options,
+        lexicalWeights,
+        maskedPaths,
+      ),
       pathPrefixes,
     ).slice(0, limit)
   }
   if (mode === 'path') {
     return applyPathScope(
-      queryPath(index, adjacency, tokens, options, lexicalWeights),
+      queryPath(index, adjacency, tokens, options, lexicalWeights, maskedPaths),
       pathPrefixes,
     ).slice(0, limit)
   }
   if (mode === 'references') {
     return applyPathScope(
-      queryReferences(index, adjacency, tokens, options, lexicalWeights),
+      queryReferences(
+        index,
+        adjacency,
+        tokens,
+        options,
+        lexicalWeights,
+        maskedPaths,
+      ),
       pathPrefixes,
     ).slice(0, limit)
   }
@@ -188,6 +245,9 @@ export function queryIndex(
       lexicalWeights,
       pathPrefixes,
       options.pageRankWeight,
+      options.linearRanker,
+      false,
+      maskedPaths,
     )
   }
   return querySearch(
@@ -201,6 +261,9 @@ export function queryIndex(
     lexicalWeights,
     pathPrefixes,
     options.pageRankWeight,
+    options.linearRanker,
+    mode === 'commands',
+    maskedPaths,
   )
 }
 
@@ -248,9 +311,13 @@ function querySearch(
   lexicalWeights: Required<LexicalWeights>,
   pathPrefixes?: string[],
   pageRankWeight = 0,
+  linearRanker?: LinearRankerWeights | 'fixed',
+  exactMode = false,
+  maskedPaths?: ReadonlySet<string>,
 ): QueryIndexResult[] {
   if (tokens.length === 0) {
     const results = Object.values(index.files)
+      .filter((file) => !maskedPaths?.has(file.path))
       .filter((file) => matchesFileType(file, fileTypes))
       .filter((file) => pathMatchesPrefixes(file.path, pathPrefixes))
       .filter((file) => !commandIntent || isCommandDiscoveryFile(file))
@@ -279,14 +346,15 @@ function querySearch(
         tokens,
         postingContext,
         (filePath) =>
+          !maskedPaths?.has(filePath) &&
           pathMatchesPrefixes(filePath, pathPrefixes) &&
           matchesFileType(index.files[filePath], fileTypes),
       )
   const filesToScore = candidates
     ? Array.from(candidates, (filePath) => index.files[filePath]).filter(
-        (file): file is IndexedFile => Boolean(file),
+        (file): file is IndexedFile => Boolean(file) && !maskedPaths?.has(file.path),
       )
-    : Object.values(index.files)
+    : Object.values(index.files).filter((file) => !maskedPaths?.has(file.path))
 
   for (const file of filesToScore) {
     if (!matchesFileType(file, fileTypes)) continue
@@ -305,8 +373,10 @@ function querySearch(
       adjacency,
       directResults,
       tokens,
+      maskedPaths,
     )
     for (const [path, related] of graphScores.entries()) {
+      if (maskedPaths?.has(path)) continue
       if (!matchesFileType(index.files[path], fileTypes)) continue
       if (!pathMatchesPrefixes(path, pathPrefixes)) continue
       const existing = directResults.get(path)
@@ -334,13 +404,59 @@ function querySearch(
 
   const indexAgeMs = Date.now() - getIndexReconciledAt(index)
   const stale = indexAgeMs > MAX_INDEX_AGE_MS
+  const activeRanker =
+    linearRanker && linearRanker !== 'fixed' && validateLinearRankerWeights(linearRanker)
+      ? linearRanker
+      : null
+  const omittedChannels: string[] = ['vector:disabled']
 
-  // Top-level results are already prefix-filtered during scoring; only
-  // relatedFiles need the prefix filter here.
-  return Array.from(directResults.values())
-    .map((result) => ({
+  const sortedBase = Array.from(directResults.values()).sort(
+    (a, b) => b.score - a.score || a.path.localeCompare(b.path),
+  )
+
+  const mapped = sortedBase.map((result, rankIdx) => {
+    const rawScore = roundScore(result.score)
+    const rrfFused = roundScore(1 / (RRF_K + rankIdx + 1))
+    let linearScore: number | undefined
+    let effectiveScore = rawScore
+    if (activeRanker && rankIdx < LINEAR_RERANK_TOP_K) {
+      const lexRrf = result.matchedOn.some((m) => m === 'path' || m === 'chunk' || m === 'heading')
+        ? 0.45 / (RRF_K + rankIdx + 1)
+        : 0
+      const symRrf = result.matchedOn.includes('symbol')
+        ? 0.25 / (RRF_K + rankIdx + 1)
+        : 0
+      const grpRrf = result.matchedOn.includes('graph')
+        ? 0.15 / (RRF_K + rankIdx + 1)
+        : 0
+      const vecRrf = result.matchedOn.includes('semantic')
+        ? 0.15 / (RRF_K + rankIdx + 1)
+        : 0
+      const pathBonus = result.matchedOn.includes('path') ? 1 : 0
+      const ls = scoreLinearFeatures(activeRanker, [
+        rrfFused,
+        lexRrf,
+        symRrf,
+        grpRrf,
+        vecRrf,
+        pathBonus,
+        0,
+        0.9,
+      ])
+      linearScore = roundScore(ls)
+      effectiveScore = exactMode
+        ? roundScore(rawScore + Math.tanh(ls) * 1e-6)
+        : roundScore(rawScore + ls * 0.25)
+    }
+
+    const topChunk = result.chunks?.[0]
+    const range = topChunk
+      ? { startLine: topChunk.startLine, endLine: topChunk.endLine }
+      : { startLine: 1, endLine: 1 }
+
+    return {
       ...result,
-      score: roundScore(result.score),
+      score: effectiveScore,
       relatedFiles: result.relatedFiles
         ?.filter((related) => pathMatchesPrefixes(related.path, pathPrefixes))
         .slice(0, MAX_RELATED_FILES_PER_RESULT),
@@ -349,9 +465,33 @@ function querySearch(
       explanation: explain
         ? explainResult(result, { ageMs: indexAgeMs, stale })
         : undefined,
-    }))
-    .sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))
-    .slice(0, limit)
+      provenance: explain
+        ? {
+            range,
+            match: result.matchedOn,
+            producer: result.matchedOn.includes('graph')
+              ? ['ts-structural', 'dependency-graph']
+              : ['ts-structural'],
+            rawScore,
+            fusedScore: rrfFused,
+            ...(linearScore !== undefined ? { linearScore } : {}),
+            fusionMode: activeRanker
+              ? `rrf+linear:${activeRanker.version}`
+              : 'fixed-lexical-graph',
+            eligibility: 'admitted' as const,
+            omissions: {
+              channels: omittedChannels,
+              filteredCandidates: 0,
+            },
+          }
+        : undefined,
+    }
+  })
+
+  if (activeRanker) {
+    mapped.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path))
+  }
+  return mapped.slice(0, limit)
 }
 
 function queryNeighbors(
@@ -360,6 +500,7 @@ function queryNeighbors(
   tokens: string[],
   options: QueryOptions,
   lexicalWeights: Required<LexicalWeights>,
+  maskedPaths?: ReadonlySet<string>,
 ): QueryIndexResult[] {
   const seedPaths = findSeedPaths(
     index,
@@ -367,12 +508,15 @@ function queryNeighbors(
     options.from,
     options.fileTypes,
     lexicalWeights,
+    undefined,
+    maskedPaths,
   )
   const related = new Map<string, QueryIndexResult>()
   for (const seedPath of seedPaths) {
-    for (const item of getRelatedFiles(index, adjacency, seedPath, 2, tokens)) {
+    for (const item of getRelatedFiles(index, adjacency, seedPath, 2, tokens, maskedPaths)) {
       if (
         item.path === seedPath ||
+        maskedPaths?.has(item.path) ||
         isNoisyFilePath(item.path) ||
         !matchesFileType(index.files[item.path], options.fileTypes)
       )
@@ -411,6 +555,7 @@ function queryPath(
   tokens: string[],
   options: QueryOptions,
   lexicalWeights: Required<LexicalWeights>,
+  maskedPaths?: ReadonlySet<string>,
 ): QueryIndexResult[] {
   // Compute the seed list once and derive both endpoints from it to avoid
   // duplicate IDF + scoring work when neither from nor to is explicit.
@@ -423,12 +568,14 @@ function queryPath(
           undefined,
           options.fileTypes,
           lexicalWeights,
+          undefined,
+          maskedPaths,
         )
   const from = options.from ?? seedPaths[0]
   const to = options.to ?? seedPaths.find((path) => path !== from)
-  if (!from || !to) return []
+  if (!from || !to || maskedPaths?.has(from) || maskedPaths?.has(to)) return []
 
-  const path = shortestFilePath(index, adjacency, from, to)
+  const path = shortestFilePath(index, adjacency, from, to, maskedPaths)
   if (path.length === 0) return []
 
   return path
@@ -775,6 +922,7 @@ function scoreGraphNeighborhood(
   adjacency: GraphAdjacency,
   directResults: Map<string, QueryIndexResult>,
   tokens: string[],
+  maskedPaths?: ReadonlySet<string>,
 ): Map<string, { score: number; relatedFiles: RelatedFile[] }> {
   const graphScores = new Map<
     string,
@@ -792,6 +940,7 @@ function scoreGraphNeighborhood(
       result.path,
       boost,
       tokens,
+      maskedPaths,
     )) {
       const current = graphScores.get(related.path) ?? {
         score: 0,
@@ -818,6 +967,7 @@ function getRelatedFiles(
   filePath: string,
   boost: number,
   tokens: string[],
+  maskedPaths?: ReadonlySet<string>,
 ): RelatedFile[] {
   const fileId = fileNodeId(filePath)
   const edges = adjacency.get(fileId) ?? []
@@ -827,7 +977,7 @@ function getRelatedFiles(
     const neighborNodeId = edge.from === fileId ? edge.to : edge.from
     const neighborNode = index.graph?.nodes[neighborNodeId]
     if (neighborNode?.type === 'file' && neighborNode.path) {
-      if (!isNoisyFilePath(neighborNode.path)) {
+      if (!isNoisyFilePath(neighborNode.path) && !maskedPaths?.has(neighborNode.path)) {
         related.push({
           path: neighborNode.path,
           score: edge.weight * boost,
@@ -876,6 +1026,7 @@ function getRelatedFiles(
       if (
         secondNeighbor?.type !== 'file' ||
         !secondNeighbor.path ||
+        maskedPaths?.has(secondNeighbor.path) ||
         isNoisyFilePath(secondNeighbor.path)
       )
         continue
@@ -898,8 +1049,9 @@ function shortestFilePath(
   adjacency: GraphAdjacency,
   from: string,
   to: string,
+  maskedPaths?: ReadonlySet<string>,
 ): string[] {
-  if (!index.files[from] || !index.files[to]) return []
+  if (!index.files[from] || !index.files[to] || maskedPaths?.has(from) || maskedPaths?.has(to)) return []
   const queue: string[][] = [[fileNodeId(from)]]
   const seen = new Set<string>([fileNodeId(from)])
 
@@ -923,8 +1075,8 @@ function shortestFilePath(
       if (
         nextNode?.type === 'file' &&
         typeof nextNode.path === 'string' &&
-        nextNode.path !== to &&
-        isNoisyFilePath(nextNode.path)
+        (maskedPaths?.has(nextNode.path) ||
+          (nextNode.path !== to && isNoisyFilePath(nextNode.path)))
       )
         continue
       if (seen.has(next)) continue
@@ -945,22 +1097,40 @@ function findSeedPaths(
   // (explicitPath?, fileTypes?). All callers pass it explicitly.
   lexicalWeights: Required<LexicalWeights> = DEFAULT_LEXICAL_WEIGHTS,
   fallbackPath?: string,
+  maskedPaths?: ReadonlySet<string>,
 ): string[] {
-  if (explicitPath && index.files[explicitPath]) return [explicitPath]
-  if (fallbackPath && index.files[fallbackPath]) return [fallbackPath]
+  if (
+    explicitPath &&
+    index.files[explicitPath] &&
+    !maskedPaths?.has(explicitPath)
+  ) {
+    return [explicitPath]
+  }
+  if (
+    fallbackPath &&
+    index.files[fallbackPath] &&
+    !maskedPaths?.has(fallbackPath)
+  ) {
+    return [fallbackPath]
+  }
+  if (explicitPath || fallbackPath) {
+    return []
+  }
   const postingContext = createPostingQueryContext(index)
   const idf = computeIdfForTokens(index, tokens, postingContext)
   const candidates = getPostingCandidates(
     index,
     tokens,
     postingContext,
-    (filePath) => matchesFileType(index.files[filePath], fileTypes),
+    (filePath) =>
+      !maskedPaths?.has(filePath) &&
+      matchesFileType(index.files[filePath], fileTypes),
   )
   const files = candidates
     ? Array.from(candidates, (filePath) => index.files[filePath]).filter(
-        (file): file is IndexedFile => Boolean(file),
+        (file): file is IndexedFile => Boolean(file) && !maskedPaths?.has(file.path),
       )
-    : Object.values(index.files)
+    : Object.values(index.files).filter((file) => !maskedPaths?.has(file.path))
   return files
     .filter((file) => matchesFileType(file, fileTypes))
     .map((file) => scoreFile(file, tokens, idf, false, lexicalWeights))
@@ -994,6 +1164,7 @@ function queryReferences(
   tokens: string[],
   options: QueryOptions,
   lexicalWeights: Required<LexicalWeights>,
+  maskedPaths?: ReadonlySet<string>,
 ): QueryIndexResult[] {
   const seedPaths = findSeedPaths(
     index,
@@ -1002,6 +1173,7 @@ function queryReferences(
     options.fileTypes,
     lexicalWeights,
     options.to,
+    maskedPaths,
   )
   const results = new Map<string, QueryIndexResult>()
   // Track which seed paths have already been appended to each importer's
@@ -1018,6 +1190,7 @@ function queryReferences(
       const importerNode = index.graph.nodes[edge.from]
       if (importerNode?.type !== 'file' || !importerNode.path) continue
       if (importerNode.path === seedPath) continue
+      if (maskedPaths?.has(importerNode.path)) continue
       if (isNoisyFilePath(importerNode.path)) continue
       if (!matchesFileType(index.files[importerNode.path], options.fileTypes))
         continue

@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -312,6 +313,48 @@ afterEach(async () => {
 })
 
 describe('BunSQLiteMemoryRepository', () => {
+  test('v7 upgrade preserves a verified snapshot and rolls back all schema changes on replay failure', async () => {
+    const root = temporaryRepository()
+    const repository = await open(root)
+    const file = repository.databasePath
+    await repository.close()
+    const fixture = new Database(file)
+    insertStoredDraft(fixture, draft('upgrade'))
+    fixture.exec(`
+      DROP TABLE memory_six_layer_projections;
+      DROP TABLE memory_extraction_outbox;
+      DROP TABLE memory_preferences;
+      DROP TABLE memory_strategy_outcomes;
+      DELETE FROM memory_projection_metadata WHERE key='six_layer_backfill_cursor';
+      CREATE TRIGGER interrupt_upgrade BEFORE INSERT ON memory_projection_metadata
+      WHEN NEW.key='six_layer_backfill_cursor' BEGIN SELECT RAISE(ABORT,'fault'); END;
+      PRAGMA user_version=7;
+    `)
+    fixture.close()
+    expect((await openResult(root)).status).toBe('error')
+    const backups = join(root,'.openbuff','memory','backups')
+    const snapshot = readdirSync(backups).find(name => name.startsWith('pre-upgrade-v7-'))
+    expect(snapshot).toBeDefined()
+    for (const path of [file,join(backups,snapshot!)]) {
+      const check = new Database(path,{readonly:true})
+      try {
+        expect(check.query('PRAGMA user_version').get()).toEqual({user_version:7})
+        expect(check.query('PRAGMA integrity_check').get()).toEqual({integrity_check:'ok'})
+        expect(check.query('SELECT event_id FROM memory_events').get()).toEqual({event_id:'upgrade'})
+        expect(check.query("SELECT 1 FROM sqlite_master WHERE name='memory_six_layer_projections'").get()).toBeNull()
+      } finally { check.close() }
+    }
+    const repaired = new Database(file)
+    repaired.exec('DROP TRIGGER interrupt_upgrade')
+    repaired.close()
+    const upgraded = await open(root)
+    expect((await upgraded.querySixLayerRecords({projectId:'project-1',layers:['working']})).records).toHaveLength(1)
+    expect(readdirSync(backups)).toHaveLength(2)
+    await upgraded.close()
+    await open(root)
+    expect(readdirSync(backups)).toHaveLength(2)
+  })
+
   test('creates the contained default database with the current schema version and append-only tables', async () => {
     const root = temporaryRepository()
     const repository = await open(root)
@@ -323,10 +366,10 @@ describe('BunSQLiteMemoryRepository', () => {
       const version = database.query('PRAGMA user_version').get() as {
         user_version: number
       }
-      // SCHEMA_VERSION 7 (original-body retention): an older build
-      // sharing this store fails closed at its own open because its version
-      // check rejects user_version values above its own SCHEMA_VERSION.
-      expect(version.user_version).toBe(7)
+      // SCHEMA_VERSION 8 (six-layer projections, outbox, preferences, strategies):
+      // an older build sharing this store fails closed at its own open because its
+      // version check rejects user_version values above its own SCHEMA_VERSION.
+      expect(version.user_version).toBe(8)
       const names = (
         database
           .query(
@@ -821,7 +864,7 @@ describe('BunSQLiteMemoryRepository', () => {
     const repository = await open(temporaryRepository())
     const health = await repository.kernelHealth()
     expect(['healthy', 'degraded']).toContain(health.status)
-    expect(health.schemaVersion).toBe(7)
+    expect(health.schemaVersion).toBe(8)
     expect(health.journalMode).toBeTruthy()
     expect(health.synchronous).toBeTruthy()
 
@@ -973,7 +1016,7 @@ describe('BunSQLiteMemoryRepository', () => {
     expect(migratedState.projectBinding).toBe('project-1')
     expect(migratedState.capabilities.length).toBeGreaterThan(0)
     expect(migratedState.projectionCursor).toBe('1')
-    expect(migratedState.userVersion).toBe(7)
+    expect(migratedState.userVersion).toBe(8)
     expect(migratedState.quickCheck).toBe('ok')
 
     const reopened = await open(root)
@@ -988,7 +1031,7 @@ describe('BunSQLiteMemoryRepository', () => {
     expect(reopenedState.projectBinding).toBe(migratedState.projectBinding)
     expect(reopenedState.capabilities).toEqual(migratedState.capabilities)
     expect(reopenedState.projectionCursor).toBe(migratedState.projectionCursor)
-    expect(reopenedState.userVersion).toBe(7)
+    expect(reopenedState.userVersion).toBe(8)
     expect(reopenedState.quickCheck).toBe('ok')
     expect(afterMigration).not.toEqual(before)
   })
@@ -4817,7 +4860,7 @@ describe('P7 contradictions, reinforcement, and claim dedup', () => {
     ).toBe(true)
   })
 
-  test('mixed-version repair: a pre-P7 store (user_version 2) is upgraded to 7 and stale claim_dedup rows are reconciled on open', async () => {
+  test('mixed-version repair: a pre-P7 store (user_version 2) is upgraded to 8 and stale claim_dedup rows are reconciled on open', async () => {
     const root = temporaryRepository()
     const claimId = 'd'.repeat(64)
     const staleClaimId = 'e'.repeat(64)
@@ -4887,7 +4930,7 @@ describe('P7 contradictions, reinforcement, and claim dedup', () => {
             user_version: number
           }
         ).user_version,
-      ).toBe(7)
+      ).toBe(8)
     } finally {
       versionCheck.close()
     }
@@ -5176,7 +5219,7 @@ describe('context archive persistence', () => {
       const version = check.query('PRAGMA user_version').get() as {
         user_version: number
       }
-      expect(version.user_version).toBe(7)
+      expect(version.user_version).toBe(8)
     } finally {
       check.close()
     }

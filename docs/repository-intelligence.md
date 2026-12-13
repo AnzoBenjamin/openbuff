@@ -19,13 +19,15 @@ remaining budget for knowledge and validation evidence.
 - `packages/indexer/src/storage-port.ts` defines normalized storage operations,
   pagination and atomic compare-and-swap. The embedded implementation supports
   Bun SQLite and a portable Node directory store. Native CLI builds bundle
-  `rust/crates/openbuff-intelligence`, a persistent SQLite service behind the
-  same port.
-- Parsing, graph maintenance and ranking remain in TypeScript using the existing
-  Tree-sitter/SCIP producers. Rust currently owns normalized source-index storage
-  and transactions. Durable knowledge and transcript storage use the existing
-  CLI SQLite repository. A native parser or knowledge-store rewrite requires
-  separate parity and workload measurements.
+  `rust/crates/openbuff-intelligence` (and `openbuff-native` embeds the shared
+  `rust/crates/openbuff-intelligence-core` engine) speaking length-delimited
+  protocol v2 alongside backward-compatible v1 normalized storage.
+- Structural extraction, incremental symbol/dependency graphs, lexical postings,
+  opt-in quantized semantic vectors, and calibrated linear ranking are shared
+  across `openbuff-intelligence-core` and `@codebuff/indexer` (`producer-registry`,
+  `scip-runner`, `ranker-model`), with deterministic fallback to fixed baseline
+  weights when learned weights are absent or disabled. Durable six-layer
+  knowledge and transcript storage use the CLI SQLite v8 repository.
 - Knowledge, procedures and execution authority retain separate contracts.
   Discovery hints and old facts do not grant permission or satisfy read-before-
   edit capabilities. Current execution and mutation gates still apply.
@@ -57,12 +59,22 @@ query asset bytes, and changed assets reload parser/query objects.
 
 ## Knowledge and archive lifecycle
 
-Canonical events remain the reconstruction and audit source. Schema 7 retains
-schema 6's maintained knowledge projections and adds immutable original tool-text
-references with transactional archive retention. Indexed text candidates and dependency
-validity remain separate from archive fullness. Event-tail admission no longer controls whether an old pinned fact is
+Canonical events remain the reconstruction and audit source. Schema 8 extends
+schema 7's maintained knowledge projections and immutable original tool-text
+references with six canonical memory layers (`working`, `episodic`, `semantic`,
+`procedural`, `user`, `metacognitive`), a transactional post-turn extraction
+outbox (`memory_extraction_outbox`) with poison-job quarantine, privacy-isolated
+project and `user-global` preferences (`memory_preferences`), and Empirical Bayes
+`±10%` bounded strategy adaptation (`memory_strategy_outcomes`). Indexed text
+candidates and dependency validity remain separate from archive fullness.
+Event-tail admission no longer controls whether an old pinned fact is
 retrievable. Optional semantic retrieval progresses through the eligible corpus
 instead of considering only a recent prefix.
+
+Host prompt assembly partitions context into distinct `user`, `working`, `claim`,
+and `procedure` bands (`RepositoryContextPacket.bands`) and emits `sourceBriefing`
+without duplicating claims already delivered in `MEMORY_V2_CONTEXT`. Exceeding the
+bounded briefing cap records `packet:overflow` and `overflowCount`.
 
 The current producer is `current-knowledge-2`, with a checked sequence cursor and
 cursor event identity. Backfill uses pages of 250 events. Recognized producer-1
@@ -232,9 +244,22 @@ can be rebuilt; canonical events, transcripts and operator policy cannot be
 treated as disposable caches. Migration and recovery tests use disposable stores
 and never run against the operator's live memory database.
 
-Older binaries reject newer SQLite schemas. Use a pre-upgrade backup or a
+Older binaries reject newer SQLite schemas. Use a pre-upgrade backup (`/memory backup --apply`)
+or `/memory restore <project-relative-backup-path> --apply` (which verifies `PRAGMA quick_check`,
+schema compatibility, and sequence continuity before atomic replacement), or a
 compatible newer binary's canonical export for rollback; never decrement
-`user_version` to bypass compatibility checks.
+`user_version` to bypass compatibility checks. Logical forgetting (`/memory forget`)
+hides records from active actor recall immediately while canonical audit history
+(`/memory history`), archives, and backups follow separate retention policies.
+Additional operator subcommands include `/memory verify`, `/memory preferences`,
+`/memory strategies`, and `/index recover`.
+
+Shared settings in `sdk/src/provider-config.ts` (`intelligence` block) configure
+backend selection (`auto`, `embedded`, or `rust-sqlite` with explicit
+`authorizedMigration: true`), `watchBudget`, `reranker`, memory `retention`
+(`archiveDays: 30`, `maxSnapshots: 500`, `maxLogicalBytes: 33554432`),
+`strategyAdaptation` (`enabled: false`, `maxRankDelta: 0.1`), and local-only
+`diagnostics` (`telemetryOptIn: false`).
 
 ## Validation and measurements
 
@@ -242,13 +267,14 @@ Run from the repository root with explicit `./` paths so Bun does not also selec
 historical source copies in evidence directories:
 
 ```sh
-bun test ./sdk/src/__tests__/run-host-execution.test.ts
-bun test ./sdk/src/__tests__/repository-intelligence-knowledge.test.ts
-bun test ./sdk/src/__tests__/validation-receipts.test.ts
-bun test ./cli/src/services/memory-v2/__tests__/records-redesign.test.ts
-bun test ./packages/indexer/src/durable-index-store.test.ts
-bun test ./packages/indexer/src/repository-service-client.test.ts
-cargo test --manifest-path rust/Cargo.toml --locked -p openbuff-intelligence
+cargo test --manifest-path rust/Cargo.toml --workspace --locked
+bun --no-env-file test --isolate ./packages/indexer/src/durable-index-store.test.ts ./packages/indexer/src/repository-service-client.test.ts
+bun --no-env-file test --isolate ./sdk/src/__tests__/repository-intelligence-knowledge.test.ts ./sdk/src/__tests__/validation-receipts.test.ts
+(cd cli && bun test --preload ./scripts/preload-opentui.ts --isolate ./src/services/memory-v2/__tests__ ./src/commands/__tests__/memory-command.test.ts)
+bun run --cwd evals intelligence:train
+bun run --cwd evals intelligence:contracts
+bun run --cwd evals intelligence:bench
+bun run --cwd evals intelligence:gate --contracts-only
 ```
 
 The installed CLI supports `--smoke-intelligence`, which creates a

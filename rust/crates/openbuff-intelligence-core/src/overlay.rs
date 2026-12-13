@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// N2: Durable journal, live per-path overlay, gap tracking, and atomic
-/// publication state machine shared by `openbuff-intelligence` and
-/// `openbuff-native`.
+/// N2: Durable journal, live per-path overlay, gap tracking, client-isolated
+/// unsaved editor buffers, and atomic publication state machine shared by
+/// `openbuff-intelligence` and `openbuff-native`.
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -26,15 +26,41 @@ pub struct JournalEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayEntry {
     pub path: String,
+    pub policy_hash: String,
     pub digest: Option<String>,
     pub revision: u64,
     pub tombstone: bool,
     pub tokens: Vec<String>,
+    pub symbols: Vec<String>,
+    pub graph_closed: bool,
 }
 
-#[derive(Debug, Default)]
+/// Unsaved editor draft isolated by `(client_id, buffer_id)`.
+/// Visible ONLY to queries carrying an explicit `EditorOverlayScope` admission;
+/// never persisted as canonical source facts or used to grant edit authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorBufferDraft {
+    pub client_id: String,
+    pub buffer_id: String,
+    pub path: String,
+    pub revision: u64,
+    pub content: String,
+    pub digest: String,
+    pub tokens: Vec<String>,
+    pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorOverlayAdmission {
+    pub client_id: String,
+    pub active_buffer_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct WorkspaceOverlay {
     entries: BTreeMap<String, OverlayEntry>,
+    editor_buffers: BTreeMap<(String, String), EditorBufferDraft>,
     gaps: BTreeSet<String>,
     next_seq: u64,
     committed_cursor: u64,
@@ -45,6 +71,10 @@ impl WorkspaceOverlay {
         Self::default()
     }
 
+    pub(crate) fn align_journal(&mut self, seq: u64) {
+        self.next_seq = seq.saturating_sub(1);
+    }
+
     pub fn record_event(
         &mut self,
         worktree_id: &str,
@@ -52,6 +82,20 @@ impl WorkspaceOverlay {
         kind: WatchEventKind,
         digest: Option<String>,
         tokens: Vec<String>,
+    ) -> JournalEvent {
+        self.record_event_with_policy(worktree_id, "default", path, kind, digest, tokens, Vec::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_event_with_policy(
+        &mut self,
+        worktree_id: &str,
+        policy_hash: &str,
+        path: &str,
+        kind: WatchEventKind,
+        digest: Option<String>,
+        tokens: Vec<String>,
+        symbols: Vec<String>,
     ) -> JournalEvent {
         self.next_seq += 1;
         let seq = self.next_seq;
@@ -61,10 +105,13 @@ impl WorkspaceOverlay {
                     path.to_string(),
                     OverlayEntry {
                         path: path.to_string(),
+                        policy_hash: policy_hash.to_string(),
                         digest: digest.clone(),
                         revision: seq,
                         tombstone: false,
                         tokens,
+                        symbols,
+                        graph_closed: false,
                     },
                 );
             }
@@ -73,10 +120,13 @@ impl WorkspaceOverlay {
                     path.to_string(),
                     OverlayEntry {
                         path: path.to_string(),
+                        policy_hash: policy_hash.to_string(),
                         digest: None,
                         revision: seq,
                         tombstone: true,
                         tokens: Vec::new(),
+                        symbols: Vec::new(),
+                        graph_closed: false,
                     },
                 );
             }
@@ -85,20 +135,26 @@ impl WorkspaceOverlay {
                     from.clone(),
                     OverlayEntry {
                         path: from.clone(),
+                        policy_hash: policy_hash.to_string(),
                         digest: None,
                         revision: seq,
                         tombstone: true,
                         tokens: Vec::new(),
+                        symbols: Vec::new(),
+                        graph_closed: false,
                     },
                 );
                 self.entries.insert(
                     path.to_string(),
                     OverlayEntry {
                         path: path.to_string(),
+                        policy_hash: policy_hash.to_string(),
                         digest: digest.clone(),
                         revision: seq,
                         tombstone: false,
                         tokens,
+                        symbols,
+                        graph_closed: false,
                     },
                 );
             }
@@ -115,6 +171,78 @@ impl WorkspaceOverlay {
         }
     }
 
+    /// Returns true if a completing background parse for `path` at `parse_revision`
+    /// is still current; returns false when a newer edit has superseded it!
+    pub fn accept_completed_parse(
+        &mut self,
+        path: &str,
+        parse_revision: u64,
+        symbols: Vec<String>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(path) else {
+            return false;
+        };
+        if entry.revision != parse_revision || entry.tombstone {
+            return false;
+        }
+        entry.symbols = symbols;
+        entry.graph_closed = true;
+        true
+    }
+
+    pub fn upsert_editor_buffer(&mut self, draft: EditorBufferDraft) {
+        let key = (draft.client_id.clone(), draft.buffer_id.clone());
+        if let Some(existing) = self.editor_buffers.get(&key) {
+            if draft.revision < existing.revision {
+                return;
+            }
+        }
+        self.editor_buffers.insert(key, draft);
+    }
+
+    pub fn discard_editor_buffer(&mut self, client_id: &str, buffer_id: &str) -> bool {
+        self.editor_buffers
+            .remove(&(client_id.to_string(), buffer_id.to_string()))
+            .is_some()
+    }
+
+    pub fn discard_client_buffers(&mut self, client_id: &str) {
+        self.editor_buffers
+            .retain(|(cid, _), _| cid != client_id);
+    }
+
+    pub fn admitted_editor_drafts<'a>(
+        &'a self,
+        admission: Option<&EditorOverlayAdmission>,
+    ) -> Vec<&'a EditorBufferDraft> {
+        let Some(adm) = admission else {
+            return Vec::new();
+        };
+        let mut by_path: BTreeMap<&str, &'a EditorBufferDraft> = BTreeMap::new();
+        for buf_id in &adm.active_buffer_ids {
+            if let Some(draft) = self
+                .editor_buffers
+                .get(&(adm.client_id.clone(), buf_id.clone()))
+            {
+                match by_path.get(draft.path.as_str()) {
+                    Some(prev) if prev.revision >= draft.revision => {}
+                    _ => {
+                        by_path.insert(draft.path.as_str(), draft);
+                    }
+                }
+            }
+        }
+        by_path.into_values().collect()
+    }
+
+    pub fn get_entry(&self, path: &str) -> Option<&OverlayEntry> {
+        self.entries.get(path)
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, OverlayEntry> {
+        &self.entries
+    }
+
     pub fn is_tombstoned(&self, path: &str) -> bool {
         self.entries
             .get(path)
@@ -124,6 +252,10 @@ impl WorkspaceOverlay {
 
     pub fn unresolved_gaps(&self) -> Vec<String> {
         self.gaps.iter().cloned().collect()
+    }
+
+    pub fn add_gap(&mut self, scope: &str) {
+        self.gaps.insert(scope.to_string());
     }
 
     /// Advances the durable cursor through `published_seq` while retaining
@@ -143,6 +275,10 @@ impl WorkspaceOverlay {
         self.committed_cursor
     }
 
+    pub fn current_revision(&self) -> u64 {
+        self.next_seq
+    }
+
     pub fn pending_count(&self) -> usize {
         self.entries.len()
     }
@@ -150,18 +286,45 @@ impl WorkspaceOverlay {
     /// Queries the live overlay first, masking tombstoned paths and surfacing
     /// freshly edited paths immediately.
     pub fn overlay_hits(&self, query_token: &str) -> Vec<String> {
+        self.overlay_hits_with_editor(query_token, None)
+    }
+
+    pub fn overlay_hits_with_editor(
+        &self,
+        query_token: &str,
+        editor_admission: Option<&EditorOverlayAdmission>,
+    ) -> Vec<String> {
         let needle = query_token.to_lowercase();
-        self.entries
-            .values()
-            .filter(|entry| {
-                !entry.tombstone
-                    && entry
-                        .tokens
-                        .iter()
-                        .any(|tok| tok.to_lowercase().contains(&needle))
-            })
-            .map(|entry| entry.path.clone())
-            .collect()
+        let drafts = self.admitted_editor_drafts(editor_admission);
+        let mut draft_paths = BTreeSet::new();
+        let mut hits = BTreeSet::new();
+
+        for draft in drafts {
+            draft_paths.insert(draft.path.clone());
+            if draft
+                .tokens
+                .iter()
+                .chain(draft.symbols.iter())
+                .any(|tok| tok.to_lowercase().contains(&needle))
+            {
+                hits.insert(draft.path.clone());
+            }
+        }
+
+        for entry in self.entries.values() {
+            if draft_paths.contains(&entry.path) || entry.tombstone {
+                continue;
+            }
+            if entry
+                .tokens
+                .iter()
+                .chain(entry.symbols.iter())
+                .any(|tok| tok.to_lowercase().contains(&needle))
+            {
+                hits.insert(entry.path.clone());
+            }
+        }
+        hits.into_iter().collect()
     }
 }
 
@@ -203,6 +366,73 @@ mod tests {
         assert_eq!(overlay.overlay_hits("alpha"), Vec::<String>::new());
         assert_eq!(overlay.overlay_hits("beta"), vec!["src/b.ts"]);
         assert!(e3.seq > e1.seq);
+    }
+
+    #[test]
+    fn newer_edit_wins_over_completing_parse_and_editor_drafts_stay_isolated() {
+        let mut overlay = WorkspaceOverlay::new();
+        let e1 = overlay.record_event(
+            "wt-1",
+            "src/app.ts",
+            WatchEventKind::Modified,
+            Some("sha256:v1".into()),
+            vec!["v1token".into()],
+        );
+        let e2 = overlay.record_event(
+            "wt-1",
+            "src/app.ts",
+            WatchEventKind::Modified,
+            Some("sha256:v2".into()),
+            vec!["v2token".into()],
+        );
+        assert!(!overlay.accept_completed_parse("src/app.ts", e1.seq, vec!["StaleSym".into()]));
+        assert!(overlay.accept_completed_parse("src/app.ts", e2.seq, vec!["FreshSym".into()]));
+        assert_eq!(overlay.overlay_hits("freshsym"), vec!["src/app.ts"]);
+
+        // Unsaved editor draft isolated by client + buffer_id
+        overlay.upsert_editor_buffer(EditorBufferDraft {
+            client_id: "client-A".into(),
+            buffer_id: "buf-1".into(),
+            path: "src/app.ts".into(),
+            revision: 1,
+            content: "export function unsavedDraftOnly() {}".into(),
+            digest: "sha256:draft1".into(),
+            tokens: vec!["unsaveddraftonly".into()],
+            symbols: vec!["unsavedDraftOnly".into()],
+        });
+        // Normal queries and other clients never see client-A's unsaved buffer
+        assert!(overlay.overlay_hits("unsaveddraftonly").is_empty());
+        assert!(overlay
+            .overlay_hits_with_editor(
+                "unsaveddraftonly",
+                Some(&EditorOverlayAdmission {
+                    client_id: "client-B".into(),
+                    active_buffer_ids: vec!["buf-1".into()],
+                })
+            )
+            .is_empty());
+        // Admitted client-A query sees its draft overriding on-disk v2token
+        assert_eq!(
+            overlay.overlay_hits_with_editor(
+                "unsaveddraftonly",
+                Some(&EditorOverlayAdmission {
+                    client_id: "client-A".into(),
+                    active_buffer_ids: vec!["buf-1".into()],
+                })
+            ),
+            vec!["src/app.ts"]
+        );
+        // Discard restores underlying workspace view
+        assert!(overlay.discard_editor_buffer("client-A", "buf-1"));
+        assert!(overlay
+            .overlay_hits_with_editor(
+                "unsaveddraftonly",
+                Some(&EditorOverlayAdmission {
+                    client_id: "client-A".into(),
+                    active_buffer_ids: vec!["buf-1".into()],
+                })
+            )
+            .is_empty());
     }
 
     #[test]

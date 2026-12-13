@@ -907,6 +907,12 @@ describe('createMcpServer', () => {
     const { stub, state } = makeMemoryRepositoryStub({
       result: {
         ...emptyRetrievalResult(),
+        historicalContext: [{
+          eventIds: [],
+          summary: 'forgotten content from a legacy adapter',
+          score: 0.9,
+          reasons: [],
+        }],
         matchedTasks: [
           {
             taskId: TaskIdSchema.parse('task:stub'),
@@ -963,6 +969,7 @@ describe('createMcpServer', () => {
       expect(payload.message).toContain('semantic')
       expect(payload.ready).toBe(true)
       expect(payload.totalResults).toBe(1)
+      expect(content[0]?.text).not.toContain('forgotten content')
       expect(payload.results[0]?.category).toBe('matched-task')
       expect(payload.results[0]?.taskId).toBe('task:stub')
       expect(payload.results[0]?.title).toBe('Fix auth flow')
@@ -975,7 +982,7 @@ describe('createMcpServer', () => {
       expect(request.maxResultsPerCategory).toBe(5)
       expect(request.selectors).toEqual([{ kind: 'file', path: 'src/auth.ts' }])
       expect(request.artifactKinds).toEqual(['source'])
-      expect(request.includeHistorical).toBe(true)
+      expect(request.includeHistorical).toBe(false)
       expect(request.sessionId).toMatch(/^session:/)
       expect(request.queryId).toMatch(/^query:/)
 

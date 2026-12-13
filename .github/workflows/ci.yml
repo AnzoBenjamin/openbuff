@@ -133,6 +133,12 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
+      - name: Run repository intelligence contracts and revision gate
+        run: |
+          cd evals
+          bun run intelligence:contracts --out-dir "$RUNNER_TEMP/intel-contracts"
+          bun run intelligence:gate --dir "$RUNNER_TEMP/intel-contracts" --contracts-only --commit "$(git rev-parse HEAD)"
+
       # - name: Build npm-app
       #   run: cd npm-app && bun run build
 

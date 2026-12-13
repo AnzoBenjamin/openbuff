@@ -1,4 +1,8 @@
-import { IndexManager } from '@codebuff/indexer'
+import {
+  IndexManager,
+  RepositoryServiceError,
+  queryRepositoryIntelligenceV2,
+} from '@codebuff/indexer'
 import { AskUserBridge } from '@codebuff/common/utils/ask-user-bridge'
 import {
   AcpRemoteBackend,
@@ -270,7 +274,9 @@ export async function getCodebuffClient(): Promise<OpenbuffClient> {
               input: ClientToolCall<'query_index'>['input'],
             ) => {
               const projectRoot = root
-              const indexingConfig = loadProviderConfigSync().config.indexing
+              const fullConfig = loadProviderConfigSync().config
+              const indexingConfig = fullConfig.indexing
+              const intelligenceConfig = fullConfig.intelligence
               if (indexingConfig.enabled === false) {
                 return [
                   {
@@ -304,6 +310,81 @@ export async function getCodebuffClient(): Promise<OpenbuffClient> {
                   ? (createConfiguredEmbedder(indexingConfig.semantic.model) ??
                     undefined)
                   : undefined
+              const effectiveBackend =
+                intelligenceConfig?.backend &&
+                intelligenceConfig.backend !== 'auto'
+                  ? intelligenceConfig.backend
+                  : indexingConfig.backend && indexingConfig.backend !== 'auto'
+                    ? indexingConfig.backend
+                    : 'auto'
+              if (
+                !embedder &&
+                effectiveBackend !== 'embedded' &&
+                process.platform !== 'win32'
+              ) {
+                try {
+                  const v2 = await queryRepositoryIntelligenceV2({
+                    root: projectRoot,
+                    query: input.query ?? '',
+                    mode: input.mode,
+                    limit: input.limit,
+                    pathPrefixes: input.pathPrefixes,
+                    fileTypes: input.fileTypes,
+                    exclude: indexingConfig.exclude,
+                    from: input.from,
+                    to: input.to,
+                    maxWatches:
+                      intelligenceConfig?.watchBudget?.maxWatches ??
+                      indexingConfig.watchBudget?.maxWatches,
+                    env: getSystemProcessEnv(),
+                  })
+                  const semanticNotice = indexingConfig.semantic?.enabled
+                    ? ' Semantic indexing is enabled but unavailable (no routable embedding model); results are lexical/graph from native v2.'
+                    : ''
+                  const state = v2.stale
+                    ? 'stale'
+                    : v2.totalIndexed === 0
+                      ? 'empty'
+                      : 'ready'
+                  const statusMessage = `Native v2 index ${state} (${v2.totalIndexed} files).`
+                  return [
+                    {
+                      type: 'json',
+                      value: {
+                        kind: 'query_index_result',
+                        schemaVersion: 1,
+                        results: v2.results as unknown as JSONObject[],
+                        totalIndexed: v2.totalIndexed,
+                        indexAge: v2.indexAge,
+                        indexMutationEpoch: v2.indexMutationEpoch,
+                        snapshot: v2.snapshot as unknown as JSONObject,
+                        status: {
+                          state,
+                          ready: true,
+                          stale: v2.stale,
+                          refreshing: false,
+                          semantic: indexingConfig.semantic?.enabled
+                            ? 'unavailable'
+                            : 'disabled',
+                          totalIndexed: v2.totalIndexed,
+                          indexAge: v2.indexAge,
+                          diagnostics: [],
+                          message: statusMessage,
+                        },
+                        message: `${statusMessage} Found ${v2.results.length} indexed file result(s).${semanticNotice}`,
+                      } as JSONObject,
+                    },
+                  ]
+                } catch (err) {
+                  if (
+                    effectiveBackend === 'rust-sqlite' ||
+                    (err instanceof RepositoryServiceError &&
+                      err.outcome === 'protocol')
+                  ) {
+                    throw err
+                  }
+                }
+              }
               const manager = IndexManager.getInstance(
                 projectRoot,
                 indexingConfig,
@@ -345,6 +426,8 @@ export async function getCodebuffClient(): Promise<OpenbuffClient> {
                   })
                 }
                 if (item.explanation) output.explanation = item.explanation
+                if (item.provenance)
+                  output.provenance = item.provenance as unknown as JSONObject
                 return output
               })
               const snapshot: JSONObject | undefined = result.snapshot

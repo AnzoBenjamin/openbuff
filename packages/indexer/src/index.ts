@@ -2,6 +2,7 @@ export type {
   IndexedFile,
   IndexingConfig,
   MetadataIndex,
+  QueryExplainProvenance,
   QueryIndexResult,
   EdgeConfidence,
   IndexNodeType,
@@ -11,7 +12,10 @@ export type {
   IndexGraph,
   IndexGraphDependencies,
   IndexQueryData,
+  WatchCoverage,
   IndexCoverage,
+  IndexAvailability,
+  IndexActivity,
   IndexStatus,
   IndexBuildError,
   IndexBuildErrorCode,
@@ -55,12 +59,14 @@ export {
   saveSemanticVectors,
   isIndexStale,
   isIndexReady,
+  LOCK_RECEIPT_TTL_MS,
   diagnoseIndexLock,
   recoverIndexLock,
 } from './index-store'
 export type {
   IndexLockDiagnosis,
   IndexLockRecoveryResult,
+  IndexLockRecoveryOptions,
 } from './index-store'
 export { queryIndex, evaluateQueryIndexQuality } from './query'
 export {
@@ -135,6 +141,9 @@ export {
   SCIP_INDEXER_COMMANDS,
   detectAvailableScipIndexers,
   runScipIngest,
+  ALL_CODE_MAP_LANGUAGES,
+  DEFAULT_PRODUCER_DESCRIPTORS,
+  ProducerRegistry,
 } from './scip-runner'
 export type {
   AsyncScipRunner,
@@ -146,7 +155,37 @@ export type {
   ScipRunner,
   ScipRunnerInvocation,
   ScipRunnerResult,
+  PreciseBatchSubmission,
+  ProducerDescriptor,
+  ProducerRegistryOptions,
+  ProjectProducerCapability,
+  SupportedCodeMapLanguage,
 } from './scip-runner'
+export {
+  closeRepositoryIntelligenceV2Sessions,
+  openRepositoryServiceStorage,
+  openRepositoryIntelligenceV2Client,
+  queryRepositoryIntelligenceV2,
+  resolveNativeIntelligenceExecutable,
+  RepositoryServiceError,
+} from './repository-service-client'
+export type {
+  NativeV2QueryAdapterResult,
+  RepositoryIntelligenceV2Client,
+  RepositoryV2EditorDraft,
+  RepositoryV2MutationChange,
+  RepositoryV2QueryRequest,
+} from './repository-service-client'
+export {
+  LINEAR_RANKER_FEATURE_ORDER,
+  LINEAR_RERANK_TOP_K,
+  RRF_K,
+  computeLinearRankerChecksum,
+  rollbackToFixedWeights,
+  scoreLinearFeatures,
+  validateLinearRankerWeights,
+} from './ranker-model'
+export type { LinearRankerWeights } from './ranker-model'
 // N09: tag-query availability, re-exported so the CLI `/index status` and the
 // release smoke probe can report a degraded (symbol-less) index without a
 // direct code-map dependency.

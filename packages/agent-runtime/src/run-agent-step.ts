@@ -3188,9 +3188,15 @@ export async function loopAgentSteps(
           : false
       }
       const buildCompiledRepositoryContextMessage = (state: AgentState) => {
+        const hasDedicatedMemoryBlock = Boolean(
+          getCorrelatedAuthoritativeV2(state),
+        )
         const briefing =
           state.repositoryContext?.userInputId === userInputId
-            ? state.repositoryContext.briefing
+            ? hasDedicatedMemoryBlock
+              ? (state.repositoryContext.sourceBriefing ??
+                state.repositoryContext.briefing)
+              : state.repositoryContext.briefing
             : undefined
         const content = [briefing, archiveReferenceContext]
           .filter(Boolean)

@@ -118,14 +118,15 @@ export function ensureIndexWorkspaceWatcher(params: {
   let flushTimer: ReturnType<typeof setTimeout> | undefined
   const flush = () => {
     flushTimer = undefined
-    if (ambiguous) {
-      params.manager.markStale()
-    } else if (changedPaths.size > 0 || deletedPaths.size > 0) {
+    if (changedPaths.size > 0 || deletedPaths.size > 0) {
       params.manager.markPathsChanged({
         changedPaths: [...changedPaths].sort(),
         deletedPaths: [...deletedPaths].sort(),
-        complete: true,
+        complete: !ambiguous,
+        ...(ambiguous ? { coverageGap: true, verifyContent: true } : {}),
       })
+    } else if (ambiguous) {
+      params.manager.markStale()
     }
     changedPaths.clear()
     deletedPaths.clear()
@@ -168,11 +169,15 @@ export function ensureIndexWorkspaceWatcher(params: {
             .replace(/\\/g, '/')
             .replace(/^\.\//, '')
           const absolutePath = path.join(projectRoot, relativePath)
-          const classified = classifyIndexWatchPath({
-            projectRoot,
-            fileName: relativePath,
-            cacheDir: params.config.cacheDir,
-          })
+          const wasTrackedDir =
+            !existsSync(absolutePath) && Boolean(handle.hasDir?.(absolutePath))
+          const classified = wasTrackedDir
+            ? ({ kind: 'ambiguous' } as const)
+            : classifyIndexWatchPath({
+                projectRoot,
+                fileName: relativePath,
+                cacheDir: params.config.cacheDir,
+              })
           feedClassification(classified)
           if (classified.kind === 'ambiguous') {
             // A new directory appeared (classify reports existing directories
@@ -184,6 +189,8 @@ export function ensureIndexWorkspaceWatcher(params: {
                 statSync(absolutePath).isDirectory()
               ) {
                 handle.addDir(absolutePath)
+              } else if (relativePath && !existsSync(absolutePath)) {
+                handle.removePrefix(absolutePath)
               }
             } catch {
               // Raced with removal; classification already handled it.
@@ -193,21 +200,46 @@ export function ensureIndexWorkspaceWatcher(params: {
             handle.removePrefix(absolutePath)
           }
         },
+        onGap: () => {
+          ambiguous = true
+          scheduleFlush()
+        },
         onDegrade: () => {
           // Worker crash that survived the pool's single restart attempt:
           // degrade to the markStale() path instead of crashing the process.
+          params.manager.setWatchCoverage?.({
+            active: false,
+            complete: false,
+            watchedDirectories: 0,
+            uncoveredRoots: ['.'],
+          })
           ambiguous = true
           scheduleFlush()
+        },
+        onCoverageChange: (cov) => {
+          params.manager.setWatchCoverage?.({
+            active: true,
+            complete: cov.complete,
+            watchedDirectories: cov.watchedDirectories,
+            uncoveredRoots: cov.uncoveredRoots,
+          })
         },
       })
       watchers.set(projectRoot, {
         manager: params.manager,
         close: () => {
           if (flushTimer) clearTimeout(flushTimer)
+          params.manager.setWatchCoverage?.(undefined)
           handle.close()
         },
       })
     } catch {
+      params.manager.setWatchCoverage?.({
+        active: false,
+        complete: false,
+        watchedDirectories: 0,
+        uncoveredRoots: ['.'],
+      })
       // Worker spawn failures fail open: age-based integrity sweeps and
       // explicit SDK mutation deltas remain active.
     }
@@ -232,7 +264,19 @@ export function ensureIndexWorkspaceWatcher(params: {
         )
       },
     )
+    params.manager.setWatchCoverage?.({
+      active: true,
+      complete: true,
+      watchedDirectories: 1,
+      uncoveredRoots: [],
+    })
     watcher.on('error', () => {
+      params.manager.setWatchCoverage?.({
+        active: false,
+        complete: false,
+        watchedDirectories: 0,
+        uncoveredRoots: ['.'],
+      })
       ambiguous = true
       scheduleFlush()
     })
@@ -240,10 +284,17 @@ export function ensureIndexWorkspaceWatcher(params: {
       manager: params.manager,
       close: () => {
         if (flushTimer) clearTimeout(flushTimer)
+        params.manager.setWatchCoverage?.(undefined)
         watcher.close()
       },
     })
   } catch {
+    params.manager.setWatchCoverage?.({
+      active: false,
+      complete: false,
+      watchedDirectories: 0,
+      uncoveredRoots: ['.'],
+    })
     // Some filesystems do not support recursive watching. Age-based integrity
     // sweeps and explicit SDK mutation deltas remain active in that case.
   }

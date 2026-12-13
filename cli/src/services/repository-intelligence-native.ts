@@ -43,7 +43,7 @@ export function initializeRepositoryIntelligenceNative(
       return
     const metadata = await lstat(executable)
     if (
-      declared.protocolVersion !== 1 ||
+      (declared.protocolVersion !== 1 && declared.protocolVersion !== 2) ||
       declared.file !== fileName ||
       declared.platform !== process.platform ||
       declared.arch !== process.arch ||

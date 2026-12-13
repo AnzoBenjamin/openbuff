@@ -423,6 +423,7 @@ export function applyKnowledgeEvent(
       break
     case 'evidence.verified':
       mutate(event.payload.observationId, (state) => {
+        if (state.forgotten || state.superseded || state.corrected) return
         state.freshness[knowledgeFreshnessKey(event.payload.selector)] = {
           state: 'verified',
           at: event.payload.verifiedAt,
@@ -435,6 +436,7 @@ export function applyKnowledgeEvent(
       break
     case 'evidence.invalidated':
       mutate(event.payload.observationId, (state) => {
+        if (state.forgotten || state.superseded || state.corrected) return
         state.freshness[knowledgeFreshnessKey(event.payload.selector)] = {
           state: 'invalid',
           at: event.payload.invalidatedAt,

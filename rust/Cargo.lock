@@ -178,6 +178,8 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "openbuff-intelligence"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "openbuff-intelligence-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -187,8 +189,11 @@ dependencies = [
 name = "openbuff-intelligence-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -197,6 +202,7 @@ version = "0.1.0"
 dependencies = [
  "landlock",
  "libc",
+ "openbuff-intelligence-core",
  "openbuff-workspace-harness",
  "rusqlite",
  "serde",

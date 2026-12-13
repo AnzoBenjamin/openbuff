@@ -81,6 +81,12 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
 
+      - name: Verify revision-matched repository intelligence contracts receipt
+        working-directory: evals
+        run: |
+          bun --no-env-file --no-install run intelligence:contracts --out-dir "$RUNNER_TEMP/intel-contracts"
+          bun --no-env-file --no-install run intelligence:gate --dir "$RUNNER_TEMP/intel-contracts" --contracts-only --commit "$(git rev-parse HEAD)"
+
       - name: Build and verify the exact SDK candidate
         id: candidate
         working-directory: sdk

@@ -181,6 +181,13 @@ export interface IndexSnapshotIdentity {
   indexedJournalCursor?: number
 }
 
+export interface WatchCoverage {
+  active: boolean
+  complete: boolean
+  watchedDirectories: number
+  uncoveredRoots: string[]
+}
+
 export interface IndexCoverage {
   truncated: boolean
   maxFiles: number
@@ -188,6 +195,8 @@ export interface IndexCoverage {
   skippedPrefixes: string[]
   /** Tree-sitter coverage is distinct from filesystem-walker coverage. */
   parser?: import('@codebuff/code-map').ParseCoverage
+  /** Live filesystem watcher coverage and explicit uncovered directory gaps. */
+  watch?: WatchCoverage
 }
 
 export type IndexBuildErrorCode =
@@ -218,13 +227,30 @@ export type IndexStatusState =
   | 'failed'
   | 'empty'
 
+export type IndexAvailability =
+  | 'available'
+  | 'building'
+  | 'unavailable'
+  | 'disabled'
+
+export type IndexActivity = 'idle' | 'pending' | 'reconciling'
+
 export interface IndexStatus {
   state: IndexStatusState
+  /** Independent availability: readable snapshot vs building/unavailable/disabled. */
+  availability?: IndexAvailability
+  /** Independent background activity: idle, pending queued deltas, or reconciling. */
+  activity?: IndexActivity
   ready: boolean
   stale: boolean
   refreshing: boolean
   freshness?: MetadataIndex['freshness']
   unverifiedPaths?: string[]
+  pendingCount?: number
+  oldestDirtyAgeMs?: number
+  lastReconciledAt?: number
+  backend?: string
+  suggestedAction?: string
   semantic: 'disabled' | 'building' | 'ready' | 'unavailable' | 'failed'
   totalIndexed: number
   indexAge: number
@@ -389,6 +415,21 @@ export interface QueryChunkHit {
   score: number
 }
 
+export interface QueryExplainProvenance {
+  range: { startLine: number; endLine: number }
+  match: QueryIndexResult['matchedOn']
+  producer: string[]
+  rawScore: number
+  fusedScore: number
+  linearScore?: number
+  fusionMode: string
+  eligibility: 'admitted' | 'filtered'
+  omissions: {
+    channels: string[]
+    filteredCandidates: number
+  }
+}
+
 export interface QueryIndexResult {
   path: string
   /** Content hash captured by this immutable index snapshot. */
@@ -411,6 +452,7 @@ export interface QueryIndexResult {
   chunks?: QueryChunkHit[]
   relatedFiles?: RelatedFile[]
   explanation?: string
+  provenance?: QueryExplainProvenance
 }
 
 export interface IndexingConfig {
@@ -418,6 +460,15 @@ export interface IndexingConfig {
   cacheDir?: string
   exclude?: string[]
   maxFiles?: number
+  backend?: 'auto' | 'embedded' | 'rust-sqlite'
+  watchBudget?: {
+    maxWatches?: number
+    coalesceWindowMs?: number
+  }
+  reranker?: {
+    enabled?: boolean
+    weightsPath?: string
+  }
   semantic?: {
     enabled?: boolean
     model?: string

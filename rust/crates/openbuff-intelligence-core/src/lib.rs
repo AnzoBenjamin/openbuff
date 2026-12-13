@@ -1,6 +1,15 @@
 pub mod dependency_graph;
+pub mod journal;
+pub mod kv_store;
+pub mod lexical;
 pub mod overlay;
+pub mod publication;
+pub mod query;
+pub mod rank;
 pub mod ranking;
+pub mod symbols;
+pub mod vector;
+pub mod watch;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -115,14 +124,95 @@ pub fn admit_host_action(state: AdmissionState, action: ActionKind) -> Admission
     }
 }
 
+/// Verifies same-user peer credentials on a Unix domain socket (`SO_PEERCRED` on Linux).
+#[cfg(unix)]
+pub fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u32, String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err("Failed to read SO_PEERCRED from Unix domain socket".into());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if cred.uid != euid {
+            return Err(format!(
+                "Cross-user access rejected: socket peer uid {} != owner uid {}",
+                cred.uid, euid
+            ));
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut peer_uid: libc::uid_t = libc::uid_t::MAX;
+        let mut peer_gid: libc::gid_t = libc::gid_t::MAX;
+        let rc = unsafe { libc::getpeereid(fd, &mut peer_uid, &mut peer_gid) };
+        if rc != 0 {
+            return Err("Failed to read peer credentials via getpeereid".into());
+        }
+        let euid = unsafe { libc::geteuid() };
+        if peer_uid != euid {
+            return Err(format!(
+                "Cross-user access rejected: socket peer uid {} != owner uid {}",
+                peer_uid, euid
+            ));
+        }
+        Ok(peer_uid as u32)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = stream;
+        let euid = unsafe { libc::geteuid() };
+        Ok(euid)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IpcV2HandshakeRequest {
+    #[serde(alias = "protocol_version")]
     pub protocol_version: u32,
+    #[serde(alias = "canonical_root")]
     pub canonical_root: String,
+    #[serde(default, alias = "mandatory_capabilities")]
     pub mandatory_capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IpcV2HandshakeResponse {
     pub accepted: bool,
     pub protocol_version: u32,
@@ -151,7 +241,10 @@ pub fn negotiate_v2_handshake(
             )),
         };
     }
-    if req.canonical_root.trim().is_empty() || req.canonical_root != expected_root {
+    if req.canonical_root.trim().is_empty()
+        || (!req.canonical_root.starts_with('/') && !std::path::Path::new(&req.canonical_root).is_absolute())
+        || (!expected_root.is_empty() && req.canonical_root != expected_root)
+    {
         return IpcV2HandshakeResponse {
             accepted: false,
             protocol_version: IPC_PROTOCOL_V2,
@@ -390,7 +483,6 @@ mod tests {
         assert_eq!(first.generation, 1);
         assert!(!first.idempotent_replay);
 
-        // Idempotent replay of op-1 returns generation 1 without advancing
         let replay = store
             .commit_generation("op-1", 0, r#"{"files":10}"#)
             .unwrap();
@@ -398,7 +490,6 @@ mod tests {
         assert_eq!(replay.generation, 1);
         assert!(replay.idempotent_replay);
 
-        // Stale CAS fails cleanly
         let conflict = store
             .commit_generation("op-2", 0, r#"{"files":11}"#)
             .unwrap();

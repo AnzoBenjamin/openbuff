@@ -1,5 +1,15 @@
-//! Versioned local repository storage service. The writer is shared across CLI sessions.
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+//! Versioned local repository intelligence and storage service (`N1`, `N2`, `R1`, `R2`).
+//! Hosts `openbuff-intelligence-core` for both v1 KV/CAS compatibility and v2
+//! capability-negotiated repository intelligence operations.
+
+use openbuff_intelligence_core::kv_store::{
+    ensure_kv_schema, kv_batch, kv_get, kv_query, kv_stats, KvBatch, KvKey, KvQuery, KvScope,
+};
+use openbuff_intelligence_core::query::IntelligenceEngine;
+use openbuff_intelligence_core::{
+    negotiate_v2_handshake, IpcV2HandshakeRequest, IPC_PROTOCOL_V2, SUPPORTED_CAPABILITIES,
+};
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -7,59 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 1;
+const VERSION_V1: u32 = 1;
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
-const MAX_BATCH: usize = 100_000;
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Scope {
-    repository_id: String,
-    worktree_id: String,
-}
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Key {
-    scope: Scope,
-    table: String,
-    key: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Put {
-    scope: Scope,
-    table: String,
-    key: String,
-    value: Value,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Check {
-    scope: Scope,
-    table: String,
-    key: String,
-    expected_version: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
-    #[serde(default)]
-    checks: Vec<Check>,
-    #[serde(default)]
-    puts: Vec<Put>,
-    #[serde(default)]
-    deletes: Vec<Key>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Query {
-    scope: Scope,
-    table: String,
-    prefix: Option<String>,
-    after: Option<String>,
-    keys: Option<Vec<String>>,
-    limit: Option<usize>,
-}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Request {
@@ -70,31 +30,7 @@ struct Request {
     params: Value,
 }
 
-fn valid_scope(scope: &Scope) -> Result<(), String> {
-    if scope.repository_id.is_empty()
-        || scope.worktree_id.is_empty()
-        || scope.repository_id.len() > 256
-        || scope.worktree_id.len() > 256
-    {
-        return Err("Invalid repository scope".into());
-    }
-    Ok(())
-}
-fn valid_key(scope: &Scope, table: &str, key: &str) -> Result<(), String> {
-    valid_scope(scope)?;
-    if table.is_empty()
-        || table.len() > 128
-        || !table
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-        || key.is_empty()
-        || key.len() > 8192
-    {
-        return Err("Invalid storage key".into());
-    }
-    Ok(())
-}
-fn open(directory: &Path) -> Result<Connection, String> {
+fn ensure_private_directory(directory: &Path) -> Result<(), String> {
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -106,6 +42,11 @@ fn open(directory: &Path) -> Result<Connection, String> {
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+fn open(directory: &Path) -> Result<Connection, String> {
+    ensure_private_directory(directory)?;
     let file = directory.join("repository.sqlite");
     if let Ok(meta) = std::fs::symlink_metadata(&file) {
         if !meta.is_file() || meta.file_type().is_symlink() {
@@ -115,7 +56,9 @@ fn open(directory: &Path) -> Result<Connection, String> {
     let db = Connection::open(&file).map_err(|e| e.to_string())?;
     db.busy_timeout(Duration::from_secs(10))
         .map_err(|e| e.to_string())?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS records(repository TEXT NOT NULL,worktree TEXT NOT NULL,kind TEXT NOT NULL,key TEXT NOT NULL,version TEXT NOT NULL,value TEXT NOT NULL CHECK(json_valid(value)),PRIMARY KEY(repository,worktree,kind,key)) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value INTEGER NOT NULL) WITHOUT ROWID; INSERT OR IGNORE INTO metadata VALUES('sequence',0),('transactions',0),('writes',0);").map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        .map_err(|e| e.to_string())?;
+    ensure_kv_schema(&db)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -124,224 +67,169 @@ fn open(directory: &Path) -> Result<Connection, String> {
     }
     Ok(db)
 }
-fn get(db: &Connection, key: &Key) -> Result<Value, String> {
-    valid_key(&key.scope, &key.table, &key.key)?;
-    let row: Option<(String,String)> = db.query_row("SELECT version,value FROM records WHERE repository=?1 AND worktree=?2 AND kind=?3 AND key=?4", params![key.scope.repository_id,key.scope.worktree_id,key.table,key.key], |row| Ok((row.get(0)?,row.get(1)?))).optional().map_err(|e| e.to_string())?;
-    match row {
-        None => Ok(Value::Null),
-        Some((version, body)) => Ok(
-            json!({"key":key.key,"version":version,"value":serde_json::from_str::<Value>(&body).map_err(|e| e.to_string())?}),
-        ),
-    }
-}
-fn batch(db: &mut Connection, input: Batch) -> Result<Value, String> {
-    if input.checks.len() + input.puts.len() + input.deletes.len() > MAX_BATCH {
-        return Err("Batch budget exceeded".into());
-    }
-    for c in &input.checks {
-        valid_key(&c.scope, &c.table, &c.key)?;
-    }
-    for p in &input.puts {
-        valid_key(&p.scope, &p.table, &p.key)?;
-    }
-    for d in &input.deletes {
-        valid_key(&d.scope, &d.table, &d.key)?;
-    }
-    let tx = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|e| e.to_string())?;
-    for check in &input.checks {
-        let actual: Option<String>=tx.query_row("SELECT version FROM records WHERE repository=?1 AND worktree=?2 AND kind=?3 AND key=?4",params![check.scope.repository_id,check.scope.worktree_id,check.table,check.key],|r|r.get(0)).optional().map_err(|e|e.to_string())?;
-        if actual != check.expected_version {
-            return Ok(json!({"committed":false,"writes":0,"versions":[]}));
-        }
-    }
-    let mut sequence: i64 = tx
-        .query_row("SELECT value FROM metadata WHERE key='sequence'", [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| e.to_string())?;
-    let mut versions = Vec::new();
-    let mut writes = 0;
-    for put in input.puts {
-        sequence = sequence.checked_add(1).ok_or("Sequence exhausted")?;
-        let version = format!("rust-{}", sequence);
-        tx.execute("INSERT INTO records VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(repository,worktree,kind,key) DO UPDATE SET version=excluded.version,value=excluded.value",params![put.scope.repository_id,put.scope.worktree_id,put.table,put.key,version,put.value.to_string()]).map_err(|e|e.to_string())?;
-        versions.push(json!({"scope":{"repositoryId":put.scope.repository_id,"worktreeId":put.scope.worktree_id},"table":put.table,"key":put.key,"version":version}));
-        writes += 1;
-    }
-    for key in input.deletes {
-        writes += tx
-            .execute(
-                "DELETE FROM records WHERE repository=?1 AND worktree=?2 AND kind=?3 AND key=?4",
-                params![
-                    key.scope.repository_id,
-                    key.scope.worktree_id,
-                    key.table,
-                    key.key
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-    }
-    tx.execute(
-        "UPDATE metadata SET value=?1 WHERE key='sequence'",
-        [sequence],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE metadata SET value=value+1 WHERE key='transactions'",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE metadata SET value=value+?1 WHERE key='writes'",
-        [writes as i64],
-    )
-    .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(json!({"committed":true,"writes":writes,"versions":versions}))
-}
-fn query(db: &Connection, request: Query) -> Result<Value, String> {
-    valid_scope(&request.scope)?;
-    valid_key(&request.scope, &request.table, "query")?;
-    let limit = request.limit.unwrap_or(512).clamp(1, 4096);
-    if request.keys.as_ref().is_some_and(|k| k.len() > 4096) {
-        return Err("Key filter budget exceeded".into());
-    }
-    // Range predicates are indexed. Explicit key filters use direct indexed lookups.
-    let mut records = Vec::new();
-    let prefix = request.prefix.unwrap_or_default();
-    let after = request.after.unwrap_or_default();
-    if let Some(mut keys) = request.keys {
-        keys.sort();
-        keys.dedup();
-        for key in keys
-            .into_iter()
-            .filter(|key| key > &after && key.starts_with(&prefix))
-        {
-            let result = get(
-                db,
-                &Key {
-                    scope: request.scope.clone(),
-                    table: request.table.clone(),
-                    key,
-                },
-            )?;
-            if !result.is_null() {
-                records.push(result);
-                if records.len() > limit {
-                    break;
-                }
-            }
-        }
-    } else {
-        let mut upper_prefix = prefix.clone();
-        let upper = loop {
-            let Some(last) = upper_prefix.pop() else {
-                break None;
-            };
-            if last != '\u{10ffff}' {
-                let next = if last == '\u{d7ff}' {
-                    '\u{e000}'
-                } else {
-                    char::from_u32(last as u32 + 1).ok_or("Invalid key prefix")?
-                };
-                upper_prefix.push(next);
-                break Some(upper_prefix);
-            }
-        };
-        let mut statement=db.prepare("SELECT key,version,value FROM records WHERE repository=?1 AND worktree=?2 AND kind=?3 AND key>?4 AND key>=?5 AND (?6 IS NULL OR key<?6) ORDER BY key LIMIT ?7").map_err(|e|e.to_string())?;
-        let rows = statement
-            .query_map(
-                params![
-                    request.scope.repository_id,
-                    request.scope.worktree_id,
-                    request.table,
-                    after,
-                    prefix,
-                    upper,
-                    (limit + 1) as i64
-                ],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
-            )
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (key, version, body) = row.map_err(|e| e.to_string())?;
-            records.push(json!({"key":key,"version":version,"value":serde_json::from_str::<Value>(&body).map_err(|e|e.to_string())?}));
-        }
-    }
-    let cursor = if records.len() > limit {
-        records.truncate(limit);
-        records.last().and_then(|r| r.get("key")).cloned()
-    } else {
-        None
-    };
-    Ok(match cursor {
-        Some(cursor) => json!({"records":records,"cursor":cursor}),
-        None => json!({"records":records}),
-    })
-}
-fn dispatch(db: &mut Connection, method: &str, input: Value) -> Result<Value, String> {
+
+fn dispatch_v1(db: &mut Connection, method: &str, input: Value) -> Result<Value, String> {
     match method {
-        "hello" => Ok(
-            json!({"protocolVersion":VERSION,"backend":"rust-sqlite","capabilities":["atomic-cas","pagination","shared-objects","durable-journal"]}),
-        ),
-        "get" => get(
+        "hello" => Ok(json!({
+            "protocolVersion": VERSION_V1,
+            "backend": "rust-sqlite",
+            "supportedProtocolVersions": [VERSION_V1, IPC_PROTOCOL_V2],
+            "capabilities": [
+                "atomic-cas",
+                "pagination",
+                "shared-objects",
+                "durable-journal",
+                "v2-intelligence"
+            ]
+        })),
+        "get" => kv_get(
             db,
-            &serde_json::from_value(input).map_err(|e| e.to_string())?,
+            &serde_json::from_value::<KvKey>(input).map_err(|e| e.to_string())?,
         ),
-        "query" => query(
+        "query" => kv_query(
             db,
-            serde_json::from_value(input).map_err(|e| e.to_string())?,
+            serde_json::from_value::<KvQuery>(input).map_err(|e| e.to_string())?,
         ),
-        "batch" => batch(
+        "batch" => kv_batch(
             db,
-            serde_json::from_value(input).map_err(|e| e.to_string())?,
+            serde_json::from_value::<KvBatch>(input).map_err(|e| e.to_string())?,
+            "rust",
         ),
         "stats" => {
             let scope = input
                 .get("scope")
-                .map(|v| serde_json::from_value::<Scope>(v.clone()))
+                .map(|v| serde_json::from_value::<KvScope>(v.clone()))
                 .transpose()
                 .map_err(|e| e.to_string())?;
-            let (records, bytes): (i64, i64) = if let Some(scope) = scope {
-                valid_scope(&scope)?;
-                db.query_row("SELECT count(*),coalesce(sum(length(CAST(value AS BLOB))),0) FROM records WHERE repository=?1 AND worktree=?2",params![scope.repository_id,scope.worktree_id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?
-            } else {
-                db.query_row(
-                    "SELECT count(*),coalesce(sum(length(CAST(value AS BLOB))),0) FROM records",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| e.to_string())?
-            };
-            let transactions: i64 = db
-                .query_row(
-                    "SELECT value FROM metadata WHERE key='transactions'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            let writes: i64 = db
-                .query_row("SELECT value FROM metadata WHERE key='writes'", [], |r| {
-                    r.get(0)
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(
-                json!({"backend":"rust-sqlite","records":records,"bytes":bytes,"transactions":transactions,"writes":writes}),
-            )
+            kv_stats(db, scope, "rust-sqlite")
         }
         "close" => Ok(Value::Null),
         _ => Err("Unknown repository service method".into()),
     }
 }
-fn serve_connection<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, db: &Mutex<Connection>) {
+
+fn dispatch_v2_connection(
+    v2_engine: &Option<Arc<Mutex<IntelligenceEngine>>>,
+    connection_handle: &mut Option<String>,
+    daemon_bound_root: &Arc<Mutex<Option<String>>>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let Some(engine_arc) = v2_engine else {
+        return Err("Repository v2 intelligence engine unavailable".into());
+    };
+    if method == "hello" {
+        let canonical_root = params
+            .get("canonicalRoot")
+            .or_else(|| params.get("canonical_root"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mandatory: Vec<String> = params
+            .get("mandatoryCapabilities")
+            .or_else(|| params.get("mandatory_capabilities"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if connection_handle.is_some() {
+            return Err("Handshake already completed".into());
+        }
+        if !Path::new(&canonical_root).is_absolute() {
+            return Err("Expected an absolute workspace directory".into());
+        }
+        let root = std::fs::canonicalize(&canonical_root).map_err(|e| e.to_string())?;
+        if !root.is_dir() {
+            return Err("Expected an absolute workspace directory".into());
+        }
+        let canonical_root = root.to_string_lossy().into_owned();
+        let mut root_guard = daemon_bound_root
+            .lock()
+            .map_err(|_| "Daemon root binding mutex poisoned".to_string())?;
+        let bound_root = root_guard.as_deref().unwrap_or("");
+        let hs = negotiate_v2_handshake(
+            &IpcV2HandshakeRequest {
+                protocol_version: IPC_PROTOCOL_V2,
+                canonical_root: canonical_root.clone(),
+                mandatory_capabilities: mandatory,
+            },
+            bound_root,
+        );
+        if !hs.accepted {
+            return Err(hs
+                .reason
+                .unwrap_or_else(|| "v2 handshake rejected".to_string()));
+        }
+        if root_guard.is_none() {
+            *root_guard = Some(canonical_root.clone());
+        }
+        drop(root_guard);
+        let client_id = params
+            .get("clientId")
+            .and_then(Value::as_str)
+            .unwrap_or("local-client");
+        let repository_id = params
+            .get("repositoryId")
+            .and_then(Value::as_str)
+            .unwrap_or("default-repo");
+        let worktree_id = params
+            .get("worktreeId")
+            .and_then(Value::as_str)
+            .unwrap_or("default-worktree");
+        let ttl_ms = params
+            .get("ttlMs")
+            .and_then(Value::as_i64)
+            .unwrap_or(300_000);
+        let mut engine = engine_arc
+            .lock()
+            .map_err(|_| "Intelligence engine mutex poisoned".to_string())?;
+        let handle = engine.issue_scoped_handle(
+            client_id,
+            &canonical_root,
+            repository_id,
+            worktree_id,
+            ttl_ms,
+        );
+        *connection_handle = Some(handle.handle_id.clone());
+        return Ok(json!({
+            "accepted": true,
+            "protocolVersion": IPC_PROTOCOL_V2,
+            "backend": "rust-intelligence-v2",
+            "handle": handle.handle_id,
+            "expiresAtMs": handle.expires_at_ms,
+            "supportedCapabilities": SUPPORTED_CAPABILITIES,
+        }));
+    }
+
+    if method == "close" {
+        return Ok(Value::Null);
+    }
+
+    if connection_handle.is_none() {
+        return Err("Repository protocol v2 requires hello capability handshake first".into());
+    }
+
+    let mut engine = engine_arc
+        .lock()
+        .map_err(|_| "Intelligence engine mutex poisoned".to_string())?;
+    if params.get("handle").and_then(Value::as_str) != connection_handle.as_deref() {
+        return Err("Handle does not belong to this connection".into());
+    }
+    engine.dispatch_v2(method, params)
+}
+
+fn serve_connection_with_root<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    db: &Mutex<Connection>,
+    v2_engine: Option<Arc<Mutex<IntelligenceEngine>>>,
+    daemon_bound_root: Arc<Mutex<Option<String>>>,
+) {
+    let mut connection_handle = None;
     loop {
         let mut line = Vec::new();
         let read = (&mut *reader)
@@ -361,16 +249,25 @@ fn serve_connection<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, db: &M
         if request.id.is_empty() || request.id.len() > 128 {
             break;
         }
-        let result = if request.protocol_version != VERSION {
-            Err("Repository protocol version mismatch".into())
-        } else {
-            db.lock()
+        let is_shutdown =
+            request.protocol_version == IPC_PROTOCOL_V2 && request.method == "shutdown";
+        let result = match request.protocol_version {
+            VERSION_V1 => db
+                .lock()
                 .map_err(|_| "Repository writer unavailable".to_string())
-                .and_then(|mut db| dispatch(&mut db, &request.method, request.params))
+                .and_then(|mut db| dispatch_v1(&mut db, &request.method, request.params)),
+            IPC_PROTOCOL_V2 => dispatch_v2_connection(
+                &v2_engine,
+                &mut connection_handle,
+                &daemon_bound_root,
+                &request.method,
+                request.params,
+            ),
+            _ => Err("Repository protocol version mismatch".into()),
         };
         let response = match result {
-            Ok(value) => json!({"id":request.id,"ok":true,"result":value}),
-            Err(message) => json!({"id":request.id,"ok":false,"error":{"message":message}}),
+            Ok(value) => json!({"id": request.id, "ok": true, "result": value}),
+            Err(message) => json!({"id": request.id, "ok": false, "error": {"message": message}}),
         };
         let bytes = response.to_string();
         if bytes.len() > MAX_MESSAGE
@@ -379,17 +276,43 @@ fn serve_connection<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, db: &M
         {
             break;
         }
-        if request.method == "close" {
+        if request.method == "close" || is_shutdown {
             break;
         }
     }
+    if let (Some(engine), Some(handle)) = (v2_engine, connection_handle) {
+        if let Ok(mut engine) = engine.lock() {
+            let _ = engine.dispatch_v2("release", json!({"handle":handle}));
+        }
+    }
+}
+
+fn serve_connection_full<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    db: &Mutex<Connection>,
+    v2_engine: Option<Arc<Mutex<IntelligenceEngine>>>,
+) {
+    serve_connection_with_root(
+        reader,
+        writer,
+        db,
+        v2_engine,
+        Arc::new(Mutex::new(None)),
+    );
+}
+
+#[allow(dead_code)]
+fn serve_connection<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, db: &Mutex<Connection>) {
+    serve_connection_full(reader, writer, db, None);
 }
 
 #[cfg(unix)]
 fn daemon(directory: PathBuf) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    let db = Arc::new(Mutex::new(open(&directory)?));
+    // Validate directory and acquire `service.lock` FIRST before opening SQLite or mutating restart counters!
+    ensure_private_directory(&directory)?;
     let socket = directory.join("service.sock");
     let lock_path = directory.join("service.lock");
     if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
@@ -402,16 +325,16 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path)
+        .open(&lock_path)
         .map_err(|e| e.to_string())?;
-    std::fs::set_permissions(
-        directory.join("service.lock"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
     if lock.try_lock().is_err() {
         return Ok(());
     }
+    let db = Arc::new(Mutex::new(open(&directory)?));
+    let v2_engine = Arc::new(Mutex::new(IntelligenceEngine::open(&directory)?));
+    let daemon_bound_root: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     if let Ok(meta) = std::fs::symlink_metadata(&socket) {
         use std::os::unix::fs::FileTypeExt;
         if !meta.file_type().is_socket() {
@@ -438,21 +361,40 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last = Arc::new(Mutex::new(Instant::now()));
+    let shutdown_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // Enforce same-user peer UID verification on Unix domain sockets!
+                if openbuff_intelligence_core::verify_unix_peer_uid(&stream).is_err() {
+                    continue;
+                }
                 if active.load(std::sync::atomic::Ordering::SeqCst) >= 32 {
                     continue;
                 }
                 active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let db = db.clone();
+                let v2_engine = v2_engine.clone();
+                let daemon_bound_root = daemon_bound_root.clone();
                 let active = active.clone();
                 let last = last.clone();
+                let shutdown_requested = shutdown_requested.clone();
                 std::thread::spawn(move || {
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                     if let Ok(copy) = stream.try_clone() {
-                        serve_connection(&mut BufReader::new(copy), &mut stream, &db);
+                        serve_connection_with_root(
+                            &mut BufReader::new(copy),
+                            &mut stream,
+                            &db,
+                            Some(v2_engine.clone()),
+                            daemon_bound_root,
+                        );
+                    }
+                    if let Ok(eng) = v2_engine.lock() {
+                        if eng.shutdown_requested() {
+                            shutdown_requested.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                     active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut time) = last.lock() {
@@ -462,7 +404,9 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if active.load(std::sync::atomic::Ordering::SeqCst) == 0
-                    && last.lock().map_err(|e| e.to_string())?.elapsed() > Duration::from_secs(900)
+                    && (shutdown_requested.load(std::sync::atomic::Ordering::SeqCst)
+                        || last.lock().map_err(|e| e.to_string())?.elapsed()
+                            > Duration::from_secs(900))
                 {
                     break;
                 }
@@ -471,13 +415,14 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    std::fs::remove_file(socket).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(socket);
     Ok(())
 }
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
-        println!("openbuff-intelligence 0.1.0 protocol=1");
+        println!("openbuff-intelligence 0.1.0 protocol=1,2");
         return;
     }
     if args.len() != 2 || !["--serve", "--stdio"].contains(&args[0].as_str()) {
@@ -490,12 +435,15 @@ fn main() {
         std::process::exit(2);
     }
     let result = if args[0] == "--stdio" {
-        open(&directory).map(|db| {
-            serve_connection(
+        open(&directory).and_then(|db| {
+            let v2_engine = Arc::new(Mutex::new(IntelligenceEngine::open(&directory)?));
+            serve_connection_full(
                 &mut BufReader::new(std::io::stdin()),
                 &mut std::io::stdout(),
                 &Mutex::new(db),
-            )
+                Some(v2_engine),
+            );
+            Ok(())
         })
     } else {
         #[cfg(unix)]
@@ -518,7 +466,7 @@ mod tests {
     use super::*;
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE records(repository TEXT,worktree TEXT,kind TEXT,key TEXT,version TEXT,value TEXT,PRIMARY KEY(repository,worktree,kind,key)); CREATE TABLE metadata(key TEXT PRIMARY KEY,value INTEGER); INSERT INTO metadata VALUES('sequence',0),('transactions',0),('writes',0);").unwrap();
+        ensure_kv_schema(&db).unwrap();
         db
     }
     fn put(key: &str, value: Value) -> Value {
@@ -535,8 +483,13 @@ mod tests {
         for (index, original) in values.iter().enumerate() {
             let wire = serde_json::to_string(&put(&index.to_string(), json!(original))).unwrap();
             let input: Value = serde_json::from_str(&wire).unwrap();
-            dispatch(&mut db, "batch", json!({"puts": [input]})).unwrap();
-            let answer = dispatch(&mut db, "get", json!({"scope":{"repositoryId":"r","worktreeId":"w"},"table":"files","key":index.to_string()})).unwrap();
+            dispatch_v1(&mut db, "batch", json!({"puts": [input]})).unwrap();
+            let answer = dispatch_v1(
+                &mut db,
+                "get",
+                json!({"scope":{"repositoryId":"r","worktreeId":"w"},"table":"files","key":index.to_string()}),
+            )
+            .unwrap();
             assert_eq!(
                 answer["value"].as_f64().unwrap().to_bits(),
                 original.to_bits()
@@ -559,29 +512,95 @@ mod tests {
             false
         );
         assert_eq!(
-            dispatch(&mut db.lock().unwrap(), "stats", json!({})).unwrap()["transactions"],
+            dispatch_v1(&mut db.lock().unwrap(), "stats", json!({})).unwrap()["transactions"],
             0
         );
     }
     #[test]
     fn failed_cas_is_transactional_across_scopes() {
         let mut db = database();
-        dispatch(&mut db, "batch", json!({"puts":[put("a",json!(1))]})).unwrap();
-        let answer=dispatch(&mut db,"batch",json!({"checks":[{"scope":{"repositoryId":"r","worktreeId":"w"},"table":"files","key":"a","expectedVersion":"wrong"}],"puts":[put("b",json!(2))]})).unwrap();
+        dispatch_v1(&mut db, "batch", json!({"puts":[put("a",json!(1))]})).unwrap();
+        let answer = dispatch_v1(
+            &mut db,
+            "batch",
+            json!({"checks":[{"scope":{"repositoryId":"r","worktreeId":"w"},"table":"files","key":"a","expectedVersion":"wrong"}],"puts":[put("b",json!(2))]}),
+        )
+        .unwrap();
         assert_eq!(answer["committed"], false);
-        assert_eq!(dispatch(&mut db, "stats", json!({})).unwrap()["records"], 1);
+        assert_eq!(dispatch_v1(&mut db, "stats", json!({})).unwrap()["records"], 1);
     }
     #[test]
     fn explicit_missing_keys_do_not_truncate_pages() {
         let mut db = database();
-        dispatch(
+        dispatch_v1(
             &mut db,
             "batch",
             json!({"puts":[put("a",json!(1)),put("b",json!(2)),put("c",json!(3))]}),
         )
         .unwrap();
-        let answer=dispatch(&mut db,"query",json!({"scope":{"repositoryId":"r","worktreeId":"w"},"table":"files","keys":["0-missing","a","b","c"],"limit":2})).unwrap();
-        assert_eq!(answer["records"].as_array().unwrap().len(), 2);
-        assert_eq!(answer["cursor"], "b");
+        let page = dispatch_v1(
+            &mut db,
+            "query",
+            json!({"scope":{"repositoryId":"r","worktreeId":"w"},"table":"files","keys":["missing-1","missing-2","a","b","c"],"limit":2}),
+        )
+        .unwrap();
+        assert_eq!(page["records"].as_array().unwrap().len(), 2);
+        assert_eq!(page["cursor"], "b");
+    }
+    #[test]
+    fn v2_handshake_and_query_execute_over_framed_ipc() {
+        let dir = std::env::temp_dir().join(format!("openbuff-svc-v2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let state = dir.join("state");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/hello.ts"),
+            "export function greetV2Engine() { return 'ok'; }\n",
+        )
+        .unwrap();
+        let canon = std::fs::canonicalize(&ws).unwrap().to_string_lossy().to_string();
+
+        let db = Mutex::new(open(&state).unwrap());
+        let eng = Arc::new(Mutex::new(IntelligenceEngine::open(&state).unwrap()));
+
+        // Step 1: v2 hello
+        let hello_req = format!(
+            "{}\n",
+            json!({
+                "id": "1",
+                "protocolVersion": 2,
+                "method": "hello",
+                "params": {
+                    "canonicalRoot": canon,
+                    "repositoryId": "repo-x",
+                    "worktreeId": "wt-x",
+                    "mandatoryCapabilities": ["query", "reconcile"]
+                }
+            })
+        );
+        let mut out = Vec::new();
+        serve_connection_full(
+            &mut std::io::Cursor::new(hello_req.as_bytes()),
+            &mut out,
+            &db,
+            Some(eng.clone()),
+        );
+        let hello_resp: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(hello_resp["ok"], true);
+        let handle = hello_resp["result"]["handle"].as_str().unwrap().to_string();
+
+        let mut session = None;
+        let bound_root = Arc::new(Mutex::new(None));
+        let engine = Some(eng);
+        let mut call = |method, params| dispatch_v2_connection(&engine, &mut session, &bound_root, method, params);
+        let hello = call("hello",json!({"canonicalRoot":canon,"repositoryId":"repo-x","worktreeId":"wt-x"})).unwrap();
+        assert!(call("reconcile",json!({"handle":handle})).is_err());
+        let handle = &hello["handle"];
+        call("reconcile",json!({"handle":handle})).unwrap();
+        let result = call("query",json!({"handle":handle,"mode":"search","query":"greetV2Engine"})).unwrap();
+        assert_eq!(result["results"][0]["path"], "src/hello.ts");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

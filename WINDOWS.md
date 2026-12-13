@@ -229,6 +229,14 @@ This is **not an error** - it's an informational message indicating:
 
 ---
 
+### Repository Intelligence & Memory on Windows
+
+- **Source index backend**: Packaged Windows builds declare `backend: "embedded"` in `repository-intelligence-manifest.json` because the standalone `openbuff-intelligence` Unix-domain-socket daemon targets Unix hosts (`linux`, `darwin`), while Windows uses the versioned embedded SQLite/directory storage port and `openbuff-native` named-pipe capabilities where supported.
+- **Abandoned lock recovery**: Run `/index` to inspect `.codebuff-index` lock ownership and `/index recover --apply <receipt>` to clear a verified dead-owner lock without deleting canonical stores.
+- **Six-layer Memory v8**: `/memory status`, `/memory backup --apply`, and `/memory restore <relative-path> --apply` operate on `.openbuff/memory/memory-v2.sqlite` inside the project workspace.
+
+---
+
 ### Still Having Issues?
 
 If these solutions don't resolve your problem:

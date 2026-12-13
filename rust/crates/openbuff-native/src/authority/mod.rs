@@ -135,6 +135,8 @@ pub struct Authority {
     root: PathBuf,
     state_dir: PathBuf,
     clock: Clock,
+    intelligence: Option<openbuff_intelligence_core::query::IntelligenceEngine>,
+    intelligence_handles: std::collections::BTreeMap<(String, String), String>,
     // Held for the daemon's life: the OS releases it when the process dies.
     _gate: File,
     _root_gate: File,
@@ -301,7 +303,7 @@ impl Authority {
         conn.execute_batch(lanes::SCHEMA)?;
         conn.execute_batch(index_storage::SCHEMA)?;
         conn.execute_batch(run_journal::SCHEMA)?;
-        let mut authority = Authority { conn, root, state_dir: fs::canonicalize(state_dir)?, clock, _gate: gate, _root_gate: root_gate,
+        let mut authority = Authority { conn, root, state_dir: fs::canonicalize(state_dir)?, clock, intelligence: None, intelligence_handles: std::collections::BTreeMap::new(), _gate: gate, _root_gate: root_gate,
             #[cfg(windows)]
             _physical_gate: physical_gate,
             #[cfg(windows)]
@@ -609,6 +611,7 @@ impl Authority {
             "index-query" => self.index_query(request),
             "index-batch" => self.index_batch(request),
             "index-stats" => self.index_stats(request),
+            "intelligence-v2" => self.intelligence_v2(request),
             "publish-run-event" => self.publish_run_event(request),
             "read-run-events" => self.read_run_events(request),
             "journal" => self.journal_since(request),

@@ -411,7 +411,7 @@ class LifecycleFixture {
     expect(await this.repository.listAllPlaybooks(WORKSPACE)).toEqual(
       beforePreview,
     )
-    const applied = await handleMemoryCommandBlocks('playbooks --apply', deps)
+    const applied = await handleMemoryCommandBlocks(preview.insertCommands![0]!.command.slice('/memory '.length), deps)
     if (applied.state !== 'report')
       throw new Error('Expected lifecycle apply report')
     expect(applied.tone).toBe('success')

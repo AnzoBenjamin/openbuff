@@ -9,7 +9,7 @@ import {
 import type { MetadataIndex, TagQueryStatus } from '@codebuff/indexer'
 import { createConfiguredEmbedder, loadProviderConfigSync } from '@openbuff/sdk'
 
-import { getProjectRoot } from '../project-files'
+import { getCurrentChatId, getProjectRoot } from '../project-files'
 import { formatAge } from '../utils/format-helpers'
 
 type IndexQueryResult = {
@@ -49,10 +49,15 @@ type IndexStatusView = {
     skippedFiles: number
     skippedPrefixes: string[]
   }
+  activity?: string
+  pendingCount?: number
+  suggestedAction?: string
   message: string
 }
 
 type IndexManagerLike = {
+  retryBuild?(): void
+  waitUntilReconciled?(timeoutMs?: number): Promise<boolean>
   markStale(): void
   ensureBuilt(): void
   // Real IndexManager surfaces readiness via a boolean; mocks return void.
@@ -76,7 +81,9 @@ export type IndexCommandDeps = {
   executionContext?: ExecutionAdapterContext
   getExecutionContext?: () => Promise<ExecutionAdapterContext>
 
+  getSessionId?: () => string
   getManager: () => {
+    cacheDir?: string
     enabled: boolean
     semanticEnabled: boolean
     manager: IndexManagerLike | null
@@ -154,7 +161,9 @@ function queryStatusResult(
 const defaultDeps: IndexCommandDeps = {
   runScipIngest,
   getManager: () => {
-    const config = loadProviderConfigSync().config.indexing
+    const config = loadProviderConfigSync()?.config?.indexing ?? {
+      enabled: true,
+    }
     if (config.enabled === false) {
       return { enabled: false, semanticEnabled: false, manager: null }
     }
@@ -164,6 +173,7 @@ const defaultDeps: IndexCommandDeps = {
         : undefined
     return {
       enabled: true,
+      cacheDir: config.cacheDir,
       semanticEnabled: config.semantic?.enabled ?? false,
       manager: IndexManager.getInstance(getProjectRoot(), config, embedder),
     }
@@ -187,9 +197,11 @@ export function buildIndexStatusContentBlock(
       ? 'ready'
       : `${status.semantic} (metadata-only fallback)`
   const vectorLine = semantic
-  const hintLine = status.ready
-    ? 'Use /index explain <query> to inspect ranking provenance.'
-    : 'Retry shortly, run /index rebuild, or use read_subtree/glob/code_search.'
+  const hintLine = status.suggestedAction
+    ? status.suggestedAction
+    : status.ready
+      ? 'Use /index explain <query> to inspect ranking provenance.'
+      : 'Retry shortly, run /index rebuild, or use read_subtree/glob/code_search.'
   const coverageLine = status.coverage?.truncated
     ? `Coverage: partial at ${status.coverage.maxFiles} files; skipped ${status.coverage.skippedFiles} under ${status.coverage.skippedPrefixes.join(', ') || 'unknown prefixes'}.`
     : undefined
@@ -229,6 +241,16 @@ export function buildIndexStatusContentBlock(
   }
 }
 
+async function rebuildIndex(manager: IndexManagerLike): Promise<boolean> {
+  if (manager.retryBuild) manager.retryBuild()
+  else {
+    manager.markStale()
+    manager.ensureBuilt()
+  }
+  if (manager.waitUntilReconciled) return manager.waitUntilReconciled(30_000)
+  return (await manager.waitUntilReady(30_000)) !== false
+}
+
 export async function handleIndexCommandBlocks(
   rawArgs: string,
   deps: IndexCommandDeps = defaultDeps,
@@ -265,56 +287,8 @@ export async function handleIndexCommandBlocks(
     )
   }
 
-  if (normalized === 'recover') {
-    const root = (deps.getRoot ?? getProjectRoot)()
-    const applyIdx = rest.indexOf('--apply')
-    if (applyIdx !== -1) {
-      const receipt = rest[applyIdx + 1]?.trim()
-      if (!receipt) {
-        return 'Usage: /index recover --apply <receipt>\nRun /index recover first to inspect the lock and obtain a recovery receipt.'
-      }
-      const result = await recoverIndexLock(root, receipt)
-      if (!result.recovered) {
-        return `Index recovery refused: ${result.reason}`
-      }
-      setup.manager.markStale()
-      setup.manager.ensureBuilt()
-      await setup.manager.waitUntilReady(30_000)
-      const status = queryStatusResult(setup.manager, deps)
-      return [
-        `Index lock recovered: ${result.reason}`,
-        ...(result.quarantinePath
-          ? [`Quarantined lock: ${result.quarantinePath}`]
-          : []),
-        formatIndexStatus(
-          status,
-          setup.manager.isSemanticReady(),
-          setup.semanticEnabled,
-        ),
-      ].join('\n')
-    }
-
-    const diagnosis = await diagnoseIndexLock(root)
-    const lines = [
-      `Index recovery diagnosis (read-only)`,
-      `Root: ${root}`,
-      `Lock path: ${diagnosis.lockPath}`,
-      `Exists: ${diagnosis.exists ? 'yes' : 'no'}`,
-      `Owner status: ${diagnosis.ownerStatus}${diagnosis.pid ? ` (PID ${diagnosis.pid})` : ''}`,
-      ...(diagnosis.ownerToken ? [`Owner token: ${diagnosis.ownerToken}`] : []),
-      `Detail: ${diagnosis.reason}`,
-    ]
-    if (diagnosis.recoverable && diagnosis.receipt) {
-      lines.push(`Recovery receipt: ${diagnosis.receipt}`)
-      lines.push(`To apply quarantined recovery: /index recover --apply ${diagnosis.receipt}`)
-    }
-    return lines.join('\n')
-  }
-
   if (normalized === 'rebuild') {
-    setup.manager.markStale()
-    setup.manager.ensureBuilt()
-    await setup.manager.waitUntilReady(30_000)
+    await rebuildIndex(setup.manager)
     const status = queryStatusResult(setup.manager, deps)
     const block = buildIndexStatusContentBlock(
       status,
@@ -362,24 +336,29 @@ export async function handleIndexCommand(
 
   if (normalized === 'recover') {
     const root = (deps.getRoot ?? getProjectRoot)()
+    const statusView = setup.manager.getStatus?.()
+    const options = { cacheDir: setup.cacheDir, sessionId: (deps.getSessionId ?? getCurrentChatId)() }
     const applyIdx = rest.indexOf('--apply')
     if (applyIdx !== -1) {
       const receipt = rest[applyIdx + 1]?.trim()
       if (!receipt) {
         return 'Usage: /index recover --apply <receipt>\nRun /index recover first to inspect the lock and obtain a recovery receipt.'
       }
-      const result = await recoverIndexLock(root, receipt)
+      const result = await recoverIndexLock(root, receipt, options)
       if (!result.recovered) {
         return `Index recovery refused: ${result.reason}`
       }
-      setup.manager.markStale()
-      setup.manager.ensureBuilt()
-      await setup.manager.waitUntilReady(30_000)
+      const reconciled = await rebuildIndex(setup.manager)
       const status = queryStatusResult(setup.manager, deps)
       return [
-        `Index lock recovered: ${result.reason}`,
+        reconciled && status.ready && !status.status.stale
+          ? `Index lock recovered: ${result.reason}`
+          : `Lock quarantined, but index reconciliation failed or is pending. Run /index status.`,
         ...(result.quarantinePath
           ? [`Quarantined lock: ${result.quarantinePath}`]
+          : []),
+        ...(result.recoveryRecordPath
+          ? [`Recovery record: ${result.recoveryRecordPath}`]
           : []),
         formatIndexStatus(
           status,
@@ -389,14 +368,23 @@ export async function handleIndexCommand(
       ].join('\n')
     }
 
-    const diagnosis = await diagnoseIndexLock(root)
+    if (rest.length > 0) {
+      return 'Usage: /index recover [--apply <receipt>]\nPass --apply <receipt> to quarantine an abandoned lock, or run /index recover with no arguments to inspect.'
+    }
+
+    const diagnosis = await diagnoseIndexLock(root, options)
     const lines = [
       `Index recovery diagnosis (read-only)`,
-      `Root: ${root}`,
+      `Worktree: ${diagnosis.canonicalWorktree}`,
       `Lock path: ${diagnosis.lockPath}`,
       `Exists: ${diagnosis.exists ? 'yes' : 'no'}`,
       `Owner status: ${diagnosis.ownerStatus}${diagnosis.pid ? ` (PID ${diagnosis.pid})` : ''}`,
       ...(diagnosis.ownerToken ? [`Owner token: ${diagnosis.ownerToken}`] : []),
+      ...(statusView
+        ? [
+            `Indexed files: ${statusView.totalIndexed} (activity: ${statusView.activity ?? 'idle'}, pending: ${statusView.pendingCount ?? 0})`,
+          ]
+        : []),
       `Detail: ${diagnosis.reason}`,
     ]
     if (diagnosis.recoverable && diagnosis.receipt) {
@@ -407,9 +395,7 @@ export async function handleIndexCommand(
   }
 
   if (normalized === 'rebuild') {
-    setup.manager.markStale()
-    setup.manager.ensureBuilt()
-    await setup.manager.waitUntilReady(30_000)
+    await rebuildIndex(setup.manager)
     const status = queryStatusResult(setup.manager, deps)
     return [
       'Index refresh requested. Compatible caches are reconciled incrementally; incompatible caches rebuild.',
@@ -520,7 +506,7 @@ export async function handleIndexCommand(
     return lines.join('\n')
   }
 
-  return 'Usage: /index [status|rebuild|explain <query>|scip [typescript,python,...]]'
+  return 'Usage: /index [status|rebuild|recover [--apply <receipt>]|explain <query>|scip [typescript,python,...]]'
 }
 
 export function formatIndexStatus(
@@ -540,9 +526,11 @@ export function formatIndexStatus(
     `Corpus: ${status.totalIndexed} indexed file${status.totalIndexed === 1 ? '' : 's'}.`,
     `Age: ${status.indexAge > 0 ? formatAge(status.indexAge) : 'not available'}.`,
     `Vector embeddings: ${semantic}.`,
-    status.ready
-      ? 'Use /index explain <query> to inspect ranking provenance.'
-      : 'Retry shortly, run /index rebuild, or use read_subtree/glob/code_search.',
+    status.suggestedAction
+      ? status.suggestedAction
+      : status.ready
+        ? 'Use /index explain <query> to inspect ranking provenance.'
+        : 'Retry shortly, run /index rebuild, or use read_subtree/glob/code_search.',
   ]
   if (status.coverage?.truncated) {
     lines.push(

@@ -69,7 +69,7 @@ jobs:
 
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p openbuff-native
+      - run: cargo build --release --locked -p openbuff-native -p openbuff-intelligence
 
       - name: Set up Bun for the SDK native boundary
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
@@ -112,6 +112,9 @@ jobs:
           test -s "$evidence/fixture-a/receipt.json"
           test -s "$evidence/adverse/receipt.json"
           test -s "$evidence/plan-terminal/result.json"
+          OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1 bun --no-env-file --no-install test --isolate \
+            packages/indexer/src/durable-index-store.test.ts \
+            packages/indexer/src/repository-service-client.test.ts 2>&1 | tee "$evidence/intelligence-native-tests.log"
 
       - name: Upload Linux native exec evidence
         if: always()
@@ -210,10 +213,12 @@ jobs:
       # the glob covers both spellings). Matches ci.yml's pinned upload-artifact
       # v4 usage; `if: always()` so a failed test/smoke step still preserves the
       # built binary for debugging.
-      - name: Upload openbuff-native binary
+      - name: Upload openbuff-native and openbuff-intelligence binaries
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openbuff-native-${{ matrix.target }}
-          path: rust/target/${{ matrix.target }}/release/openbuff-native*
+          path: |
+            rust/target/${{ matrix.target }}/release/openbuff-native*
+            rust/target/${{ matrix.target }}/release/openbuff-intelligence*
           if-no-files-found: error

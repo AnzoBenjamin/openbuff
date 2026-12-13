@@ -180,6 +180,42 @@ export type PlaybookGateOutcomeEvent = {
 }
 
 /**
+ * Non-enforcing shadow observation receipt for inject-only procedural rules (M2).
+ * Deduplicated by (playbookId, playbookUpdatedAt, actorAgentType, actionKey) so
+ * eligible opportunities, satisfied prerequisites, would-warn missed opportunities,
+ * and false positives accumulate without ever emitting a blocking/warning verdict
+ * or mutating enforcement gate counters.
+ */
+export const PlaybookShadowObservationEventSchema = z.strictObject({
+  playbookId: z.string().min(1).max(128),
+  triggerSignature: z.string().min(1).max(128),
+  playbookUpdatedAt: z.number().int().nonnegative(),
+  actorAgentType: z.string().min(1).max(128),
+  actionKey: z.string().min(1).max(512),
+  applicable: z.literal(true),
+  prerequisitesSatisfied: z.boolean(),
+  wouldWarn: z.boolean(),
+  missingCount: z.number().int().nonnegative(),
+  outcome: z.enum(['eligible', 'falsePositive', 'unknown']).default('eligible'),
+  observedAt: z.number().int().nonnegative(),
+})
+export type PlaybookShadowObservationEvent = z.infer<
+  typeof PlaybookShadowObservationEventSchema
+>
+
+export type PlaybookShadowSummary = {
+  playbookId: string
+  playbookUpdatedAt: number
+  eligibleFires: number
+  prerequisitesSatisfiedCount: number
+  wouldWarnCount: number
+  falsePositives: number
+  unknownOutcomes: number
+  lastObservedAt?: number
+  revision: string
+}
+
+/**
  * Recursively sorts object keys and drops `undefined` members so
  * JSON.stringify produces a byte-stable canonical form regardless of the key
  * order the caller happened to use.

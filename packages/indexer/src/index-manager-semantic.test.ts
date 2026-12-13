@@ -506,3 +506,24 @@ describe('IndexManager semantic integration', () => {
     })
   })
 })
+
+test('pending and in-flight mutations mask lexical, semantic and focus hits before limiting', async () => {
+  const root = makeProject()
+  writeFileSync(join(root, 'src', 'backup.ts'), 'export const loginUserBackup = 1\n')
+  const manager = IndexManager.getInstance(root, {
+    semantic: { enabled: true, model: 'mask-test' },
+  }, fakeEmbed)
+  expect(await manager.waitUntilReconciled()).toBe(true)
+  const paths = ['src/auth.ts', 'src/payment.ts', 'src/backup.ts']
+  expect(Object.keys(manager.lookupFiles(paths))).toHaveLength(3)
+  manager.markPathsChanged({
+    complete: true, changedPaths: [paths[0]!], deletedPaths: [paths[1]!],
+  })
+  expect(Object.keys(manager.lookupFiles(paths))).toEqual(['src/backup.ts'])
+  const lexical = manager.query('loginUser', { limit: 1 })
+  expect(lexical.results.map(hit => hit.path)).toEqual(['src/backup.ts'])
+  expect(Object.keys(manager.lookupFiles(paths))).toEqual(['src/backup.ts'])
+  const blended = await manager.queryBlended('loginUser payment', { limit: 1 })
+  expect(blended.results.map(hit => hit.path)).toEqual(['src/backup.ts'])
+  await manager.waitUntilReconciled()
+})

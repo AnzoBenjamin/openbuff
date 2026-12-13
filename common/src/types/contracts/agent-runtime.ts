@@ -30,7 +30,10 @@ import type {
 import type { Logger } from './logger'
 import type { CodebuffFileSystem } from '../filesystem'
 import type { MemoryAuthorityMode } from '../memory-v2'
-import type { PlaybookGateOutcomeEvent } from '../memory-playbook'
+import type {
+  PlaybookGateOutcomeEvent,
+  PlaybookShadowObservationEvent,
+} from '../memory-playbook'
 import type { PrintModeToolCall } from '../print-mode'
 import type { ProcessSupervisionSetting, SupervisionUnavailableReason } from '../process-supervision'
 import type { RunOutcome } from '../run-outcome'
@@ -565,6 +568,13 @@ export type AgentRuntimeDeps = {
    */
   onPlaybookGateOutcome?: (
     event: PlaybookGateOutcomeEvent,
+  ) => void | Promise<void>
+  /**
+   * Non-enforcing shadow observation sink for inject-only playbooks (M2).
+   * Separate from onPlaybookGateOutcome so enforcement counters remain untouched.
+   */
+  onPlaybookShadowObservation?: (
+    event: PlaybookShadowObservationEvent,
   ) => void | Promise<void>
 
   /** Direct runtime consumers default off. Legacy true is preference, not a guarantee. */

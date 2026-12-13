@@ -257,77 +257,83 @@ export function compileMemoryV2Context(
     )
   }
 
+  const verifiedEntries = sortedByRanking(
+    result.verifiedKnowledge.map((item) => ({
+      ...item,
+      verifiedEvidence: sortedByCanonicalJson(item.verifiedEvidence),
+      reasons: sortedByCanonicalJson(item.reasons),
+    })),
+  ).map((item) => ({
+    observation: item.observation,
+    entryText: child(
+      [
+        value('observationId', item.observation.observationId),
+        value('verifiedAt', item.verifiedAt),
+        // Keep the complete claim/rationale ahead of potentially bulky
+        // supporting excerpts; metadata cannot erase the fact itself.
+        value('kind', item.observation.kind),
+        value('summary', item.observation.summary),
+        value('detail', item.observation.detail),
+        value('confidence', item.observation.confidence),
+        value('score', item.score),
+        `selectors: ${sortedByCanonicalJson(
+          item.verifiedEvidence.map((evidence) => evidence.selector),
+        )
+          .map(selector)
+          .join(', ')}`,
+        ...item.verifiedEvidence.flatMap((evidence) => {
+          const record = evidence as {
+            contentDigest?: string
+            excerpt?: string
+            selector?: unknown
+          }
+          const excerpt =
+            typeof record.excerpt === 'string'
+              ? record.excerpt.slice(0, 500)
+              : undefined
+          return [
+            value('digest', record.contentDigest),
+            chunkRangeLine(record.selector),
+            value('excerpt', excerpt),
+            value('verifiedAt', item.verifiedAt),
+          ]
+        }),
+        `reasons: ${reasons(item.reasons)}`,
+      ],
+      childMaxChars,
+    ),
+  }))
+
+  const reusableEntries = sortedByRanking(
+    result.reusableDiscovery.map((item) => ({
+      ...item,
+      reasons: sortedByCanonicalJson(item.reasons),
+    })),
+  ).map((item) => ({
+    observation: item.observation,
+    entryText: child(
+      [
+        value('observationId', item.observation.observationId),
+        value('kind', item.observation.kind),
+        value('summary', item.observation.summary),
+        value('detail', item.observation.detail),
+        value('confidence', item.observation.confidence),
+        value('reuseGuidance', item.reuseGuidance),
+        value('score', item.score),
+        `reasons: ${reasons(item.reasons)}`,
+      ],
+      childMaxChars,
+    ),
+  }))
+
   const categories: Array<{ label: string; entries: string[] }> = [
     {
       label: 'verifiedKnowledge',
-      entries: sortedByRanking(
-        result.verifiedKnowledge.map((item) => ({
-          ...item,
-          verifiedEvidence: sortedByCanonicalJson(item.verifiedEvidence),
-          reasons: sortedByCanonicalJson(item.reasons),
-        })),
-      ).map((item) =>
-        child(
-          [
-            value('observationId', item.observation.observationId),
-            value('verifiedAt', item.verifiedAt),
-            // Keep the complete claim/rationale ahead of potentially bulky
-            // supporting excerpts; metadata cannot erase the fact itself.
-            value('kind', item.observation.kind),
-            value('summary', item.observation.summary),
-            value('detail', item.observation.detail),
-            value('confidence', item.observation.confidence),
-            value('score', item.score),
-            `selectors: ${sortedByCanonicalJson(
-              item.verifiedEvidence.map((evidence) => evidence.selector),
-            )
-              .map(selector)
-              .join(', ')}`,
-            ...item.verifiedEvidence.flatMap((evidence) => {
-              const record = evidence as {
-                contentDigest?: string
-                excerpt?: string
-                selector?: unknown
-              }
-              const excerpt =
-                typeof record.excerpt === 'string'
-                  ? record.excerpt.slice(0, 500)
-                  : undefined
-              return [
-                value('digest', record.contentDigest),
-                chunkRangeLine(record.selector),
-                value('excerpt', excerpt),
-                value('verifiedAt', item.verifiedAt),
-              ]
-            }),
-            `reasons: ${reasons(item.reasons)}`,
-          ],
-          childMaxChars,
-        ),
-      ),
+      entries: verifiedEntries.map((e) => e.entryText),
     },
     {
       label: 'reusableDiscovery',
-      entries: sortedByRanking(
-        result.reusableDiscovery.map((item) => ({
-          ...item,
-          reasons: sortedByCanonicalJson(item.reasons),
-        })),
-      ).map((item) =>
-        child(
-          [
-            value('observationId', item.observation.observationId),
-            value('kind', item.observation.kind),
-            value('summary', item.observation.summary),
-            value('detail', item.observation.detail),
-            value('confidence', item.observation.confidence),
-            value('reuseGuidance', item.reuseGuidance),
-            value('score', item.score),
-            `reasons: ${reasons(item.reasons)}`,
-          ],
-          childMaxChars,
-        ),
-      ),
+      entries: reusableEntries.map((e) => e.entryText),
     },
     {
       label: 'matchedTasks',
@@ -408,32 +414,50 @@ export function compileMemoryV2Context(
     maxChars,
   )
   if (options.emittedObservationIds) {
-    // A retrieved-but-clipped ID cannot manufacture a use/ignore signal. Require
-    // its complete claim and detail inside its own record, not elsewhere in text,
-    // while supporting multiline summaries and details across line breaks.
-    const records = compiled.split(/\n---\n|\n\n\[/)
+    // A retrieved-but-clipped ID cannot manufacture a use/ignore signal. Verify
+    // directly from the structured entryText built for each observation (rather
+    // than regex-splitting compiled output, which breaks when multiline detail
+    // contains `\n---\n` or `\n\n[...]`) that:
+    //   1. entryText itself retained complete id, summary, and detail unclipped;
+    //   2. the complete entryText survived final compiled clipping at a record boundary.
     const hasFieldBlock = (record: string, fieldText: string): boolean => {
       const bounded = `\n${record}\n`
       return bounded.includes(`\n${fieldText}\n`)
     }
-    for (const item of [
-      ...result.verifiedKnowledge,
-      ...result.reusableDiscovery,
+    const isCompleteEntryEmitted = (entryText: string): boolean => {
+      const marker = `\n---\n${entryText}`
+      let searchFrom = 0
+      while (searchFrom <= compiled.length) {
+        const idx = compiled.indexOf(marker, searchFrom)
+        if (idx < 0) return false
+        const afterIdx = idx + marker.length
+        if (
+          afterIdx === compiled.length ||
+          compiled.startsWith('\n---\n', afterIdx) ||
+          compiled.startsWith('\n\n[', afterIdx)
+        ) {
+          return true
+        }
+        searchFrom = idx + 5
+      }
+      return false
+    }
+    for (const { observation, entryText } of [
+      ...verifiedEntries,
+      ...reusableEntries,
     ]) {
-      const observation = item.observation
       const idField = `observationId: ${escapeText(observation.observationId)}`
       const summaryField = `summary: ${escapeText(observation.summary)}`
       const detailField = `detail: ${escapeText(observation.detail)}`
       if (
-        records.some(
-          (record) =>
-            hasFieldBlock(record, idField) &&
-            hasFieldBlock(record, summaryField) &&
-            hasFieldBlock(record, detailField),
-        ) &&
+        hasFieldBlock(entryText, idField) &&
+        hasFieldBlock(entryText, summaryField) &&
+        hasFieldBlock(entryText, detailField) &&
+        isCompleteEntryEmitted(entryText) &&
         !options.emittedObservationIds.includes(observation.observationId)
-      )
+      ) {
         options.emittedObservationIds.push(observation.observationId)
+      }
     }
   }
   return compiled

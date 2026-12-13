@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto'
 import type {
   MemoryPlaybook,
+  PlaybookShadowSummary,
   PlaybookStatus,
 } from '../../../../common/src/types/memory-playbook'
 
@@ -19,6 +21,15 @@ export type PlaybookLifecycleAction = {
   reason: string
   /** Set only by promote: the inject-only → warn enforcement flip. */
   flipEnforcement?: 'warn'
+  /** Revision binding so operator apply rejects stale previews. */
+  reviewRevision?: string
+  /** Non-enforcing shadow metrics when derived from shadow observations. */
+  shadowStats?: {
+    eligibleFires: number
+    prerequisitesSatisfiedCount: number
+    wouldWarnCount: number
+    falsePositives: number
+  }
 }
 
 /** promote: a shadow rule earns real (warn) enforcement. */
@@ -63,13 +74,45 @@ const DAY_MS = 24 * 60 * 60 * 1000
  * injected. Enforcement is never flipped to 'block' here: promote flips
  * inject-only → warn only, and verified → block stays an operator decision.
  */
+export function computePlaybookLifecycleRevision(
+  playbooks: readonly MemoryPlaybook[],
+  shadowSummaries?: ReadonlyMap<string, PlaybookShadowSummary>,
+): string {
+  const payload = [...playbooks]
+    .sort((a, b) => compareUnicodeCodePoints(a.playbookId, b.playbookId))
+    .map((p) => ({
+      id: p.playbookId,
+      status: p.status,
+      enforcement: p.enforcement,
+      updatedAt: p.updatedAt,
+      counters: p.counters,
+      shadow: shadowSummaries?.get(p.playbookId)?.revision ?? null,
+    }))
+  return createHash('sha256')
+    .update(JSON.stringify(payload))
+    .digest('hex')
+    .slice(0, 16)
+}
+
 export function evaluatePlaybookLifecycle(
   playbooks: readonly MemoryPlaybook[],
-  options: { nowMs: number },
+  options: {
+    nowMs: number
+    shadowSummaries?: ReadonlyMap<string, PlaybookShadowSummary>
+  },
 ): PlaybookLifecycleAction[] {
   const actions: PlaybookLifecycleAction[] = []
+  const batchRevision = computePlaybookLifecycleRevision(
+    playbooks,
+    options.shadowSummaries,
+  )
   for (const playbook of playbooks) {
-    const action = evaluatePlaybook(playbook, options.nowMs)
+    const action = evaluatePlaybook(
+      playbook,
+      options.nowMs,
+      options.shadowSummaries?.get(playbook.playbookId),
+      batchRevision,
+    )
     if (action) actions.push(action)
   }
   // Deterministic output: code-point order by playbookId.
@@ -81,16 +124,24 @@ export function evaluatePlaybookLifecycle(
 function evaluatePlaybook(
   playbook: MemoryPlaybook,
   nowMs: number,
+  shadow?: PlaybookShadowSummary,
+  reviewRevision?: string,
 ): PlaybookLifecycleAction | null {
   const { status, enforcement, createdAt } = playbook
-  const {
-    fired,
-    blocked,
-    compliedAfterBlock,
-    falsePositives,
-    bypassed,
-    lastFiredAt,
-  } = playbook.counters
+  const shadowMatchesRuleVersion =
+    shadow !== undefined && shadow.playbookUpdatedAt === playbook.updatedAt
+  const activeShadow = shadowMatchesRuleVersion ? shadow : undefined
+  const fired = playbook.counters.fired + (activeShadow?.eligibleFires ?? 0)
+  const blocked = playbook.counters.blocked
+  const compliedAfterBlock = playbook.counters.compliedAfterBlock
+  const falsePositives =
+    playbook.counters.falsePositives + (activeShadow?.falsePositives ?? 0)
+  const bypassed = playbook.counters.bypassed
+  const lastFiredAt =
+    playbook.counters.lastFiredAt !== undefined &&
+    activeShadow?.lastObservedAt !== undefined
+      ? Math.max(playbook.counters.lastFiredAt, activeShadow.lastObservedAt)
+      : (playbook.counters.lastFiredAt ?? activeShadow?.lastObservedAt)
   // Integer safety: counters are non-negative integers by schema, but every
   // ratio division is guarded by fired > 0 regardless of the thresholds
   // above, so no future threshold edit can divide by zero.
@@ -99,6 +150,14 @@ function evaluatePlaybook(
   // The policy table's "candidate" rows ride the inject-only shadow channel.
   const isShadowCandidate =
     status === 'active' && enforcement === 'inject-only'
+  const shadowStats = activeShadow
+    ? {
+        eligibleFires: activeShadow.eligibleFires,
+        prerequisitesSatisfiedCount: activeShadow.prerequisitesSatisfiedCount,
+        wouldWarnCount: activeShadow.wouldWarnCount,
+        falsePositives: activeShadow.falsePositives,
+      }
+    : undefined
 
   // Precedence: retire-noise beats promote and verify — a noisy rule is
   // retired, not promoted or verified. Every later branch is mutually
@@ -119,6 +178,8 @@ function evaluatePlaybook(
         falsePositiveRatio >= RETIRE_NOISE_FALSE_POSITIVE_RATIO
           ? `Noisy rule: ${falsePositives} of ${fired} fires were false positives.`
           : `Noisy rule: ${bypassed} of ${fired} fires were bypassed.`,
+      ...(reviewRevision ? { reviewRevision } : {}),
+      ...(shadowStats ? { shadowStats } : {}),
     }
   }
   if (
@@ -128,14 +189,19 @@ function evaluatePlaybook(
     lastFiredAt !== undefined &&
     nowMs - lastFiredAt <= PROMOTE_RECENT_WINDOW_MS
   ) {
+    const shadowNote = activeShadow
+      ? ` (satisfied=${activeShadow.prerequisitesSatisfiedCount}, missed=${activeShadow.wouldWarnCount}, FP=0)`
+      : ''
     return {
       playbookId: playbook.playbookId,
       title: playbook.title,
       from: status,
       to: 'active',
       kind: 'promote',
-      reason: `Shadow rule fired ${fired} times with zero false positives, last fired ${Math.floor((nowMs - lastFiredAt) / DAY_MS)}d ago; promote to warn enforcement.`,
+      reason: `Shadow rule fired ${fired} times with zero false positives${shadowNote}, last fired ${Math.floor((nowMs - lastFiredAt) / DAY_MS)}d ago; promote to warn enforcement.`,
       flipEnforcement: 'warn',
+      ...(reviewRevision ? { reviewRevision } : {}),
+      ...(shadowStats ? { shadowStats } : {}),
     }
   }
   if (
@@ -155,6 +221,7 @@ function evaluatePlaybook(
       to: 'verified',
       kind: 'verify',
       reason: `Rule fired ${fired} times: ${blocked} blocks with ${compliedAfterBlock} complies after a block, ${falsePositives} false positive(s), ${bypassed} bypass(es); counters support verified status.`,
+      ...(reviewRevision ? { reviewRevision } : {}),
     }
   }
   if (
@@ -169,6 +236,8 @@ function evaluatePlaybook(
       to: 'retired',
       kind: 'retire-dud',
       reason: `Shadow rule created ${Math.floor((nowMs - createdAt) / DAY_MS)}d ago fired only ${fired} ${fired === 1 ? 'time' : 'times'}; retire as a dud.`,
+      ...(reviewRevision ? { reviewRevision } : {}),
+      ...(shadowStats ? { shadowStats } : {}),
     }
   }
   return null

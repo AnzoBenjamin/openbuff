@@ -54,7 +54,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Validate eval configuration (no LLM calls)
+      - name: Validate eval configuration and run repository intelligence suite (no LLM calls)
         working-directory: evals
         env:
           TASKS: ${{ inputs.tasks }}
@@ -62,6 +62,10 @@ jobs:
           ARGS=(--dry-run --status-out "$RUNNER_TEMP/eval-evidence/DRY_RUN.json")
           if [[ -n "${TASKS:-}" ]]; then ARGS+=(--tasks "$TASKS"); fi
           bun --no-env-file --no-install run run-buffbench-nightly "${ARGS[@]}"
+          bun --no-env-file --no-install run intelligence:train --out-dir "$RUNNER_TEMP/intel-suite"
+          bun --no-env-file --no-install run intelligence:contracts --out-dir "$RUNNER_TEMP/intel-suite"
+          bun --no-env-file --no-install run intelligence:bench --out-dir "$RUNNER_TEMP/intel-suite"
+          bun --no-env-file --no-install run intelligence:gate --dir "$RUNNER_TEMP/intel-suite" --kinds contracts,bench,train --commit "$(git rev-parse HEAD)"
 
       # Repository variable: reviewed Openbuff routing JSON with apiKeyEnv
       # names, never key values. No routing file is needed for the key-free lane.

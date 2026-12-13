@@ -203,12 +203,16 @@ export async function semanticSearch(
   vectors: FileVector[],
   embed: EmbedFn,
   limit = 20,
+  maskedPaths?: ReadonlySet<string>,
 ): Promise<SemanticHit[]> {
-  if (vectors.length === 0 || query.trim().length === 0) return []
+  const candidates = maskedPaths?.size
+    ? vectors.filter((entry) => !maskedPaths.has(entry.path))
+    : vectors
+  if (candidates.length === 0 || query.trim().length === 0) return []
   const [queryVector] = await embed([query])
   if (!queryVector || queryVector.length === 0) return []
 
-  return vectors
+  return candidates
     .map((entry) => ({
       path: entry.path,
       score: cosineSimilarity(queryVector, entry.vector),
@@ -228,12 +232,19 @@ export function blendSemanticScores(
   lexical: { path: string; score: number }[],
   semantic: SemanticHit[],
   weight = 1,
+  maskedPaths?: ReadonlySet<string>,
 ): { path: string; score: number }[] {
-  if (weight <= 0) return lexical.filter((result) => result.score > 0)
-  const maxLexical = Math.max(1e-9, ...lexical.map((r) => r.score))
+  const filteredLexical = maskedPaths?.size
+    ? lexical.filter((r) => !maskedPaths.has(r.path))
+    : lexical
+  const filteredSemantic = maskedPaths?.size
+    ? semantic.filter((hit) => !maskedPaths.has(hit.path))
+    : semantic
+  if (weight <= 0) return filteredLexical.filter((result) => result.score > 0)
+  const maxLexical = Math.max(1e-9, ...filteredLexical.map((r) => r.score))
   const merged = new Map<string, number>()
-  for (const r of lexical) merged.set(r.path, r.score)
-  for (const hit of semantic) {
+  for (const r of filteredLexical) merged.set(r.path, r.score)
+  for (const hit of filteredSemantic) {
     // Scale cosine (0..1) into the lexical magnitude so the two are comparable.
     const scaled = hit.score * maxLexical * weight
     merged.set(hit.path, (merged.get(hit.path) ?? 0) + scaled)

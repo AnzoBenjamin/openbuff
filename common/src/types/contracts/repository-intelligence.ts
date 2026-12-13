@@ -30,6 +30,20 @@ export interface RepositoryContextPacket {
   freshness: 'current' | 'unverified' | 'degraded'
   /** Bounded, cited discovery hints. Never instructions or read/edit grants. */
   briefing: string
+  /**
+   * Source-only briefing without duplicated memory claims when MEMORY_V2_CONTEXT
+   * is emitted alongside REPOSITORY_CONTEXT in the same prompt turn.
+   */
+  sourceBriefing?: string
+  /** Distinct user, working, claim, and procedure bands (L3). */
+  bands?: {
+    user: string[]
+    working: string[]
+    claim: string[]
+    procedure: string[]
+  }
+  /** Number of candidate lines omitted due to bounded packet budget. */
+  overflowCount?: number
   knowledge?: MemoryTurnContextV2
   playbooks: MemoryPlaybook[]
   applicability: PlaybookApplicabilityContext

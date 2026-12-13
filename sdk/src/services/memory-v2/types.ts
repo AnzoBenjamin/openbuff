@@ -27,9 +27,20 @@ import type {
 import type {
   MemoryPlaybook,
   PlaybookGateOutcome,
+  PlaybookShadowObservationEvent,
+  PlaybookShadowSummary,
   PlaybookStatus,
 } from '@codebuff/common/types/memory-playbook'
 import type { PlaybookUpsertInput } from '@codebuff/common/types/contracts/playbook-store'
+import type {
+  CanonicalMemoryLayer,
+  ExtractedExperienceCandidate,
+  ExtractionOutboxJob,
+  MemoryLifecycleState,
+  MemoryPreferenceRecord,
+  SixLayerMemoryRecord,
+  StrategyPolicyCell,
+} from '@codebuff/common/types/memory-six-layer'
 
 export type { MemoryAuthorityMode }
 
@@ -219,6 +230,10 @@ export interface MemoryRepositoryV2 {
   }>
   append(request: MemoryAppendRequest): Promise<MemoryAppendOutcome>
   query(request: MemoryRetrievalRequest): Promise<MemoryQueryOutcome>
+  /** Active-only actor retrieval surface (M1): enforces includeHistorical: false at the API boundary. */
+  queryActive?(
+    request: Omit<MemoryRetrievalRequest, 'includeHistorical'>,
+  ): Promise<MemoryQueryOutcome>
   verify(request: MemoryVerifyRequest): Promise<MemoryVerifyOutcome>
   rebuild(request: MemoryRebuildRequest): Promise<MemoryRebuildOutcome>
   health(request: MemoryHealthRequest): Promise<MemoryHealth>
@@ -254,6 +269,12 @@ export interface MemoryRepositoryV2 {
     playbookId: string,
     outcome: PlaybookGateOutcome,
   ): Promise<void>
+  recordPlaybookShadowObservation?(
+    event: PlaybookShadowObservationEvent,
+  ): Promise<void>
+  getPlaybookShadowSummaries?(
+    workspaceId: string,
+  ): Promise<Map<string, PlaybookShadowSummary>>
   /**
    * Optional operator lifecycle surface (Phase 4). Absent on fakes and on
    * backends without playbook support; callers must narrow before use (see
@@ -336,4 +357,151 @@ export interface MemoryRepositoryV2 {
     olderThanDays: number
     maxEvents: number
   }): Promise<GcCandidateSelection>
+
+  /** L1–L3 / G1 six-layer projection, outbox, preferences, strategies, diagnostics, and backup surface. */
+  upsertSixLayerRecord?(
+    record: Omit<SixLayerMemoryRecord, 'visibilityRevision'> & {
+      visibilityRevision?: number
+    },
+  ): Promise<SixLayerMemoryRecord>
+  querySixLayerRecords?(request: {
+    projectId: string
+    worktreeId?: string
+    layers?: readonly CanonicalMemoryLayer[]
+    subject?: string
+    excludeStale?: boolean
+    includeRetracted?: boolean
+    limit?: number
+  }): Promise<{
+    visibilityRevision: number
+    records: SixLayerMemoryRecord[]
+  }>
+  transitionSixLayerLifecycle?(request: {
+    projectId: string
+    recordId: string
+    toLifecycle: MemoryLifecycleState
+    reason: string
+    supersededById?: string
+    observedDigest?: string
+    occurredAt?: string
+  }): Promise<SixLayerMemoryRecord | null>
+  enqueueExtractionOutbox?(request: {
+    projectId: string
+    taskId: string
+    terminalEventId: string
+    extractorVersion?: string
+    candidate: ExtractedExperienceCandidate
+    nowIso?: string
+  }): Promise<ExtractionOutboxJob>
+  processExtractionOutbox?(request: {
+    projectId: string
+    maxJobs?: number
+    nowIso?: string
+  }): Promise<{
+    processed: number
+    completed: number
+    quarantined: number
+    failed: number
+  }>
+  listExtractionOutbox?(request: {
+    projectId: string
+    status?: ExtractionOutboxJob['status']
+    limit?: number
+  }): Promise<ExtractionOutboxJob[]>
+  upsertPreference?(
+    preference: MemoryPreferenceRecord,
+  ): Promise<MemoryPreferenceRecord>
+  revokePreference?(request: {
+    preferenceId: string
+    scope?: 'project' | 'user-global'
+    projectId?: string
+    revokedBy: string
+    revokedAt?: string
+  }): Promise<MemoryPreferenceRecord | null>
+  listPreferences?(request: {
+    projectId?: string
+    includeGlobal?: boolean
+    includeRevoked?: boolean
+  }): Promise<MemoryPreferenceRecord[]>
+  recordStrategyOutcome?(request: {
+    projectId: string
+    strategyId: string
+    strategyVersion: string
+    taskClass: string
+    matchedTasks: number
+    distinctRepos: number
+    verifiedSuccesses: number
+    verifiedFailures: number
+    additionalRegressions?: number
+    repeatedErrors?: number
+    ciLower95: number
+    driftDetected?: boolean
+    revoked?: boolean
+    updatedAt?: string
+  }): Promise<StrategyPolicyCell>
+  listStrategyPolicies?(request: {
+    projectId: string
+  }): Promise<StrategyPolicyCell[]>
+  revertStrategyPolicyCell?(request: {
+    projectId: string
+    strategyId: string
+    strategyVersion: string
+    taskClass: string
+    mode: 'previous' | 'fixed-default'
+    nowIso?: string
+  }): Promise<StrategyPolicyCell | null>
+  getSixLayerStatusSummary?(request: {
+    projectId: string
+  }): Promise<MemorySixLayerStatusSummary>
+  createConsistentBackup?(request: {
+    destinationPath: string
+  }): Promise<MemoryBackupReceipt>
+  verifyBackupStore?(request: {
+    backupPath: string
+  }): Promise<MemoryBackupVerification>
+}
+
+export interface MemoryDiskBreakdown {
+  logicalLiveBytes: number
+  allocatedFileBytes: number
+  walBytes: number
+  freePageBytes: number
+  ftsBytes: number
+  archiveBytes: number
+  backupBytes: number
+}
+
+export interface MemorySixLayerStatusSummary {
+  schemaVersion: number
+  visibilityRevision: number
+  lastProjectionSequence: number
+  activeLayerCounts: Record<CanonicalMemoryLayer, number>
+  retractedCount: number
+  recallFailures: number
+  deliveredRecords: number
+  opportunities: number
+  verifiedOutcomes: number
+  outboxCounts: Record<ExtractionOutboxJob['status'], number>
+  activePreferencesCount: number
+  strategyPolicyCount: number
+  diskBreakdown: MemoryDiskBreakdown
+}
+
+export interface MemoryBackupReceipt {
+  backupPath: string
+  schemaVersion: number
+  canonicalEventCount: number
+  lastSequence: number
+  bytes: number
+  checksumSha256: string
+  createdAt: string
+}
+
+export interface MemoryBackupVerification {
+  valid: boolean
+  schemaVersion: number | null
+  canonicalEventCount: number
+  lastSequence: number
+  integrityOk: boolean
+  issues: string[]
 }

@@ -1,0 +1,389 @@
+{
+  "version": 2,
+  "name": "openbuff-repository-retrieval-heldout-54-v2",
+  "documents": [],
+  "queries": [
+    {
+      "id": "semantic-cache",
+      "query": "loadIndex saveIndex durable semantic vector cache schema migration content hash",
+      "relevant": [
+        { "path": "packages/indexer/src/index-store.ts", "relevance": 3 },
+        { "path": "packages/indexer/src/semantic.ts", "relevance": 1 }
+      ]
+    },
+    {
+      "id": "semantic-engine",
+      "query": "cosine similarity file embedding text semantic search",
+      "relevant": [
+        { "path": "packages/indexer/src/semantic.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "index-lifecycle",
+      "query": "index manager stale refresh readiness semantic status",
+      "relevant": [
+        { "path": "packages/indexer/src/index-manager.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "file-walk",
+      "query": "walk repository excluded paths maximum files",
+      "relevant": [
+        { "path": "packages/indexer/src/file-walker.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "graph-query",
+      "query": "query index graph references neighbors ranking",
+      "relevant": [
+        { "path": "packages/indexer/src/query.ts", "relevance": 3 },
+        { "path": "common/src/tools/params/tool/query-index.ts", "relevance": 1 }
+      ]
+    },
+    {
+      "id": "embedder-provider",
+      "query": "createConfiguredEmbedder semantic configured embedder",
+      "relevant": [{ "path": "sdk/src/impl/embeddings.ts", "relevance": 3 }]
+    },
+    {
+      "id": "audit-sharding",
+      "query": "broad codebase audit scope then shard coverage matrix",
+      "relevant": [
+        { "path": "agents/patterns/audit-codebase.md", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "retrieval-flow",
+      "query": "computeRetrievalFlowMetrics query read conversion false read ratio",
+      "relevant": [
+        { "path": "evals/buffbench/retrieval-flow-metrics.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cache-recall",
+      "query": "cache recall assertions cache hit ratio",
+      "relevant": [
+        { "path": "evals/buffbench/cache-recall-eval.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "tool-schema",
+      "query": "queryIndexParams zod tool parameters graph modes",
+      "relevant": [
+        { "path": "common/src/tools/params/tool/query-index.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "chunk-hit-embedding-text",
+      "query": "fileEmbeddingText fileEmbeddingHash chunk qualifiedNames",
+      "relevant": [
+        { "path": "packages/indexer/src/semantic.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "chunk-hit-snapshot-identity",
+      "query": "IndexManager getSnapshotIdentity content addressed snapshot",
+      "relevant": [
+        { "path": "packages/indexer/src/index-manager.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "chunk-hit-snapshot-verify",
+      "query": "loadIndex expectedSnapshotId content addressed verify computeIndexSnapshotId",
+      "relevant": [
+        { "path": "packages/indexer/src/index-store.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "memory-concept-index",
+      "query": "expandConceptRecall concept vector cache model fingerprint LRU",
+      "relevant": [
+        { "path": "cli/src/services/memory-v2/concept-index.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "memory-claim-identity",
+      "query": "deriveClaimId normalizeClaimText claim identity evidence hashing",
+      "relevant": [
+        { "path": "common/src/util/claim-identity.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "memory-contradiction-detector",
+      "query": "detectContradictions deriveTopicKey resolveSupersessionHead stable chunk",
+      "relevant": [
+        { "path": "common/src/util/contradiction-detector.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "memory-compaction-eligibility",
+      "query": "selectCompactionCandidates observationIdsReferencedBy compaction eligibility",
+      "relevant": [
+        { "path": "common/src/util/compaction-eligibility.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "memory-sqlite-store",
+      "query": "BunSQLiteMemoryRepository privileged compaction sqlite event store projections",
+      "relevant": [
+        {
+          "path": "cli/src/services/memory-v2/bun-sqlite-memory-repository.ts",
+          "relevance": 3
+        }
+      ]
+    },
+    {
+      "id": "indexer-pagerank",
+      "query": "personalizedPageRank getPageRankAdjacency damping graph centrality",
+      "relevant": [
+        { "path": "packages/indexer/src/pagerank.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-scip-ingest",
+      "query": "parseScipJson mergeScipIntoIndex scipPreciseEdges occurrence",
+      "relevant": [
+        { "path": "packages/indexer/src/scip-ingest.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-scip-runner",
+      "query": "ProducerRegistry detectAvailableScipIndexers runScipIngest",
+      "relevant": [
+        { "path": "packages/indexer/src/scip-runner.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-ranker-model",
+      "query": "validateLinearRankerWeights scoreLinearFeatures rollbackToFixedWeights",
+      "relevant": [
+        { "path": "packages/indexer/src/ranker-model.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-durable-store",
+      "query": "saveIndexGeneration loadIndexGeneration getIndexStorageIdentity",
+      "relevant": [
+        { "path": "packages/indexer/src/durable-index-store.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-embedded-storage",
+      "query": "DirectoryIndexStorage createEmbeddedIndexStorage openbuff-index-owner",
+      "relevant": [
+        { "path": "packages/indexer/src/embedded-storage.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-retention-gc",
+      "query": "collectIndexGarbage pinIndexGeneration releaseIndexGenerationPin",
+      "relevant": [
+        { "path": "packages/indexer/src/index-retention.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-service-client",
+      "query": "openRepositoryIntelligenceV2Client createFramedSocketTransport RepositoryServiceError",
+      "relevant": [
+        { "path": "packages/indexer/src/repository-service-client.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-asset-refs",
+      "query": "extractAssetRefs extractGodotScriptRefs scene resource reference",
+      "relevant": [
+        { "path": "packages/indexer/src/asset-refs.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "indexer-repo-map",
+      "query": "buildRepoMap rankedRepoMap compareRetrievalStrategies",
+      "relevant": [
+        { "path": "packages/indexer/src/repo-map.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "codemap-grammar-repair",
+      "query": "grammar wasm repair tree-sitter manifest checksum",
+      "relevant": [
+        { "path": "packages/code-map/src/grammar-wasm-repair.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "codemap-import-sites",
+      "query": "extractImportSites dynamic import specifier resolution",
+      "relevant": [
+        { "path": "packages/code-map/src/import-sites.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "codemap-chunks",
+      "query": "extractCodeChunks symbol span qualifiedNames AST chunking",
+      "relevant": [
+        { "path": "packages/code-map/src/chunks.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "runtime-playbook-gate",
+      "query": "evaluatePlaybookGate PlaybookGateDecision hard gate block warn",
+      "relevant": [
+        { "path": "packages/agent-runtime/src/memory/playbook-gate.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "runtime-playbook-outcome",
+      "query": "PlaybookOutcomeReporter recordGateOutcome session evidence",
+      "relevant": [
+        { "path": "packages/agent-runtime/src/memory/playbook-outcome-reporter.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "runtime-plan-mode-guard",
+      "query": "plan mode guard read-only tool execution refusal",
+      "relevant": [
+        { "path": "packages/agent-runtime/src/tools/plan-mode-guard.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "runtime-tool-executor",
+      "query": "executeToolCall streaming tool calls playbookGates",
+      "relevant": [
+        { "path": "packages/agent-runtime/src/tools/tool-executor.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "common-path-containment",
+      "query": "ContainedProjectPath resolveProjectPathForRead escapesRoot symlink containment",
+      "relevant": [
+        { "path": "common/src/util/project-path-containment.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "common-memory-six-layer",
+      "query": "SixLayerMemoryRecordSchema composeRoleBoundedMemoryPacket ROLE_MEMORY_BUDGETS",
+      "relevant": [
+        { "path": "common/src/types/memory-six-layer.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-native-query-index",
+      "query": "runNativeQueryIndex findIndexedTestReferences projectQueryIndexRow",
+      "relevant": [
+        { "path": "sdk/src/tools/query-index.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-repository-intelligence",
+      "query": "RepositoryIntelligenceService prepare composeRoleBoundedMemoryPacket working memory",
+      "relevant": [
+        { "path": "sdk/src/services/repository-intelligence.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-memory-coordinator",
+      "query": "MemoryV2Coordinator recallContext finishTurn proceduralHints",
+      "relevant": [
+        { "path": "sdk/src/services/memory-v2/coordinator.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-memory-operator",
+      "query": "MemoryV2OperatorService previewAndApply rebuild projections operator",
+      "relevant": [
+        { "path": "sdk/src/services/memory-v2/operator-service.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-lsp-multiplexer",
+      "query": "lsp multiplexer language server workspace diagnostics hover",
+      "relevant": [
+        { "path": "sdk/src/services/lsp-multiplexer.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-repository-authority",
+      "query": "RepositoryAuthorityClient lease-acquire commit-transaction native epoch",
+      "relevant": [
+        { "path": "sdk/src/services/repository-authority-client.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "sdk-mcp-server",
+      "query": "MCP server tools call memory search query_index",
+      "relevant": [
+        { "path": "sdk/src/mcp/server.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cli-index-command",
+      "query": "handleIndexCommand diagnoseIndexLock recoverIndexLock precise-index",
+      "relevant": [
+        { "path": "cli/src/commands/index-command.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cli-memory-command",
+      "query": "handleMemoryCommand backupDatabase restoreDatabase verify strategies playbooks",
+      "relevant": [
+        { "path": "cli/src/commands/memory-command.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cli-mcp-command",
+      "query": "runMcpCommand McpCommandArgs mcp server mutations",
+      "relevant": [
+        { "path": "cli/src/commands/mcp-command.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cli-workspace-watcher",
+      "query": "startWorkspaceIndexWatcher index-workspace-watcher markPathsChanged coalesce",
+      "relevant": [
+        { "path": "cli/src/utils/index-workspace-watcher.ts", "relevance": 3 },
+        { "path": "cli/src/utils/index-dir-watch.ts", "relevance": 2 }
+      ]
+    },
+    {
+      "id": "cli-six-layer-store",
+      "query": "SixLayerProjectionStore upsertRecord forgetRecord recordStrategyOutcome",
+      "relevant": [
+        { "path": "cli/src/services/memory-v2/six-layer-projection-store.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cli-intelligence-migration",
+      "query": "rehearseMemoryV7ToV8SiblingUpgradeAndRollback verifyShadowReaderParity",
+      "relevant": [
+        { "path": "cli/src/services/memory-v2/intelligence-migration.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "cli-intelligence-smoke",
+      "query": "smokeRepositoryIntelligence repository-intelligence-manifest rememberedFeature",
+      "relevant": [
+        { "path": "cli/src/services/repository-intelligence-smoke.ts", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "docs-architecture",
+      "query": "package dependency graph handleSteps generator lifecycle architecture",
+      "relevant": [
+        { "path": "docs/architecture.md", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "docs-repo-intelligence",
+      "query": "six-layer memory projections native indexing authority repository intelligence",
+      "relevant": [
+        { "path": "docs/repository-intelligence.md", "relevance": 3 }
+      ]
+    },
+    {
+      "id": "scripts-doc-translations",
+      "query": "translationPairs check-doc-translations translation-source sha256",
+      "relevant": [
+        { "path": "scripts/check-doc-translations.ts", "relevance": 3 }
+      ]
+    }
+  ]
+}

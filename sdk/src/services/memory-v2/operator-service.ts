@@ -21,6 +21,8 @@ import {
   MemoryCompactionRequestSchema,
   MemoryProjectionRepairOutcomeSchema,
   MemoryProjectionRepairRequestSchema,
+  MemoryQueryOutcomeSchema,
+  MemoryRetrievalRequestSchema,
   MemoryRebuildOutcomeSchema,
   MemoryRebuildRequestSchema,
   MemoryRevalidationOutcomeSchema,
@@ -1654,6 +1656,366 @@ export class MemoryV2OperatorService {
         outcome: 'failed',
         error: failedError(error),
       })
+    }
+  }
+
+  /**
+   * Explicit operator-only historical query (M1). Requires `trustedOperator: true`
+   * so normal actor code cannot invoke historical retrieval by accident.
+   */
+  async history(request: {
+    projectId: ProjectId
+    sessionId?: string
+    query: string
+    limit?: number
+    trustedOperator: boolean
+  }): Promise<
+    | {
+        outcome: 'ok'
+        historicalContext: Array<{
+          taskId?: string
+          summary: string
+          eventIds: string[]
+          score: number
+          statusLabel: 'historical-retracted'
+        }>
+      }
+    | { outcome: 'rejected' | 'failed'; error: MemoryOperationError }
+  > {
+    if (request.trustedOperator !== true) {
+      return {
+        outcome: 'rejected',
+        error: operationalError(
+          'invalid-request',
+          'Historical memory inspection requires an explicit trusted operator context.',
+          false,
+        ),
+      }
+    }
+    try {
+      const queryText = request.query.trim() || 'history'
+      const sessionId = request.sessionId ?? 'session:operator-history'
+      const parsedReq = MemoryRetrievalRequestSchema.parse({
+        schemaVersion: 2,
+        queryId: `query:operator-history:${sha256(`${request.projectId}:${queryText}`).slice(0, 24)}`,
+        projectId: request.projectId,
+        sessionId,
+        query: queryText,
+        selectors: [],
+        artifactKinds: [],
+        includeHistorical: true,
+        maxResultsPerCategory: Math.min(Math.max(request.limit ?? 25, 1), 100),
+      })
+      const outcome = MemoryQueryOutcomeSchema.parse(
+        await this.repository.query(parsedReq),
+      )
+      if (outcome.outcome !== 'result') {
+        return {
+          outcome: outcome.outcome === 'rejected' ? 'rejected' : 'failed',
+          error: outcome.error,
+        }
+      }
+      return {
+        outcome: 'ok',
+        historicalContext: outcome.result.historicalContext.map((item) => ({
+          taskId: item.taskId,
+          summary: item.summary,
+          eventIds: item.eventIds,
+          score: item.score,
+          statusLabel: 'historical-retracted' as const,
+        })),
+      }
+    } catch (error) {
+      return { outcome: 'failed', error: failedError(error) }
+    }
+  }
+
+  /** Alias for `revalidate` supporting `/memory verify` (L3). */
+  async verify(request: unknown) {
+    return this.revalidate(request)
+  }
+
+  /** Inspect, set, or revoke explicit user/project preferences (L2/L3). */
+  async preferences(
+    request:
+      | {
+          action: 'list'
+          projectId?: ProjectId
+          includeGlobal?: boolean
+          includeRevoked?: boolean
+        }
+      | {
+          action: 'set'
+          mode: 'preview' | 'apply'
+          preference: import('@codebuff/common/types/memory-six-layer').MemoryPreferenceRecord
+        }
+      | {
+          action: 'revoke'
+          mode: 'preview' | 'apply'
+          preferenceId: string
+          scope?: 'project' | 'user-global'
+          projectId?: ProjectId
+          revokedBy: string
+          revokedAt?: string
+        },
+  ): Promise<
+    | {
+        outcome: 'ok'
+        preferences: import('@codebuff/common/types/memory-six-layer').MemoryPreferenceRecord[]
+      }
+    | {
+        outcome: 'preview' | 'applied'
+        preference: import('@codebuff/common/types/memory-six-layer').MemoryPreferenceRecord | null
+      }
+    | { outcome: 'rejected' | 'failed'; error: MemoryOperationError }
+  > {
+    try {
+      if (request.action === 'list') {
+        if (!this.repository.listPreferences) {
+          return {
+            outcome: 'rejected',
+            error: operationalError(
+              'unavailable',
+              'Preferences are not available for this memory repository.',
+              false,
+            ),
+          }
+        }
+        const preferences = await this.repository.listPreferences({
+          projectId: request.projectId,
+          includeGlobal: request.includeGlobal ?? true,
+          includeRevoked: request.includeRevoked ?? false,
+        })
+        return { outcome: 'ok', preferences }
+      }
+      if (request.action === 'set') {
+        const { MemoryPreferenceRecordSchema } = await import(
+          '@codebuff/common/types/memory-six-layer'
+        )
+        const parsed = MemoryPreferenceRecordSchema.safeParse(request.preference)
+        if (!parsed.success) {
+          return {
+            outcome: 'rejected',
+            error: operationalError(
+              'invalid-request',
+              parsed.error.issues[0]?.message ?? 'Invalid preference record.',
+              false,
+            ),
+          }
+        }
+        if (request.mode === 'preview') {
+          return { outcome: 'preview', preference: parsed.data }
+        }
+        if (!this.repository.upsertPreference) {
+          return {
+            outcome: 'rejected',
+            error: operationalError(
+              'unavailable',
+              'Preference writes are not available for this memory repository.',
+              false,
+            ),
+          }
+        }
+        const saved = await this.repository.upsertPreference(parsed.data)
+        return { outcome: 'applied', preference: saved }
+      }
+      if (request.mode === 'preview') {
+        return { outcome: 'preview', preference: null }
+      }
+      if (!this.repository.revokePreference) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'unavailable',
+            'Preference revocation is not available for this memory repository.',
+            false,
+          ),
+        }
+      }
+      const revoked = await this.repository.revokePreference({
+        preferenceId: request.preferenceId,
+        scope: request.scope,
+        projectId: request.projectId,
+        revokedBy: request.revokedBy,
+        revokedAt: request.revokedAt,
+      })
+      if (!revoked) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'not-found',
+            'The requested preference was not found.',
+            false,
+          ),
+        }
+      }
+      return { outcome: 'applied', preference: revoked }
+    } catch (error) {
+      return { outcome: 'failed', error: failedError(error) }
+    }
+  }
+
+  /** Inspect or revert strategy adaptation policy cells (L2/L3). */
+  async strategies(
+    request:
+      | { action: 'list'; projectId: ProjectId }
+      | {
+          action: 'revert'
+          mode: 'preview' | 'apply'
+          projectId: ProjectId
+          strategyId: string
+          strategyVersion: string
+          taskClass: string
+          revertMode: 'previous' | 'fixed-default'
+          nowIso?: string
+        },
+  ): Promise<
+    | {
+        outcome: 'ok'
+        cells: import('@codebuff/common/types/memory-six-layer').StrategyPolicyCell[]
+      }
+    | {
+        outcome: 'preview' | 'applied'
+        cell: import('@codebuff/common/types/memory-six-layer').StrategyPolicyCell | null
+      }
+    | { outcome: 'rejected' | 'failed'; error: MemoryOperationError }
+  > {
+    try {
+      if (request.action === 'list') {
+        if (!this.repository.listStrategyPolicies) {
+          return {
+            outcome: 'rejected',
+            error: operationalError(
+              'unavailable',
+              'Strategy policies are not available for this memory repository.',
+              false,
+            ),
+          }
+        }
+        const cells = await this.repository.listStrategyPolicies({
+          projectId: request.projectId,
+        })
+        return { outcome: 'ok', cells }
+      }
+      if (!this.repository.listStrategyPolicies) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'unavailable',
+            'Strategy policies are not available for this memory repository.',
+            false,
+          ),
+        }
+      }
+      const existing = (
+        await this.repository.listStrategyPolicies({
+          projectId: request.projectId,
+        })
+      ).find(
+        (c) =>
+          c.strategyId === request.strategyId &&
+          c.strategyVersion === request.strategyVersion &&
+          c.taskClass === request.taskClass,
+      )
+      if (!existing) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'not-found',
+            'The requested strategy policy cell was not found.',
+            false,
+          ),
+        }
+      }
+      if (request.mode === 'preview') {
+        return { outcome: 'preview', cell: existing }
+      }
+      if (!this.repository.revertStrategyPolicyCell) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'unavailable',
+            'Strategy revert is not available for this memory repository.',
+            false,
+          ),
+        }
+      }
+      const cell = await this.repository.revertStrategyPolicyCell({
+        projectId: request.projectId,
+        strategyId: request.strategyId,
+        strategyVersion: request.strategyVersion,
+        taskClass: request.taskClass,
+        mode: request.revertMode,
+        nowIso: request.nowIso,
+      })
+      return { outcome: 'applied', cell }
+    } catch (error) {
+      return { outcome: 'failed', error: failedError(error) }
+    }
+  }
+
+  /** Consistent SQLite snapshot backup via VACUUM INTO + quick_check (L3/G1). */
+  async backup(request: {
+    mode: 'preview' | 'apply'
+    destinationPath: string
+  }): Promise<
+    | { outcome: 'preview'; destinationPath: string }
+    | {
+        outcome: 'applied'
+        receipt: import('./types').MemoryBackupReceipt
+      }
+    | { outcome: 'rejected' | 'failed'; error: MemoryOperationError }
+  > {
+    try {
+      if (request.mode === 'preview') {
+        return { outcome: 'preview', destinationPath: request.destinationPath }
+      }
+      if (!this.repository.createConsistentBackup) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'unavailable',
+            'Consistent SQLite backup is not available for this memory repository.',
+            false,
+          ),
+        }
+      }
+      const receipt = await this.repository.createConsistentBackup({
+        destinationPath: request.destinationPath,
+      })
+      return { outcome: 'applied', receipt }
+    } catch (error) {
+      return { outcome: 'failed', error: failedError(error) }
+    }
+  }
+
+  /** Verify a SQLite backup store before operator restore cutover (L3/G1). */
+  async verifyBackup(request: {
+    backupPath: string
+  }): Promise<
+    | {
+        outcome: 'ok'
+        verification: import('./types').MemoryBackupVerification
+      }
+    | { outcome: 'rejected' | 'failed'; error: MemoryOperationError }
+  > {
+    try {
+      if (!this.repository.verifyBackupStore) {
+        return {
+          outcome: 'rejected',
+          error: operationalError(
+            'unavailable',
+            'Backup verification is not available for this memory repository.',
+            false,
+          ),
+        }
+      }
+      const verification = await this.repository.verifyBackupStore({
+        backupPath: request.backupPath,
+      })
+      return { outcome: 'ok', verification }
+    } catch (error) {
+      return { outcome: 'failed', error: failedError(error) }
     }
   }
 }

@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.89"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
-rusqlite = { version = "=0.42.0", features = ["bundled"] }
+openbuff-intelligence-core = { path = "../openbuff-intelligence-core" }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

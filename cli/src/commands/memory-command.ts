@@ -2,7 +2,7 @@
  * `/memory` — inspect, audit, and prune persisted cross-session task memory for
  * the current project root. Read-only by default; `prune` drops stale evidence.
  */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 
@@ -22,6 +22,7 @@ import {
   WorkspaceJournalService,
 } from '@openbuff/sdk'
 
+import { BunSQLiteMemoryRepository } from '../services/memory-v2/bun-sqlite-memory-repository'
 import { runReviewedMemoryCommand } from './reviewed-memory-command'
 import { getProjectRoot } from '../project-files'
 import { formatBoundedEvidence } from '../utils/bounded-evidence'
@@ -31,6 +32,7 @@ import {
   readContainedProjectFile,
 } from '../services/memory-v2/contained-file-io'
 import {
+  computePlaybookLifecycleRevision,
   evaluatePlaybookLifecycle,
   type PlaybookLifecycleAction,
 } from '../services/memory-v2/playbook-lifecycle'
@@ -40,7 +42,10 @@ import {
   renderPlaybookProposalLines,
   type PlaybookProposal,
 } from '../services/memory-v2/playbook-proposal'
-import { getProjectMemoryV2Provider } from '../services/memory-v2/provider'
+import {
+  getProjectMemoryV2Provider,
+
+} from '../services/memory-v2/provider'
 import { formatAge, pluralizeEntries } from '../utils/format-helpers'
 
 import type {
@@ -230,7 +235,7 @@ function memoryBlockToString(
 }
 
 const MEMORY_USAGE =
-  'Usage: /memory [status|authority|diagnose|audit-migration|query <text>|inspect [eventId]|consolidate [--apply] [--task <id>]|repair [--apply]|revalidate <observationId> <path> [--apply]|correct <observationId> <replacement-summary> [--apply]|forget <observationId...> [--apply]|pin <observationId> [--apply]|export [--format json|markdown] [--include-stale]|import <project-relative-json-path> [--apply]|compact-memory [--apply --confirm]|playbooks [--apply]|playbooks propose <project-relative-json-path> [--apply]|operator|prune]'
+  'Usage: /memory [status|authority|diagnose|audit-migration|query <text>|history [query]|inspect [eventId]|consolidate [--apply] [--task <id>]|repair [--apply]|revalidate <observationId> <path> [--apply]|verify <observationId> <path> [--apply]|correct <observationId> <replacement-summary> [--apply]|forget <observationId...> [--apply]|pin <observationId> [--apply]|preferences [set <key> <value> [--global]|revoke <preferenceId> [--global]] [--apply]|strategies [revert <strategyId> <version> <taskClass> [--fixed]] [--apply]|backup [--apply]|restore <project-relative-backup-path> [--apply]|export [--format json|markdown] [--include-stale]|import <project-relative-json-path> [--apply]|compact-memory [--apply --confirm]|playbooks [--review-revision <revision> --apply]|playbooks propose <project-relative-json-path> [--apply]|operator|prune]'
 const RELEASE_N_AUTHORITY_WARNING =
   'Release N: json-v1 and shadow-v2 remain supported but are deprecated; sqlite-v2-opt-in is the default and replacement.'
 const CLI_SESSION_ID = 'memory-cli'
@@ -550,13 +555,19 @@ async function runV2Command(
       'diagnose',
       'audit-migration',
       'query',
+      'history',
       'inspect',
       'consolidate',
       'repair',
       'revalidate',
+      'verify',
       'correct',
       'forget',
       'pin',
+      'preferences',
+      'strategies',
+      'backup',
+      'restore',
       'export',
       'import',
       'compact-memory',
@@ -816,7 +827,7 @@ async function runV2Command(
       )
     }
 
-    if (parsed.command === 'revalidate') {
+    if (parsed.command === 'revalidate' || parsed.command === 'verify') {
       if (parsed.args.length !== 2) return commandError(MEMORY_USAGE)
       const observationId = parsed.args[0]!
       const requestedPath = parsed.args[1]!
@@ -857,7 +868,9 @@ async function runV2Command(
         actions: [action],
       })
       return report(
-        'Memory V2 revalidation',
+        parsed.command === 'verify'
+          ? 'Memory V2 verification'
+          : 'Memory V2 revalidation',
         operationLines(outcome, [
           parsed.apply
             ? 'Live file verification completed.'
@@ -869,10 +882,56 @@ async function runV2Command(
           : [
               {
                 label: 'Insert apply command',
-                command: `/memory revalidate ${parsed.args[0]} ${parsed.args[1]} --apply`,
+                command: `/memory ${parsed.command} ${parsed.args[0]} ${parsed.args[1]} --apply`,
               },
             ],
       )
+    }
+
+    if (parsed.command === 'history') {
+      const queryText = parsed.args.join(' ').trim() || 'history'
+      const outcome = await v2.operator.history({
+        projectId: v2.projectId,
+        query: queryText,
+        sessionId: scope.sessionId,
+        trustedOperator: true,
+        limit: 25,
+      })
+      if (outcome.outcome !== 'ok') {
+        return commandError(
+          `Memory history failed: ${safeOperationMessage(outcome.error.message)}`,
+        )
+      }
+      return report(
+        'Memory V2 historical inspection',
+        [
+          `Historical/retracted entries: ${outcome.historicalContext.length} (trusted operator view; excluded from active actor prompts).`,
+          ...outcome.historicalContext.map(
+            (item) =>
+              `[${item.statusLabel}] ${item.taskId ?? 'task:unknown'} (${item.score.toFixed(2)}): ${item.summary}`,
+          ),
+          ...(outcome.historicalContext.length === 0
+            ? ['No retracted or historical records matched the query.']
+            : []),
+        ],
+        'secondary',
+      )
+    }
+
+    if (parsed.command === 'preferences') {
+      return runPreferencesCommand(v2, parsed.args, parsed.apply, now)
+    }
+
+    if (parsed.command === 'strategies') {
+      return runStrategiesCommand(v2, parsed.args, parsed.apply, now)
+    }
+
+    if (parsed.command === 'backup') {
+      return runBackupCommand(v2, parsed.args, parsed.apply, deps.getRootDir())
+    }
+
+    if (parsed.command === 'restore') {
+      return runRestoreCommand(v2, parsed.args, parsed.apply, deps.getRootDir())
     }
 
     if (['correct', 'forget', 'pin'].includes(parsed.command)) {
@@ -966,8 +1025,8 @@ async function runV2Command(
     if (parsed.command === 'playbooks') {
       // Sub-dispatch: parseArgs strips --apply, so args[0] is the sub-verb and
       // args[1] the proposal path. Bare `playbooks` keeps the existing
-      // lifecycle report (backwards compatible); any other sub-verb is a
-      // usage error rather than a silently ignored argument.
+      // lifecycle report (backwards compatible); `--review-revision <rev>` binds
+      // operator apply to a specific preview revision.
       if (parsed.args[0] === 'propose')
         return runPlaybooksPropose(
           v2,
@@ -975,8 +1034,25 @@ async function runV2Command(
           parsed.apply,
           deps.getRootDir(),
         )
-      if (parsed.args.length > 0) return commandError(MEMORY_USAGE)
-      return runPlaybooks(v2, parsed.apply)
+      if (parsed.args[0] === 'flag-fp')
+        return runPlaybooksFlagFalsePositive(
+          v2,
+          parsed.args[1] ?? '',
+          parsed.apply,
+        )
+      let expectedRevision: string | undefined
+      if (parsed.args.length > 0) {
+        if (
+          parsed.args.length === 2 &&
+          parsed.args[0] === '--review-revision' &&
+          parsed.args[1]
+        ) {
+          expectedRevision = parsed.args[1]
+        } else {
+          return commandError(MEMORY_USAGE)
+        }
+      }
+      return runPlaybooks(v2, parsed.apply, expectedRevision)
     }
     if (parsed.command === 'compact-memory')
       return runCompact(
@@ -1138,7 +1214,341 @@ async function storeObservabilityLines(
   if (count >= COMPACT_EVENT_COUNT_THRESHOLD) {
     lines.push(`Bloat: event count ${count} exceeds 20k events.`)
   }
+  if (typeof v2.repository.getSixLayerStatusSummary === 'function') {
+    try {
+      const summary = await v2.repository.getSixLayerStatusSummary({
+        projectId: v2.projectId,
+      })
+      const lc = summary.activeLayerCounts
+      const db = summary.diskBreakdown
+      lines.push(
+        `Six-layer active counts: working ${lc.working}, episodic ${lc.episodic}, semantic ${lc.semantic}, procedural ${lc.procedural}, user ${lc.user}, metacognitive ${lc.metacognitive} (retracted ${summary.retractedCount}, visibility rev ${summary.visibilityRevision}, projection seq ${summary.lastProjectionSequence}).`,
+        `Recall & adaptation: recall failures ${summary.recallFailures}; delivered ${summary.deliveredRecords}; opportunities ${summary.opportunities}; verified outcomes ${summary.verifiedOutcomes}; outbox pending ${summary.outboxCounts.pending}, completed ${summary.outboxCounts.completed}, quarantined ${summary.outboxCounts.quarantined}; preferences ${summary.activePreferencesCount}; strategies ${summary.strategyPolicyCount}.`,
+        `Disk breakdown: logical live ${db.logicalLiveBytes} bytes; allocated file ${db.allocatedFileBytes} bytes; WAL ${db.walBytes} bytes; free pages ${db.freePageBytes} bytes; FTS ${db.ftsBytes} bytes; archive ${db.archiveBytes} bytes; backups ${db.backupBytes} bytes.`,
+        'Retention semantics: logical forget hides active recall immediately while canonical audit history, archives, and backups follow separate retention policies.',
+      )
+    } catch {
+      // Optional diagnostics must never fail status/diagnose reporting.
+    }
+  }
   return lines
+}
+
+async function runPreferencesCommand(
+  v2: Extract<Awaited<ReturnType<typeof getV2>>, { status: 'available' }>,
+  args: string[],
+  apply: boolean,
+  now: string,
+): Promise<import('../types/chat').MemoryContentBlock> {
+  const isGlobal = args.includes('--global')
+  const cleanArgs = args.filter((arg) => arg !== '--global')
+  const sub = cleanArgs[0]
+  if (!sub) {
+    const outcome = await v2.operator.preferences({
+      action: 'list',
+      projectId: v2.projectId,
+      includeGlobal: true,
+      includeRevoked: false,
+    })
+    if (outcome.outcome !== 'ok') {
+      return commandError('Memory preferences are not available for this store.')
+    }
+    return report(
+      'Memory preferences',
+      [
+        `Active preferences: ${outcome.preferences.length} (project + user-global).`,
+        ...outcome.preferences.map(
+          (pref) =>
+            `- [${pref.scope}/${pref.author}] ${pref.preferenceId}: ${pref.key} = ${pref.value}`,
+        ),
+        ...(outcome.preferences.length === 0
+          ? ['No active preferences recorded.']
+          : []),
+      ],
+      'secondary',
+    )
+  }
+  if (sub === 'set') {
+    const key = cleanArgs[1]
+    const value = cleanArgs.slice(2).join(' ').trim()
+    if (!key || !value) return commandError(MEMORY_USAGE)
+    const scope = isGlobal ? ('user-global' as const) : ('project' as const)
+    const preferenceId = deterministicId(
+      'pref',
+      `${scope}:${isGlobal ? 'global' : v2.projectId}:${key}`,
+    )
+    const outcome = await v2.operator.preferences({
+      action: 'set',
+      mode: apply ? 'apply' : 'preview',
+      preference: {
+        schemaVersion: 1,
+        preferenceId,
+        scope,
+        ...(isGlobal ? {} : { projectId: v2.projectId }),
+        author: 'operator',
+        key,
+        value,
+        repoPaths: [],
+        sourceEvidenceIds: [],
+        createdAt: now,
+        updatedAt: now,
+      },
+    })
+    if (outcome.outcome === 'rejected' || outcome.outcome === 'failed') {
+      return commandError('Preference validation failed.')
+    }
+    const cmd = `/memory preferences set ${key} ${value}${isGlobal ? ' --global' : ''} --apply`
+    return report(
+      'Memory preferences',
+      [
+        `Outcome: ${outcome.outcome}.`,
+        `Preference ${preferenceId} (${scope}): ${key} = ${value}.`,
+        ...(isGlobal
+          ? ['Privacy: user-global record stores zero repository/path payload.']
+          : []),
+        ...(apply ? [] : ['Preview only; no writes were performed.']),
+      ],
+      apply ? 'success' : 'secondary',
+      apply ? undefined : [{ label: 'Insert apply command', command: cmd }],
+    )
+  }
+  if (sub === 'revoke') {
+    const preferenceId = cleanArgs[1]
+    if (!preferenceId || cleanArgs.length !== 2) return commandError(MEMORY_USAGE)
+    const scope = isGlobal ? ('user-global' as const) : ('project' as const)
+    const outcome = await v2.operator.preferences({
+      action: 'revoke',
+      mode: apply ? 'apply' : 'preview',
+      preferenceId,
+      scope,
+      ...(isGlobal ? {} : { projectId: v2.projectId }),
+      revokedBy: 'cli-operator',
+      revokedAt: now,
+    })
+    if (outcome.outcome === 'rejected' || outcome.outcome === 'failed') {
+      return commandError(
+        outcome.error.code === 'not-found'
+          ? 'The requested preference was not found.'
+          : 'Preference revocation failed.',
+      )
+    }
+    const cmd = `/memory preferences revoke ${preferenceId}${isGlobal ? ' --global' : ''} --apply`
+    return report(
+      'Memory preferences',
+      [
+        `Outcome: ${outcome.outcome}.`,
+        `Target preference: ${preferenceId} (${scope}).`,
+        ...(apply
+          ? ['Revoked preference will no longer enter future prompts.']
+          : ['Preview only; no writes were performed.']),
+      ],
+      apply ? 'success' : 'secondary',
+      apply ? undefined : [{ label: 'Insert apply command', command: cmd }],
+    )
+  }
+  return commandError(MEMORY_USAGE)
+}
+
+async function runStrategiesCommand(
+  v2: Extract<Awaited<ReturnType<typeof getV2>>, { status: 'available' }>,
+  args: string[],
+  apply: boolean,
+  now: string,
+): Promise<import('../types/chat').MemoryContentBlock> {
+  const fixed = args.includes('--fixed')
+  const cleanArgs = args.filter((arg) => arg !== '--fixed')
+  if (cleanArgs.length === 0) {
+    const outcome = await v2.operator.strategies({
+      action: 'list',
+      projectId: v2.projectId,
+    })
+    if (outcome.outcome !== 'ok') {
+      return commandError('Strategy policies are not available for this store.')
+    }
+    return report(
+      'Memory strategy policies',
+      [
+        `Strategy policy cells: ${outcome.cells.length} (bounded +-10% adaptation cap).`,
+        ...outcome.cells.map(
+          (cell) =>
+            `- ${cell.strategyId}@${cell.strategyVersion} [${cell.taskClass}]: rankDelta=${cell.rankAdjustment.toFixed(4)} (prev ${cell.previousRankAdjustment.toFixed(4)}), tasks=${cell.matchedTasks}, repos=${cell.distinctRepos}, ci95=${cell.ciLower95.toFixed(3)}, offlineEligible=${cell.eligibleForOfflinePromotion ? 'yes' : 'no'}${cell.demoted ? `, demoted (${cell.demotionReason ?? 'harm'})` : ''}${cell.revoked ? ', revoked' : ''}`,
+        ),
+        ...(outcome.cells.length === 0
+          ? ['No adaptive strategy policy cells recorded.']
+          : []),
+      ],
+      'secondary',
+    )
+  }
+  if (cleanArgs[0] === 'revert' && cleanArgs.length === 4) {
+    const [, strategyId, strategyVersion, taskClass] = cleanArgs as [
+      string,
+      string,
+      string,
+      string,
+    ]
+    const revertMode = fixed ? ('fixed-default' as const) : ('previous' as const)
+    const outcome = await v2.operator.strategies({
+      action: 'revert',
+      mode: apply ? 'apply' : 'preview',
+      projectId: v2.projectId,
+      strategyId,
+      strategyVersion,
+      taskClass,
+      revertMode,
+      nowIso: now,
+    })
+    if (outcome.outcome !== 'preview' && outcome.outcome !== 'applied') {
+      return commandError(
+        'error' in outcome && outcome.error.code === 'not-found'
+          ? 'The requested strategy policy cell was not found.'
+          : 'Strategy policy revert failed.',
+      )
+    }
+    const cmd = `/memory strategies revert ${strategyId} ${strategyVersion} ${taskClass}${fixed ? ' --fixed' : ''} --apply`
+    return report(
+      'Memory strategy policies',
+      [
+        `Outcome: ${outcome.outcome}.`,
+        `Cell: ${strategyId}@${strategyVersion} [${taskClass}] -> ${revertMode}.`,
+        ...(outcome.cell
+          ? [
+              `Rank adjustment: ${outcome.cell.rankAdjustment.toFixed(4)}${outcome.cell.revoked ? ' (revoked to fixed defaults)' : ''}.`,
+            ]
+          : []),
+        ...(apply ? [] : ['Preview only; no writes were performed.']),
+      ],
+      apply ? 'success' : 'secondary',
+      apply ? undefined : [{ label: 'Insert apply command', command: cmd }],
+    )
+  }
+  return commandError(MEMORY_USAGE)
+}
+
+async function runBackupCommand(
+  v2: Extract<Awaited<ReturnType<typeof getV2>>, { status: 'available' }>,
+  args: string[],
+  apply: boolean,
+  root: string,
+): Promise<import('../types/chat').MemoryContentBlock> {
+  if (args.length > 0) return commandError(MEMORY_USAGE)
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const relDir = '.openbuff/memory/backups'
+  const fileName = `memory-v2-${stamp}.sqlite`
+  const relPath = `${relDir}/${fileName}`
+  if (!apply) {
+    return report(
+      'Memory V2 backup',
+      [
+        'Outcome: preview.',
+        `Target backup path: ${relPath}.`,
+        'Backup uses consistent SQLite VACUUM INTO + PRAGMA quick_check + SHA-256 verification.',
+        'Preview only; no writes were performed.',
+      ],
+      'secondary',
+      [{ label: 'Insert apply command', command: '/memory backup --apply' }],
+    )
+  }
+  const directory = createContainedProjectDirectory(root, relDir)
+  directory.close()
+  const destinationPath = path.resolve(root, relPath)
+  const outcome = await v2.operator.backup({
+    mode: 'apply',
+    destinationPath,
+  })
+  if (outcome.outcome !== 'applied') {
+    return commandError('Memory backup failed: consistent snapshot could not be created.')
+  }
+  return report(
+    'Memory V2 backup',
+    [
+      'Outcome: applied.',
+      `Backup file: ${relPath} (${outcome.receipt.bytes} bytes).`,
+      `Schema: v${outcome.receipt.schemaVersion}; canonical events: ${outcome.receipt.canonicalEventCount}; last sequence: ${outcome.receipt.lastSequence}.`,
+      `SHA-256: ${outcome.receipt.checksumSha256}.`,
+    ],
+    'success',
+  )
+}
+
+async function runRestoreCommand(
+  v2: Extract<Awaited<ReturnType<typeof getV2>>, { status: 'available' }>,
+  args: string[],
+  apply: boolean,
+  root: string,
+): Promise<import('../types/chat').MemoryContentBlock> {
+  if (args.length !== 1) return commandError(MEMORY_USAGE)
+  const requestedPath = args[0]!
+  const pathParts = requestedPath.split('/')
+  if (
+    !requestedPath ||
+    requestedPath.startsWith('/') ||
+    requestedPath.includes('\\') ||
+    pathParts.some((part) => !part || part === '.' || part === '..')
+  ) {
+    return commandError(
+      'Restore requires a contained project-relative backup path.',
+    )
+  }
+  const resolvedRoot = fs.realpathSync(root)
+  const candidatePath = path.resolve(resolvedRoot, requestedPath)
+  if (!candidatePath.startsWith(`${resolvedRoot}${path.sep}`)) {
+    return commandError(
+      'Restore requires a contained project-relative backup path.',
+    )
+  }
+  let stat: fs.Stats
+  try {
+    stat = fs.lstatSync(candidatePath)
+  } catch {
+    return commandError('Restore backup file does not exist.')
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return commandError(
+      'Restore backup file must be a regular non-symlink file inside the project.',
+    )
+  }
+  if (!(v2.repository instanceof BunSQLiteMemoryRepository)) return commandError('Restore requires the project SQLite repository.')
+  const preRestoreRel = `.openbuff/memory/backups/pre-restore-${randomUUID()}.sqlite`
+  let verification
+  try {
+    if (apply) createContainedProjectDirectory(resolvedRoot, '.openbuff/memory/backups').close()
+    verification = v2.repository.restoreBackup({
+      projectId: v2.projectId,
+      backupPath: candidatePath,
+      safetyPath: apply ? path.resolve(resolvedRoot, preRestoreRel) : undefined,
+    })
+  } catch {
+    return commandError('Restore failed. Check the project identity, backup integrity and schema, and close other memory clients before retrying.')
+  }
+  if (!verification.valid) return commandError(`Restore verification failed: ${verification.issues.join('; ')}.`)
+  if (!apply) {
+    return report(
+      'Memory V2 restore',
+      [
+        'Outcome: preview.',
+        `Verified backup: ${requestedPath}.`,
+        `Schema: v${verification.schemaVersion}; canonical events: ${verification.canonicalEventCount}; last sequence: ${verification.lastSequence}; integrity: ok.`,
+        'Preview only. The live store was unchanged.',
+      ],
+      'secondary',
+      [
+        {
+          label: 'Insert apply command',
+          command: `/memory restore ${requestedPath} --apply`,
+        },
+      ],
+    )
+  }
+  return report(
+    'Memory V2 restore',
+    [
+      'Outcome: applied.',
+      `Restored from: ${requestedPath} (schema v${verification.schemaVersion}, ${verification.canonicalEventCount} canonical events).`,
+      `Pre-restore safety backup: ${preRestoreRel}.`,
+    ],
+    'success',
+  )
 }
 
 async function runCompact(
@@ -1593,14 +2003,26 @@ function describePlaybookLifecycleAction(
 async function runPlaybooks(
   v2: Extract<Awaited<ReturnType<typeof getV2>>, { status: 'available' }>,
   apply: boolean,
+  expectedRevision?: string,
 ): Promise<import('../types/chat').MemoryContentBlock> {
   if (typeof v2.repository.listAllPlaybooks !== 'function')
     return commandError(
       'Memory playbooks are not available for this memory repository.',
     )
   const rows = await v2.repository.listAllPlaybooks(v2.projectId)
+  const shadowSummaries =
+    typeof v2.repository.getPlaybookShadowSummaries === 'function'
+      ? await v2.repository.getPlaybookShadowSummaries(v2.projectId)
+      : undefined
+  const currentRevision = computePlaybookLifecycleRevision(rows, shadowSummaries)
+  if (apply && !expectedRevision) return commandError('Run /memory playbooks first and apply with --review-revision <revision>.')
+  if (apply && expectedRevision !== currentRevision) {
+    return commandError(
+      `Stale playbook review revision (${expectedRevision} !== ${currentRevision}); re-run /memory playbooks to inspect current counters before applying.`,
+    )
+  }
   const nowMs = Date.now()
-  const actions = evaluatePlaybookLifecycle(rows, { nowMs })
+  const actions = evaluatePlaybookLifecycle(rows, { nowMs, shadowSummaries })
   // The evaluator's output is deterministically playbookId code-point
   // sorted, so the bounded prefix below is the same batch in preview and
   // apply: the operator consents against exactly what --apply performs, and
@@ -1608,15 +2030,22 @@ async function runPlaybooks(
   const shownActions = actions.slice(0, PLAYBOOK_TRANSITIONS_SHOWN)
   const hiddenActionCount = actions.length - shownActions.length
   const lines = [
-    `Playbooks: ${rows.length} total.`,
-    ...rows
-      .slice(0, PLAYBOOKS_SHOWN)
-      .map(
-        (row) =>
-          `- [${row.status}/${row.enforcement}] ${row.title} — fired ${row.counters.fired}, blocked ${row.counters.blocked}, complied ${row.counters.compliedAfterBlock}, FP ${row.counters.falsePositives}, bypassed ${row.counters.bypassed}, last fired ${formatAge(
-            Math.max(0, nowMs - (row.counters.lastFiredAt ?? row.createdAt)),
-          )} ago`,
-      ),
+    `Playbooks: ${rows.length} total. (review revision: ${currentRevision})`,
+    ...rows.slice(0, PLAYBOOKS_SHOWN).map((row) => {
+      const shadow = shadowSummaries?.get(row.playbookId)
+      const shadowSuffix =
+        shadow && shadow.playbookUpdatedAt === row.updatedAt
+          ? `, shadow eligible ${shadow.eligibleFires} (satisfied ${shadow.prerequisitesSatisfiedCount}, missed ${shadow.wouldWarnCount}, shadow FP ${shadow.falsePositives})`
+          : ''
+      const lastAt =
+        shadow?.lastObservedAt !== undefined &&
+        row.counters.lastFiredAt !== undefined
+          ? Math.max(row.counters.lastFiredAt, shadow.lastObservedAt)
+          : (row.counters.lastFiredAt ?? shadow?.lastObservedAt ?? row.createdAt)
+      return `- [${row.status}/${row.enforcement}] ${row.title} — fired ${row.counters.fired}, blocked ${row.counters.blocked}, complied ${row.counters.compliedAfterBlock}, FP ${row.counters.falsePositives}, bypassed ${row.counters.bypassed}${shadowSuffix}, last fired ${formatAge(
+        Math.max(0, nowMs - lastAt),
+      )} ago`
+    }),
     ...(rows.length > PLAYBOOKS_SHOWN
       ? [`Showing the first ${PLAYBOOKS_SHOWN} of ${rows.length} playbooks.`]
       : []),
@@ -1643,7 +2072,7 @@ async function runPlaybooks(
         ? [
             {
               label: 'Insert apply command',
-              command: '/memory playbooks --apply',
+              command: `/memory playbooks --review-revision ${currentRevision} --apply`,
             },
           ]
         : undefined,
@@ -1703,9 +2132,80 @@ async function runPlaybooks(
       // explicitly so the operator knows the shown batch was a batch.
       ...(hiddenActionCount > 0
         ? [
-            `${hiddenActionCount} more proposed transitions remain; re-run /memory playbooks --apply for the next batch.`,
+            `${hiddenActionCount} more proposed transitions remain; re-run /memory playbooks to review the next batch.`,
           ]
         : []),
+    ],
+    'success',
+  )
+}
+
+async function runPlaybooksFlagFalsePositive(
+  v2: Extract<Awaited<ReturnType<typeof getV2>>, { status: 'available' }>,
+  playbookId: string,
+  apply: boolean,
+): Promise<import('../types/chat').MemoryContentBlock> {
+  if (!playbookId) return commandError(MEMORY_USAGE)
+  if (typeof v2.repository.listAllPlaybooks !== 'function') {
+    return commandError(
+      'Memory playbooks are not available for this memory repository.',
+    )
+  }
+  const rows = await v2.repository.listAllPlaybooks(v2.projectId)
+  const target = rows.find((r) => r.playbookId === playbookId)
+  if (!target) {
+    return commandError(`Playbook not found: ${playbookId}.`)
+  }
+  if (!apply) {
+    return report(
+      'Memory playbook false-positive feedback',
+      [
+        'Outcome: preview.',
+        `Target rule: "${target.title}" (${target.playbookId}, ${target.status}/${target.enforcement}).`,
+        'Would record operator false-positive feedback to block promotion or count toward noise retirement.',
+        'Preview only; no writes were performed.',
+      ],
+      'secondary',
+      [
+        {
+          label: 'Insert apply command',
+          command: `/memory playbooks flag-fp ${playbookId} --apply`,
+        },
+      ],
+    )
+  }
+  if (
+    target.enforcement === 'inject-only' &&
+    typeof v2.repository.recordPlaybookShadowObservation === 'function'
+  ) {
+    await v2.repository.recordPlaybookShadowObservation({
+      playbookId: target.playbookId,
+      triggerSignature: target.triggerSignature,
+      playbookUpdatedAt: target.updatedAt,
+      actorAgentType: 'operator',
+      actionKey: `operator-fp:${Date.now()}:${randomUUID().slice(0, 8)}`,
+      applicable: true,
+      prerequisitesSatisfied: false,
+      wouldWarn: true,
+      missingCount: 1,
+      outcome: 'falsePositive',
+      observedAt: Date.now(),
+    })
+  } else if (typeof v2.repository.recordPlaybookGateOutcome === 'function') {
+    await v2.repository.recordPlaybookGateOutcome(
+      target.playbookId,
+      'falsePositive',
+    )
+  } else {
+    return commandError(
+      'False-positive feedback is not supported by this memory repository.',
+    )
+  }
+  return report(
+    'Memory playbook false-positive feedback',
+    [
+      'Outcome: applied.',
+      `Recorded false-positive feedback for "${target.title}" (${target.playbookId}).`,
     ],
     'success',
   )

@@ -1187,3 +1187,16 @@ function stderrSnippet(stderr: string): string {
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
+
+export {
+  ALL_CODE_MAP_LANGUAGES,
+  DEFAULT_PRODUCER_DESCRIPTORS,
+  ProducerRegistry,
+} from './producer-registry'
+export type {
+  PreciseBatchSubmission,
+  ProducerDescriptor,
+  ProducerRegistryOptions,
+  ProjectProducerCapability,
+  SupportedCodeMapLanguage,
+} from './producer-registry'

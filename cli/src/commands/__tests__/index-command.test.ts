@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 import {
   buildIndexStatusContentBlock,
@@ -605,4 +608,84 @@ describe('/index status tag-query degradation (N09)', () => {
     const result = await handleIndexCommand('status', deps)
     expect(result).not.toContain('no queries')
   })
+})
+
+describe('/index recover diagnosis and quarantined apply (I1)', () => {
+  test('diagnoses dead lock read-only, refuses mismatched receipt, and quarantines on valid receipt', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-idx-recover-'))
+    try {
+      const cacheDir = path.join(tmpRoot, '.codebuff-index')
+      fs.mkdirSync(cacheDir, { recursive: true })
+      const lockPath = path.join(cacheDir, '.openbuff-index.lock')
+      fs.writeFileSync(
+        lockPath,
+        `99999999:dead-cli-owner\n${Date.now() - 10_000}\n`,
+        'utf8',
+      )
+
+      const { deps } = createDeps()
+      const testDeps = { ...deps, getRoot: () => tmpRoot }
+
+      const diagOut = await handleIndexCommand('recover', testDeps)
+      expect(diagOut).toContain('Index recovery diagnosis (read-only)')
+      expect(diagOut).toContain('Owner status: dead (PID 99999999)')
+      const receiptMatch = /Recovery receipt: ([^\s]+)/.exec(diagOut)
+      expect(receiptMatch).not.toBeNull()
+      const receipt = receiptMatch![1]!
+
+      const missingArg = await handleIndexCommand('recover --apply', testDeps)
+      expect(missingArg).toContain('Usage: /index recover --apply <receipt>')
+
+      const refused = await handleIndexCommand('recover --apply invalid.receipt', testDeps)
+      expect(refused).toContain('Index recovery refused:')
+      expect(fs.existsSync(lockPath)).toBe(true)
+
+      const applied = (await handleIndexCommandBlocks(
+        `recover --apply ${receipt}`,
+        testDeps,
+      )) as string
+      expect(applied).toContain('Index lock recovered:')
+      expect(applied).toContain('Quarantined lock:')
+      expect(applied).toContain('Recovery record:')
+      expect(fs.existsSync(lockPath)).toBe(false)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+})
+
+test('recovery binds the chat and configured cache, then publishes a fresh markerless index', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-idx-recover-real-'))
+  try {
+    const { IndexManager } = await import('@codebuff/indexer')
+    const cacheDir = '.custom-index'
+    const dir = path.join(root, cacheDir)
+    fs.mkdirSync(dir)
+    fs.writeFileSync(path.join(root, 'auth.ts'), 'export function loginUser() {}')
+    const lock = path.join(dir, '.openbuff-index.lock')
+    fs.writeFileSync(lock, '99999999:dead-owner\n1\n')
+    const manager = IndexManager.getInstance(root, { cacheDir })
+    expect(await manager.waitUntilReconciled()).toBe(false)
+    expect(await manager.waitUntilReconciled()).toBe(false)
+    let session = 'first'
+    const deps = {
+      getRoot: () => root,
+      getSessionId: () => session,
+      getManager: () => ({ enabled: true, semanticEnabled: false, manager, cacheDir }),
+    }
+    const diagnosis = await handleIndexCommand('recover', deps)
+    const receipt = /Recovery receipt: (\S+)/.exec(diagnosis)?.[1]
+    expect(receipt).toBeTruthy()
+    const apply = () => handleIndexCommand('recover --apply ' + receipt, deps)
+    session = 'second'
+    expect(await apply()).toContain('Index recovery refused')
+    expect(fs.existsSync(lock)).toBe(true)
+    session = 'first'
+    expect(await apply()).toContain('Index lock recovered')
+    expect(manager.getStatus().lastBuildError).toBeUndefined()
+    expect(manager.query('loginUser').results[0]?.path).toBe('auth.ts')
+    expect(fs.existsSync(path.join(root, '.codebuff-index'))).toBe(false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
