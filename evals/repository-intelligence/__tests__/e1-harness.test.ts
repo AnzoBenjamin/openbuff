@@ -56,6 +56,7 @@ describe('E1 Repository Intelligence Evaluation, Training, and Gate Harness', ()
       const bundle = await runContracts('test-contracts', {
         outDir,
         skipSubprocessSuite: true,
+        buildNativeIfMissing: true,
       })
       expect(bundle.status).toBe('passed')
       const backends = bundle.payload.backendsCovered as string[]
@@ -67,7 +68,7 @@ describe('E1 Repository Intelligence Evaluation, Training, and Gate Harness', ()
     } finally {
       fs.rmSync(outDir, { recursive: true, force: true })
     }
-  }, 20_000)
+  }, 180_000)
 
   test('runBench records monotonic latencies, HNSW recall >= 0.95, idle=0, and explicit truncation', async () => {
     const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-e1-bench-'))
@@ -129,7 +130,11 @@ describe('E1 Repository Intelligence Evaluation, Training, and Gate Harness', ()
     const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-e1-gate-'))
     try {
       runTrain('g-run', { outDir: runDir, writeExportedArtifacts: false })
-      await runContracts('g-run', { outDir: runDir, skipSubprocessSuite: true })
+      await runContracts('g-run', {
+        outDir: runDir,
+        skipSubprocessSuite: true,
+        buildNativeIfMissing: true,
+      })
       await runBench('g-run', {
         outDir: runDir,
         skipSelfRepo: true,
@@ -262,5 +267,5 @@ describe('E1 Repository Intelligence Evaluation, Training, and Gate Harness', ()
     } finally {
       fs.rmSync(runDir, { recursive: true, force: true })
     }
-  }, 30_000)
+  }, 180_000)
 })

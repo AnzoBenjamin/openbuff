@@ -125,15 +125,15 @@ function windowsVerifier() {
         if (index) current = path.win32.join(current, parts[index - 1]!)
         const raw = kernel.CreateFileW(wide(path.toNamespacedPath(current)),
           index === parts.length ? targetAccess : 0x80, 3, null, 3, 0x02200000, null)
-        if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('open directory')
+        if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('open directory', kernel.GetLastError())
         const handle = Number(raw) as Pointer
         held.push(handle)
         const info = Buffer.alloc(8) // FileAttributeTagInfo
-        if (!kernel.GetFileInformationByHandleEx(handle, 9, info, info.length)) nativeError('read directory attributes')
+        if (!kernel.GetFileInformationByHandleEx(handle, 9, info, info.length)) nativeError('read directory attributes', kernel.GetLastError())
         if (kernel.GetFileType(handle) !== 1 || !(info.readUInt32LE() & 0x10) || (info.readUInt32LE() & 0x440)) fail()
         const output = Buffer.alloc(32768 * 2)
         const count = kernel.GetFinalPathNameByHandleW(handle, output, 32768, 0)
-        if (!count || count >= 32768) nativeError('read directory final path')
+        if (!count || count >= 32768) nativeError('read directory final path', kernel.GetLastError())
         if (normalizedWindowsPath(output.toString('utf16le', 0, count * 2)) !== normalizedWindowsPath(current)) fail()
       }
       return action(held.at(-1)!)
@@ -151,7 +151,7 @@ function windowsVerifier() {
     // O: at exclusive creation, never repair ownership on an existing pathname.
     const inherit = directory ? 'OICI' : ''
     if (!security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-      wide(`O:${userSid}D:P(A;${inherit};FA;;;${userSid})(A;${inherit};FA;;;SY)`), 1, descriptor, null)) nativeError('build creation security')
+      wide(`O:${userSid}D:P(A;${inherit};FA;;;${userSid})(A;${inherit};FA;;;SY)`), 1, descriptor, null)) nativeError('build creation security', kernel.GetLastError())
     try {
       const attributes = Buffer.alloc(24) // x64 SECURITY_ATTRIBUTES, non-inheritable handle
       attributes.writeUInt32LE(24)
@@ -165,16 +165,23 @@ function windowsVerifier() {
       const name = path.win32.basename(pathname)
       if (!name || /[ .]$/.test(name) || /[<>:"|?*\x00-\x1f]/.test(name)) fail()
       return withDirectories(path.win32.dirname(pathname), 0x80, () => withCreationSecurity(directory, attributes => {
+        const namespaced = wide(path.toNamespacedPath(pathname))
         if (directory) {
-          if (!kernel.CreateDirectoryW(wide(path.toNamespacedPath(pathname)), attributes)) nativeError('create private directory')
+          if (!kernel.CreateDirectoryW(namespaced, attributes)) {
+            const code = kernel.GetLastError()
+            nativeError('create private directory', code === 0 && kernel.GetFileAttributesW(namespaced) !== 0xffffffff ? 183 : code)
+          }
           withDirectories(pathname, 0x20080, handle => this.verify(pathname, true, handle))
         } else {
-          const raw = kernel.CreateFileW(wide(path.toNamespacedPath(pathname)),
+          const raw = kernel.CreateFileW(namespaced,
             0xc0020080, 3, attributes, 1, 0x00200000, null) // READ|WRITE|READ_CONTROL, CREATE_NEW
-          if (raw === 0n || raw === 0xffffffffffffffffn) nativeError('create private file')
+          if (raw === 0n || raw === 0xffffffffffffffffn) {
+            const code = kernel.GetLastError()
+            nativeError('create private file', code === 0 && kernel.GetFileAttributesW(namespaced) !== 0xffffffff ? 80 : code)
+          }
           const handle = Number(raw) as Pointer
           try { this.verify(pathname, false, handle) }
-          finally { if (!kernel.CloseHandle(handle)) nativeError('close new private file') }
+          finally { if (!kernel.CloseHandle(handle)) nativeError('close new private file', kernel.GetLastError()) }
         }
       }))
     },
@@ -191,10 +198,10 @@ function windowsVerifier() {
         const descriptor = Buffer.alloc(8), dacl = Buffer.alloc(8)
         const present = Buffer.alloc(4), defaulted = Buffer.alloc(4)
         if (!security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          wide(`D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)`), 1, descriptor, null)) nativeError('build directory DACL')
+          wide(`D:P(A;OICI;FA;;;${userSid})(A;OICI;FA;;;SY)`), 1, descriptor, null)) nativeError('build directory DACL', kernel.GetLastError())
         try {
           if (!security.GetSecurityDescriptorDacl(pointer(descriptor), present, dacl, defaulted) ||
-            !present.readUInt32LE() || !pointer(dacl)) nativeError('read provisioned DACL')
+            !present.readUInt32LE() || !pointer(dacl)) nativeError('read provisioned DACL', kernel.GetLastError())
           const result = security.SetSecurityInfo(handle, 1, 0x80000004, null, null, pointer(dacl), null)
           if (result !== 0) nativeError('set protected directory DACL', result)
           this.verify(pathname, true, handle)
