@@ -2,16 +2,34 @@ import { fuzzyMatch } from '../utils/fuzzy-match'
 import { createWorkspaceDocument, WorkspaceDocumentStaleError } from './workspace-document'
 import { createScopedWorkspaceFiles, workspacePathInScope, workspaceScopeOf } from './workspace-scope'
 
-import type { WorkspaceFilesPort } from './workspace-files'
+import type { WorkspaceFileSnapshot, WorkspaceFilesPort } from './workspace-files'
 import type { WorkspaceScope } from './workspace-scope'
 
 export interface WorkspaceSearchMatch {
   path: string; line?: number; preview: string
   version?: string | number
+  /** Capture-only ports bind their prefix revision in addition to any file version. */
+  revision?: string
+  /** Process-local identity, without retaining the buffer's text or undo history. */
+  owner?: symbol
   source?: 'disk' | 'buffer'
   byteOffset?: number
 }
 export interface WorkspaceSearchResult { matches: WorkspaceSearchMatch[]; scanned: number; limited: boolean }
+const owners = new WeakMap<object, symbol>()
+export function searchBufferOwner(buffer: object) {
+  let id = owners.get(buffer)
+  if (!id) { id = Symbol(); owners.set(buffer, id) }
+  return id
+}
+
+export function assertWorkspaceSearchSnapshot(match: WorkspaceSearchMatch, file: WorkspaceFileSnapshot) {
+  if (file.path !== match.path || match.source === 'buffer' ||
+    match.line !== undefined && file.kind !== 'text' ||
+    match.version !== undefined && file.fileVersion !== match.version ||
+    match.revision !== undefined && file.revision !== match.revision) throw new WorkspaceDocumentStaleError()
+}
+
 /** Revalidate retained UI hits before navigation/replacement. A disk hit requires
  * the same ranged port; a dirty hit requires its live owner/version snapshot. */
 export async function assertWorkspaceSearchMatchCurrent(files: WorkspaceFilesPort, match: WorkspaceSearchMatch,
@@ -21,16 +39,20 @@ export async function assertWorkspaceSearchMatchCurrent(files: WorkspaceFilesPor
   if (match.source === 'disk' && live) throw new WorkspaceDocumentStaleError()
   if (match.source === 'buffer') {
     const buffer = live
-    if (!buffer || buffer.version !== match.version || buffer.isCurrent?.() === false) throw new WorkspaceDocumentStaleError()
+    if (!buffer || match.owner !== searchBufferOwner(buffer.owner ?? buffer) || buffer.version !== match.version || buffer.isCurrent?.() === false) throw new WorkspaceDocumentStaleError()
+  } else if (match.revision !== undefined) {
+    assertWorkspaceSearchSnapshot(match, await files.readFile(match.path, signal))
   } else if (match.source === 'disk' && match.version !== undefined) {
     if (!files.readRange) throw new Error('Versioned range verification is unavailable')
     const range = await files.readRange(match.path, { offset: 0, length: 0, version: String(match.version) }, signal)
-    if (range.version !== match.version) throw new WorkspaceDocumentStaleError()
+    if (range.path !== match.path || range.version !== match.version) throw new WorkspaceDocumentStaleError()
   }
   signal?.throwIfAborted()
 }
 export interface WorkspaceSearchBuffer {
   path: string; version: string | number; text: string
+  /** Stable owner across independently taken snapshots. Defaults to the snapshot itself. */
+  owner?: object
   /** Bind this snapshot to its live buffer owner/version; false rejects the search. */
   isCurrent?: () => boolean
 }
@@ -38,6 +60,8 @@ export interface WorkspaceSearchOptions {
   kind: 'path' | 'text'; maxFiles?: number; maxResults?: number; maxDirectories?: number
   scope?: Partial<WorkspaceScope>
   buffers?: readonly WorkspaceSearchBuffer[]
+  /** Most recent first. Ranking affects only paths in the admitted inventory. */
+  recent?: readonly string[]
   /** Awaited before any further scanning: consumer-controlled backpressure. */
   onMatch?: (match: WorkspaceSearchMatch) => void | Promise<void>
 }
@@ -60,19 +84,22 @@ export async function searchWorkspace(input: WorkspaceFilesPort, query: string,
   if ((!query && options.kind === 'text') || !maxFiles || !maxResults || !maxDirectories) {
     result.limited = !maxFiles || !maxResults || !maxDirectories; return result
   }
-  const ranked: { match: WorkspaceSearchMatch; score: number }[] = []
-  const buffers = new Map((options.buffers ?? []).map(buffer => [buffer.path, { owner: buffer, text: buffer.text, version: buffer.version }]))
+  const recent = new Map(options.recent?.slice(0, 32).map((name, index) => [name, index] as const))
+  const needle = query.toLowerCase()
+  const ranked: { match: WorkspaceSearchMatch; score: number; rank: number }[] = []
+  const buffers = new Map((options.buffers ?? []).map(buffer => [buffer.path, { snapshot: buffer, text: buffer.text, version: buffer.version, owner: searchBufferOwner(buffer.owner ?? buffer) }]))
   if (buffers.size > 128) throw new Error('Dirty search snapshot exceeds 128 buffers')
   let dirtyBytes = 0
   for (const buffer of buffers.values()) {
-    if (buffer.owner.path.includes('\\') || buffer.owner.path.startsWith('/') || buffer.owner.path.split('/').some(part => part === '..' || part.toLowerCase() === '.git')) throw new Error('Dirty search requires a safe workspace path')
+    const name = buffer.snapshot.path
+    if (name.includes('\\') || name.startsWith('/') || name.split('/').some(part => part === '..' || part.toLowerCase() === '.git')) throw new Error('Dirty search requires a safe workspace path')
     dirtyBytes += Buffer.byteLength(buffer.text)
     if (dirtyBytes > 32 * 1024 * 1024) throw new Error('Dirty search snapshots exceed 32 MiB')
   }
   const seenBuffers = new Set<string>()
   const current = (buffer: NonNullable<ReturnType<typeof buffers.get>>) => {
     check()
-    if (buffer.owner.version !== buffer.version || buffer.owner.text !== buffer.text || buffer.owner.isCurrent?.() === false) throw new WorkspaceDocumentStaleError()
+    if (buffer.snapshot.version !== buffer.version || buffer.snapshot.text !== buffer.text || buffer.snapshot.isCurrent?.() === false) throw new WorkspaceDocumentStaleError()
   }
   const push = async (match: WorkspaceSearchMatch) => {
     check(); result.matches.push(match); await options.onMatch?.(match); check()
@@ -82,11 +109,20 @@ export async function searchWorkspace(input: WorkspaceFilesPort, query: string,
     result.scanned++
     const buffer = buffers.get(name)
     if (buffer) { current(buffer); seenBuffers.add(name) }
+    const basis = buffer ? { source: 'buffer' as const, version: buffer.version, owner: buffer.owner } : undefined
     if (options.kind === 'path') {
       const match = fuzzyMatch(name, query)
       if (match) {
-        ranked.push({ match: { path: name, preview: name }, score: match.score })
-        ranked.sort((a, b) => a.score - b.score || a.match.path.localeCompare(b.match.path))
+        const basename = name.slice(name.lastIndexOf('/') + 1)
+        const direct = needle && fuzzyMatch(basename, query)
+        const rank = recent.get(name) ?? 32
+        // Exact names beat subsequences. Within a tier a recent visit can
+        // offset a small gap, with recency breaking ties before path order.
+        const score = !needle ? 0 : name.toLowerCase() === needle ? -Infinity :
+          basename.toLowerCase() === needle ? -Number.MAX_VALUE :
+          Math.min(match.score, direct ? direct.score : Infinity) - (rank < 32 ? 12 : 0)
+        ranked.push({ match: { path: name, preview: name, ...basis }, score, rank })
+        ranked.sort((a, b) => a.score - b.score || a.rank - b.rank || a.match.path.localeCompare(b.match.path))
         if (ranked.length > maxResults) { ranked.pop(); result.limited = true }
       }
       return
@@ -98,7 +134,7 @@ export async function searchWorkspace(input: WorkspaceFilesPort, query: string,
         document = createWorkspaceDocument(source, name, { cleanChunkBudgetBytes: 0 })
         for await (const hit of document.searchLiteral(query, { maxResults: maxResults - result.matches.length }, signal)) {
           await push({ path: name, line: hit.line, preview: hit.preview, byteOffset: hit.byteOffset,
-            version: buffer ? buffer.version : hit.version, source: buffer ? 'buffer' : 'disk' })
+            ...(basis ?? { source: 'disk', version: hit.version }) })
           // Preview clipping is represented by the result's existing limited bit.
           result.limited ||= hit.previewTruncated
           if (buffer) current(buffer)
@@ -106,6 +142,7 @@ export async function searchWorkspace(input: WorkspaceFilesPort, query: string,
       } else {
         const snapshot = await files.readFile(name, signal)
         check()
+        if (snapshot.path !== name) throw new WorkspaceDocumentStaleError()
         if (snapshot.kind === 'binary') return
         result.limited ||= snapshot.truncated
         // The small-capture compatibility path deliberately does not pretend a
@@ -117,7 +154,8 @@ export async function searchWorkspace(input: WorkspaceFilesPort, query: string,
           line += (text.slice(cursor, at).match(/\r\n|\r|\n/g)?.length ?? 0)
           const start = Math.max(text.lastIndexOf('\n', at - 1), text.lastIndexOf('\r', at - 1)) + 1
           const raw = text.slice(start).split(/[\r\n]/, 1)[0]!
-          await push({ path: name, line, preview: raw.slice(0, 500) })
+          await push({ path: name, line, preview: raw.slice(0, 500), source: 'disk', revision: snapshot.revision,
+            ...(snapshot.fileVersion === undefined ? {} : { version: snapshot.fileVersion }) })
           result.limited ||= raw.length > 500
           cursor = at; at = text.indexOf(query, at + query.length)
         }

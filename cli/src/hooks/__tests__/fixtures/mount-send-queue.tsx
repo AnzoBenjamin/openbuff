@@ -38,6 +38,7 @@ export async function mountRealSend(
   run: Client['run'],
   validate: Validate = async () => valid,
   projectRoot = process.cwd(),
+  continueChat = false,
 ) {
   const { testRender } = await import('@opentui/react/test-utils')
   enableMapSet()
@@ -90,7 +91,7 @@ export async function mountRealSend(
       onBeforeMessageSend: validate, mainAgentTimer: streaming.mainAgentTimer,
       scrollToLatest: noop, isQueuePausedRef: streaming.isQueuePausedRef,
       pauseQueue: streaming.pauseQueue,
-      continueChat: false,
+      continueChat,
     })
     sendRef.current = sender.sendMessage
     return <text>{streaming.queuePaused ? 'Queue paused' : 'Queue ready'}</text>

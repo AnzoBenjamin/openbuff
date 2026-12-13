@@ -69,9 +69,11 @@ function capture(item: WorkspaceAttentionItem, prompt?: string) {
 }
 
 /** Recheck the displayed target, including its priority. Never substitute the new head of the list. */
-export async function inspectWorkspaceAttention({ scope, source, item, viewed, isCurrent, open, pick = 'next' }: {
+export async function inspectWorkspaceAttention({ scope, source, item, viewed, isCurrent, open, pick = 'next', stillFirst }: {
   scope: string; source: WorkspaceAttentionSource; item: WorkspaceAttentionItem; viewed: Set<string>
   isCurrent(): boolean; open(document: OutputDocument): void; pick?: 'next' | 'selected'
+  /** The Workboard also ranks failures and other sources against this fresh ledger. */
+  stillFirst?(snapshot: CoordinationSnapshot): boolean
 }): Promise<boolean> {
   const select = (items: readonly WorkspaceAttentionItem[]) => pick === 'next' ? nextWorkspaceAttention(items, viewed) : items.find(candidate => candidate.key === item.key)
   const original = source.snapshot
@@ -84,6 +86,7 @@ export async function inspectWorkspaceAttention({ scope, source, item, viewed, i
     const items = projectWorkspaceAttention(scope, { ...source, snapshot: reply.snapshot })
     const exact = select(items)
     if (exact?.key !== item.key || exact.task.title !== item.task.title || exact.task.summary !== item.task.summary) return false
+    if (pick === 'next' && stillFirst && !stillFirst(reply.snapshot)) return false
     if (exact.kind === 'offer') {
       const detail = await source.control({ op: 'task', command: { action: 'detail', id: exact.task.id } })
       if (!isCurrent() || detail.status !== 'ok' || !detail.task || !detail.taskPrompt ||

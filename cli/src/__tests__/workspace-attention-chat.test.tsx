@@ -38,10 +38,16 @@ mounted('F7 → Next needs me inspects the exact ledger offer/result and returns
     expect(response.status).toBe('queued')
     return response.task!.id
   }
-  const done = await offer(mine, peer, 'Check the manifest')
-  await peer.control({ op: 'task', command: { action: 'accept', id: done } })
-  const claim = await peer.control({ op: 'task', command: { action: 'claim', id: done } })
-  expect((await peer.control({ op: 'task', command: { action: 'finish', id: done, token: claim.taskRun!.token, outcome: 'completed', summary: 'Worker report canary' } })).status).toBe('ok')
+  const complete = async (title: string) => {
+    const id = await offer(mine, peer, title)
+    await peer.control({ op: 'task', command: { action: 'accept', id } })
+    const claim = await peer.control({ op: 'task', command: { action: 'claim', id } })
+    expect((await peer.control({ op: 'task', command: { action: 'finish', id, token: claim.taskRun!.token, outcome: 'completed', summary: 'Worker report canary' } })).status).toBe('ok')
+    return id
+  }
+  const done = await complete('Check the manifest')
+  await Bun.sleep(5) // Distinct completion timestamps even when the ledger is on tmpfs.
+  const second = await complete('Check the lockfile')
   const pending = await offer(peer, mine, 'Inspect the import rules\n\nFull offer instructions')
   const before = readFileSync(file)
 
@@ -54,12 +60,21 @@ mounted('F7 → Next needs me inspects the exact ledger offer/result and returns
   usePermissionsStore.getState().close(); useOutputReaderStore.getState().close(); useChatStore.getState().reset()
   const calls: CoordinationControl[] = []
   let delayDetail: Promise<void> | undefined
+  let insertOfferOnSnapshot = false
+  let pauseSnapshot: Promise<void> | undefined
   const access = spyOn(coordination, 'observeLocalCoordination').mockImplementation(async chat => {
     expect(chat).toBe('chat-attention-only')
     return { readOnly: false, port: { ...mine, async control(req, signal) {
       calls.push(req)
       if (req.op === 'task' && req.command.action === 'detail' && delayDetail) await delayDetail
-      return mine.control(req, signal)
+      const result = await mine.control(req, signal)
+      if (req.op === 'snapshot' && pauseSnapshot) await pauseSnapshot
+      if (insertOfferOnSnapshot && req.op === 'snapshot' && result.snapshot) {
+        const offered = result.snapshot.tasks!.find(task => task.id === pending)!
+        return { ...result, snapshot: { ...result.snapshot, tasks: [...result.snapshot.tasks!,
+          { ...offered, id: 'later-offer', status: 'offered' as const }] } }
+      }
+      return result
     } } }
   })
   const standalone = spyOn(coordination, 'hasStandaloneCoordination').mockReturnValue(true)
@@ -139,12 +154,35 @@ mounted('F7 → Next needs me inspects the exact ledger offer/result and returns
     // Only this explicit fixture action changes the offer. Inspecting it did not.
     await React.act(async () => { await mine.control({ op: 'task', command: { action: 'accept', id: pending } }) })
     const accepted = readFileSync(file)
-    const frame = await see('T Next needs me · Result: Check the manifest')
+    await see('T Next needs me · Result: Check the manifest')
     await React.act(async () => ui.mockMouse.release(...point))
     expect(useOutputReaderStore.getState().request).toBeNull()
+    await press('b'); await see('T Next needs me · Assignment: Check the manifest')
+    insertOfferOnSnapshot = true
+    await press('t'); await see('This observation changed')
+    expect(useOutputReaderStore.getState().request).toBeNull()
+    insertOfferOnSnapshot = false
+    const paused = Promise.withResolvers<void>()
+    pauseSnapshot = paused.promise
+    await press('t')
+    await see('Checking exact evidence')
+    await React.act(async () => {
+      usePermissionsStore.getState().open()
+      usePermissionsStore.getState().close()
+      pauseSnapshot = undefined
+      paused.resolve()
+    })
+    expect(useOutputReaderStore.getState().request).toBeNull()
+    await press(esc); await see('T Next needs me · Result: Check the manifest')
+    await press('b'); await see('T Next needs me · Assignment: Check the manifest')
+    await press('t'); await see('Completed assignment report')
+    expect(useOutputReaderStore.getState().request?.document?.text).toContain(`Task: ${done}`)
+    await press(esc); await see('T Next needs me · Assignment: Check the lockfile')
+    await press(esc)
+    const frame = await see('T Next needs me · Result: Check the lockfile')
     await React.act(async () => ui.mockMouse.click(...position(frame, 'T Next')))
     expect(await see('Completed assignment report')).toContain('Worker report canary')
-    expect(useOutputReaderStore.getState().request?.document?.text).toContain(`Task: ${done}`)
+    expect(useOutputReaderStore.getState().request?.document?.text).toContain(`Task: ${second}`)
     await press(esc); await see('No new assignment results or waiting offers')
     await press(esc); await see('Agents ·'); await press(f7); await see('No new assignment results or waiting offers')
     await press('t'); expect(useOutputReaderStore.getState().request).toBeNull()

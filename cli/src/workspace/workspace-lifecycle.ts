@@ -477,10 +477,41 @@ export function createWorkspaceLifecycleStore(storageDir: string) {
     })
   }
 
+  // Only the original pane publishes observations. Read the current client
+  // lease inside the transaction so a simultaneous detach cannot be undone.
+  function updateHost(id: string, generation: string, change: (record: WorkspaceSessionRecord) => WorkspaceSessionRecord | undefined) {
+    return transaction(db => {
+      const record = read(db, id)
+      if (!record || record.state === 'stopped' || record.state === 'stopping' ||
+        !record.ownedJobs.some(job => job.jobId === 'workspace-host' && job.generation === generation)) return false
+      const next = change(record)
+      if (!next) return false
+      write(db, { ...next, updatedAt: new Date().toISOString() })
+      return true
+    })
+  }
+
+  function checkpointHost(id: string, generation: string, root: string, layout: WorkspaceLayoutSnapshot, dirtyDraftIds: string[]) {
+    return updateHost(id, generation, record => record.worktreeRoot === root ? { ...record, layout, dirtyDraftIds } : undefined)
+  }
+
+  function observeHostTerminal(id: string, generation: string, job: OwnedJobCustody) {
+    if (!job.jobId.startsWith('terminal:')) return false
+    return updateHost(id, generation, record => {
+      const existing = record.ownedJobs.find(other => other.jobId === job.jobId)
+      if (existing && existing.generation !== job.generation) return
+      const ownedJobs = record.ownedJobs.filter(other => other !== existing)
+      if (job.cleanup !== 'confirmed') ownedJobs.push(job)
+      return { ...record, ownedJobs, partialCleanup: ownedJobs.filter(other => other.cleanup === 'unconfirmed') }
+    })
+  }
+
   return {
     save,
     load,
     start,
+    checkpointHost,
+    observeHostTerminal,
     confirmHostExit,
     reattach,
     detach: (lease: WorkspaceSessionRecord) =>

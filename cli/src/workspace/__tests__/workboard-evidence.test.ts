@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import { inspectWorkboardItem } from '../workboard-evidence'
 import { projectWorkboard } from '../workboard'
+import type { WorkspaceAttentionSource } from '../../utils/workspace-attention'
+import type { CoordinationTaskView } from '@codebuff/common/types/coordination-tasks'
 import type { WorkspaceReviewNote } from '../workspace-review'
 import type { LocalWorkspaceJobs, WorkspaceJobSummary } from '@openbuff/sdk'
 
@@ -9,6 +11,40 @@ const note: WorkspaceReviewNote = { id: 'review-id', path: 'src/a.ts', revision:
   createdAt: 1, message: 'Check this line', patch: '-old\n+new', resolved: false }
 const fixture = { scope: 'tree', assignments, sessions: [] }
 const ports = { assignments, assignmentScope: 'chat', viewedAssignments: new Set<string>() }
+
+const completion: CoordinationTaskView = { id: 'done', lead: 'me', worker: 'other', createdAt: 1, updatedAt: 3, title: 'Review', status: 'completed' }
+const offer: CoordinationTaskView = { ...completion, id: 'new', lead: 'other', worker: 'me', status: 'offered', createdAt: 5, updatedAt: 5 }
+function inbox(shown: CoordinationTaskView[], fresh: CoordinationTaskView[]): WorkspaceAttentionSource {
+  const snapshot = { id: 'me', role: 'lead' as const, label: 'Inbox', revision: 1, inbox: [], peers: [], tasks: shown }
+  return { canLink: true, canObserve: true, snapshot, control: async request => {
+    if (request.op !== 'snapshot') throw new Error('Unexpected detail request')
+    return { status: 'ok', snapshot: { ...snapshot, revision: 2, tasks: fresh } }
+  } }
+}
+
+test('Next refuses a displaced completion without marking a view, Enter still inspects the exact selection', async () => {
+  for (const higher of [offer, { ...completion, id: 'failure', status: 'failed' as const }]) {
+    const assignments = inbox([completion], [completion, higher])
+    const item = projectWorkboard({ ...fixture, assignments })[0]!
+    const viewedAssignments = new Set<string>()
+    const source = { ...ports, assignments, viewedAssignments }
+    expect(await inspectWorkboardItem(item, source, () => true, 'next')).toBeUndefined()
+    expect(viewedAssignments.size).toBe(0)
+    expect((await inspectWorkboardItem(item, source, () => true, 'selected'))?.text).toContain('Task: done')
+    expect(viewedAssignments.size).toBe(1)
+  }
+})
+
+test('fresh assignment waits preempt Next for failures and notes without replacing an explicit selection', async () => {
+  const failure = { ...completion, status: 'failed' as const }
+  for (const tasks of [[], [failure]]) {
+    const assignments = inbox(tasks, [...tasks, offer])
+    const item = projectWorkboard({ ...fixture, assignments, notes: [note] })[0]!
+    const source = { ...ports, assignments, review: { list: async () => [note] } }
+    expect(await inspectWorkboardItem(item, source, () => true, 'next')).toBeUndefined()
+    expect(await inspectWorkboardItem(item, source, () => true, 'selected')).toBeDefined()
+  }
+})
 
 test('private review attention rechecks the original note without resolving, even at a reused ID', async () => {
   const item = projectWorkboard({ ...fixture, notes: [note] })[0]!

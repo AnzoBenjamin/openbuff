@@ -6,6 +6,7 @@ import { Button } from '../button'
 import { useTheme } from '../../hooks/use-theme'
 import { useTerminalLayout } from '../../hooks/use-terminal-layout'
 import { sliceTextCells } from '../../utils/text-boundaries'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { WorkspaceActionsMenu, type WorkspaceAction } from './workspace-actions'
 import { useChatStore } from '../../state/chat-store'
 import { usePermissionsStore } from '../../state/permissions-store'
@@ -23,10 +24,10 @@ const noRows: readonly TaskTerminal[] = []
 const empty = () => noRows
 const noopSubscribe = () => () => {}
 const terminalKey = (row: TaskTerminal) => `${row.id}:${row.generation}`
-const describe = (row: TaskTerminal) => row.state === 'exited'
-  ? `Exited${row.exitCode === undefined ? '' : ` (${row.exitCode})`} · ${row.cleanup === 'confirmed' ? 'terminal child reaped' : 'cleanup not verified'}`
-  : row.state === 'lost' ? 'Owner unavailable · cleanup not verified'
-    : row.state === 'stopping' ? 'Stopping…' : row.state === 'starting' ? 'Starting…' : 'Running'
+const describe = (row: TaskTerminal, t: (label: string) => string) => row.state === 'exited'
+  ? `${t('Exited')}${row.exitCode === undefined ? '' : ` (${row.exitCode})`}${t(' · ')}${t(row.cleanup === 'confirmed' ? 'terminal child reaped' : 'cleanup not verified')}`
+  : t(row.state === 'lost' ? 'Owner unavailable · cleanup not verified'
+    : row.state === 'stopping' ? 'Stopping…' : row.state === 'starting' ? 'Starting…' : 'Running')
 const settled = (row: TaskTerminal) => row.state === 'exited' || row.state === 'lost'
 
 export type TaskTerminalCapture = Readonly<{ id: string; generation: string; revision: number; text: string; truncated: boolean }>
@@ -83,6 +84,7 @@ function TerminalSurface({ owner, row, width, height, visible, focus, canInput, 
 export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isInputActive, canControl, onCapture, onClose }: TerminalProps) {
   const rows = useSyncExternalStore(owner?.subscribe ?? noopSubscribe, owner?.getSnapshot ?? empty)
   const theme = useTheme()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const { terminalWidth, terminalHeight } = useTerminalLayout()
   const width = Math.max(1, terminalWidth - 2)
   const size = { cols: Math.max(2, Math.min(256, width)), rows: Math.max(2, Math.min(96, terminalHeight - 5)) }
@@ -105,7 +107,7 @@ export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isI
   useLayoutEffect(() => {
     const disarm = () => {
       if (modeRef.current !== 'stop' && modeRef.current !== 'start') return
-      armed.current = undefined; setMode(returnTo.current); setNotice('Confirmation canceled by the active panel.')
+      armed.current = undefined; setMode(returnTo.current); setNotice(t('Confirmation canceled by the active panel.'))
     }
     if (suspended || unavailable) disarm()
     const unsubscribes = [
@@ -139,7 +141,7 @@ export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isI
     } else if (modeRef.current === 'stop') {
       const target = currentRow(), expected = armed.current
       armed.current = undefined; setMode(returnTo.current)
-      if (!target || terminalKey(target) !== expected || !owner.stop(target)) setNotice('The exact terminal could not be stopped.')
+      if (!target || terminalKey(target) !== expected || !owner.stop(target)) setNotice(t('The exact terminal could not be stopped.'))
     }
   }
   const cancel = () => { if (owns()) { armed.current = undefined; setMode(returnTo.current) } }
@@ -147,7 +149,7 @@ export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isI
     const row = currentRow()
     if (!owns() || !row || (expected && terminalKey(row) !== expected)) return
     const snapshot = owner?.capture(row)
-    if (!snapshot) { setNotice('No capture for this terminal generation.'); return }
+    if (!snapshot) { setNotice(t('No capture for this terminal generation.')); return }
     const utf8 = new TextDecoder().decode(snapshot.bytes)
     onCapture?.({ id: row.id, generation: row.generation, revision: snapshot.revision, truncated: snapshot.truncated, text: utf8 }, kind)
   }
@@ -187,7 +189,7 @@ export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isI
   const label = (text: string, accent = false) => <text height={1} flexShrink={0} wrapMode="none" fg={accent ? theme.primary : theme.muted}>
     {sliceTextCells(text.replace(/[\p{Cc}\p{Cf}]/gu, ' '), 0, width)}
   </text>
-  const action = (text: string, handler: () => void) => <Button focusable={false} isInputActive={owns} onClick={handler}>{label(text, true)}</Button>
+  const action = (text: string, handler: () => void) => <Button focusable={false} isInputActive={owns} onClick={handler}>{label(t(text), true)}</Button>
   const showLive = mode === 'live' || mode === 'menu' || mode === 'stop' && returnTo.current === 'live'
   const selectedKey = selected && terminalKey(selected)
   // Preserve the native emulator (including alternate screen and scrollback) for each retained generation.
@@ -200,20 +202,20 @@ export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isI
     ] : []),
     { id: 'copy', label: 'Copy selected terminal text', disabled: !selectedKey, invoke: () => {
       const text = selectedKey ? nodeRefs.current.get(selectedKey)?.getSelectedText() : undefined
-      if (text) void import('../../utils/clipboard').then(({ copyTextToClipboard }) => copyTextToClipboard(text)).catch(() => setNotice('Copy unavailable.'))
-      else setNotice('Select text in the terminal to copy.')
+      if (text) void import('../../utils/clipboard').then(({ copyTextToClipboard }) => copyTextToClipboard(text)).catch(() => setNotice(t('Copy unavailable.')))
+      else setNotice(t('Select text in the terminal to copy.'))
     } },
     { id: 'stop', label: 'Stop this process…', disabled: !selected || settled(selected) || selected.state === 'stopping' || !controls(), invoke: () => askStop(selectedKey), tone: 'warning' },
     { id: 'back', label: 'Back · keep process', invoke: onClose },
   ]
   return <box width="100%" height="100%" flexDirection="column" paddingX={1} overflow="hidden" backgroundColor={theme.background}>
-    {label(showLive && selected ? `Task terminal · ${selected.title}` : 'Task terminals · this Openbuff process', true)}
-    {label(unavailable || (!canRender ? 'The embedded terminal renderer is unavailable.' : showLive && selected ? describe(selected) : 'Only explicitly started local terminals are interactive.'))}
+    {label(showLive && selected ? t('Task terminal') + separator + selected.title : t('Task terminals · this Openbuff process'), true)}
+    {label(unavailable || (!canRender ? t('The embedded terminal renderer is unavailable.') : showLive && selected ? describe(selected, t) : t('Only explicitly started local terminals are interactive.')))}
     <box flexBasis={0} flexGrow={1} minHeight={0} overflow="hidden" position="relative" flexDirection="column">
-      {!showLive && mode !== 'start' && mode !== 'stop' && (rows.length === 0 ? label(!unavailable && owner && canRender ? 'No task terminals. Press N to start one.' : 'No local terminals available here.') : rows.map(row => {
+      {!showLive && mode !== 'start' && mode !== 'stop' && (rows.length === 0 ? label(t(!unavailable && owner && canRender ? 'No task terminals. Press N to start one.' : 'No local terminals available here.')) : rows.map(row => {
         const key = terminalKey(row)
         return <Button key={key} focusable={false} isInputActive={owns} onClick={() => openSelected(row)}>
-          {label(`${selection === key ? '›' : ' '} ${row.title} · ${describe(row)}`, selection === key)}
+          {label(`${selection === key ? marker : ' '} ${row.title}${separator}${describe(row, t)}`, selection === key)}
         </Button>
       }))}
       {owner && canRender && rows.map(row => {
@@ -222,17 +224,17 @@ export function WorkspaceTaskTerminalScreen({ owner, unavailable, suspended, isI
         const writable = () => controls() && modeRef.current === 'live' && selectedRef.current === key && currentRow()?.state === 'running'
         return <TerminalSurface key={key} row={row} owner={owner} width={size.cols} height={size.rows} visible={visible} focus={visible && mode === 'live' && row.state === 'running' && !unavailable}
           canInput={writable} canRespond={() => canControl?.() !== false && !unavailable && !settled(row)}
-          onWriteRef={node => { if (node) nodeRefs.current.set(key, node); else nodeRefs.current.delete(key) }} onError={setNotice} />
+          onWriteRef={node => { if (node) nodeRefs.current.set(key, node); else nodeRefs.current.delete(key) }} onError={message => setNotice(t(message))} />
       })}
       {mode === 'menu' && <WorkspaceActionsMenu title="Task terminal controls" width={width} height={size.rows} actions={actions}
         active={() => owns() && modeRef.current === 'menu'} onClose={() => setMode('live')} />}
       {(mode === 'start' || mode === 'stop') && <box position="absolute" top={0} left={0} width="100%" height="100%" zIndex={40} flexDirection="column" backgroundColor={theme.surface}>
-        {label(mode === 'start' ? 'Start a local interactive shell?' : `Stop ${selected?.title ?? 'this exact terminal'}?`, true)}
-        {label(mode === 'start' ? 'Runs with your OS permissions in this worktree.' : 'Stops the owned terminal child; descendant cleanup is not guaranteed.')}
+        {label(mode === 'start' ? t('Start a local interactive shell?') : t('Stop {0}?', selected?.title ?? t('this exact terminal')), true)}
+        {label(t(mode === 'start' ? 'Runs with your OS permissions in this worktree.' : 'Stops the owned terminal child; descendant cleanup is not guaranteed.'))}
         <box gap={2} flexDirection="row">{action('Enter Confirm', confirm)}{action('Esc Cancel', cancel)}</box>
       </box>}
     </box>
-    {label(notice || selected?.notice || (showLive ? 'Closing the view keeps the task running.' : 'Terminals are not restored after CLI exit.'))}
+    {label(notice || selected?.notice || t(showLive ? 'Closing the view keeps the task running.' : 'Terminals are not restored after CLI exit.'))}
     <box gap={2} flexDirection="row" height={1} flexShrink={0} overflow="hidden">
       {mode === 'list' && <>{owner && !unavailable && canRender && action('N New terminal', askStart)}{selected && action('Enter Open', () => openSelected())}
         {selected && settled(selected) && action('D Forget', forget)}{action('Esc Back', onClose)}</>}

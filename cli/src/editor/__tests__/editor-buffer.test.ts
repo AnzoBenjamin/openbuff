@@ -246,6 +246,27 @@ describe('EditorBuffer', () => {
     expect(() => buffer.blockSelect(NaN, 0, 0, 1)).toThrow(RangeError)
   })
 
+  test('clean reload follows shifted source lines, preserving reversed and grapheme selections and clamping removed positions', () => {
+    const buffer = make('first\r\nxy\r\ne\u0301🐈end\r\nlast')
+    buffer.setSelections([
+      { anchor: buffer.offsetAt(2, 3), head: buffer.offsetAt(1, 2) },
+      cursor(buffer.offsetAt(3, 4)),
+    ])
+    expect(buffer.observeDisk('added\nfirst\nxy\ne\u0301🐈end\nlast', 'shift')).toBe('reloaded')
+    expect(buffer.snapshot().selections).toEqual([
+      { anchor: buffer.offsetAt(3, 3), head: buffer.offsetAt(2, 2) },
+      cursor(buffer.offsetAt(4, 4)),
+    ])
+    expect(buffer.observeDisk('added\nfirst\nx\n🐈ab', 'shrink')).toBe('reloaded')
+    expect(buffer.snapshot().selections).toEqual([
+      { anchor: buffer.offsetAt(3, 3), head: buffer.offsetAt(2, 1) },
+      cursor(buffer.length),
+    ])
+    expect(buffer.observeDisk('', 'empty')).toBe('reloaded')
+    expect(buffer.snapshot().selections).toEqual([cursor(0)])
+    expect(buffer.undo()).toBe(false)
+  })
+
   test('clean disk reload and dirty conflicts preserve the saved basis until explicit discard', () => {
     const buffer = make('base')
     expect(buffer.observeDisk('base', 'base')).toBe('unchanged')

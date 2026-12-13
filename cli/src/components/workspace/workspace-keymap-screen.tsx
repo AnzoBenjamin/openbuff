@@ -10,11 +10,15 @@ import { sliceTextCells, takeTextRow } from '../../utils/text-boundaries'
 import {
   resolveWorkspaceKeymap,
   WORKSPACE_COMMANDS,
+  workspaceCommandIds as commands,
+  workspaceCommandInfo,
+  workspaceKeyLabel as keyLabel,
   workspaceKeyStroke,
   type WorkspaceCommandId,
   type WorkspaceKeymapOverrides,
 } from '../../utils/workspace-command-keymap'
 import { readWorkspaceKeymapSettings, saveReviewedWorkspaceKeymap } from '../../utils/workspace-keymap-settings'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 
 export interface WorkspaceKeymapScreenProps {
@@ -41,8 +45,6 @@ type View = {
   mode?: Capture | Review
 }
 
-const commands = Object.keys(WORKSPACE_COMMANDS) as WorkspaceCommandId[]
-const keyLabel = (key?: string) => key === undefined ? 'Inherit' : key === 'off' ? 'Off' : key.replace(/[a-z]/g, letter => letter.toUpperCase())
 const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}]/gu, ' ')
 const blocked = () => {
   const chat = useChatStore.getState()
@@ -51,7 +53,7 @@ const blocked = () => {
 const dirty = ({ snapshot, draft }: View) => commands.some(id => draft[id] !== snapshot.overrides[id])
 const clamp = (value: number, max: number) => Math.max(0, Math.min(value, max))
 
-function makeReview(view: View): Review | undefined {
+function makeReview(view: View, t: (label: string) => string, binding: (key?: string) => string): Review | undefined {
   const { snapshot, draft } = view
   const changed = dirty(view)
   const proposed = resolveWorkspaceKeymap(draft, snapshot.legacy)
@@ -62,10 +64,10 @@ function makeReview(view: View): Review | undefined {
     const before = snapshot.overrides[id], after = draft[id]
     const effective = snapshot.bindings[id], pending = proposed.bindings[id]
     if (before === after && (!changed || effective === pending)) continue
-    const { label } = WORKSPACE_COMMANDS[id]
-    lines.push({ text: before === after ? label : `${label}: ${keyLabel(before)} → ${keyLabel(after)}` })
+    const label = t(WORKSPACE_COMMANDS[id].label)
+    lines.push({ text: before === after ? label : `${label}: ${binding(before)} ${t('→')} ${binding(after)}` })
     if (before === after || effective !== pending) {
-      lines.push({ text: `  Effective: ${keyLabel(effective)} → ${keyLabel(pending)}` })
+      lines.push({ text: `  ${t('Effective')}: ${binding(effective)} ${t('→')} ${binding(pending)}` })
     }
   }
   return { kind: 'review', snapshot, overrides: draft, canSave: changed && !issues.length, lines }
@@ -74,6 +76,8 @@ function makeReview(view: View): Review | undefined {
 /** Edits profile-local navigation only. Captured input is never dispatched. */
 export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
   const theme = useTheme()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
+  const binding = (key?: string) => key && key !== 'off' ? keyLabel(key) : t(keyLabel(key))
   const { terminalWidth, terminalHeight } = useTerminalDimensions()
   const width = Math.max(1, terminalWidth - 2)
   const bodyHeight = Math.max(2, terminalHeight - 6)
@@ -159,7 +163,7 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
   }
   const beginReview = () => {
     if (!editing()) return
-    const next = makeReview(state.current)
+    const next = makeReview(state.current, t, binding)
     update({ mode: next, scroll: 0, notice: next ? undefined : 'No pending changes.' })
   }
   const save = (review: Review) => {
@@ -199,11 +203,11 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
         else if (plain && key === 'backspace') clear()
         else {
           // Also preview reserved function keys so the resolver can explain the refusal.
-          const stroke = plain ? workspaceKeyStroke(event) ?? key : ''
-          if (/^f[1-9]\d*$/.test(stroke)) update({ mode: { ...current, proposal: stroke }, notice: undefined })
-          else if (/^[\p{L}\p{N}]$/u.test(stroke) && /^f\d+$/.test(current.proposal ?? '')) {
+          const stroke = plain ? workspaceKeyStroke(event) : undefined
+          if (plain && /^f[1-9]\d*$/.test(key)) update({ mode: { ...current, proposal: key }, notice: undefined })
+          else if (stroke && /^f\d+$/.test(current.proposal ?? '')) {
             update({ mode: { ...current, proposal: `${current.proposal} ${stroke}` }, notice: undefined })
-          } else update({ notice: 'Use one F-key and at most one letter or number.' })
+          } else update({ notice: 'Use an F-key and at most one printable non-space key.' })
         }
       }
     } else if (!plain) return
@@ -221,29 +225,33 @@ export function WorkspaceKeymapScreen(props: WorkspaceKeymapScreenProps) {
 
   const line = (text: string, fg = theme.muted) => <text height={1} flexShrink={0} wrapMode="none" fg={fg}>{sliceTextCells(clean(text), 0, width)}</text>
   const action = (name: string, run: () => void, enabled = true) => <Button height={1} flexShrink={0} focusable={false}
-    isInputActive={() => enabled && active()} onClick={run}>{line(name, enabled ? theme.link : theme.muted)}</Button>
+    isInputActive={() => enabled && active()} onClick={run}>{line(t(name), enabled ? theme.link : theme.muted)}</Button>
+  const commandLabel = (id: WorkspaceCommandId) => {
+    const { label, slash, palette } = workspaceCommandInfo(id)
+    return [t(label), slash, palette && `Ctrl+P ${palette.label}`].filter(Boolean).join(separator)
+  }
   const selection = commands[selected]!
   const issues = dirty(view) ? resolveWorkspaceKeymap(draft, snapshot.legacy).issues : snapshot.issues
-  const status = view.notice || (mode?.kind === 'capture' ? 'Accept stages the proposal; it does not save.' : mode?.kind === 'review'
-    ? mode.canSave ? 'Nothing is written until you confirm.' : 'Fix the issues before saving.'
-    : snapshot.issue || (issues.length ? `${issues.length} keymap issue(s) · Review changes for details` : WORKSPACE_COMMANDS[selection].description))
-  const range = mode?.kind === 'review' ? `${scroll + 1}–${Math.min(scroll + bodyHeight, rows.length)} of ${rows.length} lines`
-    : `${start + 1}–${Math.min(start + page, commands.length)} of ${commands.length} commands`
+  const status = view.notice || (mode?.kind === 'capture' ? t('Accept stages the proposal; it does not save.') : mode?.kind === 'review'
+    ? t(mode.canSave ? 'Nothing is written until you confirm.' : 'Fix the issues before saving.')
+    : snapshot.issue || (issues.length ? t('{0} keymap issue(s) · Review changes for details', issues.length) : t(WORKSPACE_COMMANDS[selection].description)))
+  const range = mode?.kind === 'review' ? t('{0}–{1} of {2} lines', scroll + 1, Math.min(scroll + bodyHeight, rows.length), rows.length)
+    : t('{0}–{1} of {2} commands', start + 1, Math.min(start + page, commands.length), commands.length)
 
   return <box width="100%" height="100%" minHeight={0} paddingX={1} flexDirection="column" overflow="hidden" backgroundColor={theme.surface}>
-    {line(mode?.kind === 'capture' ? `Capture: ${WORKSPACE_COMMANDS[mode.id].label}`
-      : mode?.kind === 'review' ? 'Review changes to settings.json' : 'Workspace keymap', theme.primary)}
-    {line('Bare Chat only · Navigation shortcuts')}
+    {line(mode?.kind === 'capture' ? `${t('Capture')}: ${t(WORKSPACE_COMMANDS[mode.id].label)}`
+      : t(mode?.kind === 'review' ? 'Review changes to settings.json' : 'Workspace keymap'), theme.primary)}
+    {line(t('Bare Chat only · Navigation shortcuts'))}
     <box flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden" flexDirection="column">
       {mode?.kind === 'capture' ? <>
-        {line('Press an F-key, then optionally one letter or number.')}
-        {line(`Proposal: ${mode.proposal ? keyLabel(mode.proposal) : 'Waiting for an F-key'}`, theme.foreground)}
+        {line(t('Press an F-key, then optionally one printable non-space key.'))}
+        {line(`${t('Proposal')}: ${mode.proposal ? keyLabel(mode.proposal) : t('Waiting for an F-key')}`, theme.foreground)}
       </> : mode?.kind === 'review' ? rows.slice(scroll, scroll + bodyHeight).map(({ text, warning }, i) =>
         <box key={scroll + i} height={1} flexShrink={0}>{line(text, warning ? theme.warning : theme.foreground)}</box>,
       ) : commands.slice(start, start + page).map((id, i) => <Button key={id} height={2} flexShrink={0} focusable={false}
         flexDirection="column" isInputActive={editing} onClick={() => select(start + i)}>
-        {line(`${id === selection ? '›' : ' '} ${WORKSPACE_COMMANDS[id].label}`, id === selection ? theme.primary : theme.foreground)}
-        {line(`  Effective: ${keyLabel(snapshot.bindings[id])} · Default: ${keyLabel(WORKSPACE_COMMANDS[id].defaultKey)} · Pending: ${draft[id] === snapshot.overrides[id] ? '—' : keyLabel(draft[id])}`)}
+        {line(`${id === selection ? marker : ' '} ${commandLabel(id)}`, id === selection ? theme.primary : theme.foreground)}
+        {line(`  ${t('Effective')}: ${binding(snapshot.bindings[id])}${separator}${t('Default')}: ${binding(WORKSPACE_COMMANDS[id].defaultKey)}${separator}${t('Pending')}: ${draft[id] === snapshot.overrides[id] ? t('—') : binding(draft[id])}`)}
       </Button>)}
     </box>
     {line(status, snapshot.issue || issues.length ? theme.warning : theme.muted)}

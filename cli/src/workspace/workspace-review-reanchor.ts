@@ -4,8 +4,9 @@ export interface WorkspaceReviewCapture {
   /** Exact checkout identity from the already-loaded Git basis. */
   checkout: string
   path: string
-  /** The original change row's key, including its old/new comparison scope. */
+  /** Stable selection identity. All historical comparisons of a path share this ID. */
   rowKey: string
+  comparisonKey?: string
   revision: string
   patch: string
   truncated: boolean
@@ -132,6 +133,10 @@ function matchTable(snippet: string[]) {
 export function reanchorReviewNote(note: WorkspaceReviewNote, current: WorkspaceReviewCapture): WorkspaceReviewReanchor | undefined {
   if (!note.checkout || note.checkout !== current.checkout || !note.rowKey || note.rowKey !== current.rowKey || note.path !== current.path ||
     !current.revision || current.revision.length > 1024 || current.revision === note.revision || current.truncated !== false) return undefined
+
+  // Older comparison notes retain their excerpts but have no proven scope.
+  if (note.comparisonKey !== current.comparisonKey ||
+    (!note.comparisonKey && note.rowKey === JSON.stringify(['comparison', note.path]))) return undefined
 
   const [originalHeader, ...snippet] = note.patch.split('\n')
   const original = hunkHeader(originalHeader ?? '')

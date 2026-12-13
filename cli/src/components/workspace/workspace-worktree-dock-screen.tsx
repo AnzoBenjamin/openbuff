@@ -1,6 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { useKeyboard } from '@opentui/react'
 
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 import { MultilineInput } from '../multiline-input'
 import { useTerminalLayout } from '../../hooks/use-terminal-layout'
@@ -32,6 +33,7 @@ const compare = (a: WorktreeDockRow, b: WorktreeDockRow) => (a.entry.group ?? ''
   a.entry.label.localeCompare(b.entry.label) || a.entry.root.localeCompare(b.entry.root) || a.entry.identity.localeCompare(b.entry.identity)
 
 export function WorkspaceWorktreeDockScreen(props: Props) {
+  const { t, selected: marker, separator } = useWorkspaceChrome()
   const theme = useTheme()
   const { terminalWidth: width, terminalHeight: height } = useTerminalLayout()
   const latest = useRef(props); latest.current = props
@@ -91,7 +93,7 @@ export function WorkspaceWorktreeDockScreen(props: Props) {
         latest.current.onRemove(step.entry); setNotice('Removed from this dock. No files or processes were changed.')
       } else {
         if (!isDockWorktreeCurrent(step.entry)) { setNotice('Worktree is no longer the admitted directory.'); return }
-        setNotice(latest.current.onSwitch?.(step.entry) ?? 'Opening the selected worktree…')
+        setNotice(latest.current.onSwitch?.(step.entry) ?? t('Opening the selected worktree…'))
       }
     } catch (error) { setNotice(message(error)) }
   }
@@ -120,28 +122,28 @@ export function WorkspaceWorktreeDockScreen(props: Props) {
   })
   const fit = (value: string) => sliceTextCells(value.replace(/[\p{Cc}\p{Cf}]/gu, ' '), 0, Math.max(1, width - 2))
   const line = (value: string, accent = false) => <text height={1} wrapMode="none" fg={accent ? theme.link : theme.foreground}>{fit(value)}</text>
-  const button = (title: string, action: () => void) => <Button focusable={false} isInputActive={active} onClick={action}>{line(title, true)}</Button>
+  const button = (title: string, action: () => void) => <Button focusable={false} isInputActive={active} onClick={action}>{line(t(title), true)}</Button>
   const editing = dialog?.kind === 'add-path' || dialog?.kind === 'group'
   const changed = (value: typeof input) => { if (mayWrite()) setInput({ text: value.text.slice(0, 1024), cursorPosition: Math.min(value.cursorPosition, 1024) }) }
   return <box width="100%" height="100%" flexDirection="column" paddingX={1} overflow="hidden" backgroundColor={theme.surface}>
-    {line('Worktree dock · local profile', true)}
-    {line(props.readOnly || props.issue || 'Only explicitly admitted roots are observed. No workers are launched.')}
+    {line(t('Worktree dock · local profile'), true)}
+    {line(props.readOnly || props.issue || t('Only explicitly admitted roots are observed. No workers are launched.'))}
     {editing ? <>
-      {line(dialog.kind === 'group' ? 'Group label · empty clears the group' : 'Review an exact local checkout · absolute canonical path')}
+      {line(t(dialog.kind === 'group' ? 'Group label · empty clears the group' : 'Review an exact local checkout · absolute canonical path'))}
       <MultilineInput value={input.text} cursorPosition={input.cursorPosition} focused={mayWrite()} isInputActive={mayWrite} minHeight={1} maxHeight={2}
         onChange={changed} onPaste={createTextPasteHandler(input.text, input.cursorPosition, changed)} onSubmit={submitInput}
         onKeyIntercept={key => { if (key.name !== 'escape' || !active()) return false; setDialog(); return true }} />
-      {line('Enter Review · Esc Cancel')}
+      {line(t('Enter Review · Esc Cancel'))}
     </> : dialog ? <>
-      {line(dialog.kind === 'add' ? 'Admit this worktree for read-only observations?' : dialog.kind === 'remove' ? 'Remove this worktree from the dock?' : 'Open this exact worktree?', true)}
+      {line(t(dialog.kind === 'add' ? 'Admit this worktree for read-only observations?' : dialog.kind === 'remove' ? 'Remove this worktree from the dock?' : 'Open this exact worktree?'), true)}
       <text wrapMode="word" fg={theme.foreground}>{dialog.entry.root}</text>
-      {line(dialog.kind === 'switch' ? 'Existing editor/draft and project trust guards still apply.' : 'No files, authorizations or processes will be changed.')}
+      {line(t(dialog.kind === 'switch' ? 'The current draft and tabs will be saved privately. Project trust is checked separately.' : 'No files, authorizations or processes will be changed.'))}
       <box gap={2} flexDirection="row">{button('Y Confirm', confirm)}{button('Esc Cancel', () => setDialog())}</box>
     </> : <>
       <box flexGrow={1} flexBasis={0} minHeight={0} flexDirection="column" overflow="hidden">
-        {!rows.length && line('No worktrees in this dock.')}
+        {!rows.length && line(t('No worktrees in this dock.'))}
         {rows.slice(at, at + page).map(row => <Button key={rowKey(row.entry)} focusable={false} isInputActive={active} onClick={() => pick(row)}>
-          {line(`${rowKey(row.entry) === selection ? '›' : ' '} ${row.entry.group ? `[${row.entry.group}] ` : ''}${row.entry.label} · ${row.status}`, rowKey(row.entry) === selection)}
+          {line(`${rowKey(row.entry) === selection ? marker : ' '} ${row.entry.group ? `[${row.entry.group}] ` : ''}${row.entry.label}${separator}${row.status}`, rowKey(row.entry) === selection)}
         </Button>)}
       </box>
       {focus && line(focus.entry.root)}

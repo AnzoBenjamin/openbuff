@@ -10,6 +10,7 @@ import { cleanActivityText } from '../../utils/agent-activity'
 import { createTextPasteHandler } from '../../utils/strings'
 import { sliceTextCells } from '../../utils/text-boundaries'
 import type { WorkspaceFilesPort } from '../../workspace/workspace-files'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { MultilineInput } from '../multiline-input'
 
 export interface WorkspaceReplaceScreenProps {
@@ -30,6 +31,7 @@ const sourceText = (s: string) => safe(s.replace(/\r/g, '\\r').replace(/\n/g, '\
  * Dirty buffers remain owned by the shared tabs registry when the screen closes. */
 export function WorkspaceReplaceScreen({ root, files, tabs, services, active = true, isInputActive, onClose, onApplied }: WorkspaceReplaceScreenProps) {
   const theme = useTheme()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const { terminalWidth: width, terminalHeight: height } = useTerminalDimensions()
   const [query, setQuery] = useState(empty)
   const [replacement, setReplacement] = useState(empty)
@@ -37,7 +39,7 @@ export function WorkspaceReplaceScreen({ root, files, tabs, services, active = t
   const [preview, setPreview] = useState<ProjectEditPreview>()
   const [selected, setSelected] = useState(0)
   const [detailPage, setDetailPage] = useState(0)
-  const [notice, setNotice] = useState('Enter a literal query and replacement, then preview. No automatic disk save.')
+  const [notice, setNotice] = useState(t('Enter a literal query and replacement, then preview. No automatic disk save.'))
   const [busy, setBusy] = useState(false)
   const live = useRef({ active, isInputActive, query, replacement, preview, field, busy, onApplied, onClose })
   live.current = { active, isInputActive, query, replacement, preview, field, busy, onApplied, onClose }
@@ -55,22 +57,22 @@ export function WorkspaceReplaceScreen({ root, files, tabs, services, active = t
     invalidate()
     if (live.current.field === 'query') { live.current.query = next; setQuery(next) }
     else { live.current.replacement = next; setReplacement(next) }
-    setNotice('Inputs changed. Build a fresh preview before applying.')
+    setNotice(t('Inputs changed. Build a fresh preview before applying.'))
   }
   const build = async () => {
     if (!canInput() || live.current.busy) return
     invalidate()
     const id = ++generation.current, controller = new AbortController()
     request.current = controller; live.current.busy = true; setBusy(true)
-    setNotice('Scanning complete eligible text files and unsaved buffers…')
+    setNotice(t('Scanning complete eligible text files and unsaved buffers…'))
     const result = await prepareProjectReplacement({ files, tabs, recovery: services, query: live.current.query.text,
       replacement: live.current.replacement.text, signal: controller.signal })
     if (id !== generation.current || controller.signal.aborted) return
     request.current = undefined; live.current.busy = false; setBusy(false)
-    if (!canInput()) { setNotice('Preview interrupted; rebuild when active.'); return }
+    if (!canInput()) { setNotice(t('Preview interrupted; rebuild when active.')); return }
     if (result.ok) {
       live.current.preview = result.preview; setPreview(result.preview)
-      setNotice(`${result.preview.count} replacements in ${result.preview.documents.length} files. Review before explicit apply.`)
+      setNotice(t('{0} replacements in {1} files. Review before explicit apply.', result.preview.count, result.preview.documents.length))
     } else setNotice(result.reason)
   }
   const apply = async () => {
@@ -78,21 +80,21 @@ export function WorkspaceReplaceScreen({ root, files, tabs, services, active = t
     if (!canInput() || live.current.busy || !plan) return
     const id = ++generation.current, controller = new AbortController()
     request.current = controller; live.current.busy = true; setBusy(true)
-    setNotice('Revalidating disk and live buffers…')
+    setNotice(t('Revalidating disk and live buffers…'))
     // Recheck input authority after awaited disk validation, before mutation.
     const result = await plan.apply(controller.signal, canInput)
     if (id !== generation.current || controller.signal.aborted) return
     request.current = undefined; live.current.busy = false; setBusy(false)
     live.current.preview = undefined; setPreview(undefined)
     if (result.ok) {
-      setNotice(`Applied to ${result.paths.length} dirty buffers with Undo. Save each file separately; disk was not written.`)
+      setNotice(t('Applied to {0} dirty buffers with Undo. Save each file separately; disk was not written.', result.paths.length))
       live.current.onApplied(result.paths)
     } else setNotice(result.reason)
   }
   const intercept = (key: { name: string; ctrl?: boolean }) => {
     if (!canInput()) return true
     if (key.name === 'escape') {
-      if (live.current.busy) { cancel(); setNotice('Cancelled; nothing applied.') }
+      if (live.current.busy) { cancel(); setNotice(t('Cancelled; nothing applied.')) }
       else live.current.onClose()
       return true
     }
@@ -125,25 +127,25 @@ export function WorkspaceReplaceScreen({ root, files, tabs, services, active = t
   const listRows = Math.max(1, Math.min(6, height - 14))
   const start = Math.max(0, selected - listRows + 1)
   return <box width="100%" height="100%" paddingLeft={1} paddingRight={1} flexDirection="column" backgroundColor={theme.surface}>
-    <text wrapMode="none" fg={theme.primary}>{fit(`Project Replace · ${root}`)}</text>
-    <text wrapMode="none" fg={theme.muted}>{fit('Tab Field · Enter Preview · Ctrl+Enter/Ctrl+A Apply · ↑↓ File · Esc Back')}</text>
-    <text wrapMode="none" fg={theme.muted}>{fit('Literal, case-sensitive · shared Files scope · includes dirty buffers · binary/symlinks excluded')}</text>
-    <text wrapMode="none" fg={field === 'query' ? theme.primary : theme.foreground}>{fit(`Find: ${query.text || '(empty)'}`)}</text>
-    <text wrapMode="none" fg={field === 'replacement' ? theme.primary : theme.foreground}>{fit(`Replace: ${replacement.text || '(empty — delete matches)'}`)}</text>
+    <text wrapMode="none" fg={theme.primary}>{fit(t('Project Replace · {0}', root))}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(t('Tab Field · Enter Preview · Ctrl+Enter/Ctrl+A Apply · ↑↓ File · Esc Back'))}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(t('Literal, case-sensitive · shared Files scope · includes dirty buffers · binary/symlinks excluded'))}</text>
+    <text wrapMode="none" fg={field === 'query' ? theme.primary : theme.foreground}>{fit(t('Find: {0}', query.text || t('(empty)')))}</text>
+    <text wrapMode="none" fg={field === 'replacement' ? theme.primary : theme.foreground}>{fit(t('Replace: {0}', replacement.text || t('(empty — delete matches)')))}</text>
     <MultilineInput value={value.text} cursorPosition={Math.min(value.cursorPosition, value.text.length)}
       onChange={change} onSubmit={() => { void build() }}
       onPaste={createTextPasteHandler(value.text, value.cursorPosition, change)} onKeyIntercept={intercept}
-      placeholder={field === 'query' ? 'Literal text to replace…' : 'Replacement text (empty deletes)…'}
+      placeholder={t(field === 'query' ? 'Literal text to replace…' : 'Replacement text (empty deletes)…')}
       focused={active} pasteEnabled={active} isInputActive={canInput} minHeight={1} maxHeight={2} />
     <text wrapMode="none" fg={theme.warning}>{fit(notice)}</text>
     {preview?.documents.slice(start, start + listRows).map((d, i) => <text key={d.path} wrapMode="none"
-      fg={start + i === selected ? theme.primary : theme.foreground}>{fit(`${start + i === selected ? '›' : ' '} ${d.path} · ${d.count} replacement${d.count === 1 ? '' : 's'}`)}</text>)}
+      fg={start + i === selected ? theme.primary : theme.foreground}>{fit(`${start + i === selected ? marker : ' '} ${d.path}${separator}${t(d.count === 1 ? '{0} replacement' : '{0} replacements', d.count)}`)}</text>)}
     {doc && <>
-      <text wrapMode="none" fg={theme.foreground}>{`Before: ${sliceTextCells(before, offset, detailWidth)}`}</text>
-      <text wrapMode="none" fg={theme.primary}>{`After:  ${sliceTextCells(after, offset, detailWidth)}`}</text>
-      <text wrapMode="none" fg={theme.muted}>{fit(`Excerpt cells ${offset + 1}–${Math.min(totalCells, offset + detailWidth)} of ${totalCells} · PgUp/PgDn review text`)}</text>
-      <text wrapMode="none" fg={theme.muted}>{fit('Apply changes buffers only. Undo per file; Save is a separate explicit editor action.')}</text>
+      <text wrapMode="none" fg={theme.foreground}>{t('Before: {0}', sliceTextCells(before, offset, detailWidth))}</text>
+      <text wrapMode="none" fg={theme.primary}>{t('After:  {0}', sliceTextCells(after, offset, detailWidth))}</text>
+      <text wrapMode="none" fg={theme.muted}>{fit(t('Excerpt cells {0}–{1} of {2} · PgUp/PgDn review text', offset + 1, Math.min(totalCells, offset + detailWidth), totalCells))}</text>
+      <text wrapMode="none" fg={theme.muted}>{fit(t('Apply changes buffers only. Undo per file; Save is a separate explicit editor action.'))}</text>
     </>}
-    {busy && <text fg={theme.muted}>Working… Esc cancels</text>}
+    {busy && <text fg={theme.muted}>{t('Working… Esc cancels')}</text>}
   </box>
 }

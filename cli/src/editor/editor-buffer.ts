@@ -1,10 +1,14 @@
 import { EditorTextStore } from './editor-text-store'
 import { sameWorkspaceMutationBasis, type WorkspaceMutationBasis } from '../workspace/workspace-files'
-import { TEXT_LIMIT, HISTORY_LIMIT, TRANSACTION_LIMIT, prepareUndoHistory, size, validText } from './editor-buffer-types'
+import { TEXT_LIMIT, HISTORY_LIMIT, TRANSACTION_LIMIT, textReader, prepareUndoHistory, reloadLineMap, size, validText } from './editor-buffer-types'
 import type { EditorSelection, EditorEdit, PreparedEditorEdits, EditorTransaction as Transaction } from './editor-buffer-types'
 
 export { EditorTextStore } from './editor-text-store'
 export type { EditorSelection, EditorEdit, PreparedEditorEdits } from './editor-buffer-types'
+
+const snapshots = new WeakMap<object, EditorTextStore>()
+/** Only unmodified buffer snapshots have a matching immutable store. */
+export const snapshotTextStore = (snapshot: object) => snapshots.get(snapshot)
 
 const words = new Intl.Segmenter(undefined, { granularity: 'word' })
 const clone = (selections: EditorSelection[]) => selections.map((s) => ({ ...s }))
@@ -17,8 +21,8 @@ const clone = (selections: EditorSelection[]) => selections.map((s) => ({ ...s }
 export class EditorBuffer {
   private readonly path: string
   private store: EditorTextStore
-  private textCache?: string
-  private get text() { return this.textCache ??= this.store.toString() }
+  private readText: () => string
+  private get text() { return this.readText() }
   private baseText: string
   private baseHash: string
   private mutationBasis?: WorkspaceMutationBasis
@@ -35,6 +39,7 @@ export class EditorBuffer {
     this.assertText(input.text)
     this.path = input.path
     this.store = EditorTextStore.from(input.text)
+    this.readText = textReader(this.store, input.text)
     this.baseText = input.text
     this.baseHash = input.baseHash
     this.mutationBasis = input.mutationBasis
@@ -46,6 +51,8 @@ export class EditorBuffer {
   get byteLength() { return this.store.byteLength }
   get lineCount() { return this.store.lineCount }
   get currentVersion() { return this.version }
+  get newline() { return this.store.chunks().some(chunk => chunk.includes('\r\n')) ? '\r\n' : '\n' }
+  matchesText(text: string) { return this.store.equals(text) }
   // The immutable store stays stable while scrolling and changes even when
   // recovery restores different text with the same numeric version.
   get textView(): Pick<EditorTextStore, 'lineCount' | 'lineRange'> { return this.store }
@@ -65,13 +72,16 @@ export class EditorBuffer {
   }
 
   snapshot() {
-    return {
-      path: this.path, text: this.text, baseText: this.baseText,
+    const read = this.readText
+    const snapshot = Object.freeze({
+      path: this.path, get text() { return read() }, baseText: this.baseText,
       baseHash: this.baseHash, version: this.version,
-      dirty: this.text !== this.baseText, selections: clone(this.selections),
+      dirty: !this.store.equals(this.baseText), selections: clone(this.selections),
       ...(this.mutationBasis ? { mutationBasis: this.mutationBasis } : {}),
       ...(this.conflict ? { conflict: { ...this.conflict } } : {}),
-    }
+    })
+    snapshots.set(snapshot, this.store)
+    return snapshot
   }
 
   setSelections(selections: EditorSelection[]): void {
@@ -79,8 +89,13 @@ export class EditorBuffer {
       !this.store.isBoundary(s.anchor) || !this.store.isBoundary(s.head))) {
       throw new RangeError('Selections must be nonempty and on grapheme boundaries')
     }
-    this.selections = clone(selections).filter((s, i, all) =>
-      all.findIndex((other) => other.anchor === s.anchor && other.head === s.head) === i)
+    const seen = new Set<string>()
+    this.selections = clone(selections).filter(({ anchor, head }) => {
+      const key = `${anchor}:${head}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
     this.revision = {}
   }
 
@@ -91,6 +106,10 @@ export class EditorBuffer {
   /** Stage without mutation. Exact-version previews are single-use and also
    * invalidate on selection, history, conflict, or saved-basis changes. */
   prepareEdits(edits: readonly EditorEdit[], expectedVersion: number): PreparedEditorEdits | undefined {
+    return this.stageEdits(edits, expectedVersion)
+  }
+
+  private stageEdits(edits: readonly EditorEdit[], expectedVersion: number, inputText?: string): PreparedEditorEdits | undefined {
     if (expectedVersion !== this.version || !edits.length) return undefined
     const beforeStore = this.store
     const sorted = edits.map((edit) => ({ ...edit })).sort((a, b) => a.start - b.start || a.end - b.end)
@@ -143,11 +162,11 @@ export class EditorBuffer {
     const revision = this.revision
     const nextRevision = {}
     const isCurrent = () => this.revision === revision && this.version === expectedVersion
-    let beforeText: string | undefined, afterText: string | undefined
+    const before = this.readText, after = textReader(nextStore, inputText)
     return Object.freeze({
       buffer: this, path: this.path, expectedVersion,
-      get before() { return beforeText ??= beforeStore.toString() },
-      get after() { return afterText ??= nextStore.toString() },
+      get before() { return before() },
+      get after() { return after() },
       isCurrent,
       commit: () => {
         if (!isCurrent()) return false
@@ -155,7 +174,7 @@ export class EditorBuffer {
         this.past = past
         this.future = future
         this.store = nextStore
-        this.textCache = undefined
+        this.readText = after
         this.selections = selections
         this.version++
         this.revision = nextRevision
@@ -202,7 +221,7 @@ export class EditorBuffer {
     if (!transaction) return false
     this.future.push(transaction)
     this.store = transaction.beforeStore
-    this.textCache = undefined
+    this.readText = textReader(this.store)
     this.selections = clone(transaction.beforeSelections)
     this.version++
     this.revision = {}
@@ -214,7 +233,7 @@ export class EditorBuffer {
     if (!transaction) return false
     this.past.push(transaction)
     this.store = transaction.afterStore
-    this.textCache = undefined
+    this.readText = textReader(this.store)
     this.selections = clone(transaction.afterSelections)
     this.version++
     this.revision = {}
@@ -357,28 +376,30 @@ export class EditorBuffer {
     return false
   }
 
-  /** Apply a text-input snapshot as one minimal grapheme-aligned transaction. */
-  replaceFromInput(nextText: string, cursor: number): boolean {
-    if (!validText(nextText) || !Number.isInteger(cursor) || cursor < 0 || cursor > nextText.length) return false
-    if (nextText === this.text) {
-      const position = this.store.snap(cursor)
+  /** Apply a controlled snapshot or a document-relative input span. */
+  replaceFromInput(nextText: string, cursor: number, span?: { start: number; end: number }): boolean {
+    if (typeof nextText !== 'string' || nextText.length > TEXT_LIMIT || !Number.isInteger(cursor)) return false
+    const startOffset = span?.start ?? 0, endOffset = span?.end ?? this.length
+    if (!this.store.isBoundary(startOffset) || !this.store.isBoundary(endOffset) || endOffset < startOffset) return false
+    const before = span ? this.store.slice(startOffset, endOffset) : this.text
+    if (cursor < 0 || cursor > nextText.length) return false
+    if (nextText === before) {
+      const position = this.store.snap(startOffset + cursor)
       this.setSelections([{ anchor: position, head: position }])
       return true
     }
-    const before = this.text
-    // The legacy controlled-input API receives a full snapshot, but indexes
-    // only the changed suffix context rather than segmenting nextText wholesale.
+    // Changed spans are validated by stageEdits, including the document-wide
+    // UTF-8 budget. Unchanged portions already belong to the validated rope.
     let start = 0
     while (start < before.length && start < nextText.length && before[start] === nextText[start]) start++
-    start = this.store.graphemeOffsetAt(this.store.graphemeIndexAt(start))
+    start = this.store.graphemeOffsetAt(this.store.graphemeIndexAt(start + startOffset)) - startOffset
     let suffix = 0
     while (suffix < before.length - start && suffix < nextText.length - start &&
       before[before.length - suffix - 1] === nextText[nextText.length - suffix - 1]) suffix++
-    let oldEnd = before.length - suffix
-    oldEnd = this.store.snap(oldEnd)
-    const newEnd = nextText.length - (before.length - oldEnd)
-    if (!this.applyEdits([{ start, end: oldEnd, text: nextText.slice(start, newEnd) }])) return false
-    const position = this.store.snap(cursor)
+    const end = this.store.snap(endOffset - suffix)
+    const edit = { start: startOffset + start, end, text: nextText.slice(start, nextText.length - (endOffset - end)) }
+    if (!this.stageEdits([edit], this.version, span ? undefined : nextText)?.commit()) return false
+    const position = this.store.snap(startOffset + cursor)
     this.selections = [{ anchor: position, head: position }]
     this.past[this.past.length - 1]!.afterSelections = clone(this.selections)
     return true
@@ -410,7 +431,7 @@ export class EditorBuffer {
     }
     // Do not quietly authorize a different file when the user has seen only
     // the old incarnation, even if the replacement has byte-identical content.
-    if (replaced || this.text !== this.baseText) {
+    if (replaced || !this.store.equals(this.baseText)) {
       if (this.conflict?.text !== text || this.conflict.hash !== hash ||
         !sameWorkspaceMutationBasis(this.conflict.mutationBasis, mutationBasis)) {
         this.conflict = { text, hash, ...(mutationBasis ? { mutationBasis } : {}) }
@@ -418,7 +439,14 @@ export class EditorBuffer {
       }
       return 'conflict'
     }
+    const previous = this.store, selections = this.selections
+    const lineAt = reloadLineMap(this.baseText, text)
     this.replaceBasis(text, hash, mutationBasis)
+    const remap = (offset: number) => {
+      const { line, column } = previous.positionAt(offset)
+      return this.store.offsetAt(lineAt(line), column)
+    }
+    this.setSelections(selections.map(({ anchor, head }) => ({ anchor: remap(anchor), head: remap(head) })))
     return 'reloaded'
   }
 
@@ -465,7 +493,7 @@ export class EditorBuffer {
     if (!Number.isSafeInteger(input.version) || input.version < 0) throw new RangeError('Invalid recovery version')
     const store = EditorTextStore.from(input.text)
     this.store = store
-    this.textCache = undefined
+    this.readText = textReader(store, input.text)
     this.baseText = input.baseText
     this.baseHash = input.baseHash
     this.version = input.version
@@ -484,7 +512,7 @@ export class EditorBuffer {
   private replaceBasis(text: string, hash: string, mutationBasis?: WorkspaceMutationBasis): void {
     const store = EditorTextStore.from(text)
     this.store = store
-    this.textCache = undefined
+    this.readText = textReader(store, text)
     this.baseText = text
     this.baseHash = hash
     this.mutationBasis = mutationBasis

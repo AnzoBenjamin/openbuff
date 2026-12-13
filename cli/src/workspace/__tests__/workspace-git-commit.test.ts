@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, renameSync, writeFileSync } from 'node:fs'
 import { chmod, mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 
+import { getInitialSessionState } from '@codebuff/common/types/session-state'
+import { getStubProjectFileContext } from '@codebuff/common/util/file'
+import { captureGateWorkspace } from '@codebuff/common/util/gate-workspace'
 import { createConfiguredDirectHostExecution } from '@openbuff/sdk'
+
+import { captureWorkspaceGitValidation } from '../workspace-git-validation'
 
 import { createLocalWorkspaceGitCommit, WORKSPACE_GIT_COMMIT_MESSAGE_BYTES } from '../workspace-git-commit'
 import { gitNullDevice } from '../workspace-git-index-io'
@@ -141,6 +147,66 @@ describe('exact local staged commit', () => {
     expect(existsSync(metadata(root, 'index.lock'))).toBe(false)
     expect((await service.apply(preview.token, message)).kind).toBe('refused')
     expect(await service.preview()).toMatchObject({ kind: 'unavailable', notice: expect.stringMatching(/no staged/i) })
+  })
+
+  test('compares retained gate evidence to the entire staged delta, modes, workspace and parent without running checks', async () => {
+    const root = await fixture()
+    await stage(root, 'validated\n')
+    const workspace = captureGateWorkspace(root, undefined, { standaloneDelivery: true })!
+    const file = workspace.observeDeliveryFile!('tracked')
+    if (file.kind !== 'file' || !file.mode) throw new Error('Missing fixture marker')
+    const marker = `sha256:${file.digest}:${file.byteLength}`
+    const basis = `v3:${'a'.repeat(64)}`
+    const fingerprint = (summary: string) => 'v3:' + createHash('sha256').update(
+      `files-v4\nworkspace-basis:${basis}\ntracked\t${marker}\n--\n${summary}\ngit-modes:${JSON.stringify([['tracked', file.mode]])}`,
+    ).digest('hex')
+    const session = getInitialSessionState({ ...getStubProjectFileContext(), projectRoot: root, fileTreeSource: 'live' })
+    const agent = session.mainAgentState
+    const runId = 'gate-run'
+    agent.runId = runId
+    agent.base2GateVerification = { version: 1, runId, validation: 'passed', review: 'passed', workRemaining: false, snapshotFingerprint: fingerprint('') }
+    agent.planExecutionClaim = { runId, taskId: 'task', session: 'plan', planDigest: 'b'.repeat(64) }
+    agent.planExecutionProof = { version: 1, claim: agent.planExecutionClaim, receiptId: 'plan-gate:task:fixture',
+      workspaceIdentity: workspace.identity, comparisonBasis: head(root), fingerprint: fingerprint(''), files: [{ path: 'tracked', marker }] }
+    const receipt = { runId, files: ['tracked'], assurance: 'full', summary: 'checks passed',
+      snapshotFingerprint: fingerprint('checks passed'), fileMarkers: { tracked: marker } }
+    agent.base2ActiveWork = { gateWorkspaceBasis: basis, validationEvidence: [receipt], gatePassedFileModes: { tracked: file.mode } }
+    const service = createLocalWorkspaceGitCommit(root, async () => { throw new Error('Preview requested an execution host') })
+    const preview = async () => ready(await service.preview(undefined, captureWorkspaceGitValidation(session)))
+    const before = await index(root)
+    expect(ready(await service.preview()).validation).toBe('unavailable')
+    const exact = await preview()
+    expect(exact.validation).toBe('fresh')
+    await writeFile(join(root, 'tracked'), 'disk only\n')
+    expect(await preview()).toMatchObject({ tree: exact.tree, validation: 'fresh' })
+    expect(await index(root)).toEqual(before)
+    const proof = agent.planExecutionProof
+    agent.planExecutionProof = { ...proof, workspaceIdentity: 'f'.repeat(64) }
+    expect((await preview()).validation).toBe('unavailable')
+    agent.planExecutionProof = undefined
+    agent.planExecutionClaim = undefined
+    expect((await preview()).validation).toBe('files-match')
+    for (const override of [{ assurance: 'reduced' }, { runId: 'other' }, { files: ['tracked', 'tracked'] },
+      { fileMarkers: {} }, { snapshotFingerprint: `v3:${'c'.repeat(64)}` }]) {
+      agent.base2ActiveWork.validationEvidence = [{ ...receipt, ...override }]
+      expect(captureWorkspaceGitValidation(session)).toBeUndefined()
+    }
+    agent.base2ActiveWork.validationEvidence = [receipt]
+    agent.planExecutionProof = proof
+    agent.planExecutionClaim = proof.claim
+    await stage(root, 'different\n')
+    expect((await preview()).validation).toBe('stale')
+    await stage(root, 'validated\n')
+    git(root, 'update-index', '--chmod=+x', '--', 'tracked')
+    expect((await preview()).validation).toBe('stale')
+    git(root, 'update-index', '--chmod=-x', '--', 'tracked')
+    await writeFile(join(root, 'neighbor'), 'unrelated staged change\n')
+    git(root, 'add', '--', 'neighbor')
+    expect((await preview()).validation).toBe('stale')
+    git(root, 'restore', '--staged', '--', 'neighbor')
+    const parent = text(root, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'other parent')
+    git(root, 'update-ref', 'HEAD', parent)
+    expect(await preview()).toMatchObject({ tree: exact.tree, validation: 'stale' })
   })
 
   test('publishes an unborn SHA-256 branch only after a complete root preview', async () => {

@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { TextAttributes, type BoxRenderable, type KeyEvent } from '@opentui/core'
+import { TextAttributes, type BoxRenderable, type KeyEvent, type TextRenderable } from '@opentui/core'
 import stringWidth from 'string-width'
 import type { EditorLanguageService } from '@openbuff/sdk'
 import { useAppContext } from '@opentui/react'
 import { createHash } from 'node:crypto'
 
 import { EditorBuffer } from '../../editor/editor-buffer'
+import { editorInputChanges, editorInputWindow } from '../../editor/editor-buffer-input'
+import { reloadLineMap } from '../../editor/editor-buffer-types'
 import { createEditorComparison, type EditorCompareRevision } from '../../editor/editor-comparisons'
 import { EditorTabs, EditorNavigationHistory, observeEditorSnapshot, resolveEditorConflict, savedEditorSnapshot, type EditorTab as Tab } from '../../editor/editor-tabs'
 import type { createEditorPersistence } from '../../editor/editor-persistence'
@@ -13,11 +15,15 @@ import type { EditorLifecycle } from '../../editor/editor-lifecycle'
 import { sameWorkspaceMutationBasis, type WorkspaceFilesPort, type WorkspaceFileSnapshot, type WorkspaceMutationBasis } from '../../workspace/workspace-files'
 import type { WorkspaceSourceSelection } from '../../workspace/source-selection'
 import { useTerminalDimensions } from '../../hooks/use-terminal-dimensions'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { useTheme } from '../../hooks/use-theme'
 import { cleanActivityText } from '../../utils/agent-activity'
-import { sliceTextCells } from '../../utils/text-boundaries'
+import { sliceTextCells, textOffsetAtDisplay } from '../../utils/text-boundaries'
 import { createMarkdownPalette } from '../../utils/theme-system'
-import { EditorSourceView } from './editor-source-view'
+import { EditorSourceView, moveWrappedRow } from './editor-source-view'
+import { loadSettings } from '../../utils/settings'
+import { captureEditorView, restoreEditorView, type EditorViewControls } from './editor-views'
+import { activateSearchOpen, type SearchOpen } from './search-open'
 import { EditorReplacePanel } from './editor-replace-panel'
 import { useEditorLanguage } from './use-editor-language'
 import { copyTextToClipboard } from '../../utils/clipboard'
@@ -42,7 +48,7 @@ export interface EditorServices {
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
-const fit = (value: string, width: number) => stringWidth(value) <= width ? value : width > 0 ? `${sliceTextCells(value, 0, width - 1)}…` : ''
+const fit = (value: string, width: number, clipMark: string) => stringWidth(value) <= width ? value : width > 0 ? sliceTextCells(value, 0, width - 1) + clipMark : ''
 type EditorShortcut = Pick<KeyEvent, 'name'> & Partial<Pick<KeyEvent, 'ctrl' | 'shift' | 'meta' | 'option'>>
 type EditorPrompt = 'find' | 'goto' | 'block' | 'rename' | 'compare'
 
@@ -50,6 +56,7 @@ function EditorTabStrip({ entries, path, width, focused, active, onSwitch }: {
   entries: Map<string, Tab>; path: string; width: number; focused: boolean; active(): boolean; onSwitch(path: string): void
 }) {
   const theme = useTheme()
+  const chrome = useWorkspaceChrome()
   const tabs = [...entries]
   const index = Math.max(0, tabs.findIndex(([name]) => name === path))
   const limit = Math.max(1, Math.min(8, Math.floor((width - 5) / 14)))
@@ -61,10 +68,10 @@ function EditorTabStrip({ entries, path, width, focused, active, onSwitch }: {
   return <box flexDirection="row" gap={1} height={1} flexShrink={0} overflow="hidden">
     {shown.map(([name, tab]) => {
       const selected = path === name
-      const marker = selected ? '› ' : ''
+      const marker = selected ? chrome.selected + ' ' : ''
       const dirty = tab.buffer.snapshot().dirty ? '*' : ''
-      const preview = !tab.pinned && tabWidth >= 14 ? ' [preview]' : !tab.pinned && tabWidth >= 6 ? '~' : ''
-      const filename = fit(clean(name.split('/').at(-1) ?? name), Math.max(0, tabWidth - marker.length - dirty.length - preview.length))
+      const preview = !tab.pinned && tabWidth >= 14 ? ` [${chrome.t('preview')}]` : !tab.pinned && tabWidth >= 6 ? '~' : ''
+      const filename = fit(clean(name.split('/').at(-1) ?? name), Math.max(0, tabWidth - marker.length - dirty.length - stringWidth(preview)), chrome.clipMark)
       return <Button key={name} flexShrink={0} focusable={false} isInputActive={active} onClick={() => onSwitch(name)} backgroundColor={selected ? theme.surface : undefined}>
         <text wrapMode="none" fg={selected ? focused ? theme.primary : theme.foreground : theme.muted} attributes={selected ? TextAttributes.BOLD : 0}>{sliceTextCells(`${marker}${filename}${dirty}${preview}`, 0, tabWidth)}</text>
       </Button>
@@ -72,6 +79,31 @@ function EditorTabStrip({ entries, path, width, focused, active, onSwitch }: {
     {!!overflow && <text fg={theme.muted} wrapMode="none">{overflow}</text>}
   </box>
 }
+// The source outside the controlled input still accepts click-to-position.
+// Clip by grapheme before rendering so a neighboring giant line stays cheap.
+function InputContext({ buffer, first, count, width, active, render }: {
+  buffer: EditorBuffer; first: number; count: number; width: number; active(): boolean; render(): void
+}) {
+  const node = useRef<TextRenderable | null>(null)
+  const theme = useTheme()
+  const rows = Math.min(count, buffer.lineCount - first)
+  if (rows <= 0) return null
+  const lines = Array.from({ length: rows }, (_, i) => {
+    const line = first + i
+    return buffer.slice(buffer.offsetAt(line, 0), buffer.offsetAt(line, width))
+  })
+  const text = lines.map(line => clean(line.replaceAll('\t', '    '))).join('\n')
+  return <box flexShrink={1} minHeight={0} height={rows} paddingLeft={1} paddingRight={1} overflow="hidden">
+    <text ref={node} wrapMode="none" fg={theme.inputFocusedFg} onMouseDown={event => {
+      if (!active() || !node.current) return
+      const row = Math.floor(event.y - node.current.y), source = lines[row]
+      if (source === undefined || clean(source.replaceAll('\t', '')) !== source.replaceAll('\t', '')) return
+      const offset = buffer.offsetAt(first + row, 0) + textOffsetAtDisplay(source, Math.max(0, event.x - node.current.x))
+      buffer.setSelections([{ anchor: offset, head: offset }]); render()
+    }}>{text}</text>
+  </box>
+}
+
 // Viewport indices are zero-based; the editable caret uses UTF-16 offsets.
 function focusSourceLine(tab: Tab, line: number) {
   const row = Math.max(0, Math.min(tab.buffer.lineCount - 1, line))
@@ -86,8 +118,10 @@ const sameComparedDisk = (a: ComparedDisk | undefined, b: ComparedDisk) =>
   sameWorkspaceMutationBasis(a.diskIdentity, b.diskIdentity)
 
 /** One buffer owner per path; switching previews never discards dirty content. */
-export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange, compareRevision, problems, registerProblemOpen }: {
+export function EditorPane({ root, snapshot, searchTarget, views, preview = false, editorTabs, tabsRevision, onActivePathChange, onReveal, files, services, observation, active, isInputActive, onLeave, onAttach, onOpen, initialLine, registerKeyboard, onDirtyChange, compareRevision, problems, registerProblemOpen }: {
   root: string; snapshot: WorkspaceFileSnapshot; preview?: boolean; files: WorkspaceFilesPort; services: EditorServices; observation?: WorkspaceObservation
+  searchTarget?: SearchOpen
+  views?: EditorViewControls
   editorTabs?: EditorTabs; tabsRevision?: number; onActivePathChange?(path: string): void; onReveal?(path: string): void
   active: boolean; initialLine?: number; isInputActive?(): boolean; onLeave(): void
   registerKeyboard?(handler: (event: KeyEvent) => void): () => void
@@ -99,6 +133,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   registerProblemOpen?(handler: (location: WorkspaceProblemLocation) => boolean): () => void
 }) {
   const theme = useTheme()
+  const { t, separator, clipMark } = useWorkspaceChrome()
   const palette = useMemo(() => createMarkdownPalette(theme), [theme])
   const { terminalWidth, terminalHeight } = useTerminalDimensions()
   const tabLifecycle = useRef(editorTabs ?? new EditorTabs())
@@ -107,6 +142,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const navigationRequest = useRef<AbortController | undefined>(undefined)
   const [path, setPath] = useState(snapshot.path)
   const pathRef = useRef(path); pathRef.current = path
+  const activatedTab = useRef<Tab | undefined>(undefined)
   const [revision, redraw] = useState(0)
   const [recoveryReady, setRecoveryReady] = useState(!services.persistence.initializeRecovery)
   const recoveryReadyRef = useRef(recoveryReady); recoveryReadyRef.current = recoveryReady
@@ -124,7 +160,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const [actionsOpen, updateActionsOpen] = useState(false)
   const actionsRef = useRef(false)
   const setActionsOpen = (open: boolean) => { actionsRef.current = open; updateActionsOpen(open) }
-  const [wrap, setWrap] = useState(false)
+  const wrapOffsets = useRef(new WeakMap<Tab, number>())
+  const [character, setCharacter] = useState(0)
   const [horizontal, setHorizontal] = useState(0)
   const bookmarks = useRef(new Map<string, number>())
   const lastFind = useRef('')
@@ -134,13 +171,14 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const [query, setQuery] = useState('')
   const [queryCursor, setQueryCursor] = useState(0)
   const [recovery, setRecovery] = useState<Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>>()
-  const offeredRecovery = (state: { path: string; text: string }) => recovery?.path === state.path && recovery.text !== state.text ? recovery : undefined
+  const offeredRecovery = (tab: Tab) => recovery?.path === tab.snapshot.path && !tab.buffer.matchesText(recovery.text) ? recovery : undefined
   const recoveryReadVersion = useRef(0)
   const [saving, setSaving] = useState(false)
   const discard = useRef<ComparedDisk | undefined>(undefined)
   const compared = useRef<ComparedDisk | undefined>(undefined)
   const rebaseArmed = useRef<ComparedDisk | undefined>(undefined)
   const saveBusy = useRef(false)
+  const observer = useRef<{ pause(): void; resume(): void } | undefined>(undefined)
   const recoveryQueue = useRef({ pending: new Map<string, ReturnType<EditorBuffer['snapshot']> | undefined>(), running: false })
   const request = useRef<AbortController | undefined>(undefined)
   const comparisonRequest = useRef<AbortController | undefined>(undefined)
@@ -176,7 +214,18 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   const dirtyNow = tabs.current.get(path)?.buffer.snapshot().dirty ?? false
   useEffect(() => { if (path) onDirtyChange?.(path, dirtyNow) }, [path, dirtyNow, onDirtyChange])
   useEffect(() => { if (path) onActivePathChange?.(path) }, [path, onActivePathChange])
-  const setPosition = (value: number) => { scrollRef.current = value; setScroll(value) }
+  useEffect(() => { tabLifecycle.current.onViewChange?.() }, [path, scroll, revision, tabsRevision])
+  const setPosition = (value: number, offset = 0) => {
+    const tab = current()
+    const line = tab ? Math.max(0, Math.min(value, tab.buffer.lineCount - 1)) : 0
+    if (tab) { tab.scroll = line; wrapOffsets.current.set(tab, offset) }
+    scrollRef.current = line; setScroll(line); setCharacter(offset)
+  }
+  const toggleWrap = () => {
+    const tab = current(); if (!tab) return
+    tab.wrap = !tab.wrap
+    setPosition(tab.scroll); render()
+  }
   useEffect(() => {
     let valid = true
     if (!services.persistence.initializeRecovery) return
@@ -220,68 +269,118 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
   }
   const rememberPosition = () => {
     const tab = current()
-    if (tab) { tab.scroll = scrollRef.current; history.current.update({ path: pathRef.current, line: tab.startLine + tab.scroll }) }
+    if (tab && tab === activatedTab.current) history.current.update({ path: pathRef.current, line: tab.startLine + tab.scroll })
+  }
+  const observeTab = (tab: Tab, disk: WorkspaceFileSnapshot) => {
+    const previous = tab.snapshot, buffer = tab.buffer
+    const result = observeEditorSnapshot(tab, disk)
+    if (result !== 'reloaded' || buffer !== tab.buffer) return result
+    const lineAt = reloadLineMap(previous.text, disk.text)
+    tab.scroll = lineAt(tab.scroll)
+    const prefix = `${disk.path}:`
+    const marks = [...bookmarks.current].filter(([key]) => key.startsWith(prefix))
+    for (const [key] of marks) bookmarks.current.delete(key)
+    for (const [, value] of marks) {
+      const target = tab.startLine + lineAt(value - tab.startLine)
+      bookmarks.current.set(`${prefix}${target}`, target)
+    }
+    if (activatedTab.current === tab && current() === tab) {
+      setPosition(tab.scroll, wrapOffsets.current.get(tab))
+      const selected = rangeRef.current
+      if (selected) {
+        const next = { anchor: lineAt(selected.anchor), line: lineAt(selected.line) }
+        rangeRef.current = next; setRange(next)
+      }
+      rememberPosition()
+      cancelComparison(); languageActions.clear()
+    }
+    return result
   }
   const switchTab = (next: string, line?: number, record = true) => {
     if (record) rememberPosition()
     const tab = tabs.current.get(next); if (!tab) return
     navigationRequest.current?.abort(); request.current?.abort(); cancelComparison()
     if (line !== undefined && !tab.limited) tab.scroll = focusSourceLine(tab, line - 1)
+    activatedTab.current = tab
     if (next !== pathRef.current) setRecovery(undefined)
-    pathRef.current = next; setPath(next); setPosition(tab.scroll); clearRange(); setPrompt(undefined); setReplaceOpen(false); setActionsOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
+    tab.wrap ??= loadSettings().editorWrap ?? false
+    pathRef.current = next; setPath(next); setPosition(tab.scroll, line === undefined ? wrapOffsets.current.get(tab) : 0); clearRange(); setPrompt(undefined); setReplaceOpen(false); setActionsOpen(false); languageActions.clear(); compared.current = undefined; rebaseArmed.current = undefined; discard.current = undefined; setEdit(false)
     if (record) history.current.visit({ path: next, line: line ?? tab.startLine + tab.scroll })
     render()
   }
   useEffect(() => {
-    rememberPosition()
+    if (activatedTab.current) rememberPosition()
+    if (searchTarget) {
+      try {
+        activateSearchOpen(tabLifecycle.current, searchTarget)
+        switchTab(snapshot.path, initialLine)
+      } catch (error) { setNotice(`Cannot open search result: ${errorText(error)}`) }
+      return
+    }
     const opened = tabLifecycle.current.open(snapshot, preview)
     const tab = opened.tab
     if (!tab) { setNotice(opened.reason!); return }
-    const observed = observeEditorSnapshot(tab, snapshot)
-    switchTab(snapshot.path, initialLine)
+    const sameView = activatedTab.current === tab && initialLine === undefined && !tab.limited
+    // A retained tab can already hold a newer disk observation. Its saved base
+    // is not another disk read and must not clear that pending conflict.
+    const observed = tab.snapshot === snapshot ? 'unchanged' : observeTab(tab, snapshot)
+    if (sameView && !tab.limited) render()
+    else switchTab(snapshot.path, initialLine)
     if (observed === 'retained-dirty') setNotice('Disk content is now limited or binary · local draft and undo retained · save will recheck the disk basis')
     else if (initialLine !== undefined && tab.limited) void rangeWindow(initialLine, false)
-  }, [snapshot, preview, initialLine])
+  }, [snapshot, preview, initialLine, searchTarget])
   useEffect(() => {
     if (!path) return
     let valid = true
     const version = recoveryReadVersion.current
     const isCurrent = () => valid && pathRef.current === path && recoveryReadVersion.current === version
-    services.persistence.readRecovery(path).then(value => { if (isCurrent()) { if (value && value.text !== current()?.buffer.snapshot().text) tabLifecycle.current.pin(path); setRecovery(value); render() } }).catch(error => { if (isCurrent()) setNotice(`Recovery unavailable: ${errorText(error)}`) })
+    services.persistence.readRecovery(path).then(value => { if (isCurrent()) { if (value && !current()?.buffer.matchesText(value.text)) tabLifecycle.current.pin(path); setRecovery(value); render() } }).catch(error => { if (isCurrent()) setNotice(`Recovery unavailable: ${errorText(error)}`) })
     return () => { valid = false; request.current?.abort() }
   }, [path, services])
-  useEffect(() => {
-    if (!path || !active || !observation || tabs.current.get(path)?.limited) return
-    let stopped = false, busy = false
+  const watchedTab = tabs.current.get(path)
+  const watchedBuffer = watchedTab?.limited ? undefined : watchedTab?.buffer
+  useLayoutEffect(() => {
+    if (!path || !active || !observation || !watchedTab || !watchedBuffer) return
+    let busy = false, queued = false
     const controller = new AbortController()
+    const live = () => !controller.signal.aborted && pathRef.current === path && current() === watchedTab &&
+      watchedTab.buffer === watchedBuffer && !watchedTab.limited
+    const resume = () => { if (queued && !busy && !saveBusy.current) void check() }
     const check = async () => {
-      const tab = tabs.current.get(path)
-      if (busy || stopped || saveBusy.current || !tab || tab.limited) return
-      const accepted = tab.snapshot, pending = tab.observedConflict
-      busy = true
+      if (!live()) return
+      if (busy || saveBusy.current) { queued = true; return }
+      const accepted = watchedTab.snapshot, pending = watchedTab.observedConflict
+      busy = true; queued = false
       try {
         const disk = await files.readFile(path, controller.signal)
-        // A reopen, save or explicit resolution may preempt this asynchronous read.
-        if (!stopped && !saveBusy.current && tabs.current.get(path) === tab && tab.snapshot === accepted &&
-          tab.observedConflict === pending && !disk.truncated && disk.kind === 'text') {
-          const result = observeEditorSnapshot(tab, disk)
+        // A notification supersedes even a successful read. Applying the stale
+        // capture first could move the caret or change the accepted disk basis.
+        if (live() && !queued && !saveBusy.current && watchedTab.snapshot === accepted &&
+          watchedTab.observedConflict === pending && !disk.truncated && disk.kind === 'text') {
+          const result = observeTab(watchedTab, disk)
           if (result !== 'unchanged' || pending) render()
         }
-      } catch (error) { if (!stopped && !controller.signal.aborted) setNotice(`Disk observation unavailable: ${errorText(error)}`) }
-      finally { busy = false }
+      } catch (error) { if (live() && !queued) setNotice(`Disk observation unavailable: ${errorText(error)}`) }
+      finally { busy = false; resume() }
     }
-    void check()
+    const owner = { pause: () => { if (busy) queued = true }, resume }
+    observer.current = owner
     const stop = observation.subscribe([path], () => { void check() })
-    return () => { stopped = true; controller.abort(); stop() }
-  }, [path, files, active, observation])
+    void check()
+    return () => {
+      if (observer.current === owner) observer.current = undefined
+      controller.abort(); stop()
+    }
+  }, [root, path, files, active, observation, watchedTab, watchedBuffer])
   useEffect(() => () => { navigationRequest.current?.abort() }, [])
   const saveTab = async (tab: Tab | undefined = current()): Promise<boolean> => {
     if (!tab || tab.limited || saveBusy.current) return false
-    const basis = tab.buffer.snapshot()
-    saveBusy.current = true; setSaving(true); setNotice('Saving…')
+    const buffer = tab.buffer, basis = buffer.snapshot()
+    saveBusy.current = true; observer.current?.pause(); setSaving(true); setNotice('Saving…')
     try {
       const result = await services.persistence.save({ path: basis.path, beforeHash: basis.baseHash, text: basis.text,
         expectedIdentity: basis.mutationBasis })
+      if (tabs.current.get(basis.path) !== tab || tab.buffer !== buffer) return false
       if (result.status === 'saved') {
         tab.buffer.markSaved({ version: basis.version, text: basis.text, hash: result.revision, mutationBasis: result.mutationBasis })
         tab.snapshot = savedEditorSnapshot(basis.path, basis.text, result.revision, result.mutationBasis)
@@ -292,7 +391,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
         return !tab.buffer.snapshot().dirty
       } else { setNotice(`${result.status}: ${result.message}`); return false }
     } catch (error) { setNotice(`Save failed: ${errorText(error)}`); return false }
-    finally { saveBusy.current = false; setSaving(false); render() }
+    finally { saveBusy.current = false; observer.current?.resume(); setSaving(false); render() }
   }
   useEffect(() => {
     if (!services.lifecycle) return
@@ -300,11 +399,11 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     return () => { for (const stop of stops) stop() }
   }, [services.lifecycle, revision, path, tabsRevision])
   const save = () => saveTab()
-  const jumpToLine = (line: number) => {
+  const jumpToLine = (line: number, character = 0) => {
     const tab = current(); if (!tab || tab.limited) return
     rememberPosition()
     const row = focusSourceLine(tab, line)
-    clearRange(); setPosition(row)
+    clearRange(); setPosition(row, tab.wrap ? character : 0)
     history.current.visit({ path: pathRef.current, line: tab.startLine + row })
   }
   const rangeWindow = async (line?: number, record = true) => {
@@ -445,7 +544,8 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       }
       const match = tab.buffer.find(query)
       if (!match) { setNotice('No match in this buffer.'); return }
-      jumpToLine(tab.buffer.positionAt(match.start).line); tab.buffer.setSelections([{ anchor: match.start, head: match.end }])
+      const hit = tab.buffer.positionAt(match.start)
+      jumpToLine(hit.line, hit.character); tab.buffer.setSelections([{ anchor: match.start, head: match.end }])
     }
     setPrompt(undefined); setQuery(''); render()
   }
@@ -469,13 +569,14 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     const state = tab.buffer.snapshot()
     const readKey = !editingRef.current && !event.ctrl && !event.option && !event.meta
     if (readKey) {
+      if (views?.handle(event.name)) return true
       if (event.name === '[' || event.name === ']') { tabLifecycle.current.move(pathRef.current, event.name === '[' ? -1 : 1); render(); return true }
-      if (event.name === 'w') { setWrap(value => !value); return true }
+      if (event.name === 'w') { toggleWrap(); return true }
       if (event.name === 'left' || event.name === 'right') { setHorizontal(value => Math.max(0, value + (event.name === 'left' ? -8 : 8))); return true }
       if (event.name === 'x') { if (tab.limited) setNotice('Replace requires a complete editable document.'); else setReplaceOpen(true); return true }
       if (event.name === 'k') { const key = `${path}:${tab.startLine + scrollRef.current}`; if (bookmarks.current.has(key)) bookmarks.current.delete(key); else if (bookmarks.current.size < 128) bookmarks.current.set(key, tab.startLine + scrollRef.current); setNotice(`Bookmark ${bookmarks.current.has(key) ? 'set' : 'removed'} · J next bookmark`); return true }
       if (event.name === 'j') { const prefix = `${path}:`, marks = [...bookmarks.current].filter(([key]) => key.startsWith(prefix)).map(([, line]) => line).sort((a,b) => a-b); const line = marks.find(line => line > tab.startLine + scrollRef.current) ?? marks[0]; if (line !== undefined) { if (tab.limited) void rangeWindow(line); else jumpToLine(line - 1) }; return true }
-      if (event.name === 'n' && !tab.limited && lastFind.current) { const selected = state.selections[0]; const from = event.shift ? Math.min(selected?.anchor ?? 0, selected?.head ?? 0) - 1 : Math.max(selected?.anchor ?? 0, selected?.head ?? 0); const match = tab.buffer.find(lastFind.current, from, event.shift ? 'backward' : 'forward') ?? tab.buffer.find(lastFind.current, undefined, event.shift ? 'backward' : 'forward'); if (match) { jumpToLine(tab.buffer.positionAt(match.start).line); tab.buffer.setSelections([{anchor:match.start,head:match.end}]); render() }; return true }
+      if (event.name === 'n' && !tab.limited && lastFind.current) { const selected = state.selections[0]; const from = event.shift ? Math.min(selected?.anchor ?? 0, selected?.head ?? 0) - 1 : Math.max(selected?.anchor ?? 0, selected?.head ?? 0); const match = tab.buffer.find(lastFind.current, from, event.shift ? 'backward' : 'forward') ?? tab.buffer.find(lastFind.current, undefined, event.shift ? 'backward' : 'forward'); if (match) { const hit = tab.buffer.positionAt(match.start); jumpToLine(hit.line, hit.character); tab.buffer.setSelections([{anchor:match.start,head:match.end}]); render() }; return true }
       if (event.name === 't') { const selected = rangeRef.current, first = selected ? Math.min(selected.anchor,selected.line) : scrollRef.current, last = selected ? Math.max(selected.anchor,selected.line) : first; void copyTextToClipboard(state.text.split('\n').slice(first,last+1).join('\n')); return true }
     }
     if (event.ctrl && event.name === 'tab') {
@@ -493,6 +594,10 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     else if (editingRef.current && ['backspace', 'delete'].includes(event.name) &&
       (state.selections.length > 1 || state.selections.some(selection => selection.anchor !== selection.head))) {
       if (tab.buffer.delete(event.name === 'backspace' ? 'backward' : 'forward')) update()
+    }
+    else if (editingRef.current && (event.ctrl && ['home', 'end'].includes(event.name) || event.meta && ['up', 'down'].includes(event.name))) {
+      const head = event.name === 'home' || event.name === 'up' ? 0 : tab.buffer.length
+      tab.buffer.setSelections([{ anchor: head, head }]); render()
     }
     else if (event.ctrl && event.name === 'f') { setPrompt('find'); setQuery(''); setQueryCursor(0) }
     else if (event.name === 'escape') {
@@ -554,7 +659,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       onAttach({ root, path: state.path, kind: 'files', startLine: start + tab.startLine, endLine: end + tab.startLine, revision, truncated: tab.limited, text: tab.buffer.lineRange(start, end + 1).text.replace(/(?:\r\n|\r|\n)$/, '') })
     }
     else if (event.name === 'u') {
-      const draft = offeredRecovery(state)
+      const draft = offeredRecovery(tab)
       if (!draft) void languageActions.run('codeActions')
       else if (state.dirty) setNotice('Save or close the existing modified tab before restoring a different draft.')
       else if (tab.limited) setNotice('Read-only source windows cannot restore a full editor draft.')
@@ -577,9 +682,11 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     else if (event.name === 'z') { setPrompt('rename'); setQuery(''); setQueryCursor(0) }
     else if (['up', 'down', 'pageup', 'pagedown'].includes(event.name)) {
       const step = (event.name === 'up' || event.name === 'pageup' ? -1 : 1) * (event.name.startsWith('page') ? Math.max(1, visibleCount) : 1)
-      const nextLine = Math.max(0, Math.min(tab.buffer.lineCount - 1, (rangeRef.current?.line ?? scrollRef.current) + step))
-      if (rangeRef.current) { const next = { ...rangeRef.current, line: nextLine }; rangeRef.current = next; setRange(next) }
-      if (!rangeRef.current || nextLine < scrollRef.current || nextLine >= scrollRef.current + visibleCount) setPosition(nextLine)
+      const next = tab.wrap
+        ? moveWrappedRow(tab.buffer.textView, tab.startLine, Math.max(1, terminalWidth), tab.scroll, wrapOffsets.current.get(tab) ?? 0, step)
+        : { line: Math.max(0, Math.min(tab.buffer.lineCount - 1, (rangeRef.current?.line ?? scrollRef.current) + step)), character: 0 }
+      if (rangeRef.current) { const selected = { ...rangeRef.current, line: next.line }; rangeRef.current = selected; setRange(selected) }
+      if (tab.wrap || !rangeRef.current || next.line < scrollRef.current || next.line >= scrollRef.current + visibleCount) setPosition(next.line, next.character)
     } else return false
     return true
   }
@@ -596,6 +703,25 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     }
     if (runShortcut(event)) event.preventDefault()
   }
+  useLayoutEffect(() => {
+    if (!views) return
+    views.port.current = {
+      capture: () => {
+        const tab = current()
+        if (!tab || actionsRef.current || replaceRef.current || promptRef.current) return
+        return captureEditorView(tab, wrapOffsets.current.get(tab) ?? 0, horizontal, lastFind.current, rangeRef.current)
+      },
+      activate: other => {
+        const view = restoreEditorView(other)
+        wrapOffsets.current.set(view.tab, view.character)
+        switchTab(view.tab.snapshot.path, undefined, false)
+        lastFind.current = view.find; setHorizontal(view.horizontal)
+        rangeRef.current = view.range; setRange(view.range)
+      },
+    }
+    return () => { views.port.current = undefined }
+  })
+  useLayoutEffect(() => { views?.refresh?.() }, [views?.refresh, revision, tabsRevision, path])
   const keyboard = useRef(handleKey); keyboard.current = handleKey
   useLayoutEffect(() => {
     const handler = (event: KeyEvent) => keyboard.current(event)
@@ -603,23 +729,12 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     keyHandler?.on('keypress', handler)
     return () => { keyHandler?.off('keypress', handler) }
   }, [keyHandler, registerKeyboard])
-  const applyInput = (value: { text: string; cursorPosition: number }) => {
-    const tab = current(); if (!tab || !editingActive() || !recoveryReadyRef.current) return
-    const basis = tab.buffer.snapshot()
-    if (value.text === basis.text) { tab.buffer.setSelections([{ anchor: value.cursorPosition, head: value.cursorPosition }]); render(); return }
-    const selected = basis.selections.length > 1 || basis.selections.some(range => range.anchor !== range.head)
-    const delta = value.text.length - basis.text.length
-    const applied = selected
-      ? tab.buffer.insert(delta > 0 ? value.text.slice(value.cursorPosition - delta, value.cursorPosition) : '')
-      : tab.buffer.replaceFromInput(value.text, value.cursorPosition)
-    if (!applied) { setNotice('Edit refused: the buffer or undo-history budget was reached.'); return }
-    update()
-  }
   const tab = current(); const state = tab?.buffer.snapshot()
-  if (!tab || !state) return <text fg={theme.muted}>No open files · choose a file from the list.</text>
+  if (!tab || !state) return <text fg={theme.muted}>{t('No open files · choose a file from the list.')}</text>
   if (replaceOpen) return <EditorReplacePanel key={path} buffer={tab.buffer} isInputActive={() => enabled() && replaceRef.current} onClose={() => setReplaceOpen(false)} onApplied={update} />
   const width = Math.max(1, terminalWidth)
-  const draft = offeredRecovery(state)
+  const wrap = tab.wrap ?? false
+  const draft = offeredRecovery(tab)
   const cannotRestore = state.dirty || tab.limited || !recoveryReady
   const guarded = (invoke: () => void) => () => {
     if (!contentActive() || path !== pathRef.current) return
@@ -650,7 +765,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       disabled: !history.current.target(direction), invoke: guarded(() => { void navigateHistory(direction) }),
     }))
     const replaceAction: WorkspaceAction = { id: 'replace', label: 'Replace', group: 'Buffer', shortcut: editing ? undefined : 'X', disabled: tab.limited, invoke: guarded(() => setReplaceOpen(true)) }
-    const wrapAction: WorkspaceAction = { id: 'wrap', label: wrap ? 'Unwrap lines' : 'Wrap lines', group: 'View', shortcut: editing ? undefined : 'W', invoke: guarded(() => setWrap(value => !value)) }
+    const wrapAction: WorkspaceAction = { id: 'wrap', label: wrap ? 'Unwrap lines' : 'Wrap lines', group: 'View', shortcut: editing ? undefined : 'W', invoke: guarded(toggleWrap) }
     const languageDisabled = tab.limited || !services.language
     const comparisonActions: WorkspaceAction[] = [
       { id: 'compare-base', label: 'Compare buffer with saved base', group: 'Compare', disabled: tab.limited, invoke: guarded(() => { void compareBuffer('BASE') }) },
@@ -665,7 +780,7 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
       action('Buffer', 'outdent', 'Outdent', 'Shift+Tab', 'tab', { shift: true }),
       replaceAction, ...shared, ...reveal, ...historyActions, wrapAction,
     ] : [
-      edit, find, select, saveAction, ...comparisonActions,
+      edit, find, select, saveAction, ...(views?.actions ?? []), ...comparisonActions,
       ...(range ? [attach, action('Selection', 'clear-range', 'Clear range', 'Esc', 'escape')] : []),
       action('Selection', 'copy-lines', range ? 'Copy range' : 'Copy line', 'T', 't', { disabled: tab.snapshot.kind === 'binary' }),
       ...shared,
@@ -703,30 +818,59 @@ export function EditorPane({ root, snapshot, preview = false, editorTabs, tabsRe
     </box>
   }
 
-  const cursor = state.selections[0]?.head ?? 0
-  const mode = editing ? 'Editing' : 'Read-only'
+  const buffer = tab.buffer
+  const input = editing ? editorInputWindow(buffer, state.selections[0]!.head, width, visibleCount) : undefined
+  const change = input && editorInputChanges(buffer, input)
+  const canEdit = () => editingActive() && recoveryReadyRef.current && current() === tab && tab.buffer === buffer
+  const refuseEdit = () => { setNotice('Edit refused: the buffer or undo-history budget was reached.'); render() }
+  const applyInput = (value: { text: string; cursorPosition: number }) => {
+    if (!change || !canEdit()) return
+    const result = change(value)
+    if (result === 'refused') refuseEdit()
+    else if (result === 'moved') render()
+    else update()
+  }
+  const insertNewline = () => {
+    if (!canEdit()) return
+    const head = buffer.snapshot().selections[0]!.head
+    const start = buffer.offsetAt(buffer.positionAt(head).line, 0)
+    const indent = /^[\t ]*/.exec(buffer.slice(start, head))?.[0] ?? ''
+    if (buffer.insert(buffer.newline + indent)) update()
+    else refuseEdit()
+  }
+  const mode = t(editing ? 'Editing' : 'Read-only')
+  const modeWidth = stringWidth(mode)
   const filename = clean(path)
-  const status = saving ? 'Saving…' : state.dirty ? 'Modified' : 'Saved basis'
-  const showStatus = stringWidth(`${mode} · ${filename} · ${status}`) <= width
+  const status = t(saving ? 'Saving…' : state.dirty ? 'Modified' : 'Saved basis')
+  const showStatus = stringWidth([mode, filename, status].join(separator)) <= width
   return <box flexDirection="column" width="100%" height="100%" minHeight={0} overflow="hidden">
     <EditorTabStrip entries={tabs.current} path={path} width={width} focused={active} active={contentActive} onSwitch={switchTab} />
     <text wrapMode="none" fg={theme.foreground} flexShrink={0}>
-      <span fg={active ? theme.primary : theme.foreground} attributes={TextAttributes.BOLD}>{fit(mode, width)}</span>
-      {width > mode.length + 3 && ` · ${fit(filename, width - mode.length - 3)}`}
-      {showStatus && <span fg={state.dirty ? theme.warning : theme.muted}>{` · ${status}`}</span>}
+      <span fg={active ? theme.primary : theme.foreground} attributes={TextAttributes.BOLD}>{fit(mode, width, clipMark)}</span>
+      {width > modeWidth + 3 && separator + fit(filename, width - modeWidth - 3, clipMark)}
+      {showStatus && <span fg={state.dirty ? theme.warning : theme.muted}>{separator + status}</span>}
     </text>
-    {tab.limited && <text fg={theme.muted} wrapMode="none">{fit(`Read-only ${tab.snapshot.kind} · ${tab.snapshot.byteLength} bytes · bounded window`, width)}</text>}
-    {range && <text wrapMode="none" fg={active ? theme.primary : theme.foreground}>{fit(`Selecting lines ${Math.min(range.anchor, range.line) + tab.startLine}–${Math.max(range.anchor, range.line) + tab.startLine}`, width)}</text>}
-    {state.conflict && <text fg={theme.warning} wrapMode="none">{fit(state.dirty ? 'Disk changed · local draft retained · I Compare · O Use disk' : 'Disk changed · O Use disk · I Compare · showing saved basis', width)}</text>}
-    {draft && <text fg={theme.warning} wrapMode="none">{fit(`Recovered draft available · ${cannotRestore ? 'restore disabled' : 'U Restore'}`, width)}</text>}
-    {!!notice && <text fg={notice.startsWith('Saved ·') ? theme.success : theme.muted} wrapMode="word" maxHeight={3}>{clean(notice)}</text>}
+    {tab.limited && <text fg={theme.muted} wrapMode="none">{fit(t('Read-only {0} · {1} bytes · bounded window', tab.snapshot.kind, tab.snapshot.byteLength), width, clipMark)}</text>}
+    {range && <text wrapMode="none" fg={active ? theme.primary : theme.foreground}>{fit(t('Selecting lines {0}–{1}', Math.min(range.anchor, range.line) + tab.startLine, Math.max(range.anchor, range.line) + tab.startLine), width, clipMark)}</text>}
+    {state.conflict && <text fg={theme.warning} wrapMode="none">{fit(t(state.dirty ? 'Disk changed · local draft retained · I Compare · O Use disk' : 'Disk changed · O Use disk · I Compare · showing saved basis'), width, clipMark)}</text>}
+    {draft && <text fg={theme.warning} wrapMode="none">{fit(t('Recovered draft available') + separator + t(cannotRestore ? 'restore disabled' : 'U Restore'), width, clipMark)}</text>}
+    {!!notice && <text fg={notice.startsWith('Saved ·') ? theme.success : theme.muted} wrapMode="word" maxHeight={3}>{clean(notice === 'Saving…' || notice === 'Saved · exact disk basis verified' ? t(notice) : notice)}</text>}
     {languageActions.panel}
     <box ref={captureBody} flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} overflow="hidden">
       {prompt ? <box backgroundColor={theme.surface} flexDirection="column">
         <MultilineInput value={query} cursorPosition={queryCursor} onPaste={createTextPasteHandler(query, queryCursor, value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } })} focused={promptActive()} isInputActive={promptActive} minHeight={1} maxHeight={2} placeholder={prompt === 'compare' ? 'Git ref to compare (default HEAD)' : prompt === 'rename' ? 'New symbol name' : prompt === 'goto' ? 'Source line number' : prompt === 'block' ? 'firstLine:lastLine:firstColumn:lastColumn' : 'Find literal text in buffer'} onChange={value => { if (promptActive()) { setQuery(value.text); setQueryCursor(value.cursorPosition) } }} onSubmit={runPrompt} onKeyIntercept={event => { if (event.name === 'escape') { request.current?.abort(); setPrompt(undefined); return true }; return false }} />
-      </box> : editing ? <box backgroundColor={palette.codeBackground} flexDirection="column" flexGrow={1} minHeight={0}>
-        <MultilineInput externalUndo value={state.text} cursorPosition={cursor} onPaste={createTextPasteHandler(state.text, cursor, applyInput)} focused={editingActive()} isInputActive={editingActive} minHeight={1} maxHeight={Math.max(1, visibleCount)} onChange={applyInput} onSubmit={() => { if (!editingActive() || !recoveryReadyRef.current) return; const basis = tab.buffer.snapshot(); const before = basis.text.slice(0, basis.selections[0]?.head ?? 0).split('\n').at(-1)!; const indent = /^[\t ]*/.exec(before)?.[0] ?? ''; tab.buffer.insert(`${basis.text.includes('\r\n') ? '\r\n' : '\n'}${indent}`); update() }} onKeyIntercept={event => event.ctrl && ['s','z','y','d','w','tab','/','_'].includes(event.name) || event.name === 'tab' || event.name === 'escape'} />
-      </box> : <EditorSourceView key={path} source={tab.buffer.textView} scroll={scroll} count={visibleCount} width={width} wrap={wrap} horizontal={horizontal} startLine={tab.startLine} range={range} palette={palette} theme={theme} path={path} />}
+      </box> : input ? <box backgroundColor={palette.codeBackground} flexDirection="column" flexGrow={1} minHeight={0}>
+        <box height={input.available} flexDirection="column" flexShrink={0} overflow="hidden">
+          <InputContext buffer={buffer} first={input.from - input.above} count={input.above} width={width} active={canEdit} render={render} />
+          <MultilineInput externalUndo value={input.text} cursorPosition={input.cursorPosition}
+            onPaste={createTextPasteHandler(input.text, input.cursorPosition, applyInput)} focused={canEdit()} isInputActive={canEdit}
+            minHeight={1} maxHeight={input.available - input.above + (input.partial ? 1 : 0)} fitToContent wrapWidth={width}
+            onChange={applyInput} onSubmit={insertNewline}
+            onKeyIntercept={event => event.ctrl && ['s','z','y','d','w','tab','/','_','home','end'].includes(event.name) || event.meta && ['up','down'].includes(event.name) || event.name === 'tab' || event.name === 'escape'} />
+          <InputContext buffer={buffer} first={input.to + 1} count={input.available - input.above - (input.to - input.from + 1)} width={width} active={canEdit} render={render} />
+        </box>
+        {input.partial && visibleCount > 1 && <text height={1} fg={theme.muted} wrapMode="none">{t('Line {0}/{1} · column {2} · Ctrl+Z undo', input.line + 1, buffer.lineCount, input.column + 1)}</text>}
+      </box> : <EditorSourceView key={path} source={tab.buffer.textView} scroll={scroll} character={character} count={visibleCount} width={width} wrap={wrap} horizontal={horizontal} startLine={tab.startLine} range={range} palette={palette} theme={theme} path={path} />}
     </box>
     {active && !prompt && <WorkspaceActionBar width={width} actions={primary} active={contentActive} onMore={openActions} />}
   </box>

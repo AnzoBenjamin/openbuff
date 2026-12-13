@@ -35,11 +35,13 @@ import {
   getProjectSkillTrustStatus as getExtensionsSkillTrust,
   initializeSkillRegistry as reloadSkillRegistryForExtensions,
 } from './utils/skill-registry'
+import { WorkspaceViewsScreen } from './components/workspace/workspace-views-screen'
+import { useWorkspaceViews } from './hooks/use-workspace-views'
 import { WorkspaceScreen } from './components/workspace-screen'
 import { WorkspaceWorkboardScreen } from './components/workspace/workspace-workboard-screen'
 import { WorkspaceWorktreeDockScreen } from './components/workspace/workspace-worktree-dock-screen'
 import { useWorktreeDock } from './hooks/use-worktree-dock'
-import { isDockWorktreeCurrent, observeDockWorktree, readDockWorktreeJob, type WorktreeDockEntry } from './workspace/worktree-dock'
+import { isDockWorktreeCurrent, observeDockWorktree, openWorktreeDock, readDockWorktreeJob, type WorktreeDockEntry } from './workspace/worktree-dock'
 import type { DockProjectFence } from './utils/project-transition'
 import { WorkspacePreferencesScreen } from './components/workspace/workspace-preferences-screen'
 import { useLocalWorkspaceJobs } from './hooks/use-local-workspace-jobs'
@@ -47,13 +49,14 @@ import { useWorkboardRecords } from './hooks/use-workboard-records'
 import type { KeyEvent } from '@opentui/core'
 import { useWorkspaceKeyRouter } from './hooks/use-workspace-key-router'
 import { WorkspaceKeymapScreen } from './components/workspace/workspace-keymap-screen'
-import { WORKSPACE_COMMANDS } from './utils/workspace-command-keymap'
+import { workspacePalette } from './utils/workspace-command-keymap'
+import { useWorkspaceChrome } from './components/workspace/workspace-chrome'
 import { mergeWorkboardScopes, projectWorkboard, sameWorkboardItem, type WorkboardItem } from './workspace/workboard'
 import { createTextDocument } from './utils/output-document'
 import { inspectWorkboardItem } from './workspace/workboard-evidence'
 import { createWorkboardPins } from './workspace/workboard-pins'
 import { RepositoryBrowserScreen } from './components/workspace/repository-browser-screen'
-import { WorkspaceShell, computeWorkspaceShellLayout } from './components/workspace/workspace-shell'
+import { WorkspaceShell, computeWorkspaceShellLayout, useWorkspaceShellLayout } from './components/workspace/workspace-shell'
 import { useTerminalDimensions } from './hooks/use-terminal-dimensions'
 import { dispatchWorkspaceCommand, resolveWorkspaceFocus, type WorkspaceFrameState, type WorkspaceCommand } from './workspace/workspace-controller'
 import { createWorkspaceSelectionAttachment } from './workspace/source-selection'
@@ -358,6 +361,7 @@ export const Chat = ({
   onWorkspaceNewChat?: (scope: string) => boolean
   workspaceRestore?: WorkspaceDraftTarget
 }) => {
+  const chrome = useWorkspaceChrome()
   const [forceFileOnlyMentions, setForceFileOnlyMentions] = useState(false)
   const [modelRoutePickerOpen, setModelRoutePickerOpen] = useState(false)
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
@@ -425,7 +429,7 @@ export const Chat = ({
   const primaryDestination = activityRoutes.length === 0 ? 'chat'
     : activityDestination === 'files' || activityDestination === 'changes' ? activityDestination : 'other'
   const workspacePreempted = !!askUserState || permissionsOpen || !!sessionRestore
-  const shellLayout = computeWorkspaceShellLayout(outerViewport.terminalWidth, outerViewport.terminalHeight,
+  const shellLayout = useWorkspaceShellLayout(outerViewport.terminalWidth, outerViewport.terminalHeight,
     workspacePreempted ? 'chat' : primaryDestination)
   // Questions, review and the mode menu live inside Chat. The other panels
   // have their own input scope outside the retained Chat subtree.
@@ -844,6 +848,7 @@ export const Chat = ({
     removeQueuedAttachment,
     undoQueuedAttachmentRemoval,
     queueRemovalCount,
+    hasQueuedReview,
     cancelQueuedMessages,
     updateQueuedMessage,
     removeQueuedMessage,
@@ -1129,7 +1134,7 @@ export const Chat = ({
     return () => abort.abort()
   }, [activityDestination, agentActivity, workspaceScope, workspaceRoot, attachedBackend])
   useLayoutEffect(() => {
-    if (!workspaceRestore || attachedBackend || sessionRestore || activityChatId !== workspaceRestore.chatId || workspaceScope !== workspaceRestore.scope) return
+    if (!workspaceRestore || workspaceRestore.view || attachedBackend || sessionRestore || activityChatId !== workspaceRestore.chatId || workspaceScope !== workspaceRestore.scope) return
     const state = useChatStore.getState()
     if (state.inputValue || state.pendingAttachments.length) return
     const draft = workspaceNavigation.takeDraft(workspaceRestore)
@@ -1528,7 +1533,10 @@ export const Chat = ({
     jobs: observation.jobs, jobsLive: observation.jobs !== undefined, notes: observation.notes,
     viewed: inspectedBoard?.owner === activityScope ? inspectedBoard.stamps : undefined,
   })), [dock.observations, activityScope, inspectedBoard, workspaceScope])
+  const boardRunId = useChatStore(state => state.runState?.sessionState?.mainAgentState?.runId)
   const boardRows = boardOpen ? mergeWorkboardScopes(projectWorkboard({ scope: workspaceViewScope, sessions: collectWorkspaceRows(), assignments: coordination,
+    currentTurnId: JSON.stringify([boardRunId, topLevelMessages.findLast(message => message.variant === 'user' || message.variant === 'ai')?.id]),
+    assignmentScope: activityScope, viewedAssignments: viewedAssignmentResults,
     jobs: boardJobs.snapshot?.jobs, jobsLive: boardJobs.live, notes: boardRecords.notes, sessionTimes: sessionTimes(),
     viewed: inspectedBoard?.owner === activityScope ? inspectedBoard.stamps : undefined }), ...externalBoardRows) : []
   const boardScopeCurrent = useEvent(() => {
@@ -1542,7 +1550,7 @@ export const Chat = ({
     readActivityNavigation()?.routes.at(-1)?.kind === 'dock')
   const dockMayWrite = useEvent(() => dockOwnsInput() && !dockUnavailable && boardScopeCurrent() && useChatStore.getState().agentMode !== 'PLAN')
   const boardActive = useEvent(() => boardScopeCurrent() && boardOwnsInput())
-  const openBoardEvidence = useEvent(async (item: WorkboardItem, stillCurrent: () => boolean) => {
+  const openBoardEvidence = useEvent(async (item: WorkboardItem, stillCurrent: () => boolean, next: boolean) => {
     const foreign = item.scope !== workspaceViewScope
     const entry = foreign && !dockUnavailable ? dock.entries.find(candidate => dockScope(candidate) === item.scope) : undefined
     const remainsScoped = () => getProjectRoot() === workspaceRoot && getCurrentChatId() === activityChatId &&
@@ -1550,25 +1558,35 @@ export const Chat = ({
       (!foreign || (!!entry && useChatStore.getState().agentMode !== 'PLAN' && dock.contains(entry) && isDockWorktreeCurrent(entry)))
     const current = () => remainsScoped() && boardActive() && stillCurrent()
     if (!current()) return false
+    const pick = next ? 'next' : 'selected'
+    // Inspection can finish before another panel takes focus. Publish view history only after opening the reader.
+    const pendingViews = item.target.kind === 'assignment' && item.priority === 2 ? new Set(viewedAssignmentResults) : undefined
+    const attention = { assignments: coordination, assignmentScope: activityScope, assignmentBoardScope: workspaceViewScope,
+      viewedAssignments: pendingViews ?? viewedAssignmentResults, viewed: inspectedBoard?.owner === activityScope ? inspectedBoard.stamps : undefined }
     let document
     if (entry && item.target.kind === 'job') {
-      const report = readDockWorktreeJob(entry, boardProfile, item.target.job)
-      if (!report) return false
-      document = createTextDocument({ id: item.stamp, title: `${entry.label} · Job observation`,
-        text: `${report.label}\n${entry.root}\nStatus: ${item.status}\nRun: ${report.runId}\nJob: ${report.jobId}\n${report.exitCode === undefined ? '' : `Exit code: ${report.exitCode}`}`,
-        notice: 'Exact read-only observation in another worktree. No process control or log access.' })
+      const job = item.target.job
+      document = await inspectWorkboardItem(item, { ...attention, readDockJob: () => {
+        const report = readDockWorktreeJob(entry, boardProfile, job)
+        if (!report) return
+        return createTextDocument({ id: item.stamp, title: `${entry.label} · Job observation`,
+          text: `${report.label}\n${entry.root}\nStatus: ${item.status}\nRun: ${report.runId}\nJob: ${report.jobId}\n${report.exitCode === undefined ? '' : `Exit code: ${report.exitCode}`}`,
+          notice: 'Exact read-only observation in another worktree. No process control or log access.' })
+      } }, current, pick)
     } else if (entry && item.target.kind === 'note') {
       const fresh = await observeDockWorktree(entry, boardProfile)
       if (!fresh.notes || !current()) return false
-      document = await inspectWorkboardItem(item, { assignments: { canObserve: false, canLink: false, control: async () => ({ status: 'unavailable' }) },
-        assignmentScope: '', viewedAssignments: new Set(), review: { list: async () => [...fresh.notes!] } }, current)
+      document = await inspectWorkboardItem(item, { ...attention, review: { list: async () => [...fresh.notes!] } }, current, pick)
     } else if (!foreign) {
-      document = await inspectWorkboardItem(item, { assignments: coordination, assignmentScope: activityScope,
-        viewedAssignments: viewedAssignmentResults, jobs: boardJobsPort, review: repositoryReview }, current)
+      document = await inspectWorkboardItem(item, { ...attention, jobs: boardJobsPort, review: repositoryReview }, current, pick)
     }
     if (!document || !current()) return false
     // A reader remains in this worktree and conversation. No approval or review state is set.
     useOutputReaderStore.getState().open({ document, isCurrent: remainsScoped })
+    if (pendingViews) {
+      viewedAssignmentResults.clear()
+      for (const key of pendingViews) viewedAssignmentResults.add(key)
+    }
     if (item.priority !== undefined && item.priority !== 0) setInspectedBoard(old => ({ owner: activityScope,
       stamps: new Set([...(old?.owner === activityScope ? [...old.stamps].slice(-255) : []), item.stamp]) }))
     return true
@@ -1581,6 +1599,16 @@ export const Chat = ({
     const persistence = createEditorPersistence(workspaceRoot, stateDir)
     return { persistence, lifecycle: new EditorLifecycle(persistence), language: createEditorLanguageService({ cwd: workspaceRoot, stateDir }) }
   }, [attachedBackend, workspaceRoot])
+  const views = useWorkspaceViews({
+    root: workspaceRoot, profile: boardProfile, scope: workspaceScope, chatId: activityChatId,
+    files: repositoryFiles, editor: repositoryEditor, target: workspaceRestore,
+    route: agentActivity ? activityDestination : 'chat', blocked: workspacePreempted || providerFlowOpen || editingMessageId !== null,
+    viaWorkspace: activityRoutes.some(route => route.kind === 'workspace'),
+    onDirty: onEditorDirtyChange, notify: showClipboardMessage,
+    onRestore: route => {
+      if (route !== 'chat' && !readActivityNavigation()) dispatchWorkspace({ type: 'open', route: { kind: route } })
+    },
+  })
   const repositoryDiscard = useMemo(() => repositoryEditor && createLocalWorkspaceGitDiscard(workspaceRoot, {
     stateDir: joinEditorPath(getConfigDir(), 'state', 'git-discard'),
     persistence: repositoryEditor.persistence,
@@ -1676,7 +1704,7 @@ export const Chat = ({
       if (recoveryRequest.current === request) recoveryRequest.current = undefined
     }
   })
-  const workspaceSwitchBlocked = useEvent(() => {
+  const workspaceSwitchBlocked = useEvent((dockSwitch = false) => {
     const state = useChatStore.getState()
     if (attachedBackend || !onWorkspaceResume) return 'This host does not open local saved sessions from Workspace.'
     if (workspaceSwitching.current) return 'A session switch is already in progress.'
@@ -1686,7 +1714,7 @@ export const Chat = ({
     if (queuedMessages.length || editingMessageId !== null) return 'Finish editing or resolve the prompt queue before switching sessions.'
     if (state.inputMode !== 'default' || state.pendingBashMessages.length) return 'Resolve pending terminal context or exit the current input mode before switching.'
     if (hasProcessingFiles() || hasProcessingImages()) return 'Wait for attachment processing before switching sessions.'
-    if ((state.inputValue || state.pendingAttachments.length) && (workspaceSaved?.scope !== workspaceScope || !workspaceSaved?.rows.some((row) => row.chatId === getCurrentChatId() && !row.captureUnavailable)))
+    if (!dockSwitch && (state.inputValue || state.pendingAttachments.length) && (workspaceSaved?.scope !== workspaceScope || !workspaceSaved?.rows.some((row) => row.chatId === getCurrentChatId() && !row.captureUnavailable)))
       return 'This draft has no saved session to return to. Copy or clear it before switching.'
     return undefined
   })
@@ -1749,13 +1777,26 @@ export const Chat = ({
     if (managed?.workers.some((worker) => worker.sessionId === sessionId && worker.runId === runId))
       pushActivityRoute({ kind: 'managed', workerId: sessionId, runId })
   })
+  const recoverView = useEvent((target: WorkspaceDraftTarget) => {
+    const state = useChatStore.getState()
+    if (state.inputValue || state.pendingAttachments.length || repositoryEditor?.lifecycle.hasDirty())
+      return 'Clear or save the current draft and close modified tabs before restoring a view.'
+    const reason = workspaceSwitchBlocked()
+    if (reason) return reason
+    if (!target.view || target.scope !== workspaceScope || !boardScopeCurrent() || blockedOverlay() ||
+      readActivityNavigation()?.routes.at(-1)?.kind !== 'views' || !onWorkspaceResume?.(target)) return 'The workspace changed. Refresh and retry.'
+    return undefined
+  })
   const switchDockWorktree = useEvent((entry: WorktreeDockEntry) => {
-    const isTargetCurrent = () => getConfigDir() === boardProfile && !getAttachTarget() && dock.contains(entry) && isDockWorktreeCurrent(entry)
-    const refuse = () => {
-      const state = useChatStore.getState()
-      if (state.inputValue || state.pendingAttachments.length) return 'Send, save separately, or clear the unsent draft before opening another worktree.'
-      return workspaceSwitchBlocked()
+    // Transitioning changes cwd before the new App mounts. The old dock's
+    // visibility can change during that interval. Re-read its reviewed entry.
+    const isTargetCurrent = () => {
+      try {
+        return getConfigDir() === boardProfile && !getAttachTarget() && isDockWorktreeCurrent(entry) &&
+          openWorktreeDock(boardProfile).list().some(row => row.root === entry.root && row.identity === entry.identity)
+      } catch { return false }
     }
+    const refuse = () => workspaceSwitchBlocked(true)
     if (!onWorkspaceSwitchRoot || !dockMayWrite() || entry.root === workspaceRoot || !isTargetCurrent()) return 'Exact worktree is no longer available.'
     const reason = refuse()
     if (reason) return reason
@@ -1764,7 +1805,10 @@ export const Chat = ({
         showClipboardMessage('Worktree switch canceled: an owner, draft, or target changed.')
         return
       }
-      return onWorkspaceSwitchRoot(entry.root, { isTargetCurrent })
+      let departure: WorkspaceDraftTarget
+      try { departure = views.checkpoint() }
+      catch { showClipboardMessage('Switch canceled. Private workspace recovery could not retain this draft or layout.'); return }
+      return onWorkspaceSwitchRoot(entry.root, { isTargetCurrent, departure, targetScope: entry.identity, profile: boardProfile })
     })
     return undefined
   })
@@ -1880,6 +1924,7 @@ export const Chat = ({
           getPromptTurnState,
           addToQueue,
           parkRejectedPrompt,
+          clearQueue,
           pauseQueue,
           clearMessages,
           saveToHistory,
@@ -2720,7 +2765,10 @@ export const Chat = ({
         setInputFocused(true)
         inputRef.current?.focus()
       },
-      onClearQueue: cancelQueuedMessages,
+      onClearQueue: () => {
+        if (hasQueuedReview()) handleCtrlC()
+        else cancelQueuedMessages()
+      },
       onExitAppWarning: () => handleCtrlC(),
       onExitApp: () => handleCtrlC(),
       onBashHistoryUp: navigateUp,
@@ -2813,6 +2861,7 @@ export const Chat = ({
       setInputFocused,
       inputRef,
       handleCtrlC,
+      hasQueuedReview,
       cancelQueuedMessages,
       scrollUp,
       scrollDown,
@@ -3203,9 +3252,7 @@ export const Chat = ({
             },
           },
           {
-            id: 'activity',
-            label: 'Activity',
-            description: 'Switch agents, inspect live output, and send guidance (F8)',
+            ...workspacePalette('activity', chrome.t),
             onSelect: () => {
               setCommandPaletteOpen(false)
               openAgentActivity()
@@ -3222,27 +3269,21 @@ export const Chat = ({
             },
           }] : []),
           {
-            id: 'files',
-            label: 'Files',
-            description: 'Browse project directories and read source files',
+            ...workspacePalette('files', chrome.t),
             onSelect: () => {
               setCommandPaletteOpen(false)
               openRepositoryBrowser('files')
             },
           },
           {
-            id: 'changes',
-            label: 'Changes',
-            description: 'Review current staged, unstaged and untracked Git changes',
+            ...workspacePalette('changes', chrome.t),
             onSelect: () => {
               setCommandPaletteOpen(false)
               openRepositoryBrowser('changes')
             },
           },
           {
-            id: 'captured-changes',
-            label: 'Captured changes',
-            description: 'Browse agent diff captures and mutation receipts',
+            ...workspacePalette('captured-changes', chrome.t),
             onSelect: () => {
               setCommandPaletteOpen(false)
               openCapturedChanges()
@@ -3296,19 +3337,19 @@ export const Chat = ({
             onSelect: () => { setCommandPaletteOpen(false); openAnswerCitations(undefined, true) },
           },
           {
-            id: 'task-terminals', label: 'Task terminals', description: 'Open, detach or stop an interactive local terminal',
+            ...workspacePalette('terminal', chrome.t),
             onSelect: () => { setCommandPaletteOpen(false); openTaskTerminals() },
           },
           {
-            id: 'workboard', label: WORKSPACE_COMMANDS.workboard.label, description: WORKSPACE_COMMANDS.workboard.description,
+            ...workspacePalette('workboard', chrome.t),
             onSelect: () => { setCommandPaletteOpen(false); openWorkboard() },
           },
           {
-            id: 'worktree-dock', label: 'Worktree dock', description: 'Review local worktree admissions and observations',
+            ...workspacePalette('dock', chrome.t),
             onSelect: () => { setCommandPaletteOpen(false); openDockView() },
           },
           {
-            id: 'workspace-preferences', label: 'Workspace preferences', description: 'Configure local UI settings and look up shortcuts',
+            ...workspacePalette('preferences', chrome.t),
             onSelect: () => { setCommandPaletteOpen(false); openWorkspacePreferences() },
           },
           {
@@ -3316,7 +3357,7 @@ export const Chat = ({
             onSelect: () => { setCommandPaletteOpen(false); openWorkspaceKeymap() },
           },
           {
-            id: 'workspace-problems', label: 'Problems', description: 'Inspect editor, build and captured workspace diagnostics',
+            ...workspacePalette('problems', chrome.t),
             onSelect: () => { setCommandPaletteOpen(false); openProblems() },
           },
           {
@@ -3432,7 +3473,7 @@ export const Chat = ({
         const repositoryFrame = frame.kind === 'files' || frame.kind === 'changes'
         const showBreadcrumb = routeIndex > 0 && shellLayout.contentWidth >= 100 && shellLayout.contentHeight >= 26
         const routeLabels: Record<WorkspaceRoute['kind'], string> = {
-          workspace: 'Workspace', activity: 'Agents', coordination: 'Sessions & inbox',
+          views: 'Saved workspace views', workspace: 'Workspace', activity: 'Agents', coordination: 'Sessions & inbox',
           jobs: 'Jobs', history: 'History', managed: 'Managed workers',
           extensions: 'Extensions', files: 'Files', changes: 'Changes', terminal: 'Task terminals', problems: 'Problems', workboard: 'Workboard', preferences: 'Preferences', dock: 'Worktree dock', keymap: 'Navigation keymap',
         }
@@ -3444,13 +3485,14 @@ export const Chat = ({
           }}>
             {showBreadcrumb && (
               <text height={1} flexShrink={0} fg={theme.muted} wrapMode="none">
-                {` ${activityRoutes.slice(0, routeIndex + 1).map(({ kind }) => routeLabels[kind]).join(' › ')}`}
+                {` ${activityRoutes.slice(0, routeIndex + 1).map(({ kind }) => chrome.t(routeLabels[kind])).join(chrome.asciiFallback ? ' > ' : ' › ')}`}
               </text>
             )}
             <box width="100%" minHeight={0} flexGrow={1} overflow="hidden">
             <PaneInput suspended={suspended}>
             {repositoryFrame ? (
-              <RepositoryBrowserScreen
+              <RepositoryBrowserScreen key={`${activityScope}:${views.epoch}`}
+                retainedTabs={frame.kind === 'files' ? views.tabs : undefined}
                 embedded manageScope problems={problems} openLocation={routeIndex >= 0 && frame.kind === 'files' ? frame.location : undefined} editorServices={repositoryEditor} mode={frame.kind} root={workspaceRoot} files={repositoryFiles} git={repositoryGit}
                 gitIndex={repositoryIndex} gitCommit={repositoryCommit} gitDiscard={repositoryDiscard} gitMerge={repositoryMerge} historyPort={repositoryGit} reviewStore={repositoryReview} reviewRuns={repositoryReviewRuns}
                 unavailable={attachedBackend ? 'Files and live Changes are not available from this attached host. No client-side files are read.' : undefined}
@@ -3485,7 +3527,7 @@ export const Chat = ({
                 readOnly={dockUnavailable} issue={dockLoadingNotice} rows={dock.entries.map(entry => {
                   const current = entry.root === workspaceRoot && entry.identity === workspaceScope
                   const observed = dock.observations.find(value => value.entry.identity === entry.identity && value.entry.root === entry.root)
-                  return { entry, current, status: current ? 'Current' : observed?.unavailable ?? (observed ? `${observed.jobs?.length ?? 0} local jobs · ${observed.notes?.filter(note => !note.resolved).length ?? 0} unresolved notes` : 'Not observed') }
+                  return { entry, current, status: current ? chrome.t('Current') : observed?.unavailable ?? (observed ? chrome.t('{0} local jobs · {1} unresolved notes', observed.jobs?.length ?? 0, observed.notes?.filter(note => !note.resolved).length ?? 0) : chrome.t('Not observed')) }
                 })}
                 onAdd={entry => { if (!dockMayWrite()) throw new Error('Dock is unavailable.'); dock.add(entry) }}
                 onGroup={(entry, group) => { if (!dockMayWrite()) throw new Error('Dock is unavailable.'); dock.setGroup(entry, group) }}
@@ -3497,6 +3539,10 @@ export const Chat = ({
             ) : frame.kind === 'preferences' ? (
               <WorkspacePreferencesScreen suspended={suspended} isInputActive={() => !blockedOverlay() && !useOutputReaderStore.getState().request &&
                 readActivityNavigation()?.routes.at(-1)?.kind === 'preferences'} onOpenKeymap={openWorkspaceKeymap} onClose={close} />
+            ) : frame.kind === 'views' && repositoryEditor ? (
+              <WorkspaceViewsScreen persistence={repositoryEditor.persistence} root={workspaceRoot}
+                active={() => !suspended && boardScopeCurrent() && !blockedOverlay() && !useOutputReaderStore.getState().request && readActivityNavigation()?.routes.at(-1)?.kind === 'views'}
+                save={views.checkpoint} recover={recoverView} close={close} />
             ) : frame.kind === 'workspace' ? (
               <WorkspaceScreen
                 scope={workspaceViewScope}
@@ -3507,7 +3553,8 @@ export const Chat = ({
                 inboxNotice={coordination.error && coordination.snapshot ? (attachedBackend ? 'Linked presence is last seen; reattach to refresh.' : 'Linked presence is last seen; inbox is reconnecting.') : undefined}
                 unread={coordination.snapshot?.inbox.filter((item) => !item.read).length ?? 0}
                 sessionSwitchBlocked={workspaceSwitchBlocked()}
-                recoveryNotice={workspaceLeadNotice ?? workspaceRecoveryNotice}
+                recoveryNotice={workspaceLeadNotice ?? workspaceRecoveryNotice ?? views.issue}
+                onViews={repositoryEditor && workspaceScope ? () => pushActivityRoute({ kind: 'views' }) : undefined}
                 suspended={suspended}
                 isInputActive={() => workspaceFocusRef.current === 'content' && readActivityNavigation() === activityNavigation &&
                   activityNavigation?.routes.at(-1) === frame && !blockedOverlay() && !useOutputReaderStore.getState().request}

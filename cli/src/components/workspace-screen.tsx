@@ -2,6 +2,7 @@ import { useKeyboard } from '@opentui/react'
 import React, { useRef, useState } from 'react'
 
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
+import { useWorkspaceChrome } from './workspace/workspace-chrome'
 import { Button } from './button'
 import { useWorkspaceNextAttention, type WorkspaceAttentionProps } from './workspace-next-attention'
 import { useTheme } from '../hooks/use-theme'
@@ -21,7 +22,7 @@ function section(row: WorkspaceSessionRow) {
 
 export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyNotice, inboxNotice, unread, sessionSwitchBlocked,
   recoveryNotice, suspended = false, isInputActive, nextAttention, onClose, onActivity, onJobs, onCoordination, onSelectSession, onRecoverSession,
-  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges, onWorkboard,
+  onManagedWorkers, onOpenWorker, onNewChat, onHistory, onSetLead, onFiles, onChanges, onWorkboard, onViews,
 }: {
   scope: string
   projectLabel: string
@@ -48,9 +49,11 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   onFiles?(): void
   onChanges?(): void
   onWorkboard?(): void
+  onViews?(): void
 }) {
   const ownsInput = () => !suspended && isInputActive?.() !== false
   const theme = useTheme()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const groups: Record<ReturnType<typeof section>, WorkspaceSessionRow[]> = { attention: [], waiting: [], running: [], recent: [] }
   for (const row of inputRows) groups[section(row)].push(row)
   const { attention, waiting, running, recent } = groups
@@ -121,6 +124,7 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
     else if (key === 'h' && onHistory) onHistory()
     else if (key === 'l' && onSetLead) onSetLead()
     else if (key === 'c') onCoordination(target?.kind === 'linked' && target.available ? target.id : undefined)
+    else if (key === 'r' && onViews) onViews()
     else if (key === 'r' && onRecoverSession) {
       if (target?.kind === 'current') onRecoverSession(target.id)
       else setNotice('Select the current attachment to reattach.')
@@ -140,45 +144,46 @@ export function WorkspaceScreen({ scope, projectLabel, rows: inputRows, historyN
   )
   return (
     <box width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={theme.surface}>
-      {line(`Workspace · ${projectLabel}`, true)}
-      {line(`Sessions waiting ${waiting.length + Number(current?.status === 'Waiting for input')} · Running ${running.length} · Recent ${recent.length}`)}
+      {line(t('Workspace') + separator + projectLabel, true)}
+      {line(t('Sessions waiting {0} · Running {1} · Recent {2}', waiting.length + Number(current?.status === 'Waiting for input'), running.length, recent.length))}
       {next.control}
       <box flexDirection="row" height={1} gap={2}>
-        {line('A Agents · J Worktree jobs')}
-        {onWorkboard && <Button focusable={false} isInputActive={controlsActive} onClick={onWorkboard}><text fg={theme.link}>B Workboard</text></Button>}
+        {line(t('A Agents · J Worktree jobs'))}
+        {onWorkboard && <Button focusable={false} isInputActive={controlsActive} onClick={onWorkboard}><text fg={theme.link}>{t('B Workboard')}</text></Button>}
       </box>
-      {line(`C Sessions & inbox${unread ? ` (${unread} unread)` : ''}${onManagedWorkers ? ' · M Managed workers' : ''}`)}
+      {line(`${t('C Sessions & inbox')}${unread ? ` (${t('{0} unread', unread)})` : ''}${onManagedWorkers ? separator + t('M Managed workers') : ''}`)}
       {onNewChat || onHistory || onSetLead ? (
         <box flexDirection="row" gap={2}>
-          <Button isInputActive={controlsActive} onClick={() => openSelected(current)}><text fg={theme.primary}>{current?.title === 'Current conversation' && !recent.some((row) => row.kind === 'saved') ? 'Start a task' : 'Continue'}</text></Button>
-          {onNewChat && <Button isInputActive={controlsActive} onClick={newChat}><text fg={theme.link}>N New chat</text></Button>}
-          {onHistory && <Button isInputActive={controlsActive} onClick={() => onHistory()}><text fg={theme.link}>H History</text></Button>}
-          {onSetLead && <Button isInputActive={controlsActive} onClick={onSetLead}><text fg={theme.link}>L Set up Lead</text></Button>}
+          <Button isInputActive={controlsActive} onClick={() => openSelected(current)}><text fg={theme.primary}>{current?.title === 'Current conversation' && !recent.some((row) => row.kind === 'saved') ? t('Start a task') : t('Continue')}</text></Button>
+          {onNewChat && <Button isInputActive={controlsActive} onClick={newChat}><text fg={theme.link}>{t('N New chat')}</text></Button>}
+          {onHistory && <Button isInputActive={controlsActive} onClick={() => onHistory()}><text fg={theme.link}>{t('H History')}</text></Button>}
+          {onSetLead && <Button isInputActive={controlsActive} onClick={onSetLead}><text fg={theme.link}>{t('L Set up Lead')}</text></Button>}
         </box>
       ) : null}
       {(onFiles || onChanges) && <box flexDirection="row" gap={2}>
-        {onFiles && <Button isInputActive={controlsActive} onClick={onFiles}><text fg={theme.link}>F Files</text></Button>}
-        {onChanges && <Button isInputActive={controlsActive} onClick={onChanges}><text fg={theme.link}>G Changes</text></Button>}
+        {onFiles && <Button isInputActive={controlsActive} onClick={onFiles}><text fg={theme.link}>{t('F Files')}</text></Button>}
+        {onChanges && <Button isInputActive={controlsActive} onClick={onChanges}><text fg={theme.link}>{t('G Changes')}</text></Button>}
+        {onViews && <Button isInputActive={controlsActive} onClick={onViews}><text fg={theme.link}>{t('R Saved views')}</text></Button>}
       </box>}
       <box flexDirection="row" height={1}>
-        {line('↑↓ Select · Enter Open · ')}
-        <Button isInputActive={ownsInput} focusable={false} onClick={onClose}><text fg={theme.link}>Esc Back</text></Button>
+        {line(t('↑↓ Select · Enter Open · '))}
+        <Button isInputActive={ownsInput} focusable={false} onClick={onClose}><text fg={theme.link}>{t('Esc Back')}</text></Button>
       </box>
       {onRecoverSession && <text fg={theme.foreground} wrapMode="word">Attached worktree allocation is unavailable. Use a manually prepared local worktree.</text>}
-      {showingAttention && line(`Needs attention · ${attention.length}`, true)}
+      {showingAttention && line(t('Needs attention') + separator + attention.length, true)}
       {rows.slice(offset, offset + page).map((row, pageIndex) => (
         <React.Fragment key={row.key}>
-          {showingAttention && offset + pageIndex === attention.length && line('Other sessions')}
+          {showingAttention && offset + pageIndex === attention.length && line(t('Other sessions'))}
           <text onMouseDown={() => select(row)} wrapMode="none" fg={row.key === selected?.key ? theme.primary : theme.foreground}>
-            {fit(`${row.key === selected?.key ? '›' : ' '} ${source[row.kind]} · ${row.lastSeen && !row.status.startsWith('Last seen') ? 'Last seen · ' : ''}${row.status} · ${row.title}`)}
+            {fit(`${row.key === selected?.key ? marker : ' '} ${t(source[row.kind])}${separator}${row.lastSeen && !row.status.startsWith('Last seen') ? t('Last seen') + separator : ''}${t(row.status)}${separator}${row.title}`)}
           </text>
         </React.Fragment>
       ))}
-      {rows.length > page && line(`${Math.max(0, index + 1)} / ${rows.length} sessions`)}
+      {rows.length > page && line(`${Math.max(0, index + 1)} / ${t('{0} sessions', rows.length)}`)}
       {selected?.detail && line(selected.detail)}
       {onRecoverSession && selected?.kind === 'current' && (
         <>
-          {line('R Reattach · Client chat ID:')}
+          {line(t('R Reattach · Client chat ID:'))}
           <text fg={theme.foreground} wrapMode="char">{cleanActivityText(selected.id)}</text>
         </>
       )}

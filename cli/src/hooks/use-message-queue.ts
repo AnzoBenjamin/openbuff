@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+
+import { getCurrentChatId, getProjectRoot } from '../project-files'
+import { useChatStore } from '../state/chat-store'
+import { getConfigDir } from '../utils/auth'
+import { getAttachTarget } from '../utils/codebuff-client'
+import { hasWorkspaceReview, openWorkspaceReviewQueue } from '../workspace/workspace-review-queue'
+import { parseWorkspaceAttachments } from '../workspace/workspace-attachment-codec'
 
 import { logger } from '../utils/logger'
 import {
@@ -172,6 +179,15 @@ export const runQueuedMessage = (params: RunQueuedMessageParams): void => {
   })
 }
 
+function localReviewScope(chatId = getCurrentChatId()) {
+  try {
+    if (getAttachTarget()) return undefined
+    return { root: getProjectRoot(), profile: getConfigDir(), chatId }
+  } catch { return undefined }
+}
+
+const reviewStorageError = 'Review queue could not be saved. Check private storage, capture size and sensitive content.'
+
 export const useMessageQueue = (
   sendMessage: (
     message: QueuedMessage,
@@ -218,6 +234,23 @@ export const useMessageQueue = (
 
   // Keep a ref so clearQueue can return the current queue synchronously.
   const queuedMessagesRef = useRef<QueuedMessage[]>([])
+  const hasQueuedReview = useCallback(() => queuedMessagesRef.current.some(hasWorkspaceReview), [])
+  const reviewStore = useRef<ReturnType<typeof openWorkspaceReviewQueue> | undefined>(undefined)
+  // setCurrentChatId is followed by a chat store update during --continue.
+  // Observe that handoff even when this host renders only the queue.
+  const chatId = useChatStore(() => getCurrentChatId())
+  const scopeKey = JSON.stringify(localReviewScope(chatId))
+  const loadedScope = useRef<string | undefined>(undefined)
+  const isQueuePausedRef = useRef(false)
+  const pauseQueue = useCallback(() => {
+    isQueuePausedRef.current = true
+    setQueuePausedState(true)
+    setCanProcessQueue(false)
+  }, [])
+  const checkReviewScope = useCallback(() => {
+    if (!reviewStore.current || loadedScope.current !== JSON.stringify(localReviewScope())) return false
+    try { reviewStore.current.checkScope(); return true } catch { return false }
+  }, [])
   const attachmentKey = (messageId: string, attachmentId: string) =>
     `${messageId}\0${attachmentId}`
   const hasQueuedAttachmentReads = useCallback(
@@ -259,6 +292,30 @@ export const useMessageQueue = (
       }),
     [],
   )
+  // Persist before publishing a mutation. A retry owns a transient processing
+  // row, so its last settled snapshot remains recoverable until it finishes.
+  const publishQueue = useCallback((next: QueuedMessage[]) => {
+    const previous = queuedMessagesRef.current.filter(hasWorkspaceReview)
+    const reviews = next.filter(hasWorkspaceReview)
+    if (previous.length !== reviews.length || reviews.some((item, i) => item !== previous[i])) {
+      try {
+        if (!checkReviewScope()) throw new Error()
+        reviewStore.current!.replace(reviews.map(message => ({
+          ...message,
+          attachments: message.attachments.map(item => item.kind !== 'text' && item.status === 'processing'
+            ? activeAttachmentReads.current.get(attachmentKey(message.id!, getPendingAttachmentId(item))) ?? item
+            : item),
+        })))
+      } catch {
+        setQueueError(reviewStorageError)
+        pauseQueue()
+        return false
+      }
+    }
+    queuedMessagesRef.current = next
+    setQueuedMessages(next)
+    return true
+  }, [checkReviewScope, pauseQueue])
   const updateQueuedAttachment = useCallback(
     (
       messageId: string,
@@ -287,19 +344,9 @@ export const useMessageQueue = (
             expectedRevision)
       )
         return false
-      if (replacement.kind !== 'text' && replacement.status === 'processing') {
-        if (!activeAttachmentReads.current.has(key))
-          activeAttachmentReads.current.set(key, attachment)
-      } else activeAttachmentReads.current.delete(key)
-      setQueueAttachmentNotice(
-        activeAttachmentReads.current.size
-          ? 'Queued attachment is reading · queue paused'
-          : null,
-      )
-      attachmentRevisions.current.set(
-        key,
-        getQueuedAttachmentRevision(messageId, attachmentId) + 1,
-      )
+      const original = activeAttachmentReads.current.get(key)
+      if (replacement.kind !== 'text' && replacement.status === 'processing' && !original)
+        activeAttachmentReads.current.set(key, attachment)
       const next = queuedMessagesRef.current.map((item) =>
         item.id === messageId
           ? {
@@ -312,11 +359,23 @@ export const useMessageQueue = (
             }
           : item,
       )
-      queuedMessagesRef.current = next
-      setQueuedMessages(next)
+      if (!publishQueue(next)) {
+        if (original && message) {
+          // A refused retry has no active reader left. Restore the last
+          // settled snapshot just as an explicit retry cancellation would.
+          const [settled] = invalidateQueuedAttachmentReads([message])
+          const restored = queuedMessagesRef.current.map(item => item === message ? settled : item)
+          queuedMessagesRef.current = restored
+          setQueuedMessages(restored)
+        } else activeAttachmentReads.current.delete(key)
+        return false
+      }
+      if (replacement.kind === 'text' || replacement.status !== 'processing') activeAttachmentReads.current.delete(key)
+      setQueueAttachmentNotice(activeAttachmentReads.current.size ? 'Queued attachment is reading · queue paused' : null)
+      attachmentRevisions.current.set(key, getQueuedAttachmentRevision(messageId, attachmentId) + 1)
       return true
     },
-    [getQueuedAttachmentRevision],
+    [getQueuedAttachmentRevision, publishQueue, invalidateQueuedAttachmentReads],
   )
   const cancelQueuedAttachmentRetry = useCallback(
     (messageId: string, attachmentId: string, expectedRevision: number) => {
@@ -364,11 +423,6 @@ export const useMessageQueue = (
         (item) => getPendingAttachmentId(item) === attachmentId,
       )
       if (attachmentIndex < 0) return false
-      removedAttachment.current = {
-        messageId,
-        index: attachmentIndex,
-        attachment: message.attachments[attachmentIndex],
-      }
       const next = current.map((item, itemIndex) =>
         itemIndex === index
           ? {
@@ -379,12 +433,23 @@ export const useMessageQueue = (
             }
           : item,
       )
-      queuedMessagesRef.current = next
-      setQueuedMessages(next)
+      if (!publishQueue(next)) {
+        if (message !== current[index]) {
+          const restored = current.map((item, i) => i === index ? message : item)
+          queuedMessagesRef.current = restored
+          setQueuedMessages(restored)
+        }
+        return false
+      }
+      removedAttachment.current = {
+        messageId,
+        index: attachmentIndex,
+        attachment: message.attachments[attachmentIndex],
+      }
       setAttachmentRemovalCount(1)
       return true
     },
-    [invalidateQueuedAttachmentReads],
+    [invalidateQueuedAttachmentReads, publishQueue],
   )
   const undoQueuedAttachmentRemoval = useCallback(() => {
     const removed = removedAttachment.current
@@ -395,8 +460,6 @@ export const useMessageQueue = (
     if (index < 0) return 0
     const message = queuedMessagesRef.current[index]
     const id = getPendingAttachmentId(removed.attachment)
-    removedAttachment.current = null
-    setAttachmentRemovalCount(0)
     if (message.attachments.some((item) => getPendingAttachmentId(item) === id))
       return 0
     const key = attachmentKey(removed.messageId, id)
@@ -413,19 +476,16 @@ export const useMessageQueue = (
     const next = queuedMessagesRef.current.map((item, itemIndex) =>
       itemIndex === index ? { ...message, attachments } : item,
     )
-    queuedMessagesRef.current = next
-    setQueuedMessages(next)
-    isQueuePausedRef.current = true
-    setQueuePausedState(true)
-    setCanProcessQueue(false)
+    if (!publishQueue(next)) return 0
+    removedAttachment.current = null
+    setAttachmentRemovalCount(0)
+    pauseQueue()
     return 1
-  }, [getQueuedAttachmentRevision])
+  }, [getQueuedAttachmentRevision, publishQueue, pauseQueue])
   const streamTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const streamIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const streamMessageIdRef = useRef<string | null>(null)
   const isProcessingQueueRef = useRef<boolean>(false)
-  // User-initiated pause state (separate from system-busy state)
-  const isQueuePausedRef = useRef<boolean>(false)
   const queueProcessingOwnerRef = useRef<symbol | null>(null)
   const pendingAdmissionRef = useRef<{ message: QueuedMessage } | null>(null)
   const revokeRemovedAdmission = useCallback((removed: readonly QueuedMessage[]) => {
@@ -435,6 +495,41 @@ export const useMessageQueue = (
     if (pending && removed.some((item) => item.id === pending.message.id))
       pendingAdmissionRef.current = null
   }, [])
+
+  // A --continue handoff can change the chat ID after mount. Remove only the
+  // previous scope's private work, including Undo, before showing this scope.
+  useLayoutEffect(() => {
+    if (loadedScope.current === scopeKey) return
+    loadedScope.current = scopeKey
+    reviewStore.current = undefined
+    const previous = queuedMessagesRef.current.filter(hasWorkspaceReview)
+    revokeRemovedAdmission(previous)
+    invalidateQueuedAttachmentReads(previous)
+    removedMessagesRef.current = removedMessagesRef.current.filter(({ message }) => !hasWorkspaceReview(message))
+    setQueueRemovalCount(removedMessagesRef.current.length)
+    if (removedAttachment.current) {
+      const { attachment, messageId } = removedAttachment.current
+      if ((attachment.kind === 'text' && attachment.reviewProvenance) || previous.some(item => item.id === messageId)) {
+        removedAttachment.current = null
+        setAttachmentRemovalCount(0)
+      }
+    }
+    const current = localReviewScope()
+    if (current && JSON.stringify(current) === scopeKey) {
+      try { reviewStore.current = openWorkspaceReviewQueue(current) }
+      catch { setQueueError('Private review queue unavailable. Existing data was preserved.') }
+    }
+    const recovered = reviewStore.current?.entries ?? []
+    if (recovered.length) {
+      pauseQueue()
+      setQueueAttachmentNotice('Recovered reviews · Inspect attachments, then P Resume')
+    }
+    if (previous.length || recovered.length) {
+      const next = [...recovered, ...queuedMessagesRef.current.filter(item => !hasWorkspaceReview(item))]
+      queuedMessagesRef.current = next
+      setQueuedMessages(next)
+    }
+  }, [scopeKey, invalidateQueuedAttachmentReads, revokeRemovedAdmission, pauseQueue])
 
   const hasActiveTurn = useCallback(
     () =>
@@ -542,6 +637,8 @@ export const useMessageQueue = (
     }
 
     const preflightBlock =
+      (hasWorkspaceReview(messageToProcess) && !checkReviewScope()
+        ? 'Review destination changed. Reopen the original workspace and chat.' : null) ??
       getPromptAttachmentBlockReason(messageToProcess.attachments) ??
       (isTurnBisectionRunning()
         ? 'A turn bisection is active. Stop it before resuming the queue.'
@@ -567,7 +664,8 @@ export const useMessageQueue = (
     const isPending = () =>
       mounted.current &&
       queueProcessingRun.isCurrentQueueProcessingOwner() &&
-      pendingAdmissionRef.current === pendingAdmission
+      pendingAdmissionRef.current === pendingAdmission &&
+      (!hasWorkspaceReview(messageToProcess) || checkReviewScope())
     const pauseRefusedMessage = (reason: string) => {
       setQueueError(reason)
       isQueuePausedRef.current = true
@@ -586,8 +684,7 @@ export const useMessageQueue = (
           ...queuedMessagesRef.current.slice(0, index),
           ...queuedMessagesRef.current.slice(index + 1),
         ]
-        queuedMessagesRef.current = remaining
-        setQueuedMessages(remaining)
+        if (!publishQueue(remaining)) return false
       } else {
         pauseRefusedMessage(
           'The accepted revision was sent, but its newer edit remains queued. Resume explicitly to send it.',
@@ -623,7 +720,7 @@ export const useMessageQueue = (
       isProcessingQueueRef,
       queueProcessingRun,
     })
-  }, [canProcessQueue, sendMessage, hasActiveTurn])
+  }, [canProcessQueue, sendMessage, hasActiveTurn, checkReviewScope, publishQueue])
 
   useEffect(() => {
     processNextMessage()
@@ -645,18 +742,15 @@ export const useMessageQueue = (
         ...(compactionPlanSession !== undefined && { compactionPlanSession }),
         ...(reviewOnly && { reviewOnly }),
       }
-      const newQueue = [...queuedMessagesRef.current, queuedMessage]
-      queuedMessagesRef.current = newQueue
-      setQueuedMessages(newQueue)
+      if (hasWorkspaceReview(queuedMessage)) {
+        const current = localReviewScope()
+        if (!current || !checkReviewScope()) throw new Error(reviewStorageError)
+        queuedMessage.attachments = parseWorkspaceAttachments(attachments, current.root)
+      }
+      if (!publishQueue([...queuedMessagesRef.current, queuedMessage])) throw new Error(reviewStorageError)
     },
-    [],
+    [publishQueue, checkReviewScope],
   )
-
-  const pauseQueue = useCallback(() => {
-    isQueuePausedRef.current = true
-    setQueuePausedState(true)
-    setCanProcessQueue(false)
-  }, [])
 
   const parkRejectedPrompt = useCallback(
     (...args: Parameters<typeof addToQueue>) => {
@@ -684,6 +778,7 @@ export const useMessageQueue = (
       return
     }
     setQueueError(null)
+    setQueueAttachmentNotice(null)
     isQueuePausedRef.current = false
     setQueuePausedState(false)
     setCanProcessQueue(true)
@@ -700,27 +795,24 @@ export const useMessageQueue = (
       const next = queuedMessagesRef.current.map((message) =>
         message.id === id ? { ...message, ...update } : message,
       )
-      queuedMessagesRef.current = next
-      setQueuedMessages(next)
-      return true
+      return publishQueue(next)
     },
-    [],
+    [publishQueue],
   )
   const removeQueuedMessage = useCallback(
     (id: string): QueuedMessage | undefined => {
       const current = queuedMessagesRef.current
       const index = current.findIndex((message) => message.id === id)
       if (index < 0) return
+      const next = current.filter((item) => item.id !== id)
+      if (!publishQueue(next)) return
       const message = invalidateQueuedAttachmentReads([current[index]])[0]
       revokeRemovedAdmission([message])
-      const next = current.filter((item) => item.id !== id)
-      queuedMessagesRef.current = next
-      setQueuedMessages(next)
       removedMessagesRef.current = [{ message, index }]
       setQueueRemovalCount(1)
       return message
     },
-    [invalidateQueuedAttachmentReads, revokeRemovedAdmission],
+    [invalidateQueuedAttachmentReads, revokeRemovedAdmission, publishQueue],
   )
   const undoQueueRemoval = useCallback(() => {
     const removed = removedMessagesRef.current
@@ -738,14 +830,13 @@ export const useMessageQueue = (
       next.splice(Math.min(index, next.length), 0, message)
       restoredCount++
     }
-    queuedMessagesRef.current = next
-    setQueuedMessages(next)
+    if (!publishQueue(next)) return 0
     // Consume synchronously: repeated Undo in one input batch cannot duplicate
     // prompts while React is still committing the state update.
     removedMessagesRef.current = []
     setQueueRemovalCount(0)
     return restoredCount
-  }, [invalidateQueuedAttachmentReads])
+  }, [invalidateQueuedAttachmentReads, publishQueue])
 
   const cancelQueuedMessages = useCallback(
     (ids?: readonly string[]) => {
@@ -758,10 +849,9 @@ export const useMessageQueue = (
       )
       if (!removed.length) return []
       const removedSet = new Set(removed.map(({ message }) => message))
-      revokeRemovedAdmission([...removedSet])
       const remaining = current.filter((message) => !removedSet.has(message))
-      queuedMessagesRef.current = remaining
-      setQueuedMessages(remaining)
+      if (!publishQueue(remaining)) return []
+      revokeRemovedAdmission([...removedSet])
       removedMessagesRef.current = removed.map(({ message, index }) => ({
         message: invalidateQueuedAttachmentReads([message])[0],
         index,
@@ -769,7 +859,7 @@ export const useMessageQueue = (
       setQueueRemovalCount(removed.length)
       return removedMessagesRef.current.map(({ message }) => message)
     },
-    [invalidateQueuedAttachmentReads, revokeRemovedAdmission],
+    [invalidateQueuedAttachmentReads, revokeRemovedAdmission, publishQueue],
   )
   const moveQueuedMessage = useCallback((id: string, direction: -1 | 1) => {
     const current = queuedMessagesRef.current
@@ -778,10 +868,10 @@ export const useMessageQueue = (
     if (index < 0 || destination < 0 || destination >= current.length) return
     const next = [...current]
     ;[next[index], next[destination]] = [next[destination], next[index]]
-    queuedMessagesRef.current = next
-    setQueuedMessages(next)
-  }, [])
+    publishQueue(next)
+  }, [publishQueue])
 
+  // Exit releases the in-memory owners only. Persisted reviews remain paused on restart.
   // Partial-failure-aware drain (reliability finding
   // exit-drain-partial-failure-drops-queue): the exit path drains one entry
   // at a time so a persist failure leaves the remaining prompts queued
@@ -816,6 +906,7 @@ export const useMessageQueue = (
     queueError,
     queueRemovalCount,
     queueAttachmentNotice,
+    hasQueuedReview,
     hasQueuedAttachmentReads,
     attachmentRemovalCount,
     getQueuedAttachmentRevision,

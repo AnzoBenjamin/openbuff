@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import {
   createReviewExport, createReviewSelection, createWorkspaceReviewStore,
   MAX_WORKSPACE_REVIEW_MESSAGE_BYTES, MAX_WORKSPACE_REVIEW_REPLIES,
-  reanchorReviewNote, reviewAnchor, reviewHunkLines, reviewOverviewAnchor, reviewSide,
+  reanchorReviewNote, reviewAnchor, reviewComparisonKey, reviewHunkLines, reviewOverviewAnchor, reviewSide,
   type WorkspaceReviewCapture, type WorkspaceReviewNote,
 } from '../workspace-review'
 import { createWorkspaceSelectionAttachment, MAX_WORKSPACE_SELECTION_BYTES } from '../source-selection'
@@ -175,6 +175,34 @@ test('reanchor finds the unique exact snippet with shifted diff offsets and sour
   })
   expect(movingNote).toMatchObject({ revision: selection.revision, startLine: 6, endLine: 8, oldLine: 4, newLine: 4, resolved: false })
   expect(movingNote.patch).toBe('@@ -4,3 +4,3 @@ example\n' + originalRange.text)
+})
+
+test('identical excerpts cannot move between comparison kinds, refs, parents or stash components after reload', async () => {
+  const tmp = await mkdtemp(join(tmpdir(), 'ob-review-scope-'))
+  try {
+    const root = join(tmp, 'project'), state = join(tmp, 'private')
+    await mkdir(root)
+    const store = createWorkspaceReviewStore(root, state)
+    const rowKey = '["comparison","a.ts"]'
+    const base = { ref: 'main', refRevision: 'source', base: 'base', target: 'tip' }
+    const comparisons = [base, { ...base, ref: 'other' }, { ...base, kind: 'range' },
+      { ...base, kind: 'commit', parent: 1 }, { ...base, kind: 'commit', parent: 2 },
+      { ...base, kind: 'stash', ref: 'oid1', stashComponent: 'worktree' },
+      { ...base, kind: 'stash', ref: 'oid1', stashComponent: 'index' },
+      { ...base, kind: 'stash', ref: 'oid2', stashComponent: 'index' }] as const
+    for (const comparison of comparisons) {
+      const comparisonKey = reviewComparisonKey(comparison)
+      const note = await store.add(reviewAnchor(originalRange, originalPatch, { ...reanchorScope, rowKey, comparisonKey })!, 'retain scope')
+      const retained = (await createWorkspaceReviewStore(root, state).list()).find(item => item.id === note.id)!
+      expect(retained.comparisonKey).toBe(comparisonKey)
+      for (const other of comparisons) {
+        const candidate = { ...capture, rowKey, comparisonKey: reviewComparisonKey(other) }
+        expect(!!reanchorReviewNote(retained, candidate)).toBe(comparison === other)
+        expect(reanchorReviewNote({ ...retained, comparisonKey: undefined }, candidate)).toBeUndefined()
+      }
+    }
+    expect(reanchorReviewNote({ ...movingNote, rowKey }, { ...capture, rowKey })).toBeUndefined()
+  } finally { await rm(tmp, { recursive: true, force: true }) }
 })
 
 test('reanchor refuses missing, flipped, inexact, duplicate, binary, or incomplete snippets and scopes', () => {

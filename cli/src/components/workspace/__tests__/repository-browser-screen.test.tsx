@@ -662,6 +662,61 @@ renderTest('viewed state is bound to the captured revision and stays historical 
   } finally { await screen.close() }
 })
 
+renderTest('Changes blocks keyboard and menu write previews when inventory becomes incomplete with an exact row', async () => {
+  for (const group of ['staged', 'unstaged'] as const) {
+    let incomplete = false
+    const entry = { ...change('a.ts'), group, basis: { kind: 'live' as const, revision: 'current', checkout: 'git', head: 'HEAD', headEntry: null, index: [] } }
+    const git: WorkspaceGitPort = {
+      status: async () => ({ entries: [entry], observedAt: 1, incomplete }),
+      diff: async () => ({ text: '@@ -1 +1 @@\n-old\n+new', truncated: false, revision: 'current' }),
+    }
+    const calls: string[] = []
+    const gitIndex: WorkspaceGitIndexPort = {
+      preview: async () => { calls.push(group); return { kind: 'unavailable', notice: 'unexpected preview' } },
+      apply: async () => { throw new Error('unexpected apply') },
+    }
+    const gitDiscard: WorkspaceGitDiscardPort = {
+      preview: async () => { calls.push('discard'); return { kind: 'unavailable', notice: 'unexpected discard' } },
+      listRecovery: async () => ({ kind: 'available', records: [] }),
+      previewRecovery: async () => { throw new Error('unexpected recovery') },
+      apply: async () => { throw new Error('unexpected apply') },
+    }
+    const screen = await render({ mode: 'changes', git, gitIndex, gitDiscard }, 120, 45)
+    try {
+      expect(await screen.press('enter')).toContain('+new')
+      incomplete = true
+      await screen.press('r')
+      expect(await screen.press('g')).toContain('Incomplete change inventory')
+      if (group === 'unstaged') expect(await screen.press('d')).toContain('Incomplete change inventory')
+      await screen.press('f6')
+      expect(await screen.click(group === 'staged' ? 'Unstage…' : 'Stage…')).toContain('Changes actions')
+      if (group === 'unstaged') expect(await screen.click('Discard unstaged…')).toContain('Changes actions')
+      expect(calls).toEqual([])
+      await screen.press('escape')
+      incomplete = false
+      await screen.press('r')
+      await screen.press('g')
+      expect(calls).toEqual([group])
+      // A new status result can arrive while the confirmation panel is open.
+      incomplete = true
+      await screen.update({ git: { ...git } })
+      expect(await screen.press('f')).toContain('Incomplete change inventory')
+      expect(calls).toEqual([group])
+      expect(await screen.press('escape')).not.toContain('Index only')
+      if (group === 'unstaged') {
+        incomplete = false
+        await screen.press('r')
+        await screen.press('d')
+        incomplete = true
+        await screen.update({ git: { ...git } })
+        expect(await screen.press('r')).toContain('Incomplete change inventory')
+        expect(calls).toEqual([group, 'discard'])
+        expect(await screen.press('escape')).not.toContain('Discard unstaged changes · restore index bytes')
+      }
+    } finally { await screen.close() }
+  }
+})
+
 renderTest('Changes previews a selected index action and requires explicit confirmation', async () => {
   const entry = { ...change('a.ts'), basis: { kind: 'live' as const, revision: 'current', checkout: 'git', head: 'HEAD', headEntry: null, index: [] } }
   const git: WorkspaceGitPort = {
@@ -690,6 +745,31 @@ renderTest('Changes previews a selected index action and requires explicit confi
     expect(applied).toEqual([])
     expect(await screen.press('y')).toContain('Index updated')
     expect(applied).toEqual(['token:hunk'])
+  } finally { await screen.close() }
+})
+
+renderTest('Commit preview refresh shows validation scope and freshness from the frozen staged preview', async () => {
+  let validation: 'fresh' | 'stale' | 'files-match' | 'unavailable' | undefined
+  const git: WorkspaceGitPort = {
+    status: async () => ({ entries: [], observedAt: 1 }),
+    diff: async () => { throw new Error('unexpected diff') },
+  }
+  const gitCommit: WorkspaceGitCommitPort = {
+    preview: async () => ({ kind: 'ready', token: 'preview', version: 'version', branch: 'refs/heads/main',
+      head: 'parent', tree: 'staged-tree', diff: 'diff', paths: ['a.ts'], validation }),
+    apply: async () => { throw new Error('unexpected commit') },
+  }
+  const screen = await render({ mode: 'changes', git, gitCommit }, 100, 30)
+  try {
+    expect(await screen.press('p')).toContain('Validation: unavailable')
+    validation = 'fresh'
+    expect(await screen.press('r')).toContain('Validation: fresh')
+    validation = 'stale'
+    expect(await screen.press('r')).toContain('Validation: stale')
+    validation = 'files-match'
+    expect(await screen.press('r')).toContain('Validation: staged files match')
+    validation = 'unavailable'
+    expect(await screen.press('r')).toContain('Validation: unavailable')
   } finally { await screen.close() }
 })
 

@@ -104,6 +104,18 @@ mounted('Enter stages a captured chord, but only explicit review confirmation wr
   } finally { await screen.close() }
 })
 
+mounted('keymap shows command routes and captures printable chord suffixes from the registry', async () => {
+  const screen = await mount()
+  try {
+    expect(await screen.frame()).toContain('/files')
+    expect(await screen.select('dock')).toContain('Worktree dock')
+    expect(await screen.press(enter, 'F12', '/')).toContain('Proposal: F12 /')
+    await screen.press(enter, 'r')
+    await screen.press('y')
+    expect(screen.saved().bindings.dock).toBe('f12 /')
+  } finally { await screen.close() }
+})
+
 mounted('prefix overlap and unsafe keys are visible and cannot be saved', async () => {
   const screen = await mount()
   try {

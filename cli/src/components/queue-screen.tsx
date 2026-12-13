@@ -441,8 +441,7 @@ export function QueueScreen(props: QueueScreenProps) {
       props.pauseQueue()
       setClearPreview([...props.queuedMessages])
     } else if (key.name === 'x' && selected?.id) {
-      props.removeQueuedMessage(selected.id)
-      setNotice('Prompt removed · U restores it')
+      setNotice(props.removeQueuedMessage(selected.id) ? 'Prompt removed · U restores it' : 'Prompt could not be removed')
     } else if (key.name === 'u') {
       const count = props.undoQueueRemoval()
       setNotice(
@@ -454,7 +453,7 @@ export function QueueScreen(props: QueueScreenProps) {
       props.moveQueuedMessage(selected.id, -1)
     else if (key.name === ']' && selected?.id)
       props.moveQueuedMessage(selected.id, 1)
-    else if (key.name === 'p') {
+    else if (key.name === 'p' && !key.ctrl && !key.meta) {
       const next = props.queuedMessages[0]
       if (
         props.queuePaused &&
@@ -782,7 +781,9 @@ export function QueueScreen(props: QueueScreenProps) {
       </text>
       <text fg={theme.muted}>
         {!editing && !modeTarget && !clearPreview
-          ? 'A attachments · P pause/resume · Esc Back'
+          ? props.queuePaused
+            ? 'A attachments · P Resume · Esc Back'
+            : 'A attachments · P pause/resume · Esc Back'
           : ''}
       </text>
     </box>

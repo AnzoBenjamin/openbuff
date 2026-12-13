@@ -11,6 +11,7 @@ export type EditorTab = {
   /** A full disk capture that has NOT been accepted as the buffer's save basis. */
   observedConflict?: WorkspaceFileSnapshot
   scroll: number
+  wrap?: boolean
   startLine: number
   nextOffset: number
 }
@@ -63,6 +64,9 @@ export function resolveEditorConflict(tab: EditorTab, choice: 'use-disk' | 'reba
 
 /** Explicitly retained tabs never make room for a preview. Dirty previews promote. */
 export class EditorTabs {
+  activePath?: string
+  onViewChange?: () => void
+  layout?: { direction: 'horizontal' | 'vertical'; ratio: number; secondary: string; line: number }
   private readonly closeListeners = new Set<(path: string, tab: EditorTab) => void>()
 
   constructor(readonly entries = new Map<string, EditorTab>()) {}
@@ -75,13 +79,15 @@ export class EditorTabs {
   close(path: string, expected = this.entries.get(path)): boolean {
     if (!expected || this.entries.get(path) !== expected) return false
     this.entries.delete(path)
+    if (this.activePath === path) this.activePath = this.entries.keys().next().value
+    this.onViewChange?.()
     for (const listener of this.closeListeners) listener(path, expected)
     return true
   }
 
   pin(path: string): void {
     const tab = this.entries.get(path)
-    if (tab) tab.pinned = true
+    if (tab && !tab.pinned) { tab.pinned = true; this.onViewChange?.() }
   }
 
   move(path: string, direction: -1 | 1): boolean {
@@ -91,6 +97,7 @@ export class EditorTabs {
     const reordered = names.map(name => [name, this.entries.get(name)!] as const)
     this.entries.clear()
     for (const [name, tab] of reordered) this.entries.set(name, tab)
+    this.onViewChange?.()
     return true
   }
 
@@ -110,6 +117,7 @@ export class EditorTabs {
     }
     if (replaceable) this.close(...replaceable)
     this.entries.set(snapshot.path, tab)
+    this.onViewChange?.()
     return { tab }
   }
 }

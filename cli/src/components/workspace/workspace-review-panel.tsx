@@ -11,6 +11,7 @@ import {
   reanchorReviewNote, reviewLiveStatus, reviewSide, type WorkspaceReviewCapture, type WorkspaceReviewExportFormat,
   type WorkspaceReviewFilter, type WorkspaceReviewNote, type WorkspaceReviewPort,
 } from '../../workspace/workspace-review'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 import { MultilineInput } from '../multiline-input'
 
@@ -23,6 +24,7 @@ export function WorkspaceReviewInput({ title, placeholder, initial = '', active,
   onSubmit(text: string): void | Promise<void>; onClose(): void
 }) {
   const theme = useTheme()
+  const { t } = useWorkspaceChrome()
   const [input, setInput] = useState({ text: initial, cursorPosition: initial.length, lastEditDueToNav: false })
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -43,15 +45,15 @@ export function WorkspaceReviewInput({ title, placeholder, initial = '', active,
   }
   return <box paddingLeft={1} paddingRight={1} flexDirection="column" width="100%" height="100%" backgroundColor={theme.surface}>
     <text wrapMode="none" fg={theme.primary}>{clean(title)}</text>
-    <text wrapMode="none" fg={theme.muted}>Enter Confirm · Esc Back</text>
+    <text wrapMode="none" fg={theme.muted}>{t('Enter Confirm · Esc Back')}</text>
     <MultilineInput value={input.text} cursorPosition={input.cursorPosition} onChange={change}
       onPaste={createTextPasteHandler(input.text, input.cursorPosition, change)} onSubmit={submit} onKeyIntercept={key => {
       if (key.name === 'escape') { close(); return true }
       return false
-    }} focused={active() && !busy} isInputActive={enabled} minHeight={1} maxHeight={4} placeholder={placeholder} />
-    {busy && <text fg={theme.muted}>Working…</text>}
+    }} focused={active() && !busy} isInputActive={enabled} minHeight={1} maxHeight={4} placeholder={t(placeholder)} />
+    {busy && <text fg={theme.muted}>{t('Working…')}</text>}
     {!!error && <text fg={theme.warning}>{clean(error)}</text>}
-    <Button focusable={false} onClick={close}><text>Back</text></Button>
+    <Button focusable={false} onClick={close}><text>{t('Back')}</text></Button>
   </box>
 }
 
@@ -66,11 +68,12 @@ export function WorkspaceReviewNotes({ store, width, height, revision, currentCa
   onInspectRuns?: (note: WorkspaceReviewNote) => Promise<void>
 }) {
   const theme = useTheme()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const [notes, setNotes] = useState<WorkspaceReviewNote[]>([])
   const [selectedId, setSelectedId] = useState<string>()
   const [filter, setFilter] = useState<WorkspaceReviewFilter>('unresolved')
   const [loaded, setLoaded] = useState(false)
-  const [message, setMessage] = useState('Loading retained notes…')
+  const [message, setMessage] = useState(t('Loading retained notes…'))
   const [inspectingId, setInspectingId] = useState<string>()
   const [offset, setOffset] = useState(0)
   const [replying, setReplying] = useState<WorkspaceReviewNote>()
@@ -82,8 +85,8 @@ export function WorkspaceReviewNotes({ store, width, height, revision, currentCa
   const current = visible[index]
   const inspecting = current !== undefined && inspectingId === current.id
   const detail = inspecting ? [
-    ...current.message.split('\n'), current.overview ? 'Retained review inventory:' : 'Retained patch excerpt:', ...current.patch.split('\n'),
-    ...(current.replies ?? []).flatMap((reply, i) => [`Reply ${i + 1}:`, ...reply.message.split('\n')]),
+    ...current.message.split('\n'), t(current.overview ? 'Retained review inventory:' : 'Retained patch excerpt:'), ...current.patch.split('\n'),
+    ...(current.replies ?? []).flatMap((reply, i) => [t('Reply {0}:', i + 1), ...reply.message.split('\n')]),
   ] : []
   const view = (note: WorkspaceReviewNote) => {
     const live = revision(note)
@@ -109,7 +112,7 @@ export function WorkspaceReviewNotes({ store, width, height, revision, currentCa
   useEffect(() => {
     busy.current = false; confirm.current = undefined; replyId.current = undefined
     setNotes([]); setSelectedId(undefined); setInspectingId(undefined); setReplying(undefined)
-    setLoaded(false); setMessage('Loading retained notes…')
+    setLoaded(false); setMessage(t('Loading retained notes…'))
     refresh()
     return () => { epoch.current++ }
   }, [store])
@@ -119,13 +122,13 @@ export function WorkspaceReviewNotes({ store, width, height, revision, currentCa
   const resolve = () => {
     if (busy.current || !current || current.resolved) return
     if (confirm.current !== current.id) {
-      confirm.current = current.id; setMessage('Press X again to mark this exact note resolved.'); return
+      confirm.current = current.id; setMessage(t('Press X again to mark this exact note resolved.')); return
     }
     confirm.current = undefined
     work(() => store.resolve(current.id), updated => {
       update(updated)
       if (filter === 'unresolved') { setInspectingId(undefined); setOffset(0) }
-      setMessage('Review note resolved. No prompt or Git command was run.')
+      setMessage(t('Review note resolved. No prompt or Git command was run.'))
     })
   }
   const beginReply = () => {
@@ -161,7 +164,7 @@ export function WorkspaceReviewNotes({ store, width, height, revision, currentCa
     else return
     event.preventDefault()
   })
-  if (replying && store.reply) return <WorkspaceReviewInput title={`Reply to review note · ${replying.path}`} placeholder="Add a private reply"
+  if (replying && store.reply) return <WorkspaceReviewInput title={t('Reply to review note · {0}', replying.path)} placeholder="Add a private reply"
     active={() => active() && replyId.current === replying.id} onClose={closeReply} onSubmit={async text => {
       const generation = epoch.current
       const updated = await store.reply!(replying.id, text)
@@ -170,23 +173,23 @@ export function WorkspaceReviewNotes({ store, width, height, revision, currentCa
   const start = Math.max(0, Math.min(index - Math.floor(heightLimit / 2), visible.length - heightLimit))
   const detailStart = Math.max(0, Math.min(detail.length - heightLimit, offset))
   return <box width="100%" height="100%" paddingLeft={1} paddingRight={1} flexDirection="column" backgroundColor={theme.surface}>
-    <text wrapMode="none" fg={theme.primary}>{fit(`Review notes · ${filter === 'unresolved' ? 'Unresolved' : 'All'} (${visible.length})`)}</text>
-    <text wrapMode="none" fg={theme.muted}>{fit('↑↓ Select · Enter Inspect · A Attach · X Resolve · Esc Back')}</text>
-    <text wrapMode="none" fg={theme.muted}>{fit(['F Filter', ...(store.reply ? ['P Reply'] : []), ...(onInspectRuns ? ['L Run evidence'] : []), ...(onInspectExport ? ['M Export MD', 'J Export JSON'] : []), 'R Refresh'].join(' · '))}</text>
+    <text wrapMode="none" fg={theme.primary}>{fit(`${t('Review notes')}${separator}${t(filter === 'unresolved' ? 'Unresolved' : 'All')} (${visible.length})`)}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(t('↑↓ Select · Enter Inspect · A Attach · X Resolve · Esc Back'))}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(['F Filter', ...(store.reply ? ['P Reply'] : []), ...(onInspectRuns ? ['L Run evidence'] : []), ...(onInspectExport ? ['M Export MD', 'J Export JSON'] : []), 'R Refresh'].map(label => t(label)).join(separator))}</text>
     {!!message && <text wrapMode="none" fg={theme.warning}>{fit(message)}</text>}
-    {!visible.length && loaded && <text wrapMode="none" fg={theme.muted}>{fit(filter === 'unresolved' ? 'No unresolved review notes.' : 'No review notes yet.')}</text>}
+    {!visible.length && loaded && <text wrapMode="none" fg={theme.muted}>{fit(t(filter === 'unresolved' ? 'No unresolved review notes.' : 'No review notes yet.'))}</text>}
     {inspecting ? <>
-      <text wrapMode="none" fg={theme.primary}>{fit(`${current.path} · ${current.resolved ? 'resolved · ' : ''}${detailView?.status} · ${reviewSide(current.patch)} · ${current.revision}`)}</text>
-      <text wrapMode="none" fg={theme.muted}>{fit(current.overview ? 'Review-wide snapshot · all captured paths' : `Captured diff lines ${current.startLine}–${current.endLine} · old ${current.oldLine ?? '—'} · new ${current.newLine ?? '—'}`)}</text>
+      <text wrapMode="none" fg={theme.primary}>{fit([current.path, ...(current.resolved ? [t('resolved')] : []), t(detailView?.status ?? 'unknown'), t(reviewSide(current.patch)), current.revision].join(separator))}</text>
+      <text wrapMode="none" fg={theme.muted}>{fit(current.overview ? t('Review-wide snapshot · all captured paths') : t('Captured diff lines {0}–{1} · old {2} · new {3}', current.startLine, current.endLine, current.oldLine ?? t('—'), current.newLine ?? t('—')))}</text>
       {mapped && <>
-        <text wrapMode="none" fg={theme.primary}>{fit(`Mapped candidate · diff lines ${mapped.startLine}–${mapped.endLine} · old ${mapped.oldLine ?? '—'} · new ${mapped.newLine ?? '—'}`)}</text>
-        <text wrapMode="none" fg={theme.muted}>{fit(`Live revision: ${mapped.revision}`)}</text>
+        <text wrapMode="none" fg={theme.primary}>{fit(t('Mapped candidate · diff lines {0}–{1} · old {2} · new {3}', mapped.startLine, mapped.endLine, mapped.oldLine ?? t('—'), mapped.newLine ?? t('—')))}</text>
+        <text wrapMode="none" fg={theme.muted}>{fit(t('Live revision: {0}', mapped.revision))}</text>
       </>}
       {detail.slice(detailStart, detailStart + heightLimit).map((line, i) => <text key={detailStart + i} wrapMode="none">{fit(line)}</text>)}
     </> : visible.slice(start, start + heightLimit).map((note, i) => {
       const { status, candidate } = view(note)
       const selected = start + i === index
-      return <text key={note.id} wrapMode="none" fg={selected ? theme.primary : theme.foreground}>{fit(`${selected ? '›' : ' '} ${note.resolved ? 'resolved · ' : ''}${status}${candidate ? ' · mapped' : ''} · ${note.path}:${note.newLine ?? note.oldLine ?? note.startLine} · ${note.replies?.length ? `[${note.replies.length}] ` : ''}${note.message}`)}</text>
+      return <text key={note.id} wrapMode="none" fg={selected ? theme.primary : theme.foreground}>{fit(`${selected ? marker : ' '} ${note.resolved ? t('resolved') + separator : ''}${t(status)}${candidate ? separator + t('mapped') : ''}${separator}${note.path}:${note.newLine ?? note.oldLine ?? note.startLine}${separator}${note.replies?.length ? `[${note.replies.length}] ` : ''}${note.message}`)}</text>
     })}
   </box>
 }

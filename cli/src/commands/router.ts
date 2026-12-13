@@ -407,6 +407,7 @@ export async function routeUserPrompt(
     (a) => a.kind === 'text',
   )
 
+  const hasReviewCapture = pendingTextAttachments.some(item => item.reviewProvenance !== undefined)
   const trimmed = inputValue.trim()
   // Allow empty messages if there are pending attachments (images or text)
   const hasAttachments = pendingAttachments.length > 0
@@ -482,7 +483,7 @@ export async function routeUserPrompt(
     if (turnSnapshots.isTurnBisectionRunning()) {
       return { status: 'not-started', reason: 'bisection-active' }
     }
-    saveToHistory(trimmed)
+    if (!hasReviewCapture) saveToHistory(trimmed)
     setInputValue({ text: '', cursorPosition: 0, lastEditDueToNav: false })
     setInputMode('default')
     setInputFocused(true)
@@ -570,6 +571,9 @@ export async function routeUserPrompt(
     const commandDef = findCommand(parsedCommand.command)
     if (commandDef) {
       if (commandDef.producesPrompt(parsedCommand.args)) {
+        if (hasReviewCapture && commandDef.name !== 'review') {
+          params = { ...params, saveToHistory: () => {} }
+        }
         const attachmentBlock = commandDef.name === 'review' ? undefined : getPromptAttachmentBlockReason(pendingAttachments)
         if (attachmentBlock) {
           showClipboardMessage(attachmentBlock, { durationMs: 3000 })
@@ -633,7 +637,9 @@ export async function routeUserPrompt(
   }
 
   const prompt = params.preservePromptWhitespace ? inputValue : trimmed
-  saveToHistory(prompt)
+  // The private review queue validates the full request on admission. Never
+  // journal its prompt separately, including when storage refuses admission.
+  if (!hasReviewCapture) saveToHistory(prompt)
   setInputValue({ text: '', cursorPosition: 0, lastEditDueToNav: false })
   return sendPromptCommand(params, prompt)
 }

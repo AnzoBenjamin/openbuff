@@ -412,7 +412,16 @@ cache budgets, timings and measurement limitations.
 
 ## Fresh Workspaces acceptance
 
-The [Linux working-tree receipt](./design/cli-overhaul/FRESH-WORKSPACES-LINUX.json) identifies the modified sources, benchmark measurements, compiled CLI and native authority by digest. It covers this patch only.
+The [Linux working-tree receipt](./design/cli-overhaul/FRESH-WORKSPACES-LINUX.json) identifies the source digests and artifacts for its recorded snapshot. It is historical evidence and does not certify later working-tree changes or hosted cross-platform runs.
+
+The saved-view process restart fixture verifies that private checkpoints restore the composer draft, attachments, editor tabs, split, cursor and disk-conflict state without submitting a request:
+
+```sh
+cd cli
+bun --no-env-file --no-install test --timeout 30000 \
+  --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/__tests__/workspace-views.integration.test.ts
+```
 
 From the repository root, run `bash cli/scripts/test-workspace-ssh.sh` for source or pass an absolute compiled CLI path as the first argument. It requires Linux with OpenSSH client and server, permission to bind loopback, a local account eligible for public-key login, Python 3, Git, tmux and Bun. The fixture uses disposable host/client keys, a private profile and its own tmux servers. It checks pin and grant refusal, actual Files, Changes, Agents, Jobs and terminal control frames, a blocked rival, explicit detach, abrupt client loss, recovery, root substitution refusal and normal host exit. It requires no external provider.
 

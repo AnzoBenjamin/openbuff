@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 
 import { ExtensionsManager, createMcpProbe, type ExtensionsState, type SettingsTarget } from '@openbuff/sdk'
 
+import { useWorkspaceChrome } from './workspace/workspace-chrome'
 import { WorkspaceExtensionsScreen, type WorkspaceExtensionHost } from './workspace/extensions-screen'
 import { loadWorkspaceExtensionsFromDirectory, type ExtensionLoadReport } from '../workspace/extension-loader'
 import { SelectableList, type SelectableListItem } from './selectable-list'
@@ -27,13 +28,14 @@ export type ExtensionsScreenProps = {
   onClose(): void
 }
 
-const grantLabel = (tools: '*' | string[] | undefined, discovered?: number) =>
-  tools === '*' ? `all tools${discovered !== undefined ? ` (${discovered})` : ''}`
-  : tools?.length ? `${tools.length}${discovered !== undefined ? `/${discovered}` : ''} tools`
-  : 'grant needed'
+const grantLabel = (t: (key: string) => string, tools: '*' | string[] | undefined, discovered?: number) =>
+  tools === '*' ? `${t('all tools')}${discovered !== undefined ? ` (${discovered})` : ''}`
+  : tools?.length ? `${tools.length}${discovered !== undefined ? `/${discovered}` : ''} ${t('tools')}`
+  : t('grant needed')
 
 export function ExtensionsScreen(props: ExtensionsScreenProps) {
   const theme = useTheme()
+  const { t, separator } = useWorkspaceChrome(props.workspace?.asciiFallback)
   const manager = useMemo(
     () => new ExtensionsManager({
       cwd: props.cwd,
@@ -69,21 +71,21 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
     if (tab === 'skills')
       return state.skills.entries.map((e) => ({
         id: e.id,
-        label: `${e.enabled ? '●' : '○'} ${e.id}`,
-        secondary: `${e.scope}${e.shadows.length ? ` · overrides ${e.shadows.length}` : ''} · ${e.value.description}`,
+        label: `${t(e.enabled ? '●' : '○')} ${e.id}`,
+        secondary: `${e.scope}${e.shadows.length ? `${separator}${t('overrides')} ${e.shadows.length}` : ''}${separator}${e.value.description}`,
       }))
     return state.mcp.entries.map((e) => {
       const probe = state.probes[e.id]
-      const health = !probe ? '·' : probe.ok ? '●' : '✕'
-      const grant = grantLabel(state.settings.mcpServers[e.id]?.tools, probe?.catalog?.tools.length)
+      const health = t(!probe ? '·' : probe.ok ? '●' : '✕')
+      const grant = grantLabel(t, state.settings.mcpServers[e.id]?.tools, probe?.catalog?.tools.length)
       return {
         id: e.id,
         label: `${health} ${e.id}`,
-        secondary: `${e.enabled ? 'attached' : 'disabled'} · ${e.scope} · ${grant}`,
+        secondary: [t(e.enabled ? 'attached' : 'disabled'), e.scope, grant].join(separator),
         accent: e.enabled && state.settings.mcpServers[e.id]?.tools === undefined,
       }
     })
-  }, [state, tab])
+  }, [state, tab, t, separator])
 
   const selectedId = items[focused]?.id
   const probe = detail ? state?.probes[detail] : undefined
@@ -117,7 +119,7 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
         const op = draft === null ? manager.grant(id, '*', target)
           : draft.size === 0 ? manager.revoke(id, undefined, target)
           : manager.grant(id, [...draft], target)
-        run(op, `Saved ${id} → ${manager.settingsPath(target)}`)
+        run(op, `${t('Saved')} ${id} ${t('→')} ${manager.settingsPath(target)}`)
         setDetail(null)
       }
       return
@@ -130,7 +132,7 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
     if (key.name === 'tab' || key.name === 'left' || key.name === 'right') { setTab((t) => (t === 'mcp' ? 'skills' : 'mcp')); setFocused(0); return }
     if (key.name === 'up') setFocused((i) => Math.max(0, i - 1))
     else if (key.name === 'down') setFocused((i) => Math.min(items.length - 1, i + 1))
-    else if (key.name === 'r') run(manager.reload(), 'Reloaded')
+    else if (key.name === 'r') run(manager.reload(), t('Reloaded'))
     else if (key.name === 'space' && selectedId && state) {
       const entries = tab === 'skills' ? state.skills.entries : state.mcp.entries
       const entry = entries.find((e) => e.id === selectedId)
@@ -143,7 +145,7 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
 
   if (report && props.workspace) return <WorkspaceExtensionsScreen host={props.workspace}
     report={report} suspended={props.suspended} onClose={() => setReport(null)} />
-  if (!state) return <text fg={theme.muted}>Loading extensions…</text>
+  if (!state) return <text fg={theme.muted}>{t('Loading extensions…')}</text>
 
   const diagnostics = state.diagnostics.filter((d) => d.severity !== 'info')
   const grantNeeded = state.mcp.entries.filter((e) => e.enabled && state.settings.mcpServers[e.id]?.tools === undefined)
@@ -151,45 +153,46 @@ export function ExtensionsScreen(props: ExtensionsScreenProps) {
   if (detail) {
     const granted = (name: string) => draft === null || draft.has(name)
     const before = state.settings.mcpServers[detail]?.tools
-    const after = draft === null ? 'all tools' : `${draft.size} tools`
+    const after = draft === null ? t('all tools') : `${draft.size} ${t('tools')}`
     return (
       <box flexDirection="column" width="100%" height="100%">
-        <text fg={theme.foreground}>{`MCP server: ${detail}`}</text>
+        <text fg={theme.foreground}>{`${t('MCP server')}: ${detail}`}</text>
         <text fg={theme.muted}>
-          {!probe ? 'Probing…' : probe.ok ? `● healthy · ${probe.latencyMs}ms · ${discovered.length} tools`
-            : `✕ ${probe.error ?? 'unavailable'}`}
+          {!probe ? t('Probing…') : probe.ok ? `${t('●')} ${t('healthy')}${separator}${probe.latencyMs}ms${separator}${discovered.length} ${t('tools')}`
+            : `${t('✕')} ${probe.error ?? t('unavailable')}`}
         </text>
         <box flexDirection="column" flexGrow={1} minHeight={0}>
-          {discovered.map((t, i) => (
-            <text key={t.name} fg={i === toolFocus ? theme.link : theme.foreground}>
-              {`${granted(t.name) ? '[x]' : '[ ]'} ${t.name}${t.description ? ` — ${t.description.slice(0, 70)}` : ''}`}
+          {discovered.map((tool, i) => (
+            <text key={tool.name} fg={i === toolFocus ? theme.link : theme.foreground}>
+              {`${granted(tool.name) ? '[x]' : '[ ]'} ${tool.name}${tool.description ? ` ${t('—')} ${tool.description.slice(0, 70)}` : ''}`}
             </text>
           ))}
         </box>
-        <text fg={theme.secondary}>{`${grantLabel(before)} → ${after} · save to ${target} (${manager.settingsPath(target)})`}</text>
-        <text fg={theme.muted}>space toggle · a all · n none · r re-discover · tab target · enter save · esc discard</text>
+        <text fg={theme.secondary}>{`${grantLabel(t, before)} ${t('→')} ${after}${separator}${t('save to')} ${target} (${manager.settingsPath(target)})`}</text>
+        <text fg={theme.muted}>{t('space toggle · a all · n none · r re-discover · tab target · enter save · esc discard')}</text>
       </box>
     )
   }
 
+  const tabTitle = (id: Tab, label: string) => tab === id ? `[${t(label)}]` : ` ${t(label)} `
   return (
     <box flexDirection="column" width="100%" height="100%">
       <text fg={theme.foreground}>
-        {`Extensions   ${tab === 'mcp' ? '[MCP servers]' : ' MCP servers '}  ${tab === 'skills' ? '[Skills]' : ' Skills '}${props.workspace ? '  W Workspace' : ''}`}
+        {`${t('Extensions')}   ${tabTitle('mcp', 'MCP servers')}  ${tabTitle('skills', 'Skills')}${props.workspace ? '  ' + t('W Workspace') : ''}`}
       </text>
       {grantNeeded.length > 0 && (
-        <text fg={theme.warning}>{`${grantNeeded.length} MCP server(s) attached with 0 tools exposed — Enter to grant`}</text>
+        <text fg={theme.warning}>{t('{0} MCP server(s) attached with 0 tools exposed — Enter to grant', grantNeeded.length)}</text>
       )}
       <box flexGrow={1} minHeight={0}>
         <SelectableList items={items} focusedIndex={focused} onFocusChange={setFocused}
           onSelect={(item, i) => { setFocused(i); if (tab === 'mcp') openDetail(item.id) }}
-          emptyMessage={tab === 'mcp' ? 'No MCP servers in mcp.json' : 'No skills found'} />
+          emptyMessage={t(tab === 'mcp' ? 'No MCP servers in mcp.json' : 'No skills found')} />
       </box>
       {diagnostics.slice(0, 4).map((d, i) => (
         <text key={i} fg={d.severity === 'error' ? theme.error : theme.warning}>{`${d.severity}: ${d.message}`}</text>
       ))}
       {message && <text fg={theme.muted}>{message}</text>}
-      <text fg={theme.muted}>tab switch · space enable/disable · enter grant tools · r reload · esc close</text>
+      <text fg={theme.muted}>{t('tab switch · space enable/disable · enter grant tools · r reload · esc close')}</text>
     </box>
   )
 }

@@ -9,7 +9,7 @@ import { registerPlanTimelineCommand } from './plan-timeline'
 import { SLASH_COMMANDS } from '../data/slash-commands'
 import { handleUsageCommand } from './usage'
 import { handleContextCommand } from './context'
-import { formatQueuedMessageForHistory } from '../hooks/helpers/send-message'
+import { createQueuedPromptDrainer } from '../hooks/helpers/exit-queue-drain'
 import { handleIndexCommandBlocks } from './index-command'
 import { handleHelpCommand } from './help'
 import { handleImageCommand, parseImageCommandArgs } from './image'
@@ -847,25 +847,11 @@ const COMMAND_HANDLER_BINDINGS: CommandDefinition[] = [
       // history instead of being dropped by the restart, cancel in-flight
       // resources (stream abort controller, bash subprocesses), stop any
       // active stream, and only then exit.
-      useChatStore.getState().pushMessageSnapshot()
-      // Drain one entry at a time (reliability finding
-      // exit-drain-partial-failure-drops-queue): a single all-at-once
-      // clearQueue() before the persistence loop would drop every prompt if
-      // persistence never ran. A persist failure skips only its own entry and
-      // the drain continues (reliability finding
-      // exit-drain-stops-on-first-persist-failure): re-queuing at exit is
-      // unobservable because the in-memory queue cannot survive
-      // process.exit(0), so stopping would lose the failed prompt AND every
-      // remaining queued prompt.
-      for (;;) {
-        const [queued] = params.clearQueue?.(1) ?? []
-        if (!queued) break
-        try {
-          params.saveToHistory(formatQueuedMessageForHistory(queued))
-        } catch {
-          // Skip the failed entry; keep draining the remaining prompts.
-        }
-      }
+      createQueuedPromptDrainer({
+        pushMessageSnapshot: () => useChatStore.getState().pushMessageSnapshot(),
+        clearQueue: (count) => params.clearQueue?.(count) ?? [],
+        saveToHistory: params.saveToHistory,
+      })()
       // Attach mode: detach instead of aborting so the remote run KEEPS
       // RUNNING after the CLI exits. The detach is kicked off here and
       // awaited bounded inside the exit chain (never fire-and-forget:

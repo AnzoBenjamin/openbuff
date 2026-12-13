@@ -8,6 +8,8 @@ import { SelectableList } from './selectable-list'
 import { readLocalJobs, useLocalWorkspaceJobs } from '../hooks/use-local-workspace-jobs'
 import { useServedWorkspaceJobs, type ServedWorkspaceJobsSource } from '../hooks/use-served-workspace-jobs'
 import { useTerminalLayout } from '../hooks/use-terminal-layout'
+import { useWorkspaceChrome } from './workspace/workspace-chrome'
+import { measureTerminalCells } from '../workspace/workspace-release-hardening'
 import { useTheme } from '../hooks/use-theme'
 import { useWorkspaceJobLog } from '../hooks/use-workspace-job-log'
 import { useWorkspaceJobStops } from '../hooks/use-workspace-job-stops'
@@ -88,6 +90,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   WorkspaceJobsScreenProps & { kind: JobsSourceKind; memory: JobsViewMemory; switchScope?: () => void }) {
   const ownsInput = () => !suspended && isInputActive?.() !== false
   const theme = useTheme()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const { terminalWidth, terminalHeight } = useTerminalLayout()
   const width = Math.max(1, terminalWidth - 2)
   // Attached inspection may use the admitted seat, never provision another.
@@ -261,7 +264,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
     stop.generation === generation && (stop.createdAt === undefined || stop.createdAt === selected.createdAt))
   const receiptIndex = receiptId === undefined ? 0 : stops.records.findIndex((stop) => stop.requestId === receiptId)
   const inspectedReceipt = stops.records[receiptIndex]
-  const counts = `${rows.length} shown · ${snapshot.jobs.length} retained · ${snapshot.omitted} omitted`
+  const counts = t('{0} shown · {1} retained · {2} omitted', rows.length, snapshot.jobs.length, snapshot.omitted)
   const status = unavailable ?? (online
     ? snapshot.jobs.length ? 'Live snapshot' : snapshot.omitted ? 'Live · no rows retained' : 'Live · no jobs reported'
     : served
@@ -284,7 +287,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
     const text = label ?? (status === 'unknown' && !record.generation
       ? 'Stop outcome unknown · cleanup not verified' : receiptLabels[status])
     const earlier = record.generation && record.generation !== generation ? ' · previous host generation' : ''
-    return `${text}${earlier}`
+    return t(text) + t(earlier)
   }
 
   useKeyboard((key) => {
@@ -363,8 +366,8 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
   )
   const jobDetails = (cells: number) => selected ? (
     <>
-      {line(`Details · ${jobLabel(selected.label)}`, true, cells)}
-      {line(`Process: ${jobState(selected)} · ${jobAge(selected, observedAt ?? Date.now())}`, false, cells)}
+      {line(t('Details') + separator + jobLabel(selected.label), true, cells)}
+      {line(`${t('Process')}: ${t(jobState(selected))}${separator}${jobAge(selected, observedAt ?? Date.now())}`, false, cells)}
       {line(`Owning session: ${selected.sessionId ?? 'not reported'}`, false, cells)}
       {line('Consumer sessions: not reported', false, cells)}
       {line(`Reported parent agent: ${selected.agentId || 'not reported'}`, false, cells)}
@@ -372,18 +375,18 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
       {line(`Run: ${selected.runId}`, false, cells)}
       {selected.cleanup === 'unconfirmed' && line('Process cleanup unconfirmed', true, cells)}
     </>
-  ) : line('No exact job selected.', false, cells)
+  ) : line(t('No exact job selected.'), false, cells)
   return (
     <box flexDirection="column" paddingLeft={1} paddingRight={1} width="100%" height="100%" backgroundColor={theme.background}>
-      {line(`Jobs · ${scopeLabel}`, true)}
-      {line(status)}
+      {line(t('Jobs') + separator + t(scopeLabel), true)}
+      {line(unavailable ?? t(status))}
       {observedAt !== undefined && line(`Observed ${observationTime(observedAt)}`)}
-      {line(kind === 'attached' ? 'Only jobs reported by the attached host are listed.' : kind === 'shared'
-        ? 'Participating hosts in this worktree and profile.' : 'Process-local capture · logs are tail only.')}
+      {line(t(kind === 'attached' ? 'Only jobs reported by the attached host are listed.' : kind === 'shared'
+        ? 'Participating hosts in this worktree and profile.' : 'Process-local capture · logs are tail only.'))}
       {line(capabilities
-        ? `Capabilities · output ${capabilities.output} · stop ${capabilities.stop} · interactive ${capabilities.interactive} · resize ${capabilities.resize} · reattach ${capabilities.reattach}`
-        : 'Capabilities · not reported by host')}
-      {line(observed ? counts + (filter && mode !== 'filter' ? ` · Filter: ${filter}` : '') : 'No snapshot received.')}
+        ? [t('Capabilities'), `output ${capabilities.output}`, `stop ${capabilities.stop}`, `interactive ${capabilities.interactive}`, `resize ${capabilities.resize}`, `reattach ${capabilities.reattach}`].join(separator)
+        : t('Capabilities · not reported by host'))}
+      {line(observed ? counts + (filter && mode !== 'filter' ? `${separator}${t('Filter')}: ${filter}` : '') : t('No snapshot received.'))}
       {visibleConfirmation ? (
         <>
           {line(`Stop ${sliceTextCells(jobLabel(visibleConfirmation.job.label), 0, Math.max(1, width - 6))}?`, true)}
@@ -392,14 +395,14 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
         </>
       ) : mode === 'receipts' ? (
         <>
-          {line('Stop receipts · exact reported targets', true)}
+          {line(t('Stop receipts · exact reported targets'), true)}
           <SelectableList
             maxHeight={Math.min(bodyHeight, Math.max(1, stops.records.length))}
             focusedIndex={receiptIndex}
             emptyMessage="No stop receipts retained."
             items={stops.records.map((stop) => {
               const label = describe(stop, stop.status === 'confirmed' ? 'Cleanup confirmed' : undefined)
-              return { id: stop.requestId, label: `${sliceTextCells(stop.label ?? 'Job no longer displayed', 0, Math.max(1, width - 15 - label.length))} · ${label}` }
+              return { id: stop.requestId, label: `${sliceTextCells(stop.label ?? 'Job no longer displayed', 0, Math.max(1, width - 15 - measureTerminalCells(label)))}${separator}${label}` }
             })}
             onSelect={(item) => {
               if (!ownsInput()) return
@@ -417,7 +420,7 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
           {mode === 'filter' && (
             <MultilineInput
               focused={!suspended} pasteEnabled={!suspended} isInputActive={ownsInput} minHeight={1} maxHeight={1}
-              placeholder="Filter retained jobs (name, state, exit)…"
+              placeholder={t('Filter retained jobs (name, state, exit)…')}
               value={draft.text} cursorPosition={draft.cursorPosition}
               onChange={editFilter}
               onPaste={createTextPasteHandler(draft.text, draft.cursorPosition, editFilter)}
@@ -435,11 +438,11 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
                 <SelectableList
                   maxHeight={Math.min(bodyHeight, Math.max(1, rows.length))}
                   focusedIndex={index}
-                  emptyMessage={filter && snapshot.jobs.length ? 'No matches in retained jobs.' : 'No rows in this view.'}
+                  emptyMessage={t(filter && snapshot.jobs.length ? 'No matches in retained jobs.' : 'No rows in this view.')}
                   items={rows.map((job, idx) => {
-                    const state = `${jobState(job)} · ${jobAge(job, observedAt ?? Date.now())}`
-                    const title = sliceTextCells(jobLabel(job.label), 0, Math.max(1, listWidth - state.length - 8))
-                    return { id: jobIdentityKey(identifyJob(job, generation)), label: `${idx === index ? '› ' : '  '}${title} · ${state}` }
+                    const state = `${t(jobState(job))}${separator}${jobAge(job, observedAt ?? Date.now())}`
+                    const title = sliceTextCells(jobLabel(job.label), 0, Math.max(1, listWidth - measureTerminalCells(state) - 8))
+                    return { id: jobIdentityKey(identifyJob(job, generation)), label: `${idx === index ? marker + ' ' : '  '}${title}${separator}${state}` }
                   })}
                   onSelect={(item) => {
                     const row = rows.find((job) => jobIdentityKey(identifyJob(job, generation)) === item.id)
@@ -455,32 +458,32 @@ function JobsView({ jobs, served, unavailable, suspended, isInputActive, sourceR
             )}
           </box>
           {mode !== 'filter' && <>
-            {needsSelection && line('Select a job to use its controls.')}
-            {selectedStatus && line(selectedStatus)}
-            {selectedReceipt && line(`${describe(selectedReceipt)} · ${selectedReceipt.label ?? 'selected job'}`, true)}
+            {needsSelection && line(t('Select a job to use its controls.'))}
+            {selectedStatus && line(t(selectedStatus))}
+            {selectedReceipt && line(`${describe(selectedReceipt)}${separator}${selectedReceipt.label ?? 'selected job'}`, true)}
             {message && line(message, true)}
             {actions(<>
-              {online && outputAllowed && selected && selected.state !== 'lost' && action('Enter logs', openLog)}
-              {selected && action(mode === 'details' ? 'D List' : 'D Details', () => setPanel(mode === 'details' ? 'list' : 'details'))}
-              {selected && !selectedStatus && action('X Stop', askStop)}
-              {action('Esc Back', back)}
+              {online && outputAllowed && selected && selected.state !== 'lost' && action(t('Enter logs'), openLog)}
+              {selected && action(t(mode === 'details' ? 'D List' : 'D Details'), () => setPanel(mode === 'details' ? 'list' : 'details'))}
+              {selected && !selectedStatus && action(t('X Stop'), askStop)}
+              {action(t('Esc Back'), back)}
             </>)}
             {(onTaskTerminals || onProblems) && actions(<>
-              {onTaskTerminals && action('T Task terminals', onTaskTerminals)}
-              {onProblems && action('P Problems', onProblems)}
+              {onTaskTerminals && action(t('T Task terminals'), onTaskTerminals)}
+              {onProblems && action(t('P Problems'), onProblems)}
             </>)}
-            {sessionAvailable && actions(action('O Open owning conversation', openSession))}
+            {sessionAvailable && actions(action(t('O Open owning conversation'), openSession))}
             {actions(<>
-              {action('/ Filter', startFilter)}
-              {(jobs || served) && action(online ? 'R Refresh' : 'R Retry', refresh)}
-              {action(`V Receipts${stops.records.length ? ` (${stops.records.length})` : ''}`, () => setPanel('receipts'))}
+              {action(t('/ Filter'), startFilter)}
+              {(jobs || served) && action(t(online ? 'R Refresh' : 'R Retry'), refresh)}
+              {action(`${t('V Receipts')}${stops.records.length ? ` (${stops.records.length})` : ''}`, () => setPanel('receipts'))}
             </>)}
             {actions(<>
-              {line('↑↓ Select · PgUp/PgDn Page')}
-              {switchScope && action(kind === 'shared' ? 'L This process' : 'L Shared', switchScope)}
+              {line(t('↑↓ Select · PgUp/PgDn Page'))}
+              {switchScope && action(t(kind === 'shared' ? 'L This process' : 'L Shared'), switchScope)}
             </>)}
           </>}
-          {mode === 'filter' && line('Enter apply · Esc cancel · empty clears filter')}
+          {mode === 'filter' && line(t('Enter apply · Esc cancel · empty clears filter'))}
         </>
       )}
     </box>

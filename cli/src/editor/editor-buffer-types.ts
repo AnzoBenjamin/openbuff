@@ -2,7 +2,26 @@ import type { EditorBuffer } from './editor-buffer'
 import type { EditorTextStore } from './editor-text-store'
 
 export type EditorSelection = { anchor: number; head: number }
+// Follow unchanged lines on either side of a disk edit, including EOL-only
+// conversions. Inside a rewritten span keep the logical line and clamp it.
+export function reloadLineMap(before: string, after: string) {
+  const oldLines = before.split(/\r\n|\r|\n/), nextLines = after.split(/\r\n|\r|\n/)
+  const oldCount = oldLines.length, count = nextLines.length
+  let first = 0, suffix = 0
+  const common = Math.min(oldCount, count)
+  while (first < common && oldLines[first] === nextLines[first]) first++
+  while (suffix < common - first && oldLines[oldCount - 1 - suffix] === nextLines[count - 1 - suffix]) suffix++
+  return (line: number) => Math.max(0, Math.min(count - 1, line < first ? line
+    : line >= oldCount - suffix ? line + count - oldCount : Math.min(line, Math.max(first, count - suffix - 1))))
+}
+
 export type EditorEdit = { start: number; end: number; text: string }
+// Retain the cache only for the current generation and snapshots explicitly
+// held by consumers. Undo roots never keep flattened document strings.
+export function textReader(store: EditorTextStore, cached?: string) {
+  return () => cached ??= store.toString()
+}
+
 export type PreparedEditorEdits = Readonly<{
   buffer: EditorBuffer
   path: string
@@ -53,8 +72,7 @@ export function prepareUndoHistory(
   return retained
 }
 
-const encoder = new TextEncoder()
-export const size = (text: string) => encoder.encode(text).byteLength
+export const size = (text: string) => Buffer.byteLength(text)
 export const validText = (text: string) => {
   if (typeof text !== 'string' || text.length > TEXT_LIMIT || size(text) > TEXT_LIMIT) return false
   for (let i = 0; i < text.length; i++) {
