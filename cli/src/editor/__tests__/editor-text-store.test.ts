@@ -183,6 +183,24 @@ describe('indexed editor text store', () => {
     }
   })
 
+  test('metadata stays lazy and explicit text access is cached only for the captured generation', () => {
+    const original = 'line\r\n'.repeat(4096)
+    const buffer = make(original)
+    expect(buffer.insert('first')).toBe(true)
+    const first = buffer.snapshot()
+    expect(first.dirty).toBe(true)
+    expect(buffer.storageStats().materializedUnits).toBe(0)
+    expect(first.text === 'first' + original).toBe(true)
+    expect(buffer.snapshot().text === first.text).toBe(true)
+    expect(buffer.storageStats().materializedUnits).toBe(buffer.length)
+    expect(buffer.insert('second')).toBe(true)
+    const second = buffer.snapshot()
+    expect(buffer.storageStats().materializedUnits).toBe(0)
+    expect(buffer.undo()).toBe(true)
+    expect(second.text === 'firstsecond' + original).toBe(true)
+    expect(first.text === 'first' + original).toBe(true)
+  })
+
   test('operation and retained-memory benchmark stays local on 1 MiB documents including snapshot consumers', () => {
     const text = 'const x = 1;\r\n'.repeat(74000)
     const buffer = make(text)
@@ -200,7 +218,11 @@ describe('indexed editor text store', () => {
       expect(stats.materializedUnits).toBe(0)
       expect(buffer.lineRange(39990, 40010).lines).toHaveLength(20)
       // Real callers request snapshots: old roots must never retain full strings.
-      expect(buffer.snapshot().text.length).toBe(buffer.length)
+      const snapshot = buffer.snapshot()
+      expect(snapshot.dirty).toBe(true)
+      expect(buffer.storageStats().materializedUnits).toBe(0)
+      expect(snapshot.text.length).toBe(buffer.length)
+      expect(buffer.storageStats().materializedUnits).toBe(buffer.length)
     }
     const final = buffer.storageStats()
     expect(final.retained.textUnits - initial.retained.textUnits).toBeLessThan(400000)
@@ -238,6 +260,7 @@ describe('indexed editor text store', () => {
     expect(buffer.replaceFromInput(next, 200003)).toBe(true)
     expect(buffer.storageStats().segmentedUnits).toBeLessThan(5000)
     expect(buffer.snapshot().selections).toEqual([{ anchor: 200005, head: 200005 }])
+    expect(buffer.storageStats().materializedUnits).toBe(0)
     expect(buffer.undo()).toBe(true)
     expect(buffer.redo()).toBe(true)
     expect(buffer.snapshot().text).toBe(next)

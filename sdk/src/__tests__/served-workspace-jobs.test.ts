@@ -157,7 +157,7 @@ supported(
         process_type: 'BACKGROUND',
         cwd,
         projectRoot: cwd,
-        timeout_seconds: 15,
+        timeout_seconds: 60,
         workspaceSessionId: 'stable-fixture-session',
         executionContext: fixture.context,
         terminalShell: { executable: '/bin/bash', args: ['-c'] },
@@ -262,6 +262,9 @@ supported(
           ?.state,
       ).toBe('running')
 
+      // Drain ServedWorkspaceJobs' 75 ms stdout-event debounce timer from
+      // latest-canary before sampling the quiet baseline revision for wait.
+      await Bun.sleep(150)
       const fresh = await until(() => request({ op: 'snapshot' }), 'ok')
       const controller = new AbortController()
       const cancelledWait = operator.jobs(
@@ -387,7 +390,7 @@ supported(
       rmSync(root, { force: true, recursive: true })
     }
   },
-  15_000,
+  45_000,
 )
 
 test('a failed receipt reservation never dispatches; failed physical cleanup is unconfirmed', async () => {

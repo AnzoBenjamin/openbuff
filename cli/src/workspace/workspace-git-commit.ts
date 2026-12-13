@@ -12,6 +12,7 @@ import { fdPath, identity, statOrMissing, unlinkGitIndexOwned } from './workspac
 
 import type { CommitHost, ConfigureCommitHost } from './workspace-git-commit-process'
 import type { CommitBasis, CommitCheckout } from './workspace-git-commit-repository'
+import type { WorkspaceGitValidation, WorkspaceGitValidationEvidence } from './workspace-git-validation'
 
 export const WORKSPACE_GIT_COMMIT_MESSAGE_BYTES = 4096
 
@@ -22,6 +23,8 @@ export type WorkspaceGitCommitPreview = {
   branch: string
   head: string | null
   tree: string
+  /** Scoped evidence for this frozen preview only. Absent on older ports. */
+  validation?: WorkspaceGitValidation
   /** All paths changed by this tree against HEAD (not just the selected Changes row). */
   paths: readonly string[]
   /** Complete bounded Git binary patch against HEAD; no token is issued for a clipped patch. */
@@ -39,7 +42,7 @@ export type WorkspaceGitCommitApplyResult = {
   | { kind: 'unknown'; oid: string; branch: string; notice: string }
 
 export interface WorkspaceGitCommitPort {
-  preview(signal?: AbortSignal): Promise<WorkspaceGitCommitPreview>
+  preview(signal?: AbortSignal, evidence?: WorkspaceGitValidationEvidence): Promise<WorkspaceGitCommitPreview>
   /** A token is service-local, single-use and superseded by another preview. Never auto-retry. */
   apply(token: string, message: string, signal?: AbortSignal, stillOwned?: () => boolean): Promise<WorkspaceGitCommitApplyResult>
 }
@@ -194,7 +197,7 @@ export function createLocalWorkspaceGitCommit(root: string, configure?: Configur
   let generation = 0
   let applying = false
   return {
-    async preview(signal) {
+    async preview(signal, evidence) {
       const request = ++generation
       pending = undefined
       const bounded = commitSignal(signal)
@@ -203,7 +206,7 @@ export function createLocalWorkspaceGitCommit(root: string, configure?: Configur
         if (applying) throw new Error('A staged commit is still settling. Refresh after its outcome is shown.')
         const payload = await withCommitCheckout(requested, bounded, async checkout => {
           const basis = await captureCommitBasis(checkout, bounded)
-          const review = await withCommitScratch(checkout.root, scratch => prepareCommitReview(checkout, basis, scratch, bounded),
+          const review = await withCommitScratch(checkout.root, scratch => prepareCommitReview(checkout, basis, scratch, bounded, evidence),
             () => notes.push('Could not remove private staged commit scratch files.'))
           if ((await captureCommitBasis(checkout, bounded)).version !== basis.version) throw stale()
           return { ...review, version: basis.version, branch: basis.branch, head: basis.head }

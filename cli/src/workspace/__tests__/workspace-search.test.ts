@@ -31,13 +31,22 @@ test('path mode traverses lazy directories, retains Unicode names, and applies e
   expect(result.limited).toBe(false)
 })
 
+test('Quick Open ranks recent inventory matches before the cap and favors exact basenames over fuzzy recents', async () => {
+  const paths = ['a/report.ts', 'b/report.ts', 'c/report.ts', 'r_e_p_o_r_t.ts', 'd/excluded.ts']
+  const files = port({ '': { path: '', truncated: false, entries: paths.map(file) } })
+  const options = { kind: 'path' as const, recent: ['gone.ts', 'r_e_p_o_r_t.ts', 'c/report.ts', 'b/report.ts'], maxResults: 2 }
+  expect((await searchWorkspace(files, '', options)).matches.map(match => match.path)).toEqual(['r_e_p_o_r_t.ts', 'c/report.ts'])
+  expect((await searchWorkspace(files, 'report.ts', options)).matches.map(match => match.path)).toEqual(['c/report.ts', 'b/report.ts'])
+  expect((await searchWorkspace(files, 'a/re', options)).matches.map(match => match.path)).toEqual(['a/report.ts'])
+})
+
 test('text mode finds literal content with CRLF line numbers and bounded previews', async () => {
   const files = port({ '': { path: '', truncated: false, entries: [file('unicode-界.txt')] } },
     { 'unicode-界.txt': 'alpha\r\nsecond café needle\rthird needle\n' })
   const result = await searchWorkspace(files, 'needle', { kind: 'text' })
   expect(result.matches).toEqual([
-    { path: 'unicode-界.txt', line: 2, preview: 'second café needle' },
-    { path: 'unicode-界.txt', line: 3, preview: 'third needle' },
+    { path: 'unicode-界.txt', line: 2, preview: 'second café needle', source: 'disk', revision: 'v1' },
+    { path: 'unicode-界.txt', line: 3, preview: 'third needle', source: 'disk', revision: 'v1' },
   ])
 })
 
@@ -101,6 +110,16 @@ test('versioned dirty snapshots override disk and new paths obey shared scope', 
   await assertWorkspaceSearchMatchCurrent(files, result.matches[0]!, buffers)
   buffers[0]!.version++
   await expect(assertWorkspaceSearchMatchCurrent(files, result.matches[0]!, buffers)).rejects.toBeInstanceOf(WorkspaceDocumentStaleError)
+})
+
+test.each(['path', 'text'] as const)('a %s hit refuses another owner with identical path, bytes and numeric version', async kind => {
+  const files = port({})
+  const original = { path: 'hit.txt', text: 'hit', version: 1, owner: {} }
+  const { matches } = await searchWorkspace(files, 'hit', { kind, buffers: [original] })
+  const hit = matches[0]!
+  await assertWorkspaceSearchMatchCurrent(files, hit, [{ ...original }])
+  await expect(assertWorkspaceSearchMatchCurrent(files, hit, [{ ...original, owner: {} }])).rejects.toBeInstanceOf(WorkspaceDocumentStaleError)
+  await expect(assertWorkspaceSearchMatchCurrent(files, hit, [])).rejects.toBeInstanceOf(WorkspaceDocumentStaleError)
 })
 
 test('consumer callbacks provide backpressure and live dirty versions reject changes while paused', async () => {

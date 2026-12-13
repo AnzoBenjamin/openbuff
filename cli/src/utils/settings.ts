@@ -3,7 +3,8 @@ import path from 'path'
 import { getConfigDir } from './auth'
 import { AGENT_MODES } from './constants'
 import { logger } from './logger'
-import { effectiveWorkspaceNavigationKeys, isWorkspaceNavKey, workspaceNavigationConflict, type WorkspaceNavPreferences } from './workspace-keybindings'
+import { effectiveWorkspaceNavigationKeys, WORKSPACE_NAV_KEYS, type WorkspaceNavPreferences } from './workspace-keybindings'
+import { resolveWorkspaceKeymap } from './workspace-command-keymap'
 import {
   patchSettingsFile,
   readRuntimeSettingsFile,
@@ -21,14 +22,34 @@ export interface UiPreferences extends WorkspaceNavPreferences {
   landingView: LandingView
   /** Auto-copy selected terminal text to the system clipboard. */
   autoCopySelection: boolean
+  editorWrap: boolean
+  workspaceChatPercent: 25 | 32 | 40
 }
 
-export const UI_PREFERENCE_DEFAULTS: Readonly<UiPreferences> = {
+export type UiPreferenceScope = 'profile' | 'session'
+export type UiPreferencePatch = { [K in keyof UiPreferences]?: UiPreferences[K] | 'inherit' }
+
+/** The profile writer only replaces top-level values. 'inherit' clears an override without rewriting unrelated JSON. */
+export const UI_PREFERENCES = {
+  theme: { label: 'Theme', choices: ['system', 'dark', 'light'], session: true, terms: 'appearance colors' },
+  landingView: { label: 'Startup landing', choices: ['chat', 'workspace'], session: false, terms: 'launch' },
+  autoCopySelection: { label: 'Auto-copy selection', choices: [true, false], session: true, terms: 'clipboard' },
+  workboardShortcut: { label: 'Workboard shortcut', choices: WORKSPACE_NAV_KEYS, session: false, terms: 'navigation keys' },
+  problemsShortcut: { label: 'Problems shortcut', choices: WORKSPACE_NAV_KEYS, session: false, terms: 'navigation keys' },
+  editorWrap: { label: 'Editor wrap', choices: [false, true], session: true, terms: 'files line wrapping' },
+  workspaceChatPercent: { label: 'Chat width', choices: [25, 32, 40], session: true, terms: 'layout split pane percent' },
+} as const satisfies { [K in keyof Required<UiPreferences>]: {
+  label: string; choices: readonly UiPreferences[K][]; session: boolean; terms: string
+} }
+
+export const UI_PREFERENCE_DEFAULTS: Readonly<Required<UiPreferences>> = {
   theme: 'system',
   landingView: 'chat',
   autoCopySelection: true,
   workboardShortcut: 'off',
   problemsShortcut: 'off',
+  editorWrap: false,
+  workspaceChatPercent: 32,
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -60,12 +81,17 @@ export const getSettingsPath = (): string => {
 
 const profileSettingsPath = () => path.resolve(getSettingsPath())
 const readProfileSettings = () => readSettingsFile(profileSettingsPath())
+const noOverrides = Object.freeze({})
+const sessions = new Map<string, Readonly<Partial<UiPreferences>>>()
+const sessionFor = (filename: string): Readonly<Partial<UiPreferences>> => sessions.get(filename) ?? noOverrides
 
-/** Load the profile settings without creating or repairing a file. */
+/** Apply temporary overrides only in this process and profile. */
 export const loadSettings = (): Settings => {
+  const filename = profileSettingsPath()
+  const session = sessionFor(filename)
   try {
-    const file = readRuntimeSettingsFile(profileSettingsPath())
-    return file.file ? validateSettings(file.values) : DEFAULT_SETTINGS
+    const file = readRuntimeSettingsFile(filename)
+    return { ...(file.file ? validateSettings(file.values) : DEFAULT_SETTINGS), ...session }
   } catch (error) {
     logger.debug(
       {
@@ -73,21 +99,14 @@ export const loadSettings = (): Settings => {
       },
       'Error reading settings',
     )
-    return {}
+    return { ...session }
   }
 }
 
 function uiPreferences(obj: Record<string, unknown>): Partial<UiPreferences> {
-  const settings: Partial<UiPreferences> = {}
-  if (obj.theme === 'system' || obj.theme === 'light' || obj.theme === 'dark')
-    settings.theme = obj.theme
-  if (obj.landingView === 'chat' || obj.landingView === 'workspace')
-    settings.landingView = obj.landingView
-  if (typeof obj.autoCopySelection === 'boolean')
-    settings.autoCopySelection = obj.autoCopySelection
-  if (isWorkspaceNavKey(obj.workboardShortcut)) settings.workboardShortcut = obj.workboardShortcut
-  if (isWorkspaceNavKey(obj.problemsShortcut)) settings.problemsShortcut = obj.problemsShortcut
-  return settings
+  return Object.fromEntries(Object.entries(UI_PREFERENCES).flatMap(([key, row]) =>
+    row.choices.some(choice => choice === obj[key]) ? [[key, obj[key]]] : [],
+  ))
 }
 
 const validateSettings = (obj: Record<string, unknown>): Settings => {
@@ -137,7 +156,10 @@ export const saveSettings = (newSettings: Partial<Settings>): void => {
   }
 }
 
-export type UiPreferencesSnapshot = { values: Partial<UiPreferences> } & (
+export type UiPreferencesSnapshot = {
+  values: Partial<UiPreferences>
+  session: Readonly<Partial<UiPreferences>>
+} & (
   { basis: SettingsFile; issue?: never } | { basis?: never; issue: string }
 )
 
@@ -147,18 +169,19 @@ export function settingsErrorMessage(error: unknown, fallback: string): string {
 }
 
 export function readUiPreferences(): UiPreferencesSnapshot {
+  const session = sessionFor(profileSettingsPath())
   try {
     const basis = readProfileSettings()
     const values = uiPreferences(basis.values)
     if (
       Object.keys(UI_PREFERENCE_DEFAULTS).some(
         (key) =>
-          Object.hasOwn(basis.values, key) && !Object.hasOwn(values, key),
+          Object.hasOwn(basis.values, key) && basis.values[key] !== 'inherit' && !Object.hasOwn(values, key),
       )
     ) {
-      return { values, issue: 'Settings contain an invalid UI preference.' }
+      return { values, session, issue: 'Settings contain an invalid UI preference.' }
     }
-    return { basis, values }
+    return { basis, values, session }
   } catch (error) {
     // Linked files remain readable for existing launch/theme/clipboard consumers.
     let values: Partial<UiPreferences> = {}
@@ -170,7 +193,7 @@ export function readUiPreferences(): UiPreferencesSnapshot {
       /* Keep defaults. */
     }
     return {
-      values,
+      values, session,
       issue: settingsErrorMessage(error, 'Settings could not be read.'),
     }
   }
@@ -216,27 +239,45 @@ export function subscribeWorkspaceNavigationShortcuts(listener: (keys: Required<
 
 export function saveReviewedUiPreferences(
   snapshot: UiPreferencesSnapshot,
-  changes: Partial<UiPreferences>,
+  changes: UiPreferencePatch,
+  scope: UiPreferenceScope = 'profile',
 ): UiPreferencesSnapshot {
   if (!snapshot.basis) throw new Error(snapshot.issue)
-  if (snapshot.basis.filename !== profileSettingsPath())
+  const { filename } = snapshot.basis
+  if (filename !== profileSettingsPath())
     throw new Error('Settings profile changed. Reload and review again.')
-  const patch = uiPreferences({ ...changes })
-  if (Object.keys(patch).length !== Object.keys(changes).length)
-    throw new Error('Only UI preferences can be saved here.')
-  const conflict = workspaceNavigationConflict({ ...snapshot.values, ...patch })
-  if (conflict) throw new Error(conflict)
-  const basis = patchSettingsFile(snapshot.basis, patch)
+  if (snapshot.session !== sessionFor(filename)) throw new Error('Session changed. Reload and review again.')
+  const patch = { ...changes }
+  for (const [key, value] of Object.entries(patch)) {
+    const row = UI_PREFERENCES[key as keyof UiPreferences]
+    if (!Object.hasOwn(UI_PREFERENCES, key) || (value !== 'inherit' && !row.choices.some(choice => choice === value)))
+      throw new Error('Only UI preferences can be saved here.')
+    if (scope === 'session' && !row.session) throw new Error(`${row.label} is profile-only.`)
+  }
+  let basis = snapshot.basis, session = snapshot.session
+  if (scope === 'session') {
+    const current = readProfileSettings()
+    if (current.raw !== basis.raw || current.file?.ino !== basis.file?.ino || current.file?.ctimeNs !== basis.file?.ctimeNs)
+      throw new Error('Settings changed on disk. Reload and review again.')
+    session = Object.freeze(uiPreferences({ ...session, ...patch }))
+    sessions.set(filename, session)
+  } else {
+    const candidate = uiPreferences({ ...basis.values, ...patch })
+    const { issues } = resolveWorkspaceKeymap(basis.values.workspaceKeymap, candidate)
+    if (issues.length) throw new Error(issues.join(' '))
+    basis = patchSettingsFile(basis, patch)
+  }
+  const values = uiPreferences(basis.values)
   if (patch.workboardShortcut !== undefined || patch.problemsShortcut !== undefined) {
-    const keys = effectiveWorkspaceNavigationKeys(uiPreferences(basis.values))
+    const keys = effectiveWorkspaceNavigationKeys(values)
     for (const listener of navKeyListeners) listener(basis.filename, keys)
   }
   const autoCopy = activeAutoCopy.get(basis.filename)
   if (autoCopy && patch.autoCopySelection !== undefined) {
-    autoCopy.enabled = patch.autoCopySelection
+    autoCopy.enabled = session.autoCopySelection ?? values.autoCopySelection ?? UI_PREFERENCE_DEFAULTS.autoCopySelection
     for (const listener of autoCopy.listeners) listener(autoCopy.enabled)
   }
-  return { basis, values: uiPreferences(basis.values) }
+  return { basis, values, session }
 }
 
 /** A landing preference is profile-local and never creates or repairs a file on launch. */

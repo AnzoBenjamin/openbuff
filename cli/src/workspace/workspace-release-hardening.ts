@@ -1,7 +1,20 @@
 import { stripVTControlCharacters } from 'node:util'
 import stringWidth from 'string-width'
 
+import type { CliEnv } from '../types/env'
 import { sliceTextCells } from '../utils/text-boundaries'
+
+export type WorkspaceDisplay = Readonly<{ locale: 'en' | 'zh-CN'; asciiFallback: boolean }>
+
+/** Display-only. Limited terminals need ASCII labels even when the requested locale is Chinese. */
+export function resolveWorkspaceDisplay(
+  env: Pick<CliEnv, 'OPENBUFF_ASCII' | 'TERM' | 'OPENBUFF_WORKSPACE_LOCALE'>,
+  forceAscii = false,
+): WorkspaceDisplay {
+  const asciiFallback = forceAscii || env.OPENBUFF_ASCII === '1' || env.TERM === 'dumb'
+  const locale = !asciiFallback && env.OPENBUFF_WORKSPACE_LOCALE === 'zh-CN' ? 'zh-CN' : 'en'
+  return { locale, asciiFallback }
+}
 
 export type AccessibleThemePolicy = Readonly<{
   asciiFallback: boolean

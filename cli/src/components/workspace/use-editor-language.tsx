@@ -15,6 +15,7 @@ import { cleanActivityText } from '../../utils/agent-activity'
 import { useTheme } from '../../hooks/use-theme'
 import { useOutputReaderStore } from '../../state/output-reader-store'
 import { createTextDocument } from '../../utils/output-document'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 
 type Action = Parameters<EditorLanguagePort['request']>[0]['action']
@@ -42,6 +43,7 @@ export function useEditorLanguage(input: {
   current(): EditorTab | undefined; path(): string; enabled(): boolean; canMutate(): boolean; notice(text: string): void
   update(): void; changed(paths: string[]): void; jump(line: number): void; open(path: string, line?: number): void; width: number; height: number
 }) {
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const theme = useTheme(), request = useRef<AbortController | undefined>(undefined)
   const live = useRef(input); live.current = input
   const versions = useRef(new Map<string, LanguageOwner>()).current
@@ -79,7 +81,7 @@ export function useEditorLanguage(input: {
     const plan = prepareWorkspaceEdits(choice.documents, editorTabsSlotSource(input.tabs))
     if (!plan) { input.notice('Language edit basis changed or exceeded the edit budget. Request again.'); return }
     setChoices([]); setProposalIndex(0); setResult(''); setProposal({ label: choice.label, plan, previews: plan.documents.map(doc => `${doc.path}\n${formatChangePreview(doc.before, doc.after)}`) })
-    input.notice(`${choice.label} preview · ${plan.documents.length} file(s) · Y apply to buffers · save separately`)
+    input.notice(t('{0} preview · {1} file(s) · Y apply to buffers · save separately', choice.label, plan.documents.length))
   }
   const apply = async () => {
     const currentProposal = proposal
@@ -93,7 +95,7 @@ export function useEditorLanguage(input: {
       if (controller.signal.aborted || !live.current.enabled() || !live.current.canMutate()) return
       if (!currentProposal.plan.apply()) throw new Error('Language preview became stale; request again')
       live.current.changed(currentProposal.plan.documents.map(doc => doc.path))
-      setProposal(undefined); setChoices([]); input.notice('Language edits applied to buffers · Undo per file · Ctrl+S saves separately')
+      setProposal(undefined); setChoices([]); input.notice(t('Language edits applied to buffers · Undo per file · Ctrl+S saves separately'))
     } catch (error) { if (!controller.signal.aborted) { setProposal(undefined); input.notice(error instanceof Error ? error.message : String(error)) } }
   }
   const run = async (action: Action, newName?: string) => {
@@ -117,7 +119,7 @@ export function useEditorLanguage(input: {
     const synchronized = new Map<string, LanguageDocumentVersion>([[basis.path, { version, bufferVersion: basis.version, text: basis.text }]])
     const before = basis.text.slice(0, cursor).split(/\r\n|\r|\n/)
     request.current?.abort(); const controller = new AbortController(); request.current = controller
-    setChoices([]); setIndex(0); setProposal(undefined); setResult(''); input.notice(`Language service: ${action}…`)
+    setChoices([]); setIndex(0); setProposal(undefined); setResult(''); input.notice(t('Language service: {0}…', t(action)))
     const bufferIsCurrent = () => live.current.tabs.entries.get(basis.path) === tab && tab.buffer === buffer && !tab.limited &&
       buffer.currentVersion === basis.version && buffer.snapshot().text === basis.text
     const current = () => !controller.signal.aborted && live.current.current() === tab && bufferIsCurrent() &&
@@ -145,10 +147,10 @@ export function useEditorLanguage(input: {
       const selected = (label: string, choose: Choice['choose']): Choice => ({ label, choose: () => { if (!current()) { input.notice('Language result is stale. Request again.'); clear(); return }; return choose() } })
       let next: Choice[] = []
       if (action === 'symbols') {
-        next = symbolsFrom(reply.result).map(row => selected(`${'  '.repeat(Math.min(8, row.depth))}${row.name} · ${row.line + 1}`, () => {
+        next = symbolsFrom(reply.result).map(row => selected(`${'  '.repeat(Math.min(8, row.depth))}${row.name}${separator}${row.line + 1}`, () => {
           const offset = languagePositionOffset(basis.text, row)
           if (offset === undefined) { input.notice('Symbol is outside the current document. Request symbols again.'); setChoices([]); return }
-          input.jump(row.line); tab.buffer.setSelections([{ anchor: offset, head: offset }]); setChoices([]); input.notice(`At ${row.name} · line ${row.line + 1}`)
+          input.jump(row.line); tab.buffer.setSelections([{ anchor: offset, head: offset }]); setChoices([]); input.notice(t('At {0} · line {1}', row.name, row.line + 1))
         }))
       } else if (action === 'format') {
         const choice = formatChoice(reply.result, { ...basis, offset: cursor })
@@ -175,8 +177,8 @@ export function useEditorLanguage(input: {
         stage(choice); return
       } else if (action === 'codeActions') {
         next = codeActionChoices(reply.result, input.root, input.tabs, synchronized).map(choice => selected(choice.label, () => stage(choice)))
-      } else { setResult(JSON.stringify(reply.result, null, 2)?.slice(0, 16 * 1024) ?? 'No results.'); input.notice(`${action} · captured for document version ${basis.version}`); return }
-      setChoices(next); setIndex(0); input.notice(next.length ? `${next.length} ${action} · ↑↓ choose · Enter inspect/jump · Esc close` : `No available ${action} for this version.`)
+      } else { setResult(JSON.stringify(reply.result, null, 2)?.slice(0, 16 * 1024) ?? 'No results.'); input.notice(t('{0} · captured for document version {1}', t(action), basis.version)); return }
+      setChoices(next); setIndex(0); input.notice(next.length ? t('{0} {1} · ↑↓ choose · Enter inspect/jump · Esc close', next.length, t(action)) : t('No available {0} for this version.', t(action)))
     } catch (error) { if (!controller.signal.aborted) input.notice(error instanceof Error ? error.message : String(error)) }
     finally { if (!published) publication?.retire() }
   }
@@ -191,7 +193,7 @@ export function useEditorLanguage(input: {
       if (event.name === 'up' || event.name === 'down') { setProposalIndex(index => Math.max(0, Math.min(proposal.plan.documents.length - 1, index + (event.name === 'up' ? -1 : 1)))); return true }
       if (event.name === 'i') {
         const document = proposal.plan.documents[proposalIndex]
-        if (document) useOutputReaderStore.getState().open({ document: createTextDocument({ id: `language-preview:${document.path}:${document.expectedVersion}`, title: `${proposal.label} · ${document.path}`, text: `BEFORE\n${document.before}\n\nAFTER\n${document.after}`, notice: 'Captured language proposal · applying requires the original live version and disk basis' }) })
+        if (document) useOutputReaderStore.getState().open({ document: createTextDocument({ id: `language-preview:${document.path}:${document.expectedVersion}`, title: `${proposal.label}${separator}${document.path}`, text: `BEFORE\n${document.before}\n\nAFTER\n${document.after}`, notice: 'Captured language proposal · applying requires the original live version and disk basis' }) })
         return true
       }
     }
@@ -200,8 +202,8 @@ export function useEditorLanguage(input: {
   }
   const clean = (text: string) => cleanActivityText(text).replace(/[\u202a-\u202e\u2066-\u2069]/g, '')
   const panel = <>
-    {proposal && <box flexDirection="column" maxHeight={Math.max(4, Math.min(12, input.height - 8))} overflow="hidden"><text fg={theme.primary}>{proposal.label} preview · Y apply to buffer · I inspect · ↑↓ file · {proposalIndex + 1}/{proposal.plan.documents.length} · Esc cancel</text>{(proposal.previews[proposalIndex] ?? '').split('\n').slice(0, 8).map((line, i) => <text key={i} fg={line.startsWith('+') ? theme.success : line.startsWith('-') ? theme.error : theme.muted} wrapMode="none">{sliceTextCells(clean(line), 0, input.width - 2)}</text>)}<Button focusable={false} onClick={() => { void apply() }}><text>Apply to buffers · Y</text></Button></box>}
-    {!!choices.length && <box flexDirection="column" maxHeight={8} overflow="hidden">{choices.slice(Math.max(0, index - 4), Math.max(0, index - 4) + 8).map((row, i) => <text key={i} fg={choices[index] === row ? theme.primary : theme.foreground} wrapMode="none">{`${choices[index] === row ? '›' : ' '} ${sliceTextCells(clean(row.label), 0, input.width - 2)}`}</text>)}</box>}
+    {proposal && <box flexDirection="column" maxHeight={Math.max(4, Math.min(12, input.height - 8))} overflow="hidden"><text fg={theme.primary}>{t('{0} preview · Y apply to buffer · I inspect · ↑↓ file · {1}/{2} · Esc cancel', proposal.label, proposalIndex + 1, proposal.plan.documents.length)}</text>{(proposal.previews[proposalIndex] ?? '').split('\n').slice(0, 8).map((line, i) => <text key={i} fg={line.startsWith('+') ? theme.success : line.startsWith('-') ? theme.error : theme.muted} wrapMode="none">{sliceTextCells(clean(line), 0, input.width - 2)}</text>)}<Button focusable={false} onClick={() => { void apply() }}><text>{t('Apply to buffers · Y')}</text></Button></box>}
+    {!!choices.length && <box flexDirection="column" maxHeight={8} overflow="hidden">{choices.slice(Math.max(0, index - 4), Math.max(0, index - 4) + 8).map((row, i) => <text key={i} fg={choices[index] === row ? theme.primary : theme.foreground} wrapMode="none">{`${choices[index] === row ? marker : ' '} ${sliceTextCells(clean(row.label), 0, input.width - 2)}`}</text>)}</box>}
     {!!result && <text fg={theme.foreground} wrapMode="word">{sliceTextCells(clean(result), 0, Math.max(60, input.width * 5))}</text>}
   </>
   return { run, handle, clear, panel }

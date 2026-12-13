@@ -76,7 +76,22 @@ impl Fixture {
             ..
         } = self;
         drop(authority);
-        let authority = Authority::open(&root, &state, system_clock()).unwrap();
+        let mut last_err = None;
+        let mut opened = None;
+        for _ in 0..25 {
+            match Authority::open(&root, &state, system_clock()) {
+                Ok(a) => {
+                    opened = Some(a);
+                    break;
+                }
+                Err(e) if e.code == "authority-already-held" => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("restart open failed: {e:?}"),
+            }
+        }
+        let authority = opened.unwrap_or_else(|| panic!("restart open failed: {last_err:?}"));
         let mut f = Self {
             base,
             root,

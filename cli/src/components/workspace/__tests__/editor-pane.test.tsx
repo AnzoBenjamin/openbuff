@@ -25,13 +25,13 @@ const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const fixtureRoot = path.resolve('/fixture')
 const source = 'alpha = 1\nbeta = 2\ngamma = 3\n'
 const snapshot = (path: string, text = source): WorkspaceFileSnapshot => ({ path, text, kind: 'text', byteLength: Buffer.byteLength(text), truncated: false, revision: `sha256:${hash(text)}:${Buffer.byteLength(text)}` })
-async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, options?: { width?: number; height?: number; registered?: boolean; observation?: WorkspaceObservation; browser?: boolean; problems?: WorkspaceProblems }) {
+async function fixture(language?: EditorLanguagePort, initialLine?: number, initialSnapshot?: WorkspaceFileSnapshot, rangedFiles?: WorkspaceFilesPort, initialPreview = false, recovered?: Awaited<ReturnType<EditorServices['persistence']['readRecovery']>>, withLifecycle: boolean | EditorServices = false, options?: { width?: number; height?: number; registered?: boolean; observation?: WorkspaceObservation; browser?: boolean; problems?: WorkspaceProblems; tabs?: EditorTabs }) {
   const saves: { path: string; text: string; beforeHash: string }[] = []
   const recovery: unknown[] = []
   const cleared: string[] = []
   const selections: unknown[] = []
   let leave = 0
-  const tabs = new EditorTabs()
+  const tabs = options?.tabs ?? new EditorTabs()
   const injected = typeof withLifecycle === 'object' ? withLifecycle : undefined
   const lifecycle = injected?.lifecycle ?? (withLifecycle ? new EditorLifecycle({
     initializeRecovery: async () => {}, enqueueRecovery: state => { recovery.push(state) },
@@ -82,6 +82,12 @@ async function fixture(language?: EditorLanguagePort, initialLine?: number, init
   }
   await frame()
   return { saves, recovery, cleared, selections, tabs, lifecycle, press, frame, waitForText, leave: () => leave,
+    typeFrame: async (key: string) => {
+      const start = performance.now()
+      await React.act(async () => { send(key) })
+      await React.act(async () => { await screen.renderOnce() })
+      return { ms: performance.now() - start, frame: screen.captureCharFrame() }
+    },
     click: async (label: string) => {
       const rows = (await frame()).split('\n')
       const y = rows.findIndex(row => row.includes(label))
@@ -445,6 +451,111 @@ nativeTest('editor types and explicitly saves exact local bytes through its pers
   } finally { await editor.close() }
 })
 
+nativeTest('clicking surrounding source while editing targets that line at the clicked column', async () => {
+  const original = Array.from({ length: 100 }, (_, i) => `line number ${i}`).join('\r\n')
+  const editor = await fixture(undefined, 51, snapshot('one.ts', original))
+  try {
+    await editor.press('e')
+    await editor.click('number 60')
+    await editor.press('X')
+    const buffer = editor.tabs.entries.get('one.ts')!.buffer
+    expect(buffer.snapshot().text).toBe(original.replace('number 60', 'Xnumber 60'))
+    expect(await editor.frame()).toContain('Line 61/100')
+    await editor.click('number 56')
+    await editor.press('Y')
+    expect(buffer.snapshot().text).toBe(original.replace('number 60', 'Xnumber 60').replace('number 56', 'Ynumber 56'))
+  } finally { await editor.close() }
+})
+
+nativeTest('windowed typing keeps grapheme and mixed-EOL coordinates through batched keys and document jumps', async () => {
+  const prefix = 'a long line of context\r\n'.repeat(200)
+  const suffix = '\nmore\rtext'.repeat(200)
+  const original = `${prefix}aaaaa${suffix}`
+  const editor = await fixture(undefined, 201, snapshot('one.ts', original), undefined, false, undefined, false, { registered: true })
+  try {
+    const buffer = editor.tabs.entries.get('one.ts')!.buffer
+    await editor.press('e')
+    const right = '\x1b[C', left = '\x1b[D', erase = '\x7f'
+    await editor.press(right, right, erase, 'X', 'Y', left, 'Z')
+    expect(buffer.snapshot().text === `${prefix}aXZYaaa${suffix}`).toBe(true)
+    expect(buffer.snapshot().selections[0]?.head).toBe(prefix.length + 3)
+    await editor.press('undo', 'undo', 'undo', 'undo')
+    expect(buffer.snapshot().text === original).toBe(true)
+    await editor.press(left, left, erase)
+    expect(buffer.snapshot().text === `${prefix.slice(0, -2)}aaaaa${suffix}`).toBe(true)
+    await editor.press('undo')
+    await editor.press('enter', 'X', 'Y')
+    expect(buffer.storageStats().materializedUnits).toBe(0)
+    expect(buffer.snapshot().text === `${prefix}\r\nXYaaaaa${suffix}`).toBe(true)
+    await editor.press('\x1b[1;5F', 'Z')
+    expect(buffer.snapshot().text.endsWith(`${suffix}Z`)).toBe(true)
+    await editor.press('\x1b[1;5H', 'T')
+    expect(buffer.snapshot().text.startsWith(`T${prefix}`)).toBe(true)
+    await editor.press('save')
+    expect(editor.saves[0]?.text === `T${prefix}\r\nXYaaaaa${suffix}Z`).toBe(true)
+  } finally { await editor.close() }
+})
+
+nativeTest('mounted typing near the capture limit stays local through frame and synchronous recovery', async () => {
+  const temporary = await mkdtemp(path.join(tmpdir(), 'ob-typing-'))
+  const root = path.join(temporary, 'project'), stateDir = path.join(temporary, 'private')
+  const persistence = createEditorPersistence(root, stateDir)
+  const line = `${'a'.repeat(62)}\r\n`, before = line.repeat(2048), after = `target\r\n${line.repeat(2047)}`
+  const original = before + after
+  const samples: number[] = []
+  let typed = '', materialized = 0, segmented = 0
+  try {
+    await mkdir(root)
+    const lifecycle = new EditorLifecycle(persistence)
+    const editor = await fixture(undefined, 2049, snapshot('one.ts', original), undefined, false, undefined, { persistence, lifecycle }, { registered: true })
+    try {
+      const buffer = editor.tabs.entries.get('one.ts')!.buffer
+      expect(await editor.press('e')).toContain('Editing')
+      for (let i = 0; i < 40; i++) {
+        const key = String.fromCharCode(65 + i % 26)
+        const result = await editor.typeFrame(key)
+        samples.push(result.ms); typed += key
+        expect(result.frame).toContain(`${typed}target`)
+        expect(result.frame).toContain('Line 2049/4097')
+        expect(buffer.currentVersion).toBe(i + 1)
+        expect(buffer.line(2048).text).toBe(`${typed}target`)
+        expect(buffer.length).toBe(original.length + typed.length)
+        const stats = buffer.storageStats()
+        materialized += stats.materializedUnits; segmented += stats.segmentedUnits
+        if (i === 0) expect((await persistence.listRecovery())[0]?.text === before + typed + after).toBe(true)
+      }
+      samples.sort((a, b) => a - b)
+      const p95 = samples[Math.ceil(samples.length * 0.95) - 1]!
+      console.info('mounted editor typing', JSON.stringify({ bytes: Buffer.byteLength(original), frames: samples.length, p95, max: samples.at(-1), materialized, segmented }))
+      expect(materialized).toBe(0)
+      expect(segmented).toBeLessThan(samples.length * 5000)
+      const p95BudgetMs =
+        process.env.OPENBUFF_WORKSPACE_BENCHMARKS === '1'
+          ? 50
+          : process.platform === 'linux'
+            ? 100
+            : 1_000
+      expect(p95).toBeLessThanOrEqual(p95BudgetMs)
+      // A consumer explicitly requesting full text pays once for this generation.
+      expect(buffer.snapshot().text === before + typed + after).toBe(true)
+      expect(buffer.storageStats().materializedUnits).toBe(buffer.length)
+      await editor.press('undo')
+      expect(buffer.snapshot().text === before + typed.slice(0, -1) + after).toBe(true)
+      await editor.press('redo')
+      expect(buffer.snapshot().text === before + typed + after).toBe(true)
+      expect(lifecycle.hasDirty()).toBe(true)
+    } finally { await editor.close() }
+    await persistence.dispose()
+    const reopened = createEditorPersistence(root, stateDir)
+    try {
+      const draft = (await reopened.listRecovery())[0]!
+      expect(draft.text === before + typed + after).toBe(true)
+      expect(draft.version).toBe(42)
+      expect(draft.baseHash).toBe(hash(original))
+    } finally { await reopened.dispose() }
+  } finally { await persistence.dispose(); await rm(temporary, { recursive: true, force: true }) }
+}, 30_000)
+
 nativeTest('a retained editor can save repeatedly after its full text outgrows the browser preview', async () => {
   const temp = await mkdtemp(path.join(tmpdir(), 'ob-pane-save-'))
   const root = path.join(temp, 'project'), file = path.join(root, 'one.ts')
@@ -507,6 +618,137 @@ nativeTest.each(['prop', 'watcher'] as const)('atomic replacement through %s kee
     expect(editor.cleared).toEqual([])
     expect((await files.readFile('one.ts')).mutationBasis).toEqual(after.mutationBasis)
   } finally { await editor.close(); observation?.dispose(); await rm(root, { recursive: true, force: true }) }
+})
+
+nativeTest('restored tabs retain independent wrap and scroll and new tabs take the current profile default', async () => {
+  const previous = process.env.OPENBUFF_CONFIG_DIR
+  const profile = await mkdtemp(path.join(tmpdir(), 'ob-wrap-'))
+  process.env.OPENBUFF_CONFIG_DIR = profile
+  try {
+    await writeFile(path.join(profile, 'settings.json'), JSON.stringify({ editorWrap: true }))
+    const initial = snapshot('one.ts', `first\n${'a'.repeat(100)}END\nlast`)
+    const tabs = new EditorTabs(), restored = tabs.open(initial).tab!
+    restored.scroll = 1; restored.wrap = false
+    const editor = await fixture(undefined, undefined, initial, undefined, false, undefined, false, { width: 40, height: 12, tabs })
+    try {
+      expect(restored.scroll).toBe(1)
+      expect(await editor.frame()).not.toContain('first')
+      expect(await editor.frame()).not.toContain('END')
+      const other = await editor.change(snapshot('two.ts', initial.text))
+      expect(other).toContain('END')
+      expect(tabs.entries.get('two.ts')?.wrap).toBe(true)
+      expect(await editor.press('nextTab')).not.toContain('END')
+      expect(await editor.press('w')).toContain('END')
+      expect(restored.wrap).toBe(true)
+      await editor.press('nextTab'); await editor.press('w')
+      expect(tabs.entries.get('two.ts')?.wrap).toBe(false)
+      expect(await editor.press('nextTab')).toContain('END')
+      expect(restored.scroll).toBe(1)
+    } finally { await editor.close() }
+  } finally {
+    if (previous === undefined) delete process.env.OPENBUFF_CONFIG_DIR
+    else process.env.OPENBUFF_CONFIG_DIR = previous
+    await rm(profile, { recursive: true, force: true })
+  }
+})
+
+nativeTest('wrapped keyboard and page movement traverse a tall line and attach its original source coordinates', async () => {
+  const rows = Array.from({ length: 22 }, (_, i) => `row${String(i).padStart(2, '0')}`.padEnd(33, 'x'))
+  const tall = rows.join('')
+  const editor = await fixture(undefined, undefined, snapshot('one.ts', `${tall}\nnext`), undefined, false, undefined, false, { width: 40, height: 10 })
+  try {
+    const tab = editor.tabs.entries.get('one.ts')!
+    if (!tab.wrap) await editor.press('w')
+    const initial = await editor.frame()
+    const height = initial.split('\n').filter(line => line.includes('row')).length
+    expect(height).toBeGreaterThan(1)
+    expect(initial).not.toContain('row21')
+    const page = await editor.press('\x1b[6~')
+    expect(page).toContain(rows[height]!)
+    expect(page).not.toContain(rows[height - 1]!)
+    expect(tab.scroll).toBe(0)
+    expect(await editor.press('\x1b[5~')).toContain('row00')
+    await editor.press(...Array(21).fill('down'))
+    expect(await editor.frame()).toContain('row21')
+    expect(await editor.frame()).not.toContain('row20')
+    await editor.press('v', 'a')
+    expect(editor.selections.at(-1)).toMatchObject({ startLine: 1, endLine: 1, text: tall })
+    await editor.press('down', 'a')
+    expect(tab.scroll).toBe(1)
+    expect(editor.selections.at(-1)).toMatchObject({ startLine: 1, endLine: 2, text: `${tall}\nnext` })
+    expect(await editor.press('\x1b[A')).toContain('row21')
+    await editor.press('esc'); await editor.press('/'); await editor.press('row14')
+    expect(await editor.press('enter')).toContain('row14')
+    expect(tab.buffer.snapshot().selections[0]?.anchor).toBe(tall.indexOf('row14'))
+  } finally { await editor.close() }
+})
+
+nativeTest('same-tab refresh retains range, bookmark and logical scroll, then clamps them after truncation', async () => {
+  const editor = await fixture()
+  try {
+    const tab = editor.tabs.entries.get('one.ts')!
+    await editor.press('down', 'k', 'v', 'down')
+    expect(tab.scroll).toBe(1)
+    await editor.change(snapshot('one.ts', `inserted\n${source}`))
+    expect(tab.scroll).toBe(2)
+    await editor.press('a')
+    expect(editor.selections.at(-1)).toMatchObject({ startLine: 3, endLine: 4, text: 'beta = 2\ngamma = 3' })
+    await editor.press('esc'); await editor.press('j')
+    expect(tab.scroll).toBe(2)
+    await editor.press('v', 'down')
+    expect(await editor.change(snapshot('one.ts', 'short'))).toContain('Selecting lines 1–1')
+    expect(tab.scroll).toBe(0)
+    await editor.press('a')
+    expect(editor.selections.at(-1)).toMatchObject({ startLine: 1, endLine: 1, text: 'short' })
+  } finally { await editor.close() }
+})
+
+nativeTest('one follow-up observes busy reads and saves, with no callbacks surviving loss of focus', async () => {
+  const reads: { resolve(value: WorkspaceFileSnapshot): void; signal?: AbortSignal }[] = []
+  const files: WorkspaceFilesPort = {
+    listDirectory: async () => ({ path: '', entries: [], truncated: false }),
+    readFile: (_, signal) => new Promise(resolve => reads.push({ resolve, signal })),
+  }
+  let notify!: () => void, finishSave!: () => void, stops = 0
+  const observation: WorkspaceObservation = {
+    subscribe: (_, listener) => { notify = listener; return () => { stops++ } }, dispose: () => {},
+  }
+  const services: EditorServices = { persistence: {
+    save: input => new Promise(resolve => { finishSave = () => resolve({ status: 'saved', revision: hash(input.text), receiptId: 'saved' }) }),
+    readRecovery: async () => undefined, writeRecovery: async () => {}, clearRecovery: async () => {},
+  } }
+  const editor = await fixture(undefined, 2, undefined, files, false, undefined, services, { observation })
+  try {
+    const tab = editor.tabs.entries.get('one.ts')!
+    expect(reads).toHaveLength(1)
+    await editor.press('e')
+    notify(); notify()
+    await React.act(async () => reads[0]!.resolve(snapshot('one.ts', 'superseded')))
+    expect(reads).toHaveLength(2)
+    await React.act(async () => reads[1]!.resolve(snapshot('one.ts', `prefix\n${source}`)))
+    expect(tab.scroll).toBe(2)
+    await editor.press('X')
+    const saved = `prefix\n${source.replace('beta', 'Xbeta')}`
+    expect(tab.buffer.snapshot().text).toBe(saved)
+    await editor.press('save'); notify(); notify()
+    expect(reads).toHaveLength(2)
+    await React.act(async () => finishSave())
+    expect(reads).toHaveLength(3)
+    await editor.press('Z')
+    await React.act(async () => reads[2]!.resolve(snapshot('one.ts', 'changed during save')))
+    expect(tab.buffer.snapshot()).toMatchObject({ baseText: saved, dirty: true, conflict: { text: 'changed during save' } })
+    notify(); notify()
+    await editor.active(false)
+    expect(reads[3]!.signal?.aborted).toBe(true)
+    expect(stops).toBe(1)
+    await React.act(async () => { reads[3]!.resolve(snapshot('one.ts', 'late')); notify() })
+    expect(reads).toHaveLength(4)
+    expect(tab.buffer.snapshot().conflict?.text).toBe('changed during save')
+    await editor.active(true)
+    expect(reads).toHaveLength(5)
+  } finally { await editor.close() }
+  expect(reads[4]!.signal?.aborted).toBe(true)
+  expect(stops).toBe(2)
 })
 
 nativeTest('attachments follow local edits, undo, explicit rebase and in-place reload, not the latest disk observation', async () => {

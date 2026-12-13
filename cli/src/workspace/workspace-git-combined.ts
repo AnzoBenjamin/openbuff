@@ -166,6 +166,7 @@ export async function readCombined(git: GitCheckout, signal?: AbortSignal): Prom
       `${count} × ${reason.replace(/\.$/, '')}`).join('; ')}.` : '',
   ].filter(Boolean).join(' ')
   return { entries: visible, observedAt: Date.now(), combined: own({ head: revision.head }),
+    incomplete: entries.length > MAX_ENTRIES || exclusions.size > 0,
     ...(notice ? { notice } : {}),
   }
 }

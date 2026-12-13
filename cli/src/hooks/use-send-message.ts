@@ -747,7 +747,7 @@ export const useSendMessage = ({
       consumeComposerAttachments: boolean
       reviewOnly?: true
       isCurrent: () => boolean
-      beforeCommit: () => void
+      beforeCommit: (prompt: string, content: MessageContent[] | undefined) => void
     }) => {
       // Access store fresh each call so setters bind to the live store instance.
       const {
@@ -1024,9 +1024,17 @@ export const useSendMessage = ({
           consumeComposerAttachments: !reviewOnly && attachments === undefined,
           reviewOnly,
           isCurrent: isCurrentRunOwner,
-          beforeCommit: () => {
+          beforeCommit: (prompt, parts) => {
             assertNoBisection()
             if (queuedAdmission) {
+              // Resume in the queue authorizes only the captured review. An
+              // ambiguous match cannot authorize replay or discard a checkpoint.
+              const checkpoint = resumableCheckpointRef.current
+              if (reviewScope && checkpoint && !isSeparateCheckpointPrompt(checkpoint, prompt, parts)) {
+                throw new PromptPreparationBlocked(
+                  'Resolve the interrupted turn or edit this review to make a distinct request before resuming.',
+                )
+              }
               if (!queuedAdmission.tryCommit())
                 throw new PromptPreparationBlocked(removedFromQueue.reason)
               queuedAdmissionCommitted = true

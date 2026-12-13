@@ -238,6 +238,24 @@ test('exit receipt must belong to the exact host before a name can be reused', (
   expect(store.load('test')).toMatchObject({ ok: true, record: { state: 'attached' } })
 })
 
+test('host updates retain the live lease and distinguish unresolved PTY cleanup from a clean pane exit', () => {
+  const store = createWorkspaceLifecycleStore(makeTempDir())
+  const lease = store.start(createWorkspaceSessionRecord({ sessionId: 'view', hostId: 'machine', worktreeRoot: '/root', worktreeIdentity: 'project',
+    ownedJobs: [{ jobId: 'workspace-host', generation: 'p', cleanup: 'running', label: 'view' }] }))
+  expect(store.detach(lease).ok).toBe(true)
+  const layout = { activeRoute: 'files' as const, activeTab: 'b.ts', openTabs: ['a.ts', 'b.ts'] }
+  expect(store.checkpointHost('view', 'old', '/root', layout, [])).toBe(false)
+  expect(store.checkpointHost('view', 'p', '/other', layout, [])).toBe(false)
+  expect(store.checkpointHost('view', 'p', '/root', layout, ['draft-1'])).toBe(true)
+  const job = { jobId: 'terminal:project:one', generation: 'gen', label: 'Task', cleanup: 'running' as const }
+  expect(store.observeHostTerminal('view', 'old', job)).toBe(false)
+  expect(store.observeHostTerminal('view', 'p', job)).toBe(true)
+  expect(store.observeHostTerminal('view', 'p', { ...job, generation: 'other', cleanup: 'confirmed' })).toBe(false)
+  expect(store.load('view')).toMatchObject({ record: { state: 'detached', layout, dirtyDraftIds: ['draft-1'], leaseToken: lease.leaseToken } })
+  expect(store.confirmHostExit('view', 'p')).toBe(true)
+  expect(store.load('view')).toMatchObject({ record: { state: 'stopping', partialCleanup: [{ jobId: job.jobId, cleanup: 'unconfirmed' }] } })
+})
+
 test('load keeps legacy draft and cleanup pointers and rejects mismatched legacy identity', () => {
   const dir = makeTempDir()
   const store = createWorkspaceLifecycleStore(dir)

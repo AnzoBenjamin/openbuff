@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { useTheme } from '../../hooks/use-theme'
 import { cleanActivityText } from '../../utils/agent-activity'
 import { sliceTextCells } from '../../utils/text-boundaries'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 import type { WorkspaceBlameCapture, WorkspaceGitLocation, WorkspaceHistoryPage, WorkspaceRevisionFile } from '../../workspace/workspace-git-navigation'
 
@@ -23,8 +24,9 @@ export function WorkspaceHistoryPanel({ port, kind, path, width, height, active,
   active(): boolean; onClose(): void; onCommit(commit: string, path?: string): void | Promise<void>
   onStash(oid: string, component: 'worktree' | 'index' | 'untracked'): void
 }) {
+  const { t, separator, selected: marker, asciiFallback } = useWorkspaceChrome()
   const theme = useTheme()
-  const [frame, update] = useState<Frame>(), [notice, setNotice] = useState('Loading historical capture…')
+  const [frame, update] = useState<Frame>(), [notice, setNotice] = useState(t('Loading historical capture…'))
   const current = useRef<Frame | undefined>(undefined), stack = useRef<Frame[]>([])
   const alive = useRef(false), request = useRef<AbortController | undefined>(undefined)
   const liveActive = useRef(active); liveActive.current = active
@@ -32,7 +34,7 @@ export function WorkspaceHistoryPanel({ port, kind, path, width, height, active,
   const set = (next: Frame) => { current.current = next; update(next) }
   const run = async (read: (signal: AbortSignal) => Promise<View>, push = false, selected = 0) => {
     if (!owns() || request.current) return
-    const controller = new AbortController(); request.current = controller; setNotice('Loading historical capture…')
+    const controller = new AbortController(); request.current = controller; setNotice(t('Loading historical capture…'))
     try {
       const view = await read(controller.signal)
       if (!owns() || request.current !== controller || controller.signal.aborted) return
@@ -100,23 +102,23 @@ export function WorkspaceHistoryPanel({ port, kind, path, width, height, active,
     event.preventDefault()
   })
   const start = Math.max(0, Math.min((frame?.selected ?? 0) - Math.floor(page / 2), count - page))
-  const rows = view?.kind === 'history' ? view.page.entries.map(entry => `${entry.commit.slice(0, 12)} ${entry.date} ${entry.subject} · ${entry.previousPath ? `${entry.previousPath} → ` : ''}${entry.path}`)
-    : view?.kind === 'blame' ? view.capture.lines.map(line => `${line.line} ${line.origin.commit.slice(0, 12)} · ${line.origin.path}:${line.origin.line} ${line.text}`)
-      : view?.kind === 'file' ? view.capture.text.split('\n').map((line, i) => `${i + 1} ${line.replace(/\r$/, '␍')}`)
+  const rows = view?.kind === 'history' ? view.page.entries.map(entry => `${entry.commit.slice(0, 12)} ${entry.date} ${entry.subject}${separator}${entry.previousPath ? `${entry.previousPath} ${t('→')} ` : ''}${entry.path}`)
+    : view?.kind === 'blame' ? view.capture.lines.map(line => `${line.line} ${line.origin.commit.slice(0, 12)}${separator}${line.origin.path}:${line.origin.line} ${line.text}`)
+      : view?.kind === 'file' ? view.capture.text.split('\n').map((line, i) => `${i + 1} ${line.replace(/\r$/, asciiFallback ? '\\r' : '␍')}`)
         : view?.kind === 'stashes' ? view.entries.map(entry => `${entry.oid.slice(0, 12)} ${entry.date} ${entry.label}`) : []
-  const identity = view?.kind === 'history' ? view.page.tip : view?.kind === 'blame' || view?.kind === 'file' ? view.capture.location.commit : 'captured stash OIDs'
+  const identity = view?.kind === 'history' ? view.page.tip : view?.kind === 'blame' || view?.kind === 'file' ? view.capture.location.commit : t('captured stash OIDs')
   const note = view?.kind === 'history' ? view.page.notice : view?.kind === 'blame' || view?.kind === 'file' ? view.capture.notice : view?.notice
   return <box width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={theme.surface}>
-    <text wrapMode="none" fg={theme.primary}>{fit(`${view?.kind ?? kind} · ${path} · read-only`)}</text>
+    <text wrapMode="none" fg={theme.primary}>{fit(t('{0} · {1} · read-only', t(view?.kind ?? kind), path))}</text>
     <text wrapMode="none" fg={theme.muted}>{fit(identity ?? '')}</text>
-    <text wrapMode="none" fg={theme.muted}>{fit(view?.kind === 'stashes' ? '↑↓ Select · W Worktree · I Index · U Untracked · Esc Back' : '↑↓ Select · Enter Historical file · C Commit · N Next page · Esc Back')}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(t(view?.kind === 'stashes' ? '↑↓ Select · W Worktree · I Index · U Untracked · Esc Back' : '↑↓ Select · Enter Historical file · C Commit · N Next page · Esc Back'))}</text>
     {!!(notice || note) && <text wrapMode="none" fg={theme.warning}>{fit(notice || note || '')}</text>}
-    {!rows.length && !notice && <text fg={theme.muted}>No captured entries.</text>}
-    {rows.slice(start, start + page).map((line, i) => <Button key={start + i} focusable={false} isInputActive={owns} onClick={() => { if (owns() && !request.current && current.current) set({ ...current.current, selected: start + i }) }}><text wrapMode="none" fg={start + i === frame?.selected ? theme.primary : theme.foreground}>{fit(`${start + i === frame?.selected ? '› ' : '  '}${line}`)}</text></Button>)}
+    {!rows.length && !notice && <text fg={theme.muted}>{t('No captured entries.')}</text>}
+    {rows.slice(start, start + page).map((line, i) => <Button key={start + i} focusable={false} isInputActive={owns} onClick={() => { if (owns() && !request.current && current.current) set({ ...current.current, selected: start + i }) }}><text wrapMode="none" fg={start + i === frame?.selected ? theme.primary : theme.foreground}>{fit(`${start + i === frame?.selected ? marker : ' '} ${line}`)}</text></Button>)}
     <box flexDirection="row" gap={2}>
-      <Button focusable={false} isInputActive={owns} onClick={back}><text>Back</text></Button>
-      <Button focusable={false} isInputActive={owns} onClick={load}><text>Refresh</text></Button>
-      {view?.kind === 'stashes' ? <>{(['worktree', 'index', 'untracked'] as const).map(component => <Button key={component} focusable={false} isInputActive={owns} onClick={() => stash(component)}><text>{component}</text></Button>)}</> : <><Button focusable={false} isInputActive={owns} onClick={open}><text>Historical file</text></Button><Button focusable={false} isInputActive={owns} onClick={commit}><text>Commit</text></Button></>}
+      <Button focusable={false} isInputActive={owns} onClick={back}><text>{t('Back')}</text></Button>
+      <Button focusable={false} isInputActive={owns} onClick={load}><text>{t('Refresh')}</text></Button>
+      {view?.kind === 'stashes' ? <>{(['worktree', 'index', 'untracked'] as const).map(component => <Button key={component} focusable={false} isInputActive={owns} onClick={() => stash(component)}><text>{t(component)}</text></Button>)}</> : <><Button focusable={false} isInputActive={owns} onClick={open}><text>{t('Historical file')}</text></Button><Button focusable={false} isInputActive={owns} onClick={commit}><text>{t('Commit')}</text></Button></>}
     </box>
   </box>
 }

@@ -55,7 +55,11 @@ export async function verifyGitPlatform(evidence: string) {
     const source = join(root, name)
     await writeFile(source, initial)
     await writeFile(join(root, neighbor), other)
-    git('add', '--', name, neighbor)
+    const queue = 'queue.ts'
+    const queueInitial = 'export const retries = 1\nexport const delay = 5\nexport const name = "queue"\n'
+    const queueDisk = 'export const retries = 3\nexport const delay = 15\nexport const name = "queue"\n'
+    await writeFile(join(root, queue), queueInitial)
+    git('add', '--', name, neighbor, queue)
     git('commit', '--quiet', '-m', 'baseline')
     const oldHead = git('rev-parse', 'HEAD').trim()
     const changes = createLocalWorkspaceGit(root)
@@ -137,6 +141,27 @@ export async function verifyGitPlatform(evidence: string) {
     requireFact((await index.apply(hunkUnstage.token)).kind === 'applied' && indexed() === initial, 'Hunk unstage changed unselected bytes')
     requireFact(await readFile(source, 'utf8') === disk && indexed(neighbor) === other, 'Precise index action changed worktree or neighbor')
     checks.push('stage-and-unstage-exact-hunks-and-lines')
+
+    await writeFile(join(root, queue), queueDisk)
+    for (const group of ['unstaged', 'staged'] as const) {
+      if (group === 'staged') git('add', '--', queue)
+      const snapshot = await changes.status()
+      const entry = snapshot.entries.find(entry => entry.path === queue && entry.group === group)
+      requireFact(entry?.basis?.kind === 'live', `Missing ${group} study fixture`)
+      const base = await index.preview(entry, { kind: 'file' })
+      requireFact(base.kind === 'ready' && base.hunks.length === 1, 'Expected one adjacent study hunk')
+      const lines = base.hunks[0]!.lines
+      const atom = lines.find(line => line.text.includes('retries'))?.atomId
+      const lineIds = lines.filter(line => line.atomId === atom).map(line => line.id)
+      requireFact(lineIds.length === 2, 'Retry and delay edits cannot be selected independently')
+      const pick = await index.preview(entry, { kind: 'lines', version: base.version, lineIds })
+      requireFact(pick.kind === 'ready' && (await index.apply(pick.token)).kind === 'applied', `Failed ${group} study selection`)
+      const expected = group === 'unstaged' ? queueInitial.replace('= 1\n', '= 3\n') : queueDisk.replace('= 3\n', '= 1\n')
+      requireFact(indexed(queue) === expected && await readFile(join(root, queue), 'utf8') === queueDisk &&
+        indexed(name) === initial && indexed(neighbor) === other, 'Retry selection changed neighboring bytes')
+    }
+    git('restore', '--staged', '--', queue)
+    checks.push('stage-and-unstage-adjacent-retry-without-delay')
 
     git('add', '--', name)
     const commit = createLocalWorkspaceGitCommit(root)

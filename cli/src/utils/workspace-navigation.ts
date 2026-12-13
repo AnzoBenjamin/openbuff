@@ -6,7 +6,7 @@ import type { ChatHistoryEntry } from './chat-history'
 import type { InputValue, PendingAttachment } from '../types/store'
 
 export type WorkspaceRoute =
-  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' | 'changes' | 'terminal' | 'problems' | 'workboard' | 'preferences' | 'dock' | 'keymap' }
+  | { readonly kind: 'workspace' | 'activity' | 'jobs' | 'extensions' | 'changes' | 'terminal' | 'problems' | 'workboard' | 'views' | 'preferences' | 'dock' | 'keymap' }
   | { readonly kind: 'files'; readonly location?: Readonly<{ path: string; line: number }> }
   | { readonly kind: 'history'; readonly chatId?: string }
   | { readonly kind: 'coordination'; readonly peerId?: string }
@@ -171,7 +171,12 @@ export function projectWorkspaceWorkers(workers: readonly WorkspaceWorkerView[])
 }
 
 export type WorkspaceDraft = { input: InputValue; attachments: PendingAttachment[] }
-export type WorkspaceDraftTarget = { scope: string; chatId: string }
+export type WorkspaceDraftTarget = {
+  scope: string
+  chatId: string
+  view?: { id: string; revision: string; savedChat: boolean }
+  dockReturn?: true
+}
 
 export function workspaceSelectionScope(worktree: string, socketPath?: string) {
   return JSON.stringify(['workspace', worktree, socketPath ?? null])

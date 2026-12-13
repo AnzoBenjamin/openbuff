@@ -241,7 +241,7 @@ export const prepareUserMessage = async (params: {
   consumeComposerAttachments?: boolean
   reviewOnly?: true
   isCurrent?: () => boolean
-  beforeCommit?: () => void
+  beforeCommit?: (prompt: string, content: MessageContent[] | undefined) => void
   deps: PrepareUserMessageDeps
 }): Promise<{
   userMessageId: string
@@ -369,7 +369,7 @@ export const prepareUserMessage = async (params: {
   )
   const userMessageId = userMessage.id
 
-  params.beforeCommit?.()
+  params.beforeCommit?.(bashContextForPrompt + finalContent, messageContent)
   setMessages((prev) => {
     let next = [...prev, ...bashMessages]
     if (shouldInsertDivider) {

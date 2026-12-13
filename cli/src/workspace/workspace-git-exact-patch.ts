@@ -38,6 +38,37 @@ function split(bytes: Uint8Array): string[] {
   return lines
 }
 
+// Equal counts alone don't establish a pairing. Require an unchanged leading
+// identifier unique to each corresponding line on both sides of the block.
+// This only groups operations. Selection always splices the original LF lines.
+function pairedReplacements(before: string[], after: string[]): boolean {
+  if (before.length < 2 || before.length !== after.length) return false
+  const identifier = /[\p{L}_$][\p{L}\p{N}_$]*/gu
+  const keys = new Set<string>()
+  for (let i = 0; i < before.length; i++) {
+    const left = before[i]!, right = after[i]!
+    let end = 0
+    while (end < left.length && left[end] === right[end]) end++
+    // A partial identifier (e.g. retriesA -> retriesB) isn't a stable key.
+    let key: string | undefined
+    for (const word of left.matchAll(identifier)) {
+      if (word.index + word[0].length >= end) break
+      key = word[0]
+    }
+    if (!key || keys.has(key)) return false
+    keys.add(key)
+  }
+  // A key chosen deeper in one line might also appear in a sibling whose
+  // common prefix ended earlier. Reject every such ambiguous association.
+  return [before, after].every(lines => lines.every(line => {
+    let matches = 0
+    for (const word of line.matchAll(identifier)) {
+      if (keys.has(word[0]) && ++matches > 1) return false
+    }
+    return matches === 1
+  }))
+}
+
 /** Exact regular UTF-8/LF text only. No Git patch input, fuzzy matches or display re-parsing. */
 export function workspaceGitExactPatch(oldBytes: Uint8Array, newBytes: Uint8Array): ExactPatch {
   const old = split(oldBytes)
@@ -84,8 +115,12 @@ export function workspaceGitExactPatch(oldBytes: Uint8Array, newBytes: Uint8Arra
         ...insert.map((text, i) => display('add', boundary + i, text))]
       atoms.push({ hunkId: hunk.id, from, remove, insert, ids })
     }
-    if (a > oldStart && b > newStart) block(oldStart, a - oldStart, next.slice(newStart, b), newStart)
-    else if (a > oldStart) for (let i = oldStart; i < a; i++) block(i, 1, [], newStart)
+    if (a > oldStart && b > newStart) {
+      const insert = next.slice(newStart, b)
+      if (pairedReplacements(old.slice(oldStart, a), insert)) {
+        insert.forEach((text, i) => block(oldStart + i, 1, [text], newStart + i))
+      } else block(oldStart, a - oldStart, insert, newStart)
+    } else if (a > oldStart) for (let i = oldStart; i < a; i++) block(i, 1, [], newStart)
     else for (let i = newStart; i < b; i++) block(oldStart, 0, [next[i]!], i)
   }
 

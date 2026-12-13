@@ -5,28 +5,62 @@ import {
 
 import type { WorkspaceNavPreferences } from './workspace-keybindings'
 
+type WorkspaceCommandInfo = {
+  label: string
+  defaultKey: string
+  description: string
+  slash?: `/${string}`
+  palette?: { id: string; label: string }
+}
+
 /** Bare-Chat destinations only. Contextual shortcuts and effect controls are not commands here. */
 export const WORKSPACE_COMMANDS = {
-  files: { label: 'Files', defaultKey: 'f2', description: 'Open the workspace file browser.' },
-  changes: { label: 'Changes', defaultKey: 'f3', description: 'Open workspace changes.' },
+  files: { label: 'Files', defaultKey: 'f2', description: 'Open the workspace file browser.',
+    slash: '/files', palette: { id: 'files', label: 'Files' } },
+  changes: { label: 'Changes', defaultKey: 'f3', description: 'Browse current local Git changes; /changes <args> keeps short status output',
+    slash: '/changes', palette: { id: 'changes', label: 'Changes' } },
   chat: { label: 'Chat', defaultKey: 'f4', description: 'Return to Chat.' },
-  workspace: { label: 'Workspace', defaultKey: 'f7', description: 'Open the workspace overview.' },
-  activity: { label: 'Agents', defaultKey: 'f8', description: 'Open agent activity.' },
-  extensions: { label: 'Extensions', defaultKey: 'f9', description: 'Open workspace extensions.' },
-  jobs: { label: 'Jobs', defaultKey: 'f10', description: 'Open workspace jobs.' },
-  terminal: { label: 'Terminal', defaultKey: 'off', description: 'Open the task terminals view.' },
-  problems: { label: 'Problems', defaultKey: 'off', description: 'Open workspace diagnostics.' },
-  workboard: { label: 'Workboard', defaultKey: 'off', description: 'Open the Workboard.' },
-  preferences: { label: 'Preferences', defaultKey: 'off', description: 'Open workspace preferences.' },
-  dock: { label: 'Dock', defaultKey: 'off', description: 'Open the worktree dock.' },
-  'captured-changes': { label: 'Captured changes', defaultKey: 'off', description: 'Browse retained change receipts.' },
-} as const satisfies Record<string, { label: string; defaultKey: string; description: string }>
+  workspace: { label: 'Workspace', defaultKey: 'f7', description: 'Open the workspace overview.', slash: '/workspace' },
+  activity: { label: 'Agents', defaultKey: 'f8', description: 'Open agent activity.', palette: { id: 'activity', label: 'Activity' } },
+  extensions: { label: 'Extensions', defaultKey: 'f9', description: 'Manage skills, MCP servers and workspace extensions.', slash: '/extensions' },
+  jobs: { label: 'Jobs', defaultKey: 'f10', description: 'Open workspace jobs.', slash: '/jobs' },
+  terminal: { label: 'Terminal', defaultKey: 'off', description: 'Open the task terminals view.',
+    palette: { id: 'task-terminals', label: 'Task terminals' } },
+  problems: { label: 'Problems', defaultKey: 'off', description: 'Open workspace diagnostics.',
+    palette: { id: 'workspace-problems', label: 'Problems' } },
+  workboard: { label: 'Workboard', defaultKey: 'off', description: 'Open the Workboard.',
+    palette: { id: 'workboard', label: 'Workboard' } },
+  preferences: { label: 'Preferences', defaultKey: 'off', description: 'Open workspace preferences.',
+    palette: { id: 'workspace-preferences', label: 'Workspace preferences' } },
+  dock: { label: 'Dock', defaultKey: 'off', description: 'Open the worktree dock.',
+    palette: { id: 'worktree-dock', label: 'Worktree dock' } },
+  'captured-changes': { label: 'Captured changes', defaultKey: 'off', description: 'Browse retained change receipts.',
+    slash: '/captured-changes', palette: { id: 'captured-changes', label: 'Captured changes' } },
+} as const satisfies Record<string, WorkspaceCommandInfo>
 
 export type WorkspaceCommandId = keyof typeof WORKSPACE_COMMANDS
+type CommandsWith<K extends keyof WorkspaceCommandInfo> = {
+  [Id in WorkspaceCommandId]: K extends keyof typeof WORKSPACE_COMMANDS[Id] ? Id : never
+}[WorkspaceCommandId]
+
+export function workspaceSlash(id: CommandsWith<'slash'>) {
+  const { slash, description } = WORKSPACE_COMMANDS[id]
+  const name = slash.slice(1)
+  return { id: name, label: name, description }
+}
+
+export function workspacePalette(id: CommandsWith<'palette'>, translate: (value: string) => string) {
+  const { palette, description } = WORKSPACE_COMMANDS[id]
+  return { id: palette.id, label: translate(palette.label), description: translate(description) }
+}
 export type WorkspaceKeymapOverrides = Partial<Record<WorkspaceCommandId, string>>
 export type WorkspaceKeymap = Readonly<Record<WorkspaceCommandId, string>>
 
+export const workspaceCommandInfo = (id: WorkspaceCommandId): WorkspaceCommandInfo => WORKSPACE_COMMANDS[id]
+export const workspaceKeyLabel = (key?: string) => key === undefined ? 'Inherit' : key === 'off' ? 'Off' : key.replace(/[a-z]/g, letter => letter.toUpperCase())
+
 const commandIds = Object.keys(WORKSPACE_COMMANDS) as WorkspaceCommandId[]
+export const workspaceCommandIds: readonly WorkspaceCommandId[] = commandIds
 const defaults = Object.fromEntries(commandIds.map(id => [id, WORKSPACE_COMMANDS[id].defaultKey])) as WorkspaceKeymap
 const isCommandId = (id: string): id is WorkspaceCommandId => Object.hasOwn(WORKSPACE_COMMANDS, id)
 const functionKey = /^f(?:[1-4789]|1[0-2])$/i

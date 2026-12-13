@@ -88,6 +88,7 @@ export interface UseChatStreamingReturn {
   moveQueuedMessage: (id: string, direction: -1 | 1) => void
   undoQueueRemoval: () => number
   queueRemovalCount: number
+  hasQueuedReview: () => boolean
   cancelQueuedMessages: (ids?: readonly string[]) => QueuedMessage[]
   queuePaused: boolean
   streamMessageIdRef: MutableRefObject<string | null>
@@ -186,6 +187,7 @@ export function useChatStreaming({
     removeQueuedAttachment,
     undoQueuedAttachmentRemoval,
     queueRemovalCount,
+    hasQueuedReview,
     cancelQueuedMessages,
     updateQueuedMessage,
     removeQueuedMessage,
@@ -276,6 +278,7 @@ export function useChatStreaming({
   const { handleCtrlC } = useQueueControls({
     queuePaused,
     queuedCount,
+    hasQueuedReview,
     clearQueue: cancelQueuedMessages,
     resumeQueue,
     inputHasText: Boolean(inputValue),
@@ -314,6 +317,7 @@ export function useChatStreaming({
     removeQueuedAttachment,
     undoQueuedAttachmentRemoval,
     queueRemovalCount,
+    hasQueuedReview,
     cancelQueuedMessages,
     updateQueuedMessage,
     removeQueuedMessage,

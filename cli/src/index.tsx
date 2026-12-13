@@ -18,7 +18,7 @@ import { CHATGPT_OAUTH_ENABLED } from '@codebuff/common/constants/chatgpt-oauth'
 import { getProjectFileTree } from '@codebuff/common/project-file-tree'
 import { createCliRenderer } from '@opentui/core'
 import { createTestRenderer } from '@opentui/core/testing'
-import { createRoot } from '@opentui/react'
+import { createRoot, flushSync } from '@opentui/react'
 import {
   QueryClient,
   QueryClientProvider,
@@ -27,6 +27,7 @@ import {
 import { red } from 'picocolors'
 import React from 'react'
 
+import type { WorkspaceDraftTarget } from './utils/workspace-navigation'
 import { App } from './app'
 import { useChatStore } from './state/chat-store'
 import { createLaunchIntent, resolveInteractiveLaunchDefaults } from './utils/launch-intent'
@@ -903,6 +904,10 @@ async function main(): Promise<void> {
     const attachAfterPick = React.useRef(showProjectPicker ? savedAttachChatId : undefined)
     const fileTreeRequests = React.useRef(createProjectTreeRequests())
     const switchInFlight = React.useRef(false)
+    // Remember only exact private record references. A later CLI launch needs
+    // an explicit choice in Workspace before restoring an unsent draft.
+    const departures = React.useRef(new Map<string, WorkspaceDraftTarget>())
+    const [dockReturn, setDockReturn] = React.useState<WorkspaceDraftTarget>()
     const [projectSwitchError, setProjectSwitchError] = React.useState<string>()
     const [switchingProject, setSwitchingProject] = React.useState(false)
     const [fileTree, setFileTree] = React.useState<FileTreeNode[]>([])
@@ -944,7 +949,9 @@ async function main(): Promise<void> {
       async (newProjectPath: string, dock?: DockProjectFence) => {
         if (switchInFlight.current || (dock && (!dock.isTargetCurrent() || getAttachTarget()))) return
         switchInFlight.current = true
-        setSwitchingProject(true)
+        // Detach Chat and its subscriptions before changing the process-wide
+        // root. Even a single render during preparation would mix two scopes.
+        flushSync(() => setSwitchingProject(true))
         setProjectSwitchError(undefined)
         fileTreeRequests.current.invalidate()
         const previousProjectRoot = getProjectRoot()
@@ -985,6 +992,8 @@ async function main(): Promise<void> {
               await initializeSkillRegistry({
                 trustProjectSkills: switchedTrust,
               })
+              if (dock && (!dock.isTargetCurrent() || getProjectRoot() !== newProjectPath))
+                throw new Error('Worktree dock admission changed during preparation.')
             },
             recover: async () => {
               resetDeferredRegistryLoads()
@@ -1011,10 +1020,17 @@ async function main(): Promise<void> {
             setFileTree([])
             return
           }
+          const returning = dock?.targetScope && dock.profile
+            ? departures.current.get(JSON.stringify([dock.profile, dock.targetScope])) : undefined
+          if (dock?.departure && dock.profile) {
+            departures.current.set(JSON.stringify([dock.profile, dock.departure.scope]), dock.departure)
+          }
+          setDockReturn(returning && { ...returning, dockReturn: true })
           if (attachAfterPick.current) {
             setCurrentChatId(attachAfterPick.current)
             attachAfterPick.current = undefined
-          } else startNewChat()
+          } else if (returning && !returning.view?.savedChat) setCurrentChatId(returning.chatId)
+          else startNewChat()
           useChatStore.getState().reset()
 
           // Track directory change (avoid logging full paths for privacy)
@@ -1067,9 +1083,11 @@ async function main(): Promise<void> {
       [trustProjectAgents, hasAgentOverride, isPublishCommand],
     )
 
+    if (switchingProject && !showProjectPickerScreen) return <text>Opening project…</text>
     return (
       <App
         key={currentProjectRoot}
+        dockReturn={dockReturn}
         initialPrompt={initialPrompt}
         agentId={agent}
         fileTree={fileTree}

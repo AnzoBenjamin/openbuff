@@ -12,6 +12,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import { SLASH_COMMANDS } from '../../../data/slash-commands'
+import { resolveWorkspaceKeymap, WORKSPACE_COMMANDS } from '../../../utils/workspace-command-keymap'
 import {
   findWorkspaceShortcuts,
   preferenceChanges,
@@ -57,6 +59,62 @@ test('shortcut changes refuse collisions and reserved keys; a reviewed save upda
   } finally { stop() }
 }))
 
+test('reviewed shortcuts validate the entire binding map including inherited aliases', () => withProfile((file, root) => {
+  mkdirSync(join(root, 'profile'))
+  for (const dock of ['F12 C', 'f12']) {
+    const raw = JSON.stringify({ workspaceKeymap: { dock } })
+    writeFileSync(file, raw)
+    expect(() => saveReviewedUiPreferences(readUiPreferences(), { workboardShortcut: 'f12' })).toThrow(/Workboard.*Dock/)
+    expect(readFileSync(file, 'utf8')).toBe(raw)
+  }
+  writeFileSync(file, JSON.stringify({ workspaceKeymap: { dock: 'F12 C', workboard: 'off' } }))
+  const saved = saveReviewedUiPreferences(readUiPreferences(), { workboardShortcut: 'f12' })
+  expect(saved.values.workboardShortcut).toBe('f12')
+}))
+
+test('editor and layout choices validate strictly and session changes stay within the profile', () => withProfile((file, root) => {
+  mkdirSync(join(root, 'profile'))
+  const raw = '{"editorWrap":true,"workspaceChatPercent":40,"future":9007199254740993}'
+  writeFileSync(file, raw)
+  expect(loadSettings()).toMatchObject({ editorWrap: true, workspaceChatPercent: 40 })
+  const before = readUiPreferences()
+  const session = saveReviewedUiPreferences(before, { editorWrap: false, workspaceChatPercent: 25 }, 'session')
+  expect(loadSettings()).toMatchObject({ editorWrap: false, workspaceChatPercent: 25 })
+  expect(readFileSync(file, 'utf8')).toBe(raw)
+  expect(() => saveReviewedUiPreferences(before, { editorWrap: true }, 'session')).toThrow(/changed/)
+  const original = process.env.OPENBUFF_CONFIG_DIR
+  try {
+    process.env.OPENBUFF_CONFIG_DIR = join(root, 'another')
+    expect(readUiPreferences().session).toEqual({})
+    expect(() => saveReviewedUiPreferences(session, { editorWrap: true }, 'session')).toThrow(/profile changed/)
+  } finally { process.env.OPENBUFF_CONFIG_DIR = original }
+  const restored = saveReviewedUiPreferences(session, { editorWrap: 'inherit', workspaceChatPercent: 'inherit' }, 'session')
+  expect(loadSettings()).toMatchObject({ editorWrap: true, workspaceChatPercent: 40 })
+  const saved = saveReviewedUiPreferences(restored, { editorWrap: false, workspaceChatPercent: 32 })
+  expect(loadSettings()).toMatchObject({ editorWrap: false, workspaceChatPercent: 32 })
+  expect(readFileSync(file, 'utf8')).toContain('9007199254740993')
+  expect(() => saveReviewedUiPreferences(saved, { workspaceChatPercent: 41 } as never)).toThrow(/Only UI/)
+  expect(() => saveReviewedUiPreferences(saved, { landingView: 'workspace' }, 'session')).toThrow(/profile/)
+  writeFileSync(file, '{"editorWrap":"true","workspaceChatPercent":"25"}')
+  expect(readUiPreferences().issue).toMatch(/invalid/)
+  expect(loadSettings().workspaceChatPercent).toBeUndefined()
+  expect(loadSettings().editorWrap).toBeUndefined()
+}))
+
+test('inherit restores the lower scope while explicit defaults and disabled bindings stay distinguishable', () => withProfile((file, root) => {
+  mkdirSync(join(root, 'profile'))
+  writeFileSync(file, '{"theme":"dark","workboardShortcut":"f1","future":9007199254740993}')
+  const before = readUiPreferences()
+  const reset = saveReviewedUiPreferences(before, { theme: 'system', workboardShortcut: 'off' })
+  expect(reset.values).toEqual({ theme: 'system', workboardShortcut: 'off' })
+  const inherit = saveReviewedUiPreferences(reset, { theme: 'inherit', workboardShortcut: 'inherit' })
+  expect(inherit.values).toEqual({})
+  expect(readUiPreferences().issue).toBeUndefined()
+  expect(loadSettings().theme).toBeUndefined()
+  expect(readFileSync(file, 'utf8')).toContain('9007199254740993')
+  expect(() => saveReviewedUiPreferences(inherit, { provider: 'inherit' } as never)).toThrow(/Only UI/)
+}))
+
 test('read-only defaults; reviewed creation feeds the existing launch and settings readers', () =>
   withProfile((file) => {
     const snapshot = readUiPreferences()
@@ -64,12 +122,9 @@ test('read-only defaults; reviewed creation feeds the existing launch and settin
     expect(snapshot.issue).toBeUndefined()
     expect(loadLandingViewPreference()).toBe('chat')
     expect(existsSync(file)).toBe(false)
-    expect(
-      preferenceChanges(
-        {},
-        { theme: 'system', landingView: 'chat', autoCopySelection: true },
-      ),
-    ).toEqual({})
+    expect(preferenceChanges({}, {})).toEqual({})
+    expect(preferenceChanges({}, { autoCopySelection: true })).toEqual({ autoCopySelection: true })
+    expect(preferenceChanges({ editorWrap: false }, {})).toEqual({ editorWrap: 'inherit' })
     expect(
       saveReviewedUiPreferences(snapshot, {
         theme: 'dark',
@@ -205,6 +260,26 @@ test('a different profile or another settings writer prevents the reviewed save'
     expect(readFileSync(lock, 'utf8')).toBe('another writer')
     expect(existsSync(file)).toBe(false)
   }))
+
+test('shortcut help follows bare Chat remaps and links only registered slash and palette actions', () => {
+  const { bindings } = resolveWorkspaceKeymap({ files: 'off', changes: 'f2', dock: 'f12 c', terminal: 'f12 /' })
+  const find = (text: string) => findWorkspaceShortcuts(text, 'Navigation', undefined, bindings)
+  const nav = find('').filter(entry => entry.context === 'bare Chat')
+  expect(nav.map(entry => entry.label)).toEqual(Object.values(WORKSPACE_COMMANDS).map(command => command.label))
+  expect(find('F2').map(entry => entry.command)).toEqual(['/changes'])
+  expect(find('/files')).toMatchObject([{ keys: 'Off', label: 'Files' }])
+  expect(find('f12 c worktree-dock')).toMatchObject([{ keys: 'F12 C', label: 'Dock', palette: 'Worktree dock' }])
+  expect(find('task terminals')).toMatchObject([{ keys: 'F12 /', label: 'Terminal' }])
+  expect(find('workspace-preferences')).toMatchObject([{ palette: 'Workspace preferences' }])
+  for (const { command, description } of nav) if (command) {
+    const matches = SLASH_COMMANDS.filter(item => `/${item.id}` === command)
+    expect(matches).toHaveLength(1)
+    expect(matches[0]?.description).toBe(description!)
+  }
+  const palette = nav.flatMap(item => item.paletteId ? [item.paletteId] : [])
+  expect(new Set(palette).size).toBe(palette.length)
+  expect(findWorkspaceShortcuts('needs me workboard')).toMatchObject([{ keys: 'T', context: 'Workboard' }])
+})
 
 test('theme precedence and shortcut filters match the runtime contexts', () => {
   expect(

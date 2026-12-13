@@ -34,6 +34,7 @@ export type CliEnv = BaseEnv & {
   // Terminal detection (for tmux/screen passthrough)
   OPENBUFF_WORKSPACE_HOST?: string
   OPENBUFF_ASCII?: string
+  OPENBUFF_WORKSPACE_LOCALE?: string
   TERM?: string
   TMUX?: string
   STY?: string

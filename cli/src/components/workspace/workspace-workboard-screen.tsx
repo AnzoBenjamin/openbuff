@@ -1,6 +1,7 @@
 import { useKeyboard } from '@opentui/react'
 import { useLayoutEffect, useRef, useState } from 'react'
 
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 import { MultilineInput } from '../multiline-input'
 import { useTerminalLayout } from '../../hooks/use-terminal-layout'
@@ -37,6 +38,7 @@ const badge = { live: 'live', 'last-seen': 'last seen', retained: 'retained', un
 /** A board is a read projection. Sticky selection is separate from a busy, exact inspection. */
 export function WorkspaceWorkboardScreen(props: Props) {
   const theme = useTheme()
+  const { t, separator, selected: marker, marked } = useWorkspaceChrome()
   const { terminalWidth, terminalHeight } = useTerminalLayout()
   const cells = Math.max(1, terminalWidth - 2)
   const wide = cells >= 105 && terminalHeight >= 22
@@ -153,49 +155,49 @@ export function WorkspaceWorkboardScreen(props: Props) {
   const label = (value: string, width = cells, emphasis = false) => <text height={1} flexShrink={0} wrapMode="none" fg={emphasis ? theme.primary : theme.muted}>{fit(value, width)}</text>
   const action = (name: string, fn: () => void) => <Button focusable={false} isInputActive={available} onClick={fn}>{label(name, cells, true)}</Button>
   const sourceName = (item: WorkboardItem) => (props.worktrees?.length ?? 0) > 1 ? props.worktrees?.find(root => root.scope === item.scope)?.label : undefined
-  const heading = next ? `T Next needs me · ${sourceName(next) ? sourceName(next) + ' · ' : ''}${next.source}: ${next.title}` : 'Next needs me · none in admitted observations'
+  const heading = next ? `${t('T Next needs me')}${separator}${sourceName(next) ? sourceName(next) + separator : ''}${t(next.source)}: ${next.title}` : t('Next needs me · none in admitted observations')
 
   return <box width="100%" height="100%" paddingX={1} flexDirection="column" overflow="hidden" backgroundColor={theme.background}>
-    {label(`Workboard · ${props.title}`, cells, true)}
+    {label(t('Workboard') + separator + props.title, cells, true)}
     {next ? action(heading, () => { void inspect(true) }) : label(heading)}
     <box height={1} flexShrink={0} flexDirection="row" gap={2} overflow="hidden">
       {filters.map(([filter, title], i) => <Button key={filter} focusable={false} isInputActive={available} onClick={() => reach(filter)}>
-        <text fg={filter === view.filter ? theme.primary : theme.muted} wrapMode="none">{`${i + 1} ${filter === view.filter ? '[' + title + ']' : title}`}</text>
+        <text fg={filter === view.filter ? theme.primary : theme.muted} wrapMode="none">{`${i + 1} ${filter === view.filter ? '[' + t(title) + ']' : t(title)}`}</text>
       </Button>)}
     </box>
     {view.search ? <MultilineInput value={input.text} cursorPosition={input.cursorPosition} minHeight={1} maxHeight={1}
-      placeholder="Filter workboard (title, state, source)…" focused={active()} isInputActive={active}
+      placeholder={t('Filter workboard (title, state, source)…')} focused={active()} isInputActive={active}
       onChange={updateInput} onPaste={createTextPasteHandler(input.text, input.cursorPosition, updateInput)}
       onSubmit={value => { if (active()) change({ query: (value ?? input).text, search: false }) }}
       onKeyIntercept={key => { if (key.name !== 'escape' || !active()) return false; change({ search: false }); return true }} />
-      : label(`/ Filter${view.query ? `: ${view.query}` : ''} · ${filtered.length} results${props.sourceNotice ? ` · ${props.sourceNotice}` : ''}`)}
+      : label(`${t('/ Filter')}${view.query ? `: ${view.query}` : ''}${separator}${t('{0} results', filtered.length)}${props.sourceNotice ? separator + props.sourceNotice : ''}`)}
     <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0} gap={2} overflow="hidden">
       <box flexDirection="column" width={listWidth} minHeight={0} overflow="hidden">
-        {!filtered.length && label('No results in this tab.', listWidth)}
+        {!filtered.length && label(t('No results in this tab.'), listWidth)}
         {filtered.slice(start, start + page).map(item => <Button key={item.key} focusable={false} isInputActive={available} onClick={() => pick(item)} height={1}>
-          <text fg={row?.key === item.key ? theme.primary : theme.foreground} wrapMode="none">{fit(`${row?.key === item.key ? '›' : ' '} ${props.pins.includes(item.key) ? '◆ ' : ''}${sourceName(item) ? sourceName(item) + ' · ' : ''}${item.source} · ${item.title} · ${item.status}${item.freshness === 'last-seen' ? ' (last seen)' : ''}`, listWidth)}</text>
+          <text fg={row?.key === item.key ? theme.primary : theme.foreground} wrapMode="none">{fit(`${row?.key === item.key ? marker : ' '} ${props.pins.includes(item.key) ? marked + ' ' : ''}${sourceName(item) ? sourceName(item) + separator : ''}${t(item.source)}${separator}${item.title}${separator}${t(item.status)}${item.freshness === 'last-seen' ? ` (${t('last seen')})` : ''}`, listWidth)}</text>
         </Button>)}
       </box>
       {wide && <box flexDirection="column" width={detailWidth} overflow="hidden" paddingX={1} backgroundColor={theme.surface}>
-        {label(row ? row.title : 'Select a row', detailWidth - 2, true)}
-        {row && <>{label(`${row.source} · ${row.status} · ${badge[row.freshness]}`, detailWidth - 2)}
+        {label(row ? row.title : t('Select a row'), detailWidth - 2, true)}
+        {row && <>{label([t(row.source), t(row.status), t(badge[row.freshness])].join(separator), detailWidth - 2)}
           {row.detail && <text fg={theme.foreground} wrapMode="word" maxHeight={7}>{row.detail}</text>}
-          {row.inspected && label('Inspected here · outcome unchanged', detailWidth - 2)}
-          {label('Inspecting does not accept, resolve or start work.', detailWidth - 2)}</>}
+          {row.inspected && label(t('Inspected here · outcome unchanged'), detailWidth - 2)}
+          {label(t('Inspecting does not accept, resolve or start work.'), detailWidth - 2)}</>}
       </box>}
     </box>
-    {!wide && label(row ? `${row.status} · ${badge[row.freshness]}${row.inspected ? ' · inspected here' : ''}` : '↑↓ Select · Enter Inspect')}
-    {label(notice || 'Moving through the board never launches work.')}
+    {!wide && label(row ? `${t(row.status)}${separator}${t(badge[row.freshness])}${row.inspected ? separator + t('inspected here') : ''}` : t('↑↓ Select · Enter Inspect'))}
+    {label(t(notice || 'Moving through the board never launches work.'))}
     <box height={1} flexShrink={0} flexDirection="row" gap={2} overflow="hidden">
-      {action('Enter Inspect', () => { void inspect(false) })}{props.onPin && action('P Pin/unpin', () => { void pin() })}
-      {action('R Refresh', () => { props.onRefresh(); setNotice('Refreshing scoped observations…') })}
-      {action('Esc Back', props.onClose)}
+      {action(t('Enter Inspect'), () => { void inspect(false) })}{props.onPin && action(t('P Pin/unpin'), () => { void pin() })}
+      {action(t('R Refresh'), () => { props.onRefresh(); setNotice('Refreshing scoped observations…') })}
+      {action(t('Esc Back'), props.onClose)}
     </box>
     <box height={1} flexShrink={0} flexDirection="row" gap={2} overflow="hidden">
-      {row?.target.kind === 'session' && props.onDestination && action('O Open exact target', navigate)}
-      {props.onChanges && action('C Changes', props.onChanges)}{props.onPreferences && action('S Preferences', props.onPreferences)}
-      {props.onDock && action('D Dock', props.onDock)}
-      {!!props.worktrees?.length && action(view.scope ? `W ${props.worktrees.find(root => root.scope === view.scope)?.label ?? 'Unavailable'}` : 'W All scopes', cycleScope)}
+      {row?.target.kind === 'session' && props.onDestination && action(t('O Open exact target'), navigate)}
+      {props.onChanges && action(t('C Changes'), props.onChanges)}{props.onPreferences && action(t('S Preferences'), props.onPreferences)}
+      {props.onDock && action(t('D Dock'), props.onDock)}
+      {!!props.worktrees?.length && action(view.scope ? `W ${props.worktrees.find(root => root.scope === view.scope)?.label ?? t('Unavailable')}` : t('W All scopes'), cycleScope)}
     </box>
   </box>
 }

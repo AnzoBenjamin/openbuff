@@ -4,6 +4,7 @@ import {
   evaluatePerformanceBudget,
   measureTerminalCells,
   resolveAccessibleThemePolicy,
+  resolveWorkspaceDisplay,
   truncateToTerminalCells,
 } from '../workspace-release-hardening'
 
@@ -23,6 +24,19 @@ describe('P11 accessibility, Unicode cell mapping, and performance budgets', () 
 
     // ASCII fallback uses '...'
     expect(truncateToTerminalCells('abcdefghij', 6, { asciiFallback: true })).toBe('abc...')
+  })
+
+  test('resolves explicit workspace language with a readable English ASCII fallback', () => {
+    expect(resolveWorkspaceDisplay({})).toEqual({ locale: 'en', asciiFallback: false })
+    expect(resolveWorkspaceDisplay({ OPENBUFF_WORKSPACE_LOCALE: 'fr' }).locale).toBe('en')
+    const requested = { OPENBUFF_WORKSPACE_LOCALE: 'zh-CN' }
+    expect(resolveWorkspaceDisplay(requested).locale).toBe('zh-CN')
+    for (const env of [{ TERM: 'dumb' }, { OPENBUFF_ASCII: '1' }]) {
+      expect(resolveWorkspaceDisplay({ ...requested, ...env })).toEqual({ locale: 'en', asciiFallback: true })
+    }
+    const path = '界e\u0301/文件.ts'
+    expect(truncateToTerminalCells(path, 6, { asciiFallback: true })).toBe('界e\u0301...')
+    expect(truncateToTerminalCells(path, 5, { asciiFallback: true })).toBe('界...')
   })
 
   test('resolves accessible theme policy for ASCII fallback and terminal-default backgrounds', () => {

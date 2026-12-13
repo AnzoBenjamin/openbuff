@@ -77,6 +77,8 @@ export interface WorkspaceChangeEntry {
 }
 export interface WorkspaceChangesSnapshot {
   entries: WorkspaceChangeEntry[]
+  /** True if any change records could be missing, even when a visible row is exact. */
+  incomplete?: boolean
   notice?: string
   observedAt: number
   comparison?: WorkspaceGitComparison
@@ -369,8 +371,8 @@ async function previewComparison(git: GitCheckout, candidate: WorkspaceChangeEnt
 function errorText(error: unknown): WorkspaceGitTextSnapshot {
   return { text: '', truncated: false, notice: fail(error) }
 }
-function changes(entries: WorkspaceChangeEntry[], notice?: string, comparison?: WorkspaceGitComparison): WorkspaceChangesSnapshot {
-  return { entries: entries.slice(0, MAX_ENTRIES), observedAt: Date.now(), ...(notice ? { notice } : {}),
+function changes(entries: WorkspaceChangeEntry[], notice: string, incomplete = true, comparison?: WorkspaceGitComparison): WorkspaceChangesSnapshot {
+  return { entries: entries.slice(0, MAX_ENTRIES), incomplete, observedAt: Date.now(), ...(notice ? { notice } : {}),
     ...(comparison ? { comparison } : {}),
   }
 }
@@ -381,7 +383,7 @@ export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
   const comparisonSnapshot = async (git: GitCheckout, comparison: WorkspaceGitComparison, signal: AbortSignal) => {
     const { entries, skipped, submodules } = await compareRows(git, comparison, signal)
     await git.verify(signal)
-    return changes(entries, rowNotices(entries.length, skipped, submodules), comparison)
+    return changes(entries, rowNotices(entries.length, skipped, submodules), entries.length > MAX_ENTRIES || skipped > 0, comparison)
   }
   return {
     async status(cancellation) {
@@ -402,7 +404,8 @@ export function createLocalWorkspaceGit(root: string): WorkspaceGitPort {
         if (!status.bytes.equals(after.bytes)) throw new Error('Changes moved during observation; refresh Changes.')
         await git.verify(signal)
         return changes(entries, rowNotices(status.entries.length, status.skipped,
-          status.entries.some(row => row.submodule), incompleteSubmodules))
+          status.entries.some(row => row.submodule), incompleteSubmodules),
+          status.entries.length > MAX_ENTRIES || status.skipped > 0 || incompleteSubmodules)
       } catch (error) { return changes([], fail(error)) }
     },
     async diff(entry, cancellation) {

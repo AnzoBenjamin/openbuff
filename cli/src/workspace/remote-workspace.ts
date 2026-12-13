@@ -1,6 +1,7 @@
 export const REMOTE_WORKSPACE_PROTOCOL_VERSION = 1
 
-export type RemoteWorkspaceCapability = 'files' | 'changes' | 'agents' | 'jobs' | 'terminals'
+export const REMOTE_WORKSPACE_CAPABILITIES = ['files', 'changes', 'agents', 'jobs', 'terminals'] as const
+export type RemoteWorkspaceCapability = (typeof REMOTE_WORKSPACE_CAPABILITIES)[number]
 
 export type RemoteEffectAuthority = 'read-only' | 'granted' | 'plan-refused'
 
@@ -92,14 +93,6 @@ const EFFECTFUL_ACTIONS = new Set<RemoteWorkspaceAction>([
   'terminals.start',
 ])
 
-const ALL_CAPABILITIES: readonly RemoteWorkspaceCapability[] = [
-  'files',
-  'changes',
-  'agents',
-  'jobs',
-  'terminals',
-]
-
 export function verifyRemoteHostKey(
   expectedFingerprint: string,
   observedFingerprint: string,
@@ -179,7 +172,7 @@ export function resolveRemoteReconnect(
 
   const capabilities = Object.freeze(
     session.scope.capabilities.filter(
-      (c) => ALL_CAPABILITIES.includes(c) && probe.observedCapabilities!.includes(c),
+      (c) => REMOTE_WORKSPACE_CAPABILITIES.includes(c) && probe.observedCapabilities!.includes(c),
     ),
   )
   const degradedCapabilities = Object.freeze(

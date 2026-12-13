@@ -8,6 +8,7 @@ import { createTextDocument, type OutputDocument } from '../../utils/output-docu
 import { sliceTextCells } from '../../utils/text-boundaries'
 import { readWorkspaceLineWindow } from '../../workspace/workspace-lines'
 import { workspacePathInScope } from '../../workspace/workspace-scope'
+import { useWorkspaceChrome } from './workspace-chrome'
 import { Button } from '../button'
 
 import type { WorkspaceFilesPort } from '../../workspace/workspace-files'
@@ -85,6 +86,7 @@ function inspectEvidence({ id, batch, row }: Item): OutputDocument {
 export function WorkspaceProblemsScreen(props: WorkspaceProblemsScreenProps) {
   const { problems, files, suspended, onOpenSource, onInspect } = props
   const theme = useTheme(), { terminalWidth: width, terminalHeight: height } = useTerminalDimensions()
+  const { t, separator, selected: marker } = useWorkspaceChrome()
   const snapshot = useSyncExternalStore(problems.subscribe, problems.getSnapshot)
   const live = useRef(props); live.current = props
   const active = () => !live.current.suspended && (live.current.isInputActive?.() ?? true)
@@ -170,28 +172,28 @@ export function WorkspaceProblemsScreen(props: WorkspaceProblemsScreenProps) {
   const selectedBatch = selected?.batch
   const visibleNotice = !selected && rows.length ? (selection.id === undefined ? 'Choose a diagnostic.' : 'Selection changed. Choose a diagnostic again.') : notice
   return <box width="100%" height="100%" minHeight={0} paddingLeft={1} paddingRight={1} flexDirection="column" backgroundColor={theme.surface} overflow="hidden">
-    <text wrapMode="none" fg={theme.primary}>{fit(`Problems · ${rows.length} matching${snapshot.limited ? ' · limited capture' : ''}`)}</text>
-    <text wrapMode="none" fg={theme.muted}>{fit('↑↓ Choose · Enter Open live · I Inspect · D Disk preview · Esc Back')}</text>
+    <text wrapMode="none" fg={theme.primary}>{fit(t('Problems') + separator + t('{0} matching', rows.length) + (snapshot.limited ? separator + t('limited capture') : ''))}</text>
+    <text wrapMode="none" fg={theme.muted}>{fit(t('↑↓ Choose · Enter Open live · I Inspect · D Disk preview · Esc Back'))}</text>
     <box height={1} flexShrink={0} flexDirection="row" gap={2} overflow="hidden">
-      <Button focusable={false} isInputActive={active} onClick={() => cycle('severity', severities.length)}><text fg={theme.link} wrapMode="none">S Severity: {title(severities[selection.severity]!)}</text></Button>
-      <Button focusable={false} isInputActive={active} onClick={() => cycle('source', sources.length)}><text fg={theme.link} wrapMode="none">F Source: {title(sources[selection.source]!)}</text></Button>
+      <Button focusable={false} isInputActive={active} onClick={() => cycle('severity', severities.length)}><text fg={theme.link} wrapMode="none">{t('S Severity')}: {t(title(severities[selection.severity]!))}</text></Button>
+      <Button focusable={false} isInputActive={active} onClick={() => cycle('source', sources.length)}><text fg={theme.link} wrapMode="none">{t('F Source')}: {t(title(sources[selection.source]!))}</text></Button>
     </box>
-    {!rows.length && <text fg={theme.muted} wrapMode="none">No diagnostics match these filters.</text>}
+    {!rows.length && <text fg={theme.muted} wrapMode="none">{t('No diagnostics match these filters.')}</text>}
     {rows.slice(start, start + page).map(item => <Button key={item.id} width="100%" height={1} flexShrink={0} focusable={false} isInputActive={active}
       onClick={() => { if (active() && live.current.problems === problems && problems.isRetained(item.batch)) change({ ...selectionRef.current, id: item.id }) }}>
-      <text wrapMode="none" fg={selected?.id === item.id ? theme.primary : theme.foreground}>{fit(`${selected?.id === item.id ? '›' : ' '} ${title(item.row.severity)} · ${title(item.batch.source)} · ${location(item.row)} · ${item.row.message}`)}</text>
+      <text wrapMode="none" fg={selected?.id === item.id ? theme.primary : theme.foreground}>{fit(`${selected?.id === item.id ? marker : ' '} ` + [t(title(item.row.severity)), t(title(item.batch.source)), item.row.path ? location(item.row) : t('No source location'), item.row.message].join(separator))}</text>
     </Button>)}
     {selectedBatch && <>
-      <text fg={theme.muted} wrapMode="none">{fit(`${freshness(selectedBatch)} · Revision: ${version(selectedBatch)}${selectedBatch.limited ? ' · limited' : ''}`)}</text>
-      <text fg={theme.muted} wrapMode="none">{fit(`Receipt: ${selectedBatch.receipt}${selected?.row.producer ? ` · ${selected.row.producer}` : ''}`)}</text>
+      <text fg={theme.muted} wrapMode="none">{fit(`${t(freshness(selectedBatch))}${separator}${t('Revision')}: ${selectedBatch.revision ?? t('not reported')}${selectedBatch.limited ? separator + t('limited') : ''}`)}</text>
+      <text fg={theme.muted} wrapMode="none">{fit(`${t('Receipt')}: ${selectedBatch.receipt}${selected?.row.producer ? separator + selected.row.producer : ''}`)}</text>
     </>}
     <box height={1} flexShrink={0} flexDirection="row" gap={2} overflow="hidden">
-      {selectedBatch?.freshness === 'live' && onOpenSource && <Button focusable={false} isInputActive={active} onClick={open}><text fg={theme.link}>Open selected</text></Button>}
-      {selected && onInspect && <Button focusable={false} isInputActive={active} onClick={inspect}><text fg={theme.link}>Inspect evidence</text></Button>}
+      {selectedBatch?.freshness === 'live' && onOpenSource && <Button focusable={false} isInputActive={active} onClick={open}><text fg={theme.link}>{t('Open selected')}</text></Button>}
+      {selected && onInspect && <Button focusable={false} isInputActive={active} onClick={inspect}><text fg={theme.link}>{t('Inspect evidence')}</text></Button>}
       {files && onInspect && selectedBatch && selectedBatch.source !== 'editor' && selected?.row.line !== undefined &&
-        <Button focusable={false} isInputActive={active} onClick={diskPreview}><text fg={theme.link}>Disk preview</text></Button>}
-      <Button focusable={false} isInputActive={active} onClick={close}><text fg={theme.link}>Back</text></Button>
+        <Button focusable={false} isInputActive={active} onClick={diskPreview}><text fg={theme.link}>{t('Disk preview')}</text></Button>}
+      <Button focusable={false} isInputActive={active} onClick={close}><text fg={theme.link}>{t('Back')}</text></Button>
     </box>
-    {!!visibleNotice && <text fg={theme.warning} wrapMode="none">{fit(visibleNotice)}</text>}
+    {!!visibleNotice && <text fg={theme.warning} wrapMode="none">{fit(t(visibleNotice))}</text>}
   </box>
 }
