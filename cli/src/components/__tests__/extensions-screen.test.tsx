@@ -52,35 +52,43 @@ renderTest('grant warning, skills tab, and tool checklist with save preview', as
     { width: 120, height: 24 },
   )
   const frame = async () => { await React.act(tick); await setup.renderOnce(); return setup.captureCharFrame() }
+  const waitForFrame = async (text: string) => {
+    let last = ''
+    for (let i = 0; i < 100; i++) {
+      last = await frame()
+      if (last.includes(text)) return last
+    }
+    return last
+  }
   try {
-    let f = await frame()
+    let f = await waitForFrame('[MCP servers]')
     expect(f).toContain('[MCP servers]')
     expect(f).toContain('gh')
     expect(f).toContain('grant needed')
     expect(f).toContain('1 MCP server(s) attached with 0 tools exposed')
 
     await React.act(async () => setup.mockInput.pressTab())
-    f = await frame()
+    f = await waitForFrame('[Skills]')
     expect(f).toContain('[Skills]')
     expect(f).toContain('● meta')
     expect(f).toContain('○ old')
 
     await React.act(async () => setup.mockInput.pressTab())
-    await frame()
+    await waitForFrame('[MCP servers]')
     await React.act(async () => setup.mockInput.pressEnter())
-    f = await frame()
+    f = await waitForFrame('2 tools')
     expect(f).toContain('MCP server: gh')
     expect(f).toContain('2 tools')
     expect(f).toContain('[ ] create_issue')
     expect(f).toContain('[ ] list_issues')
 
     await React.act(async () => setup.mockInput.pressKey(' '))
-    f = await frame()
+    f = await waitForFrame('[x] create_issue')
     expect(f).toContain('[x] create_issue')
     expect(f).toContain('grant needed → 1 tools')
 
     await React.act(async () => setup.mockInput.pressEnter())
-    await frame()
+    await waitForFrame('Saved gh')
     const saved = JSON.parse(fs.readFileSync(path.join(cwd, '.agents', 'extensions.json'), 'utf8'))
     expect(saved.mcpServers.gh.tools).toEqual(['create_issue'])
     expect(saved.skills.old.enabled).toBe(false)
@@ -131,6 +139,19 @@ renderTest(
         { width: 80, height: 24 },
       ),
     )
+    const frame = async () => {
+      await React.act(tick)
+      await setup.renderOnce()
+      return setup.captureCharFrame()
+    }
+    const waitForFrame = async (text: string) => {
+      let last = ''
+      for (let i = 0; i < 100; i++) {
+        last = await frame()
+        if (last.includes(text)) return last
+      }
+      return last
+    }
     const press = async (key: string) => {
       await React.act(async () => {
         setup.mockInput.pressKey(key)
@@ -140,7 +161,7 @@ renderTest(
       return setup.captureCharFrame()
     }
     try {
-      await React.act(tick)
+      await waitForFrame('[MCP servers]')
       expect(await press('w')).toContain('C summary')
       await press('c')
       await press('r')
@@ -158,7 +179,8 @@ renderTest(
       })
       expect(problems.getSnapshot().batches[0]?.diagnostics[0]?.path).toBeUndefined()
       expect(inspected).toEqual(['demo / Review', 'demo / Review', 'demo / Document', 'demo / Panel'])
-      expect(await press('\x1b')).toContain('[MCP servers]')
+      await press('\x1b')
+      expect(await waitForFrame('[MCP servers]')).toContain('[MCP servers]')
     } finally {
       await React.act(async () => setup.renderer.destroy())
     }
