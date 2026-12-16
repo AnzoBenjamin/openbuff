@@ -3,7 +3,7 @@
 #
 # Two jobs:
 # - build-test: host build + host tests (the day-one gate).
-# - build-targets: the gated 5-target matrix, ACTIVE since the first real
+# - build-targets: the gated 6-target matrix, ACTIVE since the first real
 #   sidecar crate (`openbuff-native`) shipped. Every leg builds the whole
 #   workspace for its target and uploads the `openbuff-native` binary.
 #
@@ -15,9 +15,9 @@
 #   - linux-gnu / linux-musl / aarch64-linux: ubuntu + the right cross linker
 #     (musl-tools / gcc-aarch64-linux-gnu),
 #   - windows-msvc: windows-latest (native MSVC),
-#   - apple-darwin: macos-15-intel (native Intel toolchain). macos-13 is
-#     RETIRED — a job labeled with it queues forever with no runner. The
-#     current hosted Intel label (macos-15-intel) matches cli-release-build.yml.
+#   - apple-darwin: macos-15-intel (Intel) / macos-15 (Apple silicon).
+#     macos-13 and macos-14 are retired; use supported native runners so
+#     both architectures can build, test, and smoke-test their own binaries.
 # Tests run only where host == target can execute the test binaries; the CLI
 # smoke script runs on the host-runnable linux-gnu and darwin legs.
 name: rust-workspace
@@ -137,7 +137,7 @@ jobs:
             ${{ runner.temp }}/b21-native/*.log
           if-no-files-found: error
 
-  # D49: `openbuff-native` is ONE multi-call binary shipped for all 5 targets.
+  # D49: `openbuff-native` is ONE multi-call binary shipped for all 6 targets.
   # Each leg runs on a host whose toolchain can link that target (native OS
   # runner for windows/darwin; ubuntu + a cross linker for the linux cross
   # targets). Tests run only on host==target legs; the smoke script runs on
@@ -171,7 +171,7 @@ jobs:
             runs-tests: true
             runs-smoke: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             runs-tests: true
             runs-smoke: true
     name: build-target-${{ matrix.target }}
