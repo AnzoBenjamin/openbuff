@@ -941,18 +941,15 @@ export async function queryRepositoryIntelligenceV2(
     modelFingerprint?: string
     queryVector?: number[]
     linearRanker?: unknown
-    precomputedBarrier?: Record<string, unknown>
   },
 ): Promise<NativeV2QueryAdapterResult> {
   const session = await nativeSession(options)
-  const barrier =
-    options.precomputedBarrier ??
-    (await session.client.reconcile({
-      queryBarrier: true,
-      maxWatchers: options.maxWatches,
-      maxFiles: options.maxFiles,
-      exclude: options.exclude,
-    }))
+  const barrier = await session.client.reconcile({
+    queryBarrier: true,
+    maxWatchers: options.maxWatches,
+    maxFiles: options.maxFiles,
+    exclude: options.exclude,
+  })
   const mode = options.mode ?? 'search'
   const rawResp = await session.client.query({
     mode,
