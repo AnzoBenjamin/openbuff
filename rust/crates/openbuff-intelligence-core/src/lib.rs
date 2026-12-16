@@ -199,8 +199,7 @@ pub fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u
     )))]
     {
         let _ = stream;
-        let euid = unsafe { libc::geteuid() };
-        Ok(euid)
+        Err("Peer credential verification is unsupported on this Unix target".into())
     }
 }
 
@@ -402,6 +401,30 @@ impl IntelligenceCoreStore {
     }
 }
 
+/// Derives a deterministic, user-private Windows named-pipe path for the
+/// standalone `openbuff-intelligence` service rooted at `directory`.
+/// Strips any verbatim `\\?\` prefix, normalizes separators to `/`, and
+/// lowercases before hashing so Rust and Node/Bun compute identical pipe names.
+pub fn windows_intelligence_pipe_name(directory: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let raw = directory.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let normalized = stripped.replace('\\', "/");
+    let trimmed = normalized.trim_end_matches('/');
+    let canonical = trimmed.to_ascii_lowercase();
+    let digest = Sha256::digest(canonical.as_bytes());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(32);
+    for &b in &digest[..16] {
+        hex.push(HEX[(b >> 4) as usize] as char);
+        hex.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    format!(r"\\.\pipe\openbuff-intelligence-{hex}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +524,16 @@ mod tests {
         assert_eq!(conflict.generation, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_intelligence_pipe_name_is_deterministic_and_normalizes_verbatim_paths() {
+        let a = windows_intelligence_pipe_name(Path::new(r"C:\Users\Dev\AppData\Local\Temp\ob-i\abc"));
+        let b = windows_intelligence_pipe_name(Path::new(r"\\?\c:\users\dev\appdata\local\temp\ob-i\abc\"));
+        let c = windows_intelligence_pipe_name(Path::new("C:/Users/Dev/AppData/Local/Temp/ob-i/abc"));
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert!(a.starts_with(r"\\.\pipe\openbuff-intelligence-"));
+        assert_eq!(a.len(), r"\\.\pipe\openbuff-intelligence-".len() + 32);
     }
 }

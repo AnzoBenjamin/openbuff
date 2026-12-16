@@ -2,8 +2,8 @@
 
 ## Repository intelligence v2 (2026-12-16)
 
-- `sdk/src/tools/query-index.ts`, `sdk/src/services/repository-intelligence.ts`, and `sdk/src/mcp/query-source-index.ts` route source retrieval through `SourceIndex` (`openbuff-intelligence` v2 when native is active) with bounded focus lookups and per-delivery ignore/containment revalidation.
-- `sdk/src/services/memory-v2/actor-retrieval.ts` unifies host-owned actor memory retrieval with active-only default filtering and evidence-bound read credit (`sdk/src/__tests__/actor-memory-retrieval.test.ts`, `sdk/src/__tests__/memory-v2-read-credit.test.ts`, `sdk/src/__tests__/source-index-authority.test.ts`).
+- `sdk/src/tools/query-index.ts`, `sdk/src/services/repository-intelligence.ts`, and `sdk/src/mcp/query-source-index.ts` route source retrieval through `SourceIndex` (`openbuff-intelligence` v2 when native is active) with bounded focus lookups, per-delivery ignore/containment revalidation, and MCP surface parity (`sdk/src/mcp/server.ts`).
+- `sdk/src/services/memory-v2/actor-retrieval.ts`, `sdk/src/services/memory-v2/coordinator.ts`, and `sdk/src/services/memory-v2/usage-observer.ts` unify host-owned actor memory retrieval with active-only default filtering, evidence-bound read credit, and bounded usage observation (`sdk/src/__tests__/actor-memory-retrieval.test.ts`, `sdk/src/__tests__/memory-v2-read-credit.test.ts`, `sdk/src/__tests__/source-index-authority.test.ts`).
 
 ## Repository intelligence P0 (2026-12-12)
 

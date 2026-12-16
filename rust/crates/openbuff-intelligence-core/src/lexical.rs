@@ -492,10 +492,10 @@ pub(crate) fn search_lexical_filtered(
                    full_sql: &str,
                    expr: &str,
                    max_rows: i64|
-     -> Result<Vec<(i64, LexicalCandidate)>, String> {
+     -> Result<Vec<(LexicalCandidate, String, String)>, String> {
         let mut resolve = conn
             .prepare_cached(
-                "SELECT path FROM lexical_docids WHERE docid=?1 AND repository_id=?2 AND worktree_id=?3",
+                "SELECT path, symbol_tokens, comment_tokens FROM lexical_docids WHERE docid=?1 AND repository_id=?2 AND worktree_id=?3",
             )
             .map_err(|e| e.to_string())?;
         let page_limit = (max_rows.saturating_mul(2)).max(64);
@@ -511,15 +511,17 @@ pub(crate) fn search_lexical_filtered(
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
                 raw_seen += 1;
                 let docid: i64 = row.get(0).map_err(|e| e.to_string())?;
-                let path: Option<String> = resolve
-                    .query_row(params![docid, repository_id, worktree_id], |r| r.get(0))
+                let resolved: Option<(String, String, String)> = resolve
+                    .query_row(params![docid, repository_id, worktree_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
                     .optional()
                     .map_err(|e| e.to_string())?;
-                let Some(path) = path.filter(|p| eligible(p)) else {
+                let Some((path, sym_str, com_str)) = resolved.filter(|(p, _, _)| eligible(p)) else {
                     continue;
                 };
                 let bm25_score = row.get::<_, f64>(1).map_err(|e| e.to_string())?.max(0.0);
-                hits.push((docid, LexicalCandidate { path, bm25_score }));
+                hits.push((LexicalCandidate { path, bm25_score }, sym_str, com_str));
                 if hits.len() >= max_rows as usize {
                     return Ok(hits);
                 }
@@ -533,23 +535,25 @@ pub(crate) fn search_lexical_filtered(
         let mut rows = stmt.query([expr]).map_err(|e| e.to_string())?;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let docid: i64 = row.get(0).map_err(|e| e.to_string())?;
-            let path: Option<String> = resolve
-                .query_row(params![docid, repository_id, worktree_id], |r| r.get(0))
+            let resolved: Option<(String, String, String)> = resolve
+                .query_row(params![docid, repository_id, worktree_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
                 .optional()
                 .map_err(|e| e.to_string())?;
-            let Some(path) = path.filter(|p| eligible(p)) else {
+            let Some((path, sym_str, com_str)) = resolved.filter(|(p, _, _)| eligible(p)) else {
                 continue;
             };
             let bm25_score = row.get::<_, f64>(1).map_err(|e| e.to_string())?.max(0.0);
-            hits.push((docid, LexicalCandidate { path, bm25_score }));
+            hits.push((LexicalCandidate { path, bm25_score }, sym_str, com_str));
             if hits.len() >= max_rows as usize {
                 break;
             }
         }
         Ok(hits)
     };
-    // Sorting the projected score avoids FTS5's second rank evaluation on
-    // output. Preserve its rowid order for ties at the admission cutoff.
+    // Sorting the projected scalar score keeps FTS5's bounded top-K heap sort
+    // without materializing large token strings into a temp B-tree.
     let run_meta_fts = |expr: &str, max_rows| {
         run_fts(
             "SELECT rowid, -rank AS score FROM lexical_meta_fts
@@ -572,7 +576,7 @@ pub(crate) fn search_lexical_filtered(
     };
 
     let or_expr = exact_vec.join(" OR ");
-    let mut out_with_docids: Vec<(i64, LexicalCandidate)> = Vec::new();
+    let mut out_with_meta: Vec<(LexicalCandidate, String, String)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut cooccur_bonuses: std::collections::BTreeMap<String, f64> =
         std::collections::BTreeMap::new();
@@ -595,30 +599,30 @@ pub(crate) fn search_lexical_filtered(
             } else {
                 format!("\"{identifier}\" OR \"{joined}\"")
             };
-            for (docid, hit) in run_meta_fts(&phrase, cap)?
+            for (hit, sym_str, com_str) in run_meta_fts(&phrase, cap)?
                 .into_iter()
                 .chain(run_body_fts(&phrase, pool_cap)?)
             {
                 if seen.insert(hit.path.clone()) {
-                    out_with_docids.push((docid, hit));
+                    out_with_meta.push((hit, sym_str, com_str));
                 }
             }
         }
     }
-    if out_with_docids.is_empty() {
+    if out_with_meta.is_empty() {
         // Natural-language queries and unmatched identifiers use expanded terms.
-        for (docid, hit) in run_meta_fts(&or_expr, cap)? {
+        for (hit, sym_str, com_str) in run_meta_fts(&or_expr, cap)? {
             if seen.insert(hit.path.clone()) {
-                out_with_docids.push((docid, hit));
+                out_with_meta.push((hit, sym_str, com_str));
             }
         }
 
         // 2. Bounded body search: multi-term `AND` co-occurrence pairs + top <= 3 rare/compound terms
         // (never scanning 30 generic single-term body posting lists unless metadata+pair hits are sparse!)
         if plain_words.len() <= 1 && exact_vec.len() <= 3 {
-            for (docid, hit) in run_body_fts(&or_expr, pool_cap)? {
+            for (hit, sym_str, com_str) in run_body_fts(&or_expr, pool_cap)? {
                 if seen.insert(hit.path.clone()) {
-                    out_with_docids.push((docid, hit));
+                    out_with_meta.push((hit, sym_str, com_str));
                 }
             }
         } else {
@@ -652,14 +656,14 @@ pub(crate) fn search_lexical_filtered(
                 }
                 if !pair_clauses.is_empty() {
                     if let Ok(pair_hits) = run_body_fts(&pair_clauses.join(" OR "), cap) {
-                        for (idx, (docid, hit)) in pair_hits.into_iter().enumerate() {
+                        for (idx, (hit, sym_str, com_str)) in pair_hits.into_iter().enumerate() {
                             let bonus = if idx < 5 { 12.0 } else { 7.0 };
                             cooccur_bonuses
                                 .entry(hit.path.clone())
                                 .and_modify(|v| *v = (*v).max(bonus))
                                 .or_insert(bonus);
                             if seen.insert(hit.path.clone()) {
-                                out_with_docids.push((docid, hit));
+                                out_with_meta.push((hit, sym_str, com_str));
                             }
                         }
                     }
@@ -705,27 +709,27 @@ pub(crate) fn search_lexical_filtered(
             }
             // Rare terms only append new candidates. Unlike the pair pass,
             // they cannot affect the scores of paths already in the pool.
-            if out_with_docids.len() < MAX_POOL && !rare_body_terms.is_empty() {
-                for (docid, hit) in run_body_fts(&rare_body_terms.join(" OR "), 40)? {
+            if out_with_meta.len() < MAX_POOL && !rare_body_terms.is_empty() {
+                for (hit, sym_str, com_str) in run_body_fts(&rare_body_terms.join(" OR "), 40)? {
                     if seen.insert(hit.path.clone()) {
-                        out_with_docids.push((docid, hit));
+                        out_with_meta.push((hit, sym_str, com_str));
                     }
                 }
             }
 
-            if out_with_docids.len() < 12 {
-                for (docid, hit) in run_body_fts(&or_expr, cap)? {
+            if out_with_meta.len() < 12 {
+                for (hit, sym_str, com_str) in run_body_fts(&or_expr, cap)? {
                     if seen.insert(hit.path.clone()) {
-                        out_with_docids.push((docid, hit));
+                        out_with_meta.push((hit, sym_str, com_str));
                     }
                 }
             }
         }
     }
 
-    out_with_docids.truncate(MAX_POOL);
-    let mut out: Vec<LexicalCandidate> = Vec::with_capacity(out_with_docids.len());
-    if !out_with_docids.is_empty() {
+    out_with_meta.truncate(MAX_POOL);
+    let mut out: Vec<LexicalCandidate> = Vec::with_capacity(out_with_meta.len());
+    if !out_with_meta.is_empty() {
         // Space padding lets the same searcher distinguish tokens from substrings.
         struct Fields {
             path: String,
@@ -734,16 +738,8 @@ pub(crate) fn search_lexical_filtered(
             comments: String,
             score: f64,
         }
-        let mut pool_meta = Vec::with_capacity(out_with_docids.len());
-        let mut metadata = conn
-            .prepare_cached(
-                "SELECT symbol_tokens, comment_tokens FROM lexical_docids WHERE docid=?1",
-            )
-            .map_err(|e| e.to_string())?;
-        for (docid, hit) in out_with_docids {
-            let (sym_str, com_str): (String, String) = metadata
-                .query_row([docid], |r| Ok((r.get(0)?, r.get(1)?)))
-                .map_err(|e| e.to_string())?;
+        let mut pool_meta = Vec::with_capacity(out_with_meta.len());
+        for (hit, sym_str, com_str) in out_with_meta {
             let sym_pad = if sym_str.is_empty() {
                 String::new()
             } else {
@@ -913,7 +909,7 @@ pub(crate) fn search_lexical_filtered(
         out = run_meta_fts(&pfx_expr, cap)?
             .into_iter()
             .chain(run_body_fts(&pfx_expr, cap)?)
-            .map(|(_, hit)| hit)
+            .map(|(hit, _, _)| hit)
             .filter(|hit| seen.insert(hit.path.clone()))
             .take(cap as usize)
             .collect();

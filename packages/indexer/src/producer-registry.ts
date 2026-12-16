@@ -406,6 +406,73 @@ export class ProducerRegistry {
     )
   }
 
+  /**
+   * Executes an external LSP stdio worker bound to the project's active
+   * generation and `AbortSignal`, then adopts the resulting precise edges only
+   * if the generation and sourceDigest still match when the worker finishes.
+   */
+  async runLspProducer(params: {
+    projectRoot: string
+    language: SupportedCodeMapLanguage
+    relativePaths: readonly string[]
+    binary?: string
+    args?: readonly string[]
+    probes?: ReadonlyArray<{
+      relativePath: string
+      line: number
+      character: number
+      symbolName?: string
+    }>
+    fromProjectConfiguredTool?: boolean
+    hostApproved?: boolean
+    timeoutMs?: number
+    env?: NodeJS.ProcessEnv
+  }): Promise<{
+    workerStatus: 'ok' | 'unavailable' | 'refused' | 'aborted' | 'timeout' | 'failed'
+    accepted: boolean
+    adoptedCount: number
+    reason?: string
+  }> {
+    const basis = this.projectGenerations.get(params.projectRoot)
+    if (!basis) {
+      return {
+        workerStatus: 'refused',
+        accepted: false,
+        adoptedCount: 0,
+        reason: 'project-basis-not-initialized',
+      }
+    }
+    const { runLspWorker } = await import('./lsp-worker')
+    const signal = this.activeControllers.get(params.projectRoot)?.signal
+    const res = await runLspWorker({
+      ...params,
+      signal,
+    })
+    if (res.status !== 'ok') {
+      return {
+        workerStatus: res.status,
+        accepted: false,
+        adoptedCount: 0,
+        reason: res.reason,
+      }
+    }
+    const adopted = this.adoptPreciseEdges({
+      projectRoot: params.projectRoot,
+      generation: basis.generation,
+      sourceDigest: basis.sourceDigest,
+      language: params.language,
+      edges: res.edges,
+      fromProjectConfiguredTool: params.fromProjectConfiguredTool,
+      hostApproved: params.hostApproved,
+    })
+    return {
+      workerStatus: res.status,
+      accepted: adopted.accepted,
+      adoptedCount: adopted.adoptedCount,
+      reason: adopted.reason,
+    }
+  }
+
   dispose(): void {
     for (const timer of this.debounceTimers.values()) {
       clearTimeout(timer)

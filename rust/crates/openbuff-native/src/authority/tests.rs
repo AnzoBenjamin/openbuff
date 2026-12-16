@@ -790,4 +790,24 @@ fn intelligence_v2_is_fenced_by_phase_epoch_scope_and_ticket() {
     }));
     assert_eq!(q["ok"], true, "{q}");
     assert_eq!(q["results"][0]["path"], "src/authority_owned.rs");
+
+    // Full-handle release without pinHandle is refused on the shared authority handle
+    let bad_release = h.call(json!({
+        "op": "intelligence-v2",
+        "method": "release",
+        "epoch": epoch,
+        "scope": { "repositoryId": repo_id, "worktreeId": ns },
+        "params": {}
+    }));
+    assert_eq!(error(&bad_release), "admission-refused");
+
+    // Mutating pin release / open_generation / cancel require a valid ticket
+    let unauth_pin = h.call(json!({
+        "op": "intelligence-v2",
+        "method": "open_generation",
+        "epoch": epoch,
+        "scope": { "repositoryId": repo_id, "worktreeId": ns },
+        "params": {}
+    }));
+    assert_eq!(error(&unauth_pin), "bad-request");
 }

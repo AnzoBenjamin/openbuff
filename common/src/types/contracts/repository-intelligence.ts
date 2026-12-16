@@ -90,4 +90,6 @@ export interface RepositoryIntelligenceSource {
     deadlineMs?: number
     signal?: AbortSignal
   }): Promise<RepositoryDiscoveryResult>
+  /** Releases an owned source index lease when created by the adapter itself. */
+  close?(): Promise<void>
 }

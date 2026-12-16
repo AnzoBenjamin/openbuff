@@ -480,7 +480,7 @@ export type McpMemorySession = {
 export type McpSessionData = {
   /** Project root all reads/queries/searches are scoped to. */
   projectRoot: string
-  /** Explicit legacy manager for an injected view. Takes precedence over sourceIndex. */
+  /** Explicit legacy manager for an injected view (used when sourceIndex is omitted). */
   index?: McpIndexManager
   /** Local project controller shared by discovery and receipt-backed edits. */
   sourceIndex?: Pick<SourceIndexController, 'root' | 'query' | 'changed'>

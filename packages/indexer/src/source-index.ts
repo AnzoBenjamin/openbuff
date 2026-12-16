@@ -243,7 +243,10 @@ export function createSourceIndex(
     return { manager, authority } as const
   }
   async function engine() {
-    const selected = await (generation ??= select())
+    const selected = await (generation ??= select().catch((err) => {
+      generation = undefined
+      throw err
+    }))
     if (selected.manager) {
       const current = await selectRepositoryIndexAuthority(root, env)
       if (

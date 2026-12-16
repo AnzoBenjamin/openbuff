@@ -29,6 +29,8 @@ on:
       - "sdk/**"
       - "common/**"
       - "packages/**"
+      - "cli/src/services/repository-intelligence-*.ts"
+      - "cli/scripts/build-binary.ts"
       - "test/fixtures/body/ts-rust-boundary/**"
       - "scripts/body-bootstrap.ts"
       - "bun.lock"
@@ -39,6 +41,8 @@ on:
       - "sdk/**"
       - "common/**"
       - "packages/**"
+      - "cli/src/services/repository-intelligence-*.ts"
+      - "cli/scripts/build-binary.ts"
       - "test/fixtures/body/ts-rust-boundary/**"
       - "scripts/body-bootstrap.ts"
       - "bun.lock"
@@ -166,6 +170,10 @@ jobs:
             os: macos-15-intel
             runs-tests: true
             runs-smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-14
+            runs-tests: true
+            runs-smoke: true
     name: build-target-${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     defaults:
@@ -214,6 +222,10 @@ jobs:
       - name: Smoke test openbuff-native
         if: ${{ matrix.runs-smoke == true }}
         run: ./scripts/smoke-test-sidecar.sh target/${{ matrix.target }}/release/openbuff-native
+
+      - name: Smoke test openbuff-intelligence
+        if: ${{ matrix.runs-smoke == true }}
+        run: ./target/${{ matrix.target }}/release/openbuff-intelligence --version | grep -q "protocol=1,2"
 
       # Per-target binary artifact (windows leg produces openbuff-native.exe;
       # the glob covers both spellings). Matches ci.yml's pinned upload-artifact

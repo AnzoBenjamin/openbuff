@@ -3,7 +3,8 @@
 ## Repository intelligence v2 (2026-12-16)
 
 - `cli/src/utils/project-source-index.ts`, `cli/src/commands/index-native-recovery.ts`, and `cli/src/commands/index-scip.ts` route CLI index status, recovery, and SCIP adoption through the shared native v2 `SourceIndex` contract rather than hydrating a full snapshot in TypeScript.
-- `cli/src/services/repository-intelligence-smoke.ts` exercises the packaged `openbuff-intelligence` sidecar and v2 query/memory smoke probes without falling back to an independent writer.
+- `cli/src/services/repository-intelligence-smoke.ts` exercises the packaged `openbuff-intelligence` sidecar and v2 query/memory smoke probes without falling back to an independent writer, and `cli/src/services/repository-intelligence-native.ts` validates sidecar endpoints, startup timeouts, and Windows named-pipe paths.
+- `cli/src/services/memory-v2/bun-sqlite-memory-repository.ts`, `cli/src/services/memory-v2/intelligence-migration.ts`, and `cli/src/commands/memory-command.ts` keep legacy-to-v2 memory migration idempotent, preserve active-only vs historical semantics, and surface contradiction/operator checks cleanly.
 
 ## Repository intelligence P0 (2026-12-12)
 

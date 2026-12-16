@@ -1629,9 +1629,7 @@ export async function diagnoseIndexLock(
 
   let rawBytes: Buffer
   try {
-    if (inspectedDir === dir) {
-      await assertCacheOwnership(dir)
-    }
+    await assertCacheOwnership(inspectedDir)
     const handle = await fs.promises.open(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
     try {
       const actual = await handle.stat()
@@ -1808,8 +1806,15 @@ async function quarantineIndexLock(
   ttlMs: number,
 ): Promise<IndexLockRecoveryResult> {
   const dir = getIndexDir(projectRoot, opts.cacheDir)
+  const lockContainerDir = initialDiagnosis.lockPath
+    ? path.dirname(initialDiagnosis.lockPath)
+    : dir
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 })
-  const maintenanceLockPath = path.join(dir, MAINTENANCE_LOCK_FILE)
+  await assertCacheOwnership(dir)
+  if (lockContainerDir !== dir && fs.existsSync(lockContainerDir)) {
+    await assertCacheOwnership(lockContainerDir)
+  }
+  const maintenanceLockPath = path.join(lockContainerDir, MAINTENANCE_LOCK_FILE)
   const maintenanceToken = randomUUID()
   let maintHandle: fs.promises.FileHandle
   try {

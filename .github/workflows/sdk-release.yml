@@ -53,7 +53,6 @@ jobs:
           echo "New production version: $NEW_VERSION"
           echo "new_version=$NEW_VERSION" >> $GITHUB_OUTPUT
 
-      - uses: ./.github/actions/setup-project
       - name: Configure git
         run: |
           git config --global user.name "github-actions[bot]"
@@ -80,6 +79,9 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
+
+      - name: Pin Rust toolchain for repository intelligence contracts
+        uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Verify revision-matched repository intelligence contracts receipt
         working-directory: evals

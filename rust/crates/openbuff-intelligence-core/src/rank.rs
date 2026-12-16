@@ -306,17 +306,30 @@ where
         .map(str::to_string)
         .collect();
     let mut compound_stems = BTreeSet::new();
-    for i in 0..q_seg_tokens.len() {
-        if i + 1 < q_seg_tokens.len() {
-            compound_stems.insert(format!("{}{}", q_seg_tokens[i], q_seg_tokens[i + 1]));
-            compound_stems.insert(format!("{}{}", q_seg_tokens[i + 1], q_seg_tokens[i]));
+    let q_alnum_tokens: Vec<String> = q_seg_tokens
+        .iter()
+        .map(|t| t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>())
+        .filter(|t| t.len() >= 3)
+        .collect();
+    for (raw, alnum) in q_seg_tokens.iter().zip(q_alnum_tokens.iter()) {
+        // Explicit hyphenated/underscored stems (`index-workspace-watcher`)
+        // match compact filename stems directly without turning camelCase
+        // symbol names into filename overrides.
+        if raw.contains('-') || raw.contains('_') {
+            compound_stems.insert(alnum.clone());
         }
-        if i + 2 < q_seg_tokens.len() {
+    }
+    for i in 0..q_alnum_tokens.len() {
+        if i + 1 < q_alnum_tokens.len() {
+            compound_stems.insert(format!("{}{}", q_alnum_tokens[i], q_alnum_tokens[i + 1]));
+            compound_stems.insert(format!("{}{}", q_alnum_tokens[i + 1], q_alnum_tokens[i]));
+        }
+        if i + 2 < q_alnum_tokens.len() {
             compound_stems.insert(format!(
                 "{}{}{}",
-                q_seg_tokens[i],
-                q_seg_tokens[i + 1],
-                q_seg_tokens[i + 2]
+                q_alnum_tokens[i],
+                q_alnum_tokens[i + 1],
+                q_alnum_tokens[i + 2]
             ));
         }
     }
@@ -325,6 +338,11 @@ where
     let best_lexical = lex_top
         .iter()
         .filter(|c| !c.from_overlay && c.match_kind != "path")
+        .map(|c| c.raw_score)
+        .fold(0.0_f64, f64::max);
+    let best_symbol = sym_top
+        .iter()
+        .filter(|c| !c.from_overlay)
         .map(|c| c.raw_score)
         .fold(0.0_f64, f64::max);
     let wants_test = q_lower.contains("test") || q_lower.contains("spec");
@@ -353,7 +371,14 @@ where
                 };
                 let support = 1.0 / (1.0 + RRF_CONSTANT * (1.0 - relative));
                 if acc.match_kinds.contains("definition") {
-                    let def_bonus = weights.symbol * norm_scale / (RRF_CONSTANT + 1.0);
+                    let sym_raw = acc.raw_scores.get("symbol").copied().unwrap_or_default();
+                    let sym_rel = if best_symbol > 0.0 {
+                        (sym_raw / best_symbol).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let def_bonus =
+                        (weights.symbol * norm_scale / (RRF_CONSTANT + 1.0)) * (0.65 + 0.35 * sym_rel);
                     if !acc.from_overlay && best_lexical > 0.0 {
                         fused = acc.lex_rrf * (0.75 + 0.25 * relative)
                             + acc.sym_rrf

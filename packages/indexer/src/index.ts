@@ -171,7 +171,16 @@ export type {
   SupportedCodeMapLanguage,
 } from './scip-runner'
 export {
+  DEFAULT_LSP_SERVER_ARGS,
+  runLspWorker,
+} from './lsp-worker'
+export type {
+  LspWorkerRequest,
+  LspWorkerResult,
+} from './lsp-worker'
+export {
   closeRepositoryIntelligenceV2Sessions,
+  computeWindowsIntelligencePipeName,
   openRepositoryServiceStorage,
   openRepositoryIntelligenceV2Client,
   queryRepositoryIntelligenceV2,

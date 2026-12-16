@@ -447,6 +447,7 @@ export async function rehearseMemoryV7ToV8SiblingUpgradeAndRollback(
       srcDb.close()
       throw new Error(`Staging open failed: ${stagedOpen.error.message}`)
     }
+    let srcV1ImportMarker: string | undefined
     try {
       let cursor = 0
       const batchSize = 250
@@ -503,20 +504,34 @@ export async function rehearseMemoryV7ToV8SiblingUpgradeAndRollback(
           'utf8',
         )
       }
+    try {
+      const markerRow = srcDb
+        .query(
+          `SELECT value FROM memory_projection_metadata WHERE key = 'v1_import_marker'`,
+        )
+        .get() as { value?: string } | null
+      if (typeof markerRow?.value === 'string') {
+        srcV1ImportMarker = markerRow.value
+      }
+    } catch {
+      // Source DB may not have memory_projection_metadata yet
+    }
     } finally {
       await stagedOpen.repository.close()
       srcDb.close()
     }
-    // Preserve v1_import_marker in staged DB
-    const stDb = new Database(stagingDbPath, { strict: true })
-    try {
-      stDb.exec(`
-        INSERT OR REPLACE INTO memory_projection_metadata(key, value)
-        VALUES ('v1_import_marker', '{"importedAt":"2026-01-01T00:00:00.000Z","count":3}');
-        PRAGMA wal_checkpoint(TRUNCATE);
-      `)
-    } finally {
-      stDb.close()
+    // Preserve v1_import_marker dynamically from srcDb in staged DB
+    if (srcV1ImportMarker !== undefined) {
+      const stDb = new Database(stagingDbPath, { strict: true })
+      try {
+        stDb.run(
+          `INSERT OR REPLACE INTO memory_projection_metadata(key, value) VALUES ('v1_import_marker', ?)`,
+          [srcV1ImportMarker],
+        )
+        stDb.exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
+      } finally {
+        stDb.close()
+      }
     }
   }
 

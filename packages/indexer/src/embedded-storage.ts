@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 
@@ -542,13 +543,44 @@ export class DirectoryIndexStorage implements IndexStoragePort {
 
   private async withWriterLock<T>(operation: () => Promise<T>): Promise<T> {
     const lockPath = path.join(this.directory, '.writer.lock')
-    const ownerToken = `${process.pid}:${randomUUID()}`
+    const maintenanceLockPath = path.join(this.directory, '.openbuff-maintenance.lock')
+    const startTicks =
+      process.platform === 'linux'
+        ? (() => {
+            try {
+              const stat = require('node:fs').readFileSync('/proc/self/stat', 'utf8') as string
+              const closeIdx = stat.lastIndexOf(')')
+              if (closeIdx === -1) return undefined
+              const fields = stat.slice(closeIdx + 2).trim().split(/\s+/)
+              return fields[19]
+            } catch {
+              return undefined
+            }
+          })()
+        : undefined
+    const ownerToken = startTicks
+      ? `st${startTicks}_${process.pid}:${randomUUID()}`
+      : `${process.pid}:${randomUUID()}`
     const token = `${ownerToken}\n${Date.now()}\n`
     const deadline = Date.now() + 10_000
     let handle: Awaited<ReturnType<typeof fs.open>>
     for (;;) {
+      if (
+        await fs
+          .lstat(maintenanceLockPath)
+          .then(() => true)
+          .catch(() => false)
+      ) {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            `Index storage writer lock blocked by active maintenance: ${maintenanceLockPath}`,
+          )
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        continue
+      }
       try {
-        handle = await fs.open(lockPath, 'wx')
+        handle = await fs.open(lockPath, 'wx', 0o600)
         await handle.writeFile(token)
         break
       } catch (error) {
@@ -564,8 +596,21 @@ export class DirectoryIndexStorage implements IndexStoragePort {
       return await operation()
     } finally {
       await handle.close()
-      if ((await fs.readFile(lockPath, 'utf8').catch(() => '')) === token) {
-        await fs.unlink(lockPath)
+      try {
+        const readHandle = await fs.open(
+          lockPath,
+          fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+        )
+        try {
+          const current = await readHandle.readFile('utf8')
+          if (current === token) {
+            await fs.unlink(lockPath)
+          }
+        } finally {
+          await readHandle.close()
+        }
+      } catch {
+        // Lock was already removed or replaced.
       }
     }
   }

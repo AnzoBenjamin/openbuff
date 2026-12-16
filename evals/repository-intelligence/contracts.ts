@@ -7,6 +7,7 @@ import {
   rehearseMemoryV7ToV8SiblingUpgradeAndRollback,
   verifyShadowReaderParity,
 } from '../../cli/src/services/memory-v2/intelligence-migration'
+import { closeIndexStorage } from '../../packages/indexer/src/durable-index-store'
 import { IndexManager } from '../../packages/indexer/src/index-manager'
 import { diagnoseIndexLock, recoverIndexLock } from '../../packages/indexer/src/index-store'
 import { buildMetadataIndex } from '../../packages/indexer/src/metadata-indexer'
@@ -255,6 +256,7 @@ export async function runContracts(
 
         return { incrementalEdit: true, tombstoneMasking: true }
       } finally {
+        await closeIndexStorage(dir)
         fs.rmSync(dir, { recursive: true, force: true })
       }
     }),

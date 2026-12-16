@@ -87,10 +87,11 @@ export async function validateRepositoryIntelligencePackage(
 
   const executable = path.join(root, 'openbuff-intelligence')
   const executableStat = await lstat(executable).catch(() => undefined)
+  const resolvedRoot = await realpath(root).catch(() => root)
   if (
     !executableStat?.isFile() ||
     executableStat.isSymbolicLink() ||
-    (await realpath(executable)) !== executable ||
+    (await realpath(executable)) !== path.join(resolvedRoot, 'openbuff-intelligence') ||
     !entries.has('openbuff-intelligence') ||
     entries.has('openbuff-intelligence.exe') ||
     (process.platform !== 'win32' && (executableStat.mode & 0o111) === 0)

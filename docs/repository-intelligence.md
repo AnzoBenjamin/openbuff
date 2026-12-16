@@ -198,7 +198,9 @@ runtime output placed among source inputs.
 The release workflow bundles a Rust v2 sidecar for Linux and macOS on x64
 and arm64. The Linux arm64 job cross-compiles the service and checks the
 extracted package under QEMU. Native arm64 qualification requires a separate
-run on arm64 hardware. Windows x64 packages use embedded v1.
+run on arm64 hardware. Windows x64 packages currently ship embedded v1
+(standalone Windows native IPC transport remains open for full release
+qualification; `openbuff-native` hosts the Rust engine for bound authority).
 `repository-intelligence-manifest.json` records the target, backend and protocol,
 plus the native executable and SHA-256 where applicable. A trusted host can set
 `OPENBUFF_INTELLIGENCE_BINARY` to an absolute executable path. A failed request

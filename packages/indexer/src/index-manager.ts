@@ -83,6 +83,7 @@ export class IndexManager {
   /** Set when the most recent waitUntilReady timed out before the build finished. */
   private waitTimedOut = false
   private lastBuildError: IndexBuildError | undefined
+  private lastSemanticError: IndexBuildError | undefined
   private transientRetryCount = 0
   private nextRetryAt = 0
   private pendingMutationDelta: IndexMutationDelta | undefined
@@ -149,7 +150,11 @@ export class IndexManager {
     // does not fork the singleton.
     if (embed && !instance.embed) {
       instance.embed = embed
-      if (instance.index && instance.config.semantic?.enabled) {
+      if (
+        instance.index &&
+        instance.config.semantic?.enabled &&
+        instance.lastBuildError?.retryable !== false
+      ) {
         instance.fileVectors = []
         instance.forceRefresh = true
         instance.ensureBuilt()
@@ -164,12 +169,14 @@ export class IndexManager {
       // fingerprinted by the embedder's cacheKey, so silently keeping the
       // stale embedder would keep serving vectors from the old provider.
       // Wipe the in-memory semantic tier (its vectors belong to the old
-      // fingerprint) and rebuild against the new one.
+      // fingerprint) and rebuild against the new one unless lexical builds are parked.
       instance.embed = embed
       instance.fileVectors = []
       instance.semanticSkippedCount = 0
-      instance.forceRefresh = true
-      instance.ensureBuilt()
+      if (instance.lastBuildError?.retryable !== false) {
+        instance.forceRefresh = true
+        instance.ensureBuilt()
+      }
     }
     return instance
   }
@@ -1166,6 +1173,9 @@ export class IndexManager {
         this.fileVectors,
         cacheDir,
       )
+    if (this.fileVectors.length > 0 || Object.keys(index.files).length === 0) {
+      this.lastSemanticError = undefined
+    }
     } catch (err) {
       console.debug('[indexer] semantic vector build failed:', err)
       // One transient embedder failure must not wipe the whole semantic tier
@@ -1196,7 +1206,7 @@ export class IndexManager {
           // Persisted cache unavailable too: stay lexical-only this round.
         }
       }
-      this.lastBuildError = createBuildError(
+      this.lastSemanticError = createBuildError(
         'semantic',
         err,
         getIndexDir(this.projectRoot, cacheDir),
@@ -1507,8 +1517,9 @@ export class IndexManager {
       10,
       Math.max(1, Math.ceil(corpusSize * 0.05)),
     )
+    const visibleError = this.lastBuildError ?? this.lastSemanticError
     const indexDegraded =
-      Boolean(this.lastBuildError) || diagnostics.length >= parseFailureFloor
+      Boolean(visibleError) || diagnostics.length >= parseFailureFloor
     const state: IndexStatus['state'] =
       this.config.enabled === false
         ? 'disabled'
@@ -1555,8 +1566,8 @@ export class IndexManager {
     const coverageNotice = rawCoverage?.truncated
       ? ` Index coverage is partial: walker skipped ${rawCoverage.skippedFiles} file(s) under ${rawCoverage.skippedPrefixes.join(', ') || 'no walker prefixes'}; parser skipped ${rawCoverage.parser?.skippedFiles ?? 0} file(s) under ${rawCoverage.parser?.skippedPrefixes.join(', ') || 'no parser prefixes'}.`
       : ''
-    const errorNotice = this.lastBuildError
-      ? ` Last ${this.lastBuildError.stage} error: ${this.lastBuildError.message}`
+    const errorNotice = visibleError
+      ? ` Last ${visibleError.stage} error: ${visibleError.message}`
       : ''
     const semanticSkippedNotice = this.semanticSkippedCount
       ? ` Semantic recall is partial: ${this.semanticSkippedCount} file(s) have no embedding vector.`
@@ -1634,7 +1645,7 @@ export class IndexManager {
       indexAge,
       diagnostics,
       coverage,
-      lastBuildError: this.lastBuildError,
+      lastBuildError: visibleError,
       ...(this.semanticSkippedCount > 0
         ? { semanticSkippedFiles: this.semanticSkippedCount }
         : {}),

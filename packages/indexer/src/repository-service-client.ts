@@ -196,6 +196,25 @@ async function resolveShortRuntimeBase(
       )
 }
 
+/**
+ * Derives the deterministic Windows named-pipe endpoint matching Rust's
+ * `openbuff_intelligence_core::windows_intelligence_pipe_name`.
+ */
+export function computeWindowsIntelligencePipeName(directory: string): string {
+  const normalized = path
+    .resolve(directory)
+    .replace(/^\\\\\?\\/, '')
+    .replace(/^\/\/\?\//, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase()
+  const digest = createHash('sha256')
+    .update(normalized)
+    .digest('hex')
+    .slice(0, 32)
+  return `\\\\.\\pipe\\openbuff-intelligence-${digest}`
+}
+
 async function ensurePrivateDirectory(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 })
   const metadata = await lstat(dirPath)
@@ -203,7 +222,7 @@ async function ensurePrivateDirectory(dirPath: string): Promise<void> {
     !metadata.isDirectory() ||
     metadata.isSymbolicLink() ||
     (process.getuid && metadata.uid !== process.getuid()) ||
-    metadata.mode & 0o077
+    (process.platform !== 'win32' && (metadata.mode & 0o077))
   ) {
     throw new RepositoryServiceError(
       'Repository service directory is not private',
@@ -232,22 +251,27 @@ async function createFramedSocketTransport(options: {
 
   await ensurePrivateDirectory(options.directory)
   let serviceDirectory = options.directory
-  let socketPath = path.join(serviceDirectory, 'service.sock')
-  if (Buffer.byteLength(socketPath) > 100) {
-    const digest = createHash('sha256')
-      .update(path.resolve(options.directory))
-      .digest('hex')
-      .slice(0, 16)
-    const runtimeRoot = await resolveShortRuntimeBase('ob-i', options.env)
-    serviceDirectory = path.join(runtimeRoot, digest)
-    await ensurePrivateDirectory(serviceDirectory)
+  let socketPath: string
+  if (process.platform === 'win32') {
+    socketPath = computeWindowsIntelligencePipeName(serviceDirectory)
+  } else {
     socketPath = path.join(serviceDirectory, 'service.sock')
+    if (Buffer.byteLength(socketPath) > 100) {
+      const digest = createHash('sha256')
+        .update(path.resolve(options.directory))
+        .digest('hex')
+        .slice(0, 16)
+      const runtimeRoot = await resolveShortRuntimeBase('ob-i', options.env)
+      serviceDirectory = path.join(runtimeRoot, digest)
+      await ensurePrivateDirectory(serviceDirectory)
+      socketPath = path.join(serviceDirectory, 'service.sock')
+    }
+    if (Buffer.byteLength(socketPath) > 103)
+      throw new RepositoryServiceError(
+        'Repository service socket path is too long',
+        'protocol',
+      )
   }
-  if (Buffer.byteLength(socketPath) > 103)
-    throw new RepositoryServiceError(
-      'Repository service socket path is too long',
-      'protocol',
-    )
   let socket: net.Socket | undefined
   let opening: Promise<void> | undefined
   let closed = false
@@ -292,7 +316,8 @@ async function createFramedSocketTransport(options: {
     if (opening) return opening
     opening = new Promise<void>((resolve, reject) => {
       const candidate = net.createConnection(socketPath)
-      let buffered = Buffer.alloc(0)
+      let chunks: Buffer[] = []
+      let bufferedBytes = 0
       const connectTimer = setTimeout(
         () => candidate.destroy(new Error('Repository connection timed out')),
         1_000,
@@ -320,11 +345,17 @@ async function createFramedSocketTransport(options: {
         fail('Repository service connection closed')
       })
       candidate.on('data', (data) => {
-        buffered = Buffer.concat([buffered, data])
-        if (buffered.length > MAX_FRAME) {
+        chunks.push(data)
+        bufferedBytes += data.length
+        if (bufferedBytes > MAX_FRAME) {
           candidate.destroy()
           return
         }
+        if (!data.includes(10)) return
+        let buffered =
+          chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes)
+        chunks = []
+        bufferedBytes = 0
         let boundary: number
         while ((boundary = buffered.indexOf(10)) >= 0) {
           const line = buffered.subarray(0, boundary)
@@ -349,6 +380,10 @@ async function createFramedSocketTransport(options: {
             return
           }
         }
+        if (buffered.length > 0) {
+          chunks = [buffered]
+          bufferedBytes = buffered.length
+        }
       })
     }).finally(() => {
       opening = undefined
@@ -364,7 +399,16 @@ async function createFramedSocketTransport(options: {
         const spawnEnv: Record<string, string> = {
           PATH: process.env.PATH ?? '/usr/bin:/bin',
         }
-        for (const key of ['HOME', 'TMPDIR', 'XDG_RUNTIME_DIR', 'SystemRoot']) {
+        for (const key of [
+          'HOME',
+          'TMPDIR',
+          'XDG_RUNTIME_DIR',
+          'SystemRoot',
+          'USERPROFILE',
+          'LOCALAPPDATA',
+          'TEMP',
+          'TMP',
+        ]) {
           const val = process.env[key]
           if (val) spawnEnv[key] = val
         }
@@ -379,6 +423,7 @@ async function createFramedSocketTransport(options: {
         const child = spawn(options.executable, ['--serve', serviceDirectory], {
           detached: true,
           stdio: 'ignore',
+          windowsHide: true,
           env: spawnEnv,
         })
         let launchError: Error | undefined
@@ -592,8 +637,6 @@ export async function resolveNativeIntelligenceExecutable(
   env: NodeJS.ProcessEnv = process.env,
   repoBaseDir?: string,
 ): Promise<string | undefined> {
-  if (process.platform === 'win32') return undefined
-
   const override = env.OPENBUFF_INTELLIGENCE_BINARY?.trim()
   if (override) {
     if (!path.isAbsolute(override)) {
@@ -633,17 +676,22 @@ export async function resolveNativeIntelligenceExecutable(
     if (declared.backend === 'embedded') {
       return undefined
     }
-    const fileName = 'openbuff-intelligence'
+    const fileName =
+      process.platform === 'win32'
+        ? 'openbuff-intelligence.exe'
+        : 'openbuff-intelligence'
     const candidate = path.join(execDir, fileName)
     const binStat = await lstat(candidate).catch(() => undefined)
+    const resolvedDir = await realpath(execDir).catch(() => execDir)
     if (
-      (declared.protocolVersion !== 1 && declared.protocolVersion !== 2) ||
+      declared.protocolVersion !== 2 ||
       declared.file !== fileName ||
       declared.platform !== process.platform ||
       declared.arch !== process.arch ||
       !binStat?.isFile() ||
       binStat.isSymbolicLink() ||
-      (await realpath(candidate).catch(() => undefined)) !== candidate ||
+      (await realpath(candidate).catch(() => undefined)) !==
+        path.join(resolvedDir, fileName) ||
       createHash('sha256')
         .update(await readFile(candidate))
         .digest('hex') !== declared.sha256
@@ -667,9 +715,13 @@ export async function resolveNativeIntelligenceExecutable(
   const fallbackRoot =
     repoBaseDir ??
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+  const binName =
+    process.platform === 'win32'
+      ? 'openbuff-intelligence.exe'
+      : 'openbuff-intelligence'
   for (const rel of [
-    path.join('rust', 'target', 'release', 'openbuff-intelligence'),
-    path.join('rust', 'target', 'debug', 'openbuff-intelligence'),
+    path.join('rust', 'target', 'release', binName),
+    path.join('rust', 'target', 'debug', binName),
   ]) {
     const candidate = path.join(fallbackRoot, rel)
     const stat = await lstat(candidate).catch(() => undefined)

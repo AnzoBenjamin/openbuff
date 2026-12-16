@@ -26,7 +26,7 @@ export function repositoryIntelligenceCacheKey(
 export function initializeRepositoryIntelligenceNative(
   options: { cacheRoot?: string } = {},
 ): Promise<void> {
-  return (initialized ??= (async () => {
+  const promise = (initialized ??= (async () => {
     const directory = path.dirname(process.execPath)
     const fileName =
       process.platform === 'win32'
@@ -42,14 +42,15 @@ export function initializeRepositoryIntelligenceNative(
     if (declared.backend === 'embedded' && declared.protocolVersion === 1)
       return
     const metadata = await lstat(executable)
+    const resolvedDir = await realpath(directory)
     if (
-      (declared.protocolVersion !== 1 && declared.protocolVersion !== 2) ||
+      declared.protocolVersion !== 2 ||
       declared.file !== fileName ||
       declared.platform !== process.platform ||
       declared.arch !== process.arch ||
       !metadata.isFile() ||
       metadata.isSymbolicLink() ||
-      (await realpath(executable)) !== executable ||
+      (await realpath(executable)) !== path.join(resolvedDir, fileName) ||
       createHash('sha256')
         .update(await readFile(executable))
         .digest('hex') !== declared.sha256
@@ -80,5 +81,11 @@ export function initializeRepositoryIntelligenceNative(
         )
       }
     })
-  })())
+  })().catch((error) => {
+    if (initialized === promise) {
+      initialized = undefined
+    }
+    throw error
+  }))
+  return promise
 }

@@ -14,6 +14,7 @@ import {
   containsUnredactedSecret,
   ContractCaseResultSchema,
   IntelligenceRunBundleSchema,
+  redactSensitiveText,
   writePrivateBundleFile,
   type IntelligenceRunBundle,
 } from './schemas'
@@ -204,7 +205,7 @@ export function validateBundles(
         continue
       }
       const parsed = IntelligenceRunBundleSchema.parse(raw)
-      if ((parsed.kind === 'paired' || parsed.kind === 'train') && !isDeepStrictEqual(raw, parsed)) {
+      if (!isDeepStrictEqual(raw, parsed)) {
         errors.push(`Unexpected ${parsed.kind} bundle fields or missing clock source`)
         continue
       }
@@ -265,12 +266,28 @@ export function validateBundles(
     if (bundle.status !== 'passed' || bundle.kind === 'train') continue
     try {
       validateKindPayloadThresholds(bundle, errors, policy, training)
-    } catch {
-      errors.push(`Invalid ${bundle.kind} bundle payload`)
+    } catch (err) {
+      const detail =
+        bundle.kind === 'contracts' || bundle.kind === 'bench'
+          ? `: ${redactSensitiveText(err instanceof Error ? err.message : String(err))}`
+          : ''
+      errors.push(`Invalid ${bundle.kind} bundle payload${detail}`)
     }
   }
+  if (bundles.filter((b) => b.kind === 'bench').length > 1)
+    errors.push('Expected a single bench bundle')
   if (bundles.filter((b) => b.kind === 'paired').length > 1)
     errors.push('Expected a single paired trial')
+  const seenContractPlatforms = new Set<string>()
+  for (const b of bundles) {
+    if (b.kind !== 'contracts') continue
+    const key = `${b.platform}/${b.arch}`
+    if (seenContractPlatforms.has(key)) {
+      errors.push(`Duplicate contracts bundle for platform: ${key}`)
+    } else {
+      seenContractPlatforms.add(key)
+    }
+  }
   const presentKinds = [...new Set(bundles.map((b) => b.kind))]
   for (const reqKind of requiredKinds) {
     if (!presentKinds.includes(reqKind)) {

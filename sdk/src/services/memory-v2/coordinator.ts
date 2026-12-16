@@ -1413,12 +1413,16 @@ export class MemoryV2Coordinator {
         return
       }
       if (authority === 'sqlite-v2-opt-in') {
+        const activeOnlyResult =
+          result.historicalContext.length > 0
+            ? { ...result, historicalContext: [] }
+            : result
         params.agentState.memoryV2Context = MemoryTurnContextV2Schema.parse({
           schemaVersion: 2,
           userInputId: params.trustedUserInputId.slice(0, 128),
           queryId,
           taskId,
-          result,
+          result: activeOnlyResult,
         })
         params.agentState.memoryAuthority!.active = 'sqlite-v2-opt-in'
         params.agentState.memoryAuthority!.fallbackOccurred = false

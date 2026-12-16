@@ -1,4 +1,4 @@
-<!-- translation-source: docs/repository-intelligence.md; sha256: d629f4d7436396f89388f5cbe35a4b86bc655f9b2007a8745bd3dfe7c665a2c0 -->
+<!-- translation-source: docs/repository-intelligence.md; sha256: 228ab5e4ff9326d7b13478be0131cc8dbf0310fc43f36f3e0fbc451a675e1edc -->
 <a id="repository-intelligence-and-durable-records"></a><!-- translation-anchor -->
 
 # 仓库智能与持久化记录
@@ -198,7 +198,8 @@ FTS 使用外部内容。追加快照时存储新的
 
 发布流程为 Linux 和 macOS 的 x64 与 arm64 安装包提供 Rust v2 边车程序。
 Linux arm64 任务交叉编译该服务，并在 QEMU 下检查解压后的安装包。
-原生 arm64 认证还需要在 arm64 硬件上单独运行。Windows x64 安装包使用嵌入式 v1。
+原生 arm64 认证还需要在 arm64 硬件上单独运行。Windows x64 安装包目前使用嵌入式 v1
+（独立的 Windows 原生 IPC 传输尚未完成完整发布认证；绑定权限场景下由 `openbuff-native` 托管 Rust 引擎）。
 `repository-intelligence-manifest.json` 记录目标、后端、协议以及适用时的原生
 可执行文件和 SHA-256。受信任的宿主可将 `OPENBUFF_INTELLIGENCE_BINARY` 设置为
 可执行文件的绝对路径。请求失败时继续使用选定的发布者。重新打开工作区时重新检查权限。

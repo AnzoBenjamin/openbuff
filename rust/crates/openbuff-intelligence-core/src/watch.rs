@@ -108,7 +108,10 @@ pub fn is_mandatory_sensitive_or_operational_path(rel_path: &str) -> bool {
             && portable.split('/').any(|part| part == "gh"))
         || (lower == "config" && matches!(parent, ".kube" | ".aws"))
         || (lower == "config.json" && parent == ".docker")
-        || ((lower.starts_with("id_dsa") || lower.starts_with("id_ecdsa"))
+        || ((lower.starts_with("id_rsa")
+            || lower.starts_with("id_ed25519")
+            || lower.starts_with("id_dsa")
+            || lower.starts_with("id_ecdsa"))
             && !lower.ends_with(".pub"))
         || normalized == ".agents/sessions"
         || normalized.starts_with(".agents/sessions/")
@@ -122,8 +125,6 @@ pub fn is_mandatory_sensitive_or_operational_path(rel_path: &str) -> bool {
         || lower.ends_with(".db-journal")
         || lower.ends_with(".pem")
         || lower.ends_with(".key")
-        || lower.starts_with("id_rsa")
-        || lower.starts_with("id_ed25519")
         || lower == ".npmrc"
         || lower == ".netrc"
         || lower == "credentials.json"
