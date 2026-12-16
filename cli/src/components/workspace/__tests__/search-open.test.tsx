@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import React from 'react'
+import { NativeError, NativeStatus } from '@opentui/core'
 
 import { activateSearchOpen, prepareSearchOpen } from '../search-open'
 import { searchWorkspace } from '../../../workspace/workspace-search'
@@ -27,7 +28,14 @@ async function browser(files: WorkspaceFilesPort) {
     observation={{ subscribe: () => () => {}, dispose: () => {} }} />, { width: 110, height: 30 }))
   const frame = async () => {
     await React.act(async () => { await setup.renderOnce() })
-    return setup.captureCharFrame()
+    for (let attempt = 1; ; attempt++) {
+      try { return setup.captureCharFrame() }
+      catch (error) {
+        if (attempt >= 12 || !(error instanceof NativeError) || error.status !== NativeStatus.OutputBusy ||
+          error.operation !== 'ot_session_acquire_buffer_lease') throw error
+        await Bun.sleep(16)
+      }
+    }
   }
   const wait = async (target: string) => {
     for (let i = 0; i < 100; i++) {
