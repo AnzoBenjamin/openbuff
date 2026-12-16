@@ -120,43 +120,57 @@ export async function queryCoverage(
   const focusFiles: NativeQueryHit[] = []
   if (options.focusPaths) {
     // lookup_files admits at most 64 paths per call. Keep the original search
-    // intact and check every page against that exact retrieval basis.
+    // intact and check every page against that exact retrieval basis with
+    // bounded concurrency to avoid serial IPC stalls on large focus sets.
     const unique = [...new Set(options.focusPaths)]
+    const pages: string[][] = []
     for (let offset = 0; offset < unique.length; offset += 64) {
-      const paths = unique.slice(offset, offset + 64)
-      const lookup = await client.lookupFiles({
-        paths,
-        exclude: options.exclude,
-      })
-      observe(lookup)
-      if (
-        basisFields.some(
-          (field) => query[field] == null || lookup[field] !== query[field],
-        )
-      ) {
-        uncertainty = true
-      }
-      if (!Array.isArray(lookup.results)) {
-        uncertainty = true
-        continue
-      }
-      for (const row of lookup.results) {
-        if (!row || typeof row.path !== 'string' || !paths.includes(row.path))
+      pages.push(unique.slice(offset, offset + 64))
+    }
+    const MAX_LOOKUP_CONCURRENCY = 4
+    for (let batchStart = 0; batchStart < pages.length; batchStart += MAX_LOOKUP_CONCURRENCY) {
+      const batch = pages.slice(batchStart, batchStart + MAX_LOOKUP_CONCURRENCY)
+      const lookups = await Promise.all(
+        batch.map((paths) =>
+          client.lookupFiles({
+            paths,
+            exclude: options.exclude,
+          }),
+        ),
+      )
+      for (let i = 0; i < batch.length; i++) {
+        const paths = batch[i]!
+        const lookup = lookups[i]!
+        observe(lookup)
+        if (
+          basisFields.some(
+            (field) => query[field] == null || lookup[field] !== query[field],
+          )
+        ) {
+          uncertainty = true
+        }
+        if (!Array.isArray(lookup.results)) {
+          uncertainty = true
           continue
-        const symbols = strings(row.symbols)
-        uncertainty ||= Boolean(row.uncertainty)
-        focusFiles.push({
-          path: row.path,
-          score: 1,
-          matchedOn: ['path'],
-          ...(typeof row.indexedHash === 'string'
-            ? { indexedHash: row.indexedHash }
-            : {}),
-          ...(symbols.length ? { symbols } : {}),
-          ...(typeof row.uncertainty === 'boolean'
-            ? { uncertainty: row.uncertainty }
-            : {}),
-        })
+        }
+        for (const row of lookup.results) {
+          if (!row || typeof row.path !== 'string' || !paths.includes(row.path))
+            continue
+          const symbols = strings(row.symbols)
+          uncertainty ||= Boolean(row.uncertainty)
+          focusFiles.push({
+            path: row.path,
+            score: 1,
+            matchedOn: ['path'],
+            ...(typeof row.indexedHash === 'string'
+              ? { indexedHash: row.indexedHash }
+              : {}),
+            ...(symbols.length ? { symbols } : {}),
+            ...(typeof row.uncertainty === 'boolean'
+              ? { uncertainty: row.uncertainty }
+              : {}),
+          })
+        }
       }
     }
   }

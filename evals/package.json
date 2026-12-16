@@ -33,6 +33,7 @@
     "@anthropic-ai/claude-code": "^2.0.56",
     "@codebuff/code-map": "workspace:*",
     "@codebuff/common": "workspace:*",
+    "@codebuff/indexer": "workspace:*",
     "@codebuff/internal": "workspace:*",
     "@codebuff/agent-runtime": "workspace:*",
     "@openbuff/sdk": "workspace:*",

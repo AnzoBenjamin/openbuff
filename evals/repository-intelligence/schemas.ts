@@ -125,7 +125,11 @@ export type IntelligenceRunBundle = z.infer<typeof IntelligenceRunBundleSchema>
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-[A-Za-z0-9_-]{20,}\b/g,
   /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g,
-  /\bghp_[A-Za-z0-9]{20,}\b/g,
+  /\bgh[po]_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}=*\b/g,
   /\bAIza[0-9A-Za-z_-]{25,}\b/g,
   /-----BEGIN (?:RSA |EC |OPENSSH |PRIVATE )?PRIVATE KEY-----/g,
 ]

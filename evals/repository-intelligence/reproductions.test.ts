@@ -159,6 +159,7 @@ describe('B0 disposable defect reproductions', () => {
       )
       expect(liveRecovery.recovered).toBe(false)
     } finally {
+      await closeIndexStorage(projectRoot)
       fs.rmSync(projectRoot, { recursive: true, force: true })
     }
   })
@@ -671,6 +672,7 @@ describe('B0 disposable defect reproductions', () => {
         manager.query('obsoleteSymbol').results.some((r) => r.path === 'src/obsolete.ts'),
       ).toBe(false)
     } finally {
+      await closeIndexStorage(projectRoot)
       fs.rmSync(projectRoot, { recursive: true, force: true })
     }
   })

@@ -40,6 +40,7 @@ export function isGeneratedOperationalArtifact(relativePath: string): boolean {
     normalized.startsWith('.openbuff/memory/') ||
     /^debug\/.*\.(?:jsonl|log)(?:\.\d+)?$/i.test(normalized) ||
     /\.(?:sqlite|sqlite3|db)(?:-wal|-shm|-journal)$/i.test(normalized) ||
+    /\.tsbuildinfo$/i.test(normalized) ||
     /^evals\/buffbench\/[^/]+-base2-lite-error-[^/]+\.json$/i.test(normalized)
   )
 }
@@ -294,7 +295,8 @@ async function loadScopedMatcher(base: string, extraExclude: string[]): Promise<
   const patterns = patternLists.flat()
   const scoped: ScopedMatcher = { base, matcher: ignore().add([...patterns, ...extraExclude]) }
   if (scopedMatcherCache.size >= SCOPED_MATCHER_CACHE_LIMIT) {
-    scopedMatcherCache.clear()
+    const oldestKey = scopedMatcherCache.keys().next().value
+    if (oldestKey !== undefined) scopedMatcherCache.delete(oldestKey)
   }
   scopedMatcherCache.set(cacheKey, { stamp, scoped })
   return scoped
@@ -377,7 +379,11 @@ export async function walkProjectDetailed(
   extraExclude: string[] = [],
   maxFiles = DEFAULT_MAX_FILES,
 ): Promise<WalkProjectResult> {
-  const extraExcludeSet = new Set(extraExclude)
+  const extraExcludeSet = new Set(
+    extraExclude
+      .map((entry) => entry.replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+      .filter(Boolean),
+  )
   const candidatesByPrefix = new Map<string, WalkedFile[]>()
   const eligibleCountsByPrefix = new Map<string, number>()
 
@@ -560,15 +566,25 @@ export async function walkProjectDetailed(
   }
 }
 
+const MAX_IGNORE_FILE_BYTES = 1024 * 1024
+
 async function loadIgnorePatterns(filePath: string): Promise<string[]> {
   try {
+    const stat = await fs.promises.lstat(filePath)
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_IGNORE_FILE_BYTES) {
+      return ['*']
+    }
     const content = await fs.promises.readFile(filePath, 'utf8')
     return content
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line && !line.startsWith('#'))
-  } catch {
-    return []
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return []
+    }
+    return ['*']
   }
 }
 

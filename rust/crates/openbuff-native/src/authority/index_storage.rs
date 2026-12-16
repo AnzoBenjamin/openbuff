@@ -257,8 +257,27 @@ impl Authority {
         let method = text_field(request, "method")?;
         let is_mutating = matches!(
             method,
-            "apply_mutations" | "reconcile" | "recover" | "shutdown" | "submit_vectors" | "submit_precise"
+            "apply_mutations"
+                | "reconcile"
+                | "recover"
+                | "shutdown"
+                | "submit_vectors"
+                | "submit_precise"
+                | "open_generation"
+                | "cancel"
+                | "release"
         );
+        if method == "release"
+            && request
+                .get("params")
+                .and_then(|p| p.get("pinHandle"))
+                .is_none()
+        {
+            return Err(Refusal::new(
+                "admission-refused",
+                "authority owns the shared intelligence handle; release requires a pinHandle",
+            ));
+        }
         let current = self.record()?;
         let admission_state = match current.phase.as_str() {
             PHASE_NATIVE_ACTIVE => openbuff_intelligence_core::AdmissionState::BoundNativeActive,
@@ -318,7 +337,12 @@ impl Authority {
         let mut active_hid = handle_id.expect("issued above");
         let mut result = match engine.dispatch_v2(method, build_params(&active_hid)) {
             Ok(v) => v,
-            Err(e) if e.contains("expired") || e.contains("Unknown or expired scoped handle") => {
+            Err(e)
+                if e == "Unknown or expired scoped handle"
+                    || e == "Scoped handle expired due to idle timeout"
+                    || e.starts_with("Unknown or expired scoped handle")
+                    || e.starts_with("Scoped handle expired") =>
+            {
                 let issued = engine.issue_scoped_handle(
                     "repository-authority",
                     &canon_root,

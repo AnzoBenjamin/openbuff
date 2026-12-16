@@ -564,6 +564,8 @@ async function runV2Command(
       'correct',
       'forget',
       'pin',
+      'layers',
+      'retention',
       'preferences',
       'strategies',
       'backup',
@@ -918,6 +920,54 @@ async function runV2Command(
       )
     }
 
+    if (parsed.command === 'layers') {
+      if (typeof v2.repository.getSixLayerStatusSummary !== 'function') {
+        return commandError('Six-layer status summary is unavailable on this memory repository.')
+      }
+      const summary = await v2.repository.getSixLayerStatusSummary({
+        projectId: v2.projectId,
+      })
+      const lc = summary.activeLayerCounts
+      return report(
+        'Memory six-layer counts',
+        [
+          `working: ${lc.working}`,
+          `episodic: ${lc.episodic}`,
+          `semantic: ${lc.semantic}`,
+          `procedural: ${lc.procedural}`,
+          `user: ${lc.user}`,
+          `metacognitive: ${lc.metacognitive}`,
+          `retracted: ${summary.retractedCount}`,
+          `visibilityRevision: ${summary.visibilityRevision}`,
+          `lastProjectionSequence: ${summary.lastProjectionSequence}`,
+          `outbox: pending=${summary.outboxCounts.pending}, completed=${summary.outboxCounts.completed}, quarantined=${summary.outboxCounts.quarantined}`,
+        ],
+        'secondary',
+      )
+    }
+    if (parsed.command === 'retention') {
+      if (typeof v2.repository.getSixLayerStatusSummary !== 'function') {
+        return commandError('Retention breakdown is unavailable on this memory repository.')
+      }
+      const summary = await v2.repository.getSixLayerStatusSummary({
+        projectId: v2.projectId,
+      })
+      const db = summary.diskBreakdown
+      return report(
+        'Memory retention and storage breakdown',
+        [
+          `logical live bytes: ${db.logicalLiveBytes}`,
+          `allocated file bytes: ${db.allocatedFileBytes}`,
+          `WAL bytes: ${db.walBytes}`,
+          `free page bytes: ${db.freePageBytes}`,
+          `FTS bytes: ${db.ftsBytes}`,
+          `archive bytes: ${db.archiveBytes}`,
+          `backup bytes: ${db.backupBytes}`,
+          'semantics: logical forget hides active recall immediately while canonical audit history, archives, and backups follow separate retention policies.',
+        ],
+        'secondary',
+      )
+    }
     if (parsed.command === 'preferences') {
       return runPreferencesCommand(v2, parsed.args, parsed.apply, now)
     }
@@ -1506,6 +1556,19 @@ async function runRestoreCommand(
   if (stat.isSymbolicLink() || !stat.isFile()) {
     return commandError(
       'Restore backup file must be a regular non-symlink file inside the project.',
+    )
+  }
+  let resolvedCandidate: string
+  try {
+    resolvedCandidate = fs.realpathSync(candidatePath)
+  } catch {
+    return commandError(
+      'Restore requires a contained project-relative backup path.',
+    )
+  }
+  if (!resolvedCandidate.startsWith(`${resolvedRoot}${path.sep}`)) {
+    return commandError(
+      'Restore requires a contained project-relative backup path.',
     )
   }
   if (!(v2.repository instanceof BunSQLiteMemoryRepository)) return commandError('Restore requires the project SQLite repository.')

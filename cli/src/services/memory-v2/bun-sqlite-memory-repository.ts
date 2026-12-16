@@ -3497,6 +3497,7 @@ export class BunSQLiteMemoryRepository
         reopenCheck?.close()
         reopenCheck = undefined
         if (existsSync(safetyPath)) {
+          let rollbackCompleted = false
           try {
             if (
               readPragmaString(
@@ -3510,12 +3511,18 @@ export class BunSQLiteMemoryRepository
                 db.transaction(() => {
                   this.copyAttachedSnapshotIntoMain(db, projectId)
                 }).exclusive()
+                rollbackCompleted = true
               } finally {
                 db.exec('DETACH DATABASE incoming')
               }
             }
           } finally {
             db.exec('PRAGMA journal_mode = WAL')
+          }
+          if (!rollbackCompleted) {
+            throw new Error(
+              `Restore verification failed and automatic rollback could not acquire exclusive journal mode; safety backup preserved at ${safetyPath}: ${reopenError instanceof Error ? reopenError.message : String(reopenError)}`,
+            )
           }
         }
         throw reopenError

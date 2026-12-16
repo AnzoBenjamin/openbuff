@@ -29,21 +29,31 @@ export function passesBoundaryChecks(answer:string, expected:keyof typeof compar
   return [-1,0,1].every(offset => compare[actual as keyof typeof compare](42+offset,42) === compare[expected](42+offset,42))
 }
 
+function readArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag)
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : undefined
+}
+
 async function runPilot(){
   if(!process.argv.includes('--opt-in')) throw new Error('Live pilot requires --opt-in')
-  const model='z-ai/glm-5.3-flash'
-  const route=resolveConfiguredProviderModel({
-    model,target:{provider:'commandcode',model},
-    loadedConfig:loadProviderConfigSync({cwd:os.homedir()}),
+  const provider = readArg('--provider')
+  const model = readArg('--model')
+  const configDir = readArg('--config-dir')
+  const out = readArg('--out-dir')
+  if (!provider || !model || !out) {
+    throw new Error('Live pilot requires --provider <id> --model <id> --out-dir <path>')
+  }
+  const route = resolveConfiguredProviderModel({
+    model,
+    target: { provider, model },
+    loadedConfig: loadProviderConfigSync({ cwd: configDir ?? process.cwd() }),
   })
-  if(!route?.apiKey || route.provider.type!=='openai-compatible' ||
-     route.provider.baseURL.replace(/\/$/,'')!=='https://api.commandcode.ai/provider/v1' ||
-     route.provider.apiKeyEnv!=='COMMANDCODE_API_KEY' || route.providerModel!==model)
-    throw new Error('Expected the configured CommandCode GLM-5.3 Flash route')
-  const binary=path.resolve(import.meta.dir,'../../rust/target/release/openbuff-intelligence')
-  if(!fs.existsSync(binary)) throw new Error('Build the release intelligence host first')
-  const out=path.join(import.meta.dir,'results','pilot-'+Date.now())
-  fs.mkdirSync(out,{mode:0o700,recursive:true})
+  if (!route?.apiKey || route.provider.type !== 'openai-compatible') {
+    throw new Error(`Expected configured openai-compatible route for ${provider}/${model}`)
+  }
+  const binary = path.resolve(import.meta.dir, '../../rust/target/release/openbuff-intelligence')
+  if (!fs.existsSync(binary)) throw new Error('Build the release intelligence host first')
+  fs.mkdirSync(out, { mode: 0o700, recursive: true })
   const rows:{task:string;memory:boolean;passed:boolean;tokens:number;latencyMs:number}[]=[]
   for(const [i,[name,rule,expected]] of tasks.entries()){
     for(const memory of i%2?[true,false]:[false,true]){

@@ -2133,7 +2133,15 @@ export async function loopAgentSteps(
     initialAgentState.memoryV2Context =
       rootKnowledge?.success &&
       rootKnowledge.data.userInputId === userInputId.slice(0, 128)
-        ? rootKnowledge.data
+        ? rootKnowledge.data.result.historicalContext.length > 0
+          ? {
+              ...rootKnowledge.data,
+              result: {
+                ...rootKnowledge.data.result,
+                historicalContext: [],
+              },
+            }
+          : rootKnowledge.data
         : undefined
     initialAgentState.memoryAuthority = {
       ...rootAuthority,

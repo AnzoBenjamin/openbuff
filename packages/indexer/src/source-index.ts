@@ -243,7 +243,10 @@ export function createSourceIndex(
     return { manager, authority } as const
   }
   async function engine() {
-    const selected = await (generation ??= select())
+    const selected = await (generation ??= select().catch((err) => {
+      generation = undefined
+      throw err
+    }))
     if (selected.manager) {
       const current = await selectRepositoryIndexAuthority(root, env)
       if (
@@ -454,6 +457,7 @@ export function createSourceIndex(
         intelligence?.reranker ?? config.reranker,
       ))
       let queryVector: number[] | undefined
+      let precomputedBarrier: Record<string, unknown> | undefined
       if (
         embed &&
         text &&
@@ -467,6 +471,7 @@ export function createSourceIndex(
             maxFiles: config.maxFiles,
             exclude,
           })
+          precomputedBarrier = barrier
           if (
             !inventory ||
             inventory.handle !== client.handle ||
@@ -498,6 +503,7 @@ export function createSourceIndex(
         maxWatches: maxWatchers,
         maxFiles: config.maxFiles,
         linearRanker,
+        precomputedBarrier,
         ...(queryVector ? { queryVector, modelFingerprint } : {}),
       })
       signal?.throwIfAborted()

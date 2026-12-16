@@ -460,14 +460,15 @@ export function runTrain(
   const { payload, passed } = computeTrainingResult(options.writeExportedArtifacts === true, development)
   if (payload.exportedTrackedArtifacts) {
     const artifact = {
+      dataSource: 'seeded-development-fixtures',
       ranker: payload.trainedModel,
       rollbackControl: rollbackToFixedWeights(),
       strategyTable: payload.strategyTable,
     }
-    fs.writeFileSync(
-      path.join(import.meta.dir, 'ranker-weights.json'),
-      JSON.stringify(artifact, null, 2) + '\n',
-    )
+    const targetPath = path.join(import.meta.dir, 'ranker-weights.json')
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`
+    fs.writeFileSync(tmpPath, JSON.stringify(artifact, null, 2) + '\n')
+    fs.renameSync(tmpPath, targetPath)
   }
 
   const meta = {

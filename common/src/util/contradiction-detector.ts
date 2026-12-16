@@ -161,7 +161,6 @@ export function detectContradictions(params: {
           if (singleKey !== null) addChunkTopic(singleKey, observation.observationId)
         }
       }
-      continue
     }
 
     // Track explicit line ranges so disjoint ranges on the same file do not falsely collide.
@@ -249,18 +248,34 @@ export function detectContradictions(params: {
     return new Set(claims).size > 1
   }
 
-  const candidates = [...groups.entries()]
+  const seenSets = new Set<string>()
+  const rawCandidates = [...groups.entries()]
     .filter(
-      ([topicKey, observationIds]) =>
-        observationIds.length >= 2 &&
-        (chunkTopicKeys.has(topicKey) || hasDistinctClaims(observationIds)),
+      ([_topicKey, observationIds]) =>
+        observationIds.length >= 2 && hasDistinctClaims(observationIds),
     )
     .map(([topicKey, observationIds]) => ({
       topicKey,
+      isChunk: chunkTopicKeys.has(topicKey),
       observationIds: [...observationIds].sort(compareCodePoints).slice(0, MAX_OBSERVATIONS_PER_TOPIC),
     }))
-    .sort((left, right) => compareCodePoints(left.topicKey, right.topicKey))
-    .slice(0, MAX_TOPICS)
+    .sort((left, right) => {
+      if (left.isChunk !== right.isChunk) return left.isChunk ? -1 : 1
+      return compareCodePoints(left.topicKey, right.topicKey)
+    })
+
+  const candidates: Array<{ topicKey: string; observationIds: string[] }> = []
+  for (const candidate of rawCandidates) {
+    const setKey = candidate.observationIds.join('\0')
+    if (seenSets.has(setKey)) continue
+    seenSets.add(setKey)
+    candidates.push({
+      topicKey: candidate.topicKey,
+      observationIds: candidate.observationIds,
+    })
+    if (candidates.length >= MAX_TOPICS) break
+  }
+  candidates.sort((left, right) => compareCodePoints(left.topicKey, right.topicKey))
   return candidates
 }
 

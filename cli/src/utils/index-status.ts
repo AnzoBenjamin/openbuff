@@ -18,6 +18,7 @@ export type IndexStatusPeek = {
 } | null
 
 const PEEK_CACHE_TTL_MS = 200
+const IDLE_PEEK_CACHE_TTL_MS = 5_000
 const PROVIDER_CONFIG_RETRY_MS = 5_000
 const PROVIDER_CONFIG_REVALIDATE_MS = 30_000
 
@@ -122,7 +123,15 @@ export function peekIndexStatus(): IndexStatusPeek {
   }
   const cache = active
   if (cache.pending || now < cache.refreshAt) return cache.value
-  cache.refreshAt = now + PEEK_CACHE_TTL_MS
+  const ttlMs =
+    source &&
+    cache.value &&
+    cache.value.state === 'ready' &&
+    !cache.value.refreshing &&
+    !cache.value.errorCode
+      ? IDLE_PEEK_CACHE_TTL_MS
+      : PEEK_CACHE_TTL_MS
+  cache.refreshAt = now + ttlMs
   if (source) {
     void refresh(cache, source)
   } else {

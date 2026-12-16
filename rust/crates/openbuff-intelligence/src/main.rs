@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod windows_pipe;
+
 const VERSION_V1: u32 = 1;
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 
@@ -362,6 +365,19 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let last = Arc::new(Mutex::new(Instant::now()));
     let shutdown_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct ActiveConnGuard {
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        last: Arc<Mutex<Instant>>,
+    }
+    impl Drop for ActiveConnGuard {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut time) = self.last.lock() {
+                *time = Instant::now();
+            }
+        }
+    }
+    use std::os::unix::io::AsRawFd;
     loop {
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -376,10 +392,13 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
                 let db = db.clone();
                 let v2_engine = v2_engine.clone();
                 let daemon_bound_root = daemon_bound_root.clone();
-                let active = active.clone();
-                let last = last.clone();
+                let guard = ActiveConnGuard {
+                    active: active.clone(),
+                    last: last.clone(),
+                };
                 let shutdown_requested = shutdown_requested.clone();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                     if let Ok(copy) = stream.try_clone() {
@@ -396,10 +415,6 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
                             shutdown_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
-                    active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Ok(mut time) = last.lock() {
-                        *time = Instant::now();
-                    }
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -410,7 +425,12 @@ fn daemon(directory: PathBuf) -> Result<(), String> {
                 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, 250) };
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -450,9 +470,13 @@ fn main() {
         {
             daemon(directory)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            Err("Unix service unavailable; use embedded storage".into())
+            windows_pipe::daemon(directory)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("Local repository service unavailable on this platform; use embedded storage".into())
         }
     };
     if let Err(message) = result {

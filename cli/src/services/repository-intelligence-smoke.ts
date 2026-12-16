@@ -42,6 +42,8 @@ export async function smokeRepositoryIntelligence(): Promise<void> {
       path.dirname(process.execPath),
       'repository-intelligence-manifest.json',
     )
+    const requireNative =
+      getSystemProcessEnv().OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE === '1'
     if (existsSync(manifestPath)) {
       const declared = JSON.parse(await readFile(manifestPath, 'utf8'))
       if (
@@ -50,6 +52,10 @@ export async function smokeRepositoryIntelligence(): Promise<void> {
       ) {
         throw new Error('Bundled native service was not adopted')
       }
+    } else if (requireNative && stats.backend !== 'rust-sqlite') {
+      throw new Error(
+        `Expected rust-sqlite backend when OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1, got ${stats.backend}`,
+      )
     }
 
     // Disposable six-layer Memory v8 smoke check (zero live operator store writes)

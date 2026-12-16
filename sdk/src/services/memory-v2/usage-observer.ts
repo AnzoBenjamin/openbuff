@@ -6,7 +6,7 @@ import type {
 export type UsageSignal = {
   observationId: string
   kind: 'used' | 'ignored'
-  mechanism: 'gate-skip' | 'reread-despite'
+  mechanism: 'gate-skip' | 'source-correlated' | 'reread-despite'
 }
 const MAX_SIGNALS = 128
 
@@ -45,6 +45,10 @@ export function correlateUsage(params: {
           if (evidence.selector.kind === 'chunk') {
             ids.push(evidence.selector.chunkId)
           }
+          const singleChunk = evidence.provenance?.metadata?.stableChunkId
+          if (typeof singleChunk === 'string' && singleChunk.length > 0) {
+            ids.push(singleChunk)
+          }
           const metaChunks = evidence.provenance?.metadata?.stableChunkIds
           if (Array.isArray(metaChunks)) {
             for (const c of metaChunks) {
@@ -54,12 +58,12 @@ export function correlateUsage(params: {
           return ids
         }),
       )
-      const used = params.receipt.byTool.some(
+      const gateSkipUsed = params.receipt.byTool.some(
         (entry) =>
           (entry.decision === 'skip' || entry.decision === 'narrow') &&
           entry.coveredStableChunkIds?.some((chunk) => chunks.has(chunk)),
       )
-      if (used) {
+      if (gateSkipUsed) {
         signals.set(id, {
           observationId: id,
           kind: 'used',
@@ -95,11 +99,24 @@ export function correlateUsage(params: {
               }),
           ),
       )
-      if (redundant)
+      if (redundant) {
         signals.set(id, {
           observationId: id,
           kind: 'ignored',
           mechanism: 'reread-despite',
+        })
+        continue
+      }
+      const sourceCorrelatedUsed = params.receipt.byTool.some(
+        (entry) =>
+          entry.decision === 'full' &&
+          entry.coveredStableChunkIds?.some((chunk) => chunks.has(chunk)),
+      )
+      if (sourceCorrelatedUsed)
+        signals.set(id, {
+          observationId: id,
+          kind: 'used',
+          mechanism: 'source-correlated',
         })
     }
     return [...signals.values()]

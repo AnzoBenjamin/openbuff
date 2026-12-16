@@ -154,7 +154,9 @@ export async function dataFromNativeSource(
       files,
       graphStats: sampled.stats,
       graphDescription: `${sampled.nodes} sampled nodes, ${sampled.edges} observed edges (${samplePaths.length} bounded native neighborhoods)`,
-      entryPoints: [],
+      entryPoints: inventory.entrypoints.filter((file) =>
+        Object.hasOwn(files, file),
+      ),
       nativeNote: `> Native metadata uses bounded Rust lookups; graph relationships are sampled from at most ${NATIVE_GRAPH_SAMPLE_SIZE} file neighborhoods, and the native index exposes up to 10 symbols per file.`,
     },
   }
