@@ -1,4 +1,4 @@
-<!-- translation-source: docs/agents-and-tools.md; sha256: 083b053d756557a01ef9dddb300fa5bb4a6e53b72731a357d1a620d09409fc7e -->
+<!-- translation-source: docs/agents-and-tools.md; sha256: fd4a709194c4de922bcd2cf722bd4e38806a327158920b6f9fbf9873cb9e4cdc -->
 <a id="agents-and-tools-in-openbuff"></a><!-- translation-anchor -->
 
 # Openbuff 中的智能体与工具
@@ -1199,11 +1199,11 @@ schema validation.`；如果提供了 `logger`，则记录完整消息、聚合�
 | 审批 | `/permissions`（`/approvals`） |
 | 对话历史 | `/undo`、`/redo`、`/new`（`/n`、`/clear`、`/c`、`/reset`）、`/history`（`/chats`）、`/prompts`（`/prompt-search`） |
 | 持久化计划 | `/interview`、`/resume-plan`（`/rp`）、`/update-plan`（`/up`）、`/plan-status`（`/ps`）、`/lessons`（`/lesson`）、`/plans`（`/plan-ls`）、`/plan-use`（`/plan-active`、`/use-plan`）、`/plan-timeline`（`/tl`）、`/plan-artifact` |
-| 审查与仓库 | `/review`、`/diff`、`/changes`、`/bash`（`/!`） |
+| 审查与仓库 | `/review`、`/diff`、`/changes`、`/git-status`、`/captured-changes`、`/bash`（`/!`） |
 | 代理快捷项 | `/agent:general`（插入 `@general-agent `） |
 | 反馈与媒体 | `/feedback`（`/bug`、`/report`）、`/image`（`/img`） |
 | 模式切换 | `/mode:default`（`/model:default`）、`/mode:plan`（`/model:plan`）、`/mode:execute_plan`（`/model:execute_plan`） |
-| 工作区导航 | `/workspace`、`/jobs`、`/extensions`（`/skills`、`/mcp`） |
+| 工作区导航 | `/workspace`、`/files`、`/jobs`、`/extensions`（`/skills`、`/mcp`） |
 | 工作区快照 | `/undo-turn`、`/restore`、`/bisect-turn` |
 | 会话与外观 | `/detach`、`/attach`、`/theme:toggle`、`/exit`（`/quit`、`/q`） |
 | 更新 | `/update`（`/upgrade`、`/check-update`） |

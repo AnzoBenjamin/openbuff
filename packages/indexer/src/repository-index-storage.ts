@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import {
+  isRepositoryAuthorityEndpoint,
   getRepositoryAuthoritySocket,
   hasRepositoryAuthorityBinding,
   RepositoryAuthorityClient,
@@ -19,10 +19,10 @@ import {
   type IndexStorageStats,
 } from './storage-port'
 
-export async function selectRepositoryIndexAuthority(projectRoot: string) {
+export async function selectRepositoryIndexAuthority(projectRoot: string, env?: NodeJS.ProcessEnv) {
   if (!await hasRepositoryAuthorityBinding(projectRoot)) return
-  const socketPath = getRepositoryAuthoritySocket()
-  if (!socketPath || !isAbsolute(socketPath)) {
+  const socketPath = getRepositoryAuthoritySocket(env)
+  if (!socketPath || !isRepositoryAuthorityEndpoint(socketPath)) {
     throw new RepositoryAuthorityUnavailable('index publication requires the bound repository daemon socket')
   }
   const root = await realpath(projectRoot)

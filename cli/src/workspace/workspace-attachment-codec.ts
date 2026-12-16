@@ -9,8 +9,11 @@ import { verifiedWorkspaceReviewProvenance, workspaceReviewNoteIdPattern } from 
 import type { PendingAttachment } from '../types/store'
 
 // Never redact a capture in place. Changing its bytes invalidates the review link.
+const SECRET_CREDENTIAL_PATTERN =
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----|"(?:api[_-]?key|password|passwd|secret|token|authorization|credential)"\s*:\s*"[^"\r\n]+"|'(?:api[_-]?key|password|passwd|secret|token|authorization|credential)'\s*:\s*'[^'\r\n]+'|\b(?:authorization)\s*:\s*(?:basic|digest|token|apikey)\s+\S+/i
+
 export function canPersistWorkspaceText(text: string): boolean {
-  return !/-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|password|passwd|secret|token|authorization|credential)["']?\s*[:=]\s*\S/i.test(text) &&
+  return !SECRET_CREDENTIAL_PATTERN.test(text) &&
     redactSecretValues(text) === text
 }
 

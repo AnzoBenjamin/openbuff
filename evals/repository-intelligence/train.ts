@@ -2,10 +2,20 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { evaluateStrategyPolicyCell } from '../../common/src/types/memory-six-layer'
+import type { Policy } from './paired-live-arms'
+import { pairedBounds } from './paired-statistics'
+import {
+  parseTrainCliArgs,
+  readDevelopment,
+  type TrainOptions,
+  type VerifiedDevelopment,
+} from './train-development'
 import {
   computeLinearRankerChecksum,
   LINEAR_RANKER_FEATURE_ORDER,
   rollbackToFixedWeights,
+  scoreLinearFeatures,
   validateLinearRankerWeights,
   type LinearRankerWeights,
 } from '../../packages/indexer/src/ranker-model'
@@ -30,7 +40,7 @@ export interface StrategyDevPair {
   repoId: string
   taskId: string
   strategyId: string
-  taskClass: 'bug-fix' | 'feature' | 'refactor' | 'navigation'
+  taskClass: Policy['taskClass'] | 'navigation'
   fixedSuccess: boolean
   candidateSuccess: boolean
   fixedCalls: number
@@ -42,7 +52,6 @@ const HELD_OUT_EVAL_REPOS = new Set([
   'synthetic-small-60',
   'openbuff-self-repo',
   'openbuff-heldout-54',
-  'polyglot-monorepo-600',
   'polyglot-truncated-cap',
   ...Array.from(
     { length: 30 },
@@ -163,16 +172,19 @@ export function trainPairwiseLinearRanker(
     return (ex.positive[f] - ex.negative[f]) / stds[j]!
   }
 
-  const evaluate = (w: Float64Array) => {
+  // Score both models with the same rounded normalization used by the reader.
+  const evaluate = (model: LinearRankerWeights) => {
+    const score = (row: PairwiseTrainingExample['positive']) =>
+      scoreLinearFeatures(model, [
+        row.rrf_score, row.lexical_rrf, row.symbol_rrf, row.graph_rrf,
+        row.vector_rrf, row.path_exact_bonus, row.overlay_fresh_bonus, row.evidence_confidence,
+      ])
     let correct = 0
     let loss = 0
     for (const ex of examples) {
-      let diff = 0
-      for (let j = 0; j < dim; j++) {
-        diff += w[j]! * zDiff(ex, j)
-      }
+      const diff = score(ex.positive) - score(ex.negative)
       if (diff > 0) correct += 1
-      loss += Math.log1p(Math.exp(-diff))
+      loss += Math.max(0, -diff) + Math.log1p(Math.exp(-Math.abs(diff)))
     }
     return {
       accuracy: examples.length > 0 ? correct / examples.length : 0,
@@ -180,7 +192,7 @@ export function trainPairwiseLinearRanker(
     }
   }
 
-  const initial = evaluate(weights)
+  const initialWeights = Array.from(weights)
 
   for (let epoch = 0; epoch < epochs; epoch++) {
     const grad = new Float64Array(dim)
@@ -213,7 +225,6 @@ export function trainPairwiseLinearRanker(
     (normalizedWeights[dim - 1]! + (1 - roundedSum)).toFixed(6),
   )
 
-  const finalEval = evaluate(weights)
   const trainingDigest = createHash('sha256')
     .update(JSON.stringify(examples))
     .digest('hex')
@@ -232,6 +243,8 @@ export function trainPairwiseLinearRanker(
     checksumSha256: computeLinearRankerChecksum(partial),
   }
 
+  const initial = evaluate({ ...model, weights: initialWeights })
+  const finalEval = evaluate(model)
   return {
     model,
     initialAccuracy: Number(initial.accuracy.toFixed(4)),
@@ -278,63 +291,61 @@ function buildDisjointStrategyPairs(): StrategyDevPair[] {
   return pairs
 }
 
-export function evaluateOfflineStrategyTable(pairs: readonly StrategyDevPair[]) {
+export function evaluateOfflineStrategyTable(
+  pairs: readonly StrategyDevPair[],
+  policies?: Policy[],
+) {
   const byStrategy = new Map<string, StrategyDevPair[]>()
+  const seen = new Set<string>()
   for (const pair of pairs) {
-    const list = byStrategy.get(pair.strategyId) ?? []
+    const task = JSON.stringify([pair.strategyId, pair.repoId, pair.taskId])
+    if (seen.has(task)) throw new Error('Duplicate strategy task')
+    seen.add(task)
+    const cell = JSON.stringify([pair.strategyId, pair.taskClass])
+    const list = byStrategy.get(cell) ?? []
     list.push(pair)
-    byStrategy.set(pair.strategyId, list)
+    byStrategy.set(cell, list)
   }
 
-  const rng = createSeededRng(991122)
   const entries = []
-  for (const [strategyId, rows] of byStrategy.entries()) {
-    const repos = [...new Set(rows.map((r) => r.repoId))]
+  for (const rows of byStrategy.values()) {
+    const { strategyId, taskClass } = rows[0]!
     const matchedTasks = rows.length
-    const regressions = rows.filter((r) => r.regression).length
-    const lifts = rows.map(
-      (r) => (r.candidateSuccess ? 1 : 0) - (r.fixedSuccess ? 1 : 0),
-    )
-    const meanLift = lifts.reduce((a, b) => a + b, 0) / Math.max(1, lifts.length)
-
+    const regressions = rows.filter((r) => r.regression || (r.fixedSuccess && !r.candidateSuccess)).length
     const repoMap = new Map<string, number[]>()
     for (const r of rows) {
       const arr = repoMap.get(r.repoId) ?? []
-      arr.push((r.candidateSuccess ? 1 : 0) - (r.fixedSuccess ? 1 : 0))
+      arr.push(Number(r.candidateSuccess) - Number(r.fixedSuccess))
       repoMap.set(r.repoId, arr)
     }
+    const repos = [...repoMap.keys()].sort()
     const repoMeans = repos.map((repo) => {
-      const vals = repoMap.get(repo) ?? [0]
+      const vals = repoMap.get(repo)!
       return vals.reduce((a, b) => a + b, 0) / vals.length
     })
-    const bootDraws: number[] = []
-    for (let b = 0; b < 2_000; b++) {
-      let sum = 0
-      for (let k = 0; k < repoMeans.length; k++) {
-        const pick = Math.floor(rng() * repoMeans.length)
-        sum += repoMeans[pick]!
-      }
-      bootDraws.push(sum / Math.max(1, repoMeans.length))
+    const { point: meanLift, lower95: ciLower95 } = pairedBounds(repoMeans)
+    const verifiedSuccesses = rows.filter((r) => r.candidateSuccess).length
+    const policy = {
+      strategyId,
+      strategyVersion: 'v1',
+      taskClass,
+      matchedTasks,
+      distinctRepos: repos.length,
+      verifiedSuccesses,
+      verifiedFailures: matchedTasks - verifiedSuccesses,
+      additionalRegressions: regressions,
+      ciLower95,
     }
-    bootDraws.sort((a, b) => a - b)
-    const ciLower95 = bootDraws[Math.floor(0.025 * bootDraws.length)] ?? 0
-
-    const promoted =
-      matchedTasks >= 30 &&
-      repos.length >= 5 &&
-      regressions === 0 &&
-      ciLower95 > 0
-
-    const priorStrength = 20
-    const shrunkEffect =
-      (matchedTasks / (matchedTasks + priorStrength)) * meanLift
-    const rankAdjustment = promoted
-      ? Number(Math.max(-0.1, Math.min(0.1, shrunkEffect)).toFixed(4))
-      : 0
+    if (policies && strategyId === 'path-affinity' && taskClass !== 'navigation') {
+      policies.push({ ...policy, strategyId, taskClass, strategyVersion: 'v1' })
+    }
+    const decision = evaluateStrategyPolicyCell(policy)
+    const promoted = decision.eligibleForOfflinePromotion
+    const rankAdjustment = promoted ? decision.rankAdjustment : 0
 
     entries.push({
       strategyId,
-      taskClass: rows[0]?.taskClass ?? 'bug-fix',
+      taskClass,
       matchedTasks,
       repositoryCount: repos.length,
       meanLift: Number(meanLift.toFixed(4)),
@@ -360,12 +371,21 @@ export function evaluateOfflineStrategyTable(pairs: readonly StrategyDevPair[]) 
   return { ...tablePayload, checksum }
 }
 
-export function runTrain(
-  runId = `train-${Date.now()}`,
-  options?: { outDir?: string; writeExportedArtifacts?: boolean },
+// Pure computation shared by the training command and the evidence verifier.
+export function computeTrainingResult(
+  exportedTrackedArtifacts: boolean,
+  development?: VerifiedDevelopment,
 ) {
-  const examples = buildDisjointDevRankerDataset()
-  const strategyPairs = buildDisjointStrategyPairs()
+  const rows = development?.body.rows
+  const examples = rows?.map(({ repoId, querySha256, positive, negative }) => ({
+    repoId: repoId.toLowerCase(), queryId: querySha256, positive, negative,
+  })) ?? buildDisjointDevRankerDataset()
+  const strategyPairs = rows?.map((r) => ({
+    repoId: r.repoId.toLowerCase(), taskId: r.taskId, taskClass: r.taskClass,
+    strategyId: 'path-affinity', fixedSuccess: r.fixed.success,
+    candidateSuccess: r.candidate.success, fixedCalls: r.fixed.calls,
+    candidateCalls: r.candidate.calls, regression: r.regression,
+  })) ?? buildDisjointStrategyPairs()
 
   const trainRepos = new Set([
     ...examples.map((e) => e.repoId),
@@ -373,12 +393,13 @@ export function runTrain(
   ])
   let leakageOverlapCount = 0
   for (const repo of trainRepos) {
-    if (HELD_OUT_EVAL_REPOS.has(repo)) {
+    if (HELD_OUT_EVAL_REPOS.has(repo) || /^polyglot-monorepo-\d+$/.test(repo)) {
       leakageOverlapCount += 1
     }
   }
   const devSplitDisjoint = leakageOverlapCount === 0
 
+  if (development && !devSplitDisjoint) throw new Error('Reserved development repository')
   const trained = trainPairwiseLinearRanker(examples)
   const validModel = validateLinearRankerWeights(trained.model)
   const weightSum = trained.model.weights.reduce((a, b) => a + b, 0)
@@ -387,24 +408,8 @@ export function runTrain(
   const rolledBack = rollbackToFixedWeights()
   const rollbackToFixedWeightsVerified = rolledBack === 'fixed'
 
-  const strategyTable = evaluateOfflineStrategyTable(strategyPairs)
-
-  if (options?.writeExportedArtifacts === true) {
-    const weightsExportPath = path.join(import.meta.dir, 'ranker-weights.json')
-    fs.writeFileSync(
-      weightsExportPath,
-      JSON.stringify(
-        {
-          ranker: trained.model,
-          rollbackControl: rolledBack,
-          strategyTable,
-        },
-        null,
-        2,
-      ) + '\n',
-      'utf8',
-    )
-  }
+  const policies: Policy[] = []
+  const strategyTable = evaluateOfflineStrategyTable(strategyPairs, policies)
 
   const passed =
     devSplitDisjoint &&
@@ -413,9 +418,18 @@ export function runTrain(
     rollbackToFixedWeightsVerified &&
     trained.finalLoss < trained.initialLoss &&
     strategyTable.entries.some((e) => e.promoted) &&
-    strategyTable.entries.some((e) => !e.promoted && e.rankAdjustment === 0)
+    (development !== undefined || strategyTable.entries.some((e) => !e.promoted && e.rankAdjustment === 0))
 
   const payload = {
+    ...(development ? {
+      dataSource: 'signed-development-v1',
+      strategyEvidence: 'measured-development-pairs',
+      development: development.receipt,
+      policies,
+    } : {
+      dataSource: 'seeded-development-fixtures',
+      strategyEvidence: 'simulated-development-pairs',
+    }),
     devSplitDisjoint,
     leakageChecksPassed: devSplitDisjoint,
     leakageOverlapCount,
@@ -424,7 +438,7 @@ export function runTrain(
     normalized,
     validModel,
     rollbackToFixedWeightsVerified,
-    exportedTrackedArtifacts: options?.writeExportedArtifacts === true,
+    exportedTrackedArtifacts: !development && passed && exportedTrackedArtifacts,
     initialAccuracy: trained.initialAccuracy,
     trainedAccuracy: trained.trainedAccuracy,
     initialLoss: trained.initialLoss,
@@ -434,11 +448,35 @@ export function runTrain(
     strategyTable,
   }
 
-  const meta = makeRunMetadata('train', runId)
+  return { payload, passed }
+}
+
+export function runTrain(
+  runId = `train-${Date.now()}`,
+  options: TrainOptions = {},
+) {
+  const revision = makeRunMetadata('train', runId)
+  const development = readDevelopment(options, revision)
+  const { payload, passed } = computeTrainingResult(options.writeExportedArtifacts === true, development)
+  if (payload.exportedTrackedArtifacts) {
+    const artifact = {
+      ranker: payload.trainedModel,
+      rollbackControl: rollbackToFixedWeights(),
+      strategyTable: payload.strategyTable,
+    }
+    fs.writeFileSync(
+      path.join(import.meta.dir, 'ranker-weights.json'),
+      JSON.stringify(artifact, null, 2) + '\n',
+    )
+  }
+
+  const meta = {
+    ...(payload.exportedTrackedArtifacts ? makeRunMetadata('train', runId) : revision),
+    status: passed ? 'passed' : 'failed',
+  }
   const bundle = IntelligenceRunBundleSchema.parse({
     ...meta,
-    status: passed ? 'passed' : 'failed',
-    checksum: computeBundleChecksum(payload, meta.commit, 'train'),
+    checksum: computeBundleChecksum(payload, meta.commit, 'train', meta),
     payload,
   })
 
@@ -449,29 +487,6 @@ export function runTrain(
     process.exit(1)
   }
   return bundle
-}
-
-function parseTrainCliArgs(argv: string[]): {
-  outDir?: string
-  writeExportedArtifacts: boolean
-} {
-  let outDir: string | undefined
-  let writeExportedArtifacts = false
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!
-    if (arg === '--out-dir' || arg === '--dir') {
-      const val = argv[++i]
-      if (!val || val.startsWith('--')) {
-        throw new Error(`${arg} requires a directory argument`)
-      }
-      outDir = path.resolve(val)
-    } else if (arg === '--export-weights') {
-      writeExportedArtifacts = true
-    } else {
-      throw new Error(`Unsupported flag for intelligence:train: ${arg}`)
-    }
-  }
-  return { outDir, writeExportedArtifacts }
 }
 
 if (import.meta.main) {

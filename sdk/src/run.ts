@@ -336,7 +336,7 @@ import { listJobs } from './tools/list-jobs'
 
 import type { ListJobsViewRow } from '@codebuff/common/util/list-jobs-view'
 import { fingerprintListJobsRows } from '@codebuff/common/util/list-jobs-view'
-import { getSystemProcessEnv } from './env'
+import { createSourceIndex, type SourceIndexController } from '@codebuff/indexer/source-index'
 import { spawn as nodeSpawn } from 'node:child_process'
 import type {
   AgentRuntimeDeps,
@@ -642,6 +642,8 @@ export type OpenbuffClientOptions = {
   memoryV2?: MemoryV2ClientConfig
   /** Host-prepared discovery for every actor. Supply an embedded source for virtual projects. */
   repositoryIntelligence?: RepositoryIntelligenceSource | false
+  /** Host-owned disk engine. Custom filesystem and filtered views never use it. */
+  sourceIndex?: SourceIndexController
 
   /** Overall wall-clock timeout for a single run, in milliseconds. When set,
    *  the returned promise settles with an error RunState if the run has not
@@ -1804,6 +1806,7 @@ async function runOnce(
     logger,
     memoryV2,
     repositoryIntelligence,
+    sourceIndex: hostSourceIndex,
     journalWriter: journalProjection,
     journalReader,
     requestAdmissionStore,
@@ -2443,8 +2446,20 @@ async function runOnce(
   // final memory into it. The runtime replaces this property rather than
   // mutating it in place, so holding the reference is sufficient.
   const hydratedTaskMemory = sessionState.mainAgentState.taskMemory
+  let preparedRootQuery: Awaited<ReturnType<RepositoryIntelligenceService['prepareRootQuery']>> | undefined
+  const takeRootQuery = () => {
+    const prepared = preparedRootQuery
+    preparedRootQuery = undefined
+    return prepared
+  }
+  const rootRetrieval = cwd && repositoryIntelligence !== false && memoryV2?.repository?.supportsCandidateAttestation
+    ? new RepositoryIntelligenceService({ cwd, fs: admittedRootReadFileSystem, memory: memoryV2 })
+    : undefined
   const memoryV2Coordinator = memoryV2
-    ? new MemoryV2Coordinator(memoryV2, logger)
+    ? new MemoryV2Coordinator(memoryV2, logger, undefined, rootRetrieval ? async request => {
+        preparedRootQuery = await rootRetrieval.prepareRootQuery(request, runSignal)
+        return preparedRootQuery.outcome
+      } : undefined)
     : undefined
   // Trusted ownership identity for every process-job operation. Derived
   // ONLY from trusted runtime state — NEVER from model or tool input — and
@@ -3866,6 +3881,7 @@ async function runOnce(
     },
     warn: () => logger?.warn({}, 'Coordination inbox could not retain a notice'),
   })
+  let ownedSource: ReturnType<typeof createSourceIndex> | undefined
   try {
     if (liveCoordination && !runSignal.aborted) {
       releaseCoordination = await liveCoordination.bindLive((text, allowed) => {
@@ -3874,22 +3890,53 @@ async function runOnce(
       }, taskCustody)
       if (!releaseCoordination) throw new Error('A turn already owns this coordination session.')
     }
+    const diskView = cwd && fsSource === undefined && projectFiles === undefined &&
+      !fileFilter && !filesystemPolicy && !overrideTools?.read_files &&
+      fs.hostProcessView === true && !isProjectOnlyReadPolicy(admittedRootReadPolicy) &&
+      (!transportIndexWorkspace || path.resolve(transportIndexWorkspace) === path.resolve(cwd))
+    const indexConfig = loadedProviderConfig.config.indexing
+    if (!hostSourceIndex && diskView && cwd && indexConfig.enabled !== false) {
+      ownedSource = createSourceIndex({
+        root: cwd, config: indexConfig, intelligence: loadedProviderConfig.config.intelligence,
+        env: { ...hostEnvironment, OPENBUFF_REPOSITORY_AUTHORITY_SOCKET: selectedAuthoritySocket },
+      })
+    }
+    const sourceIndex = diskView && indexConfig.enabled !== false
+      ? hostSourceIndex ?? ownedSource
+      : undefined
+    if (sourceIndex && cwd && path.resolve(sourceIndex.root) !== path.resolve(cwd)) {
+      throw new Error('Source index and run must use the same project root')
+    }
+    // Source hints may lag a confirmed edit. An unavailable index cannot undo an edit.
+    const notifySource = async (event?: FilesystemMutationEvent) => {
+      if (!sourceIndex) return
+      const actions = event?.actions ?? []
+      try {
+        await sourceIndex.changed({
+          changedPaths: actions.flatMap(a => a.action === 'delete' ? [] : a.action === 'move' ? a.destinationPath ? [a.destinationPath] : [] : [a.path]),
+          deletedPaths: actions.filter(a => a.action === 'delete' || a.action === 'move').map(a => a.path),
+          complete: actions.length > 0 && actions.every(a => a.action !== 'move' || !!a.destinationPath),
+          revision: event?.workspaceRevision,
+        })
+      } catch {
+        logger?.warn('Source index update unavailable. The next query will reconcile the workspace.')
+      }
+    }
     const intelligence =
       cwd && repositoryIntelligence !== false
         ? new RepositoryIntelligenceService({
             cwd,
             fs,
             memory: memoryV2,
+            rootTaskId: sessionState.mainAgentState.memoryV2?.activeTask.taskId,
+            takeRootQuery,
             source:
               repositoryIntelligence ??
               (projectFiles
                 ? createVirtualRepositoryIntelligenceSource(projectFiles)
-                : fsSource
-                  ? undefined
-                  : createRepositoryIntelligenceSource(
-                      cwd,
-                      loadedProviderConfig.config.indexing,
-                    )),
+                : sourceIndex
+                  ? createRepositoryIntelligenceSource(cwd, indexConfig, sourceIndex)
+                  : undefined),
             currentWorkspace: () => sessionState.mainAgentState.workspaceState,
             validationEvidence: (actor) =>
               validationReceipts?.evidence(actor) ?? Promise.resolve(undefined),
@@ -3977,7 +4024,8 @@ async function runOnce(
           throw new Error('Validation evidence actor is not registered')
         return validationReceipts?.evidence(actor)
       },
-      prepareRepositoryContext: intelligence
+      prepareRepositoryContext: intelligence ||
+        (selectedMemoryAuthority === 'sqlite-v2-opt-in' && memoryV2?.repository?.querySixLayerRecords)
         ? async (request) => {
             const registered = registeredActors.get(actorKey(request.actor))
             if (!registered)
@@ -3996,6 +4044,20 @@ async function runOnce(
               throw new Error(
                 'Repository context input belongs to another root task',
               )
+            if (request.visibilityOnly || !intelligence) {
+              const repository = memoryV2?.repository
+              if (selectedMemoryAuthority !== 'sqlite-v2-opt-in' || !memoryV2 || !repository?.querySixLayerRecords)
+                return undefined
+              const { visibilityRevision } = await raceAgainstAbort(
+                repository.querySixLayerRecords({
+                  projectId: memoryV2.projectId, layers: ['working'], subject: '__visibility__', limit: 1,
+                }),
+                AbortSignal.any([runSignal, AbortSignal.timeout(3_000)]),
+              )
+              if (!Number.isSafeInteger(visibilityRevision) || visibilityRevision < 0)
+                throw new Error('Invalid memory visibility revision')
+              return visibilityRevision
+            }
             let compiler = intelligence
             if (isProjectOnlyReadPolicy(registered.readPolicy)) {
               compiler = strictIntelligence.get(registered.fileSystem)!
@@ -4006,6 +4068,8 @@ async function runOnce(
                   cwd: cwd!,
                   fs: registered.fileSystem,
                   memory: memoryV2,
+                  rootTaskId: sessionState.mainAgentState.memoryV2?.activeTask.taskId,
+                  takeRootQuery,
                   currentWorkspace: () =>
                     sessionState.mainAgentState.workspaceState,
                   validationEvidence: (actor) =>
@@ -4024,7 +4088,7 @@ async function runOnce(
                 strictIntelligence.set(registered.fileSystem, compiler)
               }
             }
-            return raceAgainstAbort(
+            const packet = await raceAgainstAbort(
               compiler.prepare({
                 ...request,
                 agentType: registered.agentType ?? request.agentType,
@@ -4034,6 +4098,12 @@ async function runOnce(
               }),
               runSignal,
             )
+            // A failed initial visibility read cannot authorize the earlier
+            // coordinator result. Repositories without revision support are unchanged.
+            if (selectedMemoryAuthority === 'sqlite-v2-opt-in' && memoryV2?.repository?.querySixLayerRecords &&
+                packet.visibilityRevision === undefined)
+              throw new Error('Memory visibility unavailable during preparation')
+            return packet
           }
         : undefined,
       resolveGateWorkspace,
@@ -4512,7 +4582,9 @@ async function runOnce(
                     config: loadedProviderConfig.config.indexing,
                     intelligence: loadedProviderConfig.config.intelligence,
                     workspace: transportIndexWorkspace,
+                    sourceIndex,
                     customView: Boolean(
+                      !diskView ||
                       fsSource !== undefined ||
                       projectFiles !== undefined ||
                       fileFilter ||
@@ -4551,11 +4623,15 @@ async function runOnce(
             shouldObserveUnknownMutation: () =>
               externalHandlerEntered ||
               hostServices.hasObservedTargetStart(executionContext.execution),
-            onFilesChanged,
+            onFilesChanged: async () => {
+              await notifySource()
+              await onFilesChanged?.()
+            },
             onConfirmedWorkspaceTransition: (transition) => {
               start?.workspaceBasis.confirmTransition(transition)
             },
             onFilesystemMutation: async (event) => {
+              await notifySource(event)
               if (
                 diagnosticBaseline &&
                 cwd &&
@@ -5452,6 +5528,7 @@ async function runOnce(
         await agentJobs?.close()
         await retryBrowserCleanup(() => browserResearch.close())
       } finally {
+        await ownedSource?.close().catch(() => logger?.warn('Source index release failed'))
         ;(validationReceipts as { close?: () => void } | undefined)?.close?.()
       }
     })

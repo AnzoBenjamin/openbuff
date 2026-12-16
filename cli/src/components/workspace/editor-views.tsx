@@ -43,6 +43,7 @@ export interface EditorViewControls {
   actions: WorkspaceAction[]
   handle(key: string): boolean
   refresh?: () => void
+  syncRangeWindow?(tab: EditorTab): void
 }
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
 const top = (view: View) => clamp(view.line - view.tab.startLine, 0, view.tab.buffer.lineCount - 1)
@@ -72,16 +73,17 @@ function restoredSplit(tabs: EditorTabs): Split | undefined {
   const saved = tabs.layout
   const tab = saved && tabs.entries.get(saved.secondary)
   if (!saved || !tab) return
-  const other = captureEditorView(tab, 0, 0, '')
+  const other = captureEditorView(tab, 0, saved.horizontal ?? 0, '')
+  other.wrap = saved.wrap ?? false
   other.line = clamp(saved.line, tab.startLine, tab.startLine + tab.buffer.lineCount - 1)
   other.caret = { line: top(other), column: 0 }
   other.selections = undefined
-  return { direction: saved.direction, ratio: clamp(saved.ratio, 25, 75), secondFocused: false, other }
+  return { direction: saved.direction, ratio: clamp(saved.ratio, 25, 75), secondFocused: saved.secondFocused ?? false, other }
 }
 
 /** There is only one keyboard, recovery, language and save owner. Focus moves
  * its viewport to the other rectangle and swaps the two sets of coordinates. */
-export function useEditorLayout(mode: Mode, tabs: EditorTabs, focused: Focus, suspended: boolean, moveFocus: (focus: Focus) => void) {
+export function useEditorLayout(mode: Mode, tabs: EditorTabs, focused: Focus, suspended: boolean, moveFocus: (focus: Focus) => void, hasDetail = true) {
   const maximize = useContext(MaximizeWorkspaceContent)
   const [maximized, setMaximized] = useState(false)
   const [hidden, setHidden] = useState(false)
@@ -93,11 +95,21 @@ export function useEditorLayout(mode: Mode, tabs: EditorTabs, focused: Focus, su
   splitRef.current = split
   const commit = (next?: Split) => {
     splitRef.current = next
-    tabs.layout = next && { direction: next.direction, ratio: next.ratio, secondary: next.other.tab.snapshot.path,
-      line: next.other.tab.startLine + top(next.other) }
+    tabs.layout = next && {
+      direction: next.direction,
+      ratio: next.ratio,
+      secondary: next.other.tab.snapshot.path,
+      line: next.other.tab.startLine + top(next.other),
+      ...(next.secondFocused ? { secondFocused: true } : {}),
+      ...(next.other.wrap ? { wrap: true } : {}),
+      ...(next.other.horizontal ? { horizontal: next.other.horizontal } : {}),
+    }
     renderSplit(next)
     tabs.onViewChange?.()
   }
+  useLayoutEffect(() => {
+    if (hidden && (!hasDetail || focused === 'list')) setHidden(false)
+  }, [hidden, hasDetail, focused])
   useLayoutEffect(() => {
     if (!maximized || suspended || !maximize) return
     maximize(mode)
@@ -106,6 +118,22 @@ export function useEditorLayout(mode: Mode, tabs: EditorTabs, focused: Focus, su
   useLayoutEffect(() => tabs.onClose((_path, tab) => {
     if (splitRef.current?.other.tab === tab) commit()
   }), [tabs])
+  const syncRangeWindow = (tab: EditorTab) => {
+    const prior = splitRef.current
+    if (!prior || prior.other.tab !== tab) return
+    commit({
+      ...prior,
+      other: {
+        ...prior.other,
+        line: tab.startLine,
+        character: 0,
+        range: undefined,
+        selections: undefined,
+        generation: new WeakRef(tab.buffer.textView),
+        caret: { line: 0, column: 0 },
+      },
+    })
+  }
   const toggle = () => {
     const prior = splitRef.current
     const editor = port.current
@@ -145,8 +173,9 @@ export function useEditorLayout(mode: Mode, tabs: EditorTabs, focused: Focus, su
       action('=', 'Grow first view', () => adjust(5), !split || split.ratio >= 75),
     ] : []),
     action('5', hidden ? 'Show file list' : 'Hide file list', () => {
+      if (!hidden && !hasDetail) return
       setHidden(!hidden); setMaximized(false); if (!hidden) moveFocus('detail')
-    }),
+    }, !hidden && !hasDetail),
     action('6', 'Narrow file list', () => setRail(value => Math.max(20, value - 5)), rail <= 20),
     action('7', 'Widen file list', () => setRail(value => Math.min(55, value + 5)), rail >= 55),
     action('0', 'Reset layout', reset),
@@ -156,8 +185,8 @@ export function useEditorLayout(mode: Mode, tabs: EditorTabs, focused: Focus, su
     if (!item) return false
     item.invoke(); return true
   }
-  const controls: EditorViewControls = { port, actions, handle, refresh: split ? refresh : undefined }
-  return { controls, split, toggle, maximized, rail, showRail: !maximized && !hidden,
+  const controls: EditorViewControls = { port, actions, handle, refresh: split ? refresh : undefined, syncRangeWindow }
+  return { controls, split, toggle, maximized, rail, showRail: !maximized && (!hidden || !hasDetail || focused === 'list'),
     needsWidth: focused === 'detail' && split?.direction === 'vertical' ? MIN_COLUMNS * 2 + 3 : 0 }
 }
 

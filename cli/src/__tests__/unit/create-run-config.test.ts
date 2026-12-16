@@ -16,7 +16,7 @@ import {
   isEnvTemplateFile,
 } from '../../utils/create-run-config'
 
-test('private mutation observations are composed with and cannot disable index invalidation', () => {
+test('private mutation observers are isolated and run configuration never duplicates SDK indexing', () => {
   const markPathsChanged = mock(() => {})
   const index = spyOn(IndexManager, 'getInstance').mockReturnValue({ markPathsChanged } as unknown as IndexManager)
   const root = spyOn(project, 'getProjectRoot').mockReturnValue(process.cwd())
@@ -50,11 +50,12 @@ test('private mutation observations are composed with and cannot disable index i
     config.onFilesystemMutation(event)
     expect(onRootRunRegistered).toHaveBeenCalledWith('registered-root')
     expect(onFilesystemMutation).toHaveBeenCalledWith(event)
-    expect(markPathsChanged).toHaveBeenCalledWith({ changedPaths: ['new.ts'], deletedPaths: ['old.ts'], complete: true, revision: 1 })
+    expect(index).not.toHaveBeenCalled()
+    expect(workspaceWatcher).not.toHaveBeenCalled()
     indexingEnabled = false
     config.onFilesystemMutation(event)
     expect(onFilesystemMutation).toHaveBeenCalledTimes(2)
-    expect(markPathsChanged).toHaveBeenCalledTimes(1)
+    expect(markPathsChanged).not.toHaveBeenCalled()
   } finally {
     provider.mockRestore()
     workspaceWatcher.mockRestore()

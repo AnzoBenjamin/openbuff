@@ -268,7 +268,7 @@ Configure `fileChangeHooks` with actual project commands and path patterns. Infe
 | `/memory` | Inspect six-layer project memory (`status`, `history`, `verify`, `preferences`, `strategies`, `backup`, `restore`, `playbooks`, `correct`, `forget`, `pin`). |
 | `/memory operator` | Review exact supported local memory/knowledge changes through the operator workflow. |
 
-Source indexing combines paths, symbols, graph relationships, documentation, and commands. Cached or stale generations are labeled. Explicitly read source before relying on a retrieved hint, and inspect `/index` when expected files are missing.
+Use `/index status` to check the selected engine, file cap and watch coverage. A watch gap leaves freshness unverified even if the index contains every file. Use `/index explain <query>` to inspect matches, then read the source before relying on them. For recovery, preview `/index recover` and apply its receipt in the same chat.
 
 `knowledge.md` is editable project guidance. Durable knowledge, decisions, transcript recall, and procedures have different evidence and retention rules. Recording a decision does not verify its truth; reuse is distinct from fresh validation. Maintenance commands can change or delete records: read their displayed usage and preview/apply requirements. See [repository intelligence](./repository-intelligence.md) and [memory agent boundaries](./agents-and-tools.md#read-only-knowledge-and-memory-agents).
 
@@ -287,9 +287,9 @@ openbuff workspace-session status project --root "$PWD"
 openbuff workspace-session attach project --root "$PWD"
 ```
 
-Use `start --detached` to start in the background. Exit Openbuff inside the session to end it. A confirmed normal exit allows another start with the same name and root. Status reports the recorded lease, observed client count, host availability and cleanup. If an SSH client disappears while the host is still live, check status and use `attach --takeover` to reclaim an abandoned lease. A live client fences out competing attachments. Unconfirmed cleanup stays recorded. Check the original host before starting other work. Openbuff cannot recreate a dead terminal or certify descendant cleanup.
+Use `start --detached` to start in the background, and add `--share-tasks` on `start` to permit read-only worktree job summaries for that host generation. Exit Openbuff inside the session to end it. A confirmed normal exit allows another start with the same name and root. Status reports the recorded lease, observed client count, host availability and cleanup. If an SSH client disappears while the host is still live, check status and use `attach --takeover` to reclaim an abandoned lease. A live client fences out competing attachments. Unconfirmed cleanup stays recorded. Check the original host before starting other work. Openbuff cannot recreate a dead terminal or certify descendant cleanup.
 
-For remote work, install Openbuff and tmux on the target, configure its own profile and arrange non-interactive OpenSSH authentication. Obtain the server's public host key independently from a trusted administrator. Use its OpenSSH public key file, the canonical absolute remote root and the same options on every call.
+For remote work, install Openbuff and tmux on the target, configure its own profile and arrange non-interactive OpenSSH authentication. Obtain the server's public host key independently from a trusted administrator. Use its single-key OpenSSH public key file, the canonical absolute remote root and the same options on every call.
 
 ```sh
 openbuff workspace-session start project --ssh dev@build.example.org \
@@ -298,9 +298,12 @@ openbuff workspace-session status project --ssh dev@build.example.org \
   --root /home/dev/project --host-key /trusted/build.pub
 openbuff workspace-session attach project --ssh dev@build.example.org \
   --root /home/dev/project --host-key /trusted/build.pub --allow-interactive
+openbuff workspace-session tasks project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub \
+  --and ci --ssh dev@ci.example.org --root /srv/project --host-key /trusted/ci.pub
 ```
 
-Use `--port`, `--identity` and `--remote-cli /absolute/path/to/openbuff` as needed. The transport bypasses SSH configuration files, disables agent forwarding, and pins the supplied server key. Remote start and attach require `--allow-interactive`, which grants access to a full interactive terminal under that account. Files, Changes, Agents, Jobs, extensions and their existing approval rules all run on that host. Connection or identity failures stop the request without local fallback or command replay. The separate `serve` socket workflow retains its existing restrictions. Linux loopback has been exercised. Native Windows hosting is unavailable.
+Use `--port`, `--identity` and `--remote-cli /absolute/path/to/openbuff` as needed. `workspace-session tasks` queries up to 8 opted-in SSH hosts (`--share-tasks`) in one JSON summary without logs, stop controls or `--allow-interactive`; one unavailable host does not erase another host's snapshot. The transport bypasses SSH configuration files, disables agent forwarding, and pins the supplied server key. Remote start and attach require `--allow-interactive`, which grants access to a full interactive terminal under that account. Files, Changes, Agents, Jobs, extensions and their existing approval rules all run on that host. Connection or identity failures stop the request without local fallback or command replay. The separate `serve` socket workflow retains its existing restrictions. Linux loopback has been exercised. Native Windows hosting is unavailable.
 
 ### Linked sessions and managed workers
 
@@ -463,6 +466,7 @@ See [agent definitions and tools](./agents-and-tools.md) for schemas, model-driv
 | `openbuff run` | Headless model/agent work. |
 | `openbuff ext` | Skills and MCP settings. |
 | `openbuff serve` | ACP server over stdio or an explicitly selected socket. |
+| `openbuff workspace-session` | Start, attach, inspect status, or read opted-in SSH task summaries (`tasks ... --and`) for persistent Unix tmux workspace hosts. |
 | `openbuff jobs` | Read an opted-in host's authenticated worktree job snapshot. |
 | `openbuff service` | Approve, borrow, list, revoke, or stop named local services. |
 | `openbuff mcp` | Serve local tools through MCP. |

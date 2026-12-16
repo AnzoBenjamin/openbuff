@@ -22,7 +22,7 @@ import {
 } from './sdk-candidate'
 import {
   docs, filesBelow, repo, requiredMembers, rgCells, rgMember, runSdkConsumerProbes,
-  sdkProbeEnvironment, sdkProbeRunner, sdkRoot, wasmFiles,
+  sdkPackFilename, sdkProbeEnvironment, sdkProbeRunner, sdkRoot, wasmFiles,
 } from './sdk-candidate-probes'
 
 function readJson(file: string) {
@@ -156,9 +156,7 @@ async function verify(options: { skipBuild?: boolean; candidateDir?: string; req
       '--cache', join(work, 'npm-cache'), '--userconfig', join(work, 'user.npmrc'),
       '--globalconfig', join(work, 'global.npmrc'), sdkRoot,
     ], work, true))
-    assert.equal(packages.length, 1)
-    const { filename } = packages[0]
-    assert.match(filename, /^openbuff-sdk-[\w.+-]+\.tgz$/)
+    const filename = sdkPackFilename(packages)
     const archive = join(packDir, filename)
     const testedSha256 = sha256File(archive)
     const tarMembers = run('tar', ['-tzf', archive], work, true).trim().split('\n').sort()

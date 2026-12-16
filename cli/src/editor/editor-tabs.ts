@@ -66,7 +66,15 @@ export function resolveEditorConflict(tab: EditorTab, choice: 'use-disk' | 'reba
 export class EditorTabs {
   activePath?: string
   onViewChange?: () => void
-  layout?: { direction: 'horizontal' | 'vertical'; ratio: number; secondary: string; line: number }
+  layout?: {
+    direction: 'horizontal' | 'vertical'
+    ratio: number
+    secondary: string
+    line: number
+    secondFocused?: boolean
+    wrap?: boolean
+    horizontal?: number
+  }
   private readonly closeListeners = new Set<(path: string, tab: EditorTab) => void>()
 
   constructor(readonly entries = new Map<string, EditorTab>()) {}

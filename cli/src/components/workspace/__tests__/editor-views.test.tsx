@@ -134,19 +134,75 @@ nativeTest('restored split starts on the saved secondary line and closing its ow
   const tabs = new EditorTabs()
   tabs.open(snapshot('a.txt')); tabs.open(snapshot('b.txt'))
   tabs.activePath = 'b.txt'
-  tabs.layout = { direction: 'horizontal', ratio: 45, secondary: 'a.txt', line: 27 }
+  tabs.layout = { direction: 'horizontal', ratio: 45, secondary: 'a.txt', line: 27, secondFocused: true, wrap: true }
   const view = await mount(tabs)
   try {
     expect(await view.frame()).toContain('row27-word')
     expect(await view.frame()).not.toContain('row26-word')
     await view.press('4')
     expect(tabs.entries.get('a.txt')!.scroll).toBe(26)
+    expect(tabs.entries.get('a.txt')!.wrap).toBe(true)
     expect(tabs.activePath).toBe('a.txt')
+    expect(tabs.layout?.secondFocused).toBeUndefined()
     await view.press('4')
+    expect(tabs.layout?.secondFocused).toBe(true)
+    expect(tabs.layout?.wrap).toBe(true)
     await React.act(async () => { tabs.close('a.txt') })
     expect(await view.frame()).not.toContain('Other view')
     expect(tabs.layout).toBeUndefined()
   } finally { await view.close() }
+})
+
+nativeTest('hide file list stays disabled when no detail is open and syncs shared ranged windows across splits', async () => {
+  const rangedFiles: WorkspaceFilesPort = {
+    listDirectory: async path => ({ path, entries: [{ path: 'big.log', name: 'big.log', kind: 'file' as const }], truncated: false }),
+    readFile: async path => ({ path, kind: 'text', text: 'win1-line1\nwin1-line2\n', byteLength: 400_000, fileVersion: 'v1', revision: 'range:v1:0', truncated: true }),
+    readRange: async (path, { offset }) => ({
+      path,
+      kind: 'text',
+      text: offset > 0 ? 'win2-line3\nwin2-line4\n' : 'win1-line1\nwin1-line2\n',
+      offset,
+      nextOffset: offset + 22,
+      byteLength: 400_000,
+      version: 'v1',
+      truncated: true,
+    }),
+  }
+  const { testRender } = await import('@opentui/react/test-utils')
+  const tabs = new EditorTabs()
+  const setup = await React.act(async () => testRender(
+    <RepositoryBrowserScreen root="/fixture" mode="files" files={rangedFiles} retainedTabs={tabs} onClose={() => {}} onModeChange={() => {}}
+      observation={{ subscribe: () => () => {}, dispose: () => {} }}
+      editorServices={{ persistence: { save: async () => { throw new Error('fixture') }, writeRecovery: async () => {}, readRecovery: async () => undefined, clearRecovery: async () => {} } }} />,
+    { width: 148, height: 36 },
+  ))
+  const frame = async () => {
+    await React.act(async () => { await setup.renderOnce() })
+    return setup.captureCharFrame()
+  }
+  const press = async (...keys: string[]) => {
+    await React.act(async () => {
+      for (const key of keys) setup.mockInput.pressKey(({ enter: '\r', esc: '\x1b' } as Record<string, string>)[key] ?? key)
+      await Bun.sleep(15)
+    })
+    return frame()
+  }
+  try {
+    await frame()
+    // Pressing '5' with no open file must NOT hide the file list rail.
+    expect(await press('5')).toContain('big.log')
+    await press('enter')
+    expect(await press('2')).toContain('Other view')
+    expect(await frame()).toContain('win1-line1')
+    // Advancing to the next byte window on the shared ranged tab updates both split views cleanly.
+    const moved = await press('n')
+    expect(moved).toContain('win2-line3')
+    expect(tabs.layout?.line).toBe(3)
+    await press('4')
+    expect(tabs.entries.get('big.log')!.scroll).toBe(0)
+  } finally {
+    await React.act(async () => setup.renderer.destroy())
+  }
 })
 
 nativeTest('the shell reads the chat width preference and returns from full-editor maximize', async () => {

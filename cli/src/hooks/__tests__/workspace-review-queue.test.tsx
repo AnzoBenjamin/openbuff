@@ -179,6 +179,32 @@ renderTest('a refused private prompt stays in the composer and out of ordinary h
   expect(run).not.toHaveBeenCalled()
 })
 
+renderTest('a rejected direct send after composer edits catches park refusal cleanly without crashing or pausing an empty queue', async () => {
+  let rejectValidate!: () => void
+  const gate = new Promise<void>(resolve => { rejectValidate = resolve })
+  host = await mountRealSend(run, async () => {
+    await gate
+    return { success: false, errors: [{ id: 'blocked', message: 'blocked' }] }
+  }, root)
+  const inputValue = 'API_KEY=sensitive', attachment = capture()
+  let pendingRoute!: ReturnType<typeof host.route>
+  await React.act(async () => {
+    useChatStore.getState().setInputValue({ text: inputValue, cursorPosition: inputValue.length, lastEditDueToNav: false }, [attachment])
+    pendingRoute = host.route(inputValue)
+  })
+  await React.act(async () => {
+    useChatStore.getState().setInputValue({ text: 'follow-up draft', cursorPosition: 15, lastEditDueToNav: false })
+  })
+  rejectValidate()
+  let result!: Awaited<typeof pendingRoute>
+  await React.act(async () => { result = await pendingRoute })
+  expect(result).toEqual({ status: 'rejected', reason: 'review-queue-refused', retryable: false })
+  expect(useChatStore.getState().inputValue).toBe('follow-up draft')
+  expect(host.streaming.queuePaused).toBe(false)
+  expect(stored()).toEqual([])
+  expect(useChatStore.getState().messages.some(m => m.content.includes('Rejected prompt could not be parked'))).toBe(true)
+})
+
 renderTest('a refused retry and a failed edit restore settled bytes without sending or dropping the request', async () => {
   host = await mountRealSend(run, undefined, root)
   const file = { kind: 'file' as const, id: 'file', path: 'file.ts', filename: 'file.ts',

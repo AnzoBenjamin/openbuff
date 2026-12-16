@@ -1,5 +1,10 @@
 # SDK Package Knowledge
 
+## Repository intelligence v2 (2026-12-16)
+
+- `sdk/src/tools/query-index.ts`, `sdk/src/services/repository-intelligence.ts`, and `sdk/src/mcp/query-source-index.ts` route source retrieval through `SourceIndex` (`openbuff-intelligence` v2 when native is active) with bounded focus lookups and per-delivery ignore/containment revalidation.
+- `sdk/src/services/memory-v2/actor-retrieval.ts` unifies host-owned actor memory retrieval with active-only default filtering and evidence-bound read credit (`sdk/src/__tests__/actor-memory-retrieval.test.ts`, `sdk/src/__tests__/memory-v2-read-credit.test.ts`, `sdk/src/__tests__/source-index-authority.test.ts`).
+
 ## Repository intelligence P0 (2026-12-12)
 
 - `MemoryV2Coordinator.prepareTurn` requests active-only retrieval (`includeHistorical: false`) for ordinary actor turns so forgotten/historical records are isolated to explicit operator history.

@@ -88,6 +88,15 @@ pub struct VectorCoverageSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct FileCoverage {
+    pub max_files: usize,
+    pub skipped_files: usize,
+    pub skipped_prefixes: Vec<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct GenerationManifest {
     pub schema: u32,
     pub repository_id: String,
@@ -103,6 +112,9 @@ pub struct GenerationManifest {
     pub unresolved_gaps: Vec<String>,
     pub segment_checksums: BTreeMap<String, String>,
     pub vector_coverage: VectorCoverageSummary,
+    // Preserve the checksums of generations written before file budgets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<FileCoverage>,
     pub published_at_ms: i64,
 }
 
@@ -217,11 +229,7 @@ pub fn write_synced_artifact(
     let sha = hex_lower(&h.finalize());
     let final_path = objects_dir.join(&sha);
     if !final_path.exists() {
-        let tmp_path = objects_dir.join(format!(
-            ".{sha}.tmp-{}-{}",
-            std::process::id(),
-            now_ms
-        ));
+        let tmp_path = objects_dir.join(format!(".{sha}.tmp-{}-{}", std::process::id(), now_ms));
         {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -266,8 +274,16 @@ pub fn publish_generation(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
 
-    let result = publish_in_transaction(&tx, operation_id, expected_generation, expected_epoch,
-        manifest, referenced_objects, cleared_gaps, now_ms)?;
+    let result = publish_in_transaction(
+        &tx,
+        operation_id,
+        expected_generation,
+        expected_epoch,
+        manifest,
+        referenced_objects,
+        cleared_gaps,
+        now_ms,
+    )?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(result)
 }
@@ -283,8 +299,14 @@ pub(crate) fn publish_in_transaction(
     cleared_gaps: &[String],
     now_ms: i64,
 ) -> Result<PublicationOutcome, String> {
-    let payload = serde_json::to_vec(&(expected_generation, expected_epoch, &manifest, referenced_objects, cleared_gaps))
-        .map_err(|e| e.to_string())?;
+    let payload = serde_json::to_vec(&(
+        expected_generation,
+        expected_epoch,
+        &manifest,
+        referenced_objects,
+        cleared_gaps,
+    ))
+    .map_err(|e| e.to_string())?;
     let request_hash = hex_lower(&Sha256::digest(payload));
     if let Some(existing_json) = tx
         .query_row(
@@ -295,7 +317,8 @@ pub(crate) fn publish_in_transaction(
         .optional()
         .map_err(|e| e.to_string())?
     {
-        let saved: serde_json::Value = serde_json::from_str(&existing_json).map_err(|e| e.to_string())?;
+        let saved: serde_json::Value =
+            serde_json::from_str(&existing_json).map_err(|e| e.to_string())?;
         if saved["requestHash"].as_str() != Some(&request_hash) {
             return Err("operationId reused with different publication request".into());
         }
@@ -569,7 +592,8 @@ pub fn recover_worktree(
                                 let mut h = Sha256::new();
                                 h.update(&bytes);
                                 if hex_lower(&h.finalize()) != sha {
-                                    corrupt_reason = Some(format!("object-checksum-mismatch:{sha}"));
+                                    corrupt_reason =
+                                        Some(format!("object-checksum-mismatch:{sha}"));
                                     break;
                                 }
                             }
@@ -669,7 +693,9 @@ pub fn recover_worktree(
             )
             .map_err(|e| e.to_string())?;
         let rows = gstmt
-            .query_map(params![repository_id, worktree_id], |r| r.get::<_, String>(0))
+            .query_map(params![repository_id, worktree_id], |r| {
+                r.get::<_, String>(0)
+            })
             .map_err(|e| e.to_string())?;
         rows.filter_map(Result::ok).collect()
     };
@@ -695,10 +721,14 @@ pub fn collect_unreachable_objects(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
 
-    tx.execute("DELETE FROM repair_holds WHERE expires_at_ms <= ?1", [now_ms])
-        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM repair_holds WHERE expires_at_ms <= ?1",
+        [now_ms],
+    )
+    .map_err(|e| e.to_string())?;
 
-    let mut protected_gens: BTreeSet<(String, String, i64)> = pins.active_pinned_generations(now_ms);
+    let mut protected_gens: BTreeSet<(String, String, i64)> =
+        pins.active_pinned_generations(now_ms);
     {
         let mut hstmt = tx
             .prepare("SELECT repository_id, worktree_id, generation FROM worktree_heads")
@@ -759,8 +789,11 @@ pub fn collect_unreachable_objects(
             }
             tx.execute("DELETE FROM staged_objects WHERE object_sha256=?1", [&sha])
                 .map_err(|e| e.to_string())?;
-            tx.execute("DELETE FROM generation_objects WHERE object_sha256=?1", [&sha])
-                .map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM generation_objects WHERE object_sha256=?1",
+                [&sha],
+            )
+            .map_err(|e| e.to_string())?;
             removed += 1;
         }
     }
@@ -823,6 +856,7 @@ mod tests {
             journal_cursor: ev1.seq,
             unresolved_gaps: vec![],
             segment_checksums: BTreeMap::from([("parse".into(), obj1.clone())]),
+            coverage: None,
             vector_coverage: VectorCoverageSummary {
                 enabled: false,
                 model_fingerprint: None,
@@ -831,8 +865,13 @@ mod tests {
             },
             published_at_ms: 1000,
         };
-        let gap = WatchEventKind::Gap { reason: "second gap".into() };
-        append_journal_event(&mut conn, "repo-1", "wt-main", ".", &gap, None, None, 1001, 1024).unwrap();
+        let gap = WatchEventKind::Gap {
+            reason: "second gap".into(),
+        };
+        append_journal_event(
+            &mut conn, "repo-1", "wt-main", ".", &gap, None, None, 1001, 1024,
+        )
+        .unwrap();
         let pub1 = publish_generation(
             &mut conn,
             "op-pub-1",
@@ -847,13 +886,49 @@ mod tests {
         assert!(pub1.committed);
         assert_eq!(pub1.generation, 1);
 
-        assert_eq!(crate::journal::list_unresolved_gaps(&conn, "repo-1", "wt-main").unwrap().len(), 1);
-        assert!(publish_generation(&mut conn, "op-pub-1", 0, 1, m1.clone(),
-            std::slice::from_ref(&obj1), &[".".into()], 1001).unwrap().idempotent_replay);
-        assert!(publish_generation(&mut conn, "op-pub-1", 0, 2, m1.clone(),
-            std::slice::from_ref(&obj1), &[".".into()], 1001).is_err());
-        assert!(append_journal_event(&mut conn, "repo-1", "wt-main", "src/b.ts",
-            &WatchEventKind::Modified, Some("sha256:1"), Some("idem-1"), 1002, 1024).is_err());
+        assert_eq!(
+            crate::journal::list_unresolved_gaps(&conn, "repo-1", "wt-main")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            publish_generation(
+                &mut conn,
+                "op-pub-1",
+                0,
+                1,
+                m1.clone(),
+                std::slice::from_ref(&obj1),
+                &[".".into()],
+                1001
+            )
+            .unwrap()
+            .idempotent_replay
+        );
+        assert!(publish_generation(
+            &mut conn,
+            "op-pub-1",
+            0,
+            2,
+            m1.clone(),
+            std::slice::from_ref(&obj1),
+            &[".".into()],
+            1001
+        )
+        .is_err());
+        assert!(append_journal_event(
+            &mut conn,
+            "repo-1",
+            "wt-main",
+            "src/b.ts",
+            &WatchEventKind::Modified,
+            Some("sha256:1"),
+            Some("idem-1"),
+            1002,
+            1024
+        )
+        .is_err());
 
         // Reader A pins gen 1 while gen 2 publishes with obj2
         let mut pins = ReaderPinRegistry::new();
@@ -876,7 +951,8 @@ mod tests {
         assert_eq!(pub2.generation, 2);
 
         // GC while pin_a holds gen 1 must NOT delete obj1!
-        let gc_with_pin = collect_unreachable_objects(&mut conn, &objects_dir, &pins, 2500).unwrap();
+        let gc_with_pin =
+            collect_unreachable_objects(&mut conn, &objects_dir, &pins, 2500).unwrap();
         assert_eq!(gc_with_pin, 0);
         assert!(objects_dir.join(&obj1).exists());
 

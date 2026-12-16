@@ -1,3 +1,4 @@
+use crate::symbols::PRODUCER_STRUCTURAL_VERSION;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -88,7 +89,7 @@ impl DependencyGraph {
                 layer: EdgeLayer::Structural,
                 kind: "imports".into(),
                 confidence: 0.9,
-                producer: "openbuff-structural-v2".into(),
+                producer: PRODUCER_STRUCTURAL_VERSION.into(),
             });
         }
         if structural.is_empty() {
@@ -133,9 +134,12 @@ impl DependencyGraph {
     }
 
     pub fn remove_file(&mut self, file: &str) {
-        self.layered_edges.remove(&(file.to_string(), EdgeLayer::Structural));
-        self.layered_edges.remove(&(file.to_string(), EdgeLayer::Scip));
-        self.layered_edges.remove(&(file.to_string(), EdgeLayer::Inferred));
+        self.layered_edges
+            .remove(&(file.to_string(), EdgeLayer::Structural));
+        self.layered_edges
+            .remove(&(file.to_string(), EdgeLayer::Scip));
+        self.layered_edges
+            .remove(&(file.to_string(), EdgeLayer::Inferred));
         self.rebuild_adjacency_for_file(file);
         self.unknown_closure_files.remove(file);
     }
@@ -167,6 +171,20 @@ impl DependencyGraph {
     /// Shortest directed dependency path from `start` to `goal` (falling back
     /// to undirected dependency adjacency when no directed path exists).
     pub fn shortest_path(&self, start: &str, goal: &str) -> Option<Vec<String>> {
+        Self::shortest_path_with(start, goal, |file, reverse| {
+            let mut neighbors = self.outgoing(file);
+            if reverse {
+                neighbors.extend(self.incoming(file));
+            }
+            neighbors
+        })
+    }
+
+    pub(crate) fn shortest_path_with(
+        start: &str,
+        goal: &str,
+        neighbors: impl Fn(&str, bool) -> Vec<String>,
+    ) -> Option<Vec<String>> {
         if start == goal {
             return Some(vec![start.to_string()]);
         }
@@ -178,16 +196,7 @@ impl DependencyGraph {
             queue.push_back(start.to_string());
 
             while let Some(curr) = queue.pop_front() {
-                let mut next_nodes = Vec::new();
-                if let Some(outs) = self.imports.get(&curr) {
-                    next_nodes.extend(outs.iter().cloned());
-                }
-                if include_reverse {
-                    if let Some(ins) = self.imported_by.get(&curr) {
-                        next_nodes.extend(ins.iter().cloned());
-                    }
-                }
-                for nxt in next_nodes {
+                for nxt in neighbors(&curr, include_reverse) {
                     if visited.insert(nxt.clone()) {
                         prev.insert(nxt.clone(), curr.clone());
                         if nxt == goal {
@@ -234,6 +243,16 @@ impl DependencyGraph {
         visited.into_iter().collect()
     }
 
+    pub(crate) fn clear_precise_edges(&mut self) {
+        let files: Vec<_> = self
+            .layered_edges
+            .keys()
+            .filter(|(_, layer)| *layer == EdgeLayer::Scip)
+            .map(|(file, _)| file.clone())
+            .collect();
+        self.purge_stale_precise_edges(&files);
+    }
+
     pub fn purge_stale_precise_edges(&mut self, invalidated_files: &[String]) {
         for f in invalidated_files {
             if self
@@ -263,7 +282,11 @@ mod tests {
         assert_eq!(affected, vec!["src/a.ts", "src/b.ts", "src/c.ts"]);
         assert_eq!(
             graph.shortest_path("src/a.ts", "src/c.ts"),
-            Some(vec!["src/a.ts".into(), "src/b.ts".into(), "src/c.ts".into()])
+            Some(vec![
+                "src/a.ts".into(),
+                "src/b.ts".into(),
+                "src/c.ts".into()
+            ])
         );
     }
 

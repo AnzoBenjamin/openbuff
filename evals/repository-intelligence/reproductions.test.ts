@@ -4,9 +4,14 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { IndexManager } from '../../packages/indexer/src/index-manager'
+import { closeIndexStorage, loadIndexMutationJournal } from '../../packages/indexer/src/durable-index-store'
+import { classifyIndexWatchPath } from '../../cli/src/utils/index-workspace-watcher'
+import { validateBundles } from './gate'
+import { computeBundleChecksum, makeRunMetadata, writePrivateBundleFile } from './schemas'
 import {
   diagnoseIndexLock,
   getIndexDir,
+  getIndexPublicationToken,
   isIndexStale,
   LOCK_RECEIPT_TTL_MS,
   MAX_INDEX_AGE_MS,
@@ -51,7 +56,7 @@ function makeTempProject(prefix: string): string {
 }
 
 describe('B0 disposable defect reproductions', () => {
-  test('abandoned-lock-retry-loop: dead-owner lock is currently classified as retryable', async () => {
+  test('abandoned-lock-retry-loop: a dead owner requires verified recovery without retry', async () => {
     const projectRoot = makeTempProject('openbuff-b0-lock-')
     try {
       const indexDir = getIndexDir(projectRoot)
@@ -158,7 +163,7 @@ describe('B0 disposable defect reproductions', () => {
     }
   })
 
-  test('query-suppression-css-vs-ts: remembered src/avatar.css short-circuits scoped TS invoice search', async () => {
+  test('query-suppression-css-vs-ts: remembered CSS does not suppress a scoped TypeScript query', async () => {
     let hostIndexCalls = 0
     const agentState = {
       workspaceState: {
@@ -271,7 +276,7 @@ describe('B0 disposable defect reproductions', () => {
     expect(JSON.stringify(result.output)).not.toContain('src/avatar.css')
   })
 
-  test('multiline-decision-attribution: multiline detail loses observationId in compileMemoryV2Context', () => {
+  test('multiline-decision-attribution: emitted multiline detail retains the exact observation ID', () => {
     const multilineDetail =
       'Line 1: Use SQLite immediate transactions.\n---\n\n[section]\nLine 2: Never unlink foreign locks.'
     const turnContext = {
@@ -513,7 +518,57 @@ describe('B0 disposable defect reproductions', () => {
     expect(hasPathGroup).toBe(true)
   })
 
-  test('I2 watch-coverage-freshness-and-masking: complete watch suppresses 24h idle staleness, caps surface gaps, and pending mutations mask immediately', async () => {
+  test('watcher-noise-and-coverage: operational writes leave the index and mutation journal unchanged', async () => {
+    const root = makeTempProject('openbuff-b0-noise-')
+    const manager = IndexManager.getInstance(root, { enabled: true })
+    const log = 'debug/cli.jsonl'
+    try {
+      fs.mkdirSync(path.join(root, 'debug'))
+      fs.writeFileSync(path.join(root, log), 'fixture\n')
+      for (let i = 0; i < 6; i++) fs.mkdirSync(path.join(root, 'src', `sub-${i}`))
+      const coverage = collectWatchableDirectoriesWithGaps(root, { maxWatchers: 2 })
+      expect(coverage.complete).toBe(false)
+      expect(coverage.uncoveredRoots.some(dir => dir === 'src' || dir.startsWith('src/'))).toBe(true)
+      expect(await manager.waitUntilReconciled()).toBe(true)
+      const snapshot = manager.getSnapshot()!
+      expect(Object.keys(snapshot.files)).toEqual(['src/invoice.ts'])
+      const publication = getIndexPublicationToken(snapshot)
+      expect(publication).toBeTruthy()
+      const journal = await loadIndexMutationJournal(root)
+      const epoch = manager.indexMutationEpoch
+      expect(classifyIndexWatchPath({ projectRoot: root, fileName: log })).toEqual({ kind: 'ignore' })
+      for (let i = 0; i < 10_000; i++) {
+        fs.appendFileSync(path.join(root, log), 'fixture\n')
+        manager.markPathsChanged({ changedPaths: [log], complete: true })
+      }
+      expect(await manager.waitUntilReconciled()).toBe(true)
+      expect(manager.indexMutationEpoch).toBe(epoch)
+      expect(getIndexPublicationToken(manager.getSnapshot()!)).toBe(publication)
+      expect(await loadIndexMutationJournal(root)).toEqual(journal)
+    } finally {
+      await closeIndexStorage(root)
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  test('synthetic-timing-rejection: a rechecksummed benchmark cannot certify a synthetic clock', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-b0-clock-'))
+    try {
+      const meta = { ...makeRunMetadata('bench', 'b0-synthetic-clock'), status: 'passed', clockSource: 'synthetic' }
+      const payload = { corpora: [] }
+      const file = writePrivateBundleFile(dir, 'bench.json', {
+        ...meta, payload, checksum: computeBundleChecksum(payload, meta.commit, meta.kind, meta),
+      })
+      const result = validateBundles([file], { requiredKinds: ['bench'] })
+      expect(result.passed).toBe(false)
+      expect(result.errors).not.toContain(`Checksum mismatch in ${file}`)
+      expect(result.errors.join('\n')).toContain('uses synthetic timing')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('idle-staleness-and-status: complete watch suppresses 24h idle staleness, caps surface gaps, and pending mutations mask immediately', async () => {
     const projectRoot = makeTempProject('openbuff-i2-watch-')
     try {
       fs.writeFileSync(

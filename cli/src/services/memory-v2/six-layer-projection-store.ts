@@ -13,8 +13,11 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
+import { classifyMemoryArtifactPath } from '@codebuff/common/util/memory-artifact-policy'
+import { MemoryObservationSchema } from '@codebuff/common/types/memory-v2'
 import {
   CanonicalMemoryLayerSchema,
+  deriveDeterministicCandidateFromEpisode,
   evaluateStrategyPolicyCell,
   ExtractionOutboxJobSchema,
   isRetractedMemoryState,
@@ -764,8 +767,13 @@ function updateSixLayerLifecycleInDb(
             : params.toLifecycle === 'disputed'
               ? 'conflicted'
               : params.toLifecycle)
+  // The event log retains every observation. Bound the derived history and
+  // keep the most recently observed digest even when a prior digest recurs.
   const fingerprints = params.observedDigest
-    ? [...new Set([...existing.dependencyFingerprints, params.observedDigest])]
+    ? [
+        ...existing.dependencyFingerprints.filter((fp) => fp !== params.observedDigest),
+        params.observedDigest,
+      ].slice(-128)
     : existing.dependencyFingerprints
   return writeSixLayerRow(
     database,
@@ -839,6 +847,14 @@ export function querySixLayerRecordsInDb(
   if (request.excludeStale) {
     whereClauses.push("lifecycle <> 'stale'")
     whereClauses.push("verification_state <> 'stale'")
+    // Raw tool observations (including reads) belong to the knowledge query.
+    // Only supported episodes are eligible for the separate recall window.
+    if (!request.includeRetracted) {
+      whereClauses.push(`(r.canonical_layer <> 'episodic' OR (
+        r.lifecycle = 'supported' AND r.verification_state = 'verified'
+        AND (r.source_sequence = 0 OR r.predicate = 'task-outcome-episode')
+      ))`)
+    }
   }
   if (!request.includeRetracted) {
     whereClauses.push(
@@ -847,11 +863,32 @@ export function querySixLayerRecordsInDb(
     whereClauses.push(
       "verification_state NOT IN ('corrected', 'superseded', 'expired', 'retired', 'forgotten')",
     )
+    // A completed job outlives its source projections. Recheck every linked
+    // observation before LIMIT, including after rebuild or compaction. Legacy
+    // jobs with only receipt-shaped strings cannot support a verified episode.
+    whereClauses.push(`(r.record_id NOT GLOB 'episode:outbox:*' OR r.lifecycle = 'candidate' OR (
+      json_array_length(r.record_json, '$.evidenceIds') > 0
+      AND json_array_length(r.record_json, '$.evidenceIds') = json_array_length(r.record_json, '$.scopePaths')
+      AND json_array_length(r.record_json, '$.evidenceIds') = json_array_length(r.record_json, '$.dependencyFingerprints')
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(r.record_json, '$.evidenceIds') AS ref
+        WHERE NOT EXISTS (
+          SELECT 1 FROM memory_events e
+          JOIN memory_knowledge k ON k.observation_id = json_extract(e.payload_json, '$.observation.observationId')
+          JOIN memory_six_layer_projections s ON s.record_id = k.observation_id
+          WHERE e.event_id = ref.value AND e.event_type = 'observation.recorded'
+            AND k.source_event_id = e.event_id AND k.task_id = r.subject
+            AND k.project_id = r.project_id AND k.lifecycle = 'active'
+            AND s.project_id = r.project_id AND s.lifecycle = 'supported'
+            AND s.verification_state = 'verified'
+        )
+      )
+    ))`)
   }
   args.push(limit)
   const rows = database
     .query(
-      `SELECT record_json FROM memory_six_layer_projections
+      `SELECT record_json FROM memory_six_layer_projections AS r
         WHERE ${whereClauses.join(' AND ')}
         ORDER BY pinned DESC, visibility_revision DESC, record_id ASC
         LIMIT ?`,
@@ -897,6 +934,21 @@ export function transitionSixLayerLifecycleInDb(
     .immediate()
 }
 
+const TERMINAL_EXTRACTOR = 'deterministic-v2'
+const MAX_EPISODE_PATHS = 8
+
+/** Only canonical task appends create jobs for the receipt-backed worker. */
+export function enqueueTerminalExtractionInDb(
+  database: Database,
+  request: { projectId: string; taskId: string; terminalEventId: string; nowIso: string },
+): void {
+  insertExtractionJob(database, {
+    ...request,
+    extractorVersion: TERMINAL_EXTRACTOR,
+    candidate: deriveDeterministicCandidateFromEpisode({}),
+  })
+}
+
 export function enqueueExtractionOutboxInDb(
   database: Database,
   request: {
@@ -908,8 +960,23 @@ export function enqueueExtractionOutboxInDb(
     nowIso?: string
   },
 ): ExtractionOutboxJob {
+  if (request.extractorVersion === TERMINAL_EXTRACTOR) {
+    throw new Error('Receipt-backed extraction requires a canonical terminal append.')
+  }
+  return insertExtractionJob(database, request)
+}
+
+function insertExtractionJob(
+  database: Database,
+  request: Parameters<typeof enqueueExtractionOutboxInDb>[1],
+): ExtractionOutboxJob {
   const extractorVersion = request.extractorVersion ?? 'deterministic-v1'
-  const idempotencyKey = `${request.projectId}:${request.taskId}:${request.terminalEventId}:${extractorVersion}`
+  const identity = [request.projectId, request.taskId, request.terminalEventId, extractorVersion]
+  const legacyKey = identity.join(':')
+  // Preserve old job IDs. The new format is unambiguous even for colon-bearing IDs.
+  const idempotencyKey = extractorVersion === TERMINAL_EXTRACTOR || legacyKey.length > 512
+    ? `v2:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`
+    : legacyKey
   const now = request.nowIso ?? new Date().toISOString()
 
   return database
@@ -966,67 +1033,99 @@ export function enqueueExtractionOutboxInDb(
     .immediate()
 }
 
-function projectEpisode(database: Database, job: ExtractionOutboxJob, now: string): string {
-          const cand = job.candidate
-          const hasHostReceipts = cand.hostAttestedReceiptIds.length > 0
-          const owner = hasHostReceipts ? 'host-receipt' : 'model-proposal'
-          const detailParts = [
-            `rationale: ${cand.rationale}`,
-            ...(cand.failedAlternatives.length
-              ? [`failedAlternatives: ${cand.failedAlternatives.join(' | ')}`]
-              : []),
-            ...(cand.rootCauseEvidence.length
-              ? [`rootCauseEvidence: ${cand.rootCauseEvidence.join(' | ')}`]
-              : []),
-            ...(cand.resolvingChange
-              ? [`resolvingChange: ${cand.resolvingChange}`]
-              : []),
-            ...(cand.regressionTest
-              ? [`regressionTest: ${cand.regressionTest}`]
-              : []),
-            ...(cand.invalidationConditions.length
-              ? [
-                  `invalidationConditions: ${cand.invalidationConditions.join(' | ')}`,
-                ]
-              : []),
-          ]
-          const episodicRecordId = `episode:${job.jobId}`
-          const expiresAt = new Date(
-            Date.parse(now) + 30 * 24 * 3600 * 1000,
-          ).toISOString()
-          writeSixLayerRow(
-            database,
-            SixLayerMemoryRecordSchema.parse({
-              schemaVersion: 1,
-              recordId: episodicRecordId,
-              layer: 'episodic',
-              canonicalLayer: 'episodic',
-              owner,
-              projectId: job.projectId,
-              subject: job.taskId,
-              predicate: 'task-outcome-episode',
-              scopePaths: cand.changedPaths,
-              dependencyFingerprints: [],
-              evidenceIds: cand.hostAttestedReceiptIds,
-              applicableRoles: [],
-              applicablePhases: [],
-              summary:
-                cand.resolvingChange ??
-                `Episode outcome for ${job.taskId} (${cand.rationale.slice(0, 120)})`,
-              detail: detailParts.join('\n'),
-              lifecycle: hasHostReceipts ? 'supported' : 'candidate',
-              verificationState: hasHostReceipts ? 'verified' : 'unverified',
-              pinned: false,
-              privacyClass: 'project-bound',
-              visibilityRevision: nextSixLayerVisibilityRevision(database),
-              conflictIds: [],
-              expiresAt,
-              createdAt: now,
-            }),
-            0,
-            now,
-          )
-  return episodicRecordId
+type MutationEvidence = NonNullable<ExtractionOutboxJob['mutationEvidence']>
+
+/** Resolve only the committed postimages in this task before its terminal event.
+ * Reads, free text, and the terminal status carry no mutation or success credit. */
+function extractTerminalJob(database: Database, job: ExtractionOutboxJob): ExtractionOutboxJob {
+  const rows = database.query(`
+    SELECT e.event_id, e.payload_json, k.lifecycle
+      FROM memory_events t
+      JOIN memory_knowledge k ON k.project_id = ?1 AND k.task_id = t.task_id
+      JOIN memory_events e ON e.sequence = k.source_sequence AND e.event_id = k.source_event_id
+     WHERE t.event_id = ?2 AND t.task_id = ?3 AND t.event_type = 'task.transitioned'
+       AND json_extract(t.metadata_json, '$.projectId') = ?1
+       AND e.event_type = 'observation.recorded' AND e.sequence < t.sequence
+       AND e.session_id = t.session_id AND k.kind = 'outcome'
+     ORDER BY e.sequence DESC LIMIT 32
+  `).all(job.projectId, job.terminalEventId, job.taskId) as Array<{
+    event_id: string; payload_json: string; lifecycle: string
+  }>
+  const seen = new Set<string>()
+  const mutationEvidence: MutationEvidence = []
+  for (const row of rows) {
+    const obs = MemoryObservationSchema.parse(JSON.parse(row.payload_json).observation)
+    const source = obs.provenance
+    if (source?.origin !== 'tool' || source.recordedBy !== 'sdk-memory-v2' ||
+        source.metadata.captureKind !== 'mutation' || !Array.isArray(source.metadata.actions)) continue
+    const receiptId = source.metadata.mutationReceiptId
+    for (const item of [...source.metadata.actions].reverse()) {
+      const action = asObj(item)
+      if (action.action === 'move' && typeof action.path === 'string') seen.add(action.path)
+      const path = action.action === 'move' ? action.destinationPath : action.path
+      if (typeof path !== 'string' || seen.has(path)) continue
+      // A later delete, retraction or uncertain edit also masks older writes.
+      seen.add(path)
+      const digest = action.afterHash
+      if (row.lifecycle !== 'active' || typeof receiptId !== 'string' ||
+          !['create', 'update', 'move'].includes(String(action.action)) ||
+          (action.action === 'update' && action.beforeHash === digest) ||
+          typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(digest) ||
+          !classifyMemoryArtifactPath(path).allowed || sanitizeUntrustedMemoryText(path, 1024).text !== path ||
+          !obs.evidence.some((item) => item.selector.kind === 'file' &&
+            item.selector.path === path && item.contentDigest === digest)) continue
+      mutationEvidence.push({ path, digest, eventId: row.event_id, receiptId })
+      if (mutationEvidence.length === MAX_EPISODE_PATHS) break
+    }
+    if (mutationEvidence.length === MAX_EPISODE_PATHS) break
+  }
+  return {
+    ...job,
+    mutationEvidence,
+    candidate: deriveDeterministicCandidateFromEpisode({
+      changedPaths: mutationEvidence.map((item) => item.path),
+      hostAttestedReceiptIds: mutationEvidence.map((item) => item.receiptId),
+    }),
+  }
+}
+
+function projectEpisode(database: Database, job: ExtractionOutboxJob, now: string): string[] {
+  const terminal = job.extractorVersion === TERMINAL_EXTRACTOR
+  const evidence = terminal ? job.mutationEvidence ?? [] : []
+  if (terminal && !evidence.length) return []
+  const supported = evidence.length > 0
+  const cand = job.candidate
+  const paths = evidence.map((item) => item.path)
+  const episodicRecordId = `episode:${job.jobId}`
+  const createdAt = terminal ? job.createdAt : now
+  const expiresAt = new Date(Date.parse(createdAt) + 30 * 24 * 3600 * 1000).toISOString()
+  // A mutation receipt establishes the paths and resulting bytes only. Never
+  // promote a legacy candidate's rationale, claimed resolution or test result.
+  writeSixLayerRow(database, SixLayerMemoryRecordSchema.parse({
+    schemaVersion: 1,
+    recordId: episodicRecordId,
+    layer: 'episodic',
+    canonicalLayer: 'episodic',
+    owner: supported ? 'host-receipt' : 'model-proposal',
+    projectId: job.projectId,
+    subject: job.taskId,
+    predicate: 'task-outcome-episode',
+    scopePaths: supported ? paths : cand.changedPaths,
+    dependencyFingerprints: evidence.map((item) => item.digest),
+    evidenceIds: evidence.map((item) => item.eventId),
+    summary: supported
+      ? sanitizeUntrustedMemoryText(`Recorded file changes: ${paths.join(', ')}`, 4096).text
+      : cand.resolvingChange || `Unverified proposal for ${job.taskId}`,
+    detail: supported
+      ? 'Native file mutation confirmed. Task acceptance and validation are unknown.'
+      : sanitizeUntrustedMemoryText(JSON.stringify(cand), 32768).text,
+    lifecycle: supported ? 'supported' : 'candidate',
+    verificationState: supported ? 'verified' : 'unverified',
+    visibilityRevision: nextSixLayerVisibilityRevision(database),
+    expiresAt,
+    createdAt,
+  }), 0, now)
+  return [episodicRecordId]
 }
 
 export function processExtractionOutboxInDb(
@@ -1063,18 +1162,24 @@ export function processExtractionOutboxInDb(
         processed += 1
         const job = ExtractionOutboxJobSchema.parse(JSON.parse(row.job_json))
         const attempts = job.attempts + 1
+        // A failed completion must also roll back this job's projection and
+        // visibility revision, while retaining the other jobs in the batch.
+        database.exec('SAVEPOINT extract_episode')
         try {
           if (job.extractorVersion.startsWith('unsupported:')) {
             throw new Error(
               `Unsupported extractor version: ${job.extractorVersion}`,
             )
           }
-          const episodicRecordId = projectEpisode(database, job, now)
+          const extracted = job.extractorVersion === TERMINAL_EXTRACTOR
+            ? extractTerminalJob(database, job)
+            : job
+          const derivedRecordIds = projectEpisode(database, extracted, now)
           const updatedJob = ExtractionOutboxJobSchema.parse({
-            ...job,
+            ...extracted,
             status: 'completed',
             attempts,
-            derivedRecordIds: [episodicRecordId],
+            derivedRecordIds,
             updatedAt: now,
           })
           database
@@ -1090,8 +1195,10 @@ export function processExtractionOutboxInDb(
               updatedJob.updatedAt,
               updatedJob.jobId,
             )
+          database.exec('RELEASE extract_episode')
           completed += 1
         } catch (err) {
+          database.exec('ROLLBACK TO extract_episode; RELEASE extract_episode')
           const isPoison = attempts >= job.maxAttempts
           const status = isPoison ? 'quarantined' : 'failed'
           if (isPoison) quarantined += 1
@@ -1723,26 +1830,25 @@ export function getSixLayerStatusSummaryInDb(
         .get(projectId) as { cnt: number } | null
     )?.cnt ?? 0
 
-  const usageTotals = database
-    .query(
-      `SELECT COALESCE(SUM(used_count), 0) AS used_sum,
-              COALESCE(SUM(ignored_count), 0) AS ignored_sum
-         FROM memory_usage`,
-    )
-    .get() as { used_sum: number; ignored_sum: number } | null
-  const deliveredRecords =
-    Number(usageTotals?.used_sum ?? 0) + Number(usageTotals?.ignored_sum ?? 0)
+  // Older usage events have no emission metadata. A citation or reread alone
+  // cannot establish that a complete record reached the request.
+  const delivered = database.query(
+    `SELECT COUNT(*) AS cnt FROM (
+       SELECT e.session_id, e.task_id, json_extract(e.payload_json, '$.turnId'), ids.value
+         FROM memory_events e, json_each(e.payload_json, '$.deliveredObservationIds') ids
+        WHERE e.event_type = 'observation.reused'
+          AND json_extract(e.metadata_json, '$.projectId') = ?1
+        GROUP BY 1, 2, 3, 4
+     )`,
+  ).get(projectId) as { cnt: number }
 
-  const verifiedOutcomes =
-    (
-      database
-        .query(
-          `SELECT COUNT(*) AS cnt FROM memory_events
-            WHERE json_extract(metadata_json, '$.projectId') = ?1
-              AND event_type = 'evidence.verified'`,
-        )
-        .get(projectId) as { cnt: number } | null
-    )?.cnt ?? 0
+  // Feedback, verification and extraction are independent observations.
+  // No canonical task-oracle event is available to count yet.
+  const verifiedOutcomes = 0
+  const opportunities = database.query(
+    `SELECT COUNT(*) AS cnt FROM playbook_shadow_observations
+      WHERE workspace_id = ?1 AND outcome = 'eligible'`,
+  ).get(projectId) as { cnt: number }
 
   const activePreferencesCount =
     (
@@ -1775,8 +1881,8 @@ export function getSixLayerStatusSummaryInDb(
     activeLayerCounts,
     retractedCount,
     recallFailures: Number(recallFailures),
-    deliveredRecords,
-    opportunities: deliveredRecords + outboxCounts.pending + outboxCounts.completed,
+    deliveredRecords: Number(delivered.cnt),
+    opportunities: Number(opportunities.cnt),
     verifiedOutcomes: Number(verifiedOutcomes),
     outboxCounts,
     activePreferencesCount: Number(activePreferencesCount),
@@ -1797,10 +1903,40 @@ export function createConsistentSQLiteBackup(
 ): MemoryBackupReceipt {
   const resolved = resolve(destinationPath)
   const parent = dirname(resolved)
+  if (existsSync(parent)) {
+    const existingParentStat = lstatSync(parent)
+    if (existingParentStat.isSymbolicLink() || !existingParentStat.isDirectory()) {
+      throw new Error('Refusing symlinked or non-directory backup parent.')
+    }
+  }
   mkdirSync(parent, { recursive: true, mode: 0o700 })
-  if (existsSync(resolved)) throw new Error('Backup destination already exists.')
+  const parentStat = lstatSync(parent)
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new Error('Refusing symlinked or non-directory backup parent.')
+  }
+  for (const candidate of [
+    resolved,
+    `${resolved}-wal`,
+    `${resolved}-shm`,
+    `${resolved}-journal`,
+  ]) {
+    let found = false
+    try {
+      lstatSync(candidate)
+      found = true
+    } catch {
+      found = false
+    }
+    if (found) {
+      throw new Error('Backup destination already exists.')
+    }
+  }
   const escaped = resolved.replaceAll("'", "''")
   database.exec(`VACUUM INTO '${escaped}'`)
+  const writtenStat = lstatSync(resolved)
+  if (writtenStat.isSymbolicLink() || !writtenStat.isFile() || writtenStat.nlink !== 1) {
+    throw new Error('Backup destination failed regular-file verification.')
+  }
   chmodSync(resolved, 0o600)
 
   const checkDb = new Database(resolved, { readonly: true, strict: true })

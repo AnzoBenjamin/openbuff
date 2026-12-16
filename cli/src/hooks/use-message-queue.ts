@@ -755,10 +755,21 @@ export const useMessageQueue = (
   const parkRejectedPrompt = useCallback(
     (...args: Parameters<typeof addToQueue>) => {
       if (!mounted.current) return
+      const wasPaused = isQueuePausedRef.current
+      const hadQueued = queuedMessagesRef.current.length > 0
       // Publish the pause before inserting the refused payload so no effect
       // can process it without an explicit Resume.
       pauseQueue()
-      addToQueue(...args)
+      try {
+        addToQueue(...args)
+      } catch (error) {
+        if (!wasPaused && !hadQueued) {
+          isQueuePausedRef.current = false
+          setQueuePausedState(false)
+          setCanProcessQueue(true)
+        }
+        throw error
+      }
     },
     [pauseQueue, addToQueue],
   )

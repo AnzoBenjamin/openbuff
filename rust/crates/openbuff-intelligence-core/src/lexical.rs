@@ -4,9 +4,12 @@
 //!   symbols, comments/docstrings, and package/CI commands.
 //! - Supports O(1-file) incremental upsert and delete without rebuilding corpus.
 
+use memchr::memmem::Finder;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+pub(crate) const LEXICAL_PRODUCER: &str = "fts5-code-v2";
 
 pub const LEXICAL_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS lexical_docids (
@@ -41,7 +44,8 @@ pub struct LexicalCandidate {
 }
 
 pub fn ensure_lexical_schema(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(LEXICAL_SCHEMA).map_err(|e| e.to_string())?;
+    conn.execute_batch(LEXICAL_SCHEMA)
+        .map_err(|e| e.to_string())?;
     let _ = conn.execute(
         "ALTER TABLE lexical_docids ADD COLUMN symbol_tokens TEXT NOT NULL DEFAULT ''",
         [],
@@ -88,6 +92,12 @@ pub fn tokenize_code_text(text: &str) -> Vec<String> {
         }
         let lower_full = word.to_ascii_lowercase();
         if lower_full.len() >= 2 && lower_full.len() <= 96 {
+            if lower_full.contains(['_', '-']) && !lower_full.contains(['/', '.']) {
+                let joined = lower_full.replace(['_', '-'], "");
+                if joined.len() >= 3 {
+                    out.push(joined);
+                }
+            }
             out.push(lower_full);
         }
         // Split camelCase / PascalCase / acronym transitions (`XMLHttpRequest` -> `xml`, `http`, `request`)
@@ -141,6 +151,38 @@ pub fn tokenize_code_text(text: &str) -> Vec<String> {
     terms
 }
 
+pub(crate) fn index_parsed_file(
+    conn: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    path: &str,
+    body: &str,
+    facts: &crate::symbols::ParsedFileFacts,
+) -> Result<(), String> {
+    let symbols: Vec<_> = facts
+        .symbols
+        .iter()
+        .map(|s| &s.name)
+        .chain(&facts.headings)
+        .cloned()
+        .collect();
+    let commands: Vec<_> = facts
+        .commands
+        .iter()
+        .map(|c| format!("{} {}", c.name, c.command))
+        .collect();
+    upsert_file_lexical(
+        conn,
+        repository_id,
+        worktree_id,
+        path,
+        &symbols,
+        body,
+        &facts.comments,
+        &commands,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn upsert_file_lexical(
     conn: &Connection,
@@ -173,8 +215,25 @@ pub fn upsert_file_lexical(
     let sym_tok_vec = tokenize_code_text(&symbols.join(" "));
     let sym_toks = sym_tok_vec.join(" ");
     const BODY_SYNTAX_NOISE: &[&str] = &[
-        "const", "let", "var", "return", "import", "export", "from", "async", "await", "true",
-        "false", "null", "undefined", "this", "the", "and", "for", "with", "that",
+        "const",
+        "let",
+        "var",
+        "return",
+        "import",
+        "export",
+        "from",
+        "async",
+        "await",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "this",
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
     ];
     let mut body_tf: std::collections::BTreeMap<String, u8> = std::collections::BTreeMap::new();
     let mut capped_body = Vec::new();
@@ -247,10 +306,16 @@ pub fn delete_file_lexical(
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(docid) = existing_docid {
-        conn.execute("DELETE FROM lexical_meta_fts WHERE rowid=?1", params![docid])
-            .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM lexical_body_fts WHERE rowid=?1", params![docid])
-            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM lexical_meta_fts WHERE rowid=?1",
+            params![docid],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM lexical_body_fts WHERE rowid=?1",
+            params![docid],
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM lexical_docids WHERE docid=?1", params![docid])
             .map_err(|e| e.to_string())?;
     }
@@ -263,6 +328,17 @@ pub fn search_lexical(
     worktree_id: &str,
     query: &str,
     limit: usize,
+) -> Result<Vec<LexicalCandidate>, String> {
+    search_lexical_filtered(conn, repository_id, worktree_id, query, limit, |_| true)
+}
+
+pub(crate) fn search_lexical_filtered(
+    conn: &Connection,
+    repository_id: &str,
+    worktree_id: &str,
+    query: &str,
+    limit: usize,
+    eligible: impl Fn(&str) -> bool,
 ) -> Result<Vec<LexicalCandidate>, String> {
     const STOPWORDS: &[&str] = &[
         "in", "to", "of", "on", "by", "at", "is", "it", "or", "an", "as", "be", "do", "if", "no",
@@ -368,7 +444,12 @@ pub fn search_lexical(
             }
         }
         if i + 2 < plain_words.len() {
-            let tri = format!("{}{}{}", plain_words[i], plain_words[i + 1], plain_words[i + 2]);
+            let tri = format!(
+                "{}{}{}",
+                plain_words[i],
+                plain_words[i + 1],
+                plain_words[i + 2]
+            );
             if tri.len() >= 9 && tri.len() <= 64 {
                 compound_terms.insert(tri.clone());
                 if seen_terms.insert(tri.clone()) {
@@ -399,123 +480,95 @@ pub fn search_lexical(
     let exact_vec: Vec<String> = exact_terms.into_iter().collect();
     let prefix_vec: Vec<String> = prefix_terms.into_iter().collect();
     let cap = limit.clamp(1, 200) as i64;
-    let pool_cap = (cap * 3 / 2).clamp(40, 120);
+    const MAX_POOL: usize = 120;
+    let pool_cap = (cap * 3 / 2).clamp(40, MAX_POOL as i64);
 
-    // O(log N) endpoint check on `UNIQUE(repository_id, worktree_id, path)` B-tree (never scans 3,395 rows!)
-    let first_scope: Option<(String, String)> = conn
-        .prepare_cached(
-            "SELECT repository_id, worktree_id FROM lexical_docids
-             ORDER BY repository_id ASC, worktree_id ASC LIMIT 1",
-        )
-        .ok()
-        .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok())
-        .flatten();
-    let last_scope: Option<(String, String)> = conn
-        .prepare_cached(
-            "SELECT repository_id, worktree_id FROM lexical_docids
-             ORDER BY repository_id DESC, worktree_id DESC LIMIT 1",
-        )
-        .ok()
-        .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok())
-        .flatten();
-    let single_worktree = match (first_scope, last_scope) {
-        (Some((r0, w0)), Some((r1, w1))) => {
-            r0 == repository_id && w0 == worktree_id && r1 == repository_id && w1 == worktree_id
-        }
-        _ => true,
-    };
-
-    // Pure single-table FTS5 queries with ZERO SQLite JOINs so SQLite never flattens or nested-loop scans `lexical_docids`!
-    let doc_cache: std::cell::RefCell<
-        std::collections::BTreeMap<i64, Option<(String, String, String)>>,
-    > = std::cell::RefCell::new(std::collections::BTreeMap::new());
-
-    let resolve_docid = |docid: i64| -> Option<(String, String, String)> {
-        if let Some(cached) = doc_cache.borrow().get(&docid) {
-            return cached.clone();
-        }
-        let resolved = conn
+    // Stream FTS rows in rank order. Only admitted documents count against
+    // the pool, even when a different worktree owns all early matches.
+    // Probe a bounded top-K page first so SQLite can use a bounded heap sort;
+    // only fall back to an unbounded scan when eligibility filtering exhausts
+    // the page before filling `max_rows`.
+    let run_fts = |bounded_sql: &str,
+                   full_sql: &str,
+                   expr: &str,
+                   max_rows: i64|
+     -> Result<Vec<(i64, LexicalCandidate)>, String> {
+        let mut resolve = conn
             .prepare_cached(
-                "SELECT repository_id, worktree_id, path, symbol_tokens, comment_tokens
-                 FROM lexical_docids WHERE docid = ?1",
-            )
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_row(params![docid], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })
-                .ok()
-            })
-            .filter(|(repo, wt, _, _, _)| repo == repository_id && wt == worktree_id)
-            .map(|(_, _, p, sym, com)| (p, sym, com));
-        doc_cache.borrow_mut().insert(docid, resolved.clone());
-        resolved
-    };
-
-    let fetch_scale: i64 = if single_worktree { 1 } else { 4 };
-
-    let run_meta_fts = |expr: &str, max_rows: i64| -> Result<Vec<(i64, LexicalCandidate)>, String> {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT rowid, -rank
-                 FROM lexical_meta_fts
-                 WHERE lexical_meta_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2",
+                "SELECT path FROM lexical_docids WHERE docid=?1 AND repository_id=?2 AND worktree_id=?3",
             )
             .map_err(|e| e.to_string())?;
-        let raw_rows: Vec<(i64, f64)> = stmt
-            .query_map(params![expr, max_rows.saturating_mul(fetch_scale)], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0)))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        let mut res = Vec::with_capacity(raw_rows.len().min(max_rows as usize));
-        for (docid, bm25_score) in raw_rows {
-            if let Some((path, _, _)) = resolve_docid(docid) {
-                res.push((docid, LexicalCandidate { path, bm25_score }));
-                if res.len() >= max_rows as usize {
-                    break;
+        let page_limit = (max_rows.saturating_mul(2)).max(64);
+        let mut hits = Vec::with_capacity(max_rows as usize);
+        let mut raw_seen = 0usize;
+        {
+            let mut stmt = conn
+                .prepare_cached(bounded_sql)
+                .map_err(|e| e.to_string())?;
+            let mut rows = stmt
+                .query(params![expr, page_limit])
+                .map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                raw_seen += 1;
+                let docid: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let path: Option<String> = resolve
+                    .query_row(params![docid, repository_id, worktree_id], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some(path) = path.filter(|p| eligible(p)) else {
+                    continue;
+                };
+                let bm25_score = row.get::<_, f64>(1).map_err(|e| e.to_string())?.max(0.0);
+                hits.push((docid, LexicalCandidate { path, bm25_score }));
+                if hits.len() >= max_rows as usize {
+                    return Ok(hits);
                 }
             }
         }
-        Ok(res)
-    };
-
-    let run_body_fts = |expr: &str, max_rows: i64| -> Result<Vec<(i64, LexicalCandidate)>, String> {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT rowid, -rank
-                 FROM lexical_body_fts
-                 WHERE lexical_body_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2",
-            )
-            .map_err(|e| e.to_string())?;
-        let raw_rows: Vec<(i64, f64)> = stmt
-            .query_map(params![expr, max_rows.saturating_mul(fetch_scale)], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0)))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
-        let mut res = Vec::with_capacity(raw_rows.len().min(max_rows as usize));
-        for (docid, bm25_score) in raw_rows {
-            if let Some((path, _, _)) = resolve_docid(docid) {
-                res.push((docid, LexicalCandidate { path, bm25_score }));
-                if res.len() >= max_rows as usize {
-                    break;
-                }
+        if raw_seen < page_limit as usize {
+            return Ok(hits);
+        }
+        hits.clear();
+        let mut stmt = conn.prepare_cached(full_sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([expr]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let docid: i64 = row.get(0).map_err(|e| e.to_string())?;
+            let path: Option<String> = resolve
+                .query_row(params![docid, repository_id, worktree_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(path) = path.filter(|p| eligible(p)) else {
+                continue;
+            };
+            let bm25_score = row.get::<_, f64>(1).map_err(|e| e.to_string())?.max(0.0);
+            hits.push((docid, LexicalCandidate { path, bm25_score }));
+            if hits.len() >= max_rows as usize {
+                break;
             }
         }
-        Ok(res)
+        Ok(hits)
+    };
+    // Sorting the projected score avoids FTS5's second rank evaluation on
+    // output. Preserve its rowid order for ties at the admission cutoff.
+    let run_meta_fts = |expr: &str, max_rows| {
+        run_fts(
+            "SELECT rowid, -rank AS score FROM lexical_meta_fts
+             WHERE lexical_meta_fts MATCH ?1 ORDER BY score DESC, rowid LIMIT ?2",
+            "SELECT rowid, -rank AS score FROM lexical_meta_fts
+             WHERE lexical_meta_fts MATCH ?1 ORDER BY score DESC, rowid",
+            expr,
+            max_rows,
+        )
+    };
+    let run_body_fts = |expr: &str, max_rows| {
+        run_fts(
+            "SELECT rowid, -rank AS score FROM lexical_body_fts
+             WHERE lexical_body_fts MATCH ?1 ORDER BY score DESC, rowid LIMIT ?2",
+            "SELECT rowid, -rank AS score FROM lexical_body_fts
+             WHERE lexical_body_fts MATCH ?1 ORDER BY score DESC, rowid",
+            expr,
+            max_rows,
+        )
     };
 
     let or_expr = exact_vec.join(" OR ");
@@ -524,128 +577,173 @@ pub fn search_lexical(
     let mut cooccur_bonuses: std::collections::BTreeMap<String, f64> =
         std::collections::BTreeMap::new();
 
-    // 1. Sub-millisecond full-term search across `lexical_meta_fts` (`path`, `symbol`, `comment`, `command`)
-    for (docid, hit) in run_meta_fts(&or_expr, cap)? {
-        if seen.insert(hit.path.clone()) {
-            out_with_docids.push((docid, hit));
+    // A single code identifier is a much more selective posting than the union
+    // of its components. Search metadata and uses before expanding it. FTS5
+    // treats underscores as separators, so also probe the joined spelling.
+    // Only eligible hits can suppress the broader fallback below.
+    let identifier = query.trim();
+    if (4..=96).contains(&identifier.len())
+        && identifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && (identifier.contains('_') || tokenize_code_text(identifier).len() > 1)
+    {
+        let joined = identifier.replace('_', "");
+        if joined.len() >= 3 {
+            let phrase = if joined == identifier {
+                format!("\"{identifier}\"")
+            } else {
+                format!("\"{identifier}\" OR \"{joined}\"")
+            };
+            for (docid, hit) in run_meta_fts(&phrase, cap)?
+                .into_iter()
+                .chain(run_body_fts(&phrase, pool_cap)?)
+            {
+                if seen.insert(hit.path.clone()) {
+                    out_with_docids.push((docid, hit));
+                }
+            }
         }
     }
-
-    // 2. Bounded body search: multi-term `AND` co-occurrence pairs + top <= 3 rare/compound terms
-    // (never scanning 30 generic single-term body posting lists unless metadata+pair hits are sparse!)
-    if plain_words.len() <= 1 && exact_vec.len() <= 3 {
-        for (docid, hit) in run_body_fts(&or_expr, pool_cap)? {
+    if out_with_docids.is_empty() {
+        // Natural-language queries and unmatched identifiers use expanded terms.
+        for (docid, hit) in run_meta_fts(&or_expr, cap)? {
             if seen.insert(hit.path.clone()) {
                 out_with_docids.push((docid, hit));
             }
         }
-    } else {
-        if plain_words.len() >= 2 {
-            let win_words: Vec<&str> = plain_words.iter().take(6).map(String::as_str).collect();
-            let mut pair_clauses = Vec::new();
-            if win_words.len() >= 3 {
-                let all_and: Vec<String> = win_words
-                    .iter()
-                    .take(5)
-                    .map(|w| format!("\"{w}\""))
-                    .collect();
-                pair_clauses.push(format!("({})", all_and.join(" AND ")));
+
+        // 2. Bounded body search: multi-term `AND` co-occurrence pairs + top <= 3 rare/compound terms
+        // (never scanning 30 generic single-term body posting lists unless metadata+pair hits are sparse!)
+        if plain_words.len() <= 1 && exact_vec.len() <= 3 {
+            for (docid, hit) in run_body_fts(&or_expr, pool_cap)? {
+                if seen.insert(hit.path.clone()) {
+                    out_with_docids.push((docid, hit));
+                }
             }
-            for i in 0..win_words.len() {
-                for step in 1..=2 {
-                    if i + step < win_words.len() && win_words[i] != win_words[i + step] {
-                        pair_clauses.push(format!(
-                            "(\"{}\" AND \"{}\")",
-                            win_words[i],
-                            win_words[i + step]
-                        ));
-                        if pair_clauses.len() >= 9 {
-                            break;
+        } else {
+            if plain_words.len() >= 2 {
+                let win_words: Vec<&str> = plain_words.iter().take(6).map(String::as_str).collect();
+                let mut pair_clauses = Vec::new();
+                if win_words.len() >= 3 {
+                    let all_and: Vec<String> = win_words
+                        .iter()
+                        .take(5)
+                        .map(|w| format!("\"{w}\""))
+                        .collect();
+                    pair_clauses.push(format!("({})", all_and.join(" AND ")));
+                }
+                for i in 0..win_words.len() {
+                    for step in 1..=2 {
+                        if i + step < win_words.len() && win_words[i] != win_words[i + step] {
+                            pair_clauses.push(format!(
+                                "(\"{}\" AND \"{}\")",
+                                win_words[i],
+                                win_words[i + step]
+                            ));
+                            if pair_clauses.len() >= 9 {
+                                break;
+                            }
+                        }
+                    }
+                    if pair_clauses.len() >= 9 {
+                        break;
+                    }
+                }
+                if !pair_clauses.is_empty() {
+                    if let Ok(pair_hits) = run_body_fts(&pair_clauses.join(" OR "), cap) {
+                        for (idx, (docid, hit)) in pair_hits.into_iter().enumerate() {
+                            let bonus = if idx < 5 { 12.0 } else { 7.0 };
+                            cooccur_bonuses
+                                .entry(hit.path.clone())
+                                .and_modify(|v| *v = (*v).max(bonus))
+                                .or_insert(bonus);
+                            if seen.insert(hit.path.clone()) {
+                                out_with_docids.push((docid, hit));
+                            }
                         }
                     }
                 }
-                if pair_clauses.len() >= 9 {
+            }
+
+            const COMMON_BODY_WORDS: &[&str] = &[
+                "openbuff",
+                "packages",
+                "function",
+                "functions",
+                "interface",
+                "component",
+                "components",
+                "repository",
+                "intelligence",
+                "memory",
+                "config",
+                "status",
+                "string",
+                "result",
+                "results",
+            ];
+            let mut rare_body_terms: Vec<String> = explicit_compounds
+                .iter()
+                .take(3)
+                .map(|c| format!("\"{c}\""))
+                .collect();
+            let mut long_words: Vec<&str> = plain_words
+                .iter()
+                .map(String::as_str)
+                .filter(|w| w.len() >= 6 && !COMMON_BODY_WORDS.contains(w))
+                .collect();
+            long_words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+            for w in long_words {
+                if rare_body_terms.len() >= 3 {
                     break;
                 }
+                let q = format!("\"{w}\"");
+                if !rare_body_terms.contains(&q) {
+                    rare_body_terms.push(q);
+                }
             }
-            if !pair_clauses.is_empty() {
-                if let Ok(pair_hits) = run_body_fts(&pair_clauses.join(" OR "), cap) {
-                    for (idx, (docid, hit)) in pair_hits.into_iter().enumerate() {
-                        let bonus = if idx < 5 { 12.0 } else { 7.0 };
-                        cooccur_bonuses
-                            .entry(hit.path.clone())
-                            .and_modify(|v| *v = (*v).max(bonus))
-                            .or_insert(bonus);
-                        if seen.insert(hit.path.clone()) {
-                            out_with_docids.push((docid, hit));
-                        }
+            // Rare terms only append new candidates. Unlike the pair pass,
+            // they cannot affect the scores of paths already in the pool.
+            if out_with_docids.len() < MAX_POOL && !rare_body_terms.is_empty() {
+                for (docid, hit) in run_body_fts(&rare_body_terms.join(" OR "), 40)? {
+                    if seen.insert(hit.path.clone()) {
+                        out_with_docids.push((docid, hit));
                     }
                 }
             }
-        }
 
-        const COMMON_BODY_WORDS: &[&str] = &[
-            "openbuff",
-            "packages",
-            "function",
-            "functions",
-            "interface",
-            "component",
-            "components",
-            "repository",
-            "intelligence",
-            "memory",
-            "config",
-            "status",
-            "string",
-            "result",
-            "results",
-        ];
-        let mut rare_body_terms: Vec<String> = explicit_compounds
-            .iter()
-            .take(3)
-            .map(|c| format!("\"{c}\""))
-            .collect();
-        let mut long_words: Vec<&str> = plain_words
-            .iter()
-            .map(String::as_str)
-            .filter(|w| w.len() >= 6 && !COMMON_BODY_WORDS.contains(w))
-            .collect();
-        long_words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        for w in long_words {
-            if rare_body_terms.len() >= 3 {
-                break;
-            }
-            let q = format!("\"{w}\"");
-            if !rare_body_terms.contains(&q) {
-                rare_body_terms.push(q);
-            }
-        }
-        if !rare_body_terms.is_empty() {
-            for (docid, hit) in run_body_fts(&rare_body_terms.join(" OR "), 40)? {
-                if seen.insert(hit.path.clone()) {
-                    out_with_docids.push((docid, hit));
-                }
-            }
-        }
-
-        if out_with_docids.len() < 12 {
-            for (docid, hit) in run_body_fts(&or_expr, cap)? {
-                if seen.insert(hit.path.clone()) {
-                    out_with_docids.push((docid, hit));
+            if out_with_docids.len() < 12 {
+                for (docid, hit) in run_body_fts(&or_expr, cap)? {
+                    if seen.insert(hit.path.clone()) {
+                        out_with_docids.push((docid, hit));
+                    }
                 }
             }
         }
     }
 
-    out_with_docids.truncate(120);
+    out_with_docids.truncate(MAX_POOL);
     let mut out: Vec<LexicalCandidate> = Vec::with_capacity(out_with_docids.len());
     if !out_with_docids.is_empty() {
-        // Space-padded flat token buffers (`" tok1 tok2 "`) avoid 18,000 String allocations and BTreeSet scans!
-        let mut pool_meta: Vec<(String, String, String)> =
-            Vec::with_capacity(out_with_docids.len());
+        // Space padding lets the same searcher distinguish tokens from substrings.
+        struct Fields {
+            path: String,
+            compact_stem: String,
+            symbols: String,
+            comments: String,
+            score: f64,
+        }
+        let mut pool_meta = Vec::with_capacity(out_with_docids.len());
+        let mut metadata = conn
+            .prepare_cached(
+                "SELECT symbol_tokens, comment_tokens FROM lexical_docids WHERE docid=?1",
+            )
+            .map_err(|e| e.to_string())?;
         for (docid, hit) in out_with_docids {
-            let (_, sym_str, com_str) = resolve_docid(docid).unwrap_or_default();
+            let (sym_str, com_str): (String, String) = metadata
+                .query_row([docid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
             let sym_pad = if sym_str.is_empty() {
                 String::new()
             } else {
@@ -656,7 +754,16 @@ pub fn search_lexical(
             } else {
                 format!(" {com_str} ")
             };
-            pool_meta.push((hit.path.to_ascii_lowercase(), sym_pad, com_pad));
+            let path = hit.path.to_ascii_lowercase();
+            let filename = path.rsplit('/').next().unwrap_or("");
+            let stem = filename.split_once('.').map_or(filename, |(s, _)| s);
+            pool_meta.push(Fields {
+                compact_stem: stem.chars().filter(char::is_ascii_alphanumeric).collect(),
+                path,
+                symbols: sym_pad,
+                comments: com_pad,
+                score: 0.0,
+            });
             out.push(hit);
         }
 
@@ -676,79 +783,90 @@ pub fn search_lexical(
             }
             w.to_string()
         };
-        let pool_n = pool_meta.len() as f64;
-        let mut term_weights: Vec<(&str, String, String, String, f64)> =
-            Vec::with_capacity(unique_terms.len());
+        // Match each term against the bounded pool once. Frequency counts
+        // exact comment tokens only, while scoring also credits their stems.
+        let mut matches = Vec::with_capacity(pool_meta.len());
         for term in &unique_terms {
             let t = term.as_str();
-            let t_spaced = format!(" {t} ");
-            let t_stem = light_stem(t);
-            let t_stem_spaced = format!(" {t_stem} ");
+            let spaced = format!(" {t} ");
+            let stem = light_stem(t);
+            let stem_spaced = format!(" {stem} ");
+            let token = Finder::new(&spaced);
+            let substring = Finder::new(t);
+            let distinct_stem = stem.len() >= 4 && stem != t;
+            let stem_token = distinct_stem.then(|| Finder::new(&stem_spaced));
+            let stem_substring = distinct_stem.then(|| Finder::new(&stem));
+            matches.clear();
             let mut df = 0usize;
-            for (p_low, sym_pad, com_pad) in &pool_meta {
-                if p_low.contains(t)
-                    || sym_pad.contains(&t_spaced)
-                    || com_pad.contains(&t_spaced)
-                    || (t_stem.len() >= 4
-                        && (p_low.contains(&t_stem) || sym_pad.contains(&t_stem_spaced)))
+            for fields in &pool_meta {
+                let symbols = fields.symbols.as_bytes();
+                let comments = fields.comments.as_bytes();
+                let path = &fields.path;
+                let filename = path.rsplit('/').next().unwrap_or("");
+                let file_stem = filename.split_once('.').map_or(filename, |(s, _)| s);
+                let compact = &fields.compact_stem;
+                let in_path = path.contains(t) || (distinct_stem && path.contains(&stem));
+                let path_score = if file_stem == t || compact == t {
+                    12.0
+                } else if filename.contains(t)
+                    || (t.len() >= 6 && compact.contains(t))
+                    || (distinct_stem && filename.contains(&stem))
                 {
-                    df += 1;
-                }
+                    5.5
+                } else if in_path {
+                    2.0
+                } else {
+                    0.0
+                };
+                let in_symbols = token.find(symbols).is_some()
+                    || stem_token
+                        .as_ref()
+                        .is_some_and(|s| s.find(symbols).is_some());
+                let in_comments = token.find(comments).is_some();
+                df += usize::from(in_path || in_symbols || in_comments);
+                let symbol_score = if in_symbols {
+                    3.5
+                } else if (t.len() >= 4 && substring.find(symbols).is_some())
+                    || stem_substring
+                        .as_ref()
+                        .is_some_and(|s| s.find(symbols).is_some())
+                {
+                    2.0
+                } else {
+                    0.0
+                };
+                let comment = in_comments
+                    || stem_token
+                        .as_ref()
+                        .is_some_and(|s| s.find(comments).is_some());
+                matches.push((path_score, symbol_score, comment));
             }
-            let mut idf = ((pool_n + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
+            let mut idf = ((pool_meta.len() as f64 + 1.0) / (df as f64 + 1.0)).ln() + 1.0;
             if compound_terms.contains(t) || t.len() >= 9 {
                 idf *= 1.6;
             }
-            term_weights.push((t, t_spaced, t_stem, t_stem_spaced, idf));
+            // Preserve the original addition order for score and tie stability.
+            for (fields, &(path_score, symbol_score, comment)) in pool_meta.iter_mut().zip(&matches)
+            {
+                fields.score += path_score * idf;
+                fields.score += symbol_score * idf;
+                if comment {
+                    fields.score += 1.2 * idf;
+                }
+            }
         }
 
         let q_lower = query.to_ascii_lowercase();
         let wants_test = q_lower.contains("test") || q_lower.contains("spec");
         let wants_fixture = q_lower.contains("fixture");
-        let wants_session =
-            q_lower.contains("session") || q_lower.contains("plan") || q_lower.contains("execution");
+        let wants_session = q_lower.contains("session")
+            || q_lower.contains("plan")
+            || q_lower.contains("execution");
 
-        for (hit, (path_low, sym_pad, com_pad)) in out.iter_mut().zip(pool_meta.iter()) {
+        for (hit, fields) in out.iter_mut().zip(pool_meta) {
+            let path_low = fields.path;
+            let mut field_score = fields.score;
             let filename = path_low.rsplit('/').next().unwrap_or("");
-            let stem = filename
-                .split_once('.')
-                .map(|(s, _)| s)
-                .unwrap_or(filename);
-            let stem_alnum: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            let mut field_score = 0.0;
-            for (term, t_spaced, t_stem, t_stem_spaced, weight) in &term_weights {
-                let term = *term;
-                let weight = *weight;
-                if stem == term || (!stem_alnum.is_empty() && stem_alnum == term) {
-                    field_score += 12.0 * weight;
-                } else if filename.contains(term)
-                    || (!stem_alnum.is_empty() && term.len() >= 6 && stem_alnum.contains(term))
-                    || (t_stem.len() >= 4 && filename.contains(t_stem.as_str()))
-                {
-                    field_score += 5.5 * weight;
-                } else if path_low.contains(term)
-                    || (t_stem.len() >= 4 && path_low.contains(t_stem.as_str()))
-                {
-                    field_score += 2.0 * weight;
-                }
-                if !sym_pad.is_empty() {
-                    if sym_pad.contains(t_spaced.as_str())
-                        || (t_stem.len() >= 4 && sym_pad.contains(t_stem_spaced.as_str()))
-                    {
-                        field_score += 3.5 * weight;
-                    } else if (term.len() >= 4 && sym_pad.contains(term))
-                        || (t_stem.len() >= 4 && sym_pad.contains(t_stem.as_str()))
-                    {
-                        field_score += 2.0 * weight;
-                    }
-                }
-                if !com_pad.is_empty()
-                    && (com_pad.contains(t_spaced.as_str())
-                        || (t_stem.len() >= 4 && com_pad.contains(t_stem_spaced.as_str())))
-                {
-                    field_score += 1.2 * weight;
-                }
-            }
             if let Some(&co_bonus) = cooccur_bonuses.get(&hit.path) {
                 field_score += co_bonus;
             }
@@ -765,7 +883,9 @@ pub fn search_lexical(
             {
                 hit.bm25_score *= 0.35;
             }
-            if !wants_fixture && (path_low.contains("/fixtures/") || path_low.starts_with("fixtures/")) {
+            if !wants_fixture
+                && (path_low.contains("/fixtures/") || path_low.starts_with("fixtures/"))
+            {
                 hit.bm25_score *= 0.45;
             }
             if !wants_test
@@ -794,6 +914,8 @@ pub fn search_lexical(
             .into_iter()
             .chain(run_body_fts(&pfx_expr, cap)?)
             .map(|(_, hit)| hit)
+            .filter(|hit| seen.insert(hit.path.clone()))
+            .take(cap as usize)
             .collect();
     }
     Ok(out)
@@ -802,6 +924,176 @@ pub fn search_lexical(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_scoring_distinguishes_stems_substrings_and_exact_tokens() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_lexical_schema(&conn).unwrap();
+        // Identical body scores. Only full symbol tokens, symbol stems, path
+        // substrings and exact comment tokens affect document frequency.
+        for (path, symbol, comment) in [
+            ("ships.ts", "", ""),
+            ("a.ts", "ship", ""),
+            ("b.ts", "starship", ""),
+            ("c.ts", "", "ship"),
+            ("d.ts", "", "ships"),
+            ("e.ts", "", ""),
+        ] {
+            upsert_file_lexical(&conn, "r", "w", path, &[], "ships", &[], &[]).unwrap();
+            // Isolate reranking fields from the FTS metadata producer.
+            conn.execute(
+                "UPDATE lexical_docids SET symbol_tokens=?1,comment_tokens=?2 WHERE path=?3",
+                params![symbol, comment, path],
+            )
+            .unwrap();
+        }
+        let hits = search_lexical(&conn, "r", "w", "ships", 10).unwrap();
+        assert_eq!(hits.len(), 6);
+        let score = |p: &str| hits.iter().find(|h| h.path == p).unwrap().bm25_score;
+        let idf = (7.0_f64 / 4.0).ln() + 1.0;
+        for (path, weight) in [("a.ts", 3.5), ("b.ts", 2.0), ("c.ts", 1.2), ("d.ts", 1.2)] {
+            assert_eq!(score(path), score("e.ts") + weight * idf, "{path}");
+        }
+    }
+
+    #[test]
+    fn tied_hits_fill_the_scoped_pool_in_rowid_order_after_edits() {
+        for metadata in [true, false] {
+            let conn = Connection::open_in_memory().unwrap();
+            ensure_lexical_schema(&conn).unwrap();
+            let put = |tree: &str, path: &str, text: &str| {
+                let (symbols, body) = if metadata {
+                    (vec![text.to_owned()], "")
+                } else {
+                    (Vec::new(), text)
+                };
+                upsert_file_lexical(&conn, "r", tree, path, &symbols, body, &[], &[]).unwrap();
+            };
+            // Ties reach the candidate cap in insertion order. The final rerank
+            // breaks remaining ties by path within that admitted set.
+            put("other", "src/a.ts", "oak elm");
+            put("w", "lib/b.ts", "oak elm");
+            for path in ["src/z.ts", "src/y.ts", "src/x.ts"] {
+                put("w", path, "oak elm");
+            }
+            let search = || {
+                let hits = search_lexical_filtered(&conn, "r", "w", "oak elm", 2, |path| {
+                    path.starts_with("src/")
+                })
+                .unwrap();
+                assert_eq!(hits.len(), 2);
+                assert_eq!(hits[0].bm25_score, hits[1].bm25_score);
+                hits.into_iter().map(|hit| hit.path).collect::<Vec<_>>()
+            };
+            assert_eq!(search(), ["src/y.ts", "src/z.ts"]);
+            put("w", "src/z.ts", "pine ash");
+            assert_eq!(search(), ["src/x.ts", "src/y.ts"]);
+            put("w", "src/z.ts", "oak elm");
+            delete_file_lexical(&conn, "r", "w", "src/y.ts").unwrap();
+            assert_eq!(search(), ["src/x.ts", "src/z.ts"]);
+        }
+    }
+
+    #[test]
+    fn full_pool_skips_rare_body_scan_but_scoped_search_still_refills() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_lexical_schema(&conn).unwrap();
+        for i in 0..100 {
+            upsert_file_lexical(
+                &conn,
+                "r",
+                "w",
+                &format!("meta/{i}.ts"),
+                &["shipping".into()],
+                "",
+                &[],
+                &[],
+            )
+            .unwrap();
+            upsert_file_lexical(
+                &conn,
+                "r",
+                "w",
+                &format!("body/{i}.ts"),
+                &[],
+                "shipping address",
+                &[],
+                &[],
+            )
+            .unwrap();
+        }
+        upsert_file_lexical(&conn, "r", "w", "extra/use.ts", &[], "shipping", &[], &[]).unwrap();
+        let checked = std::cell::Cell::new(0);
+        let hits = search_lexical_filtered(&conn, "r", "w", "shipping address", 100, |_| {
+            checked.set(checked.get() + 1);
+            true
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 100);
+        assert!(
+            checked.get() <= 200,
+            "{} checks beyond the useful search passes",
+            checked.get()
+        );
+        let scoped = search_lexical_filtered(&conn, "r", "w", "shipping address", 100, |path| {
+            path.starts_with("extra/")
+        })
+        .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].path, "extra/use.ts");
+    }
+
+    #[test]
+    fn compound_lookup_limits_common_postings_and_keeps_scoped_callers() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_lexical_schema(&conn).unwrap();
+        for i in 0..300 {
+            let name = format!("catalogEntry{i}");
+            upsert_file_lexical(
+                &conn,
+                "r",
+                "w",
+                &format!("lib/{i}.ts"),
+                &[name.clone()],
+                &name,
+                &[],
+                &[],
+            )
+            .unwrap();
+        }
+        for (path, body) in [
+            ("uses/a.ts", "catalogEntry271()"),
+            ("uses/b.py", "catalog_entry_271()"),
+            ("fallback/c.ts", "catalog entry 271"),
+        ] {
+            upsert_file_lexical(&conn, "r", "w", path, &[], body, &[], &[]).unwrap();
+        }
+        let checked = std::cell::Cell::new(0);
+        let hits = search_lexical_filtered(&conn, "r", "w", "catalogEntry271", 100, |path| {
+            checked.set(checked.get() + 1);
+            path.starts_with("uses/")
+        })
+        .unwrap();
+        assert!(hits.iter().any(|h| h.path == "uses/a.ts"));
+        assert!(hits.iter().any(|h| h.path == "uses/b.py"));
+        assert!(hits.iter().all(|h| h.path.starts_with("uses/")));
+        assert!(
+            checked.get() < 20,
+            "{} eligibility checks for an exact name",
+            checked.get()
+        );
+        let hits = search_lexical_filtered(&conn, "r", "w", "catalog_entry_271", 100, |path| {
+            path.starts_with("uses/")
+        })
+        .unwrap();
+        assert!(hits.iter().any(|h| h.path == "uses/b.py"));
+        assert!(hits.iter().any(|h| h.path == "uses/a.ts"));
+        let fallback = search_lexical_filtered(&conn, "r", "w", "catalogEntry271", 100, |path| {
+            path.starts_with("fallback/")
+        })
+        .unwrap();
+        assert_eq!(fallback[0].path, "fallback/c.ts");
+    }
 
     #[test]
     fn code_aware_fts5_splits_identifiers_and_updates_incrementally() {
@@ -836,8 +1128,13 @@ mod tests {
         assert_eq!(hits[0].path, "packages/indexer/src/index-store.ts");
 
         // Deleting a single file removes it immediately without touching other files
-        delete_file_lexical(&conn, "repo-1", "wt-1", "packages/indexer/src/index-store.ts")
-            .unwrap();
+        delete_file_lexical(
+            &conn,
+            "repo-1",
+            "wt-1",
+            "packages/indexer/src/index-store.ts",
+        )
+        .unwrap();
         let after = search_lexical(&conn, "repo-1", "wt-1", "recover lock", 10).unwrap();
         assert!(after.is_empty());
     }

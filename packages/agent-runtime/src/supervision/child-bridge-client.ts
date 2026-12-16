@@ -1386,6 +1386,7 @@ export function buildBridgedChildDeps(
     prepareRepositoryContext: async (params) =>
       ((await client.call('prepareRepositoryContext', callParams(params))) as
         | import('@codebuff/common/types/contracts/repository-intelligence').RepositoryContextPacket
+        | number
         | null) ?? undefined,
     classifyPlaybookTerminalActions: async (command) =>
       (await client.call('classifyPlaybookTerminalActions', {

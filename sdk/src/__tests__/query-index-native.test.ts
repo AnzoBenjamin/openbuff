@@ -1,4 +1,5 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -11,13 +12,18 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { toolParams } from '@codebuff/common/tools/list'
+import { createHostReadPolicy } from '@codebuff/common/util/project-path-containment'
 import {
+  IndexManager,
+  createSourceIndex,
   closeIndexStorage,
   closeRepositoryIntelligenceV2Sessions,
 } from '@codebuff/indexer'
 
 import { OpenbuffClient } from '../client'
 import { silentLogger, startFakeLlmServer } from './fixtures/fake-llm-server'
+
+import { publicIndexCoverage, runNativeQueryIndex } from '../tools/query-index'
 
 import type { AgentDefinition } from '@codebuff/common/templates/initial-agents-dir/types/agent-definition'
 import type { PrintModeToolResult } from '@codebuff/common/types/print-mode'
@@ -76,7 +82,114 @@ const multiModeAgent: AgentDefinition = {
 }
 
 describe('SDK query_index native v2 engine integration', () => {
-  const skipNative = process.platform === 'win32' || !existsSync(releaseBin)
+  test('public coverage reports watcher counts without disclosing repository paths', () => {
+    const coverage = publicIndexCoverage({
+      truncated: false,
+      maxFiles: 100,
+      skippedFiles: 0,
+      skippedPrefixes: ['private-root'],
+      watch: {
+        active: true,
+        complete: false,
+        watchedDirectories: 3,
+        uncoveredRoots: ['private-root/internal'],
+      },
+    })
+    expect(JSON.stringify(coverage)).not.toContain('private-root')
+    expect(coverage).toEqual({
+      coverage: {
+        truncated: false,
+        maxFiles: 100,
+        skippedFiles: 0,
+        skippedPrefixes: [],
+        watch: {
+          active: true,
+          complete: false,
+          watchedDirectories: 3,
+          uncoveredRootCount: 1,
+        },
+      },
+    })
+  })
+
+  const skipNative = process.platform === 'win32' || (!existsSync(releaseBin) && process.env.OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE !== '1')
+
+  test.skipIf(skipNative)(
+    'preserves exact path provenance and the current hash through SDK search and explain',
+    async () => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'sdk-path-')))
+      const root = join(dir, 'source')
+      const target = 'src/z/index.ts'
+      const config = { backend: 'rust-sqlite' as const }
+      const source = createSourceIndex({
+        root,
+        config,
+        env: { OPENBUFF_INTELLIGENCE_BINARY: releaseBin, XDG_RUNTIME_DIR: dir },
+      })
+      try {
+        for (const name of ['a', 'z']) mkdirSync(join(root, 'src', name), { recursive: true })
+        writeFileSync(join(root, 'src/a/index.ts'), 'export const index = 1\n')
+        const readPolicy = createHostReadPolicy(root, [])
+        const ask = async (mode: 'search' | 'explain', pathPrefixes?: string[]) => {
+          const output = await runNativeQueryIndex({
+            callId: `path-${mode}`,
+            cwd: root,
+            readPolicy,
+            input: { query: 'inspect `./src/z/index.ts` exports', mode, limit: 1, pathPrefixes },
+            binding: { config, workspace: root, customView: false, sourceIndex: source },
+          })
+          return toolParams.query_index.outputSchema.parse(output)[0]!.value.results
+        }
+        for (const mode of ['search', 'explain'] as const) {
+          const text = `export const ${mode}Version = 2\n`
+          writeFileSync(join(root, target), text)
+          const hits = await ask(mode)
+          expect(hits).toHaveLength(1)
+          expect(hits[0]).toMatchObject({
+            path: target,
+            indexedHash: `sha256:${createHash('sha256').update(text).digest('hex')}`,
+            symbols: [`${mode}Version`],
+          })
+          expect(hits[0]!.matchedOn).toContain('path')
+          if (mode === 'explain') expect(hits[0]!.provenance?.match).toContain('path')
+        }
+        expect((await ask('search', ['src/a'])).map((r) => r.path)).toEqual(['src/a/index.ts'])
+        rmSync(join(root, target))
+        expect((await ask('search')).map((r) => r.path)).not.toContain(target)
+      } finally {
+        await (await source.nativeClient!()).shutdown().finally(() => source.close())
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+    20_000,
+  )
+
+  test.skipIf(skipNative)('revalidates native answers against ignore changes before delivery', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'sdk-view-')))
+    const config = { backend: 'rust-sqlite' as const }
+    const source = createSourceIndex({root, config, env: { OPENBUFF_INTELLIGENCE_BINARY: releaseBin }})
+    try {
+      mkdirSync(join(root, 'src'))
+      writeFileSync(join(root, 'src/hidden.ts'), 'export function FilteredDiscovery() {}\n')
+      const answer = await source.query('FilteredDiscovery')
+      expect(answer.results[0]?.path).toBe('src/hidden.ts')
+      writeFileSync(join(root, 'src/.openbuffignore'), 'hidden.ts\n')
+      const output = await runNativeQueryIndex({
+        callId: 'policy-change', cwd: root, readPolicy: createHostReadPolicy(root, []),
+        input: {query: 'FilteredDiscovery', mode: 'search', limit: 5},
+        binding: {config, workspace: root, customView: false, sourceIndex: {
+          root, status: source.status, query: async () => answer,
+        }},
+      })
+      const value = toolParams.query_index.outputSchema.parse(output)[0]!.value
+      expect(value.results).toEqual([])
+      expect(value.status?.state).toBe('degraded')
+      expect(JSON.stringify(value)).not.toContain('hidden.ts')
+    } finally {
+      await source.close()
+      rmSync(root, {recursive:true,force:true})
+    }
+  })
 
   test.skipIf(skipNative)(
     'routes OpenbuffClient query_index through openbuff-intelligence v2 across search, explain, path, neighbors, references, and commands',
@@ -85,6 +198,7 @@ describe('SDK query_index native v2 engine integration', () => {
       const cwd = join(dir, 'workspace')
       mkdirSync(join(cwd, 'src'), { recursive: true })
       const provider = startFakeLlmServer()
+      const manager = spyOn(IndexManager, 'getInstance')
       try {
         writeFileSync(
           join(cwd, 'package.json'),
@@ -150,7 +264,6 @@ describe('SDK query_index native v2 engine integration', () => {
           },
           harnessStateDir: join(dir, 'harness'),
           projectContextMode: 'paths',
-          repositoryIntelligence: false,
           agentDefinitions: [multiModeAgent],
           runTimeoutMs: 15_000,
           logger: silentLogger,
@@ -176,6 +289,8 @@ describe('SDK query_index native v2 engine integration', () => {
           parsed
 
         // Confirmed native v2 snapshot (`v2-...`) rather than embedded IndexManager (`idx-...`)
+        expect(searchRes!.status?.backend).toBe('rust-sqlite')
+        expect(manager).not.toHaveBeenCalled()
         expect(searchRes!.snapshot?.snapshotId.startsWith('v2-')).toBe(true)
         expect(
           searchRes!.results.some((r) => r.path === 'src/invoice.ts'),
@@ -224,9 +339,7 @@ describe('SDK query_index native v2 engine integration', () => {
         )
 
         // Explicit `rust-sqlite` fails closed when binary path does not exist
-        const prevBinEnv = process.env.OPENBUFF_INTELLIGENCE_BINARY
-        process.env.OPENBUFF_INTELLIGENCE_BINARY = join(dir, 'missing-binary')
-        try {
+        {
           const brokenConfigPath = join(dir, 'config-broken.json')
           writeFileSync(
             brokenConfigPath,
@@ -251,6 +364,7 @@ describe('SDK query_index native v2 engine integration', () => {
             hostConfiguration: {
               environment: {
                 PATH: process.env.PATH,
+                OPENBUFF_INTELLIGENCE_BINARY: join(dir, 'missing-binary'),
                 OPENBUFF_PROCESS_SUPERVISION: '0',
                 OPENBUFF_TELEMETRY: '0',
                 DO_NOT_TRACK: '1',
@@ -287,14 +401,10 @@ describe('SDK query_index native v2 engine integration', () => {
           expect(JSON.stringify(brokenEvents[0]?.output)).toContain(
             'query_index_unavailable',
           )
-        } finally {
-          if (prevBinEnv === undefined) {
-            delete process.env.OPENBUFF_INTELLIGENCE_BINARY
-          } else {
-            process.env.OPENBUFF_INTELLIGENCE_BINARY = prevBinEnv
-          }
+          expect(manager).not.toHaveBeenCalled()
         }
       } finally {
+        manager.mockRestore()
         await closeRepositoryIntelligenceV2Sessions(cwd)
         await closeIndexStorage(cwd)
         provider.stop()

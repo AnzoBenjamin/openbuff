@@ -74,6 +74,9 @@ export function validateSshTarget(target: SshTarget) {
     !Number.isInteger(target.port) ||
     target.port < 1 ||
     target.port > 65535 ||
+    !target.hostKey ||
+    /[\x00-\x1f\x7f]/.test(target.hostKey) ||
+    (target.identityFile !== undefined && (!target.identityFile || /[\x00-\x1f\x7f]/.test(target.identityFile))) ||
     !(executable === 'openbuff' || /^\/[a-zA-Z0-9_./-]+$/.test(executable))
   ) {
     throw new Error('Expected user@hostname, TCP port and an absolute remote CLI path without spaces.')
@@ -83,6 +86,9 @@ export function validateSshTarget(target: SshTarget) {
 
 export function buildSshArgv(target: SshTarget, pinnedHosts: string, request: WorkspaceRequest) {
   const executable = validateSshTarget(target)
+  if (!pinnedHosts || /["\x00-\x1f\x7f]/.test(pinnedHosts)) {
+    throw new Error('Pinned known_hosts path cannot contain quotes or control characters.')
+  }
   const interactive =
     (request.operation === 'attach' || request.operation === 'start') && !request.detached
   // SSH sends a single command string. Only the fixed program and a single
@@ -135,12 +141,21 @@ export function createSshWorkspaceTransport(target: SshTarget, {
 }: Partial<SshDependencies> = {}) {
   // Pin the operator's public host key at the SSH layer. Do not trust a
   // fingerprint assertion supplied by an application on the remote machine.
-  const [algorithm, bytes] = readFileSync(target.hostKey, 'utf8').trim().split(/\s+/)
+  validateSshTarget(target)
+  const keyLines = readFileSync(target.hostKey, 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'))
+  if (keyLines.length !== 1) {
+    throw new Error('Expected a file containing exactly one OpenSSH public host key.')
+  }
+  const [algorithm, bytes] = keyLines[0]!.split(/[ \t]+/)
   if (
     !algorithm ||
     !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$/.test(algorithm) ||
     !bytes ||
-    !/^[A-Za-z0-9+/]+=*$/.test(bytes)
+    !/^[A-Za-z0-9+/]+=*$/.test(bytes) ||
+    Buffer.from(bytes, 'base64').length === 0
   )
     throw new Error('Expected an OpenSSH public host key.')
   const fingerprint =

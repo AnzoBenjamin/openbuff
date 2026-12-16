@@ -496,17 +496,54 @@ async function main() {
   // the embedded versioned port unless an exact target sidecar is supplied.
   const intelligenceName = targetInfo.platform === 'win32' ? 'openbuff-intelligence.exe' : 'openbuff-intelligence'
   const nativeOverride = process.env.OPENBUFF_INTELLIGENCE_BINARY
-  const buildNative = targetInfo.platform !== 'win32' && targetInfo.platform === process.platform && targetInfo.arch === process.arch
+  const rustTargetMap: Record<string, string> = {
+    'linux-x64': 'x86_64-unknown-linux-gnu',
+    'linux-arm64': 'aarch64-unknown-linux-gnu',
+    'darwin-x64': 'x86_64-apple-darwin',
+    'darwin-arm64': 'aarch64-apple-darwin',
+    'win32-x64': 'x86_64-pc-windows-msvc',
+  }
+  const rustTarget = rustTargetMap[`${targetInfo.platform}-${targetInfo.arch}`]
+  if (nativeOverride && (!rustTarget || targetInfo.platform === 'win32')) {
+    throw new Error(
+      `Native repository intelligence is unsupported for ${targetInfo.platform}-${targetInfo.arch}`,
+    )
+  }
+  for (const staleSidecar of ['openbuff-intelligence', 'openbuff-intelligence.exe']) {
+    rmSync(join(binDir, staleSidecar), { force: true })
+  }
+  const buildNative =
+    targetInfo.platform !== 'win32' &&
+    Boolean(rustTarget) &&
+    targetInfo.platform === process.platform &&
+    targetInfo.arch === process.arch
   if (nativeOverride || buildNative) {
-    if (!nativeOverride) runCommand('cargo', ['build', '--release', '--locked', '-p', 'openbuff-intelligence'], { cwd: join(repoRoot, 'rust'), env: process.env })
-    const nativeSource = nativeOverride ?? join(repoRoot, 'rust', 'target', 'release', intelligenceName)
+    if (!nativeOverride) {
+      const cargoEnv: NodeJS.ProcessEnv = { ...process.env }
+      if (targetInfo.platform === 'darwin') {
+        cargoEnv.MACOSX_DEPLOYMENT_TARGET =
+          IS_LEGACY_MACOS_BUILD
+            ? '11.0'
+            : (process.env.MACOSX_DEPLOYMENT_TARGET ??
+              (targetInfo.arch === 'x64' ? '13.0' : '11.0'))
+      }
+      const cargoArgs = ['build', '--release', '--locked', '-p', 'openbuff-intelligence']
+      if (rustTarget) {
+        cargoArgs.push('--target', rustTarget)
+      }
+      runCommand('cargo', cargoArgs, { cwd: join(repoRoot, 'rust'), env: cargoEnv })
+    }
+    const nativeSource =
+      nativeOverride ??
+      (rustTarget
+        ? join(repoRoot, 'rust', 'target', rustTarget, 'release', intelligenceName)
+        : join(repoRoot, 'rust', 'target', 'release', intelligenceName))
     const nativeDest = join(binDir, intelligenceName)
     copyFileSync(nativeSource, nativeDest)
     if (targetInfo.platform !== 'win32') chmodSync(nativeDest, 0o755)
     writeFileSync(join(binDir, 'repository-intelligence-manifest.json'), JSON.stringify({ protocolVersion: 2, backend: 'rust-sqlite', file: intelligenceName,
       sha256: createHash('sha256').update(readFileSync(nativeDest)).digest('hex'), platform: targetInfo.platform, arch: targetInfo.arch }, null, 2) + '\n')
   } else {
-    rmSync(join(binDir, intelligenceName), { force: true })
     writeFileSync(join(binDir, 'repository-intelligence-manifest.json'), JSON.stringify({ protocolVersion: 1, backend: 'embedded', platform: targetInfo.platform, arch: targetInfo.arch }) + '\n')
   }
 
@@ -1909,20 +1946,20 @@ export function resolveTargetOpentuiLibc(
 }
 
 async function ensureOpenTuiNativeBundle(targetInfo: TargetInfo) {
-  // Mirror the @opentui/core 0.5.x runtime resolver: a musl-targeted build
-  // must fetch, verify, and install the `-musl` native bundle (its digest is
-  // already pinned in OPENTUI_TARBALL_SHA512) — without the suffix the glibc
-  // bundle would be installed and the compiled binary would fail to load its
-  // native library on musl systems.
-  const libc = resolveTargetOpentuiLibc(targetInfo.platform, process.env)
-  const libcSuffix = libc === 'musl' ? '-musl' : ''
-  const libcLabel =
-    targetInfo.platform === 'linux' ? (libc ?? 'glibc (default)') : 'n/a'
-  log(
-    `Ensuring OpenTUI native bundle for ${targetInfo.platform}-${targetInfo.arch}${libcSuffix} (libc: ${libcLabel})`,
-  )
-  const packageName = `@opentui/core-${targetInfo.platform}-${targetInfo.arch}${libcSuffix}`
-  const packageFolder = `core-${targetInfo.platform}-${targetInfo.arch}${libcSuffix}`
+  for (const folder of openTuiBundleFolders(targetInfo.platform, targetInfo.arch)) {
+    await ensureOpenTuiBundleFolder(folder)
+  }
+}
+
+/** Bun resolves both Linux imports before the loader can select a libc at runtime. */
+export function openTuiBundleFolders(platform: string, arch: string): string[] {
+  const folder = `core-${platform}-${arch}`
+  return platform === 'linux' ? [folder, `${folder}-musl`] : [folder]
+}
+
+async function ensureOpenTuiBundleFolder(packageFolder: string) {
+  const packageName = `@opentui/${packageFolder}`
+  log(`Ensuring OpenTUI native bundle ${packageName}`)
   const installTargets = [
     {
       label: 'workspace root',
@@ -1941,7 +1978,7 @@ async function ensureOpenTuiNativeBundle(targetInfo: TargetInfo) {
   )
   if (missingTargets.length === 0) {
     log(
-      `OpenTUI native bundle already present for ${targetInfo.platform}-${targetInfo.arch}${libcSuffix}`,
+      `OpenTUI native bundle already present for ${packageName}`,
     )
     return
   }
@@ -2097,12 +2134,10 @@ async function ensureOpenTuiNativeBundle(targetInfo: TargetInfo) {
         throw error
       }
       log(
-        `Installed OpenTUI native bundle for ${targetInfo.platform}-${targetInfo.arch} in ${target.label}`,
+        `Installed OpenTUI native bundle ${packageName} in ${target.label}`,
       )
     }
-    logAlways(
-      `Fetched OpenTUI native bundle for ${targetInfo.platform}-${targetInfo.arch}`,
-    )
+    logAlways(`Fetched OpenTUI native bundle ${packageName}`)
   } finally {
     rmSync(tempDir, { recursive: true, force: true })
   }

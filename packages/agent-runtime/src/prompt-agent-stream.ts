@@ -20,6 +20,7 @@ export const getAgentStreamFromTemplate = (params: {
   requestScope?: Parameters<PromptAiSdkStreamFn>[0]['requestScope']
   contextOverflowRecoveryOwner?: Parameters<PromptAiSdkStreamFn>[0]['contextOverflowRecoveryOwner']
   requestRepairId?: string
+  revalidateMessages?: Parameters<PromptAiSdkStreamFn>[0]['revalidateMessages']
   apiKey: string
   clientSessionId: string
   costMode?: string
@@ -108,6 +109,7 @@ export const getAgentStreamFromTemplate = (params: {
       contextOverflowRecoveryOwner: params.contextOverflowRecoveryOwner,
     }),
     ...(params.requestRepairId && { requestRepairId: params.requestRepairId }),
+    ...(params.revalidateMessages && { revalidateMessages: params.revalidateMessages }),
     messages,
     model,
     // Optional per-template output ceiling forwarded to streamText. Without

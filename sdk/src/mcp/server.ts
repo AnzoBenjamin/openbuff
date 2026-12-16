@@ -18,7 +18,11 @@ import {
 } from '../services/execution-launch'
 import { getFilesStructured } from '../tools/read-files'
 import { projectQueryIndexRow } from '../tools/query-index'
-import { createNodeFileSystem } from '../tools/node-filesystem'
+import {
+  captureNodeProjectReadFactory,
+  createNodeFileSystem,
+} from '../tools/node-filesystem'
+import { queryMcpSourceIndex } from './query-source-index'
 import { inspectCodebaseStructure } from '../services/audit-intelligence'
 import { getHarnessStateDir } from '../credentials'
 import { WorkspaceMutationBroker } from '../services/workspace-mutation-broker'
@@ -27,7 +31,8 @@ import path from 'node:path'
 
 import { sanitizeOutbound } from '../serve/outbound-filter'
 
-import type { IndexManager } from '@codebuff/indexer'
+import type { IndexingConfig, IndexManager } from '@codebuff/indexer'
+import type { SourceIndexController } from '@codebuff/indexer/source-index'
 import type { StructureDiagnostic } from '@codebuff/code-map'
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { CodebuffFileSystem } from '@codebuff/common/types/filesystem'
@@ -42,7 +47,7 @@ import type {
 /**
  * The `openbuff mcp` server (P1-T4): a fail-closed MCP projection of the
  * SDK's EXISTING in-process read/inspect surfaces. Every tool delegates to
- * the canonical implementation (the indexer `IndexManager`, the code-map
+ * the canonical implementation (the project source index, the code-map
  * tree-sitter outline pass, the policy-guarded file/ripgrep read tools, and
  * the audit-intelligence inventory, and the Memory V2 lexical query) —
  * this layer validates input, adapts call shapes, and formats bounded
@@ -455,7 +460,10 @@ export type McpIndexManager = Pick<
  * deliberately excluded — the Bun SQLite kernel answers it with
  * `unsupported` and it rides P8-T8.
  */
-export type McpMemoryRepository = Pick<MemoryRepositoryV2, 'query' | 'queryActive'>
+export type McpMemoryRepository = Pick<
+  MemoryRepositoryV2,
+  'query' | 'queryActive'
+>
 
 export type McpMemorySession = {
   /** The repository's lexical query surface. */
@@ -472,11 +480,12 @@ export type McpMemorySession = {
 export type McpSessionData = {
   /** Project root all reads/queries/searches are scoped to. */
   projectRoot: string
-  /**
-   * Indexer seam (CLI: `IndexManager.getInstance(projectRoot, config, embedder)`).
-   * Omitted → query_index answers with an honest disabled payload.
-   */
+  /** Explicit legacy manager for an injected view. Takes precedence over sourceIndex. */
   index?: McpIndexManager
+  /** Local project controller shared by discovery and receipt-backed edits. */
+  sourceIndex?: Pick<SourceIndexController, 'root' | 'query' | 'changed'>
+  /** Host exclusions for the live path check on source index results. */
+  indexing?: Pick<IndexingConfig, 'exclude' | 'cacheDir'>
   /**
    * Memory V2 seam. Omitted → memory_search answers with an honest
    * disabled payload.
@@ -838,9 +847,21 @@ function validateQueryIndexInput(args: unknown):
 async function callQueryIndex(
   sessionData: McpSessionData,
   args: unknown,
+  fileFilter: McpServerClient['fileFilter'],
+  signal: AbortSignal,
 ): Promise<CallToolResult> {
   const validated = validateQueryIndexInput(args)
   if (!validated.ok) return invalid(validated.message)
+  if (sessionData.sourceIndex) {
+    const result = await queryMcpSourceIndex(
+      sessionData.sourceIndex,
+      sessionData.indexing,
+      fileFilter,
+      validated.input,
+      signal,
+    )
+    return jsonTextResult(JSON.stringify(result))
+  }
   const index = sessionData.index
   if (!index) {
     return jsonTextResult(
@@ -852,7 +873,7 @@ async function callQueryIndex(
           ready: false,
           totalIndexed: 0,
           message:
-            'No codebase index was configured for this MCP server (indexing disabled in openbuff.json); fall back to code_search or read_files.',
+            'No codebase index is available for this MCP workspace. Fall back to code_search or read_files.',
         },
         null,
         2,
@@ -867,7 +888,11 @@ async function callQueryIndex(
   // Link only paths already visible in this response. The injected MCP index
   // may be stale and does not provide the native SDK's live path attestation
   // for extra neighbors. Keep omission explicit rather than inventing parity.
-  const rows = result.results.filter((item) => !isMandatorySensitiveReadPath(item.path))
+  const rows = result.results.filter(
+    (item) =>
+      !isMandatorySensitiveReadPath(item.path) &&
+      fileFilter?.(item.path).status !== 'blocked',
+  )
   const visible = new Set(rows.map((item) => item.path))
   return jsonTextResult(
     JSON.stringify(
@@ -875,18 +900,23 @@ async function callQueryIndex(
         kind: 'query_index_result',
         schemaVersion: 1,
         results: rows.map((item) => {
-          const { indexedHash, relatedFiles, relatedFilesOmittedForLength } = projectQueryIndexRow(item, visible, true)
+          const { indexedHash, relatedFiles, relatedFilesOmittedForLength } =
+            projectQueryIndexRow(item, visible, true)
           return {
             path: item.path,
             score: item.score,
             matchedOn: item.matchedOn,
             ...(item.symbols ? { symbols: item.symbols } : {}),
             ...(item.headings ? { headings: item.headings } : {}),
-            ...(item.matchedSnippets ? { matchedSnippets: item.matchedSnippets } : {}),
+            ...(item.matchedSnippets
+              ? { matchedSnippets: item.matchedSnippets }
+              : {}),
             ...(item.explanation ? { explanation: item.explanation } : {}),
             ...(indexedHash ? { indexedHash } : {}),
             ...(relatedFiles ? { relatedFiles } : {}),
-            ...(relatedFilesOmittedForLength ? { relatedFilesOmittedForLength } : {}),
+            ...(relatedFilesOmittedForLength
+              ? { relatedFilesOmittedForLength }
+              : {}),
           }
         }),
         ready: result.ready,
@@ -1070,8 +1100,7 @@ async function callReadFiles(
   )
   if (!paths.ok) return invalid(paths.message)
   let ranges:
-    | { path: string; startLine?: number; endLine?: number }[]
-    | undefined
+    { path: string; startLine?: number; endLine?: number }[] | undefined
   if (args.ranges !== undefined) {
     if (!Array.isArray(args.ranges) || args.ranges.length > MAX_STRINGS) {
       return invalid(
@@ -1691,29 +1720,60 @@ async function callApplyEdits(
     )
   }
   const results: { path: string; applied: boolean; actualHash?: string }[] = []
-  for (const edit of planned) {
-    // v1 is a full-file write: `null` is a create (the broker's create path
-    // is exclusive), a hash is a guarded overwrite re-verified atomically.
-    const commit = await broker.conditionalCommit(
-      edit.path,
-      edit.content,
-      edit.expectedHash,
-    )
-    results.push({
-      path: edit.path,
-      applied: commit.applied,
-      // `actualHash` exists only on the `applied: false` union variant (the
-      // hash that blocked the write); narrow before reading it.
-      ...(commit.applied === false && commit.actualHash != null
-        ? { actualHash: commit.actualHash }
-        : {}),
-    })
+  const changedPaths = new Set<string>()
+  let revision: number | undefined
+  let indexUpdateFailed = false
+  try {
+    for (const edit of planned) {
+      const commit = await broker.conditionalCommit(
+        edit.path,
+        edit.content,
+        edit.expectedHash,
+      )
+      if (commit.applied) {
+        changedPaths.add(
+          path
+            .relative(
+              sessionData.projectRoot,
+              path.resolve(sessionData.projectRoot, edit.path),
+            )
+            .split(path.sep)
+            .join('/'),
+        )
+        revision = commit.receipt.brokerRevision
+      }
+      results.push({
+        path: edit.path,
+        applied: commit.applied,
+        ...(commit.applied === false && commit.actualHash != null
+          ? { actualHash: commit.actualHash }
+          : {}),
+      })
+    }
+  } finally {
+    // A thrown commit can have visible effects, including earlier edits in
+    // this batch. Request reconciliation even if its receipt is unavailable.
+    const complete = results.length === planned.length
+    if (sessionData.sourceIndex && (changedPaths.size || !complete)) {
+      try {
+        await sessionData.sourceIndex.changed({
+          changedPaths: [...changedPaths],
+          revision,
+          complete,
+          ...(!complete ? { coverageGap: true } : {}),
+        })
+      } catch {
+        // Failure to notify the index cannot undo an acknowledged commit.
+        indexUpdateFailed = true
+      }
+    }
   }
   return {
     ...textResult(JSON.stringify(results, null, 2), {
       kind: 'apply_edits_result',
       schemaVersion: 1,
       results,
+      ...(indexUpdateFailed ? { indexUpdateFailed } : {}),
     }),
     ...(results.some((result) => !result.applied) ? { isError: true } : {}),
   }
@@ -1753,10 +1813,24 @@ const CALL_TOOL_REQUEST_SCHEMA_V4 = z.object({
  * before relying on the concrete Server surface.
  */
 export function createMcpServer(options: CreateMcpServerOptions): McpServer {
-  const { sessionData } = options
   const client: McpServerClient = options.client
-  const mutations = options.mutations === true
   const fs = client.fileSystem ?? createNodeFileSystem()
+  // A host index cannot represent a virtual filesystem or a restricted read
+  // view. An explicitly injected legacy index remains scoped to its adapter.
+  const localView =
+    fs.hostProcessView === true &&
+    !fs.hostReadPolicy &&
+    Boolean(captureNodeProjectReadFactory(fs))
+  const sessionData = { ...options.sessionData }
+  if (!localView || sessionData.index) sessionData.sourceIndex = undefined
+  if (
+    sessionData.sourceIndex &&
+    path.resolve(sessionData.sourceIndex.root) !==
+      path.resolve(sessionData.projectRoot)
+  ) {
+    throw new Error('The MCP source index belongs to a different workspace.')
+  }
+  const mutations = options.mutations === true && localView
   const tools = buildTools(mutations)
   const toolNames = new Set(tools.map((tool) => tool.name))
 
@@ -1802,7 +1876,12 @@ export function createMcpServer(options: CreateMcpServerOptions): McpServer {
       try {
         switch (name) {
           case 'query_index':
-            return await callQueryIndex(sessionData, args)
+            return await callQueryIndex(
+              sessionData,
+              args,
+              client.fileFilter,
+              extra.signal,
+            )
           case 'code_search':
             return await callCodeSearch(
               client,

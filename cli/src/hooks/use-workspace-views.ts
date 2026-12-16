@@ -150,7 +150,7 @@ export function useWorkspaceViews(options: Options) {
   }, [editor, scope, blocked, epoch, session, schedule])
   useEffect(() => {
     if (route === 'chat' || route === 'files' || route === 'changes' || (route === 'workboard' && !options.viaWorkspace)) session.route = route
-    if (route !== 'views' && (session.tabs.entries.size || activeWorkspaceHost())) schedule()
+    if (route !== 'views' && (session.own || useChatStore.getState().inputValue || useChatStore.getState().pendingAttachments.length || session.tabs.entries.size || activeWorkspaceHost())) schedule()
   }, [route, schedule, session, options.viaWorkspace])
   return { tabs: session.tabs, epoch, issue, checkpoint: () => { cancel(); return save(true)! } }
 }

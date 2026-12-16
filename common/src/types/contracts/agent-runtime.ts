@@ -432,7 +432,13 @@ export type AgentRuntimeDeps = {
     | MemoryAuthorityMode
     | undefined
     | Promise<MemoryAuthorityMode | undefined>
-  prepareRepositoryContext?: import('./repository-intelligence').PrepareRepositoryContext
+  /** The same authenticated actor scope supports a cheap visibility check between requests.
+   * A host with discovery disabled can also return just the coordinator's revision. */
+  prepareRepositoryContext?: (
+    request: import('./repository-intelligence').PrepareRepositoryContextRequest & {
+      visibilityOnly?: boolean
+    },
+  ) => Promise<import('./repository-intelligence').RepositoryContextPacket | number | undefined>
   /** Read current, explicitly linked plan evidence for the registered root actor. */
   getCompactionRecoveryPlan?: (request: { actor: ExecutionActor; userInputId: string }) => Promise<unknown> | unknown
   /** Host-bound archive read; the actor/task is authenticated separately from model selectors. */

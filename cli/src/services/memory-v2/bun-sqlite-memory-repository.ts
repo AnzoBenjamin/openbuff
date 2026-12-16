@@ -154,6 +154,7 @@ import {
   clearSixLayerProjection,
   createConsistentSQLiteBackup,
   enqueueExtractionOutboxInDb,
+  enqueueTerminalExtractionInDb,
   foldEventIntoSixLayerProjection,
   getSixLayerStatusSummaryInDb,
   listExtractionOutboxInDb,
@@ -500,6 +501,7 @@ interface AppendTransactionResult {
 
 interface AppendGuard {
   projectId: string
+  extractionTerminalEventId?: string
   expectedTail?: MemoryExpectedTail
 }
 
@@ -726,20 +728,30 @@ export class BunSQLiteMemoryRepository
       recordRuntimeCapabilities(database, journalMode)
       secureDatabaseFiles(preparedPath)
 
-      return {
-        status: 'ok',
-        repository: new BunSQLiteMemoryRepository(
-          database,
-          preparedPath.databasePath,
-          options.recallExpander,
-          archivePolicy,
-          archiveNow,
-          options.userGlobalPreferencesPath
-            ? new UserGlobalPreferenceStore(options.userGlobalPreferencesPath)
-            : undefined,
-        ),
-        openPosture: SQLITE_OPEN_POSTURE,
+      const repository = new BunSQLiteMemoryRepository(
+        database,
+        preparedPath.databasePath,
+        options.recallExpander,
+        archivePolicy,
+        archiveNow,
+        options.userGlobalPreferencesPath
+          ? new UserGlobalPreferenceStore(options.userGlobalPreferencesPath)
+          : undefined,
+      )
+      // Resume a bounded batch even if a crash prevented the coordinator's
+      // first worker call. A worker fault must leave the event store usable.
+      const projectId = repository.readBoundProjectId()
+      if (projectId && database.query(
+        `SELECT 1 FROM memory_extraction_outbox
+          WHERE project_id = ?1 AND status IN ('pending', 'failed') LIMIT 1`,
+      ).get(projectId)) {
+        try {
+          processExtractionOutboxInDb(database, { projectId, maxJobs: 16 })
+        } catch {
+          // A transaction failure leaves the durable jobs available for retry.
+        }
       }
+      return { status: 'ok', repository, openPosture: SQLITE_OPEN_POSTURE }
     } catch (error) {
       if (database) {
         try {
@@ -793,6 +805,7 @@ export class BunSQLiteMemoryRepository
 
     const result = this.appendKernel(parsed.data.events, {
       projectId: parsed.data.projectId,
+      extractionTerminalEventId: parsed.data.extractionTerminalEventId,
       expectedTail:
         parsed.data.expectedTail ??
         (parsed.data.expectedLastEventId === undefined
@@ -1065,6 +1078,18 @@ export class BunSQLiteMemoryRepository
           }
         }
 
+        // Also ensure the intent on duplicate replay after a lost reply.
+        // Use the task transition itself, never the append tail (often usage).
+        if (guard?.extractionTerminalEventId) {
+          const terminal = prepared.find((event) => event.eventId === guard.extractionTerminalEventId)
+          if (!terminal?.taskId) throw new Error('Missing extraction task transition')
+          enqueueTerminalExtractionInDb(this.database, {
+            projectId: guard.projectId,
+            taskId: terminal.taskId,
+            terminalEventId: terminal.eventId,
+            nowIso: terminal.occurredAt,
+          })
+        }
         const appendedCount = results.filter(
           ({ duplicate }) => !duplicate,
         ).length
@@ -2498,16 +2523,22 @@ export class BunSQLiteMemoryRepository
     }
   }
 
+  readonly supportsCandidateAttestation = true
+
   async queryActive(
     request: Omit<MemoryRetrievalRequest, 'includeHistorical'>,
+    attest?: (candidates: ReturnType<typeof MemoryRetrievalResultSchema.parse>) => Promise<Record<string, string | null>>,
   ): Promise<MemoryQueryOutcome> {
     return this.query({
       ...request,
       includeHistorical: false,
-    })
+    }, attest)
   }
 
-  async query(request: MemoryRetrievalRequest): Promise<MemoryQueryOutcome> {
+  async query(
+    request: MemoryRetrievalRequest,
+    attest?: (candidates: ReturnType<typeof MemoryRetrievalResultSchema.parse>) => Promise<Record<string, string | null>>,
+  ): Promise<MemoryQueryOutcome> {
     const parsed = MemoryRetrievalRequestSchema.safeParse(request)
     if (!parsed.success)
       return rejectedOutcome('The memory query request is invalid.')
@@ -2527,14 +2558,16 @@ export class BunSQLiteMemoryRepository
       const events = scan.coverage.map((row) =>
         MemoryEventEnvelopeSchema.parse(JSON.parse(row.event_json)),
       )
-      return {
-        outcome: 'result',
-        result: await buildLexicalResult(
-          parsed.data,
+      // Reuse this transaction's bounded candidate set and optional advisory
+      // expansion. Never hold a SQLite transaction open across filesystem I/O.
+      const expand = this.recallExpander
+      let expansion: ReturnType<NonNullable<typeof expand>> | undefined
+      const rank = (basis: MemoryRetrievalRequest) => buildLexicalResult(
+          basis,
           events,
           scan.candidateCapReached,
           false,
-          this.recallExpander,
+          expand ? (params) => (expansion ??= expand(params)) : undefined,
           scan,
           async (ids) => {
             if (this.closed) return []
@@ -2553,8 +2586,19 @@ export class BunSQLiteMemoryRepository
               (row) => JSON.parse(row.state_json) as KnowledgeObservationState,
             )
           },
-        ),
+        )
+      let result = await rank(parsed.data)
+      if (attest) {
+        const dependencyDigests = await attest(result)
+        if (Object.keys(dependencyDigests).length) {
+          result = await rank(MemoryRetrievalRequestSchema.parse({ ...parsed.data, dependencyDigests }))
+        }
+        const cursor = scan.metadata.find((row) => row.key === 'cursor')
+        if (this.closed || !cursor || knowledgeCursor(this.database) !== Number(cursor.value)) {
+          return failedOutcome('unavailable', 'Memory changed during source attestation.', true)
+        }
       }
+      return { outcome: 'result', result }
     } catch (error) {
       const failure = classifyStorageError(error)
       return failure.kind === 'invalid'

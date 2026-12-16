@@ -110,7 +110,11 @@ impl LinearRankerModel {
     pub fn score_features(&self, raw_features: &[f64; 8]) -> f64 {
         let mut acc = self.bias;
         for i in 0..8 {
-            let std = if self.stds[i].abs() < 1e-9 { 1.0 } else { self.stds[i] };
+            let std = if self.stds[i].abs() < 1e-9 {
+                1.0
+            } else {
+                self.stds[i]
+            };
             let z = (raw_features[i] - self.means[i]) / std;
             acc += self.weights[i] * z;
         }
@@ -222,16 +226,29 @@ where
         None => omitted_channels.push("vector:disabled".to_string()),
     }
 
-    // Redistribute available channel weights proportionally if semantic/vector is absent
-    let avail_sum = weights.lexical
-        + weights.symbol
-        + weights.graph
-        + if vec_top.as_ref().is_some_and(|v| !v.is_empty()) {
-            weights.semantic
-        } else {
-            0.0
-        };
-    let norm_scale = if avail_sum > 1e-9 { 1.0 / avail_sum } else { 1.0 };
+    // Redistribute weights only across channels that returned eligible hits.
+    let avail_sum = if lex_top.is_empty() {
+        0.0
+    } else {
+        weights.lexical
+    } + if sym_top.is_empty() {
+        0.0
+    } else {
+        weights.symbol
+    } + if grp_top.is_empty() {
+        0.0
+    } else {
+        weights.graph
+    } + if vec_top.as_ref().is_some_and(|v| !v.is_empty()) {
+        weights.semantic
+    } else {
+        0.0
+    };
+    let norm_scale = if avail_sum > 1e-9 {
+        1.0 / avail_sum
+    } else {
+        1.0
+    };
 
     #[derive(Default)]
     struct Acc {
@@ -249,25 +266,31 @@ where
     }
 
     let mut merged: BTreeMap<String, Acc> = BTreeMap::new();
-    let mut ingest = |chan: &str, list: &[ChannelCandidate], w: f64, set_chan: fn(&mut Acc, f64)| {
-        if w <= 0.0 {
-            return;
-        }
-        for (idx, c) in list.iter().enumerate() {
-            let rrf = (w * norm_scale) / (RRF_CONSTANT + (idx as f64) + 1.0);
-            let entry = merged.entry(c.path.clone()).or_default();
-            set_chan(entry, rrf);
-            entry.raw_scores.insert(chan.to_string(), c.raw_score);
-            entry.producers.insert(c.producer.clone());
-            entry.match_kinds.insert(c.match_kind.clone());
-            if entry.start_line == 0 || c.from_overlay {
-                entry.start_line = c.start_line.max(1);
-                entry.end_line = c.end_line.max(entry.start_line);
+    let mut ingest =
+        |chan: &str, list: &[ChannelCandidate], w: f64, set_chan: fn(&mut Acc, f64)| {
+            if w <= 0.0 {
+                return;
             }
-            entry.from_overlay |= c.from_overlay;
-            entry.confidence = entry.confidence.max(c.confidence);
-        }
-    };
+            for (idx, c) in list.iter().enumerate() {
+                let rrf = (w * norm_scale) / (RRF_CONSTANT + (idx as f64) + 1.0);
+                let entry = merged.entry(c.path.clone()).or_default();
+                set_chan(entry, rrf);
+                entry.raw_scores.insert(chan.to_string(), c.raw_score);
+                entry.producers.insert(c.producer.clone());
+                entry.match_kinds.insert(c.match_kind.clone());
+                // A structural match carries a declaration span. Later graph or
+                // lexical approximations must preserve it, including in drafts.
+                if entry.start_line == 0
+                    || chan == "symbol"
+                    || (chan == "vector" && entry.sym_rrf == 0.0)
+                {
+                    entry.start_line = c.start_line.max(1);
+                    entry.end_line = c.end_line.max(entry.start_line);
+                }
+                entry.from_overlay |= c.from_overlay;
+                entry.confidence = entry.confidence.max(c.confidence);
+            }
+        };
 
     ingest("lexical", &lex_top, weights.lexical, |a, v| a.lex_rrf += v);
     ingest("symbol", &sym_top, weights.symbol, |a, v| a.sym_rrf += v);
@@ -298,13 +321,55 @@ where
         }
     }
     let valid_model = linear_model.filter(|m| m.validate().is_ok());
+    // Path membership and live overlays are not on the BM25 scale.
+    let best_lexical = lex_top
+        .iter()
+        .filter(|c| !c.from_overlay && c.match_kind != "path")
+        .map(|c| c.raw_score)
+        .fold(0.0_f64, f64::max);
     let wants_test = q_lower.contains("test") || q_lower.contains("spec");
 
     let mut items: Vec<(String, Acc, f64)> = merged
         .into_iter()
         .map(|(path, acc)| {
             let mut fused = acc.lex_rrf + acc.sym_rrf + acc.grp_rrf + acc.vec_rrf;
-            if !exact_mode {
+            if !exact_mode && acc.match_kinds.contains("path") {
+                // The strongest possible normalized RRF vote is 1/(k+1).
+                // Give a literal worktree path priority over incidental hits.
+                fused += 2.0 / (RRF_CONSTANT + 1.0);
+            } else if !exact_mode {
+                // Prefix probes and graph neighbors are seeded by lexical terms.
+                // Treat a relative lexical deficit as an equivalent RRF rank gap
+                // when crediting those correlated votes. Explicit definitions,
+                // independent semantic hits and overlay priority are unaffected,
+                // except that graph neighbors and filename-stem bonuses still
+                // scale with lexical support so incidental edges cannot overtake
+                // a stronger matching definition.
+                let lexical = acc.raw_scores.get("lexical").copied().unwrap_or_default();
+                let relative = if best_lexical > 0.0 {
+                    (lexical / best_lexical).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let support = 1.0 / (1.0 + RRF_CONSTANT * (1.0 - relative));
+                if acc.match_kinds.contains("definition") {
+                    let def_bonus = weights.symbol * norm_scale / (RRF_CONSTANT + 1.0);
+                    if !acc.from_overlay && best_lexical > 0.0 {
+                        fused = acc.lex_rrf * (0.75 + 0.25 * relative)
+                            + acc.sym_rrf
+                            + def_bonus
+                            + acc.grp_rrf * support
+                            + acc.vec_rrf;
+                    } else {
+                        fused += def_bonus;
+                    }
+                } else if !acc.from_overlay && best_lexical > 0.0 {
+                    // A missing lexical hit has zero support. Giving it full
+                    // support would make a weak positive match lower the score.
+                    fused = acc.lex_rrf * relative
+                        + (acc.sym_rrf + acc.grp_rrf) * support
+                        + acc.vec_rrf;
+                }
                 let p_low = path.to_ascii_lowercase();
                 let filename = p_low.rsplit('/').next().unwrap_or("");
                 if acc.lex_rrf > 0.0 {
@@ -312,7 +377,12 @@ where
                     let stem_alnum: String =
                         stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
                     if !stem_alnum.is_empty() && compound_stems.contains(&stem_alnum) {
-                        fused += 0.0045;
+                        let stem_scale = if !acc.from_overlay && best_lexical > 0.0 {
+                            relative
+                        } else {
+                            1.0
+                        };
+                        fused += 0.0045 * stem_scale;
                     }
                 }
                 if !wants_test
@@ -334,7 +404,7 @@ where
             .then_with(|| a.0.cmp(&b.0))
     });
 
-    let mut fusion_mode = if vec_top.is_some() {
+    let mut fusion_mode = if active_channels.len() == 4 {
         "rrf-4channel".to_string()
     } else {
         "rrf-available-channels".to_string()
@@ -348,7 +418,9 @@ where
         if idx < LINEAR_RERANK_TOP_K {
             if let Some(model) = valid_model {
                 let path_lower = path.to_ascii_lowercase();
-                let path_bonus = if !q_lower.is_empty() && path_lower.contains(&q_lower) {
+                let path_bonus = if acc.match_kinds.contains("path")
+                    || (!q_lower.is_empty() && path_lower.contains(&q_lower))
+                {
                     1.0
                 } else if !q_seg_tokens.is_empty() {
                     let filename = path_lower.rsplit('/').next().unwrap_or("");
@@ -409,7 +481,12 @@ where
     if valid_model.is_some() {
         // Re-order only within top 32 (or tie-break in exact mode)
         let k = ranked.len().min(LINEAR_RERANK_TOP_K);
-        ranked[..k].sort_by(|a, b| {
+        // Keep explicit paths ahead of the learned ordering of fuzzy matches.
+        let pinned = ranked[..k]
+            .iter()
+            .take_while(|c| !exact_mode && c.match_kinds.iter().any(|kind| kind == "path"))
+            .count();
+        ranked[pinned..k].sort_by(|a, b| {
             b.final_score
                 .partial_cmp(&a.final_score)
                 .unwrap_or(Ordering::Equal)
@@ -430,6 +507,57 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strong_lexical_evidence_survives_correlated_prefix_and_neighbor_votes() {
+        let hit = |path: &str, kind: &str, raw_score: f64| ChannelCandidate {
+            path: path.into(),
+            raw_score,
+            match_kind: kind.into(),
+            producer: "fixture".into(),
+            start_line: 1,
+            end_line: 1,
+            from_overlay: false,
+            confidence: 0.9,
+        };
+        let primary = "billing/rounding.ts";
+        let incidental = "app/router.ts";
+        let rank = |score, kind| {
+            rank_candidates(
+                "calculate invoice rounding adjustment",
+                false,
+                &[hit(primary, "bm25", 100.), hit(incidental, "bm25", score)],
+                &[hit(incidental, kind, 3.)],
+                &[hit(incidental, "neighbor", 1.)],
+                None,
+                FusionWeights::default(),
+                None,
+                2,
+                |_| true,
+            )
+        };
+        assert_eq!(rank(10., "symbol").candidates[0].path, primary);
+        assert_eq!(rank(98., "symbol").candidates[0].path, incidental);
+        assert_eq!(rank(90., "definition").candidates[0].path, incidental);
+
+        // Adding weak lexical evidence to an otherwise identical neighbor
+        // should never lower its score below a graph-only neighbor.
+        let other = "app/unrelated.ts";
+        let result = rank_candidates(
+            "calculate invoice rounding adjustment",
+            false,
+            &[hit(primary, "bm25", 100.), hit(incidental, "bm25", 1.)],
+            &[],
+            &[hit(incidental, "neighbor", 1.), hit(other, "neighbor", 1.)],
+            None,
+            FusionWeights::default(),
+            None,
+            3,
+            |_| true,
+        );
+        assert_eq!(result.candidates[1].path, incidental);
+        assert_eq!(result.candidates[2].path, other);
+    }
 
     #[test]
     fn ranker_deduplicates_overlay_falls_back_cleanly_and_preserves_exact_mode_order() {
@@ -495,7 +623,9 @@ mod tests {
         assert_eq!(report.candidates[0].path, "src/index.ts");
         assert!(report.candidates[0].from_overlay);
         assert_eq!(report.candidates[0].start_line, 5);
-        assert!(report.omitted_channels.contains(&"vector:disabled".to_string()));
+        assert!(report
+            .omitted_channels
+            .contains(&"vector:disabled".to_string()));
         assert_eq!(report.fusion_mode, "rrf+linear:v1-test");
     }
 }

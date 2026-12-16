@@ -20,7 +20,7 @@ const MAX_TEXT = 64
 const identityPattern = /^[a-f0-9]{64}$/
 const invalidRoot = 'Use an available canonical absolute local directory. Aliases are refused.'
 const unavailableRoot = 'Worktree directory is missing, changed, or unavailable.'
-const unavailableProfile = 'This profile’s dock settings could not be read.'
+const unavailableProfile = "This profile's dock settings could not be read."
 const changedAdmission = 'Worktree dock admission changed or is unavailable.'
 
 const statAt = (filename: string) => lstatSync(filename, { bigint: true, throwIfNoEntry: false })

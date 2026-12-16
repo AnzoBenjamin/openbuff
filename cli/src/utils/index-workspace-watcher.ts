@@ -302,6 +302,12 @@ export function ensureIndexWorkspaceWatcher(params: {
   evictOldestWatchedRoots()
 }
 
+export function stopIndexWorkspaceWatcher(root: string): void {
+  const key = path.resolve(root)
+  watchers.get(key)?.close()
+  watchers.delete(key)
+}
+
 /** Test-only: close every watched root and report how many were closed. */
 export function __resetIndexWorkspaceWatchersForTests(): number {
   const closed = watchers.size

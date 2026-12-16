@@ -1,4 +1,4 @@
-<!-- translation-source: docs/testing.md; sha256: 659f1cdaf35426054c62c2851ea48f33d9a424897c4d4383f38ebf205801d184 -->
+<!-- translation-source: docs/testing.md; sha256: 897a6678e0e2cea2bc15d608bc6b27f34e131b45e980c355edd2a79cd8154e6e -->
 <a id="testing"></a><!-- translation-anchor -->
 
 # 测试
@@ -280,6 +280,145 @@ bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --iso
 夹具拒绝覆盖该文件。这些检查不会验证 Linux 测试宿主机之外的
 其他受支持平台，也不会重放受管工作。
 
+要检查工作区的 **Needs attention** 区域，请直接运行原生渲染器与投影回归测试。
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/components/__tests__/workspace-screen.test.tsx \
+  ./src/utils/__tests__/workspace-navigation.test.ts
+```
+
+在 60×18 的终端中，检查等待中、受阻和中断的当前会话，以及失败或未确认清理的托管运行是否保留原有的行标识。移动光标只能更改选择，上次看到的来源应有标记。按 Enter 应打开选定的会话或检查对应的工作器捕获内容。选中的行消失时不得打开相邻行。
+
+<a id="guarded-git-actions-in-changes"></a><!-- translation-anchor -->
+
+### Changes 中受保护的 Git 操作
+
+在受支持的 Linux、macOS 和 Windows 本地检出目录中，运行真实临时仓库测试和挂载的确认面板测试。
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/workspace/__tests__/workspace-git-index.test.ts \
+  ./src/workspace/__tests__/workspace-git-discard.test.ts \
+  ./src/workspace/__tests__/workspace-git-commit.test.ts \
+  ./src/components/workspace/__tests__/workspace-git-action-panel.test.tsx \
+  ./src/components/workspace/__tests__/repository-browser-screen.test.tsx
+```
+
+变更夹具使用测试专属的一次性检出目录，检查真实的暂存区、分支和工作树。丢弃变更需要私有的原始内容存储，并通过所选变更权限方的发布前检查。提交暂存内容需要获准的本地执行路径，遇到不受支持的钩子或签名策略时会拒绝执行。打开预览或重启 CLI 均不会触发这两种操作。
+
+原生测试矩阵还会运行 `cli/scripts/verify-git-platform.ts`，并单独上传 **`git-platform-<os>`** 和编辑器回执。操作系统不符、预期成功的用例被拒绝或缺失时，验证器会报错。检查涵盖整文件、区块和行的暂存与取消暂存，拒绝过期或被锁的暂存区，精确提交暂存内容，丢弃与私有恢复，以及拒绝过期的修改后内容。从仓库根目录运行时，请传入当前宿主上新的证据文件路径。
+
+```bash
+bun --no-env-file --no-install cli/scripts/verify-git-platform.ts <new-receipt.json>
+```
+
+CI 矩阵显式设置 `OPENBUFF_GIT_EXPECT_PLATFORM`。平台验收只接受对应宿主对所提交源码生成的回执。
+
+<a id="editor-workspace-acceptance"></a><!-- translation-anchor -->
+
+## 编辑器工作区验收
+
+Files 编辑器具有独立的有界文本引擎、分段只读文档、版本化语言适配器、多文件缓冲区提案和私有恢复功能。请使用原生预加载脚本运行专项检查。
+
+```bash
+cd cli
+bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate \
+  src/editor src/workspace src/components/workspace src/__tests__/workspace-shell-chat.test.tsx
+```
+
+常规测试只有在显式选择二进制文件时才运行真实的原生守护进程集成测试。请先构建当前服务。
+
+```bash
+(cd rust && cargo build --release -p openbuff-native)
+OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
+bun --no-env-file --no-install test --isolate \
+  cli/src/editor/__tests__/editor-native-authority.integration.test.ts
+```
+
+测试使用自有临时文件，检查实际源码字节和权限模式、拒绝过期保存，以及独立的创建、移动和删除操作。协议夹具本身无法证明真实守护进程已运行。崩溃恢复测试在自有子进程同步确认后将其终止，并在重启后列出保留的草稿。
+
+平台 CI 矩阵在 Linux、macOS 和 Windows 上运行这些专项检查，并生成真实宿主回执。验证器会核对宿主身份，平台不符即报错。Linux 的回执无法替代其他运行器的证据。Linux 恢复使用文件描述符，macOS 使用经过验证的 POSIX 权限和禁止跟随符号链接的路径，Windows 使用所有者专用 DACL 和基于句柄的本地 NTFS/ReFS 工作区读取。Windows 拒绝 UNC 和网络读取。Rust 仓库守护进程支持 `\\.\pipe\openbuff-authority-<name>` 下的本地 Windows 命名管道，使用受保护的当前用户 DACL，并检查客户端 SID。它使用 Windows 文件 ID、保留的父目录句柄、精确的内容基准，以及带日志的创建、替换和删除序列。变更文件的快照包含完整的所有者、组、DACL、SACL 描述符和完整性及审计元数据。移动时从同组中租约指定的源删除操作复制这些元数据。
+
+当前原生变更功能要求进程令牌已获分配 `SeSecurityPrivilege`。进程启用已有权限，无需提升权限。无法完整读取或保留安全信息时，系统在发布前拒绝操作。Windows 变更测试缺少此能力时会失败。重启回滚只处理本次操作产生的修改后内容，外部替换仍保留为未解决状态。这些操作组支持恢复，无法保证多文件原子性或断电时的命名空间一致性。Windows 暂不支持 Git 落地、快照发布和非空 POSIX 事务导入。macOS 原生分组文件事务使用保留的目录描述符、独占重命名以及保留元数据的替换（包括 ACL 与受限扩展属性/资源分叉）；任何平台上所选权限方不支持某项操作时，仍不会改用其他写入者。宣称各平台行为一致前，须检查 CI 的各平台证据。Linux 本地证据无法证明托管的 macOS 和 Windows 运行结果。
+
+[原生验收证据](../.agents/sessions/fresh-workspaces/evidence/native-platform-acceptance.json)记录了 P1–P3 的完成情况，并列出最初的观测、导航、编辑与恢复、语言门禁对应的测试套件和原生运行器成功回执。最初的 P1–P3 macOS 回执在原生 macOS 文件事务合入前采用协作式 CAS；后续 `editor-platform` 运行在 Linux、macOS 和 Windows 上均构建并执行 `openbuff-native`。软件包门禁允许协商 TS 或原生权限方，并允许显式拒绝所选后端不支持的操作。它们不要求 Windows Git 发布或含数据的 POSIX 迁移导入；这些属于独立的后端兼容性工作。
+
+在本地复现 Linux 平台回执时，请使用新的证据路径。
+
+```bash
+bun --no-env-file --no-install cli/scripts/verify-editor-platform.ts \
+  /tmp/editor-platform-linux.json
+```
+
+托管任务在每个操作系统上安装固定版本的 Bun 和 Node 并构建 SDK 后，还会运行指定的编辑器、工作区和原生模拟服务器测试。macOS 和 Windows 的实际结果须以对应运行器的回执为准。仅配置 CI 矩阵无法证明通过验收。
+
+Linux、macOS 和 Windows `editor-platform` 任务还会构建 `openbuff-native`、运行操作系统专属的 Rust 库测试，并通过 SDK 和编辑器执行真实守护进程。在当前 Linux 或 macOS 二进制文件上可按以下方式复现。
+
+```bash
+OPENBUFF_TEST_AUTHORITY_BINARY="$PWD/rust/target/release/openbuff-native" \
+bun --no-env-file --no-install test --isolate \
+  common/src/util/__tests__/repository-authority-endpoint.test.ts \
+  sdk/src/__tests__/native-authority-platform.integration.test.ts \
+  cli/src/editor/__tests__/editor-native-authority.integration.test.ts
+```
+
+Windows 上使用原生 `.exe`。夹具会选择新的本地命名管道，验证协议拒绝、拒绝重复所有者、分组字节、拒绝过期基准、守护进程丢失和重启。在 Linux 上交叉编译只能证明编译成功，Windows 任务必须实际运行这些用例。
+
+使用 `bun cli/scripts/benchmark-workspace-documents.ts` 复现独立的真实文件内存和延迟测量。选择夹具前先检查可用参数。`.agents/sessions/fresh-workspaces/evidence/` 中已提交的回执描述夹具分配、缓存预算、耗时和测量限制。
+
+<a id="fresh-workspaces-acceptance"></a><!-- translation-anchor -->
+
+## Fresh Workspaces 验收
+
+[Linux 工作树回执](./design/cli-overhaul/FRESH-WORKSPACES-LINUX.json)标识了所记录快照的源码摘要和产物。这份历史证据无法认证之后的工作树变更或托管的跨平台运行。
+
+保存视图的进程重启夹具验证私有检查点能恢复输入草稿、附件、编辑器标签、分栏、光标和磁盘冲突状态，且不会提交请求。
+
+```sh
+cd cli
+bun --no-env-file --no-install test --timeout 30000 \
+  --preload ./scripts/preload-opentui.ts --isolate \
+  ./src/__tests__/workspace-views.integration.test.ts
+```
+
+在仓库根目录执行 `bash cli/scripts/test-workspace-ssh.sh` 测试源码，或传入已编译 CLI 的绝对路径作为第一个参数。测试需要 Linux、OpenSSH 客户端和服务器、回环绑定权限、可通过公钥登录的本地账户、Python 3、Git、tmux 和 Bun。夹具使用临时主机和客户端密钥、私有配置档及独立的 tmux 服务器。检查包括拒绝不符的固定身份与授权，Files、Changes、Agents、Jobs 和终端的真实控制帧，阻止竞争客户端，显式分离、客户端突然断开、恢复、拒绝替换根目录和正常退出宿主。无需外部提供商。
+
+请在空闲机器上单独运行性能检查，至少预留 2 GiB 临时空间和 101,000 个可用 inode。
+
+```sh
+cd cli
+NODE_ENV=development OPENBUFF_WORKSPACE_BENCHMARKS=1 bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate -t 'workspace mounted input|long-line viewport editing|workspace document and inventory budget' ./src/__tests__/workspace-shell-chat.test.tsx ./src/components/workspace/__tests__/editor-pane.test.tsx ./src/workspace/__tests__/workspace-benchmarks.test.ts
+```
+
+OpenTUI 测试分别在有无智能体和日志更新时检查键盘输入后的选中行。每种条件报告 40 帧的 p95。文档测试使用独立进程和实际写入的文件。分别报告首屏、冷查找、索引查找、全文搜索和采样的 RSS。单文件运行无法确定延迟分布。
+
+<a id="five-developer-trial"></a><!-- translation-anchor -->
+
+### 五名开发者试用
+
+两个构建使用相同的终端、主题、尺寸和简短说明。分别记录准确的构建 ID。在仓库根目录创建一份私有评分表，为每位参与者和每个版本创建独立夹具。
+
+```sh
+bun cli/scripts/workspace-study.ts template /tmp/workspace-study.json
+bun cli/scripts/workspace-study.ts fixture
+OPENBUFF_CONFIG_DIR="<profile>" OPENBUFF_PROVIDER_CONFIG="<profile>/openbuff.json" <binary> --cwd "<root>" --continue study
+bun cli/scripts/workspace-study.ts score /tmp/workspace-study.json
+```
+
+使用每次运行打印出的配置档和根目录。评分表为 P1–P5 交替安排基线版和候选版的顺序。计时前，主持人应附加无敏感信息的选区，输入未发送的草稿，并将光标移到中间。两个构建都要展示相同的导航、返回和当前源码识别方法。全程禁止发送提示。每项任务前按需重置草稿和附件。
+
+1. 打开 `queue.ts` 中引用的行，报告当前延迟并返回。之前保存的答案已经过期。
+2. 仅将延迟所在行附加到已有草稿。
+3. 查看变更文件，为工作器数量准备变更请求并保留为草稿。
+4. 只暂存重试变更。用 `git diff --cached` 确认未包含相邻的延迟变更。
+5. 返回草稿，在原光标处插入一个字符。确认已有文本和附件仍保留。
+6. 找到两条未解决审查备注中的下一条，保持未解决且不启动工作。
+
+全部 60 行都要记录正数耗时（秒）、正确性、是否求助、是否操作错误目标、草稿丢失和附件丢失情况。保留失败尝试。不得记录参与者姓名、项目内容或提示。评分器拒绝缺失、重复和乱序的分配。候选版每项任务都要求五人中至少四人在 30 秒内独立正确完成，且候选版全程不得出现目标错误或内容丢失。任何速度结论都需分别比较两份报告。检查完毕后删除每个临时夹具。
+
 <a id="coding-harness-experiments"></a><!-- translation-anchor -->
 
 ## 编码 harness 实验
@@ -301,6 +440,12 @@ bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --iso
 <a id="cli-tmux-testing"></a><!-- translation-anchor -->
 
 ## CLI tmux 测试
+
+P7 冲突流程需要显式启用。测试使用临时仓库、私有配置档和只会拒绝请求的回环提供商，检查两个独立的合并选择、保存后的精确字节、保持不变的暂存区阶段、保留的草稿和附件，以及深色与浅色主题下的宽窄终端布局。
+
+```sh
+OPENBUFF_TEST_WORKSPACE_P7=1 bun --no-env-file --no-install test ./cli/src/__tests__/workspace-p7.integration.test.ts
+```
 
 通过 tmux 测试 CLI 行为时，请使用 `scripts/tmux/` 中的辅助脚本。它们会自动处理括号粘贴模式和会话日志。会话数据以 YAML 格式保存到 `debug/tmux-sessions/`，可使用 `bun scripts/tmux/tmux-viewer/index.tsx` 查看（这是 @cli-tester 捕获 harness，并非面向用户的运行查看器）。如需检查某次代理运行的已记日志步骤，请使用 `openbuff dash`（`cli/src/commands/dash-command.ts`），它会读取实时 P2-T2 运行日志；tmux-viewer 仍然仅用于查看捕获工具的数据。详细信息见 `scripts/tmux/README.md`。
 

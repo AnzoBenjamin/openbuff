@@ -13,7 +13,20 @@ export const repo = dirname(sdkRoot)
 export const rgCells = ['arm64-darwin', 'arm64-linux', 'x64-darwin', 'x64-linux', 'x64-win32']
 export const rgMember = (cell: string) => `dist/vendor/ripgrep/${cell}/${cell.endsWith('-win32') ? 'rg.exe' : 'rg'}`
 export const wasmFiles = ['tree-sitter.wasm', ...LANGUAGE_WASM_FILES]
-export const docs = ['README.md', 'CHANGELOG.md', 'LICENSE']
+export const docs = ['README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'LICENSE']
+
+/** npm 11 returns an array. npm 12 keys the same metadata by package name. */
+export function sdkPackFilename(pack: unknown): string {
+  assert(pack && typeof pack === 'object', 'Expected npm pack metadata')
+  const name = '@openbuff/sdk'
+  if (!Array.isArray(pack)) assert.deepEqual(Object.keys(pack), [name])
+  const entries = Object.values(pack)
+  assert.equal(entries.length, 1)
+  const entry = entries[0]
+  assert.equal(entry?.name, name)
+  assert.match(entry.filename, /^openbuff-sdk-[\w.+-]+\.tgz$/)
+  return entry.filename
+}
 export const requiredMembers = [
   'package.json', 'dist/index.cjs', 'dist/index.mjs', 'dist/index.d.ts',
   'dist/index.cjs.map', 'dist/index.mjs.map', 'dist/wasm/tree-sitter-manifest.json',

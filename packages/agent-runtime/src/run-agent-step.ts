@@ -170,7 +170,13 @@ import {
   compileMemoryV2Context,
   countConceptAdvisoryEntries,
 } from './util/memory-v2-context'
-import { compileActivePlaybooksContext } from './memory/playbook-context'
+import {
+  matchesRepositoryActor,
+  packetKnowledge,
+  replaceRepositoryBands,
+  repositoryBands,
+  repositoryVisibility,
+} from './util/repository-visibility'
 
 import type { ContextOverflowClassification } from './util/context-overflow'
 import type { AgentTemplate } from '@codebuff/common/types/agent-template'
@@ -184,6 +190,7 @@ import type {
 import type {
   CacheDebugUsageData,
   PromptAiSdkFn,
+  RevalidateMessages,
   RequestContextTrimInfo,
 } from '@codebuff/common/types/contracts/llm'
 import type { Logger } from '@codebuff/common/types/contracts/logger'
@@ -575,6 +582,12 @@ export const runAgentStep = async (
     agentState: AgentState
     /** Revalidates an offered operator batch after steps, compaction and prompt preparation. */
     prepareLiveSteering?: () => Promise<Message | undefined>
+    /** Resolve actor bands after prompt preparation and steering, including on reconstruction. */
+    prepareRequestBands?: (state: AgentState) => Promise<{
+      legacyBands: Message[]
+      proposedBands?: Message[]
+      revalidateMessages?: RevalidateMessages
+    }>
     /** Ephemeral context (workspace snapshot and memory) assembled for this request. */
     memoryContextMessages?: Message[]
     /** The alternative request-only bands, not the settled transcript. */
@@ -818,6 +831,8 @@ export const runAgentStep = async (
 
   const liveSteering = await params.prepareLiveSteering?.()
   params.signal.throwIfAborted()
+  const bands = await params.prepareRequestBands?.(agentState)
+  params.signal.throwIfAborted()
   const settledHistory = expireMessages(
     liveSteering ? [...agentState.messageHistory, liveSteering] : agentState.messageHistory,
     'agentStep',
@@ -826,8 +841,8 @@ export const runAgentStep = async (
   const requestPlan = planAgentRequestContext({
     mode: params.contextPlannerMode ?? 'legacy',
     settled: settledHistory,
-    legacyBands: params.memoryContextMessages ?? [],
-    proposedBands: params.plannedContextMessages,
+    legacyBands: bands?.legacyBands ?? params.memoryContextMessages ?? [],
+    proposedBands: bands ? bands.proposedBands : params.plannedContextMessages,
     reminder,
     system,
     model: agentTemplate.model,
@@ -852,13 +867,14 @@ export const runAgentStep = async (
       } catch { logger.warn('Could not retain admitted steering') }
     }
   }
-  const emitted: string[] = []
-  const memory = MemoryTurnContextV2Schema.safeParse(agentState.memoryV2Context)
-  if (memory.success && memory.data.userInputId === userInputId.slice(0, 128)) {
+  const recordPackedMemory = (messages: Message[]) => {
+    const emitted: string[] = []
+    const memory = MemoryTurnContextV2Schema.safeParse(agentState.memoryV2Context)
+    if (!memory.success || memory.data.userInputId !== userInputId.slice(0, 128)) return
     const compiled = compileMemoryV2Context(memory.data, {
       emittedObservationIds: emitted,
     })
-    const packed = requestHistory.some(
+    const packed = messages.some(
       (message) =>
         message.tags?.includes('MEMORY_V2_CONTEXT') &&
         message.content.some(
@@ -880,6 +896,16 @@ export const runAgentStep = async (
       ].slice(0, 32)
     }
   }
+
+  recordPackedMemory(requestHistory)
+  const revalidate = bands?.revalidateMessages
+  const revalidateMessages: RevalidateMessages | undefined = revalidate
+    ? async (messages, attemptSignal) => {
+        const current = await revalidate(messages, attemptSignal)
+        if (current !== messages) recordPackedMemory(current)
+        return current
+      }
+    : undefined
 
   const { model } = agentTemplate
 
@@ -1135,6 +1161,7 @@ export const runAgentStep = async (
     const result = await promptAiSdk({
       ...params,
       messages: requestHistory,
+      revalidateMessages,
       model,
       n: params.n,
       onCostCalculated,
@@ -1344,6 +1371,7 @@ export const runAgentStep = async (
         ? cacheControlToolBreakpoint
         : undefined,
     messages: messagesWithSystem({ system, messages: providerRequestHistory }),
+    revalidateMessages,
     onCacheDebugProviderRequestBuilt,
     onCacheDebugUsageReceived,
     onModelContextResolved,
@@ -2143,64 +2171,76 @@ export async function loopAgentSteps(
     read: params.readContextArchiveBodyPage,
     signal,
   })
-  if (params.prepareRepositoryContext) {
-    try {
-      const packet = await params.prepareRepositoryContext({
-        actor,
-        agentType: agentTemplate.id,
-        userInputId,
-        query: prompt ?? '',
-      })
-      if (
-        packet &&
-        packet.schemaVersion === 1 &&
-        packet.userInputId === userInputId &&
-        packet.agentType === agentTemplate.id &&
-        Object.keys(actor).every(
-          (key) =>
-            actor[key as keyof typeof actor] ===
-            packet.actor[key as keyof typeof actor],
-        )
-      ) {
-        initialAgentState.repositoryContext = packet
-        if (!packet.reasons.includes('procedure-load-failed'))
-          initialAgentState.playbookContext = packet.playbooks
-        else if (packet.playbooks.length)
-          initialAgentState.playbookContext = packet.playbooks
-        initialAgentState.playbookApplicability = packet.applicability
-        const knowledge = MemoryTurnContextV2Schema.safeParse(packet.knowledge)
-        if (
-          (selectedMemoryAuthority === undefined ||
-            selectedMemoryAuthority === 'sqlite-v2-opt-in') &&
-          knowledge.success &&
-          knowledge.data.userInputId === userInputId.slice(0, 128)
-        ) {
-          initialAgentState.memoryV2Context = knowledge.data
-          if (selectedMemoryAuthority !== undefined) {
-            initialAgentState.memoryAuthority!.reason = undefined
-          } else
-            initialAgentState.memoryAuthority = {
-              schemaVersion: 1,
-              userInputId: userInputId.slice(0, 128),
-              requested: 'sqlite-v2-opt-in',
-              active: 'sqlite-v2-opt-in',
-              fallbackOccurred: false,
-              v1CompatibilityShadowAvailable:
-                initialAgentState.taskMemory !== undefined,
-              v1Import: { status: 'not-required' },
-            }
+  const contextRequest = {
+    actor,
+    agentType: agentTemplate.id,
+    userInputId,
+    query: prompt ?? '',
+  }
+  const prepareContext = params.prepareRepositoryContext
+  let checkVisibility: ReturnType<typeof repositoryVisibility>
+  let withholdPlaybooks = false
+  const applyContext = (state: AgentState, packet: AgentState['repositoryContext']) => {
+    state.repositoryContext = packet
+    // A failed visibility check withholds recall without disabling tool gates.
+    withholdPlaybooks = !packet || packet.reasons.includes('procedure-load-failed')
+    if (!packet) {
+      state.memoryV2Context = undefined
+      return
+    }
+    if (!withholdPlaybooks || packet.playbooks.length) state.playbookContext = packet.playbooks
+    state.playbookApplicability = packet.applicability
+    const knowledge = packetKnowledge(packet)
+    // A coordinator result prepared earlier may belong to another revision.
+    if (packet.visibilityRevision !== undefined) state.memoryV2Context = undefined
+    if (knowledge && (selectedMemoryAuthority === undefined || selectedMemoryAuthority === 'sqlite-v2-opt-in')) {
+      state.memoryV2Context = knowledge
+      if (selectedMemoryAuthority !== undefined) {
+        state.memoryAuthority!.reason = undefined
+      } else {
+        state.memoryAuthority = {
+          schemaVersion: 1,
+          userInputId: userInputId.slice(0, 128),
+          requested: 'sqlite-v2-opt-in',
+          active: 'sqlite-v2-opt-in',
+          fallbackOccurred: false,
+          v1CompatibilityShadowAvailable: state.taskMemory !== undefined,
+          v1Import: { status: 'not-required' },
         }
+      }
+    }
+  }
+  if (prepareContext) {
+    try {
+      const packet = await prepareContext(contextRequest)
+      if (typeof packet === 'number') {
+        checkVisibility = repositoryVisibility(prepareContext, contextRequest, packet)
+      } else if (packet && matchesRepositoryActor(packet, contextRequest)) {
+        checkVisibility = repositoryVisibility(prepareContext, contextRequest, packet)
+        applyContext(initialAgentState, packet)
         logger.debug(
           { actor, ...packet.metrics, freshness: packet.freshness },
-          'Repository context prepared before actor execution',
+          'Repository context prepared for actor',
         )
       }
     } catch (error) {
+      if (selectedMemoryAuthority === 'sqlite-v2-opt-in') applyContext(initialAgentState, undefined)
       logger.warn(
         { error, runId },
         'Repository context unavailable; continuing with exact source tools',
       )
     }
+  }
+  const revalidateContext = async (state: AgentState, attemptSignal = signal) => {
+    if (!checkVisibility) return false
+    const fresh = await checkVisibility(attemptSignal)
+    if (fresh === undefined) return false
+    if (!fresh) logger.warn({ runId }, 'Memory visibility unconfirmed, withholding actor context')
+    applyContext(state, fresh ?? undefined)
+    // A budget check may have cloned the state. A failed attempt can resume
+    // from the outer state and must see the same basis as this attempt.
+    if (state !== initialAgentState) applyContext(initialAgentState, fresh ?? undefined)
+    return true
   }
 
   const archiveReferenceContext = await archiveReferenceContextPromise
@@ -3086,6 +3126,10 @@ export async function loopAgentSteps(
       }
       if (receiveRunSteering || inboxEnabled) signal.throwIfAborted()
       if (steeringBatch?.length || agentMail?.length) shouldEndTurn = false
+      if (totalSteps > 0 && agentTemplate.handleSteps) {
+        await revalidateContext(currentAgentState)
+        signal.throwIfAborted()
+      }
       totalSteps++
 
       // N08: nested AGENTS.md / CLAUDE.md / knowledge.md files reach the
@@ -3155,70 +3199,23 @@ export async function loopAgentSteps(
               keepDuringTruncation: true,
             })
           : false
-      const buildCompiledMemoryV2Message = (state: AgentState) => {
-        const context = getCorrelatedAuthoritativeV2(state)
-        if (!context) return false
-        return userMessage({
-          content: withSystemTags(compileMemoryV2Context(context)),
-          tags: ['MEMORY_V2_CONTEXT'],
-          timeToLive: 'agentStep' as const,
-          keepDuringTruncation: true,
-        })
-      }
-      const buildCompiledPlaybooksMessage = (state: AgentState) => {
-        // Validation can empty the set (restored-session garbage), so gate
-        // on the COMPILED result, not the raw array — an empty band message
-        // must never ship.
-        const text = compileActivePlaybooksContext(
-          state.playbookContext ?? [],
-          {
-            applicability: {
-              ...state.playbookApplicability,
-              actorAgentType: agentTemplate.id,
-            },
-          },
-        )
-        return text
-          ? userMessage({
-              content: withSystemTags(text),
-              tags: ['ACTIVE_PLAYBOOKS_CONTEXT'],
-              timeToLive: 'agentStep' as const,
-              keepDuringTruncation: true,
-            })
-          : false
-      }
-      const buildCompiledRepositoryContextMessage = (state: AgentState) => {
-        const hasDedicatedMemoryBlock = Boolean(
-          getCorrelatedAuthoritativeV2(state),
-        )
-        const briefing =
-          state.repositoryContext?.userInputId === userInputId
-            ? hasDedicatedMemoryBlock
-              ? (state.repositoryContext.sourceBriefing ??
-                state.repositoryContext.briefing)
-              : state.repositoryContext.briefing
-            : undefined
-        const content = [briefing, archiveReferenceContext]
-          .filter(Boolean)
-          .join('\n\n')
-        return (
-          content &&
-          userMessage({
-            content: withSystemTags(content),
-            tags: ['REPOSITORY_CONTEXT'],
-            timeToLive: 'agentStep' as const,
-            keepDuringTruncation: true,
-          })
+      const buildRepositoryBands = (state: AgentState) => repositoryBands({
+        repositoryContext: state.repositoryContext?.userInputId === userInputId ? state.repositoryContext : undefined,
+        memoryV2Context: getCorrelatedAuthoritativeV2(state),
+        playbookContext: withholdPlaybooks ? undefined : state.playbookContext,
+        playbookApplicability: state.playbookApplicability,
+      }, contextRequest.agentType, archiveReferenceContext)
+      const buildRequestContextMessages = (state: AgentState) => {
+        const bands = buildRepositoryBands(state)
+        return buildArray<Message>(
+          base2TurnContextMessage,
+          bands.REPOSITORY_CONTEXT,
+          buildCompiledTaskMemoryMessage(state),
+          bands.MEMORY_V2_CONTEXT,
+          bands.ACTIVE_PLAYBOOKS_CONTEXT,
+          toolHelpMessage,
         )
       }
-      const buildRequestContextMessages = (state: AgentState) => buildArray<Message>(
-        base2TurnContextMessage,
-        buildCompiledRepositoryContextMessage(state),
-        buildCompiledTaskMemoryMessage(state),
-        buildCompiledMemoryV2Message(state),
-        buildCompiledPlaybooksMessage(state),
-        toolHelpMessage,
-      )
       let messagesWithStepPrompt = buildArray(
         ...currentAgentState.messageHistory,
         ...buildRequestContextMessages(currentAgentState),
@@ -4035,7 +4032,6 @@ export async function loopAgentSteps(
             proposedRecovery = shadowRecovery?.key === recoveryKey ? shadowRecovery.message : undefined
           }
         }
-        const baselineBands = buildRequestContextMessages(currentAgentState)
         if (steeringBatch?.length || agentMail?.length) readFilesRecovery.pendingPath = undefined
         signal.throwIfAborted()
         const result = await runAgentStep({
@@ -4065,8 +4061,23 @@ export async function loopAgentSteps(
           backgroundAgentLifecycle: inboxEnabled || isHostBackgroundLifecycle(params.backgroundAgentLifecycle)
             ? params.backgroundAgentLifecycle : undefined,
           prepareLiveSteering,
-          memoryContextMessages: buildArray(...baselineBands, recovery),
-          plannedContextMessages: contextPlannerMode === 'legacy' ? undefined : buildArray(...baselineBands, work?.message, proposedRecovery),
+          prepareRequestBands: async (state) => {
+            await revalidateContext(state)
+            const baselineBands = buildRequestContextMessages(state)
+            const revalidateMessages: RevalidateMessages | undefined = checkVisibility
+              ? async (messages, attemptSignal) => {
+                  if (!await revalidateContext(state, attemptSignal)) return messages
+                  const replacement = buildRepositoryBands(state)
+                  state.messageHistory = replaceRepositoryBands(state.messageHistory, replacement)
+                  return replaceRepositoryBands(messages, replacement)
+                }
+              : undefined
+            return {
+              revalidateMessages,
+              legacyBands: buildArray(...baselineBands, recovery),
+              proposedBands: contextPlannerMode === 'legacy' ? undefined : buildArray(...baselineBands, work?.message, proposedRecovery),
+            }
+          },
           contextPlanBudget: contextPlannerMode === 'legacy' ? undefined : {
             maxInputTokens: activeMaxContextLength ?? DEFAULT_MAX_CONTEXT_TOKENS,
             toolTokens: Math.max(0, systemAndToolsTokens - countTokensJson(system)),

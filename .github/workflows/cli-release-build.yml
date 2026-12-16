@@ -31,7 +31,39 @@ on:
         required: false
 
 jobs:
+  prepare-intelligence-contracts:
+    runs-on: ubuntu-26.04
+    outputs:
+      revision: ${{ steps.contracts.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.checkout-ref || github.sha }}
+
+      - uses: ./.github/actions/setup-project
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Verify repository intelligence contracts before packaging
+        id: contracts
+        working-directory: evals
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          bun --no-env-file --no-install run intelligence:contracts --out-dir "$RUNNER_TEMP/cli-intel-contracts"
+          bun --no-env-file --no-install run intelligence:gate --dir "$RUNNER_TEMP/cli-intel-contracts" --contracts-only --commit "$revision"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Retain repository intelligence contracts and scorecard
+        uses: actions/upload-artifact@v7
+        with:
+          name: cli-intelligence-contracts-${{ steps.contracts.outputs.revision }}
+          path: ${{ runner.temp }}/cli-intel-contracts/
+          if-no-files-found: error
+
   build-binaries:
+    needs: prepare-intelligence-contracts
     strategy:
       matrix:
         include:
@@ -40,39 +72,46 @@ jobs:
             bun_target: bun-linux-x64-baseline
             platform: linux
             arch: x64
-          - os: ubuntu-26.04
+            intelligence_backend: rust-sqlite
+          # Match the glibc version of the ARM64 smoke container.
+          - os: ubuntu-24.04
             target: linux-arm64
             bun_target: bun-linux-arm64
             platform: linux
             arch: arm64
+            intelligence_backend: rust-sqlite
             smoke_test: emulated
           - os: macos-15-intel
             target: darwin-x64
             bun_target: bun-darwin-x64
             platform: darwin
             arch: x64
+            intelligence_backend: rust-sqlite
           - os: macos-15-intel
             target: darwin-x64-legacy
             bun_target: bun-darwin-x64
             platform: darwin
             arch: x64
+            intelligence_backend: rust-sqlite
             legacy_macos: true
           - os: macos-14
             target: darwin-arm64-legacy
             bun_target: bun-darwin-arm64
             platform: darwin
             arch: arm64
+            intelligence_backend: rust-sqlite
             legacy_macos: true
           - os: macos-14
             target: darwin-arm64
             bun_target: bun-darwin-arm64
             platform: darwin
             arch: arm64
+            intelligence_backend: rust-sqlite
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.checkout-ref || github.sha }}
+          ref: ${{ needs.prepare-intelligence-contracts.outputs.revision }}
 
       - uses: ./.github/actions/setup-project
 
@@ -366,12 +405,33 @@ jobs:
           xcrun vtool -show-build sdk/vendor/ripgrep/x64-darwin/rg | \
             grep -Eq 'minos 13(\.0+)?'
 
+      - name: Build Linux ARM64 intelligence service
+        id: arm64-intelligence
+        if: matrix.target == 'linux-arm64'
+        working-directory: rust
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_DIR: ${{ runner.temp }}/arm64-intelligence
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross
+          rustup target add aarch64-unknown-linux-gnu
+          cargo build --locked --release --target aarch64-unknown-linux-gnu -p openbuff-intelligence
+          binary="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/openbuff-intelligence"
+          test -x "$binary"
+          readelf -h "$binary" | grep -Eq 'Machine:[[:space:]]+AArch64'
+          test "$(stat -c %s "$binary")" -le 33554432
+          printf 'binary=%s\n' "$binary" >> "$GITHUB_OUTPUT"
+
       - name: Build binary
         run: bun run scripts/build-binary.ts ${{ inputs.binary-name }} ${{ inputs.new-version }}
         working-directory: cli
         shell: bash
         env:
           VERBOSE: true
+          OPENBUFF_INTELLIGENCE_BINARY: ${{ steps.arm64-intelligence.outputs.binary }}
           OVERRIDE_TARGET: ${{ matrix.bun_target }}
           OVERRIDE_PLATFORM: ${{ matrix.platform }}
           OVERRIDE_ARCH: ${{ matrix.arch }}
@@ -385,8 +445,12 @@ jobs:
           for file in \
             "cli/bin/${{ inputs.binary-name }}" \
             cli/bin/libopentui.dylib \
-            cli/bin/rg
+            cli/bin/rg \
+            cli/bin/openbuff-intelligence
           do
+            if [[ "$file" == "cli/bin/openbuff-intelligence" && ! -f "$file" ]]; then
+              continue
+            fi
             echo "Checking $file"
             xcrun vtool -show-build "$file" | tee "$RUNNER_TEMP/vtool.txt"
             grep -Eq 'minos 11(\.0+)?' "$RUNNER_TEMP/vtool.txt"
@@ -404,11 +468,12 @@ jobs:
           # tree-sitter-queries/*.scm tag queries as sibling files at runtime
           # (bun --compile asset embedding wasn't reliable on Windows). The
           # shared list script fails if any of them is missing (N09).
-          LEGACY_FLAG=""
+          TARBALL_ARGS=(cli/bin "$BINARY_FILE" "${{ matrix.target }}" "${{ matrix.intelligence_backend }}")
           if [[ "${{ matrix.legacy_macos == true }}" == "true" ]]; then
-            LEGACY_FLAG="--legacy-macos"
+            TARBALL_ARGS+=(--legacy-macos)
           fi
-          mapfile -t FILES < <(bash cli/scripts/release-tarball-files.sh cli/bin "$BINARY_FILE" $LEGACY_FLAG)
+          FILES_OUTPUT="$(bash cli/scripts/release-tarball-files.sh "${TARBALL_ARGS[@]}")"
+          mapfile -t FILES <<< "$FILES_OUTPUT"
           tar -czf ${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz -C cli/bin "${FILES[@]}"
           QUERY_COUNT=$(tar -tzf ${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz | grep -c '^tree-sitter-queries/.*\.scm$')
           EXPECTED=$(find packages/code-map/src/tree-sitter-queries -name '*.scm' | wc -l)
@@ -424,9 +489,29 @@ jobs:
           MODE=full
           if [[ "${{ matrix.legacy_macos == true }}" == "true" ]]; then MODE=probe-only; fi
           bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz" \
-            "${{ matrix.target }}" "$MODE" | tee "$REPORT"
+            "${{ matrix.target }}" "$MODE" "${{ matrix.intelligence_backend }}" | tee "$REPORT"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          SMOKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR" "$SMOKE_HOME"' EXIT
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            SMOKE_HOME_NATIVE="$(cygpath -w "$SMOKE_HOME")"
+            export HOME="$SMOKE_HOME_NATIVE"
+            export USERPROFILE="$SMOKE_HOME_NATIVE"
+            export APPDATA="$SMOKE_HOME_NATIVE\\AppData\\Roaming"
+            export XDG_CONFIG_HOME="$SMOKE_HOME_NATIVE\\.config"
+            export XDG_CACHE_HOME="$SMOKE_HOME_NATIVE\\.cache"
+            export XDG_RUNTIME_DIR="$SMOKE_HOME_NATIVE\\.runtime"
+            export OPENBUFF_CONFIG_DIR="$SMOKE_HOME_NATIVE\\.config\\openbuff"
+          else
+            export HOME="$SMOKE_HOME"
+            export XDG_CONFIG_HOME="$SMOKE_HOME/.config"
+            export XDG_CACHE_HOME="$SMOKE_HOME/.cache"
+            export XDG_RUNTIME_DIR="$SMOKE_HOME/.runtime"
+            export OPENBUFF_CONFIG_DIR="$SMOKE_HOME/.config/openbuff"
+          fi
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" "$OPENBUFF_CONFIG_DIR"
+          unset OPENBUFF_INTELLIGENCE_BINARY || true
+          export OPENBUFF_TELEMETRY=0
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             BINARY_FILE="${{ inputs.binary-name }}.exe"
           else
@@ -445,15 +530,15 @@ jobs:
           printf 'version passed: %s\n' "$VERSION_OUTPUT" | tee -a "$REPORT"
           "$BIN" --help >/dev/null
           "$BIN" --smoke-intelligence | tee -a "$REPORT"
+          grep -Fq '"backend":"${{ matrix.intelligence_backend }}"' "$REPORT"
           export SMOKE_VERBOSE=1
 
           # Slow path: keep the binary alive long enough for *async* startup
           # failures (e.g. the Parser.init rejection that crashed the
           # post-OpenTUI-upgrade Windows build) to surface in stdout/stderr.
           if [[ "${{ matrix.legacy_macos == true }}" == "true" ]]; then
-            # Piped full-screen output is not deterministic on legacy Intel
-            # macOS. The explicit probes still load and invoke both packaged
-            # tree-sitter and OpenTUI native dependencies.
+            # Piped full-screen output is not deterministic on the legacy
+            # macOS toolchain. The probes still load packaged dependencies.
             bun "$SMOKE_SCRIPT" "$BIN" --probe-only 2>&1 | tee -a "$REPORT"
           else
             bun "$SMOKE_SCRIPT" "$BIN" 2>&1 | tee -a "$REPORT"
@@ -487,7 +572,7 @@ jobs:
           set -euo pipefail
           REPORT="$PWD/release-smoke.txt"
           bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz" \
-            "${{ matrix.target }}" emulated | tee "$REPORT"
+            "${{ matrix.target }}" emulated "${{ matrix.intelligence_backend }}" | tee "$REPORT"
           # Smoke the installed layout: extract the release tarball itself.
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
@@ -500,13 +585,23 @@ jobs:
                 timeout --kill-after=2s 30s "$@" 2>&1 | tee /tmp/smoke.log
                 if grep -Ei "fatal error during startup|unhandled rejection:|uncaught exception:" /tmp/smoke.log; then exit 1; fi
               }
+              mkdir -p /tmp/openbuff-smoke-home/.config/openbuff /tmp/openbuff-smoke-home/.cache /tmp/openbuff-smoke-home/.runtime
+              export HOME=/tmp/openbuff-smoke-home
+              export XDG_CONFIG_HOME="$HOME/.config"
+              export XDG_CACHE_HOME="$HOME/.cache"
+              export XDG_RUNTIME_DIR="$HOME/.runtime"
+              export OPENBUFF_CONFIG_DIR="$HOME/.config/openbuff"
+              export OPENBUFF_TELEMETRY=0
+              unset OPENBUFF_INTELLIGENCE_BINARY || true
               run_check "$1" --version
               tail -n 1 /tmp/smoke.log | grep -Fx "$2"
               run_check "$1" --help
               grep "^Usage:" /tmp/smoke.log
+              run_check "$1" --smoke-intelligence
+              grep -Fq "\"backend\":\"$3\"" /tmp/smoke.log
               run_check "$1" --smoke-code-map
               grep -E "^code-map smoke ok \(" /tmp/smoke.log
-            ' release-smoke '/app/${{ inputs.binary-name }}' '${{ inputs.new-version }}' 2>&1 | tee -a "$REPORT"
+            ' release-smoke '/app/${{ inputs.binary-name }}' '${{ inputs.new-version }}' '${{ matrix.intelligence_backend }}' 2>&1 | tee -a "$REPORT"
 
       - name: Upload release smoke evidence
         if: always()
@@ -525,11 +620,12 @@ jobs:
           path: ${{ inputs.binary-name }}-${{ matrix.target }}.tar.gz
 
   build-windows-binary:
+    needs: prepare-intelligence-contracts
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.checkout-ref || github.sha }}
+          ref: ${{ needs.prepare-intelligence-contracts.outputs.revision }}
 
       - uses: ./.github/actions/setup-project
 
@@ -648,7 +744,9 @@ jobs:
           BINARY_FILE="${{ inputs.binary-name }}.exe"
           # Same shared list as the matrix job (wasm, manifest and
           # tree-sitter-queries/*.scm next to the binary).
-          mapfile -t FILES < <(bash cli/scripts/release-tarball-files.sh cli/bin "$BINARY_FILE")
+          TARBALL_ARGS=(cli/bin "$BINARY_FILE" win32-x64 embedded)
+          FILES_OUTPUT="$(bash cli/scripts/release-tarball-files.sh "${TARBALL_ARGS[@]}")"
+          mapfile -t FILES <<< "$FILES_OUTPUT"
           tar -czf ${{ inputs.binary-name }}-win32-x64.tar.gz -C cli/bin "${FILES[@]}"
           QUERY_COUNT=$(tar -tzf ${{ inputs.binary-name }}-win32-x64.tar.gz | grep -c '^tree-sitter-queries/.*\.scm$')
           EXPECTED=$(find packages/code-map/src/tree-sitter-queries -name '*.scm' | wc -l)
@@ -664,9 +762,17 @@ jobs:
         run: |
           set -euo pipefail
           REPORT="$PWD/release-smoke.txt"
-          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-win32-x64.tar.gz" win32-x64 full | tee "$REPORT"
+          bash cli/scripts/release-smoke-inventory.sh "${{ inputs.binary-name }}-win32-x64.tar.gz" win32-x64 full embedded | tee "$REPORT"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          SMOKE_HOME="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR" "$SMOKE_HOME"' EXIT
+          mkdir -p "$SMOKE_HOME/AppData/Roaming" "$SMOKE_HOME/.config/openbuff" "$SMOKE_HOME/.cache" "$SMOKE_HOME/.runtime"
+          export HOME="$(cygpath -w "$SMOKE_HOME")"
+          export USERPROFILE="$HOME" APPDATA="$HOME\AppData\Roaming"
+          export XDG_CONFIG_HOME="$HOME\.config" XDG_CACHE_HOME="$HOME\.cache"
+          export XDG_RUNTIME_DIR="$HOME\.runtime" OPENBUFF_CONFIG_DIR="$HOME\.config\openbuff"
+          export OPENBUFF_TELEMETRY=0
+          unset OPENBUFF_INTELLIGENCE_BINARY
           BINARY_FILE="${{ inputs.binary-name }}.exe"
           # Smoke the installed layout: extract the release tarball itself.
           tar -xzf "${{ inputs.binary-name }}-win32-x64.tar.gz" -C "$SMOKE_DIR"
@@ -687,6 +793,10 @@ jobs:
           VERSION_OUTPUT=$("$BIN" --version | tail -n 1)
           test "$VERSION_OUTPUT" = "${{ inputs.new-version }}"
           printf 'version passed: %s\n' "$VERSION_OUTPUT" | tee -a "$REPORT"
+
+          "$BIN" --help >/dev/null
+          "$BIN" --smoke-intelligence | tee -a "$REPORT"
+          grep -Fq '"backend":"embedded"' "$REPORT"
 
           # Long-running check — gives async startup failures time to surface.
           # This is the step that would have caught the post-OpenTUI-upgrade

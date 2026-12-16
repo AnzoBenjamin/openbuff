@@ -1,4 +1,4 @@
-<!-- translation-source: docs/configuration.md; sha256: bbab1eea2c03da014dd5bb19f2feee68e88cf27a85060e446e29cd0cd6623781 -->
+<!-- translation-source: docs/configuration.md; sha256: 7e247d00cc06f3cfdac207cb41faa29ea852cafed9d81c922861da55fb789922 -->
 <a id="openbuff-configuration"></a><!-- translation-anchor -->
 
 # Openbuff 配置
@@ -599,13 +599,14 @@ Anthropic 兼容路径默认的上限较小，约为 4k，可能导致
 `indexing` 配置（参见随附的 `openbuff.d.example/indexing.json`
 示例，或你自己的 `openbuff.d/` 中的 `indexing.json` 片段）控制
 `query_index` 使用的本地仓库索引。
-词法和图元数据保留
-在本机。语义索引需要主动启用，它会将每个符合条件文件的有限样本
-（路径、符号、标题、概念，以及最多 4,000
-字符的实现文本）发送到用户配置的嵌入模型。
-这可能产生提供商费用，并向该提供商披露源代码，因此对于不允许将源码发送到所选
-BYOK 提供商的仓库，不要
-启用此功能。
+词法和图搜索在本机执行。语义索引需要主动启用，可能将查询和符合条件的源元数据
+发送到配置的嵌入模型。嵌入式后端还可能包含每个文件最多 4,000 个字符的实现文本。
+仅在允许提供商接收这些数据并接受相应费用时启用此功能。
+
+`intelligence.backend` 默认为 `auto`。选择 `rust-sqlite` 或 `embedded` 需要设置
+`intelligence.authorizedMigration: true`。已有的仓库权限来源仍然决定谁可以发布。
+`intelligence.watchBudget.maxWatches` 限制监视的目录数量，与文件数量上限相互独立。
+可用 `/index status` 查看覆盖缺口。下例的权重适用于嵌入式排序。
 
 ```jsonc
 {

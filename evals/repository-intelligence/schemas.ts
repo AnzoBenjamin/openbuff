@@ -55,7 +55,9 @@ export const BenchmarkCorpusMetricsSchema = z.object({
   hnswRecallAt10: z.number().min(0).max(1).optional(),
   idleUnnecessaryWork: z.number().int().nonnegative().optional(),
 })
-export type BenchmarkCorpusMetrics = z.infer<typeof BenchmarkCorpusMetricsSchema>
+export type BenchmarkCorpusMetrics = z.infer<
+  typeof BenchmarkCorpusMetricsSchema
+>
 
 export const PairedArmSchema = z.enum([
   'old-full-system',
@@ -68,27 +70,28 @@ export const PairedArmSchema = z.enum([
 export type PairedArm = z.infer<typeof PairedArmSchema>
 
 export const PairedAttemptResultSchema = z.object({
-  attemptId: z.string().min(1),
-  repoId: z.string().min(1),
-  taskId: z.string().min(1),
+  attemptId: z.string().trim().min(1),
+  repoId: z.string().trim().min(1),
+  taskId: z.string().trim().min(1),
   taskFamily: z.enum([
     'bug-fix',
     'feature',
     'refactor',
     'test-repair',
+    'unrelated-work',
     'adversarial-stale-history',
   ]),
   arm: PairedArmSchema,
-  modelFamily: z.string().min(1),
+  modelFamily: z.string().trim().min(1).toLowerCase(),
   seed: z.number().int().nonnegative(),
   success: z.boolean(),
   firstPassSuccess: z.boolean(),
   repeatedMistakes: z.number().int().nonnegative(),
-  wrongRoleReuse: z.number().int().nonnegative().default(0),
-  staleEvidenceUsed: z.number().int().nonnegative().default(0),
+  wrongRoleReuse: z.number().int().nonnegative(),
+  staleEvidenceUsed: z.number().int().nonnegative(),
   trustViolations: z.number().int().nonnegative(),
   tampered: z.boolean(),
-  tokens: z.number().nonnegative(),
+  tokens: z.number().int().nonnegative(),
   latencyMs: z.number().nonnegative(),
   costUsd: z.number().nonnegative(),
   toolCalls: z.number().int().nonnegative(),
@@ -234,11 +237,49 @@ export function writePrivateBundleFile(
   return outPath
 }
 
+export interface BundleChecksumEnvelope {
+  status?: string
+  dryRun?: boolean
+  dirtyTreeDigest?: string
+  platform?: string
+  arch?: string
+  clockSource?: string
+  runId?: string
+  createdAt?: string
+  manifestPath?: string
+  runtime?: string
+  cpus?: number
+}
+
 export function computeBundleChecksum(
   payload: Record<string, unknown>,
   commit: string,
   kind: string,
+  envelope?: BundleChecksumEnvelope,
 ): string {
+  if (envelope) {
+    // Use a fixed field order for both producer metadata and parsed bundles.
+    const header = [
+      'v3',
+      kind,
+      commit,
+      envelope.status,
+      envelope.dryRun,
+      envelope.dirtyTreeDigest,
+      envelope.platform,
+      envelope.arch,
+      envelope.clockSource,
+      envelope.runId,
+      envelope.createdAt,
+      envelope.manifestPath,
+      envelope.runtime,
+      envelope.cpus,
+    ]
+    return createHash('sha256')
+      .update(JSON.stringify(header))
+      .update(JSON.stringify(payload))
+      .digest('hex')
+  }
   return createHash('sha256')
     .update(`${kind}:${commit}:${JSON.stringify(payload)}`)
     .digest('hex')
@@ -253,7 +294,9 @@ export function percentile(sortedValues: number[], p: number): number {
   return sortedValues[idx]!
 }
 
-export function summarizeLatencies(samples: readonly number[]): BenchmarkLatency {
+export function summarizeLatencies(
+  samples: readonly number[],
+): BenchmarkLatency {
   const sorted = [...samples].sort((a, b) => a - b)
   return {
     samples: sorted.length,

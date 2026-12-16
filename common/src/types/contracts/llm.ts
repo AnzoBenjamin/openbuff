@@ -165,8 +165,12 @@ export type CacheDebugUsageData = {
  */
 export type { RequestContextTrimInfo }
 
+/** Recheck the runtime-owned memory bands before each provider attempt. */
+export type RevalidateMessages = (messages: Message[], signal: AbortSignal) => Promise<Message[]>
+
 export type PromptAiSdkStreamFn = (
   params: {
+    revalidateMessages?: RevalidateMessages
     apiKey: string
     runId: string
     /** Role of this inference in the active root turn (not a routing hint). */
@@ -240,6 +244,7 @@ export type PromptAiSdkStreamFn = (
 
 export type PromptAiSdkFn = (
   params: {
+    revalidateMessages?: RevalidateMessages
     apiKey: string
     runId: string
     spendingPolicy?: SpendingPolicy
@@ -276,6 +281,7 @@ export type PromptAiSdkFn = (
 ) => Promise<PromptResult<string>>
 
 export type PromptAiSdkStructuredInput<T> = {
+  revalidateMessages?: RevalidateMessages
   apiKey: string
   runId: string
   spendingPolicy?: SpendingPolicy

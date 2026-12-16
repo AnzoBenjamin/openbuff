@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import path from 'node:path'
 
 import { createWorkspaceSelectionAttachment } from '../source-selection'
-import { parseWorkspaceAttachments } from '../workspace-attachment-codec'
+import { canPersistWorkspaceText, parseWorkspaceAttachments } from '../workspace-attachment-codec'
 
 const root = path.resolve('fixture')
 const review = createWorkspaceSelectionAttachment({
@@ -42,6 +42,27 @@ test('refuses malformed, in-flight, duplicated, misdirected or altered captures 
     [{ ...image, processedImage: undefined }], [{ ...image, processedImage: { base64: '%', mediaType: 'image/png' } }],
     [{ ...file, bytesRead: -1 }], [{ ...file, credentials: 'unexpected' }],
     [review, { ...file, content: 'API_KEY=private-value' }],
+    [review, { ...file, content: '{"apiKey": "secret-literal-value"}' }],
   ]) expect(() => parseWorkspaceAttachments(bad, root)).toThrow()
   expect(() => parseWorkspaceAttachments([review], path.dirname(root))).toThrow()
+})
+
+test('allows ordinary TypeScript code annotations and property references while refusing credentials', () => {
+  for (const safe of [
+    'interface Options { token: string; password?: string; cancelToken: AbortSignal }',
+    'return { kind: "ready", token: result.token, secret: config.secret }',
+    'const token = preview.token',
+  ]) {
+    expect(canPersistWorkspaceText(safe)).toBe(true)
+    expect(() => parseWorkspaceAttachments([review, { ...file, content: safe }], root)).not.toThrow()
+  }
+  for (const unsafe of [
+    'API_KEY=sk-live-secret',
+    '{"token": "super-secret-value"}',
+    "const cfg = { 'password': 'my-password' }",
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    'Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345',
+  ]) {
+    expect(canPersistWorkspaceText(unsafe)).toBe(false)
+  }
 })

@@ -1,6 +1,7 @@
 import {
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
   existsSync,
@@ -10,7 +11,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
+import { IndexManager } from '@codebuff/indexer/index-manager'
+import { closeRepositoryIntelligenceV2Sessions } from '@codebuff/indexer/repository-service-client'
+import {
+  createSourceIndex,
+  type SourceQuery,
+} from '@codebuff/indexer/source-index'
 import Ajv from 'ajv'
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -18,6 +25,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { McpError, type Tool } from '@modelcontextprotocol/sdk/types.js'
 
 import { createMcpServer, runMcp } from '../mcp/server'
+import { createNodeFileSystem } from '../tools/node-filesystem'
 import {
   createExecutionProcessRecorder,
   createControlledExecutionClock,
@@ -32,7 +40,7 @@ import {
 } from '@codebuff/common/types/memory-v2'
 
 import type { McpMemoryRepository, McpServer } from '../mcp/server'
-import type { QueryIndexResult } from '@codebuff/indexer'
+import type { IndexMutationDelta, QueryIndexResult } from '@codebuff/indexer'
 import type {
   MemoryQueryOutcome,
   MemoryRetrievalRequest,
@@ -850,6 +858,309 @@ describe('createMcpServer', () => {
     }
   })
 
+  test('query_index projects the current source answer and rechecks live path eligibility', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mcp-source-'))
+    const hidden = [
+      '.env',
+      'excluded.ts',
+      'ignored.ts',
+      'blocked.ts',
+      'gone.ts',
+    ]
+    for (const file of ['live.ts', 'other.ts', ...hidden.slice(0, -1)]) {
+      writeFileSync(join(root, file), 'fixture')
+    }
+    const hits: QueryIndexResult[] = [
+      {
+        path: 'live.ts',
+        score: 2,
+        matchedOn: ['symbol'],
+        indexedHash: 'basis',
+        relatedFiles: ['other.ts', '.env', 'ignored.ts'].map((path) => ({
+          path,
+          score: 1,
+          reason: 'imports',
+        })),
+        explanation: 'live.ts -> ignored.ts',
+      },
+      ...hidden.map((path): QueryIndexResult => ({
+        path,
+        score: 1,
+        matchedOn: ['path'],
+      })),
+    ]
+    const { stub } = makeIndexManagerStub({ results: hits })
+    const calls: SourceQuery[] = []
+    const sourceIndex = {
+      root,
+      async query(text: string, options: SourceQuery = {}) {
+        calls.push(options)
+        const result = await stub.queryBlended(text)
+        return {
+          ...result,
+          snapshot: {
+            schemaVersion: 1 as const,
+            indexVersion: '2' as const,
+            builtAt: 1,
+            snapshotId: `snapshot-${calls.length}`,
+            retrievalGenerationId: `generation-${calls.length}`,
+          },
+          indexMutationEpoch: calls.length,
+          uncertainty: true,
+          status: {
+            ...result.status,
+            backend: 'rust-sqlite',
+            stale: true,
+            state: 'stale' as const,
+            freshness: 'unverified' as const,
+            diagnostics: [
+              { filePath: '.env', stage: 'parse' as const, message: 'private' },
+            ],
+            unverifiedPaths: ['blocked.ts'],
+          },
+        }
+      },
+      async changed() {},
+    }
+    const { client, close } = await connectPair(
+      createMcpServer({
+        client: {
+          fileSystem: createNodeFileSystem(),
+          fileFilter: (file) => ({
+            status: file === 'blocked.ts' ? 'blocked' : 'allow',
+          }),
+        },
+        sessionData: {
+          projectRoot: root,
+          sourceIndex,
+          indexing: { exclude: ['excluded.ts'] },
+        },
+      }),
+    )
+    try {
+      const query = () =>
+        client.callTool({
+          name: 'query_index',
+          arguments: {
+            query: 'live',
+            mode: 'explain',
+            limit: 101,
+            timeoutMs: 0.5,
+            discovery: true,
+          },
+        })
+      const first = await query()
+      expect(first.structuredContent).toMatchObject({
+        snapshot: { snapshotId: 'snapshot-1' },
+      })
+      expect(JSON.stringify(first.structuredContent)).toContain('ignored.ts')
+      writeFileSync(join(root, '.openbuffignore'), 'ignored.ts\n')
+      const next = await query()
+      expect(calls[1]).toEqual({
+        mode: 'explain',
+        limit: 100,
+        timeoutMs: 0,
+        signal: expect.any(AbortSignal),
+      })
+      expect(next.structuredContent).toMatchObject({
+        kind: 'query_index_result',
+        results: [
+          {
+            path: 'live.ts',
+            indexedHash: 'basis',
+            relatedFiles: [{ path: 'other.ts' }],
+          },
+        ],
+        snapshot: {
+          snapshotId: 'snapshot-2',
+          retrievalGenerationId: 'generation-2',
+        },
+        indexMutationEpoch: 2,
+        uncertainty: true,
+        livePathOmitted: true,
+        status: {
+          backend: 'rust-sqlite',
+          stale: true,
+          freshness: 'unverified',
+        },
+      })
+      for (const path of hidden)
+        expect(JSON.stringify(next)).not.toContain(path)
+      expect(JSON.parse((next.content as { text: string }[])[0]!.text)).toEqual(
+        next.structuredContent,
+      )
+    } finally {
+      await close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('a virtual client can query an injected manager without consulting host files or the host index', async () => {
+    const root = '/nonexistent-project'
+    const { stub } = makeIndexManagerStub({
+      results: [
+        { path: 'virtual.ts', score: 1, matchedOn: ['path'] },
+        { path: '.env', score: 1, matchedOn: ['path'] },
+      ],
+    })
+    const fileSystem = { ...createNodeFileSystem(), hostProcessView: true }
+    let queries = 0
+    const sourceIndex = {
+      root,
+      async query(): Promise<never> {
+        queries++
+        throw new Error('host query')
+      },
+      async changed() {},
+    }
+    for (const index of [stub, undefined]) {
+      const { client, close } = await connectPair(
+        createMcpServer({
+          client: { fileSystem },
+          sessionData: { projectRoot: root, sourceIndex, index },
+        }),
+      )
+      try {
+        const result = await client.callTool({
+          name: 'query_index',
+          arguments: { query: 'virtual' },
+        })
+        expect(result.structuredContent).toMatchObject({
+          ready: Boolean(index),
+          results: index ? [{ path: 'virtual.ts' }] : [],
+        })
+        expect(JSON.stringify(result)).not.toContain('.env')
+        expect(queries).toBe(0)
+      } finally {
+        await close()
+      }
+    }
+  })
+
+  test('apply_edits informs the selected controller about committed paths and preserves receipts on notification failure', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'mcp-source-deltas-'))
+    const deltas: IndexMutationDelta[] = []
+    const sourceIndex = {
+      root,
+      async query(): Promise<never> {
+        throw new Error('unexpected query')
+      },
+      async changed(delta: IndexMutationDelta) {
+        deltas.push(delta)
+        throw new Error('index offline')
+      },
+    }
+    const { client, close } = await connectPair(
+      createMcpServer({
+        client: {},
+        mutations: true,
+        sessionData: { projectRoot: root, sourceIndex },
+      }),
+    )
+    try {
+      const edit = () =>
+        client.callTool({
+          name: 'apply_edits',
+          arguments: { edits: [{ path: './new.ts', content: 'created' }] },
+        })
+      const result = await edit()
+      expect(result.isError).toBeUndefined()
+      expect(result.structuredContent).toMatchObject({
+        results: [{ applied: true }],
+        indexUpdateFailed: true,
+      })
+      expect(readFileSync(join(root, 'new.ts'), 'utf8')).toBe('created')
+      await expect(edit()).rejects.toThrow('expectedHash')
+      expect(deltas).toEqual([
+        {
+          changedPaths: ['new.ts'],
+          complete: true,
+          revision: expect.any(Number),
+        },
+      ])
+    } finally {
+      await close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  const nativeBinary = join(
+    import.meta.dir,
+    '../../../rust/target/release/openbuff-intelligence',
+  )
+  test.skipIf(
+    process.platform === 'win32' ||
+      (!existsSync(nativeBinary) &&
+        process.env.OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE !== '1'),
+  )(
+    'native MCP edits advance the next query snapshot without opening an embedded manager',
+    async () => {
+      const root = realpathSync(
+        mkdtempSync(join(tmpdir(), 'mcp-source-native-')),
+      )
+      const before = 'export function QuokkaAlgebra() {}\n'
+      writeFileSync(join(root, 'invoice.ts'), before)
+      const manager = spyOn(IndexManager, 'getInstance')
+      const sourceIndex = createSourceIndex({
+        root,
+        config: { backend: 'rust-sqlite' },
+        env: { OPENBUFF_INTELLIGENCE_BINARY: nativeBinary },
+      })
+      const { client, close } = await connectPair(
+        createMcpServer({
+          client: {},
+          mutations: true,
+          sessionData: { projectRoot: root, sourceIndex },
+        }),
+      )
+      try {
+        const query = async (query: string) => {
+          const result = await client.callTool({
+            name: 'query_index',
+            arguments: { query },
+          })
+          expect(result.isError).toBeUndefined()
+          return result.structuredContent as {
+            snapshot: { snapshotId: string }
+          }
+        }
+        const first = await query('QuokkaAlgebra')
+        expect(first).toMatchObject({
+          results: [{ path: 'invoice.ts' }],
+          status: { backend: 'rust-sqlite' },
+        })
+        const written = await client.callTool({
+          name: 'apply_edits',
+          arguments: {
+            edits: [
+              {
+                path: 'invoice.ts',
+                content: 'export function ZebraTrillium() {}\n',
+                expectedHash: createHash('sha256').update(before).digest('hex'),
+              },
+            ],
+          },
+        })
+        expect(written.structuredContent).toMatchObject({
+          results: [{ applied: true }],
+        })
+        const next = await query('ZebraTrillium')
+        expect(next).toMatchObject({
+          results: [{ symbols: ['ZebraTrillium'] }],
+        })
+        expect(next.snapshot.snapshotId).not.toBe(first.snapshot.snapshotId)
+        expect(await query('QuokkaAlgebra')).toMatchObject({ results: [] })
+        expect(manager).not.toHaveBeenCalled()
+      } finally {
+        manager.mockRestore()
+        await close()
+        await closeRepositoryIntelligenceV2Sessions(root)
+        rmSync(root, { recursive: true, force: true })
+      }
+    },
+    20_000,
+  )
+
   test('tools/call query_index delegates to IndexManager.queryBlended and returns content', async () => {
     const { stub, state } = makeIndexManagerStub({
       results: [
@@ -861,7 +1172,11 @@ describe('createMcpServer', () => {
           indexedHash: 'indexed-bytes',
           relatedFiles: [
             { path: 'src/b.ts', score: 1, reason: 'imports' },
-            { path: 'private/omitted.ts', score: 1, reason: 'not in the response' },
+            {
+              path: 'private/omitted.ts',
+              score: 1,
+              reason: 'not in the response',
+            },
           ],
         },
         { path: 'src/b.ts', score: 1, matchedOn: ['path'] },
@@ -888,7 +1203,8 @@ describe('createMcpServer', () => {
       expect(payload.kind).toBe('query_index_result')
       expect(payload.totalIndexed).toBe(2)
       expect(payload.results[0]).toMatchObject({
-        path: 'src/a.ts', indexedHash: 'indexed-bytes',
+        path: 'src/a.ts',
+        indexedHash: 'indexed-bytes',
         relatedFiles: [{ path: 'src/b.ts', score: 1, reason: 'imports' }],
         relatedFilesOmittedForLength: true,
       })
@@ -907,12 +1223,14 @@ describe('createMcpServer', () => {
     const { stub, state } = makeMemoryRepositoryStub({
       result: {
         ...emptyRetrievalResult(),
-        historicalContext: [{
-          eventIds: [],
-          summary: 'forgotten content from a legacy adapter',
-          score: 0.9,
-          reasons: [],
-        }],
+        historicalContext: [
+          {
+            eventIds: [],
+            summary: 'forgotten content from a legacy adapter',
+            score: 0.9,
+            reasons: [],
+          },
+        ],
         matchedTasks: [
           {
             taskId: TaskIdSchema.parse('task:stub'),
