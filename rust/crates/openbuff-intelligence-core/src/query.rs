@@ -2703,7 +2703,14 @@ mod tests {
             "import { delta } from './a';\nexport const other = delta();",
         )
         .unwrap();
-        let inc = engine.op_reconcile(&json!({"handle":handle})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let inc = loop {
+            let res = engine.op_reconcile(&json!({"handle":handle})).unwrap();
+            if res["noOp"] != true || std::time::Instant::now() >= deadline {
+                break res;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
         assert_eq!(inc["filesHashed"], 1);
         assert_eq!(
             engine

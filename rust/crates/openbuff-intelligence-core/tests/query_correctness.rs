@@ -61,6 +61,27 @@ impl Project {
     fn reconcile(&mut self) -> Value {
         self.call("reconcile", json!({}))
     }
+
+    fn wait_until<T>(&mut self, label: &str, mut f: impl FnMut(&mut Self) -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(value) = f(self) {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for watch delivery: {label}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn reconcile_after_watch(&mut self, label: &str) -> Value {
+        self.wait_until(label, |p| {
+            let res = p.reconcile();
+            (res["noOp"] != true).then_some(res)
+        })
+    }
 }
 
 impl Drop for Project {
@@ -160,23 +181,25 @@ fn nested_ignore_files_filter_live_queries_and_reconcile_unignored_files() {
         vec!["src/child/b.ts", "src/child/e.ts"]
     );
     p.write("src/child/.gitignore", "[ab].ts\n!a.ts\n");
-    assert!(!paths(&p.query(json!({"query":"NestedWidget"}))).contains(&"src/child/b.ts"));
+    p.wait_until("update .gitignore", |p| {
+        (!paths(&p.query(json!({"query":"NestedWidget"}))).contains(&"src/child/b.ts"))
+            .then_some(())
+    });
     p.reconcile();
     assert_eq!(
         paths(&p.call("lookup_files", lookup.clone())),
         vec!["src/child/a.ts", "src/child/e.ts"]
     );
     fs::remove_file(p.root.join("src/child/.openbuffignore")).unwrap();
-    p.reconcile();
+    p.reconcile_after_watch("remove .openbuffignore");
     assert_eq!(
         paths(&p.call("lookup_files", lookup.clone())),
         vec!["src/child/a.ts", "src/child/c.ts", "src/child/e.ts"]
     );
     p.write("src/child/.openbuffignore", "*.ts\n!e.ts\n");
-    assert_eq!(
-        paths(&p.call("lookup_files", lookup.clone())),
-        vec!["src/child/e.ts"]
-    );
+    p.wait_until("rewrite .openbuffignore", |p| {
+        (paths(&p.call("lookup_files", lookup.clone())) == vec!["src/child/e.ts"]).then_some(())
+    });
     p.reconcile();
     assert_eq!(
         paths(&p.call("lookup_files", lookup)),
@@ -238,7 +261,7 @@ fn unchanged_importers_follow_additions_shadowing_and_deletions() {
     let refs = json!({"mode":"references", "from":"b.ts"});
     assert!(paths(&p.query(refs.clone())).is_empty());
     p.write("b.ts", "export function invoice() {return 2}");
-    let added = p.reconcile();
+    let added = p.reconcile_after_watch("add b.ts");
     assert_eq!(added["filesHashed"], 1);
     assert_eq!(added["filesParsed"], 1);
     assert_eq!(
@@ -259,29 +282,28 @@ fn unchanged_importers_follow_additions_shadowing_and_deletions() {
         ["a.ts"]
     );
     p.write("b.js", "export function invoice() {}");
-    p.reconcile();
+    p.reconcile_after_watch("add b.js");
     let js_refs = json!({"mode":"references", "from":"b.js"});
     assert!(paths(&p.query(js_refs.clone())).is_empty());
     fs::remove_file(p.root.join("b.ts")).unwrap();
     assert_eq!(
-        p.reconcile()["invalidatedClosure"],
+        p.reconcile_after_watch("remove b.ts")["invalidatedClosure"],
         json!(["a.ts", "b.ts", "consumer.ts"])
     );
     assert_eq!(paths(&p.query(js_refs.clone())), ["a.ts"]);
     p.write("b.ts", "export const invoice = 0;");
-    assert_eq!(p.reconcile()["filesHashed"], 1);
+    assert_eq!(p.reconcile_after_watch("re-add b.ts")["filesHashed"], 1);
     assert!(paths(&p.query(js_refs.clone())).is_empty());
     assert_eq!(paths(&p.query(refs.clone())), ["a.ts"]);
     p.call("reconcile", json!({"force":true}));
     assert_eq!(paths(&p.query(refs)), ["a.ts"]);
     fs::remove_file(p.root.join("b.ts")).unwrap();
     fs::remove_file(p.root.join("b.js")).unwrap();
-    p.reconcile();
+    p.wait_until("remove b.ts and b.js", |p| {
+        p.reconcile();
+        (p.query(json!({"mode":"neighbors","from":"a.ts"}))["outgoing"] == json!([])).then_some(())
+    });
     assert!(paths(&p.query(js_refs)).is_empty());
-    assert_eq!(
-        p.query(json!({"mode":"neighbors","from":"a.ts"}))["outgoing"],
-        json!([])
-    );
 }
 
 #[test]
@@ -594,6 +616,9 @@ fn raw_queries_report_pending_watch_events_even_on_empty_results() {
     assert_ne!(clean["sourceDigest"], clean["retrievalDigest"]);
     assert_eq!(clean["retrievalDigest"], manifest["retrievalDigest"]);
     p.write("other.ts", "export const newtoken = 1");
+    p.wait_until("modify other.ts", |p| {
+        (p.query(json!({"mode":"search","query":"missing"}))["uncertainty"] == true).then_some(())
+    });
     for mode in [
         "search",
         "explain",
@@ -732,8 +757,10 @@ fn failed_publication_preserves_pending_watch_events_for_raw_queries() {
     p.write("changed.ts", "export class Original {}");
     let original = p.reconcile();
     p.write("changed.ts", "export class Replacement {}");
-    let pending = p.query(json!({"query":"Replacement"}));
-    assert_eq!(paths(&pending), ["changed.ts"]);
+    let pending = p.wait_until("modify changed.ts", |p| {
+        let resp = p.query(json!({"query":"Replacement"}));
+        (paths(&resp) == ["changed.ts"]).then_some(resp)
+    });
     let conflict = p.call("reconcile", json!({"expectedEpoch":99}));
     assert_eq!(conflict["state"], "conflict");
     let replay = p.call("lookup_files", json!({"paths":["changed.ts"]}));
@@ -760,8 +787,10 @@ fn newer_watch_events_replace_pending_inline_content_before_publication() {
         json!({"changes":[{"path":"a.ts", "content":"export class Inline {}"}]}),
     );
     p.write("a.ts", "export class Overwrite {}");
-    let current = p.call("lookup_files", json!({"paths":["a.ts"]}));
-    assert_eq!(current["results"][0]["symbols"], json!(["Overwrite"]));
+    let current = p.wait_until("overwrite a.ts", |p| {
+        let resp = p.call("lookup_files", json!({"paths":["a.ts"]}));
+        (resp["results"][0]["symbols"] == json!(["Overwrite"])).then_some(resp)
+    });
     assert_eq!(current["uncertainty"], true);
     assert!(paths(&p.query(json!({"query":"Inline"}))).is_empty());
     assert_eq!(paths(&p.query(json!({"query":"Overwrite"}))), ["a.ts"]);
