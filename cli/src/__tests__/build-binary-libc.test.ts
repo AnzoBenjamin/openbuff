@@ -4,6 +4,7 @@ import {
   OPENTUI_SMOKE_OK_MARKER,
   assertOpentuiSmokeOutput,
   buildOpentuiSmokeArgs,
+  openTuiBundleFolders,
   resolveTargetOpentuiLibc,
 } from '../../scripts/build-binary'
 
@@ -46,6 +47,22 @@ describe('resolveTargetOpentuiLibc', () => {
         resolveTargetOpentuiLibc(platform, { OPENTUI_LIBC: 'not-a-libc' }),
       ).toBeNull()
     }
+  })
+})
+
+describe('OpenTUI compile inputs', () => {
+  it('stages both Linux libc imports for the target architecture', () => {
+    for (const arch of ['arm64', 'x64']) {
+      expect(openTuiBundleFolders('linux', arch)).toEqual([
+        `core-linux-${arch}`,
+        `core-linux-${arch}-musl`,
+      ])
+    }
+  })
+
+  it('stages only the platform package on macOS and Windows', () => {
+    expect(openTuiBundleFolders('darwin', 'arm64')).toEqual(['core-darwin-arm64'])
+    expect(openTuiBundleFolders('win32', 'x64')).toEqual(['core-win32-x64'])
   })
 })
 

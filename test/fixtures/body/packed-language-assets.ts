@@ -178,11 +178,11 @@ assert(existsSync(sidecar),'Build the selected local intelligence companion befo
 run('cli-build',[bun,'--no-env-file','--no-install','run','cli/scripts/build-binary.ts',binary,version],root,
   { OPENBUFF_COMPILER_BIN:bun, OPENBUFF_INTELLIGENCE_BINARY:sidecar },260)
 const bin=join(root,'cli/bin')
-const releaseList=run('cli-release-file-list',['/usr/bin/bash','cli/scripts/release-tarball-files.sh',bin,binary]).trim().split('\n')
+const releaseList=run('cli-release-file-list',['/usr/bin/bash','cli/scripts/release-tarball-files.sh',bin,binary,'linux-x64','rust-sqlite']).trim().split('\n')
 assert.deepEqual(releaseList.filter(name=>name.startsWith('tree-sitter-queries/')).sort(),queries.map(name=>`tree-sitter-queries/${name}`))
 for(const file of wasms) assert(releaseList.includes(file),`CLI archive omitted ${file}`)
 const lane=readFileSync(join(root,'.github/workflows/cli-release-build.yml'),'utf8')
-assert.equal([...lane.matchAll(/bash cli\/scripts\/release-tarball-files\.sh cli\/bin "\$BINARY_FILE"/g)].length,2)
+assert.equal([...lane.matchAll(/bash cli\/scripts\/release-tarball-files\.sh "\$\{TARBALL_ARGS\[@\]\}"/g)].length,2)
 assert.equal([...lane.matchAll(/QUERY_COUNT=\$\(tar -tzf /g)].length,2)
 const cliArchive=join(out,'openbuff-b24-linux-x64.tar.gz')
 run('cli-archive',['/usr/bin/tar','-czf',cliArchive,'-C',bin,...releaseList])

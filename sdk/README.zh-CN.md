@@ -1,4 +1,4 @@
-<!-- translation-source: sdk/README.md; sha256: e70c18fd48f11316d2b0bec6a9ad3f0c5b27bb99ac9a9588fdc58a4865bfcc5d -->
+<!-- translation-source: sdk/README.md; sha256: 225086dec305ce8f8144c06c223ec50b38af20f98579d61a4b29564352227969 -->
 # Openbuff SDK
 
 [English](README.md) | 简体中文
@@ -257,6 +257,27 @@ try {
 `trust.projectConfig`（`'trusted'` 或 `'untrusted'`）。祖先目录配置
 信任、额外可读根目录信任和执行信任是彼此独立的授权。
 不要仅因模型或仓库提出请求就授予这些权限。
+
+<a id="local-source-index"></a><!-- translation-anchor -->
+
+### 本地源索引
+
+对受信任的本地目录使用 `createSourceIndex`。控制器选择一个后端并检查仓库权限。显式请求原生后端时，如果该后端不可用，请求将失败。默认不会调用嵌入服务。向运行注入 `sourceIndex` 的宿主负责其生命周期。使用完毕后调用 `close()`，等待未完成的查询结束，并在最后一个用户退出后释放原生连接。
+
+<!-- sdk-example: source-index.ts -->
+```ts
+import { createSourceIndex } from '@openbuff/sdk'
+
+const source = createSourceIndex({ root: process.cwd(), config: {} })
+try {
+  const answer = await source.query('invoice', { limit: 5 })
+  console.log(answer.status.backend, answer.status.freshness, answer.results)
+} finally {
+  await source.close()
+}
+```
+
+虚拟工作区请使用 `projectFiles` 或宿主适配器。直接源控制器可以读取本地工作区，避免将其暴露给不受信任的智能体或经过过滤的视图。
 
 <a id="filesystem-broker-and-authenticated-read-anchors"></a><!-- translation-anchor -->
 

@@ -61,15 +61,31 @@ openbuff --continue <conversation-id>
 | Ctrl+T | 折叠或展开智能体活动。 |
 | Page Up / Page Down | 滚动聊天。 |
 | F6 | 进入或离开聊天中的可见控件；Tab 在控件间移动。 |
+| F2 / F3 / F4 | Files（文件） / Changes（更改） / 完整 Chat（聊天）。 |
+| F5 | 在宽终端中切换文档窗格与停靠 Chat 的焦点。 |
 | F7 | Workspace。 |
 | F8 | Agents。 |
 | F9 | 普通聊天中打开 Extensions；缺少提供商的设置界面可能用它进入设置。 |
 | F10 | Jobs。 |
 | Esc / Ctrl+C | 局部面板和编辑器优先处理；未被占用时中断活动任务。输入框非空时，Ctrl+C 会先清除草稿。 |
 
-快捷键与当前焦点有关。请查看所在界面的底部提示，或在支持的界面按 `?`。不要假设阅读器或对话框中的 F 键与聊天中含义相同。
+快捷键与当前焦点有关。在 Files 和 Changes 中，顶部共享栏显示当前工作树和 Git 分支，聚焦的列表、差异或编辑器底部显示紧凑操作栏，按 **F6 操作** 可打开分组命令和快捷键。Chat 持有输入时，F6 仍用于进入或离开会话控件。
 
-在本地工作区中，按 **F7 → 工作区 → R 已保存视图** 打开私有视图检查点。按 **S** 保存当前路由、未发送的输入框草稿和附件、编辑器标签页、分屏及锚点。按 **Enter** 在验证工作树范围和恢复限制后还原；不会运行命令或提示词。按 **X** 删除视图记录，但编辑器恢复记录仍可用。
+使用 `/files` 可在不发送提示词的情况下浏览本地目录和阅读源码；使用 `/changes` 可审阅当前已暂存、未暂存、未跟踪和冲突路径（也可通过 Ctrl+P、顶部 **Chat / Files / Changes** 导航栏或 **F7 → F 文件 / G 更改** 打开）。终端达到 150 列 × 28 行及以上时，Files 和 Changes 会与同一实时 Chat 并排停靠，按 **F5** 切换焦点；较窄终端使用单主窗格。提问和命令审批始终优先，完成后回到原窗格和阅读位置。在源码或差异预览中，按 **V** 选择行范围，按 **A** 将带路径、行号和版本标记的快照（上限 32 KiB）加入输入框上下文，不会自动发送。点击已完成回答上的 **Citations** 或使用 **Ctrl+P → Answer citations** 可按顺序列出回答引用的源码位置，按 **P** 在 Files 中打开对应位置，按 **F4** 返回 Chat。
+
+在 Files 列表中，按 **.** 切换隐藏文件，顶部也可切换与搜索共享的 **Hidden / Ignored** 范围；按 **Q** 打开模糊 Quick Open，按 **Ctrl+Shift+F** 打开包含未保存缓冲区的项目字面文本搜索，按 **Ctrl+Shift+L** 定位当前文件。256 KiB 以内的完整 UTF-8 文本支持按 **E** 编辑、**Ctrl+S** 经仓库写入权限校验后保存、**Ctrl+Z/Y** 撤销重做（保留最新 100 步 / 8 MiB 预算）、**Ctrl+D** 多选匹配、阅读模式 **B** 块选择、**W** 自动换行、**/** 查找、**G** 跳行，以及 **2 / 3 / 4** 垂直或水平拆分与切换视图；超大文本保持只读窗口（**N** 下一窗口，**G** 查找源行）。外部修改干净文件时自动重载，修改脏缓冲区时保留本地草稿并支持 **I** 对比基准/本地/磁盘、双击 **O** 采用磁盘版本或对比后双击 **M** 更新保存基准。未保存编辑会写入项目外的私有恢复存储，按 **Ctrl+Shift+R** 可查看启动恢复草稿；按 **Ctrl+Shift+H** 打开带预览和逐文件撤销的项目内替换，按 **Ctrl+Shift+N** 打开受保护的新建、另存为、移动或删除；阅读模式下按 **S / D / R / H / C / F / L / Z / U** 按需触发语言服务操作与重构预览。
+
+在 **Changes** 中，按 **S** 切换全部、已暂存和未暂存范围，**B** 比较分支合并基线，**Z** 查看 HEAD 到工作树的合并更改，**E** 审阅单个提交，**H / L** 查看文件历史或逐行追溯（blame），**F6** 还支持比较两个版本、审阅贮藏（stash）快照以及三方文本冲突合并（**Resolve three-way conflict**，保存仅写入工作树而不自动暂存）。按 **[ / ]** 跳转差异块，**, / .** 切换路径，**W** 切换统一/并排差异，**T** 折叠上下文，**J** 显示空白标记。按 **K** 标记当前版本已查看，**C** 在选中差异行保存私有审查备注，**N** 打开备注列表（支持筛选、回复、导出 MD/JSON、按 **A** 加入输入框以及按 **L** 查看关联运行证据）。在受支持的本地 Linux、macOS 和 Windows 普通工作树上，按 **G** 预览并精确暂存或取消暂存文件/差异块/选中行，按 **D** 预览并丢弃未暂存修改（保留私有丢弃恢复记录，按 **U** 可校验恢复），按 **P** 审阅完整暂存补丁并确认本地提交。`/captured-changes` 打开历史智能体差异回执，`/git-status` 与 `/changes <args>` 输出简短 Git 状态。
+
+### 任务终端与问题面板
+
+**F10 Jobs → T 任务终端**（或 **Ctrl+P**）打开本地终端列表。按 **N** 并回车确认可在当前工作树中以你的操作系统权限启动交互式 Shell（Linux/macOS/Windows 本地 PTY/ConPTY；附加会话和 PLAN 模式不可用）。按 **F6 控制** 可查看冻结输出尾部、提取编译器问题（**Capture Problems**）或停止当前子进程；退出视图或按 **F4** 返回 Chat 不会中断运行中的终端，退出 Openbuff 时会停止所属终端子进程（不保证清理所有后代进程，重启 CLI 后不自动恢复终端）。**F10 Jobs → P 问题** 汇总编辑器诊断、智能体验证诊断和任务捕获诊断，支持按严重程度（**S**）与来源（**F**）筛选、打开实时缓冲区位置（**Enter**）或查看只读磁盘预览（**D**）。
+
+### 工作看板、停靠栏与偏好设置
+
+按 **F7 → B 工作看板**（或 **Ctrl+P → Workboard**）可在待处理、全部、已固定、运行中和最近五个标签页中统一查看会话、授权分配、本地任务和未解决的审查备注；按 **T 待我处理** 查看最早的待处理项（浏览或查看不会自动接受分配、解决备注或启动任务），按 **P** 切换私有固定项。按 **D 停靠栏** 管理当前配置档案准入的本地工作树规范路径与分组，支持只读跨工作树观测及经草稿/脏缓冲区/项目信任检查后的显式切换（**Enter → Y**）。按 **S 偏好设置** 可审阅并保存主题、启动页面和自动复制设置；按 **K 导航键位** 可将聊天主界面导航重映射为单个功能键或双键和弦（如 **F12 B**）、设为 **Off** 或恢复 **Inherit**，并在保存前检查按键冲突。
+
+在本地 **F7 Workspace** 中，按 **R 已保存视图** 打开私有视图检查点。按 **S** 保存当前路由、未发送的输入框草稿和附件、编辑器标签页、分屏及锚点。按 **Enter** 在验证工作树范围和恢复限制后还原；不会运行命令或提示词。按 **X** 删除视图记录，但编辑器恢复记录仍可用。
 
 <a id="attachments-and-queued-work"></a><!-- translation-anchor -->
 
@@ -248,7 +264,7 @@ Default、Plan、Execute Plan 的偏好会跨 New Chat 和重启保存。计划�
 | `/memory` | 检查六层项目记忆（`status`、`history`、`verify`、`preferences`、`strategies`、`backup`、`restore`、`playbooks`、`correct`、`forget`、`pin`）。 |
 | `/memory operator` | 通过操作者流程审阅对受支持本地记忆和知识的明确修改。 |
 
-源码索引结合路径、符号、图关系、文档和命令。缓存或过期代际会显示对应状态。依赖检索线索前应实际读取源码；预期文件缺失时检查 `/index`。
+用 `/index status` 检查选定的引擎、文件上限和监视范围。即使所有文件都已索引，监视有缺口时也无法确认新鲜度。用 `/index explain <query>` 查看匹配依据，再阅读源码确认。需要恢复时，先用 `/index recover` 预览，再在同一聊天中提交回执。
 
 `knowledge.md` 是可编辑的项目指导。持久化知识、决策、聊天原文召回和流程规则有各自的证据与保留要求。记录决策不会自动验证其正确性，复用也不同于重新验证。维护命令可能修改或删除记录，请先阅读界面中的用法和预览/应用要求。详见[仓库智能](repository-intelligence.zh-CN.md)和[记忆智能体边界](agents-and-tools.zh-CN.md#read-only-knowledge-and-memory-agents)。
 
@@ -257,6 +273,33 @@ Default、Plan、Execute Plan 的偏好会跨 New Chat 和重启保存。计划�
 ## 工作区、会话与 Jobs
 
 **F7** 或 `/workspace` 将工作分为需要输入、正在执行、最近会话。Enter 操作当前行。相关功能可用时，N 新建聊天、H 历史、A Activity、J Jobs、C Sessions & inbox、L 将当前会话设置为 Lead、M 托管工作智能体。浏览不会自行启动任务。
+
+### 持久化工作区会话
+
+在安装了 tmux 的 Unix 主机上，可以启动命名工作区会话，在客户端断开后继续保留运行中的编辑器、聊天和任务终端（普通 CLI 启动仍保持相互独立）：
+
+```sh
+openbuff workspace-session start project --root "$PWD"
+# 按 Ctrl+B 再按 D 分离客户端
+openbuff workspace-session status project --root "$PWD"
+openbuff workspace-session attach project --root "$PWD"
+```
+
+使用 `start --detached` 可在后台启动；启动时添加 `--share-tasks` 可允许读取该主机实例的只读工作树任务摘要。在会话内正常退出 Openbuff 可结束会话并释放同名重用；客户端意外断开后可先检查 `status`，再用 `attach --takeover` 接管闲置租约（活动客户端会阻止竞争连接）。远程连接需要在目标主机安装 Openbuff 与 tmux、配置非交互式 OpenSSH 公钥认证，并提供可信管理员确认的单钥 OpenSSH 主机公钥文件与规范绝对路径：
+
+```sh
+openbuff workspace-session start project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub --allow-interactive
+openbuff workspace-session status project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub
+openbuff workspace-session attach project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub --allow-interactive
+openbuff workspace-session tasks project --ssh dev@build.example.org \
+  --root /home/dev/project --host-key /trusted/build.pub \
+  --and ci --ssh dev@ci.example.org --root /srv/project --host-key /trusted/ci.pub
+```
+
+按需传入 `--port`、`--identity` 和 `--remote-cli /absolute/path/to/openbuff`。传输层绕过本地 SSH 配置文件、禁用 Agent 转发并固定所给主机公钥；远程 `start` 与 `attach` 必须显式传入 `--allow-interactive`，连接或身份校验失败时立即中止，不会回退到本地路径或自动重放命令。`workspace-session tasks` 最多汇总 8 台已启用 `--share-tasks` 的 SSH 主机只读任务状态（不含日志或停止控制）。不支持原生 Windows 托管。
 
 <a id="linked-sessions-and-managed-workers"></a><!-- translation-anchor -->
 
@@ -394,6 +437,10 @@ openbuff ext grant my-server search
 
 项目写入需要信任，`--global` 指向用户设置。`openbuff ext probe my-server` 会启动配置的服务器，应只对审阅过的服务器执行。添加 MCP 服务器不自动授权所有工具。Shell 的 `openbuff mcp` 则是通过 stdio 提供 Openbuff 工具，默认只读；修改能力需要明确的 `--mutations`。
 
+### 工作区扩展
+
+在聊天主界面按 **F9 → W** 可发现当前配置档案下 `workspace-extensions/*.extension.json` 中的声明式扩展清单（ACP 套接字附加会话不可用；最多读取 32 个不超过 16 KiB 的普通单链接文件）。按 **Enter** 打开面板、**D** 查看文档、**R** 查看审查快照、**P** 导入问题诊断、**C** 触发已授权的展示动作（如 `show-panel`、`show-document`、`show-review`、`show-diagnostics`），按 **Esc** 返回 MCP 与技能界面。工作区扩展基于显式能力授权，不能执行任意脚本或直接修改工作区文件。
+
 智能体 schema、模型驱动流程、浏览器控制和工具可用性见[智能体与工具参考](agents-and-tools.zh-CN.md)。
 
 <a id="command-directory"></a><!-- translation-anchor -->
@@ -412,6 +459,7 @@ openbuff ext grant my-server search
 | `openbuff run` | 无界面模型或智能体任务。 |
 | `openbuff ext` | 技能和 MCP 设置。 |
 | `openbuff serve` | 通过 stdio 或明确选择的套接字提供 ACP 服务。 |
+| `openbuff workspace-session` | 管理 Unix tmux 持久化工作区会话（`start`、`attach`、`status`）或跨 SSH 主机读取只读任务摘要（`tasks ... --and`）。 |
 | `openbuff jobs` | 读取已启用访问的宿主上、经过认证的工作树任务快照。 |
 | `openbuff service` | 审批、借用、列出、撤销或停止本地命名服务。 |
 | `openbuff mcp` | 通过 MCP 提供本地工具。 |
@@ -429,10 +477,10 @@ openbuff ext grant my-server search
 | --- | --- |
 | 帮助与诊断 | `/help`、`/info`、`/doctor` |
 | 提供商 | `/setup`、`/provider`、`/models`、`/connect` |
-| 导航 | `/workspace`、`/jobs`、`/extensions`、`/history`、`/prompts` |
+| 导航 | `/workspace`、`/files`、`/jobs`、`/extensions`、`/history`、`/prompts` |
 | 上下文与记忆 | `/context`、`/compact`、`/index`、`/usage`、`/memory` |
 | 模式与计划 | `/mode:default`、`/mode:plan`、`/mode:execute_plan`、`/interview`、`/plans`、`/plan-use`、`/resume-plan`、`/update-plan`、`/plan-status`、`/plan-artifact`、`/plan-timeline`、`/lessons` |
-| 改动与审查 | `/diff`、`/changes`、`/review`、`/undo-turn`、`/restore`、`/bisect-turn` |
+| 改动与审查 | `/diff`、`/changes`、`/git-status`、`/captured-changes`、`/review`、`/undo-turn`、`/restore`、`/bisect-turn` |
 | 本地操作 | `/permissions`、`/bash`、`/image`、`/init` |
 | 会话与外观 | `/new`、`/undo`、`/redo`、`/theme:toggle`、`/attach`、`/detach`、`/exit` |
 | 智能体快捷入口 | `/agent:general` 将 `@general-agent` 插入输入框。 |

@@ -274,6 +274,7 @@ export function EditorPane({ root, snapshot, searchTarget, views, preview = fals
   const observeTab = (tab: Tab, disk: WorkspaceFileSnapshot) => {
     const previous = tab.snapshot, buffer = tab.buffer
     const result = observeEditorSnapshot(tab, disk)
+    if (buffer !== tab.buffer) views?.syncRangeWindow?.(tab)
     if (result !== 'reloaded' || buffer !== tab.buffer) return result
     const lineAt = reloadLineMap(previous.text, disk.text)
     tab.scroll = lineAt(tab.scroll)
@@ -423,6 +424,7 @@ export function EditorPane({ root, snapshot, searchTarget, views, preview = fals
       tab.nextOffset = window.nextOffset
       tab.buffer = new EditorBuffer({ path: sourcePath, text: window.text, baseHash: hash(window.text) })
       tab.snapshot = { ...tab.snapshot, text: window.text, fileVersion: window.version, revision: `range:${window.version}:${window.offset}` }
+      views?.syncRangeWindow?.(tab)
       if (record) history.current.visit({ path: sourcePath, line: tab.startLine })
       setPosition(0); clearRange(); render(); setNotice(`Read-only byte window ${window.offset}–${window.nextOffset} / ${window.byteLength} · N next · G source line`)
     } catch (error) { if (!controller.signal.aborted) setNotice(errorText(error)) }
@@ -452,6 +454,7 @@ export function EditorPane({ root, snapshot, searchTarget, views, preview = fals
         tab.startLine = window.startLine; tab.nextOffset = window.nextOffset; tab.scroll = 0
         tab.buffer = new EditorBuffer({ path: target.location.path, text: window.text, baseHash: hash(window.text) })
         tab.snapshot = { ...tab.snapshot, text: window.text, fileVersion: window.version, revision: `range:${window.version}:${window.offset}` }
+        views?.syncRangeWindow?.(tab)
       }
       switchTab(target.location.path, target.location.line, false)
     } catch (error) { if (!controller.signal.aborted) setNotice(`Cannot reopen ${target.location.path}: ${errorText(error)}`) }

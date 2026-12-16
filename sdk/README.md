@@ -243,6 +243,25 @@ select `trustProjectConfig`; with explicit `hostConfiguration`, use its
 trust, additional readable-root trust and execution trust are separate grants.
 Do not grant them merely because a model or repository asks.
 
+### Local source index
+
+Use `createSourceIndex` for a trusted local directory. The controller selects one backend and checks repository authority. An explicit native request fails if unavailable. The default makes no embedding calls. A host that injects `sourceIndex` into a run owns its lifetime. Call `close()` when finished to drain pending queries and release the native connection after its last user.
+
+<!-- sdk-example: source-index.ts -->
+```ts
+import { createSourceIndex } from '@openbuff/sdk'
+
+const source = createSourceIndex({ root: process.cwd(), config: {} })
+try {
+  const answer = await source.query('invoice', { limit: 5 })
+  console.log(answer.status.backend, answer.status.freshness, answer.results)
+} finally {
+  await source.close()
+}
+```
+
+Use `projectFiles` or a host adapter for virtual workspaces. A direct source controller can read the local workspace. Keep it outside untrusted agents and filtered views.
+
 ### Filesystem broker and authenticated read anchors
 
 Filesystem tools operate through `CodebuffFileSystem`. With `cwd`, no custom

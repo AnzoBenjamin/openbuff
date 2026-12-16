@@ -1,14 +1,21 @@
-import { dirname, resolve } from 'node:path'
+import { lstatSync, realpathSync } from 'node:fs'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 import {
   createConfiguredEmbedder,
+  getConfigDir,
   getHarnessStateDir,
   loadProviderConfigSync,
   MemoryV2OperatorService,
   ProjectIdSchema,
 } from '@openbuff/sdk'
 
-import { getMemoryAuthoritySelection } from '../../utils/env'
+import {
+  getMemoryAuthoritySelection,
+  getMemoryConfigEnv,
+  getSystemProcessEnv,
+  type MemoryAuthoritySelection,
+} from '../../utils/env'
 import { getProjectRoot, getProjectStorageKey } from '../../project-files'
 import {
   BunSQLiteMemoryRepository,
@@ -34,12 +41,20 @@ export type MemoryV2ProviderBundle<
 export type MemoryV2ProviderUnavailable = {
   status: 'unavailable'
   requestedAuthority: string
-  effectiveAuthority: 'json-v1' | 'sqlite-v2-opt-in'
-  projectId?: ReturnType<typeof ProjectIdSchema.parse>
-  reason?: 'invalid-authority' | 'storage-unavailable' | 'reset-during-open'
   degradation: string
   retryable: boolean
-}
+} & (
+  | {
+      effectiveAuthority: 'json-v1' | 'sqlite-v2-opt-in'
+      projectId?: ReturnType<typeof ProjectIdSchema.parse>
+      reason?: 'invalid-authority' | 'storage-unavailable' | 'reset-during-open'
+    }
+  | {
+      effectiveAuthority: 'disabled'
+      projectId: ReturnType<typeof ProjectIdSchema.parse>
+      reason: 'disabled' | 'configuration-unavailable'
+    }
+)
 
 export type MemoryV2ProviderResult<
   Repository extends BunSQLiteMemoryRepository = BunSQLiteMemoryRepository,
@@ -47,6 +62,7 @@ export type MemoryV2ProviderResult<
 
 type RepositoryOpener<Repository extends BunSQLiteMemoryRepository> = (
   root: string,
+  options: BunSQLiteMemoryRepositoryOptions,
 ) => Promise<
   | { status: 'ok'; repository: Repository }
   | Extract<BunSQLiteMemoryRepositoryOpenResult, { status: 'error' }>
@@ -54,6 +70,7 @@ type RepositoryOpener<Repository extends BunSQLiteMemoryRepository> = (
 
 type Resource<Repository extends BunSQLiteMemoryRepository> = {
   root: string
+  settingsKey: string
   authority: 'shadow-v2' | 'sqlite-v2-opt-in'
   requestedAuthority: string
   projectId: ReturnType<typeof ProjectIdSchema.parse>
@@ -66,6 +83,7 @@ type Resource<Repository extends BunSQLiteMemoryRepository> = {
 
 type Pending<Repository extends BunSQLiteMemoryRepository> = {
   root: string
+  settingsKey: string
   authority: 'shadow-v2' | 'sqlite-v2-opt-in'
   requestedAuthority: string
   projectId: ReturnType<typeof ProjectIdSchema.parse>
@@ -73,39 +91,68 @@ type Pending<Repository extends BunSQLiteMemoryRepository> = {
   promise: Promise<Resource<Repository> | MemoryV2ProviderUnavailable>
 }
 
-const defaultOpener: RepositoryOpener<BunSQLiteMemoryRepository> = (root) => {
-  const options: BunSQLiteMemoryRepositoryOptions = { repositoryRoot: root }
-  // P8 wave 2b composition root: advisory concept recall is composed here so
-  // the repository stays storage-only. This mirrors the exact indexing config
-  // loading used by the query_index handler in codebuff-client.ts. ANY failure
-  // (config load, embedder routing) degrades to recallExpander === undefined
-  // and never blocks the open.
+const defaultOpener: RepositoryOpener<BunSQLiteMemoryRepository> = (_, options) =>
+  openBunSQLiteMemoryRepository(options)
+
+/** Resolve existing ancestors without creating anything on a read-only open. */
+function canonicalPath(path: string): string {
+  if (lstatSync(path, { throwIfNoEntry: false })) return realpathSync.native(path)
+  const parent = dirname(path)
+  if (path === parent) throw new Error('Storage root unavailable.')
+  return resolve(canonicalPath(parent), basename(path))
+}
+
+function preferencePath(root: string, profile: string): string {
+  const directory = resolve(profile, 'memory')
+  const file = resolve(directory, 'preferences.json')
+  const fromProject = relative(canonicalPath(resolve(root)), canonicalPath(directory))
+  if (!isAbsolute(fromProject) && fromProject !== '..' && !fromProject.startsWith(`..${sep}`)) {
+    throw new Error('Global memory preferences require a profile outside the project.')
+  }
+  for (const path of [profile, directory, file]) {
+    const stat = lstatSync(path, { throwIfNoEntry: false })
+    if (!stat) continue
+    const privateMode = path === profile ? 0o022 : 0o077
+    if (
+      (path === file ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory()) ||
+      (process.platform !== 'win32' &&
+        (stat.uid !== process.getuid?.() || (stat.mode & privateMode) !== 0))
+    ) throw new Error('Unsafe global memory preference storage.')
+  }
+  return file
+}
+
+function repositorySettings(root: string, env: NodeJS.ProcessEnv) {
+  const configEnv = getMemoryConfigEnv(env)
+  const profile = resolve(getConfigDir({
+    OPENBUFF_CONFIG_DIR: configEnv.OPENBUFF_CONFIG_DIR,
+    XDG_CONFIG_HOME: configEnv.XDG_CONFIG_HOME,
+    APPDATA: configEnv.APPDATA,
+  }))
+  configEnv.OPENBUFF_CONFIG_DIR = profile
+  const { config } = loadProviderConfigSync({ cwd: root, env: configEnv })
+  const memory = config.intelligence?.memory
+  if (memory?.enabled === false) return null
+  const retention = memory?.retention
+  const options: BunSQLiteMemoryRepositoryOptions = {
+    repositoryRoot: root,
+    userGlobalPreferencesPath: preferencePath(root, profile),
+    contextArchiveRetention: retention && {
+      mode: 'rolling',
+      ttlMs: retention.archiveDays * 86_400_000,
+      maxSnapshots: retention.maxSnapshots,
+      maxBytes: retention.maxLogicalBytes,
+    },
+  }
+  // Semantic expansion is advisory. A routing failure must still allow local memory.
+  const semantic = config.indexing.enabled ? config.indexing.semantic : undefined
+  let embed: ConceptEmbedFn | null = null
   try {
-    const indexingConfig = loadProviderConfigSync().config.indexing
-    // Concept recall honors the openbuff.json contract consistently with the
-    // query_index handler: the parent indexing.enabled=false flag suppresses
-    // ALL embedding API calls (including memory semantic recall) even when
-    // indexing.semantic.enabled is true, and semantic recall additionally
-    // requires semantic.enabled + a configured model.
-    const semantic =
-      indexingConfig.enabled === false
-        ? null
-        : (indexingConfig.semantic ?? null)
-    const embed: ConceptEmbedFn | null =
-      semantic?.enabled && semantic.model
-        ? (createConfiguredEmbedder(semantic.model) ?? null)
-        : null
+    if (semantic?.enabled && semantic.model) {
+      embed = createConfiguredEmbedder(semantic.model, configEnv)
+    }
     if (embed) {
-      // The store lives at <projectRoot>/.openbuff/memory/memory-v2.sqlite
-      // (the repository's default database path); the concept vector cache is
-      // keyed by the project root derived from that database path.
-      const databasePath = resolve(
-        root,
-        '.openbuff',
-        'memory',
-        'memory-v2.sqlite',
-      )
-      const projectRoot = resolve(dirname(databasePath), '..', '..')
+      const projectRoot = resolve(root)
       options.recallExpander = (params) =>
         expandConceptRecall({
           projectRoot,
@@ -122,7 +169,10 @@ const defaultOpener: RepositoryOpener<BunSQLiteMemoryRepository> = (root) => {
     )
     // Advisory only: recall expansion stays off when composition fails.
   }
-  return openBunSQLiteMemoryRepository(options)
+  const settingsKey = JSON.stringify([
+    options.userGlobalPreferencesPath, memory, semantic, embed?.cacheKey,
+  ])
+  return { options, settingsKey }
 }
 
 function projectIdForRoot(
@@ -145,6 +195,7 @@ export class ProjectMemoryV2Provider<
   constructor(
     private readonly opener: RepositoryOpener<Repository> = defaultOpener as RepositoryOpener<Repository>,
     private readonly getHarnessDir: () => string = getHarnessStateDir,
+    private readonly getEnv: () => NodeJS.ProcessEnv = getSystemProcessEnv,
   ) {}
 
   private unavailable(
@@ -221,8 +272,31 @@ export class ProjectMemoryV2Provider<
 
   async open(
     root: string,
-    authority = getMemoryAuthoritySelection(),
+    selected?: MemoryAuthoritySelection,
   ): Promise<MemoryV2ProviderResult<Repository>> {
+    const env = this.getEnv()
+    const authority = selected ?? getMemoryAuthoritySelection(env.OPENBUFF_MEMORY_AUTHORITY ?? '')
+    const projectId = projectIdForRoot(root)
+    let settings: ReturnType<typeof repositorySettings> | undefined
+    try {
+      settings = repositorySettings(root, env)
+    } catch {
+      // An unreadable policy or unsafe profile must not activate default storage.
+    }
+    if (!settings) {
+      await this.close()
+      return {
+        status: 'unavailable',
+        requestedAuthority: authority.requested,
+        effectiveAuthority: 'disabled',
+        projectId,
+        reason: settings === null ? 'disabled' : 'configuration-unavailable',
+        degradation: settings === null
+          ? 'Memory is disabled by intelligence.memory.enabled.'
+          : 'Memory configuration or private preference storage is unavailable.',
+        retryable: settings !== null,
+      }
+    }
     if (authority.effective === 'json-v1') {
       await this.close()
       return {
@@ -238,8 +312,11 @@ export class ProjectMemoryV2Provider<
     }
 
     const effectiveAuthority = authority.effective
+    const { options, settingsKey } = settings
     if (
       this.current?.root === root &&
+      this.current.projectId === projectId &&
+      this.current.settingsKey === settingsKey &&
       this.current.authority === effectiveAuthority &&
       !this.current.retired
     ) {
@@ -247,25 +324,38 @@ export class ProjectMemoryV2Provider<
     }
     if (
       this.pending?.root === root &&
+      this.pending.projectId === projectId &&
+      this.pending.settingsKey === settingsKey &&
       this.pending.authority === effectiveAuthority
     ) {
       const result = await this.pending.promise
       return 'repository' in result ? this.acquire(result) : result
     }
-    if (this.current || this.pending) await this.close()
-
+    const closing = this.current || this.pending ? this.close() : undefined
     const generation = this.generation
-    const projectId = projectIdForRoot(root)
     const pending: Pending<Repository> = {
       root,
+      settingsKey,
       authority: effectiveAuthority,
       requestedAuthority: authority.requested,
       projectId,
       generation,
       promise: Promise.resolve(null as never),
     }
-    pending.promise = this.opener(root)
+    // Publish the pending key before awaiting retirement. A later disable or
+    // policy change can then invalidate this open while the old store closes.
+    const openRepository = async () => {
+      if (closing) await closing
+      if (generation !== this.generation) return null
+      return this.opener(root, options)
+    }
+    pending.promise = openRepository()
       .then(async (opened) => {
+        if (!opened) {
+          return this.unavailable(
+            authority.requested, effectiveAuthority, projectId, 'reset-during-open', true,
+          )
+        }
         if (opened.status === 'error') {
           if (this.pending === pending) this.pending = null
           return this.unavailable(
@@ -288,6 +378,7 @@ export class ProjectMemoryV2Provider<
         }
         const resource: Resource<Repository> = {
           root,
+          settingsKey,
           authority: effectiveAuthority,
           requestedAuthority: authority.requested,
           projectId,
@@ -334,7 +425,7 @@ const projectMemoryV2Provider = new ProjectMemoryV2Provider()
 
 export function getProjectMemoryV2Provider(
   root = getProjectRoot(),
-  authority = getMemoryAuthoritySelection(),
+  authority?: MemoryAuthoritySelection,
 ): Promise<MemoryV2ProviderResult> {
   return projectMemoryV2Provider.open(root, authority)
 }

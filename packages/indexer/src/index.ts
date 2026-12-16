@@ -50,6 +50,15 @@ export {
   releaseIndexGenerationPin,
 } from './index-retention'
 export type { IndexRetentionReport } from './index-retention'
+export { createSourceIndex } from './source-index'
+export type {
+  OwnedSourceIndex,
+  SourceAnswer,
+  SourceIndexController,
+  SourceIndexOptions,
+  SourceIndexReader,
+  SourceQuery,
+} from './source-index'
 export { IndexManager } from './index-manager'
 export { buildMetadataIndex, updateMetadataIndex } from './metadata-indexer'
 export {

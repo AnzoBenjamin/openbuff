@@ -35,11 +35,36 @@ test('invalid SSH identities, roots, ports and host protocol versions fail befor
     { hostname: 'bad name' },
     { port: 0 },
     { remoteCli: 'not absolute' },
+    { hostKey: '' },
+    { hostKey: '/bad\nkey.pub' },
+    { identityFile: '/bad\nidentity' },
   ]) {
     expect(() => buildSshArgv({ ...target, ...t }, '/pin', request)).toThrow()
   }
+  for (const badPin of ['', '/tmp/pin"quote', '/tmp/pin\nnext']) {
+    expect(() => buildSshArgv(target, badPin, request)).toThrow()
+  }
   expect(() => buildSshArgv(target, '/pin', { ...request, root: 'relative' })).toThrow()
   expect(workspaceRequest.safeParse({ ...request, protocol: 2 }).success).toBe(false)
+})
+
+test('host key loader allows comments and blank lines while rejecting multi-key bundles and malformed base64', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'openbuff-hostkey-'))
+  try {
+    const commentedKey = path.join(directory, 'commented.pub')
+    writeFileSync(commentedKey, '# pinned host key\n\nssh-ed25519 Zml4dHVyZQ== operator@example\n')
+    expect(() => createSshWorkspaceTransport({ ...target, hostKey: commentedKey })).not.toThrow()
+
+    const multiKey = path.join(directory, 'bundle.pub')
+    writeFileSync(multiKey, 'ssh-ed25519 Zml4dHVyZQ== first\nssh-rsa Zml4dHVyZQ== second\n')
+    expect(() => createSshWorkspaceTransport({ ...target, hostKey: multiKey })).toThrow('one OpenSSH public host key')
+
+    const knownHostsLine = path.join(directory, 'known_hosts')
+    writeFileSync(knownHostsLine, 'example.test ssh-ed25519 Zml4dHVyZQ==\n')
+    expect(() => createSshWorkspaceTransport({ ...target, hostKey: knownHostsLine })).toThrow()
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
 })
 
 const probe = {

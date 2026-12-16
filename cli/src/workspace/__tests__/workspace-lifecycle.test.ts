@@ -252,6 +252,20 @@ test('host updates retain the live lease and distinguish unresolved PTY cleanup 
   expect(store.observeHostTerminal('view', 'p', job)).toBe(true)
   expect(store.observeHostTerminal('view', 'p', { ...job, generation: 'other', cleanup: 'confirmed' })).toBe(false)
   expect(store.load('view')).toMatchObject({ record: { state: 'detached', layout, dirtyDraftIds: ['draft-1'], leaseToken: lease.leaseToken } })
+  // Control-character POSIX tab filenames are stripped safely rather than crashing checkpointHost.
+  expect(
+    store.checkpointHost('view', 'p', '/root', {
+      activeRoute: 'files',
+      activeTab: 'bad\ttab.ts',
+      openTabs: ['a.ts', 'bad\ntab.ts', 'b.ts'],
+    }, ['draft-1', 'bad\tdraft']),
+  ).toBe(true)
+  expect(store.load('view')).toMatchObject({
+    record: {
+      layout: { activeRoute: 'files', openTabs: ['a.ts', 'b.ts'] },
+      dirtyDraftIds: ['draft-1'],
+    },
+  })
   expect(store.confirmHostExit('view', 'p')).toBe(true)
   expect(store.load('view')).toMatchObject({ record: { state: 'stopping', partialCleanup: [{ jobId: job.jobId, cleanup: 'unconfirmed' }] } })
 })

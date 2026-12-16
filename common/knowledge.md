@@ -1,5 +1,10 @@
 # Common Package Knowledge
 
+## Repository intelligence v2 (2026-12-16)
+
+- `common/src/types/contracts/repository-intelligence.ts` defines the version-2 native IPC, handle, generation/overlay freshness, coverage, and bounded query/evidence contracts shared by the Rust hosts, indexer, SDK, and CLI.
+- `common/src/tools/params/tool/query-index.ts` aligns the `query_index` tool schema and mode descriptions with the native v2 retrieval and exact graph/command paths.
+
 ## Repository intelligence P0 (2026-12-12)
 
 - `common/src/util/contradiction-detector.ts` detects exact-set, partial-chunk-overlap, and path/symbol/subject-predicate contradiction proposals deterministically.

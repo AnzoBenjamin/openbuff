@@ -203,7 +203,7 @@ function RepositoryBrowser({ mode, retainedTabs, openLocation, manageScope = fal
     if (next === 'detail') tree?.cancelReveal()
     focusRef.current = next; setFocus(next)
   }
-  const layout = useEditorLayout(mode, editorTabs, focus, suspended, moveFocus)
+  const layout = useEditorLayout(mode, editorTabs, focus, suspended, moveFocus, !!capture || editorTabs.entries.size > 0)
   const cancelDetail = () => {
     detailRequest.current?.abort()
     detailRequest.current = undefined

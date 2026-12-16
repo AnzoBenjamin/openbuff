@@ -23,7 +23,7 @@ import {
 
 import { createMockFs } from '@codebuff/common/testing/mocks/filesystem'
 import { toolParams } from '@codebuff/common/tools/list'
-import { closeIndexStorage } from '@codebuff/indexer'
+import { closeIndexStorage, closeRepositoryIntelligenceV2Sessions } from '@codebuff/indexer'
 
 import { OpenbuffClient } from '../client'
 import { runServe } from '../serve/serve'
@@ -102,12 +102,14 @@ function fixtureClientOptions({
   baseURL,
   enabled = true,
   semantic = false,
+  backend,
 }: {
   dir: string
   cwd: string
   baseURL: string
   enabled?: boolean
   semantic?: boolean
+  backend?: 'embedded'
 }): OpenbuffClientOptions {
   const configPath = join(dir, 'config.json')
   writeFileSync(
@@ -123,6 +125,7 @@ function fixtureClientOptions({
       },
       indexing: {
         enabled,
+        ...(backend ? { backend, authorizedBackendMigration: true } : {}),
         exclude: ['retrievalcanary-excluded.md'],
         ...(semantic
           ? { semantic: { enabled: true, model: 'fixture/local' } }
@@ -342,7 +345,7 @@ testSocket.each([
 )
 
 function makeSdkIndexFixture(
-  options: { enabled?: boolean; semantic?: boolean } = {},
+  options: { enabled?: boolean; semantic?: boolean; backend?: 'embedded' } = {},
 ) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'openbuff-sdk-index-')))
   const cwd = join(dir, 'repo')
@@ -360,6 +363,7 @@ function makeSdkIndexFixture(
       }),
     ),
     async close() {
+      await closeRepositoryIntelligenceV2Sessions(cwd)
       await closeIndexStorage(cwd)
       provider.stop()
       rmSync(dir, { recursive: true, force: true })
@@ -532,8 +536,8 @@ test('an explicit SDK query override still handles a host-supplied view', async 
   }
 }, 15_000)
 
-test('warm SDK index withholds newly ignored paths and symlinked paths', async () => {
-  const fixture = makeSdkIndexFixture()
+test.each(['embedded', 'auto'] as const)('warm SDK %s index withholds newly ignored paths and symlinked paths', async (backend) => {
+  const fixture = makeSdkIndexFixture(backend === 'embedded' ? {backend} : {})
   try {
     writeFileSync(
       join(fixture.cwd, 'src/retrievalcanary.md'),
@@ -544,7 +548,14 @@ test('warm SDK index withholds newly ignored paths and symlinked paths', async (
     writeFileSync(join(fixture.cwd, 'src/.gitignore'), 'retrievalcanary.md\n')
     const ignored = structuredOutput(await fixture.client.run(leafTurn))
     expect(ignored).not.toContain('"path":"src/retrievalcanary.md"')
-    expect(ignored).toContain('"state":"degraded"')
+    if (ignored.includes('"backend":"rust-sqlite"')) {
+      expect(backend).toBe('auto')
+      expect(ignored).toContain('"freshness":"verified"')
+      expect(ignored).toContain('"state":"ready"')
+      expect(ignored).toContain('"indexMutationEpoch":2')
+    } else {
+      expect(ignored).toContain('"state":"degraded"')
+    }
     rmSync(join(fixture.cwd, 'src/.gitignore'))
     rmSync(join(fixture.cwd, 'src/retrievalcanary.md'))
     symlinkSync(

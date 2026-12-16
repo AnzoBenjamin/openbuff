@@ -182,7 +182,8 @@ describe('index cache ownership', () => {
         const originalOpen=fs.promises.open;
         fs.promises.open=async(...args)=>{
           const handle=await originalOpen(...args);
-          if(String(args[0]).endsWith('.openbuff-index.lock')){
+          // Contenders also open the lock read-only to check ownership.
+          if(args[1]==='wx' && String(args[0]).endsWith('.openbuff-index.lock')){
             fs.writeFileSync(${JSON.stringify(active)},String(process.pid),{flag:'wx'});
             fs.appendFileSync(${JSON.stringify(events)},JSON.stringify({event:'enter',pid:process.pid})+'\\n');
             const close=handle.close.bind(handle);
@@ -1446,26 +1447,31 @@ describe('reclaimStaleLock', () => {
     const stale = '2147483647:stale-generation\n1\n'
     const replacement = `${process.pid}:replacement-generation\n1\n`
     await fs.promises.writeFile(lockPath, stale)
-    const originalRead = fs.promises.readFile
+    const originalOpen = fs.promises.open
     let observed = 0
     let release!: () => void
     const barrier = new Promise<void>((resolve) => {
       release = resolve
     })
-    fs.promises.readFile = (async (
-      ...args: Parameters<typeof originalRead>
-    ) => {
-      const bytes = await originalRead(...args)
-      if (String(args[0]) === lockPath && observed < 2) {
-        observed++
-        if (observed === 2) {
-          await fs.promises.writeFile(lockPath, replacement)
-          release()
-        }
-        await barrier
+    // Acquisition reads the already checked no-follow descriptor. Hold both
+    // contenders after reading the stale bytes and before returning them.
+    const open = spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args)
+      if (String(args[0]) === lockPath && typeof args[1] === 'number' &&
+          (args[1] & fs.constants.O_CREAT) === 0) {
+        const read = handle.readFile.bind(handle)
+        handle.readFile = (async (...options: Parameters<typeof read>) => {
+          const bytes = await read(...options)
+          if (++observed === 2) {
+            await fs.promises.writeFile(lockPath, replacement)
+            release()
+          }
+          await barrier
+          return bytes
+        }) as typeof handle.readFile
       }
-      return bytes
-    }) as typeof originalRead
+      return handle
+    })
     const rename = spyOn(fs.promises, 'rename')
     const index: MetadataIndex = {
       version: '2',
@@ -1490,7 +1496,7 @@ describe('reclaimStaleLock', () => {
       ).toBe(true)
       expect(rename).not.toHaveBeenCalled()
     } finally {
-      fs.promises.readFile = originalRead
+      open.mockRestore()
       rename.mockRestore()
     }
     expect(await fs.promises.readFile(lockPath, 'utf8')).toBe(replacement)

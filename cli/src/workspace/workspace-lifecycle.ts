@@ -82,20 +82,24 @@ export function jobCustodyKey(job: Pick<OwnedJobCustody, 'jobId' | 'generation'>
   return JSON.stringify([job.jobId, job.generation])
 }
 
+const validIdentifier = (value: unknown): value is string =>
+  typeof value === 'string' && value.length > 0 && value.length <= 1024 && !/[\x00-\x1f]/.test(value)
+
 function sanitizeTabs(tabs: readonly string[]): readonly string[] {
-  return Object.freeze(
-    Array.from(
-      new Set(tabs.filter((t) => typeof t === 'string' && t.length > 0 && !t.includes('\0'))),
-    ).slice(0, MAX_TABS),
-  )
+  return Object.freeze(Array.from(new Set(tabs.filter(validIdentifier))).slice(0, MAX_TABS))
 }
 
 function sanitizeIds(ids: readonly string[], max: number): readonly string[] {
-  return Object.freeze(
-    Array.from(
-      new Set(ids.filter((id) => typeof id === 'string' && id.length > 0 && !id.includes('\0'))),
-    ).slice(0, max),
-  )
+  return Object.freeze(Array.from(new Set(ids.filter(validIdentifier))).slice(0, max))
+}
+
+function sanitizeLayout(layout?: WorkspaceLayoutSnapshot): WorkspaceLayoutSnapshot {
+  return Object.freeze({
+    activeRoute: layout?.activeRoute ?? 'chat',
+    openTabs: sanitizeTabs(layout?.openTabs ?? []),
+    ...(validIdentifier(layout?.activeTab) ? { activeTab: layout.activeTab } : {}),
+    ...(layout?.dockOpen !== undefined ? { dockOpen: layout.dockOpen } : {}),
+  })
 }
 
 function freezeJob(job: OwnedJobCustody): OwnedJobCustody {
@@ -118,12 +122,7 @@ export function createWorkspaceSessionRecord(input: {
   ownedJobs?: readonly OwnedJobCustody[]
   now?: string
 }): WorkspaceSessionRecord {
-  const layout: WorkspaceLayoutSnapshot = Object.freeze({
-    activeRoute: input.layout?.activeRoute ?? 'chat',
-    openTabs: sanitizeTabs(input.layout?.openTabs ?? []),
-    ...(input.layout?.activeTab ? { activeTab: input.layout.activeTab } : {}),
-    ...(input.layout?.dockOpen !== undefined ? { dockOpen: input.layout.dockOpen } : {}),
-  })
+  const layout = sanitizeLayout(input.layout)
   const ownedJobs = Object.freeze((input.ownedJobs ?? []).map(freezeJob))
   const partialCleanup = Object.freeze(ownedJobs.filter((j) => j.cleanup === 'unconfirmed'))
   return Object.freeze({
@@ -492,7 +491,9 @@ export function createWorkspaceLifecycleStore(storageDir: string) {
   }
 
   function checkpointHost(id: string, generation: string, root: string, layout: WorkspaceLayoutSnapshot, dirtyDraftIds: string[]) {
-    return updateHost(id, generation, record => record.worktreeRoot === root ? { ...record, layout, dirtyDraftIds } : undefined)
+    const cleanLayout = sanitizeLayout(layout)
+    const cleanDrafts = sanitizeIds(dirtyDraftIds, MAX_DRAFTS)
+    return updateHost(id, generation, record => record.worktreeRoot === root ? { ...record, layout: cleanLayout, dirtyDraftIds: cleanDrafts } : undefined)
   }
 
   function observeHostTerminal(id: string, generation: string, job: OwnedJobCustody) {

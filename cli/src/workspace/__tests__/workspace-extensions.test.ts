@@ -96,4 +96,52 @@ describe('P11 capability-based workspace extension API', () => {
       expect(panel.truncated).toBe(true)
     }
   })
+
+  test('truncates 256 KiB documents on UTF-8 codepoint boundaries and strips VT/BiDi controls from adapter errors', async () => {
+    const registry = createWorkspaceExtensionRegistry(1)
+    // 262143 ASCII bytes + 3-byte CJK character '界' crosses the 262144-byte (256 KiB) boundary mid-codepoint.
+    const boundaryDoc = 'a'.repeat(256 * 1024 - 1) + '界trailing'
+    registry.register({
+      manifest: {
+        id: 'utf8-and-errors',
+        name: 'UTF8 and Errors',
+        minApiVersion: 1,
+        maxApiVersion: 1,
+        requestedCapabilities: ['document-provider', 'panel', 'diagnostics'],
+      },
+      provideDocument: (uri) => {
+        if (uri === 'crash') throw new Error('\x1b[31mboom\x1b[0m\u202e\ninjected')
+        return { title: 'Boundary', text: boundaryDoc }
+      },
+      providePanel: () => {
+        throw new Error('panel\u202e\x07crash')
+      },
+      provideDiagnostics: () => {
+        throw new Error('\x1b]8;;https://evil.test\x07diag\x1b]8;;\x07')
+      },
+    })
+
+    const doc = await registry.readDocument('utf8-and-errors', 'doc')
+    expect(doc.ok).toBe(true)
+    if (doc.ok) {
+      expect(doc.truncated).toBe(true)
+      expect(doc.text).not.toContain('\uFFFD')
+      expect(Buffer.byteLength(doc.text, 'utf8')).toBe(256 * 1024 - 1)
+    }
+
+    const failedDoc = await registry.readDocument('utf8-and-errors', 'crash')
+    expect(failedDoc).toEqual({
+      ok: false,
+      reason: 'Extension "utf8-and-errors" document provider failed: boom injected',
+    })
+
+    const failedPanel = await registry.renderPanel('utf8-and-errors')
+    expect(failedPanel).toEqual({
+      ok: false,
+      reason: 'Extension "utf8-and-errors" panel failed: panel crash',
+    })
+
+    const collected = await registry.collectDiagnostics('utf8-and-errors')
+    expect(collected.errors).toEqual([{ extensionId: 'utf8-and-errors', reason: 'diag' }])
+  })
 })

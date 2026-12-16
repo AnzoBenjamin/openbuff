@@ -1,4 +1,4 @@
-<!-- translation-source: docs/architecture.md; sha256: 7d1cb6e89ddde4e7d774956a208fdd505259b097188c24fdff6e83da59a08af9 -->
+<!-- translation-source: docs/architecture.md; sha256: 9ff478f52b90a286a88b6c8b175f42811cb10d5395df8e423b305f98fc89e451 -->
 <a id="architecture-overview"></a><!-- translation-anchor -->
 
 # 架构概览
@@ -312,6 +312,6 @@ progressivePromptDisclosure })`（默认开启）将冗长的建议性
 
 CLI 和 SDK 在执行前为特定参与者准备有界的仓库上下文。同一个回调会通过经过认证的监督桥接传递给隔离的后代。源事实、限定范围的规程和宿主证明的验证回执仍然属于证据，各有独立的有效性规则；现有的读取/编辑权限和执行权限另行检查。
 
-索引代次使用规范化、按内容寻址的存储，并具有原子发布、每工作树覆盖层和生产者专属图层。在受支持的原生构建中，原生 CLI 使用随附的 Rust SQLite 服务；SDK/虚拟配置和跨目标配置保留嵌入式适配端口。持久化记忆查询使用持续维护的投影，而非有界事件尾部；转录归档存储规范正文，并具有不可变的快照成员关系。
+CLI、SDK 和 MCP 为每个获准的源视图共享 `packages/indexer/src/source-index.ts` 提供的控制器。原生查询通过有界的 Rust v2 请求获取结果和关注文件。Rust 引擎为每个工作树维护日志、覆盖层和索引。TypeScript 负责授权、提供商选择、参与者上下文包和规范记忆。宿主可提供索引或虚拟项目。嵌入式安装保留 TypeScript 管理器和存储适配器。持久化记忆查询使用持续维护的投影，转录归档存储规范正文和不可变的快照成员关系。
 
-关于契约、迁移/回滚、配置、新鲜度、回执限制和复现命令，参见 [repository-intelligence.md](repository-intelligence.zh-CN.md)。证据和实现状态记录于 `.agents/sessions/index-records-architecture-20261114/`。
+关于契约、迁移/回滚、配置、新鲜度、回执限制和复现命令，参见 [repository-intelligence.md](repository-intelligence.zh-CN.md)。证据和实现状态记录于 `.agents/sessions/repository-intelligence-completion/PLAN.md`。

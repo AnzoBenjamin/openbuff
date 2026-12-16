@@ -337,6 +337,15 @@ jobs:
           command -v tmux
           bun --no-env-file --no-install test --preload ./scripts/preload-opentui.ts --isolate ./src/__tests__/workspace-views.integration.test.ts
 
+      - name: Exercise loopback SSH persistent workspace journey
+        if: runner.os == 'Linux'
+        run: |
+          if ! PATH="$PATH:/usr/sbin:/sbin" command -v sshd >/dev/null 2>&1 || ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssh-server tmux
+          fi
+          PATH="$PATH:/usr/sbin:/sbin" bash cli/scripts/test-workspace-ssh.sh
+
       - name: Run the durable POSIX assignment journey
         if: runner.os != 'Windows'
         working-directory: cli

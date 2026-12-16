@@ -349,6 +349,8 @@ export const ObservationReusedPayloadSchema = z
     ...payloadVersionShape,
     turnId: z.string().min(1).max(128),
     taskId: TaskIdSchema.optional(),
+    /** Complete records reported by the runtime for this turn, independent of reuse. */
+    deliveredObservationIds: z.array(ObservationIdSchema).max(256).optional(),
     used: z.object(observationUsageEntryShape).strict().array().max(64),
     ignored: z.object(observationUsageEntryShape).strict().array().max(64),
   })
@@ -1205,6 +1207,8 @@ export const MemoryAppendRequestSchema = z
     schemaVersion: z.literal(2),
     projectId: ProjectIdSchema,
     events: z.array(MemoryEventDraftSchema).min(1).max(MAX_ITEMS),
+    /** Commit a post-turn extraction job in the same transaction as this task transition. */
+    extractionTerminalEventId: MemoryEventIdSchema.optional(),
     expectedTail: MemoryExpectedTailSchema.optional(),
     expectedLastEventId: MemoryEventIdSchema.optional(),
   })
@@ -1225,6 +1229,21 @@ export const MemoryAppendRequestSchema = z
           path: ['expectedTail'],
         })
       }
+    }
+    if (
+      request.extractionTerminalEventId !== undefined &&
+      !request.events.some((event) =>
+        event.eventId === request.extractionTerminalEventId &&
+        event.eventType === 'task.transitioned' &&
+        event.payload.fromStatus === 'active' &&
+        (event.payload.toStatus === 'completed' || event.payload.toStatus === 'failed'),
+      )
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Extraction requires a matching terminal task transition',
+        path: ['extractionTerminalEventId'],
+      })
     }
     request.events.forEach((event, index) => {
       if (event.projectId !== request.projectId) {

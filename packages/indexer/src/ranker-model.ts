@@ -62,7 +62,9 @@ export function computeLinearRankerChecksum(
 export function validateLinearRankerWeights(
   model: LinearRankerWeights | null | undefined,
 ): model is LinearRankerWeights {
-  if (!model) return false
+  if (!model || typeof model.version !== 'string' || typeof model.trainingDigest !== 'string' ||
+      !Array.isArray(model.featureOrder) || !Array.isArray(model.weights) ||
+      !Array.isArray(model.means) || !Array.isArray(model.stds)) return false
   const n = LINEAR_RANKER_FEATURE_ORDER.length
   if (
     model.featureOrder.length !== n ||

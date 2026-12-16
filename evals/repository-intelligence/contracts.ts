@@ -12,6 +12,7 @@ import { diagnoseIndexLock, recoverIndexLock } from '../../packages/indexer/src/
 import { buildMetadataIndex } from '../../packages/indexer/src/metadata-indexer'
 import { queryIndex } from '../../packages/indexer/src/query'
 import { openRepositoryIntelligenceV2Client } from '../../packages/indexer/src/repository-service-client'
+import { incidentSuiteId, recordIncidentInventory, reproductionFile } from './incident-inventory'
 import {
   computeBundleChecksum,
   ContractCaseResultSchema,
@@ -141,21 +142,20 @@ export async function runContracts(
   // 1. Incident reproductions suite (ts-sqlite + runtime + CLI SQLite)
   if (!options?.skipSubprocessSuite) {
     cases.push(
-      await timeCase('incident-reproductions-suite', 'ts-sqlite', async () => {
-        const proc = spawnSync(
-          'bun',
-          [
-            '--no-env-file',
-            'test',
-            '--isolate',
-            './evals/repository-intelligence/reproductions.test.ts',
-          ],
-          { cwd: repoRoot, encoding: 'utf8' },
-        )
-        if (proc.status !== 0) {
-          throw new Error(proc.stderr || proc.stdout || 'reproductions failed')
+      await timeCase(incidentSuiteId, 'ts-sqlite', async () => {
+        const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'openbuff-incident-report-'))
+        const report = path.join(directory, 'junit.xml')
+        try {
+          const proc = spawnSync(process.execPath, [
+            '--no-env-file', '--no-install', 'test', '--isolate',
+            '--reporter=junit', `--reporter-outfile=${report}`, `./${reproductionFile}`,
+          ], { cwd: repoRoot, encoding: 'utf8', timeout: 120_000 })
+          if (proc.error) throw proc.error
+          if (proc.status !== 0) throw new Error(proc.stderr || proc.stdout || 'reproductions failed')
+          return recordIncidentInventory(fs.readFileSync(report, 'utf8'))
+        } finally {
+          fs.rmSync(directory, { recursive: true, force: true })
         }
-        return { exitCode: 0 }
       }),
     )
   }
@@ -444,24 +444,26 @@ export async function runContracts(
             if (unauthDraft.results.length !== 0) {
               throw new Error('rust-native leaked unsaved editor draft')
             }
-            const status = (await client.getStatus()) as {
-              metrics: { fullGraphHydrations: number }
-            }
+            const { metrics } = await client.getStatus()
             if (
-              status.metrics.fullGraphHydrations !== 0 ||
+              !metrics || typeof metrics !== 'object' || !('fullGraphHydrations' in metrics) ||
+              metrics.fullGraphHydrations !== 0 ||
               client.clientMetrics().fullGraphHydrations !== 0
             ) {
               throw new Error('fullGraphHydrations must remain 0')
             }
 
-            await client.shutdown()
             return {
               generation: rec.generation,
-              fullGraphHydrations: 0,
+              fullGraphHydrations: metrics.fullGraphHydrations,
               draftIsolated: true,
             }
           } finally {
-            await client.close()
+            try {
+              await client.shutdown()
+            } finally {
+              await client.close()
+            }
           }
         } finally {
           fs.rmSync(wsDir, { recursive: true, force: true })
@@ -483,17 +485,20 @@ export async function runContracts(
 
   const passed = cases.length > 0 && cases.every((c) => c.passed)
   const payload = {
+    subprocessSuiteIncluded: !options?.skipSubprocessSuite,
     totalCases: cases.length,
     passedCases: cases.filter((c) => c.passed).length,
     backendsCovered: [...new Set(cases.map((c) => c.backend))],
     cases,
   }
 
-  const meta = makeRunMetadata('contracts', runId)
+  const meta = {
+    ...makeRunMetadata('contracts', runId),
+    status: passed ? 'passed' : 'failed',
+  }
   const bundle = IntelligenceRunBundleSchema.parse({
     ...meta,
-    status: passed ? 'passed' : 'failed',
-    checksum: computeBundleChecksum(payload, meta.commit, 'contracts'),
+    checksum: computeBundleChecksum(payload, meta.commit, 'contracts', meta),
     payload,
   })
 

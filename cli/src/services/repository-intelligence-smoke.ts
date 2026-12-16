@@ -2,11 +2,10 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { IndexManager } from '@codebuff/indexer'
-import {
-  openIndexStorage,
-  closeIndexStorage,
-} from '@codebuff/indexer/durable-index-store'
+import { createSourceIndex } from '@codebuff/indexer/source-index'
+import { closeRepositoryIntelligenceV2Sessions } from '@codebuff/indexer/repository-service-client'
+import { closeIndexStorage } from '@codebuff/indexer/durable-index-store'
+import { getSystemProcessEnv } from '../utils/env'
 import { BunSQLiteMemoryRepository } from './memory-v2/bun-sqlite-memory-repository'
 import { initializeRepositoryIntelligenceNative } from './repository-intelligence-native'
 
@@ -25,14 +24,20 @@ export async function smokeRepositoryIntelligence(): Promise<void> {
     await initializeRepositoryIntelligenceNative({
       cacheRoot: path.join(temporary, 'native'),
     })
-    const manager = IndexManager.getInstance(root)
-    if (!(await manager.waitUntilReady(15_000, true)))
-      throw new Error('Repository index did not reconcile')
-    const query = manager.query('rememberedFeature')
-    if (!query.results.some((result) => result.path === 'feature.ts'))
+    const source = createSourceIndex({root, config:{enabled:true},env:{...getSystemProcessEnv(), XDG_RUNTIME_DIR:temporary}})
+    if (!(await source.reconcile())) throw new Error('Repository index did not reconcile')
+    const query = await source.query('rememberedFeature')
+    if (!query.results.some((result) => result.path === 'feature.ts' && result.symbols?.includes('rememberedFeature')))
       throw new Error('Packaged parser/query returned no feature')
-    const { store } = await openIndexStorage(root)
-    const stats = await store.stats()
+    const stats = await source.status()
+    await writeFile(path.join(root, 'feature.ts'), 'export function replacedFeature() {}\n')
+    await source.changed({changedPaths:['feature.ts'], complete:true})
+    const replacement = await source.query('replacedFeature')
+    if (!replacement.results.some(row => row.symbols?.includes('replacedFeature')) ||
+      replacement.snapshot?.snapshotId === query.snapshot?.snapshotId ||
+      (await source.query('rememberedFeature')).results.some(row => row.symbols?.includes('rememberedFeature'))) {
+      throw Error('Packaged source index failed to reconcile the edit')
+    }
     const manifestPath = path.join(
       path.dirname(process.execPath),
       'repository-intelligence-manifest.json',
@@ -70,13 +75,14 @@ export async function smokeRepositoryIntelligence(): Promise<void> {
         smoke: 'repository intelligence ok',
         backend: stats.backend,
         files: query.results.length,
-        records: stats.records,
-        writes: stats.writes,
+        records: stats.totalIndexed,
+        snapshot: replacement.snapshot?.snapshotId,
         memorySchemaVersion: memHealth.schemaVersion,
         visibilityRevision: memSummary.visibilityRevision,
       }),
     )
   } finally {
+    await closeRepositoryIntelligenceV2Sessions(root)
     await closeIndexStorage(root)
     await rm(temporary, { recursive: true, force: true })
   }

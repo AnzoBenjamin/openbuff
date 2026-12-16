@@ -206,19 +206,19 @@ export async function statProjectFiles(
   const extraExcludeSet = new Set(
     normalizedExtraExclude.map((item) => item.replace(/\/$/, '')),
   )
-  // Cache directory matchers across stated paths (O(depth) per unique dir).
-  const directoryMatcherCache = new Map<string, ScopedMatcher>()
-  const results: WalkedFile[] = []
-  for (const rawPath of relativePaths) {
+  // Share in-flight directory checks within this request only. A subsequent
+  // query must see any new ignore rules, even before a watcher event arrives.
+  const directoryMatcherCache = new Map<string, Promise<ScopedMatcher | undefined>>()
+  async function inspect(rawPath: string): Promise<WalkedFile | undefined> {
     const relativePath = normalizeRelativePath(rawPath).replace(/^\.\//, '')
-    if (!relativePath) continue
+    if (!relativePath) return
     if (
       path.isAbsolute(rawPath) ||
       path.isAbsolute(relativePath) ||
       relativePath.startsWith('/') ||
       relativePath.split('/').includes('..')
     ) {
-      continue
+      return
     }
     if (
       isMandatorySensitiveReadPath(relativePath) ||
@@ -232,30 +232,16 @@ export async function statProjectFiles(
         directoryMatcherCache,
       ))
     ) {
-      continue
+      return
     }
     const absolutePath = path.join(projectRoot, relativePath)
-    // P8.6: lstat (not stat) so symlink entries are skipped instead of
-    // followed, matching the recursive walk's no-follow semantics — an
-    // out-of-project symlink must not be stat'd/hashed as an in-project file.
-    let stat: fs.Stats
-    try {
-      stat = await fs.promises.lstat(absolutePath)
-    } catch {
-      continue
-    }
-    // stat-only checks like isFile() are skipped for symlinks entirely: a
-    // symlink to a regular file inside the project would still be indexed
-    // through its target's content, which the walk's readdir no-follow
-    // contract does not do (readdir classifies symlinks as neither
-    // isFile() nor isDirectory()).
-    if (stat.isSymbolicLink()) continue
-    if (!stat.isFile()) continue
+    const stat = await fs.promises.lstat(absolutePath).catch(() => undefined)
+    if (!stat?.isFile() || stat.isSymbolicLink()) return
     const ext = path.extname(relativePath).toLowerCase()
     const is3dAsset = THREE_D_ASSET_EXTENSIONS.has(ext)
-    if (stat.size > MAX_FILE_SIZE && !is3dAsset) continue
-    if (BINARY_EXTENSIONS.has(ext) && !is3dAsset) continue
-    results.push({
+    if (stat.size > MAX_FILE_SIZE && !is3dAsset) return
+    if (BINARY_EXTENSIONS.has(ext) && !is3dAsset) return
+    return {
       absolutePath,
       relativePath,
       ext,
@@ -264,9 +250,54 @@ export async function statProjectFiles(
       ...(is3dAsset
         ? { asset: { kind: '3d' as const, format: ext.slice(1) } }
         : {}),
-    })
+    }
+  }
+  const results: WalkedFile[] = []
+  const batchSize = 16
+  for (let i = 0; i < relativePaths.length; i += batchSize) {
+    const batch = await Promise.all(relativePaths.slice(i, i + batchSize).map(inspect))
+    for (const file of batch) if (file) results.push(file)
   }
   return results
+}
+
+const IGNORE_FILENAMES = ['.gitignore', '.openbuffignore', '.codebuffignore'] as const
+const SCOPED_MATCHER_CACHE_LIMIT = 512
+const scopedMatcherCache = new Map<string, { stamp: string; scoped: ScopedMatcher }>()
+
+async function statIgnoreFile(filePath: string): Promise<string> {
+  try {
+    const s = await fs.promises.lstat(filePath, { bigint: true })
+    return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`
+  } catch {
+    return '-'
+  }
+}
+
+async function loadScopedMatcher(base: string, extraExclude: string[]): Promise<ScopedMatcher | undefined> {
+  const stat = await fs.promises.lstat(base).catch(() => undefined)
+  if (!stat?.isDirectory() || stat.isSymbolicLink()) return
+  const stamps = await Promise.all(
+    IGNORE_FILENAMES.map((name) => statIgnoreFile(path.join(base, name))),
+  )
+  const stamp = stamps.join('|')
+  const cacheKey = `${base}\0${extraExclude.join('\0')}`
+  const cached = scopedMatcherCache.get(cacheKey)
+  if (cached && cached.stamp === stamp) {
+    return cached.scoped
+  }
+  const patternLists = await Promise.all(
+    IGNORE_FILENAMES.map((name, i) =>
+      stamps[i] === '-' ? Promise.resolve([]) : loadIgnorePatterns(path.join(base, name)),
+    ),
+  )
+  const patterns = patternLists.flat()
+  const scoped: ScopedMatcher = { base, matcher: ignore().add([...patterns, ...extraExclude]) }
+  if (scopedMatcherCache.size >= SCOPED_MATCHER_CACHE_LIMIT) {
+    scopedMatcherCache.clear()
+  }
+  scopedMatcherCache.set(cacheKey, { stamp, scoped })
+  return scoped
 }
 
 function isExtraExcludedPath(
@@ -296,7 +327,7 @@ function isIgnoredLikeWalk(
   relativePath: string,
   extraExclude: string[],
   extraExcludeSet: Set<string>,
-  directoryMatcherCache: Map<string, ScopedMatcher>,
+  directoryMatcherCache: Map<string, Promise<ScopedMatcher | undefined>>,
 ): Promise<boolean> {
   return (async () => {
     const segments = relativePath.split('/').filter(Boolean)
@@ -315,17 +346,13 @@ function isIgnoredLikeWalk(
         }
       }
 
-      let directoryMatcher = directoryMatcherCache.get(currentAbs)
-      if (!directoryMatcher) {
-        directoryMatcher = {
-          base: currentAbs,
-          matcher: ignore().add([
-            ...(await loadDirectoryIgnorePatterns(currentAbs)),
-            ...(currentAbs === projectRoot ? extraExclude : []),
-          ]),
-        }
-        directoryMatcherCache.set(currentAbs, directoryMatcher)
+      let loading = directoryMatcherCache.get(currentAbs)
+      if (!loading) {
+        loading = loadScopedMatcher(currentAbs, currentAbs === projectRoot ? extraExclude : [])
+        directoryMatcherCache.set(currentAbs, loading)
       }
+      const directoryMatcher = await loading
+      if (!directoryMatcher) return true
 
       const matchers = [...parents, directoryMatcher]
       const abs = path.join(currentAbs, name)

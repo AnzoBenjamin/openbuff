@@ -10,13 +10,13 @@ import { RepositoryAuthorityClient } from '../../services/repository-authority-c
 
 export const nativeBinary = process.env.OPENBUFF_TEST_AUTHORITY_BINARY
 
-export async function startNativeRepositoryAuthority(root: string, directory: string, activate = true) {
+export async function startNativeRepositoryAuthority(root: string, directory: string, activate = true, endpointId = randomUUID()) {
   if (!nativeBinary) throw new Error('Native authority binary required')
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   // macOS limits AF_UNIX paths to SUN_LEN bytes. GitHub-hosted checkout paths
   // can consume most of that budget before the fixture's temporary directory.
   // Keep the transport endpoint under /tmp while retaining state in `directory`.
-  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\openbuff-authority-test-${randomUUID()}` : join(tmpdir(), `ob-authority-${randomUUID()}.sock`)
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\openbuff-authority-test-${endpointId}` : join(tmpdir(), `ob-authority-${endpointId}.sock`)
   const child = spawn(nativeBinary, [
     'daemon', '--root', root, '--state-dir', join(directory, 'state'), '--socket', socketPath,
   ], { stdio: ['ignore', 'pipe', 'pipe'] })

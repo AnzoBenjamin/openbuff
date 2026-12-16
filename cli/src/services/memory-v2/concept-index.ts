@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { Database } from 'bun:sqlite'
 
 export const CONCEPT_EMBEDDING_TEXT_VERSION = '1'
@@ -165,11 +165,53 @@ function migrateConceptVectorsToCompositeKey(db: Database): void {
   }
 }
 
+function assertSafeConceptDatabaseTarget(
+  projectRoot: string,
+  dbPath: string,
+): void {
+  const realRoot = realpathSync(projectRoot)
+  const parentDir = resolve(dbPath, '..')
+  const parentStat = lstatSync(parentDir)
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new Error('Refusing symlinked or non-directory concept database parent')
+  }
+  const realParent = realpathSync(parentDir)
+  const rel = relative(realRoot, realParent)
+  if (rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error('Refusing concept database outside canonical project root')
+  }
+  for (const candidate of [
+    dbPath,
+    `${dbPath}-journal`,
+    `${dbPath}-wal`,
+    `${dbPath}-shm`,
+  ]) {
+    if (!existsSync(candidate)) continue
+    const st = lstatSync(candidate)
+    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) {
+      throw new Error(`Refusing unsafe concept database file: ${candidate}`)
+    }
+  }
+}
+
 export function openConceptDatabase(projectRoot: string): Database | null {
   try {
+    const rootStat = lstatSync(projectRoot)
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return null
+    for (const seg of [
+      join(projectRoot, '.openbuff'),
+      join(projectRoot, '.openbuff', 'memory'),
+      join(projectRoot, '.openbuff', 'memory', 'concept'),
+    ]) {
+      if (existsSync(seg)) {
+        const segStat = lstatSync(seg)
+        if (segStat.isSymbolicLink() || !segStat.isDirectory()) return null
+      }
+    }
     const dir = join(projectRoot, '.openbuff', 'memory', 'concept')
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const dbPath = join(dir, 'concept-vectors.sqlite')
+    assertSafeConceptDatabaseTarget(projectRoot, dbPath)
     const db = new Database(dbPath)
     migrateConceptVectorsToCompositeKey(db)
     db.exec(CONCEPT_DDL)
@@ -184,11 +226,15 @@ export function openConceptDatabase(projectRoot: string): Database | null {
       'INSERT INTO concept_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
     ).run('schemaVersion', CONCEPT_SCHEMA_VERSION)
     db.exec('PRAGMA journal_mode = DELETE')
+    assertSafeConceptDatabaseTarget(projectRoot, dbPath)
     chmodSync(dbPath, 0o600)
     const journalPath = dbPath + '-journal'
     if (existsSync(journalPath)) {
       try {
-        chmodSync(journalPath, 0o600)
+        const jStat = lstatSync(journalPath)
+        if (!jStat.isSymbolicLink() && jStat.isFile()) {
+          chmodSync(journalPath, 0o600)
+        }
       } catch {
         // best-effort: the journal file is transient and may vanish mid-chmod
       }

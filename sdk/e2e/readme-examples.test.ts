@@ -152,6 +152,9 @@ async function executeFence(fence: Fence, mode: 'success' | 'missing-config' | '
     const configBytes = JSON.stringify(configuration)
     const configPath = path.join(owned.config, 'provider.json')
     if (mode !== 'missing-config') fs.writeFileSync(configPath, configBytes)
+    if (fence.filename === 'source-index.ts') {
+      fs.writeFileSync(path.join(owned.project, 'billing.ts'), 'export const invoice = 42\n')
+    }
     const observationPath = path.join(owned.harness, 'child-observation.json')
     const preload = path.join(owned.harness, 'preload.ts')
     const importMap = path.join(owned.harness, 'tsconfig.json')
@@ -234,6 +237,10 @@ async function executeFence(fence: Fence, mode: 'success' | 'missing-config' | '
         !!message && typeof message === 'object' && 'role' in message && message.role === 'tool')
       expect(messageText(toolResults), detail).toMatch(/(validation|schema|array)/i)
       expect(JSON.parse(out.split('Structured output:')[1]!.trim()), detail).toEqual(structuredValue)
+    } else if (fence.filename === 'source-index.ts') {
+      expect(requests, detail).toHaveLength(0)
+      expect(out, detail).toMatch(/(?:rust-sqlite|embedded) verified/)
+      expect(out, detail).toContain('billing.ts')
     } else if (fence.filename === 'example-setup.ts') {
       expect(requests, detail).toHaveLength(0)
     } else {

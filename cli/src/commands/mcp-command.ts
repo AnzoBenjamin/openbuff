@@ -1,6 +1,5 @@
-import { IndexManager } from '@codebuff/indexer'
+import type { IndexManager } from '@codebuff/indexer'
 import {
-  createConfiguredEmbedder,
   createConfiguredDirectHostExecution,
   createNodeFileSystem,
   loadProviderConfigSync,
@@ -9,9 +8,10 @@ import {
 
 import { getProjectRoot } from '../project-files'
 import { getProjectMemoryV2Provider } from '../services/memory-v2/provider'
+import { closeProjectSourceIndex, getProjectSourceIndex } from '../utils/project-source-index'
 import { logger } from '../utils/logger'
 
-import type { EmbedFn, McpServerClient, McpSessionData } from '@openbuff/sdk'
+import type { McpServerClient, McpSessionData } from '@openbuff/sdk'
 
 /**
  * The parsed `openbuff mcp` selection (mirrors `ParsedArgs.mcp`). The server
@@ -129,6 +129,7 @@ export async function runMcpCommand(
     })
   }
   const owner = execution.value
+  let releaseIndex: (() => Promise<void>) | undefined
   let releaseMemory: (() => Promise<void>) | undefined
   let ownerClosing: Promise<void> | undefined
   function closeOwner(): Promise<void> {
@@ -138,6 +139,7 @@ export async function runMcpCommand(
       const results = await Promise.allSettled([
         Promise.resolve().then(() => owner.close()),
         Promise.resolve().then(() => releaseMemory?.()),
+        Promise.resolve().then(() => releaseIndex?.()),
       ])
       const errors = results.flatMap((result) =>
         result.status === 'rejected' ? [result.reason] : [],
@@ -199,21 +201,31 @@ export async function runMcpCommand(
   try {
     if (signal.aborted) throw new Error('MCP command cancelled during setup')
 
+    const injectedClient = deps?.makeClient !== undefined
     const client =
       deps?.makeClient?.(projectRoot) ??
       ({ fileSystem: createNodeFileSystem(), logger } satisfies McpServerClient)
 
+    // The shared CLI controller is the production source of truth. An
+    // injected client may represent a virtual or otherwise restricted view,
+    // so keep that path on its explicitly injected legacy manager instead.
     const index =
-      deps?.makeIndex !== undefined
-        ? deps.makeIndex(projectRoot)
-        : defaultMakeIndex(projectRoot)
+      deps?.makeIndex !== undefined ? deps.makeIndex(projectRoot) : undefined
+    const sourceIndex =
+      !injectedClient && deps?.makeIndex === undefined
+        ? getProjectSourceIndex(projectRoot)
+        : undefined
+    if (sourceIndex) releaseIndex = () => closeProjectSourceIndex(projectRoot)
+    const indexing = sourceIndex
+      ? loadProviderConfigSync().config.indexing
+      : undefined
 
     // Human line to STDERR only — stdout is the MCP protocol wire.
     writeStderr(
       'openbuff mcp: MCP server over stdio (' +
         (mutations ? 'read+write (apply_edits armed)' : 'read-only') +
         '; ' +
-        (index
+        (index || sourceIndex
           ? 'query_index enabled'
           : 'query_index disabled by openbuff.json indexing.enabled=false') +
         ')',
@@ -251,6 +263,15 @@ export async function runMcpCommand(
       sessionData: {
         projectRoot,
         ...(index ? { index } : {}),
+        ...(sourceIndex ? { sourceIndex } : {}),
+        ...(indexing
+          ? {
+              indexing: {
+                exclude: indexing.exclude,
+                cacheDir: indexing.cacheDir,
+              },
+            }
+          : {}),
         ...(memory ? { memory } : {}),
       },
       mutations,
@@ -280,22 +301,6 @@ export async function runMcpCommand(
     }
     throw error
   }
-}
-
-/**
- * Builds the real indexer for the project, mirroring the CLI's query_index
- * override wiring (cli/src/utils/codebuff-client.ts): openbuff.json's
- * `indexing` block plus a configured semantic embedder when enabled. Returns
- * undefined when indexing is disabled so query_index answers honestly.
- */
-function defaultMakeIndex(projectRoot: string): IndexManager | undefined {
-  const indexingConfig = loadProviderConfigSync().config.indexing
-  if (indexingConfig.enabled === false) return undefined
-  const embedder: EmbedFn | undefined =
-    indexingConfig.semantic?.enabled && indexingConfig.semantic?.model
-      ? (createConfiguredEmbedder(indexingConfig.semantic.model) ?? undefined)
-      : undefined
-  return IndexManager.getInstance(projectRoot, indexingConfig, embedder)
 }
 
 /**

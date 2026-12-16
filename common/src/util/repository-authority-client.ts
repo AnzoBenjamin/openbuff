@@ -25,9 +25,9 @@ const socketContext = new AsyncLocalStorage<{ socketPath?: string }>()
 export function withRepositoryAuthoritySocket<T>(socketPath: string | undefined, operation: () => T): T {
   return socketContext.run({ socketPath }, operation)
 }
-export function getRepositoryAuthoritySocket(): string | undefined {
+export function getRepositoryAuthoritySocket(env: NodeJS.ProcessEnv = process.env): string | undefined {
   const captured = socketContext.getStore()
-  return captured ? captured.socketPath : process.env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
+  return captured ? captured.socketPath : env.OPENBUFF_REPOSITORY_AUTHORITY_SOCKET
 }
 
 export type RepositoryLaneValidation = { laneId: string; receiptId: string; validationId: string }
@@ -50,6 +50,7 @@ export interface AuthorityRecord {
   namespace: string
   protocol: number
   storeSchema: number
+  intelligenceCapabilities?: string[]
 }
 
 export async function hasRepositoryAuthorityBinding(root: string): Promise<boolean> {
@@ -513,6 +514,14 @@ export class RepositoryAuthorityClient {
 
   indexRequest = <T>(operation: 'get' | 'query' | 'batch' | 'stats', input: Record<string, unknown>): Promise<T> =>
     this.request(`index-${operation}`, input) as Promise<T>
+
+  intelligenceV2 = (input: {
+    epoch: number
+    ticket: string
+    scope: { repositoryId: string; worktreeId: string }
+    method: string
+    params: Record<string, unknown>
+  }) => this.request('intelligence-v2', input) as Promise<Record<string, unknown>>
 
   recordLaneValidation = (input: Omit<RepositoryLaneValidation, 'validationId'> & {
     epoch: number; ticket: string; generation: number; baseCommit: string; contractDigest: string

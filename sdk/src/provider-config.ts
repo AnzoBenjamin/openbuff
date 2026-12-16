@@ -640,6 +640,33 @@ export const intelligenceConfigSchema = z
 
 export type IntelligenceConfig = z.infer<typeof intelligenceConfigSchema>
 
+type MemorySettingsInput = z.input<typeof intelligenceConfigSchema>['memory']
+const defaultMemorySettings = intelligenceConfigSchema.parse({}).memory
+
+/** Only explicit leaves override an earlier declaration. Project limits are ceilings. */
+function mergeMemorySettings(
+  base: IntelligenceConfig['memory'] = defaultMemorySettings,
+  input: MemorySettingsInput = {},
+  trusted = false,
+): IntelligenceConfig['memory'] {
+  const allow = (current: boolean, next?: boolean) =>
+    next === undefined ? current : next && (trusted || current)
+  const limit = (current: number, next?: number) =>
+    next === undefined ? current : trusted ? next : Math.min(current, next)
+  return {
+    enabled: allow(base.enabled, input.enabled),
+    retention: {
+      archiveDays: limit(base.retention.archiveDays, input.retention?.archiveDays),
+      maxSnapshots: limit(base.retention.maxSnapshots, input.retention?.maxSnapshots),
+      maxLogicalBytes: limit(base.retention.maxLogicalBytes, input.retention?.maxLogicalBytes),
+    },
+    strategyAdaptation: {
+      enabled: allow(base.strategyAdaptation.enabled, input.strategyAdaptation?.enabled),
+      maxRankDelta: limit(base.strategyAdaptation.maxRankDelta, input.strategyAdaptation?.maxRankDelta),
+    },
+  }
+}
+
 function routableModelValueToModel(
   value: z.infer<typeof routableModelValueSchema> | undefined,
 ): string | undefined {
@@ -1019,6 +1046,8 @@ export type LoadedProviderConfig = {
 }
 
 type ProviderRoutingDeclaration = {
+  /** Validated input before schema defaults, so omission inherits across includes. */
+  memory?: MemorySettingsInput
   filePath: string
   via: readonly string[]
   config: ProviderConfigFile
@@ -1426,6 +1455,7 @@ function readProviderConfigFile(
     )
     sourceFiles = mergeSourceFiles(sourceFiles, currentSourceFiles)
     routingDeclarations.push({
+      memory: rawConfig.intelligence?.memory,
       filePath: resolvedConfigPath,
       via: [],
       config: parseResult.data,
@@ -1722,19 +1752,37 @@ export function restrictUntrustedProjectFragment(params: {
     })
     restricted.sandbox = undefined
   }
-  if (
-    params.hasIndexingOverride &&
-    config.indexing.semantic.enabled &&
-    !current.indexing.semantic.enabled
-  ) {
-    gated.push({
-      kind: 'semanticIndexing',
-      filePath: fragment.sourceFiles?.indexing ?? selectedPath,
-      summary: `enable semantic indexing (sends file samples to ${config.indexing.semantic.model ?? 'an embedding model'})`,
-    })
+  if (params.hasIndexingOverride) {
+    if (
+      config.indexing.semantic.enabled &&
+      !current.indexing.semantic.enabled
+    ) {
+      gated.push({
+        kind: 'semanticIndexing',
+        filePath: fragment.sourceFiles?.indexing ?? selectedPath,
+        summary: `enable semantic indexing (sends file samples to ${config.indexing.semantic.model ?? 'an embedding model'})`,
+      })
+    }
+    const baseReranker = current.indexing.reranker
+    const sanitizedReranker =
+      config.indexing.reranker !== undefined
+        ? {
+            enabled:
+              (baseReranker?.enabled ?? false) &&
+              config.indexing.reranker.enabled,
+            weightsPath: baseReranker?.weightsPath,
+          }
+        : baseReranker
     restricted.indexing = {
       ...config.indexing,
-      semantic: current.indexing.semantic,
+      backend: current.indexing.backend ?? 'auto',
+      authorizedBackendMigration:
+        current.indexing.authorizedBackendMigration ?? false,
+      reranker: sanitizedReranker,
+      semantic:
+        config.indexing.semantic.enabled && !current.indexing.semantic.enabled
+          ? current.indexing.semantic
+          : config.indexing.semantic,
     }
   }
   if (config.intelligence !== undefined) {
@@ -1743,6 +1791,7 @@ export function restrictUntrustedProjectFragment(params: {
     const baseIntel = current.intelligence
     restricted.intelligence = {
       ...config.intelligence,
+      memory: mergeMemorySettings(baseIntel?.memory, config.intelligence.memory),
       backend: baseIntel?.backend ?? 'auto',
       authorizedMigration: baseIntel?.authorizedMigration ?? false,
       reranker: {
@@ -1895,9 +1944,10 @@ function routeAuthorityFiles(
   isUserDeclaration: (filePath: string) => boolean,
 ): string[] {
   return fragments.flatMap(({ parsed, userScope }) =>
-    (parsed.routingDeclarations ?? []).flatMap(({ filePath, via, config }) => {
+    (parsed.routingDeclarations ?? []).flatMap(({ filePath, via, config, memory }) => {
       const paths = [...via, filePath]
       if ((!userScope || !paths.every(isUserDeclaration)) && (
+        memory !== undefined ||
         Object.keys(config.providers).length > 0 || config.routes !== undefined ||
         [config.defaultModel, config.visionModel, config.indexing.semantic.model,
           ...Object.values(config.modes), ...Object.values(config.agents ?? {}),
@@ -1926,7 +1976,7 @@ function filterRoutingDeclarations(params: {
   let config = { ...emptyProviderConfig(), approvalMode: undefined } as ProviderConfigFile
   let effective = current
   let sourceFiles: NonNullable<LoadedProviderConfig['sourceFiles']> = {}
-  for (const { filePath, via, config: declaration, sourceFiles: declaredSources } of declarations) {
+  for (const { filePath, via, config: declaration, sourceFiles: declaredSources, memory } of declarations) {
     const paths = [...via, filePath]
     const trustedOrigins = paths.every(params.isTrustedPath)
     const userOwned = fragment.userScope && paths.every(params.isUserDeclaration)
@@ -1957,6 +2007,13 @@ function filterRoutingDeclarations(params: {
     }
 
     const safe = { ...declaration, providers }
+    // Check the full include chain here. A user file can include project files.
+    if (safe.intelligence) {
+      safe.intelligence = {
+        ...safe.intelligence,
+        memory: mergeMemorySettings(effective.intelligence?.memory, memory, routeAuthority),
+      }
+    }
     const sources = { ...declaredSources, providers: providerSources, routes: {
       ...declaredSources.routes,
       modes: { ...declaredSources.routes?.modes },

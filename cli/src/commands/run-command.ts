@@ -1,4 +1,4 @@
-import { closeIndexStorage } from '@codebuff/indexer'
+import { closeProjectSourceIndex as closeIndexStorage } from '../utils/project-source-index'
 import { getProjectRoot } from '../project-files'
 import { base2GateVerificationSchema, runFailureMessage } from '@codebuff/common/types/run-outcome'
 import { captureRunDeadline, projectRunOutcomes } from '@openbuff/sdk'

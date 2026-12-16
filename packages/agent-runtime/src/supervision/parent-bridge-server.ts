@@ -45,11 +45,13 @@ import { realIdGen } from '@codebuff/common/deps/real-runtime-deps'
 import { runOutcomeSchema } from '@codebuff/common/types/run-outcome'
 import { authenticateReadFilesItem } from '../util/authenticated-read-source'
 import { retainJournalForChild } from '../util/run-journal'
+import { matchesRepositoryActor, supervisedRevalidation } from '../util/repository-visibility'
 import {
   createSupervisedJournalChunkReceiver,
   readSupervisedJournalAppend,
 } from './supervised-journal'
 import type { JournalWriter } from '@codebuff/common/types/contracts/agent-runtime'
+import type { PrepareRepositoryContextRequest, RepositoryContextPacket } from '@codebuff/common/types/contracts/repository-intelligence'
 import type { ReadCapabilityIssuer } from '@codebuff/common/util/content-hash'
 
 import {
@@ -864,6 +866,25 @@ export function buildSupervisedBridgeHandlers(
   const readProjectId =
     options?.readCapabilityProjectId ?? options?.readCapabilityIssuer?.projectId
   const issuedReadRunIds = new Set<string>()
+  // Child callbacks cannot cross JSON. Capture a fresh guard for each request
+  // from the actor's authenticated host preparation, including legacy streams.
+  const visibilityByRun = new Map<string, {
+    request: PrepareRepositoryContextRequest
+    basis: Pick<RepositoryContextPacket, 'visibilityRevision' | 'projectId' | 'queryHash'> | number
+    refreshed?: RepositoryContextPacket
+  }>()
+  const promptGuard = (params: unknown) => {
+    const runId = (params as { runId?: string } | null)?.runId
+    const entry = runId && visibilityByRun.get(runId)
+    const prepare = deps.prepareRepositoryContext
+    return {
+      revalidateMessages: entry && prepare
+        ? supervisedRevalidation(prepare, entry.request, entry.basis, (packet) => {
+            entry.refreshed = packet ?? undefined
+          })
+        : undefined,
+    }
+  }
   const writer = deps.journalWriter
   const journalOwner = deps.journalOwner
   const appendDurable = journalOwner && writer?.appendDurable?.bind(writer)
@@ -1109,6 +1130,7 @@ export function buildSupervisedBridgeHandlers(
       onCostCalculated: cost.onCostCalculated,
       ...telemetry.callbacks,
       ...route.callbacks,
+      ...promptGuard(params),
       logger,
       signal: streamAbort.signal,
     } as unknown as PromptAiSdkStreamParams
@@ -1245,6 +1267,7 @@ export function buildSupervisedBridgeHandlers(
       onCostCalculated: cost.onCostCalculated,
       ...telemetry.callbacks,
       ...route.callbacks,
+      ...promptGuard(params),
       logger,
       signal: streamAbort.signal,
     }) as unknown as PromptAiSdkStreamStartParams
@@ -1439,6 +1462,7 @@ export function buildSupervisedBridgeHandlers(
         trackEvent: deps.trackEvent,
         onCostCalculated: cost.onCostCalculated,
         ...telemetry.callbacks,
+        ...promptGuard(params),
         logger,
         signal: new AbortController().signal,
       } as unknown as Parameters<PromptAiSdkFn>[0])
@@ -1484,6 +1508,7 @@ export function buildSupervisedBridgeHandlers(
         trackEvent: deps.trackEvent,
         onCostCalculated: cost.onCostCalculated,
         ...telemetry.callbacks,
+        ...promptGuard(params),
         logger,
         signal: new AbortController().signal,
         // The zod schema crossed the bridge as JSON Schema; convert it back
@@ -1597,12 +1622,33 @@ export function buildSupervisedBridgeHandlers(
     ...(deps.receiveRunSteering
       ? { receiveRunSteering: (request: Parameters<NonNullable<SupervisedBridgeHandlerDeps['receiveRunSteering']>>[0]) => deps.receiveRunSteering!(request) }
       : {}),
-    prepareRepositoryContext: async (params) =>
-      (await deps.prepareRepositoryContext?.(
-        rehydrateParams(params, logger, bridgeNonce) as Parameters<
-          NonNullable<SupervisedBridgeHandlerDeps['prepareRepositoryContext']>
-        >[0],
-      )) ?? null,
+    prepareRepositoryContext: async (params) => {
+      const prepare = deps.prepareRepositoryContext
+      if (!prepare) return null
+      const request = rehydrateParams(params, logger, bridgeNonce) as Parameters<typeof prepare>[0]
+      if (request.visibilityOnly) return (await prepare(request)) ?? null
+      const runId = request.actor.runId
+      const previous = visibilityByRun.get(runId)
+      const refreshed = previous?.refreshed
+      // The child still holds its pre-retry revision. Hand it the host's
+      // replacement once, only after authenticating and checking visibility again.
+      let basis: RepositoryContextPacket | number | undefined
+      if (previous && refreshed && matchesRepositoryActor(refreshed, request) &&
+          request.query === previous.request.query &&
+          JSON.stringify(request.focusPaths) === JSON.stringify(previous.request.focusPaths)) {
+        previous.refreshed = undefined
+        const current = await prepare({ ...request, visibilityOnly: true })
+        if (current === refreshed.visibilityRevision) basis = refreshed
+      }
+      basis ??= await prepare(request)
+      if (typeof basis === 'number') {
+        visibilityByRun.set(runId, { request, basis })
+      } else if (basis?.visibilityRevision !== undefined && matchesRepositoryActor(basis, request)) {
+        const { visibilityRevision, projectId, queryHash } = basis
+        visibilityByRun.set(runId, { request, basis: { visibilityRevision, projectId, queryHash } })
+      }
+      return basis ?? null
+    },
     classifyPlaybookTerminalActions: async (params: { command?: unknown }) => {
       if (typeof params.command !== 'string' || params.command.length > 32_768)
         throw new Error('Invalid command classification request')
@@ -1780,14 +1826,11 @@ export function buildSupervisedBridgeHandlers(
         return journalChunkReceiver.append(raw)
       },
     } : {}),
-    finishAgentRun: (params) =>
-      deps.finishAgentRun({
-        ...(rehydrateParams(params, logger, bridgeNonce) as Record<
-          string,
-          unknown
-        >),
-        apiKey: deps.apiKey,
-      } as unknown as Parameters<FinishAgentRunFn>[0]),
+    finishAgentRun: (params) => {
+      const input = rehydrateParams(params, logger, bridgeNonce) as Parameters<FinishAgentRunFn>[0]
+      visibilityByRun.delete(input.runId)
+      return deps.finishAgentRun({ ...input, apiKey: deps.apiKey })
+    },
     addAgentStep: (params) =>
       deps.addAgentStep({
         ...(rehydrateParams(params, logger, bridgeNonce) as Record<

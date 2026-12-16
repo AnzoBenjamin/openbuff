@@ -479,7 +479,10 @@ export const handleSpawnAgents = (async (
       if (!claimed.duplicate) {
         validated.discoveryShardKey = claimed.shardKey
       }
-      forwardVerifiedExcerpts(validated.subAgentState, verifiedExcerptsForSpawn)
+      // Host-backed children receive their own revocable context. A copy in
+      // pinned history would survive both actor isolation and a later forget.
+      if (!params.resolveMemoryAuthority && !params.prepareRepositoryContext)
+        forwardVerifiedExcerpts(validated.subAgentState, verifiedExcerptsForSpawn)
     }
   }
   // Commit the whole batch of claims at once. If any claim is rejected, the

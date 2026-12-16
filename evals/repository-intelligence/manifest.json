@@ -106,7 +106,7 @@
         "packages/agent-runtime/src/memory/playbook-gate.ts:264-267",
         "cli/src/services/memory-v2/playbook-lifecycle.ts:124-138"
       ],
-      "disposableReproduction": "packages/agent-runtime/src/memory/__tests__/playbook-gate.test.ts",
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#shadow-playbook-observation",
       "expectedBehavior": "Inject-only rules run a non-enforcing shadow observation path recording eligible opportunities, prerequisites, and outcomes so rules can naturally meet or fail promotion criteria.",
       "regressionTest": "packages/agent-runtime/src/memory/__tests__/playbook-gate.test.ts",
       "status": "fixed",
@@ -122,11 +122,11 @@
         "packages/indexer/src/retrieval-quality.test.ts:99-161",
         "evals/memory-retention/README.md:58-74"
       ],
-      "disposableReproduction": "evals/repository-intelligence/baseline.ts",
+      "disposableReproduction": "evals/repository-intelligence/reproductions.test.ts#synthetic-timing-rejection",
       "expectedBehavior": "Real monotonic clock latency, work counters, and held-out paired evaluations replace synthetic timing as release evidence while preserving deterministic regression suites.",
-      "regressionTest": "packages/indexer/src/retrieval-quality.test.ts",
+      "regressionTest": "evals/repository-intelligence/__tests__/e1-harness.test.ts",
       "status": "fixed",
-      "evidence": "Fixed in E1: bench.ts, contracts.ts, train.ts, paired.ts, and gate.ts record real monotonic performance.now() latencies, HNSW vs exhaustive cosine Recall@10, disjoint pairwise linear ranker training, 10k repo-clustered bootstrap evaluation, and nonzero gate rejection on synthetic timing, dry runs, or incomplete bundles while keeping retrieval-quality.test.ts deterministic."
+      "evidence": "The gate rejects synthetic clocks, dry runs and incomplete qualification evidence. bench.ts records monotonic latencies and checks local model identity when configured. Independent signed inputs, measured hybrid performance and live paired results remain release requirements."
     }
   ]
 }

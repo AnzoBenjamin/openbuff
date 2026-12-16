@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { spawnSettledSubagent } from '@codebuff/agent-runtime/supervision/process-supervisor'
+import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import {
   existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
@@ -185,7 +186,9 @@ linuxTest('previews a selected non-HEAD ref without a checkout or grant and cons
 linuxTest('two live managed writers stay isolated and exact receipts select the reviewed tree', async () => {
   const f = fixture()
   const daemonDirectory = join(f.pool, 'daemon-landing')
-  let daemon = nativeBinary ? await startNativeRepositoryAuthority(f.cwd, daemonDirectory) : undefined
+  // Existing workers reconnect to the endpoint they were given at admission.
+  const endpointId = randomUUID()
+  let daemon = nativeBinary ? await startNativeRepositoryAuthority(f.cwd, daemonDirectory, true, endpointId) : undefined
   try {
     const service = f.open(daemon?.socketPath)
     const refs = f.git('show-ref')
@@ -264,7 +267,7 @@ linuxTest('two live managed writers stay isolated and exact receipts select the 
     )
     if (daemon) {
       await daemon.stop()
-      daemon = await startNativeRepositoryAuthority(f.cwd, daemonDirectory, false)
+      daemon = await startNativeRepositoryAuthority(f.cwd, daemonDirectory, false, endpointId)
       const { client } = await RepositoryAuthorityClient.connect({ socketPath: daemon.socketPath })
       try {
         expect((await client.childInventory()).children.filter(row => row.kind === 'lane').map(row => row.runId).sort())

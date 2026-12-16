@@ -49,10 +49,60 @@ describe('production release workflow', () => {
 })
 
 describe('CLI release build workflow', () => {
+  const { jobs } = Bun.YAML.parse(buildWorkflow) as { jobs: Record<string, {
+    strategy?: { matrix: { include: Array<Record<string, string>> } }
+    needs?: string | string[]
+    outputs?: Record<string, string>
+    steps: Array<{
+      id?: string; name?: string; if?: string; run?: string; env?: Record<string, string>
+      uses?: string; with?: Record<string, string>
+    }>
+  }> }
+
+  test('all platform builds check out the commit that passed contracts', () => {
+    const prepare = jobs['prepare-intelligence-contracts']!
+    const checkout = prepare.steps.find(step => step.uses?.startsWith('actions/checkout@'))
+    expect(checkout?.with?.ref).toBe('${{ inputs.checkout-ref || github.sha }}')
+    expect(prepare.outputs?.revision).toBe('${{ steps.contracts.outputs.revision }}')
+    const gate = prepare.steps.find(step => step.id === 'contracts')!.run!
+    expect(gate).toContain('revision="$(git rev-parse HEAD)"')
+    expect(gate).toContain('run intelligence:contracts --out-dir')
+    expect(gate).toContain('run intelligence:gate --dir')
+    expect(gate).toContain('--contracts-only --commit "$revision"')
+    expect(gate.indexOf('echo "revision=$revision" >> "$GITHUB_OUTPUT"')).toBeGreaterThan(gate.indexOf('run intelligence:gate'))
+    for (const name of ['build-binaries', 'build-windows-binary']) {
+      const job = jobs[name]!
+      expect(job.needs).toBe('prepare-intelligence-contracts')
+      const source = job.steps.find(step => step.uses?.startsWith('actions/checkout@'))
+      expect(source?.with?.ref).toBe('${{ needs.prepare-intelligence-contracts.outputs.revision }}')
+    }
+  })
+
+  test('packages the Linux ARM64 service built for the emulated release target', () => {
+    const job = jobs['build-binaries']!
+    expect(job.strategy!.matrix.include.filter(row => row.target === 'linux-arm64')).toEqual([
+      expect.objectContaining({ arch: 'arm64', platform: 'linux', intelligence_backend: 'rust-sqlite', smoke_test: 'emulated' }),
+    ])
+    const cross = job.steps.findIndex(step => step.name === 'Build Linux ARM64 intelligence service')
+    const build = job.steps.findIndex(step => step.name === 'Build binary')
+    expect(cross).toBeGreaterThan(-1)
+    expect(cross).toBeLessThan(build)
+    expect(job.steps[cross]!.if).toBe("matrix.target == 'linux-arm64'")
+    expect(job.steps[cross]!.run).toContain('gcc-aarch64-linux-gnu')
+    expect(job.steps[cross]!.run).toContain('rustup target add aarch64-unknown-linux-gnu')
+    expect(job.steps[cross]!.run).toContain('--locked --release --target aarch64-unknown-linux-gnu -p openbuff-intelligence')
+    expect(job.steps[cross]!.run).toContain('aarch64-unknown-linux-gnu/release/openbuff-intelligence')
+    expect(job.steps[build]!.env?.OPENBUFF_INTELLIGENCE_BINARY).toBe('${{ steps.arm64-intelligence.outputs.binary }}')
+    const smoke = job.steps.find(step => step.name === 'Smoke test Linux ARM64 binary')!.run!
+    expect(smoke).toContain('unset OPENBUFF_INTELLIGENCE_BINARY')
+    expect(smoke).toContain('run_check "$1" --smoke-intelligence')
+    expect(smoke).toContain('grep -Fq "\\"backend\\":\\"$3\\"" /tmp/smoke.log')
+  })
+
   test('retains observations from every release smoke mode and requires code-map evidence under QEMU', () => {
     expect(buildWorkflow).toContain('MODE=probe-only')
-    expect(buildWorkflow).toContain('"${{ matrix.target }}" emulated | tee "$REPORT"')
-    expect(buildWorkflow).toContain('win32-x64 full | tee "$REPORT"')
+    expect(buildWorkflow).toContain('"${{ matrix.target }}" emulated "${{ matrix.intelligence_backend }}" | tee "$REPORT"')
+    expect(buildWorkflow).toContain('win32-x64 full embedded | tee "$REPORT"')
     expect(buildWorkflow).toContain('grep -E "^code-map smoke ok \\(" /tmp/smoke.log')
     expect(buildWorkflow).toContain('timeout --kill-after=2s 30s "$@"')
     expect(buildWorkflow).toContain('name: release-smoke-${{ matrix.target }}')

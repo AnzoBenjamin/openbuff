@@ -1,11 +1,29 @@
 import { createHash } from 'node:crypto'
 import net from 'node:net'
 import { spawn } from 'node:child_process'
-import { chmod, mkdir, lstat, readFile, realpath } from 'node:fs/promises'
+import { mkdir, lstat, readFile, realpath } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  getRepositoryAuthoritySocket,
+  hasRepositoryAuthorityBinding,
+  RepositoryAuthorityUnavailable,
+} from '@codebuff/common/util/repository-authority-client'
 import { getIndexStorageIdentity } from './durable-index-store'
+import {
+  openNativeTransport,
+  RepositoryServiceError,
+  type NativeTransportOptions,
+} from './repository-service-v2-transport'
+export { RepositoryServiceError } from './repository-service-v2-transport'
+import {
+  hasPendingChanges,
+  parseNativeCoverage,
+  queryCoverage,
+  retrievalGenerationId,
+  type NativeQueryHit,
+} from './repository-service-v2-basis'
 import type { QueryIndexMode, QueryIndexResult } from './types'
 import type {
   IndexStoragePort,
@@ -20,15 +38,6 @@ import type {
 } from './storage-port'
 
 const MAX_FRAME = 32 * 1024 * 1024
-export class RepositoryServiceError extends Error {
-  constructor(
-    message: string,
-    readonly outcome: 'unavailable' | 'protocol' | 'indeterminate',
-  ) {
-    super(message)
-    this.name = 'RepositoryServiceError'
-  }
-}
 
 export interface RepositoryV2QueryRequest {
   mode?: 'search' | 'explain' | 'neighbors' | 'path' | 'references' | 'commands'
@@ -39,9 +48,13 @@ export interface RepositoryV2QueryRequest {
   fileTypes?: string[]
   exclude?: string[]
   linearRanker?: unknown
+  /** Optional per-channel top ten and exact vector oracle for explain requests. */
+  rankDiagnostics?: boolean
   from?: string
   to?: string
   target?: string
+  modelFingerprint?: string
+  queryVector?: number[]
   editorOverlay?: {
     clientId: string
     activeBufferIds: string[]
@@ -65,12 +78,46 @@ export interface RepositoryV2EditorDraft {
   discard?: boolean
 }
 
+interface EmbeddingChunk {
+  path: string
+  chunkId: string
+  sourceDigest: string
+  startLine: number
+  endLine: number
+}
+
 export interface RepositoryIntelligenceV2Client {
   readonly protocolVersion: 2
   readonly handle: string
   readonly supportedCapabilities: string[]
   openGeneration(): Promise<Record<string, unknown>>
   query(request: RepositoryV2QueryRequest): Promise<Record<string, unknown>>
+  lookupFiles(request: {
+    paths: readonly string[]
+    exclude?: string[]
+  }): Promise<Record<string, unknown>>
+  embeddingInputs(request: {
+    modelFingerprint: string
+    limit: number
+    exclude?: string[]
+  }): Promise<{
+    inputs: Array<EmbeddingChunk & { text: string }>
+    remaining: number
+    /** Complete at this generation after all returned inputs are accepted. */
+    inventoryGeneration?: number
+  }>
+  submitPrecise(request: {
+    operationId?: string
+    generation: number
+    sourceDigest: string
+    producer: string
+    edges: Array<{ from: string; to: string }>
+    exclude?: string[]
+  }): Promise<{ accepted: number; generation: number; retrievalDigest: string }>
+  submitVectors(request: {
+    modelFingerprint: string
+    inputs: Array<EmbeddingChunk & { vector: number[] }>
+  }): Promise<{ accepted: number }>
   readEvidence(request: {
     path: string
     startLine?: number
@@ -81,15 +128,21 @@ export interface RepositoryIntelligenceV2Client {
     maxPendingEvents?: number
     changes?: RepositoryV2MutationChange[]
     editorDrafts?: RepositoryV2EditorDraft[]
+    exclude?: string[]
   }): Promise<Record<string, unknown>>
   reconcile(request?: {
     operationId?: string
+    /** A no-op query barrier has no write to recover. */
+    queryBarrier?: boolean
     expectedEpoch?: number
+    force?: boolean
     maxWatchers?: number
+    maxFiles?: number
+    exclude?: string[]
   }): Promise<Record<string, unknown>>
   watchHealth(): Promise<Record<string, unknown>>
-  getStatus(): Promise<Record<string, unknown>>
-  subscribeStatus(): Promise<Record<string, unknown>>
+  getStatus(): Promise<Record<string, unknown> & { pending: boolean }>
+  subscribeStatus(): Promise<Record<string, unknown> & { pending: boolean }>
   recover(): Promise<Record<string, unknown>>
   operationStatus(operationId: string): Promise<Record<string, unknown>>
   cancel(request: {
@@ -105,16 +158,29 @@ export interface RepositoryIntelligenceV2Client {
   close(): Promise<void>
 }
 
-async function resolveShortRuntimeBase(prefix: string): Promise<string> {
+async function resolveShortRuntimeBase(
+  prefix: string,
+  env = process.env,
+): Promise<string> {
   const uidTag = process.getuid ? String(process.getuid()) : 'u'
   const candidates = [
-    process.env.XDG_RUNTIME_DIR
-      ? path.join(process.env.XDG_RUNTIME_DIR, `${prefix}-${uidTag}`)
+    env.XDG_RUNTIME_DIR
+      ? path.join(env.XDG_RUNTIME_DIR, `${prefix}-${uidTag}`)
       : undefined,
     path.join(os.tmpdir(), `${prefix}-${uidTag}`),
+    ...(process.platform === 'win32'
+      ? []
+      : [path.join('/tmp', `${prefix}-${uidTag}`)]),
   ].filter((c): c is string => Boolean(c))
   let lastErr: unknown
-  for (const candidate of candidates) {
+  for (const candidate of new Set(candidates)) {
+    // Leave room for the workspace key and socket even under a deep TMPDIR.
+    if (
+      !path.isAbsolute(candidate) ||
+      Buffer.byteLength(path.join(candidate, '0'.repeat(20), 'service.sock')) >
+        100
+    )
+      continue
     try {
       await ensurePrivateDirectory(candidate)
       return candidate
@@ -132,7 +198,6 @@ async function resolveShortRuntimeBase(prefix: string): Promise<string> {
 
 async function ensurePrivateDirectory(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 })
-  await chmod(dirPath, 0o700).catch(() => {})
   const metadata = await lstat(dirPath)
   if (
     !metadata.isDirectory() ||
@@ -153,6 +218,8 @@ async function createFramedSocketTransport(options: {
   directory: string
   executable: string
   timeoutMs?: number
+  canonicalRoot?: string
+  env?: NodeJS.ProcessEnv
 }) {
   if (
     !path.isAbsolute(options.directory) ||
@@ -171,7 +238,7 @@ async function createFramedSocketTransport(options: {
       .update(path.resolve(options.directory))
       .digest('hex')
       .slice(0, 16)
-    const runtimeRoot = await resolveShortRuntimeBase('ob-i')
+    const runtimeRoot = await resolveShortRuntimeBase('ob-i', options.env)
     serviceDirectory = path.join(runtimeRoot, digest)
     await ensurePrivateDirectory(serviceDirectory)
     socketPath = path.join(serviceDirectory, 'service.sock')
@@ -185,7 +252,6 @@ async function createFramedSocketTransport(options: {
   let opening: Promise<void> | undefined
   let closed = false
   let sequence = 0
-  let rpcCalls = 0
   const pending = new Map<
     string,
     {
@@ -208,13 +274,21 @@ async function createFramedSocketTransport(options: {
     }
     pending.clear()
   }
+  const connected = () =>
+    Boolean(
+      !closed &&
+      socket &&
+      !socket.destroyed &&
+      socket.writable &&
+      !socket.readableEnded,
+    )
   async function connect(): Promise<void> {
     if (closed)
       throw new RepositoryServiceError(
         'Repository service client is closed',
         'unavailable',
       )
-    if (socket && !socket.destroyed) return
+    if (connected()) return
     if (opening) return opening
     opening = new Promise<void>((resolve, reject) => {
       const candidate = net.createConnection(socketPath)
@@ -231,10 +305,18 @@ async function createFramedSocketTransport(options: {
       candidate.on('error', (error) => {
         clearTimeout(connectTimer)
         reject(error)
-        fail('Repository service connection failed')
+        if (socket === candidate) fail('Repository service connection failed')
       })
       candidate.on('close', () => {
-        if (socket === candidate) socket = undefined
+        clearTimeout(connectTimer)
+        reject(
+          new RepositoryServiceError(
+            'Repository connection closed',
+            'unavailable',
+          ),
+        )
+        if (socket !== candidate) return
+        socket = undefined
         fail('Repository service connection closed')
       })
       candidate.on('data', (data) => {
@@ -286,6 +368,14 @@ async function createFramedSocketTransport(options: {
           const val = process.env[key]
           if (val) spawnEnv[key] = val
         }
+        if (
+          options.canonicalRoot &&
+          (await hasRepositoryAuthorityBinding(options.canonicalRoot))
+        ) {
+          throw new RepositoryAuthorityUnavailable(
+            'cannot launch standalone for a bound repository',
+          )
+        }
         const child = spawn(options.executable, ['--serve', serviceDirectory], {
           detached: true,
           stdio: 'ignore',
@@ -329,11 +419,16 @@ async function createFramedSocketTransport(options: {
     params: unknown,
     isMutation = false,
   ): Promise<T> {
-    await connect()
-    rpcCalls += 1
+    // A v2 hello and all later requests must use the very same socket.
+    if (protocolVersion === 1) await connect()
+    if (!connected())
+      throw new RepositoryServiceError(
+        'Repository connection closed before send',
+        'unavailable',
+      )
+    const target = socket!
     const id = `request-${++sequence}`
-    const frame =
-      JSON.stringify({ id, protocolVersion, method, params }) + '\n'
+    const frame = JSON.stringify({ id, protocolVersion, method, params }) + '\n'
     if (Buffer.byteLength(frame) > MAX_FRAME)
       throw new RepositoryServiceError(
         'Repository request exceeds frame budget',
@@ -348,7 +443,7 @@ async function createFramedSocketTransport(options: {
             isMutation ? 'indeterminate' : 'unavailable',
           ),
         )
-        socket?.destroy()
+        target.destroy()
       }, timeout)
       pending.set(id, {
         resolve: (value) => resolve(value as T),
@@ -356,12 +451,19 @@ async function createFramedSocketTransport(options: {
         timer,
         mutation: isMutation,
       })
-      socket!.write(frame)
+      try {
+        target.write(frame, (error) => {
+          if (error) target.destroy(error)
+        })
+      } catch {
+        fail('Repository service write failed')
+        target.destroy()
+      }
     })
   }
   return {
     call,
-    getRpcCalls: () => rpcCalls,
+    connected,
     destroy: () => {
       closed = true
       socket?.destroy()
@@ -377,11 +479,10 @@ export async function openRepositoryServiceStorage(options: {
   timeoutMs?: number
 }): Promise<IndexStoragePort> {
   const transport = await createFramedSocketTransport(options)
-  const hello = await transport.call<{ protocolVersion: number; backend: string }>(
-    1,
-    'hello',
-    {},
-  )
+  const hello = await transport.call<{
+    protocolVersion: number
+    backend: string
+  }>(1, 'hello', {})
   if (hello.protocolVersion !== 1 || hello.backend !== 'rust-sqlite') {
     transport.destroy()
     throw new RepositoryServiceError(
@@ -420,91 +521,68 @@ export async function openRepositoryIntelligenceV2Client(options: {
   mandatoryCapabilities?: string[]
   timeoutMs?: number
 }): Promise<RepositoryIntelligenceV2Client> {
-  const transport = await createFramedSocketTransport(options)
-  let handshake: {
-    accepted: boolean
-    protocolVersion: number
-    backend: string
-    handle: string
-    supportedCapabilities: string[]
-  }
-  try {
-    handshake = await transport.call(2, 'hello', {
-      canonicalRoot: options.canonicalRoot,
-      repositoryId: options.repositoryId,
-      worktreeId: options.worktreeId,
-      clientId: options.clientId ?? `ts-cli-${process.pid}`,
-      mandatoryCapabilities: options.mandatoryCapabilities ?? [
-        'open_generation',
-        'query',
-        'read_evidence',
-        'apply_mutations',
-        'reconcile',
-        'watch_health',
-        'get_status',
-        'recover',
-      ],
-    })
-  } catch (err) {
-    transport.destroy()
-    throw err
-  }
-  if (
-    !handshake.accepted ||
-    handshake.protocolVersion !== 2 ||
-    !handshake.handle
-  ) {
-    transport.destroy()
-    throw new RepositoryServiceError(
-      'Repository v2 capability handshake rejected',
-      'protocol',
-    )
-  }
+  const canonicalRoot = await realpath(options.canonicalRoot)
+  const socketPath = await boundSocket(canonicalRoot)
+  return createNativeClient({
+    ...options,
+    canonicalRoot,
+    socketPath,
+    openStandalone: () =>
+      createFramedSocketTransport({ ...options, canonicalRoot }),
+  })
+}
 
-  const handle = handshake.handle
+async function boundSocket(root: string, env?: NodeJS.ProcessEnv) {
+  if (!(await hasRepositoryAuthorityBinding(root))) return undefined
+  const socketPath = getRepositoryAuthoritySocket(env)
+  if (!socketPath)
+    throw new RepositoryAuthorityUnavailable(
+      'bound repository requires its trusted daemon socket',
+    )
+  return socketPath
+}
+
+async function createNativeClient(
+  options: NativeTransportOptions,
+): Promise<RepositoryIntelligenceV2Client> {
+  const transport = await openNativeTransport(options)
+  const { call } = transport
+  async function status(method: 'get_status' | 'subscribe_status') {
+    const reply = await call(method)
+    return { ...reply, pending: hasPendingChanges(reply) }
+  }
   return {
     protocolVersion: 2,
-    handle,
-    supportedCapabilities: handshake.supportedCapabilities ?? [],
-    openGeneration: () =>
-      transport.call(2, 'open_generation', { handle }),
-    query: (request) =>
-      transport.call(2, 'query', { ...request, handle }),
-    readEvidence: (request) =>
-      transport.call(2, 'read_evidence', { ...request, handle }),
-    applyMutations: (request) =>
-      transport.call(2, 'apply_mutations', { ...request, handle }, true),
-    reconcile: (request) =>
-      transport.call(2, 'reconcile', { ...(request ?? {}), handle }, true),
-    watchHealth: () =>
-      transport.call(2, 'watch_health', { handle }),
-    getStatus: () =>
-      transport.call(2, 'get_status', { handle }),
-    subscribeStatus: () =>
-      transport.call(2, 'subscribe_status', { handle }),
-    recover: () =>
-      transport.call(2, 'recover', { handle }, true),
-    operationStatus: (operationId) =>
-      transport.call(2, 'operation_status', { handle, operationId }),
-    cancel: (request) =>
-      transport.call(2, 'cancel', { ...request, handle }),
-    release: (pinHandle) =>
-      transport.call(2, 'release', { handle, ...(pinHandle ? { pinHandle } : {}) }),
+    get handle() {
+      return transport.handle
+    },
+    get supportedCapabilities() {
+      return transport.supportedCapabilities
+    },
+    // This allocates a reader pin. A lost response must not allocate another.
+    openGeneration: () => call('open_generation', {}, true),
+    query: (request) => call('query', { ...request }),
+    lookupFiles: (request) => call('lookup_files', request),
+    embeddingInputs: (request) => call('embedding_inputs', request),
+    submitPrecise: (request) => call('submit_precise', request, true),
+    submitVectors: (request) => call('submit_vectors', request, true),
+    readEvidence: (request) => call('read_evidence', request),
+    applyMutations: (request) => call('apply_mutations', request, true),
+    reconcile: (request) => call('reconcile', request, true),
+    watchHealth: () => call('watch_health'),
+    getStatus: () => status('get_status'),
+    subscribeStatus: () => status('subscribe_status'),
+    recover: () => call('recover', {}, true),
+    operationStatus: (operationId) => call('operation_status', { operationId }),
+    cancel: (request) => call('cancel', request, true),
+    release: (pinHandle) => call('release', { pinHandle }, true),
     shutdown: () =>
-      transport.call(2, 'shutdown', { handle }, true),
+      call('shutdown', {}, true).finally(() => transport.close(false)),
     clientMetrics: () => ({
       rpcCalls: transport.getRpcCalls(),
-      // v2 client never fetches or deserializes full MetadataIndex/graph snapshots
       fullGraphHydrations: 0,
     }),
-    async close() {
-      try {
-        await transport.call(2, 'release', { handle })
-      } catch {
-        // Best-effort handle release on close
-      }
-      transport.destroy()
-    },
+    close: () => transport.close(),
   }
 }
 
@@ -535,7 +613,10 @@ export async function resolveNativeIntelligenceExecutable(
   }
 
   const execDir = path.dirname(process.execPath)
-  const manifestPath = path.join(execDir, 'repository-intelligence-manifest.json')
+  const manifestPath = path.join(
+    execDir,
+    'repository-intelligence-manifest.json',
+  )
   const manifestStat = await lstat(manifestPath).catch(() => undefined)
   if (manifestStat?.isFile() && !manifestStat.isSymbolicLink()) {
     if (cachedVerifiedManifestExec?.execPath === process.execPath) {
@@ -572,7 +653,10 @@ export async function resolveNativeIntelligenceExecutable(
         'protocol',
       )
     }
-    cachedVerifiedManifestExec = { execPath: process.execPath, binary: candidate }
+    cachedVerifiedManifestExec = {
+      execPath: process.execPath,
+      binary: candidate,
+    }
     return candidate
   }
 
@@ -614,7 +698,8 @@ function normalizeMatchedChannels(raw: unknown): MatchedChannel[] {
   const out: MatchedChannel[] = []
   for (const item of raw) {
     if (typeof item !== 'string') continue
-    const mapped = item === 'content' ? 'chunk' : item
+    const mapped =
+      item === 'content' ? 'chunk' : item === 'vector' ? 'semantic' : item
     if (
       VALID_MATCH_CHANNELS.has(mapped as MatchedChannel) &&
       !out.includes(mapped as MatchedChannel)
@@ -627,34 +712,152 @@ function normalizeMatchedChannels(raw: unknown): MatchedChannel[] {
 
 interface NativeV2QuerySession {
   client: RepositoryIntelligenceV2Client
-  reconciledAt: number
-  reconciling?: Promise<void>
-  totalIndexed: number
-  lastSourceDigest?: string
-  mutationEpoch: number
 }
 
-const nativeV2QuerySessions = new Map<string, Promise<NativeV2QuerySession>>()
+interface NativeIndexOptions {
+  root: string
+  /** Controllers hold a lease until their last in-flight operation settles. */
+  lease?: NativeSessionLease
+  /** null pins a standalone session. Undefined allows direct callers to select at open. */
+  expectedSocket?: string | null
+  executable?: string
+  env?: NodeJS.ProcessEnv
+}
+
+export interface NativeSessionLease {
+  release?: () => Promise<void>
+}
+
+interface SharedSession {
+  opening: Promise<NativeV2QuerySession>
+  // Direct client callers own a workspace-wide connection until explicit close.
+  owners: Set<NativeSessionLease | undefined>
+}
+const nativeV2QuerySessions = new Map<string, SharedSession>()
+
+function retain(
+  key: string,
+  shared: SharedSession,
+  lease?: NativeSessionLease,
+) {
+  if (!shared.owners.has(lease)) {
+    shared.owners.add(lease)
+    if (lease)
+      lease.release = async () => {
+        if (
+          !shared.owners.delete(lease) ||
+          shared.owners.size ||
+          nativeV2QuerySessions.get(key) !== shared
+        )
+          return
+        nativeV2QuerySessions.delete(key)
+        const session = await shared.opening.catch(() => undefined)
+        await session?.client.close()
+      }
+  }
+  return shared.opening
+}
+
+async function nativeSession(
+  options: NativeIndexOptions,
+): Promise<NativeV2QuerySession> {
+  const canonicalRoot = await realpath(options.root)
+  const socketPath = await boundSocket(canonicalRoot, options.env)
+  if (
+    options.expectedSocket !== undefined &&
+    options.expectedSocket !== (socketPath ?? null)
+  ) {
+    throw new RepositoryServiceError(
+      'Repository authority binding changed',
+      'protocol',
+    )
+  }
+  const executable = socketPath
+    ? undefined
+    : (options.executable ??
+      (await resolveNativeIntelligenceExecutable(options.env)))
+  if (!socketPath && !executable) {
+    throw new RepositoryServiceError(
+      'Native repository intelligence binary is unavailable',
+      'unavailable',
+    )
+  }
+  const key = JSON.stringify([
+    canonicalRoot,
+    socketPath,
+    executable,
+    socketPath ? null : (options.env ?? process.env).XDG_RUNTIME_DIR,
+  ])
+  const existing = nativeV2QuerySessions.get(key)
+  if (existing) return retain(key, existing, options.lease)
+  const forget = () => {
+    if (nativeV2QuerySessions.get(key)?.opening === session)
+      nativeV2QuerySessions.delete(key)
+  }
+  const session = (async () => {
+    const identity = socketPath
+      ? undefined
+      : await getIndexStorageIdentity(canonicalRoot)
+    const client = await createNativeClient({
+      canonicalRoot,
+      socketPath,
+      repositoryId: identity?.repositoryId,
+      worktreeId: identity?.worktreeId,
+      clientId: `openbuff-v2-${process.pid}`,
+      timeoutMs: 45_000,
+      onClose: forget,
+      async openStandalone() {
+        const base = await resolveShortRuntimeBase('ob-v2', options.env)
+        const directory = path.join(
+          base,
+          createHash('sha256').update(canonicalRoot).digest('hex').slice(0, 20),
+        )
+        return createFramedSocketTransport({
+          directory,
+          executable: executable!,
+          canonicalRoot,
+          timeoutMs: 45_000,
+          env: options.env,
+        })
+      },
+    })
+    return { client }
+  })()
+  const shared: SharedSession = { opening: session, owners: new Set() }
+  nativeV2QuerySessions.set(key, shared)
+  session.catch(forget)
+  return retain(key, shared, options.lease)
+}
+
+export async function getNativeIndexClient(
+  options: NativeIndexOptions,
+): Promise<RepositoryIntelligenceV2Client> {
+  return (await nativeSession(options)).client
+}
 
 export async function closeRepositoryIntelligenceV2Sessions(
   root?: string,
 ): Promise<void> {
-  const entries = [...nativeV2QuerySessions.entries()]
-  for (const [key, sessionPromise] of entries) {
-    if (root && !key.startsWith(`${path.resolve(root)}::`)) continue
+  const canonicalRoot =
+    root && (await realpath(root).catch(() => path.resolve(root)))
+  for (const [key, { opening }] of nativeV2QuerySessions) {
+    if (canonicalRoot && JSON.parse(key)[0] !== canonicalRoot) continue
     nativeV2QuerySessions.delete(key)
-    try {
-      const session = await sessionPromise
-      await session.client.shutdown().catch(() => {})
-      await session.client.close()
-    } catch {
-      // Best-effort cleanup
-    }
+    await opening.then(({ client }) => client.close()).catch(() => {})
   }
 }
 
 export interface NativeV2QueryAdapterResult {
-  results: QueryIndexResult[]
+  results: NativeQueryHit[]
+  focusFiles?: NativeQueryHit[]
+  activeChannels?: string[]
+  vectorMethod?: 'hnsw' | 'exhaustive'
+  omittedChannels?: string[]
+  sourceDigest?: string
+  pending: boolean
+  uncertainty: boolean
+  unresolvedGaps: string[]
+  coverage?: import('./types').IndexCoverage
   totalIndexed: number
   indexAge: number
   indexMutationEpoch: number
@@ -670,118 +873,46 @@ export interface NativeV2QueryAdapterResult {
   }
 }
 
-export async function queryRepositoryIntelligenceV2(options: {
-  root: string
-  query: string
-  mode?: QueryIndexMode
-  limit?: number
-  pathPrefixes?: string[]
-  fileTypes?: string[]
-  exclude?: string[]
-  from?: string
-  to?: string
-  maxWatches?: number
-  linearRanker?: unknown
-  executable?: string
-  env?: NodeJS.ProcessEnv
-}): Promise<NativeV2QueryAdapterResult> {
-  const canonicalRoot = await realpath(options.root)
-  const executable =
-    options.executable ??
-    (await resolveNativeIntelligenceExecutable(options.env))
-  if (!executable) {
-    throw new RepositoryServiceError(
-      'Native repository intelligence binary is unavailable',
-      'unavailable',
-    )
-  }
-  const sessionKey = `${canonicalRoot}::${executable}`
-  let sessionPromise = nativeV2QuerySessions.get(sessionKey)
-  if (!sessionPromise) {
-    sessionPromise = (async (): Promise<NativeV2QuerySession> => {
-      const rootDigest = createHash('sha256')
-        .update(canonicalRoot)
-        .digest('hex')
-        .slice(0, 20)
-      const runtimeBase = await resolveShortRuntimeBase('ob-v2')
-      const stateDir = path.join(runtimeBase, rootDigest)
-      await ensurePrivateDirectory(stateDir)
-      const identity = await getIndexStorageIdentity(canonicalRoot)
-      const client = await openRepositoryIntelligenceV2Client({
-        directory: stateDir,
-        executable,
-        canonicalRoot,
-        repositoryId: identity.repositoryId,
-        worktreeId: identity.worktreeId,
-        clientId: `openbuff-v2-${process.pid}`,
-        timeoutMs: 45_000,
-      })
-      return {
-        client,
-        reconciledAt: 0,
-        totalIndexed: 0,
-        mutationEpoch: 1,
-      }
-    })()
-    sessionPromise.catch(() => {
-      if (nativeV2QuerySessions.get(sessionKey) === sessionPromise) {
-        nativeV2QuerySessions.delete(sessionKey)
-      }
-    })
-    nativeV2QuerySessions.set(sessionKey, sessionPromise)
-  }
-
-  let session: NativeV2QuerySession
-  try {
-    session = await sessionPromise
-  } catch (err) {
-    nativeV2QuerySessions.delete(sessionKey)
-    throw err
-  }
-
-  const now = Date.now()
-  const needsReconcile =
-    session.reconciledAt === 0 || now - session.reconciledAt > 2_000
-  if (needsReconcile) {
-    if (!session.reconciling) {
-      session.reconciling = (async () => {
-        await session.client.reconcile(
-          options.maxWatches ? { maxWatchers: options.maxWatches } : undefined,
-        )
-        session.reconciledAt = Date.now()
-      })().finally(() => {
-        session.reconciling = undefined
-      })
-    }
-    try {
-      await session.reconciling
-    } catch (err) {
-      nativeV2QuerySessions.delete(sessionKey)
-      await session.client.close().catch(() => {})
-      throw err
-    }
-  }
-
+export async function queryRepositoryIntelligenceV2(
+  options: NativeIndexOptions & {
+    query: string
+    mode?: QueryIndexMode
+    limit?: number
+    pathPrefixes?: string[]
+    fileTypes?: string[]
+    exclude?: string[]
+    from?: string
+    to?: string
+    maxWatches?: number
+    maxFiles?: number
+    focusPaths?: readonly string[]
+    modelFingerprint?: string
+    queryVector?: number[]
+    linearRanker?: unknown
+  },
+): Promise<NativeV2QueryAdapterResult> {
+  const session = await nativeSession(options)
+  const barrier = await session.client.reconcile({
+    queryBarrier: true,
+    maxWatchers: options.maxWatches,
+    maxFiles: options.maxFiles,
+    exclude: options.exclude,
+  })
   const mode = options.mode ?? 'search'
-  let rawResp: Record<string, unknown>
-  try {
-    rawResp = await session.client.query({
-      mode,
-      query: options.query,
-      limit: options.limit ?? 20,
-      pathPrefixes: options.pathPrefixes,
-      fileTypes: options.fileTypes,
-      exclude: options.exclude,
-      linearRanker: options.linearRanker,
-      from: options.from,
-      to: options.to,
-      target: options.from ?? options.to,
-    })
-  } catch (err) {
-    nativeV2QuerySessions.delete(sessionKey)
-    await session.client.close().catch(() => {})
-    throw err
-  }
+  const rawResp = await session.client.query({
+    mode,
+    query: options.query,
+    limit: options.limit ?? 20,
+    pathPrefixes: options.pathPrefixes,
+    fileTypes: options.fileTypes,
+    exclude: options.exclude,
+    linearRanker: options.linearRanker,
+    modelFingerprint: options.modelFingerprint,
+    queryVector: options.queryVector,
+    from: options.from,
+    to: options.to,
+    target: options.from ?? options.to,
+  })
 
   const generation =
     typeof rawResp.generation === 'number' ? rawResp.generation : 1
@@ -789,32 +920,26 @@ export async function queryRepositoryIntelligenceV2(options: {
     typeof rawResp.sourceDigest === 'string' && rawResp.sourceDigest.length > 0
       ? rawResp.sourceDigest
       : `gen-${generation}`
-  if (
-    session.lastSourceDigest !== undefined &&
-    session.lastSourceDigest !== sourceDigest
-  ) {
-    session.mutationEpoch += 1
-  }
-  session.lastSourceDigest = sourceDigest
 
   const totalIndexed =
     typeof rawResp.totalIndexed === 'number' ? rawResp.totalIndexed : 0
-  session.totalIndexed = totalIndexed
+  const fileCoverage = parseNativeCoverage(rawResp)
   const builtAt =
     typeof rawResp.publishedAtMs === 'number' && rawResp.publishedAtMs > 0
       ? rawResp.publishedAtMs
-      : session.reconciledAt || Date.now()
+      : Date.now()
   const indexAge = Math.max(0, Date.now() - builtAt)
   const snapshotToken = `v2-${sourceDigest.slice(0, 24)}`
   const fusionMode =
     typeof rawResp.fusionMode === 'string' ? rawResp.fusionMode : 'rrf'
 
-  const mappedResults: QueryIndexResult[] = []
+  const mappedResults: NativeQueryHit[] = []
   if (mode === 'path') {
     const pathNodes = Array.isArray(rawResp.path)
-      ? (rawResp.path.filter((n): n is string => typeof n === 'string'))
+      ? rawResp.path.filter((n): n is string => typeof n === 'string')
       : []
-    const explanation = pathNodes.length > 0 ? pathNodes.join(' -> ') : undefined
+    const explanation =
+      pathNodes.length > 0 ? pathNodes.join(' -> ') : undefined
     for (let i = 0; i < pathNodes.length; i++) {
       const nodePath = pathNodes[i]!
       const neighbors: NonNullable<QueryIndexResult['relatedFiles']> = []
@@ -860,9 +985,7 @@ export async function queryRepositoryIntelligenceV2(options: {
           path: nb,
           score: reason === 'imports' ? 0.8 : 0.7,
           matchedOn: ['graph'],
-          ...(seed
-            ? { relatedFiles: [{ path: seed, score: 1, reason }] }
-            : {}),
+          ...(seed ? { relatedFiles: [{ path: seed, score: 1, reason }] } : {}),
         })
         if (mappedResults.length >= (options.limit ?? 20)) break
       }
@@ -922,7 +1045,11 @@ export async function queryRepositoryIntelligenceV2(options: {
 
       let provenance: QueryIndexResult['provenance']
       let explanation: string | undefined
-      if (mode === 'explain' && item.explain && typeof item.explain === 'object') {
+      if (
+        mode === 'explain' &&
+        item.explain &&
+        typeof item.explain === 'object'
+      ) {
         const ex = item.explain as Record<string, unknown>
         const rangeObj =
           ex.range && typeof ex.range === 'object'
@@ -932,7 +1059,9 @@ export async function queryRepositoryIntelligenceV2(options: {
           typeof ex.rawScore === 'number'
             ? ex.rawScore
             : ex.rawScore && typeof ex.rawScore === 'object'
-              ? Object.values(ex.rawScore as Record<string, unknown>).reduce<number>(
+              ? Object.values(
+                  ex.rawScore as Record<string, unknown>,
+                ).reduce<number>(
                   (acc, v) => acc + (typeof v === 'number' ? v : 0),
                   0,
                 )
@@ -957,8 +1086,7 @@ export async function queryRepositoryIntelligenceV2(options: {
           match: matchArr,
           producer: producerArr,
           rawScore: Number(rawScoreVal.toFixed(4)),
-          fusedScore:
-            typeof ex.fusedScore === 'number' ? ex.fusedScore : score,
+          fusedScore: typeof ex.fusedScore === 'number' ? ex.fusedScore : score,
           ...(typeof ex.linearScore === 'number'
             ? { linearScore: ex.linearScore }
             : {}),
@@ -983,6 +1111,9 @@ export async function queryRepositoryIntelligenceV2(options: {
         path: p,
         score,
         matchedOn,
+        ...(typeof item.uncertainty === 'boolean'
+          ? { uncertainty: item.uncertainty }
+          : {}),
         ...(typeof item.indexedHash === 'string'
           ? { indexedHash: item.indexedHash }
           : {}),
@@ -995,23 +1126,33 @@ export async function queryRepositoryIntelligenceV2(options: {
     }
   }
 
-  const unresolvedGaps = Array.isArray(rawResp.unresolvedGaps)
-    ? rawResp.unresolvedGaps
-    : []
-  const stale =
-    Boolean(rawResp.uncertainty) || unresolvedGaps.length > 0
-
+  const coverage = await queryCoverage(
+    session.client,
+    barrier,
+    rawResp,
+    mappedResults,
+    options,
+  )
   return {
     results: mappedResults,
+    sourceDigest:
+      typeof rawResp.sourceDigest === 'string'
+        ? rawResp.sourceDigest
+        : undefined,
     totalIndexed,
     indexAge,
-    indexMutationEpoch: session.mutationEpoch,
-    stale,
-    livePathOmitted: rawResp.livePathOmitted === true,
+    // SDK runs can release the last lease between queries. Use the persisted
+    // workspace generation so reopening a connection cannot reset the epoch.
+    indexMutationEpoch: generation,
+    ...coverage,
+    ...(fileCoverage ? { coverage: fileCoverage } : {}),
     snapshot: {
       schemaVersion: 1,
       snapshotId: snapshotToken,
-      retrievalGenerationId: snapshotToken,
+      retrievalGenerationId: retrievalGenerationId(
+        rawResp,
+        options.modelFingerprint,
+      ),
       indexVersion: '2',
       builtAt,
       workspaceRevision: generation,

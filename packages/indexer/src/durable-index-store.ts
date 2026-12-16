@@ -434,10 +434,12 @@ export async function loadIndexGeneration(
     expectedSnapshotId?: string
     migrateLegacy?: boolean
     onDiscovery?: (index: MetadataIndex) => void
+    /** A rebuild must fence against this head even if no generation is readable. */
+    onUnreadableHead?: (version: string) => void
   },
 ): Promise<MetadataIndex | null> {
   const opened = await openIndexStorage(projectRoot, cacheDir)
-  const loaded = await readGeneration(opened, projectRoot)
+  const { head, loaded } = await readGeneration(opened, projectRoot)
   if (loaded) {
     if (
       options?.expectedSnapshotId !== undefined &&
@@ -446,6 +448,11 @@ export async function loadIndexGeneration(
       return null
     options?.onDiscovery?.(loaded.index)
     return loaded.index
+  }
+  // A broken normalized generation is never permission to re-import legacy JSON.
+  if (head) {
+    options?.onUnreadableHead?.(head.version)
+    return null
   }
   if (options?.migrateLegacy === false || opened.factory === createRepositoryIndexStorage) return null
   const previousDiscovery = await loadLegacyIndex(
@@ -462,7 +469,11 @@ export async function loadIndexGeneration(
   })
   return withCacheLock(getIndexDir(projectRoot, cacheDir), async () => {
     const concurrent = await readGeneration(opened, projectRoot)
-    if (concurrent) return concurrent.index
+    if (concurrent.loaded) return concurrent.loaded.index
+    if (concurrent.head) {
+      options?.onUnreadableHead?.(concurrent.head.version)
+      return null
+    }
     const legacy = await loadLegacyIndex(projectRoot, cacheDir, options)
     if (!legacy) return null
     const upgraded: MetadataIndex = {
@@ -483,7 +494,7 @@ export async function loadIndexGeneration(
       },
     )
     if (!saved)
-      return (await readGeneration(opened, projectRoot))?.index ?? upgraded
+      return (await readGeneration(opened, projectRoot)).loaded?.index ?? upgraded
     return upgraded
   })
 }
@@ -524,15 +535,17 @@ async function publishIndexGeneration(
 ): Promise<boolean> {
   const opened = await openIndexStorage(projectRoot, cacheDir)
   const { identity, store } = opened
-  const current = await readGeneration(opened, projectRoot)
-  const currentToken = current?.headVersion ?? null
+  const { head: observed, loaded: current } = await readGeneration(opened, projectRoot)
+  const currentToken = observed?.version ?? null
+  const basis = current?.manifest ?? observed?.value
   if (
     (has(options, 'expectedPublicationToken') &&
       options.expectedPublicationToken !== currentToken) ||
     (has(options, 'expectedBuiltAt') &&
-      options.expectedBuiltAt !== (current?.manifest.builtAt ?? null)) ||
+      options.expectedBuiltAt !== (basis?.builtAt ?? null)) ||
     (has(options, 'expectedSnapshotId') &&
-      options.expectedSnapshotId !== (current?.manifest.snapshotId ?? null)) ||
+      options.expectedSnapshotId !== (basis?.snapshotId ?? null)) ||
+    (observed && observed.value.builtAt > index.builtAt) ||
     (current && current.manifest.builtAt > index.builtAt)
   )
     return false
@@ -838,7 +851,10 @@ export async function loadIndexMutationJournal(
 async function readGeneration(
   opened: OpenStorage,
   projectRoot: string,
-): Promise<LoadedGeneration | null> {
+): Promise<{
+  head: IndexStorageRecord<GenerationHead> | null
+  loaded: LoadedGeneration | null
+}> {
   const { store, identity } = opened
   const scope = indexStorageScope(identity)
   const head = await store.get<GenerationHead>({
@@ -846,13 +862,16 @@ async function readGeneration(
     table: 'state',
     key: 'head',
   })
-  if (!head) return null
+  if (!head) return { head: null, loaded: null }
+  if (!validIdentity(head.version) || !validIdentity(head.value?.generationId) ||
+      !Number.isFinite(head.value.builtAt) || !validIdentity(head.value.snapshotId))
+    throw new Error('Corrupt index generation head')
   const cached = loadedGenerations.get(store)
   if (
     cached?.headVersion === head.version &&
     cached.index.projectRoot === projectRoot
   )
-    return cached
+    return { head, loaded: cached }
   let generationId: string | undefined = head.value.generationId
   const visited = new Set<string>()
   while (generationId && !visited.has(generationId)) {
@@ -888,14 +907,14 @@ async function readGeneration(
       }
       setIndexPublicationToken(index, head.version)
       loadedGenerations.set(store, loaded)
-      return loaded
+      return { head, loaded }
     } catch {
       // An interrupted/corrupt derived generation does not erase a valid
       // committed parent. Its immutable objects are still independently read.
       generationId = record.value.parentGenerationId
     }
   }
-  return null
+  return { head, loaded: null }
 }
 
 export async function readGenerationReferences(

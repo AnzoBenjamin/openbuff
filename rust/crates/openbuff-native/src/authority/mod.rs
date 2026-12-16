@@ -130,6 +130,22 @@ pub struct Record {
     pub namespace: String,
 }
 
+pub(super) struct GateFile(File);
+
+impl std::ops::Deref for GateFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GateFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Authority {
     conn: Connection,
     root: PathBuf,
@@ -137,21 +153,13 @@ pub struct Authority {
     clock: Clock,
     intelligence: Option<openbuff_intelligence_core::query::IntelligenceEngine>,
     intelligence_handles: std::collections::BTreeMap<(String, String), String>,
-    // Held for the daemon's life: the OS releases it when the process dies.
-    _gate: File,
-    _root_gate: File,
+    // Held for the daemon's life and dropped AFTER SQLite connections close.
+    _gate: GateFile,
+    _root_gate: GateFile,
     #[cfg(windows)]
     _physical_gate: (File, windows_fs::Parent),
     #[cfg(windows)]
     _storage_pins: (windows_fs::Parent, File, File),
-}
-
-#[cfg(unix)]
-impl Drop for Authority {
-    fn drop(&mut self) {
-        let _ = self._root_gate.unlock();
-        let _ = self._gate.unlock();
-    }
 }
 
 const SCHEMA: &str = "
@@ -274,7 +282,7 @@ impl Authority {
         let admission_root = platform::open_root(root)?;
         let root = fs::canonicalize(root)
             .map_err(|e| Refusal::new("root-unavailable", format!("{}: {e}", root.display())))?;
-        let root_gate = platform::open_root(&root)?;
+        let root_gate = GateFile(platform::open_root(&root)?);
         #[cfg(windows)]
         drop((admission_root, admission_parents));
         #[cfg(windows)]
@@ -291,7 +299,7 @@ impl Authority {
                 return Err(Refusal::new("store-binding-mismatch", "this repository is already bound to a different authority store"));
             }
         }
-        let gate = platform::open_store(state_dir)?;
+        let gate = GateFile(platform::open_store(state_dir)?);
         #[cfg(windows)]
         let storage_pins = (
             windows_fs::hold_parent(state_dir)?,
@@ -299,11 +307,11 @@ impl Authority {
             windows_fs::open_checked(&root.join(".openbuff"), 0x0002_0080, 3)?,
         );
         let conn = Connection::open(state_dir.join("authority.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         #[cfg(windows)]
         platform::prepare_sqlite_wal(&conn, state_dir)?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(transactions::SCHEMA)?;
         conn.execute_batch(migration::SCHEMA)?;
@@ -405,6 +413,7 @@ impl Authority {
             "namespace": record.namespace,
             "protocol": PROTOCOL,
             "storeSchema": STORE_SCHEMA,
+            "intelligenceCapabilities": openbuff_intelligence_core::SUPPORTED_CAPABILITIES,
         }))
     }
 

@@ -1,5 +1,11 @@
 import { isGeneratedOperationalArtifact } from './file-walker'
-import { buildMetadataIndex, updateMetadataIndex } from './metadata-indexer'
+import {
+  buildMetadataIndex,
+  compareRevisions,
+  MutationPathSet,
+  normalizeMutationPath,
+  updateMetadataIndex,
+} from './metadata-indexer'
 import {
   computeIndexSnapshotId,
   computeRetrievalGenerationId,
@@ -51,7 +57,6 @@ import type {
   QueryIndexResult,
   WatchCoverage,
 } from './types'
-import { compareRevisions } from './metadata-indexer'
 
 export class IndexManager {
   // Bounded LRU-ish (FIFO) cache of per-project-root singletons. Prevents
@@ -405,7 +410,7 @@ export class IndexManager {
   markPathsChanged(delta: IndexMutationDelta): void {
     const cache = getIndexDir('.', this.config.cacheDir)
     const eligible = (paths: string[] = []) => paths
-      .map((file) => file.replace(/\\/g, '/').replace(/^\.\//, ''))
+      .map(normalizeMutationPath)
       .filter((file) => !isGeneratedOperationalArtifact(file) &&
         file !== cache && !file.startsWith(cache + '/'))
     const changedPaths = eligible(delta.changedPaths)
@@ -624,21 +629,20 @@ export class IndexManager {
     }
     const masked = this.maskedPaths()
     const snapshotIdentity = this.getSnapshotIdentity(this.index)
+    const status = this.getStatus()
     const canCache =
       masked.size === 0 &&
-      !this.lastBuildError &&
-      (!this.watchCoverage || this.watchCoverage.complete) &&
+      !status.stale &&
+      !status.coverage?.truncated &&
       options.mode !== 'explain' &&
+      options.mode !== 'commands' &&
       !this.pendingMutationDelta &&
       !this.inFlightMutationDelta &&
-      !this.forceRefresh &&
-      !this.staleRefreshPending &&
-      this.index.freshness !== 'unverified' &&
-      this.index.freshness !== 'dirty' &&
-      !isIndexStale(this.index, undefined, this.watchCoverage)
+      this.index.freshness === 'verified'
     const cacheKey = canCache
       ? JSON.stringify({
-          q: query.trim().toLowerCase(),
+          // Tokenization splits camel case and acronyms before lowercasing.
+          q: query.trim(),
           mode: options.mode ?? 'search',
           from: options.from ?? null,
           to: options.to ?? null,
@@ -665,7 +669,7 @@ export class IndexManager {
           ready: true,
           totalIndexed: this.index.fileCount,
           indexAge: Date.now() - this.index.builtAt,
-          status: this.getStatus(),
+          status,
           snapshot: snapshotIdentity,
         }
       }
@@ -675,6 +679,7 @@ export class IndexManager {
       query,
       withConfigLexicalWeights(options, this.config),
       masked,
+      status.stale,
     ).map((result) => ({
       ...result,
       indexedHash: this.index!.files[result.path]?.hash,
@@ -696,7 +701,7 @@ export class IndexManager {
       ready: true,
       totalIndexed: this.index.fileCount,
       indexAge: Date.now() - this.index.builtAt,
-      status: this.getStatus(),
+      status,
       snapshot: snapshotIdentity,
     }
   }
@@ -825,7 +830,11 @@ export class IndexManager {
     try {
       await this.persistencePromise
       await this.journalPromise
+      let unreadableHead: string | null = null
       const existing = await loadIndex(this.projectRoot, cacheDir, {
+        onUnreadableHead: (version) => {
+          unreadableHead = version
+        },
         onDiscovery: (discovery) => {
           if (coldStart) {
             this.index = {
@@ -847,13 +856,15 @@ export class IndexManager {
         this.snapshotCache = undefined
         this.finishDiscovery?.()
       }
-      const expectedBuiltAt = existing?.builtAt ?? null
-      const expectedSnapshotId = existing
-        ? computeIndexSnapshotId(existing)
-        : null
-      const expectedPublicationToken = existing
-        ? getIndexPublicationToken(existing)
-        : null
+      // Only a hydrated base has source facts to compare. A cold rebuild
+      // still requires the exact head observed before walking (null if absent).
+      const publicationBasis = existing
+        ? {
+            expectedBuiltAt: existing.builtAt,
+            expectedSnapshotId: computeIndexSnapshotId(existing),
+            expectedPublicationToken: getIndexPublicationToken(existing),
+          }
+        : { expectedPublicationToken: unreadableHead }
       const journal = await loadIndexMutationJournal(
         this.projectRoot,
         existing?.indexedJournalCursor ?? 0,
@@ -901,10 +912,8 @@ export class IndexManager {
       }
       // P8.1: a degraded refresh did not incorporate the delta, so its
       // revision must not be stamped onto the preserved prior snapshot.
-      // Never regress either: updateMetadataIndex early-returns stale
-      // complete deltas without applying them (and otherwise preserves the
-      // already-incorporated revision), so only stamp the delta revision
-      // when it does not move the persisted workspaceRevision backwards.
+      // A late hint may identify a previously unseen path. Recheck its bytes
+      // but never move the persisted workspace revision backwards.
       if (
         mutationDelta?.revision !== undefined &&
         !index.parserDegraded &&
@@ -939,9 +948,7 @@ export class IndexManager {
       stage = 'persist'
       let verifiedWrite = false
       const persisted = await saveIndex(index, this.projectRoot, cacheDir, {
-        expectedBuiltAt,
-        expectedSnapshotId,
-        expectedPublicationToken,
+        ...publicationBasis,
         onVerifiedWrite: (verified) => {
           verifiedWrite = verified
         },
@@ -1227,8 +1234,8 @@ export class IndexManager {
     return this.index
   }
 
-  private maskedPaths(): Set<string> {
-    return new Set([
+  private maskedPaths(): ReadonlySet<string> {
+    return new MutationPathSet([
       ...(this.pendingMutationDelta?.changedPaths ?? []),
       ...(this.pendingMutationDelta?.deletedPaths ?? []),
       ...(this.inFlightMutationDelta?.changedPaths ?? []),
@@ -1781,13 +1788,8 @@ function mergeMutationDeltas(
   current: IndexMutationDelta | undefined,
   next: IndexMutationDelta,
 ): IndexMutationDelta {
-  // P8.3: select the max revision with numeric-aware comparison; plain string
-  // territory ("10" < "9") would let an older-dated delta win the merge.
-  // Mixed-type numeric tie (e.g. `9` vs `'9'`, `'09'` vs `9`): compareRevisions
-  // returns 0 and the incoming revision wins verbatim — an arbitrary but
-  // harmless tiebreak, because every consumer (the staleness check in
-  // updateMetadataIndex) compares through the same numeric-aware key, so the
-  // stored revision's string/number type never re-enters a raw comparison.
+  // Journal replay can duplicate or reorder in-memory hints. Keep every
+  // touched path and let the precise walk determine its final state on disk.
   const revision =
     current?.revision !== undefined &&
     next.revision !== undefined &&
@@ -1802,9 +1804,8 @@ function mergeMutationDeltas(
     ...(current?.deletedPaths ?? []),
     ...(next.deletedPaths ?? []),
   ])
-  for (const changedPath of next.changedPaths ?? []) deletedPaths.delete(changedPath)
-  for (const deletedPath of next.deletedPaths ?? []) deletedPaths.add(deletedPath)
-  for (const deletedPath of deletedPaths) changedPaths.delete(deletedPath)
+  // An explicit change already triggers a stat, including when deleted later.
+  for (const changedPath of changedPaths) deletedPaths.delete(changedPath)
   return {
     changedPaths: Array.from(changedPaths),
     deletedPaths: Array.from(deletedPaths),

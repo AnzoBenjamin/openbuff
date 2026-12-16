@@ -1,4 +1,4 @@
-<!-- translation-source: docs/repository-intelligence.md; sha256: 1c50f0674ab06e844fd1c99f09ebeaa913ad1f1289a851c09ff9a1f4a00b2804 -->
+<!-- translation-source: docs/repository-intelligence.md; sha256: d629f4d7436396f89388f5cbe35a4b86bc655f9b2007a8745bd3dfe7c665a2c0 -->
 <a id="repository-intelligence-and-durable-records"></a><!-- translation-anchor -->
 
 # 仓库智能与持久化记录
@@ -20,16 +20,14 @@
 - `common/src/types/contracts/repository-intelligence.ts` 定义带版本的
   上下文请求和上下文包。SDK 编译器位于
   `sdk/src/services/repository-intelligence.ts`。
-- `packages/indexer/src/storage-port.ts` 定义规范化存储操作、
-  分页和原子比较并交换。嵌入式实现支持
-  Bun SQLite 和可移植的 Node 目录存储。原生 CLI 构建随附
-  `rust/crates/openbuff-intelligence`（且 `openbuff-native` 内嵌共享的
-  `rust/crates/openbuff-intelligence-core` 引擎），同时支持带长度前缀的
-  协议 v2 与向后兼容的 v1 规范化存储。
-- 结构化提取、增量符号/依赖图、词法倒排、可选量化语义向量以及校准线性排序由
-  `openbuff-intelligence-core` 与 `@codebuff/indexer`（`producer-registry`、
-  `scip-runner`、`ranker-model`）共享；当未配置或禁用学习权重时，确定性回退到固定基线权重。
-  持久化六层知识与转录存储使用 CLI SQLite v8 仓库。
+- `packages/indexer/src/source-index.ts` 为 CLI、SDK 和 MCP 选择同一个源索引引擎。
+  未绑定的原生工作区通过 `openbuff-intelligence` 使用本地协议 v2 和
+  `openbuff-intelligence-core`。绑定状态为 `native-active` 时由 `openbuff-native`
+  发布，`ts-active` 保留注册的 TypeScript 写入者。静默过渡期间禁止写入。
+  若写入响应丢失，应通过操作 ID 确认结果。
+- Rust 管理原生监视、SQLite FTS5 倒排索引、依赖图、向量和排序。TypeScript
+  管理源访问、提供商调用、提示词组装和规范记忆。`packages/indexer/src/storage-port.ts`
+  为嵌入式 Bun SQLite 和可移植 Node 安装保留 v1 存储。
 - 知识、规程和执行权限保留各自独立的契约。
   发现提示和旧事实不授予权限，也不满足先读
   后改能力的要求。当前的执行和变更门禁仍然适用。
@@ -56,14 +54,26 @@
 允许使用缓存的发现；需要已对账源的调用方使用
 `waitUntilReconciled`（或显式对账选项）。
 
-各生产者层相互独立。结构刷新保留未变化的精确
-SCIP 边；源代码、生产者配置和已声明依赖的变化会
-使受影响的精确数据失效。解析指纹包含实际的语法和
-查询资源字节，资源变化会重新加载解析器/查询对象。
+`/index status` 显示选定的后端。`maxFiles` 限制可索引的文件数量。
+监视范围有缺口时，即使所有文件均已索引，也无法确认新鲜度。SDK 工具和 MCP
+只公开计数，隐藏跳过的前缀和未覆盖的根目录名称。用 `/index explain <query>`
+检查匹配证据，用 `/index rebuild` 对账。需要恢复时，先查看 `/index recover`，
+再在同一聊天中用 `/index recover --apply <receipt>` 提交一次性回执。
+
+`/index scip` 可运行已安装、受信任且受支持的编译器工具。原生提交有数量限制，
+并绑定当前源摘要与代次。每个获准的生产者都会推进检索代次。依赖变更会使相关
+引用失效。词法和图搜索可离线运行。配置嵌入服务并启用语义索引后，查询和符合条件的
+源元数据可能发送给选定的提供商。嵌入式索引还可能发送源代码样本。
+记忆嵌入有单独的设置，可能发送符合条件的文本。
 
 <a id="knowledge-and-archive-lifecycle"></a><!-- translation-anchor -->
 
 ## 知识与归档生命周期
+
+普通参与者只能检索活跃记录。对于支持可见性修订号的仓库，宿主在发送请求和重试前
+重新检查修订号。修订号变化时刷新记忆，检查失败时不发送召回内容。遗忘无法撤回
+已发送的内容。终止事件在同一事务中将提取任务加入队列。仅读取文件或确认编辑
+不会获得任务成功分数。
 
 规范事件仍是重建和审计的来源。模式 8 在模式 7 持续维护的知识投影与不可变原始工具文本引用的基础上，
 新增六个规范记忆层（`working`、`episodic`、`semantic`、`procedural`、`user`、`metacognitive`）、
@@ -186,12 +196,12 @@ FTS 使用外部内容。追加快照时存储新的
 
 ## 配置与打包
 
-CLI 使用 `repository-intelligence-manifest.json` 选择经过验证的同级服务；
-项目内容不能选择原生可执行文件。原生构建清单包含其 SHA-256 和目标。
-跨目标构建使用嵌入式适配端口，除非提供显式目标边车程序。
-`OPENBUFF_INTELLIGENCE_BINARY` 是构建时的边车程序覆盖项。原生服务
-目录为私有；不确定的写入不会对另一个
-后端重放。服务可以继续存活，以供后续 CLI 对话使用。
+发布流程为 Linux 和 macOS 的 x64 与 arm64 安装包提供 Rust v2 边车程序。
+Linux arm64 任务交叉编译该服务，并在 QEMU 下检查解压后的安装包。
+原生 arm64 认证还需要在 arm64 硬件上单独运行。Windows x64 安装包使用嵌入式 v1。
+`repository-intelligence-manifest.json` 记录目标、后端、协议以及适用时的原生
+可执行文件和 SHA-256。受信任的宿主可将 `OPENBUFF_INTELLIGENCE_BINARY` 设置为
+可执行文件的绝对路径。请求失败时继续使用选定的发布者。重新打开工作区时重新检查权限。
 
 SDK 用户可以传入 `repositoryIntelligence: false` 来禁用自动上下文包，
 也可以传入为其本地/虚拟源提供 `query` 的源适配器，或提供
@@ -258,8 +268,8 @@ SQLite 已分配页、WAL/FTS 开销和逻辑载荷分别
 而规范审计历史（`/memory history`）、归档和备份遵循各自的保留策略。其他操作员子命令包括
 `/memory verify`、`/memory preferences`、`/memory strategies` 和 `/index recover`。
 
-`sdk/src/provider-config.ts` 中的共享设置（`intelligence` 块）可配置后端选择（`auto`、`embedded`
-或需要显式 `authorizedMigration: true` 的 `rust-sqlite`）、`watchBudget`、`reranker`、记忆
+`sdk/src/provider-config.ts` 中的共享设置（`intelligence` 块）可配置后端选择（默认 `auto`，
+`embedded` 与 `rust-sqlite` 都需要显式 `authorizedMigration: true`）、`watchBudget`、`reranker`、记忆
 `retention`（`archiveDays: 30`、`maxSnapshots: 500`、`maxLogicalBytes: 33554432`）、
 `strategyAdaptation`（`enabled: false`、`maxRankDelta: 0.1`）以及仅限本地的 `diagnostics`
 （`telemetryOptIn: false`）。
@@ -276,11 +286,54 @@ cargo test --manifest-path rust/Cargo.toml --workspace --locked
 bun --no-env-file test --isolate ./packages/indexer/src/durable-index-store.test.ts ./packages/indexer/src/repository-service-client.test.ts
 bun --no-env-file test --isolate ./sdk/src/__tests__/repository-intelligence-knowledge.test.ts ./sdk/src/__tests__/validation-receipts.test.ts
 (cd cli && bun test --preload ./scripts/preload-opentui.ts --isolate ./src/services/memory-v2/__tests__ ./src/commands/__tests__/memory-command.test.ts)
-bun run --cwd evals intelligence:train
-bun run --cwd evals intelligence:contracts
-bun run --cwd evals intelligence:bench
-bun run --cwd evals intelligence:gate --contracts-only
+cargo build --manifest-path rust/Cargo.toml --release --locked -p openbuff-intelligence -p openbuff-native
+(cd sdk && bun run build)
+export CODEBUFF_WASM_DIR="$PWD/sdk/dist/wasm"
+export OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1
+out=$(mktemp -d)
+(cd evals && bun run intelligence:train --dir "$out")
+bun --cwd=evals run intelligence:contracts --dir "$out"
+bun --cwd=evals run intelligence:bench --profile dev --dir "$out"
+bun --cwd=evals run intelligence:gate --dir "$out" --commit "$(git rev-parse HEAD)" --kinds contracts,bench,train
 ```
+
+`intelligence:contracts` 在临时环境中运行 `reproductions.test.ts` 中的复现用例。
+回执记录 `manifest.json` 的摘要和每个已列出问题的断言数。即使指定 `--contracts-only`，
+门禁仍会核对这份清单。清单变更后请重新生成回执。跳过复现用例或使用
+`--skip-subprocess-suite` 运行都无法通过这项检查。
+
+请使用受支持的原生宿主，测量期间保持源文件和解析器资源不变。这组命令仅检查开发证据。
+发布认证尚未完成。认证要求 `--profile qualification`、独立测量、已评分的留出语料、
+各平台安装验证和已签名的真实编码结果。只有在预算获批并提供 `--opt-in`、`--corpus-dir`
+和 `--broker-config` 后才可运行 `intelligence:paired`。完整门禁要求通过独立来源提供
+`--broker-public-key`。离线夹具和导入的尝试记录不能用于发布认证。
+
+进行实测时，请将私有输入和输出目录放在检出目录之外。请通过独立渠道获取 SPKI PEM
+格式的 Ed25519 公钥，并将其保存在结果目录之外。收集证据前请固定源代码版本、工作树
+变更摘要和原生二进制文件。在 `evals/` 下使用已批准的文件路径和新的输出目录运行以下命令。
+
+```sh
+bun --cwd=evals run intelligence:train --dir "$out" --development-data "$development" --broker-public-key "$key"
+bun --cwd=evals run intelligence:bench --dir "$out" --profile qualification --training-bundle "$out/train.json" --broker-public-key "$key" --holdout "$holdout"
+```
+
+仓库结构图也可以通过 `scripts/structural-map-native.ts`（由 `scripts/build-structural-map.ts` 调用）直接查询原生引擎，而无需发布嵌入式图。
+
+开发数据文件包含 `train-development.ts` 定义的已签名 `measured-development-v1` 观测记录。
+实测训练禁止使用 `--export-weights`。代理配置中的 `trainingBundle` 需指向生成的
+`train.json` 的绝对路径，`policies` 也必须与训练结果一致。门禁会重算训练结果，并核对
+已签名试验使用的原生二进制文件、工作进程、排序模型和策略。SDK 计时基线采用固定排序。
+独立的重排序对比和原生试验组采用训练得到的权重。
+
+私有 `--holdout` JSON 包含 `corpora` 以及对 `bench-holdout.ts` 中
+`JSON.stringify(holdoutReview(revision, corpora))` 所作签名的 base64 编码。
+按基准测试顺序为每个完整语料集提供至少 100 个互不重复的问题，附带源文件摘要、
+分级标注的相对路径和从 1 开始且包含两端的行号范围。两个 Openbuff 问题集使用相同的源文件
+摘要，问题必须互不重复。文件数量受限的测试沿用完整多语言语料集的全部标注。报告保留
+已签名的哈希值、相关性等级和行号范围。排序分数衡量文件相关性。每个工作进程都会根据
+已索引的源文件核对行号范围。测量混合检索时，将 `OPENBUFF_BENCH_QWEN3_EMBEDDING_SHA256`
+设为本地已安装的 `qwen3-embedding:0.6b` 模型的摘要。执行完整门禁时，请将所有平台的
+契约结果包与训练、基准测试和配对试验结果包一起作为显式文件参数传入。
 
 已安装的 CLI 支持 `--smoke-intelligence`，它会创建一个
 一次性项目，演练打包后的解析/查询/发布，并检查

@@ -9,10 +9,9 @@ import {
 import { deriveClaimId } from '@codebuff/common/util/claim-identity'
 import { STABLE_CHUNK_ID_RE } from '@codebuff/common/util/contradiction-detector'
 import { classifyMemoryArtifactPath } from '@codebuff/common/util/memory-artifact-policy'
-import { decodeReadCapabilityToken } from '@codebuff/common/util/content-hash'
+import { decodeReadCapabilityToken, getExactContentHash } from '@codebuff/common/util/content-hash'
 import { rawReadBasesMatch } from '@codebuff/common/util/raw-read-basis'
 import { redactSecretValues } from '@codebuff/common/util/redact-secrets'
-import { deriveDeterministicCandidateFromEpisode } from '@codebuff/common/types/memory-six-layer'
 
 import {
   MemoryAppendOutcomeSchema,
@@ -81,9 +80,11 @@ const MAX_CHUNKS = 10
 const MAX_LINES = 10_000_000
 const CHUNK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 
-type QueryTerminal = NonNullable<
-  MemoryRuntimeStateV2['pendingTerminal']
->['query']
+type PendingTerminal = NonNullable<MemoryRuntimeStateV2['pendingTerminal']> & {
+  /** Preserve capture policy across retries, including a new coordinator. */
+  extract?: boolean
+}
+type QueryTerminal = PendingTerminal['query']
 
 type TailDerivationResult =
   | { kind: 'empty' }
@@ -382,6 +383,7 @@ type CollectedChunk = {
   /** Stable chunk identity from query_index hits when present; preserved additively in provenance metadata (never in the strict selector). */
   stableChunkId?: string
   observedDigest?: string
+  returnedContentDigest?: string
   signature?: string
   linesText?: string
 }
@@ -496,13 +498,15 @@ function normalizeChunkHint(candidate: unknown): CollectedChunk | undefined {
     selector,
     ...(stableChunkId ? { stableChunkId } : {}),
     ...(observedDigest ? { observedDigest } : {}),
+    ...(typeof candidate.content === 'string' && !candidate.truncation && candidate.complete !== false
+      ? { returnedContentDigest: getExactContentHash(candidate.content) }
+      : {}),
     signature,
     ...(linesText ? { linesText } : {}),
   }
 }
 
 function collectChunkHints(
-  input: unknown,
   values: Record<string, unknown>[],
 ): CollectedChunk[] {
   const collected: CollectedChunk[] = []
@@ -542,9 +546,7 @@ function collectChunkHints(
       }
     }
   }
-  if (isRecord(input)) {
-    pushNested(input)
-  }
+  // Tool arguments are requests, so only the result can attest a chunk.
   for (const value of values.slice(0, 16)) {
     pushNested(value)
     if (collected.length >= MAX_CHUNKS) break
@@ -747,6 +749,7 @@ export class MemoryV2Coordinator {
     private readonly config: MemoryV2ClientConfig,
     private readonly logger?: Pick<Logger, 'warn'>,
     private readonly now: () => string = () => new Date().toISOString(),
+    private readonly retrieveActive?: MemoryRepositoryV2['query'],
   ) {}
 
   private bestEffort(operation: () => Promise<void>): Promise<void> {
@@ -816,6 +819,11 @@ export class MemoryV2Coordinator {
     preparation?: PreparationOperation,
     current = () => this.isCurrent(preparation),
   ): Promise<boolean> {
+    const decision = runtimeState.pendingTerminal as PendingTerminal | undefined
+    const extractionTerminalEventId = decision?.extract
+      ? events.find((event) => event.eventType === 'task.transitioned' &&
+          (event.payload.toStatus === 'completed' || event.payload.toStatus === 'failed'))?.eventId
+      : undefined
     let expectedTail = runtimeState.lastEventId
       ? { kind: 'event' as const, eventId: runtimeState.lastEventId }
       : { kind: 'empty' as const }
@@ -827,6 +835,7 @@ export class MemoryV2Coordinator {
             schemaVersion: 2,
             projectId: this.config.projectId,
             events,
+            ...(extractionTerminalEventId ? { extractionTerminalEventId } : {}),
             expectedTail,
           }),
         ),
@@ -951,6 +960,7 @@ export class MemoryV2Coordinator {
       ready: false,
     }
     this.activePreparation = operation
+    this.lastCapturedVerifies = []
     this.runtimeState = undefined
     this.queryTerminal = undefined
     this.preparationReady = false
@@ -1076,6 +1086,7 @@ export class MemoryV2Coordinator {
         return
       }
       const replayState = structuredClone(persisted)
+      replayState.pendingTerminal = decision
       operation.runtimeState = replayState
       operation.queryTerminal = decision.query
       const replayed = await this.append(
@@ -1095,6 +1106,7 @@ export class MemoryV2Coordinator {
       replayState.turn.status = decision.status
       replayState.activeTask.status = decision.status
       replayState.pendingTerminal = undefined
+      if (decision.extract) void this.processExtractions()
       params.agentState.memoryV2 = replayState
       persisted = replayState
     }
@@ -1306,9 +1318,11 @@ export class MemoryV2Coordinator {
     })
     let rawOutcome: unknown
     try {
-      rawOutcome = repository.queryActive
-        ? await repository.queryActive(queryRequest)
-        : await repository.query(queryRequest)
+      rawOutcome = this.retrieveActive && authority === 'sqlite-v2-opt-in'
+        ? await this.retrieveActive(queryRequest)
+        : repository.queryActive
+          ? await repository.queryActive(queryRequest)
+          : await repository.query(queryRequest)
       if (!this.isCurrent(operation)) return
     } catch (error) {
       this.logger?.warn({ error }, 'Memory V2 query threw')
@@ -1592,11 +1606,20 @@ export class MemoryV2Coordinator {
 
     const captureKind = CAPTURE_KINDS[params.toolName]!
     let actions: MemoryJsonValue[] = []
+    let mutationReceiptId: string | undefined
     if (captureKind === 'mutation') {
       const mutation = values
         .map((value) => fileMutationResultV1Schema.safeParse(value))
         .find((parsed) => parsed.success)
       if (!mutation?.success) return
+      const receipt = mutation.data.authorityReceipt
+      if (
+        receipt?.status === 'committed' &&
+        receipt.callId === params.callId &&
+        params.userInputId.slice(0, 128) === runtimeState.turn.userInputId &&
+        /^[a-zA-Z0-9._:-]{1,512}$/.test(receipt.receiptId) &&
+        redactSecretValues(receipt.receiptId) === receipt.receiptId
+      ) mutationReceiptId = receipt.receiptId
       actions = getConfirmedAppliedActionsV1(mutation.data)
         .slice(0, MAX_ACTIONS)
         .flatMap((action) => {
@@ -1678,7 +1701,7 @@ export class MemoryV2Coordinator {
         ...collectPaths(params.input, values),
       ]),
     ].slice(0, MAX_PATHS)
-    const chunkHints = collectChunkHints(params.input, values)
+    const chunkHints = collectChunkHints(values)
     const counts = countSummary(values)
     const hasPositiveCount = Object.values(counts).some((count) => count > 0)
     const hasRecognizedStatus = values.some(
@@ -1776,6 +1799,7 @@ export class MemoryV2Coordinator {
       counts,
       ...(recordDecisionClaimId ? { claimId: recordDecisionClaimId } : {}),
       ...(actions.length > 0 ? { actions } : {}),
+      ...(mutationReceiptId ? { mutationReceiptId } : {}),
       ...(params.workspaceState
         ? {
             workspaceRevision: params.workspaceState.revision,
@@ -1823,9 +1847,7 @@ export class MemoryV2Coordinator {
           0,
           1024,
         )
-      const contentDigest =
-        hint.observedDigest ??
-        `sha256:${createHash('sha256').update(`${hint.selector.path}\n${hint.selector.chunkId}\n${hint.selector.startLine}-${hint.selector.endLine}\n${countsJson}`).digest('hex')}`
+      const contentDigest = hint.observedDigest ?? hint.returnedContentDigest
       return {
         artifact: {
           artifactId: hint.selector.path,
@@ -1854,7 +1876,7 @@ export class MemoryV2Coordinator {
           },
         },
         capturedAt: observedAt,
-        contentDigest,
+        ...(contentDigest ? { contentDigest } : {}),
         excerpt,
       }
     })
@@ -2322,10 +2344,11 @@ export class MemoryV2Coordinator {
         error: 'Memory query did not produce a result',
         retryable: true,
       }
-    const decision: NonNullable<MemoryRuntimeStateV2['pendingTerminal']> = {
+    const decision: PendingTerminal = {
       status,
       endedAt,
       query,
+      extract: parked?.extract ?? (status !== 'cancelled' && this.config.capture === 'safe'),
     }
     runtimeState.turn.status = 'finishing'
     runtimeState.pendingTerminal = decision
@@ -2356,6 +2379,7 @@ export class MemoryV2Coordinator {
     params.agentState.memoryV2 = runtimeState
     // The committed terminal decision must not stay half-active while optional
     // maintenance waits or fails. Maintenance grants no lifecycle authority.
+    if (decision.extract) void this.processExtractions()
     if (status === 'completed' && this.config.repository?.consolidateExact) {
       try {
         await this.config.repository.consolidateExact({
@@ -2366,115 +2390,22 @@ export class MemoryV2Coordinator {
         this.logger?.warn({ error }, 'Exact knowledge maintenance deferred')
       }
     }
-    if (
-      (status === 'completed' || status === 'failed') &&
-      this.config.repository?.enqueueExtractionOutbox
-    ) {
-      try {
-        const tm = params.agentState.taskMemory
-        const terminalDrafts = this.buildTerminalDrafts(runtimeState, decision)
-        const terminalEventId =
-          runtimeState.lastEventId ??
-          terminalDrafts[terminalDrafts.length - 1]?.eventId ??
-          `terminal:${runtimeState.activeTask.taskId}:${runtimeState.turn.userInputId}`
-        const freshEvidence = (tm?.evidence ?? []).filter(
-          (item) => item.stale !== true,
-        )
-        const candidate = deriveDeterministicCandidateFromEpisode({
-          rationale: tm?.decisions[0] ?? 'unknown',
-          failedAlternatives: tm?.blockers ?? [],
-          rootCauseEvidence: freshEvidence
-            .map((item) =>
-              item.path ? `${item.path}: ${item.summary}` : item.summary,
-            )
-            .slice(0, 8),
-          resolvingChange: tm?.editsMade[0],
-          regressionTest: tm?.validationResults[0],
-          invalidationConditions: freshEvidence
-            .filter((item) => item.path)
-            .map((item) => `path-modified:${item.path}`),
-          hostAttestedReceiptIds: [
-            ...this.lastCapturedVerifies.map((v) => v.observationId),
-            ...freshEvidence
-              .filter((item) => Boolean(item.freshnessHash))
-              .map((item) => item.id),
-          ],
-          changedPaths: freshEvidence
-            .map((item) => item.path)
-            .filter((p): p is string => Boolean(p)),
-        })
-        await this.config.repository.enqueueExtractionOutbox({
-          projectId: this.config.projectId,
-          taskId: runtimeState.activeTask.taskId,
-          terminalEventId,
-          extractorVersion: 'deterministic-v1',
-          candidate,
-          nowIso: endedAt,
-        })
-        if (this.config.repository.processExtractionOutbox) {
-          await this.config.repository.processExtractionOutbox({
-            projectId: this.config.projectId,
-            maxJobs: 4,
-            nowIso: endedAt,
-          })
-        }
-        if (
-          this.config.repository.recordStrategyOutcome &&
-          candidate.hostAttestedReceiptIds.length > 0
-        ) {
-          const strategyId = 'retrieval-first-briefing'
-          const strategyVersion = 'v1'
-          const taskClass =
-            candidate.changedPaths.length > 0 ? 'code-mutation' : 'analysis'
-          const priorCells = this.config.repository.listStrategyPolicies
-            ? await this.config.repository.listStrategyPolicies({
-                projectId: this.config.projectId,
-              })
-            : []
-          const prior = priorCells.find(
-            (c) =>
-              c.strategyId === strategyId &&
-              c.strategyVersion === strategyVersion &&
-              c.taskClass === taskClass,
-          )
-          const matchedTasks = (prior?.matchedTasks ?? 0) + 1
-          const verifiedSuccesses =
-            (prior?.verifiedSuccesses ?? 0) + (status === 'completed' ? 1 : 0)
-          const verifiedFailures =
-            (prior?.verifiedFailures ?? 0) + (status === 'failed' ? 1 : 0)
-          const total = Math.max(1, verifiedSuccesses + verifiedFailures)
-          const phat = verifiedSuccesses / total
-          const z = 1.96
-          const denom = 1 + (z * z) / total
-          const center = phat + (z * z) / (2 * total)
-          const spread =
-            z *
-            Math.sqrt(
-              (phat * (1 - phat) + (z * z) / (4 * total)) / total,
-            )
-          const ciLower95 = Math.max(0, (center - spread) / denom)
-          await this.config.repository.recordStrategyOutcome({
-            projectId: this.config.projectId,
-            strategyId,
-            strategyVersion,
-            taskClass,
-            matchedTasks,
-            distinctRepos: Math.max(1, prior?.distinctRepos ?? 1),
-            verifiedSuccesses,
-            verifiedFailures,
-            ciLower95,
-            updatedAt: endedAt,
-          })
-        }
-      } catch (error) {
-        this.logger?.warn({ error }, 'Post-turn extraction outbox deferred')
-      }
+  }
+
+  private async processExtractions(): Promise<void> {
+    try {
+      await this.config.repository?.processExtractionOutbox?.({
+        projectId: this.config.projectId,
+        maxJobs: 4,
+      })
+    } catch (error) {
+      this.logger?.warn({ error }, 'Post-turn extraction outbox deferred')
     }
   }
 
   private parsePendingTerminal(
     value: unknown,
-  ): NonNullable<MemoryRuntimeStateV2['pendingTerminal']> | undefined {
+  ): PendingTerminal | undefined {
     if (!isRecord(value)) return undefined
     if (
       value.status !== 'completed' &&
@@ -2489,6 +2420,9 @@ export class MemoryV2Coordinator {
       return undefined
     }
     if (!isRecord(value.query)) return undefined
+    const extract = value.status !== 'cancelled' && (
+      typeof value.extract === 'boolean' ? value.extract : this.config.capture === 'safe'
+    )
     if (value.query.outcome === 'completed') {
       const counts = QueryCategoryCountsSchema.safeParse(value.query.counts)
       const degradation = QueryDegradationSummarySchema.safeParse(
@@ -2498,6 +2432,7 @@ export class MemoryV2Coordinator {
       return {
         status: value.status,
         endedAt: value.endedAt,
+        extract,
         query: {
           outcome: 'completed',
           counts: counts.data,
@@ -2516,6 +2451,7 @@ export class MemoryV2Coordinator {
     return {
       status: value.status,
       endedAt: value.endedAt,
+      extract,
       query: {
         outcome: 'failed',
         error: value.query.error,
@@ -2538,8 +2474,7 @@ export class MemoryV2Coordinator {
     try {
       const receipt = agentState.memoryUsageTurn
       const context = agentState.memoryV2Context
-      if (!receipt || receipt.turnId !== runtimeState.turn.userInputId)
-        return []
+      if (receipt && receipt.turnId !== runtimeState.turn.userInputId) return []
       if (
         !context ||
         context.userInputId !== runtimeState.turn.userInputId.slice(0, 128) ||
@@ -2549,12 +2484,17 @@ export class MemoryV2Coordinator {
           !agentState.memoryV2EmittedQueryIds?.includes(context.queryId))
       )
         return []
-      const signals = correlateUsage({
+      const emitted = new Set(agentState.memoryV2EmittedObservationIds ?? [])
+      const deliveredObservationIds = agentState.memoryV2EmittedQueryIds?.includes(context.queryId)
+        ? [...new Set([...context.result.verifiedKnowledge, ...context.result.reusableDiscovery]
+            .map(({ observation }) => observation.observationId)
+            .filter((id) => emitted.has(id)))]
+        : []
+      const signals = receipt ? correlateUsage({
         context,
         receipt,
         emittedObservationIds: agentState.memoryV2EmittedObservationIds,
-      })
-      if (signals.length === 0) return []
+      }) : []
       const used = signals
         .filter((signal) => signal.kind === 'used')
         .slice(0, 64)
@@ -2569,7 +2509,7 @@ export class MemoryV2Coordinator {
           observationId: signal.observationId,
           mechanism: 'reread-despite' as const,
         }))
-      if (used.length === 0 && ignored.length === 0) return []
+      if (!used.length && !ignored.length && !deliveredObservationIds.length) return []
       return [
         createMemoryEventDraft({
           projectId: this.config.projectId,
@@ -2580,8 +2520,9 @@ export class MemoryV2Coordinator {
           eventType: 'observation.reused',
           payload: {
             payloadSchemaVersion: 1,
-            turnId: receipt.turnId,
+            turnId: runtimeState.turn.userInputId,
             taskId: runtimeState.activeTask.taskId,
+            ...(deliveredObservationIds.length ? { deliveredObservationIds } : {}),
             used,
             ignored,
           },

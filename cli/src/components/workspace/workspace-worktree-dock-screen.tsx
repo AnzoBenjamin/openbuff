@@ -66,33 +66,33 @@ export function WorkspaceWorktreeDockScreen(props: Props) {
     if (!mayWrite() || currentDialog.current) return
     const row = selected()
     if (action === 'add-path') { setInput({ text: '', cursorPosition: 0 }); setDialog({ kind: action }); return }
-    if (!row || row.current) { setNotice('Choose an admitted, inactive worktree.'); return }
+    if (!row || row.current) { setNotice(t('Choose an admitted, inactive worktree.')); return }
     if (action === 'group') setInput({ text: row.entry.group ?? '', cursorPosition: row.entry.group?.length ?? 0 })
     setDialog({ kind: action, entry: row.entry })
   }
-  const message = (error: unknown) => error instanceof Error && !('code' in error) ? error.message : 'This worktree operation was refused.'
+  const message = (error: unknown) => error instanceof Error && !('code' in error) ? t(error.message) : t('This worktree operation was refused.')
   const submitInput = (value: { text: string } = input) => {
     const step = currentDialog.current
     if (!mayWrite() || !step) return
     try {
       if (step.kind === 'add-path') setDialog({ kind: 'add', entry: inspectDockWorktree(value.text.trim()) })
       else if (step.kind === 'group') {
-        latest.current.onGroup(step.entry, value.text.trim() || undefined); setDialog(); setNotice('Group updated in this profile.')
+        latest.current.onGroup(step.entry, value.text.trim() || undefined); setDialog(); setNotice(t('Group updated in this profile.'))
       }
     } catch (error) { setNotice(message(error)) }
   }
   const confirm = () => {
     const step = currentDialog.current
     if (!mayWrite() || !step || step.kind === 'add-path' || step.kind === 'group') return
-    if (step.kind !== 'add' && rowKey(selected()?.entry ?? { ...step.entry, identity: '' }) !== rowKey(step.entry)) { setDialog(); setNotice('The selected worktree changed.'); return }
+    if (step.kind !== 'add' && rowKey(selected()?.entry ?? { ...step.entry, identity: '' }) !== rowKey(step.entry)) { setDialog(); setNotice(t('The selected worktree changed.')); return }
     setDialog()
     try {
       if (step.kind === 'add') {
-        latest.current.onAdd(step.entry); setNotice('Added for read-only observations. No project was opened.')
+        latest.current.onAdd(step.entry); setNotice(t('Added for read-only observations. No project was opened.'))
       } else if (step.kind === 'remove') {
-        latest.current.onRemove(step.entry); setNotice('Removed from this dock. No files or processes were changed.')
+        latest.current.onRemove(step.entry); setNotice(t('Removed from this dock. No files or processes were changed.'))
       } else {
-        if (!isDockWorktreeCurrent(step.entry)) { setNotice('Worktree is no longer the admitted directory.'); return }
+        if (!isDockWorktreeCurrent(step.entry)) { setNotice(t('Worktree is no longer the admitted directory.')); return }
         setNotice(latest.current.onSwitch?.(step.entry) ?? t('Opening the selected worktree…'))
       }
     } catch (error) { setNotice(message(error)) }
@@ -127,7 +127,7 @@ export function WorkspaceWorktreeDockScreen(props: Props) {
   const changed = (value: typeof input) => { if (mayWrite()) setInput({ text: value.text.slice(0, 1024), cursorPosition: Math.min(value.cursorPosition, 1024) }) }
   return <box width="100%" height="100%" flexDirection="column" paddingX={1} overflow="hidden" backgroundColor={theme.surface}>
     {line(t('Worktree dock · local profile'), true)}
-    {line(props.readOnly || props.issue || t('Only explicitly admitted roots are observed. No workers are launched.'))}
+    {line(props.readOnly ? t(props.readOnly) : props.issue ? t(props.issue) : t('Only explicitly admitted roots are observed. No workers are launched.'))}
     {editing ? <>
       {line(t(dialog.kind === 'group' ? 'Group label · empty clears the group' : 'Review an exact local checkout · absolute canonical path'))}
       <MultilineInput value={input.text} cursorPosition={input.cursorPosition} focused={mayWrite()} isInputActive={mayWrite} minHeight={1} maxHeight={2}

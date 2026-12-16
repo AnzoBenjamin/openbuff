@@ -37,7 +37,7 @@ echo '{"indexing":{"enabled":false},"defaultModel":"fixture/test","providers":{"
 echo 'workspace SSH test' > "$root/probe.txt"
 for key in host client wrong; do ssh-keygen -q -t ed25519 -N '' -f "$fixture/$key"; done
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-sshd=$(command -v sshd)
+sshd=$(PATH="$PATH:/usr/sbin:/sbin" command -v sshd)
 cat > "$fixture/sshd_config" <<CONFIG
 ListenAddress 127.0.0.1
 Port $port

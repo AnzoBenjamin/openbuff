@@ -1,5 +1,10 @@
 # CLI Package Knowledge
 
+## Repository intelligence v2 (2026-12-16)
+
+- `cli/src/utils/project-source-index.ts`, `cli/src/commands/index-native-recovery.ts`, and `cli/src/commands/index-scip.ts` route CLI index status, recovery, and SCIP adoption through the shared native v2 `SourceIndex` contract rather than hydrating a full snapshot in TypeScript.
+- `cli/src/services/repository-intelligence-smoke.ts` exercises the packaged `openbuff-intelligence` sidecar and v2 query/memory smoke probes without falling back to an independent writer.
+
 ## Repository intelligence P0 (2026-12-12)
 
 - `/index recover` and `/index recover --apply <receipt>` provide read-only lock diagnosis and receipt-verified quarantined recovery; `/index status` reads `getStatus()` directly; `formatIndexStatusChip` prioritizes `recovery-required` and `degraded` ahead of `refreshing`.

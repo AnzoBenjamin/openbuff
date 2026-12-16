@@ -690,6 +690,37 @@ describe('release wrapper update safety', () => {
   )
 
   test.each(wrappers)(
+    '%s rejects an unbound sidecar, mismatched target, protocol or hash before installation',
+    async (wrapperName, wrapperPath) => {
+      const tempDir = mkdtempSync(path.join(tmpdir(), 'openbuff-native-install-'))
+      const archive = Buffer.from('release-archive')
+      const { config, fileName } = createDownloadHarness(tempDir, wrapperName)
+      const { downloadBinary } = require(path.join(repoRoot, wrapperPath))
+      const valid = { backend: 'rust-sqlite', protocolVersion: 2, platform: 'linux', arch: 'x64',
+        file: 'openbuff-intelligence', sha256: createHash('sha256').update('sidecar').digest('hex') }
+      const install = (manifest?: object) => downloadBinary('2.0.0', {
+        config, platformKey: 'linux-x64', httpGet: createMockHttpGet(fileName, archive),
+        extractArchive: ({ cwd }: { cwd: string }) => {
+          extractValidRelease(cwd, config.binaryName)
+          writeFileSync(path.join(cwd, valid.file), 'sidecar')
+          if (manifest) writeFileSync(path.join(cwd, 'repository-intelligence-manifest.json'), JSON.stringify(manifest))
+        },
+      })
+      try {
+        for (const bad of [undefined, {...valid, platform: 'darwin'}, {...valid, protocolVersion: 3},
+          {...valid, backend: 'embedded', protocolVersion: 1}, {...valid, sha256: 'a'.repeat(64)}]) {
+          await expect(install(bad)).rejects.toThrow(/repository intelligence/i)
+          expect(existsSync(config.binaryPath)).toBe(false)
+        }
+        await install(valid)
+        expect(readFileSync(path.join(tempDir, valid.file), 'utf8')).toBe('sidecar')
+      } finally {
+        rmSync(tempDir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  test.each(wrappers)(
     '%s installs a verified binary and every tree-sitter asset',
     async (wrapperName, wrapperPath) => {
       const tempDir = mkdtempSync(path.join(tmpdir(), 'openbuff-install-'))

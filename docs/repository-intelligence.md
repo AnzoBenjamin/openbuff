@@ -16,18 +16,16 @@ remaining budget for knowledge and validation evidence.
 - `common/src/types/contracts/repository-intelligence.ts` defines the versioned
   context request and packet. The SDK compiler is
   `sdk/src/services/repository-intelligence.ts`.
-- `packages/indexer/src/storage-port.ts` defines normalized storage operations,
-  pagination and atomic compare-and-swap. The embedded implementation supports
-  Bun SQLite and a portable Node directory store. Native CLI builds bundle
-  `rust/crates/openbuff-intelligence` (and `openbuff-native` embeds the shared
-  `rust/crates/openbuff-intelligence-core` engine) speaking length-delimited
-  protocol v2 alongside backward-compatible v1 normalized storage.
-- Structural extraction, incremental symbol/dependency graphs, lexical postings,
-  opt-in quantized semantic vectors, and calibrated linear ranking are shared
-  across `openbuff-intelligence-core` and `@codebuff/indexer` (`producer-registry`,
-  `scip-runner`, `ranker-model`), with deterministic fallback to fixed baseline
-  weights when learned weights are absent or disabled. Durable six-layer
-  knowledge and transcript storage use the CLI SQLite v8 repository.
+- `packages/indexer/src/source-index.ts` selects one source engine for the CLI,
+  SDK and MCP. For an unbound native workspace, `openbuff-intelligence` runs
+  `openbuff-intelligence-core` over local protocol v2. With a `native-active`
+  binding, `openbuff-native` owns publication. A `ts-active` binding retains
+  the enrolled TypeScript writer. Quiescing blocks writes. A lost response
+  leaves a write uncertain until its operation ID can be checked.
+- Rust maintains native watches, SQLite FTS5 postings, the dependency graph,
+  vector inventory and ranking. TypeScript controls source access, provider
+  calls, prompt assembly and canonical memory. `packages/indexer/src/storage-port.ts`
+  retains v1 storage for embedded Bun SQLite and portable Node installations.
 - Knowledge, procedures and execution authority retain separate contracts.
   Discovery hints and old facts do not grant permission or satisfy read-before-
   edit capabilities. Current execution and mutation gates still apply.
@@ -52,12 +50,28 @@ dirty paths are rehashed even when size and timestamps match. `waitUntilReady`
 allows cached discovery; callers requiring reconciled sources use
 `waitUntilReconciled` (or the explicit reconciliation option).
 
-Producer layers are independent. Structural refresh preserves unchanged precise
-SCIP edges; source, producer configuration and declared dependency changes
-invalidate affected precise data. Parse fingerprints include actual grammar and
-query asset bytes, and changed assets reload parser/query objects.
+`/index status` shows the selected backend. `maxFiles` limits eligible files.
+A watch gap can leave all files indexed while freshness remains unverified.
+The SDK tool and MCP expose counts and withhold excluded prefix and uncovered
+root names. Check `/index explain <query>` for match evidence. Use `/index rebuild`
+to reconcile. For recovery, review `/index recover` and apply its single-use
+receipt in the same chat with `/index recover --apply <receipt>`.
+
+`/index scip` runs supported, trusted compiler tools when available. Native
+submissions are bounded and tied to the current source digest and generation.
+Each accepted producer advances the retrieval generation. Dependency edits
+invalidate affected references. Lexical and graph search work offline.
+Enabling semantic indexing with an embedder can disclose queries and eligible
+source metadata to the chosen provider. Embedded indexing may also send source
+samples. Memory embeddings have separate settings and can send eligible text.
 
 ## Knowledge and archive lifecycle
+
+Ordinary actors receive active records only. For repositories with visibility
+revisions, the host checks the revision again before dispatch, including retries.
+A changed revision triggers a refresh. A failed check withholds recall. Forgetting
+cannot retract content already sent. Terminal events enqueue extraction in the
+same transaction. Reading a file or confirming an edit alone earns no task credit.
 
 Canonical events remain the reconstruction and audit source. Schema 8 extends
 schema 7's maintained knowledge projections and immutable original tool-text
@@ -181,13 +195,14 @@ runtime output placed among source inputs.
 
 ## Configuration and packaging
 
-The CLI selects the verified sibling service using
-`repository-intelligence-manifest.json`; project content cannot select a native
-executable. Native build manifests include its SHA-256 and target. Cross-target
-builds use the embedded port unless an explicit target sidecar is supplied.
-`OPENBUFF_INTELLIGENCE_BINARY` is a build-time sidecar override. Native service
-directories are private, and an uncertain write is not replayed against another
-backend. The service may remain alive for later CLI conversations.
+The release workflow bundles a Rust v2 sidecar for Linux and macOS on x64
+and arm64. The Linux arm64 job cross-compiles the service and checks the
+extracted package under QEMU. Native arm64 qualification requires a separate
+run on arm64 hardware. Windows x64 packages use embedded v1.
+`repository-intelligence-manifest.json` records the target, backend and protocol,
+plus the native executable and SHA-256 where applicable. A trusted host can set
+`OPENBUFF_INTELLIGENCE_BINARY` to an absolute executable path. A failed request
+keeps the selected publisher. Reopening a workspace rechecks authority.
 
 SDK users can pass `repositoryIntelligence: false` to disable automatic packets,
 a source adapter with `query` for their local/virtual source, or supplied
@@ -255,7 +270,7 @@ Additional operator subcommands include `/memory verify`, `/memory preferences`,
 `/memory strategies`, and `/index recover`.
 
 Shared settings in `sdk/src/provider-config.ts` (`intelligence` block) configure
-backend selection (`auto`, `embedded`, or `rust-sqlite` with explicit
+backend selection (`auto` by default, `embedded` and `rust-sqlite` both require
 `authorizedMigration: true`), `watchBudget`, `reranker`, memory `retention`
 (`archiveDays: 30`, `maxSnapshots: 500`, `maxLogicalBytes: 33554432`),
 `strategyAdaptation` (`enabled: false`, `maxRankDelta: 0.1`), and local-only
@@ -271,11 +286,63 @@ cargo test --manifest-path rust/Cargo.toml --workspace --locked
 bun --no-env-file test --isolate ./packages/indexer/src/durable-index-store.test.ts ./packages/indexer/src/repository-service-client.test.ts
 bun --no-env-file test --isolate ./sdk/src/__tests__/repository-intelligence-knowledge.test.ts ./sdk/src/__tests__/validation-receipts.test.ts
 (cd cli && bun test --preload ./scripts/preload-opentui.ts --isolate ./src/services/memory-v2/__tests__ ./src/commands/__tests__/memory-command.test.ts)
-bun run --cwd evals intelligence:train
-bun run --cwd evals intelligence:contracts
-bun run --cwd evals intelligence:bench
-bun run --cwd evals intelligence:gate --contracts-only
+cargo build --manifest-path rust/Cargo.toml --release --locked -p openbuff-intelligence -p openbuff-native
+(cd sdk && bun run build)
+export CODEBUFF_WASM_DIR="$PWD/sdk/dist/wasm"
+export OPENBUFF_REQUIRE_NATIVE_INTELLIGENCE=1
+out=$(mktemp -d)
+(cd evals && bun run intelligence:train --dir "$out")
+bun --cwd=evals run intelligence:contracts --dir "$out"
+bun --cwd=evals run intelligence:bench --profile dev --dir "$out"
+bun --cwd=evals run intelligence:gate --dir "$out" --commit "$(git rev-parse HEAD)" --kinds contracts,bench,train
 ```
+
+`intelligence:contracts` runs the disposable reproductions in `reproductions.test.ts`.
+The receipt records the digest of `manifest.json` and the assertion count for each
+listed incident. The gate checks this inventory even with `--contracts-only`.
+Regenerate the receipt after changing the manifest. Skipped reproductions or a
+run with `--skip-subprocess-suite` cannot satisfy this check.
+
+Use a supported native host and keep sources and parser assets unchanged during
+measurement. This subset checks development evidence only. Release qualification
+remains open. It requires `--profile qualification`, independent measurements,
+graded holdouts, installed platform checks and signed live coding results.
+Run `intelligence:paired` only with an approved budget, `--opt-in`, `--corpus-dir`
+and `--broker-config`. The full gate requires `--broker-public-key` from an
+independent source. Offline fixtures and imported attempts cannot certify a release.
+
+For a measured run, keep the private inputs and output directory outside the
+checkout. Use an independently supplied Ed25519 public key in SPKI PEM format
+outside the result directories. Pin the revision, dirty-tree digest and native
+binary before collecting evidence. From `evals/`, run the following commands
+with the approved file paths and a fresh output directory.
+
+```sh
+bun --cwd=evals run intelligence:train --dir "$out" --development-data "$development" --broker-public-key "$key"
+bun --cwd=evals run intelligence:bench --dir "$out" --profile qualification --training-bundle "$out/train.json" --broker-public-key "$key" --holdout "$holdout"
+```
+
+Repository structural maps can also query the native engine directly via `scripts/structural-map-native.ts` (invoked by `scripts/build-structural-map.ts`) without publishing an embedded graph.
+
+The development file holds the signed `measured-development-v1` observations
+specified in `train-development.ts`. Measured training disallows `--export-weights`.
+The broker configuration needs the absolute `trainingBundle` path to the resulting
+`train.json` and matching `policies`. The gate replays the training calculations
+and checks the native binary, worker, ranker and policy against the signed trial.
+The timed SDK baseline uses fixed ranking. The separate reranking comparison and
+native trial arms use the trained weights.
+
+The private `--holdout` JSON contains `corpora` and the base64 signature over
+`JSON.stringify(holdoutReview(revision, corpora))` from `bench-holdout.ts`.
+Supply at least 100 distinct questions per full corpus in benchmark order, with
+source digests, graded relative paths and one-based inclusive line ranges. Both
+Openbuff sets share a source digest and require distinct questions. The capped
+run reuses the full polyglot judgments. Reports retain the signed hashes, grades
+and ranges. Ranking scores measure file relevance. Each worker checks the ranges
+against the indexed source. For hybrid measurements, set
+`OPENBUFF_BENCH_QWEN3_EMBEDDING_SHA256` to the digest of the installed local
+`qwen3-embedding:0.6b` model. Supply all platform contract bundles as explicit
+file arguments alongside the training, benchmark and paired bundles to the full gate.
 
 The installed CLI supports `--smoke-intelligence`, which creates a
 disposable project, exercises packaged parsing/query/publication and checks that

@@ -270,6 +270,56 @@ describe('repository storage port parity', () => {
     15_000,
   )
 
+  test.skipIf(
+    process.platform === 'win32' ||
+      (!requireNativeIntelligence && !existsSync(executable)),
+  )(
+    'a restarted v2 service restores the graph once and serves warm queries from it',
+    async () => {
+      const directory = path.join(root, 'restart')
+      const canonicalRoot = await realpath(await mkdtemp(path.join(root, 'ws-')))
+      const options = { directory, executable, canonicalRoot, ...scope }
+      await writeFile(path.join(canonicalRoot, 'dep.ts'), 'export const value = 42')
+      await writeFile(path.join(canonicalRoot, 'main.ts'), "import './dep'")
+      const first = await openRepositoryIntelligenceV2Client(options)
+      let restarts: number
+      let socket: string
+      try {
+        expect((await first.reconcile()).committed).toBe(true)
+        const status = await first.getStatus()
+        expect(status.metrics).toMatchObject({ fullGraphHydrations: 0 })
+        restarts = Number((status.metrics as Record<string, unknown>).restartCount)
+        socket = path.join(String(status.stateDir), 'service.sock')
+        expect(existsSync(socket)).toBe(true)
+      } finally {
+        await first.shutdown().finally(() => first.close())
+      }
+      const deadline = performance.now() + 5000
+      while (existsSync(socket) && performance.now() < deadline) await Bun.sleep(20)
+      expect(existsSync(socket)).toBe(false)
+
+      const reopened = await openRepositoryIntelligenceV2Client(options)
+      try {
+        await reopened.lookupFiles({ paths: ['main.ts'] })
+        expect((await reopened.getStatus()).metrics).toMatchObject({
+          restartCount: restarts + 1,
+          fullGraphHydrations: 0,
+        })
+        for (let i = 0; i < 2; i++) {
+          const result = await reopened.query({ mode: 'neighbors', target: 'main.ts' })
+          expect(result.outgoing).toEqual(['dep.ts'])
+          expect((await reopened.getStatus()).metrics).toMatchObject({
+            fullGraphHydrations: 1,
+          })
+        }
+        expect(reopened.clientMetrics().fullGraphHydrations).toBe(0)
+      } finally {
+        await reopened.shutdown().finally(() => reopened.close())
+      }
+    },
+    15_000,
+  )
+
   test('ProducerRegistry enforces host approval, generation basis, stale SCIP purge, and 12-language coverage', () => {
     const registry = new ProducerRegistry({
       installedBinaries: new Set(['scip-typescript', 'rust-analyzer']),

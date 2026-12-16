@@ -327,6 +327,13 @@ export const ExtractionOutboxJobSchema = z.object({
   attempts: z.number().int().nonnegative(),
   maxAttempts: z.number().int().positive().default(3),
   candidate: ExtractedExperienceCandidateSchema,
+  /** Only the terminal worker can populate these from committed SDK observations. */
+  mutationEvidence: z.array(z.object({
+    path: z.string().min(1).max(1024),
+    digest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+    eventId: z.string().min(1).max(128),
+    receiptId: z.string().min(1).max(512),
+  })).max(32).optional(),
   derivedRecordIds: z.array(z.string().max(512)).max(32).default([]),
   lastError: z.string().max(1024).optional(),
   createdAt: z.string().min(1),
@@ -572,7 +579,7 @@ export function buildActorMemoryPacket(params: {
   const activeRecords: SixLayerMemoryRecord[] = []
   const invalidatedRecordIds: string[] = []
   let excludedForgottenCount = 0
-  const nowMs = params.nowIso ? Date.parse(params.nowIso) : NaN
+  const nowMs = params.nowIso ? Date.parse(params.nowIso) : Date.now()
 
   for (const record of params.records) {
     if (isRetractedMemoryState(record.verificationState, record.lifecycle)) {
@@ -580,17 +587,19 @@ export function buildActorMemoryPacket(params: {
       continue
     }
     const canonical = record.canonicalLayer ?? normalizeMemoryLayer(record.layer)
-    if (canonical === 'working') {
-      if (
-        record.lifecycle === 'stale' ||
-        record.verificationState === 'stale' ||
-        (params.taskId !== undefined &&
-          record.subject !== undefined &&
-          record.subject !== params.taskId)
-      ) {
-        invalidatedRecordIds.push(record.recordId)
-        continue
-      }
+    if (
+      (record.verificationState !== 'verified' && record.verificationState !== 'supported') ||
+      (record.lifecycle !== undefined && record.lifecycle !== 'supported') ||
+      (canonical === 'working' && params.taskId !== undefined &&
+        record.subject !== undefined && record.subject !== params.taskId) ||
+      (record.predicate === 'task-outcome-episode' && (
+        record.owner !== 'host-receipt' || record.scopePaths.length === 0 ||
+        record.scopePaths.length !== record.dependencyFingerprints.length ||
+        record.scopePaths.length !== record.evidenceIds.length
+      ))
+    ) {
+      invalidatedRecordIds.push(record.recordId)
+      continue
     }
     if (
       record.expiresAt &&
@@ -783,11 +792,12 @@ export function evaluateLockIncidentReuse(params: {
 export function updateStrategyAttribution(
   current: StrategyAttribution,
   outcome: {
-    verifiedPass: boolean
+    verifiedPass: boolean | null | undefined
     revertedEdit: boolean
     tokenDelta: number
   },
 ): StrategyAttribution {
+  if (typeof outcome.verifiedPass !== 'boolean') return current
   return StrategyAttributionSchema.parse({
     strategyId: current.strategyId,
     verifiedSuccesses:
